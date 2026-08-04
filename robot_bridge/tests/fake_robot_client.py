@@ -3,15 +3,41 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
-# State names from docs/03-sdk-integration.md section 7.1 (quad) and 7.2 (wheel).
-# Hand-rolled rather than imported from dobot_quad so this test fixture never
-# touches the vendored SDK (see Global Constraints: only dobot_adapter.py
-# imports it, and edge/sdk_playground/ is a separate tool, not a dependency).
-VALID_STATES = {
-    "emergency", "passive", "ready", "stand_down", "balance_stand", "walk",
-    "rl", "flying_trot", "choreo", "wave", "dance0", "jump", "recovery",
-    "change_mode", "wheel_loco", "drift", "handstand",
+# Per-robot-type state/gait/motion sets, mirroring the real SDK's
+# VALID_STATES / VALID_WHEEL_STATES / VALID_GAITS / VALID_WHEEL_GAITS and the
+# 12 motions a real miniQuadW reported on 2026-08-04.
+#
+# Hand-rolled rather than imported from dobot_quad so this fixture never
+# touches the vendored SDK (only dobot_adapter.py may), and deliberately NOT
+# imported from shared.schemas.robot_capabilities either: if that table is
+# wrong, tests using this fake must still fail. An independent second opinion
+# is the whole point of a fixture.
+#
+# Previously this was one flat set covering both types, which meant a test
+# could dispatch `balance_stand` to a wheel robot and pass -- exactly the bug
+# this change set exists to fix.
+QUAD_STATES = {
+    "passive", "ready", "stand_down", "balance_stand", "walk", "flying_trot",
+    "rl", "choreo", "dance0", "wave", "jump", "backflip", "recovery",
 }
+WHEEL_STATES = {
+    "passive", "ready", "stand_down", "wheel_loco", "drift", "climb", "handstand",
+}
+QUAD_GAITS = {"walk", "flying_trot"}
+WHEEL_GAITS = {"wheel_loco"}
+STATE_ALIASES = {"emergency": "passive"}
+
+QUAD_MOTIONS = [
+    "passive", "ready", "stand_down", "balance_stand", "walk", "flying_trot",
+    "dance0", "wave", "jump", "backflip", "change_mode", "line_walk",
+    "rotation", "walk_velocity_seq", "kill_robot",
+]
+# The exact 12 motion ids the real miniQuadW returned from get_motions().
+WHEEL_MOTIONS = [
+    "change_mode", "climb", "drift", "handstand", "kill_robot", "line_walk",
+    "passive", "ready", "rotation", "stand_down", "wheel_loco",
+    "wheel_loco_velocity_seq",
+]
 
 
 @dataclass
@@ -86,10 +112,17 @@ class FakeRobotClient:
     def get_current_state_name(self) -> str:
         return self._state
 
+    def _states(self) -> set:
+        return WHEEL_STATES if self.robot_type == "wheel" else QUAD_STATES
+
+    def _gaits(self) -> set:
+        return WHEEL_GAITS if self.robot_type == "wheel" else QUAD_GAITS
+
     def set_target_state(self, target_state: str) -> FakeExecResponse:
-        if target_state not in VALID_STATES:
-            raise ValueError(f"unknown state: {target_state}")
-        self._state = target_state
+        norm = STATE_ALIASES.get(target_state, target_state)
+        if norm not in self._states():
+            raise ValueError(f"state {norm!r} is not valid for {self.robot_type}")
+        self._state = norm
         return FakeExecResponse(success=True, current_state=self._state)
 
     def get_obstacle_avoidance(self) -> bool:
@@ -100,7 +133,11 @@ class FakeRobotClient:
         return FakeExecResponse(success=True, current_state=self._state)
 
     def change_mode(self):
-        self.robot_type = "wheel" if self.robot_type == "quad" else "quad"
+        # Deliberately does NOT flip robot_type. change_mode() switches gait on
+        # quad (walk <-> flying_trot) and leg configuration on wheel (parallel
+        # <-> X). Robot type is physical hardware -- the SDK exposes
+        # get_robot_type() and no setter RPC.
+        self._state = "change_mode"
         return FakeExecResponse(success=True, current_state=self._state)
 
     def set_speed_ratio(self, ratio: int):
@@ -108,6 +145,12 @@ class FakeRobotClient:
         return FakeExecResponse(success=True, current_state=self._state)
 
     def velocity_sequence(self, steps, gait="walk", speed_ratio=None, stand_down_after=True):
+        # The real SDK maps gait -> motion id (walk -> walk_velocity_seq,
+        # wheel_loco -> wheel_loco_velocity_seq) and rejects a gait the
+        # connected type can't perform. Enforcing that here is what makes the
+        # "wheel drive silently sent walk" bug testable.
+        if gait not in self._gaits():
+            raise ValueError(f"gait {gait!r} is not valid for {self.robot_type}")
         self.last_velocity_sequence = {
             "steps": steps,
             "gait": gait,
@@ -161,8 +204,8 @@ class FakeRobotClient:
         return FakeExecResponse(success=True, current_state=self._state)
 
     def get_motions(self):
-        names = ["passive", "ready", "stand_down", "balance_stand", "walk", "dance", "wave", "jump"]
-        return FakeMotionsResponse(success=True, motion_ids=names)
+        names = WHEEL_MOTIONS if self.robot_type == "wheel" else QUAD_MOTIONS
+        return FakeMotionsResponse(success=True, motion_ids=list(names))
 
     def get_state(self) -> FakeStateResponse:
         return FakeStateResponse(

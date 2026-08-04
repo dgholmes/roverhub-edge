@@ -186,12 +186,19 @@ async def test_disconnect_closes_client_and_clears_state():
 
 
 @pytest.mark.asyncio
-async def test_change_mode_flips_robot_type():
-    client = FakeRobotClient(robot_type="quad")
-    adapter = DobotAdapter(lambda: client)
-    await adapter.connect()
-    await adapter.change_mode()
-    assert client.robot_type == "wheel"
+async def test_change_mode_leaves_robot_type_unchanged():
+    """change_mode() switches gait on quad (walk <-> flying_trot) or leg
+    configuration on wheel (parallel <-> X), NOT quad <-> wheel. Robot type is
+    physical hardware: the SDK exposes get_robot_type() and no setter, as
+    FootTypeSection.tsx already documents. This previously asserted a type
+    flip, which encoded a misreading of the vendored SDK."""
+    for robot_type in ("quad", "wheel"):
+        client = FakeRobotClient(robot_type=robot_type)
+        adapter = DobotAdapter(lambda: client)
+        await adapter.connect()
+        await adapter.change_mode()
+        assert client.robot_type == robot_type
+        assert await adapter.get_robot_config() == robot_type
 
 
 @pytest.mark.asyncio

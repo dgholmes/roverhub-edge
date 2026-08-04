@@ -134,8 +134,13 @@ class DobotAdapter:
 
     async def change_mode(self) -> None:
         self._require_connected()
+        # Deliberately does NOT refresh self._robot_type. change_mode()
+        # switches gait on quad (walk <-> flying_trot) and leg configuration on
+        # wheel (parallel <-> X); it cannot change the robot's type. Robot type
+        # is physical hardware -- the SDK exposes get_robot_type() and no setter
+        # RPC, as FootTypeSection.tsx already documents. The previous re-read
+        # implied a type flip no SDK call can perform.
         self._client.change_mode()
-        self._robot_type = "wheel" if self._client.is_quad_wheel() else "quad"
 
     async def set_speed_ratio(self, ratio: int) -> None:
         self._require_connected()
