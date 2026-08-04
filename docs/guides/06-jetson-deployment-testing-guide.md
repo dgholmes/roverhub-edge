@@ -1,0 +1,596 @@
+# Jetson Deployment & Testing Guide
+
+Purpose: you've flashed and set up the Jetson Orin Nano (JetPack 6, per
+`docs/04-edge-bridge.md` and the root repo's `docs/08-low-level-sdk.md` §4.1)
+and are ready to get `robot_bridge/` running on it against the real robot for
+the first time. This doc is the practical, edge-repo-local checklist for
+that: network prerequisites, transferring the code, installing dependencies,
+and a **phased test plan** that verifies gRPC before touching DDS, so a
+failure in one layer doesn't get confused for a failure in the other.
+
+For the full JetPack flashing steps and the original network/DDS rationale,
+see the root repo's `docs/08-low-level-sdk.md` §4 — this guide assumes that
+part is already done and focuses on what comes after: code on the device,
+bridge running, verified against real hardware.
+
+## 1. Network topology for this setup
+
+**Update (2026-08-04): the 2026-07-28 finding below was wrong, and has
+since been disproven on real hardware.** gRPC was found unresponsive over
+wired on the first device tested, and this section briefly concluded gRPC
+was WiFi-only. The actual cause was a **robot-side firewall** on that
+specific unit, silently dropping inbound TCP (and, it turned out, UDP —
+affecting DDS reception too) on the wired interface. Once that firewall
+was corrected, gRPC worked over wired exactly as the vendored SDK's own
+README, install docs, and `RobotClient` default all say it should
+(`192.168.5.2:50051`). Full diagnosis writeup:
+`02-vendor-high-level-examples-testing-guide.md` §4 (the general technique —
+`nmap` filtered-vs-closed, cross-host verification, a UDP ICMP fingerprint
+test — is worth knowing regardless of this specific finding); investigation
+history: `docs/audit/2026-07-31-real-hardware-network-blocker-report.md`.
+
+**Practical implication — don't repeat the original mistake on a new
+robot.** If wired gRPC seems unresponsive on a device you're bringing up,
+don't conclude "gRPC is WiFi-only" from that alone — work through
+`02-vendor-high-level-examples-testing-guide.md` §4 first to check whether
+it's actually a firewall on that specific unit (as it was here) before
+falling back to WiFi as a workaround.
+
+Also **the robot does not necessarily host its own WiFi hotspot** — the
+vendored SDK's docs assume a `Rover-*` SSID at a fixed `192.168.1.6`, but
+a real deployed unit may instead be joined to the site's regular WiFi
+network as a client, at a DHCP-assigned address you have to discover per
+deployment.
+
+**Once the robot's wired-interface firewall is confirmed open** (or was
+never an issue), the preferred production topology is the single-cable one
+the vendored SDK documents — both interfaces over one wired link:
+
+| Network | Interface | Carries |
+|---|---|---|
+| Wired `192.168.5.0/24` | Jetson's wired interface (confirm actual name — not necessarily `eth0`) ↔ robot at `192.168.5.2` | **Both gRPC and DDS** — the SDK's documented default, and the topology that removes any dependency on site WiFi for the robot to be controllable at all (important for a Jetson "backpack" riding on the robot). |
+| WiFi | Jetson's WiFi interface (confirm actual name — not necessarily `wlan0`) | The Jetson's cloud/MQTT uplink, and your own access to the Jetson (SSH, code transfer, video relay, frontend). Also available as a gRPC control fallback if a specific unit's wired gRPC genuinely can't be fixed — confirm that's actually necessary via §4's checklist first, rather than assuming it. |
+
+If you're still working through a wired-gRPC issue on a new device and
+haven't yet ruled out a robot-side firewall, join your dev laptop to
+whatever WiFi the robot and Jetson are both on as a stopgap — discover the
+robot's actual WiFi IP per deployment (it won't always be `192.168.1.6`)
+and use that for `ROBOT_IP` in `.env` (§8) temporarily while you diagnose
+the wired path.
+
+## 2. Pre-transfer: verify everything passes against fakes first
+
+Do this on your dev machine, **before** touching the Jetson, so any bug you
+hit on real hardware is a real-hardware issue, not a logic bug you could've
+caught earlier:
+
+```bash
+cd roverhub-edge/robot_bridge && pip install -r requirements.txt && pytest
+cd ../sdk_playground && pytest
+cd ../low_level_sdk_playground && pytest
+cd ../../shared && pytest   # if not already run elsewhere
+```
+
+All of these run against fakes/simulated clients — no hardware or DDS
+middleware needed. A clean run here is the baseline; if something fails
+after the real-hardware run below, come back and re-check this baseline
+first to rule out a regression versus a hardware surprise.
+
+## 3. Physical safety checklist (do this before any command reaches the robot)
+
+Straight from `docs/08-low-level-sdk.md` §6, worth repeating here since this
+is the point where commands start reaching real hardware:
+
+- Robot on flat, open ground, area clear of people and valuables.
+- You understand what the code you're about to run will actually send.
+- Keep Ctrl+C within reach at all times.
+- Know where `kill_robot.py` is before you need it (§12 below) — it is
+  **not** the same as E-stop; there's no automatic recovery from it.
+
+## 4. Network setup on the Jetson
+
+Full step-by-step (interface discovery, static IP via `nmcli`, verification,
+troubleshooting): [`01-jetson-wired-network-setup.md`](01-jetson-wired-network-setup.md).
+Summary:
+
+1. Confirm the actual wired interface name — **not necessarily `eth0`**;
+   the first device used predictable naming (`enP8p1s0`). Don't assume;
+   check with `ip link show`.
+2. Assign a static IP on `192.168.5.0/24` to that interface (via `nmcli` on
+   this device — see the linked guide; `docs/02-system-architecture.md`
+   §19.2's `netplan` example only applies on devices that actually use
+   netplan, which this one did not) and confirm you can reach the robot:
+   ```bash
+   ping -c 3 192.168.5.2
+   ```
+3. Confirm the WiFi interface (again, check the real name — was `wlP1p1s0`
+   on the first device, not `wlan0`) is joined to your router's WiFi (same
+   network as your dev laptop — see §1) and note the Jetson's IP on that
+   network (`ip addr show <wifi-interface>`, or check your router's client
+   list) — you'll need it for SSH and for pointing the frontend at the
+   video relay later.
+
+## 5. Device readiness check
+
+Before transferring any code, confirm the device itself is actually ready
+to run it — this catches missing system packages and OS-level quirks up
+front, rather than deep into a later step (e.g. a venv silently failing to
+create mid-dependency-install).
+
+Run on the Jetson:
+
+```bash
+cat /etc/os-release
+uname -m
+python3 --version
+python3 -m venv /tmp/venv-check && echo "venv OK" && rm -rf /tmp/venv-check
+which rsync git pip3
+df -h ~
+free -h
+sudo nvpmodel -q
+```
+
+| Check | Expected | If not met |
+|---|---|---|
+| OS / arch | Ubuntu 22.04.x (JetPack 6), `aarch64` | Wrong image — reflash per `docs/08-low-level-sdk.md` §4.1 |
+| Python | `3.10.x` — the vendored DDS wheel is `cp310`-specific | Not fixable via config; needs a matching Python/JetPack version |
+| `python3 -m venv ...` | succeeds | `ensurepip is not available` → install `python3.10-venv` (below) |
+| `rsync`, `git`, `pip3` | all present | `sudo apt install -y rsync git python3-pip` |
+| `df -h ~` | several GB free | Free up space, or use a bigger drive |
+| `free -h` | ~8GB total | Fixed hardware — nothing to fix |
+| `sudo nvpmodel -q` | `MAXN_SUPER` | Switch power mode (below) |
+
+Root filesystem may show as an NVMe device (`nvme0n1p1`) rather than the
+microSD (`mmcblk0p1`) the base flashing docs assume — either is fine, no
+config difference either way.
+
+**Fix: missing `venv`/`pip`**
+
+```bash
+sudo apt update
+sudo apt install -y python3.10-venv python3-pip
+python3 -m venv /tmp/venv-check && echo "venv OK now" && rm -rf /tmp/venv-check
+```
+
+**Fix: power mode** — list the available modes first, the ID for
+`MAXN_SUPER` varies by device/image, don't assume it:
+
+```bash
+cat /etc/nvpmodel.conf | grep -i "POWER_MODEL"
+sudo nvpmodel -m <id-for-MAXN_SUPER>
+sudo reboot   # power-mode changes need a reboot to fully apply (all cores online, max clocks)
+```
+
+After rebooting, `sudo nvpmodel -q` should report `MAXN_SUPER`.
+
+## 6. Transfer the code
+
+Use a single project folder on the Jetson, `~/roverhub/`, holding both
+`roverhub-edge/` and `shared/` as siblings — keeps the Jetson's home
+directory clean of project files, and matches the root repo's own layout.
+Only the *sibling* relationship is actually required (`robot_bridge/`'s
+`pip install -e ../../shared` in §7 needs it — `robot_bridge/` → `..` =
+`roverhub-edge/` → `..` = the project folder → `/shared`); the folder name
+itself is just a convention.
+
+**`roverhub-edge/`** has a real git remote and no uncommitted local
+changes to `robot_bridge/`/`vendor/`, so clone it directly on the Jetson
+(needs internet via the WiFi interface from §4):
+
+```bash
+mkdir -p ~/roverhub
+git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
+cd ~/roverhub/roverhub-edge
+git submodule update --init --recursive   # pulls in vendor/dobot_quad_sdk
+ls vendor/dobot_quad_sdk/dist/             # confirm populated -- should list .whl/.deb files
+```
+
+Bringing `sdk_playground/` and `low_level_sdk_playground/` along for the
+ride is fine and expected (they're part of the same clone) — `kill_robot.py`
+and the DDS feature-tester live there and you'll want them on-device for
+troubleshooting/safety per the other guides.
+
+**`shared/`** (root-level `shared/schemas/`) has no git remote — transfer
+it from the dev machine instead. On Windows, use `scp` (not `rsync`, which
+isn't installed by default) with:
+- an **absolute** source path — a relative one hits a `realpath`
+  resolution bug in Windows' OpenSSH `scp.exe`
+- the **`-O`** flag — forces the legacy SCP protocol; without it, the
+  same `scp.exe` can fail with `realpath ...: No such file` /
+  `path canonicalization failed` when the remote destination directory
+  doesn't exist yet
+- the remote parent directory **pre-created** over `ssh` first
+
+```powershell
+ssh rover@<jetson-ip> "mkdir -p ~/roverhub"
+scp -O -r "<absolute-path-to-root-repo>\shared" rover@<jetson-ip>:~/roverhub/shared
+```
+
+Confirm it landed:
+
+```bash
+ls ~/roverhub/shared/schemas/   # should show commands.py, telemetry.py, etc.
+```
+
+## 7. Install dependencies on the Jetson
+
+```bash
+cd ~/roverhub/roverhub-edge/robot_bridge
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e ../vendor/dobot_quad_sdk/high_level/python   # gRPC client
+pip install -e ../../shared                                 # shared/schemas/
+```
+
+Confirm Python version matches what the vendored DDS wheel needs (only
+relevant once you get to §9, but worth checking now):
+
+```bash
+python3 --version   # expect 3.10.x -- the vendored dds_middleware_python wheel is cp310-specific
+```
+
+## 8. Phase 1: gRPC-only smoke test (no DDS yet)
+
+Testing gRPC first, with DDS deliberately off, isolates the two SDK layers
+— exactly the separation `docs/08-low-level-sdk.md` §2's "master switch"
+(`LOW_LEVEL_DDS_ENABLED`) was designed for. If something's wrong at this
+stage, it's in the gRPC/state-machine/MQTT path, not DDS.
+
+Create `~/roverhub/roverhub-edge/robot_bridge/.env`:
+
+```bash
+ROBOT_IP=192.168.5.2:50051   # wired -- the SDK's own default, confirmed working 2026-08-04.
+                             # Use the robot's WiFi IP instead only as a fallback (see §1).
+CLOUD_MQTT_URL=mqtt://<your-mosquitto-broker-host>:1883
+BRIDGE_ID=bridge-jetson-01
+SITE_ID=site-dev
+ROBOT_ID=robot-dev-01
+# NOTE: DDS_INTERFACE is intentionally omitted -- it is dead config, read into
+# BridgeConfig but never passed to anything. DDS interface selection comes only
+# from CYCLONEDDS_URI (see §9).
+
+# gRPC has no battery field, so with DDS off (below) battery reads 0.0 and
+# every command would be rejected with REJECTED_LOW_BATTERY without this.
+# Once DDS is on and real battery values arrive, drop this override:
+SAFETY_MIN_BATTERY_PCT=0
+
+# Keep DDS off for this first pass:
+LOW_LEVEL_DDS_ENABLED=false
+```
+
+If you don't have a cloud MQTT broker reachable yet, run a local Mosquitto
+on the Jetson itself (or on your dev laptop, reachable over the shared
+WiFi from §1) just to have somewhere for the bridge to connect — the point
+of this phase is verifying the gRPC/state-machine path, not the full cloud
+round-trip.
+
+Run it:
+
+```bash
+python main.py
+```
+
+**What to check:**
+- No import errors (a clean run here means `dds_middleware_python` was
+  correctly *not* imported, since `low_level_enabled` is off).
+- Log line: `robot_bridge started: robot_type=... bridge_id=...`
+- Heartbeats and telemetry flowing — subscribe from another terminal (or
+  your dev laptop, same WiFi) with `mosquitto_sub`:
+  ```bash
+  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/#' -v
+  ```
+  You should see `heartbeat`, `telemetry`, and `state` messages appear.
+- Sanity-check a real gRPC command reaches the robot: publish a simple
+  command to the `commands` topic (e.g. a `STAND` or `SET_SPEED_RATIO`),
+  and confirm the ack lifecycle in `.../ack` progresses through
+  `RECEIVED → VALIDATED → ... → COMPLETED` (see `docs/04-edge-bridge.md` §8
+  for the full stage list) and that the robot actually responds.
+
+If you'd rather sanity-check the raw gRPC connection *before* wiring
+`command_sender.py`/MQTT into the loop at all, `sdk_playground`'s
+`feature_tester.py --address <robot-wifi-ip>:50051` (run from the Jetson,
+or any host on the same WiFi as the robot) talks to the robot directly —
+useful for isolating "is this a robot/SDK problem" from "is this a bridge
+problem."
+
+## 9. Phase 2: enable low-level DDS (video + IMU/motor/battery)
+
+Only move to this once Phase 1 is clean. This sequence is the one that
+actually got a Jetson from a clean clone to a real IMU-subscription test
+(`docs/knowledge/shell-environment-cheatsheet.md` has the `source`/`export`
+background if any of the "why" below is unfamiliar), tripping over three
+real gaps the first time through — all folded in here so a repeat run
+doesn't repeat them.
+
+**Install the DDS middleware:**
+
+```bash
+cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist
+sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
+export CYCLONEDDS_HOME="/usr/local/"
+```
+
+**Also install the native libraries the compiled `dds_middleware_python`
+wheel links against at runtime.** Neither the `.deb` nor `pip` pulls these
+in, and skipping this step doesn't fail at install time — it fails the
+first time you `import dds_middleware_python`, with a confusing
+`ImportError: libyaml-cpp.so.0.7: cannot open shared object file`:
+
+```bash
+sudo apt update
+sudo apt install -y libboost-dev libopencv-dev libyaml-cpp-dev
+```
+(Exactly the package group the vendored SDK's own `Dockerfile` installs —
+see `vendor/dobot_quad_sdk/Dockerfile`. `libyaml-cpp-dev` is the one
+confirmed necessary by actually hitting the ImportError; the other two are
+included since the Dockerfile always installs all three together.)
+
+**Configure the DDS network interface.** Skip the vendored README's
+`$(pwd)`-relative `cyclonedds.xml` instructions — they're fragile in
+practice: the resulting `CYCLONEDDS_URI` only resolves if you happen to run
+that `export` from the one directory containing a real `cyclonedds.xml`,
+and nothing creates one there by default. Getting this wrong doesn't error
+immediately; it surfaces later as
+`can't open configuration file file://.../cyclonedds.xml` the next time you
+run any DDS example, from whatever directory you happen to be in.
+
+Use our wrapper script, which needs the wired link to the robot (§4) up first:
+
+```bash
+source ~/roverhub/roverhub-edge/scripts/setup_dds_env.sh
+```
+
+Expect:
+```
+DDS interface : enP8p1s0 (routed to 192.168.5.2)
+DDS config    : /home/rover/.config/roverhub/cyclonedds.xml (domain 0)
+CYCLONEDDS_URI : file:///home/rover/.config/roverhub/cyclonedds.xml
+CYCLONEDDS_HOME: /usr/local/
+```
+
+Must be `source`d, not run as `./setup_dds_env.sh` — run as a plain script it
+starts a child process, and that child's `export` disappears with it the
+instant it exits, leaving your actual shell with nothing set. (The script
+detects this and tells you, rather than appearing to succeed.)
+
+**Why this instead of the vendored `setup_cyclonedds_env.sh`?** The vendored
+script does the same route-based interface detection, but it writes to `/tmp`
+(wiped on every reboot), never sets `CYCLONEDDS_HOME` at all, and doesn't
+notice when `ip route get` falls back to the *default route*. That last one is
+the dangerous case: with the wired cable unplugged, the route to
+`192.168.5.2` resolves via the gateway on WiFi, so the vendored script
+cheerfully binds DDS to `wlP1p1s0`. WiFi can't carry DDS, so discovery never
+reaches the robot and every subscriber then runs cleanly and receives
+**nothing at all** — no error, no warning. Our wrapper refuses to generate a
+config in that situation. `vendor/` is read-only, so this is fixed in a
+wrapper rather than in place.
+
+**The interface name is never hardcoded** — it's detected by route to the
+robot. That matters beyond the Jetson: a Raspberry Pi test host will use
+`eth0` or `end0` rather than the Jetson's `enP8p1s0`, and any doc, `.env`, or
+XML that names a specific interface will silently bind DDS to the wrong NIC
+(same silent-no-data failure as above). If you need the detected name for
+something else, the script exports `DDS_INTERFACE`.
+
+### Making it persist
+
+Plain `source` per session is fine while testing, but a fresh SSH session or
+terminal tab starts with neither variable set. If a DDS command that worked a
+minute ago can't find its config, check this before anything else:
+
+```bash
+echo $CYCLONEDDS_URI    # empty? re-source the script IN THIS SHELL
+```
+
+**Interactive shells** — add to `~/.bashrc`:
+
+```bash
+source ~/roverhub/roverhub-edge/scripts/setup_dds_env.sh >/dev/null 2>&1 || true
+```
+
+The `|| true` matters: the script errors (deliberately, not silently) when it
+can't route to the robot, which happens on every new shell opened before the
+cable is connected. Without it, that noise lands in every login.
+
+**Production — a systemd unit is the right home for this.** It solves the
+ordering problem too: the config must be regenerated *after* the network is
+up on each boot, since the detected interface can't be assumed stable across
+reboots.
+
+Create the config directory once, owned by the service user so
+`ExecStartPre` doesn't need root:
+
+```bash
+sudo mkdir -p /etc/roverhub && sudo chown rover:rover /etc/roverhub
+```
+
+Then `/etc/systemd/system/roverhub-bridge.service`:
+
+```ini
+[Unit]
+Description=RoverHub edge bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rover
+WorkingDirectory=/home/rover/roverhub/roverhub-edge/robot_bridge
+
+# Regenerate the CycloneDDS config on every start, once the network is up.
+ExecStartPre=/home/rover/roverhub/roverhub-edge/scripts/setup_dds_env.sh --write-only
+
+# DDS_CONFIG_PATH is read by the script above; the other two are read by the
+# middleware. All three apply to ExecStartPre as well as ExecStart.
+Environment=DDS_CONFIG_PATH=/etc/roverhub/cyclonedds.xml
+Environment=CYCLONEDDS_URI=file:///etc/roverhub/cyclonedds.xml
+Environment=CYCLONEDDS_HOME=/usr/local/
+
+ExecStart=/home/rover/roverhub/roverhub-edge/robot_bridge/.venv/bin/python -m robot_bridge.main
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now roverhub-bridge
+journalctl -u roverhub-bridge -f
+```
+
+`ExecStartPre` failing aborts the start, which is the behaviour you want — a
+bridge that comes up with DDS bound to the wrong interface looks healthy while
+silently delivering no telemetry.
+
+One caution on `Restart=on-failure`: the bridge holds robot control authority,
+so confirm it comes back up in a safe state (`PASSIVE`, no residual velocity
+command) before relying on unattended restarts. Until that's verified on
+hardware, consider `Restart=no` and restarting deliberately.
+
+**Install the DDS Python bindings** — target this host's exact
+architecture, not a bare glob. `dist/` ships wheels for **both** `aarch64`
+(Jetson) and `x86_64` (a Linux dev box); `dds_middleware_python-*.whl`
+matches both files at once, and `pip install` aborts entirely once it
+reaches the one that doesn't match your platform — even if the matching
+one would have installed fine:
+
+```bash
+cd ~/roverhub/roverhub-edge/robot_bridge
+source .venv/bin/activate
+pip install ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+```
+(`linux_$(uname -m)` expands to `linux_aarch64` on a Jetson or
+`linux_x86_64` on an x86 dev box — exactly one match either way.)
+
+Confirm the import actually works before moving on — this catches both the
+missing-native-library issue and any wheel/arch mismatch in one step:
+```bash
+python3 -c "import dds_middleware_python; print('ok')"
+```
+
+**Skip `pip install cyclonedds` unless you specifically want the
+`cyclonedds ps` CLI tool.** None of the real example scripts (`e1`–`e9`) or
+`robot_bridge/` import that package — only `dds_middleware_python`, already
+installed above. On a Jetson there's no prebuilt wheel for it, so pip tries
+to build it from source and fails with `Could not locate cyclonedds. Try
+to set CYCLONEDDS_HOME or CMAKE_PREFIX_PATH`. If you want the CLI anyway:
+```bash
+export CMAKE_PREFIX_PATH="/usr/local:$CMAKE_PREFIX_PATH"
+pip install cyclonedds
+```
+
+**Sanity-test with a real vendored example before touching `robot_bridge/`**
+— isolates "does DDS reach the robot at all" from "does `robot_bridge/`'s
+own wiring work":
+```bash
+cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python
+python3 e4_imu_state_sub.py
+```
+Pure read-only IMU subscription — zero risk to the robot. **Let it run at
+least 15-30 seconds before Ctrl+C.** DDS discovery isn't instant; killing it
+immediately produces no error *and* no data, which is genuinely ambiguous
+(still discovering vs. actually blocked) rather than a clear pass/fail. A
+real pass looks like this, repeating every ~500ms:
+```
+Received LowerState #12
+IMU State:
+  Quaternion: [...]
+  Gyroscope (rad/s): [...]
+  ...
+```
+Only flip `LOW_LEVEL_DDS_ENABLED` on in `robot_bridge/.env` once this
+actually prints real IMU data — confirming DDS reception here first means
+a later `robot_bridge/` failure can only be `robot_bridge/`'s own wiring,
+not the network/DDS layer underneath it.
+
+Flip the switch in `.env`:
+
+```bash
+LOW_LEVEL_DDS_ENABLED=true
+LOWER_STATE_PUBLISH_HZ=5.0
+VIDEO_STREAM_HOST=0.0.0.0
+VIDEO_STREAM_PORT=8090
+```
+
+Run again:
+
+```bash
+python main.py
+```
+
+**What to check:**
+- Log line: `low-level DDS features started: video on
+  http://0.0.0.0:8090/video/{front,back}, lower_state telemetry at 5.0Hz`.
+  If you instead see `low_level_enabled is off`, the env var isn't being
+  read as `true` — check for typos, and that nothing else in the shell
+  environment is overriding it (real env vars win over `.env`).
+- Video relay reachable directly (from the Jetson itself, or your dev
+  laptop over the shared WiFi from §1):
+  ```bash
+  curl -sI http://<jetson-wlan0-ip>:8090/video/front   # expect HTTP 200, multipart/x-mixed-replace
+  ```
+  Or just open `http://<jetson-wlan0-ip>:8090/video/front` in a browser —
+  it should render as live video, no `<video>`/WebRTC plumbing needed.
+- `lower_state` telemetry flowing:
+  ```bash
+  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/lower_state' -v
+  ```
+- `dds_connected` in the heartbeat payload flips to `true` once the first
+  real `rt/lower/state` message arrives.
+
+## 10. Point the frontend at it (optional, end-to-end check)
+
+On the frontend's `.env` (wherever the browser you're testing from runs):
+
+```bash
+VITE_EDGE_VIDEO_BASE_URL=http://<jetson-wlan0-ip>:8090
+VITE_USE_REAL_BACKEND=true
+```
+
+Restart the frontend dev server after editing `.env` — Vite reads `.env`
+once at startup and does not hot-reload it.
+
+## 11. Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `python3 -m venv` fails with `ensurepip is not available` | Missing `python3.10-venv` system package — see §5's fix. |
+| `nmcli`/network setup issues | See §4 / `01-jetson-wired-network-setup.md`'s own troubleshooting table. |
+| `ModuleNotFoundError: dds_middleware_python` at startup even with `LOW_LEVEL_DDS_ENABLED=false` | Shouldn't happen — the import is lazy behind the switch (`docs/08-low-level-sdk.md` §2). If it does, something upstream is importing it unconditionally; treat as a real bug, not a config issue. |
+| `cyclonedds ps` hangs or errors | Wrong interface in the generated config, or `CYCLONEDDS_URI`/`CYCLONEDDS_HOME` not exported in the current shell. `echo $CYCLONEDDS_URI` first; if empty, re-`source` the script from §9 **in this shell**. |
+| A DDS subscriber runs cleanly, prints nothing, and exits only on Ctrl-C | Zero messages arrived — the reader never matched a writer. In order of likelihood: (1) `CYCLONEDDS_URI` unset in this shell; (2) DDS bound to the wrong NIC — re-run the §9 script and check the interface it reports; (3) a firewall on the robot's wired interface dropping inbound traffic, which is what blocked this until 2026-08-04 — see `docs/audit/2026-07-31-real-hardware-network-blocker-report.md` for how to confirm that specific case rather than guessing. |
+| DDS wheel fails to install (`ERROR: ... not a supported wheel on this platform`) | Python version mismatch — the wheel is `cp310`-specific. Confirm `python3 --version` is exactly 3.10.x (§7). |
+| `low_level_enabled is off` even after setting `LOW_LEVEL_DDS_ENABLED=true` in `.env` | Must be the literal string `true` (case-insensitive) — `config.py` checks `.lower() == "true"`. Also check no real shell env var of the same name is set, since real env vars take precedence over `.env`. |
+| Can reach the Jetson over WiFi but `ping 192.168.5.2` fails | The wired interface isn't actually wired to the robot, has the wrong static IP/subnet, or the robot itself isn't powered/booted. See §4 / `01-jetson-wired-network-setup.md`. |
+| gRPC connection to `192.168.5.2:50051` times out/resets (`Failed to connect to remote host`), even though `ping 192.168.5.2` works fine | **Not expected** — despite an earlier (now-corrected) note in this guide, this has been root-caused to a robot-side firewall on the specific unit affected, not a general SDK/wired limitation. Work through `02-vendor-high-level-examples-testing-guide.md` §4 (nmap filtered-vs-closed, cross-host verification, UDP fingerprint test) before falling back to the robot's WiFi address as a workaround — see §1. |
+| Every command fails with `REJECTED_LOW_BATTERY` even though the robot is charged | Real gRPC always reports `battery_percent=0.0` (no battery field over gRPC — real battery data only comes from DDS/BMS in Phase 2). Set `SAFETY_MIN_BATTERY_PCT=0` in `.env` for Phase 1. |
+| Frontend shows the static camera placeholder instead of real video | `VITE_EDGE_VIDEO_BASE_URL` unset/wrong, dev server not restarted after `.env` edit, or DDS not actually connected yet (`dds_connected` still `false` in telemetry). |
+
+## 12. If something needs a hard stop
+
+- **E-stop** (recoverable): send an `ESTOP` command through the normal
+  command path, or use the operator UI. Robot goes to `passive`; clearing
+  requires an explicit Operator+ confirmation (`docs/04-edge-bridge.md` §5).
+- **`kill_robot`** (not recoverable the same way — a controller-process
+  kill, not a state toggle): needed before any E3 (LED)/E9 (raw motor)
+  low-level example, and useful as a hard stop if the bridge itself is
+  behaving unexpectedly during this first real-hardware pass:
+  ```bash
+  cd roverhub-edge/vendor/dobot_quad_sdk/high_level/python/examples
+  python3 kill_robot.py 192.168.5.2:50051
+  ```
+  This is **not** the same as E-stop — there's no automatic recovery path;
+  the robot's own controller process needs restarting afterward to resume
+  normal operation.
+
+## 13. Known gaps to expect
+
+Per `docs/08-low-level-sdk.md` §7: everything above has only ever been
+tested against fakes before this run. Expect to find and fix at least one
+real-hardware surprise (DDS message timing, a threading assumption in a
+callback, etc.) — that's the expected outcome of a first real run, not a
+sign something above is wrong. Report back whatever you find so this guide
+and `docs/08-low-level-sdk.md` §7 can be updated with the ground truth.

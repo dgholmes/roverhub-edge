@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Deterministic content hash of a schema directory, portable across platforms.
+
+    python3 schema_hash.py <dir>      # prints a 12-char hex digest
+
+Used by check_edge_sync.sh to detect drift in `shared/schemas/`, which has no git
+remote and is deployed by scp -- so git can't tell you when it has drifted.
+
+Why Python rather than `sha256sum | sort | sha256sum`: sha256sum's output format
+is not portable. Git Bash on Windows defaults to binary mode and emits
+"<hash> *./file"; Linux emits "<hash>  ./file". Both the asterisk and the
+differing whitespace alter the text being re-hashed and the sort collation, so an
+identical tree hashed on Windows vs Linux produced different digests -- a false
+drift report. Normalising that in shell (through an ssh + eval layer, with its
+own quoting rules) proved brittle. This does the same job with no format or
+quoting surprises: hashlib is hashlib everywhere.
+
+Path separators are normalised to '/' so a Windows checkout and a Linux checkout
+of the same content agree. __pycache__ is excluded -- it varies per interpreter
+run and is not part of the wire contract.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+
+
+def schema_hash(root: str) -> str:
+    paths = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        if "__pycache__" in dirpath.replace(os.sep, "/").split("/"):
+            continue
+        for name in filenames:
+            if name.endswith(".py"):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                paths.append((rel, full))
+
+    digest = hashlib.sha256()
+    # Sort by normalised relative path so ordering is identical on every host.
+    for rel, full in sorted(paths):
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        with open(full, "rb") as handle:
+            digest.update(handle.read())
+        digest.update(b"\0")
+    return digest.hexdigest()[:12]
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: schema_hash.py <dir>", file=sys.stderr)
+        return 2
+    root = os.path.expanduser(sys.argv[1])
+    if not os.path.isdir(root):
+        print("missing", flush=True)
+        return 1
+    print(schema_hash(root), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

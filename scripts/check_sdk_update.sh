@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+#
+# Check whether Dobot has published a newer SDK than our vendored submodule pin.
+#
+#   roverhub-edge/scripts/check_sdk_update.sh
+#
+# Read-only: fetches upstream refs into the submodule but never changes the
+# checked-out commit or the pin. Printing the upgrade procedure is as far as it
+# goes -- an SDK bump changes robot behaviour and must be a deliberate, reviewed
+# act, not a side effect of running a status check.
+#
+# Overridable: SDK_PATH.
+
+set -uo pipefail
+
+_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_EDGE="$(cd "$_script_dir/.." && pwd)"
+SDK_PATH="${SDK_PATH:-$LOCAL_EDGE/vendor/dobot_quad_sdk}"
+
+if [ ! -d "$SDK_PATH/.git" ]; then
+    echo "ERROR: $SDK_PATH is not a git checkout."
+    echo "       Run: git -C \"$LOCAL_EDGE\" submodule update --init --recursive"
+    exit 1
+fi
+
+current="$(git -C "$SDK_PATH" rev-parse HEAD)"
+current_desc="$(git -C "$SDK_PATH" log -1 --date=short --format='%ad | %s')"
+
+echo "Fetching upstream refs (read-only)..."
+if ! git -C "$SDK_PATH" fetch --tags --quiet origin 2>/dev/null; then
+    echo "WARNING: fetch failed -- no network, or the remote is unreachable."
+    echo "         Reporting local state only; it may be out of date."
+fi
+echo
+
+upstream_main="$(git -C "$SDK_PATH" rev-parse origin/main 2>/dev/null || echo '?')"
+# Newest tag by version sort, not commit date -- Dobot's tags are the release
+# signal, and v1.2.0 sorts after v1.0.9 only under -V.
+newest_tag="$(git -C "$SDK_PATH" tag --list 'v*' 2>/dev/null | sort -V | tail -1)"
+newest_tag_sha="$(git -C "$SDK_PATH" rev-parse "${newest_tag}^{commit}" 2>/dev/null || echo '?')"
+current_tags="$(git -C "$SDK_PATH" tag --points-at HEAD 2>/dev/null | paste -sd, - )"
+
+echo "  Vendored pin      ${current:0:12}  ${current_tags:+($current_tags)  }$current_desc"
+echo "  Upstream main     ${upstream_main:0:12}"
+echo "  Newest tag        ${newest_tag:-<none>}  (${newest_tag_sha:0:12})"
+echo
+
+behind="$(git -C "$SDK_PATH" rev-list --count HEAD..origin/main 2>/dev/null || echo '?')"
+
+if [ "$current" = "$upstream_main" ] && [ "$current" = "$newest_tag_sha" ]; then
+    echo "UP TO DATE -- vendored pin is both upstream main HEAD and the newest tag."
+    exit 0
+fi
+
+if [ "$behind" = "0" ] || [ -z "$behind" ]; then
+    echo "No new commits on origin/main."
+else
+    echo "BEHIND by $behind commit(s) on origin/main:"
+    git -C "$SDK_PATH" log --oneline --no-decorate "HEAD..origin/main" 2>/dev/null | sed 's/^/    /'
+fi
+
+if [ "$newest_tag_sha" != "$current" ] && [ "$newest_tag_sha" != "?" ]; then
+    echo
+    echo "A newer tag exists: $newest_tag"
+fi
+
+cat <<'EOF'
+
+--------------------------------------------------------------------------
+UPGRADE PROCEDURE (deliberate, reviewed -- do not automate)
+
+An SDK bump can change robot behaviour, API surface, and the bundled DDS
+middleware version. Read the changelog first:
+    vendor/dobot_quad_sdk/docs/docs/changelog.md
+
+ 1. Read the changelog for every version between the current pin and the
+    target. Note API removals/renames and any dds-middleware version change.
+
+ 2. Move the submodule to the target tag and record the new pin:
+        git -C vendor/dobot_quad_sdk fetch --tags
+        git -C vendor/dobot_quad_sdk checkout <new-tag>
+        git add vendor/dobot_quad_sdk
+        git commit -m "Bump vendored Dobot SDK to <new-tag>"
+
+ 3. Re-run the local test suites -- these catch API breakage without hardware:
+        cd robot_bridge              && pytest
+        cd ../sdk_playground         && pytest
+        cd ../low_level_sdk_playground && pytest
+        cd ../../shared              && pytest
+
+ 4. If dist/ shipped a new dds-middleware version, reinstall on EVERY edge
+    device (the .deb and the Python wheel are a matched set -- a mismatch
+    fails at import or, worse, silently at the wire level):
+        sudo dpkg -i vendor/dobot_quad_sdk/dist/dds-middleware-with-thirdparty_*_arm64.deb
+        pip install --force-reinstall \
+            vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+        python3 -c "import dds_middleware_python; print('ok')"
+
+ 5. Push, then sync the edge devices and confirm:
+        git push
+        scripts/check_edge_sync.sh
+
+ 6. Re-verify against real hardware before trusting it -- at minimum gRPC
+    state read plus one DDS subscription:
+        python3 -c "from dobot_quad import RobotClient; print(RobotClient('192.168.5.2:50051').get_current_state_name())"
+        cd vendor/dobot_quad_sdk/low_level/python && python3 e4_imu_state_sub.py
+
+ 7. Update docs/07-tracker.md's per-example table if any E1-E9 behaviour
+    changed, and note the bump in its "Last synced" entry.
+--------------------------------------------------------------------------
+EOF
+
+exit 1

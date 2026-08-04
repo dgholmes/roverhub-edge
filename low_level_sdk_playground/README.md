@@ -19,10 +19,39 @@ the DDS middleware installed -- see `docs/09-low-level-sdk.md` for the full
 platform setup. Cannot run on a Windows dev machine or over WiFi.
 
 ```bash
-pip install -r requirements.txt
-pip install ../vendor/dobot_quad_sdk/dist/dds_middleware_python-*.whl
-pip install cyclonedds
+sudo apt update
+sudo apt install -y libboost-dev libopencv-dev libyaml-cpp-dev
 ```
+(Native libraries the compiled `dds_middleware_python` wheel links against
+at runtime — not pulled in by the `.deb` or `pip`. Skipping this doesn't
+fail until the first `import dds_middleware_python`, with a confusing
+`ImportError: libyaml-cpp.so.0.7: cannot open shared object file`. Same
+group the vendored SDK's own `Dockerfile` installs together.)
+
+```bash
+export CYCLONEDDS_HOME="/usr/local/"
+source ../vendor/dobot_quad_sdk/setup_cyclonedds_env.sh
+```
+(The second line auto-detects the wired interface and points
+`CYCLONEDDS_URI` at a generated config — must be `source`d, and must be
+re-run in any new terminal, since neither export survives one. See
+`../docs/knowledge/shell-environment-cheatsheet.md` and
+`../docs/guides/06-jetson-deployment-testing-guide.md` §9 for the full
+rationale and troubleshooting.)
+
+```bash
+pip install -r requirements.txt
+pip install ../vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+python3 -c "import dds_middleware_python; print('ok')"   # confirm before using the tester
+```
+(`linux_$(uname -m)` targets this host's exact wheel — `dist/` ships both
+`aarch64` and `x86_64` builds, and a bare `dds_middleware_python-*.whl`
+glob matches both at once and aborts on whichever doesn't fit this
+platform. `cyclonedds` — the separate PyPI package providing the
+`cyclonedds ps` CLI — is intentionally not installed here: nothing in this
+playground or `robot_bridge/` imports it, and it fails to build from source
+on a Jetson without extra `CMAKE_PREFIX_PATH` setup. Skip it unless you
+specifically want that diagnostic tool.)
 
 ## Feature tester (menu-driven)
 

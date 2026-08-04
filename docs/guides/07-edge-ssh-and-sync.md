@@ -1,0 +1,220 @@
+# Edge Device SSH Access, Code Sync, and SDK Updates
+
+Purpose: three operational things you need repeatedly once an edge device is
+deployed, and which are easy to get subtly wrong:
+
+1. **Passwordless SSH** to the edge device — so commands can be run against it
+   directly (including by tooling/agents) without retyping a password.
+2. **Verifying the edge device is running the same code as your dev machine** —
+   there are three separate things that can drift, and git only tracks two.
+3. **Checking for and applying Dobot SDK updates** safely.
+
+Prerequisite: the device is already set up per
+[`06-jetson-deployment-testing-guide.md`](06-jetson-deployment-testing-guide.md).
+
+Throughout, the edge device is the **Jetson** at `rover@10.0.12.116`. Substitute
+your own. ⚠️ Don't confuse this with the **robot** at `192.168.5.2` — that's a
+separate machine with separate (vendor-set, currently unknown to us) credentials;
+see `02-vendor-high-level-examples-testing-guide.md` §4.4.
+
+---
+
+## 1. Passwordless SSH to the edge device
+
+### 1.1 Generate a key (once per dev machine)
+
+```powershell
+# PowerShell. Skips generation if you already have a key.
+if (-not (Test-Path "$env:USERPROFILE\.ssh\id_ed25519.pub")) {
+    ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\id_ed25519" -N '""' -C "roverhub-dev-pc"
+}
+Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub"
+```
+
+`-N '""'` sets an empty passphrase. That's a deliberate tradeoff: it's what lets
+tooling connect unattended. Acceptable for a lab/site device on a private
+network; for anything internet-exposed, use a passphrase plus `ssh-agent`.
+
+### 1.2 Install the key on the edge device (once per device)
+
+Run this in a **regular PowerShell window**, and type the `rover` password when
+prompted — this is the last time you'll need it:
+
+```powershell
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh rover@10.0.12.116 "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
+```
+
+Two real gotchas, both hit during the original setup:
+
+- **Use PowerShell, not Git Bash, for this command.** In Git Bash `type` isn't a
+  file-reading command and Windows backslash paths break, producing
+  `type: C:Usersuser_.sshid_ed25519.pub: not found` — and the key never gets
+  piped, so the password prompt that follows fails confusingly. The Git Bash
+  equivalent is `cat ~/.ssh/id_ed25519.pub | ssh ...`.
+- **Run it in your own terminal**, not through an agent/tool session. Those may
+  not provide a real interactive prompt for the password, giving repeated
+  `Permission denied` that looks like a wrong password.
+
+### 1.3 Verify
+
+```powershell
+ssh -o BatchMode=yes rover@10.0.12.116 "echo key-ok && hostname"
+```
+
+`BatchMode=yes` disables password prompts entirely, so this **only** passes if
+key auth genuinely works — a plain `ssh` could still be silently falling back to
+a password. Expect:
+
+```
+key-ok
+ubuntu
+```
+
+### 1.4 What this unlocks
+
+Any read-only inspection without touching the device physically:
+
+```powershell
+ssh -o BatchMode=yes rover@10.0.12.116 "cat ~/roverhub/roverhub-edge/robot_bridge/.env"
+ssh -o BatchMode=yes rover@10.0.12.116 "ip -br addr show"
+ssh -o BatchMode=yes rover@10.0.12.116 "pgrep -af 'python main.py'"
+ssh -o BatchMode=yes rover@10.0.12.116 "systemctl --user status roverhub-bridge"   # once a unit exists
+```
+
+And file transfer both ways (`-O` forces the legacy SCP protocol, which Windows'
+`scp.exe` needs when the remote directory may not exist yet):
+
+```powershell
+scp -O -r "<abs-path>\shared" rover@10.0.12.116:~/roverhub/shared
+scp -O -r rover@10.0.12.116:~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python/rgb_images "$env:USERPROFILE\Downloads\"
+```
+
+---
+
+## 2. Keeping the edge device in sync with this repo
+
+### 2.1 Why this needs a tool
+
+Three things must match between your dev machine and the edge device, and **git
+only covers two of them**:
+
+| What | Tracked by git? | How it reaches the device |
+|---|---|---|
+| `roverhub-edge/` bridge code | ✅ yes (own remote) | `git pull` |
+| `vendor/dobot_quad_sdk` pin | ✅ yes (submodule) | `git submodule update` |
+| `shared/schemas/` | ❌ **no remote at all** | `scp` — manual |
+
+That third row is the dangerous one. `shared/schemas/` lives in the **root** repo
+and has no remote of its own, so it's deployed by `scp`. Nothing detects when it
+drifts. A schema field added here but never re-copied produces a wire-format
+mismatch between the bridge and the cloud that presents as a *data* bug —
+missing/None fields, validation errors — with no indication that deployment is
+the actual cause.
+
+### 2.2 Run the check
+
+```bash
+roverhub-edge/scripts/check_edge_sync.sh
+```
+
+Clean output:
+
+```
+  OK       roverhub-edge HEAD       63d2babec47b135d33e2c2df7ff98fda0ce0392f
+  OK       SDK submodule pin        cdd1e19eaec8f1e7e5de0ec303fe57db69c90dc3
+  OK       edge-side edits          none (device matches its commit)
+  WARN     local uncommitted        6 tracked file(s) not yet committed/pushed
+  OK       shared/schemas/ hash     2360a45bf957
+
+In sync.
+```
+
+Exit code is `0` when in sync, `1` otherwise — so it works in CI or a pre-deploy
+hook. Override the target with `EDGE_HOST` / `EDGE_USER` / `EDGE_PATH` /
+`EDGE_SHARED_PATH` env vars for a second device.
+
+### 2.3 How to read the results
+
+| Row | Meaning |
+|---|---|
+| `DRIFT` on **HEAD** or **submodule pin** | The device is running different code than you are. Pull on the device. |
+| `DRIFT` on **`shared/schemas/` hash** | The wire contract differs. Re-`scp` it. This is the failure git cannot catch. |
+| `DRIFT` on **edge-side edits** | ⚠️ The most serious one. Someone edited tracked files *directly on the device*. Those changes exist nowhere else — not in git, not on your machine, not in any backup — and the next `git pull` may overwrite or conflict with them. Inspect (`ssh … "git -C … diff"`) and get them into git before pulling. |
+| `WARN` on **local uncommitted** | Informational, not drift. Normal mid-development. Just means the edge can't receive that work until it's committed and pushed. |
+
+### 2.4 Reconciling
+
+The script prints the exact commands for your paths. In short:
+
+```bash
+git -C roverhub-edge push                       # 1. publish local bridge changes
+ssh rover@10.0.12.116 'git -C ~/roverhub/roverhub-edge pull && \
+    git -C ~/roverhub/roverhub-edge submodule update --init --recursive'
+scp -O -r shared rover@10.0.12.116:~/roverhub/shared   # 3. shared/ has no remote
+# 4. If the SDK pin changed, reinstall its artifacts -- see §3.3 and guide 03 §1
+# 5. Restart the bridge.
+```
+
+`scripts/check_edge_sync.sh --fix` will offer to run steps 2 and 3 for you after
+showing what it intends to do.
+
+---
+
+## 3. Dobot SDK updates
+
+### 3.1 Check for one
+
+```bash
+roverhub-edge/scripts/check_sdk_update.sh
+```
+
+Read-only — it fetches upstream refs but never moves the checked-out commit or
+the pin. Current state at time of writing:
+
+```
+  Vendored pin      cdd1e19eaec8  (v1.2.0)  2026-06-04 | v1.2.0
+  Upstream main     cdd1e19eaec8
+  Newest tag        v1.2.0  (cdd1e19eaec8)
+
+UP TO DATE -- vendored pin is both upstream main HEAD and the newest tag.
+```
+
+When behind, it lists the new commits/tag and prints the full upgrade procedure.
+
+### 3.2 Why updating is deliberate, not automatic
+
+An SDK bump can change robot behaviour, remove or rename API methods, and change
+the bundled DDS middleware version. It is not a routine dependency update — it
+changes what the robot does. Always read
+`vendor/dobot_quad_sdk/docs/docs/changelog.md` for every version between your pin
+and the target first. Real examples of why: v1.0.6 changed the walk distance
+limit from 10 m to **3 m**; v1.0.9 replaced the balance-action parameter model
+outright; v1.2.0 changed the `VoiceCmd` schema alongside a middleware bump.
+
+### 3.3 Applying an update
+
+Full procedure is printed by the script. The step most easily missed:
+
+**If `dist/` shipped a new DDS middleware version, reinstall on every edge
+device** — the `.deb` and the Python wheel are a **matched set**, and a mismatch
+fails at import or, worse, silently at the wire level:
+
+```bash
+sudo dpkg -i vendor/dobot_quad_sdk/dist/dds-middleware-with-thirdparty_*_arm64.deb
+pip install --force-reinstall \
+    vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+python3 -c "import dds_middleware_python; print('ok')"
+```
+
+Note `linux_$(uname -m)` rather than a bare `*.whl` glob — `dist/` ships both
+`aarch64` and `x86_64` wheels, and a bare glob matches both, causing `pip` to
+abort on whichever doesn't fit the platform even though the correct one would
+have installed fine.
+
+`dobot-quad-highlevel` (the gRPC client) needs **no** separate update — it's
+installed editable (`pip install -e vendor/dobot_quad_sdk/high_level/python`), so
+it tracks the submodule automatically.
+
+Finish by re-verifying against real hardware — at minimum a gRPC state read and
+one DDS subscription — then update `docs/07-tracker.md`'s per-example table if
+any E1–E9 behaviour changed.

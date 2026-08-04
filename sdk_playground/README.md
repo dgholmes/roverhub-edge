@@ -77,11 +77,18 @@ constants (`dobot_quad.robot_client.validate_state`, `clamp_balance_value`,
 etc.), so a passing test suite here reflects the same input constraints the
 real robot enforces.
 
-## Real-hardware verification (pending)
+## Real-hardware verification
 
-Hardware was not reachable from the development machine at the time this
-tool was built. Once the robot is on the network, re-run both tools with
-`--address` pointing at it (see Setup above) and walk through the same
-manual checklists used for `--simulate` in
-`docs/superpowers/plans/2026-07-05-edge-sdk-playground.md` (Tasks 3 and 4,
-Step 5 of each).
+Confirmed working against real hardware as of 2026-08-04 — both
+`RobotClient` and the raw vendored examples successfully connect and
+control the real robot over **wired** Ethernet (`192.168.5.2:50051`), not
+just WiFi. Getting there required diagnosing and fixing a real robot-side
+firewall that was blocking wired gRPC (and DDS) entirely — see
+`../docs/guides/02-vendor-high-level-examples-testing-guide.md` §4 for the
+full debugging sequence, and
+`../../docs/audit/2026-07-31-real-hardware-network-blocker-report.md` for
+the complete investigation.
+
+If you hit a similar "connects fine over WiFi, fails over wired" pattern on
+a different unit, don't assume it's an SDK limitation — that guide's §4 is
+the checklist to work through before concluding wired doesn't work.

@@ -1,0 +1,11 @@
+# This repo is developed on Windows (core.autocrlf=true) but deployed to Linux
+# edge devices (Jetson Orin Nano, Raspberry Pi). Anything the Linux side executes
+# or parses must keep LF endings.
+#
+# Without this, a CRLF checkout breaks the shebang at runtime with the famously
+# unhelpful:   bad interpreter: /usr/bin/env bash^M
+*.sh            text eol=lf
+*.service       text eol=lf
+
+# CycloneDDS reads these; keep them LF for consistency with the generator script.
+*.xml           text eol=lf

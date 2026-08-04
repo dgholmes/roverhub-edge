@@ -19,3 +19,15 @@ runtime/recordings/
 # OS/editor
 .DS_Store
 .superpowers/
+.idea/
+
+# Generated DDS artifacts (see scripts/setup_dds_env.sh -- the config is
+# generated per-host by route detection, never committed)
+cyclonedds_auto.xml
+
+# Captured sensor output from the vendored low-level examples (E1/E2/E8) --
+# these write frames/audio into the directory they're run from and can reach
+# tens of MB in a single short run.
+rgb_images/
+depth_images/
+*.wav
