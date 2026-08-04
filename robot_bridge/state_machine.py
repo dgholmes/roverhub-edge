@@ -3,6 +3,25 @@ from __future__ import annotations
 from typing import Optional
 
 FAULT_SDK_STATES = {"recovery"}
+
+# Down / not mission-ready. All three mean the robot is on the ground:
+# `stand_down` (趴下) and `ready` (缓慢趴下 -- a slow lie-down / safe stop) leave
+# the motors energised, while `passive` (被动模式) de-energises them. The
+# 9-state abstract model can't distinguish those and doesn't need to; sdk_state
+# carries the detail for display.
+#
+# `ready` was previously mapped to STAND and `passive` wasn't mapped at all (it
+# fell through to the FAULT default). The `ready` error came from
+# docs/03-sdk-integration.md SS7.2 describing it as "controller active, wheels
+# down" -- the vendored SDK says 缓慢趴下（安全停止）. That single mistake made
+# LiveOps' Stand button tell wheel robots to lie down.
+PASSIVE_SDK_STATES = {"stand_down", "ready", "passive"}
+
+# Upright + controller active, holding position. Quad only: wheel mode has no
+# equivalent, because its upright state `wheel_loco` is also its drive state
+# and so lives in WALK_SDK_STATES below.
+STAND_SDK_STATES = {"balance_stand"}
+
 WALK_SDK_STATES = {"walk", "flying_trot", "wheel_loco"}
 
 # Every other real SDK state that means "the robot is actively carrying out
@@ -23,6 +42,12 @@ ACTIVE_MOTION_SDK_STATES = {
     "balance_yaw", "change_mode", "choreo", "dance0", "dynamic_pose",
     "flying_trot_velocity_seq", "jump", "line_walk", "rl", "rl_velocity_seq",
     "rotation", "static_pose", "walk_velocity_seq", "wave",
+    # Wheel-only, confirmed present on real miniQuadW hardware 2026-08-04 via
+    # get_motions(). wheel_loco_velocity_seq is the state a wheel robot enters
+    # while executing a velocity sequence, so omitting it made every drive
+    # burst read as FAULT -- which commandPolicy.ts turned into "all commands
+    # blocked", locking the operator out mid-drive.
+    "climb", "drift", "handstand", "wheel_loco_velocity_seq",
 }
 
 
@@ -40,9 +65,9 @@ def compute_abstract_state(
         return "E_STOP"
     if sdk_state in FAULT_SDK_STATES:
         return "FAULT"
-    if sdk_state == "stand_down":
+    if sdk_state in PASSIVE_SDK_STATES:
         return "PASSIVE"
-    if sdk_state in ("balance_stand", "ready"):
+    if sdk_state in STAND_SDK_STATES:
         return "STAND"
     if sdk_state in WALK_SDK_STATES or sdk_state in ACTIVE_MOTION_SDK_STATES:
         if mission_active and mission_phase == "returning":

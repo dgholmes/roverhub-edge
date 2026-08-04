@@ -1,3 +1,5 @@
+import pytest
+
 from state_machine import compute_abstract_state
 
 
@@ -82,3 +84,57 @@ def test_estop_still_takes_priority_over_active_motion_states():
 
 def test_recovery_still_maps_to_fault_not_active():
     assert compute_abstract_state("recovery", estop_active=False, obstacle_avoidance_enabled=False) == "FAULT"
+
+
+# --- wheel-variant corrections (2026-08-04) -----------------------------
+
+
+def test_ready_is_passive_not_stand():
+    """`ready` is the SDK's 缓慢趴下 -- a slow lie-down / safe stop. It was
+    previously mapped to STAND on the strength of docs/03-sdk-integration.md
+    SS7.2 calling it "controller active, wheels down", which is wrong."""
+    assert compute_abstract_state("ready", estop_active=False, obstacle_avoidance_enabled=False) == "PASSIVE"
+
+
+def test_passive_is_passive_not_fault():
+    """`passive` (被动模式, motors de-energised) had no mapping at all and
+    fell through to the FAULT default."""
+    assert compute_abstract_state("passive", estop_active=False, obstacle_avoidance_enabled=False) == "PASSIVE"
+
+
+def test_wheel_velocity_sequence_is_manual_not_fault():
+    """Driving a wheel robot puts the SDK in wheel_loco_velocity_seq, which
+    was absent from every set and so resolved to FAULT -- and commandPolicy.ts
+    then blocked every command, locking the operator out mid-drive."""
+    assert compute_abstract_state(
+        "wheel_loco_velocity_seq", estop_active=False, obstacle_avoidance_enabled=False,
+    ) == "MANUAL"
+
+
+def test_wheel_velocity_sequence_is_assisted_with_obstacle_avoidance():
+    assert compute_abstract_state(
+        "wheel_loco_velocity_seq", estop_active=False, obstacle_avoidance_enabled=True,
+    ) == "ASSISTED"
+
+
+@pytest.mark.parametrize("motion", ["drift", "climb", "handstand"])
+def test_wheel_only_motions_are_active_not_fault(motion):
+    assert compute_abstract_state(motion, estop_active=False, obstacle_avoidance_enabled=False) == "MANUAL"
+
+
+def test_kill_robot_is_still_fault():
+    """Deliberately excluded from the active-motion set: reaching it means the
+    controller terminated, which really is a fault."""
+    assert compute_abstract_state("kill_robot", estop_active=False, obstacle_avoidance_enabled=False) == "FAULT"
+
+
+def test_estop_still_wins_over_passive():
+    assert compute_abstract_state("passive", estop_active=True, obstacle_avoidance_enabled=False) == "E_STOP"
+
+
+def test_ready_maps_to_passive_even_during_a_mission():
+    """PASSIVE_SDK_STATES is checked before the mission branch, so a robot
+    that has lain down mid-mission reports PASSIVE, not AUTO_MISSION."""
+    assert compute_abstract_state(
+        "ready", estop_active=False, obstacle_avoidance_enabled=False, mission_active=True,
+    ) == "PASSIVE"
