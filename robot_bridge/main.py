@@ -46,10 +46,14 @@ class _LatestState:
     def __init__(self) -> None:
         self.sdk_state: str | None = None
         self.abstract_state: str | None = None
+        self.gait: str | None = None
+        self.robot_type: str | None = None
 
-    def update(self, sdk_state: str, abstract_state: str) -> None:
+    def update(self, sdk_state: str, abstract_state: str, gait: str, robot_type: str) -> None:
         self.sdk_state = sdk_state
         self.abstract_state = abstract_state
+        self.gait = gait
+        self.robot_type = robot_type
 
 
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
@@ -92,11 +96,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         connection.publish_telemetry(frame)
         latest_battery.update(frame.battery_percent)
 
-    async def on_state_change(sdk_state, abstract_state):
-        latest_state.update(sdk_state, abstract_state)
+    async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
+        latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
         connection.publish_state(StateUpdate(
             robot_id=config.robot_id, site_id=config.site_id,
             abstract_state=abstract_state, sdk_state=sdk_state,
+            gait=gait, robot_type=observed_robot_type,
             updated_at=datetime.now(timezone.utc).isoformat(),
         ))
 
@@ -117,6 +122,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             connection.publish_state(StateUpdate(
                 robot_id=config.robot_id, site_id=config.site_id,
                 abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
+                gait=latest_state.gait, robot_type=latest_state.robot_type,
                 updated_at=datetime.now(timezone.utc).isoformat(),
             ))
         connection.publish_heartbeat(payload)

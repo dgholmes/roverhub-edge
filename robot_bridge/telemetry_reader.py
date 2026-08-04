@@ -9,12 +9,13 @@ from typing import Awaitable, Callable, Optional
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
-from state_machine import compute_abstract_state
+from state_machine import compute_abstract_state, gait_for_sdk_state
 
 logger = logging.getLogger("robot_bridge.telemetry_reader")
 
 FrameHandler = Callable[[TelemetryFrame], Awaitable[None]]
-StateChangeHandler = Callable[[str, str], Awaitable[None]]
+# (sdk_state, abstract_state, gait, robot_type)
+StateChangeHandler = Callable[[str, str, str, str], Awaitable[None]]
 Clock = Callable[[], datetime]
 
 
@@ -103,7 +104,14 @@ class TelemetryReader:
             )
             if abstract_state != self._last_abstract_state:
                 self._last_abstract_state = abstract_state
-                await self._on_state_change(self._last_snapshot.current_state, abstract_state)
+                await self._on_state_change(
+                    self._last_snapshot.current_state,
+                    abstract_state,
+                    gait_for_sdk_state(
+                        self._last_snapshot.current_state, self._last_snapshot.robot_type,
+                    ),
+                    self._last_snapshot.robot_type,
+                )
 
     def _classify_freshness(self, now_ts: float) -> str:
         if self._last_received_at is None:

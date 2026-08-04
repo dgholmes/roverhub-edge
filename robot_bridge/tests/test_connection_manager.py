@@ -97,7 +97,8 @@ def test_publish_state_uses_site_robot_state_topic(make_config):
     manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
     update = StateUpdate(
         robot_id="robot-x", site_id="site-x", abstract_state="STAND",
-        sdk_state="balance_stand", updated_at="2026-07-20T00:00:00Z",
+        sdk_state="balance_stand", gait="walk", robot_type="quad",
+        updated_at="2026-07-20T00:00:00Z",
     )
     manager.publish_state(update)
     topic, payload, qos, retain = fake.published[-1]
@@ -117,7 +118,8 @@ def test_publish_state_is_retained(make_config):
     manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
     update = StateUpdate(
         robot_id="robot-x", site_id="site-x", abstract_state="PASSIVE",
-        sdk_state="stand_down", updated_at="2026-07-20T00:00:00Z",
+        sdk_state="stand_down", gait="walk", robot_type="quad",
+        updated_at="2026-07-20T00:00:00Z",
     )
     manager.publish_state(update)
     _, _, _, retain = fake.published[-1]

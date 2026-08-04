@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from shared.schemas.robot_capabilities import capabilities_for
+
 FAULT_SDK_STATES = {"recovery"}
 
 # Down / not mission-ready. All three mean the robot is on the ground:
@@ -80,3 +82,29 @@ def compute_abstract_state(
             return "ASSISTED"
         return "MANUAL"
     return "FAULT"
+
+
+# sdk_state -> the gait it represents. Velocity-sequence states are the
+# *_velocity_seq form of their gait; plain gait states map to themselves.
+_GAIT_BY_SDK_STATE = {
+    "walk": "walk",
+    "walk_velocity_seq": "walk",
+    "flying_trot": "flying_trot",
+    "flying_trot_velocity_seq": "flying_trot",
+    "wheel_loco": "wheel_loco",
+    "wheel_loco_velocity_seq": "wheel_loco",
+}
+
+
+def gait_for_sdk_state(sdk_state: str, robot_type: Optional[str]) -> str:
+    """The robot's current gait, or the gait a drive command would use when it
+    isn't moving.
+
+    Never returns a gait the connected type can't perform. The frontend
+    previously had no source for this at all and hardcoded 'walk', which no
+    wheel robot supports -- so every wheel drive burst carried an impossible
+    gait (see command_sender.VELOCITY_SEQUENCE).
+    """
+    caps = capabilities_for(robot_type)
+    gait = _GAIT_BY_SDK_STATE.get(sdk_state, caps.default_gait)
+    return gait if gait in caps.velocity_gaits else caps.default_gait

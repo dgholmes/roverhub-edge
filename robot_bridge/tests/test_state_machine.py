@@ -1,6 +1,6 @@
 import pytest
 
-from state_machine import compute_abstract_state
+from state_machine import compute_abstract_state, gait_for_sdk_state
 
 
 def test_estop_takes_priority_over_everything():
@@ -138,3 +138,38 @@ def test_ready_maps_to_passive_even_during_a_mission():
     assert compute_abstract_state(
         "ready", estop_active=False, obstacle_avoidance_enabled=False, mission_active=True,
     ) == "PASSIVE"
+
+
+# --- gait derivation ----------------------------------------------------
+
+
+def test_gait_reflects_the_active_drive_state():
+    assert gait_for_sdk_state("walk", "quad") == "walk"
+    assert gait_for_sdk_state("flying_trot", "quad") == "flying_trot"
+    assert gait_for_sdk_state("wheel_loco", "wheel") == "wheel_loco"
+
+
+def test_gait_maps_velocity_sequence_states_to_their_gait():
+    assert gait_for_sdk_state("walk_velocity_seq", "quad") == "walk"
+    assert gait_for_sdk_state("flying_trot_velocity_seq", "quad") == "flying_trot"
+    assert gait_for_sdk_state("wheel_loco_velocity_seq", "wheel") == "wheel_loco"
+
+
+def test_gait_falls_back_to_the_type_default_when_not_moving():
+    """A sitting or standing robot has no active gait, so report the gait a
+    drive command would use -- never 'walk' for a wheel robot."""
+    assert gait_for_sdk_state("stand_down", "wheel") == "wheel_loco"
+    assert gait_for_sdk_state("passive", "wheel") == "wheel_loco"
+    assert gait_for_sdk_state("drift", "wheel") == "wheel_loco"
+    assert gait_for_sdk_state("balance_stand", "quad") == "walk"
+
+
+def test_gait_never_returns_a_gait_the_type_cannot_perform():
+    """Guards the cross-type case: a wheel robot somehow reporting a quad
+    drive state must still yield a wheel-performable gait."""
+    assert gait_for_sdk_state("walk", "wheel") == "wheel_loco"
+    assert gait_for_sdk_state("wheel_loco", "quad") == "walk"
+
+
+def test_gait_defaults_to_quad_walk_for_unknown_robot_type():
+    assert gait_for_sdk_state("stand_down", None) == "walk"

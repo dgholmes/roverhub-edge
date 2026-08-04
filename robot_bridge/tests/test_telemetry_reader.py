@@ -17,10 +17,10 @@ class _StubAdapter:
         return item
 
 
-def _snapshot(captured_at="2026-07-20T00:00:00Z", current_state="stand_down"):
+def _snapshot(captured_at="2026-07-20T00:00:00Z", current_state="stand_down", robot_type="quad"):
     return TelemetrySnapshot(
         current_state=current_state, current_speed_ratio=0,
-        obstacle_avoidance_enabled=True, robot_type="quad",
+        obstacle_avoidance_enabled=True, robot_type=robot_type,
         pos_body=(0.0, 0.0, 0.0), vel_body=(0.0, 0.0, 0.0),
         acc_body=(0.0, 0.0, 0.0), omega_body=(0.0, 0.0, 0.0), ori_body=(0.0, 0.0, 0.0),
         jpos_leg=[0.0] * 12, jvel_leg=[0.0] * 12, jtau_leg=[0.0] * 12,
@@ -84,7 +84,7 @@ async def test_on_state_change_fires_when_abstract_state_changes(make_config):
     async def on_frame(frame):
         pass
 
-    async def on_state_change(sdk_state, abstract_state):
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
         state_changes.append((sdk_state, abstract_state))
 
     adapter = _StubAdapter([
@@ -114,7 +114,7 @@ async def test_on_state_change_does_not_fire_when_state_is_unchanged(make_config
     async def on_frame(frame):
         pass
 
-    async def on_state_change(sdk_state, abstract_state):
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
         state_changes.append((sdk_state, abstract_state))
 
     adapter = _StubAdapter([_snapshot(), _snapshot()])
@@ -173,7 +173,7 @@ async def test_estop_active_reports_e_stop_instead_of_fault(make_config):
     async def on_frame(frame):
         pass
 
-    async def on_state_change(sdk_state, abstract_state):
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
         state_changes.append((sdk_state, abstract_state))
 
     adapter = _StubAdapter([_snapshot(current_state="passive")])
@@ -187,3 +187,52 @@ async def test_estop_active_reports_e_stop_instead_of_fault(make_config):
     await reader.poll_once()
 
     assert state_changes == [("passive", "E_STOP")]
+
+
+@pytest.mark.asyncio
+async def test_state_change_reports_gait_and_robot_type_for_wheel(make_config):
+    """gait is published on /state, derived from sdk_state -- the frontend had
+    no source for it at all and hardcoded 'walk', which no wheel robot can
+    perform."""
+    calls = []
+
+    async def on_frame(frame):
+        pass
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        calls.append((sdk_state, abstract_state, gait, robot_type))
+
+    adapter = _StubAdapter([_snapshot(current_state="wheel_loco", robot_type="wheel")])
+    reader = TelemetryReader(
+        adapter, make_config(), on_frame,
+        clock=lambda: datetime.now(timezone.utc),
+        on_state_change=on_state_change,
+    )
+
+    await reader.poll_once()
+
+    assert calls == [("wheel_loco", "ASSISTED", "wheel_loco", "wheel")]
+
+
+@pytest.mark.asyncio
+async def test_state_change_reports_wheel_default_gait_while_sitting(make_config):
+    """A sitting wheel robot has no active gait; it must still report a
+    wheel-performable one so the first drive burst carries a valid gait."""
+    calls = []
+
+    async def on_frame(frame):
+        pass
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        calls.append((sdk_state, abstract_state, gait, robot_type))
+
+    adapter = _StubAdapter([_snapshot(current_state="stand_down", robot_type="wheel")])
+    reader = TelemetryReader(
+        adapter, make_config(), on_frame,
+        clock=lambda: datetime.now(timezone.utc),
+        on_state_change=on_state_change,
+    )
+
+    await reader.poll_once()
+
+    assert calls == [("stand_down", "PASSIVE", "wheel_loco", "wheel")]
