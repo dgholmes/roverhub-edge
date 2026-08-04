@@ -181,9 +181,14 @@ async def test_take_control_transitions_quad_from_stand_down(make_config):
 
 
 @pytest.mark.asyncio
-async def test_take_control_transitions_wheel_robot_to_wheel_loco(make_config):
+async def test_take_control_transitions_wheel_robot_via_ready_to_wheel_loco(make_config):
+    """The vendor's canonical wheel bring-up is passive -> ready ->
+    wheel_loco (high_level.zh.md's 轮足全流程 example), mirroring quad's
+    balance_stand -> walk warm-up. `ready` is the SDK's documented "smooth
+    transition from any state" entry point, so this reaches wheel_loco whether
+    the robot starts from stand_down or is already up."""
     acks = []
-    adapter = _StubAdapter(sdk_state="balance_stand")
+    adapter = _StubAdapter(sdk_state="stand_down")
     adapter.robot_type = "wheel"
     safety = SafetyManager(make_config())
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
@@ -191,7 +196,7 @@ async def test_take_control_transitions_wheel_robot_to_wheel_loco(make_config):
     await sender.handle_command(_command("TAKE_CONTROL"))
 
     assert acks[-1].current_stage == "execution_completed"
-    assert adapter.set_state_calls == ["wheel_loco"]
+    assert adapter.set_state_calls == ["ready", "wheel_loco"]
 
 
 @pytest.mark.asyncio
@@ -483,3 +488,137 @@ async def test_speak_command_calls_adapter(make_config):
 
     assert acks[-1].current_stage == "execution_completed"
     assert adapter.speak_calls == ["/tmp/clip.wav"]
+
+
+# --- wheel-variant command targets (2026-08-04) -------------------------
+
+
+def _wheel_sender(make_config, sdk_state="wheel_loco"):
+    adapter = _StubAdapter(sdk_state=sdk_state)
+    adapter.robot_type = "wheel"
+    safety = SafetyManager(make_config())
+    return adapter, safety, CommandSender(
+        adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_wheel_velocity_sequence_uses_wheel_loco_gait(make_config):
+    """The core drive bug: gait defaulted to "walk", which the SDK maps to
+    motion walk_velocity_seq -- a motion a wheel robot does not have, so every
+    drive burst failed and manual control appeared dead."""
+    adapter, _, sender = _wheel_sender(make_config)
+
+    await sender.handle_command(_command(
+        "VELOCITY_SEQUENCE", params={"steps": [[0.5, 0.0, 0.0, 0.25]], "speed_ratio": 60},
+    ))
+
+    steps, gait, ratio = adapter.velocity_sequence_calls[-1]
+    assert gait == "wheel_loco"
+
+
+@pytest.mark.asyncio
+async def test_wheel_velocity_sequence_rejects_a_walk_gait_from_the_client(make_config):
+    """The edge must not relay a quad gait to a wheel robot on the frontend's
+    word -- it is the sole safety authority."""
+    adapter, _, sender = _wheel_sender(make_config)
+    command = _command(
+        "VELOCITY_SEQUENCE",
+        params={"steps": [[0.5, 0.0, 0.0, 0.25]], "gait": "walk", "speed_ratio": 60},
+    )
+
+    await sender.handle_command(command)
+
+    assert command.current_stage == "execution_failed"
+    assert command.failure_reason == "REJECTED_GAIT_UNSUPPORTED"
+    assert adapter.velocity_sequence_calls == []
+
+
+@pytest.mark.asyncio
+async def test_quad_velocity_sequence_still_defaults_to_walk(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command(
+        "VELOCITY_SEQUENCE", params={"steps": [[0.5, 0.0, 0.0, 0.25]], "speed_ratio": 60},
+    ))
+
+    assert adapter.velocity_sequence_calls[-1][1] == "walk"
+
+
+@pytest.mark.asyncio
+async def test_wheel_release_control_targets_ready(make_config):
+    """Wheel mode has no upright-idle state to return to, so releasing control
+    safely lowers the robot via `ready`. balance_stand isn't a wheel state at
+    all, so this previously failed outright."""
+    adapter, _, sender = _wheel_sender(make_config)
+
+    await sender.handle_command(_command("RELEASE_CONTROL"))
+
+    assert adapter.set_state_calls == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_quad_release_control_still_targets_balance_stand(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("RELEASE_CONTROL"))
+
+    assert adapter.set_state_calls == ["balance_stand"]
+
+
+@pytest.mark.asyncio
+async def test_wheel_reset_estop_targets_ready(make_config):
+    adapter, safety, sender = _wheel_sender(make_config, sdk_state="passive")
+    safety.trigger_estop()
+
+    await sender.handle_command(_command("RESET_ESTOP"))
+
+    assert adapter.set_state_calls == ["ready"]
+    assert safety.estop_active is False
+
+
+@pytest.mark.asyncio
+async def test_wheel_set_state_rejects_a_quad_only_state(make_config):
+    adapter, _, sender = _wheel_sender(make_config)
+    command = _command("SET_STATE", params={"state": "balance_stand"})
+
+    await sender.handle_command(command)
+
+    assert command.current_stage == "execution_failed"
+    assert command.failure_reason == "REJECTED_STATE_UNSUPPORTED"
+    assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_wheel_set_state_allows_wheel_only_motions(make_config):
+    adapter, _, sender = _wheel_sender(make_config)
+
+    for motion in ("drift", "climb", "handstand"):
+        await sender.handle_command(_command("SET_STATE", params={"state": motion}))
+
+    assert adapter.set_state_calls == ["drift", "climb", "handstand"]
+
+
+@pytest.mark.asyncio
+async def test_wheel_set_gait_uses_the_resolved_gait(make_config):
+    adapter, _, sender = _wheel_sender(make_config)
+
+    await sender.handle_command(_command("SET_GAIT", params={"gait": "wheel_loco"}))
+
+    assert adapter.set_state_calls == ["wheel_loco"]
+
+
+@pytest.mark.asyncio
+async def test_wheel_set_gait_rejects_a_quad_gait(make_config):
+    adapter, _, sender = _wheel_sender(make_config)
+    command = _command("SET_GAIT", params={"gait": "flying_trot"})
+
+    await sender.handle_command(command)
+
+    assert command.current_stage == "execution_failed"
+    assert command.failure_reason == "REJECTED_GAIT_UNSUPPORTED"
+    assert adapter.set_state_calls == []

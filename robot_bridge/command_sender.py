@@ -6,12 +6,12 @@ from typing import Callable, Optional
 from dobot_adapter import DobotAdapter
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
+from shared.schemas.robot_capabilities import capabilities_for
 
 AckHandler = Callable[[Command], None]
 BatteryProvider = Callable[[], float]
 
 ESTOP_TARGET_STATE = "emergency"
-RECOVERY_TARGET_STATE = "balance_stand"
 
 
 class CommandSender:
@@ -60,6 +60,8 @@ class CommandSender:
             battery_percent=self._battery_percent_provider(),
             robot_type=robot_type,
             speed_ratio=requested_speed_ratio,
+            state=command_params.get("state"),
+            gait=command_params.get("gait"),
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -70,7 +72,9 @@ class CommandSender:
         self._advance(command, "local_safety_check")
 
         try:
-            await self._execute(command, sdk_state, check.clamped_speed_ratio, robot_type)
+            await self._execute(
+                command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
+            )
         except Exception as exc:
             command.failure_reason = str(exc)
             self._advance(command, "execution_failed")
@@ -83,16 +87,21 @@ class CommandSender:
 
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
-        robot_type: Optional[str],
+        robot_type: Optional[str], resolved_gait: Optional[str] = None,
     ) -> None:
         params = command.params or {}
+        # Per-type FSM targets come from the capability table rather than a
+        # local constant. `balance_stand` used to be hardcoded here as
+        # RECOVERY_TARGET_STATE, which isn't a wheel state at all -- so
+        # RELEASE_CONTROL and RESET_ESTOP both failed outright on wheel robots.
+        caps = capabilities_for(robot_type)
         if command.type == "ESTOP":
             self._safety.trigger_estop()
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
             if sdk_state != "passive":
                 raise RuntimeError("robot is not in passive state; cannot clear E-Stop")
-            await self._adapter.set_state(RECOVERY_TARGET_STATE)
+            await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.clear_estop()
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))
@@ -112,10 +121,16 @@ class CommandSender:
             # their FSM (docs/03-sdk-integration.md SS7.2's wheeled state
             # list has no balance_stand) -- wheel_loco is the direct target.
             if robot_type == "wheel":
-                await self._adapter.set_state("wheel_loco")
+                # The vendor's canonical wheel chain (high_level.zh.md's
+                # 轮足全流程): ready -- the SDK's documented "smooth transition
+                # from any state" -- then wheel_loco, wheel mode's equivalent
+                # of balance_stand. Note `ready` is a slow lie-down, so it is a
+                # warm-up step here, never a stand target.
+                await self._adapter.set_state(caps.safe_stop_state)
+                await self._adapter.set_state(caps.stand_state)
             else:
-                await self._adapter.set_state(RECOVERY_TARGET_STATE)
-                await self._adapter.set_state("walk")
+                await self._adapter.set_state(caps.stand_state)
+                await self._adapter.set_state(caps.default_gait)
         elif command.type == "RELEASE_CONTROL":
             # Mirrors TAKE_CONTROL: abstract_state is derived purely from
             # sdk_state (state_machine.compute_abstract_state), which keeps
@@ -126,24 +141,30 @@ class CommandSender:
             # mounted forever, and its own auto-release timer kept re-firing
             # RELEASE_CONTROL every timeout period indefinitely. Explicitly
             # transitioning back to balance_stand (STAND) is what actually
-            # ends manual control from the robot's perspective.
-            await self._adapter.set_state(RECOVERY_TARGET_STATE)
+            # ends manual control from the robot's perspective. Quad returns to
+            # balance_stand and stays standing; wheel has no upright-idle state,
+            # so it safely lowers via `ready`.
+            await self._adapter.set_state(self._recovery_state(caps, robot_type))
         elif command.type == "SET_STATE":
             await self._adapter.set_state(params["state"])
         elif command.type == "SET_GAIT":
-            # Gait names are SDK target-state names (walk/flying_trot/rl on
-            # quad, wheel_loco/drift on wheel) -- set_target_state() handles
-            # the actual FSM transition; an unsupported gait for the current
-            # robot type raises ValueError, caught by handle_command() same
-            # as any other execution failure.
-            await self._adapter.set_state(params["gait"])
+            # Gait names double as SDK target-state names (walk/flying_trot on
+            # quad, wheel_loco on wheel), so set_target_state() performs the FSM
+            # transition. safety_manager has already validated the gait against
+            # the connected type and resolved a default if the client omitted
+            # one, so this can never reach the SDK with an impossible gait.
+            await self._adapter.set_state(resolved_gait)
         elif command.type == "CHANGE_MODE":
             await self._adapter.change_mode()
         elif command.type == "SET_SPEED_RATIO":
             await self._adapter.set_speed_ratio(clamped_speed_ratio if clamped_speed_ratio is not None else params["ratio"])
         elif command.type == "VELOCITY_SEQUENCE":
             speed_ratio = clamped_speed_ratio if clamped_speed_ratio is not None else params.get("speed_ratio")
-            await self._adapter.send_velocity_sequence(params["steps"], params.get("gait", "walk"), speed_ratio)
+            # resolved_gait, never params["gait"]: the old default of "walk"
+            # mapped to SDK motion walk_velocity_seq, which a wheel robot does
+            # not have -- so every wheel drive burst failed silently and manual
+            # control looked dead.
+            await self._adapter.send_velocity_sequence(params["steps"], resolved_gait, speed_ratio)
         elif command.type == "LINE_WALK":
             await self._adapter.line_walk(params["direction"], params.get("distance", 1.0))
         elif command.type == "ROTATE":
@@ -172,6 +193,18 @@ class CommandSender:
             await self._adapter.speak(params["file_path"])
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
+
+    @staticmethod
+    def _recovery_state(caps, robot_type: Optional[str]) -> str:
+        """Where the robot goes when the operator hands control back, or clears
+        an E-Stop.
+
+        Quad returns to `balance_stand` and remains standing. Wheel mode has no
+        upright-idle state -- `wheel_loco` is simultaneously its upright state
+        and its drive state -- so returning there would leave the robot still
+        under manual control. It instead lowers safely via `ready`.
+        """
+        return caps.safe_stop_state if robot_type == "wheel" else caps.stand_state
 
     def _advance(self, command: Command, stage: str) -> None:
         command.current_stage = stage
