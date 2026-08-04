@@ -11,6 +11,7 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory
 from heartbeat import HeartbeatSender
+from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
@@ -129,6 +130,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     sender = CommandSender(adapter, safety, on_ack=connection.publish_ack, battery_percent_provider=latest_battery.read)
 
+    # Bridge-side so it still fires when the operator closes the browser tab or
+    # the cloud uplink drops -- exactly when an unattended energised robot
+    # matters most. Disabled by IDLE_PASSIVE_TIMEOUT_S=0.
+    idle = IdleMonitor(
+        adapter, config,
+        estop_active_provider=lambda: safety.estop_active,
+    )
+
     loop = asyncio.get_running_loop()
 
     def _log_command_failure(future: "asyncio.Future") -> None:
@@ -150,6 +159,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         except Exception:
             logger.warning("dropping unparseable command payload: %r", payload)
             return
+        # Re-arm the idle timer on any well-formed command, before the safety
+        # check runs -- an operator issuing commands is present whether or not
+        # each one is approved.
+        idle.record_command()
         future = asyncio.run_coroutine_threadsafe(sender.handle_command(command), loop)
         future.add_done_callback(_log_command_failure)
 
@@ -161,8 +174,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     )
     heartbeat = HeartbeatSender(adapter, config, on_heartbeat)
 
-    logger.info("robot_bridge started: robot_type=%s bridge_id=%s", robot_type, config.bridge_id)
-    await asyncio.gather(reader.run_forever(), heartbeat.run_forever())
+    logger.info(
+        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s",
+        robot_type, config.bridge_id, config.idle_passive_timeout_s,
+    )
+    await asyncio.gather(reader.run_forever(), heartbeat.run_forever(), idle.run_forever())
 
 
 if __name__ == "__main__":

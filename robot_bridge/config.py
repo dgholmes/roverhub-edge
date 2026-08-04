@@ -26,6 +26,12 @@ class BridgeConfig:
     # machine) don't crash on startup trying to import a module that isn't
     # there -- must be explicitly enabled once running on a Jetson/Raspberry
     # Pi wired to the robot's DDS network.
+    # Seconds of command inactivity after which the bridge lowers the robot and
+    # de-energises its motors (ready -> passive). Bridge-side rather than
+    # frontend-side deliberately: it must still fire when the operator closes
+    # the browser tab or the uplink drops, which is exactly when an unattended
+    # energised robot matters most. 0 disables it.
+    idle_passive_timeout_s: float = 300.0
     low_level_enabled: bool = False
     lower_state_publish_hz: float = 5.0
     video_stream_host: str = "0.0.0.0"
@@ -47,6 +53,7 @@ class BridgeConfig:
             stale_telemetry_threshold_s=float(os.environ.get("STALE_TELEMETRY_THRESHOLD_S", "3.0")),
             cmd_timeout_s=float(os.environ.get("CMD_TIMEOUT_S", "10.0")),
             reconnect_backoff_max_s=float(os.environ.get("RECONNECT_BACKOFF_MAX_S", "60.0")),
+            idle_passive_timeout_s=float(os.environ.get("IDLE_PASSIVE_TIMEOUT_S", "300.0")),
             low_level_enabled=os.environ.get("LOW_LEVEL_DDS_ENABLED", "false").lower() == "true",
             lower_state_publish_hz=float(os.environ.get("LOWER_STATE_PUBLISH_HZ", "5.0")),
             video_stream_host=os.environ.get("VIDEO_STREAM_HOST", "0.0.0.0"),

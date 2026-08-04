@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Callable, Optional
+
+from config import BridgeConfig
+from dobot_adapter import DobotAdapter
+from shared.schemas.events import TimelineEvent
+from shared.schemas.robot_capabilities import capabilities_for
+from state_machine import PASSIVE_SDK_STATES
+
+logger = logging.getLogger("robot_bridge.idle_monitor")
+
+Clock = Callable[[], float]
+EventHandler = Callable[[TimelineEvent], None]
+
+CHECK_INTERVAL_S = 5.0
+
+
+class IdleMonitor:
+    """Lowers the robot and de-energises its motors after a period with no
+    operator commands.
+
+    Lives on the bridge rather than in the browser so it still fires when the
+    operator closes the tab or the uplink drops -- precisely when an unattended,
+    energised robot matters most. The cloud cannot be relied on for a safety
+    behaviour (CLAUDE.md: the edge bridge is the sole authority for safety
+    interlocks).
+
+    Uses the vendor's safe two-step chain -- `ready` (缓慢趴下, a slow controlled
+    lie-down) then `passive` (被动模式, motors off) -- so the robot lowers itself
+    rather than dropping from wherever it happens to be standing.
+
+    Fires at most once per idle period; `record_command()` re-arms it.
+    """
+
+    def __init__(
+        self,
+        adapter: DobotAdapter,
+        config: BridgeConfig,
+        clock: Clock = time.monotonic,
+        on_event: Optional[EventHandler] = None,
+        estop_active_provider: Callable[[], bool] = lambda: False,
+        mission_active_provider: Callable[[], bool] = lambda: False,
+    ):
+        self._adapter = adapter
+        self._config = config
+        self._clock = clock
+        self._on_event = on_event
+        self._estop_active_provider = estop_active_provider
+        self._mission_active_provider = mission_active_provider
+        self._last_command_at = clock()
+        self._fired = False
+        self._running = False
+
+    def record_command(self) -> None:
+        """Called for every inbound command. Re-arms the timer."""
+        self._last_command_at = self._clock()
+        self._fired = False
+
+    async def check_once(self) -> bool:
+        """Returns True only if this call actually powered the robot down."""
+        timeout = self._config.idle_passive_timeout_s
+        if timeout <= 0 or self._fired:
+            return False
+        if self._clock() - self._last_command_at < timeout:
+            return False
+        # E-Stop has already halted the robot and `passive` is E-Stop's own SDK
+        # target, so there's nothing to add. A running mission owns the robot's
+        # motion and must not be interrupted by an idle timer.
+        if self._estop_active_provider() or self._mission_active_provider():
+            return False
+
+        try:
+            sdk_state = await self._adapter.get_sdk_state()
+            robot_type = await self._adapter.get_robot_config()
+        except Exception:
+            logger.exception("idle check could not read robot state; skipping this tick")
+            return False
+
+        # Already down. Mark fired so this doesn't re-check every tick, but
+        # don't emit an event -- nothing happened.
+        if sdk_state in PASSIVE_SDK_STATES:
+            self._fired = True
+            return False
+
+        caps = capabilities_for(robot_type)
+        try:
+            await self._adapter.set_state(caps.safe_stop_state)
+            await self._adapter.set_state(caps.passive_state)
+        except Exception:
+            logger.exception("idle power-down failed")
+            return False
+
+        self._fired = True
+        logger.info("idle power-down after %.0fs without a command", timeout)
+        if self._on_event is not None:
+            # Surfaced on the operator timeline rather than done silently -- a
+            # robot that de-energised itself must be explicable after the fact.
+            self._on_event(TimelineEvent(
+                event_id=str(uuid.uuid4()),
+                source="edge",
+                severity="warning",
+                message=(
+                    f"Idle for {int(timeout)}s - robot lowered and motors "
+                    "de-energised automatically."
+                ),
+                ts=datetime.now(timezone.utc).isoformat(),
+            ))
+        return True
+
+    async def run_forever(self) -> None:
+        self._running = True
+        while self._running:
+            await self.check_once()
+            await asyncio.sleep(CHECK_INTERVAL_S)
+
+    def stop(self) -> None:
+        self._running = False
