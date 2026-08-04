@@ -17,7 +17,13 @@ _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_EDGE="$(cd "$_script_dir/.." && pwd)"
 SDK_PATH="${SDK_PATH:-$LOCAL_EDGE/vendor/dobot_quad_sdk}"
 
-if [ ! -d "$SDK_PATH/.git" ]; then
+# Ask git whether this is a repo, rather than testing for a `.git` directory.
+# A submodule's `.git` is a DIRECTORY when cloned in the older embedded style but
+# a FILE (a gitlink: "gitdir: ../../.git/modules/...") when created by a modern
+# `git submodule update --init`. A `-d` test therefore passes on one machine and
+# fails on another for the same valid checkout -- found the hard way: this check
+# passed on the dev box and rejected the Jetson's perfectly good submodule.
+if ! git -C "$SDK_PATH" rev-parse --git-dir >/dev/null 2>&1; then
     echo "ERROR: $SDK_PATH is not a git checkout."
     echo "       Run: git -C \"$LOCAL_EDGE\" submodule update --init --recursive"
     exit 1
