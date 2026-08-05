@@ -236,3 +236,67 @@ async def test_state_change_reports_wheel_default_gait_while_sitting(make_config
     await reader.poll_once()
 
     assert calls == [("stand_down", "PASSIVE", "wheel_loco", "wheel")]
+
+
+@pytest.mark.asyncio
+async def test_repeated_poll_failures_log_once_not_every_poll(make_config, caplog):
+    """A powered-off robot fails every poll. At telemetry_poll_hz (10Hz) the
+    old `logger.exception` per failure emitted ten full gRPC tracebacks a
+    second, burying everything else in the journal."""
+    failures = [RuntimeError("UNAVAILABLE: failed to connect") for _ in range(50)]
+    adapter = _StubAdapter(failures)
+    reader = TelemetryReader(
+        adapter, make_config(telemetry_poll_hz=10), lambda f: None,
+        clock=lambda: datetime.now(timezone.utc),
+    )
+
+    with caplog.at_level("INFO", logger="robot_bridge.telemetry_reader"):
+        for _ in range(50):
+            await reader.poll_once()
+
+    records = [r for r in caplog.records if r.name == "robot_bridge.telemetry_reader"]
+    # One traceback for the first failure, and nothing else before the 300th
+    # (30s at 10Hz) consecutive failure.
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_a_periodic_summary_line_is_emitted_during_a_long_outage(make_config, caplog):
+    adapter = _StubAdapter([RuntimeError("boom") for _ in range(25)])
+    # poll_hz=1 -> summary every 30 consecutive failures... use a low rate so
+    # the threshold is reachable in a short test.
+    reader = TelemetryReader(
+        adapter, make_config(telemetry_poll_hz=1), lambda f: None,
+        clock=lambda: datetime.now(timezone.utc),
+    )
+    reader._failure_log_every = 10  # keep the test fast and explicit
+
+    with caplog.at_level("INFO", logger="robot_bridge.telemetry_reader"):
+        for _ in range(25):
+            await reader.poll_once()
+
+    records = [r for r in caplog.records if r.name == "robot_bridge.telemetry_reader"]
+    # First failure (traceback) + summaries at the 10th and 20th.
+    assert len(records) == 3
+    assert "still failing (10 consecutive)" in records[1].getMessage()
+    assert "still failing (20 consecutive)" in records[2].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_recovery_is_logged_and_resets_the_counter(make_config, caplog):
+    adapter = _StubAdapter([
+        RuntimeError("boom"), RuntimeError("boom"), _snapshot(), RuntimeError("boom"),
+    ])
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None, clock=lambda: datetime.now(timezone.utc),
+    )
+
+    with caplog.at_level("INFO", logger="robot_bridge.telemetry_reader"):
+        for _ in range(4):
+            await reader.poll_once()
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "robot_bridge.telemetry_reader"]
+    assert any("recovered after 2 consecutive failures" in m for m in messages)
+    # The post-recovery failure is a fresh outage, so it gets its own traceback.
+    assert sum(1 for r in caplog.records if r.exc_info is not None) == 2

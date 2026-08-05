@@ -50,6 +50,11 @@ class TelemetryReader:
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
         self._running = False
+        self._consecutive_poll_failures = 0
+        # Roughly one summary line per 30s of continuous failure at the default
+        # 10Hz poll rate -- frequent enough to show the outage is ongoing,
+        # sparse enough not to flood the journal.
+        self._failure_log_every = max(1, int(config.telemetry_poll_hz * 30))
 
     async def run_forever(self) -> None:
         self._running = True
@@ -66,8 +71,9 @@ class TelemetryReader:
         try:
             self._last_snapshot = await self._adapter.get_telemetry_snapshot()
             self._last_received_at = now_ts
-        except Exception:
-            logger.exception("telemetry poll failed; reusing last known snapshot if any")
+            self._note_poll_success()
+        except Exception as exc:
+            self._note_poll_failure(exc)
 
         if self._last_snapshot is None:
             return
@@ -112,6 +118,34 @@ class TelemetryReader:
                     ),
                     self._last_snapshot.robot_type,
                 )
+
+    def _note_poll_failure(self, exc: Exception) -> None:
+        """Log a polling outage once, not once per poll.
+
+        A powered-off robot fails every poll, and at telemetry_poll_hz (10Hz by
+        default) `logger.exception` here emitted ten full gRPC tracebacks per
+        second -- enough to bury every other line in the journal and churn the
+        disk during any extended outage. The first failure carries the full
+        traceback (that's the diagnostic one); subsequent consecutive failures
+        are counted and reported periodically as a single line.
+        """
+        self._consecutive_poll_failures += 1
+        if self._consecutive_poll_failures == 1:
+            logger.exception("telemetry poll failed; reusing last known snapshot if any")
+            return
+        if self._consecutive_poll_failures % self._failure_log_every == 0:
+            logger.warning(
+                "telemetry poll still failing (%d consecutive): %s",
+                self._consecutive_poll_failures, exc,
+            )
+
+    def _note_poll_success(self) -> None:
+        if self._consecutive_poll_failures:
+            logger.info(
+                "telemetry poll recovered after %d consecutive failures",
+                self._consecutive_poll_failures,
+            )
+            self._consecutive_poll_failures = 0
 
     def _classify_freshness(self, now_ts: float) -> str:
         if self._last_received_at is None:
