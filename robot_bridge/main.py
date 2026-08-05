@@ -159,6 +159,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         except Exception:
             logger.warning("dropping unparseable command payload: %r", payload)
             return
+        # Logged on receipt, not just on failure. There was previously no trace
+        # of a command reaching the bridge at all, which is what made a stuck
+        # "Sending..." impossible to diagnose from the log: it looked identical
+        # whether the command never arrived, arrived and was starved, or arrived
+        # and executed.
+        logger.info("command received: %s (%s)", command.type, command.command_id)
         # Re-arm the idle timer on any well-formed command, before the safety
         # check runs -- an operator issuing commands is present whether or not
         # each one is approved.

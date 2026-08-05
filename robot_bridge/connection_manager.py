@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Callable, Tuple
 
 from config import BridgeConfig
@@ -8,6 +9,9 @@ from shared.schemas.bridge_status import HeartbeatPayload, StateUpdate
 from shared.schemas.commands import Command
 from shared.schemas.low_level_telemetry import LowerStateFrame
 from shared.schemas.telemetry import TelemetryFrame
+from shared.schemas.version import SCHEMA_VERSION
+
+logger = logging.getLogger("robot_bridge.connection_manager")
 
 MqttClientFactory = Callable[[], object]
 
@@ -47,12 +51,21 @@ class ConnectionManager:
         # heartbeat tick as a second, retain-independent self-heal in case
         # the broker itself doesn't persist retained messages across a
         # restart (this project's mosquitto.conf sets persistence false).
+        #
+        # schema_version is the wire-contract handshake. shared/schemas/ is
+        # deployed to edge devices by scp (it has no git remote of its own), so
+        # an edge device can silently end up on a different schema revision than
+        # the cloud -- which surfaces as missing/None fields rather than an
+        # error. Announcing it here lets the backend detect that on connect and
+        # say so, instead of quietly producing bad data. See
+        # shared/schemas/version.py.
         topic = f"roverhub/admin/{self._config.bridge_id}/register"
         payload = {
             "bridge_id": self._config.bridge_id,
             "site_id": self._config.site_id,
             "robot_id": self._config.robot_id,
             "robot_type": robot_type,
+            "schema_version": SCHEMA_VERSION,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 
@@ -85,8 +98,38 @@ class ConnectionManager:
         self._client.publish(topic, frame.model_dump_json(), qos=0)
 
     def subscribe_commands(self, on_command: Callable[[bytes], None]) -> None:
+        """Subscribe to the command topic, and re-subscribe on every reconnect.
+
+        paho is created with clean_session=True (the default), so the broker
+        discards this subscription whenever the connection drops. paho's
+        automatic reconnect restores the *connection* but not the
+        subscriptions -- they only come back if re-issued from on_connect.
+
+        Without that, a single broker blip left the bridge in a state where it
+        still published telemetry, heartbeat and registration perfectly (so it
+        reported itself online) but silently received no commands ever again.
+        That is indistinguishable, from the operator's side, from the event-loop
+        starvation bug in dobot_adapter._call: every command just sits at
+        "Sending..." forever.
+        """
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/commands"
         self._client.on_message = lambda client, userdata, message: on_command(message.payload)
+
+        def _on_connect(client, userdata, flags, rc, *args) -> None:
+            if rc != 0:
+                logger.error("MQTT connect failed (rc=%s); commands will not arrive", rc)
+                return
+            client.subscribe(topic, qos=1)
+            logger.info("subscribed to %s", topic)
+
+        def _on_disconnect(client, userdata, rc, *args) -> None:
+            # rc != 0 is an unexpected drop. Logged because the bridge stays
+            # outwardly healthy through one, so there is otherwise no trace.
+            if rc != 0:
+                logger.warning("MQTT connection lost (rc=%s); will resubscribe on reconnect", rc)
+
+        self._client.on_connect = _on_connect
+        self._client.on_disconnect = _on_disconnect
         self._client.subscribe(topic, qos=1)
 
     def publish_ack(self, command: Command) -> None:

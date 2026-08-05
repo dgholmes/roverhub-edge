@@ -554,3 +554,48 @@ async def test_set_state_settles_once_per_switch_in_a_chain():
 async def _noop_sleep(recorder, seconds):
     """Records the requested delay instead of waiting for it."""
     recorder.append(seconds)
+
+
+@pytest.mark.asyncio
+async def test_blocking_sdk_calls_do_not_stall_the_event_loop():
+    """Every dobot_quad call is synchronous gRPC. Run directly in the event
+    loop, one unreachable robot starves everything else on that loop.
+
+    Measured against real hardware: get_state() returns in ~0ms when the robot
+    answers, but blocks 3.07s when it doesn't (UNAVAILABLE by timeout, as
+    opposed to an instant "connection refused"). telemetry_reader polls at 10Hz,
+    so the loop was blocked ~97% of the time -- and commands, which arrive on
+    paho's thread and are queued with run_coroutine_threadsafe, never got
+    scheduled. They sat at "Sending..." forever while telemetry and heartbeat
+    kept publishing, so the bridge still looked online.
+    """
+    import asyncio as _asyncio
+    import time as _time
+
+    class _SlowClient(FakeRobotClient):
+        def get_state(self):
+            _time.sleep(0.3)
+            return super().get_state()
+
+    adapter = DobotAdapter(
+        lambda: _SlowClient(robot_type="wheel"), state_settle_s=0.0,
+    )
+    await adapter.connect()
+
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await _asyncio.sleep(0.01)
+            ticks += 1
+
+    task = _asyncio.create_task(ticker())
+    await _asyncio.sleep(0)  # let the ticker start
+    await adapter.get_telemetry_snapshot()
+    during = ticks
+    task.cancel()
+
+    # A 0.3s blocking call offloaded to a thread leaves room for ~30 ticks.
+    # Run inline, the loop is frozen and the ticker cannot advance at all.
+    assert during >= 10, f"event loop was starved during the SDK call ({during} ticks)"

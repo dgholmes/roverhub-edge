@@ -106,10 +106,35 @@ class DobotAdapter:
         # get_telemetry_snapshot() falls back to the gRPC-only 0.0 default.
         self._latest_dds_battery_level: Optional[int] = None
 
+
+    async def _call(self, fn, *args, **kwargs):
+        """Run a blocking dobot_quad call off the event loop.
+
+        Every method on the SDK's RobotClient is synchronous gRPC -- unary calls
+        for state, and a streamed ExecuteSequence for motions that blocks until
+        the robot reports the sequence finished. Awaiting them inline froze the
+        whole bridge whenever the robot stopped answering.
+
+        Measured on real hardware: get_state() returns in ~0ms when the robot
+        answers and blocks 3.07s when it does not (UNAVAILABLE by timeout, as
+        opposed to an instant connection-refused). telemetry_reader polls at
+        10Hz, so an unreachable robot held the loop ~97% of the time. Commands
+        arrive on paho's thread and are queued with run_coroutine_threadsafe, so
+        they simply never got scheduled -- every command sat at "Sending..."
+        indefinitely while telemetry and heartbeat kept publishing and the
+        bridge still reported itself online.
+
+        Each caller (telemetry_reader, heartbeat, command_sender) already
+        serialises its own calls by awaiting them, so offloading lets those three
+        overlap each other without any one of them issuing concurrent RPCs. gRPC
+        channels are thread-safe, so sharing one across the pool is fine.
+        """
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
     async def connect(self) -> None:
         self._client = self._client_factory()
-        self._client.enable_safety_ready()
-        self._robot_type = "wheel" if self._client.is_quad_wheel() else "quad"
+        await self._call(self._client.enable_safety_ready)
+        self._robot_type = "wheel" if await self._call(self._client.is_quad_wheel) else "quad"
 
     async def disconnect(self) -> None:
         if self._client is not None:
@@ -128,7 +153,7 @@ class DobotAdapter:
 
     async def get_sdk_state(self) -> str:
         self._require_connected()
-        return self._client.get_current_state_name().lower()
+        return (await self._call(self._client.get_current_state_name)).lower()
 
     async def get_robot_config(self) -> str:
         self._require_connected()
@@ -155,13 +180,13 @@ class DobotAdapter:
         state change.
         """
         self._require_connected()
-        self._client.set_target_state(target, show_progress=False)
+        await self._call(self._client.set_target_state, target, show_progress=False)
         if self._state_settle_s > 0:
             await self._sleep(self._state_settle_s)
 
     async def enable_obstacle_avoidance(self, enabled: bool) -> None:
         self._require_connected()
-        self._client.set_obstacle_avoidance(enabled)
+        await self._call(self._client.set_obstacle_avoidance, enabled)
 
     async def change_mode(self) -> None:
         self._require_connected()
@@ -171,61 +196,61 @@ class DobotAdapter:
         # is physical hardware -- the SDK exposes get_robot_type() and no setter
         # RPC, as FootTypeSection.tsx already documents. The previous re-read
         # implied a type flip no SDK call can perform.
-        self._client.change_mode(show_progress=False)
+        await self._call(self._client.change_mode, show_progress=False)
 
     async def set_speed_ratio(self, ratio: int) -> None:
         self._require_connected()
-        self._client.set_speed_ratio(ratio)
+        await self._call(self._client.set_speed_ratio, ratio)
 
     async def send_velocity_sequence(self, steps, gait: str, speed_ratio: int) -> None:
         self._require_connected()
-        self._client.velocity_sequence(
-            steps, gait=gait, speed_ratio=speed_ratio, stand_down_after=False,
-            show_progress=False,
+        await self._call(
+            self._client.velocity_sequence, steps, gait=gait, speed_ratio=speed_ratio,
+            stand_down_after=False, show_progress=False,
         )
 
     async def line_walk(self, direction: str, distance: float) -> None:
         self._require_connected()
-        self._client.line_walk(direction, distance, show_progress=False)
+        await self._call(self._client.line_walk, direction, distance, show_progress=False)
 
     async def rotate(self, direction: str, angle: float) -> None:
         self._require_connected()
-        self._client.rotate(direction, angle, show_progress=False)
+        await self._call(self._client.rotate, direction, angle, show_progress=False)
 
     async def circle(self, direction: str, turns: int) -> None:
         self._require_connected()
-        self._client.circle(direction, turns, show_progress=False)
+        await self._call(self._client.circle, direction, turns, show_progress=False)
 
     async def balance_axis(self, axis: str, value: float, duration: float, mode: str) -> None:
         self._require_connected()
         method = getattr(self._client, f"balance_{axis}")
-        method(value, duration=duration, mode=mode, show_progress=False)
+        await self._call(method, value, duration=duration, mode=mode, show_progress=False)
 
     async def balance_neutral(self) -> None:
         self._require_connected()
-        self._client.balance_neutral(show_progress=False)
+        await self._call(self._client.balance_neutral, show_progress=False)
 
     async def balance_sequence(self, steps) -> None:
         self._require_connected()
-        self._client.balance_sequence(steps, show_progress=False)
+        await self._call(self._client.balance_sequence, steps, show_progress=False)
 
     async def dynamic_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        self._client.dynamic_pose(
-            duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg,
-            height_m=height_m, show_progress=False,
+        await self._call(
+            self._client.dynamic_pose, duration, roll_deg=roll_deg, pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
 
     async def static_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        self._client.static_pose(
-            duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg,
-            height_m=height_m, show_progress=False,
+        await self._call(
+            self._client.static_pose, duration, roll_deg=roll_deg, pitch_deg=pitch_deg,
+            yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
 
     async def get_motions(self) -> list:
         self._require_connected()
-        response = self._client.get_motions()
+        response = await self._call(self._client.get_motions)
         motions = getattr(response, "motions", None)
         if motions is not None:
             return [m.motion_id for m in motions]
@@ -380,7 +405,7 @@ class DobotAdapter:
 
     async def get_telemetry_snapshot(self) -> TelemetrySnapshot:
         self._require_connected()
-        state = self._client.get_state()
+        state = await self._call(self._client.get_state)
         return TelemetrySnapshot(
             # Normalize case here, at the sole SDK boundary -- the real SDK
             # returns state names uppercase (e.g. "WALK"), but every

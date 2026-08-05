@@ -14,6 +14,8 @@ class _FakeMqttClient:
         self.subscriptions = []
         self.loop_started = False
         self.on_message = None
+        self.on_connect = None
+        self.on_disconnect = None
 
     def connect(self, host, port):
         self.connected_to = (host, port)
@@ -190,3 +192,35 @@ def test_publish_ack_uses_site_robot_ack_topic(make_config):
     assert topic == "roverhub/site-x/robot-x/ack"
     assert qos == 1
     assert json.loads(payload)["command_id"] == "cmd-1"
+
+
+def test_subscribe_commands_resubscribes_on_reconnect(make_config):
+    """paho uses clean_session=True, so the broker drops the subscription on
+    every disconnect and paho's auto-reconnect does not restore it. A single
+    broker blip therefore left the bridge publishing telemetry/heartbeat
+    perfectly -- reporting itself online -- while silently never receiving
+    another command."""
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+
+    manager.subscribe_commands(lambda payload: None)
+    assert fake.subscriptions == [("roverhub/site-x/robot-x/commands", 1)]
+
+    # Simulate paho's reconnect callback.
+    fake.on_connect(fake, None, {}, 0)
+
+    assert fake.subscriptions == [
+        ("roverhub/site-x/robot-x/commands", 1),
+        ("roverhub/site-x/robot-x/commands", 1),
+    ]
+
+
+def test_failed_connect_does_not_subscribe(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.subscribe_commands(lambda payload: None)
+    fake.subscriptions.clear()
+
+    fake.on_connect(fake, None, {}, 5)  # rc=5: not authorised
+
+    assert fake.subscriptions == []
