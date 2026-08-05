@@ -133,7 +133,14 @@ class DobotAdapter:
 
     async def connect(self) -> None:
         self._client = self._client_factory()
-        await self._call(self._client.enable_safety_ready)
+        # NOT offloaded via _call, deliberately. enable_safety_ready() installs a
+        # SIGINT handler (robot_client.py: signal.signal(signal.SIGINT, ...)) so
+        # Ctrl+C lies the robot down before exit, and CPython only permits
+        # signal.signal() on the main thread -- calling it in a worker raises
+        # "ValueError: signal only works in main thread of the main interpreter"
+        # and the bridge dies at startup. It performs no network I/O either, so
+        # there is nothing to offload.
+        self._client.enable_safety_ready()
         self._robot_type = "wheel" if await self._call(self._client.is_quad_wheel) else "quad"
 
     async def disconnect(self) -> None:

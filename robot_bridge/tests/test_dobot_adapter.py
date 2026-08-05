@@ -599,3 +599,21 @@ async def test_blocking_sdk_calls_do_not_stall_the_event_loop():
     # A 0.3s blocking call offloaded to a thread leaves room for ~30 ticks.
     # Run inline, the loop is frozen and the ticker cannot advance at all.
     assert during >= 10, f"event loop was starved during the SDK call ({during} ticks)"
+
+
+@pytest.mark.asyncio
+async def test_enable_safety_ready_runs_on_the_main_thread():
+    """The real SDK's enable_safety_ready() installs a SIGINT handler so Ctrl+C
+    lies the robot down before exit. CPython only permits signal.signal() on the
+    main thread, so offloading this particular call to a worker raised
+    "ValueError: signal only works in main thread of the main interpreter" and
+    the bridge died at startup -- caught on the device, not here, because the
+    fake didn't model the constraint until now."""
+    import threading
+
+    client = FakeRobotClient(robot_type="wheel")
+    adapter = DobotAdapter(lambda: client, state_settle_s=0.0)
+    await adapter.connect()
+
+    assert client.safety_ready_called is True
+    assert client.safety_ready_thread is threading.main_thread()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
@@ -95,6 +96,7 @@ class FakeRobotClient:
         self._pos: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._vel: Tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.safety_ready_called = False
+        self.safety_ready_thread = None
         self.last_velocity_sequence = None
         self.last_line_walk = None
         self.last_rotate = None
@@ -104,7 +106,12 @@ class FakeRobotClient:
         self.last_pose_call = None
 
     def enable_safety_ready(self) -> None:
+        # Records the calling thread because the real SDK installs a SIGINT
+        # handler here, and CPython only allows signal.signal() on the main
+        # thread. Offloading this call to a worker killed the bridge at
+        # startup, and the fake could not catch it until it recorded this.
         self.safety_ready_called = True
+        self.safety_ready_thread = threading.current_thread()
 
     def is_quad_wheel(self) -> bool:
         return self.robot_type == "wheel"
