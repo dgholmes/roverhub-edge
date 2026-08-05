@@ -14,6 +14,10 @@ logger = logging.getLogger("robot_bridge.heartbeat")
 
 HeartbeatHandler = Callable[[HeartbeatPayload], Awaitable[None]]
 
+# One summary line per ~minute of continuous failure at the default 5s
+# heartbeat interval.
+_FAILURE_LOG_EVERY = 12
+
 
 class HeartbeatSender:
     """Periodically reports bridge + connection health to the cloud on the
@@ -27,6 +31,7 @@ class HeartbeatSender:
         self._config = config
         self._on_heartbeat = on_heartbeat
         self._running = False
+        self._consecutive_failures = 0
 
     async def run_forever(self) -> None:
         self._running = True
@@ -43,8 +48,28 @@ class HeartbeatSender:
             snapshot = await self._adapter.get_telemetry_snapshot()
             sdk_connected = True
             battery_pct = snapshot.battery_percent
-        except Exception:
-            logger.exception("heartbeat: adapter call failed, reporting sdk_connected=False")
+            if self._consecutive_failures:
+                logger.info(
+                    "heartbeat: robot reachable again after %d consecutive failures",
+                    self._consecutive_failures,
+                )
+                self._consecutive_failures = 0
+        except Exception as exc:
+            # Log the outage once, not once per tick. A powered-off robot fails
+            # every heartbeat, and `logger.exception` here wrote a full gRPC
+            # traceback every heartbeat_interval_s -- roughly 1MB of journal per
+            # hour of downtime, which is what buried the useful lines during a
+            # real 49-minute outage. Same treatment as telemetry_reader's poll
+            # loop; the first failure keeps its traceback because that's the
+            # diagnostic one.
+            self._consecutive_failures += 1
+            if self._consecutive_failures == 1:
+                logger.exception("heartbeat: adapter call failed, reporting sdk_connected=False")
+            elif self._consecutive_failures % _FAILURE_LOG_EVERY == 0:
+                logger.warning(
+                    "heartbeat: robot still unreachable (%d consecutive): %s",
+                    self._consecutive_failures, exc,
+                )
             sdk_connected = False
             battery_pct = 0.0
 

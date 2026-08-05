@@ -99,3 +99,51 @@ async def test_send_once_reports_dds_disconnected_by_default(make_config):
     await sender.send_once()
 
     assert payloads[0].dds_connected is False
+
+
+@pytest.mark.asyncio
+async def test_repeated_heartbeat_failures_log_once(make_config, caplog):
+    """A powered-off robot fails every heartbeat. logger.exception per tick wrote
+    a full gRPC traceback every heartbeat_interval_s -- roughly 1MB of journal
+    per hour of downtime, observed for real during a 49-minute outage."""
+
+    class _FailingAdapter:
+        dds_connected = False
+
+        async def get_sdk_state(self):
+            raise RuntimeError("UNAVAILABLE: connection refused")
+
+        async def get_telemetry_snapshot(self):
+            raise RuntimeError("UNAVAILABLE: connection refused")
+
+        async def get_motions(self):
+            return []
+
+    sent = []
+    sender = HeartbeatSender(_FailingAdapter(), make_config(), lambda p: sent.append(p))
+
+    with caplog.at_level("INFO", logger="robot_bridge.heartbeat"):
+        for _ in range(11):
+            await sender.send_once()
+
+    records = [r for r in caplog.records if r.name == "robot_bridge.heartbeat"]
+    assert len(records) == 1
+    assert records[0].exc_info is not None
+    # Every tick still reports sdk_connected=False -- only the logging is throttled.
+    assert len(sent) == 11
+    assert all(p.sdk_connected is False for p in sent)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_logs_recovery_with_failure_count(make_config, caplog):
+    adapter = _StubAdapter(sdk_state="wheel_loco", raise_on_state=True)
+    sender = HeartbeatSender(adapter, make_config(), lambda p: None)
+
+    with caplog.at_level("INFO", logger="robot_bridge.heartbeat"):
+        await sender.send_once()
+        await sender.send_once()
+        adapter._raise_on_state = False
+        await sender.send_once()
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "robot_bridge.heartbeat"]
+    assert any("reachable again after 2 consecutive failures" in m for m in messages)
