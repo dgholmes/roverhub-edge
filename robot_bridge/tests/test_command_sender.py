@@ -181,14 +181,12 @@ async def test_take_control_transitions_quad_from_stand_down(make_config):
 
 
 @pytest.mark.asyncio
-async def test_take_control_transitions_wheel_robot_via_ready_to_wheel_loco(make_config):
-    """The vendor's canonical wheel bring-up is passive -> ready ->
-    wheel_loco (high_level.zh.md's 轮足全流程 example), mirroring quad's
-    balance_stand -> walk warm-up. `ready` is the SDK's documented "smooth
-    transition from any state" entry point, so this reaches wheel_loco whether
-    the robot starts from stand_down or is already up."""
+async def test_take_control_from_passive_re_energises_via_ready(make_config):
+    """From `passive` the motors are de-energised and the robot is limp, so the
+    SDK's "smooth transition from any state" is worth the extra beat before
+    asking it to balance."""
     acks = []
-    adapter = _StubAdapter(sdk_state="stand_down")
+    adapter = _StubAdapter(sdk_state="passive")
     adapter.robot_type = "wheel"
     safety = SafetyManager(make_config())
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
@@ -197,6 +195,34 @@ async def test_take_control_transitions_wheel_robot_via_ready_to_wheel_loco(make
 
     assert acks[-1].current_stage == "execution_completed"
     assert adapter.set_state_calls == ["ready", "wheel_loco"]
+
+
+@pytest.mark.asyncio
+async def test_take_control_from_stand_down_goes_straight_to_wheel_loco(make_config):
+    """No redundant lie-down: `ready` is only for re-energising from passive.
+    The vendor's e3_auto_state_switch.py calls set_target_state() directly from
+    whatever state the robot is in, so a direct jump is supported."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="stand_down")
+    adapter.robot_type = "wheel"
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert adapter.set_state_calls == ["wheel_loco"]
+
+
+@pytest.mark.asyncio
+async def test_take_control_from_passive_on_quad_also_re_energises(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="passive")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert adapter.set_state_calls == ["ready", "balance_stand", "walk"]
 
 
 @pytest.mark.asyncio

@@ -505,3 +505,52 @@ async def test_subscribe_voice_state_passes_through_audio_and_angle():
     middleware.subscriptions["rt/voice/state"](FakeVoiceStateData(data=b"\x00\x00\x01\x01", angle=42.5))
 
     assert received == [(b"\x00\x00\x01\x01", 42.5)]
+
+
+@pytest.mark.asyncio
+async def test_set_state_settles_after_the_switch():
+    """The SDK's own state helpers sleep DEFAULT_STATE_POST_SLEEP_SECONDS (2.0)
+    after a successful switch; we call set_target_state() directly and so have
+    to apply it ourselves. Without it a chained transition commands the second
+    switch the instant the first reports done, while the robot is still moving."""
+    slept = []
+    client = FakeRobotClient(robot_type="wheel")
+    adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+    await adapter.connect()
+
+    await adapter.set_state("ready")
+
+    assert slept == [DobotAdapter.DEFAULT_STATE_SETTLE_S]
+
+
+@pytest.mark.asyncio
+async def test_set_state_settle_can_be_disabled():
+    slept = []
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(robot_type="wheel"),
+        state_settle_s=0.0, sleep=lambda s: _noop_sleep(slept, s),
+    )
+    await adapter.connect()
+
+    await adapter.set_state("ready")
+
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_set_state_settles_once_per_switch_in_a_chain():
+    slept = []
+    client = FakeRobotClient(robot_type="wheel")
+    adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+    await adapter.connect()
+
+    await adapter.set_state("ready")
+    await adapter.set_state("wheel_loco")
+
+    assert slept == [2.0, 2.0]
+    assert client.get_current_state_name() == "wheel_loco"
+
+
+async def _noop_sleep(recorder, seconds):
+    """Records the requested delay instead of waiting for it."""
+    recorder.append(seconds)

@@ -118,7 +118,7 @@ class FakeRobotClient:
     def _gaits(self) -> set:
         return WHEEL_GAITS if self.robot_type == "wheel" else QUAD_GAITS
 
-    def set_target_state(self, target_state: str) -> FakeExecResponse:
+    def set_target_state(self, target_state: str, show_progress=True) -> FakeExecResponse:
         norm = STATE_ALIASES.get(target_state, target_state)
         if norm not in self._states():
             raise ValueError(f"state {norm!r} is not valid for {self.robot_type}")
@@ -132,7 +132,7 @@ class FakeRobotClient:
         self._obstacle_avoidance = bool(enable)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def change_mode(self):
+    def change_mode(self, show_progress=True):
         # Deliberately does NOT flip robot_type. change_mode() switches gait on
         # quad (walk <-> flying_trot) and leg configuration on wheel (parallel
         # <-> X). Robot type is physical hardware -- the SDK exposes
@@ -144,7 +144,7 @@ class FakeRobotClient:
         self._speed_ratio = ratio
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def velocity_sequence(self, steps, gait="walk", speed_ratio=None, stand_down_after=True):
+    def velocity_sequence(self, steps, gait="walk", speed_ratio=None, stand_down_after=True, show_progress=True):
         # The real SDK maps gait -> motion id (walk -> walk_velocity_seq,
         # wheel_loco -> wheel_loco_velocity_seq) and rejects a gait the
         # connected type can't perform. Enforcing that here is what makes the
@@ -159,47 +159,47 @@ class FakeRobotClient:
         }
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def line_walk(self, direction, distance=3.0):
+    def line_walk(self, direction, distance=3.0, show_progress=True):
         self.last_line_walk = {"direction": direction, "distance": distance}
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def rotate(self, direction="left", angle=90.0):
+    def rotate(self, direction="left", angle=90.0, show_progress=True):
         self.last_rotate = {"direction": direction, "angle": angle}
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def circle(self, direction="left", turns=1):
+    def circle(self, direction="left", turns=1, show_progress=True):
         self.last_circle = {"direction": direction, "turns": turns}
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_pitch(self, value, duration=2.0, mode="dynamic"):
+    def balance_pitch(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("pitch", value, duration, mode)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_yaw(self, value, duration=2.0, mode="dynamic"):
+    def balance_yaw(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("yaw", value, duration, mode)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_roll(self, value, duration=2.0, mode="dynamic"):
+    def balance_roll(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("roll", value, duration, mode)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_height(self, value, duration=2.0, mode="dynamic"):
+    def balance_height(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("height", value, duration, mode)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_neutral(self, duration=0.5):
+    def balance_neutral(self, duration=0.5, show_progress=True):
         self.last_balance_call = ("neutral", 0.0, duration, "dynamic")
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def balance_sequence(self, motions):
+    def balance_sequence(self, motions, show_progress=True):
         self.last_balance_sequence = motions
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def dynamic_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0):
+    def dynamic_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("dynamic", duration, roll_deg, pitch_deg, yaw_deg, height_m)
         return FakeExecResponse(success=True, current_state=self._state)
 
-    def static_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0):
+    def static_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("static", duration, roll_deg, pitch_deg, yaw_deg, height_m)
         return FakeExecResponse(success=True, current_state=self._state)
 

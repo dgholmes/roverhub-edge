@@ -120,13 +120,24 @@ class CommandSender:
             # to move from. Wheel robots have no equivalent balance stage in
             # their FSM (docs/03-sdk-integration.md SS7.2's wheeled state
             # list has no balance_stand) -- wheel_loco is the direct target.
-            if robot_type == "wheel":
-                # The vendor's canonical wheel chain (high_level.zh.md's
-                # 轮足全流程): ready -- the SDK's documented "smooth transition
-                # from any state" -- then wheel_loco, wheel mode's equivalent
-                # of balance_stand. Note `ready` is a slow lie-down, so it is a
-                # warm-up step here, never a stand target.
+            # `ready` is only inserted when coming from `passive`, where the
+            # motors are de-energised and the robot is limp -- going straight to
+            # a balancing state from there means energising and standing in one
+            # step, so the SDK's "smooth transition from any state" is worth the
+            # extra beat. From an already-controlled down state (stand_down /
+            # ready) it would just be a redundant lie-down.
+            #
+            # It is NOT required in general: the vendor's own
+            # e3_auto_state_switch.py offers a flat menu of states and calls
+            # set_target_state() directly from whatever state the robot is in.
+            # The `passive(); ready(); wheel_loco()` sequence in high_level.zh.md
+            # is a full-flow demo exercising every state, not a mandated chain.
+            if sdk_state == "passive":
                 await self._adapter.set_state(caps.safe_stop_state)
+            if robot_type == "wheel":
+                # wheel_loco is wheel mode's equivalent of balance_stand, and is
+                # simultaneously its drive state -- there is no separate gait to
+                # engage afterwards.
                 await self._adapter.set_state(caps.stand_state)
             else:
                 await self._adapter.set_state(caps.stand_state)

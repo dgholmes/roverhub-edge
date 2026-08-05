@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -76,12 +77,21 @@ class DobotAdapter:
     """Sole SDK import boundary at runtime -- covers both the high-level
     gRPC client and the low-level DDS middleware (LED/voice)."""
 
+    # Matches the vendored SDK's DEFAULT_STATE_POST_SLEEP_SECONDS. See
+    # set_state() for why we have to apply it ourselves.
+    DEFAULT_STATE_SETTLE_S = 2.0
+
     def __init__(
         self,
         client_factory: ClientFactory,
         dds_middleware_factory=real_dds_middleware_factory,
         dds_messages=_RealDdsMessages,
+        state_settle_s: float = DEFAULT_STATE_SETTLE_S,
+        sleep=asyncio.sleep,
     ):
+        self._state_settle_s = state_settle_s
+        # Injected so tests exercise the real ordering without actually waiting.
+        self._sleep = sleep
         self._client_factory = client_factory
         self._dds_middleware_factory = dds_middleware_factory
         self._dds_messages = dds_messages
@@ -125,8 +135,29 @@ class DobotAdapter:
         return self._robot_type
 
     async def set_state(self, target: str) -> None:
+        """Switch FSM state, then wait for the robot to settle.
+
+        The SDK's own state helpers (`ready()`, `wheel_loco()`,
+        `balance_stand()`, ...) all route through `_set_state_with_delay(...,
+        DEFAULT_STATE_POST_SLEEP_SECONDS)` and sleep 2s after a successful
+        switch. We call `set_target_state()` directly, which skips that.
+
+        `execute()` does block until the server reports the sequence complete,
+        so commands were never stacking -- but "state reached" is not "robot
+        physically settled", and the vendor clearly budgets time for the
+        difference. Without it a chained transition (TAKE_CONTROL's
+        `ready` -> `wheel_loco`) commands the second switch the instant the
+        first reports done, while the robot is still moving into it.
+
+        `show_progress=False` because the SDK otherwise prints "Running...
+        (Ctrl+C to stop)" plus a per-motion progress line to stdout -- which in
+        a long-running daemon goes straight into the bridge log on every single
+        state change.
+        """
         self._require_connected()
-        self._client.set_target_state(target)
+        self._client.set_target_state(target, show_progress=False)
+        if self._state_settle_s > 0:
+            await self._sleep(self._state_settle_s)
 
     async def enable_obstacle_avoidance(self, enabled: bool) -> None:
         self._require_connected()
@@ -140,7 +171,7 @@ class DobotAdapter:
         # is physical hardware -- the SDK exposes get_robot_type() and no setter
         # RPC, as FootTypeSection.tsx already documents. The previous re-read
         # implied a type flip no SDK call can perform.
-        self._client.change_mode()
+        self._client.change_mode(show_progress=False)
 
     async def set_speed_ratio(self, ratio: int) -> None:
         self._require_connected()
@@ -148,40 +179,49 @@ class DobotAdapter:
 
     async def send_velocity_sequence(self, steps, gait: str, speed_ratio: int) -> None:
         self._require_connected()
-        self._client.velocity_sequence(steps, gait=gait, speed_ratio=speed_ratio, stand_down_after=False)
+        self._client.velocity_sequence(
+            steps, gait=gait, speed_ratio=speed_ratio, stand_down_after=False,
+            show_progress=False,
+        )
 
     async def line_walk(self, direction: str, distance: float) -> None:
         self._require_connected()
-        self._client.line_walk(direction, distance)
+        self._client.line_walk(direction, distance, show_progress=False)
 
     async def rotate(self, direction: str, angle: float) -> None:
         self._require_connected()
-        self._client.rotate(direction, angle)
+        self._client.rotate(direction, angle, show_progress=False)
 
     async def circle(self, direction: str, turns: int) -> None:
         self._require_connected()
-        self._client.circle(direction, turns)
+        self._client.circle(direction, turns, show_progress=False)
 
     async def balance_axis(self, axis: str, value: float, duration: float, mode: str) -> None:
         self._require_connected()
         method = getattr(self._client, f"balance_{axis}")
-        method(value, duration=duration, mode=mode)
+        method(value, duration=duration, mode=mode, show_progress=False)
 
     async def balance_neutral(self) -> None:
         self._require_connected()
-        self._client.balance_neutral()
+        self._client.balance_neutral(show_progress=False)
 
     async def balance_sequence(self, steps) -> None:
         self._require_connected()
-        self._client.balance_sequence(steps)
+        self._client.balance_sequence(steps, show_progress=False)
 
     async def dynamic_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        self._client.dynamic_pose(duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m)
+        self._client.dynamic_pose(
+            duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg,
+            height_m=height_m, show_progress=False,
+        )
 
     async def static_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        self._client.static_pose(duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m)
+        self._client.static_pose(
+            duration, roll_deg=roll_deg, pitch_deg=pitch_deg, yaw_deg=yaw_deg,
+            height_m=height_m, show_progress=False,
+        )
 
     async def get_motions(self) -> list:
         self._require_connected()
