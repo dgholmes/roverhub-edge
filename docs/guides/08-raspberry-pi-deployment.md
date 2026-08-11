@@ -323,12 +323,12 @@ ls vendor/dobot_quad_sdk/dist/    # must list .whl and .deb files
 git clone git@github.com:dgholmes/roverhub-shared.git ~/shared
 ```
 
-That gives `~/roverhub-edge` and `~/shared` as siblings, which is what makes
-`pip install -e ../../shared` resolve from `robot_bridge/` in §10.
+That gives `~/roverhub-edge` and `~/shared`.
 
-**The only requirement is that `shared/` sits one level above the edge repo** —
-`robot_bridge/` → `..` → `..` → `shared`. The flat layout above is the simplest way
-to get that, and every path in §10 onward assumes it.
+**Where you put them barely matters.** §10 installs the schemas by absolute path
+(`pip install -e ~/shared`), so there is no relative-path relationship to preserve
+between the two clones — just note where the schemas landed and use that path. The
+rest of this guide writes `~/roverhub-edge`; substitute your own if it differs.
 
 <details id="nested-layout">
 <summary>⚠️ Already provisioned with the older nested layout? Read this.</summary>
@@ -342,11 +342,11 @@ edge repo inside it, because `shared/` lived in that repo at the time:
 ~/roverhub/roverhub-edge/
 ```
 
-That layout still satisfies the `../../shared` requirement, so it keeps working —
-**but it has a live hazard.** `shared/` was extracted out of the root repo on
-2026-08-11, and that commit removes those 23 files from its tracking. So the next
-`git pull` inside `~/roverhub` **deletes your `shared/` directory**, and
-`pip install -e ../../shared` breaks with no obvious connection to the pull.
+That layout works fine — §10 installs the schemas by absolute path, so the nesting
+is irrelevant. **But it has a live hazard.** `shared/` was extracted out of the root
+repo on 2026-08-11, and that commit removes those 23 files from its tracking. So the
+next `git pull` inside `~/roverhub` **deletes your `shared/` directory**, and the
+schema install breaks with no obvious connection to the pull.
 
 Fix it in that order — pull first so the stale copy is cleared, then clone the real
 repo into its place:
@@ -456,8 +456,23 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e ../vendor/dobot_quad_sdk/high_level/python   # gRPC client (dobot_quad)
-pip install -e ../../shared                                 # wire-contract schemas
+pip install -e ~/shared                                     # wire-contract schemas
 ```
+
+**Note `~/shared` rather than a relative `../../shared`.** On a device an absolute
+path is deliberate: it works no matter where the edge repo sits, and it removes a
+whole class of error. A relative path silently depends on the layout, so a device
+provisioned from a mixed set of instructions (edge repo nested under `~/roverhub`,
+schemas cloned to `~/shared`) resolves `../../shared` to `~/roverhub/shared`, which
+doesn't exist — and pip reports it as
+`ERROR: ../../shared is not a valid editable requirement`, which reads like a
+malformed argument rather than a missing directory.
+
+Substitute the real path if you cloned the schemas elsewhere; anything pip can
+resolve to a directory containing `pyproject.toml` works. Don't relocate
+directories to make a relative path fit — a venv's editable-install finder records
+**absolute** paths, so moving `robot_bridge/` afterwards breaks it and forces a
+venv rebuild.
 
 Confirm both imports resolve before continuing:
 
