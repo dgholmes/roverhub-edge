@@ -9,16 +9,17 @@
 #   1. roverhub-edge git HEAD              (the bridge code itself)
 #   2. vendor/dobot_quad_sdk submodule pin  (the SDK version)
 #   3. dirty/uncommitted state on both ends
-#   4. shared/schemas/ content hash         (transferred by scp, NOT git --
-#                                            shared/ has no remote, so it can
-#                                            silently drift; see below)
+#   4. shared/schemas/ content hash         (the wire contract; see below for
+#                                            why a hash and not just git)
 #
-# Why #4 needs special handling: `shared/` lives in the ROOT repo, not
-# roverhub-edge, and has no git remote of its own. The deployment guide copies
-# it to the edge with scp. That means git can't tell you if it drifted -- a
-# schema change made here and not re-copied produces wire-format mismatches
-# between bridge and cloud that look like data bugs, not deployment bugs. We
-# hash the files instead.
+# Why #4 is checked by content hash rather than git state: `shared/` lives in the
+# ROOT repo, not roverhub-edge, so this script's HEAD comparison (#1) says nothing
+# about it. Devices provisioned before 2026-08-05 -- when the root repo gained a
+# remote -- have an scp'd copy that no `git pull` will ever update, and the Jetson
+# is one of them. A schema change made here and not re-copied produces wire-format
+# mismatches between bridge and cloud that look like data bugs, not deployment
+# bugs. Hashing the files catches that regardless of how the device got them, and
+# also catches a shared/ edited directly on the device.
 #
 # Overridable: EDGE_HOST, EDGE_USER, EDGE_PATH, SHARED_PATH.
 # Requires passwordless SSH to the edge device -- see
@@ -154,7 +155,10 @@ echo
 echo "  # 2. Update the edge device:"
 echo "  ssh ${EDGE_USER}@${EDGE_HOST} 'git -C $EDGE_PATH pull && git -C $EDGE_PATH submodule update --init --recursive'"
 echo
-echo "  # 3. Re-copy shared/ (it has no git remote -- scp is the only path):"
+echo "  # 3. Update shared/ -- which command depends on how this device was provisioned."
+echo "  #    Cloned (root repo has a remote as of 2026-08-05):"
+echo "  ssh ${EDGE_USER}@${EDGE_HOST} 'git -C \$(dirname $EDGE_SHARED_PATH) pull'"
+echo "  #    Or scp'd (devices provisioned before that, incl. the Jetson):"
 echo "  scp -O -r \"$SHARED_PATH\" ${EDGE_USER}@${EDGE_HOST}:$EDGE_SHARED_PATH"
 echo
 echo "  # 4. If the SDK submodule pin changed, reinstall its artifacts on the edge:"

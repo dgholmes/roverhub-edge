@@ -85,8 +85,13 @@ And file transfer both ways (`-O` forces the legacy SCP protocol, which Windows'
 `scp.exe` needs when the remote directory may not exist yet):
 
 ```powershell
-scp -O -r "<abs-path>\shared" rover@10.0.12.116:~/roverhub/shared
+# Pull captured camera frames / logs back off a device
 scp -O -r rover@10.0.12.116:~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python/rgb_images "$env:USERPROFILE\Downloads\"
+
+# Updating shared/ on an OLD device provisioned before the root repo had a
+# remote (the Jetson). On devices cloned per guide 08 section 8, use `git pull`
+# instead -- see section 2.1.
+scp -O -r "<abs-path>\shared" rover@10.0.12.116:~/roverhub/shared
 ```
 
 ---
@@ -95,21 +100,33 @@ scp -O -r rover@10.0.12.116:~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_l
 
 ### 2.1 Why this needs a tool
 
-Three things must match between your dev machine and the edge device, and **git
-only covers two of them**:
+Three things must match between your dev machine and the edge device:
 
-| What | Tracked by git? | How it reaches the device |
-|---|---|---|
-| `roverhub-edge/` bridge code | ✅ yes (own remote) | `git pull` |
-| `vendor/dobot_quad_sdk` pin | ✅ yes (submodule) | `git submodule update` |
-| `shared/schemas/` | ❌ **no remote at all** | `scp` — manual |
+| What | Reaches the device by |
+|---|---|
+| `roverhub-edge/` bridge code | `git pull` (own remote) |
+| `vendor/dobot_quad_sdk` pin | `git submodule update` |
+| `shared/schemas/` | `git pull` **if** the device was provisioned by clone; `scp` on older devices — see below |
 
-That third row is the dangerous one. `shared/schemas/` lives in the **root** repo
-and has no remote of its own, so it's deployed by `scp`. Nothing detects when it
-drifts. A schema field added here but never re-copied produces a wire-format
-mismatch between the bridge and the cloud that presents as a *data* bug —
-missing/None fields, validation errors — with no indication that deployment is
-the actual cause.
+**`shared/schemas/` is the row to watch, and how risky it is depends on how the
+device was provisioned.** It lives in the root repo, which *now* has a remote
+(`github.com/dgholmes/roverhub`), so a device set up per
+[`08-raspberry-pi-deployment.md`](08-raspberry-pi-deployment.md) §8 gets it by
+`git clone` and updates it by `git pull` like everything else.
+
+Devices provisioned **before** that remote existed — including **the Jetson** —
+have an `scp`'d copy that no `git pull` will ever update. On those, a schema
+field added here but not re-copied produces a wire-format mismatch that presents
+as a *data* bug (missing/None fields, validation errors) with nothing pointing at
+deployment as the cause.
+
+Hence the hash check below: on a cloned device it's belt-and-braces, but on an
+`scp`'d one it's the only thing that will tell you. It also catches a `shared/`
+that was hand-edited directly on any device.
+
+Since 2026-08-05 there's a second, independent detector at **run** time: the
+bridge stamps `SCHEMA_VERSION` into its registration handshake and the backend
+logs loudly on mismatch (`shared/schemas/version.py`).
 
 ### 2.2 Run the check
 
@@ -138,7 +155,7 @@ hook. Override the target with `EDGE_HOST` / `EDGE_USER` / `EDGE_PATH` /
 | Row | Meaning |
 |---|---|
 | `DRIFT` on **HEAD** or **submodule pin** | The device is running different code than you are. Pull on the device. |
-| `DRIFT` on **`shared/schemas/` hash** | The wire contract differs. Re-`scp` it. This is the failure git cannot catch. |
+| `DRIFT` on **`shared/schemas/` hash** | The wire contract differs — expect malformed telemetry/command fields. On a device cloned per guide 08 §8: `git -C ~/roverhub pull`. On an `scp`'d device (the Jetson): re-`scp` it. |
 | `DRIFT` on **edge-side edits** | ⚠️ The most serious one. Someone edited tracked files *directly on the device*. Those changes exist nowhere else — not in git, not on your machine, not in any backup — and the next `git pull` may overwrite or conflict with them. Inspect (`ssh … "git -C … diff"`) and get them into git before pulling. |
 | `WARN` on **local uncommitted** | Informational, not drift. Normal mid-development. Just means the edge can't receive that work until it's committed and pushed. |
 
@@ -147,11 +164,21 @@ hook. Override the target with `EDGE_HOST` / `EDGE_USER` / `EDGE_PATH` /
 The script prints the exact commands for your paths. In short:
 
 ```bash
-git -C roverhub-edge push                       # 1. publish local bridge changes
-ssh rover@10.0.12.116 'git -C ~/roverhub/roverhub-edge pull && \
+# 1. Publish local changes -- BOTH repos, since shared/ lives in the root one
+git push                                        # root repo (shared/, docs/)
+git -C roverhub-edge push                       # bridge code
+
+# 2. Update the device
+ssh rover@<device> 'git -C ~/roverhub/roverhub-edge pull && \
     git -C ~/roverhub/roverhub-edge submodule update --init --recursive'
-scp -O -r shared rover@10.0.12.116:~/roverhub/shared   # 3. shared/ has no remote
-# 4. If the SDK pin changed, reinstall its artifacts -- see §3.3 and guide 03 §1
+
+# 3. Update shared/ -- which command depends on how the device was provisioned:
+#    cloned (guide 08 section 8):
+ssh rover@<device> 'git -C ~/roverhub pull'
+#    scp'd (the Jetson, provisioned before the root repo had a remote):
+scp -O -r shared rover@10.0.12.116:~/roverhub/shared
+
+# 4. If the SDK pin changed, reinstall its artifacts -- see section 3.3 and guide 03 section 1
 # 5. Restart the bridge.
 ```
 

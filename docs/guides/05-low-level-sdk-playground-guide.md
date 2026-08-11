@@ -23,7 +23,7 @@ logic in isolation the way `sdk_playground` can.
 ## Launching it
 
 ```bash
-cd low_level_sdk_playground
+cd roverhub/roverhub-edge/low_level_sdk_playground
 source .venv/bin/activate
 python low_level_feature_tester.py --config config/dds_config.yaml
 # or, without a config file (domain 0 default):

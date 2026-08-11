@@ -1,0 +1,126 @@
+# Running Multiple Edge Devices Against One Robot
+
+Read this **before** starting a second `robot_bridge`. There is a duplicate-command hazard that is not obvious and is not guarded against in code.
+
+For deploying the second device itself, see [`08-raspberry-pi-deployment.md`](08-raspberry-pi-deployment.md) or [`06-jetson-deployment-testing-guide.md`](06-jetson-deployment-testing-guide.md).
+
+---
+
+## 1. ⚠️ The duplicate-command hazard
+
+**Do not run two `robot_bridge` instances with the same `SITE_ID` and `ROBOT_ID`.**
+
+Both would subscribe to the same MQTT command topic:
+
+```
+roverhub/{site_id}/{robot_id}/commands
+```
+
+MQTT is publish/subscribe, **not** a work queue. Every subscriber receives every message. So one operator clicking "walk forward" **once** results in both bridges independently validating it, sending it over gRPC, and publishing an ack. The robot receives the command twice, and the cloud sees two conflicting ack streams for a single `command_id`.
+
+This is verified in the code, not inferred:
+
+- `connection_manager.py:115-133` — `subscribe_commands()` subscribes to that topic at `qos=1`, with no shared-subscription (`$share/`) prefix and no ownership check. It also re-subscribes on every reconnect, so the behaviour is persistent rather than transient.
+- `main.py:66` — `await adapter.connect()` runs **unconditionally**. There is no telemetry-only or read-only mode: if the bridge starts, it holds a gRPC control connection and accepts commands.
+- Both would also publish telemetry, state and heartbeat to the same topics, so the cloud's registry takes last-write-wins from two competing sources.
+
+It also breaks the safety rule in `CLAUDE.md`: *"The edge bridge is the sole authority for SDK calls, state transitions, and safety interlocks."* Two authorities means no authority.
+
+---
+
+## 2. Safe configurations
+
+| Goal | How | Safe? |
+|---|---|---|
+| **Compare Pi vs Jetson DDS/telemetry behaviour** | Only **one** device runs `robot_bridge`. The other runs read-only vendored examples (`e1`/`e2`/`e4`/`e5`/`e6`) or `low_level_sdk_playground`'s subscribe-only menus. DDS is pub/sub — multiple *subscribers* are entirely fine and this is the intended way to compare. | ✅ Recommended |
+| **Verify a new device can run the full bridge** | Stop the other device's bridge first, then start this one. One bridge at a time. | ✅ |
+| **Both bridges up, same `ROBOT_ID`** | — | ❌ **Never.** §1. |
+| **Both bridges up, distinct `ROBOT_ID`** | Avoids the MQTT collision, but the cloud then shows two robots that are physically one, and both still hold gRPC control. Only ever issue commands to one. | ⚠️ Telemetry comparison only |
+
+For that last row, give each device a distinct identity:
+
+```bash
+# Jetson  -- robot_bridge/.env
+BRIDGE_ID=bridge-jetson-01
+ROBOT_ID=robot-dev-01
+
+# Raspberry Pi -- robot_bridge/.env
+BRIDGE_ID=bridge-pi-01
+ROBOT_ID=robot-dev-01-pi     # must differ, or the topics collide
+```
+
+`BRIDGE_ID` alone is **not** sufficient. The command topic is keyed on `SITE_ID`/`ROBOT_ID`, not `BRIDGE_ID` — so two bridges with different `BRIDGE_ID`s but the same `ROBOT_ID` still both receive every command.
+
+---
+
+## 3. Network layout
+
+The robot has **one** Ethernet port, so two wired devices need an unmanaged switch:
+
+```
+Robot .2 ── switch ──┬── Jetson .10
+                     └── Pi .30
+```
+
+**IP allocation on `192.168.5.0/24`:**
+
+| Host | IP |
+|---|---|
+| Robot | `.2` (factory-fixed) |
+| Jetson | `.10` |
+| Windows dev PC (cabled direct) | `.20` |
+| Raspberry Pi | `.30` |
+
+**Use an unmanaged switch.** They flood multicast, which DDS's SPDP discovery (`239.255.0.1:7400`) requires. A *managed* switch with IGMP snooping enabled and no multicast router present can silently prune it, reproducing the "discovery visible, zero data" symptom documented in `docs/audit/2026-07-31-real-hardware-network-blocker-report.md`. If you must use one and DDS goes quiet, disable IGMP snooping on that VLAN first.
+
+Multiple DDS subscribers on one domain need no special configuration — that's what pub/sub is for.
+
+---
+
+## 4. Before issuing any command
+
+Confirm exactly one bridge is live:
+
+```bash
+ssh rover@10.0.12.116 "pgrep -af 'python main.py' || echo 'jetson: no bridge'"
+ssh rover@<pi-ip>     "pgrep -af 'python main.py' || echo 'pi: no bridge'"
+```
+
+Stop one if needed:
+
+```bash
+ssh rover@10.0.12.116 "pkill -f 'python main.py'"
+```
+
+**The signature of getting this wrong:** watch the ack topic and click once in the UI. Two acks for a single `command_id` means both bridges consumed it.
+
+```bash
+mosquitto_sub -h <broker-host> -t 'roverhub/+/+/ack' -v
+```
+
+---
+
+## 5. Keeping both devices in sync
+
+`check_edge_sync.sh` targets one device at a time. Run it per device:
+
+```bash
+                                      roverhub-edge/scripts/check_edge_sync.sh   # Jetson (defaults)
+EDGE_HOST=<pi-ip> EDGE_USER=rover     roverhub-edge/scripts/check_edge_sync.sh   # Pi
+```
+
+Note it compares **HEAD commits**, so a device only reports in-sync while it's on the same branch as your working copy. Deliberately deploying a feature branch to one device for testing will show as `DRIFT` — correct, but worth knowing so the warning doesn't become noise.
+
+`DRIFT` on **edge-side edits** is the one to always take seriously: it means tracked files were modified directly on that device, so those changes exist nowhere else and the next `git pull` may overwrite them.
+
+---
+
+## 6. If this becomes permanent
+
+The current model assumes one authoritative bridge per robot. Supporting genuinely redundant bridges would need real work, not configuration:
+
+- **Ownership/leasing** — one bridge holds a lease and only the holder acts on commands; the other stays hot-standby. Nothing like this exists today.
+- **Shared subscriptions** — MQTT 5's `$share/<group>/<topic>` delivers each message to only one subscriber in a group. Would need a broker supporting MQTT 5 shared subscriptions and a change to `subscribe_commands()`. This is the smallest real fix, but it makes command handling non-deterministic between devices, which is questionable for a safety-critical path.
+- **A read-only bridge mode** — a config flag that skips `subscribe_commands()` and the gRPC control connection entirely, leaving telemetry only. Probably the most useful near-term addition, and it'd make the "compare two devices" workflow safe by construction rather than by discipline.
+
+None are needed for testing two devices, which §2's one-bridge-at-a-time rule covers. Worth revisiting if redundancy becomes a real requirement.

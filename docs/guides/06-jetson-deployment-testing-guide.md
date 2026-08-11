@@ -190,27 +190,53 @@ ride is fine and expected (they're part of the same clone) — `kill_robot.py`
 and the DDS feature-tester live there and you'll want them on-device for
 troubleshooting/safety per the other guides.
 
-**`shared/`** (root-level `shared/schemas/`) has no git remote — transfer
-it from the dev machine instead. On Windows, use `scp` (not `rsync`, which
-isn't installed by default) with:
-- an **absolute** source path — a relative one hits a `realpath`
-  resolution bug in Windows' OpenSSH `scp.exe`
-- the **`-O`** flag — forces the legacy SCP protocol; without it, the
-  same `scp.exe` can fail with `realpath ...: No such file` /
-  `path canonicalization failed` when the remote destination directory
-  doesn't exist yet
-- the remote parent directory **pre-created** over `ssh` first
+**`shared/`** (root-level `shared/schemas/`) — **clone it.** The root repo now
+has a remote (`github.com/dgholmes/roverhub`), so the `scp` transfer this guide
+originally described is obsolete:
 
-```powershell
-ssh rover@<jetson-ip> "mkdir -p ~/roverhub"
-scp -O -r "<absolute-path-to-root-repo>\shared" rover@<jetson-ip>:~/roverhub/shared
+```bash
+git clone https://github.com/dgholmes/roverhub.git ~/roverhub
+# then clone roverhub-edge INSIDE it, per the layout above:
+cd ~/roverhub && git clone https://github.com/dgholmes/roverhub-edge.git roverhub-edge
 ```
+
+The root repo gitignores `roverhub-edge/`, so nesting is safe, and the sibling
+relationship is what makes `pip install -e ../../shared` resolve (§7).
 
 Confirm it landed:
 
 ```bash
 ls ~/roverhub/shared/schemas/   # should show commands.py, telemetry.py, etc.
 ```
+
+<details>
+<summary>Legacy <code>scp</code> method — only if you can't reach GitHub from the device</summary>
+
+On Windows use `scp` (not `rsync`, which isn't installed by default) with an
+**absolute** source path (a relative one hits a `realpath` bug in Windows'
+OpenSSH `scp.exe`), the **`-O`** flag (forces the legacy SCP protocol; without
+it the same `scp.exe` can fail with `path canonicalization failed` when the
+remote directory doesn't exist yet), and the remote parent pre-created:
+
+```powershell
+ssh rover@<jetson-ip> "mkdir -p ~/roverhub"
+scp -O -r "<absolute-path-to-root-repo>\shared" rover@<jetson-ip>:~/roverhub/shared
+```
+
+A device provisioned this way has an unmanaged `shared/` that `git pull` won't
+update — which is precisely the drift `check_edge_sync.sh`'s schema-hash check
+exists to catch.
+</details>
+
+⚠️ **The Jetson was provisioned the old way** (its `~/roverhub/shared` is an
+`scp` copy, not a clone). Until it's re-provisioned, keep using `scp` to update
+it — or convert it once:
+```bash
+ssh rover@10.0.12.116 "mv ~/roverhub/shared ~/roverhub/shared.bak && cd ~ && \
+  git clone https://github.com/dgholmes/roverhub.git roverhub-root && \
+  mv roverhub-root/shared ~/roverhub/shared"
+```
+Simpler and cleaner: re-clone the whole layout as above and re-create the venvs.
 
 ## 7. Install dependencies on the Jetson
 
