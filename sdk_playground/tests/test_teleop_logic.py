@@ -43,6 +43,30 @@ def test_compute_velocity_no_keys_is_zero():
     assert compute_velocity(frozenset(), "walk") == (0.0, 0.0, 0.0)
 
 
+def test_compute_velocity_yaw_coupling_adds_forward_creep():
+    # Turning without W/S injects a forward creep = coupling * max vx.
+    vx, vy, vz = compute_velocity(frozenset({"q"}), "walk", 0.3)
+    assert vx == pytest.approx(0.24)  # 0.3 * 0.8
+    assert vy == 0.0
+    assert vz == pytest.approx(0.8)
+
+
+def test_compute_velocity_yaw_coupling_zero_is_pure_in_place_yaw():
+    assert compute_velocity(frozenset({"q"}), "walk", 0.0) == (0.0, 0.0, 0.8)
+
+
+def test_compute_velocity_yaw_coupling_yields_to_explicit_forward():
+    # An explicit W overrides the coupling creep entirely.
+    vx, vy, vz = compute_velocity(frozenset({"q", "w"}), "walk", 0.3)
+    assert vx == pytest.approx(0.8)
+    assert vz == pytest.approx(0.8)
+
+
+def test_compute_velocity_yaw_coupling_not_applied_without_turn():
+    # No yaw key -> no creep regardless of coupling.
+    assert compute_velocity(frozenset({"a"}), "walk", 0.3) == (0.0, 0.8, 0.0)
+
+
 def test_compute_velocity_opposite_keys_cancel():
     assert compute_velocity(frozenset({"w", "s"}), "walk") == (0.0, 0.0, 0.0)
 
@@ -99,6 +123,38 @@ def test_teleop_controller_tick_walk_calls_velocity_sequence():
     vx, vy, vz = controller.tick_walk()
     assert vx == pytest.approx(0.8)
     assert client.get_current_state_name() in ("walk", "flying_trot")
+
+
+def test_teleop_controller_tick_walk_issues_no_speed_ratio_rpcs():
+    """A walk tick must be exactly one ExecuteSequence and nothing else.
+
+    Passing speed_ratio= to velocity_sequence makes the SDK call SetSpeedRatio
+    immediately before execute() and again in a finally immediately after
+    (vendor robot_client.py velocity_sequence) — two synchronous round trips per
+    tick, one of which lands squarely in the gap between motion segments, all to
+    set the ratio to the value it already had. The ratio is set once on mode
+    entry and by adjust_speed() instead.
+    """
+
+    class SpyClient(SimulatedRobotClient):
+        def __init__(self):
+            super().__init__(verbose=False)
+            self.speed_ratio_calls = 0
+
+        def set_speed_ratio(self, ratio):
+            self.speed_ratio_calls += 1
+            return super().set_speed_ratio(ratio)
+
+    client = SpyClient()
+    controller = TeleopController(client, tick_seconds=0.1)
+    controller.enter_walk_mode()
+    baseline = client.speed_ratio_calls
+
+    controller.key_state.press("w")
+    controller.tick_walk()
+    controller.tick_walk()
+
+    assert client.speed_ratio_calls == baseline
 
 
 def test_teleop_controller_cycle_gait_quad():

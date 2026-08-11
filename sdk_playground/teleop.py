@@ -2,7 +2,8 @@
 
 Keyboard (WALK mode, default):
   W/A/S/D   - vx/vy velocity
-  Q/E       - yaw rate (turn left/right)
+  Q/E       - yaw rate (turn left/right); adds a small forward creep so turns
+              walk out as natural arcs (tune/disable via --yaw-coupling)
   G         - cycle gait
   [ / ]     - speed ratio -10 / +10
   O         - toggle obstacle avoidance
@@ -19,6 +20,10 @@ Mouse (POSTURE mode, entered via Tab):
 Usage:
     python teleop.py --simulate
     python teleop.py --address 192.168.1.6:50051
+    python teleop.py --simulate --tick-seconds 0.4  # slower re-issue, more
+                                                     # time per tick for the
+                                                     # gait controller to
+                                                     # reach commanded velocity
 """
 from __future__ import annotations
 
@@ -42,17 +47,28 @@ MOUSE_SENSITIVITY_YAW = 0.15    # degrees per pixel of accumulated dx
 MOUSE_SENSITIVITY_PITCH = 0.15  # degrees per pixel of accumulated dy
 MOUSE_DEADZONE_PX = 3
 
+# Fraction of max forward velocity to inject when turning without an explicit
+# forward/back key. Pure in-place yaw tends to twist the body without stepping
+# on this robot (docs/03-sdk-integration.md §10.6); a little forward creep
+# turns it into a natural walking arc. Set to 0.0 for pure in-place yaw.
+DEFAULT_YAW_FORWARD_COUPLING = 0.3
+
 
 def _clamp(value, lo, hi):
     return max(lo, min(hi, value))
 
 
-def compute_velocity(keys: frozenset, gait: str) -> tuple:
+def compute_velocity(keys: frozenset, gait: str, yaw_forward_coupling: float = 0.0) -> tuple:
     """Pure function: currently-held movement keys -> (vx, vy, vz).
 
     vy > 0 is left, vy < 0 is right (matches the SDK's own velocity_sequence
     example comments). vz > 0 is left/CCW turn, vz < 0 is right/CW turn
     (matches rotate_walk's angle-sign convention).
+
+    yaw_forward_coupling: fraction of max forward velocity injected when
+    turning (vz != 0) without an explicit forward/back key, so a pure
+    in-place twist becomes a natural walking arc. An explicit W/S always
+    wins. 0.0 disables (pure in-place yaw).
     """
     limits = GAIT_VELOCITY_LIMITS[gait]
     vx = 0.0
@@ -70,6 +86,8 @@ def compute_velocity(keys: frozenset, gait: str) -> tuple:
         vz += limits["vz"][1]
     if "e" in keys:
         vz += limits["vz"][0]
+    if yaw_forward_coupling and vz != 0.0 and vx == 0.0:
+        vx = limits["vx"][1] * yaw_forward_coupling
     vx = _clamp(vx, *limits["vx"])
     vy = _clamp(vy, *limits["vy"])
     vz = _clamp(vz, *limits["vz"])
@@ -100,23 +118,32 @@ class KeyState:
 
 class MouseBalanceAccumulator:
     """Accumulates raw mouse deltas and converts them into throttled balance
-    gesture magnitudes (degrees) on each flush() call."""
+    gesture magnitudes (degrees) on each flush() call.
+
+    Thread-safe: add_delta() is called from the pynput mouse-listener thread,
+    flush() from the posture worker thread (see teleop.run()'s posture_loop)
+    — these run concurrently once gesture execution is decoupled from input
+    capture.
+    """
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._dx = 0.0
         self._dy = 0.0
 
     def add_delta(self, dx: float, dy: float) -> None:
-        self._dx += dx
-        self._dy += dy
+        with self._lock:
+            self._dx += dx
+            self._dy += dy
 
     def flush(self):
         """Return (yaw_deg, pitch_deg) for motion accumulated since the last
         flush, or None if it's within the deadzone. Always resets the
         accumulator, even when returning None."""
-        dx, dy = self._dx, self._dy
-        self._dx = 0.0
-        self._dy = 0.0
+        with self._lock:
+            dx, dy = self._dx, self._dy
+            self._dx = 0.0
+            self._dy = 0.0
         if abs(dx) < MOUSE_DEADZONE_PX and abs(dy) < MOUSE_DEADZONE_PX:
             return None
         yaw_deg = dx * MOUSE_SENSITIVITY_YAW
@@ -134,14 +161,22 @@ class TeleopController:
     GAITS_QUAD = ["walk", "flying_trot"]
     GAITS_WHEEL = ["wheel_loco"]
 
-    def __init__(self, client, tick_seconds: float = 0.25):
+    def __init__(
+        self,
+        client,
+        tick_seconds: float = 0.25,
+        yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
+    ):
         self.client = client
         self.tick_seconds = tick_seconds
+        self.yaw_forward_coupling = yaw_forward_coupling
         self.mode = "WALK"
         self.gaits = self.GAITS_WHEEL if client.is_quad_wheel() else self.GAITS_QUAD
         self.gait_index = 0
         self.key_state = KeyState()
         self.mouse_acc = MouseBalanceAccumulator()
+        self._scroll_lock = threading.Lock()
+        self._scroll_delta_m = 0.0
 
     @property
     def gait(self) -> str:
@@ -168,6 +203,9 @@ class TeleopController:
             if not self.client.is_quad_wheel():
                 self.client.balance_stand(show_progress=False)
             self.client.set_target_state(self.gait, show_progress=False)
+        # Speed ratio is robot-side persistent state. Set it here and in
+        # adjust_speed() only — never per tick (see tick_walk).
+        self.client.set_speed_ratio(self.client.get_speed_ratio())
 
     def enter_posture_mode(self) -> None:
         if self.client.is_quad_wheel():
@@ -194,9 +232,16 @@ class TeleopController:
         """Compute velocity from currently-held keys and issue one tick's
         velocity_sequence call. Returns the (vx, vy, vz) issued."""
         keys = self.key_state.snapshot()
-        vx, vy, vz = compute_velocity(keys, self.gait)
+        vx, vy, vz = compute_velocity(keys, self.gait, self.yaw_forward_coupling)
         self.client.velocity_sequence(
             [(vx, vy, vz, self.tick_seconds)],
+            # speed_ratio=None deliberately. Passing a value makes the SDK call
+            # SetSpeedRatio just before execute() and again in a finally just
+            # after (vendor robot_client.py velocity_sequence) — two extra
+            # synchronous round trips per tick, the second landing exactly in
+            # the gap between motion segments, only ever to re-set the ratio to
+            # the value it already held. enter_walk_mode()/adjust_speed() own it.
+            speed_ratio=None,
             gait=self.gait,
             stand_down_after=False,
             show_progress=False,
@@ -220,17 +265,39 @@ class TeleopController:
     def adjust_height(self, delta_m: float):
         return self.client.balance_height(delta_m, duration=0.5, mode="dynamic", show_progress=False)
 
+    def add_scroll(self, dy: float) -> None:
+        """Accumulate a raw scroll delta (called from the mouse-listener
+        thread — cheap, never blocks)."""
+        with self._scroll_lock:
+            self._scroll_delta_m += dy * -0.01
+
+    def tick_scroll(self):
+        """Drain accumulated scroll delta and issue one balance_height call
+        (called from the posture worker thread). Returns the balance_height
+        result, or None if nothing accumulated since the last tick."""
+        with self._scroll_lock:
+            delta_m, self._scroll_delta_m = self._scroll_delta_m, 0.0
+        if delta_m == 0.0:
+            return None
+        return self.adjust_height(delta_m)
+
 
 # ---------------------------------------------------------------------------
 # Interactive wiring (manually verified, not unit tested)
 # ---------------------------------------------------------------------------
 
 
-def run(config: ConnectionConfig) -> None:
+def run(
+    config: ConnectionConfig,
+    tick_seconds: float = 0.25,
+    yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
+) -> None:
     from pynput import keyboard, mouse
 
     client = connect(config)
-    controller = TeleopController(client)
+    controller = TeleopController(
+        client, tick_seconds=tick_seconds, yaw_forward_coupling=yaw_forward_coupling
+    )
     controller.enter_walk_mode()
 
     stop_event = threading.Event()
@@ -265,6 +332,10 @@ def run(config: ConnectionConfig) -> None:
             controller.key_state.release(char)
 
     def on_move(x, y):
+        # Only accumulate here — never call into blocking SDK gesture calls
+        # on the pynput listener thread, or every balance_yaw/pitch call
+        # (min 0.5s each) freezes further mouse-event delivery. Execution
+        # happens on posture_loop's own thread instead.
         if controller.mode != "POSTURE":
             last_mouse["x"], last_mouse["y"] = x, y
             return
@@ -274,28 +345,44 @@ def run(config: ConnectionConfig) -> None:
         dx = x - last_mouse["x"]
         dy = y - last_mouse["y"]
         last_mouse["x"], last_mouse["y"] = x, y
-        try:
-            controller.tick_posture(dx=dx, dy=dy)
-        except (grpc.RpcError, ValueError) as exc:
-            print(f"\n[posture error] {exc}")
+        controller.mouse_acc.add_delta(dx, dy)
 
     def on_scroll(x, y, dx, dy):
         if controller.mode == "POSTURE":
-            try:
-                controller.adjust_height(dy * -0.01)
-            except (grpc.RpcError, ValueError) as exc:
-                print(f"\n[height error] {exc}")
+            controller.add_scroll(dy)
 
     def control_loop():
         while not stop_event.is_set():
             if controller.mode == "WALK":
                 try:
                     controller.tick_walk()
+                    # tick_walk() -> velocity_sequence() -> the SDK's execute()
+                    # is a blocking streaming RPC that doesn't return until the
+                    # server reports the requested tick_seconds motion as
+                    # complete. Sleeping tick_seconds *again* here would leave
+                    # the robot with no active velocity command for half of
+                    # every cycle -- re-issue immediately instead.
+                    continue
                 except grpc.RpcError as exc:
                     print(f"\n[connection error] {exc}")
                 except ValueError as exc:
                     print(f"\n[invalid command] {exc}")
             time.sleep(controller.tick_seconds)
+
+    def posture_loop():
+        """Drains accumulated mouse/scroll deltas and issues the resulting
+        balance_yaw/pitch/height calls. Runs on its own thread so the ~0.5s+
+        blocking time of each gesture never stalls mouse-event capture."""
+        while not stop_event.is_set():
+            if controller.mode == "POSTURE":
+                try:
+                    controller.tick_posture()
+                    controller.tick_scroll()
+                except grpc.RpcError as exc:
+                    print(f"\n[connection error] {exc}")
+                except ValueError as exc:
+                    print(f"\n[invalid command] {exc}")
+            time.sleep(0.05)
 
     def status_loop():
         while not stop_event.is_set():
@@ -315,6 +402,7 @@ def run(config: ConnectionConfig) -> None:
     kb_listener.start()
     mouse_listener.start()
     threading.Thread(target=control_loop, daemon=True).start()
+    threading.Thread(target=posture_loop, daemon=True).start()
     threading.Thread(target=status_loop, daemon=True).start()
 
     try:
@@ -334,11 +422,36 @@ def run(config: ConnectionConfig) -> None:
 
 def main() -> None:
     parser = build_arg_parser("RoverHub SDK Playground - real-time keyboard/mouse teleop")
+    parser.add_argument(
+        "--tick-seconds",
+        type=float,
+        default=0.25,
+        help=(
+            "WALK-mode velocity re-issue interval in seconds (default: 0.25). "
+            "Each tick is a bounded velocity_sequence call re-issued for as long "
+            "as a key is held, so a shorter tick feels snappier but gives the "
+            "gait controller less time to reach commanded velocity before being "
+            "cut off and restarted; a longer tick (e.g. 0.4-0.5) trades a bit of "
+            "responsiveness for smoother/faster-ramping motion, especially yaw."
+        ),
+    )
+    parser.add_argument(
+        "--yaw-coupling",
+        type=float,
+        default=DEFAULT_YAW_FORWARD_COUPLING,
+        help=(
+            "Fraction of max forward velocity injected when turning (Q/E) without "
+            f"an explicit forward/back key (default: {DEFAULT_YAW_FORWARD_COUPLING}). "
+            "Pure in-place yaw tends to twist the body without stepping on this robot; "
+            "a little forward creep makes turns walk out as natural arcs. Use 0 for "
+            "pure in-place yaw."
+        ),
+    )
     args = parser.parse_args()
     config = ConnectionConfig(
         address=args.address, simulate=args.simulate, sim_robot_type=args.sim_robot_type
     )
-    run(config)
+    run(config, tick_seconds=args.tick_seconds, yaw_forward_coupling=args.yaw_coupling)
 
 
 if __name__ == "__main__":
