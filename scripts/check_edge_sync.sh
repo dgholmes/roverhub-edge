@@ -31,6 +31,8 @@ EDGE_USER="${EDGE_USER:-rover}"
 EDGE_HOST="${EDGE_HOST:-10.0.12.116}"
 EDGE_PATH="${EDGE_PATH:-~/roverhub/roverhub-edge}"
 EDGE_SHARED_PATH="${EDGE_SHARED_PATH:-~/roverhub/shared}"
+# The device venv whose interpreter is asked where shared.schemas resolves.
+EDGE_VENV_PY="${EDGE_VENV_PY:-$EDGE_PATH/robot_bridge/.venv/bin/python}"
 
 # Resolve local paths relative to this script, so it works from any cwd.
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -124,21 +126,46 @@ fi
 # identical Windows checkout and Linux edge device. Normalising that inside a
 # shell pipeline nested through `ssh` + `eval` was brittle enough that the Python
 # helper is the simpler answer. See that file's docstring.
+# Ask the interpreter where shared.schemas actually resolves, rather than assuming
+# a path. That is the only approach that works across all the ways it can be
+# installed, and they are all in play:
+#   editable from a sibling clone -> /home/rover/roverhub/shared/schemas
+#   pip install from a git URL    -> .../site-packages/shared/schemas
+#   scp'd copy (older devices)    -> /home/rover/roverhub/shared/schemas
+# Hardcoding the path silently reported "missing" for the pip case and would
+# break again on any future layout change. Falls back to SHARED_PATH if the
+# import fails (e.g. the venv isn't set up yet).
+_locate='import shared.schemas, os; print(os.path.dirname(shared.schemas.__file__))'
+
 if [ -z "$PY_LOCAL" ]; then
     echo "  SKIP     shared/schemas/          (no working local python found)"
-elif [ -n "${SHARED_PATH:-}" ] && [ -d "$SHARED_PATH/schemas" ]; then
-    local_shared="$("$PY_LOCAL" "$_script_dir/schema_hash.py" "$SHARED_PATH/schemas" 2>/dev/null || echo 'error')"
-    # Ship the hasher to the edge each run so the two sides can never disagree
-    # about which version of the algorithm they used.
-    if scp -q -O -o BatchMode=yes "$_script_dir/schema_hash.py" \
-            "${EDGE_USER}@${EDGE_HOST}:/tmp/rh_schema_hash.py" 2>/dev/null; then
-        remote_shared="$(_ssh "python3 /tmp/rh_schema_hash.py $EDGE_SHARED_PATH/schemas" 2>/dev/null || echo 'error')"
-    else
-        remote_shared="scp-failed"
-    fi
-    _report "shared/schemas/ hash" "$local_shared" "$remote_shared"
 else
-    echo "  SKIP     shared/schemas/          (not found locally at $SHARED_PATH)"
+    local_dir="$("$PY_LOCAL" -c "$_locate" 2>/dev/null || echo '')"
+    [ -z "$local_dir" ] && [ -n "${SHARED_PATH:-}" ] && local_dir="$SHARED_PATH/schemas"
+
+    remote_dir="$(_ssh "$EDGE_VENV_PY -c '$_locate'" 2>/dev/null || echo '')"
+    [ -z "$remote_dir" ] && remote_dir="$EDGE_SHARED_PATH/schemas"
+
+    if [ -z "$local_dir" ] || [ ! -d "$local_dir" ]; then
+        echo "  SKIP     shared/schemas/          (cannot locate locally; is shared/ installed?)"
+    else
+        local_shared="$("$PY_LOCAL" "$_script_dir/schema_hash.py" "$local_dir" 2>/dev/null || echo 'error')"
+        # Ship the hasher to the edge each run so the two sides can never disagree
+        # about which version of the algorithm they used.
+        if scp -q -O -o BatchMode=yes "$_script_dir/schema_hash.py" \
+                "${EDGE_USER}@${EDGE_HOST}:/tmp/rh_schema_hash.py" 2>/dev/null; then
+            remote_shared="$(_ssh "python3 /tmp/rh_schema_hash.py '$remote_dir'" 2>/dev/null || echo 'error')"
+        else
+            remote_shared="scp-failed"
+        fi
+        _report "shared/schemas/ hash" "$local_shared" "$remote_shared"
+        # Surface the resolved locations when they differ in kind, since
+        # "editable here, pip-installed there" is worth knowing even when the
+        # contents match.
+        case "$local_dir$remote_dir" in
+            *site-packages*) printf '             local:  %s\n             edge:   %s\n' "$local_dir" "$remote_dir" ;;
+        esac
+    fi
 fi
 
 echo

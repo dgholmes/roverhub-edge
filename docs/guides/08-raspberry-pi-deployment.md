@@ -304,25 +304,52 @@ Keep WiFi connected too — it carries the cloud/MQTT uplink and your SSH access
 
 ## 8. Get the code
 
-Two clones, mirroring the dev-machine layout. `shared/` comes from the root repo — **no `scp` needed**, unlike older revisions of the Jetson guide which predate that repo having a remote:
+Two clones. `shared/` is its own repo as of 2026-08-11
+(`github.com/dgholmes/roverhub-shared`), so you get **only** the wire-contract
+package — not the PRD, architecture docs and images that came with cloning the
+root repo, and no `scp` as in older revisions of the Jetson guide:
 
 ```bash
-# Root repo -- provides shared/ (the wire contract) and docs/
-git clone https://github.com/dgholmes/roverhub.git ~/roverhub
-
-# Edge repo, nested inside (the root repo gitignores this path, so it won't conflict)
-cd ~/roverhub
-git clone https://github.com/dgholmes/roverhub-edge.git roverhub-edge
+# Edge repo -- the bridge itself. Public, so no credentials needed.
+git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub-edge
 
 # The vendored Dobot SDK is a submodule -- without this you get an empty directory
-cd roverhub-edge
+cd ~/roverhub-edge
 git submodule update --init --recursive
 ls vendor/dobot_quad_sdk/dist/    # must list .whl and .deb files
+
+# The wire-contract schemas, as a sibling so the relative editable install resolves
+git clone https://github.com/dgholmes/roverhub-shared.git ~/shared
 ```
 
-The nesting is required, not cosmetic: `robot_bridge`'s `pip install -e ../../shared` resolves `robot_bridge/` → `roverhub-edge/` → `~/roverhub/` → `shared/`.
+That gives `~/roverhub-edge` and `~/shared` as siblings, which is what makes
+`pip install -e ../../shared` resolve from `robot_bridge/` in §10.
 
-Updating later is `git pull` in both — and `shared/` being git-managed means [`check_edge_sync.sh`](../../scripts/check_edge_sync.sh) can verify it properly.
+⚠️ **`roverhub-shared` is private.** The clone will prompt for credentials, and a
+plain GitHub password is **rejected** — you need a **Personal Access Token** (or an
+SSH key, using `git@github.com:dgholmes/roverhub-shared.git`). A password produces
+a confusing `403 Write access to repository not granted` even though you're only
+reading. `roverhub-edge` is public and needs nothing.
+
+<details>
+<summary>Alternative: install the schemas without any clone</summary>
+
+If you'd rather not have a `shared/` checkout on the device at all, pip can build
+it straight from the repo — nothing is left on disk, and it's pinnable:
+
+```bash
+pip install "roverhub-shared @ git+https://github.com/dgholmes/roverhub-shared.git@<tag-or-sha>"
+```
+
+Trade-off: not editable, so updating means re-running the install rather than a
+`git pull`. On a deployed device that's arguably preferable — editing schemas
+on-device is exactly the drift `check_edge_sync.sh` flags as most serious. Still
+needs credentials, since the repo is private.
+</details>
+
+Updating later is `git pull` in each. `check_edge_sync.sh` asks the venv's
+interpreter where `shared.schemas` actually resolves, so it verifies correctly
+whichever of these methods you used.
 
 ---
 
@@ -348,7 +375,7 @@ ssh rover@10.0.12.116 "pkill -f 'python main.py'"
 ## 10. Python environment and dependencies
 
 ```bash
-cd ~/roverhub/roverhub-edge/robot_bridge
+cd ~/roverhub-edge/robot_bridge
 python3 -m venv .venv
 source .venv/bin/activate
 
@@ -371,10 +398,10 @@ python3 -c "from shared.schemas.version import SCHEMA_VERSION; print('schemas ok
 
 Testing the two SDK layers separately means a failure in one can't be mistaken for the other.
 
-Create `~/roverhub/roverhub-edge/robot_bridge/.env`:
+Create `~/roverhub-edge/robot_bridge/.env`:
 
 ```bash
-cat > ~/roverhub/roverhub-edge/robot_bridge/.env <<'EOF'
+cat > ~/roverhub-edge/robot_bridge/.env <<'EOF'
 ROBOT_IP=192.168.5.2:50051
 CLOUD_MQTT_URL=mqtt://<your-broker-host>:1883
 BRIDGE_ID=bridge-pi-01
@@ -396,7 +423,7 @@ EOF
 **Raw SDK check first** (fewest moving parts — isolates "robot reachable" from "bridge works"):
 
 ```bash
-cd ~/roverhub/roverhub-edge/robot_bridge && source .venv/bin/activate
+cd ~/roverhub-edge/robot_bridge && source .venv/bin/activate
 python3 -c "from dobot_quad import RobotClient; print(RobotClient('192.168.5.2:50051').get_current_state_name())"
 ```
 
@@ -433,12 +460,12 @@ Only once Phase 1 is clean. Ctrl+C the bridge first.
 **Install the DDS middleware and Python bindings:**
 
 ```bash
-cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist
+cd ~/roverhub-edge/vendor/dobot_quad_sdk/dist
 sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
 export CYCLONEDDS_HOME="/usr/local/"
 
-cd ~/roverhub/roverhub-edge/robot_bridge && source .venv/bin/activate
-pip install ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+cd ~/roverhub-edge/robot_bridge && source .venv/bin/activate
+pip install ~/roverhub-edge/vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
 python3 -c "import dds_middleware_python; print('dds bindings ok')"
 ```
 
@@ -449,7 +476,7 @@ If that `import` fails with a missing `.so`, you skipped §6's native libraries.
 **Generate the DDS config** — detects the NIC by route to the robot, so the Pi's interface name needs no special handling:
 
 ```bash
-source ~/roverhub/roverhub-edge/scripts/setup_dds_env.sh
+source ~/roverhub-edge/scripts/setup_dds_env.sh
 echo $CYCLONEDDS_URI      # must print a path, not empty
 ```
 
@@ -461,7 +488,7 @@ Two things about this that cause most DDS silence:
 **Prove DDS reception with a vendored example before touching the bridge** — read-only, zero risk:
 
 ```bash
-cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python
+cd ~/roverhub-edge/vendor/dobot_quad_sdk/low_level/python
 python3 e4_imu_state_sub.py
 ```
 
@@ -483,7 +510,7 @@ Ctrl+C may end with `EntityDelegate::prevent_callbacks(): Assertion 'false' fail
 **Then enable it in the bridge:**
 
 ```bash
-cd ~/roverhub/roverhub-edge/robot_bridge
+cd ~/roverhub-edge/robot_bridge
 sed -i 's|^LOW_LEVEL_DDS_ENABLED=.*|LOW_LEVEL_DDS_ENABLED=true|' .env
 python main.py
 ```
@@ -503,20 +530,27 @@ Video note: the MJPEG relay works fine on a Pi — it relays frames the robot al
 
 ## 13. Verify from your dev machine
 
+The script's defaults assume the Jetson's older nested layout (`~/roverhub/roverhub-edge`), so override the paths for this device's flatter one:
+
 ```bash
-EDGE_HOST=<pi-ip> EDGE_USER=rover roverhub-edge/scripts/check_edge_sync.sh
+EDGE_HOST=<pi-ip> EDGE_USER=rover \
+EDGE_PATH=~/roverhub-edge \
+EDGE_SHARED_PATH=~/shared \
+  roverhub-edge/scripts/check_edge_sync.sh
 ```
 
 Expect `In sync.` A `WARN` about local uncommitted files is normal; `DRIFT` on **edge-side edits** is the one to take seriously — it means files were changed directly on the Pi and exist nowhere else.
 
+`EDGE_SHARED_PATH` is only a fallback: the script asks the device venv's interpreter where `shared.schemas` actually resolves, so it works whether you cloned the schemas, installed them from the git URL, or (on the Jetson) have an `scp`'d copy.
+
 Also confirm the SDK pin matches upstream:
 ```bash
-ssh rover@<pi-ip> "~/roverhub/roverhub-edge/scripts/check_sdk_update.sh"
+ssh rover@<pi-ip> "~/roverhub-edge/scripts/check_sdk_update.sh"
 ```
 
 **If something needs a hard stop:** `kill_robot.py` terminates the robot's controller (not a recoverable E-stop — the controller needs restarting afterward):
 ```bash
-cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/high_level/python
+cd ~/roverhub-edge/vendor/dobot_quad_sdk/high_level/python
 python3 examples/kill_robot.py 192.168.5.2:50051
 ```
 
