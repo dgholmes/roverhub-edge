@@ -318,18 +318,40 @@ cd ~/roverhub-edge
 git submodule update --init --recursive
 ls vendor/dobot_quad_sdk/dist/    # must list .whl and .deb files
 
-# The wire-contract schemas, as a sibling so the relative editable install resolves
-git clone https://github.com/dgholmes/roverhub-shared.git ~/shared
+# The wire-contract schemas, as a sibling so the relative editable install resolves.
+# SSH URL, not HTTPS -- see the note below.
+git clone git@github.com:dgholmes/roverhub-shared.git ~/shared
 ```
 
 That gives `~/roverhub-edge` and `~/shared` as siblings, which is what makes
 `pip install -e ../../shared` resolve from `robot_bridge/` in §10.
 
-⚠️ **`roverhub-shared` is private.** The clone will prompt for credentials, and a
-plain GitHub password is **rejected** — you need a **Personal Access Token** (or an
-SSH key, using `git@github.com:dgholmes/roverhub-shared.git`). A password produces
-a confusing `403 Write access to repository not granted` even though you're only
-reading. `roverhub-edge` is public and needs nothing.
+⚠️ **`roverhub-shared` is private, so use the SSH URL — not HTTPS.** This catches
+people out because the two URL forms use entirely different authentication:
+
+| URL form | Authenticates with | Uses your SSH key? |
+|---|---|---|
+| `https://github.com/...` | username + **token** | ❌ never |
+| `git@github.com:...` | **SSH key** | ✅ |
+
+So an HTTPS clone prompts for credentials *even if you've added an SSH key*, and a
+plain GitHub password is rejected (removed for git in 2021) — surfacing as a
+misleading `403 Write access to repository not granted` when you're only reading.
+
+Set the key up on the **device** (a key on your dev machine is a different key):
+
+```bash
+ssh-keygen -t ed25519 -C "roverhub-pi"     # Enter through the prompts
+cat ~/.ssh/id_ed25519.pub                   # add this at GitHub
+ssh -T git@github.com                       # verify -- "Hi <user>! ...successfully
+                                            # authenticated" IS success
+```
+
+Add it either as an account key (**Settings → SSH and GPG keys**) or — better for a
+deployed device — as a **read-only deploy key** on `roverhub-shared` alone
+(repo → **Settings → Deploy keys**), which limits exposure if the SD card is lost.
+
+`roverhub-edge` is public, so its clone needs no credentials at all.
 
 <details>
 <summary>Alternative: install the schemas without any clone</summary>
@@ -338,13 +360,18 @@ If you'd rather not have a `shared/` checkout on the device at all, pip can buil
 it straight from the repo — nothing is left on disk, and it's pinnable:
 
 ```bash
-pip install "roverhub-shared @ git+https://github.com/dgholmes/roverhub-shared.git@<tag-or-sha>"
+# ssh:// form, so it uses the device's SSH key rather than prompting for a token
+pip install "roverhub-shared @ git+ssh://git@github.com/dgholmes/roverhub-shared.git@<tag-or-sha>"
 ```
+
+Note `git+ssh://git@github.com/` — with a **slash** after the host, not the colon
+used in a plain `git clone` URL. pip needs a real URL here, and `git+https://`
+would prompt for a token mid-install (which is what produces that confusing
+`403 ... did not run successfully` traceback from pip's internal `git clone`).
 
 Trade-off: not editable, so updating means re-running the install rather than a
 `git pull`. On a deployed device that's arguably preferable — editing schemas
-on-device is exactly the drift `check_edge_sync.sh` flags as most serious. Still
-needs credentials, since the repo is private.
+on-device is exactly the drift `check_edge_sync.sh` flags as most serious.
 </details>
 
 Updating later is `git pull` in each. `check_edge_sync.sh` asks the venv's
