@@ -311,44 +311,48 @@ root repo, and no `scp` as in older revisions of the Jetson guide:
 
 ```bash
 # Edge repo -- the bridge itself. Public, so no credentials needed.
-git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub-edge
+git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
 
 # The vendored Dobot SDK is a submodule -- without this you get an empty directory
-cd ~/roverhub-edge
+cd ~/roverhub/roverhub-edge
 git submodule update --init --recursive
 ls vendor/dobot_quad_sdk/dist/    # must list .whl and .deb files
 
 # The wire-contract schemas, as a sibling so the relative editable install resolves.
 # SSH URL, not HTTPS -- see the note below.
-git clone git@github.com:dgholmes/roverhub-shared.git ~/shared
+git clone git@github.com:dgholmes/roverhub-shared.git ~/roverhub/shared
 ```
 
-That gives `~/roverhub-edge` and `~/shared`.
+That gives `~/roverhub/` as the project folder holding both:
 
-**Where you put them barely matters.** §10 installs the schemas by absolute path
-(`pip install -e ~/shared`), so there is no relative-path relationship to preserve
-between the two clones — just note where the schemas landed and use that path. The
-rest of this guide writes `~/roverhub-edge`; substitute your own if it differs.
+```
+~/roverhub/
+├── shared/            <- wire-contract schemas (own repo)
+└── roverhub-edge/     <- the bridge (own repo, with the vendored SDK submodule)
+```
+
+**This is the standard layout across every environment** — the dev machine, the
+Jetson, and this Pi all use it. Keeping them identical means paths in these guides
+work everywhere, `check_edge_sync.sh` needs no overrides (its defaults assume
+exactly this), and there's one mental model rather than one per device.
+
+`~/roverhub/` itself is just a plain directory — not a checkout of anything. It used
+to be a clone of the root repo back when `shared/` lived inside it; that's no longer
+the case.
 
 <details id="nested-layout">
-<summary>⚠️ Already provisioned with the older nested layout? Read this.</summary>
+<summary>⚠️ Is your <code>~/roverhub</code> a clone of the root repo? Then read this.</summary>
 
-An earlier revision of this guide cloned the **root** repo first and nested the
-edge repo inside it, because `shared/` lived in that repo at the time:
+Before 2026-08-11, `shared/` lived inside the root `roverhub` repo, so an earlier
+revision of this guide had you **clone that repo** to obtain it — leaving
+`~/roverhub` as a git checkout rather than a plain directory.
 
-```
-~/roverhub/                 <- root repo clone (provided shared/)
-~/roverhub/shared/
-~/roverhub/roverhub-edge/
-```
+If that's your device, **`git pull` there will delete `shared/`.** The extraction
+commit removes those 23 files from that repo's tracking, so pulling it removes them
+from your working tree — and the breakage then surfaces as a failed schema install
+with no obvious connection to the pull.
 
-That layout works fine — §10 installs the schemas by absolute path, so the nesting
-is irrelevant. **But it has a live hazard.** `shared/` was extracted out of the root
-repo on 2026-08-11, and that commit removes those 23 files from its tracking. So the
-next `git pull` inside `~/roverhub` **deletes your `shared/` directory**, and the
-schema install breaks with no obvious connection to the pull.
-
-Fix it in that order — pull first so the stale copy is cleared, then clone the real
+Fix it in this order — pull first so the stale copy is cleared, then clone the real
 repo into its place:
 
 ```bash
@@ -357,20 +361,11 @@ git pull                                                        # removes the st
 git clone git@github.com:dgholmes/roverhub-shared.git shared     # replace it properly
 ```
 
-`shared/` is gitignored by the root repo now, so a nested clone there is exactly
-how the dev machine is arranged and future pulls leave it alone.
+`shared/` is gitignored by the root repo now, so a clone sitting there is exactly how
+the dev machine is arranged, and future pulls leave it alone.
 
-Then, on that layout, substitute `~/roverhub/roverhub-edge` wherever this guide
-says `~/roverhub-edge`, and pass matching overrides to the sync check (§13):
-
-```bash
-EDGE_PATH=~/roverhub/roverhub-edge EDGE_SHARED_PATH=~/roverhub/shared \
-  roverhub-edge/scripts/check_edge_sync.sh
-```
-
-Migrating to the flat layout instead is also fine — move the two directories and
-recreate the venv (its editable-install finder records absolute paths, so it will
-not survive the move).
+Check which you have with `ls -d ~/roverhub/.git` — no such file means it's already
+a plain directory and none of this applies.
 </details>
 
 ⚠️ **`roverhub-shared` is private, so use the SSH URL — not HTTPS.** This catches
@@ -449,30 +444,27 @@ ssh rover@10.0.12.116 "pkill -f 'python main.py'"
 ## 10. Python environment and dependencies
 
 ```bash
-cd ~/roverhub-edge/robot_bridge
+cd ~/roverhub/roverhub-edge/robot_bridge
 python3 -m venv .venv
 source .venv/bin/activate
 
 pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e ../vendor/dobot_quad_sdk/high_level/python   # gRPC client (dobot_quad)
-pip install -e ~/shared                                     # wire-contract schemas
+pip install -e ~/roverhub/shared                                     # wire-contract schemas
 ```
 
-**Note `~/shared` rather than a relative `../../shared`.** On a device an absolute
-path is deliberate: it works no matter where the edge repo sits, and it removes a
-whole class of error. A relative path silently depends on the layout, so a device
-provisioned from a mixed set of instructions (edge repo nested under `~/roverhub`,
-schemas cloned to `~/shared`) resolves `../../shared` to `~/roverhub/shared`, which
-doesn't exist — and pip reports it as
-`ERROR: ../../shared is not a valid editable requirement`, which reads like a
-malformed argument rather than a missing directory.
+**Note the absolute `~/roverhub/shared` rather than a relative `../../shared`.**
+Both resolve to the same place in the standard layout, but the absolute form states
+where the schemas are instead of depending on the two clones' relative positions. A
+device assembled from mixed instructions gets a path that doesn't exist, and pip
+reports that as `ERROR: ../../shared is not a valid editable requirement` — which
+reads like a malformed argument rather than a missing directory.
 
-Substitute the real path if you cloned the schemas elsewhere; anything pip can
-resolve to a directory containing `pyproject.toml` works. Don't relocate
-directories to make a relative path fit — a venv's editable-install finder records
-**absolute** paths, so moving `robot_bridge/` afterwards breaks it and forces a
-venv rebuild.
+If your schemas are elsewhere, substitute that path; anything pip can resolve to a
+directory containing `pyproject.toml` works. And don't relocate directories after
+installing — a venv's editable-install finder records **absolute** paths, so moving
+either directory afterwards silently breaks the import and needs a reinstall.
 
 Confirm both imports resolve before continuing:
 
@@ -487,10 +479,10 @@ python3 -c "from shared.schemas.version import SCHEMA_VERSION; print('schemas ok
 
 Testing the two SDK layers separately means a failure in one can't be mistaken for the other.
 
-Create `~/roverhub-edge/robot_bridge/.env`:
+Create `~/roverhub/roverhub-edge/robot_bridge/.env`:
 
 ```bash
-cat > ~/roverhub-edge/robot_bridge/.env <<'EOF'
+cat > ~/roverhub/roverhub-edge/robot_bridge/.env <<'EOF'
 ROBOT_IP=192.168.5.2:50051
 CLOUD_MQTT_URL=mqtt://<your-broker-host>:1883
 BRIDGE_ID=bridge-pi-01
@@ -512,7 +504,7 @@ EOF
 **Raw SDK check first** (fewest moving parts — isolates "robot reachable" from "bridge works"):
 
 ```bash
-cd ~/roverhub-edge/robot_bridge && source .venv/bin/activate
+cd ~/roverhub/roverhub-edge/robot_bridge && source .venv/bin/activate
 python3 -c "from dobot_quad import RobotClient; print(RobotClient('192.168.5.2:50051').get_current_state_name())"
 ```
 
@@ -549,12 +541,12 @@ Only once Phase 1 is clean. Ctrl+C the bridge first.
 **Install the DDS middleware and Python bindings:**
 
 ```bash
-cd ~/roverhub-edge/vendor/dobot_quad_sdk/dist
+cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist
 sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
 export CYCLONEDDS_HOME="/usr/local/"
 
-cd ~/roverhub-edge/robot_bridge && source .venv/bin/activate
-pip install ~/roverhub-edge/vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
+cd ~/roverhub/roverhub-edge/robot_bridge && source .venv/bin/activate
+pip install ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist/dds_middleware_python-*-linux_$(uname -m).whl
 python3 -c "import dds_middleware_python; print('dds bindings ok')"
 ```
 
@@ -565,7 +557,7 @@ If that `import` fails with a missing `.so`, you skipped §6's native libraries.
 **Generate the DDS config** — detects the NIC by route to the robot, so the Pi's interface name needs no special handling:
 
 ```bash
-source ~/roverhub-edge/scripts/setup_dds_env.sh
+source ~/roverhub/roverhub-edge/scripts/setup_dds_env.sh
 echo $CYCLONEDDS_URI      # must print a path, not empty
 ```
 
@@ -577,7 +569,7 @@ Two things about this that cause most DDS silence:
 **Prove DDS reception with a vendored example before touching the bridge** — read-only, zero risk:
 
 ```bash
-cd ~/roverhub-edge/vendor/dobot_quad_sdk/low_level/python
+cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python
 python3 e4_imu_state_sub.py
 ```
 
@@ -599,7 +591,7 @@ Ctrl+C may end with `EntityDelegate::prevent_callbacks(): Assertion 'false' fail
 **Then enable it in the bridge:**
 
 ```bash
-cd ~/roverhub-edge/robot_bridge
+cd ~/roverhub/roverhub-edge/robot_bridge
 sed -i 's|^LOW_LEVEL_DDS_ENABLED=.*|LOW_LEVEL_DDS_ENABLED=true|' .env
 python main.py
 ```
@@ -619,27 +611,25 @@ Video note: the MJPEG relay works fine on a Pi — it relays frames the robot al
 
 ## 13. Verify from your dev machine
 
-The script's defaults assume the Jetson's older nested layout (`~/roverhub/roverhub-edge`), so override the paths for this device's flatter one:
+Because this device uses the standard layout, only the host needs specifying — the
+script's path defaults already match:
 
 ```bash
-EDGE_HOST=<pi-ip> EDGE_USER=rover \
-EDGE_PATH=~/roverhub-edge \
-EDGE_SHARED_PATH=~/shared \
-  roverhub-edge/scripts/check_edge_sync.sh
+EDGE_HOST=<pi-ip> EDGE_USER=rover roverhub-edge/scripts/check_edge_sync.sh
 ```
 
 Expect `In sync.` A `WARN` about local uncommitted files is normal; `DRIFT` on **edge-side edits** is the one to take seriously — it means files were changed directly on the Pi and exist nowhere else.
 
-`EDGE_SHARED_PATH` is only a fallback: the script asks the device venv's interpreter where `shared.schemas` actually resolves, so it works whether you cloned the schemas, installed them from the git URL, or (on the Jetson) have an `scp`'d copy.
+If you did put things elsewhere, override `EDGE_PATH` and `EDGE_SHARED_PATH`. The latter is only a fallback though: the script asks the device venv's interpreter where `shared.schemas` actually resolves, so it verifies correctly whether the schemas were cloned, installed from the git URL, or (on the Jetson) `scp`'d.
 
 Also confirm the SDK pin matches upstream:
 ```bash
-ssh rover@<pi-ip> "~/roverhub-edge/scripts/check_sdk_update.sh"
+ssh rover@<pi-ip> "~/roverhub/roverhub-edge/scripts/check_sdk_update.sh"
 ```
 
 **If something needs a hard stop:** `kill_robot.py` terminates the robot's controller (not a recoverable E-stop — the controller needs restarting afterward):
 ```bash
-cd ~/roverhub-edge/vendor/dobot_quad_sdk/high_level/python
+cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/high_level/python
 python3 examples/kill_robot.py 192.168.5.2:50051
 ```
 

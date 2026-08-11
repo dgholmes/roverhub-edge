@@ -214,11 +214,18 @@ token while ignoring any SSH key you've registered; a plain GitHub password is
 rejected and surfaces as a misleading `403 Write access to repository not granted`.
 See `08-raspberry-pi-deployment.md` §8 for the key setup.
 
-**Where you put the two clones doesn't matter** — §7 installs the schemas by
-absolute path, so there's no relative relationship to preserve. This guide uses
-`~/roverhub/shared` + `~/roverhub/roverhub-edge`; guide 08 uses a flatter
-`~/shared` + `~/roverhub-edge`. Either is fine; just note where the schemas landed
-and use that path in §7.
+**Standard layout, used on every environment** — the dev machine, the Jetson, and
+the Raspberry Pi (`08-raspberry-pi-deployment.md` §8) all look like this:
+
+```
+~/roverhub/
+├── shared/            <- wire-contract schemas (own repo)
+└── roverhub-edge/     <- the bridge (own repo, vendored SDK submodule inside)
+```
+
+Keeping them identical means the paths in these guides work everywhere and
+`check_edge_sync.sh` needs no overrides — its defaults assume exactly this.
+`~/roverhub/` itself is just a plain directory, not a checkout of anything.
 
 ⚠️ **If this device's `~/roverhub` is a clone of the root repo** (a brief window of
 this guide told you to make one), `git pull` there will now **delete `shared/`** —
@@ -281,14 +288,14 @@ pip install -e ../vendor/dobot_quad_sdk/high_level/python   # gRPC client
 pip install -e ~/roverhub/shared                            # wire-contract schemas
 ```
 
-**Absolute path for the schemas, deliberately.** A relative `../../shared` silently
-depends on where the two clones sit, and a device provisioned across different
-revisions of these guides won't match — pip then reports
-`ERROR: ../../shared is not a valid editable requirement`, which reads like a bad
-argument rather than a missing directory. Substitute wherever your schemas actually
-are (`~/shared` if you followed guide 08's flatter layout). Don't move directories
-to make a relative path fit: a venv's editable-install finder records absolute
-paths, so relocating `robot_bridge/` afterwards breaks the venv.
+**Absolute path for the schemas, deliberately.** Both forms resolve identically in
+the standard layout, but the absolute one states where the schemas are rather than
+depending on the two clones' relative positions. A device assembled across different
+revisions of these guides gets a path that doesn't exist, and pip reports that as
+`ERROR: ../../shared is not a valid editable requirement` — which reads like a bad
+argument rather than a missing directory. Substitute if your schemas are elsewhere,
+and don't relocate directories after installing: a venv's editable-install finder
+records absolute paths, so moving either one silently breaks the import.
 
 Confirm Python version matches what the vendored DDS wheel needs (only
 relevant once you get to §9, but worth checking now):
