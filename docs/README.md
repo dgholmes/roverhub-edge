@@ -24,9 +24,6 @@ Helper scripts referenced above live in [`../scripts/`](../scripts/):
 `setup_dds_env.sh` (generate CycloneDDS config + env vars by route detection),
 `check_edge_sync.sh` (dev ↔ edge drift check), `check_sdk_update.sh` (upstream SDK
 version check), `schema_hash.py` (portable schema content hash, used by the sync check).
-- `references/` — background material, correspondence, and findings that
-  inform decisions but aren't a how-to.
-  - [`dobot-feature-request-teleop.md`](references/dobot-feature-request-teleop.md) — the feature request sent to the Dobot SDK team re: continuous velocity teleop, and the investigation behind it.
 - `knowledge/` — general concept explainers (Linux, networking, shell, etc.)
   captured while working through this repo's setup, for personal study
   rather than task instructions.

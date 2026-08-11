@@ -293,8 +293,9 @@ is a hard limit of the robot's SDK, not of our code.** This surfaced while
 testing `teleop.py` (WASD driving felt pulsed/laggy at every tick length) and
 was confirmed against the gRPC proto and the full DDS topic list. It directly
 constrains how RoverHub's **MANUAL** mode can work — record it as an input to
-the `robot_bridge`/`dobot_adapter.py` design. Full detail and the actual
-feature request sent to Dobot: [`../references/dobot-feature-request-teleop.md`](../references/dobot-feature-request-teleop.md).
+the `robot_bridge`/`dobot_adapter.py` design. The full analysis is in
+`docs/03-sdk-integration.md` §10.6; to measure the achievable strategies
+against each other, see `sdk_playground/velocity_continuity_experiment.py`.
 
 ### The two interfaces and the gap between them
 

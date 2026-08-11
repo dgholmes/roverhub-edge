@@ -10,8 +10,9 @@ motion RPC is
 
 — a unary request carrying a complete, self-terminating MotionSequence with
 baked-in durations, plus a *progress* stream back. There is no velocity setpoint
-that latches and no client-streaming input. See `docs/references/
-dobot-feature-request-teleop.md`.
+that latches and no client-streaming input. See `docs/03-sdk-integration.md`
+§10.6 (the vendor correspondence that originally documented this was removed
+from `docs/references/`; it remains in git history if needed).
 
 But that conclusion was reached by eyeballing `teleop.py`, which issues ONE
 single-step sequence per tick *and* wraps every tick in two redundant
