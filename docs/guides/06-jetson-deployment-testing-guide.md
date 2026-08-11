@@ -68,8 +68,19 @@ caught earlier:
 cd roverhub-edge/robot_bridge && pip install -r requirements.txt && pytest
 cd ../sdk_playground && pytest
 cd ../low_level_sdk_playground && pytest
-cd ../../shared && pytest   # if not already run elsewhere
 ```
+
+The schemas have their own repo and test suite — run it from wherever you cloned
+them, on the **dev machine** (it needs the vendored SDK as a sibling, or 4 of its
+tests skip):
+
+```bash
+cd <your>/shared && pytest    # expect 41 passed, not 37 passed / 4 skipped
+```
+
+Those 4 are the SDK-drift tripwire: they parse the vendored Dobot SDK's own
+`VALID_*` constants and fail if `robot_capabilities.py` has drifted. A run reporting
+skips isn't checking that.
 
 All of these run against fakes/simulated clients — no hardware or DDS
 middleware needed. A clean run here is the baseline; if something fails
@@ -167,11 +178,10 @@ After rebooting, `sudo nvpmodel -q` should report `MAXN_SUPER`.
 
 Use a single project folder on the Jetson, `~/roverhub/`, holding both
 `roverhub-edge/` and `shared/` as siblings — keeps the Jetson's home
-directory clean of project files, and matches the root repo's own layout.
-Only the *sibling* relationship is actually required (`robot_bridge/`'s
-`pip install -e ../../shared` in §7 needs it — `robot_bridge/` → `..` =
-`roverhub-edge/` → `..` = the project folder → `/shared`); the folder name
-itself is just a convention.
+directory clean of project files. Nothing depends on this arrangement — §7 installs
+the schemas by absolute path, so the folder names and nesting are purely
+convention. (An earlier revision required `shared/` to be exactly one level above
+the edge repo; that constraint is gone.)
 
 **`roverhub-edge/`** has a real git remote and no uncommitted local
 changes to `robot_bridge/`/`vendor/`, so clone it directly on the Jetson
@@ -204,10 +214,11 @@ token while ignoring any SSH key you've registered; a plain GitHub password is
 rejected and surfaces as a misleading `403 Write access to repository not granted`.
 See `08-raspberry-pi-deployment.md` §8 for the key setup.
 
-The only structural requirement is that `shared/` sits one level above the edge
-repo, so `pip install -e ../../shared` resolves from `robot_bridge/` (§7). This
-guide's layout (`~/roverhub/shared` + `~/roverhub/roverhub-edge`) satisfies that;
-guide 08 uses a flatter `~/shared` + `~/roverhub-edge` which satisfies it equally.
+**Where you put the two clones doesn't matter** — §7 installs the schemas by
+absolute path, so there's no relative relationship to preserve. This guide uses
+`~/roverhub/shared` + `~/roverhub/roverhub-edge`; guide 08 uses a flatter
+`~/shared` + `~/roverhub-edge`. Either is fine; just note where the schemas landed
+and use that path in §7.
 
 ⚠️ **If this device's `~/roverhub` is a clone of the root repo** (a brief window of
 this guide told you to make one), `git pull` there will now **delete `shared/`** —
@@ -267,8 +278,17 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e ../vendor/dobot_quad_sdk/high_level/python   # gRPC client
-pip install -e ../../shared                                 # shared/schemas/
+pip install -e ~/roverhub/shared                            # wire-contract schemas
 ```
+
+**Absolute path for the schemas, deliberately.** A relative `../../shared` silently
+depends on where the two clones sit, and a device provisioned across different
+revisions of these guides won't match — pip then reports
+`ERROR: ../../shared is not a valid editable requirement`, which reads like a bad
+argument rather than a missing directory. Substitute wherever your schemas actually
+are (`~/shared` if you followed guide 08's flatter layout). Don't move directories
+to make a relative path fit: a venv's editable-install finder records absolute
+paths, so relocating `robot_bridge/` afterwards breaks the venv.
 
 Confirm Python version matches what the vendored DDS wheel needs (only
 relevant once you get to §9, but worth checking now):
