@@ -326,6 +326,53 @@ git clone git@github.com:dgholmes/roverhub-shared.git ~/shared
 That gives `~/roverhub-edge` and `~/shared` as siblings, which is what makes
 `pip install -e ../../shared` resolve from `robot_bridge/` in §10.
 
+**The only requirement is that `shared/` sits one level above the edge repo** —
+`robot_bridge/` → `..` → `..` → `shared`. The flat layout above is the simplest way
+to get that, and every path in §10 onward assumes it.
+
+<details id="nested-layout">
+<summary>⚠️ Already provisioned with the older nested layout? Read this.</summary>
+
+An earlier revision of this guide cloned the **root** repo first and nested the
+edge repo inside it, because `shared/` lived in that repo at the time:
+
+```
+~/roverhub/                 <- root repo clone (provided shared/)
+~/roverhub/shared/
+~/roverhub/roverhub-edge/
+```
+
+That layout still satisfies the `../../shared` requirement, so it keeps working —
+**but it has a live hazard.** `shared/` was extracted out of the root repo on
+2026-08-11, and that commit removes those 23 files from its tracking. So the next
+`git pull` inside `~/roverhub` **deletes your `shared/` directory**, and
+`pip install -e ../../shared` breaks with no obvious connection to the pull.
+
+Fix it in that order — pull first so the stale copy is cleared, then clone the real
+repo into its place:
+
+```bash
+cd ~/roverhub
+git pull                                                        # removes the stale shared/
+git clone git@github.com:dgholmes/roverhub-shared.git shared     # replace it properly
+```
+
+`shared/` is gitignored by the root repo now, so a nested clone there is exactly
+how the dev machine is arranged and future pulls leave it alone.
+
+Then, on that layout, substitute `~/roverhub/roverhub-edge` wherever this guide
+says `~/roverhub-edge`, and pass matching overrides to the sync check (§13):
+
+```bash
+EDGE_PATH=~/roverhub/roverhub-edge EDGE_SHARED_PATH=~/roverhub/shared \
+  roverhub-edge/scripts/check_edge_sync.sh
+```
+
+Migrating to the flat layout instead is also fine — move the two directories and
+recreate the venv (its editable-install finder records absolute paths, so it will
+not survive the move).
+</details>
+
 ⚠️ **`roverhub-shared` is private, so use the SSH URL — not HTTPS.** This catches
 people out because the two URL forms use entirely different authentication:
 

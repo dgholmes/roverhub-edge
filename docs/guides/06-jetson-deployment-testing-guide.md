@@ -190,18 +190,35 @@ ride is fine and expected (they're part of the same clone) — `kill_robot.py`
 and the DDS feature-tester live there and you'll want them on-device for
 troubleshooting/safety per the other guides.
 
-**`shared/`** (root-level `shared/schemas/`) — **clone it.** The root repo now
-has a remote (`github.com/dgholmes/roverhub`), so the `scp` transfer this guide
-originally described is obsolete:
+**`shared/`** — **clone it from its own repo.** As of 2026-08-11 the schemas live
+in `github.com/dgholmes/roverhub-shared`, not inside the root repo, so you get only
+the wire-contract package. Both the original `scp` transfer *and* the
+clone-the-root-repo instruction that briefly replaced it are obsolete:
 
 ```bash
-git clone https://github.com/dgholmes/roverhub.git ~/roverhub
-# then clone roverhub-edge INSIDE it, per the layout above:
-cd ~/roverhub && git clone https://github.com/dgholmes/roverhub-edge.git roverhub-edge
+git clone git@github.com:dgholmes/roverhub-shared.git ~/roverhub/shared
 ```
 
-The root repo gitignores `roverhub-edge/`, so nesting is safe, and the sibling
-relationship is what makes `pip install -e ../../shared` resolve (§7).
+⚠️ **SSH URL, not HTTPS** — that repo is private, and an HTTPS clone prompts for a
+token while ignoring any SSH key you've registered; a plain GitHub password is
+rejected and surfaces as a misleading `403 Write access to repository not granted`.
+See `08-raspberry-pi-deployment.md` §8 for the key setup.
+
+The only structural requirement is that `shared/` sits one level above the edge
+repo, so `pip install -e ../../shared` resolves from `robot_bridge/` (§7). This
+guide's layout (`~/roverhub/shared` + `~/roverhub/roverhub-edge`) satisfies that;
+guide 08 uses a flatter `~/shared` + `~/roverhub-edge` which satisfies it equally.
+
+⚠️ **If this device's `~/roverhub` is a clone of the root repo** (a brief window of
+this guide told you to make one), `git pull` there will now **delete `shared/`** —
+the extraction commit removes those files from that repo's tracking. Pull first,
+then clone the real repo into its place:
+```bash
+cd ~/roverhub && git pull && git clone git@github.com:dgholmes/roverhub-shared.git shared
+```
+The Jetson as originally provisioned has `~/roverhub` as a plain directory with an
+`scp`'d `shared/`, so it isn't affected — but that copy is unmanaged and stale;
+replacing it with the clone above is worth doing.
 
 Confirm it landed:
 
@@ -228,15 +245,19 @@ update — which is precisely the drift `check_edge_sync.sh`'s schema-hash check
 exists to catch.
 </details>
 
-⚠️ **The Jetson was provisioned the old way** (its `~/roverhub/shared` is an
-`scp` copy, not a clone). Until it's re-provisioned, keep using `scp` to update
-it — or convert it once:
+⚠️ **The Jetson was provisioned the old way** — its `~/roverhub/shared` is an
+`scp`'d copy, not a clone, so `git pull` will never update it and it is currently
+stale (`check_edge_sync.sh` reports the drift). Convert it once and the problem
+goes away permanently:
 ```bash
-ssh rover@10.0.12.116 "mv ~/roverhub/shared ~/roverhub/shared.bak && cd ~ && \
-  git clone https://github.com/dgholmes/roverhub.git roverhub-root && \
-  mv roverhub-root/shared ~/roverhub/shared"
+ssh rover@10.0.12.116 "mv ~/roverhub/shared ~/roverhub/shared.bak && \
+  git clone git@github.com:dgholmes/roverhub-shared.git ~/roverhub/shared"
+# then restart the bridge; once verified, remove ~/roverhub/shared.bak
 ```
-Simpler and cleaner: re-clone the whole layout as above and re-create the venvs.
+The venv needs no changes — its editable install points at the *path*
+`~/roverhub/shared`, which the clone reoccupies. Requires an SSH key on the Jetson
+registered with GitHub (see `08-raspberry-pi-deployment.md` §8), since the repo is
+private.
 
 ## 7. Install dependencies on the Jetson
 
