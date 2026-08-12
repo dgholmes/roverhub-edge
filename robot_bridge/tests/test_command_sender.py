@@ -24,7 +24,7 @@ class _StubAdapter:
         self.dynamic_pose_calls = []
         self.static_pose_calls = []
         self.set_led_calls = []
-        self.speak_calls = []
+        self.speak_pcm_calls = []
 
     async def get_sdk_state(self):
         if self._raise_on_get_state:
@@ -77,8 +77,9 @@ class _StubAdapter:
     async def set_led(self, pattern):
         self.set_led_calls.append(pattern)
 
-    async def speak(self, file_path):
-        self.speak_calls.append(file_path)
+    async def speak_pcm(self, pcm):
+        self.speak_pcm_calls.append(pcm)
+        return 1
 
 
 def _command(command_type, params=None):
@@ -504,16 +505,65 @@ async def test_led_signal_command_calls_adapter(make_config):
 
 
 @pytest.mark.asyncio
-async def test_speak_command_calls_adapter(make_config):
+async def test_speak_fetches_the_clip_and_streams_its_pcm(make_config):
     acks = []
     adapter = _StubAdapter()
     safety = SafetyManager(make_config())
-    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+    fetched = []
+
+    def _fetch(clip_id):
+        fetched.append(clip_id)
+        return b"PCMDATA"
+
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        clip_fetcher=_fetch,
+    )
+
+    await sender.handle_command(_command("SPEAK", params={"clip_id": "robot-dev-02-x.pcm"}))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert fetched == ["robot-dev-02-x.pcm"]
+    assert adapter.speak_pcm_calls == [b"PCMDATA"]
+
+
+@pytest.mark.asyncio
+async def test_speak_rejects_a_bare_file_path(make_config):
+    """A file_path names a file on the cloud backend, which neither the bridge
+    nor the robot can read. Accepting it is what made uploaded clips report
+    success while playing nothing."""
+    acks = []
+    adapter = _StubAdapter()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        clip_fetcher=lambda _cid: b"unused",
+    )
 
     await sender.handle_command(_command("SPEAK", params={"file_path": "/tmp/clip.wav"}))
 
-    assert acks[-1].current_stage == "execution_completed"
-    assert adapter.speak_calls == ["/tmp/clip.wav"]
+    assert acks[-1].current_stage == "execution_failed"
+    assert adapter.speak_pcm_calls == []
+
+
+@pytest.mark.asyncio
+async def test_speak_fails_visibly_when_the_clip_cannot_be_fetched(make_config):
+    acks = []
+    adapter = _StubAdapter()
+    safety = SafetyManager(make_config())
+
+    def _boom(_clip_id):
+        raise RuntimeError("cloud unreachable")
+
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        clip_fetcher=_boom,
+    )
+
+    await sender.handle_command(_command("SPEAK", params={"clip_id": "robot-dev-02-x.pcm"}))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert adapter.speak_pcm_calls == []
 
 
 # --- wheel-variant command targets (2026-08-04) -------------------------

@@ -6,6 +6,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
+from audio_clips import fetch_clip_pcm
 from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
@@ -133,7 +134,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             ))
         connection.publish_heartbeat(payload)
 
-    sender = CommandSender(adapter, safety, on_ack=connection.publish_ack, battery_percent_provider=latest_battery.read)
+    sender = CommandSender(
+        adapter, safety, on_ack=connection.publish_ack,
+        battery_percent_provider=latest_battery.read,
+        clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id),
+    )
 
     # Bridge-side so it still fires when the operator closes the browser tab or
     # the cloud uplink drops -- exactly when an unattended energised robot

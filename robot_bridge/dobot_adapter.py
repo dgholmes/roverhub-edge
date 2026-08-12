@@ -15,6 +15,17 @@ RGB_TOPICS = {"front": "rt/camera/camera2/image_compressed", "back": "rt/camera/
 DEPTH_TOPICS = {"front": "rt/camera/camera2/image_depth", "back": "rt/camera/camera3/image_depth"}
 NUM_LOWER_MOTORS = 16
 
+# Streaming-mode voice audio, per the vendored low_level.md "Streaming Mode"
+# requirements and e7/e8's own constants: 24kHz, 16-bit, mono. 100ms chunks match
+# what e7_voice_pub.py streams from a microphone.
+VOICE_SAMPLE_RATE_HZ = 24_000
+VOICE_SAMPLE_WIDTH_BYTES = 2
+VOICE_CHUNK_MS = 100
+VOICE_CHUNK_BYTES = int(VOICE_SAMPLE_RATE_HZ * VOICE_CHUNK_MS / 1000) * VOICE_SAMPLE_WIDTH_BYTES
+# DDS entity discovery is a network handshake; publishing inside it loses the
+# message (low_level.md states this explicitly).
+VOICE_DISCOVERY_SETTLE_S = 1.5
+
 
 def real_client_factory(config: BridgeConfig):
     """Constructs a real dobot_quad.RobotClient. The only place in
@@ -297,16 +308,104 @@ class DobotAdapter:
         cmd.leds([led])
         middleware.publishLedsCmd(cmd)
 
-    async def speak(self, file_path: str) -> None:
+    async def _ensure_voice_writer(self, middleware) -> None:
+        """Creates the VoiceCmd writer once, then lets DDS discovery settle.
+
+        The settle wait is mandatory, not defensive: entity discovery is a
+        network handshake taking 100-1000ms, and the vendored low_level.md is
+        explicit that publishing inside that window loses the message. Without
+        it the first SPEAK after every bridge start was silently dropped -- a
+        second, independent cause of "the audio didn't play" on top of the
+        file-path problem described on speak_file below.
+
+        Only paid once per bridge lifetime, on the first voice command.
+        """
+        if self._voice_writer_created:
+            return
+        middleware.createVoiceCmdWriter("rt/voice/cmd", {
+            "reliability": "reliable", "history_kind": "keep_last",
+            "history_depth": 5, "durability": "volatile",
+        })
+        self._voice_writer_created = True
+        await asyncio.sleep(VOICE_DISCOVERY_SETTLE_S)
+
+    async def speak_pcm(self, pcm: bytes) -> int:
+        """Streams raw PCM to the robot's speaker. Returns chunks published.
+
+        `pcm` must be 24kHz/16-bit signed little-endian mono -- the format the
+        vendored docs require for streaming mode. Clips are decoded to it in the
+        browser, because neither edge device has ffmpeg and the browser already
+        has a decoder for everything it accepts.
+
+        Streaming mode rather than file mode because it carries the audio in the
+        message and so needs no file on the robot's disk, which we have no way to
+        put there (see speak_file). Confirmed audible on real hardware
+        2026-08-12.
+
+        Paced in real time with asyncio.sleep -- never time.sleep: this runs on
+        the event loop, and a 3-second clip would otherwise hold it for the whole
+        3 seconds, starving telemetry and every other command exactly as the
+        un-offloaded gRPC calls used to.
+        """
         self._require_connected()
         middleware = self._get_dds_middleware()
-        if not self._voice_writer_created:
-            middleware.createVoiceCmdWriter("rt/voice/cmd", {
-                "reliability": "reliable", "history_kind": "keep_last",
-                "history_depth": 5, "durability": "volatile",
-            })
-            self._voice_writer_created = True
+        await self._ensure_voice_writer(middleware)
 
+        chunks = [
+            pcm[i:i + VOICE_CHUNK_BYTES] for i in range(0, len(pcm), VOICE_CHUNK_BYTES)
+        ]
+        for index, chunk in enumerate(chunks):
+            is_last = index == len(chunks) - 1
+            voice = self._dds_messages.voice_cmd()
+            voice.header(self._voice_header())
+            voice.priority(self._dds_messages.voice_priority_normal())
+            voice.task_id("roverhub")
+            voice.type("streaming")
+            voice.path("")
+            voice.data(list(chunk))
+            # The stream-end flag: without it the robot can hold the tail of the
+            # audio waiting for more.
+            voice.flag(is_last)
+            middleware.publishVoiceCmd(voice)
+            if not is_last:
+                await asyncio.sleep(VOICE_CHUNK_MS / 1000.0)
+        return len(chunks)
+
+    async def speak_file(self, robot_path: str) -> None:
+        """Plays a file that already exists **on the robot's own disk**.
+
+        Not reachable from RoverHub today and deliberately kept anyway. It is the
+        right mechanism for repeated site announcements -- one tiny message and
+        the robot plays instantly from local storage, instead of re-streaming the
+        same 144KB every time -- but it needs the clip to be on the robot, and
+        there is no way to put it there: the SDK has no file-transfer API of any
+        kind (5 gRPC RPCs, all motion/state; the DDS surface is publishLedsCmd /
+        publishLowerCmd / publishVoiceCmd / subscribe*), and we have no working
+        SSH credentials for the robot. The vendor's docs simply assume you placed
+        the file yourself.
+
+        This is also what made E7 look broken: the 2026-08-04 test published
+        `/root/test2.flac`, the SDK's example default, which nobody had ever put
+        on that robot. Silence proved nothing about the speaker.
+
+        When robot credentials exist, a clip library synced to the robot plus this
+        call is the better path for anything played more than once.
+        """
+        self._require_connected()
+        middleware = self._get_dds_middleware()
+        await self._ensure_voice_writer(middleware)
+
+        voice = self._dds_messages.voice_cmd()
+        voice.header(self._voice_header())
+        voice.priority(self._dds_messages.voice_priority_normal())
+        voice.task_id("roverhub")
+        voice.type("file")
+        voice.path(robot_path)
+        voice.data([])
+        voice.flag(False)
+        middleware.publishVoiceCmd(voice)
+
+    def _voice_header(self):
         header = self._dds_messages.header()
         stamp = self._dds_messages.time()
         now = datetime.now(timezone.utc).timestamp()
@@ -314,19 +413,7 @@ class DobotAdapter:
         stamp.nanosec(int((now - int(now)) * 1e9))
         header.stamp(stamp)
         header.frame_id("voice_cmd")
-
-        # Matches e7_voice_pub.py's file-mode VoiceCmd: priority/task_id/
-        # type/data/flag are all required fields on the real message, not
-        # just header+path.
-        voice = self._dds_messages.voice_cmd()
-        voice.header(header)
-        voice.priority(self._dds_messages.voice_priority_normal())
-        voice.task_id("roverhub")
-        voice.type("file")
-        voice.path(file_path)
-        voice.data([])
-        voice.flag(False)
-        middleware.publishVoiceCmd(voice)
+        return header
 
     async def subscribe_lower_state(self, on_state: Callable[[ImuState, list, int], None]) -> None:
         """Subscribes once to rt/lower/state -- E4 (IMU), E5 (16 motors), and

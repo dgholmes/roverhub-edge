@@ -14,6 +14,13 @@ _DEFAULT_DDS_CONFIG_PATH = (
 )
 
 
+def _default_cloud_api_url(mqtt_url: str) -> str:
+    """http://<mqtt host>:8000 -- the broker and the backend are co-located in
+    every deployment so far, so this spares both edge devices a new env var."""
+    host = mqtt_url.split("://", 1)[-1].split(":", 1)[0] or "localhost"
+    return f"http://{host}:8000"
+
+
 @dataclass(frozen=True)
 class BridgeConfig:
     robot_ip: str
@@ -35,6 +42,15 @@ class BridgeConfig:
     # applies none of the reader QoS from the vendor's dds_config.yaml, so
     # readers never match the robot's writers and ZERO samples are delivered.
     # Always prefer the config path; DDS_DOMAIN_ID is only a fallback.
+    # Where the bridge fetches operator-uploaded audio clips from (SPEAK). An
+    # edge-initiated outbound request; the cloud still never reaches inbound.
+    # from_env derives it from the MQTT broker's host on the backend's port,
+    # since in every deployment so far they are the same machine -- so this needs
+    # no new config on either device. Override with CLOUD_API_URL when they
+    # diverge. Defaulted here (rather than required) so existing constructors and
+    # test fixtures need no change; SPEAK fails with a clear message if it is
+    # somehow empty.
+    cloud_api_url: str = ""
     dds_config_path: str = ""
     dds_domain_id: int = 0
     # Seconds of command inactivity after which the bridge lowers the robot and
@@ -60,6 +76,10 @@ class BridgeConfig:
         return BridgeConfig(
             robot_ip=os.environ.get("ROBOT_IP", "192.168.5.2:50051"),
             cloud_mqtt_url=os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"),
+            cloud_api_url=os.environ.get(
+                "CLOUD_API_URL",
+                _default_cloud_api_url(os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883")),
+            ),
             bridge_id=os.environ.get("BRIDGE_ID", "bridge-dev-01"),
             site_id=os.environ.get("SITE_ID", "site-dev"),
             robot_id=os.environ.get("ROBOT_ID", "robot-dev-01"),

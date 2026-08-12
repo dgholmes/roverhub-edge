@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -27,7 +29,11 @@ class CommandSender:
         safety: SafetyManager,
         on_ack: AckHandler,
         battery_percent_provider: BatteryProvider,
+        clip_fetcher: Optional[Callable[[str], bytes]] = None,
     ):
+        # Injected rather than called directly so tests need no HTTP server, and
+        # so the HTTP dependency stays out of this module's import surface.
+        self._clip_fetcher = clip_fetcher
         self._adapter = adapter
         self._safety = safety
         self._on_ack = on_ack
@@ -201,7 +207,24 @@ class CommandSender:
         elif command.type == "LED_SIGNAL":
             await self._adapter.set_led(params)
         elif command.type == "SPEAK":
-            await self._adapter.speak(params["file_path"])
+            # Streaming mode, not file mode. `file_path` used to be forwarded
+            # straight to the robot, but that path pointed at the *cloud's* disk
+            # while the robot resolves VoiceCmd(type="file") against its OWN --
+            # so the bytes never left the backend host and nothing ever played,
+            # while the command still reported success. The bridge now fetches
+            # the clip and streams the PCM, which needs no file on the robot.
+            clip_id = params.get("clip_id")
+            if not clip_id:
+                raise RuntimeError(
+                    "SPEAK requires clip_id. A bare file_path cannot work: it names a "
+                    "file on the cloud backend, which neither this bridge nor the robot "
+                    "can read (see audio_clips.py)."
+                )
+            if self._clip_fetcher is None:
+                raise RuntimeError("no audio clip fetcher configured on this bridge")
+            # Blocking HTTP GET -- offloaded for the same reason every SDK call is.
+            pcm = await asyncio.to_thread(self._clip_fetcher, clip_id)
+            await self._adapter.speak_pcm(pcm)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
