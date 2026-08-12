@@ -49,7 +49,20 @@ def schema_hash(root: str) -> str:
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
         with open(full, "rb") as handle:
-            digest.update(handle.read())
+            content = handle.read()
+        # Normalise line endings before hashing. A Windows checkout stores CRLF
+        # (git converts on checkout -- hence its "LF will be replaced by CRLF"
+        # warnings) while a Linux edge device stores LF, so hashing raw bytes made
+        # byte-identical-in-git schemas disagree and reported drift permanently:
+        # both sides sat on the same commit with clean trees and the checker still
+        # cried OUT OF SYNC, which is exactly the false alarm that makes a sync
+        # checker get ignored. Python reads either form identically, and the same
+        # applies to schemas scp'd from Windows to the Jetson.
+        #
+        # The trade-off is deliberate: an EOL-only difference is no longer
+        # detected. That is not a wire-contract change, so it should not be.
+        content = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        digest.update(content)
         digest.update(b"\0")
     return digest.hexdigest()[:12]
 
