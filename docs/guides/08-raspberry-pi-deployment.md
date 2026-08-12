@@ -389,6 +389,10 @@ ssh -T git@github.com                       # verify -- "Hi <user>! ...successfu
                                             # authenticated" IS success
 ```
 
+This is the **device → GitHub** key, distinct from the dev-machine → device key
+earlier in this guide. Both failure modes and the deploy-key caveat are collected
+in [`07-edge-ssh-and-sync.md`](07-edge-ssh-and-sync.md) §1.5.
+
 Add it either as an account key (**Settings → SSH and GPG keys**) or — better for a
 deployed device — as a **read-only deploy key** (repo → **Settings → Deploy keys**),
 which limits exposure if the SD card is lost. Note a deploy key is per-repo, so a

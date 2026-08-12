@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Update one edge device to match this working copy, then verify it.
 #
-#   scripts/update_edge.sh                                  # Jetson (defaults)
-#   EDGE_HOST=10.0.12.22 scripts/update_edge.sh             # Raspberry Pi
-#   EDGE_HOST=10.0.12.22 DRY_RUN=1 scripts/update_edge.sh   # show, don't touch
+# RUN THIS ON YOUR DEV MACHINE, from the repo root. It SSHes *to* the device.
+# Running it on the device makes it try to SSH to itself -- guarded below,
+# because that mistake reports as a confusing "passwordless SSH failed".
+#
+#   roverhub-edge/scripts/update_edge.sh                                # Jetson (defaults)
+#   EDGE_HOST=10.0.12.22 roverhub-edge/scripts/update_edge.sh           # Raspberry Pi
+#   EDGE_HOST=10.0.12.22 DRY_RUN=1 roverhub-edge/scripts/update_edge.sh # show, don't touch
 #
 # Overridable: EDGE_USER, EDGE_HOST, EDGE_PATH, EDGE_SHARED_PATH, EDGE_VENV,
 #              LOCAL_SHARED, DRY_RUN, SKIP_TESTS.
@@ -72,6 +76,25 @@ if ! _ssh true 2>/dev/null; then
     exit 1
 fi
 _say OK "ssh" "reachable"
+
+# --- 0b: are we accidentally running ON the target device? -------------------
+# If EDGE_HOST resolves back to this machine, every step below would "update the
+# device" by ssh-ing to itself: pulls appear to work, the deploy looks green, and
+# nothing has moved between machines. Comparing hostnames catches it portably --
+# no dependency on `ip`, which the Windows dev machine doesn't have.
+remote_host_name="$(_ssh 'hostname' 2>/dev/null | tr -d ' \r')"
+local_host_name="$(hostname 2>/dev/null | tr -d ' \r')"
+if [ -n "$remote_host_name" ] && [ "$remote_host_name" = "$local_host_name" ]; then
+    echo
+    echo "ERROR: EDGE_HOST=${EDGE_HOST} is THIS machine (hostname '${local_host_name}')."
+    echo
+    echo "       Run this on your DEV machine, from the repo root -- it copies code"
+    echo "       *to* a device over SSH. Run on the device it just talks to itself,"
+    echo "       which looks like a successful deploy while nothing has moved."
+    echo
+    echo "       On the dev machine:  roverhub-edge/scripts/update_edge.sh"
+    exit 1
+fi
 
 # --- 1: local repos must be committed AND pushed ----------------------------
 # The device pulls from GitHub. Anything not pushed cannot reach it, and a

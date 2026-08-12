@@ -88,11 +88,65 @@ And file transfer both ways (`-O` forces the legacy SCP protocol, which Windows'
 # Pull captured camera frames / logs back off a device
 scp -O -r rover@10.0.12.116:~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python/rgb_images "$env:USERPROFILE\Downloads\"
 
-# Updating shared/ on an OLD device provisioned before the root repo had a
-# remote (the Jetson). On devices cloned per guide 08 section 8, use `git pull`
-# instead -- see section 2.1.
+# Updating shared/ on a device provisioned before shared/ was extracted into its
+# own repo (the Jetson). On devices cloned per guide 08 section 8, use `git pull`
+# instead -- see section 1.5 and section 2.1.
 scp -O -r "<abs-path>\shared" rover@10.0.12.116:~/roverhub/shared
 ```
+
+---
+
+## 1.5 GitHub access *from* the device — a second, separate key
+
+⚠️ **Section 1 is not this.** Section 1 sets up **dev machine → device** SSH, so
+you can reach the Pi/Jetson. This is **device → GitHub**, so the device can
+`git pull`. They are different keys on different machines, and having one working
+tells you nothing about the other. Conflating them is why a device can be fully
+reachable over SSH and still be unable to fetch a single commit.
+
+Everything in section 2 depends on this, including `update_edge.sh`.
+
+**All five repos are private** (verified 2026-08-12 — every one returns `401` to an
+unauthenticated `info/refs` request). `roverhub-edge` was public once and older
+revisions of these guides said so; don't rely on it. So:
+
+- **Use SSH remotes, not HTTPS.** HTTPS on a private repo prompts for a username.
+  Interactively you can type a PAT and it works — which is misleading, because any
+  *scripted* pull (`update_edge.sh`, cron, a systemd unit) is non-interactive and
+  fails outright with `fatal: could not read Username for 'https://github.com'`.
+  That error reads like a network fault; it is purely auth.
+- **Generate the key on the device**, then authorise it on GitHub:
+
+```bash
+ssh rover@<device> 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 <<< y; \
+  cat ~/.ssh/id_ed25519.pub'
+# Add the printed key at github.com/settings/keys (account-wide), or as a
+# read-only DEPLOY key on the repo (repo -> Settings -> Deploy keys), which
+# limits exposure if the SD card or eMMC is lost.
+```
+
+- Then point the remotes at SSH and verify:
+
+```bash
+ssh rover@<device> 'cd ~/roverhub/roverhub-edge && \
+  git remote set-url origin git@github.com:dgholmes/roverhub-edge.git'
+ssh rover@<device> 'ssh -T git@github.com'   # "Hi <user>! ...authenticated" IS success
+```
+
+⚠️ **A deploy key is per-repo.** A device that clones both `roverhub-edge` and
+`roverhub-shared` needs one on each — a single deploy key cannot be reused across
+repositories. An account-wide key covers both.
+
+**Two failure modes worth recognising:**
+
+| Symptom | Meaning |
+|---|---|
+| `could not read Username for 'https://github.com'` | Remote is still HTTPS. Switch it to SSH. |
+| `git@github.com: Permission denied (publickey).` | Remote is SSH and a key exists, but GitHub doesn't know it — the public key was never added, or was added as a deploy key on a different repo. |
+
+Per-device status as of 2026-08-12: the **Pi** is fully set up. The **Jetson** has a
+key and an SSH remote but the key is not yet authorised on GitHub, so it cannot
+pull; use `scp` until it is.
 
 ---
 

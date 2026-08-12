@@ -267,7 +267,10 @@ exists to catch.
 `scp`'d copy, not a clone, so `git pull` will never update it and it is currently
 stale (`check_edge_sync.sh` reports the drift).
 
-**Give it a GitHub SSH key first.** As of 2026-08-12 the Jetson has none, and every
+**Give it a GitHub SSH key first** — full background, both failure modes and the
+deploy-key caveat: [`07-edge-ssh-and-sync.md`](07-edge-ssh-and-sync.md) §1.5.
+Note that is a *different* key from the dev-machine→device one in §1 of that
+guide. As of 2026-08-12 the Jetson has a key but it is not authorised, and every
 repo is private, so both the clone below *and* `git pull` in `roverhub-edge` fail
 with `fatal: could not read Username for 'https://github.com'` — which reads like
 a network fault but is purely auth:
