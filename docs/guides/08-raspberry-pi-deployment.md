@@ -390,10 +390,25 @@ ssh -T git@github.com                       # verify -- "Hi <user>! ...successfu
 ```
 
 Add it either as an account key (**Settings → SSH and GPG keys**) or — better for a
-deployed device — as a **read-only deploy key** on `roverhub-shared` alone
-(repo → **Settings → Deploy keys**), which limits exposure if the SD card is lost.
+deployed device — as a **read-only deploy key** (repo → **Settings → Deploy keys**),
+which limits exposure if the SD card is lost. Note a deploy key is per-repo, so a
+device that clones both `roverhub-edge` and `roverhub-shared` needs one on each.
 
-`roverhub-edge` is public, so its clone needs no credentials at all.
+⚠️ **`roverhub-edge` is private too.** An earlier revision of this guide said it was
+public and that its clone needed no credentials. That was true once and is not now
+— verified 2026-08-12, all five repos return `401` to an unauthenticated
+`info/refs` request. Consequences:
+
+- Both clones need credentials, not just `shared/`.
+- Without them you get `fatal: could not read Username for 'https://github.com'`,
+  which reads like a network fault. It isn't — GitHub is reachable, it wants auth.
+- Use **SSH remotes**, not HTTPS. HTTPS on a private repo will prompt for a
+  username, and a non-interactive `git pull` (anything scripted, including
+  `update_edge.sh`) fails outright rather than prompting.
+
+The Jetson is the cautionary example: it has no key at all, still has HTTPS
+remotes, and therefore cannot `git pull` — its `shared/` is a stale `scp`'d copy
+from before the extraction. Don't provision a new device that way.
 
 <details>
 <summary>Alternative: install the schemas without any clone</summary>
@@ -609,14 +624,34 @@ Video note: the MJPEG relay works fine on a Pi — it relays frames the robot al
 
 ---
 
-## 13. Verify from your dev machine
+## 13. Verify from your dev machine — and how to update it later
 
 Because this device uses the standard layout, only the host needs specifying — the
-script's path defaults already match:
+scripts' path defaults already match.
+
+**To check** whether the device matches your working copy:
 
 ```bash
 EDGE_HOST=<pi-ip> EDGE_USER=rover roverhub-edge/scripts/check_edge_sync.sh
 ```
+
+**To update it** — this is the way, rather than driving `git`/`scp` by hand:
+
+```bash
+EDGE_HOST=<pi-ip> roverhub-edge/scripts/update_edge.sh              # deploy
+EDGE_HOST=<pi-ip> DRY_RUN=1 roverhub-edge/scripts/update_edge.sh    # rehearse first
+```
+
+It pulls both repos, updates the SDK submodule, clears stale `__pycache__`, runs
+the bridge's test suite **on the device**, and finishes by re-running
+`check_edge_sync.sh`. It refuses to start if local commits aren't pushed, because
+the device pulls from GitHub and not from your disk. Full rationale for each guard:
+guide 07 §2.4.
+
+It deliberately **never restarts the bridge** — that drops control of a physical
+robot. It prints the restart commands instead, including
+`source scripts/setup_dds_env.sh`, since `CYCLONEDDS_URI` is not read from `.env`
+and a bridge started without it runs cleanly while receiving no DDS data at all.
 
 Expect `In sync.` A `WARN` about local uncommitted files is normal; `DRIFT` on **edge-side edits** is the one to take seriously — it means files were changed directly on the Pi and exist nowhere else.
 

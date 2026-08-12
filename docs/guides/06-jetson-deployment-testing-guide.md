@@ -265,8 +265,23 @@ exists to catch.
 
 ⚠️ **The Jetson was provisioned the old way** — its `~/roverhub/shared` is an
 `scp`'d copy, not a clone, so `git pull` will never update it and it is currently
-stale (`check_edge_sync.sh` reports the drift). Convert it once and the problem
-goes away permanently:
+stale (`check_edge_sync.sh` reports the drift).
+
+**Give it a GitHub SSH key first.** As of 2026-08-12 the Jetson has none, and every
+repo is private, so both the clone below *and* `git pull` in `roverhub-edge` fail
+with `fatal: could not read Username for 'https://github.com'` — which reads like
+a network fault but is purely auth:
+
+```bash
+ssh rover@10.0.12.116 'ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 <<< y; \
+  cat ~/.ssh/id_ed25519.pub'
+# add that key at github.com/settings/keys (or as a per-repo deploy key), then:
+ssh rover@10.0.12.116 'ssh -T git@github.com'    # "Hi <user>!..." IS success
+ssh rover@10.0.12.116 'cd ~/roverhub/roverhub-edge && \
+  git remote set-url origin git@github.com:dgholmes/roverhub-edge.git'
+```
+
+Then convert `shared/` once and the drift goes away permanently:
 ```bash
 ssh rover@10.0.12.116 "mv ~/roverhub/shared ~/roverhub/shared.bak && \
   git clone git@github.com:dgholmes/roverhub-shared.git ~/roverhub/shared"
@@ -660,7 +675,39 @@ once at startup and does not hot-reload it.
   the robot's own controller process needs restarting afterward to resume
   normal operation.
 
-## 13. Known gaps to expect
+## 13. Updating the code on this device later
+
+Don't drive `git`/`scp` by hand — the checklist has four steps that each fail
+silently when skipped. From your dev machine:
+
+```bash
+roverhub-edge/scripts/check_edge_sync.sh            # does the device match me?
+DRY_RUN=1 roverhub-edge/scripts/update_edge.sh      # rehearse the deploy
+roverhub-edge/scripts/update_edge.sh                # deploy (Jetson is the default host)
+```
+
+`update_edge.sh` pushes nothing for you — it *refuses to start* if local commits
+aren't pushed, because the device pulls from GitHub, not from your disk. It then
+pulls both repos, updates the SDK submodule, clears stale `__pycache__`, runs the
+bridge suite **on the Jetson**, and re-runs `check_edge_sync.sh`. Per-guard
+rationale: guide 07 §2.4.
+
+It **never restarts the bridge** — that drops control of a physical robot. It
+prints the restart commands instead, including `source scripts/setup_dds_env.sh`:
+`CYCLONEDDS_URI` is not read from `.env`, and a bridge started without it runs
+cleanly while receiving no DDS data at all.
+
+Two Jetson-specific caveats:
+
+- **It will fail on `git pull` until this device has a GitHub SSH key** (see §8's
+  warning). Until then, fall back to `scp` for the changed files.
+- Its `shared/` is a pre-extraction `scp`'d copy, so `update_edge.sh` copies
+  `*.py` + `schemas/*.py` rather than pulling. It says so, and suggests converting
+  to a clone.
+
+---
+
+## 14. Known gaps to expect
 
 Per `docs/08-low-level-sdk.md` §7: everything above has only ever been
 tested against fakes before this run. Expect to find and fix at least one
