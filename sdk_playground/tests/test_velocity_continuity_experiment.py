@@ -107,6 +107,28 @@ def test_wall_clock_and_rate_are_measured_not_inferred_from_count():
     assert m["rate_hz"] == pytest.approx(10.0)
 
 
+def test_default_axis_is_forward_driving():
+    """Forward is the default by explicit choice: it is what MANUAL teleop
+    actually feels like, so it is what the harness should measure by default.
+    `yaw` stays available via --axis for confined or tethered spaces.
+    """
+    import inspect
+
+    from velocity_continuity_experiment import main, run
+
+    assert inspect.signature(run).parameters["axis"].default is None
+    src = inspect.getsource(run)
+    assert 'axis = axis or AXES["x"]' in src
+    assert 'default="x"' in inspect.getsource(main)
+
+
+def test_forward_burst_distance_is_stated_accurately():
+    """The pre-run warning quotes a travel distance; keep it honest."""
+    from velocity_continuity_experiment import BURST_SECONDS, TEST_VX
+
+    assert TEST_VX * BURST_SECONDS == pytest.approx(2.4)
+
+
 def test_yaw_axis_commands_no_translation():
     """The whole point of the yaw axis is zero net travel — the robot under test
     is tethered by its Ethernet cable in a confined space. Any vx/vy here would

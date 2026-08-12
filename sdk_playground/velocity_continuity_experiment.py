@@ -54,13 +54,23 @@ physical E-stop reachable. Every experiment is time-bounded; the harness always
 exits via stand_down -> passive. Ctrl+C is handled by enable_safety_ready()
 (-> `ready`).
 
-**Default axis is `yaw` — spin in place, zero net travel.** The robot under test
-is tethered by its Ethernet cable (DDS is wired-only) in a confined, glass-walled
-office, so a forward-driving experiment cannot run to completion there: the first
-attempt on 2026-08-05 had to be aborted by the operator part-way. Continuity is
-an axis-independent question, so it is asked on the axis that fits the room.
-6 s at 0.4 rad/s is ~2.4 rad (~137°), well under one turn, so the tether does not
-wind. Use `--axis x` only where there is ~3 m of clear run.
+**Default axis is `x` — forward driving**, because that is what MANUAL teleop
+actually feels like and the point is to measure the real thing. It needs ~3 m of
+clear run per burst (0.4 m/s x 6 s). Plan the space before starting.
+
+⚠️ The unit under test is tethered by its Ethernet cable (DDS is wired-only) in a
+confined, glass-walled office. On 2026-08-05 a forward run had to be aborted
+part-way, which invalidated that whole session — the abort left the robot in
+PASSIVE, so the next experiment spent its measured window standing back up. If
+the space is tight, `--axis yaw` asks the identical continuity question by
+spinning in place with zero net travel (6 s at 0.4 rad/s is ~137°, so the tether
+does not wind). Runs aborted mid-way are now flagged INVALID rather than reported
+as data, so a stop costs you the run but not the conclusion.
+
+⚠️ Experiment F on `--axis x` is meaningless on a wheel robot: it preempts by
+reversing the axis, and negative vx is outside wheel_loco's (0.0, 0.8) range, so
+the reversal is clamped or rejected rather than observed. Run F with
+`--axis yaw`, which reverses cleanly within (-0.4, 0.4). The harness warns.
 
 EXCLUSIVE ACCESS
 ----------------
@@ -72,7 +82,7 @@ Usage:
     python velocity_continuity_experiment.py --simulate          # dry-run the harness
     python velocity_continuity_experiment.py --address 192.168.5.2:50051
     python velocity_continuity_experiment.py --address ... --only C,D
-    python velocity_continuity_experiment.py --address ... --axis x   # needs 3 m
+    python velocity_continuity_experiment.py --address ... --axis yaw  # tight space
 """
 from __future__ import annotations
 
@@ -608,7 +618,7 @@ def run(
     allow_shared: bool = False,
     axis: Axis = None,
 ) -> int:
-    axis = axis or AXES["yaw"]
+    axis = axis or AXES["x"]
     if not config.simulate:
         existing = count_peer_connections(config.address)
         if existing:
@@ -643,6 +653,25 @@ def run(
     )
     print(f"      {axis.note}")
     print(f"      measured from robot_state.{axis.field}[{axis.index}]")
+
+    if axis.name == "x":
+        travel = axis.magnitude * BURST_SECONDS
+        print(
+            f"      each burst travels up to ~{travel:.1f} m — confirm the run is clear.\n"
+            f"      In a confined or tethered space use --axis yaw instead; it asks the\n"
+            f"      same question with zero net travel."
+        )
+
+    # Reversing 'x' on a wheel robot commands negative vx, which is outside
+    # wheel_loco's (0.0, 0.8) range — it gets clamped or rejected, so F's
+    # "did it preempt?" verdict would be indistinguishable from "it queued".
+    if axis.name == "x" and gait == "wheel_loco" and any(e[0] == "F" for e in selected):
+        print(
+            "\n⚠️  Experiment F cannot give a valid verdict on --axis x with a wheel robot:\n"
+            "    it preempts by reversing the axis, and wheel_loco rejects negative vx.\n"
+            "    Re-run F with --axis yaw. Running it here anyway will report a result\n"
+            "    you should not trust."
+        )
 
     if not config.simulate and not assume_yes:
         print("\nA human must be beside the robot with the E-stop reachable.")
@@ -758,11 +787,13 @@ def main() -> int:
     parser.add_argument(
         "--axis",
         choices=sorted(AXES),
-        default="yaw",
+        default="x",
         help=(
-            "Body axis to command. 'yaw' (default) spins in place and travels "
-            "nowhere — safe for a robot tethered by Ethernet in a confined or "
-            "glass-walled space. 'x' drives forward and needs ~3 m of clear run."
+            "Body axis to command. 'x' (default) drives forward — what teleop "
+            "actually feels like — and needs ~3 m of clear run per burst. 'yaw' "
+            "asks the same continuity question by spinning in place with zero "
+            "net travel: use it in a confined space, on a tethered robot, or for "
+            "experiment F (whose axis reversal is out of range on wheel_loco 'x')."
         ),
     )
     parser.add_argument(

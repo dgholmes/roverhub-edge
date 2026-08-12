@@ -1,0 +1,43 @@
+[Unit]
+Description=RoverHub edge bridge (robot gRPC/DDS <-> cloud MQTT)
+Documentation=https://github.com/dgholmes/roverhub-edge
+# The bridge needs a network to reach the robot on the LAN and the cloud broker.
+# network-online (not just network) because it dials both at startup.
+After=network-online.target
+Wants=network-online.target
+# Never stop retrying. A robot that is powered off, or a broker that is briefly
+# down, is an ordinary transient condition on an edge device -- not a reason for
+# systemd to give up permanently, which is what the default rate limit would do
+# after a handful of quick restarts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rover
+Group=rover
+WorkingDirectory=/home/rover/roverhub/roverhub-edge/robot_bridge
+# One definition of how to start the bridge, shared with manual starts. The script
+# exec's python, so this unit supervises the real process.
+ExecStart=/home/rover/roverhub/roverhub-edge/scripts/start_bridge.sh
+
+Restart=always
+RestartSec=5
+
+# IMPORTANT: SIGINT, not systemd's default SIGTERM.
+#
+# The SDK's enable_safety_ready() installs a SIGINT handler that lies the robot
+# down before exiting (robot_client.py: signal.signal(signal.SIGINT, ...)). That
+# is the graceful shutdown path, and SIGTERM bypasses it entirely -- so a plain
+# `systemctl stop` or a reboot would kill the bridge with the robot left standing
+# and its motors energised. Sending SIGINT means stopping the service performs the
+# same safe lie-down that Ctrl+C does.
+KillSignal=SIGINT
+# Give the lie-down time to complete before SIGKILL.
+TimeoutStopSec=30
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roverhub-bridge
+
+[Install]
+WantedBy=multi-user.target
