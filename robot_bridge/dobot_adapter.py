@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from array import array
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -329,7 +330,41 @@ class DobotAdapter:
         self._voice_writer_created = True
         await asyncio.sleep(VOICE_DISCOVERY_SETTLE_S)
 
-    async def speak_pcm(self, pcm: bytes) -> int:
+    @staticmethod
+    def scale_pcm_volume(pcm: bytes, volume: float) -> bytes:
+        """Scales 16-bit PCM amplitude. volume 1.0 is unchanged, 0.0 is silence.
+
+        Amplitude scaling is the only volume control available: VoiceCmd carries
+        no volume field (its fields are header/priority/task_id/type/path/data/
+        flag -- verified against the binding on hardware), the robot exposes no
+        speaker-volume API, and gRPC has no audio RPC at all. Since we generate
+        the samples, scaling them is exact and costs nothing at these sizes.
+
+        Applied here at stream time rather than when the clip is uploaded, so
+        changing the volume does not mean re-uploading and re-decoding the clip.
+
+        Values above 1.0 are permitted but clamped at the int16 bounds, so
+        boosting a clip that is already near full scale will clip it rather than
+        wrap it -- distortion is recoverable, wrapping is a full-amplitude
+        screech.
+
+        Pure Python rather than audioop.mul: audioop is deprecated in 3.11 and
+        removed in 3.13, and one pass over ~72k samples per play is negligible.
+        """
+        if volume == 1.0:
+            return pcm
+        samples = array("h")
+        # array('h') is native-endian. Every host this runs on (x86_64 and
+        # aarch64 Linux) is little-endian, matching the S16_LE the robot wants.
+        samples.frombytes(pcm[:len(pcm) - (len(pcm) % 2)])
+        if volume <= 0.0:
+            return bytes(len(samples) * 2)
+        for i in range(len(samples)):
+            scaled = int(samples[i] * volume)
+            samples[i] = -32768 if scaled < -32768 else (32767 if scaled > 32767 else scaled)
+        return samples.tobytes()
+
+    async def speak_pcm(self, pcm: bytes, volume: float = 1.0) -> int:
         """Streams raw PCM to the robot's speaker. Returns chunks published.
 
         `pcm` must be 24kHz/16-bit signed little-endian mono -- the format the
@@ -351,6 +386,7 @@ class DobotAdapter:
         middleware = self._get_dds_middleware()
         await self._ensure_voice_writer(middleware)
 
+        pcm = self.scale_pcm_volume(pcm, volume)
         chunks = [
             pcm[i:i + VOICE_CHUNK_BYTES] for i in range(0, len(pcm), VOICE_CHUNK_BYTES)
         ]

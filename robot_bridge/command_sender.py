@@ -224,7 +224,16 @@ class CommandSender:
                 raise RuntimeError("no audio clip fetcher configured on this bridge")
             # Blocking HTTP GET -- offloaded for the same reason every SDK call is.
             pcm = await asyncio.to_thread(self._clip_fetcher, clip_id)
-            await self._adapter.speak_pcm(pcm)
+            # volume is 0-100 from the UI. Clamped here rather than trusted: this
+            # is the edge's own validation boundary, and a value above 100 would
+            # clip the audio while a negative one would invert every sample.
+            volume_pct = params.get("volume", 100)
+            try:
+                volume_pct = float(volume_pct)
+            except (TypeError, ValueError):
+                volume_pct = 100.0
+            volume = max(0.0, min(100.0, volume_pct)) / 100.0
+            await self._adapter.speak_pcm(pcm, volume=volume)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 

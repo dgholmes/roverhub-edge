@@ -25,6 +25,7 @@ class _StubAdapter:
         self.static_pose_calls = []
         self.set_led_calls = []
         self.speak_pcm_calls = []
+        self.speak_volumes = []
 
     async def get_sdk_state(self):
         if self._raise_on_get_state:
@@ -77,8 +78,9 @@ class _StubAdapter:
     async def set_led(self, pattern):
         self.set_led_calls.append(pattern)
 
-    async def speak_pcm(self, pcm):
+    async def speak_pcm(self, pcm, volume=1.0):
         self.speak_pcm_calls.append(pcm)
+        self.speak_volumes.append(volume)
         return 1
 
 
@@ -525,6 +527,44 @@ async def test_speak_fetches_the_clip_and_streams_its_pcm(make_config):
     assert acks[-1].current_stage == "execution_completed"
     assert fetched == ["robot-dev-02-x.pcm"]
     assert adapter.speak_pcm_calls == [b"PCMDATA"]
+
+
+@pytest.mark.asyncio
+async def test_speak_passes_volume_through_as_a_fraction(make_config):
+    adapter = _StubAdapter()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), [].append,
+        battery_percent_provider=lambda: 80.0, clip_fetcher=lambda _c: b"PCM",
+    )
+
+    await sender.handle_command(
+        _command("SPEAK", params={"clip_id": "robot-dev-02-x.pcm", "volume": 40})
+    )
+
+    assert adapter.speak_volumes == [0.4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given,expected", [
+    (None, 1.0),        # omitted -> full volume
+    (150, 1.0),         # above range -> clamped, never boosted into clipping here
+    (-20, 0.0),         # negative would invert every sample
+    ("loud", 1.0),      # non-numeric -> safe default rather than a crash
+    (0, 0.0),
+])
+async def test_speak_clamps_out_of_range_volumes(make_config, given, expected):
+    adapter = _StubAdapter()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), [].append,
+        battery_percent_provider=lambda: 80.0, clip_fetcher=lambda _c: b"PCM",
+    )
+    params = {"clip_id": "robot-dev-02-x.pcm"}
+    if given is not None:
+        params["volume"] = given
+
+    await sender.handle_command(_command("SPEAK", params=params))
+
+    assert adapter.speak_volumes == [expected]
 
 
 @pytest.mark.asyncio

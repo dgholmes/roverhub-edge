@@ -1,724 +1,1521 @@
 import pytest
 
+
+
 from dobot_adapter import DobotAdapter
+
 from fake_robot_client import FakeRobotClient
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_connect_detects_quad_type():
+
     adapter = DobotAdapter(lambda: FakeRobotClient(robot_type="quad"))
+
     await adapter.connect()
+
     assert await adapter.get_robot_config() == "quad"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_dds_connected_false_until_first_lower_state_message():
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
+
+
 
     assert adapter.dds_connected is False
 
+
+
     await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
     assert adapter.dds_connected is False  # subscribed, but no message has arrived yet
 
+
+
     middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=80))
+
     assert adapter.dds_connected is True
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_connect_detects_wheel_type():
+
     adapter = DobotAdapter(lambda: FakeRobotClient(robot_type="wheel"))
+
     await adapter.connect()
+
     assert await adapter.get_robot_config() == "wheel"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_connect_calls_enable_safety_ready():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     assert client.safety_ready_called is True
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_sdk_state_before_connect_raises():
+
     adapter = DobotAdapter(lambda: FakeRobotClient())
+
     with pytest.raises(RuntimeError):
+
         await adapter.get_sdk_state()
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_state_updates_sdk_state():
+
     adapter = DobotAdapter(lambda: FakeRobotClient())
+
     await adapter.connect()
+
     await adapter.set_state("balance_stand")
+
     assert await adapter.get_sdk_state() == "balance_stand"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_enable_obstacle_avoidance_toggles():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.enable_obstacle_avoidance(False)
+
     assert client.get_obstacle_avoidance() is False
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_telemetry_snapshot_reflects_client_state():
+
     adapter = DobotAdapter(lambda: FakeRobotClient(robot_type="quad", battery_percent=55.0))
+
     await adapter.connect()
+
     snapshot = await adapter.get_telemetry_snapshot()
+
     assert snapshot.robot_type == "quad"
+
     assert snapshot.battery_percent == 55.0
+
     assert snapshot.pos_body == (0.0, 0.0, 0.0)
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_sdk_state_lowercases_real_sdk_uppercase_response():
+
     """The real dobot_quad SDK's get_current_state_name() returns uppercase
+
     (e.g. "WALK"), but every downstream comparison (state_machine.py,
+
     command_sender.py's RESET_ESTOP check) expects lowercase."""
 
+
+
     class _UppercaseStateClient:
+
         def enable_safety_ready(self):
+
             pass
 
+
+
         def is_quad_wheel(self):
+
             return False
 
+
+
         def get_current_state_name(self):
+
             return "WALK"
 
+
+
     adapter = DobotAdapter(lambda: _UppercaseStateClient())
+
     await adapter.connect()
+
     assert await adapter.get_sdk_state() == "walk"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_telemetry_snapshot_lowercases_real_sdk_uppercase_current_state():
+
     class _RealShapedRobotState:
+
         pos_body = (0.0, 0.0, 0.0)
+
         vel_body = (0.0, 0.0, 0.0)
+
         acc_body = (0.0, 0.0, 0.0)
+
         omega_body = (0.0, 0.0, 0.0)
+
         ori_body = (0.0, 0.0, 0.0)
+
         jpos_leg = [0.0] * 12
+
         jvel_leg = [0.0] * 12
+
         jtau_leg = [0.0] * 12
+
         grf_left = (0.0, 0.0, 0.0)
+
         grf_right = (0.0, 0.0, 0.0)
 
+
+
     class _UppercaseStateResponse:
+
         current_state = "PASSIVE"
+
         current_speed_ratio = 0
+
         obstacle_avoidance_enabled = True
+
         robot_state = _RealShapedRobotState()
 
+
+
     class _UppercaseStateClient:
+
         def enable_safety_ready(self):
+
             pass
 
+
+
         def is_quad_wheel(self):
+
             return False
 
+
+
         def get_state(self):
+
             return _UppercaseStateResponse()
 
+
+
     adapter = DobotAdapter(lambda: _UppercaseStateClient())
+
     await adapter.connect()
+
     snapshot = await adapter.get_telemetry_snapshot()
+
     assert snapshot.current_state == "passive"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_telemetry_snapshot_defaults_battery_when_client_lacks_it():
+
     """Real dobot_quad.RobotClient has no battery_percent attribute (battery
+
     is DDS/BMS-only, out of scope this round) -- must degrade to 0.0 rather
+
     than raising AttributeError, unlike FakeRobotClient's test convenience."""
 
+
+
     class _RealShapedRobotState:
+
         pos_body = (1.0, 2.0, 0.0)
+
         vel_body = (0.0, 0.0, 0.0)
+
         acc_body = (0.0, 0.0, 0.0)
+
         omega_body = (0.0, 0.0, 0.0)
+
         ori_body = (0.0, 0.0, 0.0)
+
         jpos_leg = [0.0] * 12
+
         jvel_leg = [0.0] * 12
+
         jtau_leg = [0.0] * 12
+
         grf_left = (0.0, 0.0, 0.0)
+
         grf_right = (0.0, 0.0, 0.0)
 
+
+
     class _RealShapedStateResponse:
+
         current_state = "balance_stand"
+
         current_speed_ratio = 50
+
         obstacle_avoidance_enabled = True
+
         robot_state = _RealShapedRobotState()
 
+
+
     class _RealShapedClient:
+
         def enable_safety_ready(self):
+
             pass
 
+
+
         def is_quad_wheel(self):
+
             return False
 
+
+
         def get_state(self):
+
             return _RealShapedStateResponse()
 
+
+
     adapter = DobotAdapter(lambda: _RealShapedClient())
+
     await adapter.connect()
+
     snapshot = await adapter.get_telemetry_snapshot()
+
     assert snapshot.battery_percent == 0.0
+
     assert snapshot.pos_body == (1.0, 2.0, 0.0)
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_disconnect_closes_client_and_clears_state():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.disconnect()
+
     with pytest.raises(RuntimeError):
+
         await adapter.get_sdk_state()
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_change_mode_leaves_robot_type_unchanged():
+
     """change_mode() switches gait on quad (walk <-> flying_trot) or leg
+
     configuration on wheel (parallel <-> X), NOT quad <-> wheel. Robot type is
+
     physical hardware: the SDK exposes get_robot_type() and no setter, as
+
     FootTypeSection.tsx already documents. This previously asserted a type
+
     flip, which encoded a misreading of the vendored SDK."""
+
     for robot_type in ("quad", "wheel"):
+
         client = FakeRobotClient(robot_type=robot_type)
+
         adapter = DobotAdapter(lambda: client)
+
         await adapter.connect()
+
         await adapter.change_mode()
+
         assert client.robot_type == robot_type
+
         assert await adapter.get_robot_config() == robot_type
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_speed_ratio_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.set_speed_ratio(75)
+
     assert client.get_state().current_speed_ratio == 75
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_speed_ratio_reflected_in_telemetry_snapshot():
+
     """set_speed_ratio must be observable end-to-end via telemetry, not just
+
     on the client -- get_telemetry_snapshot() reads FakeRobotClient.get_state(),
+
     which reads the same _speed_ratio attribute set_speed_ratio writes to."""
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.set_speed_ratio(75)
+
     snapshot = await adapter.get_telemetry_snapshot()
+
     assert snapshot.current_speed_ratio == 75
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_send_velocity_sequence_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.send_velocity_sequence([(0.5, 0.0, 0.0, 0.25)], gait="walk", speed_ratio=60)
+
     assert client.last_velocity_sequence == {
+
         "steps": [(0.5, 0.0, 0.0, 0.25)],
+
         "gait": "walk",
+
         "speed_ratio": 60,
+
         "stand_down_after": False,
+
     }
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_line_walk_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.line_walk("forward", 2.0)
+
     assert client.last_line_walk == {"direction": "forward", "distance": 2.0}
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_rotate_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.rotate("left", 45.0)
+
     assert client.last_rotate == {"direction": "left", "angle": 45.0}
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_circle_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.circle("right", 2)
+
     assert client.last_circle == {"direction": "right", "turns": 2}
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_balance_axis_calls_correct_client_method():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.balance_axis("yaw", 15.0, 0.5, "dynamic")
+
     assert client.last_balance_call == ("yaw", 15.0, 0.5, "dynamic")
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_balance_neutral_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.balance_neutral()
+
     assert client.last_balance_call[0] == "neutral"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_balance_sequence_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     steps = [("balance_pitch", 15.0, 0.5, "dynamic")]
+
     await adapter.balance_sequence(steps)
+
     assert client.last_balance_sequence == steps
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_dynamic_pose_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.dynamic_pose(2.0, roll_deg=10.0, pitch_deg=5.0, yaw_deg=0.0, height_m=-0.05)
+
     assert client.last_pose_call == ("dynamic", 2.0, 10.0, 5.0, 0.0, -0.05)
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_static_pose_calls_client():
+
     client = FakeRobotClient()
+
     adapter = DobotAdapter(lambda: client)
+
     await adapter.connect()
+
     await adapter.static_pose(3.0, roll_deg=-10.0, pitch_deg=0.0, yaw_deg=5.0, height_m=0.0)
+
     assert client.last_pose_call == ("static", 3.0, -10.0, 0.0, 5.0, 0.0)
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_get_motions_returns_motion_id_list():
+
     adapter = DobotAdapter(lambda: FakeRobotClient())
+
     await adapter.connect()
+
     motions = await adapter.get_motions()
+
     assert "walk" in motions
+
     assert isinstance(motions, list)
 
 
+
+
+
 class _FakeDdsMessages:
+
     @staticmethod
+
     def led_control():
+
         from fake_dds_middleware import FakeLEDControl
+
         return FakeLEDControl()
 
+
+
     @staticmethod
+
     def leds_cmd():
+
         from fake_dds_middleware import FakeLedsCmd
+
         return FakeLedsCmd()
 
+
+
     @staticmethod
+
     def header():
+
         from fake_dds_middleware import FakeHeader
+
         return FakeHeader()
 
+
+
     @staticmethod
+
     def time():
+
         from fake_dds_middleware import FakeTime
+
         return FakeTime()
 
-    @staticmethod
-    def voice_cmd():
-        from fake_dds_middleware import FakeVoiceCmd
-        return FakeVoiceCmd()
+
 
     @staticmethod
+
+    def voice_cmd():
+
+        from fake_dds_middleware import FakeVoiceCmd
+
+        return FakeVoiceCmd()
+
+
+
+    @staticmethod
+
     def voice_priority_normal():
+
         return 0
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_led_creates_writer_once_and_publishes():
+
     from fake_dds_middleware import FakePyDDSMiddleware
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(
+
         lambda: FakeRobotClient(),
+
         dds_middleware_factory=lambda: middleware,
+
         dds_messages=_FakeDdsMessages,
+
     )
+
     await adapter.connect()
 
+
+
     await adapter.set_led({"name": "leg_light1", "r": 255, "g": 0, "b": 0, "brightness": 255, "priority": 0})
+
     await adapter.set_led({"name": "leg_light2", "r": 0, "g": 255, "b": 0, "brightness": 255, "priority": 0})
 
+
+
     assert "rt/leds/cmd" in middleware.created_writers
+
     assert len(middleware.published["rt/leds/cmd"]) == 2
+
     first_cmd = middleware.published["rt/leds/cmd"][0]
+
     assert first_cmd.leds()[0].name() == "leg_light1"
+
     assert first_cmd.leds()[0].r() == 255
 
 
+
+
+
 async def _no_sleep(_seconds):
+
     """Skips speak_pcm's real-time chunk pacing (and the DDS discovery settle)
+
     so these tests don't take seconds of wall clock."""
+
     return None
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_speak_pcm_streams_audio_bytes_not_a_path():
+
     """Streaming mode carries the audio in the message, so it needs no file on
+
     the robot's disk. Forwarding a path was why uploaded clips never played: it
+
     named a file on the *cloud's* disk, while the robot resolves
+
     VoiceCmd(type="file") against its own."""
+
     from fake_dds_middleware import FakePyDDSMiddleware
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(
+
         lambda: FakeRobotClient(),
+
         dds_middleware_factory=lambda: middleware,
+
         dds_messages=_FakeDdsMessages,
+
         sleep=_no_sleep,
+
     )
+
     await adapter.connect()
 
-    pcm = bytes([1, 2]) * 4800  # 2 chunks worth at 24kHz/16-bit
+
+
+    pcm = bytes([1, 2]) * 4800  # 2 chunks worth at 24kHz/16-bit
     chunks = await adapter.speak_pcm(pcm)
 
+
+
     assert "rt/voice/cmd" in middleware.created_writers
+
     assert chunks == 2
+
     published = middleware.published["rt/voice/cmd"]
+
     assert len(published) == 2
+
     for message in published:
+
         assert message.type() == "streaming"
+
         assert message.path() == ""
+
         assert message.data()
+
     # Reassembled payload must be the original PCM, byte for byte.
+
     assert bytes(b for m in published for b in m.data()) == pcm
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_speak_pcm_flags_only_the_final_chunk():
+
     """The stream-end flag: without it the robot can hold the tail of the audio
+
     waiting for more."""
+
     from fake_dds_middleware import FakePyDDSMiddleware
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(
+
         lambda: FakeRobotClient(),
+
         dds_middleware_factory=lambda: middleware,
+
         dds_messages=_FakeDdsMessages,
+
         sleep=_no_sleep,
+
     )
+
     await adapter.connect()
+
+
 
     await adapter.speak_pcm(bytes([0, 1]) * 12000)  # 5 chunks
 
+
+
     flags = [m.flag() for m in middleware.published["rt/voice/cmd"]]
+
     assert len(flags) == 5
+
     assert flags[-1] is True
+
     assert not any(flags[:-1])
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_speak_file_still_available_for_robot_side_clips():
+
     """Kept for the future clip-library-on-the-robot path (better for repeated
+
     announcements), which is blocked only on robot filesystem credentials."""
+
     from fake_dds_middleware import FakePyDDSMiddleware
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(
+
         lambda: FakeRobotClient(),
+
         dds_middleware_factory=lambda: middleware,
+
         dds_messages=_FakeDdsMessages,
+
         sleep=_no_sleep,
+
     )
+
     await adapter.connect()
+
+
 
     await adapter.speak_file("/root/announcement.wav")
 
+
+
     published = middleware.published["rt/voice/cmd"][-1]
+
     assert published.type() == "file"
+
     assert published.path() == "/root/announcement.wav"
+
     assert published.data() == []
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_lower_state_translates_imu_motors_and_battery():
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData, FakeMotorStateData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
 
+
+
     received = []
+
     await adapter.subscribe_lower_state(lambda imu, motors, battery_level: received.append((imu, motors, battery_level)))
 
+
+
     assert "rt/lower/state" in middleware.subscriptions
+
     fake_state = FakeLowerStateData(
+
         motors=[FakeMotorStateData(mode=4, q=i * 0.1, motor_temp=30 + i) for i in range(16)],
+
         battery_level=72,
+
     )
+
     middleware.subscriptions["rt/lower/state"](fake_state)
 
+
+
     assert len(received) == 1
+
     imu, motors, battery_level = received[0]
+
     assert imu.accelerometer == (0.0, 0.0, 9.8)
+
     assert len(motors) == 16
+
     assert motors[5].q == pytest.approx(0.5)
+
     assert motors[5].motor_temp == 35
+
     assert battery_level == 72
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_lower_state_caches_battery_for_telemetry_snapshot():
+
     """Regression test: get_telemetry_snapshot() previously always reported
+
     battery_percent=0.0 on the real robot (no gRPC field exists) -- once a
+
     real DDS BMS reading arrives via subscribe_lower_state(), it must use
+
     that instead."""
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
+
     await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
+
 
     middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=63))
 
+
+
     snapshot = await adapter.get_telemetry_snapshot()
+
     assert snapshot.battery_percent == 63.0
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_rgb_frame_passes_through_jpeg_bytes_unmodified():
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeCompressedImageData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
 
+
+
     received = []
+
     await adapter.subscribe_rgb_frame("front", lambda jpeg_bytes, frame_id: received.append((jpeg_bytes, frame_id)))
 
+
+
     assert "rt/camera/camera2/image_compressed" in middleware.subscriptions
+
     middleware.subscriptions["rt/camera/camera2/image_compressed"](
+
         FakeCompressedImageData(data=b"\xff\xd8\xff\xe0fakejpeg", frame_id="camera2_optical_frame"),
+
     )
+
+
 
     assert received == [(b"\xff\xd8\xff\xe0fakejpeg", "camera2_optical_frame")]
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_rgb_frame_back_camera_uses_camera3_topic():
+
     from fake_dds_middleware import FakePyDDSMiddleware
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
 
+
+
     await adapter.subscribe_rgb_frame("back", lambda jpeg_bytes, frame_id: None)
+
+
 
     assert "rt/camera/camera3/image_compressed" in middleware.subscriptions
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_depth_frame_passes_through_raw_fields():
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeImageData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
 
+
+
     received = []
+
     await adapter.subscribe_depth_frame("front", lambda w, h, enc, data: received.append((w, h, enc, data)))
 
+
+
     middleware.subscriptions["rt/camera/camera2/image_depth"](
+
         FakeImageData(width=640, height=480, encoding="16UC1", data=b"\x00\x01"),
+
     )
+
+
 
     assert received == [(640, 480, "16UC1", b"\x00\x01")]
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_subscribe_voice_state_passes_through_audio_and_angle():
+
     from fake_dds_middleware import FakePyDDSMiddleware, FakeVoiceStateData
 
+
+
     middleware = FakePyDDSMiddleware(0)
+
     adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+
     await adapter.connect()
 
+
+
     received = []
+
     await adapter.subscribe_voice_state(lambda pcm_bytes, angle_deg: received.append((pcm_bytes, angle_deg)))
 
+
+
     assert "rt/voice/state" in middleware.subscriptions
+
     middleware.subscriptions["rt/voice/state"](FakeVoiceStateData(data=b"\x00\x00\x01\x01", angle=42.5))
+
+
 
     assert received == [(b"\x00\x00\x01\x01", 42.5)]
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_state_settles_after_the_switch():
+
     """The SDK's own state helpers sleep DEFAULT_STATE_POST_SLEEP_SECONDS (2.0)
+
     after a successful switch; we call set_target_state() directly and so have
+
     to apply it ourselves. Without it a chained transition commands the second
+
     switch the instant the first reports done, while the robot is still moving."""
+
     slept = []
+
     client = FakeRobotClient(robot_type="wheel")
+
     adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+
     await adapter.connect()
 
+
+
     await adapter.set_state("ready")
+
+
 
     assert slept == [DobotAdapter.DEFAULT_STATE_SETTLE_S]
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_state_settle_can_be_disabled():
+
     slept = []
+
     adapter = DobotAdapter(
+
         lambda: FakeRobotClient(robot_type="wheel"),
+
         state_settle_s=0.0, sleep=lambda s: _noop_sleep(slept, s),
+
     )
+
     await adapter.connect()
 
+
+
     await adapter.set_state("ready")
+
+
 
     assert slept == []
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_set_state_settles_once_per_switch_in_a_chain():
+
     slept = []
+
     client = FakeRobotClient(robot_type="wheel")
+
     adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+
     await adapter.connect()
 
+
+
     await adapter.set_state("ready")
+
     await adapter.set_state("wheel_loco")
 
+
+
     assert slept == [2.0, 2.0]
+
     assert client.get_current_state_name() == "wheel_loco"
 
 
+
+
+
 async def _noop_sleep(recorder, seconds):
+
     """Records the requested delay instead of waiting for it."""
+
     recorder.append(seconds)
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_blocking_sdk_calls_do_not_stall_the_event_loop():
+
     """Every dobot_quad call is synchronous gRPC. Run directly in the event
+
     loop, one unreachable robot starves everything else on that loop.
 
+
+
     Measured against real hardware: get_state() returns in ~0ms when the robot
+
     answers, but blocks 3.07s when it doesn't (UNAVAILABLE by timeout, as
+
     opposed to an instant "connection refused"). telemetry_reader polls at 10Hz,
+
     so the loop was blocked ~97% of the time -- and commands, which arrive on
+
     paho's thread and are queued with run_coroutine_threadsafe, never got
+
     scheduled. They sat at "Sending..." forever while telemetry and heartbeat
+
     kept publishing, so the bridge still looked online.
+
     """
+
     import asyncio as _asyncio
+
     import time as _time
 
+
+
     class _SlowClient(FakeRobotClient):
+
         def get_state(self):
+
             _time.sleep(0.3)
+
             return super().get_state()
 
+
+
     adapter = DobotAdapter(
+
         lambda: _SlowClient(robot_type="wheel"), state_settle_s=0.0,
+
     )
+
     await adapter.connect()
+
+
 
     ticks = 0
 
+
+
     async def ticker():
+
         nonlocal ticks
+
         while True:
+
             await _asyncio.sleep(0.01)
+
             ticks += 1
 
+
+
     task = _asyncio.create_task(ticker())
+
     await _asyncio.sleep(0)  # let the ticker start
+
     await adapter.get_telemetry_snapshot()
+
     during = ticks
+
     task.cancel()
 
+
+
     # A 0.3s blocking call offloaded to a thread leaves room for ~30 ticks.
+
     # Run inline, the loop is frozen and the ticker cannot advance at all.
+
     assert during >= 10, f"event loop was starved during the SDK call ({during} ticks)"
 
 
+
+
+
 @pytest.mark.asyncio
+
 async def test_enable_safety_ready_runs_on_the_main_thread():
+
     """The real SDK's enable_safety_ready() installs a SIGINT handler so Ctrl+C
+
     lies the robot down before exit. CPython only permits signal.signal() on the
+
     main thread, so offloading this particular call to a worker raised
+
     "ValueError: signal only works in main thread of the main interpreter" and
+
     the bridge died at startup -- caught on the device, not here, because the
+
     fake didn't model the constraint until now."""
+
     import threading
 
+
+
     client = FakeRobotClient(robot_type="wheel")
+
     adapter = DobotAdapter(lambda: client, state_settle_s=0.0)
+
     await adapter.connect()
 
+
+
     assert client.safety_ready_called is True
+
     assert client.safety_ready_thread is threading.main_thread()
 
 
+
+
+
 def test_dds_middleware_arg_prefers_the_yaml_config_path():
+
     """PyDDSMiddleware is overloaded: a str is a YAML config path, an int is a
+
     bare domain id. Passing only the domain id creates a participant on the
+
     right domain -- so SPDP discovery works and tcpdump shows the robot's
+
     multicast arriving -- but applies none of the QoS from the vendor's
+
     dds_config.yaml, so readers never match the robot's writers and ZERO
+
     samples are delivered. Confirmed on hardware: the vendored
+
     e4_imu_state_sub.py (which passes the yaml) streams thousands of
+
     LowerState messages while our bridge saw none.
 
+
+
     Our own low_level_sdk_playground already preferred the config path
+
     (low_level_shared.py); only the bridge hardcoded the domain id."""
+
     from dobot_adapter import dds_middleware_arg
 
+
+
     class _Cfg:
+
         dds_config_path = "/etc/roverhub/dds_config.yaml"
+
         dds_domain_id = 0
+
+
 
     assert dds_middleware_arg(_Cfg()) == "/etc/roverhub/dds_config.yaml"
 
 
+
+
+
 def test_dds_middleware_arg_falls_back_to_domain_id():
+
     from dobot_adapter import dds_middleware_arg
 
+
+
     class _Cfg:
+
         dds_config_path = ""
+
         dds_domain_id = 3
+
+
 
     assert dds_middleware_arg(_Cfg()) == 3
 
 
+
+
+
 def test_default_dds_config_path_points_at_the_vendored_yaml():
+
     """Default resolves off __file__, not cwd -- the vendor example only worked
+
     because it was run from low_level/python where 'config/dds_config.yaml' is
+
     relative; the bridge runs from robot_bridge/."""
+
     from pathlib import Path
+
     from config import BridgeConfig
 
+
+
     cfg = BridgeConfig.from_env()
+
     assert cfg.dds_config_path.endswith("dds_config.yaml")
+
     assert Path(cfg.dds_config_path).is_absolute()
+
+
+# --- volume ----------------------------------------------------------------
+#
+# VoiceCmd carries no volume field and the robot exposes no speaker-volume API,
+# so scaling the samples is the only control available. Applied at stream time so
+# changing volume needs no re-upload.
+
+
+def test_scale_pcm_volume_halves_amplitude():
+    from array import array
+
+    src = array("h", [10000, -10000, 4, -4]).tobytes()
+    out = array("h")
+    out.frombytes(DobotAdapter.scale_pcm_volume(src, 0.5))
+
+    assert list(out) == [5000, -5000, 2, -2]
+
+
+def test_scale_pcm_volume_is_a_no_op_at_full_volume():
+    from array import array
+
+    src = array("h", [1, -2, 32767, -32768]).tobytes()
+
+    assert DobotAdapter.scale_pcm_volume(src, 1.0) == src
+
+
+def test_scale_pcm_volume_silences_at_zero():
+    from array import array
+
+    src = array("h", [10000, -10000]).tobytes()
+    out = array("h")
+    out.frombytes(DobotAdapter.scale_pcm_volume(src, 0.0))
+
+    assert list(out) == [0, 0]
+    assert len(DobotAdapter.scale_pcm_volume(src, 0.0)) == len(src)
+
+
+def test_scale_pcm_volume_clamps_instead_of_wrapping_when_boosted():
+    # Wrapping would flip a loud sample to the opposite extreme -- a
+    # full-amplitude screech. Clipping is merely distortion.
+    from array import array
+
+    src = array("h", [30000, -30000]).tobytes()
+    out = array("h")
+    out.frombytes(DobotAdapter.scale_pcm_volume(src, 4.0))
+
+    assert list(out) == [32767, -32768]
+
+
+def test_scale_pcm_volume_tolerates_an_odd_trailing_byte():
+    # A truncated final byte cannot form a sample; dropping it beats raising.
+    assert DobotAdapter.scale_pcm_volume(bytes([1, 2, 3]), 0.5) is not None
+
+
+@pytest.mark.asyncio
+async def test_speak_pcm_applies_volume_before_streaming():
+    from array import array
+    from fake_dds_middleware import FakePyDDSMiddleware
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(),
+        dds_middleware_factory=lambda: middleware,
+        dds_messages=_FakeDdsMessages,
+        sleep=_no_sleep,
+    )
+    await adapter.connect()
+
+    loud = array("h", [20000] * 4800).tobytes()
+    await adapter.speak_pcm(loud, volume=0.5)
+
+    sent = array("h")
+    sent.frombytes(bytes(b for m in middleware.published["rt/voice/cmd"] for b in m.data()))
+    assert set(sent) == {10000}
