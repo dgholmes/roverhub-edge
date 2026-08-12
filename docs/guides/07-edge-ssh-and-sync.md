@@ -159,31 +159,48 @@ hook. Override the target with `EDGE_HOST` / `EDGE_USER` / `EDGE_PATH` /
 | `DRIFT` on **edge-side edits** | ⚠️ The most serious one. Someone edited tracked files *directly on the device*. Those changes exist nowhere else — not in git, not on your machine, not in any backup — and the next `git pull` may overwrite or conflict with them. Inspect (`ssh … "git -C … diff"`) and get them into git before pulling. |
 | `WARN` on **local uncommitted** | Informational, not drift. Normal mid-development. Just means the edge can't receive that work until it's committed and pushed. |
 
-### 2.4 Reconciling
+### 2.4 Reconciling — use `update_edge.sh`
 
-The script prints the exact commands for your paths. In short:
+`check_edge_sync.sh` only *reports* drift. `update_edge.sh` closes it:
 
 ```bash
-# 1. Publish local changes -- BOTH repos, since shared/ lives in the root one
-git push                                        # root repo (shared/, docs/)
-git -C roverhub-edge push                       # bridge code
-
-# 2. Update the device
-ssh rover@<device> 'git -C ~/roverhub/roverhub-edge pull && \
-    git -C ~/roverhub/roverhub-edge submodule update --init --recursive'
-
-# 3. Update shared/ -- which command depends on how the device was provisioned:
-#    cloned (guide 08 section 8):
-ssh rover@<device> 'git -C ~/roverhub pull'
-#    scp'd (the Jetson, provisioned before the root repo had a remote):
-scp -O -r shared rover@10.0.12.116:~/roverhub/shared
-
-# 4. If the SDK pin changed, reinstall its artifacts -- see section 3.3 and guide 03 section 1
-# 5. Restart the bridge.
+scripts/update_edge.sh                                  # Jetson (defaults)
+EDGE_HOST=10.0.12.22 scripts/update_edge.sh             # Raspberry Pi
+EDGE_HOST=10.0.12.22 DRY_RUN=1 scripts/update_edge.sh   # show, change nothing
 ```
 
-`scripts/check_edge_sync.sh --fix` will offer to run steps 2 and 3 for you after
-showing what it intends to do.
+It refuses to proceed rather than half-deploying, and every guard corresponds to
+a real incident:
+
+| Step | Why it's there |
+|---|---|
+| Local repos committed **and pushed** | The device pulls from GitHub, not your disk. A deploy "worked" once while the fix sat unpushed — the device was verified running old code with the fix three commits deep in a local branch. |
+| Both repos checked | `roverhub-edge` and `shared` are independent repos with separate push cycles. Pushing only the bridge silently leaves the wire contract behind. |
+| Aborts on edge-side edits | Tracked files modified on the device exist nowhere else; a pull would destroy them. |
+| `__pycache__` cleared | A `.pyc` outlives its source, so after a rename the device keeps importing a module that exists in no repo. |
+| `pytest` **on the device** | The only check that exercises that device's interpreter, venv and installed wheels. |
+| Reports the running bridge | `main.py` reads config and builds everything at startup, so a running bridge keeps executing old code however much you pull. |
+| Re-runs `check_edge_sync.sh` | Independent verification, rather than trusting its own success. |
+
+**It never restarts the bridge.** That drops control of a physical robot — an
+operator decision, not a script's. It prints the restart commands instead,
+including `source scripts/setup_dds_env.sh`, because `CYCLONEDDS_URI` is not read
+from `.env` and a bridge started without it runs cleanly while receiving no DDS
+data at all.
+
+`shared/` is handled automatically per device, because provisioning differs and
+guessing wrong is a silent no-op:
+
+- **Cloned** (`git@github.com:dgholmes/roverhub-shared.git`) — the Pi, and any
+  device provisioned per guide 08 §8. Updated with `git pull`.
+- **`scp`'d copy with no git** — the Jetson, provisioned before `shared/` was
+  extracted into its own repo on 2026-08-11. The script copies `*.py` and
+  `schemas/*.py` and suggests reprovisioning it as a clone.
+
+The script asks the device which it is rather than assuming.
+
+If the SDK submodule pin moved, reinstall its artifacts — see §3.3 and guide 03 §1.
+That is deliberately **not** automated: an SDK bump changes robot behaviour.
 
 ---
 

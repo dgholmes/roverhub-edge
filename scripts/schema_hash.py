@@ -3,8 +3,14 @@
 
     python3 schema_hash.py <dir>      # prints a 12-char hex digest
 
-Used by check_edge_sync.sh to detect drift in `shared/schemas/`, which has no git
-remote and is deployed by scp -- so git can't tell you when it has drifted.
+Used by check_edge_sync.sh to detect drift in `shared/schemas/`.
+
+Still needed after `shared/` was extracted into its own repo (2026-08-11):
+provisioning differs per device. Devices cloned per guide 08 section 8 (the Pi)
+have real git state, but older ones (the Jetson) carry an scp'd copy with no
+git at all -- and a content hash is the only thing that detects drift there.
+It also catches a schemas/ edited directly on any device, which git would show
+only on the cloned ones.
 
 Why Python rather than `sha256sum | sort | sha256sum`: sha256sum's output format
 is not portable. Git Bash on Windows defaults to binary mode and emits

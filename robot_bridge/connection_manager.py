@@ -53,11 +53,12 @@ class ConnectionManager:
         # restart (this project's mosquitto.conf sets persistence false).
         #
         # schema_version is the wire-contract handshake. shared/schemas/ is
-        # deployed to edge devices by scp (it has no git remote of its own), so
-        # an edge device can silently end up on a different schema revision than
-        # the cloud -- which surfaces as missing/None fields rather than an
-        # error. Announcing it here lets the backend detect that on connect and
-        # say so, instead of quietly producing bad data. See
+        # its own repo (github.com/dgholmes/roverhub-shared) since 2026-08-11, but
+        # it is still provisioned per-device: cloned on some, scp'd on older ones
+        # with no git at all. So an edge device can silently end up on a different
+        # schema revision than the cloud -- which surfaces as missing/None fields
+        # rather than an error. Announcing it here lets the backend detect that on
+        # connect and say so, instead of quietly producing bad data. See
         # shared/schemas/version.py.
         topic = f"roverhub/admin/{self._config.bridge_id}/register"
         payload = {
