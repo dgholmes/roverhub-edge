@@ -25,14 +25,26 @@ def real_client_factory(config: BridgeConfig):
     return RobotClient(config.robot_ip)
 
 
-def real_dds_middleware_factory():
-    """Constructs the real dds_middleware_python.PyDDSMiddleware. Only
-    reachable in production -- dds_middleware_python cannot be installed on
-    this dev machine (Linux/Jetson-specific .deb package), so this path has
-    never been exercised, only the fake in tests/fake_dds_middleware.py."""
+def dds_middleware_arg(config):
+    """The argument to hand PyDDSMiddleware.
+
+    The constructor is overloaded: a str is a YAML config path, an int is a bare
+    domain id. Prefer the config path -- see BridgeConfig.dds_config_path for
+    why the bare domain id silently delivers no samples.
+    """
+    return config.dds_config_path or config.dds_domain_id
+
+
+def real_dds_middleware_factory(config):
+    """Constructs a real dds_middleware_python.PyDDSMiddleware.
+
+    Only reachable in production -- dds_middleware_python installs only on
+    Linux/aarch64 or Linux/x86_64 from the vendored .whl, so this path is
+    exercised on hardware, never by the fake in tests/fake_dds_middleware.py.
+    """
     import dds_middleware_python as dds
 
-    return dds.PyDDSMiddleware(0)
+    return dds.PyDDSMiddleware(dds_middleware_arg(config))
 
 
 class _RealDdsMessages:
@@ -84,7 +96,7 @@ class DobotAdapter:
     def __init__(
         self,
         client_factory: ClientFactory,
-        dds_middleware_factory=real_dds_middleware_factory,
+        dds_middleware_factory=None,
         dds_messages=_RealDdsMessages,
         state_settle_s: float = DEFAULT_STATE_SETTLE_S,
         sleep=asyncio.sleep,
@@ -456,5 +468,11 @@ class DobotAdapter:
 
     def _get_dds_middleware(self):
         if self._dds_middleware is None:
+            if self._dds_middleware_factory is None:
+                raise RuntimeError(
+                    "no dds_middleware_factory was provided -- pass "
+                    "lambda: real_dds_middleware_factory(config), which supplies the "
+                    "YAML config path PyDDSMiddleware needs (see dds_middleware_arg)"
+                )
             self._dds_middleware = self._dds_middleware_factory()
         return self._dds_middleware

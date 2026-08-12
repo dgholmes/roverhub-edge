@@ -617,3 +617,46 @@ async def test_enable_safety_ready_runs_on_the_main_thread():
 
     assert client.safety_ready_called is True
     assert client.safety_ready_thread is threading.main_thread()
+
+
+def test_dds_middleware_arg_prefers_the_yaml_config_path():
+    """PyDDSMiddleware is overloaded: a str is a YAML config path, an int is a
+    bare domain id. Passing only the domain id creates a participant on the
+    right domain -- so SPDP discovery works and tcpdump shows the robot's
+    multicast arriving -- but applies none of the QoS from the vendor's
+    dds_config.yaml, so readers never match the robot's writers and ZERO
+    samples are delivered. Confirmed on hardware: the vendored
+    e4_imu_state_sub.py (which passes the yaml) streams thousands of
+    LowerState messages while our bridge saw none.
+
+    Our own low_level_sdk_playground already preferred the config path
+    (low_level_shared.py); only the bridge hardcoded the domain id."""
+    from dobot_adapter import dds_middleware_arg
+
+    class _Cfg:
+        dds_config_path = "/etc/roverhub/dds_config.yaml"
+        dds_domain_id = 0
+
+    assert dds_middleware_arg(_Cfg()) == "/etc/roverhub/dds_config.yaml"
+
+
+def test_dds_middleware_arg_falls_back_to_domain_id():
+    from dobot_adapter import dds_middleware_arg
+
+    class _Cfg:
+        dds_config_path = ""
+        dds_domain_id = 3
+
+    assert dds_middleware_arg(_Cfg()) == 3
+
+
+def test_default_dds_config_path_points_at_the_vendored_yaml():
+    """Default resolves off __file__, not cwd -- the vendor example only worked
+    because it was run from low_level/python where 'config/dds_config.yaml' is
+    relative; the bridge runs from robot_bridge/."""
+    from pathlib import Path
+    from config import BridgeConfig
+
+    cfg = BridgeConfig.from_env()
+    assert cfg.dds_config_path.endswith("dds_config.yaml")
+    assert Path(cfg.dds_config_path).is_absolute()

@@ -2,6 +2,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+# Resolved off __file__, never cwd: the vendor example only worked because it
+# was run from low_level/python, where "config/dds_config.yaml" is relative.
+# The bridge runs from robot_bridge/.
+_DEFAULT_DDS_CONFIG_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "vendor/dobot_quad_sdk/low_level/python/config/dds_config.yaml"
+)
 
 
 @dataclass(frozen=True)
@@ -19,19 +29,27 @@ class BridgeConfig:
     stale_telemetry_threshold_s: float
     cmd_timeout_s: float
     reconnect_backoff_max_s: float
-    # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- require
-    # dds_middleware_python, which only installs on Linux/aarch64 or
-    # Linux/x86_64 hosts with the vendored .whl (see docs/09-low-level-sdk.md).
-    # Defaults to disabled so existing gRPC-only deployments (e.g. this dev
-    # machine) don't crash on startup trying to import a module that isn't
-    # there -- must be explicitly enabled once running on a Jetson/Raspberry
-    # Pi wired to the robot's DDS network.
+    # PyDDSMiddleware is overloaded: a str is a YAML config path, an int is a
+    # bare domain id. The bare domain id creates a participant on the right
+    # domain -- so SPDP discovery works and the robot's multicast arrives -- but
+    # applies none of the reader QoS from the vendor's dds_config.yaml, so
+    # readers never match the robot's writers and ZERO samples are delivered.
+    # Always prefer the config path; DDS_DOMAIN_ID is only a fallback.
+    dds_config_path: str = ""
+    dds_domain_id: int = 0
     # Seconds of command inactivity after which the bridge lowers the robot and
     # de-energises its motors (ready -> passive). Bridge-side rather than
     # frontend-side deliberately: it must still fire when the operator closes
     # the browser tab or the uplink drops, which is exactly when an unattended
     # energised robot matters most. 0 disables it.
     idle_passive_timeout_s: float = 300.0
+    # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- require
+    # dds_middleware_python, which only installs on Linux/aarch64 or
+    # Linux/x86_64 hosts with the vendored .whl (see docs/08-low-level-sdk.md).
+    # Defaults to disabled so existing gRPC-only deployments (e.g. this dev
+    # machine) don't crash on startup trying to import a module that isn't
+    # there -- must be explicitly enabled once running on a Jetson/Raspberry
+    # Pi wired to the robot's DDS network.
     low_level_enabled: bool = False
     lower_state_publish_hz: float = 5.0
     video_stream_host: str = "0.0.0.0"
@@ -53,6 +71,8 @@ class BridgeConfig:
             stale_telemetry_threshold_s=float(os.environ.get("STALE_TELEMETRY_THRESHOLD_S", "3.0")),
             cmd_timeout_s=float(os.environ.get("CMD_TIMEOUT_S", "10.0")),
             reconnect_backoff_max_s=float(os.environ.get("RECONNECT_BACKOFF_MAX_S", "60.0")),
+            dds_config_path=os.environ.get("DDS_CONFIG_PATH", str(_DEFAULT_DDS_CONFIG_PATH)),
+            dds_domain_id=int(os.environ.get("DDS_DOMAIN_ID", "0")),
             idle_passive_timeout_s=float(os.environ.get("IDLE_PASSIVE_TIMEOUT_S", "300.0")),
             low_level_enabled=os.environ.get("LOW_LEVEL_DDS_ENABLED", "false").lower() == "true",
             lower_state_publish_hz=float(os.environ.get("LOWER_STATE_PUBLISH_HZ", "5.0")),

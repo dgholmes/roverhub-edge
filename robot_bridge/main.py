@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
-from dobot_adapter import DobotAdapter, real_client_factory
+from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from heartbeat import HeartbeatSender
 from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
@@ -62,7 +62,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     if client_factory is None:
         client_factory = lambda: real_client_factory(config)
 
-    adapter = DobotAdapter(client_factory)
+    # The DDS factory needs config for the YAML path PyDDSMiddleware expects --
+    # a bare domain id silently delivers zero samples (see dds_middleware_arg).
+    adapter = DobotAdapter(
+        client_factory,
+        dds_middleware_factory=lambda: real_dds_middleware_factory(config),
+    )
     connection = ConnectionManager(config, mqtt_client_factory)
     safety = SafetyManager(config)
     latest_battery = _LatestBattery()
