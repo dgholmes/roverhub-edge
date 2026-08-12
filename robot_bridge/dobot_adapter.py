@@ -124,6 +124,14 @@ class DobotAdapter:
         self._dds_middleware = None
         self._led_writer_created = False
         self._voice_writer_created = False
+        # Monotonic id of the current playback. stop_speaking() bumps it, and
+        # speak_pcm abandons its loop as soon as it sees its own id is stale.
+        #
+        # A counter rather than a boolean flag: a bare flag set by a stop that
+        # arrives just after playback ended would still be set when the *next*
+        # SPEAK starts, silently killing it. Comparing generations means a stop
+        # can only ever cancel the playback that was running when it arrived.
+        self._speak_generation = 0
         # Set by subscribe_lower_state()'s callback once a real DDS BMS
         # reading has arrived -- None until then (no DDS connection yet, or
         # low-level not wired up on this host), in which case
@@ -328,7 +336,7 @@ class DobotAdapter:
             "history_depth": 5, "durability": "volatile",
         })
         self._voice_writer_created = True
-        await asyncio.sleep(VOICE_DISCOVERY_SETTLE_S)
+        await self._sleep(VOICE_DISCOVERY_SETTLE_S)
 
     @staticmethod
     def scale_pcm_volume(pcm: bytes, volume: float) -> bytes:
@@ -390,7 +398,19 @@ class DobotAdapter:
         chunks = [
             pcm[i:i + VOICE_CHUNK_BYTES] for i in range(0, len(pcm), VOICE_CHUNK_BYTES)
         ]
+
+        self._speak_generation += 1
+        generation = self._speak_generation
+
         for index, chunk in enumerate(chunks):
+            if generation != self._speak_generation:
+                # Stopped. Send an empty stream-end frame so the robot does not sit
+                # waiting for the rest of a stream that is never coming, then stop.
+                # Playback ends almost immediately because chunks are paced in real
+                # time -- at most the ~100ms already in flight, rather than the
+                # remainder of the clip.
+                await self._publish_voice_stream_end(middleware)
+                return index
             is_last = index == len(chunks) - 1
             voice = self._dds_messages.voice_cmd()
             voice.header(self._voice_header())
@@ -404,8 +424,37 @@ class DobotAdapter:
             voice.flag(is_last)
             middleware.publishVoiceCmd(voice)
             if not is_last:
-                await asyncio.sleep(VOICE_CHUNK_MS / 1000.0)
+                await self._sleep(VOICE_CHUNK_MS / 1000.0)
         return len(chunks)
+
+    async def _publish_voice_stream_end(self, middleware) -> None:
+        """An empty streaming frame with the stream-end flag set."""
+        voice = self._dds_messages.voice_cmd()
+        voice.header(self._voice_header())
+        voice.priority(self._dds_messages.voice_priority_normal())
+        voice.task_id("roverhub")
+        voice.type("streaming")
+        voice.path("")
+        voice.data([])
+        voice.flag(True)
+        middleware.publishVoiceCmd(voice)
+
+    async def stop_speaking(self) -> bool:
+        """Cancels an in-flight speak_pcm. Returns whether anything was playing.
+
+        Works because command_sender does not serialise commands -- each arrives as
+        its own coroutine, so this runs while speak_pcm is awaiting between chunks.
+        There is no stop command in the SDK's voice API (VoiceCmd carries only
+        header/priority/task_id/type/path/data/flag), so stopping means declining
+        to send the rest and telling the robot the stream has ended.
+        """
+        if not self._voice_writer_created:
+            return False  # nothing has ever played; nothing to stop
+        was_playing = self._speak_generation > 0
+        self._speak_generation += 1
+        middleware = self._get_dds_middleware()
+        await self._publish_voice_stream_end(middleware)
+        return was_playing
 
     async def speak_file(self, robot_path: str) -> None:
         """Plays a file that already exists **on the robot's own disk**.

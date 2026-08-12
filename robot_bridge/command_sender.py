@@ -206,6 +206,11 @@ class CommandSender:
             )
         elif command.type == "LED_SIGNAL":
             await self._adapter.set_led(params)
+        elif command.type == "STOP_SPEAK":
+            # Deliberately not gated on anything: stopping audio is always safe,
+            # and an operator hitting stop must not be told the robot is in the
+            # wrong state to be quiet.
+            await self._adapter.stop_speaking()
         elif command.type == "SPEAK":
             # Streaming mode, not file mode. `file_path` used to be forwarded
             # straight to the robot, but that path pointed at the *cloud's* disk

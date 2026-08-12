@@ -53,7 +53,12 @@ class SafetyManager:
         state: Optional[str] = None,
         gait: Optional[str] = None,
     ) -> SafetyCheckResult:
-        if command_type == "ESTOP":
+        # Always allowed, whatever the robot's state: an E-Stop must never be
+        # refused, and neither must silencing the robot. STOP_SPEAK moves nothing
+        # and consumes no meaningful power, so gating it behind the battery
+        # threshold or the E-Stop latch would mean an operator cannot stop a
+        # blaring announcement precisely when things have gone wrong.
+        if command_type in ("ESTOP", "STOP_SPEAK"):
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":

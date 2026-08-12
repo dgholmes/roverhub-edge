@@ -26,6 +26,7 @@ class _StubAdapter:
         self.set_led_calls = []
         self.speak_pcm_calls = []
         self.speak_volumes = []
+        self.stop_speaking_calls = 0
 
     async def get_sdk_state(self):
         if self._raise_on_get_state:
@@ -77,6 +78,10 @@ class _StubAdapter:
 
     async def set_led(self, pattern):
         self.set_led_calls.append(pattern)
+
+    async def stop_speaking(self):
+        self.stop_speaking_calls += 1
+        return True
 
     async def speak_pcm(self, pcm, volume=1.0):
         self.speak_pcm_calls.append(pcm)
@@ -738,3 +743,51 @@ async def test_wheel_set_gait_rejects_a_quad_gait(make_config):
     assert command.current_stage == "execution_failed"
     assert command.failure_reason == "REJECTED_GAIT_UNSUPPORTED"
     assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stop_speak_reaches_the_adapter(make_config):
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("STOP_SPEAK"))
+
+    assert adapter.stop_speaking_calls == 1
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+async def test_stop_speak_is_allowed_on_a_flat_battery(make_config):
+    """Silencing the robot must never be refused. Gating it behind the battery
+    threshold would block stopping a blaring announcement exactly when things
+    have gone wrong."""
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 0.0,
+    )
+
+    await sender.handle_command(_command("STOP_SPEAK"))
+
+    assert adapter.stop_speaking_calls == 1
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+async def test_stop_speak_is_allowed_while_estopped(make_config):
+    acks = []
+    adapter = _StubAdapter()
+    safety = SafetyManager(make_config())
+    safety.trigger_estop()
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("STOP_SPEAK"))
+
+    assert adapter.stop_speaking_calls == 1
