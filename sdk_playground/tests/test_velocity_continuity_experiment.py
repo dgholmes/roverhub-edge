@@ -72,6 +72,31 @@ def test_leaving_locomotion_state_invalidates_run():
     assert "PASSIVE" in m["invalid_reason"]
 
 
+def test_expected_exit_state_does_not_invalidate_run():
+    """Experiments E and G cancel their own stream on purpose and the robot
+    settles into BALANCE_STAND. That is the cancel working, so it must not be
+    reported as interference — E was flagged INVALID for succeeding on
+    2026-08-12 before expected_exit existed.
+    """
+    samples = _trace([0.4] * 30) + [(1.5 + i / 20.0, 0.0, "BALANCE_STAND") for i in range(10)]
+
+    without = analyse(samples, 0.4, LOCO)
+    assert not without["valid"]
+
+    with_expected = analyse(samples, 0.4, LOCO, expected_exit={"balance_stand"})
+    assert with_expected["valid"]
+    # The stand samples are still excluded from the velocity stats.
+    assert with_expected["driving_samples"] == 30
+    assert with_expected["mean"] == pytest.approx(0.4)
+
+
+def test_unexpected_exit_still_invalidates_even_when_others_are_expected():
+    samples = _trace([0.4] * 30) + [(1.5 + i / 20.0, 0.0, "FAULT") for i in range(10)]
+    m = analyse(samples, 0.4, LOCO, expected_exit={"balance_stand"})
+    assert not m["valid"]
+    assert "FAULT" in m["invalid_reason"]
+
+
 def test_bring_up_samples_are_excluded_from_metrics():
     """Stand-up produces large spurious velocities; they must not reach the stats.
 
@@ -160,6 +185,61 @@ def test_yaw_axis_reads_omega_not_linear_velocity():
     assert AXES["yaw"].index == 2
     assert AXES["x"].field == "vel_body"
     assert AXES["x"].index == 0
+
+
+class _ScriptedSampler:
+    """Yields programmed magnitudes so _measure_hitch can be driven without a robot."""
+
+    def __init__(self, sequence):
+        self._seq = list(sequence)
+
+    def recent(self, n):
+        val = self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
+        return [val] * n
+
+
+def test_hitch_reports_no_dip_rather_than_a_false_zero():
+    """A change that only LOWERS the target may never dip. That must read as
+    'no dip', not '0.00s recovery' — the latter is indistinguishable from an
+    instant recovery and produced a spurious 0.00s on 2026-08-12.
+    """
+    from velocity_continuity_experiment import _measure_hitch
+
+    dipped, secs = _measure_hitch(_ScriptedSampler([1.0]), 1.0, timeout=0.2)
+    assert dipped is False
+    assert secs == 0.0
+
+
+def test_hitch_measures_recovery_after_a_real_dip():
+    from velocity_continuity_experiment import _measure_hitch
+
+    sampler = _ScriptedSampler([0.0, 0.0, 1.0])
+    dipped, secs = _measure_hitch(sampler, 1.0, timeout=0.5)
+    assert dipped is True
+    assert secs is not None and secs >= 0.0
+
+
+def test_hitch_reports_failure_to_recover():
+    from velocity_continuity_experiment import _measure_hitch
+
+    dipped, secs = _measure_hitch(_ScriptedSampler([0.0]), 1.0, timeout=0.2)
+    assert dipped is True
+    assert secs is None
+
+
+def test_hitch_thresholds_are_relative_to_the_new_target():
+    """Thresholds must scale with the new target, not the commanded value —
+    speed_ratio scales the command, so 0.4 commanded achieves ~0.186.
+    """
+    from velocity_continuity_experiment import _measure_hitch
+
+    # Achieved 0.186; target 0.186 -> dip bar 0.056. A steady 0.1 is above it.
+    dipped, _ = _measure_hitch(_ScriptedSampler([0.1]), 0.186, timeout=0.15)
+    assert dipped is False
+    # Against a commanded-scale target of 0.4 the bar would be 0.12, and 0.1
+    # would be wrongly read as a dip.
+    dipped_wrong, _ = _measure_hitch(_ScriptedSampler([0.1]), 0.4, timeout=0.15)
+    assert dipped_wrong is True
 
 
 def test_hex_peer_matches_proc_net_tcp_encoding():

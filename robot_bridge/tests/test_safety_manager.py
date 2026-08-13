@@ -196,3 +196,121 @@ def test_non_velocity_command_has_no_resolved_gait(make_config):
     )
     assert result.approved is True
     assert result.resolved_gait is None
+
+
+# --- unknown battery (2026-08-12 audit F1) ------------------------------------
+
+
+def test_unknown_battery_is_rejected_distinctly_from_a_flat_one(make_config):
+    """A gRPC-only host cannot read battery at all. That must not be reported as
+    REJECTED_LOW_BATTERY -- an operator who sees "low battery" on a fully
+    charged robot learns to distrust the interlock, whereas "battery unknown"
+    tells them what to actually go and fix."""
+    safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=None)
+
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_BATTERY_UNKNOWN"
+
+
+def test_a_zero_threshold_opts_out_of_battery_gating_entirely(make_config):
+    """Setting the threshold to 0 is the explicit way to run without a battery
+    gate (what a gRPC-only deployment must do). It must then accept an unknown
+    reading rather than blocking every command."""
+    safety = SafetyManager(make_config(safety_min_battery_pct=0.0))
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=None)
+
+    assert result.approved is True
+
+
+def test_a_real_reading_below_the_threshold_still_rejects(make_config):
+    """The regression that matters: the deployed Jetson zeroed the threshold to
+    work around unknown battery, which also defeated the gate for REAL readings.
+    The test robot measured 13% -- that must be rejected at a 15% threshold."""
+    safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=13.0)
+
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+# --- control ownership (2026-08-12 audit F5) ----------------------------------
+
+
+def test_commands_are_unrestricted_until_someone_takes_control(make_config):
+    """Ownership is only enforced once claimed. A bridge nobody has taken
+    control of stays commandable, which is how every non-teleop path (idle
+    power-down, a lone operator issuing a posture command) keeps working."""
+    safety = SafetyManager(make_config())
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=80.0, initiated_by="operator-a")
+
+    assert result.approved is True
+
+
+def test_a_non_owner_cannot_command_the_robot(make_config):
+    """The interlock the browser cannot provide: control ownership was enforced
+    only in the UI, so a second tab -- or any MQTT publisher on the broker --
+    could drive a robot another operator was holding."""
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=80.0, initiated_by="operator-b")
+
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_the_owner_can_command_the_robot(make_config):
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=80.0, initiated_by="operator-a")
+
+    assert result.approved is True
+
+
+def test_control_cannot_be_stolen_while_another_operator_holds_it(make_config):
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+
+    result = safety.check("TAKE_CONTROL", sdk_connected=True, battery_percent=80.0, initiated_by="operator-b")
+
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_estop_is_never_blocked_by_ownership(make_config):
+    """Anyone must be able to stop the robot, owner or not -- an E-Stop that
+    only its owner may press is not a safety control."""
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+
+    result = safety.check("ESTOP", sdk_connected=True, battery_percent=80.0, initiated_by="operator-b")
+
+    assert result.approved is True
+
+
+def test_releasing_control_reopens_the_robot_to_others(make_config):
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+    safety.release_control()
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=80.0, initiated_by="operator-b")
+
+    assert result.approved is True
+
+
+def test_an_unattributed_command_is_refused_while_control_is_held(make_config):
+    """`initiated_by` is required to prove ownership. A command arriving without
+    one cannot be the owner's, so it must not inherit the owner's authority."""
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=80.0, initiated_by=None)
+
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"

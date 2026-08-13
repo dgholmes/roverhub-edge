@@ -80,6 +80,47 @@ async def test_line_walk_reaches_fake_robot_client_end_to_end(make_config):
 
 
 @pytest.mark.asyncio
+async def test_robot_reported_motion_failure_is_not_reported_as_success(make_config):
+    """A robot that refuses a motion must reach the operator as
+    execution_failed, carrying the SDK's own message.
+
+    The SDK's execute() reports this by RETURNING a final SequenceProgress with
+    success=False -- it raises nothing -- so a bridge that only watches for
+    exceptions stamps execution_completed on a motion that never happened.
+    """
+    acks = []
+    client = FakeRobotClient()
+    client.fail_executions("line_walk rejected: joint limit exceeded")
+    adapter = DobotAdapter(lambda: client)
+    await adapter.connect()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.5}))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert "joint limit exceeded" in acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_swallowed_grpc_error_is_not_reported_as_success(make_config):
+    """execute() catches grpc.RpcError and returns None rather than raising, so
+    a transport failure mid-sequence is indistinguishable from success unless
+    the return value is checked. It must not be stamped execution_completed."""
+    acks = []
+    client = FakeRobotClient()
+    client.swallow_executions()
+    adapter = DobotAdapter(lambda: client)
+    await adapter.connect()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("ROTATE", params={"direction": "left", "angle": 90.0}))
+
+    assert acks[-1].current_stage == "execution_failed"
+
+
+@pytest.mark.asyncio
 async def test_balance_axis_rejected_on_wheel_robot_end_to_end(make_config):
     """A wheel-gated balance command is rejected end-to-end: the real
     DobotAdapter.get_robot_config() reports "wheel" (derived from

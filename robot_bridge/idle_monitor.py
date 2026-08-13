@@ -46,6 +46,7 @@ class IdleMonitor:
         on_event: Optional[EventHandler] = None,
         estop_active_provider: Callable[[], bool] = lambda: False,
         mission_active_provider: Callable[[], bool] = lambda: False,
+        on_release_control: Callable[[], None] = lambda: None,
     ):
         self._adapter = adapter
         self._config = config
@@ -53,6 +54,7 @@ class IdleMonitor:
         self._on_event = on_event
         self._estop_active_provider = estop_active_provider
         self._mission_active_provider = mission_active_provider
+        self._on_release_control = on_release_control
         self._last_command_at = clock()
         self._fired = False
         self._running = False
@@ -97,6 +99,12 @@ class IdleMonitor:
             return False
 
         self._fired = True
+        # Hand teleop authority back. Ownership is enforced edge-side now
+        # (safety_manager.control_owner), so an operator who simply closed the
+        # browser tab would otherwise hold the robot locked indefinitely -- the
+        # robot would be de-energised AND uncommandable by anyone else.
+        # See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F5.
+        self._on_release_control()
         logger.info("idle power-down after %.0fs without a command", timeout)
         if self._on_event is not None:
             # Surfaced on the operator timeline rather than done silently -- a

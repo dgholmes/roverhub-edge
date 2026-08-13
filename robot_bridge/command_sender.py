@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-
+import logging
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -10,10 +10,47 @@ from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
 from shared.schemas.robot_capabilities import capabilities_for
 
+logger = logging.getLogger("robot_bridge.command_sender")
+
 AckHandler = Callable[[Command], None]
 BatteryProvider = Callable[[], float]
 
 ESTOP_TARGET_STATE = "emergency"
+
+# Grace margin added on top of a command's own expected motion duration before
+# it is declared timed out. Deliberately generous: distance-based moves
+# (LINE_WALK/ROTATE/CIRCLE) declare no duration we can budget for, and a 3m walk
+# at a low speed_ratio takes a while. Overridden from BridgeConfig.cmd_timeout_s.
+DEFAULT_CMD_TIMEOUT_S = 30.0
+
+# Index of the duration element in each command type's step tuples.
+# VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
+# are (motion_id, value, duration, mode) -- see the SDK's velocity_sequence()
+# and balance_sequence().
+_STEP_DURATION_INDEX = {"VELOCITY_SEQUENCE": 3, "BALANCE_SEQUENCE": 2}
+
+
+def expected_duration_s(command: Command) -> float:
+    """How long this command's own motion should take, from what it declares.
+
+    The timeout budget is this PLUS `cmd_timeout_s`, so `cmd_timeout_s` is a
+    grace margin rather than an absolute cap. Without that distinction a 30s
+    velocity sequence would be killed by a 10s timeout while running perfectly,
+    which is a worse failure than the hang the timeout exists to catch: the
+    operator would see `timed_out` on a robot that is visibly moving, and might
+    reasonably re-issue the command.
+
+    Returns 0.0 for commands that declare no duration. Distance-based moves
+    (LINE_WALK, ROTATE, CIRCLE) fall in that bucket -- the SDK reports no
+    expected duration and we have no verified speed model to derive one, so they
+    get the bare grace margin. That is why the margin's default is generous.
+    """
+    params = command.params or {}
+    step_index = _STEP_DURATION_INDEX.get(command.type)
+    if step_index is not None:
+        return float(sum(step[step_index] for step in params.get("steps", [])))
+    duration = params.get("duration")
+    return float(duration) if duration is not None else 0.0
 
 
 class CommandSender:
@@ -30,6 +67,7 @@ class CommandSender:
         on_ack: AckHandler,
         battery_percent_provider: BatteryProvider,
         clip_fetcher: Optional[Callable[[str], bytes]] = None,
+        cmd_timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
     ):
         # Injected rather than called directly so tests need no HTTP server, and
         # so the HTTP dependency stays out of this module's import surface.
@@ -38,6 +76,7 @@ class CommandSender:
         self._safety = safety
         self._on_ack = on_ack
         self._battery_percent_provider = battery_percent_provider
+        self._cmd_timeout_s = cmd_timeout_s
 
     async def handle_command(self, command: Command) -> None:
         self._advance(command, "cloud_received")
@@ -68,6 +107,7 @@ class CommandSender:
             speed_ratio=requested_speed_ratio,
             state=command_params.get("state"),
             gait=command_params.get("gait"),
+            initiated_by=command.initiated_by,
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -77,18 +117,53 @@ class CommandSender:
         self._advance(command, "bridge_received")
         self._advance(command, "local_safety_check")
 
+        # Stamped BEFORE the call, because that is when they happen. The SDK's
+        # execute() blocks until the robot reports the sequence finished, so
+        # stamping these afterwards gave all four post-safety stages the same
+        # timestamp, describing a dispatch that had already completed: the
+        # operator's toast jumped straight from "checking" to "done", and the
+        # motion's elapsed time was unrecoverable. With these two up front,
+        # execution_completed - execution_started is the real motion duration,
+        # and a mid-motion failure leaves a trail ending at execution_started.
+        #
+        # `robot_acknowledged` is deliberately NOT stamped here: the SDK's
+        # wrapper API surfaces no earlier observation point than the final
+        # SequenceProgress, so there is no honest moment for it before the call
+        # returns. See the 2026-08-12 PRD-vs-SDK audit, F6.
+        self._advance(command, "sdk_sent")
+        self._advance(command, "execution_started")
+
+        budget_s = self._cmd_timeout_s + expected_duration_s(command)
         try:
-            await self._execute(
-                command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
+            await asyncio.wait_for(
+                self._execute(
+                    command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
+                ),
+                timeout=budget_s,
             )
+        except asyncio.TimeoutError:
+            # ⚠️ This bounds the COMMAND, not the ROBOT. Cancelling the coroutine
+            # does not stop the underlying SDK call: it is running in a worker
+            # thread via asyncio.to_thread, and Python cannot cancel a thread.
+            # The gRPC stream stays open and the robot keeps executing whatever
+            # it was told to do. Reporting `timed_out` here means "we stopped
+            # waiting", never "the robot stopped" -- interrupting an in-flight
+            # motion needs real stream cancellation (2026-08-12 audit F3).
+            command.failure_reason = (
+                f"no response from the robot within {budget_s:g}s "
+                "(the motion may still be running -- the bridge cannot cancel it)"
+            )
+            logger.error(
+                "command %s (%s) timed out after %gs; the SDK call is still running "
+                "in its worker thread", command.command_id, command.type, budget_s,
+            )
+            self._advance(command, "timed_out")
+            return
         except Exception as exc:
             command.failure_reason = str(exc)
             self._advance(command, "execution_failed")
             return
 
-        self._advance(command, "sdk_sent")
-        self._advance(command, "robot_acknowledged")
-        self._advance(command, "execution_started")
         self._advance(command, "execution_completed")
 
     async def _execute(
@@ -148,6 +223,10 @@ class CommandSender:
             else:
                 await self._adapter.set_state(caps.stand_state)
                 await self._adapter.set_state(caps.default_gait)
+            # Claimed only after the warm-up chain succeeds -- a failed
+            # bring-up must not leave the robot locked to an operator who never
+            # actually got control of it.
+            self._safety.acquire_control(command.initiated_by)
         elif command.type == "RELEASE_CONTROL":
             # Mirrors TAKE_CONTROL: abstract_state is derived purely from
             # sdk_state (state_machine.compute_abstract_state), which keeps
@@ -162,6 +241,7 @@ class CommandSender:
             # balance_stand and stays standing; wheel has no upright-idle state,
             # so it safely lowers via `ready`.
             await self._adapter.set_state(self._recovery_state(caps, robot_type))
+            self._safety.release_control()
         elif command.type == "SET_STATE":
             await self._adapter.set_state(params["state"])
         elif command.type == "SET_GAIT":

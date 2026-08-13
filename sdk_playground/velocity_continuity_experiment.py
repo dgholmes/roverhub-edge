@@ -260,6 +260,27 @@ class VelocitySampler:
         with self._lock:
             return [s[1] for s in self._samples[-n:]]
 
+    def baseline(self, seconds: float = 1.0) -> float:
+        """Median |value| over the last `seconds` — the velocity actually being
+        achieved right now.
+
+        Recovery has to be judged against this, not against the commanded value:
+        speed_ratio scales the command, so 0.4 m/s commanded at ratio 40 lands
+        near 0.186 and a threshold set from the command would never trigger.
+        """
+        with self._lock:
+            if not self._samples:
+                return 0.0
+            cutoff = self._samples[-1][0] - seconds
+            vals = [abs(s[1]) for s in self._samples if s[0] >= cutoff]
+        return statistics.median(vals) if vals else 0.0
+
+    def snapshot(self) -> list:
+        """Copy of the trace so far, without stopping. Experiment H needs to
+        reason about the whole window from inside the experiment body."""
+        with self._lock:
+            return list(self._samples)
+
     def stop(self) -> list:
         self._stop.set()
         if self._thread:
@@ -268,7 +289,9 @@ class VelocitySampler:
             return list(self._samples)
 
 
-def analyse(samples: list, commanded_vx: float, locomotion: set) -> dict:
+def analyse(
+    samples: list, commanded_vx: float, locomotion: set, expected_exit: set = frozenset()
+) -> dict:
     """Reduce a sample trace to the continuity metrics described in the header.
 
     Only samples taken while the FSM was in a locomotion state count. Bring-up
@@ -278,6 +301,11 @@ def analyse(samples: list, commanded_vx: float, locomotion: set) -> dict:
 
     A run that leaves the locomotion state is marked invalid: some other actor
     took the robot, so its trace says nothing about the strategy under test.
+
+    `expected_exit` names states the experiment *intends* to end in, so a
+    deliberate stop is not misreported as interference. Experiment E cancels the
+    stream on purpose and the robot correctly settles into BALANCE_STAND; without
+    this it was flagged INVALID for succeeding.
     """
     if not samples:
         return {"samples": 0, "valid": False, "invalid_reason": "no samples"}
@@ -285,8 +313,13 @@ def analyse(samples: list, commanded_vx: float, locomotion: set) -> dict:
     span = samples[-1][0] - samples[0][0]
     rate = (len(samples) - 1) / span if span > 0 else 0.0
 
+    allowed = {s.lower() for s in expected_exit}
     driving = [s for s in samples if (s[2] or "").lower() in locomotion]
-    left = [(s[0], s[2]) for s in samples if (s[2] or "").lower() not in locomotion]
+    left = [
+        (s[0], s[2])
+        for s in samples
+        if (s[2] or "").lower() not in locomotion and (s[2] or "").lower() not in allowed
+    ]
 
     if len(driving) < 5:
         if left:
@@ -549,17 +582,217 @@ def exp_f_preemption(client, gait, sampler, axis):
     elif reversed_ok:
         verdict = "second request PREEMPTED the first (reverse observed) — usable for teleop"
     else:
-        verdict = "second request accepted but no reversal seen — likely QUEUED behind the first"
+        verdict = (
+            "second request accepted but no reversal seen — QUEUED behind the first. "
+            "(Confirmed by H 2026-08-12: requests are FIFO and do run, they are not "
+            "dropped; p2=0 here just means it had not started within the window.)"
+        )
     return f"{verdict}; p1={len(p1)} p2={len(p2)} progress msgs", None
 
 
+def _measure_hitch(sampler, new_target: float, timeout: float = 4.0):
+    """Measure the stall a cancel-and-reissue actually costs.
+
+    Returns (dipped, seconds):
+      (False, 0.0)   velocity never fell below 30% of the new target — the change
+                     cost nothing observable.
+      (True, s)      it dipped and took `s` seconds to climb back to 60%.
+      (True, None)   it dipped and never recovered within `timeout`.
+
+    Two phases, because a single "climbed above a floor" test is degenerate for a
+    change that LOWERS the target: velocity starts above the floor and the wait
+    returns instantly, reporting 0.00s for a measurement that never happened.
+    That artifact produced a spurious 0.00s on 2026-08-12.
+    """
+    dip_below = abs(new_target) * 0.3
+    recover_to = abs(new_target) * 0.6
+
+    t0 = time.monotonic()
+    dipped = False
+    while time.monotonic() - t0 < timeout:
+        vals = sampler.recent(2)
+        if vals and all(abs(v) < dip_below for v in vals):
+            dipped = True
+            break
+        time.sleep(0.05)
+
+    if not dipped:
+        return (False, 0.0)
+
+    t_dip = time.monotonic()
+    while time.monotonic() - t_dip < timeout:
+        vals = sampler.recent(3)
+        if len(vals) == 3 and all(abs(v) >= recover_to for v in vals):
+            return (True, time.monotonic() - t_dip)
+        time.sleep(0.05)
+    return (True, None)
+
+
+def exp_g_rolling_horizon(client, gait, sampler, axis):
+    """THE PROPOSED TELEOP DESIGN, measured end to end.
+
+    Everything A-F established points at one scheme:
+
+      * intra-sequence step boundaries are free (C == D), so one RPC can carry a
+        long velocity plan that executes smoothly;
+      * a second concurrent request does NOT preempt (F), so the in-flight
+        sequence has to be cancelled first;
+      * a client-side gRPC cancel does stop the motion cleanly (E).
+
+    So: hold ONE multi-step sequence covering a horizon; when operator input
+    changes, cancel and immediately reissue at the new velocity. Steady holds
+    cost nothing. This measures what an input change costs — the last unknown,
+    and the number that decides whether the design is good enough.
+
+    Two changes are simulated: full magnitude -> half -> full.
+    """
+    client.set_speed_ratio(TEST_SPEED_RATIO)
+    motion_id = GAIT_MOTION_IDS[gait]
+    horizon = [0.25] * 16  # 4 s of 0.25 s steps per issue
+
+    def issue(scale):
+        vel = _velocity_string([axis.steps(d, scale=scale) for d in horizon])
+        call = _raw_stream(client, motion_id, vel)
+        threading.Thread(target=_drain, args=(call, []), daemon=True).start()
+        return call
+
+    call = issue(1.0)
+    time.sleep(2.0)
+
+    # Both directions are exercised: lowering the target and raising it back.
+    # A change that only lowers speed may legitimately cost nothing.
+    results = []
+    for scale in (0.5, 1.0):
+        before = sampler.baseline(1.0)
+        call.cancel()
+        call = issue(scale)
+        # Judged against the velocity actually being ACHIEVED scaled to the new
+        # command, not the commanded value — speed_ratio scales the command, so a
+        # threshold from the command would never be reached (see baseline()).
+        results.append((scale, _measure_hitch(sampler, before * scale)))
+        time.sleep(1.5)
+
+    call.cancel()
+
+    parts = []
+    for scale, (dipped, secs) in results:
+        label = f"x{scale:g}"
+        if not dipped:
+            parts.append(f"{label}: no dip")
+        elif secs is None:
+            parts.append(f"{label}: dipped, NEVER recovered")
+        else:
+            parts.append(f"{label}: {secs:.2f}s hitch")
+
+    measured = [s for _, (d, s) in results if d and s is not None]
+    stuck = any(d and s is None for _, (d, s) in results)
+    worst = max(measured, default=None)
+
+    if stuck:
+        verdict = "a change failed to recover — cancel-and-reissue is not viable"
+    elif worst is None:
+        verdict = "no observable cost to any change — cancel-and-reissue is FREE"
+    elif worst < 0.4:
+        verdict = "cancel-and-reissue is CHEAP — smooth teleop is achievable this way"
+    elif worst < 1.0:
+        verdict = (
+            "cancel-and-reissue costs a noticeable but usable hitch per input change; "
+            "steady holds stay smooth, so favour a LONG horizon and cancel rarely"
+        )
+    else:
+        verdict = "cancel-and-reissue costs a full settle — needs a different approach"
+    return f"2 simulated input changes — {'; '.join(parts)}. {verdict}", len(results)
+
+
+# (key, title, fn, expected_exit) — expected_exit names states the experiment
+# deliberately ends in, so an intentional stop is not reported as interference.
+STOPPED_STATES = frozenset({"balance_stand", "stand_down", "ready", "stand_up"})
+
+def exp_h_queued_continuation(client, gait, sampler, axis):
+    """Does a request issued while another is in flight run SEAMLESSLY after it?
+
+    F showed a second concurrent request does not preempt, and that it received
+    zero progress messages — consistent with 'queued, not started' rather than
+    'dropped'. If it is queued AND the handoff costs no settle, then a steady
+    hold can chain sequences back-to-back forever with no cancel and no gap,
+    which removes the ~0.76 s hitch G measured for everything except genuine
+    input changes.
+
+    Two 2 s sequences, the second issued 0.3 s in. Three distinguishable outcomes:
+      motion stops near 2 s        -> second was DROPPED
+      motion runs to ~4 s, no dip  -> QUEUED AND SEAMLESS (chain-ahead works)
+      motion runs to ~4 s with dip -> queued but SETTLES at the handoff (no gain)
+    """
+    client.set_speed_ratio(TEST_SPEED_RATIO)
+    motion_id = GAIT_MOTION_IDS[gait]
+    span = 2.0
+    vel = _velocity_string([axis.steps(0.25)] * int(span / 0.25))
+
+    first = _raw_stream(client, motion_id, vel)
+    p1: list = []
+    threading.Thread(target=_drain, args=(first, p1), daemon=True).start()
+
+    time.sleep(0.3)  # let the first actually start before queueing the second
+    t_queued = time.monotonic()
+    second = _raw_stream(client, motion_id, vel)
+    p2: list = []
+    threading.Thread(target=_drain, args=(second, p2), daemon=True).start()
+
+    time.sleep(span * 2 + 1.0)
+    trace = sampler.snapshot()
+    first.cancel()
+    second.cancel()
+
+    if not trace:
+        return "no samples", 1
+
+    peak = max(abs(v) for _, v, _ in trace) or 1.0
+    floor = peak * 0.3
+    moving = [t for t, v, _ in trace if abs(v) >= floor]
+    last_motion = max(moving) if moving else 0.0
+
+    # The handoff falls ~span after the first sequence began (~0.3 s into the
+    # trace, since the sampler starts just before the experiment body).
+    handoff = 0.3 + span
+    window = [v for t, v, _ in trace if handoff - 0.35 <= t <= handoff + 0.7]
+    dipped = any(abs(v) < floor for v in window) if window else None
+
+    if last_motion < span + 0.8:
+        verdict = (
+            f"second request DROPPED — motion ended at {last_motion:.1f}s, about one "
+            f"sequence. Chaining is not possible; cancel-and-reissue is the only path."
+        )
+    elif dipped:
+        verdict = (
+            f"queued and ran (motion to {last_motion:.1f}s) but SETTLED at the handoff "
+            f"— chaining buys nothing over cancel-and-reissue."
+        )
+    else:
+        verdict = (
+            f"QUEUED AND SEAMLESS — motion ran to {last_motion:.1f}s with no dip at the "
+            f"handoff. Steady holds can chain indefinitely with no cancel and no gap."
+        )
+    return f"{verdict} p1={len(p1)} p2={len(p2)} progress msgs", 1
+
+
 EXPERIMENTS = [
-    ("A", "baseline — per-tick sequence + speed_ratio churn (today's teleop.py)", exp_a_baseline),
-    ("B", "H1 — per-tick sequence, no speed_ratio round trips", exp_b_no_speed_ratio),
-    ("C", "H2 — one RPC, many consecutive non-zero steps", exp_c_multistep_one_rpc),
-    ("D", "reference — one RPC, one long step (this is 'smooth')", exp_d_single_long_reference),
-    ("E", "H3 — loop=True, then client cancel", exp_e_loop_flag),
-    ("F", "preemption — second request while first is in flight", exp_f_preemption),
+    ("A", "baseline — per-tick sequence + speed_ratio churn (today's teleop.py)",
+     exp_a_baseline, frozenset()),
+    ("B", "H1 — per-tick sequence, no speed_ratio round trips",
+     exp_b_no_speed_ratio, frozenset()),
+    ("C", "H2 — one RPC, many consecutive non-zero steps",
+     exp_c_multistep_one_rpc, frozenset()),
+    ("D", "reference — one RPC, one long step (this is 'smooth')",
+     exp_d_single_long_reference, frozenset()),
+    # E and G cancel their own streams on purpose; the robot correctly settles
+    # into a stand state as a result. That is success, not interference.
+    ("E", "H3 — loop=True, then client cancel", exp_e_loop_flag, STOPPED_STATES),
+    ("F", "preemption — second request while first is in flight",
+     exp_f_preemption, frozenset()),
+    ("G", "PROPOSED DESIGN — rolling horizon, cancel-and-reissue on input change",
+     exp_g_rolling_horizon, STOPPED_STATES),
+    ("H", "chaining — is a request queued behind another seamless at the handoff?",
+     exp_h_queued_continuation, STOPPED_STATES),
 ]
 
 
@@ -688,7 +921,7 @@ def run(
     loco = locomotion_states(gait)
 
     try:
-        for key, title, fn in selected:
+        for key, title, fn, expected_exit in selected:
             print(f"\n=== {key}: {title} ===")
             print("  bringing up to locomotion state (not measured)...")
             if not await_locomotion(client, gait):
@@ -717,7 +950,7 @@ def run(
             except Exception as exc:  # keep the suite running; record and move on
                 note = f"{type(exc).__name__}: {exc}"
             samples = sampler.stop()
-            metrics = analyse(samples, axis.magnitude, loco)
+            metrics = analyse(samples, axis.magnitude, loco, expected_exit)
             if metrics.get("samples"):
                 metrics["boundaries"] = boundaries
             report(key, metrics, note)
@@ -757,15 +990,26 @@ def print_summary(results) -> None:
     print(
         "\nIgnore every row marked valid=NO — a polluted window says nothing about the\n"
         "strategy under test.\n"
-        "\nHow to read the valid rows:\n"
-        "  stalls << bounds  -> the controller BLENDS across boundaries. This is the result\n"
-        "                       that makes rolling-horizon teleop viable today.\n"
-        "  stalls ~= bounds  -> it settles at every boundary; no client-side fix exists and\n"
-        "                       the Dobot feature request is the only path.\n"
-        "  C vs D            -> C carries many boundaries, D carries none. Similar traces\n"
-        "                       mean boundaries are free.\n"
-        "  B better than A   -> the per-tick speed_ratio pair was costing real smoothness.\n"
-        "  E stopped on cancel + F preempted -> we have the interrupt primitive teleop needs.\n"
+        "\nEstablished on real hardware 2026-08-12 (quad, gait=walk, speed_ratio 40):\n"
+        "  C == D            intra-sequence step boundaries are FREE. C carried 23 of them\n"
+        "                    and matched the zero-boundary reference (5.0% vs 4.8% stalls).\n"
+        "  A, B ~1 stall/RPC per-RPC boundaries DO settle, and cost half the achievable\n"
+        "                    velocity (mean 0.09 vs 0.186). This is the jitter.\n"
+        "  B !< A            removing the per-tick SetSpeedRatio pair did NOT help. The RPC\n"
+        "                    boundary itself is the cost, not the extra round trips.\n"
+        "  E                 loop=True works but its loop boundaries settle like RPC ones.\n"
+        "                    Its real value: a client gRPC cancel DOES stop motion cleanly.\n"
+        "  F                 a second concurrent request does NOT preempt. Interrupting\n"
+        "                    means cancel-then-reissue.\n"
+        "  H                 requests are FIFO and DO run (not dropped) — but the handoff\n"
+        "                    SETTLES, so queueing ahead buys nothing over cancelling.\n"
+        "  G                 an input change costs ~0.76s of hitch. Steady holds are free.\n"
+        "\nConclusion, now implemented in teleop.py's RollingHorizonDriver: one LONG\n"
+        "multi-step sequence (12 s), reissued only when the operator's velocity actually\n"
+        "changes, with a decaying tail on every sequence so a long horizon is not also a\n"
+        "long runaway window if the client dies.\n"
+        "\nAlso: mean 0.186 against 0.4 commanded at speed_ratio 40 means speed_ratio SCALES\n"
+        "velocity. Teleop should hold speed_ratio 100 and scale the command itself.\n"
         "\nRecord the outcome in docs/03-sdk-integration.md §10.6 and docs/07-tracker.md."
     )
 

@@ -1,6 +1,8 @@
+import asyncio
+
 import pytest
 
-from command_sender import CommandSender
+from command_sender import CommandSender, expected_duration_s
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command
 
@@ -791,3 +793,188 @@ async def test_stop_speak_is_allowed_while_estopped(make_config):
     await sender.handle_command(_command("STOP_SPEAK"))
 
     assert adapter.stop_speaking_calls == 1
+
+
+# --- command timeout (2026-08-12 audit F4) ------------------------------------
+
+
+class _HangingAdapter(_StubAdapter):
+    """An adapter whose motion call never returns, standing in for the real
+    failure mode: `execute()` blocks until the robot reports the sequence
+    finished, so a robot that stops answering mid-motion hangs the command
+    forever."""
+
+    async def line_walk(self, direction, distance):
+        await asyncio.sleep(3600)
+
+
+@pytest.mark.asyncio
+async def test_command_that_outlives_its_timeout_is_stamped_timed_out(make_config):
+    acks = []
+    adapter = _HangingAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        cmd_timeout_s=0.05,
+    )
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.0}))
+
+    assert acks[-1].current_stage == "timed_out"
+    assert "0.05" in acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_a_command_within_its_timeout_still_completes(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        cmd_timeout_s=5.0,
+    )
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.0}))
+
+    assert acks[-1].current_stage == "execution_completed"
+
+
+def test_velocity_sequence_timeout_budget_includes_its_own_step_durations():
+    """The timeout is a grace margin on top of the motion's own runtime, not an
+    absolute cap -- a 30s velocity sequence must not be killed by a 10s grace."""
+    command = _command("VELOCITY_SEQUENCE", params={
+        "steps": [(0.2, 0.0, 0.0, 10.0), (0.0, 0.0, 0.5, 20.0)],
+    })
+
+    assert expected_duration_s(command) == 30.0
+
+
+def test_balance_and_pose_timeout_budgets_use_their_declared_duration():
+    assert expected_duration_s(_command("BALANCE_AXIS", params={"duration": 4.0})) == 4.0
+    assert expected_duration_s(_command("DYNAMIC_POSE", params={"duration": 5.0})) == 5.0
+
+
+def test_commands_that_declare_no_duration_get_no_extra_budget():
+    assert expected_duration_s(_command("ESTOP")) == 0.0
+    assert expected_duration_s(_command("LINE_WALK", params={"direction": "forward"})) == 0.0
+
+
+def test_balance_sequence_timeout_budget_sums_its_step_durations():
+    command = _command("BALANCE_SEQUENCE", params={"steps": [
+        ("balance_pitch", 5.0, 3.0, "dynamic"),
+        ("balance_roll", -5.0, 2.5, "dynamic"),
+    ]})
+
+    assert expected_duration_s(command) == 5.5
+
+
+# --- control ownership wiring (2026-08-12 audit F5) ---------------------------
+
+
+def _command_from(command_type, initiated_by, params=None):
+    return Command(
+        command_id="cmd-1", robot_id="robot-dev-01", type=command_type,
+        label=command_type, params=params, initiated_by=initiated_by,
+    )
+
+
+@pytest.mark.asyncio
+async def test_take_control_claims_ownership_on_the_bridge(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="stand_down")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command_from("TAKE_CONTROL", "operator-a"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert safety.control_owner == "operator-a"
+
+
+@pytest.mark.asyncio
+async def test_release_control_clears_ownership_on_the_bridge(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-a")
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command_from("RELEASE_CONTROL", "operator-a"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert safety.control_owner is None
+
+
+@pytest.mark.asyncio
+async def test_a_second_operator_cannot_drive_a_robot_someone_else_holds(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+    await sender.handle_command(_command_from("TAKE_CONTROL", "operator-a"))
+
+    await sender.handle_command(_command_from(
+        "VELOCITY_SEQUENCE", "operator-b", params={"steps": [(0.2, 0.0, 0.0, 0.25)]},
+    ))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_NOT_CONTROL_OWNER"
+    assert adapter.velocity_sequence_calls == []
+
+
+# --- honest ACK stage timing (2026-08-12 audit F6) ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stages_are_stamped_before_the_motion_runs(make_config):
+    """`sdk_sent` and `execution_started` must be stamped when they actually
+    happen -- before the blocking SDK call -- not replayed afterwards.
+
+    `execute()` blocks until the robot reports the sequence finished, so all
+    four post-safety stages used to be stamped consecutively after the motion
+    was already over. They carried the same timestamp and described nothing:
+    the operator's toast jumped from "checking" to "done" with no dispatch
+    moment, and the elapsed time of the motion was unrecoverable.
+    """
+    acks = []
+    observed = []
+
+    class _RecordingAdapter(_StubAdapter):
+        async def line_walk(self, direction, distance):
+            # The live Command object, mid-flight: whatever stage it is in right
+            # now is what the operator would be seeing while the robot moves.
+            observed.append(acks[-1].current_stage)
+
+    adapter = _RecordingAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.0}))
+
+    assert observed == ["execution_started"]
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_motion_reports_the_stage_it_reached(make_config):
+    """LVO-019: a failure must identify the last successful stage. With dispatch
+    stages stamped up front, a mid-motion failure now leaves a real trail
+    ending at execution_started rather than jumping straight from
+    local_safety_check to execution_failed."""
+    acks = []
+
+    class _FailingAdapter(_StubAdapter):
+        async def line_walk(self, direction, distance):
+            raise RuntimeError("robot refused: joint limit exceeded")
+
+    adapter = _FailingAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.0}))
+
+    reached = [a.stage for a in acks[-1].stages]
+    assert "sdk_sent" in reached
+    assert "execution_started" in reached
+    assert reached[-1] == "execution_failed"
+    assert "execution_completed" not in reached

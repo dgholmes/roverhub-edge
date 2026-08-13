@@ -89,7 +89,14 @@ class BridgeConfig:
             safety_max_speed_ratio=int(os.environ.get("SAFETY_MAX_SPEED_RATIO", "80")),
             safety_min_battery_pct=float(os.environ.get("SAFETY_MIN_BATTERY_PCT", "15.0")),
             stale_telemetry_threshold_s=float(os.environ.get("STALE_TELEMETRY_THRESHOLD_S", "3.0")),
-            cmd_timeout_s=float(os.environ.get("CMD_TIMEOUT_S", "10.0")),
+            # Raised 10.0 -> 30.0 on 2026-08-12 when this stopped being dead
+            # config and started actually cancelling commands. It is a grace
+            # margin added to each command's own declared duration, not an
+            # absolute cap (command_sender.expected_duration_s) -- but
+            # LINE_WALK/ROTATE/CIRCLE declare no duration, and a 3m walk at a low
+            # speed_ratio can exceed 10s. A false `timed_out` on a robot that is
+            # visibly still moving is worse than detecting a hang 20s later.
+            cmd_timeout_s=float(os.environ.get("CMD_TIMEOUT_S", "30.0")),
             reconnect_backoff_max_s=float(os.environ.get("RECONNECT_BACKOFF_MAX_S", "60.0")),
             dds_config_path=os.environ.get("DDS_CONFIG_PATH", str(_DEFAULT_DDS_CONFIG_PATH)),
             dds_domain_id=int(os.environ.get("DDS_DOMAIN_ID", "0")),

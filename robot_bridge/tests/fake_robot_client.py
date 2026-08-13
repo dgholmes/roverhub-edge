@@ -104,6 +104,39 @@ class FakeRobotClient:
         self.last_balance_call = None
         self.last_balance_sequence = None
         self.last_pose_call = None
+        self._execution_failure: str | None = None
+        self._executions_return_none = False
+
+    def fail_executions(self, message: str) -> None:
+        """Make every subsequent motion call report a robot-side failure.
+
+        The real SDK's execute() returns its final SequenceProgress with
+        success=False and a message when the robot refuses a motion -- it does
+        NOT raise. A fake that can only ever return success=True cannot catch a
+        bridge that forgets to check, which is exactly how a robot-reported
+        failure came to be stamped execution_completed. See the 2026-08-12
+        PRD-vs-SDK audit, finding F2.
+        """
+        self._execution_failure = message
+
+    def swallow_executions(self) -> None:
+        """Make every subsequent motion call return None.
+
+        Mirrors the real execute()'s `except grpc.RpcError: return None` path --
+        a transport failure mid-sequence is swallowed by the SDK and surfaces to
+        the caller as an ordinary None return, indistinguishable from success
+        unless the caller checks.
+        """
+        self._executions_return_none = True
+
+    def _exec_result(self) -> "FakeExecResponse | None":
+        if self._executions_return_none:
+            return None
+        if self._execution_failure is not None:
+            return FakeExecResponse(
+                success=False, current_state=self._state, message=self._execution_failure,
+            )
+        return FakeExecResponse(success=True, current_state=self._state)
 
     def enable_safety_ready(self) -> None:
         # Records the calling thread because the real SDK installs a SIGINT
@@ -129,15 +162,19 @@ class FakeRobotClient:
         norm = STATE_ALIASES.get(target_state, target_state)
         if norm not in self._states():
             raise ValueError(f"state {norm!r} is not valid for {self.robot_type}")
+        result = self._exec_result()
+        if result is not None and not result.success:
+            # A refused state switch leaves the robot where it was.
+            return result
         self._state = norm
-        return FakeExecResponse(success=True, current_state=self._state)
+        return result
 
     def get_obstacle_avoidance(self) -> bool:
         return self._obstacle_avoidance
 
     def set_obstacle_avoidance(self, enable: bool) -> FakeExecResponse:
         self._obstacle_avoidance = bool(enable)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def change_mode(self, show_progress=True):
         # Deliberately does NOT flip robot_type. change_mode() switches gait on
@@ -145,11 +182,11 @@ class FakeRobotClient:
         # <-> X). Robot type is physical hardware -- the SDK exposes
         # get_robot_type() and no setter RPC.
         self._state = "change_mode"
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def set_speed_ratio(self, ratio: int):
         self._speed_ratio = ratio
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def velocity_sequence(self, steps, gait="walk", speed_ratio=None, stand_down_after=True, show_progress=True):
         # The real SDK maps gait -> motion id (walk -> walk_velocity_seq,
@@ -164,51 +201,51 @@ class FakeRobotClient:
             "speed_ratio": speed_ratio,
             "stand_down_after": stand_down_after,
         }
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def line_walk(self, direction, distance=3.0, show_progress=True):
         self.last_line_walk = {"direction": direction, "distance": distance}
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def rotate(self, direction="left", angle=90.0, show_progress=True):
         self.last_rotate = {"direction": direction, "angle": angle}
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def circle(self, direction="left", turns=1, show_progress=True):
         self.last_circle = {"direction": direction, "turns": turns}
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_pitch(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("pitch", value, duration, mode)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_yaw(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("yaw", value, duration, mode)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_roll(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("roll", value, duration, mode)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_height(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("height", value, duration, mode)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_neutral(self, duration=0.5, show_progress=True):
         self.last_balance_call = ("neutral", 0.0, duration, "dynamic")
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def balance_sequence(self, motions, show_progress=True):
         self.last_balance_sequence = motions
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def dynamic_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("dynamic", duration, roll_deg, pitch_deg, yaw_deg, height_m)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def static_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("static", duration, roll_deg, pitch_deg, yaw_deg, height_m)
-        return FakeExecResponse(success=True, current_state=self._state)
+        return self._exec_result()
 
     def get_motions(self):
         names = WHEEL_MOTIONS if self.robot_type == "wheel" else QUAD_MOTIONS

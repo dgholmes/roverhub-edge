@@ -26,15 +26,21 @@ logger = logging.getLogger("robot_bridge.main")
 
 class _LatestBattery:
     """Shared holder so command_sender's safety check can read the most
-    recently observed battery level without polling the adapter again."""
+    recently observed battery level without polling the adapter again.
+
+    Starts at None -- "not yet known" -- rather than a fabricated 100.0. On a
+    gRPC-only host it stays None forever, because gRPC exposes no battery field
+    at all; safety_manager treats that as REJECTED_BATTERY_UNKNOWN whenever a
+    real threshold is configured. See the 2026-08-12 PRD-vs-SDK audit, F1.
+    """
 
     def __init__(self) -> None:
-        self.percent = 100.0
+        self.percent: float | None = None
 
-    def update(self, percent: float) -> None:
+    def update(self, percent: float | None) -> None:
         self.percent = percent
 
-    def read(self) -> float:
+    def read(self) -> float | None:
         return self.percent
 
 
@@ -138,6 +144,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
         clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id),
+        cmd_timeout_s=config.cmd_timeout_s,
     )
 
     # Bridge-side so it still fires when the operator closes the browser tab or
@@ -146,6 +153,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
+        on_release_control=safety.release_control,
     )
 
     loop = asyncio.get_running_loop()

@@ -5,9 +5,154 @@ from teleop import (
     GAIT_VELOCITY_LIMITS,
     KeyState,
     MouseBalanceAccumulator,
+    RollingHorizonDriver,
     TeleopController,
     compute_velocity,
 )
+
+
+# ---------------------------------------------------------------------------
+# RollingHorizonDriver
+#
+# The measured fix (see the class docstring and docs/03-sdk-integration.md
+# §10.6): RPC boundaries cost a settle, step boundaries inside one sequence are
+# free. So the driver must issue an RPC ONLY when the velocity changes or the
+# horizon nears expiry. These pin exactly that.
+# ---------------------------------------------------------------------------
+
+
+def _driver(**kwargs):
+    client = SimulatedRobotClient(verbose=False)
+    kwargs.setdefault("horizon_seconds", 4.0)
+    kwargs.setdefault("step_seconds", 0.25)
+    return RollingHorizonDriver(client, "walk", **kwargs), client
+
+
+def test_driver_issues_one_rpc_for_a_new_velocity():
+    driver, _ = _driver()
+    assert driver.set_velocity((0.8, 0.0, 0.0)) is True
+    assert driver.rpc_count == 1
+
+
+def test_driver_does_not_reissue_an_unchanged_velocity():
+    """THE fix. The old loop re-issued every 0.25s and paid a settle each time;
+    holding a key must now cost exactly one RPC no matter how often it ticks.
+    """
+    driver, _ = _driver()
+    driver.set_velocity((0.8, 0.0, 0.0))
+    for _ in range(50):
+        assert driver.set_velocity((0.8, 0.0, 0.0)) is False
+    assert driver.rpc_count == 1
+
+
+def test_driver_reissues_and_cancels_on_a_changed_velocity():
+    driver, _ = _driver()
+    driver.set_velocity((0.8, 0.0, 0.0))
+    first = driver._call
+    assert driver.set_velocity((0.0, 0.8, 0.0)) is True
+    assert driver.rpc_count == 2
+    assert first.cancelled is True  # a second request does not preempt (exp F)
+
+
+def test_driver_zero_velocity_cancels_without_issuing():
+    """A zero-velocity sequence would keep the gait controller cycling in place,
+    so releasing every key must cancel rather than command zeros."""
+    driver, _ = _driver()
+    driver.set_velocity((0.8, 0.0, 0.0))
+    call = driver._call
+    assert driver.set_velocity((0.0, 0.0, 0.0)) is False
+    assert call.cancelled is True
+    assert driver._call is None
+    assert driver.rpc_count == 1
+
+
+def test_driver_top_up_is_a_noop_well_before_expiry():
+    driver, _ = _driver(horizon_seconds=4.0)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    assert driver.top_up() is False
+    assert driver.rpc_count == 1
+
+
+def test_driver_top_up_reissues_near_expiry():
+    driver, _ = _driver(horizon_seconds=4.0)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    driver._expires_at = 0.0  # pretend the horizon has run out
+    assert driver.top_up() is True
+    assert driver.rpc_count == 2
+
+
+def test_driver_top_up_does_nothing_when_idle():
+    driver, _ = _driver()
+    assert driver.top_up() is False
+    assert driver.rpc_count == 0
+
+
+def _steps(vel_string):
+    """Parse a velocity string back into (vx, vy, vz, dur) tuples."""
+    return [
+        tuple(float(f) for f in chunk.split(","))
+        for chunk in vel_string.split(";")
+        if chunk
+    ]
+
+
+def test_driver_packs_the_horizon_into_one_multistep_sequence():
+    """One RPC carrying many steps is the whole mechanism: 4s live at 0.25s is
+    16 steps, plus the failsafe tail."""
+    driver, _ = _driver(horizon_seconds=4.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
+    steps = _steps(driver._velocity_string((0.8, 0.0, 0.0)))
+    assert len(steps) == 16 + 4
+    assert steps[0] == (0.8, 0.0, 0.0, 0.25)
+    assert all(s[0] == pytest.approx(0.8) for s in steps[:16])
+
+
+def test_driver_appends_a_tail_that_decays_to_a_standstill():
+    """The tail is the dead-man's switch: nothing cancels an in-flight sequence
+    if this process dies, so the motion itself must run down to zero.
+    """
+    driver, _ = _driver(horizon_seconds=4.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
+    tail = _steps(driver._velocity_string((0.8, 0.0, 0.0)))[16:]
+
+    assert len(tail) == 4
+    speeds = [s[0] for s in tail]
+    assert speeds == sorted(speeds, reverse=True)  # monotonically decreasing
+    assert speeds[-1] == pytest.approx(0.0)  # ends stopped, not merely slow
+
+
+def test_driver_tail_decays_every_commanded_axis():
+    driver, _ = _driver(horizon_seconds=1.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
+    tail = _steps(driver._velocity_string((0.4, -0.3, 0.6)))[4:]
+    assert tail[-1][:3] == (pytest.approx(0.0), pytest.approx(0.0), pytest.approx(0.0))
+
+
+def test_driver_tail_can_be_disabled():
+    driver, _ = _driver(horizon_seconds=1.0, step_seconds=0.25, failsafe_tail_seconds=0.0)
+    steps = _steps(driver._velocity_string((0.8, 0.0, 0.0)))
+    assert len(steps) == 4
+    assert all(s[0] == pytest.approx(0.8) for s in steps)
+
+
+def test_driver_tops_up_before_reaching_the_tail():
+    """Top-up must fire while still at commanded velocity — if it waited until
+    the tail began, a sustained hold would visibly slow down every horizon.
+    """
+    driver, _ = _driver(horizon_seconds=4.0, step_seconds=0.25)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    # _expires_at marks the START of the tail, not the end of the sequence.
+    import time as _time
+
+    assert driver._expires_at > _time.monotonic()
+    driver._expires_at = _time.monotonic() + driver.step_seconds  # inside the margin
+    assert driver.top_up() is True
+
+
+def test_driver_stop_cancels_in_flight_motion():
+    driver, _ = _driver()
+    driver.set_velocity((0.8, 0.0, 0.0))
+    call = driver._call
+    driver.stop()
+    assert call.cancelled is True
+    assert driver._call is None
 
 
 def test_compute_velocity_forward_walk():
@@ -155,6 +300,76 @@ def test_teleop_controller_tick_walk_issues_no_speed_ratio_rpcs():
     controller.tick_walk()
 
     assert client.speed_ratio_calls == baseline
+
+
+def test_emergency_stop_cancels_the_horizon_before_going_passive():
+    """A horizon carries seconds of committed motion. Space must cancel it, or
+    the robot drives on against an explicit stop.
+    """
+    client = SimulatedRobotClient(verbose=False)
+    controller = TeleopController(client, tick_seconds=0.1)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    controller.tick_walk()
+    call = controller.driver._call
+    assert call is not None
+
+    controller.emergency_stop()
+    assert call.cancelled is True
+    assert client.get_current_state_name() == "passive"
+
+
+def test_entering_posture_mode_cancels_the_horizon():
+    """Otherwise the robot keeps driving underneath the posture gestures until
+    the horizon expires."""
+    client = SimulatedRobotClient(verbose=False)
+    controller = TeleopController(client, tick_seconds=0.1)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    controller.tick_walk()
+    call = controller.driver._call
+
+    controller.enter_posture_mode()
+    assert call.cancelled is True
+
+
+def test_cycle_gait_drops_the_sequence_from_the_old_gait():
+    """The in-flight sequence belongs to the previous gait's motion id."""
+    client = SimulatedRobotClient(robot_type="quad", verbose=False)
+    controller = TeleopController(client, tick_seconds=0.1)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    controller.tick_walk()
+    call = controller.driver._call
+
+    controller.cycle_gait()
+    assert call.cancelled is True
+    assert controller.driver.gait == controller.gait == "flying_trot"
+
+
+def test_holding_a_key_across_many_ticks_costs_one_rpc():
+    """End-to-end version of the fix: the old loop issued one RPC per tick and
+    settled on each; 40 ticks of a held key must now cost a single RPC."""
+    client = SimulatedRobotClient(verbose=False)
+    controller = TeleopController(client, tick_seconds=0.25, horizon_seconds=4.0)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    for _ in range(40):
+        controller.tick_walk()
+    assert controller.driver.rpc_count == 1
+
+
+def test_releasing_all_keys_stops_commanding():
+    client = SimulatedRobotClient(verbose=False)
+    controller = TeleopController(client, tick_seconds=0.1)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    controller.tick_walk()
+    call = controller.driver._call
+
+    controller.key_state.release("w")
+    assert controller.tick_walk() == (0.0, 0.0, 0.0)
+    assert call.cancelled is True
 
 
 def test_teleop_controller_cycle_gait_quad():

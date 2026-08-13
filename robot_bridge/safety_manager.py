@@ -32,6 +32,7 @@ class SafetyManager:
     def __init__(self, config: BridgeConfig):
         self._config = config
         self._estop_active = False
+        self._control_owner: Optional[str] = None
 
     @property
     def estop_active(self) -> bool:
@@ -43,15 +44,40 @@ class SafetyManager:
     def clear_estop(self) -> None:
         self._estop_active = False
 
+    @property
+    def control_owner(self) -> Optional[str]:
+        """Who currently holds teleop authority, or None if nobody has claimed it.
+
+        Ownership was previously tracked only in the browser
+        (`ManualControlOverlay` / `realDataProvider`), which meant it was not an
+        interlock at all: a second browser tab, or anything else able to publish
+        to the broker's command topic, could drive a robot another operator was
+        holding. The bridge is the sole safety authority, so it has to own this.
+        See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F5.
+
+        This works without auth: `initiated_by` is a synthetic operator id today
+        (`operator-dev`), and single-owner enforcement is still meaningful with
+        one. It is NOT an authorization mechanism -- it stops accidental
+        double-driving, not a determined actor, until RBAC exists.
+        """
+        return self._control_owner
+
+    def acquire_control(self, operator: Optional[str]) -> None:
+        self._control_owner = operator
+
+    def release_control(self) -> None:
+        self._control_owner = None
+
     def check(
         self,
         command_type: str,
         sdk_connected: bool,
-        battery_percent: float,
+        battery_percent: Optional[float],
         robot_type: Optional[str] = None,
         speed_ratio: Optional[int] = None,
         state: Optional[str] = None,
         gait: Optional[str] = None,
+        initiated_by: Optional[str] = None,
     ) -> SafetyCheckResult:
         # Always allowed, whatever the robot's state: an E-Stop must never be
         # refused, and neither must silencing the robot. STOP_SPEAK moves nothing
@@ -63,6 +89,16 @@ class SafetyManager:
 
         if self._estop_active and command_type != "RESET_ESTOP":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
+
+        # Enforced only once someone has actually claimed control, so a bridge
+        # nobody is teleoperating stays commandable -- posture buttons, idle
+        # power-down and one-off commands all keep working as before.
+        # TAKE_CONTROL is included: control must not be stealable from whoever
+        # holds it. RELEASE_CONTROL is not, so a stuck session can always be
+        # handed back.
+        if self._control_owner is not None and command_type != "RELEASE_CONTROL":
+            if initiated_by != self._control_owner:
+                return SafetyCheckResult(approved=False, rejection_code="REJECTED_NOT_CONTROL_OWNER")
 
         if command_type in ("TAKE_CONTROL", "RELEASE_CONTROL"):
             return SafetyCheckResult(approved=True)
@@ -88,8 +124,23 @@ class SafetyManager:
         if not sdk_connected:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
 
-        if battery_percent < self._config.safety_min_battery_pct:
-            return SafetyCheckResult(approved=False, rejection_code="REJECTED_LOW_BATTERY")
+        # A threshold of 0 is the explicit opt-out from battery gating, and the
+        # only correct setting for a gRPC-only deployment: gRPC exposes no
+        # battery field at all, so there is nothing to gate on. Any threshold
+        # above 0 asserts "I have a real reading and I want it enforced", which
+        # makes an absent reading a rejection rather than a silent pass.
+        #
+        # Previously battery_percent was a plain float that fell back to 0.0
+        # when unknown, so a gRPC-only host rejected EVERY command as
+        # REJECTED_LOW_BATTERY -- and the deployed Jetson worked around that by
+        # setting the threshold to 0, which also defeated the gate for real DDS
+        # readings. Splitting the two cases is what lets a real threshold be
+        # restored. See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F1.
+        if self._config.safety_min_battery_pct > 0:
+            if battery_percent is None:
+                return SafetyCheckResult(approved=False, rejection_code="REJECTED_BATTERY_UNKNOWN")
+            if battery_percent < self._config.safety_min_battery_pct:
+                return SafetyCheckResult(approved=False, rejection_code="REJECTED_LOW_BATTERY")
 
         clamped = None
         if speed_ratio is not None:

@@ -184,3 +184,41 @@ async def test_recovers_and_fires_again_after_a_later_idle_period(make_config):
     clock.advance(301.0)
     assert await monitor.check_once() is True
     assert adapter.set_state_calls == ["ready", "passive"]
+
+
+# --- ownership release on idle power-down (2026-08-12 audit F5) ---------------
+
+
+@pytest.mark.asyncio
+async def test_idle_power_down_releases_control(make_config):
+    """An operator who closes the tab must not lock the robot to themselves
+    forever. Edge-side ownership makes that failure possible for the first time,
+    so the same timer that de-energises the robot also hands control back."""
+    released = []
+    clock = _Clock()
+    adapter = _FakeAdapter(sdk_state="wheel_loco")
+    monitor = IdleMonitor(
+        adapter, make_config(idle_passive_timeout_s=300.0), clock=clock,
+        on_release_control=lambda: released.append(True),
+    )
+    clock.advance(301.0)
+
+    assert await monitor.check_once() is True
+    assert released == [True]
+
+
+@pytest.mark.asyncio
+async def test_control_is_not_released_when_the_robot_was_already_down(make_config):
+    """Nothing happened, so nothing should be taken away -- an operator holding
+    control of an already-passive robot keeps it."""
+    released = []
+    clock = _Clock()
+    adapter = _FakeAdapter(sdk_state="passive")
+    monitor = IdleMonitor(
+        adapter, make_config(idle_passive_timeout_s=300.0), clock=clock,
+        on_release_control=lambda: released.append(True),
+    )
+    clock.advance(301.0)
+
+    assert await monitor.check_once() is False
+    assert released == []

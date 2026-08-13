@@ -25,7 +25,9 @@ def test_from_env_uses_defaults_when_unset(monkeypatch):
     assert config.safety_max_speed_ratio == 80
     assert config.safety_min_battery_pct == 15.0
     assert config.stale_telemetry_threshold_s == 3.0
-    assert config.cmd_timeout_s == 10.0
+    # 30.0, not the original 10.0 -- see config.py for why the grace margin was
+    # widened when cmd_timeout_s stopped being dead config (2026-08-12 audit F4).
+    assert config.cmd_timeout_s == 30.0
     assert config.reconnect_backoff_max_s == 60.0
 
 

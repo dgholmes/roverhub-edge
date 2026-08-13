@@ -17,13 +17,39 @@ Mouse (POSTURE mode, entered via Tab):
               for why the high-level API can't slave a continuous camera)
   Scroll    - balance_height
 
+HOW WALK MODE DRIVES (rewritten 2026-08-12)
+-------------------------------------------
+WALK mode runs on a rolling horizon: one long multi-step velocity sequence is
+kept in flight and left alone until the commanded velocity actually changes.
+Holding a key costs ONE RPC, not one per tick.
+
+This replaced a loop that issued a fresh bounded sequence every 0.25 s. That
+design was measured against real hardware (`velocity_continuity_experiment.py`,
+quad/walk, 2026-08-12) and the numbers were unambiguous:
+
+    per-tick loop      44-53% of samples stalled, 12-15 stalls, mean 0.09 m/s
+    one long sequence   ~5% of samples stalled,    1-2 stalls, mean 0.186 m/s
+
+Every RPC boundary costs a settle; step boundaries *inside* one sequence are
+free (24 of them matched a single-step reference exactly). The old loop was
+therefore paying a settle four times a second and reaching only half the
+achievable speed — that was the jitter, and it was our design, not an SDK limit.
+
+A change of direction still costs ~0.76 s (measured), because an in-flight
+sequence cannot be preempted — only cancelled and replaced. Queueing one behind
+another does not help either: requests are FIFO and do run, but the handoff
+settles just the same (experiment H). So the horizon is made long (12 s) to make
+re-issues rare, and every sequence carries a decaying tail so that a long
+horizon is not also a long runaway window. Steady driving is smooth; rapid
+direction changes hitch. See RollingHorizonDriver and
+docs/03-sdk-integration.md §10.6.
+
 Usage:
     python teleop.py --simulate
     python teleop.py --address 192.168.1.6:50051
-    python teleop.py --simulate --tick-seconds 0.4  # slower re-issue, more
-                                                     # time per tick for the
-                                                     # gait controller to
-                                                     # reach commanded velocity
+    python teleop.py --address ... --horizon-seconds 20   # even rarer re-issues
+    python teleop.py --address ... --failsafe-tail-seconds 3   # gentler stop if
+                                                              # teleop dies
 """
 from __future__ import annotations
 
@@ -35,7 +61,78 @@ import grpc
 
 from shared import ConnectionConfig, build_arg_parser, connect, format_state_line
 
+# This module's docstring and status line contain non-ASCII; Windows consoles on
+# legacy codepages raise UnicodeEncodeError rather than substituting, which turns
+# even `--help` into a crash.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 MOVEMENT_KEYS = frozenset({"w", "a", "s", "d", "q", "e"})
+
+GAIT_MOTION_IDS = {
+    "walk": "walk_velocity_seq",
+    "flying_trot": "flying_trot_velocity_seq",
+    "wheel_loco": "wheel_loco_velocity_seq",
+}
+
+
+class _SimulatedCall:
+    """Cancellable stand-in for a gRPC streaming call, for --simulate and tests.
+
+    SimulatedRobotClient has no `.stub`, and the sim returns from
+    velocity_sequence() instantly rather than holding the motion open, so there
+    is nothing real to cancel — this just records intent so the driver's logic
+    can be exercised without hardware.
+    """
+
+    def __init__(self, client, gait, vel_string):
+        self.vel_string = vel_string
+        self.cancelled = False
+        client.velocity_sequence(
+            vel_string, gait=gait, speed_ratio=None, stand_down_after=False, show_progress=False
+        )
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def _drain_progress(call):
+    """Consume a SequenceProgress stream to completion and discard it.
+
+    The stream must be read or gRPC applies flow control and the call never
+    settles; nothing here needs the progress values themselves.
+    """
+    try:
+        for _ in call:
+            pass
+    except grpc.RpcError:
+        pass
+
+
+def _open_velocity_stream(client, motion_id, vel_string):
+    """Start a velocity sequence and return a handle that can be cancelled.
+
+    Goes through the raw stub deliberately: the SDK's own execute() blocks until
+    the whole sequence finishes and never exposes the call object, so there is no
+    way to interrupt it. A rolling horizon is precisely "a long sequence you can
+    interrupt", so it needs the handle.
+    """
+    stub = getattr(client, "stub", None)
+    if stub is None:  # simulated client
+        gait = next((g for g, m in GAIT_MOTION_IDS.items() if m == motion_id), "walk")
+        return _SimulatedCall(client, gait, vel_string)
+
+    from dobot_quad.proto import grpc_service_pb2 as pb
+
+    seq = pb.MotionSequence(sequence_id="teleop")
+    motion = seq.motions.add(motion_id=motion_id)
+    motion.parameters.add(key="velocity_sequence", string_value=vel_string)
+    call = stub.ExecuteSequence(pb.ExecuteSequenceRequest(sequence=seq, immediate_start=True))
+    threading.Thread(target=_drain_progress, args=(call,), daemon=True).start()
+    return call
 
 GAIT_VELOCITY_LIMITS = {
     "walk": {"vx": (-0.8, 0.8), "vy": (-0.8, 0.8), "vz": (-0.8, 0.8)},
@@ -52,6 +149,19 @@ MOUSE_DEADZONE_PX = 3
 # on this robot (docs/03-sdk-integration.md §10.6); a little forward creep
 # turns it into a natural walking arc. Set to 0.0 for pure in-place yaw.
 DEFAULT_YAW_FORWARD_COUPLING = 0.3
+
+# How much motion each issued sequence covers at the commanded velocity. Every
+# re-issue costs a ~0.76 s settle (measured 2026-08-12), and nothing else does,
+# so longer is smoother: a hold shorter than the horizon never settles at all.
+# 12 s covers the great majority of real key-holds. Safe to make this long only
+# because of the decaying tail below.
+DEFAULT_HORIZON_SECONDS = 12.0
+
+# Appended to every sequence, decaying to a standstill. This is the runaway
+# window if the process dies mid-motion — nothing robot-side cancels an
+# in-flight sequence — so it is deliberately short, and it brings the robot to
+# a controlled stop rather than letting it run on at full speed.
+DEFAULT_FAILSAFE_TAIL_SECONDS = 1.5
 
 
 def _clamp(value, lo, hi):
@@ -151,8 +261,135 @@ class MouseBalanceAccumulator:
         return (yaw_deg, pitch_deg)
 
 
+class RollingHorizonDriver:
+    """Keeps ONE long multi-step velocity sequence in flight, and disturbs it
+    only when the commanded velocity actually changes.
+
+    Measured on real hardware 2026-08-12 (quad, walk, speed_ratio 40) with
+    `velocity_continuity_experiment.py` — see docs/03-sdk-integration.md §10.6:
+
+      * Step boundaries INSIDE one sequence are free. 24 steps in one RPC
+        matched a single-step reference exactly (5.0% vs 4.8% stalled samples).
+      * Every RPC boundary costs a settle: the old one-call-per-tick loop stalled
+        on ~1 sample in 2 and reached only half the achievable velocity
+        (0.09 vs 0.186 m/s).
+      * A second concurrent request does NOT preempt an in-flight one, so
+        changing course means cancelling first.
+      * A client-side gRPC cancel does stop the motion cleanly.
+
+    So: pack the horizon into one sequence and leave it alone. Holding a key
+    costs zero RPCs and runs at the smooth ceiling; only a genuine change of
+    input pays (~0.76 s hitch, measured).
+
+    Not thread-safe on its own — callers serialise through TeleopController,
+    whose control loop is the only writer.
+    """
+
+    def __init__(
+        self,
+        client,
+        gait,
+        horizon_seconds=DEFAULT_HORIZON_SECONDS,
+        step_seconds=0.25,
+        failsafe_tail_seconds=DEFAULT_FAILSAFE_TAIL_SECONDS,
+    ):
+        self.client = client
+        self.gait = gait
+        self.horizon_seconds = horizon_seconds
+        self.step_seconds = step_seconds
+        self.failsafe_tail_seconds = failsafe_tail_seconds
+        self._call = None
+        self._velocity = (0.0, 0.0, 0.0)
+        self._expires_at = 0.0
+        self.rpc_count = 0
+
+    # -- helpers ---------------------------------------------------------
+
+    def _velocity_string(self, velocity):
+        """Build the sequence: the commanded velocity for `horizon_seconds`, then
+        a tail that decays to a standstill.
+
+        The tail is a dead-man's switch written into the motion itself. Nothing
+        cancels an in-flight sequence if this process dies, so a bare horizon is
+        also a runaway window — the robot would keep driving at full speed for
+        its whole length. With the tail, a live process always tops up before
+        reaching it, and a dead one coasts to a controlled stop instead. That is
+        what makes a long horizon (and therefore rare, settle-free top-ups) safe.
+        """
+        vx, vy, vz = velocity
+        live = max(1, int(round(self.horizon_seconds / self.step_seconds)))
+        tail = max(0, int(round(self.failsafe_tail_seconds / self.step_seconds)))
+
+        parts = [f"{vx},{vy},{vz},{self.step_seconds}" for _ in range(live)]
+        for i in range(tail):
+            scale = 1.0 - (i + 1) / tail  # last step is exactly zero
+            parts.append(
+                f"{vx * scale},{vy * scale},{vz * scale},{self.step_seconds}"
+            )
+        return ";".join(parts) + ";"
+
+    def _issue(self, velocity):
+        motion_id = GAIT_MOTION_IDS[self.gait]
+        call = _open_velocity_stream(self.client, motion_id, self._velocity_string(velocity))
+        self.rpc_count += 1
+        self._expires_at = time.monotonic() + self.horizon_seconds
+        return call
+
+    def _cancel(self):
+        if self._call is not None:
+            try:
+                self._call.cancel()
+            except Exception:
+                pass
+            self._call = None
+
+    # -- public ----------------------------------------------------------
+
+    def set_velocity(self, velocity) -> bool:
+        """Command a velocity. Returns True if an RPC was actually issued.
+
+        Re-commanding the SAME velocity is a deliberate no-op — that is the
+        entire reason this is smooth. The old loop re-issued regardless and paid
+        a settle every 0.25 s for it.
+        """
+        if velocity == self._velocity and self._call is not None:
+            return False
+        self._velocity = velocity
+        if velocity == (0.0, 0.0, 0.0):
+            # Nothing held: stop cleanly and issue nothing. A zero-velocity
+            # sequence would keep the gait controller cycling in place.
+            self._cancel()
+            return False
+        self._cancel()
+        self._call = self._issue(velocity)
+        return True
+
+    def top_up(self) -> bool:
+        """Re-issue before the horizon decays into its failsafe tail, so a
+        sustained hold keeps driving. Returns True if an RPC was issued.
+
+        This cancels first. Experiment H (2026-08-12) showed a request queued
+        behind another does run — requests are FIFO, not dropped — but the
+        handoff SETTLES exactly like a cancel-and-reissue, so queueing ahead buys
+        nothing. Hence there is no chain-ahead mode: it would add a code path
+        with no measured benefit.
+        """
+        if self._call is None or self._velocity == (0.0, 0.0, 0.0):
+            return False
+        if time.monotonic() < self._expires_at - self.step_seconds * 2:
+            return False
+        self._cancel()
+        self._call = self._issue(self._velocity)
+        return True
+
+    def stop(self) -> None:
+        self._velocity = (0.0, 0.0, 0.0)
+        self._cancel()
+
+
 class TeleopController:
-    """Owns teleop mode/gait/speed state and issues one client call per tick.
+    """Owns teleop mode/gait/speed state and drives WALK mode through a
+    RollingHorizonDriver.
 
     Pure with respect to I/O: no pynput or threading lives here. teleop.run()
     wires up listeners/timers and calls tick_walk()/tick_posture() on them.
@@ -166,6 +403,8 @@ class TeleopController:
         client,
         tick_seconds: float = 0.25,
         yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
+        horizon_seconds: float = DEFAULT_HORIZON_SECONDS,
+        failsafe_tail_seconds: float = DEFAULT_FAILSAFE_TAIL_SECONDS,
     ):
         self.client = client
         self.tick_seconds = tick_seconds
@@ -177,6 +416,13 @@ class TeleopController:
         self.mouse_acc = MouseBalanceAccumulator()
         self._scroll_lock = threading.Lock()
         self._scroll_delta_m = 0.0
+        self.driver = RollingHorizonDriver(
+            client,
+            self.gait,
+            horizon_seconds=horizon_seconds,
+            step_seconds=tick_seconds,
+            failsafe_tail_seconds=failsafe_tail_seconds,
+        )
 
     @property
     def gait(self) -> str:
@@ -184,6 +430,10 @@ class TeleopController:
 
     def cycle_gait(self) -> str:
         self.gait_index = (self.gait_index + 1) % len(self.gaits)
+        # The in-flight sequence belongs to the old gait's motion id; drop it so
+        # the next velocity is issued against the new one.
+        self.driver.stop()
+        self.driver.gait = self.gait
         return self.gait
 
     def adjust_speed(self, delta: int) -> int:
@@ -214,6 +464,9 @@ class TeleopController:
             # robots — stay in WALK mode, matching feature_tester.py's guard.
             return
         self.mode = "POSTURE"
+        # Drop any in-flight walk sequence first, or it keeps driving underneath
+        # the posture gestures until its horizon expires.
+        self.driver.stop()
         if self.client.get_current_state_name() != "balance_stand":
             self.client.ready(show_progress=False)
             self.client.balance_stand(show_progress=False)
@@ -226,27 +479,26 @@ class TeleopController:
         return self.mode
 
     def emergency_stop(self):
+        # Cancel the in-flight sequence BEFORE commanding passive. A horizon can
+        # carry seconds of committed motion, and Space must not leave the robot
+        # driving on against a stop request.
+        self.driver.stop()
         return self.client.passive(show_progress=False)
 
     def tick_walk(self):
-        """Compute velocity from currently-held keys and issue one tick's
-        velocity_sequence call. Returns the (vx, vy, vz) issued."""
+        """Push the currently-held keys' velocity at the rolling-horizon driver
+        and top up the horizon. Returns the (vx, vy, vz) in effect.
+
+        Cheap to call at any rate: the driver issues an RPC only when the
+        velocity actually changes or the horizon is about to expire. Calling this
+        at 10 Hz while W is held costs one RPC every few seconds, not ten a
+        second — and that is the whole fix (see RollingHorizonDriver).
+        """
         keys = self.key_state.snapshot()
-        vx, vy, vz = compute_velocity(keys, self.gait, self.yaw_forward_coupling)
-        self.client.velocity_sequence(
-            [(vx, vy, vz, self.tick_seconds)],
-            # speed_ratio=None deliberately. Passing a value makes the SDK call
-            # SetSpeedRatio just before execute() and again in a finally just
-            # after (vendor robot_client.py velocity_sequence) — two extra
-            # synchronous round trips per tick, the second landing exactly in
-            # the gap between motion segments, only ever to re-set the ratio to
-            # the value it already held. enter_walk_mode()/adjust_speed() own it.
-            speed_ratio=None,
-            gait=self.gait,
-            stand_down_after=False,
-            show_progress=False,
-        )
-        return (vx, vy, vz)
+        velocity = compute_velocity(keys, self.gait, self.yaw_forward_coupling)
+        if not self.driver.set_velocity(velocity):
+            self.driver.top_up()
+        return velocity
 
     def tick_posture(self, dx: float = 0.0, dy: float = 0.0):
         """Feed one sample of mouse delta; on flush, issue a balance gesture.
@@ -291,12 +543,18 @@ def run(
     config: ConnectionConfig,
     tick_seconds: float = 0.25,
     yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
+    horizon_seconds: float = DEFAULT_HORIZON_SECONDS,
+    failsafe_tail_seconds: float = DEFAULT_FAILSAFE_TAIL_SECONDS,
 ) -> None:
     from pynput import keyboard, mouse
 
     client = connect(config)
     controller = TeleopController(
-        client, tick_seconds=tick_seconds, yaw_forward_coupling=yaw_forward_coupling
+        client,
+        tick_seconds=tick_seconds,
+        yaw_forward_coupling=yaw_forward_coupling,
+        horizon_seconds=horizon_seconds,
+        failsafe_tail_seconds=failsafe_tail_seconds,
     )
     controller.enter_walk_mode()
 
@@ -351,23 +609,22 @@ def run(
         if controller.mode == "POSTURE":
             controller.add_scroll(dy)
 
+    # Poll input faster than the old loop could: tick_walk() no longer blocks on
+    # a motion and issues an RPC only when the velocity changes or the horizon is
+    # near expiry, so a fast poll buys responsiveness for free. The previous
+    # version had to busy-reissue because each call blocked for a whole segment.
+    INPUT_POLL_SECONDS = 0.05
+
     def control_loop():
         while not stop_event.is_set():
             if controller.mode == "WALK":
                 try:
                     controller.tick_walk()
-                    # tick_walk() -> velocity_sequence() -> the SDK's execute()
-                    # is a blocking streaming RPC that doesn't return until the
-                    # server reports the requested tick_seconds motion as
-                    # complete. Sleeping tick_seconds *again* here would leave
-                    # the robot with no active velocity command for half of
-                    # every cycle -- re-issue immediately instead.
-                    continue
                 except grpc.RpcError as exc:
                     print(f"\n[connection error] {exc}")
                 except ValueError as exc:
                     print(f"\n[invalid command] {exc}")
-            time.sleep(controller.tick_seconds)
+            time.sleep(INPUT_POLL_SECONDS)
 
     def posture_loop():
         """Drains accumulated mouse/scroll deltas and issues the resulting
@@ -411,7 +668,13 @@ def run(
         pass
     finally:
         stop_event.set()
-        print("\nShutting down: stand_down -> passive")
+        print("\nShutting down: cancel horizon -> stand_down -> passive")
+        try:
+            # Must come first: an in-flight horizon is committed motion the robot
+            # will finish on its own if nobody cancels it.
+            controller.driver.stop()
+        except Exception:
+            pass
         try:
             client.stand_down(show_progress=False)
             client.passive(show_progress=False)
@@ -427,12 +690,35 @@ def main() -> None:
         type=float,
         default=0.25,
         help=(
-            "WALK-mode velocity re-issue interval in seconds (default: 0.25). "
-            "Each tick is a bounded velocity_sequence call re-issued for as long "
-            "as a key is held, so a shorter tick feels snappier but gives the "
-            "gait controller less time to reach commanded velocity before being "
-            "cut off and restarted; a longer tick (e.g. 0.4-0.5) trades a bit of "
-            "responsiveness for smoother/faster-ramping motion, especially yaw."
+            "Granularity of the steps packed into each issued sequence (default: "
+            "0.25). These are INTERNAL step boundaries, which were measured to be "
+            "free (24 of them in one RPC matched a single-step reference), so this "
+            "no longer trades smoothness for responsiveness the way it did when "
+            "each tick was its own RPC."
+        ),
+    )
+    parser.add_argument(
+        "--horizon-seconds",
+        type=float,
+        default=DEFAULT_HORIZON_SECONDS,
+        help=(
+            f"How much motion each issued sequence covers (default: "
+            f"{DEFAULT_HORIZON_SECONDS}). Longer means fewer RPC boundaries, and "
+            "those are the only thing that costs smoothness. The trade-off is "
+            "safety, not feel: if this process dies nothing cancels the in-flight "
+            "sequence, so the robot keeps moving for up to this long."
+        ),
+    )
+    parser.add_argument(
+        "--failsafe-tail-seconds",
+        type=float,
+        default=DEFAULT_FAILSAFE_TAIL_SECONDS,
+        help=(
+            f"Length of the decaying stop ramp appended to every sequence "
+            f"(default: {DEFAULT_FAILSAFE_TAIL_SECONDS}). This is the runaway "
+            "window if teleop dies mid-motion: nothing robot-side cancels an "
+            "in-flight sequence, so the tail is what brings the robot to a stop. "
+            "0 disables it, which is NOT recommended."
         ),
     )
     parser.add_argument(
@@ -451,7 +737,13 @@ def main() -> None:
     config = ConnectionConfig(
         address=args.address, simulate=args.simulate, sim_robot_type=args.sim_robot_type
     )
-    run(config, tick_seconds=args.tick_seconds, yaw_forward_coupling=args.yaw_coupling)
+    run(
+        config,
+        tick_seconds=args.tick_seconds,
+        yaw_forward_coupling=args.yaw_coupling,
+        horizon_seconds=args.horizon_seconds,
+        failsafe_tail_seconds=args.failsafe_tail_seconds,
+    )
 
 
 if __name__ == "__main__":
