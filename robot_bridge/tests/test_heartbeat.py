@@ -48,13 +48,37 @@ async def test_send_once_reports_connected_and_battery(make_config):
 
 @pytest.mark.asyncio
 async def test_send_once_reports_disconnected_when_adapter_raises(make_config):
+    """battery_pct is None, not 0.0. An unreachable robot tells us nothing about
+    its battery, and reporting 0.0 is the same flat-battery lie audit F1 removed
+    from the telemetry path -- it reads as a genuine reading to the UI and to
+    safety_manager."""
     payloads = []
     sender = HeartbeatSender(_StubAdapter(raise_on_state=True), make_config(), payloads.append)
 
     await sender.send_once()
 
     assert payloads[0].sdk_connected is False
-    assert payloads[0].battery_pct == 0.0
+    assert payloads[0].battery_pct is None
+
+
+@pytest.mark.asyncio
+async def test_send_once_reports_unknown_battery_as_none(make_config):
+    """The crash that took the Jetson's bridge down on 2026-08-13.
+
+    snapshot.battery_percent is None whenever no DDS BMS reading is available --
+    on a gRPC-only host, before the first rt/lower/state message, or once the
+    cached reading has aged out. heartbeat.py passes it straight into
+    HeartbeatPayload, whose battery_pct was still a required float, so the first
+    heartbeat raised ValidationError and killed the whole bridge five seconds
+    after startup. The robot was connected and healthy; only the battery was
+    unknown."""
+    payloads = []
+    sender = HeartbeatSender(_StubAdapter(battery_percent=None), make_config(), payloads.append)
+
+    await sender.send_once()
+
+    assert payloads[0].sdk_connected is True
+    assert payloads[0].battery_pct is None
 
 
 @pytest.mark.asyncio

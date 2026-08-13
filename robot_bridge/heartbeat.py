@@ -71,7 +71,11 @@ class HeartbeatSender:
                     self._consecutive_failures, exc,
                 )
             sdk_connected = False
-            battery_pct = 0.0
+            # None, not 0.0. An unreachable robot tells us nothing about its
+            # battery, and a fabricated zero is indistinguishable from a real
+            # flat battery to the UI and to safety_manager -- the same lie audit
+            # F1 removed from the telemetry path.
+            battery_pct = None
 
         try:
             available_motions = await self._adapter.get_motions()
