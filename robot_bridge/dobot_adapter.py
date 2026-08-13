@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from array import array
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -11,10 +12,62 @@ from shared.schemas.telemetry import TelemetrySnapshot
 
 ClientFactory = Callable[[], object]
 
+
+class SdkExecutionError(RuntimeError):
+    """The SDK reported that a motion or mutation did not succeed.
+
+    The SDK signals failure by RETURN VALUE, never by raising: `execute()`
+    returns its final `SequenceProgress` with `success=False` and a `message`
+    when the robot refuses a motion, and catches `grpc.RpcError` to return
+    `None` when the transport fails mid-sequence. The unary setters
+    (`set_speed_ratio`, `set_obstacle_avoidance`) likewise return a response
+    carrying `success`.
+
+    Discarding those return values -- which this adapter did on every path --
+    made a robot-reported failure indistinguishable from success, so
+    `command_sender` stamped `execution_completed` on motions that never
+    happened. Converting them to an exception is what lets the existing
+    `execution_failed` ACK path do its job. See the 2026-08-12 PRD-vs-SDK
+    audit, finding F2, and the SDK's own `RobotClient._is_success`.
+    """
+
 # low_level.md's topic table (E1/E2): camera2 = front, camera3 = back.
 RGB_TOPICS = {"front": "rt/camera/camera2/image_compressed", "back": "rt/camera/camera3/image_compressed"}
 DEPTH_TOPICS = {"front": "rt/camera/camera2/image_depth", "back": "rt/camera/camera3/image_depth"}
 NUM_LOWER_MOTORS = 16
+
+# Reader QoS for every topic this bridge subscribes to.
+#
+# All four consumers are latest-value-only -- stream_manager keeps a single-slot
+# _FrameBuffer per camera, low_level_reader decimates to lower_state_publish_hz,
+# and voice/depth have no consumer at all -- so any sample the reader queues
+# behind the newest one is latency and memory that can never be spent. depth 1
+# is also what low_level.md section 2.3 asks for ("Real-time sensor data: 1-5",
+# "Image data: 1-5, large data, prioritize low latency") and what its FAQ
+# prescribes for image packet loss.
+#
+# Stated explicitly on EVERY subscription, deliberately. Omitting it inherits
+# default_reader_qos from the vendored dds_config.yaml, which sets
+# history_depth: 10 -- twice that ceiling, on the two highest-volume topics we
+# have. That file is vendored and read-only, so the depth cannot be corrected
+# there; passing QoS here is the only fix that does not fork the SDK tree.
+#
+# low_level.md's E1/E4/E5/E6 examples show subscribeCompressedImage and
+# subscribeLowerState taking only (topic, callback), which reads as though no
+# override were available for them. It is: the binding's own signature is
+# `subscribe*(self, topic_name: str, callback: function, qos: dict = {})` on all
+# four, verified against dds_middleware_python 0.23.3 on the Jetson.
+LATEST_ONLY_READER_QOS = {
+    "reliability": "best_effort",
+    "history_kind": "keep_last",
+    "history_depth": 1,
+    "durability": "volatile",
+}
+
+# How long a cached DDS reading stays usable after the last rt/lower/state
+# message. Generous: the topic publishes at hundreds of Hz, so anything past a
+# second or two already means the link is gone rather than merely jittery.
+DEFAULT_DDS_STALE_AFTER_S = 5.0
 
 # Streaming-mode voice audio, per the vendored low_level.md "Streaming Mode"
 # requirements and e7/e8's own constants: 24kHz, 16-bit, mono. 100ms chunks match
@@ -112,10 +165,17 @@ class DobotAdapter:
         dds_messages=_RealDdsMessages,
         state_settle_s: float = DEFAULT_STATE_SETTLE_S,
         sleep=asyncio.sleep,
+        dds_stale_after_s: float = DEFAULT_DDS_STALE_AFTER_S,
+        monotonic=time.monotonic,
     ):
         self._state_settle_s = state_settle_s
         # Injected so tests exercise the real ordering without actually waiting.
         self._sleep = sleep
+        self._dds_stale_after_s = dds_stale_after_s
+        # monotonic, never wall clock: this measures an elapsed interval, and an
+        # NTP step on an edge device that has just acquired the network would
+        # otherwise age a perfectly fresh reading out (or hide a stale one).
+        self._monotonic = monotonic
         self._client_factory = client_factory
         self._dds_middleware_factory = dds_middleware_factory
         self._dds_messages = dds_messages
@@ -134,9 +194,14 @@ class DobotAdapter:
         self._speak_generation = 0
         # Set by subscribe_lower_state()'s callback once a real DDS BMS
         # reading has arrived -- None until then (no DDS connection yet, or
-        # low-level not wired up on this host), in which case
-        # get_telemetry_snapshot() falls back to the gRPC-only 0.0 default.
+        # low-level not wired up on this host).
         self._latest_dds_battery_level: Optional[int] = None
+        # When that reading arrived, so it can be aged out. Without this the
+        # value latched forever: a DDS link that went silent kept serving its
+        # last battery level and kept reporting dds_connected, indefinitely.
+        # That is precisely the failure systemd cannot catch, because the
+        # process never dies -- see the supervisor row in CLAUDE.md.
+        self._latest_dds_battery_at: Optional[float] = None
 
 
     async def _call(self, fn, *args, **kwargs):
@@ -163,6 +228,30 @@ class DobotAdapter:
         """
         return await asyncio.to_thread(fn, *args, **kwargs)
 
+    async def _call_checked(self, description: str, fn, *args, **kwargs):
+        """`_call`, plus the success check the SDK requires of every caller.
+
+        Use for anything that commands the robot. Reads (`get_state`,
+        `get_motions`, `get_current_state_name`) go through plain `_call` --
+        they raise on transport failure rather than returning a success flag.
+        """
+        result = await self._call(fn, *args, **kwargs)
+        self._require_success(description, result)
+        return result
+
+    @staticmethod
+    def _require_success(description: str, result) -> None:
+        """Mirrors the SDK's own `RobotClient._is_success`, which treats both a
+        `None` return and `success=False` as failure."""
+        if result is None:
+            raise SdkExecutionError(
+                f"{description}: the SDK returned no result -- it swallowed a "
+                "transport error or the sequence was cancelled"
+            )
+        if not getattr(result, "success", False):
+            message = getattr(result, "message", "") or "no reason given"
+            raise SdkExecutionError(f"{description}: {message}")
+
     async def connect(self) -> None:
         self._client = self._client_factory()
         # NOT offloaded via _call, deliberately. enable_safety_ready() installs a
@@ -183,12 +272,28 @@ class DobotAdapter:
 
     @property
     def dds_connected(self) -> bool:
-        """True once at least one real rt/lower/state message has arrived
-        via subscribe_lower_state() -- the vendored SDK has no separate DDS
-        connection-status API, so "we've actually received data" is the
-        best available signal. False on gRPC-only hosts (low_level_enabled
-        off) and before the first message on a low-level-enabled host."""
-        return self._latest_dds_battery_level is not None
+        """True while rt/lower/state messages are still arriving via
+        subscribe_lower_state() -- the vendored SDK has no separate DDS
+        connection-status API, so "we received data recently" is the best
+        available signal. False on gRPC-only hosts (low_level_enabled off),
+        before the first message on a low-level-enabled host, and again once
+        the last message is older than dds_stale_after_s.
+
+        Recoverable in both directions: a link that comes back flips this
+        straight to True on its next message, with no bridge restart."""
+        return self._fresh_dds_battery_level() is not None
+
+    def _fresh_dds_battery_level(self) -> Optional[int]:
+        """The cached BMS reading, or None if nothing has arrived yet or the
+        last one has aged out. Nothing may read the cached value directly --
+        a stale battery reading is worse than no reading, because every
+        consumer treats it as current: the UI renders it, and safety_manager
+        gates commands on it."""
+        if self._latest_dds_battery_at is None:
+            return None
+        if self._monotonic() - self._latest_dds_battery_at > self._dds_stale_after_s:
+            return None
+        return self._latest_dds_battery_level
 
     async def get_sdk_state(self) -> str:
         self._require_connected()
@@ -219,13 +324,17 @@ class DobotAdapter:
         state change.
         """
         self._require_connected()
-        await self._call(self._client.set_target_state, target, show_progress=False)
+        await self._call_checked(
+            f"set_state({target})", self._client.set_target_state, target, show_progress=False,
+        )
         if self._state_settle_s > 0:
             await self._sleep(self._state_settle_s)
 
     async def enable_obstacle_avoidance(self, enabled: bool) -> None:
         self._require_connected()
-        await self._call(self._client.set_obstacle_avoidance, enabled)
+        await self._call_checked(
+            f"enable_obstacle_avoidance({enabled})", self._client.set_obstacle_avoidance, enabled,
+        )
 
     async def change_mode(self) -> None:
         self._require_connected()
@@ -235,56 +344,72 @@ class DobotAdapter:
         # is physical hardware -- the SDK exposes get_robot_type() and no setter
         # RPC, as FootTypeSection.tsx already documents. The previous re-read
         # implied a type flip no SDK call can perform.
-        await self._call(self._client.change_mode, show_progress=False)
+        await self._call_checked("change_mode", self._client.change_mode, show_progress=False)
 
     async def set_speed_ratio(self, ratio: int) -> None:
         self._require_connected()
-        await self._call(self._client.set_speed_ratio, ratio)
+        await self._call_checked(f"set_speed_ratio({ratio})", self._client.set_speed_ratio, ratio)
 
     async def send_velocity_sequence(self, steps, gait: str, speed_ratio: int) -> None:
         self._require_connected()
-        await self._call(
-            self._client.velocity_sequence, steps, gait=gait, speed_ratio=speed_ratio,
-            stand_down_after=False, show_progress=False,
+        await self._call_checked(
+            f"velocity_sequence(gait={gait})", self._client.velocity_sequence, steps,
+            gait=gait, speed_ratio=speed_ratio, stand_down_after=False, show_progress=False,
         )
 
     async def line_walk(self, direction: str, distance: float) -> None:
         self._require_connected()
-        await self._call(self._client.line_walk, direction, distance, show_progress=False)
+        await self._call_checked(
+            f"line_walk({direction}, {distance}m)", self._client.line_walk, direction, distance,
+            show_progress=False,
+        )
 
     async def rotate(self, direction: str, angle: float) -> None:
         self._require_connected()
-        await self._call(self._client.rotate, direction, angle, show_progress=False)
+        await self._call_checked(
+            f"rotate({direction}, {angle}deg)", self._client.rotate, direction, angle,
+            show_progress=False,
+        )
 
     async def circle(self, direction: str, turns: int) -> None:
         self._require_connected()
-        await self._call(self._client.circle, direction, turns, show_progress=False)
+        await self._call_checked(
+            f"circle({direction}, {turns})", self._client.circle, direction, turns,
+            show_progress=False,
+        )
 
     async def balance_axis(self, axis: str, value: float, duration: float, mode: str) -> None:
         self._require_connected()
         method = getattr(self._client, f"balance_{axis}")
-        await self._call(method, value, duration=duration, mode=mode, show_progress=False)
+        await self._call_checked(
+            f"balance_{axis}({value})", method, value, duration=duration, mode=mode,
+            show_progress=False,
+        )
 
     async def balance_neutral(self) -> None:
         self._require_connected()
-        await self._call(self._client.balance_neutral, show_progress=False)
+        await self._call_checked(
+            "balance_neutral", self._client.balance_neutral, show_progress=False,
+        )
 
     async def balance_sequence(self, steps) -> None:
         self._require_connected()
-        await self._call(self._client.balance_sequence, steps, show_progress=False)
+        await self._call_checked(
+            "balance_sequence", self._client.balance_sequence, steps, show_progress=False,
+        )
 
     async def dynamic_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        await self._call(
-            self._client.dynamic_pose, duration, roll_deg=roll_deg, pitch_deg=pitch_deg,
-            yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
+        await self._call_checked(
+            "dynamic_pose", self._client.dynamic_pose, duration, roll_deg=roll_deg,
+            pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
 
     async def static_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        await self._call(
-            self._client.static_pose, duration, roll_deg=roll_deg, pitch_deg=pitch_deg,
-            yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
+        await self._call_checked(
+            "static_pose", self._client.static_pose, duration, roll_deg=roll_deg,
+            pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
 
     async def get_motions(self) -> list:
@@ -539,9 +664,10 @@ class DobotAdapter:
             ]
             battery_level = state.bms_state().battery_level()
             self._latest_dds_battery_level = battery_level
+            self._latest_dds_battery_at = self._monotonic()
             on_state(imu, motors, battery_level)
 
-        middleware.subscribeLowerState("rt/lower/state", _callback)
+        middleware.subscribeLowerState("rt/lower/state", _callback, LATEST_ONLY_READER_QOS)
 
     async def subscribe_rgb_frame(self, camera: str, on_frame: Callable[[bytes, str], None]) -> None:
         """camera: "front" or "back" (RGB_TOPICS). Frames arrive already
@@ -555,7 +681,7 @@ class DobotAdapter:
         def _callback(data) -> None:
             on_frame(bytes(data.data()), data.header().frame_id())
 
-        middleware.subscribeCompressedImage(topic, _callback)
+        middleware.subscribeCompressedImage(topic, _callback, LATEST_ONLY_READER_QOS)
 
     async def subscribe_depth_frame(self, camera: str, on_frame: Callable[[int, int, str, bytes], None]) -> None:
         """camera: "front" or "back" (DEPTH_TOPICS). on_frame receives
@@ -566,15 +692,13 @@ class DobotAdapter:
         self._require_connected()
         middleware = self._get_dds_middleware()
         topic = DEPTH_TOPICS[camera]
-        qos_config = {
-            "reliability": "best_effort", "history_kind": "keep_last",
-            "history_depth": 5, "durability": "volatile",
-        }
 
         def _callback(depth_msg) -> None:
             on_frame(depth_msg.width(), depth_msg.height(), depth_msg.encoding(), bytes(depth_msg.data()))
 
-        middleware.subscribeImage(topic, _callback, qos_config)
+        # depth 1 rather than E2's 5. A 640x480 16UC1 frame is 614400 bytes, so
+        # a depth of 5 is 3MB of queued frames we would only ever throw away.
+        middleware.subscribeImage(topic, _callback, LATEST_ONLY_READER_QOS)
 
     async def subscribe_voice_state(self, on_audio: Callable[[bytes, float], None]) -> None:
         """rt/voice/state (E8 -- microphone capture). on_audio receives
@@ -584,15 +708,11 @@ class DobotAdapter:
         future features."""
         self._require_connected()
         middleware = self._get_dds_middleware()
-        qos_config = {
-            "reliability": "best_effort", "history_kind": "keep_last",
-            "history_depth": 1, "durability": "volatile",
-        }
 
         def _callback(voice_state_msg) -> None:
             on_audio(bytes(voice_state_msg.data_()), voice_state_msg.angle_())
 
-        middleware.subscribeVoiceState("rt/voice/state", _callback, qos_config)
+        middleware.subscribeVoiceState("rt/voice/state", _callback, LATEST_ONLY_READER_QOS)
 
     async def get_telemetry_snapshot(self) -> TelemetrySnapshot:
         self._require_connected()
@@ -620,19 +740,32 @@ class DobotAdapter:
             grf_right=tuple(state.robot_state.grf_right),
             # Battery has no gRPC field at all -- it's only available via the
             # DDS BMS subscription (subscribe_lower_state(), E6). When
-            # low-level is wired up (Jetson/Raspberry Pi with DDS
-            # middleware) and at least one lower_state message has arrived,
-            # _latest_dds_battery_level is real. Otherwise (gRPC-only host,
-            # or DDS not started yet) fall back to FakeRobotClient's
-            # battery_percent test convenience, or 0.0 -- the real
-            # dobot_quad.RobotClient has no such attribute either.
-            battery_percent=(
-                float(self._latest_dds_battery_level)
-                if self._latest_dds_battery_level is not None
-                else getattr(self._client, "battery_percent", 0.0)
-            ),
+            # low-level is wired up (Jetson/Raspberry Pi with DDS middleware)
+            # and at least one lower_state message has arrived,
+            # _latest_dds_battery_level is real.
+            #
+            # Otherwise this is None -- "unknown", NOT 0.0. It used to fall back
+            # to 0.0, which every consumer read as a flat battery: the UI showed
+            # 0% and the safety gate rejected every command as
+            # REJECTED_LOW_BATTERY on any gRPC-only host. The real
+            # dobot_quad.RobotClient has no battery attribute; only
+            # FakeRobotClient does, as a test convenience.
+            # See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F1.
+            #
+            # Reads through _fresh_dds_battery_level, so a DDS link that has
+            # gone silent reverts to unknown rather than serving its last
+            # reading forever.
+            battery_percent=self._battery_percent(),
             captured_at=datetime.now(timezone.utc).isoformat(),
         )
+
+    def _battery_percent(self) -> Optional[float]:
+        level = self._fresh_dds_battery_level()
+        if level is not None:
+            return float(level)
+        # FakeRobotClient's test-only attribute; absent on the real client, so
+        # this is None on any gRPC-only host -- "unknown", never 0.0.
+        return getattr(self._client, "battery_percent", None)
 
     def _require_connected(self) -> None:
         if self._client is None:

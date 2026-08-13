@@ -309,6 +309,12 @@ class FakePyDDSMiddleware:
         # topic -> callback the adapter registered, so tests can simulate an
         # incoming message with `fake.subscriptions["rt/lower/state"](FakeLowerStateData(...))`.
         self.subscriptions = {}
+        # topic -> the qos dict the adapter passed. Every real subscribe* method
+        # takes `qos: dict = {}` as an optional third argument -- verified against
+        # the binding's own signature on the Jetson (dds_middleware_python
+        # 0.23.3), NOT from the vendored docs, whose E1/E4/E5/E6 examples show
+        # only the two-argument form and so read as if no override existed.
+        self.reader_qos = {}
 
     def createLedsCmdWriter(self, topic: str, qos_config: dict):
         self.created_writers[topic] = qos_config
@@ -325,17 +331,24 @@ class FakePyDDSMiddleware:
     def publishLowerCmd(self, message) -> None:
         self.published["rt/lower/cmd"].append(message)
 
-    def subscribeLowerState(self, topic: str, callback) -> None:
+    # qos defaults to {} on all four, mirroring the real binding exactly, so a
+    # caller that omits it still works and the test can tell "passed nothing"
+    # from "passed a policy".
+    def subscribeLowerState(self, topic: str, callback, qos_config: dict = {}) -> None:
         self.subscriptions[topic] = callback
+        self.reader_qos[topic] = qos_config
 
-    def subscribeCompressedImage(self, topic: str, callback) -> None:
+    def subscribeCompressedImage(self, topic: str, callback, qos_config: dict = {}) -> None:
         self.subscriptions[topic] = callback
+        self.reader_qos[topic] = qos_config
 
-    def subscribeImage(self, topic: str, callback, qos_config: dict) -> None:
+    def subscribeImage(self, topic: str, callback, qos_config: dict = {}) -> None:
         self.subscriptions[topic] = callback
+        self.reader_qos[topic] = qos_config
 
-    def subscribeVoiceState(self, topic: str, callback, qos_config: dict) -> None:
+    def subscribeVoiceState(self, topic: str, callback, qos_config: dict = {}) -> None:
         self.subscriptions[topic] = callback
+        self.reader_qos[topic] = qos_config
 
     def publishVoiceCmd(self, message) -> None:
         self.published["rt/voice/cmd"].append(message)

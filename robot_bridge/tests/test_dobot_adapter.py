@@ -546,7 +546,7 @@ async def test_get_telemetry_snapshot_lowercases_real_sdk_uppercase_current_stat
 
 
 
-async def test_get_telemetry_snapshot_defaults_battery_when_client_lacks_it():
+async def test_get_telemetry_snapshot_reports_unknown_battery_as_none():
 
 
 
@@ -554,11 +554,15 @@ async def test_get_telemetry_snapshot_defaults_battery_when_client_lacks_it():
 
 
 
-    is DDS/BMS-only, out of scope this round) -- must degrade to 0.0 rather
+    is DDS/BMS-only) -- must report None, meaning "unknown", rather than 0.0.
 
 
 
-    than raising AttributeError, unlike FakeRobotClient's test convenience."""
+    A fabricated 0.0 reads as a flat battery to the UI and to the safety gate,
+
+    which is how a gRPC-only host came to reject every command as
+
+    REJECTED_LOW_BATTERY. See the 2026-08-12 PRD-vs-SDK audit, F1."""
 
 
 
@@ -690,7 +694,7 @@ async def test_get_telemetry_snapshot_defaults_battery_when_client_lacks_it():
 
 
 
-    assert snapshot.battery_percent == 0.0
+    assert snapshot.battery_percent is None
 
 
 
@@ -3121,3 +3125,204 @@ async def test_a_stop_does_not_cancel_the_next_playback():
     chunks = await adapter.speak_pcm(bytes(4800 * 3))
 
     assert chunks == 3, "the next clip should play in full"
+
+
+# --- SDK success checking (2026-08-12 audit F2) -------------------------------
+#
+# Written in the normal house style of the other test modules rather than this
+# file's anomalous 3-11 blank lines between statements.
+
+# Every adapter method that issues a motion or mutation, with args that are
+# valid for a quad FakeRobotClient. A robot-reported failure on ANY of these
+# must surface as SdkExecutionError -- the SDK signals it the same way for all
+# of them (a returned success=False), so a fix that covers only some is a
+# fix that leaves the same bug behind in the rest.
+MUTATING_ADAPTER_CALLS = [
+    ("set_state", ("balance_stand",), {}),
+    ("enable_obstacle_avoidance", (True,), {}),
+    ("change_mode", (), {}),
+    ("set_speed_ratio", (50,), {}),
+    ("send_velocity_sequence", ([(0.2, 0.0, 0.0, 0.25)], "walk", 60), {}),
+    ("line_walk", ("forward", 1.5), {}),
+    ("rotate", ("left", 90.0), {}),
+    ("circle", ("left", 1), {}),
+    ("balance_axis", ("pitch", 10.0, 2.0, "dynamic"), {}),
+    ("balance_neutral", (), {}),
+    ("balance_sequence", ([("balance_pitch", 5.0, 1.0, "dynamic")],), {}),
+    ("dynamic_pose", (2.0, 0.0, 5.0, 0.0, 0.0), {}),
+    ("static_pose", (2.0, 0.0, 5.0, 0.0, 0.0), {}),
+]
+
+
+@pytest.mark.parametrize("method_name,args,kwargs", MUTATING_ADAPTER_CALLS)
+@pytest.mark.asyncio
+async def test_raises_when_sdk_reports_the_motion_failed(method_name, args, kwargs):
+    from dobot_adapter import SdkExecutionError
+
+    client = FakeRobotClient()
+    client.fail_executions("robot refused: joint limit exceeded")
+    adapter = DobotAdapter(lambda: client, state_settle_s=0.0)
+    await adapter.connect()
+
+    with pytest.raises(SdkExecutionError) as excinfo:
+        await getattr(adapter, method_name)(*args, **kwargs)
+
+    assert "joint limit exceeded" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("method_name,args,kwargs", MUTATING_ADAPTER_CALLS)
+@pytest.mark.asyncio
+async def test_raises_when_the_sdk_swallows_a_transport_error(method_name, args, kwargs):
+    """execute() catches grpc.RpcError and returns None. None is not success."""
+    from dobot_adapter import SdkExecutionError
+
+    client = FakeRobotClient()
+    client.swallow_executions()
+    adapter = DobotAdapter(lambda: client, state_settle_s=0.0)
+    await adapter.connect()
+
+    with pytest.raises(SdkExecutionError):
+        await getattr(adapter, method_name)(*args, **kwargs)
+
+
+# --- Reader QoS -------------------------------------------------------------
+#
+# Every consumer in this bridge is latest-value-only: stream_manager holds a
+# single-slot _FrameBuffer per camera, and low_level_reader decimates to
+# lower_state_publish_hz. Anything the reader queues beyond the newest sample is
+# therefore latency and memory we can never spend.
+#
+# Left implicit, these readers inherited default_reader_qos from the *vendored*
+# dds_config.yaml -- history_depth 10, which is twice the ceiling the SDK's own
+# guidance gives for both scenarios we are in ("Real-time sensor data: 1-5",
+# "Image data: 1-5", low_level.md section 2.3). That file is read-only, so the
+# depth could not be corrected there even in principle.
+
+
+async def _subscribe_rgb(adapter):
+    await adapter.subscribe_rgb_frame("front", lambda jpeg_bytes, frame_id: None)
+
+
+async def _subscribe_depth(adapter):
+    await adapter.subscribe_depth_frame("front", lambda w, h, enc, data: None)
+
+
+async def _subscribe_lower_state(adapter):
+    await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
+
+async def _subscribe_voice_state(adapter):
+    await adapter.subscribe_voice_state(lambda pcm, angle: None)
+
+
+LATEST_ONLY_READERS = [
+    (_subscribe_rgb, "rt/camera/camera2/image_compressed"),
+    (_subscribe_depth, "rt/camera/camera2/image_depth"),
+    (_subscribe_lower_state, "rt/lower/state"),
+    (_subscribe_voice_state, "rt/voice/state"),
+]
+
+
+@pytest.mark.parametrize("subscribe,topic", LATEST_ONLY_READERS)
+@pytest.mark.asyncio
+async def test_reader_requests_best_effort_keep_last_one(subscribe, topic):
+    """Each subscription must state its QoS explicitly rather than inherit the
+    vendored file's depth of 10."""
+    from fake_dds_middleware import FakePyDDSMiddleware
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+    await adapter.connect()
+
+    await subscribe(adapter)
+
+    assert middleware.reader_qos[topic] == {
+        "reliability": "best_effort",
+        "history_kind": "keep_last",
+        "history_depth": 1,
+        "durability": "volatile",
+    }
+
+
+# --- DDS liveness -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dds_connected_goes_false_when_lower_state_stops_arriving():
+    """dds_connected latched true forever: the cached battery level was only
+    ever written, never aged out. A DDS link that silently rotted -- the exact
+    failure systemd cannot catch, since the process stays up -- kept reporting
+    itself connected indefinitely."""
+    from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
+
+    now = [1000.0]
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware,
+        dds_stale_after_s=5.0, monotonic=lambda: now[0],
+    )
+    await adapter.connect()
+    await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
+    middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=80))
+    assert adapter.dds_connected is True
+
+    now[0] += 4.9
+    assert adapter.dds_connected is True
+
+    now[0] += 0.2
+    assert adapter.dds_connected is False
+
+
+@pytest.mark.asyncio
+async def test_battery_reverts_to_unknown_when_the_dds_reading_goes_stale():
+    """A stale battery reading is worse than none: the UI renders it as
+    current, and safety_manager gates commands on it as if it were fresh.
+    None is the value that means "unknown" everywhere downstream (F1)."""
+    from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
+
+    now = [1000.0]
+    middleware = FakePyDDSMiddleware(0)
+    # battery_percent=None models the real dobot_quad.RobotClient, which has no
+    # battery attribute at all -- gRPC exposes no battery field. The fake's
+    # default of 87.5 is a test fixture with no counterpart on hardware, and
+    # leaving it in place would let a stale DDS reading fall back to a value
+    # that can never exist in production.
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(battery_percent=None), dds_middleware_factory=lambda: middleware,
+        dds_stale_after_s=5.0, monotonic=lambda: now[0],
+    )
+    await adapter.connect()
+    await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
+    middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=63))
+    assert (await adapter.get_telemetry_snapshot()).battery_percent == 63.0
+
+    now[0] += 6.0
+
+    assert (await adapter.get_telemetry_snapshot()).battery_percent is None
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_lower_state_message_revives_a_stale_reading():
+    """Staleness is recoverable -- a reconnected DDS link must restore both the
+    battery reading and dds_connected without restarting the bridge."""
+    from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
+
+    now = [1000.0]
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware,
+        dds_stale_after_s=5.0, monotonic=lambda: now[0],
+    )
+    await adapter.connect()
+    await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+
+    middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=63))
+    now[0] += 6.0
+    assert adapter.dds_connected is False
+
+    middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=61))
+
+    assert adapter.dds_connected is True
+    assert (await adapter.get_telemetry_snapshot()).battery_percent == 61.0
