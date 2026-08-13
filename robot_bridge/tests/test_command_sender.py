@@ -978,3 +978,157 @@ async def test_a_failed_motion_reports_the_stage_it_reached(make_config):
     assert "execution_started" in reached
     assert reached[-1] == "execution_failed"
     assert "execution_completed" not in reached
+
+
+# ---------------------------------------------------------------------------
+# DRIVE -- continuous manual control.
+#
+# DRIVE is a held setpoint ("drive at this until told otherwise"), not a motion.
+# The bridge owns the resulting sequence because only it can cancel one, which a
+# new setpoint and E-Stop both require. See velocity_driver.py.
+# ---------------------------------------------------------------------------
+
+
+class _StubVelocityDriver:
+    def __init__(self):
+        self.setpoints = []
+        self.stop_calls = 0
+
+    async def set_velocity(self, velocity, gait):
+        self.setpoints.append((velocity, gait))
+        return True
+
+    async def stop(self):
+        self.stop_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_drive_forwards_the_setpoint_to_the_driver(make_config):
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(
+        _command("DRIVE", {"vx": 0.8, "vy": 0.0, "vyaw": 0.0, "gait": "walk"})
+    )
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert driver.setpoints == [((0.8, 0.0, 0.0), "walk")]
+
+
+@pytest.mark.asyncio
+async def test_drive_defaults_missing_axes_to_zero(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vyaw": 0.4, "gait": "walk"}))
+    assert driver.setpoints == [((0.0, 0.0, 0.4), "walk")]
+
+
+@pytest.mark.asyncio
+async def test_drive_without_a_gait_resolves_to_the_robots_default(make_config):
+    """A wheel robot has no walk_velocity_seq. Omitting the gait lets the edge
+    pick the right one, which is what the browser should do -- trusting a
+    browser-supplied gait is how every wheel drive burst failed silently."""
+    adapter = _StubAdapter(sdk_state="wheel_loco")
+    adapter.robot_type = "wheel"
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.4}))
+
+    _velocity, gait = driver.setpoints[-1]
+    assert gait == "wheel_loco"
+
+
+@pytest.mark.asyncio
+async def test_drive_with_a_gait_the_hardware_lacks_is_rejected(make_config):
+    """safety_manager validates rather than substitutes ("validate, never
+    select"), so a quad gait aimed at a wheel robot must be refused, not quietly
+    rewritten -- the operator should learn the request was wrong."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="wheel_loco")
+    adapter.robot_type = "wheel"
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.4, "gait": "walk"}))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_GAIT_UNSUPPORTED"
+    assert driver.setpoints == []  # never reached the robot
+
+
+@pytest.mark.asyncio
+async def test_drive_zero_velocity_is_forwarded_as_a_stop_request(make_config):
+    """Release goes through the driver so it can command a braking ramp, rather
+    than being dropped here."""
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.0, "vy": 0.0, "vyaw": 0.0}))
+    assert driver.setpoints[-1][0] == (0.0, 0.0, 0.0)
+    assert driver.stop_calls == 0  # a ramp, not a cut
+
+
+@pytest.mark.asyncio
+async def test_drive_fails_loudly_without_a_driver_configured(make_config):
+    """Better a failed ack than a command that silently does nothing."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.8}))
+    assert acks[-1].current_stage == "execution_failed"
+
+
+@pytest.mark.asyncio
+async def test_estop_cuts_a_held_drive_before_changing_state(make_config):
+    """A held sequence is committed motion. Left in flight, the robot would keep
+    driving through an E-Stop."""
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("ESTOP"))
+    assert driver.stop_calls == 1
+    assert adapter.set_state_calls == ["emergency"]
+
+
+@pytest.mark.asyncio
+async def test_release_control_cuts_a_held_drive(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(
+        adapter, safety, lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command_from("RELEASE_CONTROL", "operator-1"))
+    assert driver.stop_calls == 1

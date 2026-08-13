@@ -16,9 +16,10 @@ from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
-from shared.schemas.commands import Command
+from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
 from stream_manager import StreamManager
 from telemetry_reader import TelemetryReader
+from velocity_driver import VelocityDriver
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
@@ -140,11 +141,18 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             ))
         connection.publish_heartbeat(payload)
 
+    # Owns the in-flight velocity sequence for continuous manual control. Held
+    # here rather than browser-side because only the bridge can cancel a sequence
+    # mid-flight, which is what a new setpoint and E-Stop both require. See
+    # velocity_driver.py.
+    velocity = VelocityDriver(adapter, watchdog_timeout_s=DRIVE_WATCHDOG_TIMEOUT_S)
+
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
         clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id),
         cmd_timeout_s=config.cmd_timeout_s,
+        velocity_driver=velocity,
     )
 
     # Bridge-side so it still fires when the operator closes the browser tab or
@@ -202,7 +210,17 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s",
         robot_type, config.bridge_id, config.idle_passive_timeout_s,
     )
-    await asyncio.gather(reader.run_forever(), heartbeat.run_forever(), idle.run_forever())
+    # Never set in normal operation -- run() owns the process lifetime. It exists
+    # so run_watchdog has the same shutdown contract as the other loops.
+    drive_stop = asyncio.Event()
+    await asyncio.gather(
+        reader.run_forever(),
+        heartbeat.run_forever(),
+        idle.run_forever(),
+        # Tops up the held velocity sequence before it decays, and brakes if the
+        # operator's DRIVE refreshes stop arriving.
+        velocity.run_watchdog(drive_stop),
+    )
 
 
 if __name__ == "__main__":

@@ -54,16 +54,39 @@ def test_driver_reissues_and_cancels_on_a_changed_velocity():
     assert first.cancelled is True  # a second request does not preempt (exp F)
 
 
-def test_driver_zero_velocity_cancels_without_issuing():
-    """A zero-velocity sequence would keep the gait controller cycling in place,
-    so releasing every key must cancel rather than command zeros."""
-    driver, _ = _driver()
+def test_driver_release_cancels_and_commands_a_braking_ramp():
+    """Cancelling alone stops us commanding motion but leaves the robot to coast
+    to rest, which reads as "it keeps going after I release". The stop is
+    commanded instead.
+    """
+    driver, _ = _driver(brake_seconds=0.5)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    call = driver._call
+
+    assert driver.set_velocity((0.0, 0.0, 0.0)) is True
+    assert call.cancelled is True
+    assert driver.rpc_count == 2
+
+    brake = _steps(driver._call.vel_string)
+    speeds = [s[0] for s in brake]
+    assert speeds == sorted(speeds, reverse=True)
+    assert speeds[-1] == pytest.approx(0.0)
+
+
+def test_driver_release_without_braking_just_cancels():
+    driver, _ = _driver(brake_seconds=0.0)
     driver.set_velocity((0.8, 0.0, 0.0))
     call = driver._call
     assert driver.set_velocity((0.0, 0.0, 0.0)) is False
     assert call.cancelled is True
     assert driver._call is None
     assert driver.rpc_count == 1
+
+
+def test_driver_does_not_brake_when_it_was_already_stopped():
+    driver, _ = _driver(brake_seconds=0.5)
+    assert driver.set_velocity((0.0, 0.0, 0.0)) is False
+    assert driver.rpc_count == 0
 
 
 def test_driver_top_up_is_a_noop_well_before_expiry():
@@ -100,9 +123,9 @@ def test_driver_packs_the_horizon_into_one_multistep_sequence():
     """One RPC carrying many steps is the whole mechanism: 4s live at 0.25s is
     16 steps, plus the failsafe tail."""
     driver, _ = _driver(horizon_seconds=4.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
-    steps = _steps(driver._velocity_string((0.8, 0.0, 0.0)))
+    steps = driver._drive_steps((0.8, 0.0, 0.0), ramp_in=False)
     assert len(steps) == 16 + 4
-    assert steps[0] == (0.8, 0.0, 0.0, 0.25)
+    assert steps[0] == (0.8, 0.0, 0.0)
     assert all(s[0] == pytest.approx(0.8) for s in steps[:16])
 
 
@@ -111,7 +134,7 @@ def test_driver_appends_a_tail_that_decays_to_a_standstill():
     if this process dies, so the motion itself must run down to zero.
     """
     driver, _ = _driver(horizon_seconds=4.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
-    tail = _steps(driver._velocity_string((0.8, 0.0, 0.0)))[16:]
+    tail = driver._drive_steps((0.8, 0.0, 0.0), ramp_in=False)[16:]
 
     assert len(tail) == 4
     speeds = [s[0] for s in tail]
@@ -121,15 +144,57 @@ def test_driver_appends_a_tail_that_decays_to_a_standstill():
 
 def test_driver_tail_decays_every_commanded_axis():
     driver, _ = _driver(horizon_seconds=1.0, step_seconds=0.25, failsafe_tail_seconds=1.0)
-    tail = _steps(driver._velocity_string((0.4, -0.3, 0.6)))[4:]
-    assert tail[-1][:3] == (pytest.approx(0.0), pytest.approx(0.0), pytest.approx(0.0))
+    tail = driver._drive_steps((0.4, -0.3, 0.6), ramp_in=False)[4:]
+    assert tail[-1] == (pytest.approx(0.0), pytest.approx(0.0), pytest.approx(0.0))
 
 
 def test_driver_tail_can_be_disabled():
     driver, _ = _driver(horizon_seconds=1.0, step_seconds=0.25, failsafe_tail_seconds=0.0)
-    steps = _steps(driver._velocity_string((0.8, 0.0, 0.0)))
+    steps = driver._drive_steps((0.8, 0.0, 0.0), ramp_in=False)
     assert len(steps) == 4
     assert all(s[0] == pytest.approx(0.8) for s in steps)
+
+
+def test_driver_ramps_in_from_a_standstill():
+    """Commanding full velocity against a stationary robot makes it lurch: it
+    shoves out a step, the balance controller catches up, then the gait settles.
+    Reported as "it nudges before going into full move".
+    """
+    driver, _ = _driver(horizon_seconds=1.0, step_seconds=0.25, launch_ramp_seconds=0.5)
+    steps = driver._drive_steps((0.8, 0.0, 0.0), ramp_in=True)
+
+    ramp = steps[:2]
+    speeds = [s[0] for s in ramp]
+    assert speeds == sorted(speeds)  # increasing
+    assert all(0.0 < s < 0.8 for s in speeds)  # never zero, never full
+    assert steps[2][0] == pytest.approx(0.8)  # then full velocity
+
+
+def test_driver_does_not_ramp_in_on_a_course_change():
+    """The robot is already moving; ramping would command a slow-down nobody
+    asked for."""
+    driver, _ = _driver(launch_ramp_seconds=0.5)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    driver.set_velocity((0.0, 0.8, 0.0))
+    assert _steps(driver._call.vel_string)[0][1] == pytest.approx(0.8)
+
+
+def test_driver_ramp_applies_on_the_first_press_via_set_velocity():
+    driver, _ = _driver(launch_ramp_seconds=0.5, step_seconds=0.25)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    first = _steps(driver._call.vel_string)[0]
+    assert first[0] < 0.8
+
+
+def test_driver_top_up_never_ramps():
+    """A top-up mid-hold must not dip the speed the operator is holding."""
+    driver, _ = _driver(horizon_seconds=4.0, launch_ramp_seconds=0.5)
+    driver.set_velocity((0.8, 0.0, 0.0))
+    import time as _time
+
+    driver._expires_at = _time.monotonic()
+    driver.top_up()
+    assert _steps(driver._call.vel_string)[0][0] == pytest.approx(0.8)
 
 
 def test_driver_tops_up_before_reaching_the_tail():
@@ -300,6 +365,55 @@ def test_teleop_controller_tick_walk_issues_no_speed_ratio_rpcs():
     controller.tick_walk()
 
     assert client.speed_ratio_calls == baseline
+
+
+def test_yaw_alone_turns_in_place_by_default():
+    """Q/E with no W/S must be pure yaw. The old default injected 30% forward
+    velocity to work around in-place yaw twisting without stepping -- a symptom
+    of the per-tick loop restarting the gait 4x/second, not of the robot being
+    unable to turn on the spot. It surfaced as "yaw moves the robot forward
+    instead of in place".
+    """
+    from teleop import DEFAULT_YAW_FORWARD_COUPLING
+
+    assert DEFAULT_YAW_FORWARD_COUPLING == 0.0
+
+    vx, vy, vz = compute_velocity(
+        frozenset({"q"}), "walk", yaw_forward_coupling=DEFAULT_YAW_FORWARD_COUPLING
+    )
+    assert vx == 0.0
+    assert vy == 0.0
+    assert vz > 0.0
+
+
+def test_yaw_forward_coupling_still_works_when_asked_for():
+    """Kept configurable in case a unit really will not step-turn on the spot."""
+    vx, _vy, vz = compute_velocity(frozenset({"q"}), "walk", yaw_forward_coupling=0.3)
+    assert vx == pytest.approx(0.8 * 0.3)
+    assert vz > 0.0
+
+
+def test_explicit_forward_key_still_wins_over_coupling():
+    vx, _vy, vz = compute_velocity(frozenset({"q", "w"}), "walk", yaw_forward_coupling=0.3)
+    assert vx == pytest.approx(0.8)
+    assert vz > 0.0
+
+
+def test_emergency_stop_cuts_motion_without_a_braking_ramp():
+    """E-Stop must not ramp. A brake ramp keeps the robot moving after an
+    explicit stop request, which is exactly what a stop must not do -- unlike an
+    ordinary key release, which does ramp.
+    """
+    client = SimulatedRobotClient(verbose=False)
+    controller = TeleopController(client, tick_seconds=0.1, brake_seconds=0.5)
+    controller.enter_walk_mode()
+    controller.key_state.press("w")
+    controller.tick_walk()
+    rpcs_before = controller.driver.rpc_count
+
+    controller.emergency_stop()
+    assert controller.driver.rpc_count == rpcs_before  # no ramp sequence issued
+    assert controller.driver._call is None
 
 
 def test_emergency_stop_cancels_the_horizon_before_going_passive():

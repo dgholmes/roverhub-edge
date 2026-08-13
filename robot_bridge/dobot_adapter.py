@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from array import array
 from datetime import datetime, timezone
@@ -30,6 +31,31 @@ class SdkExecutionError(RuntimeError):
     `execution_failed` ACK path do its job. See the 2026-08-12 PRD-vs-SDK
     audit, finding F2, and the SDK's own `RobotClient._is_success`.
     """
+
+# Gait -> the SDK motion that executes a velocity sequence in that gait. These
+# are SDK motion-id strings, so they live inside the SDK boundary rather than in
+# shared/schemas/robot_capabilities.py, which deals in RoverHub-level gait names
+# (`velocity_gaits`). The SDK's own velocity_sequence() builds the same mapping
+# internally; open_velocity_stream bypasses that wrapper and so needs it here.
+# Keep the keys equal to robot_capabilities' velocity_gaits.
+VELOCITY_MOTION_IDS = {
+    "walk": "walk_velocity_seq",
+    "flying_trot": "flying_trot_velocity_seq",
+    "wheel_loco": "wheel_loco_velocity_seq",
+}
+
+
+def velocity_steps_to_string(steps) -> str:
+    """`[(vx, vy, vyaw, duration), ...]` -> the SDK's `"vx,vy,vyaw,dur;..."` form.
+
+    Mirrors the SDK's `RobotClient.make_velocity_string`, including its trailing
+    `;` -- reimplemented rather than imported because open_velocity_stream builds
+    its request without going through the wrapper at all.
+    """
+    if not steps:
+        return ""
+    return ";".join(f"{vx},{vy},{vyaw},{dur}" for vx, vy, vyaw, dur in steps) + ";"
+
 
 # low_level.md's topic table (E1/E2): camera2 = front, camera3 = back.
 RGB_TOPICS = {"front": "rt/camera/camera2/image_compressed", "back": "rt/camera/camera3/image_compressed"}
@@ -356,6 +382,57 @@ class DobotAdapter:
             f"velocity_sequence(gait={gait})", self._client.velocity_sequence, steps,
             gait=gait, speed_ratio=speed_ratio, stand_down_after=False, show_progress=False,
         )
+
+    async def open_velocity_stream(self, steps, gait: str):
+        """Start a velocity sequence and return a handle that can be CANCELLED.
+
+        `send_velocity_sequence` above cannot serve continuous manual control:
+        the SDK's `velocity_sequence()` blocks until the whole sequence finishes
+        and never exposes the call object, so a long sequence held for smooth
+        driving could not be preempted -- neither by the operator changing
+        direction nor by E-Stop. Offloading it to a thread does not help; the
+        thread is committed either way.
+
+        So this drives `stub.ExecuteSequence` directly. That is a deliberate
+        exception to using the wrapper, and it stays inside this file because
+        this is the one SDK import boundary (CLAUDE.md). The returned object is
+        the raw gRPC streaming call: `.cancel()` on it stops the robot, measured
+        on real hardware (velocity_continuity_experiment.py experiment E).
+
+        Returns the call handle rather than awaiting completion -- the caller
+        (velocity_driver.py) decides when to cancel or replace it.
+        """
+        self._require_connected()
+        motion_id = VELOCITY_MOTION_IDS.get(gait)
+        if motion_id is None:
+            raise SdkExecutionError(
+                f"open_velocity_stream: no velocity motion for gait {gait!r} "
+                f"(known: {sorted(VELOCITY_MOTION_IDS)})"
+            )
+        vel_string = velocity_steps_to_string(steps)
+
+        def _start():
+            from dobot_quad.proto import grpc_service_pb2 as pb
+
+            sequence = pb.MotionSequence(sequence_id="drive")
+            motion = sequence.motions.add(motion_id=motion_id)
+            motion.parameters.add(key="velocity_sequence", string_value=vel_string)
+            call = self._client.stub.ExecuteSequence(
+                pb.ExecuteSequenceRequest(sequence=sequence, immediate_start=True)
+            )
+            # The progress stream must be consumed or gRPC applies flow control
+            # and the call never settles. Nothing needs the values.
+            def _drain():
+                try:
+                    for _ in call:
+                        pass
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain, daemon=True).start()
+            return call
+
+        return await self._call(_start)
 
     async def line_walk(self, direction: str, distance: float) -> None:
         self._require_connected()

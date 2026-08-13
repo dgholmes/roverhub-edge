@@ -144,11 +144,19 @@ MOUSE_SENSITIVITY_YAW = 0.15    # degrees per pixel of accumulated dx
 MOUSE_SENSITIVITY_PITCH = 0.15  # degrees per pixel of accumulated dy
 MOUSE_DEADZONE_PX = 3
 
-# Fraction of max forward velocity to inject when turning without an explicit
-# forward/back key. Pure in-place yaw tends to twist the body without stepping
-# on this robot (docs/03-sdk-integration.md §10.6); a little forward creep
-# turns it into a natural walking arc. Set to 0.0 for pure in-place yaw.
-DEFAULT_YAW_FORWARD_COUPLING = 0.3
+# Fraction of max forward velocity to injected when turning without an explicit
+# forward/back key.
+#
+# Now 0.0 — pure in-place yaw. This was 0.3 to work around in-place yaw twisting
+# the body without stepping, but that symptom was observed under the old
+# one-RPC-per-tick loop, where no 0.25 s segment ever lasted long enough for the
+# gait to complete a step cycle. The robot could not step because it was being
+# restarted four times a second, not because it cannot turn on the spot. With a
+# continuous sequence the gait controller has the time it needs, and the creep
+# only showed up as "yaw drives forward instead of turning in place".
+#
+# Raise it again if a unit really does refuse to step-turn on the spot.
+DEFAULT_YAW_FORWARD_COUPLING = 0.0
 
 # How much motion each issued sequence covers at the commanded velocity. Every
 # re-issue costs a ~0.76 s settle (measured 2026-08-12), and nothing else does,
@@ -162,6 +170,18 @@ DEFAULT_HORIZON_SECONDS = 12.0
 # in-flight sequence — so it is deliberately short, and it brings the robot to
 # a controlled stop rather than letting it run on at full speed.
 DEFAULT_FAILSAFE_TAIL_SECONDS = 1.5
+
+# Eases the first few steps in from a standstill instead of commanding full
+# velocity against a stationary robot, which lurches: it shoves out a step, the
+# balance controller catches up, then the gait settles. Costs this much time to
+# reach full speed, so keep it short.
+DEFAULT_LAUNCH_RAMP_SECONDS = 0.5
+
+# Commanded deceleration when the operator releases the keys. Cancelling the
+# stream stops us commanding motion but leaves the robot to coast to rest on its
+# own; commanding the stop makes it prompt and repeatable. Not used by E-Stop,
+# which cuts motion outright.
+DEFAULT_BRAKE_SECONDS = 0.5
 
 
 def _clamp(value, lo, hi):
@@ -292,12 +312,16 @@ class RollingHorizonDriver:
         horizon_seconds=DEFAULT_HORIZON_SECONDS,
         step_seconds=0.25,
         failsafe_tail_seconds=DEFAULT_FAILSAFE_TAIL_SECONDS,
+        launch_ramp_seconds=DEFAULT_LAUNCH_RAMP_SECONDS,
+        brake_seconds=DEFAULT_BRAKE_SECONDS,
     ):
         self.client = client
         self.gait = gait
         self.horizon_seconds = horizon_seconds
         self.step_seconds = step_seconds
         self.failsafe_tail_seconds = failsafe_tail_seconds
+        self.launch_ramp_seconds = launch_ramp_seconds
+        self.brake_seconds = brake_seconds
         self._call = None
         self._velocity = (0.0, 0.0, 0.0)
         self._expires_at = 0.0
@@ -305,34 +329,61 @@ class RollingHorizonDriver:
 
     # -- helpers ---------------------------------------------------------
 
-    def _velocity_string(self, velocity):
-        """Build the sequence: the commanded velocity for `horizon_seconds`, then
-        a tail that decays to a standstill.
+    @staticmethod
+    def _scaled(velocity, factor):
+        return tuple(component * factor for component in velocity)
 
-        The tail is a dead-man's switch written into the motion itself. Nothing
-        cancels an in-flight sequence if this process dies, so a bare horizon is
-        also a runaway window — the robot would keep driving at full speed for
-        its whole length. With the tail, a live process always tops up before
-        reaching it, and a dead one coasts to a controlled stop instead. That is
-        what makes a long horizon (and therefore rare, settle-free top-ups) safe.
+    def _steps_to_string(self, steps):
+        return ";".join(f"{vx},{vy},{vz},{self.step_seconds}" for vx, vy, vz in steps) + ";"
+
+    def _count(self, seconds):
+        return max(0, int(round(seconds / self.step_seconds)))
+
+    def _drive_steps(self, velocity, ramp_in: bool):
+        """Optional launch ramp, then the commanded velocity, then a decaying tail.
+
+        LAUNCH RAMP — asking a standing robot to jump straight to full velocity
+        makes it lurch: it takes a shove of a step, the balance controller catches
+        up, and only then does the gait settle. Reported as "it nudges before
+        going into full move". Ramping the first few steps in lets the controller
+        accelerate instead of recovering. Only applied when starting from a
+        standstill; mid-drive course changes are already moving and a ramp there
+        would just feel sluggish.
+
+        TAIL — a dead-man's switch written into the motion itself. Nothing cancels
+        an in-flight sequence if this process dies, so a bare horizon is also a
+        runaway window. With the tail, a live process tops up before reaching it
+        and a dead one coasts to a controlled stop.
         """
-        vx, vy, vz = velocity
-        live = max(1, int(round(self.horizon_seconds / self.step_seconds)))
-        tail = max(0, int(round(self.failsafe_tail_seconds / self.step_seconds)))
+        steps = []
+        ramp = self._count(self.launch_ramp_seconds) if ramp_in else 0
+        for i in range(ramp):
+            steps.append(self._scaled(velocity, (i + 1) / (ramp + 1)))
 
-        parts = [f"{vx},{vy},{vz},{self.step_seconds}" for _ in range(live)]
+        steps.extend([tuple(velocity)] * max(1, self._count(self.horizon_seconds)))
+
+        tail = self._count(self.failsafe_tail_seconds)
         for i in range(tail):
-            scale = 1.0 - (i + 1) / tail  # last step is exactly zero
-            parts.append(
-                f"{vx * scale},{vy * scale},{vz * scale},{self.step_seconds}"
-            )
-        return ";".join(parts) + ";"
+            steps.append(self._scaled(velocity, 1.0 - (i + 1) / tail))  # ends at zero
+        return steps
 
-    def _issue(self, velocity):
+    def _brake_steps(self, from_velocity):
+        """A short commanded deceleration, used when the operator lets go.
+
+        Cancelling the stream alone stops us *commanding* motion but leaves the
+        robot to come to rest on its own, which reads as "it keeps going after I
+        release". Commanding the deceleration makes the stop prompt and
+        repeatable. Deliberately NOT used by stop()/E-Stop, which must cut motion
+        immediately rather than ramp.
+        """
+        count = max(1, self._count(self.brake_seconds))
+        return [self._scaled(from_velocity, 1.0 - (i + 1) / count) for i in range(count)]
+
+    def _issue(self, steps, expires_in):
         motion_id = GAIT_MOTION_IDS[self.gait]
-        call = _open_velocity_stream(self.client, motion_id, self._velocity_string(velocity))
+        call = _open_velocity_stream(self.client, motion_id, self._steps_to_string(steps))
         self.rpc_count += 1
-        self._expires_at = time.monotonic() + self.horizon_seconds
+        self._expires_at = time.monotonic() + expires_in
         return call
 
     def _cancel(self):
@@ -352,16 +403,28 @@ class RollingHorizonDriver:
         entire reason this is smooth. The old loop re-issued regardless and paid
         a settle every 0.25 s for it.
         """
+        velocity = tuple(velocity)
         if velocity == self._velocity and self._call is not None:
             return False
+
+        previous = self._velocity
         self._velocity = velocity
-        if velocity == (0.0, 0.0, 0.0):
-            # Nothing held: stop cleanly and issue nothing. A zero-velocity
-            # sequence would keep the gait controller cycling in place.
-            self._cancel()
-            return False
         self._cancel()
-        self._call = self._issue(velocity)
+
+        if velocity == (0.0, 0.0, 0.0):
+            if previous != (0.0, 0.0, 0.0) and self.brake_seconds > 0:
+                # Command the stop rather than merely stopping commanding it.
+                self._call = self._issue(self._brake_steps(previous), expires_in=0.0)
+                return True
+            return False
+
+        self._call = self._issue(
+            self._drive_steps(velocity, ramp_in=(previous == (0.0, 0.0, 0.0))),
+            expires_in=(
+                self.horizon_seconds
+                + (self.launch_ramp_seconds if previous == (0.0, 0.0, 0.0) else 0.0)
+            ),
+        )
         return True
 
     def top_up(self) -> bool:
@@ -379,10 +442,22 @@ class RollingHorizonDriver:
         if time.monotonic() < self._expires_at - self.step_seconds * 2:
             return False
         self._cancel()
-        self._call = self._issue(self._velocity)
+        # No launch ramp: the robot is already at speed, so ramping would command
+        # a slow-down the operator never asked for.
+        self._call = self._issue(
+            self._drive_steps(self._velocity, ramp_in=False),
+            expires_in=self.horizon_seconds,
+        )
         return True
 
     def stop(self) -> None:
+        """Cut motion immediately, with no braking ramp.
+
+        This is the E-Stop / mode-change / shutdown path. A ramp here would keep
+        the robot moving after an explicit stop request, which is exactly what a
+        stop must not do. Ordinary key release goes through set_velocity() and
+        does get a ramp.
+        """
         self._velocity = (0.0, 0.0, 0.0)
         self._cancel()
 
@@ -405,6 +480,8 @@ class TeleopController:
         yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
         horizon_seconds: float = DEFAULT_HORIZON_SECONDS,
         failsafe_tail_seconds: float = DEFAULT_FAILSAFE_TAIL_SECONDS,
+        launch_ramp_seconds: float = DEFAULT_LAUNCH_RAMP_SECONDS,
+        brake_seconds: float = DEFAULT_BRAKE_SECONDS,
     ):
         self.client = client
         self.tick_seconds = tick_seconds
@@ -422,6 +499,8 @@ class TeleopController:
             horizon_seconds=horizon_seconds,
             step_seconds=tick_seconds,
             failsafe_tail_seconds=failsafe_tail_seconds,
+            launch_ramp_seconds=launch_ramp_seconds,
+            brake_seconds=brake_seconds,
         )
 
     @property
@@ -545,6 +624,8 @@ def run(
     yaw_forward_coupling: float = DEFAULT_YAW_FORWARD_COUPLING,
     horizon_seconds: float = DEFAULT_HORIZON_SECONDS,
     failsafe_tail_seconds: float = DEFAULT_FAILSAFE_TAIL_SECONDS,
+    launch_ramp_seconds: float = DEFAULT_LAUNCH_RAMP_SECONDS,
+    brake_seconds: float = DEFAULT_BRAKE_SECONDS,
 ) -> None:
     from pynput import keyboard, mouse
 
@@ -555,6 +636,8 @@ def run(
         yaw_forward_coupling=yaw_forward_coupling,
         horizon_seconds=horizon_seconds,
         failsafe_tail_seconds=failsafe_tail_seconds,
+        launch_ramp_seconds=launch_ramp_seconds,
+        brake_seconds=brake_seconds,
     )
     controller.enter_walk_mode()
 
@@ -722,6 +805,27 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--launch-ramp-seconds",
+        type=float,
+        default=DEFAULT_LAUNCH_RAMP_SECONDS,
+        help=(
+            f"Ease-in time when starting from a standstill (default: "
+            f"{DEFAULT_LAUNCH_RAMP_SECONDS}). Commanding full velocity against a "
+            "stationary robot makes it lurch before the gait settles. 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--brake-seconds",
+        type=float,
+        default=DEFAULT_BRAKE_SECONDS,
+        help=(
+            f"Commanded deceleration when the keys are released (default: "
+            f"{DEFAULT_BRAKE_SECONDS}). 0 reverts to cancel-only, which leaves the "
+            "robot to coast to rest and feels like it keeps going after release. "
+            "Does not affect E-Stop, which always cuts motion immediately."
+        ),
+    )
+    parser.add_argument(
         "--yaw-coupling",
         type=float,
         default=DEFAULT_YAW_FORWARD_COUPLING,
@@ -743,6 +847,8 @@ def main() -> None:
         yaw_forward_coupling=args.yaw_coupling,
         horizon_seconds=args.horizon_seconds,
         failsafe_tail_seconds=args.failsafe_tail_seconds,
+        launch_ramp_seconds=args.launch_ramp_seconds,
+        brake_seconds=args.brake_seconds,
     )
 
 

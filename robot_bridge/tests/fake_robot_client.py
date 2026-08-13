@@ -79,6 +79,53 @@ class FakeMotionsResponse:
     message: str = ""
 
 
+class FakeStreamingCall:
+    """Stand-in for a gRPC streaming call handle, which is what makes a held
+    velocity sequence interruptible.
+
+    Iterating yields nothing and ends immediately: the real progress stream must
+    be drained or gRPC applies flow control, but nothing reads the values, and a
+    test must not block on a stream that never closes.
+    """
+
+    def __init__(self, request):
+        self.request = request
+        self.cancelled = False
+
+    def __iter__(self):
+        return iter(())
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class FakeGrpcStub:
+    """Records ExecuteSequence requests and hands back cancellable calls."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    def ExecuteSequence(self, request):  # noqa: N802 - mirrors the generated stub
+        call = FakeStreamingCall(request)
+        self.calls.append(call)
+        return call
+
+    @property
+    def velocity_strings(self) -> list:
+        """The `velocity_sequence` parameter of every request, in order."""
+        out = []
+        for call in self.calls:
+            for motion in call.request.sequence.motions:
+                for param in motion.parameters:
+                    if param.key == "velocity_sequence":
+                        out.append(param.string_value)
+        return out
+
+    @property
+    def motion_ids(self) -> list:
+        return [m.motion_id for c in self.calls for m in c.request.sequence.motions]
+
+
 class FakeRobotClient:
     """Test-only stand-in for dobot_quad.RobotClient's method surface used by
     dobot_adapter.py. Battery has no real SDK/DDS source this round (no BMS/
@@ -106,6 +153,11 @@ class FakeRobotClient:
         self.last_pose_call = None
         self._execution_failure: str | None = None
         self._executions_return_none = False
+        # Continuous manual control (DRIVE) bypasses the velocity_sequence()
+        # wrapper and drives stub.ExecuteSequence directly, because only the raw
+        # call can be cancelled mid-sequence. See
+        # dobot_adapter.open_velocity_stream.
+        self.stub = FakeGrpcStub()
 
     def fail_executions(self, message: str) -> None:
         """Make every subsequent motion call report a robot-side failure.

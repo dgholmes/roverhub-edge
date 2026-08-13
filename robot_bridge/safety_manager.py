@@ -9,7 +9,11 @@ from shared.schemas.robot_capabilities import capabilities_for
 
 # Commands whose params carry a gait that must be resolved and validated
 # against the connected robot type.
-GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT"}
+# DRIVE is here for the same reason VELOCITY_SEQUENCE is: it names a gait, and
+# the gait must be resolved and validated against the connected hardware rather
+# than relayed. A wheel robot has no `walk_velocity_seq`, so trusting the
+# browser's gait is how every wheel drive burst came to fail silently.
+GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 
 
 @dataclass

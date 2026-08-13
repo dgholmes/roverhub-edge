@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
-from dobot_adapter import DobotAdapter
+from dobot_adapter import DobotAdapter, SdkExecutionError
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
 from shared.schemas.robot_capabilities import capabilities_for
@@ -68,7 +68,13 @@ class CommandSender:
         battery_percent_provider: BatteryProvider,
         clip_fetcher: Optional[Callable[[str], bytes]] = None,
         cmd_timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
+        velocity_driver=None,
     ):
+        # Owns the in-flight velocity sequence for continuous manual control
+        # (DRIVE). Optional so existing tests and any deployment that never
+        # sends DRIVE construct this unchanged; DRIVE is rejected without it
+        # rather than silently doing nothing.
+        self._velocity_driver = velocity_driver
         # Injected rather than called directly so tests need no HTTP server, and
         # so the HTTP dependency stays out of this module's import surface.
         self._clip_fetcher = clip_fetcher
@@ -178,6 +184,12 @@ class CommandSender:
         caps = capabilities_for(robot_type)
         if command.type == "ESTOP":
             self._safety.trigger_estop()
+            # BEFORE the state change, and without a braking ramp. A held DRIVE
+            # sequence is committed motion the robot will otherwise run to its
+            # end; leaving it in flight would mean the robot kept driving through
+            # an E-Stop. stop() cuts it rather than ramping it down, which is the
+            # difference between an E-Stop and a key release.
+            await self._stop_drive()
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
             if sdk_state != "passive":
@@ -240,6 +252,10 @@ class CommandSender:
             # ends manual control from the robot's perspective. Quad returns to
             # balance_stand and stays standing; wheel has no upright-idle state,
             # so it safely lowers via `ready`.
+            # Drop the held DRIVE sequence first: the robot is leaving manual
+            # control, so a sequence still in flight would keep driving it
+            # through (and past) the transition out.
+            await self._stop_drive()
             await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
         elif command.type == "SET_STATE":
@@ -262,6 +278,25 @@ class CommandSender:
             # not have -- so every wheel drive burst failed silently and manual
             # control looked dead.
             await self._adapter.send_velocity_sequence(params["steps"], resolved_gait, speed_ratio)
+        elif command.type == "DRIVE":
+            # A held setpoint, not a motion: "drive at this until told otherwise".
+            # The driver keeps ONE long sequence in flight and re-issues it only
+            # when this velocity actually changes, because every RPC boundary
+            # costs a settle while step boundaries inside a sequence are free
+            # (measured -- see velocity_driver.py). The old path sent a fresh
+            # bounded burst per operator tick and stalled ~half of all samples.
+            if self._velocity_driver is None:
+                raise SdkExecutionError(
+                    "DRIVE received but this bridge has no velocity driver configured"
+                )
+            if clamped_speed_ratio is not None:
+                await self._adapter.set_speed_ratio(clamped_speed_ratio)
+            velocity = (
+                float(params.get("vx", 0.0)),
+                float(params.get("vy", 0.0)),
+                float(params.get("vyaw", 0.0)),
+            )
+            await self._velocity_driver.set_velocity(velocity, resolved_gait)
         elif command.type == "LINE_WALK":
             await self._adapter.line_walk(params["direction"], params.get("distance", 1.0))
         elif command.type == "ROTATE":
@@ -321,6 +356,15 @@ class CommandSender:
             await self._adapter.speak_pcm(pcm, volume=volume)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
+
+    async def _stop_drive(self) -> None:
+        """Cut any held DRIVE sequence immediately, with no braking ramp.
+
+        Tolerant of there being no driver configured, so a bridge that never
+        wired one still takes the E-Stop and release-control paths unchanged.
+        """
+        if self._velocity_driver is not None:
+            await self._velocity_driver.stop()
 
     @staticmethod
     def _recovery_state(caps, robot_type: Optional[str]) -> str:
