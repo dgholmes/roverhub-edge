@@ -69,7 +69,14 @@ class CommandSender:
         clip_fetcher: Optional[Callable[[str], bytes]] = None,
         cmd_timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
         velocity_driver=None,
+        snapshot_capturer: Optional[Callable[[str], dict]] = None,
     ):
+        # Takes a camera name, returns the Command.result payload. Injected for
+        # the same reason clip_fetcher is: it does HTTP, and neither the HTTP
+        # dependency nor stream_manager belongs in this module's import surface.
+        # None on a gRPC-only host, where SNAPSHOT is rejected with a reason
+        # rather than silently doing nothing.
+        self._snapshot_capturer = snapshot_capturer
         # Owns the in-flight velocity sequence for continuous manual control
         # (DRIVE). Optional so existing tests and any deployment that never
         # sends DRIVE construct this unchanged; DRIVE is rejected without it
@@ -321,6 +328,20 @@ class CommandSender:
             )
         elif command.type == "LED_SIGNAL":
             await self._adapter.set_led(params)
+        elif command.type == "SNAPSHOT":
+            # No robot call at all: the frame is already in stream_manager's
+            # buffer, put there by the same DDS subscription that feeds the video
+            # relay. See snapshots.py for why that is the whole capture.
+            if self._snapshot_capturer is None:
+                raise RuntimeError(
+                    "snapshots are unavailable on this bridge -- they need the camera "
+                    "DDS subscription, so set LOW_LEVEL_DDS_ENABLED=true and restart"
+                )
+            camera = params.get("camera") or "front"
+            # Offloaded: the capturer POSTs the frame to the cloud, and a blocking
+            # HTTP call on the event loop would stall telemetry and every other
+            # command exactly as the un-offloaded SDK calls used to.
+            command.result = await asyncio.to_thread(self._snapshot_capturer, camera)
         elif command.type == "STOP_SPEAK":
             # Deliberately not gated on anything: stopping audio is always safe,
             # and an operator hitting stop must not be told the robot is in the

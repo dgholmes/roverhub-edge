@@ -17,6 +17,7 @@ from low_level_reader import LowLevelReader
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
+from snapshots import capture_snapshot, upload_snapshot
 from stream_manager import StreamManager
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
@@ -90,11 +91,23 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # start when explicitly enabled (LOW_LEVEL_DDS_ENABLED=true), since
     # dds_middleware_python isn't installed on gRPC-only hosts and importing
     # it there would crash startup outright (see docs/09-low-level-sdk.md).
+    # None on a gRPC-only host: SNAPSHOT then fails with a reason naming
+    # LOW_LEVEL_DDS_ENABLED, rather than appearing to work and producing nothing.
+    snapshot_capturer = None
+
     if config.low_level_enabled:
         stream_manager = StreamManager(host=config.video_stream_host, port=config.video_stream_port)
         stream_manager.start()
         for camera in ("front", "back"):
             await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera))
+
+        # SNAPSHOT reads the same latest-frame buffers the MJPEG relay serves
+        # from, so enabling video is all a capture needs -- see snapshots.py.
+        snapshot_capturer = lambda camera: capture_snapshot(  # noqa: E731
+            stream_manager,
+            lambda jpeg: upload_snapshot(config.cloud_api_url, config.robot_id, jpeg),
+            camera,
+        )
 
         low_level_reader = LowLevelReader(config, connection.publish_lower_state)
         await adapter.subscribe_lower_state(low_level_reader.on_lower_state)
@@ -153,6 +166,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id),
         cmd_timeout_s=config.cmd_timeout_s,
         velocity_driver=velocity,
+        snapshot_capturer=snapshot_capturer,
     )
 
     # Bridge-side so it still fires when the operator closes the browser tab or

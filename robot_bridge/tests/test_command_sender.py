@@ -1132,3 +1132,64 @@ async def test_release_control_cuts_a_held_drive(make_config):
 
     await sender.handle_command(_command_from("RELEASE_CONTROL", "operator-1"))
     assert driver.stop_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_captures_and_reports_the_result(make_config):
+    """SNAPSHOT makes no robot call at all -- the frame is already in
+    stream_manager's buffer. What matters is that whatever the capturer produces
+    reaches the operator, which means landing in Command.result on the ack."""
+    acks = []
+    adapter = _StubAdapter()
+    safety = SafetyManager(make_config())
+    cameras = []
+
+    def _capture(camera):
+        cameras.append(camera)
+        return {"snapshot_id": "robot-dev-01-abc.jpg", "camera": camera}
+
+    sender = CommandSender(
+        adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+        snapshot_capturer=_capture,
+    )
+
+    await sender.handle_command(_command("SNAPSHOT", params={"camera": "back"}))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert cameras == ["back"]
+    assert acks[-1].result == {"snapshot_id": "robot-dev-01-abc.jpg", "camera": "back"}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_defaults_to_the_front_camera(make_config):
+    acks = []
+    safety = SafetyManager(make_config())
+    cameras = []
+
+    sender = CommandSender(
+        _StubAdapter(), safety, acks.append, battery_percent_provider=lambda: 80.0,
+        snapshot_capturer=lambda camera: cameras.append(camera) or {"snapshot_id": "x.jpg", "camera": camera},
+    )
+
+    await sender.handle_command(_command("SNAPSHOT"))
+
+    assert cameras == ["front"]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_fails_with_a_reason_when_the_camera_path_is_off(make_config):
+    """A gRPC-only host has no camera subscription, so there is no frame to
+    capture. Saying so names the fix (LOW_LEVEL_DDS_ENABLED); reporting success
+    would hand the operator a snapshot id that resolves to nothing."""
+    acks = []
+    safety = SafetyManager(make_config())
+
+    sender = CommandSender(
+        _StubAdapter(), safety, acks.append, battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("SNAPSHOT"))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert "LOW_LEVEL_DDS_ENABLED" in (acks[-1].failure_reason or "")
+    assert acks[-1].result is None

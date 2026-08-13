@@ -105,6 +105,18 @@ class StreamManager:
 
         return _on_frame
 
+    def latest_frame(self, camera: str) -> Optional[bytes]:
+        """The newest JPEG received for `camera`, or None if that camera has no
+        buffer yet (never subscribed) or has produced no frame.
+
+        Public because SNAPSHOT is a second consumer of the same buffer the MJPEG
+        relay serves from -- a capture is the frame already in memory, so it
+        needs no separate subscription, no second decode and no round trip to the
+        robot. See robot_bridge/snapshots.py.
+        """
+        buffer = self._buffers.get(camera)
+        return buffer.latest() if buffer is not None else None
+
     @property
     def port(self) -> int:
         """Actual bound port -- differs from the constructor's `port` when
