@@ -430,16 +430,30 @@ class DobotAdapter:
             })
             self._led_writer_created = True
 
-        led = self._dds_messages.led_control()
-        led.name(pattern["name"])
-        led.mode(0)
-        led.brightness(pattern.get("brightness", 255))
-        led.r(pattern.get("r", 0))
-        led.g(pattern.get("g", 0))
-        led.b(pattern.get("b", 0))
-        led.priority(pattern.get("priority", 0))
+        # `names` (a list) or `name` (a single light). The robot's front and rear
+        # illumination lights are physically SEPARATE entries in low_level.md's
+        # LED table -- `fill_light1` front, `fill_light3` rear, `fill_light2`
+        # marked unavailable -- so lighting both needs two LEDControls. This
+        # published a single-element list, which is why the Light button lit only
+        # the front and the rear stayed dark.
+        #
+        # Both go in ONE LedsCmd, which is what its `leds` list is for (E3 builds
+        # several). Two commands would mean two ACKs for one operator action and
+        # the lights changing a visible beat apart.
+        names = pattern.get("names") or [pattern["name"]]
+        leds = []
+        for name in names:
+            led = self._dds_messages.led_control()
+            led.name(name)
+            led.mode(0)
+            led.brightness(pattern.get("brightness", 255))
+            led.r(pattern.get("r", 0))
+            led.g(pattern.get("g", 0))
+            led.b(pattern.get("b", 0))
+            led.priority(pattern.get("priority", 0))
+            leds.append(led)
         cmd = self._dds_messages.leds_cmd()
-        cmd.leds([led])
+        cmd.leds(leds)
         middleware.publishLedsCmd(cmd)
 
     async def _ensure_voice_writer(self, middleware) -> None:

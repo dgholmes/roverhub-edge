@@ -3326,3 +3326,59 @@ async def test_a_fresh_lower_state_message_revives_a_stale_reading():
 
     assert adapter.dds_connected is True
     assert (await adapter.get_telemetry_snapshot()).battery_percent == 61.0
+
+
+# --- LED: front and rear are separate lights --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_set_led_lights_every_named_light_in_one_command():
+    """`fill_light1` (front) and `fill_light3` (rear) are physically separate
+    lights -- low_level.md's LED table lists them as distinct entries, with
+    `fill_light2` marked unavailable. set_led published a single-element
+    `leds([led])` list, so the Light button could only ever illuminate the front
+    and the rear stayed dark.
+
+    LedsCmd carries a LIST for exactly this reason (E3 builds several), so both
+    lights go in ONE message rather than two commands: one ACK, one operator
+    action, and both lights change together instead of a visible beat apart."""
+    from fake_dds_middleware import FakePyDDSMiddleware
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware,
+        dds_messages=_FakeDdsMessages,
+    )
+    await adapter.connect()
+
+    await adapter.set_led({
+        "names": ["fill_light1", "fill_light3"], "brightness": 255,
+        "r": 0, "g": 0, "b": 0, "priority": 0,
+    })
+
+    published = middleware.published["rt/leds/cmd"]
+    assert len(published) == 1, "both lights must travel in a single LedsCmd"
+    leds = published[0].leds()
+    assert [led.name() for led in leds] == ["fill_light1", "fill_light3"]
+    assert all(led.brightness() == 255 for led in leds)
+
+
+@pytest.mark.asyncio
+async def test_set_led_still_accepts_a_single_name():
+    """`name` remains supported -- it is the shape already on the wire, and the
+    LED_SIGNAL params dict is an untyped contract shared with the frontend."""
+    from fake_dds_middleware import FakePyDDSMiddleware
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware,
+        dds_messages=_FakeDdsMessages,
+    )
+    await adapter.connect()
+
+    await adapter.set_led({"name": "leg_light1", "r": 255, "g": 0, "b": 0, "brightness": 200, "priority": 0})
+
+    leds = middleware.published["rt/leds/cmd"][0].leds()
+    assert [led.name() for led in leds] == ["leg_light1"]
+    assert leds[0].r() == 255
+    assert leds[0].brightness() == 200
