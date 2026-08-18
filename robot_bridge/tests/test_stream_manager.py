@@ -250,3 +250,54 @@ def test_sequence_increments_per_update():
     buffer.update(b"b")
     assert buffer.sequence() == 2
     assert buffer.latest() == b"b"
+
+
+def test_a_disconnected_client_is_reaped_even_while_the_camera_is_silent(manager):
+    """The leak this fixes: the relay only noticed a dead client when it tried to
+    write, and it only writes when a new frame arrives. A camera that has gone
+    quiet -- robot powered down, DDS link pulled -- produces no writes at all, so
+    every client that walked away stayed parked in wait_for_frame forever, one
+    ThreadingHTTPServer thread each, holding its buffers.
+
+    Measured on the Jetson after the robot was unplugged for four days: 22 live
+    threads and a CLOSE-WAIT socket the bridge never closed.
+    """
+    import socket
+
+    manager.frame_handler("front")(b"\xff\xd8seed", "f")
+    port = manager.port
+
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(b"GET /video/front HTTP/1.1\r\nHost: x\r\n\r\n")
+    # Read the seed frame so the stream is genuinely established, not merely
+    # accepted -- otherwise the test could pass on a connection that never
+    # entered the wait loop.
+    sock.recv(64)
+    deadline = time.time() + 3
+    while manager.active_streams == 0 and time.time() < deadline:
+        time.sleep(0.05)
+    assert manager.active_streams == 1
+
+    # Client goes away. No further frames are published, so nothing will ever
+    # attempt a write on this connection.
+    sock.close()
+
+    deadline = time.time() + 6
+    while manager.active_streams > 0 and time.time() < deadline:
+        time.sleep(0.1)
+    assert manager.active_streams == 0, "the relay never reaped the dead connection"
+
+
+def test_active_streams_returns_to_zero_after_a_normal_disconnect(manager):
+    import socket
+
+    manager.frame_handler("front")(b"\xff\xd8seed", "f")
+    sock = socket.create_connection(("127.0.0.1", manager.port), timeout=5)
+    sock.sendall(b"GET /video/front HTTP/1.1\r\nHost: x\r\n\r\n")
+    sock.recv(64)
+    sock.close()
+
+    deadline = time.time() + 6
+    while manager.active_streams > 0 and time.time() < deadline:
+        time.sleep(0.1)
+    assert manager.active_streams == 0

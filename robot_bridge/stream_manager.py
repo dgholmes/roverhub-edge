@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import select
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +17,28 @@ POLL_INTERVAL_S = 0.05  # retained for compatibility; superseded by FRAME_WAIT_T
 # frames wake it immediately via the condition variable, so this is not a
 # latency floor.
 FRAME_WAIT_TIMEOUT_S = 1.0
+
+
+def _peer_has_gone(sock) -> bool:
+    """True when the client has closed its end.
+
+    A half-closed TCP connection is invisible until you touch it, and this relay
+    can go minutes without writing anything, so it needs to ask rather than wait
+    to be told. `select` with a zero timeout reports the socket readable at EOF,
+    and a zero-length peek confirms it -- peeking rather than reading so an
+    actual (unexpected) request byte is left in the buffer instead of being
+    swallowed.
+
+    Never raises: any error here means the socket is unusable, which is the same
+    conclusion as a clean EOF.
+    """
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
 
 
 class _FrameBuffer:
@@ -91,6 +115,24 @@ class StreamManager:
         self._buffers: Dict[str, _FrameBuffer] = {}
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        # Live streaming connections. Exposed because "did the relay reap the
+        # client that walked away?" is otherwise only observable by counting
+        # threads on the device, which is how this leak went unnoticed.
+        self._active_streams = 0
+        self._active_lock = threading.Lock()
+
+    @property
+    def active_streams(self) -> int:
+        with self._active_lock:
+            return self._active_streams
+
+    def _stream_started(self) -> None:
+        with self._active_lock:
+            self._active_streams += 1
+
+    def _stream_finished(self) -> None:
+        with self._active_lock:
+            self._active_streams -= 1
 
     def frame_handler(self, camera: str):
         """Returns a callback suitable for
@@ -172,11 +214,26 @@ class StreamManager:
                 # daemon_threads, so such a thread never blocks shutdown, and in
                 # normal operation frames arrive ~18fps so detection is prompt.
                 last_seq = 0
+                manager._stream_started()
                 try:
                     while True:
                         jpeg, seq = buffer.wait_for_frame(last_seq, FRAME_WAIT_TIMEOUT_S)
                         if jpeg is None or seq == last_seq:
-                            continue  # nothing new -- keep the connection open, send nothing
+                            # Nothing new. Before going back to waiting, check the
+                            # client is still there.
+                            #
+                            # This loop used to `continue` unconditionally, which
+                            # meant a disconnect was only ever noticed by a failing
+                            # write -- and writes only happen when frames arrive. A
+                            # camera that has gone quiet (robot powered down, DDS
+                            # link pulled) produces none, so every client that
+                            # walked away stayed parked here forever, holding a
+                            # ThreadingHTTPServer thread and its buffers. Measured
+                            # on the Jetson after four days with no robot: 22 live
+                            # threads and a CLOSE-WAIT socket never closed.
+                            if _peer_has_gone(self.connection):
+                                break
+                            continue  # still connected, just nothing to send
                         last_seq = seq
                         self.wfile.write(f"--{MJPEG_BOUNDARY}\r\n".encode())
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
@@ -186,6 +243,8 @@ class StreamManager:
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # client navigated away / closed the connection
+                finally:
+                    manager._stream_finished()
 
         self._server = ThreadingHTTPServer((self._host, self._port), _Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
