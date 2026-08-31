@@ -308,12 +308,20 @@ against each other, see `sdk_playground/velocity_continuity_experiment.py`.
 ### Recommendation for RoverHub MANUAL mode
 
 1. **Escalated to Dobot** — see the feature request doc linked above.
-2. **Until then**: treat high-level gRPC MANUAL control as deliberate
-   "nudge-and-settle" point-to-point maneuvering (discrete
-   `line_walk`/`rotate`/short `velocity_sequence` moves), **not** smooth
-   joystick driving. `teleop.py` is fine for exercising the API and for
-   coarse positioning, but its choppiness is the SDK ceiling, not a bug to
-   fix in that file.
+2. **⚠️ SUPERSEDED 2026-08-13 — this recommendation was wrong.** It read:
+   *"treat high-level gRPC MANUAL control as deliberate 'nudge-and-settle'
+   point-to-point maneuvering … not smooth joystick driving … its choppiness
+   is the SDK ceiling, not a bug to fix."* The choppiness was **not** the SDK
+   ceiling. It came from re-issuing a short sequence per tick, and every RPC
+   boundary costs a settle while step boundaries *inside* one sequence cost
+   nothing. Holding ONE long sequence and cancelling it on change measures
+   ~5% stalled samples at 0.186 m/s, against 44–53% at 0.09 m/s for bursts.
+   That ships as the `DRIVE` command. See `docs/03-sdk-integration.md` §10.6
+   and `robot_bridge/velocity_driver.py`.
+
+   `teleop.py` in this playground still uses the per-tick approach — it is
+   discovery code, and it is the thing whose choppiness prompted the wrong
+   conclusion. Do not use it as the model for product teleop.
 3. **Possibly separate**: pure in-place yaw (`Q`/`E` alone) tending to twist
    the body without stepping may be gait behavior, not our command path —
    test `Q`+`W` (turn while walking) vs `Q` alone to isolate; a step-turn arc
