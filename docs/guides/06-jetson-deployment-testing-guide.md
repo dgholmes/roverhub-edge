@@ -485,62 +485,66 @@ The `|| true` matters: the script errors (deliberately, not silently) when it
 can't route to the robot, which happens on every new shell opened before the
 cable is connected. Without it, that noise lands in every login.
 
-**Production — a systemd unit is the right home for this.** It solves the
-ordering problem too: the config must be regenerated *after* the network is
-up on each boot, since the detected interface can't be assumed stable across
-reboots.
+**Production — the systemd unit handles this for you.** Do not hand-write a
+unit. The repo ships one at `roverhub-edge/deploy/roverhub-bridge.service`,
+and it starts the bridge via `scripts/start_bridge.sh` — the same launcher a
+manual start uses, so there is exactly one definition of how the bridge comes
+up rather than a unit file and a hand-typed command that drift apart.
 
-Create the config directory once, owned by the service user so
-`ExecStartPre` doesn't need root:
+That launcher exports `CYCLONEDDS_URI` and `CYCLONEDDS_HOME` itself, from
+`~/.config/roverhub/cyclonedds.xml`, so the unit needs no `Environment=` or
+`ExecStartPre=` lines for DDS. It exports them **only if that file exists** —
+a device that has never run `setup_dds_env.sh` is left with the variables
+unset, which is deliberate: pointing `CYCLONEDDS_URI` at a missing file is
+worse than leaving it alone, because CycloneDDS then falls back to its own
+default instead of erroring on a bad path.
 
-```bash
-sudo mkdir -p /etc/roverhub && sudo chown rover:rover /etc/roverhub
-```
-
-Then `/etc/systemd/system/roverhub-bridge.service`:
-
-```ini
-[Unit]
-Description=RoverHub edge bridge
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=rover
-WorkingDirectory=/home/rover/roverhub/roverhub-edge/robot_bridge
-
-# Regenerate the CycloneDDS config on every start, once the network is up.
-ExecStartPre=/home/rover/roverhub/roverhub-edge/scripts/setup_dds_env.sh --write-only
-
-# DDS_CONFIG_PATH is read by the script above; the other two are read by the
-# middleware. All three apply to ExecStartPre as well as ExecStart.
-Environment=DDS_CONFIG_PATH=/etc/roverhub/cyclonedds.xml
-Environment=CYCLONEDDS_URI=file:///etc/roverhub/cyclonedds.xml
-Environment=CYCLONEDDS_HOME=/usr/local/
-
-ExecStart=/home/rover/roverhub/roverhub-edge/robot_bridge/.venv/bin/python -m robot_bridge.main
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
+Install it with the script, which stages the unit over SSH and enables it:
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now roverhub-bridge
-journalctl -u roverhub-bridge -f
+roverhub-edge/scripts/install_service.sh                        # Jetson (default host)
+EDGE_HOST=10.0.12.22 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
 ```
 
-`ExecStartPre` failing aborts the start, which is the behaviour you want — a
-bridge that comes up with DDS bound to the wrong interface looks healthy while
-silently delivering no telemetry.
+**Where sudo needs a password, the script cannot finish** — it has no terminal
+to type into, so it stages the unit at `/tmp/` and stops with exit 2. This is
+the Jetson's situation. Run these on the device by hand:
 
-One caution on `Restart=on-failure`: the bridge holds robot control authority,
-so confirm it comes back up in a safe state (`PASSIVE`, no residual velocity
-command) before relying on unattended restarts. Until that's verified on
-hardware, consider `Restart=no` and restarting deliberately.
+```bash
+ssh rover@10.0.12.116
+sudo install -m 644 /tmp/roverhub-bridge.service /etc/systemd/system/roverhub-bridge.service
+sudo systemctl daemon-reload && sudo systemctl enable --now roverhub-bridge.service
+```
+
+Then check it:
+
+```bash
+systemctl status roverhub-bridge.service --no-pager
+journalctl -u roverhub-bridge.service -n 20 --no-pager
+```
+
+`/tmp` does not survive a reboot, so if the device power-cycles between the
+staging and the install, re-run `install_service.sh` to stage it again.
+
+**Expect a crash-loop if the robot is not connected, and do not read it as a
+failed install.** `RobotClient.__init__` calls `get_state()`, so the bridge
+exits immediately when the robot is unreachable; the unit sets
+`Restart=always` with `StartLimitIntervalSec=0`, so systemd retries every 5s
+forever instead of giving up after a handful of attempts. That is what makes
+the bridge self-heal the moment the robot is cabled and powered — at the cost
+of a noisy journal until then.
+
+Two properties of the shipped unit worth knowing before you change it:
+
+- **`KillSignal=SIGINT` is load-bearing.** The SDK's `enable_safety_ready()`
+  installs a SIGINT handler that lies the robot down before exiting.
+  systemd's default `SIGTERM` bypasses it entirely — so a plain
+  `systemctl stop`, or a reboot, would kill the bridge with the robot left
+  standing and its motors energised. `TimeoutStopSec=30` gives that lie-down
+  time to finish before `SIGKILL`.
+- **`Restart=always` restarts a *dead* process only.** It cannot fix a bridge
+  that stays up while a connection silently rots; there is still no
+  reconnect/backoff logic inside `robot_bridge/` (§14).
 
 **Install the DDS Python bindings** — target this host's exact
 architecture, not a bare glob. `dist/` ships wheels for **both** `aarch64`

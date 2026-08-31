@@ -256,6 +256,57 @@ The script asks the device which it is rather than assuming.
 If the SDK submodule pin moved, reinstall its artifacts — see §3.3 and guide 03 §1.
 That is deliberately **not** automated: an SDK bump changes robot behaviour.
 
+### 2.5 Surviving a reboot — install the systemd unit
+
+`update_edge.sh` deploys code; it does not make the bridge come back after a
+power cycle. That is a separate one-time step per device, and until it is done
+the bridge must be started by hand after every reboot.
+
+```bash
+roverhub-edge/scripts/install_service.sh                        # Jetson (default host)
+EDGE_HOST=10.0.12.22 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
+EDGE_HOST=10.0.12.22 DRY_RUN=1 roverhub-edge/scripts/install_service.sh
+```
+
+The script refuses to install if `scripts/start_bridge.sh` isn't on the device
+yet — the unit hardcodes `/home/rover` paths, and installing something that
+silently fails at boot is worse than not installing it. Deploy with
+`update_edge.sh` first.
+
+**Where sudo on the device needs a password the script cannot finish.** It has
+no terminal to type into, so it stages the unit at `/tmp/` and exits 2. This is
+the **Jetson**'s situation; the Pi's sudo is passwordless and completes
+unattended. Finish it by hand:
+
+```bash
+ssh rover@10.0.12.116
+sudo install -m 644 /tmp/roverhub-bridge.service /etc/systemd/system/roverhub-bridge.service
+sudo systemctl daemon-reload && sudo systemctl enable --now roverhub-bridge.service
+```
+
+Verify:
+
+```bash
+systemctl status roverhub-bridge.service --no-pager
+journalctl -u roverhub-bridge.service -n 20 --no-pager
+```
+
+Two things that look like failures and aren't:
+
+- **`/tmp` is wiped by a reboot.** If the device power-cycles between staging
+  and installing, the file is gone — re-run `install_service.sh` to stage it
+  again. (A reboot is exactly the moment you'd notice the unit is missing, so
+  this ordering comes up more often than it sounds.)
+- **A crash-loop when the robot is unreachable is correct behaviour.**
+  `RobotClient.__init__` calls `get_state()`, so the bridge exits on startup
+  with no robot; `Restart=always` + `StartLimitIntervalSec=0` means systemd
+  retries every 5s forever rather than giving up. It self-heals the moment the
+  robot is cabled and powered. Check `enP8p1s0`/`192.168.5.2` before blaming
+  the unit.
+
+Full unit rationale — including why `KillSignal=SIGINT` is load-bearing for
+robot safety — is in guide 06 §9 and `deploy/roverhub-bridge.service` itself.
+
 ---
 
 ## 3. Dobot SDK updates
