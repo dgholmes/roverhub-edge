@@ -43,3 +43,20 @@ def test_rotation_then_translation_order_matters():
     # The odom translation is rotated first, then offset -- not the reverse.
     x, y, _ = compose_map_pose(_transform(dx=1.0, dy=0.0, dyaw=90.0), 2.0, 0.0, 0.0)
     assert (round(x, 6), round(y, 6)) == (1.0, 2.0)
+
+
+def test_generic_angle_pins_the_rotation_cross_terms():
+    # Every other test above leaves y_m at 0 whenever dyaw is non-zero, so the
+    # SIGN of the y*sin cross term is never exercised -- flipping it would
+    # leave all of them green. This case uses a non-orthogonal angle with both
+    # coordinates non-zero, so every term of the rotation matrix contributes.
+    #
+    # Expected values computed independently of this module:
+    #   c, s = cos(30 deg), sin(30 deg)
+    #   x = 1.0 + 2.0*c - 3.0*s =  1.232051
+    #   y = -2.0 + 2.0*s + 3.0*c =  1.598076
+    # A sign flip on either cross term yields 4.232051 / -3.598076 instead,
+    # so this assertion discriminates rather than merely coinciding.
+    x, y, h = compose_map_pose(_transform(dx=1.0, dy=-2.0, dyaw=30.0), 2.0, 3.0, 0.0)
+    assert (round(x, 6), round(y, 6)) == (1.232051, 1.598076)
+    assert round(h, 6) == 30.0
