@@ -1,8 +1,10 @@
 import math
+from datetime import datetime, timezone
 
 from shared.schemas.maps import MapOdomTransform
+from shared.schemas.telemetry import TelemetryFrame
 
-from position_provider import compose_map_pose
+from position_provider import compose_map_pose, DeadReckoningPositionProvider
 
 
 def _transform(dx=0.0, dy=0.0, dyaw=0.0):
@@ -60,3 +62,93 @@ def test_generic_angle_pins_the_rotation_cross_terms():
     x, y, h = compose_map_pose(_transform(dx=1.0, dy=-2.0, dyaw=30.0), 2.0, 3.0, 0.0)
     assert (round(x, 6), round(y, 6)) == (1.232051, 1.598076)
     assert round(h, 6) == 30.0
+
+
+def _frame(x=0.0, y=0.0, z=0.0, yaw_rad=0.0, freshness="live"):
+    zeros = (0.0, 0.0, 0.0)
+    return TelemetryFrame(
+        robot_id="robot-dev-01", site_id="site-dev", robot_type="quad",
+        pos_body=(x, y, z), vel_body=zeros, acc_body=zeros,
+        omega_body=zeros, ori_body=(0.0, 0.0, yaw_rad),
+        jpos_leg=[], jvel_leg=[], jtau_leg=[],
+        grf_left=zeros, grf_right=zeros,
+        speed_ratio=50, battery_percent=None,
+        obstacle_avoidance_enabled=True, grpc_freshness=freshness,
+        captured_at="2026-09-15T00:00:00Z",
+    )
+
+
+def _fixed_clock():
+    return datetime(2026, 9, 15, tzinfo=timezone.utc)
+
+
+def test_reports_missing_before_any_frame():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    pos = p.get_position()
+    assert pos.freshness == "missing"
+    assert pos.x_m == 0.0
+    assert pos.provider == "dead_reckoning"
+    assert pos.quality == "estimated"
+
+
+def test_passes_pos_body_through_with_no_transform():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=3.0, y=4.0, z=0.25))
+    pos = p.get_position()
+    assert (pos.x_m, pos.y_m, pos.z_m) == (3.0, 4.0, 0.25)
+
+
+def test_converts_ori_body_yaw_radians_to_heading_degrees():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(yaw_rad=math.pi / 2))
+    assert round(p.get_position().heading_deg, 6) == 90.0
+
+
+def test_accuracy_is_never_fabricated():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame())
+    assert p.get_position().accuracy_m is None
+
+
+def test_freshness_tracks_the_frame():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(freshness="stale"))
+    assert p.get_position().freshness == "stale"
+
+
+def test_reset_origin_makes_the_current_pose_the_map_origin():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=3.0, y=4.0, yaw_rad=math.pi / 2))
+    p.reset_origin()
+    pos = p.get_position()
+    assert round(pos.x_m, 6) == 0.0
+    assert round(pos.y_m, 6) == 0.0
+    assert round(pos.heading_deg, 6) == 0.0
+
+
+def test_after_reset_further_motion_is_relative_to_the_new_origin():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=3.0, y=4.0))
+    p.reset_origin()
+    p.update(_frame(x=4.0, y=4.0))
+    pos = p.get_position()
+    assert (round(pos.x_m, 6), round(pos.y_m, 6)) == (1.0, 0.0)
+
+
+def test_reset_origin_before_any_frame_leaves_identity():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.reset_origin()
+    p.update(_frame(x=2.0, y=0.0))
+    assert round(p.get_position().x_m, 6) == 2.0
+
+
+def test_set_map_origin_places_the_robot_at_a_known_point():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=0.0, y=0.0))
+    p.set_map_origin(_transform(dx=10.0, dy=20.0))
+    pos = p.get_position()
+    assert (round(pos.x_m, 6), round(pos.y_m, 6)) == (10.0, 20.0)
+
+
+def test_get_provider_reports_dead_reckoning():
+    assert DeadReckoningPositionProvider(clock=_fixed_clock).get_provider() == "dead_reckoning"

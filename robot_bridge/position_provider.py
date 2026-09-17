@@ -58,3 +58,98 @@ def compose_map_pose(
         transform.dy_m + x_m * sin_r + y_m * cos_r,
         (heading_deg + transform.dyaw_deg) % 360.0,
     )
+
+
+class PositionProvider(Protocol):
+    """docs/04-edge-bridge.md §7. `get_source()` in that document is named
+    `get_provider()` here, matching the wire field it reports."""
+
+    def get_position(self) -> RobotPosition: ...
+    def get_provider(self) -> PositionProviderKind: ...
+    def set_map_origin(self, transform: MapOdomTransform) -> None: ...
+    def reset_origin(self) -> None: ...
+
+
+class DeadReckoningPositionProvider:
+    """MVP implementation: `pos_body` through the map<-odom transform.
+
+    It is **fed** frames via update() from main.py's existing on_frame handler
+    and never polls dobot_adapter itself. Polling would double the gRPC load on
+    a path where every SDK call is synchronous and blocking it once already
+    made every command hang at "Sending..." (see CLAUDE.md on offloading via
+    DobotAdapter._call).
+
+    get_position() does no I/O, so safety_manager and command_sender can call
+    it without awaiting.
+    """
+
+    def __init__(self, clock: Clock = _default_clock):
+        self._clock = clock
+        self._transform: Optional[MapOdomTransform] = None
+        self._last_frame: Optional[TelemetryFrame] = None
+
+    def update(self, frame: TelemetryFrame) -> None:
+        self._last_frame = frame
+
+    def get_provider(self) -> PositionProviderKind:
+        return "dead_reckoning"
+
+    def get_position(self) -> RobotPosition:
+        if self._last_frame is None:
+            return RobotPosition(
+                x_m=0.0, y_m=0.0, z_m=0.0, heading_deg=0.0,
+                provider="dead_reckoning", quality=self._quality(),
+                accuracy_m=None, freshness="missing",
+                updated_at=self._clock().isoformat(),
+            )
+
+        frame = self._last_frame
+        x_m, y_m, heading_deg = compose_map_pose(
+            self._transform,
+            frame.pos_body[0], frame.pos_body[1],
+            self._heading_deg(frame),
+        )
+        return RobotPosition(
+            x_m=x_m, y_m=y_m, z_m=frame.pos_body[2], heading_deg=heading_deg,
+            provider="dead_reckoning", quality=self._quality(),
+            # Never fabricated: no covariance from the SDK, and drift has never
+            # been characterised.
+            accuracy_m=None,
+            freshness=frame.grpc_freshness,
+            updated_at=frame.captured_at,
+        )
+
+    def set_map_origin(self, transform: MapOdomTransform) -> None:
+        self._transform = transform
+
+    def reset_origin(self) -> None:
+        """Make the current pose read as map-frame (0, 0, 0°).
+
+        A no-op if no frame has arrived: there is no current pose to anchor to,
+        and inventing one would silently place the robot at a fictional origin.
+        """
+        if self._last_frame is None:
+            return
+
+        frame = self._last_frame
+        dyaw_deg = (-self._heading_deg(frame)) % 360.0
+        radians = math.radians(dyaw_deg)
+        cos_r, sin_r = math.cos(radians), math.sin(radians)
+        x_m, y_m = frame.pos_body[0], frame.pos_body[1]
+        self._transform = MapOdomTransform(
+            dx_m=-(x_m * cos_r - y_m * sin_r),
+            dy_m=-(x_m * sin_r + y_m * cos_r),
+            dyaw_deg=dyaw_deg,
+            set_by="operator",
+            set_at=self._clock().isoformat(),
+        )
+
+    def _quality(self) -> PositionQuality:
+        # Dead reckoning is never "localized": it has no absolute reference and
+        # its error grows without bound. A SLAM provider is what earns that.
+        return "estimated"
+
+    @staticmethod
+    def _heading_deg(frame: TelemetryFrame) -> float:
+        # ori_body is (roll, pitch, yaw) in radians -- PRD §17.2.
+        return math.degrees(frame.ori_body[2]) % 360.0
