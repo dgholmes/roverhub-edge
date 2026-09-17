@@ -14,6 +14,7 @@ from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware
 from heartbeat import HeartbeatSender
 from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
+from position_provider import DeadReckoningPositionProvider
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
@@ -119,9 +120,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     else:
         logger.info("low_level_enabled is off -- video and IMU/motor/BMS telemetry will not be available")
 
+    # Owns the map<-odom transform. Fed from on_frame rather than polling the
+    # adapter -- see position_provider.py's class docstring for why.
+    position = DeadReckoningPositionProvider()
+
     async def on_frame(frame):
         connection.publish_telemetry(frame)
         latest_battery.update(frame.battery_percent)
+        position.update(frame)
 
     async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
         latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
