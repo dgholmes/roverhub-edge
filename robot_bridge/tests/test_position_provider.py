@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.telemetry import TelemetryFrame
 
-from position_provider import compose_map_pose, DeadReckoningPositionProvider
+from position_provider import compose_map_pose, DeadReckoningPositionProvider, PositionProvider
 
 
 def _transform(dx=0.0, dy=0.0, dyaw=0.0):
@@ -88,7 +88,12 @@ def test_reports_missing_before_any_frame():
     assert pos.freshness == "missing"
     assert pos.x_m == 0.0
     assert pos.provider == "dead_reckoning"
-    assert pos.quality == "estimated"
+    # NOT "estimated" -- before the first frame there is nothing to estimate
+    # from, so the (0, 0, 0deg) origin is fabricated. "estimated" would let a
+    # quality-gated consumer trust it; "lost" is the same "don't trust this"
+    # signal a SLAM provider would give after losing lock, deliberately
+    # reused rather than inventing a fourth quality value.
+    assert pos.quality == "lost"
 
 
 def test_passes_pos_body_through_with_no_transform():
@@ -152,3 +157,10 @@ def test_set_map_origin_places_the_robot_at_a_known_point():
 
 def test_get_provider_reports_dead_reckoning():
     assert DeadReckoningPositionProvider(clock=_fixed_clock).get_provider() == "dead_reckoning"
+
+
+def test_dead_reckoning_provider_satisfies_the_protocol():
+    # No mypy runs anywhere in this project, so nothing else would catch a
+    # renamed or dropped method. runtime_checkable only verifies method
+    # presence, which is exactly the drift worth catching here.
+    assert isinstance(DeadReckoningPositionProvider(), PositionProvider)

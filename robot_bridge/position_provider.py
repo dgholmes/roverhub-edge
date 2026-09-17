@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Callable, Optional, Protocol, Tuple
+from typing import Callable, Optional, Protocol, Tuple, runtime_checkable
 
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.robot_state import (
@@ -60,12 +60,32 @@ def compose_map_pose(
     )
 
 
+@runtime_checkable
 class PositionProvider(Protocol):
     """docs/04-edge-bridge.md §7. `get_source()` in that document is named
-    `get_provider()` here, matching the wire field it reports."""
+    `get_provider()` here, matching the wire field it reports.
+
+    `@runtime_checkable` so `isinstance(x, PositionProvider)` can verify a
+    concrete class still implements every method here -- nothing else would
+    catch a renamed or dropped method, since no mypy runs anywhere in this
+    project. That only checks method *presence*, not signatures, which is
+    exactly the drift worth catching.
+
+    `update()` is the method every implementation must have but the original
+    version of this Protocol omitted, even though it is the one `main.py`
+    actually calls on every telemetry frame. Its call site,
+    `TelemetryReader`'s `on_frame` handler, is unguarded -- it does not catch
+    exceptions from the handler it invokes, and it runs on the 10 Hz
+    telemetry poll. So every implementation of `update()`, including any
+    future `SlamPositionProvider`, MUST NOT block and MUST NOT raise: a raise
+    here kills the telemetry task while the rest of the bridge (and its
+    heartbeat) keeps running, which is a much more confusing failure than a
+    stopped bridge.
+    """
 
     def get_position(self) -> RobotPosition: ...
     def get_provider(self) -> PositionProviderKind: ...
+    def update(self, frame: TelemetryFrame) -> None: ...
     def set_map_origin(self, transform: MapOdomTransform) -> None: ...
     def reset_origin(self) -> None: ...
 
@@ -96,9 +116,16 @@ class DeadReckoningPositionProvider:
 
     def get_position(self) -> RobotPosition:
         if self._last_frame is None:
+            # quality="lost", NOT self._quality() ("estimated"). `quality`
+            # exists so an untrustworthy provider can say so -- and a
+            # never-initialised provider reporting a fabricated (0, 0, 0deg)
+            # origin as "estimated" is exactly the case that matters most:
+            # a gate that reads `quality` would wrongly accept it. "lost" is
+            # not a fourth state; before the first frame and after losing
+            # lock both mean "don't trust this", so they share the value.
             return RobotPosition(
                 x_m=0.0, y_m=0.0, z_m=0.0, heading_deg=0.0,
-                provider="dead_reckoning", quality=self._quality(),
+                provider="dead_reckoning", quality="lost",
                 accuracy_m=None, freshness="missing",
                 updated_at=self._clock().isoformat(),
             )
