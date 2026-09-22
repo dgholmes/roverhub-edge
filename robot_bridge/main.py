@@ -15,6 +15,7 @@ from heartbeat import HeartbeatSender
 from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
 from position_provider import DeadReckoningPositionProvider
+from posture_detector import PostureDetector
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
@@ -82,6 +83,31 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     safety = SafetyManager(config)
     latest_battery = _LatestBattery()
     latest_state = _LatestState()
+    # Fed from the RAW DDS callback rather than LowLevelReader's decimated
+    # output: a fall should be reported as promptly as the robot reports the
+    # orientation, and the detector's own sustain window -- not the publish
+    # rate -- is what filters transients. Constructed even when low-level DDS
+    # is off, so `posture` reads "unknown" rather than being undefined.
+    posture_detector = PostureDetector()
+
+    def publish_posture_change() -> None:
+        """Republish /state when posture changes.
+
+        /state is otherwise only published on an abstract-state transition and
+        on each heartbeat tick. A robot can fall without either happening for
+        seconds, and a fall is the one event an operator must not wait for.
+        Safe to call from the DDS callback thread: paho's publish() is
+        thread-safe, which is the same property publish_lower_state relies on.
+        """
+        if latest_state.abstract_state is None:
+            return  # nothing to describe yet; the first real state carries it
+        connection.publish_state(StateUpdate(
+            robot_id=config.robot_id, site_id=config.site_id,
+            abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
+            gait=latest_state.gait, robot_type=latest_state.robot_type,
+            posture=posture_detector.posture,
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        ))
 
     await adapter.connect()
     robot_type = await adapter.get_robot_config()
@@ -111,7 +137,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         )
 
         low_level_reader = LowLevelReader(config, connection.publish_lower_state)
-        await adapter.subscribe_lower_state(low_level_reader.on_lower_state)
+
+        def on_lower_state(imu, motors, battery_level):
+            low_level_reader.on_lower_state(imu, motors, battery_level)
+            if posture_detector.update(imu.quaternion):
+                publish_posture_change()
+
+        await adapter.subscribe_lower_state(on_lower_state)
 
         logger.info(
             "low-level DDS features started: video on http://%s:%s/video/{front,back}, lower_state telemetry at %sHz",
@@ -135,6 +167,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             robot_id=config.robot_id, site_id=config.site_id,
             abstract_state=abstract_state, sdk_state=sdk_state,
             gait=gait, robot_type=observed_robot_type,
+            posture=posture_detector.posture,
             updated_at=datetime.now(timezone.utc).isoformat(),
         ))
 
@@ -156,6 +189,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                 robot_id=config.robot_id, site_id=config.site_id,
                 abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
                 gait=latest_state.gait, robot_type=latest_state.robot_type,
+                posture=posture_detector.posture,
                 updated_at=datetime.now(timezone.utc).isoformat(),
             ))
         connection.publish_heartbeat(payload)
