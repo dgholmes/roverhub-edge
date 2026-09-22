@@ -245,11 +245,21 @@ data at all.
 `shared/` is handled automatically per device, because provisioning differs and
 guessing wrong is a silent no-op:
 
-- **Cloned** (`git@github.com:dgholmes/roverhub-shared.git`) — the Pi, and any
-  device provisioned per guide 08 §8. Updated with `git pull`.
-- **`scp`'d copy with no git** — the Jetson, provisioned before `shared/` was
+- **Cloned** (`git@github.com:dgholmes/roverhub-shared.git`) — **both devices as of
+  2026-09-22**, and any device provisioned per guide 08 §8. Updated with `git pull`.
+- **`scp`'d copy with no git** — how the Jetson was provisioned before `shared/` was
   extracted into its own repo on 2026-08-11. The script copies `*.py` and
-  `schemas/*.py` and suggests reprovisioning it as a clone.
+  `schemas/*.py` and suggests reprovisioning as a clone. **No device is in this
+  state any more**, but the path is kept for a device flashed from an older guide.
+
+  The Jetson's swap to a clone is worth recording, because the diff looked alarming
+  and was not: **every schema file differed, in line endings only.** Windows
+  `core.autocrlf=true` checks out `*.py` as CRLF while `.gitattributes` forces LF for
+  `*.sh` alone, so `scp` had been shipping CRLF Python to the Jetson for months.
+  Python does not care, and `check_edge_sync.sh` normalises line endings before
+  hashing — which is why its `shared/schemas/` check passed against both a CRLF `scp`
+  copy and an LF clone. Verify with `diff --strip-trailing-cr` before assuming a real
+  difference.
 
 The script asks the device which it is rather than assuming.
 
