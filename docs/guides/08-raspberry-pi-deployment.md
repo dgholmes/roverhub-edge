@@ -692,11 +692,39 @@ python3 examples/kill_robot.py 192.168.5.2:50051
 
 ---
 
-## 15. Pi-specific status — this is new ground
+## 15. Pi-specific status
 
-Pi compatibility is **inferred, not previously verified**. The vendored `.deb`/`.whl` carry generic `arm64`/`aarch64` tags with no Tegra/CUDA/NVENC dependency, which is sound reasoning — but as of this guide's writing no Pi had actually run it. The Jetson is the proven platform.
+### ✅ Confirmed working on real hardware, 2026-09-22
 
-So: **record what happens.** If it works, note it in `docs/07-tracker.md`. If the wheel fails on a correct Ubuntu 22.04 / Python 3.10 image, `docs/08-low-level-sdk.md` §5.3 has a C++ fallback, and that outcome closes a real open question either way.
+This section previously read *"Pi compatibility is inferred, not previously verified … no Pi had actually run it"* and asked whoever got there first to record the outcome. **It works.** Measured on `roverhub-pi` (Pi 4, Ubuntu Server 22.04.5, aarch64, Python 3.10):
+
+| Check | Result |
+|---|---|
+| Vendored `.whl` / `.deb` | Install and import cleanly — no Tegra/CUDA/NVENC dependency, as reasoned |
+| `robot_bridge` test suite **on the device** | **383 passed** |
+| gRPC to the robot | `192.168.5.30` ↔ `192.168.5.2`, 0.26 ms |
+| Low-level DDS | `LOW_LEVEL_DDS_ENABLED=true`, IMU/motor/**BMS battery** all flowing (real 72–78%) |
+| Cameras (E1) | Both serving — `/video/front` ~5 MB per 5 s |
+| Heartbeat to cloud | `sdk_connected` / `dds_connected` / `cloud_connected` all true |
+
+So the `docs/08-low-level-sdk.md` §5.3 C++ fallback is **not** needed; the Python wheel path is confirmed on both platforms.
+
+### What the Pi is actually for
+
+**A backup, and a second device for exercising multi-device behaviour** — not a deployment target. The Jetson is the intended production host and the one that will carry ROS 2, SLAM and the lidar. Read that before optimising anything here: the Pi's job is to be a *second* bridge so duplicate-command hazards, per-device config drift and `update_edge.sh`'s two-provisioning paths get exercised for real. See [`09-multi-device-operation.md`](09-multi-device-operation.md).
+
+### ⚠️ The one measured limit, and why it doesn't block that role
+
+Both devices ingest the **same ~2.4 MB/s at ~2000 packets/s** of DDS from the robot. That traffic is handled almost entirely by CycloneDDS's `recvUC` thread, which is **single-threaded** — so total core count does not help it:
+
+| | Cores | Bridge CPU | Headroom on `recvUC` |
+|---|---|---|---|
+| Jetson (Cortex-A78AE) | 6 | ~47% of one core | comfortable |
+| Pi 4 (Cortex-A72) | 4 | **~83% of one core** | **~17%** |
+
+Identical work, older core. The Pi is fine for its stated role, but it is the device that saturates first — and the robot's camera is 1080p with **robot-side adaptive downscaling**, so if network conditions improve and frames get larger, the Pi is where DDS packet loss appears. Do not plan ROS 2 + SLAM + a lidar driver on top of this.
+
+If you ever need the margin: dropping the unused back camera roughly halves the camera share. Turning `LOW_LEVEL_DDS_ENABLED` off removes nearly all of it but costs camera, IMU, motor state **and** BMS battery — and battery is load-bearing now that `SAFETY_MIN_BATTERY_PCT=15` is active, so that is no longer a free switch.
 
 Differences from the Jetson worth knowing:
 
