@@ -6,6 +6,11 @@ UPRIGHT = (1.0, 0.0, 0.0, 0.0)        # up_z = +1
 INVERTED = (0.0, 1.0, 0.0, 0.0)       # up_z = -1  (180 deg roll)
 ON_SIDE = (0.70710678, 0.70710678, 0.0, 0.0)   # up_z = 0  (90 deg roll)
 
+# up_z = +0.450 -- a 63.3 deg lean, genuinely inside the (0.3, 0.6) hysteresis
+# band. ON_SIDE is NOT in the band: at 90 deg its up_z is 0.0, which is below
+# the enter threshold and correctly reads as fallen.
+TILTED = (0.8514693, 0.5244044, 0.0, 0.0)
+
 
 class FakeClock:
     def __init__(self): self.t = 0.0
@@ -63,12 +68,22 @@ def test_brief_inversion_shorter_than_sustain_does_not_latch():
 
 
 def test_hysteresis_band_does_not_flap():
-    """On its side sits between the two thresholds; posture must hold."""
+    """A lean genuinely inside the two thresholds; posture must hold."""
     clock = FakeClock()
     d = PostureDetector(clock=clock)
     feed(d, UPRIGHT, clock, FALL_SUSTAIN_S + 0.5)
-    feed(d, ON_SIDE, clock, FALL_SUSTAIN_S * 3)
+    feed(d, TILTED, clock, FALL_SUSTAIN_S * 3)
     assert d.posture == "upright"
+
+
+def test_on_its_side_is_fallen():
+    """A robot on its side needs recovery just as much as one on its back.
+    Spec 4.2: fallen covers both."""
+    clock = FakeClock()
+    d = PostureDetector(clock=clock)
+    feed(d, UPRIGHT, clock, FALL_SUSTAIN_S + 0.5)
+    assert feed(d, ON_SIDE, clock, FALL_SUSTAIN_S + 0.5) is True
+    assert d.posture == "fallen"
 
 
 def test_update_reports_change_only_once():

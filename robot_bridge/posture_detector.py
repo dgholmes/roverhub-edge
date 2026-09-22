@@ -12,18 +12,14 @@ from shared.schemas.bridge_status import Posture
 # exactly where Euler angles wrap: a roll threshold has to special-case the
 # discontinuity at +/-180 deg, and gets it subtly wrong near the boundary. The
 # quaternion form has no discontinuity anywhere.
-# FALL_UP_Z_ENTER is negative, not the positive 0.3 a quick read of "below
-# this, going down" might suggest: up_z=0 is merely on its side (90 deg
-# tilt), which is a plausible resting/transient posture (mid-roll, leaning on
-# something) and must still hold rather than latch as fallen. "Going down" is
-# only confirmed once tilt passes just beyond horizontal, well on the way to
-# fully inverted.
-FALL_UP_Z_ENTER = -0.3  # below this, the robot is considered to be going down
+# On its side (90 deg roll, up_z=0) is intentionally below FALL_UP_Z_ENTER,
+# not inside the hysteresis band: a robot on its side needs recovery just as
+# much as one fully on its back. "Fallen" covers both.
+FALL_UP_Z_ENTER = 0.3   # below this, the robot is considered to be going down
 FALL_UP_Z_EXIT = 0.6    # above this, it is considered upright again
 
 # Hysteresis: between ENTER and EXIT the current posture is held. A robot
-# resting against something at ~60 degrees, or lying on its side, would
-# otherwise oscillate or latch as fallen prematurely.
+# resting against something at ~60 degrees would otherwise oscillate.
 
 # How long a posture must hold before it is committed. A duration rather than a
 # frame count because the detector is fed from the raw DDS callback, whose rate
