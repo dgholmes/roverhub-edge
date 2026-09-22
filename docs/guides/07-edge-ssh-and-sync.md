@@ -219,8 +219,8 @@ hook. Override the target with `EDGE_HOST` / `EDGE_USER` / `EDGE_PATH` /
 
 ```bash
 scripts/update_edge.sh                                  # Jetson (defaults)
-EDGE_HOST=10.0.12.22 scripts/update_edge.sh             # Raspberry Pi
-EDGE_HOST=10.0.12.22 DRY_RUN=1 scripts/update_edge.sh   # show, change nothing
+EDGE_HOST=10.0.12.4 scripts/update_edge.sh             # Raspberry Pi
+EDGE_HOST=10.0.12.4 DRY_RUN=1 scripts/update_edge.sh   # show, change nothing
 ```
 
 It refuses to proceed rather than half-deploying, and every guard corresponds to
@@ -264,8 +264,8 @@ the bridge must be started by hand after every reboot.
 
 ```bash
 roverhub-edge/scripts/install_service.sh                        # Jetson (default host)
-EDGE_HOST=10.0.12.22 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
-EDGE_HOST=10.0.12.22 DRY_RUN=1 roverhub-edge/scripts/install_service.sh
+EDGE_HOST=10.0.12.4 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
+EDGE_HOST=10.0.12.4 DRY_RUN=1 roverhub-edge/scripts/install_service.sh
 ```
 
 The script refuses to install if `scripts/start_bridge.sh` isn't on the device

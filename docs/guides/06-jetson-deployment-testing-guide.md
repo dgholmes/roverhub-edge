@@ -503,7 +503,7 @@ Install it with the script, which stages the unit over SSH and enables it:
 
 ```bash
 roverhub-edge/scripts/install_service.sh                        # Jetson (default host)
-EDGE_HOST=10.0.12.22 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
+EDGE_HOST=10.0.12.4 roverhub-edge/scripts/install_service.sh   # Raspberry Pi
 ```
 
 **Where sudo needs a password, the script cannot finish** — it has no terminal

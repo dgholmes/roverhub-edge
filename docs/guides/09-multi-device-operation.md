@@ -102,18 +102,47 @@ mosquitto_sub -h <broker-host> -t 'roverhub/+/+/ack' -v
 
 ## 5. Keeping both devices in sync
 
+⚠️ **The `EDGE_HOST` values below are DHCP leases and will move.** Both devices are
+static **only on the robot subnet** (`192.168.5.x` — Jetson `.10`, Pi `.30`). Their
+LAN/WiFi addresses come from your router, and guide 08 §4.1 deliberately tells you to
+*find* the address rather than assign one.
+
+When a lease moves, three things break, and only one of them is obvious:
+
+| Breaks | How it presents |
+|---|---|
+| SSH | `Connection refused` — **not** a timeout. Host up, nothing listening, because you are talking to whatever machine took the address |
+| SSH host key | `REMOTE HOST IDENTIFICATION HAS CHANGED` — DHCP churn, not an attack. Clear with `ssh-keygen -R <old-ip>` **and** `<new-ip>` |
+| **Video in the browser** | **Nothing at all.** `roverhub-frontend/.env`'s `VITE_EDGE_VIDEO_BASE_URLS` hardcodes `<robot-id>=http://<lan-ip>:8090`, so the browser silently fetches from the wrong host. The camera, DDS, bridge and `stream_manager` all stay healthy — there is no error anywhere |
+
+Before suspecting the camera, prove frames are leaving the device:
+
+```bash
+curl -s http://<device-ip>:8090/video/front | wc -c    # bytes climbing = the whole path is fine
+```
+
+Find the real address by MAC (Pi OUIs are `DC:A6:32`, `E4:5F:01`, `B8:27:EB`):
+
+```bash
+sudo nmap -sn 10.0.12.0/24 | grep -iB2 -E 'raspberry|dc:a6:32|e4:5f:01|b8:27:eb'
+```
+
+**A DHCP reservation for both devices removes this whole class of problem** and is
+the recommended fix rather than chasing addresses. Happened 2026-09-22: the Pi moved
+`.22` → `.4` and presented as "the camera is not working on the Pi".
+
 Two scripts, both one-device-at-a-time. **Check** reports drift; **update** closes it:
 
 ```bash
 # Check only
                              scripts/check_edge_sync.sh    # Jetson (defaults)
-EDGE_HOST=10.0.12.22         scripts/check_edge_sync.sh    # Pi
+EDGE_HOST=10.0.12.4         scripts/check_edge_sync.sh    # Pi
 
 # Deploy: push local commits, pull on the device, clear bytecode, run its tests,
 # then re-run the check. Never restarts the bridge.
                              scripts/update_edge.sh        # Jetson (defaults)
-EDGE_HOST=10.0.12.22         scripts/update_edge.sh        # Pi
-EDGE_HOST=10.0.12.22 DRY_RUN=1 scripts/update_edge.sh      # rehearse
+EDGE_HOST=10.0.12.4         scripts/update_edge.sh        # Pi
+EDGE_HOST=10.0.12.4 DRY_RUN=1 scripts/update_edge.sh      # rehearse
 ```
 
 Run `update_edge.sh` **once per device, and to completion on each** — the whole

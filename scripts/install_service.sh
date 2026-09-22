@@ -2,8 +2,8 @@
 # Installs the systemd unit on an edge device so the bridge survives a reboot.
 #
 #   scripts/install_service.sh                          # Jetson (default host)
-#   EDGE_HOST=10.0.12.22 scripts/install_service.sh     # Raspberry Pi
-#   EDGE_HOST=10.0.12.22 DRY_RUN=1 scripts/install_service.sh
+#   EDGE_HOST=10.0.12.4 scripts/install_service.sh     # Raspberry Pi
+#   EDGE_HOST=10.0.12.4 DRY_RUN=1 scripts/install_service.sh
 #
 # Until this is run, the bridge is started by hand and does not come back after a
 # power cycle -- docs/07-tracker.md's largest operational gap.

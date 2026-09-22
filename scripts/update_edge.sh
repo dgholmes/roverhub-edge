@@ -6,8 +6,8 @@
 # because that mistake reports as a confusing "passwordless SSH failed".
 #
 #   roverhub-edge/scripts/update_edge.sh                                # Jetson (defaults)
-#   EDGE_HOST=10.0.12.22 roverhub-edge/scripts/update_edge.sh           # Raspberry Pi
-#   EDGE_HOST=10.0.12.22 DRY_RUN=1 roverhub-edge/scripts/update_edge.sh # show, don't touch
+#   EDGE_HOST=10.0.12.4 roverhub-edge/scripts/update_edge.sh           # Raspberry Pi
+#   EDGE_HOST=10.0.12.4 DRY_RUN=1 roverhub-edge/scripts/update_edge.sh # show, don't touch
 #
 # Overridable: EDGE_USER, EDGE_HOST, EDGE_PATH, EDGE_SHARED_PATH, EDGE_VENV,
 #              LOCAL_SHARED, DRY_RUN, SKIP_TESTS.
