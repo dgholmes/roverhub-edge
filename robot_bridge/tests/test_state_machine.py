@@ -7,10 +7,6 @@ def test_estop_takes_priority_over_everything():
     assert compute_abstract_state("walk", estop_active=True, obstacle_avoidance_enabled=True) == "E_STOP"
 
 
-def test_recovery_maps_to_fault():
-    assert compute_abstract_state("recovery", estop_active=False, obstacle_avoidance_enabled=False) == "FAULT"
-
-
 def test_stand_down_maps_to_passive():
     assert compute_abstract_state("stand_down", estop_active=False, obstacle_avoidance_enabled=False) == "PASSIVE"
 
@@ -80,10 +76,6 @@ def test_active_motion_state_respects_mission_phase():
 
 def test_estop_still_takes_priority_over_active_motion_states():
     assert compute_abstract_state("wave", estop_active=True, obstacle_avoidance_enabled=False) == "E_STOP"
-
-
-def test_recovery_still_maps_to_fault_not_active():
-    assert compute_abstract_state("recovery", estop_active=False, obstacle_avoidance_enabled=False) == "FAULT"
 
 
 # --- wheel-variant corrections (2026-08-04) -----------------------------
@@ -173,3 +165,23 @@ def test_gait_never_returns_a_gait_the_type_cannot_perform():
 
 def test_gait_defaults_to_quad_walk_for_unknown_robot_type():
     assert gait_for_sdk_state("stand_down", None) == "walk"
+
+
+def test_recovery_is_an_active_motion_not_a_fault():
+    """Getting up is a commanded motion. Mapping it to FAULT made the UI lock
+    itself while the robot was successfully recovering."""
+    assert compute_abstract_state("recovery", estop_active=False,
+                                  obstacle_avoidance_enabled=False) == "MANUAL"
+    assert compute_abstract_state("recovery", estop_active=False,
+                                  obstacle_avoidance_enabled=True) == "ASSISTED"
+
+
+def test_recovery_still_yields_to_estop():
+    assert compute_abstract_state("recovery", estop_active=True,
+                                  obstacle_avoidance_enabled=False) == "E_STOP"
+
+
+def test_unmapped_state_is_still_a_fault():
+    """Emptying FAULT_SDK_STATES must not lose the fall-through."""
+    assert compute_abstract_state("some_future_sdk_state", estop_active=False,
+                                  obstacle_avoidance_enabled=False) == "FAULT"

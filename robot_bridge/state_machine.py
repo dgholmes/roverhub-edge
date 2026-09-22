@@ -4,7 +4,16 @@ from typing import Optional
 
 from shared.schemas.robot_capabilities import capabilities_for
 
-FAULT_SDK_STATES = {"recovery"}
+# Empty, deliberately kept rather than deleted: the fall-through at the end of
+# compute_abstract_state still catches genuinely unrecognised states, and the
+# next SDK state that truly means "broken" has an obvious home here.
+#
+# `recovery` used to live here, described as "a genuine fault state". It is not
+# -- it is the robot performing its get-up routine, an operator-commanded motion
+# like any other. That single classification made a fallen robot unrecoverable
+# from the console: recovery -> FAULT, and commandPolicy.ts blocks every command
+# in FAULT, so the one moment Get Up was needed was the moment the UI sealed.
+FAULT_SDK_STATES: set[str] = set()
 
 # Down / not mission-ready. All three mean the robot is on the ground:
 # `stand_down` (趴下) and `ready` (缓慢趴下 -- a slow lie-down / safe stop) leave
@@ -34,15 +43,14 @@ WALK_SDK_STATES = {"walk", "flying_trot", "wheel_loco"}
 # heartbeat's available_motions list), not guessed -- this list must stay
 # in sync with whatever the SDK's get_motions() reports. Treated identically
 # to WALK_SDK_STATES below: MANUAL/ASSISTED (or AUTO_MISSION/RETURNING/
-# DOCKING if a mission is driving it), never FAULT. `recovery`/`kill_robot`
-# are deliberately NOT included: `recovery` is a genuine fault state (see
-# FAULT_SDK_STATES); `kill_robot` is never dispatched by this build at all
-# (see shared.schemas.commands.WIRED_COMMAND_TYPES) and reaching it would
-# indicate the controller terminated, which is correctly still FAULT.
+# DOCKING if a mission is driving it), never FAULT.
+# `kill_robot` is deliberately NOT included: it is never dispatched by this
+# build at all (see shared.schemas.commands.WIRED_COMMAND_TYPES) and reaching
+# it would indicate the controller terminated, which is correctly still FAULT.
 ACTIVE_MOTION_SDK_STATES = {
     "backflip", "balance_height", "balance_neutral", "balance_pitch", "balance_roll",
     "balance_yaw", "change_mode", "choreo", "dance0", "dynamic_pose",
-    "flying_trot_velocity_seq", "jump", "line_walk", "rl", "rl_velocity_seq",
+    "flying_trot_velocity_seq", "jump", "line_walk", "recovery", "rl", "rl_velocity_seq",
     "rotation", "static_pose", "walk_velocity_seq", "wave",
     # Wheel-only, confirmed present on real miniQuadW hardware 2026-08-04 via
     # get_motions(). wheel_loco_velocity_seq is the state a wheel robot enters
