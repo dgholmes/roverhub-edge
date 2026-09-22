@@ -91,3 +91,39 @@ def test_update_reports_change_only_once():
     d = PostureDetector(clock=clock)
     feed(d, UPRIGHT, clock, FALL_SUSTAIN_S + 0.5)
     assert d.update(UPRIGHT) is False
+
+
+def test_a_stale_candidate_from_an_earlier_stray_sample_is_not_reused():
+    """A second stray sample must not commit instantly off the first one's clock.
+
+    Regression guard for the candidate-abandonment branch in `update()` (the
+    `if target == self._posture` reset). Without it, a settled posture's own
+    samples stop clearing the pending candidate, so a stray INVERTED frame
+    leaves `_candidate = "fallen"` with a timestamp that keeps ageing while the
+    robot walks around perfectly upright. The next stray frame -- one frame,
+    seconds later -- then finds `now - _candidate_since` already past
+    `sustain_s` and latches `fallen` on the spot.
+
+    Deleting those two reset lines leaves every other test in this file green,
+    which is why this one exists: the surviving tests all feed a *continuous*
+    run of the new posture, so they never exercise a candidate that goes stale
+    across an intervening stretch of the old one.
+    """
+    clock = FakeClock()
+    d = PostureDetector(clock=clock)
+    feed(d, UPRIGHT, clock, FALL_SUSTAIN_S + 0.5)
+    assert d.posture == "upright"
+
+    # First stray frame: starts a "fallen" candidate.
+    d.update(INVERTED)
+    clock.advance(0.2)
+
+    # A clean stretch of upright, comfortably longer than the sustain window.
+    # Each of these samples must abandon the pending "fallen" candidate.
+    feed(d, UPRIGHT, clock, FALL_SUSTAIN_S * 2)
+    assert d.posture == "upright"
+
+    # Second stray frame, in isolation. It may start a fresh candidate; it must
+    # not inherit the first one's timestamp and commit immediately.
+    assert d.update(INVERTED) is False
+    assert d.posture == "upright"
