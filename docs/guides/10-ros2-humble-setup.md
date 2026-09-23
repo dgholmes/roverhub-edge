@@ -481,11 +481,44 @@ rclpy.spin(n)"
 A single resolution tier means you can calibrate once. Multiple tiers means
 intrinsics must be scaled per frame — see the plan's Stage 2.
 
-### 8.3 Look at it
+### 8.3 Look at it — and the Jetson is headless, so read this first
 
 ```bash
 rviz2      # add an Image display on /camera/camera2/image_compressed
 ```
+
+⚠️ **That line assumes a display exists. Over SSH it will not open a window.**
+`rviz2` is an OpenGL application and this device is administered headless, so
+"run `rviz2`" is only half an instruction. Three ways to actually see it, best
+first for this setup:
+
+**1. Foxglove Studio on the dev machine + a bridge on the Jetson.** The practical
+answer, and the only one that stays usable over WiFi.
+
+```bash
+sudo apt install -y ros-humble-foxglove-bridge
+# then, in a shell with the ROS env sourced (section 6.3):
+ros2 launch foxglove_bridge foxglove_bridge_launch.xml
+```
+
+Then point Foxglove Studio (runs natively on Windows and macOS) at
+`ws://10.0.12.116:8765`. It renders images, TF trees and point clouds over a
+WebSocket, compresses far better than forwarded X, and opens the **MCAP** bags
+`rosbag2-storage-mcap` is installed for — so the same tool covers live viewing
+and offline replay of recorded sessions.
+
+**2. A monitor on the Jetson.** Best fidelity, worst ergonomics. Worth it for a
+dedicated SLAM tuning session where you are sitting with the robot anyway.
+
+**3. `ssh -X` / `ssh -Y`.** Works, and is fine for a single Image display at low
+rate. A 10 Hz point cloud through X forwarding over WiFi will crawl — see §10,
+where `rviz2` is already named the heaviest single consumer on this device.
+
+Whichever you pick, §11's QoS trap still applies: `rviz2`'s Image display
+defaults to **reliable**, while the robot publishes best-effort, so an image
+topic with a healthy `ros2 topic hz` can still render nothing until you set the
+display's Reliability Policy to Best Effort. Foxglove gets this right by default,
+which is a second reason to prefer it.
 
 ### 8.4 Twist discovery without ROS 2
 
