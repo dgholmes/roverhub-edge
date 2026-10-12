@@ -248,10 +248,15 @@ rosdep update         # run as your normal user, NOT with sudo
 
 ```bash
 source /opt/ros/humble/setup.bash
-ros2 --version
-ros2 pkg list | wc -l                       # expect several hundred
+echo "$ROS_DISTRO"                          # expect: humble
+ros2 pkg list | wc -l                       # expect several hundred (361 observed 2026-10-12)
+ros2 pkg list | grep rmw_cyclonedds         # must return a line -- the RMW is required
 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ros2 doctor --report | grep -A2 MIDDLEWARE
 ```
+
+⚠️ **Corrected 2026-10-12.** This block used to say `ros2 --version`. **There is no
+such flag** — `ros2` rejects it with `unrecognized arguments: --version`, which reads
+as a broken install on a perfectly good one. `$ROS_DISTRO` is the honest check.
 
 Quick two-terminal talker/listener check, both with ROS sourced:
 
