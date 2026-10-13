@@ -29,6 +29,17 @@ class _StubAdapter:
         self.speak_pcm_calls = []
         self.speak_volumes = []
         self.stop_speaking_calls = 0
+        # Mirrors DobotAdapter's in-flight motion registry (audit F3).
+        self.motion_epoch = 0
+        self.cancel_motions_calls = []
+        # Every adapter call in order, so tests can assert cancel-before-state.
+        self.call_log = []
+
+    async def cancel_motions(self, reason):
+        self.motion_epoch += 1
+        self.cancel_motions_calls.append(reason)
+        self.call_log.append(("cancel_motions", reason))
+        return 0
 
     async def get_sdk_state(self):
         if self._raise_on_get_state:
@@ -36,6 +47,7 @@ class _StubAdapter:
         return self._sdk_state
 
     async def set_state(self, target):
+        self.call_log.append(("set_state", target))
         self.set_state_calls.append(target)
         self._sdk_state = target
 
@@ -1132,6 +1144,80 @@ async def test_release_control_cuts_a_held_drive(make_config):
 
     await sender.handle_command(_command_from("RELEASE_CONTROL", "operator-1"))
     assert driver.stop_calls == 1
+
+
+# --- discrete motions are cancelled by ESTOP / RELEASE_CONTROL (audit F3) -----
+
+
+@pytest.mark.asyncio
+async def test_estop_cancels_in_flight_motions_before_changing_state(make_config):
+    """Cancel first, so `emergency` is never a second concurrent stream beside a
+    still-running LINE_WALK / ROTATE / balance / pose motion."""
+    adapter = _StubAdapter(sdk_state="walk")
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("ESTOP"))
+
+    assert adapter.call_log == [("cancel_motions", "E-Stop"), ("set_state", "emergency")]
+
+
+@pytest.mark.asyncio
+async def test_release_control_cancels_in_flight_motions_before_changing_state(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(
+        adapter, safety, lambda _a: None, battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command_from("RELEASE_CONTROL", "operator-1"))
+
+    assert adapter.call_log == [
+        ("cancel_motions", "release of control"), ("set_state", "balance_stand"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_estop_still_changes_state_if_cancelling_motions_fails(make_config):
+    """The cancel is belt-and-braces; it must never be what stops an E-Stop
+    reaching the robot."""
+    acks = []
+
+    class _BrokenCancelAdapter(_StubAdapter):
+        async def cancel_motions(self, reason):
+            raise RuntimeError("boom")
+
+    adapter = _BrokenCancelAdapter(sdk_state="walk")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("ESTOP"))
+
+    assert driver.stop_calls == 1
+    assert adapter.set_state_calls == ["emergency"]
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+async def test_other_commands_do_not_cancel_motions(make_config):
+    """Only ESTOP and RELEASE_CONTROL cancel. A new motion arriving while another
+    runs is not a preemption -- that rule is unchanged."""
+    adapter = _StubAdapter(sdk_state="walk")
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _a: None,
+        battery_percent_provider=lambda: 80.0,
+    )
+
+    await sender.handle_command(_command("LINE_WALK", params={"direction": "forward", "distance": 1.0}))
+    await sender.handle_command(_command("SET_STATE", params={"state": "balance_stand"}))
+
+    assert adapter.cancel_motions_calls == []
 
 
 @pytest.mark.asyncio

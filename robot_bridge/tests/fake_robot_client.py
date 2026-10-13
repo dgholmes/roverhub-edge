@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import List, Tuple
 
 # Per-robot-type state/gait/motion sets, mirroring the real SDK's
@@ -79,24 +81,51 @@ class FakeMotionsResponse:
     message: str = ""
 
 
-class FakeStreamingCall:
-    """Stand-in for a gRPC streaming call handle, which is what makes a held
-    velocity sequence interruptible.
+class FakeRpcCancelled(Exception):
+    """What iterating a cancelled call raises. The real call raises
+    grpc.RpcError with StatusCode.CANCELLED; the SDK's execute() catches that and
+    returns None. Its own class here so this fixture needs no grpc import."""
 
-    Iterating yields nothing and ends immediately: the real progress stream must
-    be drained or gRPC applies flow control, but nothing reads the values, and a
-    test must not block on a stream that never closes.
+
+# How long a held call waits for a cancel or release before giving up. A test
+# that forgets to release must fail, not hang the suite.
+HOLD_TIMEOUT_S = 5.0
+
+
+class FakeStreamingCall:
+    """Stand-in for a gRPC streaming call handle, which is what makes a motion
+    interruptible.
+
+    By default iterating yields nothing and ends immediately: the real progress
+    stream must be drained or gRPC applies flow control, but a test must not
+    block on a stream that never closes.
+
+    While its stub is holding (`FakeGrpcStub.hold_motions()`), iteration instead
+    blocks -- standing in for a motion the robot is still executing -- until
+    `.cancel()` (then raises FakeRpcCancelled, as the real call raises CANCELLED)
+    or the stub releases it.
     """
 
-    def __init__(self, request):
+    def __init__(self, request, release=None):
         self.request = request
         self.cancelled = False
+        self._release = release
+        self._wake = threading.Event()
 
     def __iter__(self):
+        if self._release is not None:
+            give_up_at = time.monotonic() + HOLD_TIMEOUT_S
+            while not (self.cancelled or self._release.is_set()):
+                if time.monotonic() > give_up_at:
+                    raise AssertionError("held fake motion was never cancelled or released")
+                self._wake.wait(timeout=0.01)
+        if self.cancelled:
+            raise FakeRpcCancelled("CANCELLED")
         return iter(())
 
     def cancel(self):
         self.cancelled = True
+        self._wake.set()
 
 
 class FakeGrpcStub:
@@ -104,10 +133,24 @@ class FakeGrpcStub:
 
     def __init__(self):
         self.calls: list = []
+        self._release = None
+        # Set each time a call is opened, so a test can wait for a motion to be
+        # genuinely in flight before firing the E-Stop at it.
+        self.started = threading.Event()
+
+    def hold_motions(self) -> None:
+        """Make every subsequently opened call block until cancelled or released."""
+        self._release = threading.Event()
+
+    def release_motions(self) -> None:
+        if self._release is not None:
+            self._release.set()
+        self._release = None
 
     def ExecuteSequence(self, request):  # noqa: N802 - mirrors the generated stub
-        call = FakeStreamingCall(request)
+        call = FakeStreamingCall(request, release=self._release)
         self.calls.append(call)
+        self.started.set()
         return call
 
     @property
@@ -181,6 +224,36 @@ class FakeRobotClient:
         """
         self._executions_return_none = True
 
+    def _execute(self, motion_id: str, **params) -> "FakeExecResponse | None":
+        """Mirrors the real `RobotClient.execute()`: open ONE ExecuteSequence
+        stream through `self.stub`, iterate it to the end, and return None if it
+        was cancelled.
+
+        Every motion method below routes through here, and that is load-bearing:
+        the adapter makes motions cancellable by intercepting `stub.ExecuteSequence`
+        while the SDK wrapper runs, exactly as the real wrapper would call it. A
+        fake whose motion methods never touched the stub could not catch an
+        adapter that failed to.
+        """
+        motion = SimpleNamespace(
+            motion_id=motion_id,
+            parameters=[
+                SimpleNamespace(key=k, value=v, string_value=v if isinstance(v, str) else "")
+                for k, v in params.items()
+            ],
+        )
+        request = SimpleNamespace(sequence=SimpleNamespace(motions=[motion]))
+        call = self.stub.ExecuteSequence(request)
+        try:
+            for _ in call:
+                pass
+        except FakeRpcCancelled:
+            return None
+        return self._exec_result()
+
+    def get_speed_ratio(self) -> int:
+        return self._speed_ratio
+
     def _exec_result(self) -> "FakeExecResponse | None":
         if self._executions_return_none:
             return None
@@ -253,51 +326,51 @@ class FakeRobotClient:
             "speed_ratio": speed_ratio,
             "stand_down_after": stand_down_after,
         }
-        return self._exec_result()
+        return self._execute(f"{gait}_velocity_seq", steps=repr(steps))
 
     def line_walk(self, direction, distance=3.0, show_progress=True):
         self.last_line_walk = {"direction": direction, "distance": distance}
-        return self._exec_result()
+        return self._execute("line_walk", direction=direction, distance=distance)
 
     def rotate(self, direction="left", angle=90.0, show_progress=True):
         self.last_rotate = {"direction": direction, "angle": angle}
-        return self._exec_result()
+        return self._execute("rotation", direction=direction, angle=angle)
 
     def circle(self, direction="left", turns=1, show_progress=True):
         self.last_circle = {"direction": direction, "turns": turns}
-        return self._exec_result()
+        return self._execute("rotation", direction=direction, angle=turns * 360.0)
 
     def balance_pitch(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("pitch", value, duration, mode)
-        return self._exec_result()
+        return self._execute("balance_pitch", value=value, duration=duration, mode=mode)
 
     def balance_yaw(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("yaw", value, duration, mode)
-        return self._exec_result()
+        return self._execute("balance_yaw", value=value, duration=duration, mode=mode)
 
     def balance_roll(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("roll", value, duration, mode)
-        return self._exec_result()
+        return self._execute("balance_roll", value=value, duration=duration, mode=mode)
 
     def balance_height(self, value, duration=2.0, mode="dynamic", show_progress=True):
         self.last_balance_call = ("height", value, duration, mode)
-        return self._exec_result()
+        return self._execute("balance_height", value=value, duration=duration, mode=mode)
 
     def balance_neutral(self, duration=0.5, show_progress=True):
         self.last_balance_call = ("neutral", 0.0, duration, "dynamic")
-        return self._exec_result()
+        return self._execute("balance_neutral", value=0.0, duration=duration, mode="dynamic")
 
     def balance_sequence(self, motions, show_progress=True):
         self.last_balance_sequence = motions
-        return self._exec_result()
+        return self._execute("balance_sequence", steps=repr(motions))
 
     def dynamic_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("dynamic", duration, roll_deg, pitch_deg, yaw_deg, height_m)
-        return self._exec_result()
+        return self._execute("dynamic_pose", duration=duration, roll=roll_deg, pitch=pitch_deg, yaw=yaw_deg, height=height_m)
 
     def static_pose(self, duration=2.0, roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0, height_m=0.0, show_progress=True):
         self.last_pose_call = ("static", duration, roll_deg, pitch_deg, yaw_deg, height_m)
-        return self._exec_result()
+        return self._execute("static_pose", duration=duration, roll=roll_deg, pitch=pitch_deg, yaw=yaw_deg, height=height_m)
 
     def get_motions(self):
         names = WHEEL_MOTIONS if self.robot_type == "wheel" else QUAD_MOTIONS

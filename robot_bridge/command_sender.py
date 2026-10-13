@@ -29,6 +29,14 @@ DEFAULT_CMD_TIMEOUT_S = 30.0
 # and balance_sequence().
 _STEP_DURATION_INDEX = {"VELOCITY_SEQUENCE": 3, "BALANCE_SEQUENCE": 2}
 
+# Discrete motions that run through DobotAdapter._run_motion and can therefore
+# be cancelled mid-flight by ESTOP / RELEASE_CONTROL (2026-08-12 audit F3).
+# DRIVE is cancellable too, but through velocity_driver rather than this path.
+CANCELLABLE_MOTION_TYPES = frozenset({
+    "VELOCITY_SEQUENCE", "LINE_WALK", "ROTATE", "CIRCLE", "BALANCE_AXIS",
+    "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
+})
+
 
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
@@ -126,6 +134,13 @@ class CommandSender:
             command.failure_reason = check.rejection_code
             self._advance(command, "execution_failed")
             return
+        # Captured in the same synchronous step as the safety approval. An E-Stop
+        # or release-control that lands between here and the adapter call (there
+        # are awaits in between) bumps the adapter's epoch; _execute then refuses
+        # to dispatch a motion the stop request was meant to prevent. Without
+        # this, a LINE_WALK approved a moment before an E-Stop could open its
+        # stream just AFTER the E-Stop had cancelled everything in flight.
+        dispatch_epoch = self._adapter.motion_epoch
 
         self._advance(command, "bridge_received")
         self._advance(command, "local_safety_check")
@@ -151,6 +166,7 @@ class CommandSender:
             await asyncio.wait_for(
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
+                    dispatch_epoch=dispatch_epoch,
                 ),
                 timeout=budget_s,
             )
@@ -160,11 +176,17 @@ class CommandSender:
             # thread via asyncio.to_thread, and Python cannot cancel a thread.
             # The gRPC stream stays open and the robot keeps executing whatever
             # it was told to do. Reporting `timed_out` here means "we stopped
-            # waiting", never "the robot stopped" -- interrupting an in-flight
-            # motion needs real stream cancellation (2026-08-12 audit F3).
+            # waiting", never "the robot stopped".
+            #
+            # Deliberately NOT cancelling the motion here. Distance moves declare
+            # no duration, so the budget is a bare grace margin, and a slow but
+            # healthy 3m walk could outlive it; cutting it would turn "the bridge
+            # stopped waiting" into "the bridge stopped the robot" without anyone
+            # asking. The motion stays registered with the adapter until its
+            # thread ends, so an E-Stop still cancels it (audit F3).
             command.failure_reason = (
                 f"no response from the robot within {budget_s:g}s "
-                "(the motion may still be running -- the bridge cannot cancel it)"
+                "(the motion may still be running -- E-Stop will cancel it)"
             )
             logger.error(
                 "command %s (%s) timed out after %gs; the SDK call is still running "
@@ -182,8 +204,19 @@ class CommandSender:
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
+        dispatch_epoch: Optional[int] = None,
     ) -> None:
         params = command.params or {}
+        if (
+            command.type in CANCELLABLE_MOTION_TYPES
+            and dispatch_epoch is not None
+            and dispatch_epoch != self._adapter.motion_epoch
+        ):
+            # Synchronous from here to the adapter's own registration, so there
+            # is no further gap for a stop request to fall into.
+            raise SdkExecutionError(
+                f"{command.type} was cancelled by a stop request before it reached the robot"
+            )
         # Per-type FSM targets come from the capability table rather than a
         # local constant. `balance_stand` used to be hardcoded here as
         # RECOVERY_TARGET_STATE, which isn't a wheel state at all -- so
@@ -192,11 +225,14 @@ class CommandSender:
         if command.type == "ESTOP":
             self._safety.trigger_estop()
             # BEFORE the state change, and without a braking ramp. A held DRIVE
-            # sequence is committed motion the robot will otherwise run to its
-            # end; leaving it in flight would mean the robot kept driving through
-            # an E-Stop. stop() cuts it rather than ramping it down, which is the
+            # sequence, or a LINE_WALK / ROTATE / balance / pose still executing,
+            # is committed motion the robot will otherwise run to its end; left
+            # in flight, the `emergency` transition below would open a SECOND
+            # concurrent stream next to it, and what the robot does with two is
+            # unknown (2026-08-12 audit F3). Cancelling first means the stop is
+            # the only thing the robot is being told. No ramp: that is the
             # difference between an E-Stop and a key release.
-            await self._stop_drive()
+            await self._stop_all_motion("E-Stop")
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
             if sdk_state != "passive":
@@ -259,10 +295,11 @@ class CommandSender:
             # ends manual control from the robot's perspective. Quad returns to
             # balance_stand and stays standing; wheel has no upright-idle state,
             # so it safely lowers via `ready`.
-            # Drop the held DRIVE sequence first: the robot is leaving manual
-            # control, so a sequence still in flight would keep driving it
-            # through (and past) the transition out.
-            await self._stop_drive()
+            # Drop the held DRIVE sequence -- and any discrete motion still
+            # executing -- first: the robot is leaving manual control, so a
+            # sequence still in flight would keep driving it through (and past)
+            # the transition out.
+            await self._stop_all_motion("release of control")
             await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
         elif command.type == "SET_STATE":
@@ -377,6 +414,26 @@ class CommandSender:
             await self._adapter.speak_pcm(pcm, volume=volume)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
+
+    async def _stop_all_motion(self, reason: str) -> None:
+        """Cut every motion in flight: discrete ones (via the adapter) and the
+        held DRIVE sequence (via velocity_driver). Used by ESTOP and
+        RELEASE_CONTROL.
+
+        Only those two. A new motion arriving while another runs is NOT
+        preempted -- each command is its own coroutine and nothing serialises
+        them, as before this change; altering that is a separate decision.
+
+        Never raises out of the adapter cancel: a failure there is logged and
+        the stop carries on, because ESTOP's own transition to `emergency` must
+        happen regardless. (It is a flag flip plus a non-blocking call.cancel(),
+        so it should not fail; this is the belt to that brace.)
+        """
+        try:
+            await self._adapter.cancel_motions(reason)
+        except Exception:
+            logger.exception("cancelling in-flight motions for %s failed; continuing", reason)
+        await self._stop_drive()
 
     async def _stop_drive(self) -> None:
         """Cut any held DRIVE sequence immediately, with no braking ramp.

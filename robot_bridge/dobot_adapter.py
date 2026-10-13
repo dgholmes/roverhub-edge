@@ -32,6 +32,79 @@ class SdkExecutionError(RuntimeError):
     audit, finding F2, and the SDK's own `RobotClient._is_success`.
     """
 
+
+class _MotionHandle:
+    """One discrete motion command in flight: the SDK wrapper call running in a
+    worker thread, and every ExecuteSequence stream it has opened.
+
+    Created on the event loop BEFORE the worker thread starts, and registered at
+    the same moment, so `cancel_motions()` can reach a motion even in the window
+    where the thread has not yet opened its stream -- the interceptor then
+    refuses to open one at all.
+    """
+
+    __slots__ = ("description", "calls", "cancelled", "cancel_reason")
+
+    def __init__(self, description: str):
+        self.description = description
+        self.calls: list = []
+        self.cancelled = False
+        self.cancel_reason: Optional[str] = None
+
+
+class _MotionTrackingStub:
+    """Wraps the SDK client's gRPC stub so the streams a motion opens can be
+    cancelled.
+
+    WHY THIS SHAPE. The SDK's motion wrappers (`line_walk`, `rotate`,
+    `balance_pitch`, `dynamic_pose`, ...) all end in `execute()`, which opens
+    `self.stub.ExecuteSequence(req)` and iterates it to `is_final` without ever
+    exposing the call object -- so nothing could cancel them, and E-Stop could
+    not stop a running motion (2026-08-12 audit F3).
+
+    `open_velocity_stream` solved that for DRIVE by rebuilding the request
+    itself. Doing the same for nine more motions would mean re-implementing the
+    SDK's per-motion clamping, yaw sign flip, leading `balance_stand` motion and
+    speed-ratio save/restore -- a second copy that silently drifts on the next
+    SDK bump. Intercepting the one call they all share instead keeps the SDK's
+    own wrapper building the exact request it always has: the only thing that
+    changes is that we keep a reference to the call it opened.
+
+    Only streams opened while a `_MotionHandle` is current on THIS thread (see
+    `DobotAdapter._run_in_motion_context`) are tracked. Everything else --
+    `set_state` (including E-Stop's own transition), `change_mode`, DRIVE's
+    `open_velocity_stream`, and every unary RPC via `__getattr__` -- passes
+    straight through, untouched.
+    """
+
+    def __init__(self, stub, adapter: "DobotAdapter"):
+        self._stub = stub
+        self._adapter = adapter
+
+    def __getattr__(self, name):
+        return getattr(self._stub, name)
+
+    def ExecuteSequence(self, request, *args, **kwargs):  # noqa: N802 - mirrors the stub
+        handle = getattr(self._adapter._motion_context, "handle", None)
+        if handle is None:
+            return self._stub.ExecuteSequence(request, *args, **kwargs)
+        # Under the lock so a concurrent cancel_motions() either sees this call
+        # (and cancels it) or has already marked the handle (and we never open
+        # it). Opening a unary-stream call does not block, so holding a lock
+        # across it is cheap.
+        with self._adapter._motion_lock:
+            if handle.cancelled:
+                # Not grpc.RpcError: the SDK's execute() would swallow that into
+                # a None return. This must abort the wrapper outright.
+                raise SdkExecutionError(
+                    f"{handle.description}: cancelled by {handle.cancel_reason} "
+                    "before it reached the robot"
+                )
+            call = self._stub.ExecuteSequence(request, *args, **kwargs)
+            handle.calls.append(call)
+        return call
+
+
 # Gait -> the SDK motion that executes a velocity sequence in that gait. These
 # are SDK motion-id strings, so they live inside the SDK boundary rather than in
 # shared/schemas/robot_capabilities.py, which deals in RoverHub-level gait names
@@ -228,6 +301,17 @@ class DobotAdapter:
         # That is precisely the failure systemd cannot catch, because the
         # process never dies -- see the supervisor row in CLAUDE.md.
         self._latest_dds_battery_at: Optional[float] = None
+        # Discrete motions currently in flight, so E-Stop / release-control can
+        # cancel them. See _run_motion and cancel_motions.
+        self._motion_lock = threading.Lock()
+        self._active_motions: set = set()
+        # Which _MotionHandle (if any) the current worker thread is running;
+        # read by _MotionTrackingStub.
+        self._motion_context = threading.local()
+        # Bumped by every cancel_motions(). A caller that captured it before an
+        # await can tell whether a stop request landed in between -- see
+        # command_sender's dispatch check.
+        self._motion_epoch = 0
 
 
     async def _call(self, fn, *args, **kwargs):
@@ -257,13 +341,103 @@ class DobotAdapter:
     async def _call_checked(self, description: str, fn, *args, **kwargs):
         """`_call`, plus the success check the SDK requires of every caller.
 
-        Use for anything that commands the robot. Reads (`get_state`,
+        Use for anything that commands the robot -- except a MOTION an E-Stop
+        must be able to interrupt, which goes through `_run_motion` instead.
+        State switches stay here deliberately: E-Stop's own `emergency`
+        transition is one, and must never be cancelled by a later stop. Reads (`get_state`,
         `get_motions`, `get_current_state_name`) go through plain `_call` --
         they raise on transport failure rather than returning a success flag.
         """
         result = await self._call(fn, *args, **kwargs)
         self._require_success(description, result)
         return result
+
+    async def _run_motion(self, description: str, fn, *args, **kwargs):
+        """`_call_checked` for a motion that E-Stop must be able to interrupt.
+
+        Runs the SDK wrapper exactly as `_call_checked` would, but registered as
+        an in-flight motion so `cancel_motions()` can cancel the ExecuteSequence
+        stream it opens. A cancelled stream makes the SDK's `execute()` return
+        None, which `_require_success` already treats as failure; this adds the
+        reason, so the operator sees "cancelled by E-Stop" rather than a bare
+        transport error.
+        """
+        self._require_connected()
+        handle = _MotionHandle(description)
+        with self._motion_lock:
+            self._active_motions.add(handle)
+        cancelled_message = (
+            lambda: f"{description}: cancelled by {handle.cancel_reason} before the robot "
+            "reported completion"
+        )
+        try:
+            result = await self._call(self._run_in_motion_context, handle, fn, *args, **kwargs)
+        except SdkExecutionError:
+            raise
+        except Exception as exc:
+            # The real execute() swallows grpc.RpcError(CANCELLED) into None, but
+            # anything else a cancelled stream raises is still a cancellation,
+            # not a mysterious fault -- say so.
+            if handle.cancelled:
+                raise SdkExecutionError(cancelled_message()) from exc
+            raise
+        finally:
+            with self._motion_lock:
+                self._active_motions.discard(handle)
+        if handle.cancelled and (result is None or not getattr(result, "success", False)):
+            raise SdkExecutionError(cancelled_message())
+        self._require_success(description, result)
+        return result
+
+    def _run_in_motion_context(self, handle: _MotionHandle, fn, *args, **kwargs):
+        """Worker-thread body: mark this thread as running `handle`, so the
+        streams the SDK wrapper opens are attributed to it."""
+        self._motion_context.handle = handle
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            # Executor threads are reused; never leak a handle into the next job.
+            self._motion_context.handle = None
+
+    @property
+    def motion_epoch(self) -> int:
+        return self._motion_epoch
+
+    @property
+    def motions_in_flight(self) -> int:
+        with self._motion_lock:
+            return len(self._active_motions)
+
+    async def cancel_motions(self, reason: str) -> int:
+        """Cancel every discrete motion in flight. Returns how many there were.
+
+        Does NOT touch DRIVE's held velocity sequence -- velocity_driver owns
+        that handle and cuts it with its own stop(). Callers stopping the robot
+        need both; see command_sender._stop_all_motion.
+
+        Cancelling the raw gRPC call is what stops the robot: measured on
+        hardware for velocity sequences (velocity_continuity_experiment.py
+        experiment E). For line_walk / rotation / balance / pose motions it is
+        the same RPC and the same cancel, but the robot-side behaviour is NOT
+        yet measured -- see the F3 hardware test.
+        """
+        with self._motion_lock:
+            self._motion_epoch += 1
+            handles = list(self._active_motions)
+            calls = []
+            for handle in handles:
+                if not handle.cancelled:
+                    handle.cancelled = True
+                    handle.cancel_reason = reason
+                calls.extend(handle.calls)
+        for call in calls:
+            try:
+                # Non-blocking on a gRPC call object; offloaded for consistency
+                # with every other SDK touch (CLAUDE.md), as velocity_driver does.
+                await asyncio.to_thread(call.cancel)
+            except Exception:  # cancelling an already-finished call must never propagate
+                pass
+        return len(handles)
 
     @staticmethod
     def _require_success(description: str, result) -> None:
@@ -288,6 +462,13 @@ class DobotAdapter:
         # and the bridge dies at startup. It performs no network I/O either, so
         # there is nothing to offload.
         self._client.enable_safety_ready()
+        # Route the client's own ExecuteSequence calls through the tracker so
+        # discrete motions become cancellable. See _MotionTrackingStub.
+        # (Guarded only for minimal test doubles that model no stub at all; the
+        # real RobotClient always has one, created in its __init__.)
+        stub = getattr(self._client, "stub", None)
+        if stub is not None and not isinstance(stub, _MotionTrackingStub):
+            self._client.stub = _MotionTrackingStub(stub, self)
         self._robot_type = "wheel" if await self._call(self._client.is_quad_wheel) else "quad"
 
     async def disconnect(self) -> None:
@@ -378,7 +559,7 @@ class DobotAdapter:
 
     async def send_velocity_sequence(self, steps, gait: str, speed_ratio: int) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             f"velocity_sequence(gait={gait})", self._client.velocity_sequence, steps,
             gait=gait, speed_ratio=speed_ratio, stand_down_after=False, show_progress=False,
         )
@@ -436,21 +617,21 @@ class DobotAdapter:
 
     async def line_walk(self, direction: str, distance: float) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             f"line_walk({direction}, {distance}m)", self._client.line_walk, direction, distance,
             show_progress=False,
         )
 
     async def rotate(self, direction: str, angle: float) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             f"rotate({direction}, {angle}deg)", self._client.rotate, direction, angle,
             show_progress=False,
         )
 
     async def circle(self, direction: str, turns: int) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             f"circle({direction}, {turns})", self._client.circle, direction, turns,
             show_progress=False,
         )
@@ -458,33 +639,33 @@ class DobotAdapter:
     async def balance_axis(self, axis: str, value: float, duration: float, mode: str) -> None:
         self._require_connected()
         method = getattr(self._client, f"balance_{axis}")
-        await self._call_checked(
+        await self._run_motion(
             f"balance_{axis}({value})", method, value, duration=duration, mode=mode,
             show_progress=False,
         )
 
     async def balance_neutral(self) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             "balance_neutral", self._client.balance_neutral, show_progress=False,
         )
 
     async def balance_sequence(self, steps) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             "balance_sequence", self._client.balance_sequence, steps, show_progress=False,
         )
 
     async def dynamic_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             "dynamic_pose", self._client.dynamic_pose, duration, roll_deg=roll_deg,
             pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
 
     async def static_pose(self, duration: float, roll_deg: float, pitch_deg: float, yaw_deg: float, height_m: float) -> None:
         self._require_connected()
-        await self._call_checked(
+        await self._run_motion(
             "static_pose", self._client.static_pose, duration, roll_deg=roll_deg,
             pitch_deg=pitch_deg, yaw_deg=yaw_deg, height_m=height_m, show_progress=False,
         )
