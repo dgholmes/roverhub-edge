@@ -165,3 +165,35 @@ def test_real_host_never_raises():
     collector = HostInfoCollector()
     EdgeHostInfo(**collector.static_info())
     EdgeHostMetrics(**collector.sample_metrics())
+
+
+def test_a_zone_whose_read_raises_typeerror_is_skipped(host, monkeypatch):
+    """Measured on the Jetson Orin Nano (2026-10-15): the cv0/cv1/cv2-thermal
+    zones refuse reads, and Python's text layer surfaces that as TypeError
+    ("can't concat NoneType to bytes"), not OSError. One such zone must cost
+    that zone, not the whole metrics sample."""
+    import builtins
+    import host_info
+
+    sys_root = host[1]
+    _zone(sys_root, 0, "cv0-thermal", 1)
+    _zone(sys_root, 1, "tj-thermal", 49750)
+    real_open = builtins.open
+
+    class _Refusing:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise TypeError("can't concat NoneType to bytes")
+
+    def fake_open(path, *args, **kwargs):
+        if str(path).replace("\\", "/").endswith("thermal_zone0/temp"):
+            return _Refusing()
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(host_info, "open", fake_open, raising=False)
+    assert _collector(host).sample_metrics()["soc_temp_c"] == 49.8

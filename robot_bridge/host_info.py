@@ -62,7 +62,11 @@ def _read_text(path: str) -> Optional[str]:
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
-    except OSError:
+    # TypeError: on the Jetson Orin Nano the cv*-thermal zones refuse reads,
+    # and Python's text layer reports that as "can't concat NoneType to
+    # bytes" rather than OSError (measured 2026-10-15). Any unreadable file is
+    # simply not reported.
+    except (OSError, TypeError, ValueError):
         return None
 
 
