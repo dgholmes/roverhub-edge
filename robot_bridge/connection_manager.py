@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Callable, Tuple
+from typing import Callable, Optional, Tuple
 
 from config import BridgeConfig
 from shared.schemas.bridge_status import HeartbeatPayload, StateUpdate
@@ -40,7 +40,7 @@ class ConnectionManager:
         self._client.loop_stop()
         self._client.disconnect()
 
-    def publish_registration(self, robot_type: str) -> None:
+    def publish_registration(self, robot_type: str, host: Optional[dict] = None) -> None:
         # Retained so a backend that starts (or restarts) after this
         # bridge already sent its registration still receives it -- the
         # in-memory RobotRegistry only ever *creates* a record from this
@@ -60,6 +60,11 @@ class ConnectionManager:
         # rather than an error. Announcing it here lets the backend detect that on
         # connect and say so, instead of quietly producing bad data. See
         # shared/schemas/version.py.
+        #
+        # The payload is shared.schemas.bridge_status.BridgeRegistration, but
+        # built as a dict on purpose: importing that class (new at 0.0.9) would
+        # make this module fail at import on a device whose shared/ lags. `host`
+        # is EdgeHostInfo as a dict (host_info.py), or None when not collected.
         topic = f"roverhub/admin/{self._config.bridge_id}/register"
         payload = {
             "bridge_id": self._config.bridge_id,
@@ -67,6 +72,7 @@ class ConnectionManager:
             "robot_id": self._config.robot_id,
             "robot_type": robot_type,
             "schema_version": SCHEMA_VERSION,
+            "host": host,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 

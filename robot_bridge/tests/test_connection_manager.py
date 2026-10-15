@@ -74,6 +74,26 @@ def test_publish_registration_is_retained(make_config):
     assert retain is True
 
 
+def test_registration_payload_matches_the_bridge_registration_schema(make_config):
+    """The bridge builds this as a dict (so it imports nothing newer than shared
+    0.0.8); this keeps the dict honest against the formal model."""
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad", host={"hostname": "jetson", "booted_at": None})
+
+    registration = BridgeRegistration.model_validate_json(fake.published[0][1])
+    assert registration.host.hostname == "jetson"
+    assert registration.host.booted_at is None
+
+
+def test_registration_without_host_sends_null(make_config):
+    fake = _FakeMqttClient()
+    ConnectionManager(make_config(), lambda: fake).publish_registration("quad")
+    assert json.loads(fake.published[0][1])["host"] is None
+
+
 def test_publish_telemetry_uses_site_robot_topic(make_config):
     fake = _FakeMqttClient()
     manager = ConnectionManager(

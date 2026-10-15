@@ -12,6 +12,7 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from heartbeat import HeartbeatSender
+from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
 from position_provider import DeadReckoningPositionProvider
@@ -109,10 +110,22 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             updated_at=datetime.now(timezone.utc).isoformat(),
         ))
 
+    # Edge-device identity (registration `host`) and health (heartbeat
+    # `host_metrics`) for the console's Edge device tab. Plain dicts, no new
+    # shared/ import -- see host_info.py for why that matters on a lagging
+    # device. static_info() runs `git describe` once; cached thereafter.
+    host_info = HostInfoCollector()
+    host_static = await asyncio.to_thread(host_info.static_info)
+
     await adapter.connect()
     robot_type = await adapter.get_robot_config()
     connection.connect()
-    connection.publish_registration(robot_type)
+    connection.publish_registration(robot_type, host=host_static)
+
+    # Owns the map<-odom transform. Fed from on_frame rather than polling the
+    # adapter -- see position_provider.py's class docstring for why. Built
+    # before the snapshot capturer, which stamps each capture with it.
+    position = DeadReckoningPositionProvider()
 
     # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- only
     # start when explicitly enabled (LOW_LEVEL_DDS_ENABLED=true), since
@@ -132,8 +145,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # from, so enabling video is all a capture needs -- see snapshots.py.
         snapshot_capturer = lambda camera: capture_snapshot(  # noqa: E731
             stream_manager,
-            lambda jpeg: upload_snapshot(config.cloud_api_url, config.robot_id, jpeg),
+            lambda jpeg, metadata: upload_snapshot(
+                config.cloud_api_url, config.robot_id, jpeg, metadata,
+            ),
             camera,
+            # Reported with its provider/quality/freshness, so a dead-reckoning
+            # estimate is never presented as a surveyed location.
+            position_source=position.get_position,
         )
 
         low_level_reader = LowLevelReader(config, connection.publish_lower_state)
@@ -151,10 +169,6 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         )
     else:
         logger.info("low_level_enabled is off -- video and IMU/motor/BMS telemetry will not be available")
-
-    # Owns the map<-odom transform. Fed from on_frame rather than polling the
-    # adapter -- see position_provider.py's class docstring for why.
-    position = DeadReckoningPositionProvider()
 
     async def on_frame(frame):
         connection.publish_telemetry(frame)
@@ -178,7 +192,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # of whether the broker's retained-message support survives a
         # broker restart (this project's mosquitto.conf sets persistence
         # false, so a retained message alone wouldn't survive that case).
-        connection.publish_registration(robot_type)
+        connection.publish_registration(robot_type, host=host_static)
         # Same self-heal for state -- re-publish the last known state on
         # every heartbeat tick, not just on an actual transition. Guarded
         # on latest_state.abstract_state being set at all, since the very
@@ -258,7 +272,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         adapter, config, on_frame, on_state_change=on_state_change,
         estop_active_provider=lambda: safety.estop_active,
     )
-    heartbeat = HeartbeatSender(adapter, config, on_heartbeat)
+    heartbeat = HeartbeatSender(
+        adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,
+    )
 
     logger.info(
         "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s",

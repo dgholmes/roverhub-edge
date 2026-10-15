@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import logging
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Optional
 
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
@@ -13,6 +13,10 @@ from shared.schemas.bridge_status import HeartbeatPayload
 logger = logging.getLogger("robot_bridge.heartbeat")
 
 HeartbeatHandler = Callable[[HeartbeatPayload], Awaitable[None]]
+# Returns an EdgeHostMetrics-shaped dict (host_info.HostInfoCollector.
+# sample_metrics). A dict, not the model, so this module needs no shared/
+# symbol newer than 0.0.8 -- see host_info.py.
+HostMetricsProvider = Callable[[], Optional[dict]]
 
 # One summary line per ~minute of continuous failure at the default 5s
 # heartbeat interval.
@@ -26,10 +30,17 @@ class HeartbeatSender:
     one rt/lower/state message has arrived; always False on gRPC-only
     hosts, since there's nothing else that would ever set it."""
 
-    def __init__(self, adapter: DobotAdapter, config: BridgeConfig, on_heartbeat: HeartbeatHandler):
+    def __init__(
+        self,
+        adapter: DobotAdapter,
+        config: BridgeConfig,
+        on_heartbeat: HeartbeatHandler,
+        host_metrics_provider: Optional[HostMetricsProvider] = None,
+    ):
         self._adapter = adapter
         self._config = config
         self._on_heartbeat = on_heartbeat
+        self._host_metrics_provider = host_metrics_provider
         self._running = False
         self._consecutive_failures = 0
 
@@ -82,6 +93,11 @@ class HeartbeatSender:
         except Exception:
             available_motions = []
 
+        host_metrics = await self._sample_host_metrics()
+
+        # host_metrics goes in as a dict. Against shared >= 0.0.9 it validates
+        # into EdgeHostMetrics; against an older shared/ it is an unknown kwarg
+        # that pydantic ignores, so a lagging device loses only this field.
         payload = HeartbeatPayload(
             bridge_id=self._config.bridge_id,
             robot_id=self._config.robot_id,
@@ -93,7 +109,20 @@ class HeartbeatSender:
             battery_pct=battery_pct,
             mission_active=False,
             available_motions=available_motions,
+            host_metrics=host_metrics,
         )
         result = self._on_heartbeat(payload)
         if inspect.isawaitable(result):
             await result
+
+    async def _sample_host_metrics(self) -> Optional[dict]:
+        """Never raises: a host-metrics failure costs that field, not the
+        heartbeat -- a missing heartbeat is how the cloud decides the bridge is
+        gone. Offloaded because it reads files, even though they are /proc."""
+        if self._host_metrics_provider is None:
+            return None
+        try:
+            return await asyncio.to_thread(self._host_metrics_provider)
+        except Exception:
+            logger.warning("heartbeat: host metrics sampling failed", exc_info=True)
+            return None

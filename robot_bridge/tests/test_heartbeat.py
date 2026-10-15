@@ -171,3 +171,42 @@ async def test_heartbeat_logs_recovery_with_failure_count(make_config, caplog):
 
     messages = [r.getMessage() for r in caplog.records if r.name == "robot_bridge.heartbeat"]
     assert any("reachable again after 2 consecutive failures" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_carries_host_metrics(make_config):
+    payloads = []
+    sender = HeartbeatSender(
+        _StubAdapter(), make_config(), payloads.append,
+        host_metrics_provider=lambda: {"cpu_percent": 12.5, "soc_temp_c": None},
+    )
+
+    await sender.send_once()
+
+    assert payloads[0].host_metrics.cpu_percent == 12.5
+    assert payloads[0].host_metrics.soc_temp_c is None
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_without_a_metrics_provider_reports_none(make_config):
+    payloads = []
+    await HeartbeatSender(_StubAdapter(), make_config(), payloads.append).send_once()
+    assert payloads[0].host_metrics is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_metrics_provider_does_not_cost_the_heartbeat(make_config):
+    """A missing heartbeat is how the cloud decides the bridge is gone; a host
+    metrics bug must cost the metrics, never the heartbeat."""
+    def broken():
+        raise OSError("/proc vanished")
+
+    payloads = []
+    sender = HeartbeatSender(_StubAdapter(), make_config(), payloads.append,
+                             host_metrics_provider=broken)
+
+    await sender.send_once()
+
+    assert len(payloads) == 1
+    assert payloads[0].host_metrics is None
+    assert payloads[0].sdk_connected is True
