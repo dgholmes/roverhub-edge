@@ -5,8 +5,9 @@ import select
 import socket
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 logger = logging.getLogger("robot_bridge.stream_manager")
 
@@ -64,17 +65,28 @@ class _FrameBuffer:
         # sends and also drops per-frame latency to ~0 from up to POLL_INTERVAL_S.
         self._cond = threading.Condition()
         self._jpeg: Optional[bytes] = None
+        # Wall-clock time this bridge received the frame off DDS. The SDK hands
+        # the frame callback only (bytes, frame_id) -- no capture stamp -- so
+        # this is the closest observable proxy for when the camera took it.
+        self._received_at: Optional[datetime] = None
         self._seq = 0
 
     def update(self, jpeg_bytes: bytes) -> None:
         with self._cond:
             self._jpeg = jpeg_bytes
+            self._received_at = datetime.now(timezone.utc)
             self._seq += 1
             self._cond.notify_all()
 
     def latest(self) -> Optional[bytes]:
         with self._cond:
             return self._jpeg
+
+    def latest_with_time(self) -> Tuple[Optional[bytes], Optional[datetime]]:
+        """Frame and its receive time read under one lock, so a frame arriving
+        in between cannot pair one frame's bytes with another's timestamp."""
+        with self._cond:
+            return self._jpeg, self._received_at
 
     def sequence(self) -> int:
         with self._cond:
@@ -158,6 +170,14 @@ class StreamManager:
         """
         buffer = self._buffers.get(camera)
         return buffer.latest() if buffer is not None else None
+
+    def latest_frame_with_time(self, camera: str) -> Tuple[Optional[bytes], Optional[datetime]]:
+        """`latest_frame` plus when the bridge received that frame (UTC), or
+        (None, None). The time is receipt off DDS, not a camera-side stamp --
+        the SDK's frame callback carries none -- so it trails the true capture
+        by the DDS transit time, normally milliseconds on the wired link."""
+        buffer = self._buffers.get(camera)
+        return buffer.latest_with_time() if buffer is not None else (None, None)
 
     @property
     def port(self) -> int:
