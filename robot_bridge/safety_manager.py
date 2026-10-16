@@ -140,7 +140,14 @@ class SafetyManager:
         # setting the threshold to 0, which also defeated the gate for real DDS
         # readings. Splitting the two cases is what lets a real threshold be
         # restored. See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F1.
-        if self._config.safety_min_battery_pct > 0:
+        # RESET_ESTOP is exempt. Measured on the Pi 2026-10-16: the E-Stop was
+        # accepted (exempt at the top of this method) and the release was then
+        # refused REJECTED_BATTERY_UNKNOWN, so E_STOP became a one-way trip on
+        # exactly the hosts the F1 split exists to support. Releasing the latch
+        # commands `passive` -- it expends no energy a threshold should guard,
+        # and a robot that is both E-Stopped and flat is the one an operator
+        # most needs to be able to stand down and recover.
+        if self._config.safety_min_battery_pct > 0 and command_type != "RESET_ESTOP":
             if battery_percent is None:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_BATTERY_UNKNOWN")
             if battery_percent < self._config.safety_min_battery_pct:

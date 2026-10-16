@@ -237,6 +237,33 @@ def test_a_real_reading_below_the_threshold_still_rejects(make_config):
     assert result.rejection_code == "REJECTED_LOW_BATTERY"
 
 
+def test_unknown_battery_never_blocks_releasing_the_estop(make_config):
+    """Measured on the Pi 2026-10-16: E-Stop was accepted (it is exempt at the
+    top of check) and RESET_ESTOP was then rejected REJECTED_BATTERY_UNKNOWN,
+    because the release fell through to the battery gate. That makes E_STOP a
+    one-way trip on any host whose battery reading is absent -- the exact hosts
+    the F1 split was written to support. Releasing the latch commands
+    `passive`; it expends no energy worth gating."""
+    safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
+    safety.trigger_estop()
+
+    result = safety.check("RESET_ESTOP", sdk_connected=True, battery_percent=None)
+
+    assert result.approved is True
+
+
+def test_a_real_low_reading_also_never_blocks_releasing_the_estop(make_config):
+    """Same reasoning for a genuinely flat battery: a robot that is both
+    E-Stopped and low is precisely the one an operator must be able to stand
+    down and recover."""
+    safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
+    safety.trigger_estop()
+
+    result = safety.check("RESET_ESTOP", sdk_connected=True, battery_percent=3.0)
+
+    assert result.approved is True
+
+
 # --- control ownership (2026-08-12 audit F5) ----------------------------------
 
 
