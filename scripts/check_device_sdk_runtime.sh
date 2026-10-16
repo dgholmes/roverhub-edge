@@ -91,11 +91,26 @@ link="$(_ssh 'for n in /sys/class/net/*/carrier; do
 done' 2>/dev/null | tr -d '\r')"
 robot_ping="$(_ssh 'ping -c 1 -W 1 192.168.5.2 >/dev/null 2>&1 && echo reachable || echo UNREACHABLE' \
     2>/dev/null | tr -d ' \r')"
+
+# Ping is NOT enough, and trusting it is how an hour goes missing. A robot that
+# is powered and on the network answers ping while its control app is stopped --
+# and that app is what serves gRPC 50051 AND publishes rt/lower/state. The
+# symptom then looks exactly like the type-hash mismatch this script hunts:
+# link fine, robot "reachable", zero samples. Connection REFUSED on 50051 is the
+# tell, and it is distinct from a timeout (which means unreachable instead).
+grpc_port="$(_ssh 'timeout 3 bash -c "cat < /dev/null > /dev/tcp/192.168.5.2/50051" 2>/dev/null \
+    && echo listening || echo refused' 2>/dev/null | tr -d ' \r')"
+
 _say OK "wired carrier" "${link:-<none found>}"
 if [ "$robot_ping" = "reachable" ]; then
-    _say OK "robot 192.168.5.2" "reachable"
+    _say OK "robot 192.168.5.2" "answers ping"
 else
     _say WARN "robot 192.168.5.2" "UNREACHABLE -- nothing below can work"
+fi
+if [ "$grpc_port" = "listening" ]; then
+    _say OK "robot gRPC 50051" "listening"
+else
+    _say WARN "robot gRPC 50051" "NOT listening -- the robot's control app is down"
 fi
 
 # --- 3: does rt/lower/state actually arrive? --------------------------------
@@ -122,10 +137,21 @@ fi
 echo
 case "$probe_status" in
     0) echo "VERDICT: this device's SDK runtime matches its robot. Low-level telemetry works." ;;
-    1) echo "VERDICT: no low-level telemetry. Battery, IMU and motor state are unavailable"
-       echo "         here, and safety_manager will reject every command unless"
-       echo "         SAFETY_MIN_BATTERY_PCT=0. Read the type hashes above: if they"
-       echo "         differ, only a wheel built for this robot's firmware will fix it." ;;
+    1) if [ "$grpc_port" != "listening" ]; then
+           # Say this first and plainly. Zero samples here means the publisher is
+           # not running, NOT that the versions disagree -- and the type hashes
+           # above will both read <none seen>, which proves nothing either way.
+           echo "VERDICT: the robot's control app is not running (gRPC 50051 refused), so"
+           echo "         there is no publisher for rt/lower/state. This is NOT a version"
+           echo "         mismatch. Bring the robot's app up, then re-run before reading"
+           echo "         anything into the type hashes above."
+       else
+           echo "VERDICT: no low-level telemetry, and the robot IS serving gRPC -- so it is"
+           echo "         publishing and this host cannot read it. Battery, IMU and motor"
+           echo "         state are unavailable here, and safety_manager will reject every"
+           echo "         command unless SAFETY_MIN_BATTERY_PCT=0. If the type hashes above"
+           echo "         differ, only a wheel built for this robot's firmware will fix it."
+       fi ;;
     *) echo "VERDICT: the probe could not run. Fix what it printed, then re-run." ;;
 esac
 echo
