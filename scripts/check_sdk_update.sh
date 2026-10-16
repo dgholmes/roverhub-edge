@@ -70,6 +70,50 @@ if [ "$newest_tag_sha" != "$current" ] && [ "$newest_tag_sha" != "?" ]; then
     echo "A newer tag exists: $newest_tag"
 fi
 
+# --- bundled DDS middleware -------------------------------------------------
+# The version that matters most, and the one tags and commit subjects hide.
+# dds_middleware_python compiles in Dobot's private dobotmh4 message
+# definitions. When a release changes them, a device still running the old wheel
+# stops receiving rt/lower/state from a robot on the new firmware -- and
+# CycloneDDS refuses the match WITHOUT LOGGING ANYTHING, so it presents as a
+# dead link rather than a version skew. Cameras keep working, which makes it
+# worse. Read the version out of the wheel filename at each revision; that is
+# the artifact you would actually install, so it cannot disagree with itself.
+_wheel_version_at() {
+    git -C "$SDK_PATH" ls-tree -r --name-only "$1" -- dist 2>/dev/null \
+        | sed -nE 's#^dist/dds_middleware_python-([^-]+)-.*linux_aarch64\.whl$#\1#p' \
+        | head -1
+}
+
+pinned_wheel="$(_wheel_version_at HEAD)"
+upstream_wheel="$(_wheel_version_at origin/main)"
+tag_wheel=""
+[ "$newest_tag_sha" != "?" ] && tag_wheel="$(_wheel_version_at "$newest_tag_sha")"
+
+echo
+echo "  Bundled DDS middleware (dds_middleware_python):"
+echo "      at our pin      ${pinned_wheel:-<none found>}"
+echo "      upstream main   ${upstream_wheel:-<none found>}"
+[ -n "$tag_wheel" ] && echo "      at $newest_tag       ${tag_wheel}"
+
+if [ -n "$pinned_wheel" ] && [ -n "$upstream_wheel" ] &&    [ "$pinned_wheel" != "$upstream_wheel" ]; then
+    cat <<WHEELEOF
+
+  ⚠  THE DDS MIDDLEWARE VERSION CHANGED. Treat this as a wire-contract change,
+     not a dependency bump:
+
+       * Every edge device must be reinstalled -- the .deb and the wheel are a
+         matched set, and update_edge.sh does NOT touch either.
+       * A device on the old wheel talking to a robot on new firmware (or the
+         reverse) silently receives nothing on rt/lower/state. No battery, no
+         IMU, no motor state, no error anywhere.
+       * So devices and robots must move together. Check what each device can
+         actually see BEFORE and AFTER:
+             scripts/check_device_sdk_runtime.sh
+             EDGE_HOST=<other device> scripts/check_device_sdk_runtime.sh
+WHEELEOF
+fi
+
 cat <<'EOF'
 
 --------------------------------------------------------------------------

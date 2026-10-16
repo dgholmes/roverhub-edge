@@ -7,5 +7,10 @@
 *.sh            text eol=lf
 *.service       text eol=lf
 
+# Executable Python under scripts/ has a shebang and is run directly on the
+# devices, so it needs LF for the same reason *.sh does. Python itself does not
+# care about CRLF -- /usr/bin/env does.
+scripts/*.py    text eol=lf
+
 # CycloneDDS reads these; keep them LF for consistency with the generator script.
 *.xml           text eol=lf

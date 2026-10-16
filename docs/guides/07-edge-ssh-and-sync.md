@@ -436,17 +436,58 @@ roverhub-edge/scripts/check_sdk_update.sh
 ```
 
 Read-only — it fetches upstream refs but never moves the checked-out commit or
-the pin. Current state at time of writing:
+the pin. When behind, it lists the new commits/tag and prints the full upgrade
+procedure. State as of **2026-10-16**:
 
 ```
   Vendored pin      cdd1e19eaec8  (v1.2.0)  2026-06-04 | v1.2.0
-  Upstream main     cdd1e19eaec8
-  Newest tag        v1.2.0  (cdd1e19eaec8)
+  Upstream main     07400162874e
+  Newest tag        v1.3.0  (07400162874e)
 
-UP TO DATE -- vendored pin is both upstream main HEAD and the newest tag.
+  Bundled DDS middleware (dds_middleware_python):
+      at our pin      0.23.3
+      upstream main   0.25.11
+      at v1.3.0       0.25.11
+
+  ⚠  THE DDS MIDDLEWARE VERSION CHANGED.
 ```
 
-When behind, it lists the new commits/tag and prints the full upgrade procedure.
+**That last block is the one to read first.** Tags and commit subjects hide the
+version that actually breaks things. `dds_middleware_python` compiles in Dobot's
+private `dobotmh4` message definitions, so when a release changes them, a device
+on the old wheel silently receives nothing on `rt/lower/state` from a robot on
+the new firmware — no battery, no IMU, no motor state, and **no error anywhere**,
+because CycloneDDS refuses the type match without logging a reason. Cameras keep
+working throughout, which is what makes it so hard to read. Full diagnosis of the
+day this cost: guide 09 §3.1.
+
+### 3.1a What each device can actually see
+
+```bash
+roverhub-edge/scripts/check_device_sdk_runtime.sh                      # Jetson
+EDGE_HOST=10.0.12.4 roverhub-edge/scripts/check_device_sdk_runtime.sh  # the Pi
+```
+
+`check_edge_sync.sh` proves a device runs the same *source* as this repo.
+This one proves its SDK *runtime* can talk to the robot on the other end of its
+cable — a different question, and the one that fails quietly. It reports the
+wheel version our pin ships against the version installed on the device, the
+wired carrier state, and the measured `rt/lower/state` rate; on silence it
+re-runs with CycloneDDS discovery tracing and prints the type hash each side
+advertises. Read-only, safe against a live bridge.
+
+Worth knowing why the wheel drifts at all: `dds_middleware_python` is **not** in
+`requirements.txt`. It is hand-installed from the vendored wheel per guides 06
+and 08, and `update_edge.sh` never touches it — so a device's runtime can fall
+behind the pin with nothing reporting it.
+
+The probe underneath is `scripts/probe_lower_state.py`, runnable on its own from
+a device (`--trace` for the type-hash comparison). Prefer it over hand-writing a
+snippet: `PyDDSMiddleware` needs the vendored **YAML config path** rather than a
+bare domain id, `subscribeLowerState` rather than the generic
+`create_subscription`, and a real reader QoS rather than `{}`. Getting any of the
+three wrong returns zero samples on a host that is working perfectly, which is
+precisely how guide 10 §8.2's old snippet misled us.
 
 ### 3.2 Why updating is deliberate, not automatic
 
