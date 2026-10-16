@@ -75,6 +75,51 @@ Robot .2 ── switch ──┬── Jetson .10
 
 Multiple DDS subscribers on one domain need no special configuration — that's what pub/sub is for.
 
+### 3.1 ⚠️ As deployed 2026-10-16, the two devices are NOT on one segment
+
+The diagram above is the intended layout. It is not what is cabled. Measured:
+
+| Check | Result |
+|---|---|
+| `ping 192.168.5.10` from the Pi | **100% loss** |
+| `ping 192.168.5.30` from the Jetson | **100% loss** |
+| ARP for `192.168.5.2` on each | same MAC `3e:30:0e:56:bd:90` on both |
+| DDS participants each discovers at `192.168.5.2` | 12 and 11 — **disjoint GUID sets**, neither sees any of the other's |
+| `rt/lower/state` writer type hash | Jetson `MINIMAL d4739422…`, Pi `MINIMAL b480f9c8…` |
+| `available_motions` over gRPC | Jetson 27, Pi **36** (the Pi's includes `body_wave`, `groove`, `twirl_jump`, `hop_step`) |
+
+Two hosts on one L2 segment cannot fail to ping each other and cannot discover
+disjoint participant sets. So the Pi is talking to a **different endpoint** that
+also answers as `192.168.5.2` with the same factory MAC — a second robot, or a
+second port whose software build differs. The differing motion list says the
+software behind each is not the same build.
+
+**What this breaks.** Our vendored `dds_middleware_python` (0.23.3) compiles in
+the `dobotmh4::msg::dds_::LowerState_` type, and the type hash it advertises
+(`d4739422…`) matches the Jetson's endpoint but not the Pi's (`b480f9c8…`).
+Cyclone refuses the match on type assignability and logs nothing — discovery
+succeeds, `add_connection` never fires, and the reader sits at zero samples
+forever. That is the whole of the Pi's `dds_connected: false` /
+`battery_pct: null` / `REJECTED_BATTERY_UNKNOWN` story, and no amount of bridge
+restarting fixes it. The cameras keep working because the camera topics' types
+do match on both endpoints.
+
+**Forward risk, and the reason this is in a guide rather than a changelog:** if
+the endpoint the Jetson uses is ever updated to the build the Pi sees, the
+Jetson's `lower_state` dies the same way — including battery, which
+`safety_manager` gates on. The vendored wheel has to be upgraded in step with
+robot firmware, and `scripts/check_sdk_update.sh` only checks the SDK repo, not
+the type ABI.
+
+**How to tell these apart in 20 seconds**, before suspecting the bridge:
+
+```bash
+# From each device, with its own cyclonedds.xml:
+ssh rover@<device> 'ping -c1 -W1 192.168.5.<the other device>'   # same segment?
+# then the lower_state probe in guide 10 section 8.2 -- it must report a
+# non-zero rate on a host known to be working before a 0 anywhere means anything.
+```
+
 ---
 
 ## 4. Before issuing any command

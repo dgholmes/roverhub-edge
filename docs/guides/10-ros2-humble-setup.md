@@ -453,15 +453,39 @@ list the topic and be unable to introspect it. Measure that rate with the DDS
 wrapper instead, from the bridge's venv:
 
 ```bash
-~/roverhub/roverhub-edge/robot_bridge/.venv/bin/python -c "
-import dds_middleware_python as m, time
-mw = m.PyDDSMiddleware(); n = [0]; t0 = time.monotonic()
-mw.create_subscription('LowerState', 'rt/lower/state', lambda _: n.__setitem__(0, n[0]+1), {})
-time.sleep(10); print(f'{n[0]/(time.monotonic()-t0):.1f} Hz over 10 s')"
+export CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml
+export CYCLONEDDS_HOME=/usr/local/
+~/roverhub/roverhub-edge/robot_bridge/.venv/bin/python - <<'EOF'
+import os, time, dds_middleware_python as dds
+CONFIG = os.path.expanduser(
+    "~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/low_level/python/config/dds_config.yaml")
+mw = dds.PyDDSMiddleware(CONFIG)          # a YAML path, NOT a bare domain id
+n = [0]
+mw.subscribeLowerState("rt/lower/state", lambda _s: n.__setitem__(0, n[0] + 1),
+                       {"reliability": "best_effort", "history_kind": "keep_last",
+                        "history_depth": 1, "durability": "volatile"})
+t0 = time.monotonic(); time.sleep(10)
+print(f"{n[0] / (time.monotonic() - t0):.1f} Hz over 10 s")
+EOF
 ```
 
-This is also the first hard number for how much decimation
-`low_level_reader.py`'s 5 Hz gate is really doing.
+**Measured 2026-10-16 on the Jetson: 995 Hz** — so `low_level_reader.py`'s 5 Hz
+gate is discarding 199 of every 200 samples.
+
+⚠️ **An earlier version of this snippet was wrong and silently returned `0 msgs`
+on a host where the link was fine.** It called `PyDDSMiddleware()` with no
+argument and `create_subscription(..., {})` with an empty QoS dict. Three things
+matter, and the bridge does all three (`dobot_adapter.subscribe_lower_state`):
+
+- **Pass the vendored YAML config path.** The constructor is overloaded — a str
+  is a config path, an int a bare domain id — and the bare domain id delivers no
+  samples at all (`dobot_adapter.dds_middleware_arg` documents this).
+- **Use `subscribeLowerState`**, which registers the private `dobotmh4`
+  `LowerState_` type. The generic `create_subscription` does not.
+- **Pass a real reader QoS.** An empty dict is not "defaults".
+
+A probe that reports 0 Hz is only evidence once it has reported a non-zero rate
+on a host known to be working. Run it on both devices before concluding anything.
 
 ⚠️ **Sample resolution repeatedly over several minutes, not once.** Dobot
 confirmed 2026-08-13 that the camera is physically 1080p and the robot
