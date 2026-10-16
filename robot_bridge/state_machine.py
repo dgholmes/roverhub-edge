@@ -58,6 +58,15 @@ ACTIVE_MOTION_SDK_STATES = {
     # burst read as FAULT -- which commandPolicy.ts turned into "all commands
     # blocked", locking the operator out mid-drive.
     "climb", "drift", "handstand", "wheel_loco_velocity_seq",
+    # Gesture motions the robot gained in a firmware update, found 2026-10-16 by
+    # diffing robot-dev-02's live get_motions() (36 motions) against this set.
+    # Nothing warns when the ROBOT's firmware changes -- check_sdk_update.sh
+    # watches the SDK, not the robot -- so these arrived silently and sat here
+    # as a trap: QuickActionsMenu is driven from available_motions, so the UI
+    # offered all nine, and running one reported a state we did not recognise,
+    # which fell through to FAULT and blocked almost every control.
+    "body_wave", "bounce", "diag_step", "gongxi", "groove",
+    "head_circle", "hip_circle", "hop_step", "twirl_jump",
 }
 
 

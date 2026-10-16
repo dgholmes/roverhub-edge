@@ -185,3 +185,30 @@ def test_unmapped_state_is_still_a_fault():
     """Emptying FAULT_SDK_STATES must not lose the fall-through."""
     assert compute_abstract_state("some_future_sdk_state", estop_active=False,
                                   obstacle_avoidance_enabled=False) == "FAULT"
+
+
+# Firmware on robot-dev-02 gained nine gesture motions by 2026-10-16, found by
+# diffing its live get_motions() against this module. They are listed here
+# explicitly so the regression is visible: before this, triggering any of them
+# made the robot report a state we did not recognise, which fell through to
+# FAULT -- and commandPolicy.ts blocks almost everything in FAULT. QuickActionsMenu
+# is driven from available_motions, so the UI offered all nine and then locked
+# the operator out of its own controls the moment one ran.
+FIRMWARE_2026_10_GESTURES = [
+    "body_wave", "bounce", "diag_step", "gongxi", "groove",
+    "head_circle", "hip_circle", "hop_step", "twirl_jump",
+]
+
+
+@pytest.mark.parametrize("sdk_state", FIRMWARE_2026_10_GESTURES)
+def test_new_firmware_gestures_are_active_motions_not_faults(sdk_state):
+    assert compute_abstract_state(
+        sdk_state, estop_active=False, obstacle_avoidance_enabled=False
+    ) == "MANUAL"
+
+
+@pytest.mark.parametrize("sdk_state", FIRMWARE_2026_10_GESTURES)
+def test_new_firmware_gestures_still_yield_to_estop(sdk_state):
+    assert compute_abstract_state(
+        sdk_state, estop_active=True, obstacle_avoidance_enabled=False
+    ) == "E_STOP"
