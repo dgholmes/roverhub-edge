@@ -489,6 +489,65 @@ bare domain id, `subscribeLowerState` rather than the generic
 three wrong returns zero samples on a host that is working perfectly, which is
 precisely how guide 10 §8.2's old snippet misled us.
 
+### 3.1b Has the robot's FIRMWARE moved?
+
+```bash
+../roverhub-backend/.venv/Scripts/python roverhub-edge/scripts/check_robot_firmware.py
+../roverhub-backend/.venv/Scripts/python roverhub-edge/scripts/check_robot_firmware.py --update
+```
+
+There is no way to ask. `grpc_service.proto` has five RPCs and not one reports a
+firmware version, serial or build id — `GetRobotStateResponse` carries
+`current_state`, `current_speed_ratio`, `obstacle_avoidance_enabled` and
+`robot_type`, and that is all. So firmware change can only be **inferred**, from
+things that move with it. Two did on 2026-10-16:
+
+| Fingerprint | Before | After |
+|---|---|---|
+| `available_motions` | 27 | **36** (`gongxi` + 8 atomic choreography actions) |
+| `rt/lower/state` type hash | `d4739422…` | **`b480f9c8…`** |
+
+The type hash is the load-bearing one: it *is* the wire contract. When it stops
+matching the device's wheel, CycloneDDS silently refuses the subscription and
+every low-level reading — battery included — vanishes with no error.
+
+`robot-fingerprints.json` holds the known-good values, read live over MQTT and
+SSH. **Re-baseline with `--update` only after verifying both devices report a
+healthy rate**, then commit the diff — that diff is the record of what the
+firmware change actually changed. The script needs paho-mqtt, so run it from an
+interpreter that has it (`roverhub-backend/.venv`).
+
+### 3.1c One command, and scheduling it
+
+```bash
+roverhub-edge/scripts/preflight.sh
+```
+
+Runs §3.1, §3.1a for both devices, and §3.1b, then summarises. Read-only; exit 0
+only if everything agrees. **Run it before a hardware session and after any
+firmware or SDK change** — it answers in one pass what took a day on 2026-10-16.
+
+⚠️ **A scheduled check needs the rig powered.** With the robots off, the wired
+carrier is down and gRPC 50051 is refused, and preflight correctly reports that
+rather than a version problem — but as a scheduled job it is noise. Schedule it
+for a time the rig is normally on.
+
+To run it unattended on the Windows dev machine (adjust the paths):
+
+```bat
+schtasks /Create /TN "RoverHub preflight" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 08:47 ^
+  /TR "'C:\Program Files\Git\bin\bash.exe' -lc 'cd /c/Users/user_/Documents/dev/2026/dobot_x1_projects/roverhub_v0 && roverhub-edge/scripts/preflight.sh >/tmp/roverhub-preflight.log 2>&1'"
+```
+
+Then read `/tmp/roverhub-preflight.log`, or `schtasks /Query /TN "RoverHub
+preflight" /V /FO LIST` for the last exit code — a non-zero `Last Result` is the
+signal to go and read the log. Remove with `schtasks /Delete /TN "RoverHub
+preflight" /F`.
+
+A Claude Code `CronCreate` job can do the same thing and interpret the output
+rather than leaving a log to read, but it is **session-only and expires after
+seven days** — fine for a sprint, not a substitute for the scheduled task above.
+
 ### 3.2 Why updating is deliberate, not automatic
 
 An SDK bump can change robot behaviour, remove or rename API methods, and change
