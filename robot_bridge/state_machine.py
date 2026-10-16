@@ -48,8 +48,13 @@ WALK_SDK_STATES = {"walk", "flying_trot", "wheel_loco"}
 # build at all (see shared.schemas.commands.WIRED_COMMAND_TYPES) and reaching
 # it would indicate the controller terminated, which is correctly still FAULT.
 ACTIVE_MOTION_SDK_STATES = {
+    # Both `choreo` and `gongxi` are here on purpose. v1.3.0 renamed the state,
+    # but firmware reports BOTH names in get_motions() and the SDK still accepts
+    # the old one, so either may come back as current_state. An unrecognised
+    # state falls through to FAULT, so dropping `choreo` on the rename would have
+    # made a perfectly healthy robot read as faulty.
     "backflip", "balance_height", "balance_neutral", "balance_pitch", "balance_roll",
-    "balance_yaw", "change_mode", "choreo", "dance0", "dynamic_pose",
+    "balance_yaw", "change_mode", "choreo", "gongxi", "dance0", "dynamic_pose",
     "flying_trot_velocity_seq", "jump", "line_walk", "recovery", "rl", "rl_velocity_seq",
     "rotation", "static_pose", "walk_velocity_seq", "wave",
     # Wheel-only, confirmed present on real miniQuadW hardware 2026-08-04 via

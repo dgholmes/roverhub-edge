@@ -21,7 +21,7 @@ from typing import List, Tuple
 # this change set exists to fix.
 QUAD_STATES = {
     "passive", "ready", "stand_down", "balance_stand", "walk", "flying_trot",
-    "rl", "choreo", "dance0", "wave", "jump", "backflip", "recovery",
+    "rl", "gongxi", "dance0", "wave", "jump", "backflip", "recovery",
 }
 WHEEL_STATES = {
     "passive", "ready", "stand_down", "wheel_loco", "drift", "climb", "handstand",
