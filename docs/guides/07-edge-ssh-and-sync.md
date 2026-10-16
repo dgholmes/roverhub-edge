@@ -317,6 +317,114 @@ Two things that look like failures and aren't:
 Full unit rationale — including why `KillSignal=SIGINT` is load-bearing for
 robot safety — is in guide 06 §9 and `deploy/roverhub-bridge.service` itself.
 
+### 2.6 Deploy checklist, and the surprises it avoids
+
+Run this whole list every time. Each step exists because skipping it once cost a
+debugging session; the incidents behind them are below.
+
+**Before**
+
+1. **Run the edge tests locally with the bridge's own venv** —
+   `roverhub-edge/robot_bridge/.venv/Scripts/python -m pytest -q` (Windows) or
+   `.venv/bin/python -m pytest -q`. Another venv (e.g. the backend's) lacks
+   `dobot_quad`, and 4 adapter tests then fail for a reason that has nothing to
+   do with your change.
+2. **Push every repo the change touches** — at least `roverhub-edge` *and*
+   `shared/`, plus `roverhub-backend` if the wire contract moved. The script
+   checks the first two; it cannot know the backend needs to match.
+3. **If `SCHEMA_VERSION` moved, deploy both devices in the same sitting.** A
+   device left behind keeps announcing the old version (see S1 below).
+
+**Deploy each device**
+
+```bash
+roverhub-edge/scripts/update_edge.sh                        # Jetson
+EDGE_HOST=10.0.12.4 roverhub-edge/scripts/update_edge.sh   # Pi (DHCP -- check the address)
+```
+
+4. **If the on-device `tests` line says FAIL, stop. Do not restart the bridge.**
+   The device's tests run on its own hardware, so they catch what no dev machine
+   can (S3). Read the failure with
+   `ssh rover@<ip> "cd ~/roverhub/roverhub-edge/robot_bridge && .venv/bin/python -m pytest <test> -q"`
+   — note `.venv/bin/python`, not `python3`, or the run fails with
+   `No module named 'shared'` and hides the real error.
+
+**Restart (the script never does)**
+
+5. Both devices run the systemd unit as `rover` with `Restart=always`, so a
+   restart needs no sudo: kill the main process and systemd starts the new code.
+
+   ```bash
+   ssh rover@<ip> 'kill $(systemctl show -p MainPID --value roverhub-bridge)'
+   ```
+
+   The unit's start script sources the DDS environment itself, so this is safe
+   for low-level telemetry too. Restarting does not move the robot.
+
+**After**
+
+6. **Check the robot is reachable before reading anything into the logs:**
+   `ssh rover@<ip> 'ping -c 2 -W 1 192.168.5.2'`. With no robot the new bridge
+   cannot start (S2).
+7. **Confirm the bridge stays up:** run
+   `systemctl show -p MainPID -p ActiveEnterTimestamp roverhub-bridge` twice, a
+   minute apart. A changing PID or timestamp means it is crash-looping.
+8. **Confirm the broker has the new registration**, not an old one (S1):
+
+   ```bash
+   docker exec roverhub-mosquitto mosquitto_sub -h localhost -p 1883 \
+     -t 'roverhub/admin/+/register' -v -W 3
+   ```
+
+   Each bridge should show the current `schema_version` and, from 0.0.9, a
+   `host` block with its `bridge_version` commit.
+
+#### The surprises (2026-10-15/16 deploy of contract 0.0.9)
+
+**S1 — "SCHEMA VERSION MISMATCH … edge reports 0.0.7" after a correct deploy.**
+The backend compares the version in each bridge's *registration*, and that
+message is **retained** on the broker: it is replayed to every new subscriber
+until the bridge publishes a new one, which it only does when it starts. A
+bridge that cannot start (S2) never replaces it, so the warning names whatever
+version last ran, weeks ago. The device is fine; the message is stale.
+
+Fix: let the bridge start (the new registration replaces the old one), or clear
+the stale one. Nothing is lost, since every bridge republishes on start:
+
+```bash
+docker exec roverhub-mosquitto mosquitto_pub -h localhost -p 1883 \
+  -t roverhub/admin/<bridge-id>/register -r -n
+```
+
+The port is **1883 inside the container**. From the host it is **1884**:
+`dji-emqx` owns host 1883, and clearing it there clears the wrong broker and
+leaves the stale message in place. The backend also keeps the old version in
+memory until a new registration arrives or it restarts.
+
+**S2 — The old bridge was "running fine"; the restarted one crash-loops.**
+A bridge only needs the robot at **startup** (`RobotClient.__init__` calls
+`get_state()`). The Jetson's previous bridge had connected 22 days earlier and
+kept running with the robot gone, its log full of
+`ddsi_udp_conn_write to udp/192.168.5.2 … failed`. Killing it for the deploy
+exposed the missing robot: the new process exits with
+`StatusCode.UNAVAILABLE … 192.168.5.2:50051` every few seconds (the restart
+counter had passed 4,700). That is correct behaviour and self-heals when the
+robot is powered and cabled; the Pi's came back the next morning and its bridge
+started on its own. **A long-running bridge is not proof the robot is
+connected** — ping it (step 6).
+
+**S3 — A test that passes everywhere except on the Jetson.**
+`test_real_host_never_raises` reads the device's real `/sys`. On the Jetson Orin
+Nano the `cv0/cv1/cv2-thermal` zones refuse reads, and Python reports that as
+`TypeError: can't concat NoneType to bytes`, not `OSError`. Uncaught, every
+heartbeat would have dropped all its host metrics. Only the on-device test run
+caught it (fixed in `b91a51a`). This is why step 4 says stop on FAIL rather
+than restarting anyway.
+
+**S4 — The device's address moved.** LAN addresses are DHCP (the Pi has been
+both `10.0.12.22` and `10.0.12.4`). A wrong `EDGE_HOST` fails with *connection
+refused*, not a timeout. See guide 09 §5.
+
 ---
 
 ## 3. Dobot SDK updates
