@@ -130,21 +130,41 @@ def _type_hashes(trace_path: Path) -> tuple[set[str], set[str]]:
 
 
 def _report_hashes(trace_path: Path) -> None:
+    """Print the type hashes the trace actually contains.
+
+    The ROBOT's hash is the useful one, and it is the robot's firmware
+    fingerprint: it changed when both units were updated on 2026-10-16. Compare
+    it against the committed baseline with scripts/check_robot_firmware.py --
+    that is where a mismatch is decided, not here.
+
+    Our own reader's hash is only sometimes available: 0.23.3 put
+    type_information on the local READER line, 0.25.11 does not put it there at
+    all. So "<none seen>" for this host means the trace did not carry it, NOT
+    that the host failed to advertise one -- claiming a mismatch from its
+    absence would be fabricating a diagnosis.
+    """
     mine, theirs = _type_hashes(trace_path)
-    shown_mine = ", ".join(sorted(mine)) or "<none seen>"
-    shown_theirs = ", ".join(sorted(theirs)) or "<none seen>"
     print()
     print(f"  {TOPIC} type hashes (XTypes MINIMAL):")
-    print(f"    this host advertises    {shown_mine}")
-    print(f"    robot writer advertises {shown_theirs}")
-    if mine and theirs and not (mine & theirs):
+    print(f"    robot writer advertises {', '.join(sorted(theirs)) or '<none seen>'}")
+    if mine:
+        print(f"    this host advertises    {', '.join(sorted(mine))}")
+        if not (mine & theirs):
+            print()
+            print("  MESSAGE-DEFINITION MISMATCH -- this is the fault.")
+            print("  The robot's firmware was built against a different LowerState")
+            print("  definition than this host's dds_middleware_python. Cyclone refuses")
+            print("  the match on type assignability and says nothing about it. Only a")
+            print("  matching wheel fixes this: not a restart, not a config change.")
+            print("  See docs/guides/09-multi-device-operation.md section 3.1.")
+    else:
+        print("    this host advertises    <not in the trace at this wheel version>")
+    if theirs:
         print()
-        print("  MESSAGE-DEFINITION MISMATCH -- this is the fault.")
-        print("  The robot's firmware was built against a different LowerState")
-        print("  definition than this host's dds_middleware_python. Cyclone refuses")
-        print("  the match on type assignability and says nothing about it. Only a")
-        print("  matching wheel fixes this: not a restart, not a config change.")
-        print("  See docs/guides/09-multi-device-operation.md section 3.1.")
+        print("  Compare the robot hash against the known-good baseline:")
+        print("      scripts/check_robot_firmware.py")
+        print("  A hash that moved means the robot's FIRMWARE moved, and the wheel")
+        print("  almost certainly has to move with it.")
     print(f"  Full trace: {trace_path}")
 
 
