@@ -208,7 +208,9 @@ _say OK "bytecode" "__pycache__ cleared"
 # and robot_client.py while leaving the old generated code in place, so new SDK
 # methods fail at call time: the v1.3.0 bump left both devices without SetLeds
 # until 2026-10-22. Regenerated every run -- it takes a second and is idempotent.
-proto_dir="$EDGE_PATH/vendor/dobot_quad_sdk/high_level/python/dobot_quad/proto"
+# $HOME, not ~: EDGE_PATH defaults to "~/..." and the remote shell only expands a
+# tilde at the start of a word, so `-I~/roverhub/...` reached protoc literally.
+proto_dir="${EDGE_PATH/#\~/\$HOME}/vendor/dobot_quad_sdk/high_level/python/dobot_quad/proto"
 if _run _ssh "$EDGE_VENV/bin/python -m grpc_tools.protoc -I$proto_dir --python_out=$proto_dir \
         --grpc_python_out=$proto_dir $proto_dir/grpc_service.proto \
     && sed -i 's/^import grpc_service_pb2 as grpc__service__pb2/from . import grpc_service_pb2 as grpc__service__pb2/' \
