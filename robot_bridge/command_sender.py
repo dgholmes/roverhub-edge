@@ -9,6 +9,7 @@ from dobot_adapter import DobotAdapter, SdkExecutionError
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
 from shared.schemas.robot_capabilities import capabilities_for
+from state_machine import PASSIVE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.command_sender")
 
@@ -235,9 +236,21 @@ class CommandSender:
             await self._stop_all_motion("E-Stop")
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
-            if sdk_state != "passive":
-                raise RuntimeError("robot is not in passive state; cannot clear E-Stop")
-            await self._adapter.set_state(self._recovery_state(caps, robot_type))
+            # Release is always available: it clears the bridge's latch whatever
+            # the robot is doing. It only MOVES the robot when the robot is down
+            # (passive / ready / stand_down), standing it back up as before; from
+            # any other state the robot is left exactly where it is.
+            #
+            # This used to refuse unless sdk_state was exactly `passive`, on the
+            # assumption that an E-Stop always lands the robot there. It does not
+            # when the E-Stop is pressed while the robot is unreachable: the latch
+            # sets, the `emergency` transition never arrives, and the robot comes
+            # back in whatever state it boots into (`ready`, 2026-10-22). Every
+            # other command is refused under the latch and the UI greys out E-Stop
+            # once in E_STOP, so nothing could ever reach `passive` -- the robot
+            # was locked out until the bridge was restarted.
+            if sdk_state in PASSIVE_SDK_STATES:
+                await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.clear_estop()
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))

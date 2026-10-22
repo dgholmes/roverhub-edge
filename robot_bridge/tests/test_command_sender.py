@@ -125,7 +125,8 @@ async def test_estop_command_completes_and_sets_estop_state(make_config):
 
 
 @pytest.mark.asyncio
-async def test_reset_estop_requires_passive_state(make_config):
+async def test_reset_estop_from_an_upright_state_releases_without_moving(make_config):
+    """Release is available from any state; it only moves a robot that is down."""
     acks = []
     adapter = _StubAdapter(sdk_state="walk")
     safety = SafetyManager(make_config())
@@ -134,8 +135,27 @@ async def test_reset_estop_requires_passive_state(make_config):
 
     await sender.handle_command(_command("RESET_ESTOP"))
 
-    assert acks[-1].current_stage == "execution_failed"
-    assert safety.estop_active is True
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.set_state_calls == []
+    assert safety.estop_active is False
+
+
+@pytest.mark.asyncio
+async def test_reset_estop_succeeds_from_ready(make_config):
+    """2026-10-22: E-Stop pressed while the robot was unreachable never reached
+    it, and it came back in `ready`. Release refused anything but `passive`, and
+    nothing else is allowed under the latch, so the robot was locked out."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="ready")
+    safety = SafetyManager(make_config())
+    safety.trigger_estop()
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("RESET_ESTOP"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.set_state_calls == ["balance_stand"]
+    assert safety.estop_active is False
 
 
 @pytest.mark.asyncio
