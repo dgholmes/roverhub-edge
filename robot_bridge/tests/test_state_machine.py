@@ -212,3 +212,25 @@ def test_new_firmware_gestures_still_yield_to_estop(sdk_state):
     assert compute_abstract_state(
         sdk_state, estop_active=True, obstacle_avoidance_enabled=False
     ) == "E_STOP"
+
+
+def test_motion_reported_by_robot_is_active_even_if_unlisted():
+    """Firmware adds motions silently. The robot's own get_motions() list is
+    what the UI offers, so it is what the state machine must accept."""
+    assert compute_abstract_state(
+        "moonwalk", estop_active=False, obstacle_avoidance_enabled=False,
+        reported_motions=frozenset({"moonwalk"}),
+    ) == "MANUAL"
+
+
+def test_kill_robot_stays_fault_even_when_reported():
+    assert compute_abstract_state(
+        "kill_robot", estop_active=False, obstacle_avoidance_enabled=False,
+        reported_motions=frozenset({"kill_robot"}),
+    ) == "FAULT"
+
+
+def test_reported_motions_do_not_override_passive_or_stand():
+    reported = frozenset({"passive", "balance_stand"})
+    assert compute_abstract_state("passive", False, False, reported_motions=reported) == "PASSIVE"
+    assert compute_abstract_state("balance_stand", False, False, reported_motions=reported) == "STAND"

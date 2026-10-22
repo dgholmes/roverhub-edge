@@ -70,6 +70,19 @@ class BridgeConfig:
     lower_state_publish_hz: float = 5.0
     video_stream_host: str = "0.0.0.0"
     video_stream_port: int = 8090
+    # Where browser video comes from. "dds" (the default, and the only option
+    # before SDK v1.3.0): raw JPEG frames over DDS, relayed by stream_manager as
+    # MJPEG -- needs low_level_enabled. "rtsp": the robot's own H.264 stream,
+    # switched on through the SDK and relayed as WebRTC by go2rtc on this host
+    # (video_relay.py) -- needs go2rtc installed (scripts/install_go2rtc.sh), but
+    # not DDS. Either way the browser uses the same video_stream_port.
+    video_source: str = "dds"
+    # go2rtc's API. Loopback only: it is unauthenticated and can be told to run
+    # commands, so the bridge exposes just the WebRTC handshake on its behalf.
+    go2rtc_api_url: str = "http://127.0.0.1:1984"
+    # Colour the leg lights by abstract state (status_lights.py). Off only for
+    # a robot whose firmware predates SetLeds, where every attempt just fails.
+    status_lights_enabled: bool = True
 
     @staticmethod
     def from_env() -> "BridgeConfig":
@@ -105,4 +118,7 @@ class BridgeConfig:
             lower_state_publish_hz=float(os.environ.get("LOWER_STATE_PUBLISH_HZ", "5.0")),
             video_stream_host=os.environ.get("VIDEO_STREAM_HOST", "0.0.0.0"),
             video_stream_port=int(os.environ.get("VIDEO_STREAM_PORT", "8090")),
+            video_source=os.environ.get("VIDEO_SOURCE", "dds").strip().lower(),
+            go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),
+            status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
         )

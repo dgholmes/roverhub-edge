@@ -40,8 +40,11 @@ WALK_SDK_STATES = {"walk", "flying_trot", "wheel_loco"}
 # movement (line_walk/rotate/circle -> "rotation"), balance-axis nudges,
 # pose commands, and quad/wheel mode-switching. Sourced from
 # dobot_adapter.get_motions()'s real response (confirmed via a live
-# heartbeat's available_motions list), not guessed -- this list must stay
-# in sync with whatever the SDK's get_motions() reports. Treated identically
+# heartbeat's available_motions list), not guessed. Since 2026-10-22 it is a
+# floor rather than the whole answer: the robot's live get_motions() list is
+# also honoured (see is_active_motion), so a motion new firmware adds no longer
+# needs adding here to stay out of FAULT -- but keep adding them when seen, so
+# the bridge is right before its first get_motions() too. Treated identically
 # to WALK_SDK_STATES below: MANUAL/ASSISTED (or AUTO_MISSION/RETURNING/
 # DOCKING if a mission is driving it), never FAULT.
 # `kill_robot` is deliberately NOT included: it is never dispatched by this
@@ -74,6 +77,30 @@ ACTIVE_MOTION_SDK_STATES = {
     "head_circle", "hip_circle", "hop_step", "twirl_jump",
 }
 
+# Motions the robot may report in get_motions() that must still read as FAULT.
+# Checked before `reported_motions`, so a firmware that lists one cannot launder
+# it into an ordinary active motion.
+NEVER_ACTIVE_SDK_STATES = {"kill_robot"}
+
+
+def is_active_motion(sdk_state: str, reported_motions: frozenset[str] = frozenset()) -> bool:
+    """True if sdk_state is a motion the robot can legitimately be performing.
+
+    ACTIVE_MOTION_SDK_STATES alone is a list frozen at whatever we last typed,
+    and the robot's firmware adds motions without telling us -- which is how
+    nine gestures became a FAULT trap on 2026-10-16. `reported_motions` is the
+    robot's own get_motions() answer (the same list QuickActionsMenu offers), so
+    the UI can no longer offer a motion the state machine will call a fault. The
+    static set stays as the fallback for before the first get_motions() lands.
+    """
+    if sdk_state in NEVER_ACTIVE_SDK_STATES:
+        return False
+    return (
+        sdk_state in WALK_SDK_STATES
+        or sdk_state in ACTIVE_MOTION_SDK_STATES
+        or sdk_state in reported_motions
+    )
+
 
 def compute_abstract_state(
     sdk_state: str,
@@ -81,6 +108,7 @@ def compute_abstract_state(
     obstacle_avoidance_enabled: bool,
     mission_active: bool = False,
     mission_phase: Optional[str] = None,
+    reported_motions: frozenset[str] = frozenset(),
 ) -> str:
     """Maps SDK state + bridge-local context onto the 9-state RoverHub
     abstract state machine (docs/04-edge-bridge.md SS4)."""
@@ -93,7 +121,7 @@ def compute_abstract_state(
         return "PASSIVE"
     if sdk_state in STAND_SDK_STATES:
         return "STAND"
-    if sdk_state in WALK_SDK_STATES or sdk_state in ACTIVE_MOTION_SDK_STATES:
+    if is_active_motion(sdk_state, reported_motions):
         if mission_active and mission_phase == "returning":
             return "RETURNING"
         if mission_active and mission_phase == "docking":

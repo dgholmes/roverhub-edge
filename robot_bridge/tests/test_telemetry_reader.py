@@ -7,8 +7,9 @@ from shared.schemas.telemetry import TelemetrySnapshot
 
 
 class _StubAdapter:
-    def __init__(self, snapshots):
+    def __init__(self, snapshots, reported_motions=frozenset()):
         self._snapshots = list(snapshots)
+        self.reported_motions = frozenset(reported_motions)
 
     async def get_telemetry_snapshot(self):
         item = self._snapshots.pop(0)
@@ -300,3 +301,50 @@ async def test_recovery_is_logged_and_resets_the_counter(make_config, caplog):
     assert any("recovered after 2 consecutive failures" in m for m in messages)
     # The post-recovery failure is a fresh outage, so it gets its own traceback.
     assert sum(1 for r in caplog.records if r.exc_info is not None) == 2
+
+
+@pytest.mark.asyncio
+async def test_motion_new_firmware_added_reads_as_manual_not_fault(make_config, caplog):
+    """A motion the robot reports in get_motions() but the static set has never
+    heard of is a motion, not a fault -- and the journal says so, once."""
+    calls = []
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        calls.append((sdk_state, abstract_state))
+
+    adapter = _StubAdapter(
+        [_snapshot(current_state="moonwalk"), _snapshot(current_state="moonwalk")],
+        reported_motions={"walk", "moonwalk"},
+    )
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None,
+        clock=lambda: datetime.now(timezone.utc),
+        on_state_change=on_state_change,
+    )
+
+    with caplog.at_level("WARNING", logger="robot_bridge.telemetry_reader"):
+        await reader.poll_once()
+        await reader.poll_once()
+
+    assert calls == [("moonwalk", "ASSISTED")]
+    warnings = [r for r in caplog.records if "moonwalk" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_unreported_unknown_state_is_still_fault(make_config):
+    calls = []
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        calls.append(abstract_state)
+
+    adapter = _StubAdapter([_snapshot(current_state="moonwalk")], reported_motions={"walk"})
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None,
+        clock=lambda: datetime.now(timezone.utc),
+        on_state_change=on_state_change,
+    )
+
+    await reader.poll_once()
+
+    assert calls == ["FAULT"]

@@ -14,3 +14,4 @@ scripts/*.py    text eol=lf
 
 # CycloneDDS reads these; keep them LF for consistency with the generator script.
 *.xml           text eol=lf
+deploy/*.yaml   text eol=lf

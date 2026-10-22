@@ -169,6 +169,22 @@ class FakeGrpcStub:
         return [m.motion_id for c in self.calls for m in c.request.sequence.motions]
 
 
+class FakeVideoManager:
+    """Stands in for the SDK's `robot.video` (VideoStreamManager). `open()` takes
+    a CameraId value and blocks until the stream flows; here it returns at once,
+    or raises whatever `fail_next` holds."""
+
+    def __init__(self):
+        self.opened: list[int] = []
+        self.fail_next: list[Exception] = []
+
+    def open(self, camera) -> str:
+        if self.fail_next:
+            raise self.fail_next.pop(0)
+        self.opened.append(int(camera))
+        return f"rtsp://192.168.5.2:8554/camera{int(camera) + 1}"
+
+
 class FakeRobotClient:
     """Test-only stand-in for dobot_quad.RobotClient's method surface used by
     dobot_adapter.py. Battery has no real SDK/DDS source this round (no BMS/
@@ -201,6 +217,19 @@ class FakeRobotClient:
         # call can be cancelled mid-sequence. See
         # dobot_adapter.open_velocity_stream.
         self.stub = FakeGrpcStub()
+        # Leg-light calls, in order: ("set", r, g, b, brightness) or ("reset",).
+        # The real SDK returns a bare bool for both and never raises.
+        self.led_calls: list[tuple] = []
+        self.leds_accepted = True
+        self.video = FakeVideoManager()
+
+    def set_all_legs_rgb(self, r, g, b, brightness=255, verbose=False) -> bool:
+        self.led_calls.append(("set", r, g, b, brightness))
+        return self.leds_accepted
+
+    def reset_legs(self, legs=None, verbose=False) -> bool:
+        self.led_calls.append(("reset",))
+        return self.leds_accepted
 
     def fail_executions(self, message: str) -> None:
         """Make every subsequent motion call report a robot-side failure.

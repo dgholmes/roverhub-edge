@@ -1,0 +1,29 @@
+# go2rtc on the edge device: relays the robot's own H.264 RTSP streams to the
+# browser as WebRTC (robot_bridge/video_relay.py, VIDEO_SOURCE=rtsp).
+#
+# The robot only serves these once the bridge has switched them on through the
+# SDK (robot.video.open). go2rtc pulls a stream only while someone is watching,
+# so an idle console costs the robot link nothing.
+
+api:
+  # Loopback ONLY. go2rtc's API is unauthenticated and will add streams --
+  # including exec: sources that run commands -- for anyone who asks. The bridge
+  # forwards just the WebRTC handshake for front/back on port 8090 instead.
+  listen: "127.0.0.1:1984"
+
+rtsp:
+  # Not needed: nothing on this host re-serves RTSP.
+  listen: ""
+
+webrtc:
+  # Media only, no control surface. The browser reaches this directly once the
+  # handshake (via the bridge) has told it where to connect.
+  listen: ":8555"
+
+streams:
+  # ROBOT_HOST comes from the systemd unit; the robot's wired address by default.
+  front: rtsp://${ROBOT_HOST:192.168.5.2}:8554/camera1
+  back: rtsp://${ROBOT_HOST:192.168.5.2}:8554/camera2
+
+log:
+  level: info

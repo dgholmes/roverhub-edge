@@ -1,0 +1,240 @@
+"""Browser video from the robot's own H.264 stream (VIDEO_SOURCE=rtsp).
+
+Since SDK v1.3.0 the robot encodes its cameras itself and serves them over RTSP
+(`rtsp://<robot>:8554/camera1|2`, measured at ~2.8 Mbps H.264 High@3.1). The
+older path pulls ~19 Mbit/s of raw JPEG over DDS and re-serves it as MJPEG
+(stream_manager.py), which costs most of the bridge's CPU. This one moves no
+media through Python at all:
+
+    robot RTSP --> go2rtc on this host --WebRTC--> browser
+                   ^ loopback API        ^ handshake forwarded by this module
+
+Three pieces:
+
+- `VideoStreamOpener` asks the robot (through the SDK) to switch each camera's
+  stream on, retrying until it can. Nothing flows until it has.
+- `WebRtcSignalProxy` serves `POST /video/{camera}/webrtc` on the same port the
+  MJPEG relay used, forwarding the browser's SDP offer to go2rtc and returning
+  its answer. Only the handshake goes through here; the media then flows straight
+  from go2rtc to the browser. go2rtc's own API stays on loopback because it is
+  unauthenticated and will add streams -- including `exec:` sources that run
+  commands -- for anyone who asks.
+- `Go2rtcFrameSource` gives SNAPSHOT a still from go2rtc (`/api/frame.jpeg`,
+  which needs ffmpeg on the host), in the shape snapshots.capture_snapshot reads.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, Optional, Tuple
+
+from snapshots import SnapshotError
+
+logger = logging.getLogger("robot_bridge.video_relay")
+
+CAMERAS = ("front", "back")
+# Stream names in deploy/go2rtc.yaml. Kept identical to our camera names so a
+# go2rtc URL reads the same as the bridge's.
+GO2RTC_STREAMS = {"front": "front", "back": "back"}
+
+OPEN_RETRY_S = 10.0
+# An SDP offer is a few KB; anything far larger is not one.
+MAX_OFFER_BYTES = 64 * 1024
+# go2rtc answers once it has gathered its own candidates and connected to the
+# source -- usually well under a second, longer if the RTSP pull is cold.
+SIGNAL_TIMEOUT_S = 10.0
+FRAME_TIMEOUT_S = 8.0
+
+
+class VideoStreamOpener:
+    """Keeps asking the robot to switch each camera's RTSP stream on until it has.
+
+    Retried rather than attempted once: the robot's streaming service can come
+    up after its gRPC server does, and a camera that failed at bridge start would
+    otherwise stay dark until the next restart. Once open, the SDK's supervisor
+    owns recovery, so this stops.
+    """
+
+    def __init__(self, adapter, cameras=CAMERAS, retry_s: float = OPEN_RETRY_S, sleep=asyncio.sleep):
+        self._adapter = adapter
+        self._cameras = tuple(cameras)
+        self._retry_s = retry_s
+        self._sleep = sleep
+        self.opened: dict[str, str] = {}
+        self._failures: dict[str, int] = {}
+
+    async def run_until_open(self) -> None:
+        while True:
+            for camera in self._cameras:
+                if camera in self.opened:
+                    continue
+                try:
+                    self.opened[camera] = await self._adapter.open_video(camera)
+                    logger.info("video: robot %s stream is up at %s", camera, self.opened[camera])
+                except Exception as exc:
+                    count = self._failures[camera] = self._failures.get(camera, 0) + 1
+                    # First failure and then every ~5 minutes: a robot whose
+                    # streaming service never comes up should not fill the journal.
+                    if count == 1 or count % 30 == 0:
+                        logger.warning("video: could not open the robot's %s stream (%d tries): %s", camera, count, exc)
+            if len(self.opened) == len(self._cameras):
+                return
+            await self._sleep(self._retry_s)
+
+
+Poster = Callable[[str, bytes, str, float], Tuple[int, bytes]]
+
+
+def _http_post(url: str, body: bytes, content_type: str, timeout: float) -> Tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+class WebRtcSignalProxy:
+    """`POST /video/{camera}/webrtc`: browser SDP offer in, go2rtc's answer out.
+
+    The body is sent as text/plain by the browser so the request stays a CORS
+    "simple request" and needs no preflight; OPTIONS is answered anyway in case
+    a client sends application/sdp.
+    """
+
+    def __init__(self, go2rtc_api_url: str, host: str = "0.0.0.0", port: int = 8090, post: Poster = _http_post):
+        self._go2rtc = go2rtc_api_url.rstrip("/")
+        self._host = host
+        self._port = port
+        self._post = post
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def port(self) -> int:
+        if self._server is not None:
+            return self._server.server_address[1]
+        return self._port
+
+    def answer(self, camera: str, offer: bytes) -> Tuple[int, bytes]:
+        """(status, body) for an offer. Separate from the HTTP handler so it can
+        be tested without a socket."""
+        stream = GO2RTC_STREAMS.get(camera)
+        if stream is None:
+            return 404, b"unknown camera"
+        if not offer or len(offer) > MAX_OFFER_BYTES or not offer.lstrip().startswith(b"v=0"):
+            return 400, b"expected an SDP offer"
+        try:
+            status, body = self._post(
+                f"{self._go2rtc}/api/webrtc?src={stream}", offer, "application/sdp", SIGNAL_TIMEOUT_S,
+            )
+        except Exception as exc:
+            # go2rtc not installed or not running -- the browser falls back to MJPEG.
+            logger.warning("video: go2rtc did not answer the %s WebRTC offer: %s", camera, exc)
+            return 502, b"go2rtc unreachable"
+        if status not in (200, 201):
+            logger.warning("video: go2rtc refused the %s WebRTC offer (%s): %s", camera, status, body[:200])
+            return 502, b"go2rtc refused the offer"
+        return 200, body
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        proxy = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args) -> None:
+                pass
+
+            def _cors(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+            def _camera(self) -> Optional[str]:
+                parts = self.path.split("?", 1)[0].strip("/").split("/")
+                if len(parts) == 3 and parts[0] == "video" and parts[2] == "webrtc":
+                    return parts[1]
+                return None
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(204 if self._camera() else 404)
+                self._cors()
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                camera = self._camera()
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_OFFER_BYTES:
+                    status, body = 413, b"offer too large"
+                else:
+                    # Read the body even when refusing: closing a socket with
+                    # unread data can send a TCP reset instead of the response.
+                    offer = self.rfile.read(length)
+                    status, body = (404, b"") if camera is None else proxy.answer(camera, offer)
+                self.send_response(status)
+                self._cors()
+                self.send_header("Content-Type", "application/sdp" if status == 200 else "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._server = ThreadingHTTPServer((self._host, self._port), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        logger.info("video_relay forwarding WebRTC offers on http://%s:%s/video/{camera}/webrtc", self._host, self.port)
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+
+Getter = Callable[[str, float], Tuple[int, bytes]]
+
+
+def _http_get(url: str, timeout: float) -> Tuple[int, bytes]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+class Go2rtcFrameSource:
+    """SNAPSHOT's frame source in RTSP mode: one JPEG decoded by go2rtc on demand.
+
+    Same interface as StreamManager.latest_frame_with_time, so capture_snapshot
+    needs no change. Raises SnapshotError naming the likely cause rather than
+    returning nothing, because capture_snapshot's own "no frame" message talks
+    about DDS, which is not involved here.
+    """
+
+    def __init__(self, go2rtc_api_url: str, get: Getter = _http_get, clock=lambda: datetime.now(timezone.utc)):
+        self._go2rtc = go2rtc_api_url.rstrip("/")
+        self._get = get
+        self._clock = clock
+
+    def latest_frame_with_time(self, camera: str) -> Tuple[Optional[bytes], Optional[datetime]]:
+        stream = GO2RTC_STREAMS.get(camera)
+        if stream is None:
+            return None, None
+        try:
+            status, body = self._get(f"{self._go2rtc}/api/frame.jpeg?src={stream}", FRAME_TIMEOUT_S)
+        except Exception as exc:
+            raise SnapshotError(f"go2rtc is not answering on {self._go2rtc} ({exc}) -- is roverhub-go2rtc running?") from exc
+        if status != 200 or not body.startswith(b"\xff\xd8"):
+            raise SnapshotError(
+                f"go2rtc returned no {camera} frame (HTTP {status}) -- check the robot's stream "
+                "is up and that ffmpeg is installed on this device"
+            )
+        return body, self._clock()

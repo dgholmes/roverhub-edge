@@ -21,9 +21,11 @@ from safety_manager import SafetyManager
 from shared.schemas.bridge_status import StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
 from snapshots import capture_snapshot, upload_snapshot
+from status_lights import StatusLights
 from stream_manager import StreamManager
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
+from video_relay import Go2rtcFrameSource, VideoStreamOpener, WebRtcSignalProxy
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
@@ -84,6 +86,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     safety = SafetyManager(config)
     latest_battery = _LatestBattery()
     latest_state = _LatestState()
+    status_lights = StatusLights(adapter, enabled=config.status_lights_enabled)
     # Fed from the RAW DDS callback rather than LowLevelReader's decimated
     # output: a fall should be reported as promptly as the robot reports the
     # orientation, and the detector's own sustain window -- not the publish
@@ -134,17 +137,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # None on a gRPC-only host: SNAPSHOT then fails with a reason naming
     # LOW_LEVEL_DDS_ENABLED, rather than appearing to work and producing nothing.
     snapshot_capturer = None
+    video_opener = None
 
-    if config.low_level_enabled:
-        stream_manager = StreamManager(host=config.video_stream_host, port=config.video_stream_port)
-        stream_manager.start()
-        for camera in ("front", "back"):
-            await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera))
-
-        # SNAPSHOT reads the same latest-frame buffers the MJPEG relay serves
-        # from, so enabling video is all a capture needs -- see snapshots.py.
-        snapshot_capturer = lambda camera: capture_snapshot(  # noqa: E731
-            stream_manager,
+    def make_snapshot_capturer(frame_source):
+        return lambda camera: capture_snapshot(
+            frame_source,
             lambda jpeg, metadata: upload_snapshot(
                 config.cloud_api_url, config.robot_id, jpeg, metadata,
             ),
@@ -153,6 +150,28 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # estimate is never presented as a surveyed location.
             position_source=position.get_position,
         )
+
+    if config.video_source == "rtsp":
+        # The robot's own H.264 stream via go2rtc -- no DDS needed, and no media
+        # through this process. See video_relay.py.
+        signal_proxy = WebRtcSignalProxy(
+            config.go2rtc_api_url, host=config.video_stream_host, port=config.video_stream_port,
+        )
+        signal_proxy.start()
+        video_opener = VideoStreamOpener(adapter)
+        snapshot_capturer = make_snapshot_capturer(Go2rtcFrameSource(config.go2rtc_api_url))
+    elif config.video_source != "dds":
+        logger.warning("unknown VIDEO_SOURCE %r -- expected dds or rtsp; video disabled", config.video_source)
+
+    if config.low_level_enabled:
+        if config.video_source == "dds":
+            stream_manager = StreamManager(host=config.video_stream_host, port=config.video_stream_port)
+            stream_manager.start()
+            for camera in ("front", "back"):
+                await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera))
+            # SNAPSHOT reads the same latest-frame buffers the MJPEG relay serves
+            # from, so enabling video is all a capture needs -- see snapshots.py.
+            snapshot_capturer = make_snapshot_capturer(stream_manager)
 
         low_level_reader = LowLevelReader(config, connection.publish_lower_state)
 
@@ -164,11 +183,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         await adapter.subscribe_lower_state(on_lower_state)
 
         logger.info(
-            "low-level DDS features started: video on http://%s:%s/video/{front,back}, lower_state telemetry at %sHz",
-            config.video_stream_host, stream_manager.port, config.lower_state_publish_hz,
+            "low-level DDS features started: video source %s on port %s, lower_state telemetry at %sHz",
+            config.video_source, config.video_stream_port, config.lower_state_publish_hz,
         )
     else:
-        logger.info("low_level_enabled is off -- video and IMU/motor/BMS telemetry will not be available")
+        logger.info(
+            "low_level_enabled is off -- IMU/motor/BMS telemetry will not be available%s",
+            "" if config.video_source == "rtsp" else ", and neither will video (VIDEO_SOURCE=dds needs DDS)",
+        )
 
     async def on_frame(frame):
         connection.publish_telemetry(frame)
@@ -177,6 +199,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
         latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
+        status_lights.update(abstract_state)
         connection.publish_state(StateUpdate(
             robot_id=config.robot_id, site_id=config.site_id,
             abstract_state=abstract_state, sdk_state=sdk_state,
@@ -290,6 +313,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # Tops up the held velocity sequence before it decays, and brakes if the
         # operator's DRIVE refreshes stop arriving.
         velocity.run_watchdog(drive_stop),
+        *([video_opener.run_until_open()] if video_opener is not None else []),
     )
 
 

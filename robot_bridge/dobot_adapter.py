@@ -295,6 +295,11 @@ class DobotAdapter:
         # reading has arrived -- None until then (no DDS connection yet, or
         # low-level not wired up on this host).
         self._latest_dds_battery_level: Optional[int] = None
+        # The robot's last get_motions() answer. state_machine.is_active_motion
+        # honours it so a gesture new firmware adds reads as a motion, not FAULT.
+        # Kept on refresh failure: the robot's repertoire does not shrink because
+        # one RPC timed out.
+        self._reported_motions: frozenset[str] = frozenset()
         # When that reading arrived, so it can be aged out. Without this the
         # value latched forever: a DDS link that went silent kept serving its
         # last battery level and kept reporting dds_connected, indefinitely.
@@ -675,8 +680,52 @@ class DobotAdapter:
         response = await self._call(self._client.get_motions)
         motions = getattr(response, "motions", None)
         if motions is not None:
-            return [m.motion_id for m in motions]
-        return list(getattr(response, "motion_ids", []))
+            ids = [m.motion_id for m in motions]
+        else:
+            ids = list(getattr(response, "motion_ids", []))
+        self._reported_motions = frozenset(ids)
+        return ids
+
+    @property
+    def reported_motions(self) -> frozenset[str]:
+        """Motion ids from the most recent successful get_motions(); empty until
+        the first one."""
+        return self._reported_motions
+
+    # Our camera names -> the SDK's CameraId values (FRONT_RGB=0, REAR_RGB=1).
+    # Passed as ints, which VideoStreamManager.open() coerces with CameraId(),
+    # so nothing outside this file needs the SDK's enum.
+    VIDEO_CAMERA_IDS = {"front": 0, "back": 1}
+
+    async def open_video(self, camera: str) -> str:
+        """Switches the robot's own H.264 RTSP stream for `camera` on and
+        returns its address (SDK v1.3.0 `robot.video.open`).
+
+        Blocks until data is really flowing, so it is offloaded; raises the SDK's
+        VideoError if the robot's streaming service does not answer in time. Once
+        open, the SDK's own supervisor thread restarts the stream if it drops.
+        The SDK never pulls media itself -- go2rtc on this host does that.
+        """
+        self._require_connected()
+        return await self._call(self._client.video.open, self.VIDEO_CAMERA_IDS[camera])
+
+    async def set_leg_lights(self, r: int, g: int, b: int) -> None:
+        """Colours all four leg lights over gRPC (SDK v1.3.0 `SetLeds`).
+
+        Leg lights only: the SDK rejects FILL_FRONT/FILL_BACK here, so the
+        fill lights stay on the DDS path in set_led. The SDK returns a bare bool
+        (it catches the RpcError itself), so this checks it rather than
+        _require_success, which expects a SequenceProgress.
+        """
+        self._require_connected()
+        if not await self._call(self._client.set_all_legs_rgb, r, g, b, 255):
+            raise SdkExecutionError(f"set_leg_lights({r},{g},{b}): robot rejected SetLeds")
+
+    async def release_leg_lights(self) -> None:
+        """Hands the leg lights back to the robot's own logic (`ResetLeds`)."""
+        self._require_connected()
+        if not await self._call(self._client.reset_legs):
+            raise SdkExecutionError("release_leg_lights: robot rejected ResetLeds")
 
     async def set_led(self, pattern: dict) -> None:
         self._require_connected()

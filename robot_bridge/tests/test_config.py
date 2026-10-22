@@ -39,3 +39,25 @@ def test_from_env_reads_overrides(monkeypatch):
 
     assert config.telemetry_poll_hz == 5
     assert config.site_id == "site-test"
+
+
+def test_video_source_defaults_to_dds_and_go2rtc_to_loopback(monkeypatch):
+    monkeypatch.delenv("VIDEO_SOURCE", raising=False)
+    monkeypatch.delenv("GO2RTC_API_URL", raising=False)
+    monkeypatch.delenv("STATUS_LIGHTS_ENABLED", raising=False)
+
+    config = BridgeConfig.from_env()
+
+    assert config.video_source == "dds"
+    assert config.go2rtc_api_url == "http://127.0.0.1:1984"
+    assert config.status_lights_enabled is True
+
+
+def test_video_source_rtsp_and_status_lights_off_from_env(monkeypatch):
+    monkeypatch.setenv("VIDEO_SOURCE", " RTSP ")
+    monkeypatch.setenv("STATUS_LIGHTS_ENABLED", "false")
+
+    config = BridgeConfig.from_env()
+
+    assert config.video_source == "rtsp"
+    assert config.status_lights_enabled is False

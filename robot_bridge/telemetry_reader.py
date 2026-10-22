@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, Optional
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
-from state_machine import compute_abstract_state, gait_for_sdk_state
+from state_machine import ACTIVE_MOTION_SDK_STATES, compute_abstract_state, gait_for_sdk_state
 
 logger = logging.getLogger("robot_bridge.telemetry_reader")
 
@@ -49,6 +49,7 @@ class TelemetryReader:
         self._last_snapshot: Optional[TelemetrySnapshot] = None
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
+        self._warned_unlisted_motions: set[str] = set()
         self._running = False
         self._consecutive_poll_failures = 0
         # Roughly one summary line per 30s of continuous failure at the default
@@ -103,10 +104,13 @@ class TelemetryReader:
             await result
 
         if self._on_state_change is not None:
+            reported_motions = self._adapter.reported_motions
+            self._warn_if_unlisted_motion(self._last_snapshot.current_state, reported_motions)
             abstract_state = compute_abstract_state(
                 sdk_state=self._last_snapshot.current_state,
                 estop_active=self._estop_active_provider(),
                 obstacle_avoidance_enabled=self._last_snapshot.obstacle_avoidance_enabled,
+                reported_motions=reported_motions,
             )
             if abstract_state != self._last_abstract_state:
                 self._last_abstract_state = abstract_state
@@ -118,6 +122,22 @@ class TelemetryReader:
                     ),
                     self._last_snapshot.robot_type,
                 )
+
+    def _warn_if_unlisted_motion(self, sdk_state: str, reported_motions: frozenset[str]) -> None:
+        """Say so, once per state, when a motion is only recognised because the
+        robot reported it. It is handled correctly either way; the warning is how
+        a firmware update that added motions becomes visible in the journal."""
+        if (
+            sdk_state in reported_motions
+            and sdk_state not in ACTIVE_MOTION_SDK_STATES
+            and sdk_state not in self._warned_unlisted_motions
+        ):
+            self._warned_unlisted_motions.add(sdk_state)
+            logger.warning(
+                "sdk_state %r is not in ACTIVE_MOTION_SDK_STATES but the robot reports it "
+                "in get_motions(); treating it as an active motion. Firmware has likely "
+                "added it -- add it to state_machine.py.", sdk_state,
+            )
 
     def _note_poll_failure(self, exc: Exception) -> None:
         """Log a polling outage once, not once per poll.

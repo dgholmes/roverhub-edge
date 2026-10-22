@@ -3382,3 +3382,14 @@ async def test_set_led_still_accepts_a_single_name():
     assert [led.name() for led in leds] == ["leg_light1"]
     assert leds[0].r() == 255
     assert leds[0].brightness() == 200
+
+
+@pytest.mark.asyncio
+async def test_get_motions_records_reported_motions():
+    adapter = DobotAdapter(lambda: FakeRobotClient())
+    await adapter.connect()
+    assert adapter.reported_motions == frozenset()
+
+    motions = await adapter.get_motions()
+
+    assert adapter.reported_motions == frozenset(motions)

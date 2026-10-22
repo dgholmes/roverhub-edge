@@ -1,0 +1,22 @@
+[Unit]
+Description=RoverHub go2rtc (robot RTSP -> browser WebRTC)
+Documentation=https://github.com/dgholmes/roverhub-edge
+After=network-online.target
+Wants=network-online.target
+# Same reasoning as roverhub-bridge.service: a robot that is off is transient.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rover
+Group=rover
+Environment=ROBOT_HOST=192.168.5.2
+ExecStart=/home/rover/roverhub/bin/go2rtc -config /home/rover/roverhub/roverhub-edge/deploy/go2rtc.yaml
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roverhub-go2rtc
+
+[Install]
+WantedBy=multi-user.target
