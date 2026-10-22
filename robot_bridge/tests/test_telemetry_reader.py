@@ -348,3 +348,22 @@ async def test_unreported_unknown_state_is_still_fault(make_config):
     await reader.poll_once()
 
     assert calls == ["FAULT"]
+
+
+@pytest.mark.asyncio
+async def test_no_unlisted_motion_warning_for_known_down_states(make_config, caplog):
+    """get_motions() reports `ready` too; it is a down state, not a new motion."""
+    async def on_state_change(*_):
+        pass
+
+    adapter = _StubAdapter([_snapshot(current_state="ready")], reported_motions={"ready", "walk"})
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None,
+        clock=lambda: datetime.now(timezone.utc),
+        on_state_change=on_state_change,
+    )
+
+    with caplog.at_level("WARNING", logger="robot_bridge.telemetry_reader"):
+        await reader.poll_once()
+
+    assert not [r for r in caplog.records if "get_motions" in r.getMessage()]

@@ -83,6 +83,17 @@ ACTIVE_MOTION_SDK_STATES = {
 NEVER_ACTIVE_SDK_STATES = {"kill_robot"}
 
 
+def is_listed_sdk_state(sdk_state: str) -> bool:
+    """True if this module classifies sdk_state without help from the robot's
+    get_motions() list. get_motions() also reports the down and stand states
+    (`ready`, `passive`, `balance_stand`, ...), so "reported but not in
+    ACTIVE_MOTION_SDK_STATES" alone is not news."""
+    return any(sdk_state in group for group in (
+        FAULT_SDK_STATES, PASSIVE_SDK_STATES, STAND_SDK_STATES, WALK_SDK_STATES,
+        ACTIVE_MOTION_SDK_STATES, NEVER_ACTIVE_SDK_STATES,
+    ))
+
+
 def is_active_motion(sdk_state: str, reported_motions: frozenset[str] = frozenset()) -> bool:
     """True if sdk_state is a motion the robot can legitimately be performing.
 

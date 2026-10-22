@@ -80,7 +80,7 @@ if ! _ssh "sudo -n true" 2>/dev/null; then
 fi
 
 if [ "$need_ffmpeg" = 1 ]; then
-    _ssh "sudo -n apt-get install -y -qq ffmpeg >/dev/null" && _say OK ffmpeg installed \
+    _ssh "sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg >/dev/null" && _say OK ffmpeg installed \
         || _say WARN ffmpeg "install failed -- live video still works, SNAPSHOT will not"
 else
     _say OK ffmpeg present

@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, Optional
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
-from state_machine import ACTIVE_MOTION_SDK_STATES, compute_abstract_state, gait_for_sdk_state
+from state_machine import compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state
 
 logger = logging.getLogger("robot_bridge.telemetry_reader")
 
@@ -129,7 +129,7 @@ class TelemetryReader:
         a firmware update that added motions becomes visible in the journal."""
         if (
             sdk_state in reported_motions
-            and sdk_state not in ACTIVE_MOTION_SDK_STATES
+            and not is_listed_sdk_state(sdk_state)
             and sdk_state not in self._warned_unlisted_motions
         ):
             self._warned_unlisted_motions.add(sdk_state)

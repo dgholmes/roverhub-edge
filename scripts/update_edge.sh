@@ -202,6 +202,23 @@ fi
 _run _ssh "find ~/roverhub -name __pycache__ -type d -not -path '*/.venv/*' -exec rm -rf {} + 2>/dev/null; true"
 _say OK "bytecode" "__pycache__ cleared"
 
+# --- 5b: SDK gRPC stubs -----------------------------------------------------
+# The vendored SDK ships grpc_service.proto but not the Python generated from it
+# (its setup.py runs protoc at install). Bumping the submodule updates the proto
+# and robot_client.py while leaving the old generated code in place, so new SDK
+# methods fail at call time: the v1.3.0 bump left both devices without SetLeds
+# until 2026-10-22. Regenerated every run -- it takes a second and is idempotent.
+proto_dir="$EDGE_PATH/vendor/dobot_quad_sdk/high_level/python/dobot_quad/proto"
+if _run _ssh "$EDGE_VENV/bin/python -m grpc_tools.protoc -I$proto_dir --python_out=$proto_dir \
+        --grpc_python_out=$proto_dir $proto_dir/grpc_service.proto \
+    && sed -i 's/^import grpc_service_pb2 as grpc__service__pb2/from . import grpc_service_pb2 as grpc__service__pb2/' \
+        $proto_dir/grpc_service_pb2_grpc.py"; then
+    _say OK "sdk grpc stubs" "regenerated from grpc_service.proto"
+else
+    _say FAIL "sdk grpc stubs" "protoc failed -- is grpcio-tools in $EDGE_VENV?"
+    exit 1
+fi
+
 # --- 6: prove it imports and passes on the device ---------------------------
 # Run on the device, not locally: this is the only check that exercises the
 # device's own interpreter, venv and installed wheels.
