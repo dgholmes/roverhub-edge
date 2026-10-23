@@ -1,3 +1,4 @@
+import asyncio
 import urllib.error
 import urllib.request
 
@@ -6,7 +7,7 @@ import pytest
 from dobot_adapter import DobotAdapter
 from fake_robot_client import FakeRobotClient
 from snapshots import SnapshotError
-from video_relay import Go2rtcFrameSource, VideoStreamOpener, WebRtcSignalProxy
+from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
 
 OFFER = b"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n"
 ANSWER = b"v=0\r\no=go2rtc 1 2 IN IP4 10.0.12.4\r\ns=-\r\n"
@@ -29,21 +30,62 @@ async def test_adapter_opens_robot_streams_by_camera_id():
 
 
 @pytest.mark.asyncio
-async def test_opener_retries_a_camera_until_it_opens():
+async def test_keeper_retries_a_camera_until_it_opens():
     client = FakeRobotClient()
     client.video.fail_next = [RuntimeError("streaming service not up")]
+    keeper = VideoStreamKeeper(await _connected(client))
+
+    await keeper.check_once()   # front fails, back opens
+    await keeper.check_once()   # front retried
+
+    assert set(keeper.opened) == {"front", "back"}
+    assert client.video.opened == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_keeper_reopens_a_stream_the_sdk_gave_up_on():
+    """2026-10-23: both robots were powered off overnight. On boot the SDK's own
+    recovery retried before the robot's streaming service was back, ended in
+    ERROR, and every camera stayed dark because nothing called open() again."""
+    client = FakeRobotClient()
+    keeper = VideoStreamKeeper(await _connected(client))
+    await keeper.check_once()
+    client.video.states[0] = "error"
+
+    await keeper.check_once()
+
+    assert client.video.opened == [0, 1, 0]
+    assert client.video.states[0] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_keeper_leaves_streams_the_sdk_is_still_recovering():
+    client = FakeRobotClient()
+    keeper = VideoStreamKeeper(await _connected(client))
+    await keeper.check_once()
+    client.video.states[0] = "recovering"
+    client.video.states[1] = "ready"
+
+    await keeper.check_once()
+
+    assert client.video.opened == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_keeper_keeps_checking_forever():
+    client = FakeRobotClient()
     sleeps = []
 
     async def sleep(seconds):
         sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
 
-    opener = VideoStreamOpener(await _connected(client), retry_s=7, sleep=sleep)
-    await opener.run_until_open()
+    keeper = VideoStreamKeeper(await _connected(client), check_s=7, sleep=sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await keeper.run_forever()
 
-    assert set(opener.opened) == {"front", "back"}
-    # front failed once, back opened first time; one wait, then front again.
-    assert sleeps == [7]
-    assert client.video.opened == [1, 0]
+    assert sleeps == [7, 7, 7]
 
 
 def test_proxy_forwards_offer_to_go2rtc_stream():

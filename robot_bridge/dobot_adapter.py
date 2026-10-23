@@ -709,6 +709,15 @@ class DobotAdapter:
         self._require_connected()
         return await self._call(self._client.video.open, self.VIDEO_CAMERA_IDS[camera])
 
+    async def video_state(self, camera: str) -> str:
+        """The SDK's view of `camera`'s stream: "stopped", "preparing", "ready",
+        "recovering", "stopping" or "error" (its StreamState values). A local
+        lookup, no network. "error" means the SDK's own recovery gave up -- its
+        documented remedy is to call open() again."""
+        self._require_connected()
+        info = await self._call(self._client.video.get_stream_info, self.VIDEO_CAMERA_IDS[camera])
+        return info.state.value
+
     async def set_leg_lights(self, r: int, g: int, b: int) -> None:
         """Colours all four leg lights over gRPC (SDK v1.3.0 `SetLeds`).
 

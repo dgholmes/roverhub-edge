@@ -177,12 +177,20 @@ class FakeVideoManager:
     def __init__(self):
         self.opened: list[int] = []
         self.fail_next: list[Exception] = []
+        # Per-camera StreamState value; tests set "error" to simulate the SDK
+        # giving up after the robot rebooted.
+        self.states: dict[int, str] = {}
 
     def open(self, camera) -> str:
         if self.fail_next:
             raise self.fail_next.pop(0)
         self.opened.append(int(camera))
+        self.states[int(camera)] = "ready"
         return f"rtsp://192.168.5.2:8554/camera{int(camera) + 1}"
+
+    def get_stream_info(self, camera):
+        state = self.states.get(int(camera), "stopped")
+        return SimpleNamespace(state=SimpleNamespace(value=state))
 
 
 class FakeRobotClient:

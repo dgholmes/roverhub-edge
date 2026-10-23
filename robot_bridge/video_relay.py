@@ -11,8 +11,9 @@ media through Python at all:
 
 Three pieces:
 
-- `VideoStreamOpener` asks the robot (through the SDK) to switch each camera's
-  stream on, retrying until it can. Nothing flows until it has.
+- `VideoStreamKeeper` asks the robot (through the SDK) to switch each camera's
+  stream on, and switches it on again whenever it goes down. Nothing flows
+  until it has.
 - `WebRtcSignalProxy` serves `POST /video/{camera}/webrtc` on the same port the
   MJPEG relay used, forwarding the browser's SDP offer to go2rtc and returning
   its answer. Only the handshake goes through here; the media then flows straight
@@ -51,40 +52,57 @@ SIGNAL_TIMEOUT_S = 10.0
 FRAME_TIMEOUT_S = 8.0
 
 
-class VideoStreamOpener:
-    """Keeps asking the robot to switch each camera's RTSP stream on until it has.
+class VideoStreamKeeper:
+    """Keeps each camera's RTSP stream on for the life of the bridge.
 
-    Retried rather than attempted once: the robot's streaming service can come
-    up after its gRPC server does, and a camera that failed at bridge start would
-    otherwise stay dark until the next restart. Once open, the SDK's supervisor
-    owns recovery, so this stops.
+    The SDK restarts a stream that drops, but only for so long: when the robot
+    itself reboots, its streaming service comes back after the SDK has already
+    retried, and the stream ends in ERROR -- "automatic recovery gave up; call
+    open() to try again". That is exactly what happened on 2026-10-23, when both
+    robots were powered off overnight and every camera stayed dark afterwards
+    because this class used to open each stream once and then stop.
+
+    So it never stops: every `check_s` it asks the SDK for each camera's state
+    (a local lookup, no network) and calls open() again for any camera that is
+    stopped or has given up. States the SDK is still working on -- preparing,
+    recovering -- are left alone.
     """
 
-    def __init__(self, adapter, cameras=CAMERAS, retry_s: float = OPEN_RETRY_S, sleep=asyncio.sleep):
+    RETRY_STATES = ("stopped", "error")
+
+    def __init__(self, adapter, cameras=CAMERAS, check_s: float = OPEN_RETRY_S, sleep=asyncio.sleep):
         self._adapter = adapter
         self._cameras = tuple(cameras)
-        self._retry_s = retry_s
+        self._check_s = check_s
         self._sleep = sleep
         self.opened: dict[str, str] = {}
         self._failures: dict[str, int] = {}
 
-    async def run_until_open(self) -> None:
-        while True:
-            for camera in self._cameras:
-                if camera in self.opened:
-                    continue
+    async def check_once(self) -> None:
+        for camera in self._cameras:
+            if camera in self.opened:
                 try:
-                    self.opened[camera] = await self._adapter.open_video(camera)
-                    logger.info("video: robot %s stream is up at %s", camera, self.opened[camera])
-                except Exception as exc:
-                    count = self._failures[camera] = self._failures.get(camera, 0) + 1
-                    # First failure and then every ~5 minutes: a robot whose
-                    # streaming service never comes up should not fill the journal.
-                    if count == 1 or count % 30 == 0:
-                        logger.warning("video: could not open the robot's %s stream (%d tries): %s", camera, count, exc)
-            if len(self.opened) == len(self._cameras):
-                return
-            await self._sleep(self._retry_s)
+                    state = await self._adapter.video_state(camera)
+                except Exception:
+                    continue  # robot unreachable: nothing to reopen yet
+                if state not in self.RETRY_STATES:
+                    continue
+                logger.warning("video: robot %s stream is %s -- reopening", camera, state)
+            try:
+                self.opened[camera] = await self._adapter.open_video(camera)
+                self._failures[camera] = 0
+                logger.info("video: robot %s stream is up at %s", camera, self.opened[camera])
+            except Exception as exc:
+                count = self._failures[camera] = self._failures.get(camera, 0) + 1
+                # First failure and then every ~5 minutes: a robot that is off
+                # should not fill the journal.
+                if count == 1 or count % 30 == 0:
+                    logger.warning("video: could not open the robot's %s stream (%d tries): %s", camera, count, exc)
+
+    async def run_forever(self) -> None:
+        while True:
+            await self.check_once()
+            await self._sleep(self._check_s)
 
 
 Poster = Callable[[str, bytes, str, float], Tuple[int, bytes]]

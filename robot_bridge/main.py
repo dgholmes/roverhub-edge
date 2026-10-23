@@ -25,7 +25,7 @@ from status_lights import StatusLights
 from stream_manager import StreamManager
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
-from video_relay import Go2rtcFrameSource, VideoStreamOpener, WebRtcSignalProxy
+from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
@@ -137,7 +137,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # None on a gRPC-only host: SNAPSHOT then fails with a reason naming
     # LOW_LEVEL_DDS_ENABLED, rather than appearing to work and producing nothing.
     snapshot_capturer = None
-    video_opener = None
+    video_keeper = None
 
     def make_snapshot_capturer(frame_source):
         return lambda camera: capture_snapshot(
@@ -158,7 +158,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             config.go2rtc_api_url, host=config.video_stream_host, port=config.video_stream_port,
         )
         signal_proxy.start()
-        video_opener = VideoStreamOpener(adapter)
+        video_keeper = VideoStreamKeeper(adapter)
         snapshot_capturer = make_snapshot_capturer(Go2rtcFrameSource(config.go2rtc_api_url))
     elif config.video_source != "dds":
         logger.warning("unknown VIDEO_SOURCE %r -- expected dds or rtsp; video disabled", config.video_source)
@@ -313,7 +313,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # Tops up the held velocity sequence before it decays, and brakes if the
         # operator's DRIVE refreshes stop arriving.
         velocity.run_watchdog(drive_stop),
-        *([video_opener.run_until_open()] if video_opener is not None else []),
+        *([video_keeper.run_forever()] if video_keeper is not None else []),
     )
 
 
