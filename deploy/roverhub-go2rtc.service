@@ -11,6 +11,13 @@ Type=simple
 User=rover
 Group=rover
 Environment=ROBOT_HOST=192.168.5.2
+# network-online is not enough. go2rtc binds WebRTC on every interface address,
+# and on a Pi boot (2026-10-26) the robot-side eth0 still had only a tentative
+# IPv6 link-local address: the bind failed, go2rtc disabled WebRTC and kept
+# running, and every offer 404'd until a manual restart. Wait (max 60s) for an
+# IPv4 address on the robot subnet and no address still in duplicate-address
+# detection. Never fails the unit: starting late beats not starting.
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do ip -4 -o addr | grep -q " 192\\.168\\.5\\." && [ -z "$$(ip -o addr show tentative)" ] && exit 0; sleep 1; done; exit 0'
 ExecStart=/home/rover/roverhub/bin/go2rtc -config /home/rover/roverhub/roverhub-edge/deploy/go2rtc.yaml
 Restart=always
 RestartSec=5
