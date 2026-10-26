@@ -22,8 +22,7 @@ CHECK_INTERVAL_S = 5.0
 
 
 class IdleMonitor:
-    """Lowers the robot and de-energises its motors after a period with no
-    operator commands.
+    """Lowers the robot after a period with no operator commands.
 
     Lives on the bridge rather than in the browser so it still fires when the
     operator closes the tab or the uplink drops -- precisely when an unattended,
@@ -31,9 +30,12 @@ class IdleMonitor:
     behaviour (CLAUDE.md: the edge bridge is the sole authority for safety
     interlocks).
 
-    Uses the vendor's safe two-step chain -- `ready` (缓慢趴下, a slow controlled
-    lie-down) then `passive` (被动模式, motors off) -- so the robot lowers itself
-    rather than dropping from wherever it happens to be standing.
+    Targets `ready` (缓慢趴下, a slow controlled lie-down), so the robot lowers
+    itself rather than dropping from wherever it happens to be standing, and
+    stops there with the motors still energised. It used to go on to `passive`
+    (被动模式, motors off); that is the robot's E-Stop state, and the SDK cannot
+    bring a robot back out of it (safety_manager.PASSIVE_LOCKED_COMMAND_TYPES),
+    so an idle robot was being stranded until someone fetched the remote.
 
     Fires at most once per idle period; `record_command()` re-arms it.
     """
@@ -93,7 +95,6 @@ class IdleMonitor:
         caps = capabilities_for(robot_type)
         try:
             await self._adapter.set_state(caps.safe_stop_state)
-            await self._adapter.set_state(caps.passive_state)
         except Exception:
             logger.exception("idle power-down failed")
             return False

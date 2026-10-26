@@ -51,15 +51,16 @@ async def test_does_nothing_before_the_timeout(make_config):
 
 
 @pytest.mark.asyncio
-async def test_powers_down_via_ready_then_passive(make_config):
-    """The vendor's safe chain: `ready` is a slow controlled lie-down, so the
-    robot lowers itself before the motors cut rather than dropping."""
+async def test_lowers_to_ready_and_never_to_passive(make_config):
+    """`ready` is a slow controlled lie-down with the motors still on. `passive`
+    is the robot's E-Stop state and the SDK cannot leave it (2026-10-26), so an
+    idle power-down that went there stranded the robot."""
     adapter, clock = _FakeAdapter(), _Clock()
     monitor = _monitor(make_config, adapter, clock)
     monitor.record_command()
     clock.advance(301.0)
     assert await monitor.check_once() is True
-    assert adapter.set_state_calls == ["ready", "passive"]
+    assert adapter.set_state_calls == ["ready"]
 
 
 @pytest.mark.asyncio
@@ -69,7 +70,7 @@ async def test_uses_the_same_chain_on_quad(make_config):
     monitor.record_command()
     clock.advance(301.0)
     assert await monitor.check_once() is True
-    assert adapter.set_state_calls == ["ready", "passive"]
+    assert adapter.set_state_calls == ["ready"]
 
 
 @pytest.mark.asyncio
@@ -166,7 +167,7 @@ async def test_a_failed_state_read_skips_the_tick_without_firing(make_config):
 
     adapter.raise_on_read = False
     assert await monitor.check_once() is True
-    assert adapter.set_state_calls == ["ready", "passive"]
+    assert adapter.set_state_calls == ["ready"]
 
 
 @pytest.mark.asyncio
@@ -183,7 +184,7 @@ async def test_recovers_and_fires_again_after_a_later_idle_period(make_config):
     monitor.record_command()
     clock.advance(301.0)
     assert await monitor.check_once() is True
-    assert adapter.set_state_calls == ["ready", "passive"]
+    assert adapter.set_state_calls == ["ready"]
 
 
 # --- ownership release on idle power-down (2026-08-12 audit F5) ---------------

@@ -15,6 +15,24 @@ from shared.schemas.robot_capabilities import capabilities_for
 # browser's gait is how every wheel drive burst came to fail silently.
 GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 
+# `passive` is the robot's own E-Stop state, not a resting posture, on the
+# firmware both robots run. Measured 2026-10-26 on both devices, three times
+# each: once a robot is in `passive`, every state transition the SDK asks for
+# -- `ready`, `stand_down`, `balance_stand`, even `passive` again -- is accepted
+# and then times out on the robot ("'ready' timed out (current state: PASSIVE)"
+# is the robot's own message), and only the handheld remote brings it back.
+# So nothing but ESTOP may send the robot there, and while it is there every
+# command that needs a state transition is refused at once with a reason,
+# instead of each one hanging for the whole command budget. Commands that move
+# nothing (lights, speech, snapshots, obstacle avoidance, speed ratio) still
+# work in `passive` and stay allowed; RESET_ESTOP and RELEASE_CONTROL handle
+# `passive` themselves in command_sender.
+PASSIVE_LOCKED_COMMAND_TYPES = {
+    "TAKE_CONTROL", "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
+    "LINE_WALK", "ROTATE", "CIRCLE",
+    "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
+}
+
 
 @dataclass
 class SafetyCheckResult:
@@ -82,6 +100,7 @@ class SafetyManager:
         state: Optional[str] = None,
         gait: Optional[str] = None,
         initiated_by: Optional[str] = None,
+        sdk_state: Optional[str] = None,
     ) -> SafetyCheckResult:
         # Always allowed, whatever the robot's state: an E-Stop must never be
         # refused, and neither must silencing the robot. STOP_SPEAK moves nothing
@@ -103,6 +122,13 @@ class SafetyManager:
         if self._control_owner is not None and command_type != "RELEASE_CONTROL":
             if initiated_by != self._control_owner:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_NOT_CONTROL_OWNER")
+
+        # See PASSIVE_LOCKED_COMMAND_TYPES. ESTOP was approved above: it is the
+        # one command that may put the robot into `passive`.
+        if state == "passive":
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_PASSIVE_IS_ESTOP")
+        if sdk_state == "passive" and command_type in PASSIVE_LOCKED_COMMAND_TYPES:
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_ROBOT_IN_PASSIVE")
 
         if command_type in ("TAKE_CONTROL", "RELEASE_CONTROL"):
             return SafetyCheckResult(approved=True)

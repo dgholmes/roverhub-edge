@@ -24,6 +24,14 @@ ESTOP_TARGET_STATE = "emergency"
 # at a low speed_ratio takes a while. Overridden from BridgeConfig.cmd_timeout_s.
 DEFAULT_CMD_TIMEOUT_S = 30.0
 
+# What the operator is told when a command cannot proceed because the robot is
+# in `passive` -- its E-Stop state, which the SDK cannot leave
+# (safety_manager.PASSIVE_LOCKED_COMMAND_TYPES).
+PASSIVE_NEEDS_REMOTE = (
+    "the robot is in passive (its E-Stop state) and cannot be re-energised over the SDK "
+    "-- restore it from the handheld remote, then stand it up"
+)
+
 # Index of the duration element in each command type's step tuples.
 # VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
 # are (motion_id, value, duration, mode) -- see the SDK's velocity_sequence()
@@ -130,6 +138,7 @@ class CommandSender:
             state=command_params.get("state"),
             gait=command_params.get("gait"),
             initiated_by=command.initiated_by,
+            sdk_state=sdk_state,
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -249,6 +258,14 @@ class CommandSender:
             # other command is refused under the latch and the UI greys out E-Stop
             # once in E_STOP, so nothing could ever reach `passive` -- the robot
             # was locked out until the bridge was restarted.
+            #
+            # From `passive` the robot cannot be stood up over the SDK at all
+            # (PASSIVE_NEEDS_REMOTE). The latch is the bridge's own, so clearing
+            # it must not wait on a transition the robot will never make: clear
+            # it, then fail the command with what the operator has to do.
+            if sdk_state == "passive":
+                self._safety.clear_estop()
+                raise SdkExecutionError(PASSIVE_NEEDS_REMOTE)
             if sdk_state in PASSIVE_SDK_STATES:
                 await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.clear_estop()
@@ -269,20 +286,11 @@ class CommandSender:
             # to move from. Wheel robots have no equivalent balance stage in
             # their FSM (docs/03-sdk-integration.md SS7.2's wheeled state
             # list has no balance_stand) -- wheel_loco is the direct target.
-            # `ready` is only inserted when coming from `passive`, where the
-            # motors are de-energised and the robot is limp -- going straight to
-            # a balancing state from there means energising and standing in one
-            # step, so the SDK's "smooth transition from any state" is worth the
-            # extra beat. From an already-controlled down state (stand_down /
-            # ready) it would just be a redundant lie-down.
-            #
-            # It is NOT required in general: the vendor's own
-            # e3_auto_state_switch.py offers a flat menu of states and calls
-            # set_target_state() directly from whatever state the robot is in.
-            # The `passive(); ready(); wheel_loco()` sequence in high_level.zh.md
-            # is a full-flow demo exercising every state, not a mandated chain.
-            if sdk_state == "passive":
-                await self._adapter.set_state(caps.safe_stop_state)
+            # The chain never starts from `passive`: safety_manager refuses
+            # TAKE_CONTROL while the robot is in it, because the SDK cannot
+            # bring a robot out of `passive` (PASSIVE_NEEDS_REMOTE). This used
+            # to insert `ready` first for that case; that step hung for the
+            # whole command budget every time it ran (2026-10-26).
             if robot_type == "wheel":
                 # wheel_loco is wheel mode's equivalent of balance_stand, and is
                 # simultaneously its drive state -- there is no separate gait to
@@ -313,7 +321,10 @@ class CommandSender:
             # sequence still in flight would keep driving it through (and past)
             # the transition out.
             await self._stop_all_motion("release of control")
-            await self._adapter.set_state(self._recovery_state(caps, robot_type))
+            # A robot in `passive` cannot be moved over the SDK; the release
+            # itself must still go through so nobody is left holding it.
+            if sdk_state != "passive":
+                await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
         elif command.type == "SET_STATE":
             await self._adapter.set_state(params["state"])

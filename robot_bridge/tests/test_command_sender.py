@@ -8,7 +8,9 @@ from shared.schemas.commands import Command
 
 
 class _StubAdapter:
-    def __init__(self, sdk_state="passive", raise_on_get_state=False):
+    # Down but energised. The stub used to start in `passive`, which since
+    # 2026-10-26 refuses every transition (safety_manager.PASSIVE_LOCKED_COMMAND_TYPES).
+    def __init__(self, sdk_state="stand_down", raise_on_get_state=False):
         self._sdk_state = sdk_state
         self._raise_on_get_state = raise_on_get_state
         self.set_state_calls = []
@@ -159,7 +161,12 @@ async def test_reset_estop_succeeds_from_ready(make_config):
 
 
 @pytest.mark.asyncio
-async def test_reset_estop_succeeds_from_passive(make_config):
+async def test_reset_estop_from_passive_clears_the_latch_but_cannot_stand_the_robot(make_config):
+    """2026-10-26: `passive` is the robot's E-Stop state and no SDK transition
+    leaves it. Standing up from there hung for the whole command budget, and
+    the latch-clear after it was never reached, so one E-Stop locked every
+    later command out until the bridge restarted. Now the latch clears first
+    and the command fails saying what to do."""
     acks = []
     adapter = _StubAdapter(sdk_state="passive")
     safety = SafetyManager(make_config())
@@ -168,8 +175,9 @@ async def test_reset_estop_succeeds_from_passive(make_config):
 
     await sender.handle_command(_command("RESET_ESTOP"))
 
-    assert acks[-1].current_stage == "execution_completed"
-    assert adapter.set_state_calls == ["balance_stand"]
+    assert acks[-1].current_stage == "execution_failed"
+    assert "remote" in acks[-1].failure_reason
+    assert adapter.set_state_calls == []
     assert safety.estop_active is False
 
 
@@ -223,10 +231,10 @@ async def test_take_control_transitions_quad_from_stand_down(make_config):
 
 
 @pytest.mark.asyncio
-async def test_take_control_from_passive_re_energises_via_ready(make_config):
-    """From `passive` the motors are de-energised and the robot is limp, so the
-    SDK's "smooth transition from any state" is worth the extra beat before
-    asking it to balance."""
+async def test_take_control_from_passive_is_refused_at_once(make_config):
+    """The chain used to start with `ready` when the robot was in `passive`.
+    That step hung every time (2026-10-26): the SDK cannot leave `passive`.
+    Refusing up front, with a code, beats a 30 s silence and a leaked thread."""
     acks = []
     adapter = _StubAdapter(sdk_state="passive")
     adapter.robot_type = "wheel"
@@ -235,8 +243,10 @@ async def test_take_control_from_passive_re_energises_via_ready(make_config):
 
     await sender.handle_command(_command("TAKE_CONTROL"))
 
-    assert acks[-1].current_stage == "execution_completed"
-    assert adapter.set_state_calls == ["ready", "wheel_loco"]
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_ROBOT_IN_PASSIVE"
+    assert adapter.set_state_calls == []
+    assert safety.control_owner is None
 
 
 @pytest.mark.asyncio
@@ -256,15 +266,34 @@ async def test_take_control_from_stand_down_goes_straight_to_wheel_loco(make_con
 
 
 @pytest.mark.asyncio
-async def test_take_control_from_passive_on_quad_also_re_energises(make_config):
+async def test_set_state_passive_is_refused(make_config):
+    """Only ESTOP may put the robot into `passive`; a posture button must not."""
     acks = []
-    adapter = _StubAdapter(sdk_state="passive")
+    adapter = _StubAdapter(sdk_state="walk")
     safety = SafetyManager(make_config())
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
 
-    await sender.handle_command(_command("TAKE_CONTROL"))
+    await sender.handle_command(_command("SET_STATE", {"state": "passive"}))
 
-    assert adapter.set_state_calls == ["ready", "balance_stand", "walk"]
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_PASSIVE_IS_ESTOP"
+    assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_release_control_from_passive_releases_without_moving(make_config):
+    """Nobody may be left holding a robot that cannot be moved over the SDK."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="passive")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("RELEASE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.set_state_calls == []
+    assert safety.control_owner is None
 
 
 @pytest.mark.asyncio
@@ -727,7 +756,7 @@ async def test_quad_release_control_still_targets_balance_stand(make_config):
 
 @pytest.mark.asyncio
 async def test_wheel_reset_estop_targets_ready(make_config):
-    adapter, safety, sender = _wheel_sender(make_config, sdk_state="passive")
+    adapter, safety, sender = _wheel_sender(make_config, sdk_state="stand_down")
     safety.trigger_estop()
 
     await sender.handle_command(_command("RESET_ESTOP"))

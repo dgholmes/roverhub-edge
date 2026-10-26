@@ -341,3 +341,38 @@ def test_an_unattributed_command_is_refused_while_control_is_held(make_config):
 
     assert result.approved is False
     assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+# --- `passive` is the robot's E-Stop state (2026-10-26) -----------------------
+
+
+def test_nothing_but_estop_may_send_the_robot_to_passive(make_config):
+    """A SET_STATE to `passive` strands the robot: the SDK cannot leave it."""
+    safety = SafetyManager(make_config())
+    result = safety.check("SET_STATE", sdk_connected=True, battery_percent=80.0, state="passive")
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_PASSIVE_IS_ESTOP"
+
+
+def test_transitions_are_refused_while_the_robot_is_in_passive(make_config):
+    safety = SafetyManager(make_config())
+    for command_type, extra in (
+        ("SET_STATE", {"state": "stand_down"}), ("TAKE_CONTROL", {}), ("LINE_WALK", {}), ("DRIVE", {}),
+    ):
+        result = safety.check(command_type, sdk_connected=True, battery_percent=80.0, sdk_state="passive", **extra)
+        assert result.approved is False, command_type
+        assert result.rejection_code == "REJECTED_ROBOT_IN_PASSIVE", command_type
+
+
+def test_commands_that_move_nothing_still_work_in_passive(make_config):
+    safety = SafetyManager(make_config())
+    for command_type in ("LED_SIGNAL", "SPEAK", "SNAPSHOT", "SET_OBSTACLE_AVOIDANCE", "RELEASE_CONTROL", "RESET_ESTOP"):
+        result = safety.check(command_type, sdk_connected=True, battery_percent=80.0, sdk_state="passive")
+        assert result.approved is True, command_type
+
+
+def test_the_same_transitions_are_allowed_from_any_other_down_state(make_config):
+    safety = SafetyManager(make_config())
+    for sdk_state in ("ready", "stand_down"):
+        result = safety.check("SET_STATE", sdk_connected=True, battery_percent=80.0, state="balance_stand", sdk_state=sdk_state)
+        assert result.approved is True, sdk_state
