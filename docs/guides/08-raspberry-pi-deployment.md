@@ -506,7 +506,7 @@ ROBOT_IP=192.168.5.2:50051
 CLOUD_MQTT_URL=mqtt://<your-broker-host>:1883
 BRIDGE_ID=bridge-pi-01
 SITE_ID=site-dev
-ROBOT_ID=robot-dev-01
+ROBOT_ID=rover-pi
 
 # gRPC carries no battery field, so with DDS off battery reads 0.0 and every
 # command would be rejected REJECTED_LOW_BATTERY. Remove this once DDS is on
@@ -547,7 +547,7 @@ INFO:robot_bridge.main:robot_bridge started: robot_type=quad bridge_id=bridge-pi
 
 Watch the MQTT traffic from another terminal:
 ```bash
-mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/#' -v
+mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/rover-pi/#' -v
 ```
 Expect `heartbeat`, `telemetry`, `state`. In the heartbeat, `sdk_connected: true` is the gRPC health signal (there is no `grpc_connected` field); `dds_connected: false` is correct at this stage.
 
@@ -619,7 +619,7 @@ Expect: `low-level DDS features started: video on http://0.0.0.0:8090/video/{fro
 
 ```bash
 curl -sI http://<pi-ip>:8090/video/front      # expect 200, multipart/x-mixed-replace
-mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/lower_state' -v
+mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/rover-pi/lower_state' -v
 ```
 
 `dds_connected` in the heartbeat flips to `true` once the first real `rt/lower/state` message arrives. With real battery data now flowing, drop the `SAFETY_MIN_BATTERY_PCT=0` override so the safety check does its job.

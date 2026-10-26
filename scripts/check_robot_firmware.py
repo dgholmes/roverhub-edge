@@ -53,8 +53,8 @@ BASELINE_PATH = Path(__file__).resolve().parent / "robot-fingerprints.json"
 # SEPARATE L2 segments and both answer as 192.168.5.2, so the only way to tell
 # them apart is which device you asked -- there is no robot-side identifier.
 DEVICES = {
-    "robot-dev-01": os.environ.get("EDGE_HOST_01", "10.0.12.116"),
-    "robot-dev-02": os.environ.get("EDGE_HOST_02", "10.0.12.4"),
+    "rover-jetson": os.environ.get("EDGE_HOST_01", "10.0.12.116"),
+    "rover-pi": os.environ.get("EDGE_HOST_02", "10.0.12.4"),
 }
 EDGE_USER = os.environ.get("EDGE_USER", "rover")
 BROKER_HOST = os.environ.get("BROKER_HOST", "10.0.10.117")

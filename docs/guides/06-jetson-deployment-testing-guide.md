@@ -337,7 +337,7 @@ ROBOT_IP=192.168.5.2:50051   # wired -- the SDK's own default, confirmed working
 CLOUD_MQTT_URL=mqtt://<your-mosquitto-broker-host>:1883
 BRIDGE_ID=bridge-jetson-01
 SITE_ID=site-dev
-ROBOT_ID=robot-dev-01
+ROBOT_ID=rover-jetson
 # NOTE: DDS_INTERFACE is intentionally omitted -- it is dead config, read into
 # BridgeConfig but never passed to anything. DDS interface selection comes only
 # from CYCLONEDDS_URI (see §9).
@@ -370,7 +370,7 @@ python main.py
 - Heartbeats and telemetry flowing — subscribe from another terminal (or
   your dev laptop, same WiFi) with `mosquitto_sub`:
   ```bash
-  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/#' -v
+  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/rover-jetson/#' -v
   ```
   You should see `heartbeat`, `telemetry`, and `state` messages appear.
 - Sanity-check a real gRPC command reaches the robot: publish a simple
@@ -632,7 +632,7 @@ python main.py
   it should render as live video, no `<video>`/WebRTC plumbing needed.
 - `lower_state` telemetry flowing:
   ```bash
-  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/robot-dev-01/lower_state' -v
+  mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/rover-jetson/lower_state' -v
   ```
 - `dds_connected` in the heartbeat payload flips to `true` once the first
   real `rt/lower/state` message arrives.

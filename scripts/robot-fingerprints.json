@@ -4,7 +4,7 @@
   "matching_wheel": "0.25.11",
   "sdk_tag": "v1.3.0",
   "robots": {
-    "robot-dev-01": {
+    "rover-jetson": {
       "edge_host": "10.0.12.116",
       "bridge_id": "bridge-jetson-01",
       "robot_type": "quad",
@@ -49,7 +49,7 @@
       ],
       "lower_state_type_hash": "b480f9c8ca5aa5305e7bbfff3693"
     },
-    "robot-dev-02": {
+    "rover-pi": {
       "edge_host": "10.0.12.4",
       "bridge_id": "bridge-pi-01",
       "robot_type": "quad",
