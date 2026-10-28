@@ -167,15 +167,15 @@ async def test_reset_estop_succeeds_from_ready(make_config):
     await sender.handle_command(_command("RESET_ESTOP"))
 
     assert acks[-1].current_stage == "execution_completed"
-    assert adapter.set_state_calls == ["balance_stand"]
+    assert adapter.set_state_calls == []  # released, and left lying down
     assert safety.estop_active is False
 
 
 @pytest.mark.asyncio
-async def test_reset_estop_from_passive_follows_the_sdk_chain(make_config):
+async def test_reset_estop_from_passive_reasserts_passive_then_stops_at_ready(make_config):
     """Re-assert `passive` first: that is what clears the robot's own E-Stop
-    lock (2026-10-28, 3/3 on rover-pi). Then `passive -> ready -> balance_stand`,
-    the SDK's own recovery."""
+    lock (2026-10-28, 3/3 on rover-pi). Then `ready`, and no further: Release
+    never stands the robot up (operator's call, 2026-10-28)."""
     acks = []
     adapter = _StubAdapter(sdk_state="passive")
     safety = SafetyManager(make_config())
@@ -185,9 +185,7 @@ async def test_reset_estop_from_passive_follows_the_sdk_chain(make_config):
     await sender.handle_command(_command("RESET_ESTOP"))
 
     assert acks[-1].current_stage == "execution_completed"
-    assert adapter.call_log == [
-        ("try_set_state", "passive"), ("try_set_state", "ready"), ("set_state", "balance_stand"),
-    ]
+    assert adapter.call_log == [("try_set_state", "passive"), ("try_set_state", "ready")]
     assert safety.estop_active is False
 
 
@@ -796,13 +794,13 @@ async def test_quad_release_control_still_targets_balance_stand(make_config):
 
 
 @pytest.mark.asyncio
-async def test_wheel_reset_estop_targets_ready(make_config):
+async def test_wheel_reset_estop_from_stand_down_does_not_move(make_config):
     adapter, safety, sender = _wheel_sender(make_config, sdk_state="stand_down")
     safety.trigger_estop()
 
     await sender.handle_command(_command("RESET_ESTOP"))
 
-    assert adapter.set_state_calls == ["ready"]
+    assert adapter.set_state_calls == []
     assert safety.estop_active is False
 
 

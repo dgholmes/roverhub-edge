@@ -251,53 +251,41 @@ class CommandSender:
             await self._stop_all_motion("E-Stop")
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
-            # Release is always available: it clears the bridge's latch whatever
-            # the robot is doing. It only MOVES the robot when the robot is down
-            # (passive / ready / stand_down), standing it back up as before; from
+            # Release clears the bridge's latch and, from `passive`, brings the
+            # motors back to `ready` (lying down, energised). It never stands
+            # the robot up: releasing an E-Stop and making the robot move are
+            # separate decisions, and Stand / Take control do the second from
+            # `ready` in one press (operator's call, 2026-10-28). Until then it
+            # stood a quad up to `balance_stand`, as it had since July. From
             # any other state the robot is left exactly where it is.
             #
-            # This used to refuse unless sdk_state was exactly `passive`, on the
-            # assumption that an E-Stop always lands the robot there. It does not
-            # when the E-Stop is pressed while the robot is unreachable: the latch
-            # sets, the `emergency` transition never arrives, and the robot comes
-            # back in whatever state it boots into (`ready`, 2026-10-22). Every
-            # other command is refused under the latch and the UI greys out E-Stop
-            # once in E_STOP, so nothing could ever reach `passive` -- the robot
-            # was locked out until the bridge was restarted.
+            # Release is available from every state. It used to refuse unless
+            # sdk_state was exactly `passive`, but an E-Stop pressed while the
+            # robot was unreachable never lands there (it came back in `ready`
+            # on 2026-10-22), and with every other command refused under the
+            # latch the robot was locked out until the bridge restarted.
             #
-            # From `passive`: acknowledge, then the SDK's own recovery chain.
-            #
-            # The robot latches its own E-Stop. Entering `passive` from another
-            # state locks it: `ready` is accepted and never reached (the
-            # 2026-10-26 "passive is one-way" finding, and Release at 17:28:53
-            # on 2026-10-28, which waited 10 s for nothing). Sending `passive`
+            # From `passive`: acknowledge first, then `ready`. The robot
+            # latches its own E-Stop. Entering `passive` from another state
+            # locks it: `ready` is accepted and never reached (the 2026-10-26
+            # "passive is one-way" finding, and Release at 17:28:53 on
+            # 2026-10-28, which waited 10 s for nothing). Sending `passive`
             # AGAIN while already in it clears that lock -- found 2026-10-28 on
-            # rover-pi, three times out of three: E-Stop, Release refused or
-            # ignored, E-Stop a second time, Release stood the robot up in about
-            # 6 s. Not elapsed time: the robot was still locked 17 s after the
-            # first E-Stop and free 6 s after the second. Re-asserting `passive`
-            # on a robot already de-energised moves nothing, so Release does it
-            # itself. Then `ready`, then the stand state (`passive -> ready ->
-            # balance_stand`, the SDK's chain in v1.2.0 and v1.3.0 alike).
+            # rover-pi, three times out of three, and not elapsed time: still
+            # locked 17 s after the first E-Stop, free 6 s after the second.
+            # Re-asserting `passive` on a de-energised robot moves nothing.
             #
             # Each step is bounded, so a robot that will not wake fails within
             # seconds with what the operator has to do. The latch is the
             # bridge's own and is cleared first, so it never waits on the robot.
+            self._safety.clear_estop()
             if sdk_state == "passive":
-                self._safety.clear_estop()
                 for step in (caps.passive_state, caps.safe_stop_state):
                     if not await self._adapter.try_set_state(step, PASSIVE_WAKE_TIMEOUT_S):
                         raise SdkExecutionError(
                             f"no response to `{step}` within "
                             f"{PASSIVE_WAKE_TIMEOUT_S:g}s -- {PASSIVE_NEEDS_REMOTE}"
                         )
-                recovery = self._recovery_state(caps, robot_type)
-                if recovery != caps.safe_stop_state:
-                    await self._adapter.set_state(recovery)
-            else:
-                if sdk_state in PASSIVE_SDK_STATES:
-                    await self._adapter.set_state(self._recovery_state(caps, robot_type))
-                self._safety.clear_estop()
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))
             await self._adapter.enable_obstacle_avoidance(enabled)
