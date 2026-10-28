@@ -173,8 +173,9 @@ async def test_reset_estop_succeeds_from_ready(make_config):
 
 @pytest.mark.asyncio
 async def test_reset_estop_from_passive_follows_the_sdk_chain(make_config):
-    """`passive -> ready -> balance_stand`, the SDK's own recovery (v1.2.0 and
-    v1.3.0: "stand_up removed; replaced by emergency + ready")."""
+    """Re-assert `passive` first: that is what clears the robot's own E-Stop
+    lock (2026-10-28, 3/3 on rover-pi). Then `passive -> ready -> balance_stand`,
+    the SDK's own recovery."""
     acks = []
     adapter = _StubAdapter(sdk_state="passive")
     safety = SafetyManager(make_config())
@@ -184,7 +185,9 @@ async def test_reset_estop_from_passive_follows_the_sdk_chain(make_config):
     await sender.handle_command(_command("RESET_ESTOP"))
 
     assert acks[-1].current_stage == "execution_completed"
-    assert adapter.call_log == [("try_set_state", "ready"), ("set_state", "balance_stand")]
+    assert adapter.call_log == [
+        ("try_set_state", "passive"), ("try_set_state", "ready"), ("set_state", "balance_stand"),
+    ]
     assert safety.estop_active is False
 
 
@@ -215,7 +218,7 @@ async def test_wheel_reset_estop_from_passive_stops_at_ready(make_config):
 
     await sender.handle_command(_command("RESET_ESTOP"))
 
-    assert adapter.call_log == [("try_set_state", "ready")]
+    assert adapter.call_log == [("try_set_state", "passive"), ("try_set_state", "ready")]
     assert safety.estop_active is False
 
 

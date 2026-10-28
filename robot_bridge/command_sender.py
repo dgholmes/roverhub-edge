@@ -32,9 +32,10 @@ PASSIVE_NEEDS_REMOTE = (
     "-- restore it from the handheld remote, then stand it up"
 )
 
-# How long Release E-Stop waits for `passive -> ready` before giving up. From
-# `passive` the robot is already lying down, so a working `ready` is quick; on
-# the current firmware it never arrives at all (see try_set_state).
+# How long Release E-Stop waits for each step out of `passive` before giving
+# up. The robot is already lying down, so every working step is quick (~2 s
+# measured 2026-10-28); a step it is not going to make never arrives at all
+# (see try_set_state).
 PASSIVE_WAKE_TIMEOUT_S = 10.0
 
 # Index of the duration element in each command type's step tuples.
@@ -264,23 +265,32 @@ class CommandSender:
             # once in E_STOP, so nothing could ever reach `passive` -- the robot
             # was locked out until the bridge was restarted.
             #
-            # From `passive`, follow the SDK's own recovery chain -- `ready`
-            # first, then the stand state (`passive -> ready -> balance_stand`,
-            # unchanged from v1.2.0 to v1.3.0). On the firmware our robots run
-            # since 2026-10-16, `ready` is accepted and never reached, so it is
-            # bounded: no answer within PASSIVE_WAKE_TIMEOUT_S fails the command
-            # with what the operator has to do. The latch is the bridge's own and
-            # is cleared first, so it never waits on the robot. When the firmware
-            # honours the chain again, Release works with no change here.
+            # From `passive`: acknowledge, then the SDK's own recovery chain.
+            #
+            # The robot latches its own E-Stop. Entering `passive` from another
+            # state locks it: `ready` is accepted and never reached (the
+            # 2026-10-26 "passive is one-way" finding, and Release at 17:28:53
+            # on 2026-10-28, which waited 10 s for nothing). Sending `passive`
+            # AGAIN while already in it clears that lock -- found 2026-10-28 on
+            # rover-pi, three times out of three: E-Stop, Release refused or
+            # ignored, E-Stop a second time, Release stood the robot up in about
+            # 6 s. Not elapsed time: the robot was still locked 17 s after the
+            # first E-Stop and free 6 s after the second. Re-asserting `passive`
+            # on a robot already de-energised moves nothing, so Release does it
+            # itself. Then `ready`, then the stand state (`passive -> ready ->
+            # balance_stand`, the SDK's chain in v1.2.0 and v1.3.0 alike).
+            #
+            # Each step is bounded, so a robot that will not wake fails within
+            # seconds with what the operator has to do. The latch is the
+            # bridge's own and is cleared first, so it never waits on the robot.
             if sdk_state == "passive":
                 self._safety.clear_estop()
-                if not await self._adapter.try_set_state(
-                    caps.safe_stop_state, PASSIVE_WAKE_TIMEOUT_S,
-                ):
-                    raise SdkExecutionError(
-                        f"no response to `{caps.safe_stop_state}` within "
-                        f"{PASSIVE_WAKE_TIMEOUT_S:g}s -- {PASSIVE_NEEDS_REMOTE}"
-                    )
+                for step in (caps.passive_state, caps.safe_stop_state):
+                    if not await self._adapter.try_set_state(step, PASSIVE_WAKE_TIMEOUT_S):
+                        raise SdkExecutionError(
+                            f"no response to `{step}` within "
+                            f"{PASSIVE_WAKE_TIMEOUT_S:g}s -- {PASSIVE_NEEDS_REMOTE}"
+                        )
                 recovery = self._recovery_state(caps, robot_type)
                 if recovery != caps.safe_stop_state:
                     await self._adapter.set_state(recovery)
