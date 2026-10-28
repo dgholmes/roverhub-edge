@@ -205,6 +205,9 @@ class FakeRobotClient:
         self.robot_type = robot_type
         self.battery_percent = battery_percent
         self._state = "stand_down"
+        # True: like the firmware on our robots since 2026-10-16, which accepts
+        # every transition out of `passive` and never makes it.
+        self.passive_is_one_way = False
         self._speed_ratio = 50
         self._obstacle_avoidance = True
         self._pos: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -324,6 +327,20 @@ class FakeRobotClient:
         norm = STATE_ALIASES.get(target_state, target_state)
         if norm not in self._states():
             raise ValueError(f"state {norm!r} is not valid for {self.robot_type}")
+        if self.passive_is_one_way and self._state == "passive":
+            # Current firmware (2026-10-26): accepted, never reached. Opens a
+            # real stream so a test can hold it and see it cancelled.
+            request = SimpleNamespace(sequence=SimpleNamespace(motions=[norm]))
+            call = self.stub.ExecuteSequence(request)
+            try:
+                for _ in call:
+                    pass
+            except FakeRpcCancelled:
+                return None
+            return FakeExecResponse(
+                success=False, current_state="passive",
+                message=f"'{norm}' timed out (current state: PASSIVE)",
+            )
         result = self._exec_result()
         if result is not None and not result.success:
             # A refused state switch leaves the robot where it was.

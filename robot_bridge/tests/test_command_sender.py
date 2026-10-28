@@ -51,6 +51,17 @@ class _StubAdapter:
     async def set_state(self, target):
         self.call_log.append(("set_state", target))
         self.set_state_calls.append(target)
+
+    # True: the robot answers a bounded transition. False: it never does, as
+    # `passive -> ready` on the firmware our robots run since 2026-10-16.
+    try_set_state_answers = True
+
+    async def try_set_state(self, target, timeout_s):
+        self.call_log.append(("try_set_state", target))
+        if not self.try_set_state_answers:
+            return False
+        self.set_state_calls.append(target)
+        return True
         self._sdk_state = target
 
     async def enable_obstacle_avoidance(self, enabled):
@@ -161,14 +172,30 @@ async def test_reset_estop_succeeds_from_ready(make_config):
 
 
 @pytest.mark.asyncio
-async def test_reset_estop_from_passive_clears_the_latch_but_cannot_stand_the_robot(make_config):
-    """2026-10-26: `passive` is the robot's E-Stop state and no SDK transition
-    leaves it. Standing up from there hung for the whole command budget, and
-    the latch-clear after it was never reached, so one E-Stop locked every
-    later command out until the bridge restarted. Now the latch clears first
-    and the command fails saying what to do."""
+async def test_reset_estop_from_passive_follows_the_sdk_chain(make_config):
+    """`passive -> ready -> balance_stand`, the SDK's own recovery (v1.2.0 and
+    v1.3.0: "stand_up removed; replaced by emergency + ready")."""
     acks = []
     adapter = _StubAdapter(sdk_state="passive")
+    safety = SafetyManager(make_config())
+    safety.trigger_estop()
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("RESET_ESTOP"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.call_log == [("try_set_state", "ready"), ("set_state", "balance_stand")]
+    assert safety.estop_active is False
+
+
+@pytest.mark.asyncio
+async def test_reset_estop_from_passive_fails_fast_when_the_robot_never_wakes(make_config):
+    """2026-10-26: on current firmware `ready` from `passive` is accepted and
+    never reached. Release must clear the latch anyway, give up quickly, and
+    say what to do -- never stand the robot up blind or hang."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="passive")
+    adapter.try_set_state_answers = False
     safety = SafetyManager(make_config())
     safety.trigger_estop()
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
@@ -178,6 +205,17 @@ async def test_reset_estop_from_passive_clears_the_latch_but_cannot_stand_the_ro
     assert acks[-1].current_stage == "execution_failed"
     assert "remote" in acks[-1].failure_reason
     assert adapter.set_state_calls == []
+    assert safety.estop_active is False
+
+
+@pytest.mark.asyncio
+async def test_wheel_reset_estop_from_passive_stops_at_ready(make_config):
+    adapter, safety, sender = _wheel_sender(make_config, sdk_state="passive")
+    safety.trigger_estop()
+
+    await sender.handle_command(_command("RESET_ESTOP"))
+
+    assert adapter.call_log == [("try_set_state", "ready")]
     assert safety.estop_active is False
 
 

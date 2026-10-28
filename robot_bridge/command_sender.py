@@ -25,12 +25,17 @@ ESTOP_TARGET_STATE = "emergency"
 DEFAULT_CMD_TIMEOUT_S = 30.0
 
 # What the operator is told when a command cannot proceed because the robot is
-# in `passive` -- its E-Stop state, which the SDK cannot leave
-# (safety_manager.PASSIVE_LOCKED_COMMAND_TYPES).
+# in `passive` -- its E-Stop state, which the SDK cannot leave on current
+# firmware (safety_manager.PASSIVE_LOCKED_COMMAND_TYPES).
 PASSIVE_NEEDS_REMOTE = (
     "the robot is in passive (its E-Stop state) and cannot be re-energised over the SDK "
     "-- restore it from the handheld remote, then stand it up"
 )
+
+# How long Release E-Stop waits for `passive -> ready` before giving up. From
+# `passive` the robot is already lying down, so a working `ready` is quick; on
+# the current firmware it never arrives at all (see try_set_state).
+PASSIVE_WAKE_TIMEOUT_S = 10.0
 
 # Index of the duration element in each command type's step tuples.
 # VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
@@ -259,16 +264,30 @@ class CommandSender:
             # once in E_STOP, so nothing could ever reach `passive` -- the robot
             # was locked out until the bridge was restarted.
             #
-            # From `passive` the robot cannot be stood up over the SDK at all
-            # (PASSIVE_NEEDS_REMOTE). The latch is the bridge's own, so clearing
-            # it must not wait on a transition the robot will never make: clear
-            # it, then fail the command with what the operator has to do.
+            # From `passive`, follow the SDK's own recovery chain -- `ready`
+            # first, then the stand state (`passive -> ready -> balance_stand`,
+            # unchanged from v1.2.0 to v1.3.0). On the firmware our robots run
+            # since 2026-10-16, `ready` is accepted and never reached, so it is
+            # bounded: no answer within PASSIVE_WAKE_TIMEOUT_S fails the command
+            # with what the operator has to do. The latch is the bridge's own and
+            # is cleared first, so it never waits on the robot. When the firmware
+            # honours the chain again, Release works with no change here.
             if sdk_state == "passive":
                 self._safety.clear_estop()
-                raise SdkExecutionError(PASSIVE_NEEDS_REMOTE)
-            if sdk_state in PASSIVE_SDK_STATES:
-                await self._adapter.set_state(self._recovery_state(caps, robot_type))
-            self._safety.clear_estop()
+                if not await self._adapter.try_set_state(
+                    caps.safe_stop_state, PASSIVE_WAKE_TIMEOUT_S,
+                ):
+                    raise SdkExecutionError(
+                        f"no response to `{caps.safe_stop_state}` within "
+                        f"{PASSIVE_WAKE_TIMEOUT_S:g}s -- {PASSIVE_NEEDS_REMOTE}"
+                    )
+                recovery = self._recovery_state(caps, robot_type)
+                if recovery != caps.safe_stop_state:
+                    await self._adapter.set_state(recovery)
+            else:
+                if sdk_state in PASSIVE_SDK_STATES:
+                    await self._adapter.set_state(self._recovery_state(caps, robot_type))
+                self._safety.clear_estop()
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))
             await self._adapter.enable_obstacle_avoidance(enabled)

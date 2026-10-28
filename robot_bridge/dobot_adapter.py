@@ -542,6 +542,50 @@ class DobotAdapter:
         if self._state_settle_s > 0:
             await self._sleep(self._state_settle_s)
 
+    async def try_set_state(self, target: str, timeout_s: float) -> bool:
+        """`set_state` that gives up after `timeout_s`, cancelling its stream.
+
+        For a transition the robot may never make. Leaving `passive` is the case
+        in point: the SDK's own recovery chain is `passive -> ready ->
+        balance_stand` (v1.2.0 and v1.3.0 alike -- its tests say stand_up was
+        "replaced by emergency + ready"), but on the firmware our robots run
+        since 2026-10-16 the robot accepts `ready` from `passive` and never
+        reaches it. A plain `set_state` then holds its worker thread until the
+        robot gives up, and a stream left open like that could still complete
+        later -- after someone has stood the robot up with the remote.
+
+        So the call runs as a tracked motion (an E-Stop cancels it too), and on
+        timeout its ExecuteSequence stream is cancelled rather than abandoned.
+        Returns False on timeout; raises SdkExecutionError if the robot refuses.
+        """
+        self._require_connected()
+        description = f"set_state({target})"
+        task = asyncio.ensure_future(self._run_motion(
+            description, self._client.set_target_state, target, show_progress=False,
+        ))
+        done, _ = await asyncio.wait({task}, timeout=timeout_s)
+        if not done:
+            with self._motion_lock:
+                handles = [h for h in self._active_motions if h.description == description]
+                calls = [c for h in handles for c in h.calls]
+                for h in handles:
+                    h.cancelled = True
+                    h.cancel_reason = f"no response within {timeout_s:g}s"
+            for call in calls:
+                try:
+                    await asyncio.to_thread(call.cancel)
+                except Exception:
+                    pass
+            try:
+                await task
+            except Exception:
+                pass
+            return False
+        task.result()
+        if self._state_settle_s > 0:
+            await self._sleep(self._state_settle_s)
+        return True
+
     async def enable_obstacle_avoidance(self, enabled: bool) -> None:
         self._require_connected()
         await self._call_checked(

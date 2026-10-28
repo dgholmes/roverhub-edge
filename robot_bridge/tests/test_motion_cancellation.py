@@ -410,3 +410,39 @@ def test_execute_opens_its_stream_via_self_stub_and_nowhere_else():
             "DobotAdapter's _MotionTrackingStub does not intercept"
         )
     assert "ExecuteSequence" in ast.unparse(_sdk_methods()["execute"])
+
+
+# --- leaving `passive` is bounded (Release E-Stop, 2026-10-28) ----------------
+
+
+@pytest.mark.asyncio
+async def test_try_set_state_cancels_a_transition_the_robot_never_makes():
+    """Current firmware accepts `ready` from `passive` and never reaches it. The
+    stream must be cancelled, not abandoned: left open, it could complete after
+    the robot has been stood up with the remote and lie it back down."""
+    client = FakeRobotClient()
+    client._state = "passive"
+    client.passive_is_one_way = True
+    client.stub.hold_motions()
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    await adapter.connect()
+
+    reached = await adapter.try_set_state("ready", timeout_s=0.2)
+
+    assert reached is False
+    assert len(client.stub.calls) == 1
+    assert client.stub.calls[0].cancelled is True
+    assert adapter.motions_in_flight == 0
+    assert client.get_current_state_name() == "passive"
+
+
+@pytest.mark.asyncio
+async def test_try_set_state_succeeds_when_the_robot_answers():
+    client = FakeRobotClient()
+    client._state = "passive"
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    await adapter.connect()
+
+    assert await adapter.try_set_state("ready", timeout_s=2.0) is True
+    assert client.get_current_state_name() == "ready"
+    assert adapter.motions_in_flight == 0
