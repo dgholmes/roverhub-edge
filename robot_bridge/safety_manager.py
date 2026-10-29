@@ -107,7 +107,7 @@ class SafetyManager:
         # and consumes no meaningful power, so gating it behind the battery
         # threshold or the E-Stop latch would mean an operator cannot stop a
         # blaring announcement precisely when things have gone wrong.
-        if command_type in ("ESTOP", "STOP_SPEAK"):
+        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME"):
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":
@@ -142,7 +142,11 @@ class SafetyManager:
         # (PostureButtons / QuickActionsMenu); the edge's job is to refuse a
         # state the connected hardware doesn't have rather than relay it for
         # the SDK to fail on with a less useful error.
-        if state is not None and state not in caps.valid_states:
+        # Atomic actions (groove, twirl_jump, ...) also arrive as SET_STATE
+        # targets; the adapter routes them. getattr: a device whose shared/ is
+        # older than the bridge should refuse them, not crash on every SET_STATE.
+        atomic_actions = getattr(caps, "atomic_actions", frozenset())
+        if state is not None and state not in caps.valid_states and state not in atomic_actions:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_STATE_UNSUPPORTED")
 
         resolved_gait = None

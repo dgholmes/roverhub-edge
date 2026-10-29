@@ -176,6 +176,7 @@ class FakeVideoManager:
 
     def __init__(self):
         self.opened: list[int] = []
+        self.closed: list[int] = []
         self.fail_next: list[Exception] = []
         # Per-camera StreamState value; tests set "error" to simulate the SDK
         # giving up after the robot rebooted.
@@ -187,6 +188,13 @@ class FakeVideoManager:
         self.opened.append(int(camera))
         self.states[int(camera)] = "ready"
         return f"rtsp://192.168.5.2:8554/camera{int(camera) + 1}"
+
+    def close(self, camera) -> None:
+        self.closed.append(int(camera))
+
+    def holds(self, camera: int) -> int:
+        """The SDK's reference count for `camera`: opens minus closes."""
+        return self.opened.count(camera) - self.closed.count(camera)
 
     def get_stream_info(self, camera):
         state = self.states.get(int(camera), "stopped")
@@ -346,6 +354,15 @@ class FakeRobotClient:
             # A refused state switch leaves the robot where it was.
             return result
         self._state = norm
+        return result
+
+    def execute(self, *motions, loop=False, show_progress=True):
+        """The SDK's generic one-shot sequence. The adapter uses it only for
+        v1.3.0's atomic actions, which the robot runs and then returns to walk."""
+        self.executed = getattr(self, "executed", []) + list(motions)
+        result = self._exec_result()
+        if result is None or result.success:
+            self._state = "walk"
         return result
 
     def get_obstacle_avoidance(self) -> bool:

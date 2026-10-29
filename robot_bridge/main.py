@@ -167,8 +167,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         if config.video_source == "dds":
             stream_manager = StreamManager(host=config.video_stream_host, port=config.video_stream_port)
             stream_manager.start()
+            camera_set = config.dds_cameras
+            if camera_set not in ("primary", "depth"):
+                logger.warning("unknown DDS_CAMERAS %r -- expected primary or depth; using depth", camera_set)
+                camera_set = "depth"
             for camera in ("front", "back"):
-                await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera))
+                await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera), camera_set)
             # SNAPSHOT reads the same latest-frame buffers the MJPEG relay serves
             # from, so enabling video is all a capture needs -- see snapshots.py.
             snapshot_capturer = make_snapshot_capturer(stream_manager)

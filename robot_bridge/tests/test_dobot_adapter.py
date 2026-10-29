@@ -6,7 +6,9 @@ import pytest
 
 
 
-from dobot_adapter import DobotAdapter
+import asyncio
+
+from dobot_adapter import DobotAdapter, SdkExecutionError
 
 
 
@@ -3393,3 +3395,179 @@ async def test_get_motions_records_reported_motions():
     motions = await adapter.get_motions()
 
     assert adapter.reported_motions == frozenset(motions)
+
+
+@pytest.mark.asyncio
+async def test_set_state_waits_out_a_gesture_like_the_sdk_does():
+    """gongxi runs for ~11.5 s after the robot arrives in it. A 2 s settle acked
+    it ~9.5 s early, and a program's next block landed mid-gesture."""
+    slept = []
+    client = FakeRobotClient(robot_type="quad")
+    adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+    await adapter.connect()
+
+    await adapter.set_state("gongxi")
+    await adapter.set_state("recovery")
+    await adapter.set_state("walk")
+
+    assert slept == [11.5, 4.0, 2.0]
+
+
+def test_gesture_settle_is_disabled_with_the_default():
+    adapter = DobotAdapter(lambda: FakeRobotClient(robot_type="quad"), state_settle_s=0.0)
+
+    assert adapter.state_settle_s("gongxi") == 0.0
+
+
+def test_state_settle_table_matches_vendored_sdk():
+    """SDK-bump tripwire: every state whose named wrapper waits something other
+    than the default must be in STATE_SETTLE_S with the same value."""
+    import re
+    from pathlib import Path
+
+    from dobot_adapter import STATE_SETTLE_S
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "vendor/dobot_quad_sdk/high_level/python/dobot_quad/robot_client.py"
+    ).read_text(encoding="utf-8")
+    constants = {
+        name: float(value)
+        for name, value in re.findall(r"^([A-Z_]+_SECONDS) = ([\d.]+)$", source, re.M)
+    }
+
+    def seconds(token):
+        return constants[token] if token in constants else float(token)
+
+    sdk = {
+        state: seconds(delay)
+        for state, delay in re.findall(
+            r'_set_state_with_delay\(\s*"(\w+)",\s*([\w.]+)', source,
+        )
+        if delay != "duration"
+    }
+    sdk["dance0"] = constants["DEFAULT_DANCE_SECONDS"]
+    # wave is held until sent again, so we deliberately wait only the default
+    # (see STATE_SETTLE_S). Its SDK wrapper still has a timed wait, so check it
+    # is the wrapper we think it is.
+    assert constants["DEFAULT_WAVE_SECONDS"] == 5.0
+    default = constants["DEFAULT_STATE_POST_SLEEP_SECONDS"]
+    expected = {state: s for state, s in sdk.items() if s != default}
+    expected["choreo"] = expected["gongxi"]
+
+    assert default == DobotAdapter.DEFAULT_STATE_SETTLE_S
+    assert STATE_SETTLE_S == expected
+
+def test_atomic_action_settle_table_matches_vendored_sdk():
+    import ast
+    from pathlib import Path
+
+    from dobot_adapter import ATOMIC_ACTION_SETTLE_S
+
+    tree = ast.parse((
+        Path(__file__).resolve().parents[2]
+        / "vendor/dobot_quad_sdk/high_level/python/dobot_quad/robot_client.py"
+    ).read_text(encoding="utf-8"))
+    sdk = next(
+        ast.literal_eval(node.value) for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", None) == "ATOMIC_ACTION_POST_SLEEP_SECONDS" for t in node.targets)
+    )
+    assert ATOMIC_ACTION_SETTLE_S == sdk
+
+
+@pytest.mark.asyncio
+async def test_atomic_action_runs_as_a_sequence_not_a_state():
+    """groove is not an FSM state: set_target_state("groove") raises, which is
+    why every one of these eight menu entries was refused."""
+    slept = []
+    client = FakeRobotClient(robot_type="quad")
+    adapter = DobotAdapter(lambda: client, sleep=lambda s: _noop_sleep(slept, s))
+    await adapter.connect()
+
+    await adapter.set_state("groove")
+
+    assert client.executed == ["groove"]
+    assert slept == [9.0]
+
+
+def _blocking_sleep():
+    """A settle that never finishes by itself, so only an interrupt can end it."""
+    async def sleep(_seconds):
+        await asyncio.Event().wait()
+    return sleep
+
+
+@pytest.mark.asyncio
+async def test_a_new_state_command_ends_the_running_gesture_wait():
+    """Tapping a held gesture again (or Stand) is how an operator stops it; the
+    first command must finish then, not sit 'running' for the full wait."""
+    client = FakeRobotClient(robot_type="quad")
+    adapter = DobotAdapter(lambda: client, sleep=_blocking_sleep())
+    await adapter.connect()
+    first = asyncio.ensure_future(adapter.set_state("dance0"))
+    await asyncio.sleep(0.05)
+    assert not first.done()
+
+    second = asyncio.ensure_future(adapter.set_state("dance0"))
+    await asyncio.wait_for(first, 1.0)   # completes, does not raise
+    second.cancel()
+
+
+@pytest.mark.asyncio
+async def test_estop_fails_a_gesture_that_is_still_running():
+    client = FakeRobotClient(robot_type="quad")
+    adapter = DobotAdapter(lambda: client, sleep=_blocking_sleep())
+    await adapter.connect()
+    gesture = asyncio.ensure_future(adapter.set_state("gongxi"))
+    await asyncio.sleep(0.05)
+
+    await adapter.cancel_motions("E-Stop")
+
+    with pytest.raises(SdkExecutionError):
+        await asyncio.wait_for(gesture, 1.0)
+
+@pytest.mark.asyncio
+async def test_set_speak_volume_changes_a_clip_that_is_already_playing():
+    """The slider used to reach only the next clip: volume was baked into the
+    whole clip before the first chunk went out."""
+    from array import array
+
+    from fake_dds_middleware import FakePyDDSMiddleware
+    from dobot_adapter import VOICE_CHUNK_BYTES
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = None
+
+    async def sleep(_seconds):
+        # Between chunk 1 and chunk 2 the operator drags the slider to 50%.
+        adapter.set_speak_volume(0.5)
+
+    adapter = DobotAdapter(
+        lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware,
+        dds_messages=_FakeDdsMessages, sleep=sleep,
+    )
+    await adapter.connect()
+    loud = array("h", [10000] * (VOICE_CHUNK_BYTES // 2 * 2)).tobytes()
+
+    await adapter.speak_pcm(loud, volume=1.0)
+
+    first, second = (bytes(m.data()) for m in middleware.published["rt/voice/cmd"][:2])
+    assert array("h", first)[0] == 10000
+    assert array("h", second)[0] == 5000
+
+@pytest.mark.asyncio
+async def test_subscribe_rgb_frame_can_read_the_primary_cameras():
+    """camera0/1 are the main cameras; camera2/3 the depth modules' colour
+    output. The primary pair was never readable before DDS_CAMERAS existed."""
+    from fake_dds_middleware import FakePyDDSMiddleware
+
+    middleware = FakePyDDSMiddleware(0)
+    adapter = DobotAdapter(lambda: FakeRobotClient(), dds_middleware_factory=lambda: middleware)
+    await adapter.connect()
+
+    await adapter.subscribe_rgb_frame("front", lambda jpeg, frame_id: None, "primary")
+    await adapter.subscribe_rgb_frame("back", lambda jpeg, frame_id: None, "primary")
+
+    assert "rt/camera/camera0/image_compressed" in middleware.subscriptions
+    assert "rt/camera/camera1/image_compressed" in middleware.subscriptions

@@ -117,6 +117,17 @@ def test_allows_wheel_loco_on_wheel(make_config):
     assert result.approved is True
 
 
+@pytest.mark.parametrize("robot_type,approved", [("quad", True), ("wheel", False)])
+def test_atomic_actions_are_quad_set_state_targets(make_config, robot_type, approved):
+    """The gesture menu sends groove & co. as SET_STATE. Refusing them because
+    they are not FSM states made all eight menu entries fail (2026-10-29)."""
+    result = SafetyManager(make_config()).check(
+        "SET_STATE", sdk_connected=True, battery_percent=80.0,
+        robot_type=robot_type, state="groove",
+    )
+    assert result.approved is approved
+
+
 def test_rejects_wheel_loco_on_quad(make_config):
     safety = SafetyManager(make_config())
     result = safety.check(

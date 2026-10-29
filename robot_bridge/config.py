@@ -77,6 +77,10 @@ class BridgeConfig:
     # (video_relay.py) -- needs go2rtc installed (scripts/install_go2rtc.sh), but
     # not DDS. Either way the browser uses the same video_stream_port.
     video_source: str = "dds"
+    # Which cameras VIDEO_SOURCE=dds reads: "depth" (the depth modules' colour
+    # output, the default) or "primary" (the main cameras -- sharper, ~10x the
+    # CPU). Measured trade-off in dobot_adapter.RGB_TOPIC_SETS.
+    dds_cameras: str = "depth"
     # go2rtc's API. Loopback only: it is unauthenticated and can be told to run
     # commands, so the bridge exposes just the WebRTC handshake on its behalf.
     go2rtc_api_url: str = "http://127.0.0.1:1984"
@@ -119,6 +123,7 @@ class BridgeConfig:
             video_stream_host=os.environ.get("VIDEO_STREAM_HOST", "0.0.0.0"),
             video_stream_port=int(os.environ.get("VIDEO_STREAM_PORT", "8090")),
             video_source=os.environ.get("VIDEO_SOURCE", "dds").strip().lower(),
+            dds_cameras=os.environ.get("DDS_CAMERAS", "depth").strip().lower(),
             go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
         )

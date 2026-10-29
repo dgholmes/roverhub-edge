@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
-from dobot_adapter import DobotAdapter, SdkExecutionError
+from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
 from shared.schemas.robot_capabilities import capabilities_for
@@ -69,11 +69,29 @@ def expected_duration_s(command: Command) -> float:
     get the bare grace margin. That is why the margin's default is generous.
     """
     params = command.params or {}
+    if command.type == "SET_STATE":
+        # A gesture runs during the adapter's post-transition wait, which can
+        # far outlast the grace margin (dance0: 126.5 s).
+        state = params.get("state", "")
+        return ATOMIC_ACTION_SETTLE_S.get(state, STATE_SETTLE_S.get(state, 0.0))
     step_index = _STEP_DURATION_INDEX.get(command.type)
     if step_index is not None:
         return float(sum(step[step_index] for step in params.get("steps", [])))
     duration = params.get("duration")
     return float(duration) if duration is not None else 0.0
+
+
+def _volume_fraction(params: dict) -> float:
+    """SPEAK / SET_SPEAK_VOLUME's `volume`, 0-100 from the UI, as 0.0-1.0.
+    Clamped rather than trusted: this is the edge's own validation boundary, and
+    a value above 100 would clip the audio while a negative one would invert
+    every sample. Missing or unreadable means full volume."""
+    volume_pct = params.get("volume", 100)
+    try:
+        volume_pct = float(volume_pct)
+    except (TypeError, ValueError):
+        volume_pct = 100.0
+    return max(0.0, min(100.0, volume_pct)) / 100.0
 
 
 class CommandSender:
@@ -443,16 +461,12 @@ class CommandSender:
                 raise RuntimeError("no audio clip fetcher configured on this bridge")
             # Blocking HTTP GET -- offloaded for the same reason every SDK call is.
             pcm = await asyncio.to_thread(self._clip_fetcher, clip_id)
-            # volume is 0-100 from the UI. Clamped here rather than trusted: this
-            # is the edge's own validation boundary, and a value above 100 would
-            # clip the audio while a negative one would invert every sample.
-            volume_pct = params.get("volume", 100)
-            try:
-                volume_pct = float(volume_pct)
-            except (TypeError, ValueError):
-                volume_pct = 100.0
-            volume = max(0.0, min(100.0, volume_pct)) / 100.0
-            await self._adapter.speak_pcm(pcm, volume=volume)
+            await self._adapter.speak_pcm(pcm, volume=_volume_fraction(params))
+        elif command.type == "SET_SPEAK_VOLUME":
+            # Ungated like STOP_SPEAK, and for the same reason: it can only make
+            # the robot quieter than the clip, and turning a blaring announcement
+            # down must work whatever state the robot is in.
+            self._adapter.set_speak_volume(_volume_fraction(params))
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 

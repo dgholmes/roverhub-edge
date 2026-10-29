@@ -130,8 +130,23 @@ def velocity_steps_to_string(steps) -> str:
     return ";".join(f"{vx},{vy},{vyaw},{dur}" for vx, vy, vyaw, dur in steps) + ";"
 
 
-# low_level.md's topic table (E1/E2): camera2 = front, camera3 = back.
-RGB_TOPICS = {"front": "rt/camera/camera2/image_compressed", "back": "rt/camera/camera3/image_compressed"}
+# The robot publishes colour JPEGs from two pairs of cameras (low_level.md
+# SS"topics", robot_outline.md): camera0 / camera1 are the PRIMARY front / rear
+# cameras, camera2 / camera3 the colour outputs of the front / rear DEPTH
+# modules. This comment used to call camera2/3 "front/back" outright, which
+# hid that the primary cameras were never read (2026-10-26 audit, 4.3).
+#
+# Which pair VIDEO_SOURCE=dds reads is DDS_CAMERAS (config.py), and the default
+# is still the depth pair because of cost. Measured on the Jetson 2026-10-29:
+#   primary  camera0+1  ~56 fps each, ~150 KB frames  ->  ~55% of one core
+#   depth    camera2+3  ~20 fps each,  ~36 KB frames  ->   ~5% of one core
+# (the per-frame copy out of the binding, before stream_manager does anything).
+# The primary pair is the sharper picture; a Pi may not keep up with it.
+RGB_TOPIC_SETS = {
+    "primary": {"front": "rt/camera/camera0/image_compressed", "back": "rt/camera/camera1/image_compressed"},
+    "depth": {"front": "rt/camera/camera2/image_compressed", "back": "rt/camera/camera3/image_compressed"},
+}
+RGB_TOPICS = RGB_TOPIC_SETS["depth"]
 DEPTH_TOPICS = {"front": "rt/camera/camera2/image_depth", "back": "rt/camera/camera3/image_depth"}
 NUM_LOWER_MOTORS = 16
 
@@ -155,7 +170,8 @@ NUM_LOWER_MOTORS = 16
 # subscribeLowerState taking only (topic, callback), which reads as though no
 # override were available for them. It is: the binding's own signature is
 # `subscribe*(self, topic_name: str, callback: function, qos: dict = {})` on all
-# four, verified against dds_middleware_python 0.23.3 on the Jetson.
+# four, verified against dds_middleware_python 0.23.3 on the Jetson (the pin
+# has shipped 0.25.11 since 2026-10-16; not re-checked against it).
 LATEST_ONLY_READER_QOS = {
     "reliability": "best_effort",
     "history_kind": "keep_last",
@@ -178,6 +194,47 @@ VOICE_CHUNK_BYTES = int(VOICE_SAMPLE_RATE_HZ * VOICE_CHUNK_MS / 1000) * VOICE_SA
 # DDS entity discovery is a network handshake; publishing inside it loses the
 # message (low_level.md states this explicitly).
 VOICE_DISCOVERY_SETTLE_S = 1.5
+
+# How long the SDK's own named wrapper waits after each state whose wait is not
+# the default 2 s (robot_client.py's gongxi(), dance0(), wave(), jump(),
+# recovery()). The stream ends when the robot ARRIVES in a gesture state; the
+# gesture itself runs during this wait. Waiting only the default made
+# `SET_STATE gongxi` ack ~9.5 s before the robot finished, so a program sent its
+# next block into a robot mid-gesture (2026-10-26 audit, finding 4.2).
+# test_dobot_adapter.py::test_state_settle_table_matches_vendored_sdk parses the
+# vendored wrappers and fails if these drift. Mirrored in the frontend's
+# commandDeadline.ts, whose ack deadline has to cover the same wait.
+#   - dance0: the SDK's default duration. We send no duration, so the robot runs
+#     its default routine; this is the wait the SDK's dance0() applies to it.
+#   - wave is deliberately absent: it is a HELD gesture. The robot waves until
+#     `wave` is sent again (confirmed on rover-pi 2026-10-29, and what the SDK's
+#     wave() does: wave, wait, wave again). A LiveOps tap starts it and a second
+#     tap stops it, as in Dobot's app, so the command only waits the default.
+#   - choreo: v1.3.0's deprecated name for gongxi, still accepted by the robot.
+# A newer state command, or an E-Stop, ends the wait early: see _settle.
+STATE_SETTLE_S = {
+    "gongxi": 11.5,
+    "choreo": 11.5,
+    "dance0": 126.5,
+    "jump": 3.0,
+    "recovery": 4.0,
+}
+
+# The SDK's ATOMIC_ACTION_POST_SLEEP_SECONDS: each v1.3.0 choreography move's
+# length plus ~1 s. These are not FSM states -- set_target_state() rejects them
+# -- so they are sent as a one-step sequence, the way the SDK's atomic_action()
+# does, and the robot walks again by itself when the move ends. They arrive as
+# SET_STATE targets because that is what the gesture menu sends.
+ATOMIC_ACTION_SETTLE_S = {
+    "twirl_jump": 2.0,
+    "diag_step": 7.0,
+    "hop_step": 4.0,
+    "groove": 9.0,
+    "bounce": 7.0,
+    "body_wave": 9.0,
+    "hip_circle": 9.0,
+    "head_circle": 9.0,
+}
 
 
 def real_client_factory(config: BridgeConfig):
@@ -291,6 +348,9 @@ class DobotAdapter:
         # SPEAK starts, silently killing it. Comparing generations means a stop
         # can only ever cancel the playback that was running when it arrived.
         self._speak_generation = 0
+        # Volume of the playback in progress, 0.0-1.0. Read per chunk, so
+        # set_speak_volume() reaches a clip that is already playing.
+        self._speak_volume = 1.0
         # Set by subscribe_lower_state()'s callback once a real DDS BMS
         # reading has arrived -- None until then (no DDS connection yet, or
         # low-level not wired up on this host).
@@ -317,6 +377,9 @@ class DobotAdapter:
         # await can tell whether a stop request landed in between -- see
         # command_sender's dispatch check.
         self._motion_epoch = 0
+        # One event per gesture wait in progress (see _settle). Setting them ends
+        # those waits early.
+        self._settle_wakes: set = set()
 
 
     async def _call(self, fn, *args, **kwargs):
@@ -435,6 +498,9 @@ class DobotAdapter:
                     handle.cancelled = True
                     handle.cancel_reason = reason
                 calls.extend(handle.calls)
+        # A gesture runs on the robot after its stream has ended, so there is no
+        # call to cancel for it -- but its command must stop claiming to run.
+        self._wake_settles()
         for call in calls:
             try:
                 # Non-blocking on a gRPC call object; offloaded for consistency
@@ -521,7 +587,8 @@ class DobotAdapter:
         The SDK's own state helpers (`ready()`, `wheel_loco()`,
         `balance_stand()`, ...) all route through `_set_state_with_delay(...,
         DEFAULT_STATE_POST_SLEEP_SECONDS)` and sleep 2s after a successful
-        switch. We call `set_target_state()` directly, which skips that.
+        switch -- longer for gestures, see STATE_SETTLE_S. We call
+        `set_target_state()` directly, which skips that.
 
         `execute()` does block until the server reports the sequence complete,
         so commands were never stacking -- but "state reached" is not "robot
@@ -536,11 +603,59 @@ class DobotAdapter:
         state change.
         """
         self._require_connected()
-        await self._call_checked(
-            f"set_state({target})", self._client.set_target_state, target, show_progress=False,
-        )
-        if self._state_settle_s > 0:
-            await self._sleep(self._state_settle_s)
+        # The robot is being told to do something else, so whatever gesture an
+        # earlier command was waiting out is over -- tapping a held gesture
+        # again to stop it is the common case.
+        self._wake_settles()
+        if target in ATOMIC_ACTION_SETTLE_S:
+            await self._call_checked(
+                f"atomic_action({target})", self._client.execute, target, show_progress=False,
+            )
+        else:
+            await self._call_checked(
+                f"set_state({target})", self._client.set_target_state, target, show_progress=False,
+            )
+        await self._settle(target)
+
+    def state_settle_s(self, target: str) -> float:
+        """Seconds to wait after reaching `target`: STATE_SETTLE_S for gesture
+        and recovery states, the default otherwise. 0 when settling is disabled
+        (state_settle_s=0, as the tests construct it)."""
+        if self._state_settle_s <= 0:
+            return 0.0
+        if target in ATOMIC_ACTION_SETTLE_S:
+            return ATOMIC_ACTION_SETTLE_S[target]
+        return STATE_SETTLE_S.get(target, self._state_settle_s)
+
+    def _wake_settles(self) -> None:
+        for wake in list(self._settle_wakes):
+            wake.set()
+
+    async def _settle(self, target: str) -> None:
+        """Wait out `target`'s settle time, or until something ends it sooner.
+
+        A gesture runs on the robot after its stream reports done, so this wait
+        is the only thing that knows it is still going. It ends early when
+        another state command is sent (the robot has moved on, and the command
+        completes) or when cancel_motions() runs (an E-Stop or release: the
+        command fails, since the gesture did not finish).
+        """
+        settle_s = self.state_settle_s(target)
+        if settle_s <= 0:
+            return
+        epoch = self._motion_epoch
+        wake = asyncio.Event()
+        self._settle_wakes.add(wake)
+        sleeper = asyncio.ensure_future(self._sleep(settle_s))
+        woken = asyncio.ensure_future(wake.wait())
+        try:
+            await asyncio.wait({sleeper, woken}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._settle_wakes.discard(wake)
+            for task in (sleeper, woken):
+                task.cancel()
+        if self._motion_epoch != epoch:
+            raise SdkExecutionError(f"{target} interrupted by a stop request")
 
     async def try_set_state(self, target: str, timeout_s: float) -> bool:
         """`set_state` that gives up after `timeout_s`, cancelling its stream.
@@ -582,8 +697,7 @@ class DobotAdapter:
                 pass
             return False
         task.result()
-        if self._state_settle_s > 0:
-            await self._sleep(self._state_settle_s)
+        await self._settle(target)
         return True
 
     async def enable_obstacle_avoidance(self, enabled: bool) -> None:
@@ -753,6 +867,17 @@ class DobotAdapter:
         self._require_connected()
         return await self._call(self._client.video.open, self.VIDEO_CAMERA_IDS[camera])
 
+    async def close_video(self, camera: str) -> None:
+        """Releases our hold on `camera`'s stream (SDK `robot.video.close`).
+
+        The SDK reference-counts open(): every call adds a hold, and the stream
+        is only released once each has been closed. It then stops the robot's
+        stream only if nobody else -- Dobot's app, a player -- is watching.
+        Offloaded: it probes the robot over HTTP to find that out.
+        """
+        self._require_connected()
+        await self._call(self._client.video.close, self.VIDEO_CAMERA_IDS[camera])
+
     async def video_state(self, camera: str) -> str:
         """The SDK's view of `camera`'s stream: "stopped", "preparing", "ready",
         "recovering", "stopping" or "error" (its StreamState values). A local
@@ -849,6 +974,7 @@ class DobotAdapter:
 
         Applied here at stream time rather than when the clip is uploaded, so
         changing the volume does not mean re-uploading and re-decoding the clip.
+        speak_pcm applies it per chunk, so a change lands within ~100 ms.
 
         Values above 1.0 are permitted but clamped at the int16 bounds, so
         boosting a clip that is already near full scale will clip it rather than
@@ -893,7 +1019,7 @@ class DobotAdapter:
         middleware = self._get_dds_middleware()
         await self._ensure_voice_writer(middleware)
 
-        pcm = self.scale_pcm_volume(pcm, volume)
+        self._speak_volume = volume
         chunks = [
             pcm[i:i + VOICE_CHUNK_BYTES] for i in range(0, len(pcm), VOICE_CHUNK_BYTES)
         ]
@@ -917,7 +1043,9 @@ class DobotAdapter:
             voice.task_id("roverhub")
             voice.type("streaming")
             voice.path("")
-            voice.data(list(chunk))
+            # Scaled as it goes out rather than up front, so set_speak_volume()
+            # changes the rest of a clip that is already playing.
+            voice.data(list(self.scale_pcm_volume(chunk, self._speak_volume)))
             # The stream-end flag: without it the robot can hold the tail of the
             # audio waiting for more.
             voice.flag(is_last)
@@ -925,6 +1053,12 @@ class DobotAdapter:
             if not is_last:
                 await self._sleep(VOICE_CHUNK_MS / 1000.0)
         return len(chunks)
+
+    def set_speak_volume(self, volume: float) -> None:
+        """Changes the volume of the playback in progress (0.0-1.0) from its
+        next chunk. The next SPEAK sets its own volume, so this does not carry
+        over. Touches no SDK call: it only changes how we scale our samples."""
+        self._speak_volume = volume
 
     async def _publish_voice_stream_end(self, middleware) -> None:
         """An empty streaming frame with the stream-end flag set."""
@@ -963,7 +1097,7 @@ class DobotAdapter:
         the robot plays instantly from local storage, instead of re-streaming the
         same 144KB every time -- but it needs the clip to be on the robot, and
         there is no way to put it there: the SDK has no file-transfer API of any
-        kind (5 gRPC RPCs, all motion/state; the DDS surface is publishLedsCmd /
+        kind (7 gRPC RPCs as of v1.3.0, all motion/state/lights; the DDS surface is publishLedsCmd /
         publishLowerCmd / publishVoiceCmd / subscribe*), and we have no working
         SSH credentials for the robot. The vendor's docs simply assume you placed
         the file yourself.
@@ -1043,14 +1177,17 @@ class DobotAdapter:
 
         middleware.subscribeLowerState("rt/lower/state", _callback, LATEST_ONLY_READER_QOS)
 
-    async def subscribe_rgb_frame(self, camera: str, on_frame: Callable[[bytes, str], None]) -> None:
-        """camera: "front" or "back" (RGB_TOPICS). Frames arrive already
-        JPEG-compressed by the robot's own camera stack (E1: Format: jpeg)
-        -- on_frame receives the raw JPEG bytes as-is, no re-encoding
-        needed, ready to relay directly (see stream_manager.py)."""
+    async def subscribe_rgb_frame(
+        self, camera: str, on_frame: Callable[[bytes, str], None], camera_set: str = "depth",
+    ) -> None:
+        """camera: "front" or "back"; camera_set: "primary" or "depth" (see
+        RGB_TOPIC_SETS). Frames arrive already JPEG-compressed by the robot's
+        own camera stack (E1: Format: jpeg) -- on_frame receives the raw JPEG
+        bytes as-is, no re-encoding needed, ready to relay directly (see
+        stream_manager.py)."""
         self._require_connected()
         middleware = self._get_dds_middleware()
-        topic = RGB_TOPICS[camera]
+        topic = RGB_TOPIC_SETS[camera_set][camera]
 
         def _callback(data) -> None:
             on_frame(bytes(data.data()), data.header().frame_id())

@@ -56,6 +56,22 @@ async def test_keeper_reopens_a_stream_the_sdk_gave_up_on():
 
     assert client.video.opened == [0, 1, 0]
     assert client.video.states[0] == "ready"
+    # The old hold was released first, so the count stays at one per camera
+    # however many times the robot reboots (2026-10-26 audit 4.5).
+    assert client.video.holds(0) == 1
+
+
+@pytest.mark.asyncio
+async def test_keeper_releases_its_streams_when_it_stops():
+    client = FakeRobotClient()
+    keeper = VideoStreamKeeper(await _connected(client))
+    await keeper.check_once()
+
+    await keeper.close_all()
+
+    assert client.video.holds(0) == 0
+    assert client.video.holds(1) == 0
+    assert keeper.opened == {}
 
 
 @pytest.mark.asyncio

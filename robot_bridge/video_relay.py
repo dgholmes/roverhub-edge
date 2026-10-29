@@ -66,6 +66,11 @@ class VideoStreamKeeper:
     (a local lookup, no network) and calls open() again for any camera that is
     stopped or has given up. States the SDK is still working on -- preparing,
     recovering -- are left alone.
+
+    Each reopen first closes the hold the previous open() took. The SDK counts
+    holds, so reopening without that left one more behind after every robot
+    reboot, and the stream could never be released again: the 2026-10-26 audit's
+    finding 4.5. close_all() releases them when the bridge stops.
     """
 
     RETRY_STATES = ("stopped", "error")
@@ -88,6 +93,11 @@ class VideoStreamKeeper:
                 if state not in self.RETRY_STATES:
                     continue
                 logger.warning("video: robot %s stream is %s -- reopening", camera, state)
+                try:
+                    await self._adapter.close_video(camera)
+                except Exception as exc:  # reopening matters more than a clean release
+                    logger.warning("video: could not release the old %s stream: %s", camera, exc)
+                del self.opened[camera]
             try:
                 self.opened[camera] = await self._adapter.open_video(camera)
                 self._failures[camera] = 0
@@ -100,9 +110,22 @@ class VideoStreamKeeper:
                     logger.warning("video: could not open the robot's %s stream (%d tries): %s", camera, count, exc)
 
     async def run_forever(self) -> None:
-        while True:
-            await self.check_once()
-            await self._sleep(self._check_s)
+        try:
+            while True:
+                await self.check_once()
+                await self._sleep(self._check_s)
+        finally:
+            await self.close_all()
+
+    async def close_all(self) -> None:
+        """Releases every stream this keeper opened. The robot stops streaming
+        only if nobody else is watching (see DobotAdapter.close_video)."""
+        for camera in list(self.opened):
+            try:
+                await self._adapter.close_video(camera)
+            except Exception as exc:
+                logger.warning("video: could not release the %s stream: %s", camera, exc)
+            self.opened.pop(camera, None)
 
 
 Poster = Callable[[str, bytes, str, float], Tuple[int, bytes]]

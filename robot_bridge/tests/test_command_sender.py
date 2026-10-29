@@ -110,6 +110,9 @@ class _StubAdapter:
         self.stop_speaking_calls += 1
         return True
 
+    def set_speak_volume(self, volume):
+        self.speak_volumes.append(volume)
+
     async def speak_pcm(self, pcm, volume=1.0):
         self.speak_pcm_calls.append(pcm)
         self.speak_volumes.append(volume)
@@ -863,6 +866,23 @@ async def test_stop_speak_reaches_the_adapter(make_config):
 
 
 @pytest.mark.asyncio
+async def test_set_speak_volume_reaches_the_adapter_even_on_a_flat_battery(make_config):
+    """Turning a playing clip down is as safe as stopping it, so it is gated by
+    nothing either."""
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 0.0,
+    )
+
+    await sender.handle_command(_command("SET_SPEAK_VOLUME", params={"volume": 140}))
+
+    assert adapter.speak_volumes == [1.0]
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
 async def test_stop_speak_is_allowed_on_a_flat_battery(make_config):
     """Silencing the robot must never be refused. Gating it behind the battery
     threshold would block stopping a blaring announcement exactly when things
@@ -1367,3 +1387,11 @@ async def test_snapshot_fails_with_a_reason_when_the_camera_path_is_off(make_con
     assert acks[-1].current_stage == "execution_failed"
     assert "LOW_LEVEL_DDS_ENABLED" in (acks[-1].failure_reason or "")
     assert acks[-1].result is None
+
+
+def test_set_state_timeout_budget_covers_the_gesture():
+    """dance0 runs for 126.5 s inside the adapter's settle; the bare 30 s grace
+    would report a healthy dance as timed out."""
+    assert expected_duration_s(_command("SET_STATE", params={"state": "dance0"})) == 126.5
+    assert expected_duration_s(_command("SET_STATE", params={"state": "ready"})) == 0.0
+    assert expected_duration_s(_command("SET_STATE", params={"state": "groove"})) == 9.0
