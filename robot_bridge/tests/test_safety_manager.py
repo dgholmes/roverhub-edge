@@ -446,3 +446,40 @@ def test_start_mission_refused_in_passive(make_config):
     s = SafetyManager(make_config(safety_min_battery_pct=0))
     r = s.check("START_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive")
     assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_another_mission_cannot_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r2", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_anonymous_cannot_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by=None, sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_operator_take_control_from_mission_refused_in_passive(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="operator-dev", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_shared_command_still_refused_under_estop_while_mission_holds_control(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    s.trigger_estop()
+    r = s.check("LED_SIGNAL", True, None, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_ESTOP"
+
+
+def test_battery_gate_applies_to_shared_command_while_mission_holds_control(make_config):
+    s = SafetyManager(make_config(safety_min_battery_pct=15.0))
+    s.acquire_control("mission:r1")
+    r = s.check("LED_SIGNAL", True, 5.0, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+def test_stop_mission_approved_in_passive(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check("STOP_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive").approved

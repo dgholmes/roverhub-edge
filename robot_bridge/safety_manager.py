@@ -146,9 +146,17 @@ class SafetyManager:
                 if command_type == "RELEASE_CONTROL":
                     return SafetyCheckResult(
                         approved=False, rejection_code="REJECTED_MISSION_HOLDS_CONTROL")
-                skip_owner_check = (
+                # Only an operator may take over from a mission. Another
+                # mission, or an anonymous caller, must not: command_sender
+                # would hand them the hold (or set the owner to None and
+                # switch the interlock off).
+                operator_takeover = (
                     command_type == "TAKE_CONTROL"
-                    or command_type in MISSION_SHARED_COMMAND_TYPES
+                    and initiated_by is not None
+                    and not initiated_by.startswith(MISSION_OWNER_PREFIX)
+                )
+                skip_owner_check = (
+                    operator_takeover or command_type in MISSION_SHARED_COMMAND_TYPES
                 )
             else:
                 skip_owner_check = command_type == "RELEASE_CONTROL"
