@@ -406,7 +406,7 @@ class CommandSender:
             executor = self._mission_executor
             run_paused = False
             if executor is not None:
-                await executor.pause_for_operator()
+                await executor.pause_for_operator(command.initiated_by)
                 active = executor.active_run
                 run_paused = active is not None and active.status == "paused"
             try:
@@ -445,13 +445,17 @@ class CommandSender:
             if sdk_state != "passive":
                 await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
-            # A run paused by this operator's take-over resumes now (section
-            # 6.4), redoing the step the take-over interrupted. While a mission
-            # is driving, RELEASE_CONTROL never gets this far: safety_manager
-            # refuses it REJECTED_MISSION_HOLDS_CONTROL, so a stray release
-            # from another tab cannot end the mission's hold mid-run.
-            if self._mission_executor is not None:
-                self._mission_executor.resume_after_release()
+            # A run paused by a take-over resumes (section 6.4), redoing the
+            # step the take-over interrupted, ONLY when this release asks for
+            # it with `params.resume_run is True` and comes from the operator
+            # who paused it (the executor checks who). Any other release --
+            # the console's 60 s deadman auto-release sends no flag -- hands
+            # control back and leaves the run paused; idle power-down then
+            # ends it poweredDown (ruling 2026-10-29, final review C2). While a
+            # mission is driving, RELEASE_CONTROL never gets this far:
+            # safety_manager refuses it REJECTED_MISSION_HOLDS_CONTROL.
+            if self._mission_executor is not None and params.get("resume_run") is True:
+                self._mission_executor.resume_after_release(command.initiated_by)
         elif command.type == "START_MISSION":
             await self._start_mission(params)
         elif command.type == "STOP_MISSION":

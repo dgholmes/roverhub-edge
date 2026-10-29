@@ -14,7 +14,9 @@ halt; this module owns everything around it:
   gets a console command's safety checks. Every runner log entry becomes a
   `step_*` run event, reported through `RunReporter`.
 - §6.3 take control → pause (`pause_for_operator`).
-- §6.4 release → resume with redo (`resume_after_release`).
+- §6.4 release → resume with redo (`resume_after_release`), and only when the
+  operator who paused the run asks for it (final review C2): any other release
+  hands control back and leaves the run paused, for idle power-down to end.
 - §6.5 how a run ends: `stop()` → aborted/stopped, the cap → failed/timeLimit,
   `abort()` for E-Stop and idle power-down, otherwise whatever the runner says.
 
@@ -145,6 +147,9 @@ class _Run:
     program_lay_down: bool = False
     # The step that has started and not yet finished: what a pause interrupts.
     in_flight: Optional[Tuple[str, str]] = None  # (block_id, label)
+    # The operator whose take-over paused the run: the only one whose release
+    # may resume it (final review C2).
+    paused_by: Optional[str] = None
     background: Set[asyncio.Task] = field(default_factory=set)
 
 
@@ -429,7 +434,10 @@ class MissionExecutor:
         run.gate.stop(reason, result)
 
     # --- pause / resume ------------------------------------------------------
-    async def pause_for_operator(self) -> None:
+    async def pause_for_operator(self, operator: Optional[str] = None) -> None:
+        """An operator (`operator`, TAKE_CONTROL's initiated_by) is taking
+        control: pause the run and cut its in-flight step, to be redone. The
+        operator is recorded; only their release may resume the run."""
         if self._pending is not None:
             # A take-over during the start's warm-up: the start is refused once
             # the warm-up returns, rather than claiming control from a person.
@@ -448,6 +456,7 @@ class MissionExecutor:
         # Pause BEFORE cancelling the motion: the runner then sees the cancelled
         # send as a pause and redoes the step, rather than failing the run.
         run.gate.pause()
+        run.paused_by = operator
         # Name the step the pause interrupted (it will be redone), as it stood
         # when the pause landed. Between steps the next one is not known yet,
         # so block and message are left out.
@@ -460,9 +469,23 @@ class MissionExecutor:
         )
         self._update(run, status="paused")
 
-    def resume_after_release(self) -> None:
+    def resume_after_release(self, released_by: Optional[str]) -> None:
+        """Resume a paused run after its operator released control with
+        `resume_run` (command_sender only calls this for that release).
+
+        Only the operator who paused the run may resume it. Ruling 2026-10-29
+        (final review C2): a release without the flag -- the console's 60 s
+        deadman auto-release among them -- or from anyone else hands control
+        back and leaves the run paused, and idle power-down then ends it
+        aborted/poweredDown (§6.4). Without this, a deadman release resumed a
+        mission on a robot nobody was watching any more.
+        """
         run = self._run
         if run is None or not run.gate.paused or run.gate.stopped is not None:
+            return
+        if released_by is None or released_by != run.paused_by:
+            logger.info("run %s stays paused: released by %r, paused by %r",
+                        run.run_id, released_by, run.paused_by)
             return
         if run.resume_task is not None and not run.resume_task.done():
             return

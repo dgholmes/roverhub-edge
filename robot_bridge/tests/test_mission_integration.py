@@ -154,7 +154,7 @@ async def test_take_control_pauses_and_release_resumes_with_redo(make_config):
     assert "paused" in b.kinds()
     assert len(b.adapter.line_walk_calls) == 1  # nothing sent while paused
 
-    release = await b.send("RELEASE_CONTROL")
+    release = await b.send("RELEASE_CONTROL", params={"resume_run": True})
     assert release.current_stage == "execution_completed"
     await settle()
     assert b.executor.active_run.status == "running"
@@ -338,7 +338,7 @@ async def test_estop_during_resume_warm_up_ends_the_run_as_estop(make_config):
     assert b.executor.active_run.status == "paused"
 
     b.adapter.hold_walk = True
-    await b.send("RELEASE_CONTROL")
+    await b.send("RELEASE_CONTROL", params={"resume_run": True})
     await asyncio.wait_for(b.adapter.walk_held.wait(), 1.0)  # the resume is mid-warm-up
 
     estop = await b.send("ESTOP")
@@ -469,3 +469,68 @@ async def test_a_mission_step_for_a_run_that_is_not_active_is_refused(make_confi
     assert step.current_stage == "execution_failed"
     assert step.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
     assert b.adapter.line_walk_calls == []
+
+
+# --- Final review C2: only the pausing operator's explicit release resumes ---
+
+
+async def test_a_release_without_resume_run_hands_control_back_and_leaves_the_run_paused(make_config):
+    """The console's 60 s deadman auto-release sends no flag. It must not
+    resume a mission on a robot nobody is watching any more."""
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL")
+    walks = len(b.adapter.line_walk_calls)
+
+    release = await b.send("RELEASE_CONTROL")
+    await settle()
+
+    assert release.current_stage == "execution_completed"
+    assert b.safety.control_owner is None
+    assert b.executor.active_run.status == "paused"
+    assert "resumed" not in b.kinds()
+    assert len(b.adapter.line_walk_calls) == walks
+    assert b.executor.executing is False
+    await b.send("STOP_MISSION", params={"run_id": RUN})
+    await b.executor.wait_idle()
+    assert b.ended() == ("aborted", "stopped")
+
+
+async def test_resume_run_from_another_operator_does_not_resume(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+
+    # RELEASE_CONTROL from a non-owner passes the gate (a stuck hold can always
+    # be handed back), but it is not the pausing operator's to resume.
+    release = await b.send("RELEASE_CONTROL", "operator-other", {"resume_run": True})
+    await settle()
+
+    assert release.current_stage == "execution_completed"
+    assert b.safety.control_owner is None
+    assert b.executor.active_run.status == "paused"
+    assert "resumed" not in b.kinds()
+    assert len(b.adapter.line_walk_calls) == 1
+
+
+async def test_the_pausing_operator_can_resume_after_a_deadman_release(make_config):
+    """A deadman release leaves the run paused; the same operator can take
+    control again and release with resume_run to carry on."""
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+    await b.send("RELEASE_CONTROL", OPERATOR)  # deadman: no flag
+    assert b.executor.active_run.status == "paused"
+
+    await b.send("TAKE_CONTROL", OPERATOR)
+    await b.send("RELEASE_CONTROL", OPERATOR, {"resume_run": True})
+    await settle()
+
+    assert b.executor.active_run.status == "running"
+    assert b.safety.control_owner == OWNER
+    assert len(b.adapter.line_walk_calls) == 2  # "a" redone
+    b.adapter.finish_walk()
+    await settle()
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.ended() == ("completed", None)

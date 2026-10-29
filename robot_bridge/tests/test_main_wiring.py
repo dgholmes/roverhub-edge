@@ -265,3 +265,24 @@ async def test_shutdown_with_no_run_is_a_no_op(make_config):
     b = Bridge(make_config)
     await asyncio.wait_for(shutdown_missions(b.executor, timeout_s=1.0), timeout=3.0)
     assert b.events == []
+
+
+async def test_a_deadman_release_then_idle_power_down_ends_the_run_powered_down(make_config):
+    """Final review C2 / spec 6.4: a release without resume_run leaves the run
+    paused with nobody holding control; idle power-down then ends it."""
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+    await b.send("RELEASE_CONTROL", OPERATOR)  # the console's 60 s deadman
+    assert b.executor.active_run.status == "paused"
+    assert b.safety.control_owner is None
+    # Paused with no owner: the idle timer applies.
+    assert make_idle_mission_active(b.safety, b.executor)() is False
+
+    make_idle_release(b.safety, b.executor)()
+    await settle()
+    await b.executor.wait_idle()
+
+    assert b.ended() == ("aborted", "poweredDown")
+    assert b.executor.active_run is None
+    assert len(b.adapter.line_walk_calls) == 1

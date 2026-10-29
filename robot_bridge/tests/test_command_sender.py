@@ -1442,11 +1442,12 @@ class _FakeExecutor:
     def abort(self, reason, result="aborted"):
         self._log(f"abort:{reason}")
 
-    async def pause_for_operator(self):
+    async def pause_for_operator(self, operator=None):
         self._log("pause")
+        self.paused_by = operator
 
-    def resume_after_release(self):
-        self._log("resume")
+    def resume_after_release(self, released_by):
+        self._log(f"resume:{released_by}")
 
 
 def _start_params(steps=None, run_id="r1", **extra):
@@ -1676,19 +1677,37 @@ async def test_take_control_whose_warm_up_fails_without_a_run_aborts_nothing(mak
 
 
 @pytest.mark.asyncio
-async def test_release_control_resumes_the_run_after_releasing(make_config):
+async def test_release_control_with_resume_run_resumes_the_run_after_releasing(make_config):
     adapter = _StubAdapter(sdk_state="walk")
     safety = SafetyManager(make_config())
     safety.acquire_control("operator-1")
     sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
     sender.attach_mission_executor(_FakeExecutor(adapter, paused=True))
 
-    await sender.handle_command(_command("RELEASE_CONTROL"))
+    await sender.handle_command(_command("RELEASE_CONTROL", {"resume_run": True}))
 
     assert adapter.call_log == [
         ("cancel_motions", "release of control"), ("set_state", "balance_stand"),
-        ("executor", "resume"),
+        ("executor", "resume:operator-1"),
     ]
+    assert safety.control_owner is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [None, {}, {"resume_run": False}, {"resume_run": "true"}, {"resume_run": 1}])
+async def test_release_control_without_resume_run_never_resumes(make_config, params):
+    """Final review C2: the console's deadman auto-release sends no flag, and
+    must not resume a paused run on a robot nobody is watching."""
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+    sender.attach_mission_executor(_FakeExecutor(adapter, paused=True))
+
+    await sender.handle_command(_command("RELEASE_CONTROL", params))
+
+    assert ("executor", "resume:operator-1") not in adapter.call_log
+    assert not any(e[0] == "executor" for e in adapter.call_log)
     assert safety.control_owner is None
 
 

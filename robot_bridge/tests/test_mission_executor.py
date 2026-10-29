@@ -180,14 +180,15 @@ class Harness:
 
     async def take_control(self, operator="operator-dev"):
         """What command_sender does on TAKE_CONTROL: pause, then hand control over."""
-        await self.ex.pause_for_operator()
+        await self.ex.pause_for_operator(operator)
         self.host.owner = operator
         await settle()
 
-    async def release(self):
-        """What command_sender does on RELEASE_CONTROL: clear the owner, then resume."""
+    async def release(self, operator="operator-dev"):
+        """What command_sender does on RELEASE_CONTROL with resume_run: clear
+        the owner, then resume."""
         self.host.owner = None
-        self.ex.resume_after_release()
+        self.ex.resume_after_release(operator)
         await settle()
 
 
@@ -375,7 +376,7 @@ async def test_resume_is_a_noop_when_not_paused():
     h.host.blocking.add("a")
     await h.ex.start(RUN, [cmd("a")], None)
     await settle()
-    h.ex.resume_after_release()
+    h.ex.resume_after_release("operator-dev")
     await settle()
     assert h.host.warm_ups == 1 and "resumed" not in h.kinds()
     await h.ex.stop(RUN)
@@ -465,7 +466,7 @@ async def test_abort_while_paused_ends_run_without_resuming():
     assert h.ended() == ("aborted", "estop")
     assert h.host.stops == stops_before  # abort never moves the robot
     h.host.owner = None
-    h.ex.resume_after_release()
+    h.ex.resume_after_release("operator-dev")
     await settle()
     assert "resumed" not in h.kinds()
     assert h.host.warm_ups == 1 and len(h.host.steps) == 1
@@ -777,7 +778,7 @@ async def test_paused_event_between_steps_names_no_step():
         # moment between two steps.
         if not fired and event.kind == "step_done" and event.block_id == "a":
             fired = True
-            _run_now(h.ex.pause_for_operator())
+            _run_now(h.ex.pause_for_operator("operator-dev"))
 
     factory = h.ex._reporter_factory
 
@@ -849,3 +850,24 @@ async def test_a_new_run_can_start_after_the_last_ended():
     await h.ex.start("r2", [cmd("b")], None)
     await h.ex.wait_idle()
     assert [s[2] for s in h.host.steps] == [OWNER, "mission:r2"]
+
+
+# --- Final review C2 ---------------------------------------------------------
+async def test_only_the_operator_who_paused_may_resume():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control("operator-a")
+
+    await h.release("operator-b")
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    h.ex.resume_after_release(None)
+    await settle()
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1
+
+    await h.release("operator-a")
+    assert h.ex.active_run.status == "running" and "resumed" in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
