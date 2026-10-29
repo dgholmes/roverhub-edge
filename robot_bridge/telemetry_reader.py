@@ -9,7 +9,9 @@ from typing import Awaitable, Callable, Optional
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
-from state_machine import compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state
+from state_machine import (
+    GESTURE_SDK_STATES, compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state,
+)
 
 logger = logging.getLogger("robot_bridge.telemetry_reader")
 
@@ -49,6 +51,7 @@ class TelemetryReader:
         self._last_snapshot: Optional[TelemetrySnapshot] = None
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
+        self._last_sdk_state: Optional[str] = None
         self._warned_unlisted_motions: set[str] = set()
         self._running = False
         self._consecutive_poll_failures = 0
@@ -112,8 +115,23 @@ class TelemetryReader:
                 obstacle_avoidance_enabled=self._last_snapshot.obstacle_avoidance_enabled,
                 reported_motions=reported_motions,
             )
-            if abstract_state != self._last_abstract_state:
+            sdk_state = self._last_snapshot.current_state
+            # A gesture keeps the abstract state it started from -- see
+            # state_machine.GESTURE_SDK_STATES. E-Stop and FAULT still win.
+            if (
+                sdk_state in GESTURE_SDK_STATES
+                and abstract_state not in ("E_STOP", "FAULT")
+                and self._last_abstract_state not in (None, "E_STOP", "FAULT")
+            ):
+                abstract_state = self._last_abstract_state
+            # Published when EITHER changes. Only the abstract state used to
+            # count, so walk -> wave -> walk (all MANUAL) never reached the
+            # console: it kept showing the gesture after the robot had finished,
+            # the gesture card never closed, and its Stop re-sent the gesture
+            # and started it again (2026-10-29).
+            if abstract_state != self._last_abstract_state or sdk_state != self._last_sdk_state:
                 self._last_abstract_state = abstract_state
+                self._last_sdk_state = sdk_state
                 await self._on_state_change(
                     self._last_snapshot.current_state,
                     abstract_state,

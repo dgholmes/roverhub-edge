@@ -77,6 +77,18 @@ ACTIVE_MOTION_SDK_STATES = {
     "head_circle", "hip_circle", "hop_step", "twirl_jump",
 }
 
+# One-tap gestures from the Quick Actions menu. While the robot performs one,
+# the abstract state stays what it was before (see TelemetryReader): a wave from
+# a standing robot is not the operator taking manual control, and reporting it
+# as MANUAL made the console show "manual control" and offer Release for a
+# robot nobody had taken (2026-10-29). Wheel drift/climb/handstand are left out:
+# they are driving modes the robot stays in, not gestures it finishes.
+GESTURE_SDK_STATES = {
+    "wave", "gongxi", "choreo", "dance0", "jump", "backflip",
+    "body_wave", "bounce", "diag_step", "groove",
+    "head_circle", "hip_circle", "hop_step", "twirl_jump",
+}
+
 # Motions the robot may report in get_motions() that must still read as FAULT.
 # Checked before `reported_motions`, so a firmware that lists one cannot launder
 # it into an ordinary active motion.

@@ -367,3 +367,50 @@ async def test_no_unlisted_motion_warning_for_known_down_states(make_config, cap
         await reader.poll_once()
 
     assert not [r for r in caplog.records if "get_motions" in r.getMessage()]
+
+
+async def _states_for(make_config, sdk_states, obstacle_avoidance=False):
+    changes = []
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        changes.append((sdk_state, abstract_state))
+
+    snapshots = []
+    for s in sdk_states:
+        snap = _snapshot(current_state=s)
+        snapshots.append(snap.model_copy(update={"obstacle_avoidance_enabled": obstacle_avoidance}))
+    reader = TelemetryReader(
+        _StubAdapter(snapshots), make_config(), lambda f: None,
+        clock=lambda: datetime(2026, 10, 29, tzinfo=timezone.utc),
+        on_state_change=on_state_change,
+    )
+    for _ in sdk_states:
+        await reader.poll_once()
+    return changes
+
+
+@pytest.mark.asyncio
+async def test_sdk_state_change_within_one_abstract_state_is_published(make_config):
+    # walk -> wave -> walk is MANUAL throughout. Publishing only abstract changes
+    # left the console showing "wave" after the robot had finished (2026-10-29).
+    changes = await _states_for(make_config, ["walk", "wave", "walk"])
+    assert [s for s, _ in changes] == ["walk", "wave", "walk"]
+
+
+@pytest.mark.asyncio
+async def test_gesture_from_stand_stays_stand(make_config):
+    # A wave from a standing robot is not manual control.
+    changes = await _states_for(make_config, ["balance_stand", "wave", "balance_stand"])
+    assert changes == [("balance_stand", "STAND"), ("wave", "STAND"), ("balance_stand", "STAND")]
+
+
+@pytest.mark.asyncio
+async def test_gesture_under_manual_control_stays_manual(make_config):
+    changes = await _states_for(make_config, ["walk", "groove", "walk"])
+    assert changes == [("walk", "MANUAL"), ("groove", "MANUAL"), ("walk", "MANUAL")]
+
+
+@pytest.mark.asyncio
+async def test_non_gesture_motion_is_still_manual(make_config):
+    changes = await _states_for(make_config, ["balance_stand", "line_walk"])
+    assert changes[-1] == ("line_walk", "MANUAL")
