@@ -17,6 +17,7 @@ from main import (
     build_state_update,
     make_idle_mission_active,
     make_idle_release,
+    make_idle_while_down,
     make_reporter_factory,
     publish_state_if_known,
     shutdown_missions,
@@ -286,3 +287,29 @@ async def test_a_deadman_release_then_idle_power_down_ends_the_run_powered_down(
     assert b.ended() == ("aborted", "poweredDown")
     assert b.executor.active_run is None
     assert len(b.adapter.line_walk_calls) == 1
+
+
+async def test_idle_with_the_robot_already_down_ends_a_paused_run(make_config):
+    """A wheel robot's release goes to `ready`: idle then finds it already
+    down and powers nothing down, but a paused run must still end
+    poweredDown, and the operator's hold (if any) is left alone."""
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+
+    make_idle_while_down(b.executor)()
+    await settle()
+    await b.executor.wait_idle()
+
+    assert b.ended() == ("aborted", "poweredDown")
+    assert b.safety.control_owner == OPERATOR
+
+
+async def test_idle_while_down_leaves_a_running_run_alone(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    make_idle_while_down(b.executor)()
+    await settle()
+    assert b.executor.executing and "run_ended" not in b.kinds()
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()

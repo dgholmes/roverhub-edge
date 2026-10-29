@@ -306,3 +306,26 @@ async def test_mission_activity_rearms_a_monitor_that_already_fired(make_config)
     clock.advance(301.0)
     assert await monitor.check_once() is True
     assert adapter.set_state_calls == ["ready", "ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_state", ["stand_down", "ready", "passive"])
+async def test_idle_timeout_with_the_robot_already_down_reports_it(make_config, sdk_state):
+    """A run left paused after a release without resume_run (final review C2)
+    must still end when idle elapses. A wheel robot's release lands in `ready`,
+    which is already down, so the power-down branch never runs: the timeout is
+    reported separately, once, and control is still not taken away."""
+    released, idle_down = [], []
+    clock = _Clock()
+    adapter = _FakeAdapter(sdk_state=sdk_state)
+    monitor = IdleMonitor(
+        adapter, make_config(idle_passive_timeout_s=300.0), clock=clock,
+        on_release_control=lambda: released.append(True),
+        on_idle_while_down=lambda: idle_down.append(True),
+    )
+    clock.advance(301.0)
+
+    assert await monitor.check_once() is False
+    assert await monitor.check_once() is False
+    assert idle_down == [True] and released == []
+    assert adapter.set_state_calls == []

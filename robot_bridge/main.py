@@ -177,6 +177,21 @@ def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Calla
     return on_idle_release
 
 
+def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
+    """IdleMonitor's on_idle_while_down: idle elapsed with the robot already
+    down (a wheel robot's release lands in `ready`). Nothing was powered down
+    and nobody's hold is released, but a run left paused ends
+    aborted/poweredDown just as it would after a power-down (spec 6.4). A
+    running run is left alone; idle is suspended while one executes anyway."""
+
+    def on_idle_while_down() -> None:
+        active = executor.active_run
+        if active is not None and active.status == "paused":
+            executor.abort("poweredDown")
+
+    return on_idle_while_down
+
+
 def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[[], str] = _utc_now_iso):
     """One RunReporter per run: live on MQTT `.../run`, durable over HTTP.
     post_run_events is looked up at call time, so tests can replace it."""
@@ -395,6 +410,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         estop_active_provider=lambda: safety.estop_active,
         mission_active_provider=make_idle_mission_active(safety, executor),
         on_release_control=make_idle_release(safety, executor),
+        on_idle_while_down=make_idle_while_down(executor),
     )
 
     loop = asyncio.get_running_loop()

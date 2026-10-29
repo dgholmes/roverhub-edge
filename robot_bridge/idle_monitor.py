@@ -49,6 +49,7 @@ class IdleMonitor:
         estop_active_provider: Callable[[], bool] = lambda: False,
         mission_active_provider: Callable[[], bool] = lambda: False,
         on_release_control: Callable[[], None] = lambda: None,
+        on_idle_while_down: Callable[[], None] = lambda: None,
     ):
         self._adapter = adapter
         self._config = config
@@ -57,6 +58,13 @@ class IdleMonitor:
         self._estop_active_provider = estop_active_provider
         self._mission_active_provider = mission_active_provider
         self._on_release_control = on_release_control
+        # Called once when the timeout elapses with the robot already down, so
+        # nothing is powered down and control is not released. A mission run
+        # left paused (a release without resume_run, e.g. the console's
+        # deadman) still has to end then: on a wheel robot that release lands
+        # in `ready`, so the power-down branch below never runs (final review
+        # C2, spec 6.4).
+        self._on_idle_while_down = on_idle_while_down
         self._last_command_at = clock()
         self._fired = False
         self._running = False
@@ -100,6 +108,10 @@ class IdleMonitor:
         # don't emit an event -- nothing happened.
         if sdk_state in PASSIVE_SDK_STATES:
             self._fired = True
+            try:
+                self._on_idle_while_down()
+            except Exception:
+                logger.exception("idle-while-down handler failed")
             return False
 
         caps = capabilities_for(robot_type)
