@@ -19,8 +19,11 @@ Where it differs from run.ts, on purpose:
   step budget still bounds a run.
 - `guard_failure` also consults the bridge's E-Stop latch, which is set before the
   state poll notices.
-- Waits go through `RunGate.sleep`, which wakes the moment the gate is stopped,
-  rather than through an AbortSignal.
+- Waits go through `RunGate.sleep`, which wakes the moment the gate is stopped
+  or paused, rather than through an AbortSignal.
+- Pause and redo-on-resume (spec §6.3-6.4) have no run.ts counterpart: the
+  browser runner could only stop. A step interrupted by a pause is redone in
+  full after resume; a step that completed as the pause landed is not.
 
 `CommandStep.quadOnly` is deliberately ignored here, as it is in run.ts: the
 compiler already picked the quad or wheel step list for the robot's type.
@@ -28,6 +31,7 @@ compiler already picked the quad or wheel step list for the robot's type.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import (
@@ -38,9 +42,12 @@ from typing import (
     Optional,
     Protocol,
     Tuple,
+    Union,
 )
 
-from shared.schemas.missions import CommandStep, Condition, ProgramStep
+from shared.schemas.missions import CommandStep, Condition, ProgramStep, WaitStep, WaitUntilStep
+
+logger = logging.getLogger("robot_bridge.program_runner")
 
 
 @dataclass(frozen=True)
@@ -111,13 +118,34 @@ class RunnerEffects(Protocol):
 
     def highlight(self, block_id: Optional[str]) -> None: ...
 
+    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep]) -> None:
+        """The step was interrupted by a pause and will be redone on resume.
+
+        Called once per interruption, so the executor can publish the step it
+        will redo (`redo_step_label`).
+        """
+        ...
+
 
 class RunGate:
-    """Owns stop for one run (Task 5 adds pause).
+    """Owns stop and pause for one run.
 
     The clock and the sleep primitive are both injectable so a test can drive time
     without waiting. The first `stop()` wins; later ones are ignored, so a stop for
     one reason cannot be rewritten into another.
+
+    Pause (spec §6.3-6.4): an operator taking control calls `pause()`, releasing it
+    calls `resume()`. Every `pause()` from running bumps `pause_epoch`, which is how
+    the runner tells that a step's send overlapped an interruption even when the
+    pause and the resume both landed while it was in flight. A stop always wins
+    over a pause: `wait_resumed()` and `sleep()` wake on it.
+
+    `active_seconds()` is time since the gate was made, minus time spent paused,
+    on the injected clock. It is what a run's time cap counts.
+
+    ⚠️ Not thread-safe. Every method must be called on the event loop's thread; a
+    caller on another thread (paho's, say) must go through
+    `loop.call_soon_threadsafe`.
     """
 
     def __init__(
@@ -129,6 +157,14 @@ class RunGate:
         self._sleep = sleep
         self._stopped: Optional[Tuple[str, str]] = None
         self._stop_event = asyncio.Event()
+        self._started_at = clock()
+        self._paused = False
+        self._pause_epoch = 0
+        self._paused_since: Optional[float] = None
+        self._paused_total = 0.0
+        self._pause_event = asyncio.Event()  # set while paused
+        self._resume_event = asyncio.Event()  # set while not paused
+        self._resume_event.set()
 
     def now(self) -> float:
         return self._clock()
@@ -142,19 +178,77 @@ class RunGate:
     def stopped(self) -> Optional[Tuple[str, str]]:
         return self._stopped
 
-    async def sleep(self, seconds: float) -> Literal["done", "stopped"]:
-        """Sleep, waking at once if the gate is stopped (run.ts `nap`)."""
+    def pause(self) -> None:
+        """Pause the run. A pause while already paused is the same interruption."""
+        if self._paused:
+            return
+        self._paused = True
+        self._pause_epoch += 1
+        self._paused_since = self._clock()
+        self._resume_event.clear()
+        self._pause_event.set()
+
+    def resume(self) -> None:
+        if not self._paused:
+            return
+        if self._paused_since is not None:
+            self._paused_total += self._clock() - self._paused_since
+        self._paused_since = None
+        self._paused = False
+        self._pause_event.clear()
+        self._resume_event.set()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def pause_epoch(self) -> int:
+        return self._pause_epoch
+
+    def active_seconds(self) -> float:
+        """Run time so far, excluding time spent paused."""
+        now = self._clock()
+        paused = self._paused_total
+        if self._paused_since is not None:
+            paused += now - self._paused_since
+        return now - self._started_at - paused
+
+    async def wait_resumed(self) -> bool:
+        """Return once not paused: True to carry on, False if the run was stopped."""
+        if self._stopped is not None:
+            return False
+        if not self._paused:
+            return True
+        await self._race(self._resume_event.wait())
+        return self._stopped is None
+
+    async def sleep(self, seconds: float) -> Literal["done", "paused", "stopped"]:
+        """Sleep, waking at once if the gate is stopped (run.ts `nap`) or paused.
+
+        "paused" means a pause happened during the sleep, even if a resume
+        followed it before this returned: the wait was interrupted either way.
+        """
         if self._stopped is not None:
             return "stopped"
-        sleeper = asyncio.ensure_future(self._sleep(seconds))
-        stopper = asyncio.ensure_future(self._stop_event.wait())
+        if self._paused:
+            return "paused"
+        epoch = self._pause_epoch
+        await self._race(self._sleep(seconds), self._pause_event.wait())
+        if self._stopped is not None:
+            return "stopped"
+        return "paused" if self._pause_epoch != epoch else "done"
+
+    async def _race(self, *aws: Awaitable) -> None:
+        """Await the first of `aws` or the stop event, cancelling the rest."""
+        tasks = [asyncio.ensure_future(a) for a in aws]
+        tasks.append(asyncio.ensure_future(self._stop_event.wait()))
         try:
-            await asyncio.wait({sleeper, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for t in (sleeper, stopper):
+            for t in tasks:
                 if not t.done():
                     t.cancel()
-        return "stopped" if self._stopped is not None else "done"
 
 
 def evaluate(c: Condition, robot: Optional[RobotView]) -> bool:
@@ -190,6 +284,14 @@ def guard_failure(robot: Optional[RobotView], owns_control: bool, estop_active: 
     if not owns_control:
         return "controlLost"
     return None
+
+
+def _estop_seen(fx: RunnerEffects) -> bool:
+    """The latch, or the robot's state, says E-Stop. No robot view means only the latch counts."""
+    if fx.estop_active():
+        return True
+    robot = fx.robot()
+    return robot is not None and robot.abstract_state == "E_STOP"
 
 
 @dataclass
@@ -231,10 +333,10 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
 
     async def run_step(step: ProgramStep) -> Optional[_Halt]:
         nonlocal commands_sent
-        # run.ts checks stop through yieldOften on every step; so do we.
-        h = stop_halt(step)
-        if h:
-            return h
+        # run.ts checks stop through yieldOften on every step; so do we. A pause that
+        # landed between steps holds here, and nothing is redone (spec §6.3).
+        if not await gate.wait_resumed():
+            return stop_halt(step)
         if over_budget():
             return halt(step, "failed", "stepLimit", "skipped")
         fx.highlight(step.blockId)
@@ -249,19 +351,42 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             if step.type == "SPEAK" and step.speech is not None and not step.params.get("clip_id"):
                 # The cloud should have resolved the clip; nothing to send without it.
                 return halt(step, "failed", "commandFailed", "failed")
+            # A redo is not a new command: only the first send counts against the
+            # budget, so a take-over can never exhaust it.
             commands_sent += 1
-            try:
-                r = await fx.send(step)
-            except Exception:
-                # A send that raised leaves us not knowing whether the robot got it (run.ts:203).
-                r = SendResult("unknown")
-            if r.outcome == "completed":
-                # A completed take-photo step carries the snapshot it stored.
-                fx.log(RunLogEntry(step.blockId, step.label, "done", snapshot_id=r.snapshot_id))
-                return None
-            # run.ts:214 — the bridge reports a motion cut short by E-Stop as a plain failure.
-            if r.outcome == "failed" and (fx.estop_active() or fx.robot().abstract_state == "E_STOP"):
-                return halt(step, "aborted", "estop", "failed")
+            while True:
+                epoch = gate.pause_epoch
+                try:
+                    r = await fx.send(step)
+                except Exception:
+                    # A send that raised leaves us not knowing whether the robot got it
+                    # (run.ts:203). Faithful to run.ts, but an executor bug must not
+                    # hide as a plain noAnswer, so it goes to the log.
+                    logger.exception("send for step %s raised; treating it as no answer", step.blockId)
+                    r = SendResult("unknown")
+                if r.outcome == "completed":
+                    # A completed take-photo step carries the snapshot it stored. A
+                    # step that finished as a pause landed is done, not redone.
+                    fx.log(RunLogEntry(step.blockId, step.label, "done", snapshot_id=r.snapshot_id))
+                    return None
+                if r.outcome == "failed" and _estop_seen(fx):
+                    # run.ts:214 — the bridge reports a motion cut short by E-Stop as a
+                    # plain failure. Checked before redo: an E-Stop is never redone.
+                    return halt(step, "aborted", "estop", "failed")
+                if gate.pause_epoch == epoch:
+                    break
+                if gate.stopped is not None:
+                    # Stopped as well as paused: the run ends, so announce no redo.
+                    return stop_halt(step)
+                # A take-over interrupted this step (spec §6.4): redo it in full.
+                note(step, "cancelled")
+                fx.on_redo(step)
+                if not await gate.wait_resumed():
+                    return stop_halt(step)
+                guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+                if guard:
+                    return halt(step, "aborted", guard, "skipped")
+                note(step, "started")
             if r.outcome == "failed":
                 return halt(step, "failed", "commandFailed", "failed")
             if r.outcome == "cancelled":
@@ -270,8 +395,18 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
 
         if step.kind == "wait":
             note(step, "started")
-            if await gate.sleep(step.seconds) == "stopped":
-                return stop_halt(step)
+            while True:
+                slept = await gate.sleep(step.seconds)
+                if slept == "stopped":
+                    return stop_halt(step)
+                if slept == "done":
+                    break
+                # Paused: the wait restarts with its full duration on resume.
+                note(step, "cancelled")
+                fx.on_redo(step)
+                if not await gate.wait_resumed():
+                    return stop_halt(step)
+                note(step, "started")
             note(step, "done")
             return None
 
@@ -283,8 +418,17 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             while not evaluate(step.condition, fx.robot()):
                 if gate.now() - t0 >= LIMITS.wait_until_seconds:
                     return halt(step, "failed", "waitUntilTimeout", "failed")
-                if await gate.sleep(POLL_S) == "stopped":
+                slept = await gate.sleep(POLL_S)
+                if slept == "stopped":
                     return stop_halt(step)
+                if slept == "paused":
+                    # The 120 s limit restarts after resume; paused time never counts.
+                    note(step, "cancelled")
+                    fx.on_redo(step)
+                    if not await gate.wait_resumed():
+                        return stop_halt(step)
+                    note(step, "started")
+                    t0 = gate.now()
             note(step, "done")
             return None
 

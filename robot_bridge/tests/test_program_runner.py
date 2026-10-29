@@ -79,6 +79,7 @@ class FakeEffects:
         self.sent = []
         self.log_entries = []
         self.highlights = []
+        self.redos = []
         self._results = list(results or [])
         self._robot = robot or (lambda: view())
         self._owns = owns or (lambda: True)
@@ -107,6 +108,9 @@ class FakeEffects:
 
     def highlight(self, block_id):
         self.highlights.append(block_id)
+
+    def on_redo(self, step):
+        self.redos.append(step.blockId)
 
 
 def make_gate():
@@ -483,3 +487,260 @@ def test_avoidance_on_and_no_robot():
     assert evaluate(cond("avoidanceOn"), view(obstacle_avoidance=None)) is False
     assert evaluate(cond("avoidanceOn"), None) is False
     assert evaluate(cond("missing"), view()) is False
+
+
+# --- Task 5: pause and redo-on-resume (spec §6.3-6.4) ------------------------
+class ManualClock:
+    """Time that only moves when the test moves it; sleeps wake at their deadline."""
+
+    def __init__(self):
+        self.t = 0.0
+        self._sleepers = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        fut = asyncio.get_running_loop().create_future()
+        self._sleepers.append((self.t + seconds, fut))
+        await fut
+
+    async def advance_to(self, t: float) -> None:
+        self.t = t
+        for deadline, fut in list(self._sleepers):
+            if deadline <= t and not fut.done():
+                fut.set_result(None)
+        self._sleepers = [(d, f) for d, f in self._sleepers if not f.done()]
+        await settle()
+
+
+async def settle():
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_pause_mid_command_redoes_it_after_resume():
+    gate, _ = make_gate()
+    release = asyncio.Event()
+
+    async def on_send(step, n):
+        if n == 2:
+            await release.wait()
+
+    fx = FakeEffects(results=["completed", "cancelled"], on_send=on_send)
+    task = asyncio.ensure_future(run_program([cmd("b1"), cmd("b2"), cmd("b3")], fx, gate))
+    await settle()
+    assert fx.sent == ["b1", "b2"]
+    gate.pause()
+    release.set()  # the take-over cancelled the motion
+    await settle()
+    assert not task.done()
+    assert fx.redos == ["b2"]
+    assert fx.sent == ["b1", "b2"]  # nothing is resent while paused
+    gate.resume()
+    out = await asyncio.wait_for(task, timeout=1)
+    assert fx.sent == ["b1", "b2", "b2", "b3"]
+    assert out == RunOutcome("completed", None, 3)
+    b2 = [e.result for e in fx.log_entries if e.block_id == "b2"]
+    assert b2 == ["started", "cancelled", "started", "done"]
+
+
+async def test_pause_between_steps_redoes_nothing():
+    gate, _ = make_gate()
+    fx = FakeEffects()
+    orig_log = fx.log
+
+    def log(entry):
+        orig_log(entry)
+        if entry.block_id == "b1" and entry.result == "done":
+            gate.pause()
+
+    fx.log = log
+    task = asyncio.ensure_future(run_program([cmd("b1"), cmd("b2")], fx, gate))
+    await settle()
+    assert fx.sent == ["b1"]
+    assert not task.done()
+    gate.resume()
+    out = await asyncio.wait_for(task, timeout=1)
+    assert fx.sent == ["b1", "b2"]
+    assert fx.redos == []
+    assert out == RunOutcome("completed", None, 2)
+
+
+async def test_pause_during_wait_restarts_full_duration():
+    clock = ManualClock()
+    gate = RunGate(clock, sleep=clock.sleep)
+    fx = FakeEffects()
+    task = asyncio.ensure_future(run_program([wait("w", 10), cmd("a")], fx, gate))
+    await settle()
+    await clock.advance_to(6)
+    gate.pause()
+    await settle()
+    assert fx.redos == ["w"]
+    await clock.advance_to(100)
+    gate.resume()
+    await settle()
+    await clock.advance_to(109.9)
+    assert not task.done() and fx.sent == []
+    await clock.advance_to(110)
+    out = await asyncio.wait_for(task, timeout=1)
+    assert out == RunOutcome("completed", None, 1)
+    assert fx.sent == ["a"]
+
+
+async def test_pause_inside_third_repeat_iteration_keeps_the_counter():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        if n == 3:
+            gate.pause()
+            asyncio.get_running_loop().call_soon(gate.resume)
+
+    fx = FakeEffects(results=["completed", "completed", "cancelled"], on_send=on_send)
+    out = await run_program([repeat("r", 4, [cmd("b5")])], fx, gate)
+    assert fx.sent == ["b5"] * 5
+    assert fx.redos == ["b5"]
+    assert out == RunOutcome("completed", None, 4)
+
+
+async def test_completed_step_racing_a_pause_is_not_redone():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        if n == 2:
+            gate.pause()
+            asyncio.get_running_loop().call_soon(gate.resume)
+
+    fx = FakeEffects(on_send=on_send)  # every send completes
+    out = await run_program([cmd("b1"), cmd("b2"), cmd("b3")], fx, gate)
+    assert fx.sent == ["b1", "b2", "b3"]
+    assert fx.redos == []
+    assert out == RunOutcome("completed", None, 3)
+
+
+async def test_stop_while_paused_ends_aborted_with_stop_reason():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        gate.pause()
+
+    fx = FakeEffects(on_send=on_send)
+    task = asyncio.ensure_future(run_program([cmd("b1"), cmd("b2")], fx, gate))
+    await settle()
+    assert not task.done()
+    gate.stop("estop")
+    out = await asyncio.wait_for(task, timeout=1)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.sent == ["b1"]
+
+
+async def test_stop_while_paused_mid_command_ends_with_stop_reason():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        gate.pause()
+        gate.stop("stopped")
+
+    fx = FakeEffects(results=["cancelled"], on_send=on_send)
+    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
+    assert out == RunOutcome("aborted", "stopped", 1)
+    assert fx.sent == ["b1"]
+    assert fx.redos == []  # a run that is ending announces no redo
+
+
+async def test_pause_time_is_excluded_from_waituntil_limit():
+    gate, clock = make_gate()
+    paused_once = False
+    loop = asyncio.get_running_loop()
+
+    def resume():
+        clock.t = 1100.0  # a long take-over
+        gate.resume()
+
+    def robot():
+        nonlocal paused_once
+        if clock.t >= 100 and not paused_once:
+            paused_once = True
+            gate.pause()
+            loop.call_soon(resume)
+        return view(posture="fallen" if clock.t >= 1150 else "upright")
+
+    step = WaitUntilStep(kind="waitUntil", blockId="w", label="w", condition=cond("fallen"))
+    fx = FakeEffects(robot=robot)
+    out = await run_program([step], fx, gate)
+    assert out == RunOutcome("completed", None, 0)
+    assert fx.redos == ["w"]
+
+
+def test_active_seconds_excludes_paused_time():
+    clock = FakeClock()
+    gate = RunGate(clock, sleep=clock.sleep)
+    clock.t = 10
+    assert gate.active_seconds() == 10
+    gate.pause()
+    assert gate.paused is True and gate.pause_epoch == 1
+    clock.t = 40
+    assert gate.active_seconds() == 10
+    gate.resume()
+    assert gate.paused is False
+    clock.t = 45
+    assert gate.active_seconds() == 15
+    gate.pause()
+    gate.pause()  # a second pause while paused is the same interruption
+    assert gate.pause_epoch == 2
+    clock.t = 50
+    gate.resume()
+    assert gate.active_seconds() == 15
+
+
+async def test_wait_resumed_returns_at_once_when_not_paused():
+    gate, _ = make_gate()
+    assert await gate.wait_resumed() is True
+
+
+async def test_gate_sleep_reports_paused():
+    gate, _ = make_gate()
+    gate.pause()
+    assert await gate.sleep(1) == "paused"
+
+
+async def test_redo_does_not_count_against_command_limit():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        if n == 1:
+            gate.pause()
+            asyncio.get_running_loop().call_soon(gate.resume)
+
+    fx = FakeEffects(results=["cancelled"], on_send=on_send)
+    out = await run_program([repeat("o", 5, [repeat("r", 100, [cmd("x")])])], fx, gate)
+    assert len(fx.sent) == 501
+    assert out == RunOutcome("completed", None, 500)
+
+
+async def test_failed_send_with_no_robot_view_is_command_failed():
+    fx = FakeEffects(results=["failed"])
+    calls = 0
+
+    def robot():
+        nonlocal calls
+        calls += 1
+        return view() if calls == 1 else None  # the guard sees a robot; afterwards none
+
+    fx._robot = robot
+    gate, _ = make_gate()
+    out = await run_program([cmd("a")], fx, gate)
+    assert out == RunOutcome("failed", "commandFailed", 1)
+
+
+async def test_a_raising_send_is_logged(caplog):
+    fx = FakeEffects()
+
+    async def boom(step):
+        raise RuntimeError("publish failed")
+
+    fx.send = boom
+    gate, _ = make_gate()
+    with caplog.at_level("ERROR"):
+        await run_program([cmd("a")], fx, gate)
+    assert any(r.exc_info and "publish failed" in str(r.exc_info[1]) for r in caplog.records)
