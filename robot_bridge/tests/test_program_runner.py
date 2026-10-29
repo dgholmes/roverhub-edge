@@ -850,3 +850,79 @@ async def test_stop_during_a_send_ends_with_the_stop_reason():
     out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
     assert out == RunOutcome("aborted", "stopped", 1)
     assert fx.sent == ["b1"]
+
+
+# --- Final review I1: a robot put into `passive` mid-run ends the run --------
+# No run.ts counterpart any more than run.ts's own PASSIVE inference had a
+# bridge one: `passive` is the robot's E-Stop (handheld remote, or the robot's
+# own protective passive), and a run must not carry on past it.
+@pytest.mark.parametrize("sdk_state,expected", [
+    ("passive", "poweredDown"), ("ready", None), ("stand_down", None), ("balance_stand", None),
+])
+def test_guard_reads_passive_as_powered_down_and_only_passive(sdk_state, expected):
+    assert guard_failure(view(sdk_state=sdk_state), True, False) == expected
+
+
+def test_guard_still_names_estop_before_passive():
+    assert guard_failure(view(sdk_state="passive"), True, True) == "estop"
+
+
+async def test_a_command_is_not_sent_once_the_robot_is_in_passive():
+    robot = view()
+
+    def on_send(step, n):
+        nonlocal robot
+        robot = view(sdk_state="passive")  # the handheld remote, mid-step
+
+    fx = FakeEffects(robot=lambda: robot, on_send=on_send)
+    gate, _ = make_gate()
+    out = await run_program([cmd("a"), cmd("b")], fx, gate)
+    assert out == RunOutcome("aborted", "poweredDown", 1)
+    assert fx.sent == ["a"]
+
+
+async def test_a_wait_polls_for_passive_and_ends_the_run():
+    """A long wait must not sleep blind: a robot E-Stopped by the remote and
+    recovered before the wait ends would otherwise be moved by the next step."""
+    gate, clock = make_gate()
+    fx = FakeEffects(robot=lambda: view(sdk_state="passive") if clock.t >= 2.0 else view())
+    out = await run_program([wait("w", 60), cmd("a")], fx, gate)
+    assert out == RunOutcome("aborted", "poweredDown", 0)
+    assert fx.sent == []
+    assert 2.0 <= clock.t <= 2.5  # within one poll of the robot going down
+    assert fx.log_entries[-1].block_id == "w" and fx.log_entries[-1].reason == "poweredDown"
+
+
+async def test_a_wait_polls_at_least_every_half_second():
+    gate, clock = make_gate()
+    polls = []
+
+    def robot():
+        polls.append(clock.t)
+        return view()
+
+    fx = FakeEffects(robot=robot)
+    out = await run_program([wait("w", 3)], fx, gate)
+    assert out.result == "completed"
+    assert clock.t == 3.0
+    gaps = [b - a for a, b in zip([0.0] + polls, polls)]
+    assert polls and max(gaps) <= 0.5
+
+
+async def test_a_wait_until_ends_the_run_on_passive():
+    step = WaitUntilStep(kind="waitUntil", blockId="w", label="w", condition=cond("fallen"))
+    gate, clock = make_gate()
+    fx = FakeEffects(robot=lambda: view(sdk_state="passive") if clock.t >= 5.0 else view())
+    out = await run_program([step, cmd("a")], fx, gate)
+    assert out == RunOutcome("aborted", "poweredDown", 0)
+    assert fx.sent == [] and clock.t <= 5.5
+
+
+async def test_a_wait_until_fallen_still_sees_the_fall():
+    """Waits poll for `passive` only; the rest of the guard waits for the next
+    command, so a program can still wait for the robot to fall."""
+    step = WaitUntilStep(kind="waitUntil", blockId="w", label="w", condition=cond("fallen"))
+    gate, clock = make_gate()
+    fx = FakeEffects(robot=lambda: view(posture="fallen") if clock.t >= 3 else view())
+    out = await run_program([step], fx, gate)
+    assert out == RunOutcome("completed", None, 0)

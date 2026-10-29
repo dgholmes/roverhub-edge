@@ -494,11 +494,10 @@ class MissionExecutor:
     async def _resume(self, run: _Run) -> None:
         # §6.4 step 1: ownership is not required here; the operator just released.
         robot = self._host.robot()
+        # guard_failure reads `passive` as poweredDown: idle power-down, a
+        # latched E-Stop or the handheld remote left it de-energised. Never
+        # wake it from passive here; that is Release E-Stop's job alone.
         reason = guard_failure(robot, True, self._host.estop_active())
-        if reason is None and robot.sdk_state == "passive":
-            # Idle power-down (or a latched E-Stop) left it de-energised. Never
-            # wake it from passive here; that is Release E-Stop's job alone.
-            reason = "poweredDown"
         if reason is not None:
             self.abort(reason)
             return

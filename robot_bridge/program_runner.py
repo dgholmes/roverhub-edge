@@ -13,8 +13,18 @@ Where it differs from run.ts, on purpose:
 - No `prepare`. The cloud resolves a SPEAK step's clip before the run starts, so
   it arrives in `params["clip_id"]`. A SPEAK step with `speech` but no clip is a
   failed step, not something to synthesise here.
-- No `poweredDown` inference from PASSIVE (run.ts:122-141). The browser could not
-  see the bridge's idle power-down; the bridge can, and the executor handles it.
+- The `poweredDown` inference from PASSIVE (run.ts:122-141) is kept, in a
+  narrower form: `guard_failure` reads `sdk_state == "passive"` as
+  `poweredDown`, so a robot put into `passive` by something other than the
+  bridge (the handheld remote's E-Stop, the robot's own protective passive)
+  ends the run aborted/poweredDown (final review I1, ruling 2026-10-29). Only
+  `passive`: `ready` and `stand_down` are postures a program may choose. The
+  bridge's own idle power-down is handled by the executor, as before.
+- Waits are not blind to `passive`: `wait` and `waitUntil` check for it at
+  least every `POLL_S` (`passive_seen`), so a robot stopped by the remote and
+  recovered before the wait ends is not moved by the next step. Only that: the
+  rest of the guard is still checked before each command, as in run.ts, so a
+  `waitUntil fallen` can still see the robot fall.
 - No `yieldOften` (run.ts:175). asyncio has no frozen UI to keep clickable. The
   step budget still bounds a run.
 - `guard_failure` also consults the bridge's E-Stop latch, which is set before the
@@ -293,9 +303,19 @@ def guard_failure(robot: Optional[RobotView], owns_control: bool, estop_active: 
         return "fault"
     if robot.posture == "fallen":
         return "fallen"
+    if robot.sdk_state == "passive":
+        # The robot's own E-Stop state. The bridge never sends it during a run
+        # (ESTOP sets the latch first, and is named above), so this is the
+        # handheld remote or the robot itself. Never `ready` / `stand_down`.
+        return "poweredDown"
     if not owns_control:
         return "controlLost"
     return None
+
+
+def passive_seen(robot: Optional[RobotView]) -> bool:
+    """The robot reports `passive`, its own E-Stop state (see guard_failure)."""
+    return robot is not None and robot.sdk_state == "passive"
 
 
 def _estop_seen(fx: RunnerEffects) -> bool:
@@ -335,6 +355,23 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
         nonlocal steps_run
         steps_run += 1
         return steps_run > LIMITS.max_steps_per_run
+
+    async def guarded_sleep(seconds: float) -> Tuple[str, Optional[str]]:
+        """gate.sleep(seconds) in slices of at most POLL_S, checking for
+        `passive` after each one (final review I1). Returns (gate.sleep's
+        answer, None), or ("guard", "poweredDown") once the robot is in it."""
+        if seconds <= 0:
+            return await gate.sleep(seconds), None
+        deadline = gate.now() + seconds
+        while True:
+            remaining = deadline - gate.now()
+            if remaining <= 0:
+                return "done", None
+            slept = await gate.sleep(min(remaining, POLL_S))
+            if slept != "done":
+                return slept, None
+            if passive_seen(fx.robot()):
+                return "guard", "poweredDown"
 
     async def run_list(lst: List[ProgramStep]) -> Optional[_Halt]:
         for step in lst:
@@ -412,7 +449,9 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
         if step.kind == "wait":
             note(step, "started")
             while True:
-                slept = await gate.sleep(step.seconds)
+                slept, guard = await guarded_sleep(step.seconds)
+                if slept == "guard":
+                    return halt(step, "aborted", guard, "cancelled")
                 if slept == "stopped":
                     return stop_halt(step)
                 if slept == "done":
@@ -434,7 +473,9 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             while not evaluate(step.condition, fx.robot()):
                 if gate.now() - t0 >= LIMITS.wait_until_seconds:
                     return halt(step, "failed", "waitUntilTimeout", "failed")
-                slept = await gate.sleep(POLL_S)
+                slept, guard = await guarded_sleep(POLL_S)
+                if slept == "guard":
+                    return halt(step, "aborted", guard, "cancelled")
                 if slept == "stopped":
                     return stop_halt(step)
                 if slept == "paused":

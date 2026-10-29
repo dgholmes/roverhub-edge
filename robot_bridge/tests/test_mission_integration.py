@@ -534,3 +534,24 @@ async def test_the_pausing_operator_can_resume_after_a_deadman_release(make_conf
     b.adapter.finish_walk()
     await b.executor.wait_idle()
     assert b.ended() == ("completed", None)
+
+
+# --- Final review I1: passive by the handheld remote mid-run ----------------
+
+
+async def test_remote_passive_during_a_wait_ends_the_run_and_nothing_moves(make_config):
+    """E-Stop from the handheld remote (or the robot's protective passive)
+    while the program waits. Even if the robot is recovered before the wait
+    would have ended, the run is over: the next walk is never sent."""
+    b = Bridge(make_config)
+    await b.start({"kind": "wait", "blockId": "w", "label": "w", "seconds": 30}, walk("a"))
+    await settle()
+    b.adapter._sdk_state = "passive"  # the remote; the bridge did not send it
+    await asyncio.sleep(0.7)  # more than one guard poll
+    b.adapter._sdk_state = "balance_stand"  # ... and recovered by the remote
+    await asyncio.wait_for(b.executor.wait_idle(), 2.0)
+
+    assert b.ended() == ("aborted", "poweredDown")
+    assert b.adapter.line_walk_calls == []
+    assert b.safety.control_owner is None
+    assert "passive" not in b.adapter.set_state_calls
