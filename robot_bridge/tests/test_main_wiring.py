@@ -202,6 +202,15 @@ async def test_idle_is_suspended_while_executing_or_while_a_mission_holds_contro
     assert active() is True
 
 
+async def test_a_stale_mission_hold_with_no_run_does_not_suspend_idle(make_config):
+    """Otherwise a mission hold left behind with no run would keep idle
+    suspended forever, and the robot would never be lowered."""
+    b = Bridge(make_config)
+    b.safety.acquire_control("mission:gone")
+    assert b.executor.active_run is None
+    assert make_idle_mission_active(b.safety, b.executor)() is False
+
+
 # --- Reporter factory and shutdown --------------------------------------------
 
 

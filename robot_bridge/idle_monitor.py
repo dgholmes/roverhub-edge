@@ -69,14 +69,24 @@ class IdleMonitor:
     async def check_once(self) -> bool:
         """Returns True only if this call actually powered the robot down."""
         timeout = self._config.idle_passive_timeout_s
-        if timeout <= 0 or self._fired:
+        if timeout <= 0:
+            return False
+        # A running mission owns the robot's motion and must not be interrupted
+        # by an idle timer. It also counts as activity: mission steps never pass
+        # through record_command(), so without re-arming here a run longer than
+        # the timeout would end with the robot lowered within one check of
+        # finishing (spec 6.5: it is left where the program left it). Idle
+        # therefore counts from when mission activity ends.
+        if self._mission_active_provider():
+            self.record_command()
+            return False
+        if self._fired:
             return False
         if self._clock() - self._last_command_at < timeout:
             return False
         # E-Stop has already halted the robot and `passive` is E-Stop's own SDK
-        # target, so there's nothing to add. A running mission owns the robot's
-        # motion and must not be interrupted by an idle timer.
-        if self._estop_active_provider() or self._mission_active_provider():
+        # target, so there's nothing to add.
+        if self._estop_active_provider():
             return False
 
         try:

@@ -147,10 +147,14 @@ def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery,
 def make_idle_mission_active(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], bool]:
     """IdleMonitor's mission_active_provider: a program's long `wait` is not
     the robot being idle (spec 6.2). Suspended while the executor drives, and
-    also whenever a mission holds control, so idle can never lower a robot a
-    mission is holding. A paused run (an operator holds control) does not
-    suspend it: the normal timer applies (6.4)."""
-    return lambda: executor.executing or safety.mission_holds_control
+    also while a mission holds control during a run, so idle can never lower a
+    robot a mission is holding. A mission hold with no run behind it is stale
+    and does not count, or it would suspend idle forever. A paused run (an
+    operator holds control) does not suspend it: the normal timer applies
+    (6.4). IdleMonitor re-arms its timer while this is True, so idle counts
+    from when mission activity ends."""
+    return lambda: executor.executing or (
+        safety.mission_holds_control and executor.active_run is not None)
 
 
 def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], None]:
@@ -457,8 +461,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([video_keeper.run_forever()] if video_keeper is not None else []),
         )
     finally:
-        # A run cannot outlive the process (spec 6.7): end it as
-        # failed/bridgeRestarted, bounded, without waiting for the cloud.
+        # Best effort: end an active run as failed/bridgeRestarted, bounded,
+        # without waiting for the cloud. This only runs if the loop unwinds; a
+        # SIGTERM kills the process without it. The backend's boot-id
+        # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
 
 

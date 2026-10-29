@@ -228,8 +228,10 @@ async def test_control_is_not_released_when_the_robot_was_already_down(make_conf
 @pytest.mark.asyncio
 async def test_idle_power_down_skipped_while_executing(make_config):
     """A program's `wait 4 min` is not the robot being idle (spec section 6.2).
-    Wired as main.py wires it: the executor's `executing` suspends the timer,
-    and it applies again once the run is paused."""
+    Wired as main.py wires it (make_idle_mission_active): the executor's
+    `executing` suspends the timer, and once the run is paused the normal
+    timer applies, counted from the pause."""
+    from main import make_idle_mission_active
     from test_mission_integration import OPERATOR, Bridge, walk
 
     b = Bridge(make_config)
@@ -240,7 +242,7 @@ async def test_idle_power_down_skipped_while_executing(make_config):
     released = []
     monitor = _monitor(
         make_config, adapter, clock,
-        mission_active_provider=lambda: b.executor.executing,
+        mission_active_provider=make_idle_mission_active(b.safety, b.executor),
         on_release_control=lambda: released.append(True),
     )
     clock.advance(301.0)
@@ -250,5 +252,57 @@ async def test_idle_power_down_skipped_while_executing(make_config):
     # Paused: the operator holds control, and the normal timer applies.
     await b.send("TAKE_CONTROL", OPERATOR)
     assert not b.executor.executing
+    assert await monitor.check_once() is False
+    clock.advance(301.0)
     assert await monitor.check_once() is True
     assert adapter.set_state_calls == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_longer_than_the_timeout_does_not_end_with_the_robot_lowered(make_config):
+    """Mission steps never call record_command(), so a run longer than the
+    timeout must still count as activity: the robot is left where the program
+    left it (spec 6.5), and lowered only after a full timeout of real
+    idleness after the run."""
+    from main import make_idle_mission_active
+    from test_mission_integration import Bridge, settle, walk
+
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    adapter, clock = _FakeAdapter(sdk_state="walk", robot_type="quad"), _Clock()
+    monitor = _monitor(
+        make_config, adapter, clock,
+        mission_active_provider=make_idle_mission_active(b.safety, b.executor),
+    )
+    for _ in range(10):  # a 50-minute run, checked as the loop would
+        clock.advance(301.0)
+        assert await monitor.check_once() is False
+
+    b.adapter.finish_walk()
+    await settle()
+    await b.executor.wait_idle()
+    assert b.executor.active_run is None
+
+    assert await monitor.check_once() is False
+    clock.advance(299.0)
+    assert await monitor.check_once() is False
+    assert adapter.set_state_calls == []
+    clock.advance(2.0)
+    assert await monitor.check_once() is True
+    assert adapter.set_state_calls == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_mission_activity_rearms_a_monitor_that_already_fired(make_config):
+    adapter, clock = _FakeAdapter(), _Clock()
+    active = {"value": False}
+    monitor = _monitor(make_config, adapter, clock, mission_active_provider=lambda: active["value"])
+    clock.advance(301.0)
+    assert await monitor.check_once() is True
+    active["value"] = True
+    adapter.sdk_state = "wheel_loco"  # the mission stood it back up
+    assert await monitor.check_once() is False
+    active["value"] = False
+    clock.advance(301.0)
+    assert await monitor.check_once() is True
+    assert adapter.set_state_calls == ["ready", "ready"]
