@@ -546,6 +546,34 @@ async def test_stop_while_paused_leaves_the_operators_motion_alone():
     assert h.host.stops == ["operator took control"]  # no "Stop mission"
 
 
+async def test_stop_during_resume_warm_up_cancels_it_and_stops_motion():
+    """The resume's stand-up is the mission's motion, not the operator's: the
+    operator released, so a Stop then must cut it (unlike a Stop while paused)."""
+    h = Harness()
+    h.host.blocking.add("a")
+    warm_up_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await warm_up_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up
+    resume = h.ex._run.resume_task
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["operator took control", "Stop mission"]
+    await settle()
+    assert resume.cancelled()
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert "resumed" not in h.kinds()
+    assert [s[1] for s in h.host.steps] == ["a"]  # never redone
+
+
 # --- the start's warm-up window ------------------------------------------------
 class SlowWarmUp:
     """Holds the first warm-up open until `release()`."""
@@ -595,6 +623,29 @@ async def test_stop_during_start_warm_up_refuses_the_start():
     assert e.value.code == "REJECTED_STOPPED"
     assert h.host.owner is None and h.ex.active_run is None
     assert h.events == [] and h.host.steps == []
+
+
+async def test_stop_during_start_warm_up_cuts_the_warm_up():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["Stop mission"]
+    slow.release()
+    with pytest.raises(MissionRejected):
+        await task
+
+
+async def test_stop_for_another_run_during_warm_up_moves_nothing():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop("other")
+    assert h.host.stops == []
+    slow.release()
+    await task
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
 
 
 async def test_stop_for_another_run_during_warm_up_is_ignored():

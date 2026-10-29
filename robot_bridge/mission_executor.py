@@ -29,22 +29,32 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, List, Literal, Optional, Protocol, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING, Awaitable, Callable, Dict, List, Literal, Optional, Protocol, Set, Tuple, Union,
+)
 
 from program_runner import (
     RobotView,
     RunGate,
     RunLogEntry,
     SendResult,
+    StepOutcome,
     guard_failure,
     run_program,
 )
 from run_reporter import RunReporter
 from shared.schemas.bridge_status import ActiveRun
-from shared.schemas.commands import MISSION_OWNER_PREFIX
+from shared.schemas.commands import MISSION_OWNER_PREFIX, Command
 from shared.schemas.missions import CommandStep, ProgramStep, WaitStep, WaitUntilStep
+
+if TYPE_CHECKING:
+    # Type-only: command_sender imports this module to hand START_MISSION to the
+    # executor, so a runtime import back would be a cycle.
+    from command_sender import CommandSender
+    from safety_manager import SafetyManager
 
 logger = logging.getLogger("robot_bridge.mission_executor")
 
@@ -362,15 +372,28 @@ class MissionExecutor:
         if pending is not None and pending.run_id == run_id:
             if pending.stop_reason is None:
                 pending.stop_reason = "stopped"
+            # The start's stand-up is the mission's motion: cut it. The start is
+            # then refused REJECTED_STOPPED once the warm-up returns. (A set_state
+            # already in flight is untracked by cancel_motions and still lands;
+            # what this cuts is anything the adapter does track.)
+            await self._host.stop_motion("Stop mission")
             return
         run = self._run
         if run is None or run.run_id != run_id:
             return
+        resume = run.resume_task
+        resuming = resume is not None and not resume.done()
         paused = run.gate.paused
+        if resuming:
+            # The operator released and the resume is standing the robot back
+            # up: that motion is the mission's, not the operator's, so it is cut
+            # like any other mission motion. Cancel first, so the resume cannot
+            # reclaim control or reopen the gate after the stop.
+            resume.cancel()
         run.gate.stop("stopped")
-        # While paused the operator is driving, and any motion is theirs: there
-        # is no mission motion to cancel.
-        if not paused:
+        # While genuinely paused the operator is driving, and any motion is
+        # theirs: there is no mission motion to cancel.
+        if resuming or not paused:
             await self._host.stop_motion("Stop mission")
 
     def abort(self, reason: str, result: Literal["aborted", "failed"] = "aborted") -> None:
@@ -482,3 +505,97 @@ class MissionExecutor:
         task = self._run.task if self._run is not None else self._last_task
         if task is not None:
             await asyncio.wait({task})
+
+
+# How a step command's final stage reads to the runner. `timed_out` is
+# "unknown", not "failed": the bridge stopped waiting, but the motion may still
+# be running (command_sender's timeout bounds the command, not the robot), and
+# run.ts halts on an unknown answer as `noAnswer` rather than `commandFailed`.
+_STAGE_OUTCOME: Dict[str, StepOutcome] = {
+    "execution_completed": "completed",
+    "execution_failed": "failed",
+    "cancelled": "cancelled",
+    "timed_out": "unknown",
+}
+
+
+def _ignore_ack(command: Command) -> None:
+    """Internal steps publish no acks. The run's own events (step_started,
+    step_done, ...) already say what each step did, and a stream of mission
+    commands on the ack topic would land in every operator's Logs panel as if
+    someone at a console had sent them."""
+
+
+class BridgeExecutorHost(ExecutorHost):
+    """ExecutorHost over the bridge's real command path (spec §6.2).
+
+    Every step goes through `CommandSender.handle_command` as
+    `initiated_by=mission:<run_id>`, so it meets the same safety gate as a
+    console command (E-Stop latch, owner check, passive lock, battery, state
+    validation) and every motion stays cancellable by cancel_motions().
+
+    CommandSender and SafetyManager are duck-typed at runtime: command_sender
+    imports this module, so importing it back would be a cycle.
+    """
+
+    def __init__(
+        self,
+        sender: "CommandSender",
+        safety: "SafetyManager",
+        robot_view: Callable[[], RobotView],
+        adapter,
+        robot_id: str = "",
+    ) -> None:
+        self._sender = sender
+        self._safety = safety
+        self._robot_view = robot_view
+        self._adapter = adapter
+        # Stamped on each step's Command (a required field). The steps never
+        # leave the bridge, so this is for logs and parity only.
+        self._robot_id = robot_id
+
+    async def run_step(self, type: str, params: dict, label: str, initiated_by: str) -> SendResult:
+        command = Command(
+            command_id=f"{initiated_by}-{uuid.uuid4().hex[:8]}",
+            robot_id=self._robot_id,
+            type=type,
+            label=label,
+            params=params,
+            initiated_by=initiated_by,
+        )
+        await self._sender.handle_command(command, on_ack=_ignore_ack)
+        outcome = _STAGE_OUTCOME.get(command.current_stage, "failed")
+        if outcome != "completed":
+            # The runner records only the outcome; keep the reason (a REJECTED_*
+            # code, or the SDK's error) somewhere a person can find it.
+            logger.warning("mission step %s (%s) ended %s: %s",
+                           command.command_id, type, command.current_stage, command.failure_reason)
+        snapshot_id = (command.result or {}).get("snapshot_id")
+        return SendResult(outcome, snapshot_id)
+
+    async def warm_up(self) -> None:
+        # As handle_command does: a robot type that cannot be read falls back to
+        # the capability table's default rather than failing the warm-up.
+        try:
+            robot_type = await self._adapter.get_robot_config()
+        except Exception:
+            robot_type = None
+        await self._sender.warm_up(robot_type)
+
+    def acquire_control(self, owner: str) -> None:
+        self._safety.acquire_control(owner)
+
+    def release_control(self) -> None:
+        self._safety.release_control()
+
+    def control_owner(self) -> Optional[str]:
+        return self._safety.control_owner
+
+    async def stop_motion(self, reason: str) -> None:
+        await self._sender.stop_all_motion(reason)
+
+    def robot(self) -> RobotView:
+        return self._robot_view()
+
+    def estop_active(self) -> bool:
+        return self._safety.estop_active

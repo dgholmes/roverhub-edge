@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Callable, List, Optional
+
+from pydantic import TypeAdapter, ValidationError
 
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
+from mission_executor import MissionRejected
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command, CommandStageEvent
+from shared.schemas.missions import ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
 
@@ -37,6 +41,11 @@ PASSIVE_NEEDS_REMOTE = (
 # measured 2026-10-28); a step it is not going to make never arrives at all
 # (see try_set_state).
 PASSIVE_WAKE_TIMEOUT_S = 10.0
+
+# START_MISSION's steps arrive as JSON. Validated here, at the edge's own
+# boundary, so a malformed program fails its start with a reason instead of
+# failing somewhere mid-run (spec 2026-10-29 section 6.6).
+_PROGRAM_STEPS = TypeAdapter(List[ProgramStep])
 
 # Index of the duration element in each command type's step tuples.
 # VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
@@ -131,10 +140,25 @@ class CommandSender:
         self._on_ack = on_ack
         self._battery_percent_provider = battery_percent_provider
         self._cmd_timeout_s = cmd_timeout_s
+        # The mission executor (spec 2026-10-29 section 6). Attached after
+        # construction because it is built over this sender (BridgeExecutorHost
+        # sends every step back through handle_command). None until then, and
+        # START_MISSION / STOP_MISSION fail with a reason rather than no-op.
+        self._mission_executor = None
 
-    async def handle_command(self, command: Command) -> None:
-        self._advance(command, "cloud_received")
-        self._advance(command, "cloud_validated")
+    def attach_mission_executor(self, executor) -> None:
+        self._mission_executor = executor
+
+    async def handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
+        """Run one command through the safety gate to the robot, and return it
+        with its final stage (and failure_reason / result) filled in.
+
+        `on_ack` replaces the constructor's handler for this call only. Mission
+        steps pass a no-op, so the run's internal commands never reach the ack
+        topic; they read their outcome off the returned command instead."""
+        ack = on_ack if on_ack is not None else self._on_ack
+        self._advance(command, "cloud_received", ack)
+        self._advance(command, "cloud_validated", ack)
 
         try:
             sdk_state: Optional[str] = await self._adapter.get_sdk_state()
@@ -166,8 +190,8 @@ class CommandSender:
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
-            self._advance(command, "execution_failed")
-            return
+            self._advance(command, "execution_failed", ack)
+            return command
         # Captured in the same synchronous step as the safety approval. An E-Stop
         # or release-control that lands between here and the adapter call (there
         # are awaits in between) bumps the adapter's epoch; _execute then refuses
@@ -176,8 +200,8 @@ class CommandSender:
         # stream just AFTER the E-Stop had cancelled everything in flight.
         dispatch_epoch = self._adapter.motion_epoch
 
-        self._advance(command, "bridge_received")
-        self._advance(command, "local_safety_check")
+        self._advance(command, "bridge_received", ack)
+        self._advance(command, "local_safety_check", ack)
 
         # Stamped BEFORE the call, because that is when they happen. The SDK's
         # execute() blocks until the robot reports the sequence finished, so
@@ -192,8 +216,8 @@ class CommandSender:
         # wrapper API surfaces no earlier observation point than the final
         # SequenceProgress, so there is no honest moment for it before the call
         # returns. See the 2026-08-12 PRD-vs-SDK audit, F6.
-        self._advance(command, "sdk_sent")
-        self._advance(command, "execution_started")
+        self._advance(command, "sdk_sent", ack)
+        self._advance(command, "execution_started", ack)
 
         budget_s = self._cmd_timeout_s + expected_duration_s(command)
         try:
@@ -226,14 +250,15 @@ class CommandSender:
                 "command %s (%s) timed out after %gs; the SDK call is still running "
                 "in its worker thread", command.command_id, command.type, budget_s,
             )
-            self._advance(command, "timed_out")
-            return
+            self._advance(command, "timed_out", ack)
+            return command
         except Exception as exc:
             command.failure_reason = str(exc)
-            self._advance(command, "execution_failed")
-            return
+            self._advance(command, "execution_failed", ack)
+            return command
 
-        self._advance(command, "execution_completed")
+        self._advance(command, "execution_completed", ack)
+        return command
 
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
@@ -258,6 +283,15 @@ class CommandSender:
         caps = capabilities_for(robot_type)
         if command.type == "ESTOP":
             self._safety.trigger_estop()
+            # End the run BEFORE cutting its motion (spec 2026-10-29 section
+            # 6.5). The other way round, the cancelled step reaches the runner
+            # while the run is still live and is read as a failed step
+            # (commandFailed), or, while paused, as a step to redo. Ending it
+            # first means the run ends `estop`, and stays ended: Release E-Stop
+            # never resumes a run, because there is no run left to resume.
+            executor = self._mission_executor
+            if executor is not None:
+                executor.abort("estop")
             # BEFORE the state change, and without a braking ramp. A held DRIVE
             # sequence, or a LINE_WALK / ROTATE / balance / pose still executing,
             # is committed motion the robot will otherwise run to its end; left
@@ -266,7 +300,7 @@ class CommandSender:
             # unknown (2026-08-12 audit F3). Cancelling first means the stop is
             # the only thing the robot is being told. No ramp: that is the
             # difference between an E-Stop and a key release.
-            await self._stop_all_motion("E-Stop")
+            await self.stop_all_motion("E-Stop")
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
@@ -308,32 +342,29 @@ class CommandSender:
             enabled = bool(params.get("enabled", True))
             await self._adapter.enable_obstacle_avoidance(enabled)
         elif command.type == "TAKE_CONTROL":
-            # commandPolicy.ts allows TAKE_CONTROL from STAND (balance_stand)
-            # or PASSIVE (stand_down) -- the operator shouldn't have to
-            # separately click Stand first. For quad robots this runs the
-            # SDK's own documented warm-up chain (balance_stand() then
-            # walk(), high_level.md E9) so it works the same whether
-            # starting from stand_down or already standing (a redundant
-            # balance_stand call when already standing is harmless).
-            # Without the walk() step, abstract_state would flip to
-            # MANUAL/ASSISTED but the SDK itself would stay at balance_stand,
-            # so every subsequent VELOCITY_SEQUENCE burst would have nothing
-            # to move from. Wheel robots have no equivalent balance stage in
-            # their FSM (docs/03-sdk-integration.md SS7.2's wheeled state
-            # list has no balance_stand) -- wheel_loco is the direct target.
-            # The chain never starts from `passive`: safety_manager refuses
-            # TAKE_CONTROL while the robot is in it, because the SDK cannot
-            # bring a robot out of `passive` (PASSIVE_NEEDS_REMOTE). This used
-            # to insert `ready` first for that case; that step hung for the
-            # whole command budget every time it ran (2026-10-26).
-            if robot_type == "wheel":
-                # wheel_loco is wheel mode's equivalent of balance_stand, and is
-                # simultaneously its drive state -- there is no separate gait to
-                # engage afterwards.
-                await self._adapter.set_state(caps.stand_state)
-            else:
-                await self._adapter.set_state(caps.stand_state)
-                await self._adapter.set_state(caps.default_gait)
+            # A person can always take a robot away from automation (spec
+            # 2026-10-29 section 6.3): a run in progress is paused first, which
+            # cancels its in-flight step (to be redone on release) before the
+            # warm-up below stands the robot up for the operator.
+            # Unconditionally, not only while a run is executing: a run still
+            # in its start warm-up is not `executing` yet, and the executor
+            # refuses that start only if it sees the take-over. With nothing
+            # running it is a no-op.
+            executor = self._mission_executor
+            run_paused = False
+            if executor is not None:
+                await executor.pause_for_operator()
+                active = executor.active_run
+                run_paused = active is not None and active.status == "paused"
+            try:
+                await self.warm_up(robot_type)
+            except BaseException:
+                # The run paused for an operator who never got control, so
+                # nobody will release to resume it: end it rather than leave
+                # it paused forever with the mission's hold still on the robot.
+                if run_paused:
+                    executor.abort("controlLost")
+                raise
             # Claimed only after the warm-up chain succeeds -- a failed
             # bring-up must not leave the robot locked to an operator who never
             # actually got control of it.
@@ -355,12 +386,29 @@ class CommandSender:
             # executing -- first: the robot is leaving manual control, so a
             # sequence still in flight would keep driving it through (and past)
             # the transition out.
-            await self._stop_all_motion("release of control")
+            await self.stop_all_motion("release of control")
             # A robot in `passive` cannot be moved over the SDK; the release
             # itself must still go through so nobody is left holding it.
             if sdk_state != "passive":
                 await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
+            # A run paused by this operator's take-over resumes now (section
+            # 6.4), redoing the step the take-over interrupted. While a mission
+            # is driving, RELEASE_CONTROL never gets this far: safety_manager
+            # refuses it REJECTED_MISSION_HOLDS_CONTROL, so a stray release
+            # from another tab cannot end the mission's hold mid-run.
+            if self._mission_executor is not None:
+                self._mission_executor.resume_after_release()
+        elif command.type == "START_MISSION":
+            await self._start_mission(params)
+        elif command.type == "STOP_MISSION":
+            # From any operator, in any state, under the E-Stop latch too
+            # (safety_manager approves it unconditionally): ending a run must
+            # always work. An unknown or already-ended run_id is a no-op.
+            run_id = params.get("run_id")
+            if not run_id:
+                raise SdkExecutionError("STOP_MISSION carries no run_id")
+            await self._require_mission_executor().stop(str(run_id))
         elif command.type == "SET_STATE":
             await self._adapter.set_state(params["state"])
         elif command.type == "SET_GAIT":
@@ -470,12 +518,89 @@ class CommandSender:
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
-    async def _stop_all_motion(self, reason: str) -> None:
+    async def warm_up(self, robot_type: Optional[str]) -> None:
+        """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with
+        the mission executor's start and resume (BridgeExecutorHost.warm_up).
+
+        commandPolicy.ts allows TAKE_CONTROL from STAND (balance_stand)
+        or PASSIVE (stand_down) -- the operator shouldn't have to
+        separately click Stand first. For quad robots this runs the
+        SDK's own documented warm-up chain (balance_stand() then
+        walk(), high_level.md E9) so it works the same whether
+        starting from stand_down or already standing (a redundant
+        balance_stand call when already standing is harmless).
+        Without the walk() step, abstract_state would flip to
+        MANUAL/ASSISTED but the SDK itself would stay at balance_stand,
+        so every subsequent VELOCITY_SEQUENCE burst would have nothing
+        to move from. Wheel robots have no equivalent balance stage in
+        their FSM (docs/03-sdk-integration.md SS7.2's wheeled state
+        list has no balance_stand) -- wheel_loco is the direct target.
+        The chain never starts from `passive`: safety_manager refuses
+        TAKE_CONTROL while the robot is in it, because the SDK cannot
+        bring a robot out of `passive` (PASSIVE_NEEDS_REMOTE). This used
+        to insert `ready` first for that case; that step hung for the
+        whole command budget every time it ran (2026-10-26).
+        """
+        caps = capabilities_for(robot_type)
+        if robot_type == "wheel":
+            # wheel_loco is wheel mode's equivalent of balance_stand, and is
+            # simultaneously its drive state -- there is no separate gait to
+            # engage afterwards.
+            await self._adapter.set_state(caps.stand_state)
+        else:
+            await self._adapter.set_state(caps.stand_state)
+            await self._adapter.set_state(caps.default_gait)
+
+    def _require_mission_executor(self):
+        if self._mission_executor is None:
+            raise RuntimeError(
+                "mission runs are not available on this bridge (no mission executor attached)"
+            )
+        return self._mission_executor
+
+    async def _start_mission(self, params: dict) -> None:
+        """START_MISSION: validate the program, then hand it to the executor.
+
+        Returns once the run is running, not when it ends: the command's ack
+        means "started" (spec 2026-10-29 section 6.1), and the run's end
+        arrives as a run event. A refusal is raised as "<CODE>: <message>" so
+        the ack's failure_reason leads with a code the backend and the
+        operator's client can recognise (runs/dispatch.py fails the run with
+        it).
+        """
+        executor = self._require_mission_executor()
+        run_id = params.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise SdkExecutionError("REJECTED_INVALID_PROGRAM: START_MISSION carries no run_id")
+        try:
+            steps = _PROGRAM_STEPS.validate_python(params.get("steps"))
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(part) for part in first["loc"]) or "steps"
+            raise SdkExecutionError(
+                f"REJECTED_INVALID_PROGRAM: the program's steps are not valid "
+                f"({exc.error_count()} error(s); first at {where}: {first['msg']})"
+            ) from None
+        max_duration_s = params.get("max_duration_s")
+        if max_duration_s is not None:
+            try:
+                max_duration_s = float(max_duration_s)
+            except (TypeError, ValueError):
+                raise SdkExecutionError(
+                    f"REJECTED_INVALID_PROGRAM: max_duration_s is not a number ({max_duration_s!r})"
+                ) from None
+        try:
+            await executor.start(run_id, steps, max_duration_s)
+        except MissionRejected as rejected:
+            raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
+
+    async def stop_all_motion(self, reason: str) -> None:
         """Cut every motion in flight: discrete ones (via the adapter) and the
         held DRIVE sequence (via velocity_driver). Used by ESTOP and
-        RELEASE_CONTROL.
+        RELEASE_CONTROL, and by the mission executor (BridgeExecutorHost) to
+        pause, stop or time out a run.
 
-        Only those two. A new motion arriving while another runs is NOT
+        Only those. A new motion arriving while another runs is NOT
         preempted -- each command is its own coroutine and nothing serialises
         them, as before this change; altering that is a separate decision.
 
@@ -511,7 +636,7 @@ class CommandSender:
         """
         return caps.safe_stop_state if robot_type == "wheel" else caps.stand_state
 
-    def _advance(self, command: Command, stage: str) -> None:
+    def _advance(self, command: Command, stage: str, ack: AckHandler) -> None:
         command.current_stage = stage
         command.stages.append(CommandStageEvent(stage=stage, at=datetime.now(timezone.utc).isoformat()))
-        self._on_ack(command)
+        ack(command)

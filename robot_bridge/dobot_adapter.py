@@ -481,7 +481,7 @@ class DobotAdapter:
 
         Does NOT touch DRIVE's held velocity sequence -- velocity_driver owns
         that handle and cuts it with its own stop(). Callers stopping the robot
-        need both; see command_sender._stop_all_motion.
+        need both; see command_sender.stop_all_motion.
 
         Cancelling the raw gRPC call is what stops the robot: measured on
         hardware for velocity sequences (velocity_continuity_experiment.py
