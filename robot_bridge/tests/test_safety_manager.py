@@ -544,3 +544,31 @@ def test_ordinary_steps_from_the_mission_owner_still_pass(make_config, t):
     params = {"state": "balance_stand"} if t == "SET_STATE" else {}
     assert s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk",
                    state=params.get("state")).approved
+
+
+# --- Final review M6: an owner change is published at once -------------------
+def test_on_control_change_fires_only_when_the_owner_changes(make_config):
+    safety = SafetyManager(make_config())
+    changes = []
+    safety.on_control_change = lambda: changes.append(safety.control_owner)
+
+    safety.acquire_control("operator-1")
+    safety.acquire_control("operator-1")  # no change
+    safety.release_control()
+    safety.release_control()  # no change
+    safety.acquire_control("mission:r1")
+
+    assert changes == ["operator-1", None, "mission:r1"]
+
+
+def test_a_failing_control_change_listener_never_breaks_the_hold(make_config):
+    safety = SafetyManager(make_config())
+
+    def boom():
+        raise RuntimeError("publish failed")
+
+    safety.on_control_change = boom
+    safety.acquire_control("operator-1")
+    assert safety.control_owner == "operator-1"
+    safety.release_control()
+    assert safety.control_owner is None

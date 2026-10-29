@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from config import BridgeConfig
 from shared.schemas.commands import (
@@ -11,6 +12,8 @@ from shared.schemas.commands import (
     WIRED_COMMAND_TYPES,
 )
 from shared.schemas.robot_capabilities import capabilities_for
+
+logger = logging.getLogger("robot_bridge.safety_manager")
 
 # Commands whose params carry a gait that must be resolved and validated
 # against the connected robot type.
@@ -81,6 +84,11 @@ class SafetyManager:
         self._config = config
         self._estop_active = False
         self._control_owner: Optional[str] = None
+        # Called (on the loop thread) whenever control_owner changes, so the
+        # retained /state carries the new owner at once rather than on the
+        # next heartbeat (spec 2026-10-29 section 7.4; final review M6). main
+        # wires it to the state publish. A failure in it never affects the hold.
+        self.on_control_change: Optional[Callable[[], None]] = None
 
     @property
     def estop_active(self) -> bool:
@@ -111,10 +119,21 @@ class SafetyManager:
         return self._control_owner
 
     def acquire_control(self, operator: Optional[str]) -> None:
-        self._control_owner = operator
+        self._set_owner(operator)
 
     def release_control(self) -> None:
-        self._control_owner = None
+        self._set_owner(None)
+
+    def _set_owner(self, owner: Optional[str]) -> None:
+        if owner == self._control_owner:
+            return
+        self._control_owner = owner
+        listener = self.on_control_change
+        if listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.exception("control-owner change listener failed")
 
     @property
     def mission_holds_control(self) -> bool:

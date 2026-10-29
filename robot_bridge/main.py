@@ -401,6 +401,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         on_change=publish_state,
     )
     sender.attach_mission_executor(executor)
+    # Who holds control is part of /state (spec 7.4) and is published as soon
+    # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
+    # release, idle power-down's release (final review M6).
+    safety.on_control_change = publish_state
 
     # Bridge-side so it still fires when the operator closes the browser tab or
     # the cloud uplink drops -- exactly when an unattended energised robot

@@ -313,3 +313,45 @@ async def test_idle_while_down_leaves_a_running_run_alone(make_config):
     assert b.executor.executing and "run_ended" not in b.kinds()
     b.adapter.finish_walk()
     await b.executor.wait_idle()
+
+
+# --- Final review M6: control_owner is published whenever it changes ---------
+
+
+async def test_take_and_release_control_publish_state_at_once(make_config):
+    """Spec 7.4: control_owner is published whenever it changes, not on the
+    next 5 s heartbeat. Wired as main.py wires it."""
+    config = make_config()
+    conn = _Connection()
+    latest = _state()
+    b = Bridge(make_config)
+    publish = lambda: publish_state_if_known(conn, latest, lambda: _update(config, latest, b))
+    b.safety.on_control_change = publish
+    b.executor._on_change = publish
+
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert conn.states and conn.states[-1].control_owner == OPERATOR
+
+    await b.send("RELEASE_CONTROL", OPERATOR)
+    assert conn.states[-1].control_owner is None
+
+    await b.start(walk("a"))
+    assert conn.states[-1].control_owner == OWNER
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert conn.states[-1].control_owner == OPERATOR
+    assert conn.states[-1].active_run.status == "paused"
+    await b.send("RELEASE_CONTROL", OPERATOR, {"resume_run": True})
+    await settle()
+    assert conn.states[-1].control_owner == OWNER
+    assert conn.states[-1].active_run.status == "running"
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    await settle()
+    assert conn.states[-1].control_owner is None and conn.states[-1].active_run is None
+
+
+def test_main_wires_control_changes_to_the_state_publish():
+    """main.run() hands SafetyManager the same publish the executor uses."""
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "safety.on_control_change = publish_state" in source
