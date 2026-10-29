@@ -1,0 +1,571 @@
+"""mission_executor: the run lifecycle around program_runner (spec §6).
+
+Everything runs against a FakeHost, so no CommandSender, SafetyManager or SDK is
+involved; Task 8's integration tests cover those. Time is virtual: the gate's
+waits and the watchdog's tick both go through `VirtualClock.sleep`, and only
+`advance()` moves the clock, so the time-cap case covers 71 s without waiting.
+"""
+import asyncio
+
+import pytest
+
+from mission_executor import MissionExecutor, MissionRejected
+from program_runner import RobotView, SendResult
+from run_reporter import RunReporter
+from shared.schemas.missions import CommandStep, SpeechSpec, WaitStep
+
+RUN = "r1"
+OWNER = f"mission:{RUN}"
+
+
+def view(**over) -> RobotView:
+    base = dict(
+        sdk_connected=True,
+        abstract_state="STAND",
+        sdk_state="balance_stand",
+        posture="upright",
+        battery_percent=80.0,
+        obstacle_avoidance=False,
+    )
+    base.update(over)
+    return RobotView(**base)
+
+
+def cmd(label: str, type_: str = "LINE_WALK", **kw) -> CommandStep:
+    return CommandStep(kind="command", blockId=label, label=label, type=type_, **kw)
+
+
+def wait(label: str, seconds: float) -> WaitStep:
+    return WaitStep(kind="wait", blockId=label, label=label, seconds=seconds)
+
+
+async def settle(n: int = 30) -> None:
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+class VirtualClock:
+    """A clock that only moves on `advance()`; `sleep` waits for virtual time."""
+
+    def __init__(self):
+        self.t = 0.0
+        self._waiters = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return
+        fut = asyncio.get_running_loop().create_future()
+        entry = (self.t + seconds, fut)
+        self._waiters.append(entry)
+        try:
+            await fut
+        finally:
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+
+    async def advance(self, dt: float) -> None:
+        target = self.t + dt
+        while True:
+            due = [w for w in self._waiters if w[0] <= target and not w[1].done()]
+            if not due:
+                break
+            nxt = min(w[0] for w in due)
+            self.t = nxt
+            for when, fut in list(self._waiters):
+                if when <= nxt and not fut.done():
+                    fut.set_result(None)
+            await settle()
+        self.t = target
+        await settle()
+
+
+class FakeHost:
+    def __init__(self):
+        self.owner = None
+        self.estop = False
+        self.view = view()
+        self.calls = []  # ordered record of lifecycle calls
+        self.steps = []  # (type, label, initiated_by)
+        self.stops = []
+        self.warm_ups = 0
+        self.releases = 0
+        self.blocking = set()  # labels whose run_step waits for finish() or stop_motion()
+        self.outcomes = {}  # label -> outcome for non-blocking steps
+        self._pending = []  # (label, future)
+
+    async def run_step(self, type, params, label, initiated_by):
+        self.steps.append((type, label, initiated_by))
+        if label in self.blocking:
+            fut = asyncio.get_running_loop().create_future()
+            self._pending.append((label, fut))
+            return SendResult(await fut)
+        return SendResult(self.outcomes.get(label, "completed"))
+
+    def finish(self, label, outcome="completed"):
+        for lbl, fut in list(self._pending):
+            if lbl == label and not fut.done():
+                fut.set_result(outcome)
+                self._pending.remove((lbl, fut))
+
+    async def warm_up(self):
+        self.warm_ups += 1
+        self.calls.append("warm_up")
+
+    def acquire_control(self, owner):
+        self.owner = owner
+        self.calls.append(f"acquire:{owner}")
+
+    def release_control(self):
+        self.releases += 1
+        self.owner = None
+        self.calls.append("release")
+
+    def control_owner(self):
+        return self.owner
+
+    async def stop_motion(self, reason):
+        self.stops.append(reason)
+        self.calls.append(f"stop_motion:{reason}")
+        # cancel_motions(): an in-flight motion comes back cancelled.
+        for lbl, fut in list(self._pending):
+            if not fut.done():
+                fut.set_result("cancelled")
+        self._pending.clear()
+
+    def robot(self):
+        return self.view
+
+    def estop_active(self):
+        return self.estop
+
+
+class Harness:
+    def __init__(self, upload_fails=False):
+        self.host = FakeHost()
+        self.clock = VirtualClock()
+        self.events = []
+        self.uploaded = []
+        self.changes = 0
+        self.reporters = {}
+
+        def upload(run_id, events):
+            if upload_fails:
+                raise OSError("cloud unreachable")
+            self.uploaded.extend(events)
+
+        def factory(run_id):
+            r = RunReporter(run_id, self.events.append, upload, lambda: "2026-10-29T00:00:00Z")
+            self.reporters[run_id] = r
+            return r
+
+        def on_change():
+            self.changes += 1
+
+        self.ex = MissionExecutor(
+            self.host, factory, on_change,
+            clock=self.clock, clock_iso=lambda: "2026-10-29T00:00:00Z", sleep=self.clock.sleep,
+        )
+
+    def kinds(self):
+        return [e.kind for e in self.events]
+
+    def ended(self):
+        ends = [e for e in self.events if e.kind == "run_ended"]
+        assert len(ends) == 1, self.kinds()
+        return ends[0].result, ends[0].reason
+
+    async def take_control(self, operator="operator-dev"):
+        """What command_sender does on TAKE_CONTROL: pause, then hand control over."""
+        await self.ex.pause_for_operator()
+        self.host.owner = operator
+        await settle()
+
+    async def release(self):
+        """What command_sender does on RELEASE_CONTROL: clear the owner, then resume."""
+        self.host.owner = None
+        self.ex.resume_after_release()
+        await settle()
+
+
+# --- start -------------------------------------------------------------------
+async def test_start_rejects_when_a_run_is_active():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start("r2", [cmd("x")], None)
+    assert e.value.code == "REJECTED_RUN_ACTIVE"
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+@pytest.mark.parametrize("holder", ["operator-dev", "mission:other"])
+async def test_start_rejects_when_someone_holds_control(holder):
+    h = Harness()
+    h.host.owner = holder
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert e.value.code == "REJECTED_CONTROL_HELD"
+    assert e.value.message
+    assert h.host.owner == holder
+    assert h.host.warm_ups == 0 and h.events == [] and h.ex.active_run is None
+
+
+@pytest.mark.parametrize(
+    "setup, steps, code",
+    [
+        (lambda host: setattr(host, "view", view(posture="fallen")), [cmd("a")], "REJECTED_ROBOT_FALLEN"),
+        (lambda host: setattr(host, "view", view(abstract_state="FAULT")), [cmd("a")], "REJECTED_ROBOT_FAULT"),
+        (lambda host: setattr(host, "estop", True), [cmd("a")], "REJECTED_ESTOP"),
+        (lambda host: setattr(host, "view", view(abstract_state="E_STOP")), [cmd("a")], "REJECTED_ESTOP"),
+        (lambda host: None, [], "REJECTED_NO_STEPS"),
+    ],
+)
+async def test_start_rejects_fallen_fault_estop_and_empty_steps(setup, steps, code):
+    h = Harness()
+    setup(h.host)
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, steps, None)
+    assert e.value.code == code
+    assert h.host.warm_ups == 0 and h.host.owner is None and h.events == []
+    assert h.ex.active_run is None and h.ex.executing is False
+
+
+async def test_start_warms_up_claims_control_and_emits_run_started():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    assert h.host.calls[:2] == ["warm_up", f"acquire:{OWNER}"]
+    assert h.events[0].kind == "run_started" and h.events[0].run_id == RUN
+    run = h.ex.active_run
+    assert run.run_id == RUN and run.status == "running"
+    assert run.started_at == "2026-10-29T00:00:00Z"
+    assert h.ex.executing is True
+    await settle()
+    assert h.host.steps == [("LINE_WALK", "a", OWNER)]
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_completed_run_releases_its_own_control_and_emits_run_ended_completed():
+    h = Harness()
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a", "b"]
+    assert h.ended() == ("completed", None)
+    assert h.kinds() == [
+        "run_started",
+        "step_started", "step_done",
+        "step_started", "step_done",
+        "run_ended",
+    ]
+    assert [e.block_id for e in h.events if e.kind.startswith("step_")] == ["a", "a", "b", "b"]
+    assert [e.message for e in h.events if e.kind == "step_started"] == ["a", "b"]
+    assert h.host.owner is None and h.host.releases == 1
+    assert h.ex.active_run is None and h.ex.executing is False
+
+
+async def test_failed_step_ends_failed_with_reason_and_step_failed_event():
+    h = Harness()
+    h.host.outcomes["a"] = "failed"
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "commandFailed")
+    failed = [e for e in h.events if e.kind == "step_failed"]
+    assert len(failed) == 1 and failed[0].reason == "commandFailed"
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+# --- pause / resume ----------------------------------------------------------
+async def test_pause_then_resume_redoes_the_step_and_reclaims_control():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control()
+    # Pause before cancel: the cancelled step is a pause, not a failure.
+    assert h.host.stops == ["operator took control"]
+    assert h.ex.executing is False and h.ex.active_run.status == "paused"
+    assert "paused" in h.kinds() and "run_ended" not in h.kinds()
+    assert len(h.host.steps) == 1  # nothing resent while paused
+
+    await h.release()
+    assert h.host.warm_ups == 2  # start, and resume (robot was up)
+    assert h.host.owner == OWNER
+    assert h.ex.executing is True and h.ex.active_run.status == "running"
+    # Reclaim and warm up before the runner wakes: resumed comes after the claim.
+    i_warm = len(h.host.calls) - 1 - h.host.calls[::-1].index("warm_up")
+    assert h.host.calls[i_warm + 1] == f"acquire:{OWNER}"
+    assert h.kinds().index("resumed") > h.kinds().index("paused")
+
+    assert [s[1] for s in h.host.steps] == ["a", "a"]  # redone in full
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["a", "a", "b"]
+    assert h.host.owner is None
+
+
+async def test_resume_does_not_stand_a_robot_the_program_laid_down():
+    h = Harness()
+    h.host.blocking.add("b")
+    steps = [cmd("down", "SET_STATE", params={"state": "ready"}), cmd("b", "SPEAK", params={"clip_id": "c"})]
+    await h.ex.start(RUN, steps, None)
+    await settle()
+    await h.take_control()
+    await h.release()
+    assert h.host.warm_ups == 1  # only the start's
+    assert h.host.owner == OWNER
+    assert "resumed" in h.kinds()
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_resume_stands_the_robot_up_again_after_a_later_set_state_up():
+    h = Harness()
+    h.host.blocking.add("b")
+    steps = [
+        cmd("down", "SET_STATE", params={"state": "stand_down"}),
+        cmd("up", "SET_STATE", params={"state": "balance_stand"}),
+        cmd("b"),
+    ]
+    await h.ex.start(RUN, steps, None)
+    await settle()
+    await h.take_control()
+    await h.release()
+    assert h.host.warm_ups == 2
+    h.host.finish("b")
+    await h.ex.wait_idle()
+
+
+@pytest.mark.parametrize(
+    "robot, reason",
+    [
+        (view(posture="fallen"), "fallen"),
+        (view(abstract_state="FAULT"), "fault"),
+        (view(abstract_state="E_STOP"), "estop"),
+        (view(sdk_connected=False), "unreachable"),
+        (view(abstract_state="PASSIVE", sdk_state="passive"), "poweredDown"),
+    ],
+)
+async def test_resume_aborts_when_robot_is_fallen(robot, reason):
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    h.host.view = robot
+    await h.release()
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", reason)
+    assert "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1
+    assert len(h.host.steps) == 1
+    assert h.host.owner is None
+
+
+async def test_resume_is_a_noop_when_not_paused():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    h.ex.resume_after_release()
+    await settle()
+    assert h.host.warm_ups == 1 and "resumed" not in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_take_control_again_during_resume_keeps_the_run_paused():
+    h = Harness()
+    h.host.blocking.add("a")
+    gate_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await gate_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up
+    await h.take_control("operator-2")  # a second take-over lands mid-resume
+    gate_open.set()
+    await settle()
+    assert h.host.owner == "operator-2"  # never taken from a person
+    assert h.ex.active_run.status == "paused"
+    assert "resumed" not in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.host.owner == "operator-2"
+
+
+# --- ending ------------------------------------------------------------------
+async def test_stop_ends_aborted_stopped_and_stops_motion():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.ex.stop("some-other-run")  # unknown run: no-op
+    assert h.host.stops == [] and h.ex.active_run is not None
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["Stop mission"]
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.owner is None
+    await h.ex.stop(RUN)  # ended run: no-op
+    assert h.host.stops == ["Stop mission"]
+
+
+async def test_time_limit_counts_running_time_only():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 1000)], 10)
+    await settle()
+    await h.clock.advance(6)
+    await h.take_control()
+    await h.clock.advance(60)  # paused: none of this counts
+    assert "run_ended" not in h.kinds()
+    await h.release()
+    await h.clock.advance(4)  # 10 s of running time: not past the cap yet
+    assert "run_ended" not in h.kinds()
+    await h.clock.advance(1)  # 11 s
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops[-1] == "time limit"
+    assert h.clock.t == 71
+
+
+async def test_no_cap_means_no_time_limit():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 500)], None)
+    await settle()
+    await h.clock.advance(500)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_abort_while_paused_ends_run_without_resuming():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    stops_before = list(h.host.stops)
+    h.ex.abort("estop")
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "estop")
+    assert h.host.stops == stops_before  # abort never moves the robot
+    h.host.owner = None
+    h.ex.resume_after_release()
+    await settle()
+    assert "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1 and len(h.host.steps) == 1
+    assert h.ex.active_run is None
+
+
+async def test_abort_with_failed_result():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    h.ex.abort("poweredDown", "failed")
+    h.host.finish("a", "failed")
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "poweredDown")
+
+
+async def test_run_completes_with_uploads_failing():
+    h = Harness(upload_fails=True)
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    # wait_idle must not wait for the upload queue to drain, which never happens.
+    await asyncio.wait_for(h.ex.wait_idle(), timeout=2)
+    assert h.ended() == ("completed", None)  # published live all the same
+    reporter = h.reporters[RUN]
+    assert reporter.pending > 0
+    assert any(e.kind == "run_ended" for e in reporter._queue)
+    for t in list(h.ex._flush_tasks):
+        t.cancel()
+    await settle()
+
+
+async def test_active_run_tracks_step_label_and_paused_redo_label():
+    h = Harness()
+    h.host.blocking.add("Walk 2 m")
+    await h.ex.start(RUN, [cmd("Say hi", "SPEAK", params={"clip_id": "c"}), cmd("Walk 2 m")], None)
+    await settle()
+    run = h.ex.active_run
+    assert run.step_label == "Walk 2 m" and run.block_id == "Walk 2 m"
+    assert run.status == "running" and run.redo_step_label is None
+    changes = h.changes
+    await h.take_control()
+    run = h.ex.active_run
+    assert run.status == "paused" and run.redo_step_label == "Walk 2 m"
+    assert h.changes > changes
+    paused = [e for e in h.events if e.kind == "paused"]
+    assert paused[0].block_id == "Walk 2 m"
+    await h.release()
+    run = h.ex.active_run
+    assert run.status == "running" and run.redo_step_label is None
+    h.host.finish("Walk 2 m")
+    await h.ex.wait_idle()
+    assert h.ex.active_run is None
+
+
+async def test_end_does_not_release_control_an_operator_holds():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert h.host.owner == "operator-dev"
+    assert h.host.releases == 0
+
+
+# --- effects -----------------------------------------------------------------
+async def test_speak_without_until_done_runs_in_background_and_failure_alerts():
+    h = Harness()
+    h.host.blocking.add("say")
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=False))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await settle()
+    # The run moved on while the clip is still playing.
+    assert [s[1] for s in h.host.steps] == ["say", "b"]
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+    h.host.finish("say", "failed")
+    await settle()
+    alerts = [e for e in h.events if e.kind == "alert"]
+    assert len(alerts) == 1 and "say" in alerts[0].message
+
+
+async def test_speak_with_until_done_blocks_the_run():
+    h = Harness()
+    h.host.blocking.add("say")
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=True))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await settle()
+    assert [s[1] for s in h.host.steps] == ["say"]
+    h.host.finish("say")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["say", "b"]
+
+
+async def test_a_new_run_can_start_after_the_last_ended():
+    h = Harness()
+    await h.ex.start(RUN, [cmd("a")], None)
+    await h.ex.wait_idle()
+    await h.ex.start("r2", [cmd("b")], None)
+    await h.ex.wait_idle()
+    assert [s[2] for s in h.host.steps] == [OWNER, "mission:r2"]
