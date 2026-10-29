@@ -871,3 +871,47 @@ async def test_only_the_operator_who_paused_may_resume():
     assert h.ex.active_run.status == "running" and "resumed" in h.kinds()
     await h.ex.stop(RUN)
     await h.ex.wait_idle()
+
+
+# --- Final review M3: the time cap never cuts the operator's motion ----------
+async def test_time_cap_passing_while_paused_ends_the_run_without_stopping_motion():
+    """The cap is counted in running time, but a pause can land between two
+    watchdog ticks with the cap already passed. The next tick then ends the
+    run failed/timeLimit, and must not cut motion: the operator who took
+    control is driving, and that motion is theirs."""
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 1000)], 10.2)
+    await settle()
+    await h.clock.advance(10)  # tick at t=10: 10 <= 10.2
+    await h.clock.advance(0.5)  # t=10.5, between ticks: past the cap
+    await h.take_control()
+    stops = list(h.host.stops)
+    await h.clock.advance(0.5)  # tick at t=11
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops == stops  # nothing cut on the operator's behalf
+    assert "time limit" not in h.host.stops
+    assert h.host.owner == "operator-dev"
+
+
+async def test_time_cap_during_a_resume_warm_up_cuts_the_warm_up():
+    """The resume's stand-up is the mission's motion, as for Stop mission."""
+    h = Harness()
+    gate_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await gate_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [wait("w", 1000)], 10.2)
+    await settle()
+    await h.clock.advance(10.5)
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up, gate still paused
+    await h.clock.advance(0.5)
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops[-1] == "time limit"
+    assert "resumed" not in h.kinds()

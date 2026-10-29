@@ -386,8 +386,21 @@ class MissionExecutor:
             if run.gate.stopped is not None:
                 return
             if run.gate.active_seconds() > max_duration_s:
+                # As stop(): a resume still warming up is the mission's motion
+                # and is cut; while genuinely paused the operator is driving,
+                # and that motion is theirs (final review M3). The cap counts
+                # running time only, but a pause can land between two ticks
+                # with the cap already passed.
+                resume = run.resume_task
+                resuming = resume is not None and not resume.done()
+                paused = run.gate.paused
+                if resuming:
+                    resume.cancel()
                 run.gate.stop("timeLimit", "failed")
-                await self._host.stop_motion("time limit")
+                if resuming or not paused:
+                    # Shielded: stopping the gate ends the run, and _finish
+                    # cancels this watchdog task, possibly mid-stop.
+                    await asyncio.shield(self._host.stop_motion("time limit"))
                 return
 
     # --- stop / abort --------------------------------------------------------
