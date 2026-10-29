@@ -273,3 +273,80 @@ async def test_a_second_start_is_refused_with_its_code(make_config):
     b.adapter.finish_walk()
     await b.executor.wait_idle()
     assert b.ended() == ("completed", None)
+
+
+# --- Fix round 1 (Task 8 review) ---------------------------------------------
+
+
+async def test_start_mission_with_a_nested_reset_estop_step_is_refused(make_config):
+    """A program is not a way into the control plane. Release E-Stop's passive
+    re-assert must stay reachable from an operator's RESET_ESTOP alone."""
+    b = Bridge(make_config)
+    program = [walk("a"), {"kind": "repeat", "blockId": "loop", "label": "loop", "times": 3,
+                           "body": [{"kind": "command", "blockId": "sneaky", "label": "Release",
+                                     "type": "RESET_ESTOP", "params": {}}]}]
+
+    start = await b.start(*program)
+
+    assert start.current_stage == "execution_failed"
+    assert start.failure_reason.startswith("REJECTED_INVALID_PROGRAM: ")
+    assert "RESET_ESTOP" in start.failure_reason and "sneaky" in start.failure_reason
+    assert b.adapter.call_log == []  # nothing reached the robot, not even the warm-up
+    assert b.executor.active_run is None and b.events == []
+    assert b.safety.control_owner is None
+
+
+async def test_stop_mission_for_an_unknown_run_is_a_noop(make_config):
+    b = Bridge(make_config)
+    stop = await b.send("STOP_MISSION", params={"run_id": "no-such-run"})
+    assert stop.current_stage == "execution_completed"
+    assert b.adapter.call_log == []
+
+    await b.start(walk("a"))
+    stop = await b.send("STOP_MISSION", params={"run_id": "no-such-run"})
+    assert stop.current_stage == "execution_completed"
+    assert b.executor.executing  # the run that is going was not touched
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.ended() == ("completed", None)
+
+
+class _HeldWalkAdapter(_MotionAdapter):
+    """Holds `set_state("walk")` open while `hold_walk` is set: the resume's
+    warm-up then sits in its second step, as a real 2 s settle would."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.hold_walk = False
+        self.walk_held = asyncio.Event()
+        self._release = asyncio.Event()
+
+    async def set_state(self, target):
+        await super().set_state(target)
+        if target == "walk" and self.hold_walk:
+            self.walk_held.set()
+            await self._release.wait()
+
+
+async def test_estop_during_resume_warm_up_ends_the_run_as_estop(make_config):
+    b = Bridge(make_config)
+    b.adapter = _HeldWalkAdapter(sdk_state="balance_stand")
+    b.sender._adapter = b.adapter
+    b.executor._host._adapter = b.adapter
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL")
+    assert b.executor.active_run.status == "paused"
+
+    b.adapter.hold_walk = True
+    await b.send("RELEASE_CONTROL")
+    await asyncio.wait_for(b.adapter.walk_held.wait(), 1.0)  # the resume is mid-warm-up
+
+    estop = await b.send("ESTOP")
+    assert estop.current_stage == "execution_completed"
+    await b.executor.wait_idle()
+
+    assert b.ended() == ("aborted", "estop")
+    assert "resumed" not in b.kinds()
+    assert len(b.adapter.line_walk_calls) == 1  # "a" never redone
+    assert b.safety.control_owner is None
+    assert b.executor.active_run is None

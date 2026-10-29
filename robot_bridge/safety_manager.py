@@ -8,6 +8,7 @@ from shared.schemas.commands import (
     MISSION_OWNER_PREFIX,
     MISSION_SHARED_COMMAND_TYPES,
     QUAD_ONLY_COMMAND_TYPES,
+    WIRED_COMMAND_TYPES,
 )
 from shared.schemas.robot_capabilities import capabilities_for
 
@@ -36,6 +37,27 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
 }
+
+# What a mission program may never send (Task 8 review, 2026-10-29). A
+# program's steps arrive over an API with no auth, so without this a program
+# could carry the control plane: RESET_ESTOP from automation would run
+# Release E-Stop's `passive` re-assert and wake a robot the handheld remote had
+# just stopped, and TAKE_CONTROL would pause its own run and wedge it. ESTOP is
+# here because it targets `passive`, which no automation may reach; DRIVE
+# because it is a held setpoint whose keepalive a program cannot provide.
+# Starting and stopping runs, and handing control over, belong to people.
+# command_sender refuses such a program at START_MISSION; check() refuses the
+# step again in case one gets past that.
+MISSION_FORBIDDEN_STEP_TYPES = frozenset({
+    "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
+    "START_MISSION", "STOP_MISSION", "DRIVE",
+})
+
+
+def mission_step_allowed(command_type: str) -> bool:
+    """Whether a mission program may send this command type: wired (the
+    bridge handles it) and not part of the control plane."""
+    return command_type in WIRED_COMMAND_TYPES and command_type not in MISSION_FORBIDDEN_STEP_TYPES
 
 
 @dataclass
@@ -112,6 +134,18 @@ class SafetyManager:
         initiated_by: Optional[str] = None,
         sdk_state: Optional[str] = None,
     ) -> SafetyCheckResult:
+        # First, before any exemption below: ESTOP's and STOP_MISSION's
+        # always-approve, RESET_ESTOP's pass through the latch and the battery
+        # gate, and the mission owner's own pass through the owner check are all
+        # for people. A mission sending any of the control plane is refused
+        # here whatever else is true (MISSION_FORBIDDEN_STEP_TYPES).
+        if (
+            initiated_by is not None
+            and initiated_by.startswith(MISSION_OWNER_PREFIX)
+            and not mission_step_allowed(command_type)
+        ):
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_NOT_ALLOWED_IN_MISSION")
+
         # Always allowed, whatever the robot's state: an E-Stop must never be
         # refused, and neither must silencing the robot. STOP_SPEAK moves nothing
         # and consumes no meaningful power, so gating it behind the battery

@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from command_sender import CommandSender, expected_duration_s
+from dobot_adapter import SdkExecutionError
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command
 
@@ -1688,4 +1689,84 @@ async def test_release_control_resumes_the_run_after_releasing(make_config):
         ("cancel_motions", "release of control"), ("set_state", "balance_stand"),
         ("executor", "resume"),
     ]
+    assert safety.control_owner is None
+
+
+# --- Fix round 1 (Task 8 review) ---------------------------------------------
+
+
+def _step(type_, block="s1", **params):
+    return {"kind": "command", "blockId": block, "label": type_, "type": type_, "params": params}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps,bad_type,bad_block", [
+    ([_step("RESET_ESTOP")], "RESET_ESTOP", "s1"),
+    ([_step("LINE_WALK", "w"), _step("TAKE_CONTROL", "tc")], "TAKE_CONTROL", "tc"),
+    ([{"kind": "repeat", "blockId": "r", "label": "r", "times": 2,
+       "body": [_step("ESTOP", "deep")]}], "ESTOP", "deep"),
+    ([{"kind": "if", "blockId": "i", "label": "i", "condition": {"kind": "standing"},
+       "then": [_step("LED_SIGNAL", "ok")],
+       "else": [{"kind": "repeatUntil", "blockId": "ru", "label": "ru",
+                 "condition": {"kind": "fallen"}, "body": [_step("DRIVE", "d")]}]}], "DRIVE", "d"),
+    ([_step("RELEASE_CONTROL", "rc")], "RELEASE_CONTROL", "rc"),
+    ([_step("STOP_MISSION", "sm")], "STOP_MISSION", "sm"),
+    ([_step("START_MISSION", "st")], "START_MISSION", "st"),
+    # Not in WIRED_COMMAND_TYPES: nothing on the bridge handles it.
+    ([_step("RESET_POSITION", "rp")], "RESET_POSITION", "rp"),
+])
+async def test_start_mission_refuses_a_program_with_a_forbidden_step(make_config, steps, bad_type, bad_block):
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("START_MISSION", params=_start_params(steps=steps)))
+
+    reason = acks[-1].failure_reason
+    assert acks[-1].current_stage == "execution_failed"
+    assert reason.startswith("REJECTED_INVALID_PROGRAM: ")
+    assert bad_type in reason and bad_block in reason
+    assert executor.calls == []
+    assert adapter.call_log == []
+
+
+class _EstopMidChainAdapter(_StubAdapter):
+    """An E-Stop lands while the first step of the stand-up chain is running."""
+
+    def __init__(self, safety):
+        super().__init__()
+        self._safety = safety
+
+    async def set_state(self, target):
+        await super().set_state(target)
+        if target == "balance_stand":
+            self._safety.trigger_estop()
+
+
+@pytest.mark.asyncio
+async def test_warm_up_stops_when_estop_latches_mid_chain(make_config):
+    safety = SafetyManager(make_config())
+    adapter = _EstopMidChainAdapter(safety)
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+
+    with pytest.raises(SdkExecutionError, match="REJECTED_ESTOP"):
+        await sender.warm_up("quad")
+
+    assert adapter.set_state_calls == ["balance_stand"]  # never on to `walk`
+
+
+@pytest.mark.asyncio
+async def test_take_control_with_estop_mid_chain_fails_and_claims_nothing(make_config):
+    acks = []
+    safety = SafetyManager(make_config())
+    adapter = _EstopMidChainAdapter(safety)
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert adapter.set_state_calls == ["balance_stand"]
     assert safety.control_owner is None

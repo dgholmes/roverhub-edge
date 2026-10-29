@@ -9,9 +9,9 @@ from pydantic import TypeAdapter, ValidationError
 
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
-from safety_manager import SafetyManager
+from safety_manager import SafetyManager, mission_step_allowed
 from shared.schemas.commands import Command, CommandStageEvent
-from shared.schemas.missions import ProgramStep
+from shared.schemas.missions import CommandStep, IfStep, ProgramStep, RepeatStep, RepeatUntilStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
 
@@ -46,6 +46,24 @@ PASSIVE_WAKE_TIMEOUT_S = 10.0
 # boundary, so a malformed program fails its start with a reason instead of
 # failing somewhere mid-run (spec 2026-10-29 section 6.6).
 _PROGRAM_STEPS = TypeAdapter(List[ProgramStep])
+
+
+def _forbidden_step(steps: List[ProgramStep]) -> Optional[CommandStep]:
+    """The first command step, at any depth, that a mission may not send
+    (safety_manager.MISSION_FORBIDDEN_STEP_TYPES, or not wired), or None."""
+    for step in steps:
+        if isinstance(step, CommandStep):
+            if not mission_step_allowed(step.type):
+                return step
+        elif isinstance(step, (RepeatStep, RepeatUntilStep)):
+            found = _forbidden_step(step.body)
+            if found is not None:
+                return found
+        elif isinstance(step, IfStep):
+            found = _forbidden_step(step.then) or _forbidden_step(step.else_)
+            if found is not None:
+                return found
+    return None
 
 # Index of the duration element in each command type's step tuples.
 # VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
@@ -546,10 +564,20 @@ class CommandSender:
             # wheel_loco is wheel mode's equivalent of balance_stand, and is
             # simultaneously its drive state -- there is no separate gait to
             # engage afterwards.
-            await self._adapter.set_state(caps.stand_state)
+            chain = (caps.stand_state,)
         else:
-            await self._adapter.set_state(caps.stand_state)
-            await self._adapter.set_state(caps.default_gait)
+            chain = (caps.stand_state, caps.default_gait)
+        for target in chain:
+            # An E-Stop that lands mid-chain must end it: nothing serialises
+            # commands, so without this a mission start's (or resume's)
+            # warm-up went on to `walk` after the E-Stop's `emergency`
+            # (Task 8 review, 2026-10-29). A set_state already in flight is
+            # untracked by cancel_motions and still lands; this stops the next.
+            if self._safety.estop_active:
+                raise SdkExecutionError(
+                    f"REJECTED_ESTOP: E-Stop was pressed during the stand-up; `{target}` not sent"
+                )
+            await self._adapter.set_state(target)
 
     def _require_mission_executor(self):
         if self._mission_executor is None:
@@ -581,6 +609,15 @@ class CommandSender:
                 f"REJECTED_INVALID_PROGRAM: the program's steps are not valid "
                 f"({exc.error_count()} error(s); first at {where}: {first['msg']})"
             ) from None
+        # Refused whole, before anything moves, rather than failing at the step:
+        # a program that carries the control plane is not one to half-run.
+        # safety_manager refuses the same steps again at the gate.
+        forbidden = _forbidden_step(steps)
+        if forbidden is not None:
+            raise SdkExecutionError(
+                f"REJECTED_INVALID_PROGRAM: a mission may not send {forbidden.type} "
+                f"(block {forbidden.blockId})"
+            )
         max_duration_s = params.get("max_duration_s")
         if max_duration_s is not None:
             try:

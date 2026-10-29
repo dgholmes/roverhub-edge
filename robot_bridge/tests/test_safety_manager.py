@@ -409,7 +409,8 @@ def test_mission_cannot_take_control_from_an_operator(make_config):
     s = _mission_safety(make_config, "operator-dev")
     assert s.mission_holds_control is False
     r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
-    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+    # Refused before the owner check: no mission may send TAKE_CONTROL at all.
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 
 def test_release_control_refused_while_mission_holds_control(make_config):
@@ -451,7 +452,8 @@ def test_start_mission_refused_in_passive(make_config):
 def test_another_mission_cannot_take_control_from_a_mission(make_config):
     s = _mission_safety(make_config, "mission:r1")
     r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r2", sdk_state="walk")
-    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+    # Refused before the owner check: no mission may send TAKE_CONTROL at all.
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 
 def test_anonymous_cannot_take_control_from_a_mission(make_config):
@@ -483,3 +485,45 @@ def test_battery_gate_applies_to_shared_command_while_mission_holds_control(make
 def test_stop_mission_approved_in_passive(make_config):
     s = _mission_safety(make_config, "mission:r1")
     assert s.check("STOP_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive").approved
+
+
+# --- What a mission program may send (Task 8 review, 2026-10-29) ---------------
+# A program's steps arrive over an unauthenticated API. The control plane --
+# E-Stop and its release, taking and releasing control, starting and stopping
+# runs -- and DRIVE's held setpoint belong to people, never to automation.
+# command_sender refuses such a program at START_MISSION; this is the second
+# layer, so a step that got past that is still refused at the gate.
+
+
+@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "ESTOP", "RELEASE_CONTROL",
+                               "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION"])
+def test_control_plane_commands_from_a_mission_are_refused(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_reset_estop_from_a_mission_is_refused_even_under_the_latch(make_config):
+    """The exemption that lets an operator's Release through the E-Stop latch
+    must not open for automation: that is how a program would wake a robot
+    the handheld remote had just put in passive."""
+    s = _mission_safety(make_config, "mission:r1")
+    s.trigger_estop()
+    r = s.check("RESET_ESTOP", True, None, "quad", initiated_by="mission:r1", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "ESTOP"])
+def test_the_same_commands_from_an_operator_are_unchanged(make_config, t):
+    s = SafetyManager(make_config(safety_min_battery_pct=0))
+    if t == "RESET_ESTOP":
+        s.trigger_estop()
+    assert s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("t", ["LINE_WALK", "SET_STATE", "LED_SIGNAL", "SPEAK"])
+def test_ordinary_steps_from_the_mission_owner_still_pass(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    params = {"state": "balance_stand"} if t == "SET_STATE" else {}
+    assert s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk",
+                   state=params.get("state")).approved
