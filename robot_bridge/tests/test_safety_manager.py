@@ -1,6 +1,6 @@
 import pytest
 
-from safety_manager import SafetyManager
+from safety_manager import MISSION_FORBIDDEN_STEP_TYPES, SafetyManager
 
 
 def test_estop_command_is_always_approved(make_config):
@@ -495,12 +495,29 @@ def test_stop_mission_approved_in_passive(make_config):
 # layer, so a step that got past that is still refused at the gate.
 
 
-@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "ESTOP", "RELEASE_CONTROL",
+@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
                                "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION"])
 def test_control_plane_commands_from_a_mission_are_refused(make_config, t):
     s = _mission_safety(make_config, "mission:r1")
     r = s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
     assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_estop_claiming_to_come_from_a_mission_is_still_approved(make_config):
+    """initiated_by is unauthenticated: a spoofed "mission:" label must never
+    block an E-Stop. A program still cannot carry one -- START_MISSION's
+    program check refuses it (MISSION_FORBIDDEN_STEP_TYPES) -- but the gate
+    itself never refuses ESTOP."""
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check("ESTOP", True, None, "quad", initiated_by="mission:x", sdk_state="walk").approved
+    s.trigger_estop()
+    assert s.check("ESTOP", False, None, "quad", initiated_by="mission:x", sdk_state="passive").approved
+
+
+def test_estop_stays_forbidden_as_a_program_step():
+    from safety_manager import mission_step_allowed
+    assert "ESTOP" in MISSION_FORBIDDEN_STEP_TYPES
+    assert mission_step_allowed("ESTOP") is False
 
 
 def test_reset_estop_from_a_mission_is_refused_even_under_the_latch(make_config):

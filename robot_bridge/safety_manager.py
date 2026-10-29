@@ -138,9 +138,14 @@ class SafetyManager:
         # always-approve, RESET_ESTOP's pass through the latch and the battery
         # gate, and the mission owner's own pass through the owner check are all
         # for people. A mission sending any of the control plane is refused
-        # here whatever else is true (MISSION_FORBIDDEN_STEP_TYPES).
+        # here whatever else is true (MISSION_FORBIDDEN_STEP_TYPES) -- except
+        # ESTOP. initiated_by is unauthenticated, so refusing an E-Stop that
+        # claims to come from a mission would let a spoofed label block a stop.
+        # A program still cannot carry one: START_MISSION's program check
+        # (mission_step_allowed) refuses ESTOP as a step.
         if (
-            initiated_by is not None
+            command_type != "ESTOP"
+            and initiated_by is not None
             and initiated_by.startswith(MISSION_OWNER_PREFIX)
             and not mission_step_allowed(command_type)
         ):
