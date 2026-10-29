@@ -414,3 +414,30 @@ async def test_gesture_under_manual_control_stays_manual(make_config):
 async def test_non_gesture_motion_is_still_manual(make_config):
     changes = await _states_for(make_config, ["balance_stand", "line_walk"])
     assert changes[-1] == ("line_walk", "MANUAL")
+
+
+@pytest.mark.asyncio
+async def test_abstract_state_is_auto_mission_while_executing_and_walking(make_config):
+    """A walking robot reads AUTO_MISSION while the mission executor drives it,
+    and MANUAL/ASSISTED again once it is not (a paused run is an operator
+    driving)."""
+    executing = {"value": True}
+    states = []
+
+    async def on_frame(frame):
+        pass
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        states.append(abstract_state)
+
+    adapter = _StubAdapter([_snapshot(current_state="walk"), _snapshot(current_state="walk")])
+    reader = TelemetryReader(
+        adapter, make_config(), on_frame, on_state_change=on_state_change,
+        mission_active_provider=lambda: executing["value"],
+    )
+    await reader.poll_once()
+    executing["value"] = False
+    await reader.poll_once()
+
+    # _snapshot reports obstacle avoidance on, so the operator's state is ASSISTED.
+    assert states == ["AUTO_MISSION", "ASSISTED"]

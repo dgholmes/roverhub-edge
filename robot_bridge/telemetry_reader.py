@@ -41,6 +41,10 @@ class TelemetryReader:
         clock: Clock = _default_clock,
         on_state_change: Optional[StateChangeHandler] = None,
         estop_active_provider: Callable[[], bool] = lambda: False,
+        # True while the mission executor drives the robot (not while a run is
+        # paused: then an operator is driving). A walking robot then reads
+        # AUTO_MISSION rather than MANUAL/ASSISTED.
+        mission_active_provider: Callable[[], bool] = lambda: False,
     ):
         self._adapter = adapter
         self._config = config
@@ -48,6 +52,7 @@ class TelemetryReader:
         self._clock = clock
         self._on_state_change = on_state_change
         self._estop_active_provider = estop_active_provider
+        self._mission_active_provider = mission_active_provider
         self._last_snapshot: Optional[TelemetrySnapshot] = None
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
@@ -113,6 +118,7 @@ class TelemetryReader:
                 sdk_state=self._last_snapshot.current_state,
                 estop_active=self._estop_active_provider(),
                 obstacle_avoidance_enabled=self._last_snapshot.obstacle_avoidance_enabled,
+                mission_active=self._mission_active_provider(),
                 reported_motions=reported_motions,
             )
             sdk_state = self._last_snapshot.current_state

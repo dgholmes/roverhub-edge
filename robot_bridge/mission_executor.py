@@ -499,6 +499,36 @@ class MissionExecutor:
             if self._run is run:
                 run.reporter.emit("alert", block_id=step.blockId, message=f"{step.label}: {exc}")
 
+    # --- bridge shutdown -----------------------------------------------------
+    async def shutdown(self, timeout_s: float = 5.0) -> None:
+        """The bridge is exiting (spec §6.7): end an active run, running or
+        paused, as failed/bridgeRestarted, and stop every flush loop.
+
+        Bounded by `timeout_s`, and never waits for the cloud: a flush loop
+        retries until the cloud has run_ended, which with the link down is
+        never, so the loops are cancelled rather than awaited. run_ended still
+        goes out live on MQTT; whatever the HTTP queue held is lost with the
+        process, and the backend reconciles by the changed boot id (§6.7).
+        Does not move the robot.
+        """
+        pending = self._pending
+        if pending is not None and pending.stop_reason is None:
+            pending.stop_reason = "bridgeRestarted"
+        run = self._run
+        if run is not None:
+            resume = run.resume_task
+            if resume is not None and not resume.done():
+                resume.cancel()
+            # Stop the gate first, so however the runner wakes (a paused run,
+            # a send that swallows the cancellation) it ends with this reason.
+            run.gate.stop("bridgeRestarted", "failed")
+            task = run.task
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=timeout_s)
+        for flush in list(self._flush_tasks):
+            flush.cancel()
+
     # --- tests ---------------------------------------------------------------
     async def wait_idle(self) -> None:
         """Await the current (or last) run task. Not the reporter's drain."""

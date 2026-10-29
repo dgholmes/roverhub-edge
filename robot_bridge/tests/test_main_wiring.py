@@ -1,0 +1,258 @@
+"""main.py's wiring of the mission executor (spec 2026-10-29 sections 6.2,
+6.4, 6.7, 7.4).
+
+main.run() needs a robot and a broker, so the pieces it wires are extracted as
+helpers and tested here against the real CommandSender, SafetyManager and
+MissionExecutor (test_mission_integration.Bridge), with only the robot stubbed.
+"""
+import asyncio
+import importlib
+
+import main
+from main import (
+    BRIDGE_BOOT_ID,
+    _LatestBattery,
+    _LatestState,
+    build_robot_view,
+    build_state_update,
+    make_idle_mission_active,
+    make_idle_release,
+    make_reporter_factory,
+    publish_state_if_known,
+    shutdown_missions,
+)
+from run_reporter import RunReporter
+from test_mission_integration import OPERATOR, OWNER, RUN, Bridge, settle, walk
+
+NOW = "2026-10-29T00:00:00+00:00"
+
+
+def _state(abstract_state="STAND"):
+    s = _LatestState()
+    if abstract_state is not None:
+        s.update("balance_stand", abstract_state, "walk", "quad")
+    return s
+
+
+def _update(config, latest_state, bridge):
+    return build_state_update(
+        config, latest_state, "upright", bridge.safety.control_owner,
+        bridge.executor.active_run, BRIDGE_BOOT_ID, NOW,
+    )
+
+
+class _Connection:
+    def __init__(self):
+        self.states = []
+        self.run_events = []
+
+    def publish_state(self, update):
+        self.states.append(update)
+
+    def publish_run_event(self, event):
+        self.run_events.append(event)
+
+
+# --- StateUpdate (section 7.4) ------------------------------------------------
+
+
+async def test_state_update_carries_owner_active_run_and_boot_id(make_config):
+    config = make_config()
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+
+    update = _update(config, _state(), b)
+
+    assert update.control_owner == OWNER
+    assert update.active_run is not None and update.active_run.run_id == RUN
+    assert update.active_run.status == "running"
+    assert update.bridge_boot_id == BRIDGE_BOOT_ID
+    assert update.abstract_state == "STAND" and update.sdk_state == "balance_stand"
+    assert update.posture == "upright" and update.updated_at == NOW
+    assert update.robot_id == config.robot_id and update.site_id == config.site_id
+
+
+async def test_state_update_with_no_run_and_no_owner(make_config):
+    b = Bridge(make_config)
+    update = _update(make_config(), _state(), b)
+    assert update.control_owner is None and update.active_run is None
+    assert update.bridge_boot_id == BRIDGE_BOOT_ID
+
+
+def test_boot_id_is_random_hex_and_stable_for_the_process():
+    assert len(BRIDGE_BOOT_ID) == 32
+    int(BRIDGE_BOOT_ID, 16)
+    # One per process: reconnects and later lookups see the same id.
+    assert importlib.import_module("main").BRIDGE_BOOT_ID == BRIDGE_BOOT_ID
+
+
+def test_publish_state_waits_for_a_first_real_state():
+    conn = _Connection()
+    built = []
+    assert publish_state_if_known(conn, _state(None), lambda: built.append(1)) is False
+    assert conn.states == [] and built == []
+    assert publish_state_if_known(conn, _state(), lambda: "update") is True
+    assert conn.states == ["update"]
+
+
+async def test_executor_changes_republish_state(make_config):
+    """The executor's on_change, wired as main.py wires it, republishes the
+    retained state, so a browser sees active_run and the owner change."""
+    config = make_config()
+    conn = _Connection()
+    latest = _state()
+    b = Bridge(make_config)
+    b.executor._on_change = lambda: publish_state_if_known(
+        conn, latest, lambda: _update(config, latest, b))
+
+    await b.start(walk("a"))
+    assert conn.states, "starting a run must publish state"
+    assert conn.states[-1].active_run.status == "running"
+    assert conn.states[-1].control_owner == OWNER
+
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert conn.states[-1].active_run.status == "paused"
+    assert conn.states[-1].control_owner == OPERATOR
+
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    await b.executor.wait_idle()
+    assert conn.states[-1].active_run is None
+
+
+# --- RobotView (section 6.2 conditions) ---------------------------------------
+
+
+def test_robot_view_reads_the_bridges_own_state():
+    latest = _state("MANUAL")
+    latest.obstacle_avoidance = True
+    latest.sdk_connected = True
+    battery = _LatestBattery()
+    battery.update(42.0)
+
+    view = build_robot_view(latest, battery, "fallen")
+
+    assert view.sdk_connected is True
+    assert view.abstract_state == "MANUAL" and view.sdk_state == "balance_stand"
+    assert view.posture == "fallen"
+    assert view.battery_percent == 42.0
+    assert view.obstacle_avoidance is True
+
+
+def test_robot_view_before_anything_is_known_is_never_fine():
+    """An unknown reading is never "fine": nothing heard yet reads as
+    disconnected, with battery and avoidance unknown."""
+    view = build_robot_view(_LatestState(), _LatestBattery(), "unknown")
+    assert view.sdk_connected is False
+    assert view.abstract_state is None and view.sdk_state is None
+    assert view.battery_percent is None and view.obstacle_avoidance is None
+    assert view.posture == "unknown"
+
+
+# --- Idle power-down (section 6.4) --------------------------------------------
+
+
+async def test_idle_release_while_paused_ends_the_run_powered_down(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert b.executor.active_run.status == "paused"
+
+    make_idle_release(b.safety, b.executor)()
+    await settle()
+    await b.executor.wait_idle()
+
+    assert b.safety.control_owner is None
+    assert b.executor.active_run is None
+    assert b.ended() == ("aborted", "poweredDown")
+
+
+async def test_idle_release_never_releases_a_missions_own_hold(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    assert b.safety.control_owner == OWNER
+
+    make_idle_release(b.safety, b.executor)()
+    await settle()
+
+    assert b.safety.control_owner == OWNER
+    assert b.executor.active_run is not None and b.executor.executing
+    assert "run_ended" not in b.kinds()
+
+
+async def test_idle_release_with_no_run_just_releases(make_config):
+    b = Bridge(make_config)
+    b.safety.acquire_control(OPERATOR)
+    make_idle_release(b.safety, b.executor)()
+    assert b.safety.control_owner is None
+
+
+async def test_idle_is_suspended_while_executing_or_while_a_mission_holds_control(make_config):
+    b = Bridge(make_config)
+    active = make_idle_mission_active(b.safety, b.executor)
+    assert active() is False
+
+    await b.start(walk("a"))
+    assert active() is True
+
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert active() is False  # paused: the operator is driving, the timer applies
+
+    # Belt and braces: a mission's hold suspends it even if `executing` lags.
+    b.safety.acquire_control("mission:other")
+    assert active() is True
+
+
+# --- Reporter factory and shutdown --------------------------------------------
+
+
+async def test_reporter_factory_publishes_live_and_uploads_to_the_cloud_api(make_config, monkeypatch):
+    config = make_config()
+    conn = _Connection()
+    uploads = []
+    monkeypatch.setattr(main, "post_run_events",
+                        lambda url, rid, evs: uploads.append((url, rid, [e.kind for e in evs])))
+
+    reporter = make_reporter_factory(config, conn, lambda: NOW)("r9")
+    assert isinstance(reporter, RunReporter)
+    reporter.emit("run_started")
+    assert [e.kind for e in conn.run_events] == ["run_started"]
+    assert conn.run_events[0].at == NOW
+    assert await reporter.flush_once() is True
+    assert uploads == [(config.cloud_api_url, "r9", ["run_started"])]
+
+
+async def test_shutdown_ends_an_active_run_as_bridge_restarted_without_waiting_for_the_cloud(make_config):
+    """A run active at shutdown is ended failed/bridgeRestarted, and shutdown
+    does not wait on the flush loop, which with the cloud down never ends."""
+    b = Bridge(make_config)
+
+    def upload_fails(rid, evs):
+        raise OSError("cloud unreachable")
+
+    b.executor._reporter_factory = lambda run_id: RunReporter(
+        run_id, b.events.append, upload_fails, lambda: NOW)
+    await b.start(walk("a"))
+
+    await asyncio.wait_for(shutdown_missions(b.executor, timeout_s=1.0), timeout=3.0)
+
+    assert b.ended() == ("failed", "bridgeRestarted")
+    assert b.executor.active_run is None
+    assert b.safety.control_owner is None
+
+
+async def test_shutdown_ends_a_paused_run_too(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    await b.send("TAKE_CONTROL", OPERATOR)
+
+    await asyncio.wait_for(shutdown_missions(b.executor, timeout_s=1.0), timeout=3.0)
+
+    assert b.ended() == ("failed", "bridgeRestarted")
+    # The operator's hold is theirs; shutdown does not take it.
+    assert b.safety.control_owner == OPERATOR
+
+
+async def test_shutdown_with_no_run_is_a_no_op(make_config):
+    b = Bridge(make_config)
+    await asyncio.wait_for(shutdown_missions(b.executor, timeout_s=1.0), timeout=3.0)
+    assert b.events == []

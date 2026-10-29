@@ -223,3 +223,32 @@ async def test_control_is_not_released_when_the_robot_was_already_down(make_conf
 
     assert await monitor.check_once() is False
     assert released == []
+
+
+@pytest.mark.asyncio
+async def test_idle_power_down_skipped_while_executing(make_config):
+    """A program's `wait 4 min` is not the robot being idle (spec section 6.2).
+    Wired as main.py wires it: the executor's `executing` suspends the timer,
+    and it applies again once the run is paused."""
+    from test_mission_integration import OPERATOR, Bridge, walk
+
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    assert b.executor.executing
+
+    adapter, clock = _FakeAdapter(sdk_state="walk", robot_type="quad"), _Clock()
+    released = []
+    monitor = _monitor(
+        make_config, adapter, clock,
+        mission_active_provider=lambda: b.executor.executing,
+        on_release_control=lambda: released.append(True),
+    )
+    clock.advance(301.0)
+    assert await monitor.check_once() is False
+    assert adapter.set_state_calls == [] and released == []
+
+    # Paused: the operator holds control, and the normal timer applies.
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert not b.executor.executing
+    assert await monitor.check_once() is True
+    assert adapter.set_state_calls == ["ready"]
