@@ -240,6 +240,25 @@ class MissionExecutor:
         """A run exists and is not paused. Feeds heartbeat's `mission_active`."""
         return self._run is not None and not self._run.gate.paused
 
+    def step_may_dispatch(self, owner: str) -> bool:
+        """Whether a step sent as `owner` (mission:<run_id>) may still reach
+        the robot: its run is the active one, not paused and not stopped.
+
+        command_sender asks this synchronously next to the safety approval and
+        the motion-epoch capture (final review C1). It is sound because
+        pause_for_operator(), stop() and the time-cap watchdog all flip the
+        gate (pause / stop) BEFORE they cut motion: a step that passes this
+        check captures the epoch before the cut, and is then cancelled by it.
+        """
+        run = self._run
+        return (
+            self._pending is None
+            and run is not None
+            and run.owner == owner
+            and not run.gate.paused
+            and run.gate.stopped is None
+        )
+
     def _update(self, run: _Run, **fields) -> None:
         """Replace `run.active` with these fields changed; on_change() if anything did."""
         if all(getattr(run.active, k) == v for k, v in fields.items()):

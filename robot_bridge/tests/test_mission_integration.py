@@ -350,3 +350,122 @@ async def test_estop_during_resume_warm_up_ends_the_run_as_estop(make_config):
     assert len(b.adapter.line_walk_calls) == 1  # "a" never redone
     assert b.safety.control_owner is None
     assert b.executor.active_run is None
+
+
+# --- Final review C1: a step's pre-check must not outlive a Stop or take-over --
+
+
+async def _block_next_precheck(b):
+    """Make the NEXT handle_command block in get_sdk_state until the returned
+    event is set: a mission step then sits in its pre-check, before the safety
+    gate, as it would while a real robot answers slowly."""
+    gate = asyncio.Event()
+    orig = b.adapter.get_sdk_state
+    holder = {"block_next": True}
+
+    async def slow():
+        if holder["block_next"]:
+            holder["block_next"] = False
+            await gate.wait()
+        return await orig()
+
+    b.adapter.get_sdk_state = slow
+    return gate
+
+
+async def test_stop_mission_during_a_steps_precheck_sends_no_motion(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    assert len(b.adapter.line_walk_calls) == 1
+    gate = await _block_next_precheck(b)
+    b.adapter.finish_walk()  # "b" starts, and blocks in its pre-check
+    await settle()
+
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    gate.set()
+    await settle(200)
+    await b.executor.wait_idle()
+
+    assert len(b.adapter.line_walk_calls) == 1, "second walk dispatched after Stop mission"
+    assert b.ended() == ("aborted", "stopped")
+    assert b.safety.control_owner is None
+
+
+async def test_take_control_during_a_steps_precheck_sends_no_motion(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    gate = await _block_next_precheck(b)
+    b.adapter.finish_walk()
+    await settle()
+
+    await b.send("TAKE_CONTROL", OPERATOR)
+    gate.set()
+    await settle(200)
+
+    assert len(b.adapter.line_walk_calls) == 1, "mission walk dispatched after operator took control"
+    assert b.safety.control_owner == OPERATOR
+    assert b.executor.active_run.status == "paused"
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    await b.executor.wait_idle()
+
+
+async def test_take_control_whose_warm_up_outlasts_a_steps_precheck(make_config):
+    """The operator's warm-up takes real time on a robot, and the owner is
+    still mission:<id> throughout it. A step whose pre-check finishes then
+    must still be refused: the run is already paused."""
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    gate = await _block_next_precheck(b)
+    b.adapter.finish_walk()
+    await settle()
+    warm = asyncio.Event()
+    orig_set = b.adapter.set_state
+
+    async def slow_set(target):
+        await warm.wait()
+        return await orig_set(target)
+
+    b.adapter.set_state = slow_set
+    take = asyncio.create_task(b.send("TAKE_CONTROL", OPERATOR))
+    await settle()
+    assert b.safety.control_owner == OWNER  # mid warm-up: still the mission's
+    gate.set()  # the step's pre-check finishes during the warm-up
+    await settle(200)
+    warm.set()
+    await take
+    await settle(200)
+
+    assert len(b.adapter.line_walk_calls) == 1, "mission walk dispatched while operator was taking control"
+    assert b.safety.control_owner == OPERATOR
+    assert b.executor.active_run.status == "paused"
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    await b.executor.wait_idle()
+
+
+async def test_time_cap_during_a_steps_precheck_sends_no_motion(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"), walk("b"))
+    gate = await _block_next_precheck(b)
+    b.adapter.finish_walk()
+    await settle()
+
+    # What the watchdog does when the cap passes.
+    b.executor._run.gate.stop("timeLimit", "failed")
+    await b.executor._host.stop_motion("time limit")
+    gate.set()
+    await settle(200)
+    await b.executor.wait_idle()
+
+    assert len(b.adapter.line_walk_calls) == 1
+    assert b.ended() == ("failed", "timeLimit")
+
+
+async def test_a_mission_step_for_a_run_that_is_not_active_is_refused(make_config):
+    """A command claiming mission:<id> for a run the executor does not have is
+    refused at the gate, even with that label holding control."""
+    b = Bridge(make_config)
+    b.safety.acquire_control("mission:ghost")
+    step = await b.send("LINE_WALK", "mission:ghost", {"direction": "forward", "distance": 1.0})
+    assert step.current_stage == "execution_failed"
+    assert step.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
+    assert b.adapter.line_walk_calls == []

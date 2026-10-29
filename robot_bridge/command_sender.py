@@ -10,7 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
 from safety_manager import SafetyManager, mission_step_allowed
-from shared.schemas.commands import Command, CommandStageEvent
+from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, CommandStageEvent
 from shared.schemas.missions import CommandStep, IfStep, ProgramStep, RepeatStep, RepeatUntilStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
@@ -167,6 +167,20 @@ class CommandSender:
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
 
+    def _mission_step_may_dispatch(self, command: Command) -> bool:
+        """For a mission step (initiated_by `mission:<run_id>`): whether its
+        run is still active, and neither paused nor stopped. Anything else is
+        always True here; the safety gate has already judged it."""
+        initiated_by = command.initiated_by
+        if not (initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX)):
+            return True
+        # ESTOP is never refused, whatever it claims to come from (a mission
+        # program cannot carry one; START_MISSION refuses it).
+        if command.type == "ESTOP":
+            return True
+        executor = self._mission_executor
+        return executor is not None and executor.step_may_dispatch(initiated_by)
+
     async def handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
         """Run one command through the safety gate to the robot, and return it
         with its final stage (and failure_reason / result) filled in.
@@ -208,6 +222,18 @@ class CommandSender:
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
+            self._advance(command, "execution_failed", ack)
+            return command
+        if not self._mission_step_may_dispatch(command):
+            # A mission step's pre-check above awaits the robot. A Stop
+            # mission, a take-over or the time cap can land in that window,
+            # and each one raises the adapter's motion epoch BEFORE this step
+            # captures it below -- and during a take-over's warm-up the owner
+            # is still mission:<id>, so the gate above approves. The executor
+            # flips its run's gate (stopped / paused) before it cuts motion, so
+            # asking it here, with no await between this and the epoch capture,
+            # closes that window (final review C1).
+            command.failure_reason = "REJECTED_NOT_CONTROL_OWNER"
             self._advance(command, "execution_failed", ack)
             return command
         # Captured in the same synchronous step as the safety approval. An E-Stop
@@ -284,6 +310,15 @@ class CommandSender:
         dispatch_epoch: Optional[int] = None,
     ) -> None:
         params = command.params or {}
+        if not self._mission_step_may_dispatch(command):
+            # Again, synchronously before the first robot call: wait_for runs
+            # this coroutine as a task, so a pause or a stop can land between
+            # the gate and here, and the epoch check below covers only the
+            # cancellable motions (a SET_STATE step would otherwise go out).
+            raise SdkExecutionError(
+                f"{command.type} was cancelled: its mission run was paused or stopped "
+                "before it reached the robot"
+            )
         if (
             command.type in CANCELLABLE_MOTION_TYPES
             and dispatch_epoch is not None
