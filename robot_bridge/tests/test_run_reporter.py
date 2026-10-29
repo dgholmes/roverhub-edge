@@ -112,3 +112,62 @@ def test_post_run_events_raises_on_failure(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fail)
     with pytest.raises(OSError):
         post_run_events("http://cloud:8000", "run-1", [], timeout_s=1.0)
+
+
+async def test_overflow_during_in_flight_upload_keeps_run_ended():
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    sent = []
+
+    def slow_upload(run_id, events):
+        started.set()
+        release.wait(5)
+        sent.append([e.seq for e in events])
+
+    reporter, _, _ = make(max_queue=3, upload=slow_upload)
+    for _ in range(3):
+        reporter.emit("step_done", block_id="b")
+    task = asyncio.create_task(reporter.flush_once())
+    while not started.is_set():
+        await asyncio.sleep(0.001)
+    reporter.emit("run_ended", result="completed")  # evicts step 0 mid-upload
+    release.set()
+    assert await task is True
+    assert [e.kind for e in reporter._queue if e.kind == "run_ended"] == ["run_ended"]
+    assert await reporter.flush_once() is True
+    assert any(3 in batch or max(batch) >= 3 for batch in sent[1:])
+    assert reporter.pending == 0
+
+
+async def test_gap_alert_after_upload_starts_a_new_alert():
+    reporter, _, uploads = make(max_queue=2)
+    reporter.emit("step_done")
+    reporter.emit("step_done")
+    reporter.emit("step_done")  # drops one, alert #1
+    assert await reporter.flush_once() is True
+    first = [e for _, evs in uploads for e in evs if e.kind == "alert"]
+    assert len(first) == 1
+    reporter.emit("step_done")
+    reporter.emit("step_done")
+    reporter.emit("step_done")  # drops again, after alert #1 was sent
+    alerts = [e for e in reporter._queue if e.kind == "alert"]
+    assert len(alerts) == 1 and alerts[0].seq != first[0].seq
+    assert alerts[0].message.startswith("1 step events dropped")
+    assert first[0].message.startswith("1 step events dropped")
+
+
+async def test_flush_forever_retries_after_stop_until_drained():
+    calls = []
+
+    def flaky(run_id, events):
+        calls.append(len(events))
+        if len(calls) < 3:
+            raise OSError("down")
+
+    reporter, _, _ = make(upload=flaky)
+    reporter.emit("run_ended", result="completed")
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 2)
+    assert reporter.pending == 0 and len(calls) == 3

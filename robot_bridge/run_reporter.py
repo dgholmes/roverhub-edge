@@ -63,9 +63,13 @@ class RunReporter:
         self._seq = 0
         self._queue: List[RunEvent] = []
         # The alert recording the current overflow streak, and how many step
-        # events it has lost. Reset once the queue is successfully flushed.
+        # events it has lost. It is only ever mutated while still queued and
+        # not part of an in-flight upload; otherwise a fresh alert is emitted,
+        # because the backend keeps the first copy it receives per seq.
         self._gap_alert: Optional[RunEvent] = None
         self._dropped = 0
+        # Seqs of the batch currently being uploaded.
+        self._in_flight: set = set()
 
     @property
     def pending(self) -> int:
@@ -112,37 +116,57 @@ class RunReporter:
             # Only lifecycle events left: keep them all, even past the limit.
             return
         del self._queue[victim]
-        self._dropped += 1
-        message = f"{self._dropped} step events dropped while the cloud was unreachable"
-        if self._gap_alert is None:
-            self._gap_alert = self._make("alert", message=message)
+        alert = self._gap_alert
+        editable = (
+            alert is not None
+            and alert.seq not in self._in_flight
+            and any(e is alert for e in self._queue)
+        )
+        if editable:
+            self._dropped += 1
+            alert.message = self._gap_message()
+        else:
+            # No alert yet, or the last one is already sent (or being sent):
+            # start a new streak with a new seq so the count still arrives.
+            self._dropped = 1
+            self._gap_alert = self._make("alert", message=self._gap_message())
             self._deliver(self._gap_alert)
             self._queue.append(self._gap_alert)
-        else:
-            # Same streak: update the queued alert rather than adding another.
-            self._gap_alert.message = message
+
+    def _gap_message(self) -> str:
+        return f"{self._dropped} step events dropped while the cloud was unreachable"
 
     async def flush_once(self) -> bool:
         if not self._queue:
             return True
         batch = list(self._queue)
+        sent = {e.seq for e in batch}
+        self._in_flight = sent
         try:
             await asyncio.to_thread(self._upload, self._run_id, batch)
         except Exception as exc:
             logger.warning("run %s upload failed (%d queued): %s", self._run_id, len(batch), exc)
             return False
-        # Events emitted while the upload was in flight stay queued.
-        del self._queue[: len(batch)]
-        if not self._queue:
-            self._gap_alert = None
-            self._dropped = 0
+        finally:
+            self._in_flight = set()
+        # Remove by seq, not by position: while the upload was in flight emit()
+        # may have evicted events from the front, which would shift a slice and
+        # delete an unsent event (e.g. run_ended).
+        self._queue = [e for e in self._queue if e.seq not in sent]
         return True
 
     async def flush_forever(self, stop: asyncio.Event, interval_s: float = 2.0) -> None:
-        while not stop.is_set():
+        """Flushes every `interval_s` until `stop` is set, then keeps trying
+        until nothing is pending. run_ended must reach the cloud even if the
+        link comes back after the run is over, so it does not give up."""
+        while True:
             await self.flush_once()
+            if stop.is_set():
+                if not self._queue:
+                    return
+                await asyncio.sleep(interval_s)
+                continue
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval_s)
             except asyncio.TimeoutError:
                 pass
-        await self.flush_once()
