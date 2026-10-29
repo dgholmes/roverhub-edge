@@ -198,3 +198,64 @@ async def test_gap_alert_in_flight_is_not_mutated_by_a_later_drop():
     assert alerts[0].seq != alert_a.seq
     assert alerts[0].message.startswith("1 step events dropped")
     assert alert_a.seq not in {e.seq for e in reporter._queue}
+
+
+# --- Final review I3: a run the backend does not know ------------------------
+import io
+import urllib.error
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("http://cloud/runs/run-1/events", code, "nope", {}, io.BytesIO(b""))
+
+
+@pytest.mark.parametrize("code", [404, 422])
+async def test_flush_forever_gives_up_on_a_run_the_cloud_does_not_know(code):
+    calls = []
+
+    def upload(run_id, events):
+        calls.append(len(events))
+        raise _http_error(code)
+
+    reporter, _, _ = make(upload=upload)
+    reporter.emit("run_started")
+    reporter.emit("run_ended", result="completed")
+    stop = asyncio.Event()
+    stop.set()
+    # Returns rather than retrying forever.
+    await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 1.0)
+    assert calls == [2]
+    assert reporter.pending == 0
+    # Later events still go out live, but are not queued for an upload that
+    # can never succeed.
+    reporter.emit("alert", message="late")
+    assert reporter.pending == 0
+    assert await reporter.flush_once() is False and calls == [2]
+
+
+async def test_flush_forever_stops_on_404_even_before_the_run_ends():
+    def upload(run_id, events):
+        raise _http_error(404)
+
+    reporter, _, _ = make(upload=upload)
+    reporter.emit("run_started")
+    stop = asyncio.Event()  # never set: the run is still going
+    await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 1.0)
+    assert reporter.pending == 0
+
+
+@pytest.mark.parametrize("exc", [_http_error(500), _http_error(503), OSError("down")])
+async def test_other_upload_errors_keep_retrying(exc):
+    calls = []
+
+    def upload(run_id, events):
+        calls.append(1)
+        if len(calls) < 3:
+            raise exc
+
+    reporter, _, _ = make(upload=upload)
+    reporter.emit("run_ended", result="completed")
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 2.0)
+    assert len(calls) == 3 and reporter.pending == 0

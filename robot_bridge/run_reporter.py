@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import urllib.error
 import urllib.request
 from typing import Callable, List, Optional
 
@@ -30,6 +31,12 @@ from shared.schemas.runs import RunEvent, RunEventKind
 logger = logging.getLogger("robot_bridge.run_reporter")
 
 _STEP_KINDS = {"step_started", "step_done", "step_failed", "step_skipped"}
+
+# HTTP statuses that mean the cloud will never take this run's events: it does
+# not know the run (404) or refuses it outright (422). Retrying those forever
+# kept a flush loop alive for the life of the bridge (final review I3). Every
+# other failure -- 5xx, a timeout, the cloud unreachable -- is retried.
+_GIVE_UP_STATUSES = frozenset({404, 422})
 
 
 def post_run_events(
@@ -70,6 +77,12 @@ class RunReporter:
         self._dropped = 0
         # Seqs of the batch currently being uploaded.
         self._in_flight: set = set()
+        # Set when the cloud answered 404/422: nothing more is queued or sent.
+        self._abandoned = False
+
+    @property
+    def abandoned(self) -> bool:
+        return self._abandoned
 
     @property
     def pending(self) -> int:
@@ -108,6 +121,8 @@ class RunReporter:
             logger.warning("could not publish run event %s live", event.seq, exc_info=True)
 
     def _enqueue(self, event: RunEvent) -> None:
+        if self._abandoned:
+            return
         self._queue.append(event)
         if len(self._queue) <= self._max_queue:
             return
@@ -137,6 +152,8 @@ class RunReporter:
         return f"{self._dropped} step events dropped while the cloud was unreachable"
 
     async def flush_once(self) -> bool:
+        if self._abandoned:
+            return False
         if not self._queue:
             return True
         batch = list(self._queue)
@@ -144,6 +161,18 @@ class RunReporter:
         self._in_flight = sent
         try:
             await asyncio.to_thread(self._upload, self._run_id, batch)
+        except urllib.error.HTTPError as exc:
+            if exc.code in _GIVE_UP_STATUSES:
+                logger.warning(
+                    "run %s: the cloud refused its events with HTTP %d; dropping %d queued "
+                    "event(s) and no longer uploading this run (they were still published live)",
+                    self._run_id, exc.code, len(self._queue))
+                self._abandoned = True
+                self._queue = []
+                self._gap_alert = None
+                return False
+            logger.warning("run %s upload failed (%d queued): %s", self._run_id, len(batch), exc)
+            return False
         except Exception as exc:
             logger.warning("run %s upload failed (%d queued): %s", self._run_id, len(batch), exc)
             return False
@@ -158,9 +187,13 @@ class RunReporter:
     async def flush_forever(self, stop: asyncio.Event, interval_s: float = 2.0) -> None:
         """Flushes every `interval_s` until `stop` is set, then keeps trying
         until nothing is pending. run_ended must reach the cloud even if the
-        link comes back after the run is over, so it does not give up."""
+        link comes back after the run is over, so it does not give up --
+        except on HTTP 404/422, which mean the cloud will never accept this
+        run: then it returns at once, whether or not the run has ended."""
         while True:
             await self.flush_once()
+            if self._abandoned:
+                return
             if stop.is_set():
                 if not self._queue:
                     return
