@@ -744,3 +744,109 @@ async def test_a_raising_send_is_logged(caplog):
     with caplog.at_level("ERROR"):
         await run_program([cmd("a")], fx, gate)
     assert any(r.exc_info and "publish failed" in str(r.exc_info[1]) for r in caplog.records)
+
+
+# --- Task 5 fix round 1 -----------------------------------------------------
+async def test_resume_then_repause_in_one_tick_keeps_the_run_paused():
+    gate, _ = make_gate()
+    fx = FakeEffects()
+    orig_log = fx.log
+
+    def log(entry):
+        orig_log(entry)
+        if entry.block_id == "b1" and entry.result == "done":
+            gate.pause()
+
+    fx.log = log
+    task = asyncio.ensure_future(run_program([cmd("b1"), cmd("b2")], fx, gate))
+    await settle()
+    assert fx.sent == ["b1"]
+    gate.resume()
+    gate.pause()  # a second take-over before the waiter ran
+    await settle()
+    assert fx.sent == ["b1"]
+    assert not task.done()
+    gate.resume()
+    out = await asyncio.wait_for(task, timeout=1)
+    assert fx.sent == ["b1", "b2"]
+    assert out == RunOutcome("completed", None, 2)
+
+
+async def test_failed_send_during_pause_with_estop_latched_is_estop_not_redo():
+    gate, _ = make_gate()
+    latched = False
+
+    def on_send(step, n):
+        nonlocal latched
+        gate.pause()
+        latched = True
+
+    fx = FakeEffects(results=["failed"], estop=lambda: latched, on_send=on_send)
+    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.redos == []
+    assert fx.sent == ["b1"]
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "unknown"])
+async def test_non_failed_outcome_during_pause_with_estop_latched_is_estop(outcome):
+    gate, _ = make_gate()
+    latched = False
+
+    def on_send(step, n):
+        nonlocal latched
+        gate.pause()
+        latched = True
+
+    fx = FakeEffects(results=[outcome], estop=lambda: latched, on_send=on_send)
+    out = await run_program([cmd("b1")], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.redos == []
+
+
+@pytest.mark.parametrize("outcome", ["failed", "unknown"])
+async def test_failed_or_unknown_during_pause_is_redone(outcome):
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        if n == 1:
+            gate.pause()
+            asyncio.get_running_loop().call_soon(gate.resume)
+
+    fx = FakeEffects(results=[outcome], on_send=on_send)
+    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
+    assert fx.sent == ["b1", "b1", "b2"]
+    assert fx.redos == ["b1"]
+    assert out == RunOutcome("completed", None, 2)
+
+
+async def test_estop_latched_while_paused_ends_the_run_without_resending():
+    gate, _ = make_gate()
+    latched = False
+
+    def latch_and_resume():
+        nonlocal latched
+        latched = True  # E-Stop pressed during the take-over, then control released
+        gate.resume()
+
+    def on_send(step, n):
+        if n == 1:
+            gate.pause()
+            asyncio.get_running_loop().call_soon(latch_and_resume)
+
+    fx = FakeEffects(results=["cancelled"], estop=lambda: latched, on_send=on_send)
+    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.sent == ["b1"]
+
+
+async def test_stop_during_a_send_ends_with_the_stop_reason():
+    gate, _ = make_gate()
+
+    def on_send(step, n):
+        gate.stop("stopped")
+
+    fx = FakeEffects(results=["cancelled"], on_send=on_send)
+    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
+    assert out == RunOutcome("aborted", "stopped", 1)
+    assert fx.sent == ["b1"]

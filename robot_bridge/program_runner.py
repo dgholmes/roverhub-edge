@@ -140,6 +140,10 @@ class RunGate:
     pause and the resume both landed while it was in flight. A stop always wins
     over a pause: `wait_resumed()` and `sleep()` wake on it.
 
+    Resume ordering: whoever calls `resume()` must already have reclaimed
+    control and warmed the robot up, because the runner re-checks the guards,
+    `owns_control()` included, as soon as it wakes.
+
     `active_seconds()` is time since the gate was made, minus time spent paused,
     on the injected clock. It is what a run's time cap counts.
 
@@ -189,6 +193,13 @@ class RunGate:
         self._pause_event.set()
 
     def resume(self) -> None:
+        """Let a paused run carry on.
+
+        ⚠️ The caller must reclaim control (and run the warm-up) *before* calling
+        this: the runner re-checks `guard_failure`, `owns_control()` included,
+        before a redo and before the next step, so resuming first ends the run
+        as `controlLost`.
+        """
         if not self._paused:
             return
         if self._paused_since is not None:
@@ -216,11 +227,12 @@ class RunGate:
 
     async def wait_resumed(self) -> bool:
         """Return once not paused: True to carry on, False if the run was stopped."""
-        if self._stopped is not None:
-            return False
-        if not self._paused:
-            return True
-        await self._race(self._resume_event.wait())
+        # Loop: a resume() and a fresh pause() can both land before this waiter
+        # runs, and returning then would send a step during the new take-over.
+        while self._paused:
+            if self._stopped is not None:
+                return False
+            await self._race(self._resume_event.wait())
         return self._stopped is None
 
     async def sleep(self, seconds: float) -> Literal["done", "paused", "stopped"]:
@@ -369,15 +381,19 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                     # step that finished as a pause landed is done, not redone.
                     fx.log(RunLogEntry(step.blockId, step.label, "done", snapshot_id=r.snapshot_id))
                     return None
-                if r.outcome == "failed" and _estop_seen(fx):
+                log_as: LogResult = r.outcome
+                if _estop_seen(fx):
                     # run.ts:214 — the bridge reports a motion cut short by E-Stop as a
-                    # plain failure. Checked before redo: an E-Stop is never redone.
-                    return halt(step, "aborted", "estop", "failed")
+                    # plain failure. Checked for every outcome and before redo: an
+                    # E-Stop is never redone.
+                    return halt(step, "aborted", "estop", log_as)
+                if gate.stopped is not None:
+                    # Stopped during the send (spec §6.5): the run ends with the
+                    # stop's own reason, not commandCancelled, and announces no redo.
+                    reason, result = gate.stopped
+                    return halt(step, result, reason, log_as)
                 if gate.pause_epoch == epoch:
                     break
-                if gate.stopped is not None:
-                    # Stopped as well as paused: the run ends, so announce no redo.
-                    return stop_halt(step)
                 # A take-over interrupted this step (spec §6.4): redo it in full.
                 note(step, "cancelled")
                 fx.on_redo(step)
