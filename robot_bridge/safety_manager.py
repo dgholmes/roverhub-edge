@@ -4,7 +4,11 @@ from dataclasses import dataclass
 from typing import Optional
 
 from config import BridgeConfig
-from shared.schemas.commands import QUAD_ONLY_COMMAND_TYPES
+from shared.schemas.commands import (
+    MISSION_OWNER_PREFIX,
+    MISSION_SHARED_COMMAND_TYPES,
+    QUAD_ONLY_COMMAND_TYPES,
+)
 from shared.schemas.robot_capabilities import capabilities_for
 
 # Commands whose params carry a gait that must be resolved and validated
@@ -28,7 +32,7 @@ GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 # work in `passive` and stay allowed; RESET_ESTOP and RELEASE_CONTROL handle
 # `passive` themselves in command_sender.
 PASSIVE_LOCKED_COMMAND_TYPES = {
-    "TAKE_CONTROL", "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
+    "TAKE_CONTROL", "START_MISSION", "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
 }
@@ -90,6 +94,12 @@ class SafetyManager:
     def release_control(self) -> None:
         self._control_owner = None
 
+    @property
+    def mission_holds_control(self) -> bool:
+        """True while a mission program, not an operator, owns control."""
+        owner = self._control_owner
+        return owner is not None and owner.startswith(MISSION_OWNER_PREFIX)
+
     def check(
         self,
         command_type: str,
@@ -107,7 +117,9 @@ class SafetyManager:
         # and consumes no meaningful power, so gating it behind the battery
         # threshold or the E-Stop latch would mean an operator cannot stop a
         # blaring announcement precisely when things have gone wrong.
-        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME"):
+        # STOP_MISSION joins them: ending a run must work under any owner and
+        # under the E-Stop latch, or a mission could not be called off.
+        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION"):
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":
@@ -117,10 +129,30 @@ class SafetyManager:
         # nobody is teleoperating stays commandable -- posture buttons, idle
         # power-down and one-off commands all keep working as before.
         # TAKE_CONTROL is included: control must not be stealable from whoever
-        # holds it. RELEASE_CONTROL is not, so a stuck session can always be
-        # handed back.
-        if self._control_owner is not None and command_type != "RELEASE_CONTROL":
-            if initiated_by != self._control_owner:
+        # holds it. RELEASE_CONTROL used to be exempt so a stuck session could
+        # always be handed back; that is now true only for an operator's hold.
+        #
+        # Missions (spec 2026-10-29 section 6.3). A mission holds control as
+        # "mission:<run_id>". An operator may take control from it -- that is how
+        # a run is paused -- but a mission can never take it from an operator
+        # (its TAKE_CONTROL fails the ordinary owner check below). While a
+        # mission drives, RELEASE_CONTROL is refused: a stray release from
+        # another tab would end the mission's hold mid-run, and the run is
+        # ended by STOP_MISSION or by the operator taking control instead. The
+        # commands that move nothing (MISSION_SHARED_COMMAND_TYPES) skip the
+        # owner check so lights, speech and snapshots keep working.
+        if self._control_owner is not None:
+            if self.mission_holds_control:
+                if command_type == "RELEASE_CONTROL":
+                    return SafetyCheckResult(
+                        approved=False, rejection_code="REJECTED_MISSION_HOLDS_CONTROL")
+                skip_owner_check = (
+                    command_type == "TAKE_CONTROL"
+                    or command_type in MISSION_SHARED_COMMAND_TYPES
+                )
+            else:
+                skip_owner_check = command_type == "RELEASE_CONTROL"
+            if not skip_owner_check and initiated_by != self._control_owner:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_NOT_CONTROL_OWNER")
 
         # See PASSIVE_LOCKED_COMMAND_TYPES. ESTOP was approved above: it is the

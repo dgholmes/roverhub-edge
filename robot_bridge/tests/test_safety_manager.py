@@ -387,3 +387,62 @@ def test_the_same_transitions_are_allowed_from_any_other_down_state(make_config)
     for sdk_state in ("ready", "stand_down"):
         result = safety.check("SET_STATE", sdk_connected=True, battery_percent=80.0, state="balance_stand", sdk_state=sdk_state)
         assert result.approved is True, sdk_state
+
+
+# --- Mission ownership (spec 2026-10-29 section 6.3) ---------------------------
+
+
+def _mission_safety(make_config, owner):
+    safety = SafetyManager(make_config(safety_min_battery_pct=0))
+    safety.acquire_control(owner)
+    return safety
+
+
+def test_operator_can_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.mission_holds_control is True
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="operator-dev", sdk_state="walk")
+    assert r.approved
+
+
+def test_mission_cannot_take_control_from_an_operator(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    assert s.mission_holds_control is False
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_release_control_refused_while_mission_holds_control(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("RELEASE_CONTROL", True, None, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_MISSION_HOLDS_CONTROL"
+
+
+def test_release_control_still_allowed_for_an_operator_owner(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    assert s.check("RELEASE_CONTROL", True, None, "quad", initiated_by="someone-else").approved
+
+
+@pytest.mark.parametrize("t", ["LED_SIGNAL", "SPEAK", "STOP_SPEAK", "SET_OBSTACLE_AVOIDANCE", "SNAPSHOT"])
+def test_shared_commands_pass_while_mission_holds_control(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("t", ["SET_STATE", "LINE_WALK", "DRIVE", "CHANGE_MODE"])
+def test_motion_commands_from_operator_rejected_while_mission_holds_control(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_stop_mission_always_approved_even_under_estop_and_any_owner(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    s.trigger_estop()
+    assert s.check("STOP_MISSION", False, None, "quad", initiated_by="anyone").approved
+
+
+def test_start_mission_refused_in_passive(make_config):
+    s = SafetyManager(make_config(safety_min_battery_pct=0))
+    r = s.check("START_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
