@@ -533,21 +533,250 @@ async def test_end_does_not_release_control_an_operator_holds():
     assert h.host.releases == 0
 
 
+async def test_stop_while_paused_leaves_the_operators_motion_alone():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    assert h.host.stops == ["operator took control"]
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert h.host.stops == ["operator took control"]  # no "Stop mission"
+
+
+# --- the start's warm-up window ------------------------------------------------
+class SlowWarmUp:
+    """Holds the first warm-up open until `release()`."""
+
+    def __init__(self, h: "Harness"):
+        self.h = h
+        self.open = asyncio.Event()
+        h.host.warm_up = self
+
+    async def __call__(self):
+        self.h.host.warm_ups += 1
+        self.h.host.calls.append("warm_up")
+        await self.open.wait()
+
+    def release(self):
+        self.open.set()
+
+
+async def _start_in_background(h, run_id=RUN, steps=None):
+    task = asyncio.create_task(h.ex.start(run_id, steps or [cmd("a")], None))
+    await settle()
+    return task
+
+
+async def test_take_control_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.take_control()  # operator-dev now holds control
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_CONTROL_HELD"
+    assert h.host.owner == "operator-dev"  # never taken from a person
+    assert f"acquire:{OWNER}" not in h.host.calls
+    assert h.ex.active_run is None and h.events == [] and h.host.steps == []
+
+
+async def test_stop_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop(RUN)
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_STOPPED"
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.events == [] and h.host.steps == []
+
+
+async def test_stop_for_another_run_during_warm_up_is_ignored():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    h.host.blocking.add("a")
+    task = await _start_in_background(h)
+    await h.ex.stop("other")
+    slow.release()
+    await task
+    assert h.host.owner == OWNER
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_estop_abort_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    h.ex.abort("estop")
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_ESTOP"
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.events == [] and h.host.steps == []
+
+
+async def test_other_abort_during_start_warm_up_is_stopped():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    h.ex.abort("poweredDown")
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_STOPPED"
+    assert h.host.owner is None
+
+
+async def test_second_start_during_warm_up_is_rejected_run_active():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    h.host.blocking.add("a")
+    task = await _start_in_background(h)
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start("r2", [cmd("x")], None)
+    assert e.value.code == "REJECTED_RUN_ACTIVE"
+    slow.release()
+    await task
+    assert h.host.owner == OWNER
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+async def test_reporter_factory_failure_leaves_no_control_held():
+    h = Harness()
+    real_factory = h.ex._reporter_factory
+
+    def broken(run_id):
+        raise RuntimeError("no reporter")
+
+    h.ex._reporter_factory = broken
+    with pytest.raises(RuntimeError):
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.host.steps == []
+    # And the executor is usable again.
+    h.ex._reporter_factory = real_factory
+    await h.ex.start("r2", [cmd("a")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_failure_after_claiming_control_releases_it():
+    h = Harness()
+
+    def factory(run_id):
+        r = RunReporter(run_id, h.events.append, lambda *_: None, lambda: "t")
+
+        def broken_emit(*a, **kw):
+            raise RuntimeError("emit failed")
+
+        r.emit = broken_emit
+        return r
+
+    h.ex._reporter_factory = factory
+    with pytest.raises(RuntimeError):
+        await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    assert h.host.owner is None and h.host.releases == 1
+    assert h.ex.active_run is None and h.host.steps == []
+
+
+# --- the paused event names the interrupted step -------------------------------
+async def test_paused_event_names_the_interrupted_step():
+    h = Harness()
+    h.host.blocking.add("b")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control()
+    paused = [e for e in h.events if e.kind == "paused"][0]
+    assert (paused.block_id, paused.message) == ("b", "b")
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+def _run_now(coro):
+    """Drive a coroutine that never suspends (FakeHost.stop_motion doesn't) to
+    the end, synchronously. Lets a test land a take-over at an exact point."""
+    try:
+        coro.send(None)
+    except StopIteration:
+        return
+    raise AssertionError("coroutine suspended")
+
+
+async def test_paused_event_between_steps_names_no_step():
+    h = Harness()
+    h.host.blocking.add("b")
+    fired = False
+
+    def publish(event):
+        nonlocal fired
+        h.events.append(event)
+        # "a" is reported done and the runner has not yet moved to "b": the
+        # moment between two steps.
+        if not fired and event.kind == "step_done" and event.block_id == "a":
+            fired = True
+            _run_now(h.ex.pause_for_operator())
+
+    factory = h.ex._reporter_factory
+
+    def reporter_with_hook(run_id):
+        r = factory(run_id)
+        r._publish = publish
+        return r
+
+    h.ex._reporter_factory = reporter_with_hook
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    assert fired
+    paused = [e for e in h.events if e.kind == "paused"][0]
+    assert paused.block_id is None and paused.message is None
+    assert [s[1] for s in h.host.steps] == ["a"]  # "b" held, not sent
+    await h.release()
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a", "b"]  # nothing redone
+
+
 # --- effects -----------------------------------------------------------------
 async def test_speak_without_until_done_runs_in_background_and_failure_alerts():
     h = Harness()
-    h.host.blocking.add("say")
+    h.host.blocking.update({"say", "b"})
     speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=False))
     await h.ex.start(RUN, [speak, cmd("b")], None)
     await settle()
     # The run moved on while the clip is still playing.
     assert [s[1] for s in h.host.steps] == ["say", "b"]
-    await h.ex.wait_idle()
-    assert h.ended() == ("completed", None)
     h.host.finish("say", "failed")
     await settle()
     alerts = [e for e in h.events if e.kind == "alert"]
     assert len(alerts) == 1 and "say" in alerts[0].message
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_background_speak_failing_after_run_ended_emits_nothing():
+    h = Harness()
+    h.host.blocking.add("say")
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=False))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+    h.host.finish("say", "failed")  # the audio was never cancelled; it fails late
+    await settle()
+    assert "alert" not in h.kinds()
+    assert h.kinds()[-1] == "run_ended"
 
 
 async def test_speak_with_until_done_blocks_the_run():

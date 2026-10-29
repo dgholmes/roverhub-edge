@@ -31,7 +31,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, List, Literal, Optional, Protocol, Set, Union
+from typing import Awaitable, Callable, List, Literal, Optional, Protocol, Set, Tuple, Union
 
 from program_runner import (
     RobotView,
@@ -68,7 +68,10 @@ _LOG_TO_EVENT = {
 
 
 class MissionRejected(Exception):
-    """A START_MISSION the executor refuses (§6.6). `code` is a REJECTED_* code."""
+    """A START_MISSION the executor refuses (§6.6). `code` is a REJECTED_* code:
+    REJECTED_RUN_ACTIVE, REJECTED_CONTROL_HELD, REJECTED_ROBOT_FALLEN,
+    REJECTED_ROBOT_FAULT, REJECTED_ESTOP, REJECTED_NO_STEPS, and
+    REJECTED_STOPPED (a Stop or abort arrived while the start was warming up)."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
@@ -104,6 +107,20 @@ def _utc_now_iso() -> str:
 
 
 @dataclass
+class _PendingStart:
+    """A start that is still in its warm-up, before it holds control.
+
+    Stop, abort and a take-over that land in that window are recorded here and
+    honoured once the warm-up returns: the start is refused rather than going
+    on to claim control (§6.3: never take control from a person).
+    """
+
+    run_id: str
+    stop_reason: Optional[str] = None
+    taken_over: bool = False
+
+
+@dataclass
 class _Run:
     run_id: str
     owner: str
@@ -116,6 +133,8 @@ class _Run:
     resume_task: Optional[asyncio.Task] = None
     # run.ts `liedDown`: the program's last completed SET_STATE put the robot down.
     program_lay_down: bool = False
+    # The step that has started and not yet finished: what a pause interrupts.
+    in_flight: Optional[Tuple[str, str]] = None  # (block_id, label)
     background: Set[asyncio.Task] = field(default_factory=set)
 
 
@@ -133,8 +152,8 @@ class _Effects:
             task = asyncio.create_task(ex._background_step(run, step))
             run.background.add(task)
             task.add_done_callback(run.background.discard)
-            # Let it dispatch before the next step does, so the robot starts
-            # speaking first, as the program reads.
+            # Give it one turn of the loop so it is usually sent before the next
+            # step. Not a guarantee: it only runs up to its first await.
             await asyncio.sleep(0)
             return SendResult("completed")
         result = await ex._host.run_step(step.type, dict(step.params), step.label, run.owner)
@@ -153,6 +172,12 @@ class _Effects:
 
     def log(self, entry: RunLogEntry) -> None:
         run = self._run
+        # Track the step in flight before reporting, so whatever reacts to the
+        # event already sees the step as started, or as finished.
+        if entry.result == "started":
+            run.in_flight = (entry.block_id, entry.label)
+        elif run.in_flight is not None and run.in_flight[0] == entry.block_id:
+            run.in_flight = None
         run.reporter.emit(
             _LOG_TO_EVENT[entry.result],
             block_id=entry.block_id,
@@ -189,7 +214,7 @@ class MissionExecutor:
         self._clock_iso = clock_iso
         self._sleep = sleep
         self._run: Optional[_Run] = None
-        self._starting = False
+        self._pending: Optional[_PendingStart] = None
         # A reporter keeps flushing after its run ends, until the cloud has every
         # event (run_ended included). Held here so the task is not collected.
         self._flush_tasks: Set[asyncio.Task] = set()
@@ -217,7 +242,7 @@ class MissionExecutor:
 
     # --- start ---------------------------------------------------------------
     async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float]) -> None:
-        if self._run is not None or self._starting:
+        if self._run is not None or self._pending is not None:
             raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
         if not steps:
             raise MissionRejected("REJECTED_NO_STEPS", "the program has no steps for this robot")
@@ -234,19 +259,28 @@ class MissionExecutor:
             raise MissionRejected("REJECTED_CONTROL_HELD", f"control is held by {holder}")
 
         owner = f"{MISSION_OWNER_PREFIX}{run_id}"
-        self._starting = True
+        # The warm-up awaits the robot, and stop(), abort() and a take-over can
+        # all land meanwhile. They mark this pending start, which is checked
+        # below, before control is claimed.
+        pending = _PendingStart(run_id)
+        self._pending = pending
         try:
             await self._host.warm_up()
         finally:
-            self._starting = False
-        self._host.acquire_control(owner)
+            self._pending = None
+        if pending.stop_reason == "estop" or self._host.estop_active():
+            raise MissionRejected("REJECTED_ESTOP", "E-Stop was pressed while the run was starting")
+        if pending.stop_reason is not None:
+            raise MissionRejected(
+                "REJECTED_STOPPED", f"the run was stopped while starting ({pending.stop_reason})")
+        holder = self._host.control_owner()
+        if pending.taken_over or holder is not None:
+            raise MissionRejected(
+                "REJECTED_CONTROL_HELD", f"control was taken while the run was starting ({holder})")
 
+        # Everything that can fail is made before control is claimed, so a
+        # failure here leaves no mission holding the robot.
         reporter = self._reporter_factory(run_id)
-        flush_stop = asyncio.Event()
-        flush = asyncio.create_task(reporter.flush_forever(flush_stop))
-        self._flush_tasks.add(flush)
-        flush.add_done_callback(self._flush_tasks.discard)
-
         # The gate is made now because active_seconds() counts from construction.
         gate = RunGate(self._clock, sleep=self._sleep)
         run = _Run(
@@ -254,15 +288,30 @@ class MissionExecutor:
             owner=owner,
             gate=gate,
             reporter=reporter,
-            flush_stop=flush_stop,
+            flush_stop=asyncio.Event(),
             active=ActiveRun(run_id=run_id, status="running", started_at=self._clock_iso()),
         )
-        self._run = run
-        reporter.emit("run_started")
-        run.task = asyncio.create_task(self._execute(run, steps))
-        self._last_task = run.task
-        if max_duration_s is not None:
-            run.watchdog = asyncio.create_task(self._watchdog(run, max_duration_s))
+        flush = asyncio.create_task(reporter.flush_forever(run.flush_stop))
+        self._flush_tasks.add(flush)
+        flush.add_done_callback(self._flush_tasks.discard)
+
+        self._host.acquire_control(owner)
+        try:
+            self._run = run
+            reporter.emit("run_started")
+            run.task = asyncio.create_task(self._execute(run, steps))
+            self._last_task = run.task
+            if max_duration_s is not None:
+                run.watchdog = asyncio.create_task(self._watchdog(run, max_duration_s))
+        except BaseException:
+            # Never leave the mission holding control with no run to give it back.
+            if run.task is not None:
+                run.task.cancel()
+            if self._host.control_owner() == owner:
+                self._host.release_control()
+            self._run = None
+            run.flush_stop.set()
+            raise
         self._on_change()
 
     async def _execute(self, run: _Run, steps: List[ProgramStep]) -> None:
@@ -309,14 +358,26 @@ class MissionExecutor:
 
     # --- stop / abort --------------------------------------------------------
     async def stop(self, run_id: str) -> None:
+        pending = self._pending
+        if pending is not None and pending.run_id == run_id:
+            if pending.stop_reason is None:
+                pending.stop_reason = "stopped"
+            return
         run = self._run
         if run is None or run.run_id != run_id:
             return
+        paused = run.gate.paused
         run.gate.stop("stopped")
-        await self._host.stop_motion("Stop mission")
+        # While paused the operator is driving, and any motion is theirs: there
+        # is no mission motion to cancel.
+        if not paused:
+            await self._host.stop_motion("Stop mission")
 
     def abort(self, reason: str, result: Literal["aborted", "failed"] = "aborted") -> None:
         """End the run with `reason`. Does not move the robot: the caller already has."""
+        pending = self._pending
+        if pending is not None and pending.stop_reason is None:
+            pending.stop_reason = reason
         run = self._run
         if run is None:
             return
@@ -327,6 +388,11 @@ class MissionExecutor:
 
     # --- pause / resume ------------------------------------------------------
     async def pause_for_operator(self) -> None:
+        if self._pending is not None:
+            # A take-over during the start's warm-up: the start is refused once
+            # the warm-up returns, rather than claiming control from a person.
+            self._pending.taken_over = True
+            return
         run = self._run
         if run is None:
             return
@@ -340,8 +406,16 @@ class MissionExecutor:
         # Pause BEFORE cancelling the motion: the runner then sees the cancelled
         # send as a pause and redoes the step, rather than failing the run.
         run.gate.pause()
+        # Name the step the pause interrupted (it will be redone), as it stood
+        # when the pause landed. Between steps the next one is not known yet,
+        # so block and message are left out.
+        current = run.in_flight
         await self._host.stop_motion("operator took control")
-        run.reporter.emit("paused", block_id=run.active.block_id, message=run.active.step_label)
+        run.reporter.emit(
+            "paused",
+            block_id=current[0] if current else None,
+            message=current[1] if current else None,
+        )
         self._update(run, status="paused")
 
     def resume_after_release(self) -> None:
@@ -392,13 +466,15 @@ class MissionExecutor:
         """A SPEAK that does not wait: a failure is an alert, not the run's end."""
         try:
             r = await self._host.run_step(step.type, dict(step.params), step.label, run.owner)
-            if r.outcome != "completed":
+            # After run_ended the run's record is closed, so a late alert is dropped.
+            if r.outcome != "completed" and self._run is run:
                 run.reporter.emit("alert", block_id=step.blockId, message=f"{step.label}: {r.outcome}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception("background step %s raised", step.blockId)
-            run.reporter.emit("alert", block_id=step.blockId, message=f"{step.label}: {exc}")
+            if self._run is run:
+                run.reporter.emit("alert", block_id=step.blockId, message=f"{step.label}: {exc}")
 
     # --- tests ---------------------------------------------------------------
     async def wait_idle(self) -> None:
