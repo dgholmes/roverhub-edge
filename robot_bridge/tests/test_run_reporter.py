@@ -136,7 +136,7 @@ async def test_overflow_during_in_flight_upload_keeps_run_ended():
     assert await task is True
     assert [e.kind for e in reporter._queue if e.kind == "run_ended"] == ["run_ended"]
     assert await reporter.flush_once() is True
-    assert any(3 in batch or max(batch) >= 3 for batch in sent[1:])
+    assert any(3 in batch for batch in sent[1:])
     assert reporter.pending == 0
 
 
@@ -171,3 +171,30 @@ async def test_flush_forever_retries_after_stop_until_drained():
     stop.set()
     await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 2)
     assert reporter.pending == 0 and len(calls) == 3
+
+
+async def test_gap_alert_in_flight_is_not_mutated_by_a_later_drop():
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow_upload(run_id, events):
+        started.set()
+        release.wait(5)
+
+    reporter, _, _ = make(max_queue=2, upload=slow_upload)
+    for _ in range(3):
+        reporter.emit("step_done")  # third drops one -> alert A is queued
+    alert_a = next(e for e in reporter._queue if e.kind == "alert")
+    task = asyncio.create_task(reporter.flush_once())
+    while not started.is_set():
+        await asyncio.sleep(0.001)
+    reporter.emit("step_done")  # another eviction while A is being sent
+    release.set()
+    assert await task is True
+    assert alert_a.message.startswith("1 step events dropped")
+    alerts = [e for e in reporter._queue if e.kind == "alert"]
+    assert len(alerts) == 1
+    assert alerts[0].seq != alert_a.seq
+    assert alerts[0].message.startswith("1 step events dropped")
+    assert alert_a.seq not in {e.seq for e in reporter._queue}
