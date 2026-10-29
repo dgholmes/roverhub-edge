@@ -1,0 +1,114 @@
+import asyncio
+import json
+import urllib.request
+
+import pytest
+
+import run_reporter
+from run_reporter import RunReporter, post_run_events
+
+
+def make(max_queue=500, publish=None, upload=None):
+    published, uploads = [], []
+    reporter = RunReporter(
+        "run-1",
+        publish or published.append,
+        upload or (lambda run_id, events: uploads.append((run_id, list(events)))),
+        lambda: "2026-10-29T00:00:00Z",
+        max_queue=max_queue,
+    )
+    return reporter, published, uploads
+
+
+def test_emit_publishes_and_queues_with_increasing_seq():
+    reporter, published, _ = make()
+    a = reporter.emit("run_started")
+    b = reporter.emit("step_started", block_id="b1", message="hi")
+    assert (a.seq, b.seq) == (0, 1)
+    assert b.block_id == "b1" and b.run_id == "run-1" and b.at == "2026-10-29T00:00:00Z"
+    assert published == [a, b]
+    assert reporter.pending == 2
+
+
+async def test_flush_clears_queue_on_success():
+    reporter, _, uploads = make()
+    reporter.emit("run_started")
+    reporter.emit("run_ended", result="completed")
+    assert await reporter.flush_once() is True
+    assert reporter.pending == 0
+    assert uploads[0][0] == "run-1" and len(uploads[0][1]) == 2
+
+
+async def test_flush_keeps_queue_on_failure():
+    def boom(run_id, events):
+        raise OSError("down")
+
+    reporter, _, _ = make(upload=boom)
+    reporter.emit("run_started")
+    assert await reporter.flush_once() is False
+    assert reporter.pending == 1
+
+
+def test_queue_keeps_lifecycle_events_on_overflow():
+    reporter, _, _ = make(max_queue=3)
+    reporter.emit("run_started")
+    for _ in range(5):
+        reporter.emit("step_done", block_id="b")
+    reporter.emit("run_ended", result="completed")
+    kinds = [e.kind for e in reporter._queue]
+    assert kinds[0] == "run_started" and kinds[-1] == "run_ended"
+    assert kinds.count("alert") == 1
+    assert "step_done" in kinds
+    alert = next(e for e in reporter._queue if e.kind == "alert")
+    assert "step events dropped while the cloud was unreachable" in alert.message
+
+
+def test_publish_failure_does_not_stop_emit():
+    def boom(event):
+        raise RuntimeError("mqtt down")
+
+    reporter, _, _ = make(publish=boom)
+    event = reporter.emit("run_started")
+    assert event.seq == 0 and reporter.pending == 1
+
+
+async def test_flush_forever_makes_final_attempt():
+    reporter, _, uploads = make()
+    stop = asyncio.Event()
+    task = asyncio.create_task(reporter.flush_forever(stop, interval_s=0.01))
+    reporter.emit("run_ended", result="completed")
+    stop.set()
+    await task
+    assert reporter.pending == 0 and uploads
+
+
+def test_post_run_events_posts_batch(monkeypatch):
+    seen = {}
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["body"] = json.loads(request.data)
+        seen["timeout"] = timeout
+        return Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    reporter, _, _ = make()
+    event = reporter.emit("run_started")
+    post_run_events("http://cloud:8000/", "run-1", [event], timeout_s=3.0)
+    assert seen["url"] == "http://cloud:8000/runs/run-1/events"
+    assert seen["body"]["events"][0]["kind"] == "run_started"
+    assert seen["timeout"] == 3.0
+
+
+def test_post_run_events_raises_on_failure(monkeypatch):
+    def fail(request, timeout):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    with pytest.raises(OSError):
+        post_run_events("http://cloud:8000", "run-1", [], timeout_s=1.0)
