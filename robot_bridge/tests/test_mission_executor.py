@@ -91,6 +91,7 @@ class FakeHost:
         self.calls = []  # ordered record of lifecycle calls
         self.steps = []  # (type, label, initiated_by)
         self.stops = []
+        self.lie_downs = []
         self.warm_ups = 0
         self.releases = 0
         self.blocking = set()  # labels whose run_step waits for finish() or stop_motion()
@@ -136,6 +137,16 @@ class FakeHost:
                 fut.set_result("cancelled")
         self._pending.clear()
 
+    async def lie_down(self, reason):
+        """BridgeExecutorHost.lie_down: cut the mission's motion and lie the
+        robot down in its safe-stop state."""
+        self.lie_downs.append(reason)
+        self.calls.append(f"lie_down:{reason}")
+        for lbl, fut in list(self._pending):
+            if not fut.done():
+                fut.set_result("cancelled")
+        self._pending.clear()
+
     def robot(self):
         return self.view
 
@@ -144,7 +155,7 @@ class FakeHost:
 
 
 class Harness:
-    def __init__(self, upload_fails=False):
+    def __init__(self, upload_fails=False, min_battery_pct=0.0):
         self.host = FakeHost()
         self.clock = VirtualClock()
         self.events = []
@@ -168,6 +179,7 @@ class Harness:
         self.ex = MissionExecutor(
             self.host, factory, on_change,
             clock=self.clock, clock_iso=lambda: "2026-10-29T00:00:00Z", sleep=self.clock.sleep,
+            **({"min_battery_pct": min_battery_pct} if min_battery_pct else {}),
         )
 
     def kinds(self):
@@ -915,3 +927,127 @@ async def test_time_cap_during_a_resume_warm_up_cuts_the_warm_up():
     assert h.ended() == ("failed", "timeLimit")
     assert h.host.stops[-1] == "time limit"
     assert "resumed" not in h.kinds()
+
+
+# --- Low battery ends a run (operator ruling 2026-10-30) ----------------------
+# A run whose battery falls below SAFETY_MIN_BATTERY_PCT ends itself
+# aborted/lowBattery: running, it lies the robot down (the type's safe-stop
+# state, never `passive`) and releases control; paused, the robot is the
+# operator's and is not moved.
+
+def battery_harness(pct=15.0):
+    h = Harness(min_battery_pct=pct)
+    return h
+
+
+async def test_battery_below_threshold_before_a_step_ends_the_run_and_lies_down():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=14.0)
+    h.host.finish("a")
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert [s[1] for s in h.host.steps] == ["a"]  # "b" never sent
+    assert h.host.lie_downs == ["low battery"]
+    # Lie down first, then hand control back.
+    assert h.host.calls.index("lie_down:low battery") < h.host.calls.index("release")
+    assert h.host.owner is None
+
+
+async def test_battery_below_threshold_mid_step_cuts_it_and_lies_down():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=12.0)
+    await h.clock.advance(1.0)  # the battery watch ticks
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == ["low battery"]
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.calls.index("lie_down:low battery") < h.host.calls.index("release")
+    assert h.host.owner is None
+
+
+async def test_battery_below_threshold_during_a_wait_ends_the_run():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=14.9)
+    await h.clock.advance(1.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.steps == []
+    assert h.host.lie_downs == ["low battery"]
+    assert h.host.owner is None
+
+
+async def test_battery_low_while_paused_ends_the_run_without_moving_the_robot():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    stops = list(h.host.stops)
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []  # the robot is the operator's
+    assert h.host.stops == stops  # and nothing of theirs is cut
+    assert h.host.owner == "operator-dev"
+
+
+async def test_estop_latched_means_no_lie_down():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.estop = True
+    h.host.view = view(battery_percent=5.0)
+    await h.clock.advance(1.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []
+
+
+async def test_unknown_battery_during_a_run_does_not_end_it():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
+    await h.clock.advance(5.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("completed", None)
+    assert h.host.lie_downs == []
+
+
+async def test_a_zero_threshold_never_ends_a_run_for_battery():
+    h = battery_harness(0.0)
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=1.0)
+    await h.clock.advance(5.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("completed", None)
+    assert h.host.lie_downs == []
+
+
+async def test_battery_above_threshold_lets_the_run_complete():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=15.0)  # not below
+    await h.clock.advance(5.0)
+    await h.ex.wait_idle()
+
+    assert h.ended() == ("completed", None)
+    assert h.host.lie_downs == []

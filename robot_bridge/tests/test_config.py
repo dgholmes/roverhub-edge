@@ -61,3 +61,15 @@ def test_video_source_rtsp_and_status_lights_off_from_env(monkeypatch):
 
     assert config.video_source == "rtsp"
     assert config.status_lights_enabled is False
+
+
+def test_drive_floor_defaults_to_five_percent(monkeypatch):
+    monkeypatch.delenv("SAFETY_DRIVE_FLOOR_BATTERY_PCT", raising=False)
+
+    assert BridgeConfig.from_env().safety_drive_floor_battery_pct == 5.0
+
+
+def test_drive_floor_from_env(monkeypatch):
+    monkeypatch.setenv("SAFETY_DRIVE_FLOOR_BATTERY_PCT", "0")
+
+    assert BridgeConfig.from_env().safety_drive_floor_battery_pct == 0.0

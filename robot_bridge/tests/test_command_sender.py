@@ -381,10 +381,13 @@ async def test_low_battery_rejects_and_reports_failure_reason(make_config):
     safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 5.0)
 
-    await sender.handle_command(_command("SET_OBSTACLE_AVOIDANCE"))
+    # CHANGE_MODE, not SET_OBSTACLE_AVOIDANCE: avoidance is a drive-home
+    # command since 2026-10-30, allowed down to the 5% floor.
+    await sender.handle_command(_command("CHANGE_MODE"))
 
     assert acks[-1].current_stage == "execution_failed"
     assert acks[-1].failure_reason == "REJECTED_LOW_BATTERY"
+    assert adapter.change_mode_called is False
 
 
 @pytest.mark.asyncio

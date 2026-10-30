@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 
 from config import BridgeConfig
 from shared.schemas.commands import (
@@ -11,7 +11,7 @@ from shared.schemas.commands import (
     QUAD_ONLY_COMMAND_TYPES,
     WIRED_COMMAND_TYPES,
 )
-from shared.schemas.robot_capabilities import capabilities_for
+from shared.schemas.robot_capabilities import RobotCapabilities, capabilities_for
 
 logger = logging.getLogger("robot_bridge.safety_manager")
 
@@ -55,6 +55,62 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
     "START_MISSION", "STOP_MISSION", "DRIVE",
 })
+
+
+# --- Battery tiers (operator ruling 2026-10-30) --------------------------------
+# The battery gate guards NEW work. It never stands between an operator and
+# making the robot safe. Until 2026-10-30 everything but a handful of
+# silence/stop commands was refused under SAFETY_MIN_BATTERY_PCT, so a robot
+# that dipped under 15% in the field could not be taken over, driven back, sat
+# or safe-stopped -- only E-Stopped, which drops it into `passive` wherever it
+# stands. Three tiers instead, by command type (and SET_STATE target):
+#
+# 1. Always allowed, at any reading, unknown included: E-Stop and its release,
+#    ending a run, silencing the robot, handing control back, lights, snapshots,
+#    speech, and SET_STATE to the robot type's sit or safe-stop target
+#    (`stand_down` / `ready`). Each one either makes the robot safer or moves
+#    nothing. Never `passive`: that is refused REJECTED_PASSIVE_IS_ESTOP
+#    before the battery is looked at.
+# 2. Drive-home, allowed down to SAFETY_DRIVE_FLOOR_BATTERY_PCT: taking control,
+#    driving, gait/speed/avoidance, and SET_STATE to the stand target or a
+#    velocity gait -- what an operator needs to walk a low robot back. Below
+#    the floor, or with no reading at all, they are refused
+#    REJECTED_BATTERY_CRITICAL: a robot that may collapse mid-step is safer
+#    lying down where it is.
+# 3. New work, refused below SAFETY_MIN_BATTERY_PCT (REJECTED_LOW_BATTERY) and
+#    on an unknown reading (REJECTED_BATTERY_UNKNOWN), as before: starting a
+#    mission, distance moves, velocity sequences, mode change, balance/pose,
+#    and every other SET_STATE target (gestures, atomic actions).
+#
+# Every tier still meets every other gate first: the E-Stop latch, the owner
+# check, the passive locks, unsupported states and gaits. A mission's steps
+# meet the same tiers; a run that crosses the threshold ends itself
+# (mission_executor, `lowBattery`). SAFETY_MIN_BATTERY_PCT=0 turns all of this
+# off, as it always has (a gRPC-only host has no reading to gate on).
+BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
+    "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
+    "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
+})
+BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
+    "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
+})
+
+BatteryTier = Literal["always", "drive_home", "new_work"]
+
+
+def battery_tier(command_type: str, state: Optional[str], caps: RobotCapabilities) -> BatteryTier:
+    """Which battery tier a command falls in (see above). SET_STATE is judged
+    by its target, read from the connected robot type's capability table."""
+    if command_type in BATTERY_ALWAYS_COMMAND_TYPES:
+        return "always"
+    if command_type in BATTERY_DRIVE_HOME_COMMAND_TYPES:
+        return "drive_home"
+    if command_type == "SET_STATE" and state is not None and state != caps.passive_state:
+        if state in (caps.sit_state, caps.safe_stop_state):
+            return "always"
+        if state == caps.stand_state or state in caps.velocity_gaits:
+            return "drive_home"
+    return "new_work"
 
 
 def mission_step_allowed(command_type: str) -> bool:
@@ -140,6 +196,48 @@ class SafetyManager:
         """True while a mission program, not an operator, owns control."""
         owner = self._control_owner
         return owner is not None and owner.startswith(MISSION_OWNER_PREFIX)
+
+    def _battery_rejection(self, tier: BatteryTier, battery_percent: Optional[float]) -> Optional[str]:
+        """The rejection code the battery gate gives a command in `tier`, or None.
+
+        A threshold of 0 is the explicit opt-out from battery gating, and the
+        only correct setting for a gRPC-only deployment: gRPC exposes no
+        battery field at all, so there is nothing to gate on. Any threshold
+        above 0 asserts "I have a real reading and I want it enforced", which
+        makes an absent reading a rejection rather than a silent pass -- for
+        new work and the drive-home commands alike, never for tier 1.
+
+        Previously battery_percent was a plain float that fell back to 0.0
+        when unknown, so a gRPC-only host rejected EVERY command as
+        REJECTED_LOW_BATTERY -- and the deployed Jetson worked around that by
+        setting the threshold to 0, which also defeated the gate for real DDS
+        readings. Splitting the two cases is what lets a real threshold be
+        restored. See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F1.
+
+        RESET_ESTOP is tier 1. Measured on the Pi 2026-10-16: the E-Stop was
+        accepted and the release was then refused REJECTED_BATTERY_UNKNOWN, so
+        E_STOP became a one-way trip on exactly the hosts the F1 split exists
+        to support. Releasing the latch brings the robot to `ready` at most --
+        lying down, never standing -- and a robot that is both E-Stopped and
+        flat is the one an operator most needs to recover. The same reasoning,
+        generalised, is the whole of tier 1 (operator ruling 2026-10-30): the
+        gate guards new work, never making the robot safe.
+        """
+        threshold = self._config.safety_min_battery_pct
+        if threshold <= 0 or tier == "always":
+            return None
+        if tier == "drive_home":
+            floor = self._config.safety_drive_floor_battery_pct
+            if floor <= 0:
+                return None
+            if battery_percent is None or battery_percent < floor:
+                return "REJECTED_BATTERY_CRITICAL"
+            return None
+        if battery_percent is None:
+            return "REJECTED_BATTERY_UNKNOWN"
+        if battery_percent < threshold:
+            return "REJECTED_LOW_BATTERY"
+        return None
 
     def check(
         self,
@@ -228,13 +326,21 @@ class SafetyManager:
         if sdk_state == "passive" and command_type in PASSIVE_LOCKED_COMMAND_TYPES:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ROBOT_IN_PASSIVE")
 
+        caps = capabilities_for(robot_type)
+
+        # TAKE_CONTROL skips the connection check below, but not the battery:
+        # it stands the robot up (command_sender.warm_up), so it is a
+        # drive-home command, refused under the floor.
+        if command_type == "TAKE_CONTROL":
+            rejection = self._battery_rejection(battery_tier(command_type, state, caps), battery_percent)
+            if rejection is not None:
+                return SafetyCheckResult(approved=False, rejection_code=rejection)
+
         if command_type in ("TAKE_CONTROL", "RELEASE_CONTROL"):
             return SafetyCheckResult(approved=True)
 
         if command_type in QUAD_ONLY_COMMAND_TYPES and robot_type == "wheel":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_UNSUPPORTED_ON_WHEEL")
-
-        caps = capabilities_for(robot_type)
 
         # Validate, never select. SET_STATE's target is chosen by the frontend
         # (PostureButtons / QuickActionsMenu); the edge's job is to refuse a
@@ -256,30 +362,10 @@ class SafetyManager:
         if not sdk_connected:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
 
-        # A threshold of 0 is the explicit opt-out from battery gating, and the
-        # only correct setting for a gRPC-only deployment: gRPC exposes no
-        # battery field at all, so there is nothing to gate on. Any threshold
-        # above 0 asserts "I have a real reading and I want it enforced", which
-        # makes an absent reading a rejection rather than a silent pass.
-        #
-        # Previously battery_percent was a plain float that fell back to 0.0
-        # when unknown, so a gRPC-only host rejected EVERY command as
-        # REJECTED_LOW_BATTERY -- and the deployed Jetson worked around that by
-        # setting the threshold to 0, which also defeated the gate for real DDS
-        # readings. Splitting the two cases is what lets a real threshold be
-        # restored. See docs/audit/2026-08-12-prd-vs-sdk-direction-audit.md F1.
-        # RESET_ESTOP is exempt. Measured on the Pi 2026-10-16: the E-Stop was
-        # accepted (exempt at the top of this method) and the release was then
-        # refused REJECTED_BATTERY_UNKNOWN, so E_STOP became a one-way trip on
-        # exactly the hosts the F1 split exists to support. Releasing the latch
-        # commands `passive` -- it expends no energy a threshold should guard,
-        # and a robot that is both E-Stopped and flat is the one an operator
-        # most needs to be able to stand down and recover.
-        if self._config.safety_min_battery_pct > 0 and command_type != "RESET_ESTOP":
-            if battery_percent is None:
-                return SafetyCheckResult(approved=False, rejection_code="REJECTED_BATTERY_UNKNOWN")
-            if battery_percent < self._config.safety_min_battery_pct:
-                return SafetyCheckResult(approved=False, rejection_code="REJECTED_LOW_BATTERY")
+        # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
+        rejection = self._battery_rejection(battery_tier(command_type, state, caps), battery_percent)
+        if rejection is not None:
+            return SafetyCheckResult(approved=False, rejection_code=rejection)
 
         clamped = None
         if speed_ratio is not None:

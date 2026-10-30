@@ -420,6 +420,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         make_reporter_factory(config, connection),
         on_change=make_executor_change_handler(
             lambda: reader, latest_state, status_lights, publish_state),
+        # A run that crosses the battery threshold ends itself lowBattery and
+        # lies the robot down (operator ruling 2026-10-30). Same threshold, and
+        # the same reading (latest_battery via the robot view), as the gate.
+        min_battery_pct=config.safety_min_battery_pct,
     )
     sender.attach_mission_executor(executor)
     # Who holds control is part of /state (spec 7.4) and is published as soon

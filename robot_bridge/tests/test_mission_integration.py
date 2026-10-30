@@ -66,28 +66,35 @@ def walk(label):
 
 
 class Bridge:
-    def __init__(self, make_config):
+    def __init__(self, make_config, watch_battery=False):
         self.adapter = _MotionAdapter(sdk_state="balance_stand")
-        self.safety = SafetyManager(make_config())
+        self.config = make_config()
+        self.safety = SafetyManager(self.config)
         self.acks = []
         self.events = []
+        # One reading, seen by the safety gate and by the run's battery watch,
+        # as main.py feeds both from latest_battery.
+        self.battery = 80.0
         self.sender = CommandSender(
-            self.adapter, self.safety, self.acks.append, battery_percent_provider=lambda: 80.0,
+            self.adapter, self.safety, self.acks.append,
+            battery_percent_provider=lambda: self.battery,
         )
 
         def robot_view():
             return RobotView(
                 sdk_connected=True, abstract_state="STAND", sdk_state=self.adapter._sdk_state,
-                posture="upright", battery_percent=80.0, obstacle_avoidance=False,
+                posture="upright", battery_percent=self.battery, obstacle_avoidance=False,
             )
 
-        host = BridgeExecutorHost(self.sender, self.safety, robot_view, self.adapter,
-                                  robot_id="robot-dev-01")
+        self.host = BridgeExecutorHost(self.sender, self.safety, robot_view, self.adapter,
+                                       robot_id="robot-dev-01")
+        extra = {"min_battery_pct": self.config.safety_min_battery_pct} if watch_battery else {}
         self.executor = MissionExecutor(
-            host,
+            self.host,
             lambda run_id: RunReporter(run_id, self.events.append, lambda rid, evs: None,
                                        lambda: "2026-10-29T00:00:00Z"),
             on_change=lambda: None,
+            **extra,
         )
         self.sender.attach_mission_executor(self.executor)
 
@@ -555,3 +562,89 @@ async def test_remote_passive_during_a_wait_ends_the_run_and_nothing_moves(make_
     assert b.adapter.line_walk_calls == []
     assert b.safety.control_owner is None
     assert "passive" not in b.adapter.set_state_calls
+
+
+# --- Battery tiers through the real command path (ruling 2026-10-30) ---------
+async def test_start_mission_is_refused_below_the_battery_threshold(make_config):
+    b = Bridge(make_config, watch_battery=True)
+    b.battery = 10.0
+    command = await b.start(walk("a"))
+    assert command.current_stage == "execution_failed"
+    assert command.failure_reason == "REJECTED_LOW_BATTERY"
+    assert b.executor.active_run is None
+    assert b.adapter.set_state_calls == []
+
+
+async def test_an_operator_can_take_over_and_drive_home_between_floor_and_threshold(make_config):
+    b = Bridge(make_config)
+    b.battery = 10.0
+    assert (await b.send("TAKE_CONTROL")).current_stage == "execution_completed"
+    assert (await b.send("SET_STATE", params={"state": "balance_stand"})).current_stage == \
+        "execution_completed"
+    walk_cmd = await b.send("LINE_WALK", params={"direction": "forward", "distance": 1.0})
+    assert walk_cmd.failure_reason == "REJECTED_LOW_BATTERY"  # new work stays refused
+    b.battery = 1.0
+    sit = await b.send("SET_STATE", params={"state": "stand_down"})
+    assert sit.current_stage == "execution_completed"
+    stand = await b.send("SET_STATE", params={"state": "balance_stand"})
+    assert stand.failure_reason == "REJECTED_BATTERY_CRITICAL"
+    release = await b.send("RELEASE_CONTROL")
+    assert release.current_stage == "execution_completed"
+
+
+async def test_a_running_mission_crossing_the_threshold_lies_down_and_releases(make_config):
+    b = Bridge(make_config, watch_battery=True)
+    await b.start(walk("a"), walk("b"))
+    assert len(b.adapter.line_walk_calls) == 1
+    b.battery = 14.0
+    await asyncio.wait_for(b.executor.wait_idle(), 3.0)
+
+    assert b.ended() == ("aborted", "lowBattery")
+    assert len(b.adapter.line_walk_calls) == 1  # "a" cut, "b" never sent
+    assert b.adapter.set_state_calls[-1] == "ready"  # the quad's safe-stop state
+    assert "passive" not in b.adapter.set_state_calls
+    log = b.adapter.call_log
+    assert log.index(("cancel_motions", "low battery")) < log.index(("set_state", "ready"))
+    assert b.safety.control_owner is None
+
+
+async def test_a_paused_mission_crossing_the_threshold_ends_without_moving(make_config):
+    b = Bridge(make_config, watch_battery=True)
+    await b.start(walk("a"), walk("b"))
+    await b.send("TAKE_CONTROL")
+    assert b.executor.active_run.status == "paused"
+    states = list(b.adapter.set_state_calls)
+    b.battery = 12.0
+    await asyncio.wait_for(b.executor.wait_idle(), 3.0)
+
+    assert b.ended() == ("aborted", "lowBattery")
+    assert b.adapter.set_state_calls == states  # no SET_STATE on the run's behalf
+    assert b.safety.control_owner == OPERATOR
+
+
+async def test_lie_down_never_fights_an_estop(make_config):
+    b = Bridge(make_config)
+    b.safety.trigger_estop()
+    await b.host.lie_down("low battery")
+    assert b.adapter.set_state_calls == []
+
+
+async def test_lie_down_never_wakes_a_passive_robot(make_config):
+    b = Bridge(make_config)
+    b.adapter._sdk_state = "passive"
+    await b.host.lie_down("low battery")
+    assert b.adapter.set_state_calls == []
+
+
+async def test_lie_down_uses_the_wheel_safe_stop_state(make_config):
+    b = Bridge(make_config)
+    b.adapter.robot_type = "wheel"
+    await b.host.lie_down("low battery")
+    assert b.adapter.set_state_calls == ["ready"]
+
+
+async def test_lie_down_leaves_a_robot_already_down_alone(make_config):
+    b = Bridge(make_config)
+    b.adapter._sdk_state = "stand_down"
+    await b.host.lie_down("low battery")
+    assert b.adapter.set_state_calls == []
