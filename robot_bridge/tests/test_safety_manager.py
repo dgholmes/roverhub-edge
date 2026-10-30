@@ -774,3 +774,28 @@ def test_a_mission_safe_stop_step_is_allowed_at_any_battery(make_config):
     gesture = s.check("SET_STATE", True, 10.0, "quad", state="wave",
                       initiated_by="mission:r1", sdk_state="walk")
     assert gesture.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+# Review 2026-10-30: stopping a held gesture is re-sending it, so it must work
+# at any battery, like sit and safe stop.
+def test_resending_the_current_gesture_to_stop_it_is_allowed_at_any_battery(make_config):
+    s = _battery_safety(make_config)
+    for battery in (1.0, None):
+        r = s.check("SET_STATE", True, battery, "quad", state="wave",
+                    initiated_by="operator-dev", sdk_state="wave")
+        assert r.approved, (battery, r.rejection_code)
+
+
+def test_a_different_gesture_while_one_runs_is_still_new_work(make_config):
+    s = _battery_safety(make_config)
+    r = s.check("SET_STATE", True, 10.0, "quad", state="dance0",
+                initiated_by="operator-dev", sdk_state="wave")
+    assert r.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+def test_resending_a_non_gesture_state_gets_no_exemption(make_config):
+    """balance_stand == balance_stand is a stand, not a gesture stop."""
+    s = _battery_safety(make_config)
+    r = s.check("SET_STATE", True, 3.0, "quad", state="balance_stand",
+                initiated_by="operator-dev", sdk_state="balance_stand")
+    assert r.rejection_code == "REJECTED_BATTERY_CRITICAL"

@@ -947,7 +947,7 @@ async def test_battery_below_threshold_before_a_step_ends_the_run_and_lies_down(
     await settle()
     h.host.view = view(battery_percent=14.0)
     h.host.finish("a")
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("aborted", "lowBattery")
     assert [s[1] for s in h.host.steps] == ["a"]  # "b" never sent
@@ -964,7 +964,7 @@ async def test_battery_below_threshold_mid_step_cuts_it_and_lies_down():
     await settle()
     h.host.view = view(battery_percent=12.0)
     await h.clock.advance(1.0)  # the battery watch ticks
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("aborted", "lowBattery")
     assert h.host.lie_downs == ["low battery"]
@@ -979,7 +979,7 @@ async def test_battery_below_threshold_during_a_wait_ends_the_run():
     await settle()
     h.host.view = view(battery_percent=14.9)
     await h.clock.advance(1.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("aborted", "lowBattery")
     assert h.host.steps == []
@@ -996,7 +996,7 @@ async def test_battery_low_while_paused_ends_the_run_without_moving_the_robot():
     stops = list(h.host.stops)
     h.host.view = view(battery_percent=10.0)
     await h.clock.advance(1.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("aborted", "lowBattery")
     assert h.host.lie_downs == []  # the robot is the operator's
@@ -1011,22 +1011,87 @@ async def test_estop_latched_means_no_lie_down():
     h.host.estop = True
     h.host.view = view(battery_percent=5.0)
     await h.clock.advance(1.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("aborted", "lowBattery")
     assert h.host.lie_downs == []
 
 
-async def test_unknown_battery_during_a_run_does_not_end_it():
+async def test_unknown_battery_during_a_run_ends_it_and_lies_down():
+    """Review ruling 2026-10-30: a run whose reading goes unknown (threshold
+    > 0) cannot be watched any more, so it ends like a low one."""
     h = battery_harness()
     await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
     await settle()
     h.host.view = view(battery_percent=None)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert h.host.lie_downs == ["battery unknown"]
+    assert h.host.steps == []
+    assert h.host.owner is None
+
+
+async def test_unknown_battery_before_a_step_ends_the_run():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+async def test_unknown_battery_while_paused_ends_without_moving():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    h.host.view = view(battery_percent=None)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert h.host.lie_downs == []
+    assert h.host.owner == "operator-dev"
+
+
+async def test_unknown_battery_with_gating_off_never_ends_a_run():
+    h = battery_harness(0.0)
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
     await h.clock.advance(5.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("completed", None)
-    assert h.host.lie_downs == []
+
+
+async def test_lying_down_is_reported_while_the_lie_down_runs():
+    h = battery_harness()
+    gate = asyncio.Event()
+    original = h.host.lie_down
+
+    async def slow_lie_down(reason):
+        await original(reason)
+        await gate.wait()
+
+    h.host.lie_down = slow_lie_down
+    await h.ex.start(RUN, [wait("w", 60)], None)
+    await settle()
+    assert h.ex.lying_down is False
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    assert h.ex.lying_down is True
+    gate.set()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ex.lying_down is False
+    assert h.ended() == ("aborted", "lowBattery")
 
 
 async def test_a_zero_threshold_never_ends_a_run_for_battery():
@@ -1035,7 +1100,7 @@ async def test_a_zero_threshold_never_ends_a_run_for_battery():
     await settle()
     h.host.view = view(battery_percent=1.0)
     await h.clock.advance(5.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("completed", None)
     assert h.host.lie_downs == []
@@ -1047,7 +1112,7 @@ async def test_battery_above_threshold_lets_the_run_complete():
     await settle()
     h.host.view = view(battery_percent=15.0)  # not below
     await h.clock.advance(5.0)
-    await h.ex.wait_idle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
     assert h.ended() == ("completed", None)
     assert h.host.lie_downs == []

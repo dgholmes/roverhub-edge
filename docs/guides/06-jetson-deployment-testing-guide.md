@@ -365,19 +365,26 @@ driven home.
 
 | Tier | Commands | Refused when |
 |---|---|---|
-| 1. Make safe / moves nothing | `ESTOP`, `RESET_ESTOP`, `STOP_MISSION`, `STOP_SPEAK`, `SET_SPEAK_VOLUME`, `RELEASE_CONTROL`, `LED_SIGNAL`, `SNAPSHOT`, `SPEAK`, `SET_STATE` to sit (`stand_down`) or safe stop (`ready`) | never, at any reading, unknown included |
+| 1. Make safe / moves nothing | `ESTOP`, `RESET_ESTOP`, `STOP_MISSION`, `STOP_SPEAK`, `SET_SPEAK_VOLUME`, `RELEASE_CONTROL`, `LED_SIGNAL`, `SNAPSHOT`, `SPEAK`, `SET_STATE` to sit (`stand_down`) or safe stop (`ready`), `SET_STATE` re-sending the gesture the robot is performing (how a held gesture is stopped) | never, at any reading, unknown included |
 | 2. Drive home | `TAKE_CONTROL`, `DRIVE`, `SET_GAIT`, `SET_SPEED_RATIO`, `SET_OBSTACLE_AVOIDANCE`, `SET_STATE` to stand or a velocity gait | below the floor → `REJECTED_BATTERY_CRITICAL`; no reading → `REJECTED_BATTERY_UNKNOWN` |
 | 3. New work | `START_MISSION`, `LINE_WALK`, `ROTATE`, `CIRCLE`, `VELOCITY_SEQUENCE`, `CHANGE_MODE`, balance/pose, every other `SET_STATE` target (gestures, choreography) | below the threshold → `REJECTED_LOW_BATTERY`; no reading → `REJECTED_BATTERY_UNKNOWN` |
 
 All of these still pass through every other interlock: the E-Stop latch, control
 ownership and the `passive` locks. `passive` is never a battery-exempt target.
 
+`RELEASE_CONTROL` never stands a low robot up. If the robot is lying down
+(`ready`, `stand_down`) or in `passive`, the release does not change its
+state. If it is standing and the battery is below the floor or unknown, it is
+put in `ready` instead of the usual stand. This applies to the console's 60 s
+auto-release too.
+
 A mission that is **running** when the reading falls below the threshold ends
-itself `aborted / lowBattery`. It cuts its motion, lies the robot down in
-`ready` (never `passive`, and not at all while the E-Stop is latched), and
-releases control. A **paused** mission also ends, but the bridge does not move
-the robot, because the operator holding control is driving it. An unknown
-reading never ends a run.
+itself `aborted / lowBattery`. If the reading goes missing, it ends
+`aborted / batteryUnknown`. Either way it cuts its motion, lies the robot down
+in `ready` (never `passive`, and not at all while the E-Stop is latched), and
+releases control. `TAKE_CONTROL` is refused with `REJECTED_ROBOT_LYING_DOWN`
+until the lie-down has finished. A **paused** mission also ends, but the bridge
+does not move the robot, because the operator holding control is driving it.
 
 `SAFETY_MIN_BATTERY_PCT=0` still turns all battery gating off, the floor
 included: no tier is refused and no run ends for battery. That is the right

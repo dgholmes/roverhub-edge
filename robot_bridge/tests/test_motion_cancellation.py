@@ -138,7 +138,9 @@ async def test_release_control_cancels_a_motion_in_flight(make_config):
     assert motion_ack.current_stage == "execution_failed"
     assert "cancelled by release of control" in motion_ack.failure_reason
     assert _final(acks, "release").current_stage == "execution_completed"
-    assert client.get_current_state_name() == "balance_stand"
+    # The fake robot reports `stand_down`, and since 2026-10-30 a release
+    # leaves a robot that is lying down where it is (never stands it up).
+    assert client.get_current_state_name() == "stand_down"
 
 
 @pytest.mark.asyncio

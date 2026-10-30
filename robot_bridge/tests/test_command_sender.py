@@ -1792,3 +1792,53 @@ async def test_take_control_with_estop_mid_chain_fails_and_claims_nothing(make_c
     assert acks[-1].current_stage == "execution_failed"
     assert adapter.set_state_calls == ["balance_stand"]
     assert safety.control_owner is None
+
+
+# --- Review 2026-10-30: RELEASE_CONTROL and the battery ----------------------
+# Release is battery tier 1, so it must never stand the robot up when the
+# battery could not carry it: a robot that is down stays down, and a standing
+# one below the drive floor (or with no reading) goes to its safe-stop state.
+
+async def _release(make_config, sdk_state, battery, robot_type="quad", **cfg):
+    adapter = _StubAdapter(sdk_state=sdk_state)
+    adapter.robot_type = robot_type
+    safety = SafetyManager(make_config(**cfg))
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: battery)
+    command = await sender.handle_command(_command("RELEASE_CONTROL"))
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert safety.control_owner is None
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("down", ["stand_down", "ready"])
+@pytest.mark.parametrize("battery", [80.0, 3.0, None])
+async def test_release_from_a_lying_down_state_does_not_change_state(make_config, down, battery):
+    adapter = await _release(make_config, down, battery)
+    assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("battery", [3.0, None])
+async def test_release_below_the_floor_or_unknown_lies_down_instead_of_standing(make_config, battery):
+    adapter = await _release(make_config, "walk", battery)
+    assert adapter.set_state_calls == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_release_between_floor_and_threshold_still_stands(make_config):
+    adapter = await _release(make_config, "walk", 10.0)
+    assert adapter.set_state_calls == ["balance_stand"]
+
+
+@pytest.mark.asyncio
+async def test_release_with_battery_gating_off_still_stands(make_config):
+    adapter = await _release(make_config, "walk", 3.0, safety_min_battery_pct=0.0)
+    assert adapter.set_state_calls == ["balance_stand"]
+
+
+@pytest.mark.asyncio
+async def test_wheel_release_below_the_floor_lies_down(make_config):
+    adapter = await _release(make_config, "wheel_loco", 3.0, robot_type="wheel")
+    assert adapter.set_state_calls == ["ready"]

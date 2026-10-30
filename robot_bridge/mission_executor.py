@@ -19,13 +19,16 @@ halt; this module owns everything around it:
   hands control back and leaves the run paused, for idle power-down to end.
 - §6.5 how a run ends: `stop()` → aborted/stopped, the cap → failed/timeLimit,
   `abort()` for E-Stop and idle power-down, otherwise whatever the runner says.
-- Low battery (operator ruling 2026-10-30): a run whose reading falls below
-  SAFETY_MIN_BATTERY_PCT ends aborted/lowBattery. Checked before every command
-  step and, by a watch task, every `BATTERY_POLL_S` (so waits and long steps
-  too). A running run is cut and the robot laid down in its type's safe-stop
-  state (`ready`) through `ExecutorHost.lie_down`, then control is released; a
-  paused run's robot belongs to the operator and is not moved. An unknown
-  reading never ends a run, and nothing is laid down under the E-Stop latch.
+- Battery (operator ruling 2026-10-30): a run whose reading falls below
+  SAFETY_MIN_BATTERY_PCT ends aborted/lowBattery, and one whose reading goes
+  missing ends aborted/batteryUnknown (review ruling: a run nobody can watch
+  the battery of must not go on). Checked before every command step and, by a
+  watch task, every `BATTERY_POLL_S` (so waits and long steps too). A running
+  run is cut and the robot laid down in its type's safe-stop state (`ready`)
+  through `ExecutorHost.lie_down`, then control is released; while that runs
+  `lying_down` is True and command_sender refuses TAKE_CONTROL. A paused run's
+  robot belongs to the operator and is not moved. Nothing is laid down under
+  the E-Stop latch. With the threshold at 0 none of this happens.
 
 What it never does: send `passive`, or take control from a person. A resume
 that finds the robot in `passive` ends the run instead (§6.4), and a resume that
@@ -184,12 +187,13 @@ class _Effects:
 
     async def send(self, step: CommandStep) -> SendResult:
         ex, run = self._ex, self._run
-        if ex._battery_low():
+        battery = ex._battery_problem()
+        if battery is not None:
             # Before every step, whatever it is: a stand or a gait change is
             # still allowed at the gate below the threshold (an operator's
             # drive home), but a run must not go on. Ending the gate first
             # makes the runner read this "cancelled" as the stop's own reason.
-            await ex._end_for_low_battery(run)
+            await ex._end_for_battery(run, battery)
             return SendResult("cancelled")
         if step.type == "SPEAK" and step.speech is not None and not step.speech.untilDone:
             # Speak without waiting: the program moves on while the clip plays.
@@ -272,6 +276,13 @@ class MissionExecutor:
     @property
     def active_run(self) -> Optional[ActiveRun]:
         return self._run.active if self._run is not None else None
+
+    @property
+    def lying_down(self) -> bool:
+        """The active run is laying the robot down for its battery. command_sender
+        refuses TAKE_CONTROL until it settles (REJECTED_ROBOT_LYING_DOWN)."""
+        run = self._run
+        return run is not None and run.lie_down is not None and not run.lie_down.done()
 
     @property
     def executing(self) -> bool:
@@ -448,27 +459,37 @@ class MissionExecutor:
                 return
 
     # --- low battery ---------------------------------------------------------
-    def _battery_low(self) -> bool:
-        """The reading is below SAFETY_MIN_BATTERY_PCT. Unknown is never low:
-        the run started with a reading (the gate refuses START_MISSION without
-        one), and a dropped DDS link is not a flat battery."""
+    def _battery_problem(self) -> Optional[str]:
+        """The run-end reason the battery calls for, or None: `lowBattery`
+        below SAFETY_MIN_BATTERY_PCT, `batteryUnknown` with no reading (the
+        run started with one -- the gate refuses START_MISSION without -- so
+        losing it means nobody can see the battery any more). No robot view at
+        all is the guards' business (`unreachable`), not this one's."""
         if self._min_battery_pct <= 0:
-            return False
+            return None
         robot = self._host.robot()
-        pct = robot.battery_percent if robot is not None else None
-        return pct is not None and pct < self._min_battery_pct
+        if robot is None:
+            return None
+        pct = robot.battery_percent
+        if pct is None:
+            return "batteryUnknown"
+        if pct < self._min_battery_pct:
+            return "lowBattery"
+        return None
 
     async def _battery_watch(self, run: _Run) -> None:
         while run.gate.stopped is None:
             await self._sleep(BATTERY_POLL_S)
             if run.gate.stopped is not None or self._run is not run:
                 return
-            if self._battery_low():
-                await self._end_for_low_battery(run)
+            battery = self._battery_problem()
+            if battery is not None:
+                await self._end_for_battery(run, battery)
                 return
 
-    async def _end_for_low_battery(self, run: _Run) -> None:
-        """End `run` aborted/lowBattery (operator ruling 2026-10-30).
+    async def _end_for_battery(self, run: _Run, reason: str) -> None:
+        """End `run` aborted/`reason` (lowBattery or batteryUnknown; operator
+        ruling 2026-10-30).
 
         Running: cut its motion and lie the robot down in the safe-stop state,
         then (in _finish) release control -- a run must not leave a robot
@@ -479,8 +500,9 @@ class MissionExecutor:
         if self._run is not run or run.gate.stopped is not None:
             return
         robot = self._host.robot()
-        logger.warning("run %s: battery %s%% is below %s%%; ending it lowBattery",
-                       run.run_id, robot.battery_percent if robot else None, self._min_battery_pct)
+        logger.warning("run %s: battery %s%% (threshold %s%%); ending it %s",
+                       run.run_id, robot.battery_percent if robot else None,
+                       self._min_battery_pct, reason)
         resume = run.resume_task
         resuming = resume is not None and not resume.done() and resume is not asyncio.current_task()
         paused = run.gate.paused
@@ -488,20 +510,21 @@ class MissionExecutor:
             resume.cancel()
         # Stop first, synchronously with starting the lie-down below: the
         # runner wakes on the stop and its task then waits for run.lie_down.
-        run.gate.stop("lowBattery", "aborted")
+        run.gate.stop(reason, "aborted")
         if not (resuming or not paused):
             return
         if self._host.estop_active():
             return  # E-Stop wins; it has already cut and stopped everything
-        run.lie_down = asyncio.ensure_future(self._host.lie_down("low battery"))
+        why = "low battery" if reason == "lowBattery" else "battery unknown"
+        run.lie_down = asyncio.ensure_future(self._host.lie_down(why))
         try:
             # Shielded: _finish cancels the watch task this may run in.
             await asyncio.shield(run.lie_down)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("lie-down for low battery on run %s failed", run.run_id)
-            run.reporter.emit("alert", message=f"low battery: lying down failed: {exc}")
+            logger.exception("lie-down for %s on run %s failed", why, run.run_id)
+            run.reporter.emit("alert", message=f"{why}: lying down failed: {exc}")
 
     # --- stop / abort --------------------------------------------------------
     async def stop(self, run_id: str) -> None:
@@ -792,9 +815,13 @@ class BridgeExecutorHost(ExecutorHost):
             sdk_state = await self._adapter.get_sdk_state()
         except Exception:
             sdk_state = None
-        if sdk_state == "passive" or sdk_state in LIE_DOWN_STATES:
-            # Already down. And never try to bring a robot out of `passive`:
-            # that is Release E-Stop's job alone.
+        if sdk_state == "passive":
+            # Never try to bring a robot out of `passive`: that is Release
+            # E-Stop's job alone. Any other reading gets the safe-stop target,
+            # `ready` and `stand_down` included: a resume's warm-up can be
+            # passing through `ready` when this reads the state (review
+            # 2026-10-30), and re-sending the target to a robot already there
+            # moves nothing.
             return
         try:
             robot_type = await self._adapter.get_robot_config()

@@ -12,6 +12,7 @@ from shared.schemas.commands import (
     WIRED_COMMAND_TYPES,
 )
 from shared.schemas.robot_capabilities import RobotCapabilities, capabilities_for
+from state_machine import GESTURE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.safety_manager")
 
@@ -68,9 +69,13 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
 # 1. Always allowed, at any reading, unknown included: E-Stop and its release,
 #    ending a run, silencing the robot, handing control back, lights, snapshots,
 #    speech, and SET_STATE to the robot type's sit or safe-stop target
-#    (`stand_down` / `ready`). Each one either makes the robot safer or moves
+#    (`stand_down` / `ready`). Also SET_STATE to the gesture the robot is
+#    performing right now: re-sending a held gesture is how it is stopped
+#    (`wave` waits for a second `wave`), so it is a stop, not new work
+#    (review 2026-10-30). Each one either makes the robot safer or moves
 #    nothing. Never `passive`: that is refused REJECTED_PASSIVE_IS_ESTOP
-#    before the battery is looked at.
+#    before the battery is looked at. RELEASE_CONTROL is only tier 1 because
+#    command_sender never stands a low robot up on release (release_lies_down).
 # 2. Drive-home, allowed down to SAFETY_DRIVE_FLOOR_BATTERY_PCT: taking control,
 #    driving, gait/speed/avoidance, and SET_STATE to the stand target or a
 #    velocity gait -- what an operator needs to walk a low robot back. Below
@@ -99,15 +104,21 @@ BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
 BatteryTier = Literal["always", "drive_home", "new_work"]
 
 
-def battery_tier(command_type: str, state: Optional[str], caps: RobotCapabilities) -> BatteryTier:
+def battery_tier(
+    command_type: str, state: Optional[str], caps: RobotCapabilities,
+    sdk_state: Optional[str] = None,
+) -> BatteryTier:
     """Which battery tier a command falls in (see above). SET_STATE is judged
-    by its target, read from the connected robot type's capability table."""
+    by its target, read from the connected robot type's capability table, and
+    by the robot's current state (re-sending a running gesture stops it)."""
     if command_type in BATTERY_ALWAYS_COMMAND_TYPES:
         return "always"
     if command_type in BATTERY_DRIVE_HOME_COMMAND_TYPES:
         return "drive_home"
     if command_type == "SET_STATE" and state is not None and state != caps.passive_state:
         if state in (caps.sit_state, caps.safe_stop_state):
+            return "always"
+        if state == sdk_state and state in GESTURE_SDK_STATES:
             return "always"
         if state == caps.stand_state or state in caps.velocity_gaits:
             return "drive_home"
@@ -243,6 +254,19 @@ class SafetyManager:
             return "REJECTED_LOW_BATTERY"
         return None
 
+    def release_lies_down(self, battery_percent: Optional[float]) -> bool:
+        """Whether RELEASE_CONTROL must send the safe-stop state rather than
+        stand the robot up (review ruling 2026-10-30): battery gating is on and
+        the reading is below the drive floor, or missing. Release is battery
+        tier 1 -- it must always work -- so it may never be a way to stand a
+        robot up that the battery could not carry (the console's 60 s
+        auto-release included)."""
+        if self._config.safety_min_battery_pct <= 0:
+            return False
+        if battery_percent is None:
+            return True
+        return battery_percent < self._config.safety_drive_floor_battery_pct
+
     def check(
         self,
         command_type: str,
@@ -367,7 +391,8 @@ class SafetyManager:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
-        rejection = self._battery_rejection(battery_tier(command_type, state, caps), battery_percent)
+        rejection = self._battery_rejection(
+            battery_tier(command_type, state, caps, sdk_state), battery_percent)
         if rejection is not None:
             return SafetyCheckResult(approved=False, rejection_code=rejection)
 

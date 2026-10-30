@@ -633,8 +633,10 @@ are allowed down to `SAFETY_DRIVE_FLOOR_BATTERY_PCT` (default 5,
 `REJECTED_BATTERY_CRITICAL` below it). New work, such as missions, walks and
 gestures, is refused below `SAFETY_MIN_BATTERY_PCT` (`REJECTED_LOW_BATTERY`). A
 missing reading is `REJECTED_BATTERY_UNKNOWN` for tiers 2 and 3. A mission
-running when the battery crosses the threshold ends `lowBattery` and lies the
-robot down in `ready`. Full table:
+running when the battery crosses the threshold ends `lowBattery` (or
+`batteryUnknown` if the reading is lost) and lies the robot down in `ready`. A
+release never stands a robot up when its battery is below the floor or unknown.
+Full table:
 [guide 06, "The battery gate: three tiers"](06-jetson-deployment-testing-guide.md).
 
 Video note: the MJPEG relay works fine on a Pi — it relays frames the robot already JPEG-compressed and does no encoding. Only the future R1 GStreamer+NVENC path is Jetson-specific (the Pi has no NVENC).

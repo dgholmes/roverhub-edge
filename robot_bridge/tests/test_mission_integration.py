@@ -643,8 +643,45 @@ async def test_lie_down_uses_the_wheel_safe_stop_state(make_config):
     assert b.adapter.set_state_calls == ["ready"]
 
 
-async def test_lie_down_leaves_a_robot_already_down_alone(make_config):
+@pytest.mark.parametrize("seen", ["ready", "stand_down"])
+async def test_lie_down_always_sends_the_safe_stop_target(make_config, seen):
+    """Review 2026-10-30: a resume's warm-up can be passing through `ready`
+    when the lie-down reads the state, so it is never skipped on that reading.
+    Only `passive` (and the E-Stop latch) leave the robot alone."""
     b = Bridge(make_config)
-    b.adapter._sdk_state = "stand_down"
+    b.adapter._sdk_state = seen
     await b.host.lie_down("low battery")
-    assert b.adapter.set_state_calls == []
+    assert b.adapter.set_state_calls == ["ready"]
+
+
+async def test_take_control_is_refused_while_the_low_battery_lie_down_runs(make_config):
+    b = Bridge(make_config, watch_battery=True)
+    release_lie_down = asyncio.Event()
+    plain_set_state = b.adapter.set_state
+
+    async def slow_set_state(target):
+        await plain_set_state(target)
+        if target == "ready":
+            await release_lie_down.wait()
+
+    b.adapter.set_state = slow_set_state
+    await b.start(walk("a"))
+    b.battery = 12.0
+    for _ in range(100):
+        if b.executor.lying_down:
+            break
+        await asyncio.sleep(0.02)
+    assert b.executor.lying_down
+
+    take = await b.send("TAKE_CONTROL")
+    assert take.current_stage == "execution_failed"
+    assert take.failure_reason == "REJECTED_ROBOT_LYING_DOWN"
+    assert b.safety.control_owner == OWNER  # the mission still holds it, lying down
+
+    release_lie_down.set()
+    await asyncio.wait_for(b.executor.wait_idle(), 3.0)
+    assert b.ended() == ("aborted", "lowBattery")
+    assert b.safety.control_owner is None
+    # Once it is down, the operator can take over (10%: drive-home tier).
+    again = await b.send("TAKE_CONTROL")
+    assert again.current_stage == "execution_completed"

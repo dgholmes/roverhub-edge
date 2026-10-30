@@ -167,6 +167,10 @@ class CommandSender:
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
 
+    def _mission_lying_down(self) -> bool:
+        executor = self._mission_executor
+        return executor is not None and bool(getattr(executor, "lying_down", False))
+
     def _mission_step_may_dispatch(self, command: Command) -> bool:
         """For a mission step (initiated_by `mission:<run_id>`): whether its
         run is still active, and neither paused nor stopped. Anything else is
@@ -222,6 +226,14 @@ class CommandSender:
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
+            self._advance(command, "execution_failed", ack)
+            return command
+        if command.type == "TAKE_CONTROL" and self._mission_lying_down():
+            # A run is laying the robot down for its battery (low or unknown).
+            # Taking over now would pause a run that is already ending and
+            # stand the robot back up mid-lie-down; once it is down the run
+            # releases control and TAKE_CONTROL works again (review 2026-10-30).
+            command.failure_reason = "REJECTED_ROBOT_LYING_DOWN"
             self._advance(command, "execution_failed", ack)
             return command
         if not self._mission_step_may_dispatch(command):
@@ -405,6 +417,11 @@ class CommandSender:
             # running it is a no-op.
             executor = self._mission_executor
             run_paused = False
+            if self._mission_lying_down():
+                # Again here: the lie-down can begin after the check in
+                # handle_command, across its awaits.
+                raise SdkExecutionError(
+                    "REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
             if executor is not None:
                 await executor.pause_for_operator(command.initiated_by)
                 active = executor.active_run
@@ -442,7 +459,17 @@ class CommandSender:
             await self.stop_all_motion("release of control")
             # A robot in `passive` cannot be moved over the SDK; the release
             # itself must still go through so nobody is left holding it.
-            if sdk_state != "passive":
+            # A robot lying down (`ready`, `stand_down`) is left lying down:
+            # releasing is handing control back, not standing up (review
+            # ruling 2026-10-30). And a standing robot whose battery is below
+            # the drive floor, or unknown, lies down in its safe-stop state
+            # rather than holding a stand it may not be able to carry --
+            # release is battery tier 1, so it must never stand a low robot up.
+            if sdk_state in PASSIVE_SDK_STATES:
+                pass
+            elif self._safety.release_lies_down(self._battery_percent_provider()):
+                await self._adapter.set_state(caps.safe_stop_state)
+            else:
                 await self._adapter.set_state(self._recovery_state(caps, robot_type))
             self._safety.release_control()
             # A run paused by a take-over resumes (section 6.4), redoing the
