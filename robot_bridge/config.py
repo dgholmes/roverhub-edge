@@ -91,9 +91,11 @@ class BridgeConfig:
     # tiers, operator ruling 2026-10-30). Below safety_min_battery_pct the gate
     # refuses new work but still lets an operator take control, stand and walk
     # the robot back, down to this level; under it those are refused too
-    # (REJECTED_BATTERY_CRITICAL). Making the robot safe -- E-Stop, sit, safe
-    # stop, release -- is never gated. 0 disables the floor. It has no effect
-    # while safety_min_battery_pct is 0, which turns all battery gating off.
+    # (REJECTED_BATTERY_CRITICAL), and with no reading at all
+    # (REJECTED_BATTERY_UNKNOWN). Making the robot safe -- E-Stop, sit, safe
+    # stop, release -- is never gated. 0 disables the floor, unknown reading
+    # included. It has no effect while safety_min_battery_pct is 0, which
+    # turns all battery gating off.
     safety_drive_floor_battery_pct: float = 5.0
 
     @staticmethod

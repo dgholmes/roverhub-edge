@@ -74,9 +74,10 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
 # 2. Drive-home, allowed down to SAFETY_DRIVE_FLOOR_BATTERY_PCT: taking control,
 #    driving, gait/speed/avoidance, and SET_STATE to the stand target or a
 #    velocity gait -- what an operator needs to walk a low robot back. Below
-#    the floor, or with no reading at all, they are refused
-#    REJECTED_BATTERY_CRITICAL: a robot that may collapse mid-step is safer
-#    lying down where it is.
+#    the floor they are refused REJECTED_BATTERY_CRITICAL: a robot that may
+#    collapse mid-step is safer lying down where it is. With no reading at all
+#    they are refused REJECTED_BATTERY_UNKNOWN, which the console words as
+#    "unknown" rather than "critically low" (ruling 2026-10-30).
 # 3. New work, refused below SAFETY_MIN_BATTERY_PCT (REJECTED_LOW_BATTERY) and
 #    on an unknown reading (REJECTED_BATTERY_UNKNOWN), as before: starting a
 #    mission, distance moves, velocity sequences, mode change, balance/pose,
@@ -230,7 +231,10 @@ class SafetyManager:
             floor = self._config.safety_drive_floor_battery_pct
             if floor <= 0:
                 return None
-            if battery_percent is None or battery_percent < floor:
+            # Unknown is not "critically low": the console says which it is.
+            if battery_percent is None:
+                return "REJECTED_BATTERY_UNKNOWN"
+            if battery_percent < floor:
                 return "REJECTED_BATTERY_CRITICAL"
             return None
         if battery_percent is None:

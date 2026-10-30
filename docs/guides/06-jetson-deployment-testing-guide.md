@@ -342,14 +342,47 @@ ROBOT_ID=rover-jetson
 # BridgeConfig but never passed to anything. DDS interface selection comes only
 # from CYCLONEDDS_URI (see §9).
 
-# gRPC has no battery field, so with DDS off (below) battery reads 0.0 and
-# every command would be rejected with REJECTED_LOW_BATTERY without this.
-# Once DDS is on and real battery values arrive, drop this override:
+# gRPC has no battery field, so with DDS off (below) the battery is UNKNOWN,
+# and without this override everything except the always-allowed tier
+# (E-Stop, release, sit/safe stop, lights, speech, snapshot) is refused
+# REJECTED_BATTERY_UNKNOWN. Once DDS is on and real battery values arrive,
+# drop this override (see "The battery gate: three tiers" below):
 SAFETY_MIN_BATTERY_PCT=0
 
 # Keep DDS off for this first pass:
 LOW_LEVEL_DDS_ENABLED=false
 ```
+
+### The battery gate: three tiers
+
+`SAFETY_MIN_BATTERY_PCT` (default 15) and `SAFETY_DRIVE_FLOOR_BATTERY_PCT`
+(default 5) together decide which commands the bridge accepts on a low or
+unknown battery. The gate holds back **new work**. It never stops an operator
+making the robot safe (operator ruling 2026-10-30). Before that ruling,
+everything except E-Stop and silencing was refused under the threshold, so a
+robot that dipped below 15% in the field could not be taken over, sat down or
+driven home.
+
+| Tier | Commands | Refused when |
+|---|---|---|
+| 1. Make safe / moves nothing | `ESTOP`, `RESET_ESTOP`, `STOP_MISSION`, `STOP_SPEAK`, `SET_SPEAK_VOLUME`, `RELEASE_CONTROL`, `LED_SIGNAL`, `SNAPSHOT`, `SPEAK`, `SET_STATE` to sit (`stand_down`) or safe stop (`ready`) | never, at any reading, unknown included |
+| 2. Drive home | `TAKE_CONTROL`, `DRIVE`, `SET_GAIT`, `SET_SPEED_RATIO`, `SET_OBSTACLE_AVOIDANCE`, `SET_STATE` to stand or a velocity gait | below the floor → `REJECTED_BATTERY_CRITICAL`; no reading → `REJECTED_BATTERY_UNKNOWN` |
+| 3. New work | `START_MISSION`, `LINE_WALK`, `ROTATE`, `CIRCLE`, `VELOCITY_SEQUENCE`, `CHANGE_MODE`, balance/pose, every other `SET_STATE` target (gestures, choreography) | below the threshold → `REJECTED_LOW_BATTERY`; no reading → `REJECTED_BATTERY_UNKNOWN` |
+
+All of these still pass through every other interlock: the E-Stop latch, control
+ownership and the `passive` locks. `passive` is never a battery-exempt target.
+
+A mission that is **running** when the reading falls below the threshold ends
+itself `aborted / lowBattery`. It cuts its motion, lies the robot down in
+`ready` (never `passive`, and not at all while the E-Stop is latched), and
+releases control. A **paused** mission also ends, but the bridge does not move
+the robot, because the operator holding control is driving it. An unknown
+reading never ends a run.
+
+`SAFETY_MIN_BATTERY_PCT=0` still turns all battery gating off, the floor
+included: no tier is refused and no run ends for battery. That is the right
+setting for a host with no battery reading (DDS off). `SAFETY_DRIVE_FLOOR_BATTERY_PCT=0`
+turns off only the floor, so tier 2 is then never refused for battery.
 
 If you don't have a cloud MQTT broker reachable yet, run a local Mosquitto
 on the Jetson itself (or on your dev laptop, reachable over the shared
@@ -662,7 +695,8 @@ once at startup and does not hot-reload it.
 | `low_level_enabled is off` even after setting `LOW_LEVEL_DDS_ENABLED=true` in `.env` | Must be the literal string `true` (case-insensitive) — `config.py` checks `.lower() == "true"`. Also check no real shell env var of the same name is set, since real env vars take precedence over `.env`. |
 | Can reach the Jetson over WiFi but `ping 192.168.5.2` fails | The wired interface isn't actually wired to the robot, has the wrong static IP/subnet, or the robot itself isn't powered/booted. See §4 / `01-jetson-wired-network-setup.md`. |
 | gRPC connection to `192.168.5.2:50051` times out/resets (`Failed to connect to remote host`), even though `ping 192.168.5.2` works fine | **Not expected** — despite an earlier (now-corrected) note in this guide, this has been root-caused to a robot-side firewall on the specific unit affected, not a general SDK/wired limitation. Work through `02-vendor-high-level-examples-testing-guide.md` §4 (nmap filtered-vs-closed, cross-host verification, UDP fingerprint test) before falling back to the robot's WiFi address as a workaround — see §1. |
-| Every command fails with `REJECTED_LOW_BATTERY` even though the robot is charged | Real gRPC always reports `battery_percent=0.0` (no battery field over gRPC — real battery data only comes from DDS/BMS in Phase 2). Set `SAFETY_MIN_BATTERY_PCT=0` in `.env` for Phase 1. |
+| Moves, missions and take-control fail `REJECTED_BATTERY_UNKNOWN`, while E-Stop, sit and lights still work | No battery reading: gRPC has no battery field, and battery comes only from DDS BMS. Either DDS is off or `lower_state` is silent (see guide 09 §3.1). Set `SAFETY_MIN_BATTERY_PCT=0` in `.env` while DDS is off. |
+| Missions and walks fail `REJECTED_LOW_BATTERY`, but take-control and driving still work | Working as designed: the battery is below `SAFETY_MIN_BATTERY_PCT`, which holds back new work only. Drive the robot home. Under `SAFETY_DRIVE_FLOOR_BATTERY_PCT` driving is refused too (`REJECTED_BATTERY_CRITICAL`); sit or safe-stop it instead. See "The battery gate: three tiers". |
 | Frontend shows the static camera placeholder instead of real video | `VITE_EDGE_VIDEO_BASE_URL` unset/wrong, dev server not restarted after `.env` edit, or DDS not actually connected yet (`dds_connected` still `false` in telemetry). |
 
 ## 12. If something needs a hard stop

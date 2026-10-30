@@ -658,10 +658,12 @@ def test_drive_home_commands_are_refused_below_the_floor(make_config, case):
 
 @pytest.mark.parametrize("case", DRIVE_HOME, ids=_id)
 def test_drive_home_commands_are_refused_on_unknown_battery(make_config, case):
+    """Unknown, not critical: the console has distinct text for each, and a
+    missing reading is a telemetry problem, not a flat battery."""
     t, state = case
     result = _check(_battery_safety(make_config), t, None, state)
     assert not result.approved
-    assert result.rejection_code == "REJECTED_BATTERY_CRITICAL"
+    assert result.rejection_code == "REJECTED_BATTERY_UNKNOWN"
 
 
 @pytest.mark.parametrize("case", NEW_WORK, ids=_id)
