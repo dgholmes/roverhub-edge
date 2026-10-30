@@ -144,6 +144,26 @@ def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery,
     )
 
 
+def make_executor_change_handler(
+    reader, latest_state: _LatestState, status_lights, publish_state: Callable[[], None],
+) -> Callable[[], None]:
+    """The executor's on_change: a run starting, pausing, resuming or ending
+    flips `executor.executing`, which feeds the abstract state, so recompute it
+    from the latest SDK state before publishing. Publishing the stored value
+    left /state showing the previous run state until the SDK state next moved
+    (2026-10-30). `reader` is a callable so it can be bound after the executor
+    exists. Shares the reader's own evaluation, so the next telemetry poll
+    agrees with what this published."""
+    def on_change() -> None:
+        changed = reader().refresh_abstract_state()
+        if changed is not None:
+            sdk_state, abstract_state, gait, robot_type = changed
+            latest_state.update(sdk_state, abstract_state, gait, robot_type)
+            status_lights.update(abstract_state)
+        publish_state()
+    return on_change
+
+
 def make_idle_mission_active(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], bool]:
     """IdleMonitor's mission_active_provider: a program's long `wait` is not
     the robot being idle (spec 6.2). Suspended while the executor drives, and
@@ -398,7 +418,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             adapter, robot_id=config.robot_id,
         ),
         make_reporter_factory(config, connection),
-        on_change=publish_state,
+        on_change=make_executor_change_handler(
+            lambda: reader, latest_state, status_lights, publish_state),
     )
     sender.attach_mission_executor(executor)
     # Who holds control is part of /state (spec 7.4) and is published as soon

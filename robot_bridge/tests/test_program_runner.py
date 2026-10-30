@@ -926,3 +926,13 @@ async def test_a_wait_until_fallen_still_sees_the_fall():
     fx = FakeEffects(robot=lambda: view(posture="fallen") if clock.t >= 3 else view())
     out = await run_program([step], fx, gate)
     assert out == RunOutcome("completed", None, 0)
+
+
+def test_standing_is_false_while_lying_down_even_when_a_run_reads_auto_mission():
+    # A run reports AUTO_MISSION in every posture (2026-10-30), so the abstract
+    # state no longer says upright by itself.
+    for sdk_state in ("ready", "stand_down", "passive"):
+        assert evaluate(
+            cond("standing"), view(abstract_state="AUTO_MISSION", sdk_state=sdk_state)) is False
+    assert evaluate(
+        cond("standing"), view(abstract_state="AUTO_MISSION", sdk_state="balance_stand")) is True

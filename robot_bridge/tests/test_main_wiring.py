@@ -15,6 +15,7 @@ from main import (
     _LatestState,
     build_robot_view,
     build_state_update,
+    make_executor_change_handler,
     make_idle_mission_active,
     make_idle_release,
     make_idle_while_down,
@@ -355,3 +356,53 @@ def test_main_wires_control_changes_to_the_state_publish():
     import inspect
     source = inspect.getsource(main.run)
     assert "safety.on_control_change = publish_state" in source
+
+
+# --- AUTO_MISSION for the whole of a run (2026-10-30) -------------------------
+
+
+class _Lights:
+    def __init__(self):
+        self.seen = []
+
+    def update(self, abstract_state):
+        self.seen.append(abstract_state)
+
+
+async def test_a_run_starting_pausing_and_ending_republishes_the_recomputed_abstract_state(make_config):
+    """Wired as main.run() wires it: the robot stays standing in balance_stand
+    throughout, so only the executor's on_change can move the abstract state."""
+    from telemetry_reader import TelemetryReader
+    from test_telemetry_reader import _StubAdapter, _snapshot
+
+    config = make_config()
+    conn = _Connection()
+    latest = _LatestState()
+    lights = _Lights()
+    b = Bridge(make_config)
+
+    reader = TelemetryReader(
+        _StubAdapter([_snapshot(current_state="balance_stand")]), config, lambda f: None,
+        on_state_change=None, mission_active_provider=lambda: b.executor.executing,
+    )
+    await reader.poll_once()
+    # What the poll loop would have published before any run.
+    latest.update(*reader.refresh_abstract_state())
+    assert latest.abstract_state == "STAND"
+
+    def publish():
+        publish_state_if_known(conn, latest, lambda: _update(config, latest, b))
+
+    b.executor._on_change = make_executor_change_handler(lambda: reader, latest, lights, publish)
+
+    await b.start(walk("a"))
+    assert conn.states[-1].abstract_state == "AUTO_MISSION"
+    assert lights.seen[-1] == "AUTO_MISSION"
+
+    await b.send("TAKE_CONTROL", OPERATOR)  # pauses the run
+    assert conn.states[-1].abstract_state == "STAND"
+
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    await b.executor.wait_idle()
+    assert conn.states[-1].abstract_state == "STAND"
+    assert conn.states[-1].active_run is None

@@ -56,6 +56,7 @@ from typing import (
 )
 
 from shared.schemas.missions import CommandStep, Condition, ProgramStep, WaitStep, WaitUntilStep
+from state_machine import PASSIVE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.program_runner")
 
@@ -283,7 +284,14 @@ def evaluate(c: Condition, robot: Optional[RobotView]) -> bool:
     if c.kind == "fallen":
         return robot.posture == "fallen"
     if c.kind == "standing":
-        return robot.posture != "fallen" and robot.abstract_state in STANDING_STATES
+        # A run reads AUTO_MISSION whatever its posture, so the abstract state
+        # alone no longer says "upright": a robot lying in `ready` mid-run is
+        # not standing.
+        return (
+            robot.posture != "fallen"
+            and robot.abstract_state in STANDING_STATES
+            and robot.sdk_state not in PASSIVE_SDK_STATES
+        )
     if c.kind == "avoidanceOn":
         return robot.obstacle_avoidance is True
     return False  # "missing"
