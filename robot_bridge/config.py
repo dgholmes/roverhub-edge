@@ -28,14 +28,12 @@ class BridgeConfig:
     bridge_id: str
     site_id: str
     robot_id: str
-    dds_interface: str
     telemetry_poll_hz: int
     heartbeat_interval_s: float
     safety_max_speed_ratio: int
     safety_min_battery_pct: float
     stale_telemetry_threshold_s: float
     cmd_timeout_s: float
-    reconnect_backoff_max_s: float
     # PyDDSMiddleware is overloaded: a str is a YAML config path, an int is a
     # bare domain id. The bare domain id creates a participant on the right
     # domain -- so SPDP discovery works and the robot's multicast arrives -- but
@@ -110,7 +108,6 @@ class BridgeConfig:
             bridge_id=os.environ.get("BRIDGE_ID", "bridge-dev-01"),
             site_id=os.environ.get("SITE_ID", "site-dev"),
             robot_id=os.environ.get("ROBOT_ID", "robot-dev-01"),
-            dds_interface=os.environ.get("DDS_INTERFACE", "eth0"),
             telemetry_poll_hz=int(os.environ.get("TELEMETRY_POLL_HZ", "10")),
             heartbeat_interval_s=float(os.environ.get("HEARTBEAT_INTERVAL_S", "5.0")),
             safety_max_speed_ratio=int(os.environ.get("SAFETY_MAX_SPEED_RATIO", "80")),
@@ -126,7 +123,6 @@ class BridgeConfig:
             # speed_ratio can exceed 10s. A false `timed_out` on a robot that is
             # visibly still moving is worse than detecting a hang 20s later.
             cmd_timeout_s=float(os.environ.get("CMD_TIMEOUT_S", "30.0")),
-            reconnect_backoff_max_s=float(os.environ.get("RECONNECT_BACKOFF_MAX_S", "60.0")),
             dds_config_path=os.environ.get("DDS_CONFIG_PATH", str(_DEFAULT_DDS_CONFIG_PATH)),
             dds_domain_id=int(os.environ.get("DDS_DOMAIN_ID", "0")),
             idle_passive_timeout_s=float(os.environ.get("IDLE_PASSIVE_TIMEOUT_S", "300.0")),

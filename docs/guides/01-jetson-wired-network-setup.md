@@ -134,10 +134,12 @@ doesn't reach it).
 
 ## Step 6 — Confirm the DDS interface name matches
 
-Update `cyclonedds.xml`'s `<NetworkInterfaces>` and `robot_bridge/.env`'s
-`DDS_INTERFACE` to the **same interface name** confirmed in Step 1 — not
-`eth0` (see `06-jetson-deployment-testing-guide.md` §9, which will need this
-substitution too on any device that isn't using `eth0`/`wlan0` naming).
+`cyclonedds.xml`'s `<NetworkInterfaces>` must name the **same interface**
+confirmed in Step 1 — not `eth0`. Don't write it by hand: `source
+scripts/setup_dds_env.sh` detects the interface by route to the robot and
+generates the config (see `06-jetson-deployment-testing-guide.md` §9). The
+bridge reads the interface only from that config, via `CYCLONEDDS_URI`; it has
+no interface setting of its own in `robot_bridge/.env`.
 
 ## Troubleshooting
 
