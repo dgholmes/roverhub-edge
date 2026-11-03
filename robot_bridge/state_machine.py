@@ -73,7 +73,7 @@ ACTIVE_MOTION_SDK_STATES = {
     # as a trap: QuickActionsMenu is driven from available_motions, so the UI
     # offered all nine, and running one reported a state we did not recognise,
     # which fell through to FAULT and blocked almost every control.
-    "body_wave", "bounce", "diag_step", "gongxi", "groove",
+    "body_wave", "bounce", "diag_step", "groove",
     "head_circle", "hip_circle", "hop_step", "twirl_jump",
 }
 

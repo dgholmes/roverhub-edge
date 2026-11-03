@@ -132,7 +132,7 @@ class FakeHost:
         self.stops.append(reason)
         self.calls.append(f"stop_motion:{reason}")
         # cancel_motions(): an in-flight motion comes back cancelled.
-        for lbl, fut in list(self._pending):
+        for _lbl, fut in list(self._pending):
             if not fut.done():
                 fut.set_result("cancelled")
         self._pending.clear()
@@ -142,7 +142,7 @@ class FakeHost:
         robot down in its safe-stop state."""
         self.lie_downs.append(reason)
         self.calls.append(f"lie_down:{reason}")
-        for lbl, fut in list(self._pending):
+        for _lbl, fut in list(self._pending):
             if not fut.done():
                 fut.set_result("cancelled")
         self._pending.clear()

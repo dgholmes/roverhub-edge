@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: roverhub-edge
+          submodules: true   # vendor/dobot_quad_sdk (public)
+      # roverhub-shared is the wire contract, cloned as a sibling exactly as on a
+      # dev machine (../shared). Use its branch of the same name when one exists,
+      # so a change that spans both repos is tested together; otherwise master.
+      # The repo is private: ROVERHUB_READ_TOKEN is a fine-grained PAT with
+      # read-only Contents access to dgholmes/roverhub-shared and
+      # dgholmes/roverhub-edge (one token, set in each repo that uses it).
+      - name: Pick roverhub-shared ref
+        id: shared
+        env:
+          TOKEN: ${{ secrets.ROVERHUB_READ_TOKEN }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Secret ROVERHUB_READ_TOKEN is not set (fine-grained PAT, Contents: read on roverhub-shared and roverhub-edge)."
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/dgholmes/roverhub-shared.git" "$BRANCH" >/dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=master" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: dgholmes/roverhub-shared
+          ref: ${{ steps.shared.outputs.ref }}
+          token: ${{ secrets.ROVERHUB_READ_TOKEN }}
+          path: shared
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"   # the Jetson's Python
+          cache: pip
+          cache-dependency-path: roverhub-edge/robot_bridge/requirements.txt
+      # dobot_quad (the high-level SDK) comes from the vendored submodule, as on
+      # a device. dds_middleware_python is NOT installed: every test runs
+      # against fakes, and the bridge imports it only behind
+      # LOW_LEVEL_DDS_ENABLED. pynput/opencv are imported lazily by the
+      # playgrounds' interactive paths, so their tests don't need them.
+      - name: Install
+        run: |
+          pip install -r roverhub-edge/robot_bridge/requirements.txt
+          pip install -e ./shared ./roverhub-edge/vendor/dobot_quad_sdk/high_level/python
+          pip install ruff mypy
+      - name: Lint (ruff)
+        working-directory: roverhub-edge
+        run: ruff check --output-format github .
+      - name: Test robot_bridge
+        working-directory: roverhub-edge/robot_bridge
+        run: pytest -q
+      - name: Test sdk_playground
+        working-directory: roverhub-edge/sdk_playground
+        run: pytest -q
+      - name: Test low_level_sdk_playground
+        working-directory: roverhub-edge/low_level_sdk_playground
+        run: pytest -q
+      # Advisory until the existing errors (58 on 2026-11-03) are fixed.
+      - name: Type-check robot_bridge (mypy, advisory)
+        working-directory: roverhub-edge/robot_bridge
+        continue-on-error: true
+        run: mypy

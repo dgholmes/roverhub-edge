@@ -1,4 +1,3 @@
-import pytest
 
 from posture_detector import FALL_SUSTAIN_S, PostureDetector
 

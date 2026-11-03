@@ -1,0 +1,16 @@
+# Lint config for every Python package in this repo (robot_bridge, both SDK
+# playgrounds). Deliberately conservative: real errors and likely bugs only
+# (pyflakes, pycodestyle errors, bugbear), so the gate stays meaningful rather
+# than stylistic. Widen it one rule family at a time, fixing the code in the
+# same change. Run: `ruff check .` from the repo root.
+target-version = "py310"   # the Jetson's Python
+extend-exclude = ["vendor", "ros2_playground", "runtime"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B"]
+# E731 (lambda assignment) is style, not a bug. Tests may import after a
+# monkeypatch or sys.path setup, so E402 is allowed there.
+ignore = ["E731"]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["E402"]
