@@ -338,9 +338,8 @@ CLOUD_MQTT_URL=mqtt://<your-mosquitto-broker-host>:1883
 BRIDGE_ID=bridge-jetson-01
 SITE_ID=site-dev
 ROBOT_ID=rover-jetson
-# NOTE: DDS_INTERFACE is intentionally omitted -- it is dead config, read into
-# BridgeConfig but never passed to anything. DDS interface selection comes only
-# from CYCLONEDDS_URI (see §9).
+# There is no interface setting here: DDS interface selection comes only from
+# CYCLONEDDS_URI (see §9).
 
 # gRPC has no battery field, so with DDS off (below) the battery is UNKNOWN,
 # and without this override everything except the always-allowed tier
