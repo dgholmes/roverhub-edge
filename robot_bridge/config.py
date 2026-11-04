@@ -87,6 +87,16 @@ class BridgeConfig:
     # Colour the leg lights by abstract state (status_lights.py). Off only for
     # a robot whose firmware predates SetLeds, where every attempt just fails.
     status_lights_enabled: bool = True
+    # The hard floor for the drive-home commands (safety_manager's battery
+    # tiers, operator ruling 2026-10-30). Below safety_min_battery_pct the gate
+    # refuses new work but still lets an operator take control, stand and walk
+    # the robot back, down to this level; under it those are refused too
+    # (REJECTED_BATTERY_CRITICAL), and with no reading at all
+    # (REJECTED_BATTERY_UNKNOWN). Making the robot safe -- E-Stop, sit, safe
+    # stop, release -- is never gated. 0 disables the floor, unknown reading
+    # included. It has no effect while safety_min_battery_pct is 0, which
+    # turns all battery gating off.
+    safety_drive_floor_battery_pct: float = 5.0
 
     @staticmethod
     def from_env() -> "BridgeConfig":
@@ -105,6 +115,8 @@ class BridgeConfig:
             heartbeat_interval_s=float(os.environ.get("HEARTBEAT_INTERVAL_S", "5.0")),
             safety_max_speed_ratio=int(os.environ.get("SAFETY_MAX_SPEED_RATIO", "80")),
             safety_min_battery_pct=float(os.environ.get("SAFETY_MIN_BATTERY_PCT", "15.0")),
+            safety_drive_floor_battery_pct=float(
+                os.environ.get("SAFETY_DRIVE_FLOOR_BATTERY_PCT", "5.0")),
             stale_telemetry_threshold_s=float(os.environ.get("STALE_TELEMETRY_THRESHOLD_S", "3.0")),
             # Raised 10.0 -> 30.0 on 2026-08-12 when this stopped being dead
             # config and started actually cancelling commands. It is a grace

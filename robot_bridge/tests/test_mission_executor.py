@@ -1,0 +1,1118 @@
+"""mission_executor: the run lifecycle around program_runner (spec §6).
+
+Everything runs against a FakeHost, so no CommandSender, SafetyManager or SDK is
+involved; Task 8's integration tests cover those. Time is virtual: the gate's
+waits and the watchdog's tick both go through `VirtualClock.sleep`, and only
+`advance()` moves the clock, so the time-cap case covers 71 s without waiting.
+"""
+import asyncio
+
+import pytest
+
+from mission_executor import MissionExecutor, MissionRejected
+from program_runner import RobotView, SendResult
+from run_reporter import RunReporter
+from shared.schemas.missions import CommandStep, SpeechSpec, WaitStep
+
+RUN = "r1"
+OWNER = f"mission:{RUN}"
+
+
+def view(**over) -> RobotView:
+    base = dict(
+        sdk_connected=True,
+        abstract_state="STAND",
+        sdk_state="balance_stand",
+        posture="upright",
+        battery_percent=80.0,
+        obstacle_avoidance=False,
+    )
+    base.update(over)
+    return RobotView(**base)
+
+
+def cmd(label: str, type_: str = "LINE_WALK", **kw) -> CommandStep:
+    return CommandStep(kind="command", blockId=label, label=label, type=type_, **kw)
+
+
+def wait(label: str, seconds: float) -> WaitStep:
+    return WaitStep(kind="wait", blockId=label, label=label, seconds=seconds)
+
+
+async def settle(n: int = 30) -> None:
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+class VirtualClock:
+    """A clock that only moves on `advance()`; `sleep` waits for virtual time."""
+
+    def __init__(self):
+        self.t = 0.0
+        self._waiters = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return
+        fut = asyncio.get_running_loop().create_future()
+        entry = (self.t + seconds, fut)
+        self._waiters.append(entry)
+        try:
+            await fut
+        finally:
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+
+    async def advance(self, dt: float) -> None:
+        target = self.t + dt
+        while True:
+            due = [w for w in self._waiters if w[0] <= target and not w[1].done()]
+            if not due:
+                break
+            nxt = min(w[0] for w in due)
+            self.t = nxt
+            for when, fut in list(self._waiters):
+                if when <= nxt and not fut.done():
+                    fut.set_result(None)
+            await settle()
+        self.t = target
+        await settle()
+
+
+class FakeHost:
+    def __init__(self):
+        self.owner = None
+        self.estop = False
+        self.view = view()
+        self.calls = []  # ordered record of lifecycle calls
+        self.steps = []  # (type, label, initiated_by)
+        self.stops = []
+        self.lie_downs = []
+        self.warm_ups = 0
+        self.releases = 0
+        self.blocking = set()  # labels whose run_step waits for finish() or stop_motion()
+        self.outcomes = {}  # label -> outcome for non-blocking steps
+        self._pending = []  # (label, future)
+
+    async def run_step(self, type, params, label, initiated_by):
+        self.steps.append((type, label, initiated_by))
+        if label in self.blocking:
+            fut = asyncio.get_running_loop().create_future()
+            self._pending.append((label, fut))
+            return SendResult(await fut)
+        return SendResult(self.outcomes.get(label, "completed"))
+
+    def finish(self, label, outcome="completed"):
+        for lbl, fut in list(self._pending):
+            if lbl == label and not fut.done():
+                fut.set_result(outcome)
+                self._pending.remove((lbl, fut))
+
+    async def warm_up(self):
+        self.warm_ups += 1
+        self.calls.append("warm_up")
+
+    def acquire_control(self, owner):
+        self.owner = owner
+        self.calls.append(f"acquire:{owner}")
+
+    def release_control(self):
+        self.releases += 1
+        self.owner = None
+        self.calls.append("release")
+
+    def control_owner(self):
+        return self.owner
+
+    async def stop_motion(self, reason):
+        self.stops.append(reason)
+        self.calls.append(f"stop_motion:{reason}")
+        # cancel_motions(): an in-flight motion comes back cancelled.
+        for lbl, fut in list(self._pending):
+            if not fut.done():
+                fut.set_result("cancelled")
+        self._pending.clear()
+
+    async def lie_down(self, reason):
+        """BridgeExecutorHost.lie_down: cut the mission's motion and lie the
+        robot down in its safe-stop state."""
+        self.lie_downs.append(reason)
+        self.calls.append(f"lie_down:{reason}")
+        for lbl, fut in list(self._pending):
+            if not fut.done():
+                fut.set_result("cancelled")
+        self._pending.clear()
+
+    def robot(self):
+        return self.view
+
+    def estop_active(self):
+        return self.estop
+
+
+class Harness:
+    def __init__(self, upload_fails=False, min_battery_pct=0.0):
+        self.host = FakeHost()
+        self.clock = VirtualClock()
+        self.events = []
+        self.uploaded = []
+        self.changes = 0
+        self.reporters = {}
+
+        def upload(run_id, events):
+            if upload_fails:
+                raise OSError("cloud unreachable")
+            self.uploaded.extend(events)
+
+        def factory(run_id):
+            r = RunReporter(run_id, self.events.append, upload, lambda: "2026-10-29T00:00:00Z")
+            self.reporters[run_id] = r
+            return r
+
+        def on_change():
+            self.changes += 1
+
+        self.ex = MissionExecutor(
+            self.host, factory, on_change,
+            clock=self.clock, clock_iso=lambda: "2026-10-29T00:00:00Z", sleep=self.clock.sleep,
+            **({"min_battery_pct": min_battery_pct} if min_battery_pct else {}),
+        )
+
+    def kinds(self):
+        return [e.kind for e in self.events]
+
+    def ended(self):
+        ends = [e for e in self.events if e.kind == "run_ended"]
+        assert len(ends) == 1, self.kinds()
+        return ends[0].result, ends[0].reason
+
+    async def take_control(self, operator="operator-dev"):
+        """What command_sender does on TAKE_CONTROL: pause, then hand control over."""
+        await self.ex.pause_for_operator(operator)
+        self.host.owner = operator
+        await settle()
+
+    async def release(self, operator="operator-dev"):
+        """What command_sender does on RELEASE_CONTROL with resume_run: clear
+        the owner, then resume."""
+        self.host.owner = None
+        self.ex.resume_after_release(operator)
+        await settle()
+
+
+# --- start -------------------------------------------------------------------
+async def test_start_rejects_when_a_run_is_active():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start("r2", [cmd("x")], None)
+    assert e.value.code == "REJECTED_RUN_ACTIVE"
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+@pytest.mark.parametrize("holder", ["operator-dev", "mission:other"])
+async def test_start_rejects_when_someone_holds_control(holder):
+    h = Harness()
+    h.host.owner = holder
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert e.value.code == "REJECTED_CONTROL_HELD"
+    assert e.value.message
+    assert h.host.owner == holder
+    assert h.host.warm_ups == 0 and h.events == [] and h.ex.active_run is None
+
+
+@pytest.mark.parametrize(
+    "setup, steps, code",
+    [
+        (lambda host: setattr(host, "view", view(posture="fallen")), [cmd("a")], "REJECTED_ROBOT_FALLEN"),
+        (lambda host: setattr(host, "view", view(abstract_state="FAULT")), [cmd("a")], "REJECTED_ROBOT_FAULT"),
+        (lambda host: setattr(host, "estop", True), [cmd("a")], "REJECTED_ESTOP"),
+        (lambda host: setattr(host, "view", view(abstract_state="E_STOP")), [cmd("a")], "REJECTED_ESTOP"),
+        (lambda host: None, [], "REJECTED_NO_STEPS"),
+    ],
+)
+async def test_start_rejects_fallen_fault_estop_and_empty_steps(setup, steps, code):
+    h = Harness()
+    setup(h.host)
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, steps, None)
+    assert e.value.code == code
+    assert h.host.warm_ups == 0 and h.host.owner is None and h.events == []
+    assert h.ex.active_run is None and h.ex.executing is False
+
+
+async def test_start_warms_up_claims_control_and_emits_run_started():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    assert h.host.calls[:2] == ["warm_up", f"acquire:{OWNER}"]
+    assert h.events[0].kind == "run_started" and h.events[0].run_id == RUN
+    run = h.ex.active_run
+    assert run.run_id == RUN and run.status == "running"
+    assert run.started_at == "2026-10-29T00:00:00Z"
+    assert h.ex.executing is True
+    await settle()
+    assert h.host.steps == [("LINE_WALK", "a", OWNER)]
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_completed_run_releases_its_own_control_and_emits_run_ended_completed():
+    h = Harness()
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a", "b"]
+    assert h.ended() == ("completed", None)
+    assert h.kinds() == [
+        "run_started",
+        "step_started", "step_done",
+        "step_started", "step_done",
+        "run_ended",
+    ]
+    assert [e.block_id for e in h.events if e.kind.startswith("step_")] == ["a", "a", "b", "b"]
+    assert [e.message for e in h.events if e.kind == "step_started"] == ["a", "b"]
+    assert h.host.owner is None and h.host.releases == 1
+    assert h.ex.active_run is None and h.ex.executing is False
+
+
+async def test_failed_step_ends_failed_with_reason_and_step_failed_event():
+    h = Harness()
+    h.host.outcomes["a"] = "failed"
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "commandFailed")
+    failed = [e for e in h.events if e.kind == "step_failed"]
+    assert len(failed) == 1 and failed[0].reason == "commandFailed"
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+# --- pause / resume ----------------------------------------------------------
+async def test_pause_then_resume_redoes_the_step_and_reclaims_control():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control()
+    # Pause before cancel: the cancelled step is a pause, not a failure.
+    assert h.host.stops == ["operator took control"]
+    assert h.ex.executing is False and h.ex.active_run.status == "paused"
+    assert "paused" in h.kinds() and "run_ended" not in h.kinds()
+    assert len(h.host.steps) == 1  # nothing resent while paused
+
+    await h.release()
+    assert h.host.warm_ups == 2  # start, and resume (robot was up)
+    assert h.host.owner == OWNER
+    assert h.ex.executing is True and h.ex.active_run.status == "running"
+    # Reclaim and warm up before the runner wakes: resumed comes after the claim.
+    i_warm = len(h.host.calls) - 1 - h.host.calls[::-1].index("warm_up")
+    assert h.host.calls[i_warm + 1] == f"acquire:{OWNER}"
+    assert h.kinds().index("resumed") > h.kinds().index("paused")
+
+    assert [s[1] for s in h.host.steps] == ["a", "a"]  # redone in full
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["a", "a", "b"]
+    assert h.host.owner is None
+
+
+async def test_resume_does_not_stand_a_robot_the_program_laid_down():
+    h = Harness()
+    h.host.blocking.add("b")
+    steps = [cmd("down", "SET_STATE", params={"state": "ready"}), cmd("b", "SPEAK", params={"clip_id": "c"})]
+    await h.ex.start(RUN, steps, None)
+    await settle()
+    await h.take_control()
+    await h.release()
+    assert h.host.warm_ups == 1  # only the start's
+    assert h.host.owner == OWNER
+    assert "resumed" in h.kinds()
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_resume_stands_the_robot_up_again_after_a_later_set_state_up():
+    h = Harness()
+    h.host.blocking.add("b")
+    steps = [
+        cmd("down", "SET_STATE", params={"state": "stand_down"}),
+        cmd("up", "SET_STATE", params={"state": "balance_stand"}),
+        cmd("b"),
+    ]
+    await h.ex.start(RUN, steps, None)
+    await settle()
+    await h.take_control()
+    await h.release()
+    assert h.host.warm_ups == 2
+    h.host.finish("b")
+    await h.ex.wait_idle()
+
+
+@pytest.mark.parametrize(
+    "robot, reason",
+    [
+        (view(posture="fallen"), "fallen"),
+        (view(abstract_state="FAULT"), "fault"),
+        (view(abstract_state="E_STOP"), "estop"),
+        (view(sdk_connected=False), "unreachable"),
+        (view(abstract_state="PASSIVE", sdk_state="passive"), "poweredDown"),
+    ],
+)
+async def test_resume_aborts_when_robot_is_fallen(robot, reason):
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    h.host.view = robot
+    await h.release()
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", reason)
+    assert "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1
+    assert len(h.host.steps) == 1
+    assert h.host.owner is None
+
+
+async def test_resume_is_a_noop_when_not_paused():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    h.ex.resume_after_release("operator-dev")
+    await settle()
+    assert h.host.warm_ups == 1 and "resumed" not in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_take_control_again_during_resume_keeps_the_run_paused():
+    h = Harness()
+    h.host.blocking.add("a")
+    gate_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await gate_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up
+    await h.take_control("operator-2")  # a second take-over lands mid-resume
+    gate_open.set()
+    await settle()
+    assert h.host.owner == "operator-2"  # never taken from a person
+    assert h.ex.active_run.status == "paused"
+    assert "resumed" not in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.host.owner == "operator-2"
+
+
+# --- ending ------------------------------------------------------------------
+async def test_stop_ends_aborted_stopped_and_stops_motion():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.ex.stop("some-other-run")  # unknown run: no-op
+    assert h.host.stops == [] and h.ex.active_run is not None
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["Stop mission"]
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.owner is None
+    await h.ex.stop(RUN)  # ended run: no-op
+    assert h.host.stops == ["Stop mission"]
+
+
+async def test_time_limit_counts_running_time_only():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 1000)], 10)
+    await settle()
+    await h.clock.advance(6)
+    await h.take_control()
+    await h.clock.advance(60)  # paused: none of this counts
+    assert "run_ended" not in h.kinds()
+    await h.release()
+    await h.clock.advance(4)  # 10 s of running time: not past the cap yet
+    assert "run_ended" not in h.kinds()
+    await h.clock.advance(1)  # 11 s
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops[-1] == "time limit"
+    assert h.clock.t == 71
+
+
+async def test_no_cap_means_no_time_limit():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 500)], None)
+    await settle()
+    await h.clock.advance(500)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_abort_while_paused_ends_run_without_resuming():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    stops_before = list(h.host.stops)
+    h.ex.abort("estop")
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "estop")
+    assert h.host.stops == stops_before  # abort never moves the robot
+    h.host.owner = None
+    h.ex.resume_after_release("operator-dev")
+    await settle()
+    assert "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1 and len(h.host.steps) == 1
+    assert h.ex.active_run is None
+
+
+async def test_abort_with_failed_result():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    h.ex.abort("poweredDown", "failed")
+    h.host.finish("a", "failed")
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "poweredDown")
+
+
+async def test_run_completes_with_uploads_failing():
+    h = Harness(upload_fails=True)
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    # wait_idle must not wait for the upload queue to drain, which never happens.
+    await asyncio.wait_for(h.ex.wait_idle(), timeout=2)
+    assert h.ended() == ("completed", None)  # published live all the same
+    reporter = h.reporters[RUN]
+    assert reporter.pending > 0
+    assert any(e.kind == "run_ended" for e in reporter._queue)
+    for t in list(h.ex._flush_tasks):
+        t.cancel()
+    await settle()
+
+
+async def test_active_run_tracks_step_label_and_paused_redo_label():
+    h = Harness()
+    h.host.blocking.add("Walk 2 m")
+    await h.ex.start(RUN, [cmd("Say hi", "SPEAK", params={"clip_id": "c"}), cmd("Walk 2 m")], None)
+    await settle()
+    run = h.ex.active_run
+    assert run.step_label == "Walk 2 m" and run.block_id == "Walk 2 m"
+    assert run.status == "running" and run.redo_step_label is None
+    changes = h.changes
+    await h.take_control()
+    run = h.ex.active_run
+    assert run.status == "paused" and run.redo_step_label == "Walk 2 m"
+    assert h.changes > changes
+    paused = [e for e in h.events if e.kind == "paused"]
+    assert paused[0].block_id == "Walk 2 m"
+    await h.release()
+    run = h.ex.active_run
+    assert run.status == "running" and run.redo_step_label is None
+    h.host.finish("Walk 2 m")
+    await h.ex.wait_idle()
+    assert h.ex.active_run is None
+
+
+async def test_end_does_not_release_control_an_operator_holds():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert h.host.owner == "operator-dev"
+    assert h.host.releases == 0
+
+
+async def test_stop_while_paused_leaves_the_operators_motion_alone():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    assert h.host.stops == ["operator took control"]
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert h.host.stops == ["operator took control"]  # no "Stop mission"
+
+
+async def test_stop_during_resume_warm_up_cancels_it_and_stops_motion():
+    """The resume's stand-up is the mission's motion, not the operator's: the
+    operator released, so a Stop then must cut it (unlike a Stop while paused)."""
+    h = Harness()
+    h.host.blocking.add("a")
+    warm_up_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await warm_up_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up
+    resume = h.ex._run.resume_task
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["operator took control", "Stop mission"]
+    await settle()
+    assert resume.cancelled()
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+    assert "resumed" not in h.kinds()
+    assert [s[1] for s in h.host.steps] == ["a"]  # never redone
+
+
+# --- the start's warm-up window ------------------------------------------------
+class SlowWarmUp:
+    """Holds the first warm-up open until `release()`."""
+
+    def __init__(self, h: "Harness"):
+        self.h = h
+        self.open = asyncio.Event()
+        h.host.warm_up = self
+
+    async def __call__(self):
+        self.h.host.warm_ups += 1
+        self.h.host.calls.append("warm_up")
+        await self.open.wait()
+
+    def release(self):
+        self.open.set()
+
+
+async def _start_in_background(h, run_id=RUN, steps=None):
+    task = asyncio.create_task(h.ex.start(run_id, steps or [cmd("a")], None))
+    await settle()
+    return task
+
+
+async def test_take_control_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.take_control()  # operator-dev now holds control
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_CONTROL_HELD"
+    assert h.host.owner == "operator-dev"  # never taken from a person
+    assert f"acquire:{OWNER}" not in h.host.calls
+    assert h.ex.active_run is None and h.events == [] and h.host.steps == []
+
+
+async def test_stop_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop(RUN)
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_STOPPED"
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.events == [] and h.host.steps == []
+
+
+async def test_stop_during_start_warm_up_cuts_the_warm_up():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop(RUN)
+    assert h.host.stops == ["Stop mission"]
+    slow.release()
+    with pytest.raises(MissionRejected):
+        await task
+
+
+async def test_stop_for_another_run_during_warm_up_moves_nothing():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    await h.ex.stop("other")
+    assert h.host.stops == []
+    slow.release()
+    await task
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_stop_for_another_run_during_warm_up_is_ignored():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    h.host.blocking.add("a")
+    task = await _start_in_background(h)
+    await h.ex.stop("other")
+    slow.release()
+    await task
+    assert h.host.owner == OWNER
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_estop_abort_during_start_warm_up_refuses_the_start():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    h.ex.abort("estop")
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_ESTOP"
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.events == [] and h.host.steps == []
+
+
+async def test_other_abort_during_start_warm_up_is_stopped():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    h.ex.abort("poweredDown")
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_STOPPED"
+    assert h.host.owner is None
+
+
+async def test_second_start_during_warm_up_is_rejected_run_active():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    h.host.blocking.add("a")
+    task = await _start_in_background(h)
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start("r2", [cmd("x")], None)
+    assert e.value.code == "REJECTED_RUN_ACTIVE"
+    slow.release()
+    await task
+    assert h.host.owner == OWNER
+    h.host.finish("a")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+async def test_reporter_factory_failure_leaves_no_control_held():
+    h = Harness()
+    real_factory = h.ex._reporter_factory
+
+    def broken(run_id):
+        raise RuntimeError("no reporter")
+
+    h.ex._reporter_factory = broken
+    with pytest.raises(RuntimeError):
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert h.host.owner is None and h.ex.active_run is None
+    assert h.host.steps == []
+    # And the executor is usable again.
+    h.ex._reporter_factory = real_factory
+    await h.ex.start("r2", [cmd("a")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_failure_after_claiming_control_releases_it():
+    h = Harness()
+
+    def factory(run_id):
+        r = RunReporter(run_id, h.events.append, lambda *_: None, lambda: "t")
+
+        def broken_emit(*a, **kw):
+            raise RuntimeError("emit failed")
+
+        r.emit = broken_emit
+        return r
+
+    h.ex._reporter_factory = factory
+    with pytest.raises(RuntimeError):
+        await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    assert h.host.owner is None and h.host.releases == 1
+    assert h.ex.active_run is None and h.host.steps == []
+
+
+# --- the paused event names the interrupted step -------------------------------
+async def test_paused_event_names_the_interrupted_step():
+    h = Harness()
+    h.host.blocking.add("b")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control()
+    paused = [e for e in h.events if e.kind == "paused"][0]
+    assert (paused.block_id, paused.message) == ("b", "b")
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+def _run_now(coro):
+    """Drive a coroutine that never suspends (FakeHost.stop_motion doesn't) to
+    the end, synchronously. Lets a test land a take-over at an exact point."""
+    try:
+        coro.send(None)
+    except StopIteration:
+        return
+    raise AssertionError("coroutine suspended")
+
+
+async def test_paused_event_between_steps_names_no_step():
+    h = Harness()
+    h.host.blocking.add("b")
+    fired = False
+
+    def publish(event):
+        nonlocal fired
+        h.events.append(event)
+        # "a" is reported done and the runner has not yet moved to "b": the
+        # moment between two steps.
+        if not fired and event.kind == "step_done" and event.block_id == "a":
+            fired = True
+            _run_now(h.ex.pause_for_operator("operator-dev"))
+
+    factory = h.ex._reporter_factory
+
+    def reporter_with_hook(run_id):
+        r = factory(run_id)
+        r._publish = publish
+        return r
+
+    h.ex._reporter_factory = reporter_with_hook
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    assert fired
+    paused = [e for e in h.events if e.kind == "paused"][0]
+    assert paused.block_id is None and paused.message is None
+    assert [s[1] for s in h.host.steps] == ["a"]  # "b" held, not sent
+    await h.release()
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["a", "b"]  # nothing redone
+
+
+# --- effects -----------------------------------------------------------------
+async def test_speak_without_until_done_runs_in_background_and_failure_alerts():
+    h = Harness()
+    h.host.blocking.update({"say", "b"})
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=False))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await settle()
+    # The run moved on while the clip is still playing.
+    assert [s[1] for s in h.host.steps] == ["say", "b"]
+    h.host.finish("say", "failed")
+    await settle()
+    alerts = [e for e in h.events if e.kind == "alert"]
+    assert len(alerts) == 1 and "say" in alerts[0].message
+    h.host.finish("b")
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+
+
+async def test_background_speak_failing_after_run_ended_emits_nothing():
+    h = Harness()
+    h.host.blocking.add("say")
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=False))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await h.ex.wait_idle()
+    assert h.ended() == ("completed", None)
+    h.host.finish("say", "failed")  # the audio was never cancelled; it fails late
+    await settle()
+    assert "alert" not in h.kinds()
+    assert h.kinds()[-1] == "run_ended"
+
+
+async def test_speak_with_until_done_blocks_the_run():
+    h = Harness()
+    h.host.blocking.add("say")
+    speak = cmd("say", "SPEAK", params={"clip_id": "c"}, speech=SpeechSpec(text="hi", untilDone=True))
+    await h.ex.start(RUN, [speak, cmd("b")], None)
+    await settle()
+    assert [s[1] for s in h.host.steps] == ["say"]
+    h.host.finish("say")
+    await h.ex.wait_idle()
+    assert [s[1] for s in h.host.steps] == ["say", "b"]
+
+
+async def test_a_new_run_can_start_after_the_last_ended():
+    h = Harness()
+    await h.ex.start(RUN, [cmd("a")], None)
+    await h.ex.wait_idle()
+    await h.ex.start("r2", [cmd("b")], None)
+    await h.ex.wait_idle()
+    assert [s[2] for s in h.host.steps] == [OWNER, "mission:r2"]
+
+
+# --- Final review C2 ---------------------------------------------------------
+async def test_only_the_operator_who_paused_may_resume():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control("operator-a")
+
+    await h.release("operator-b")
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    h.ex.resume_after_release(None)
+    await settle()
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1
+
+    await h.release("operator-a")
+    assert h.ex.active_run.status == "running" and "resumed" in h.kinds()
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+# --- Final review M3: the time cap never cuts the operator's motion ----------
+async def test_time_cap_passing_while_paused_ends_the_run_without_stopping_motion():
+    """The cap is counted in running time, but a pause can land between two
+    watchdog ticks with the cap already passed. The next tick then ends the
+    run failed/timeLimit, and must not cut motion: the operator who took
+    control is driving, and that motion is theirs."""
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 1000)], 10.2)
+    await settle()
+    await h.clock.advance(10)  # tick at t=10: 10 <= 10.2
+    await h.clock.advance(0.5)  # t=10.5, between ticks: past the cap
+    await h.take_control()
+    stops = list(h.host.stops)
+    await h.clock.advance(0.5)  # tick at t=11
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops == stops  # nothing cut on the operator's behalf
+    assert "time limit" not in h.host.stops
+    assert h.host.owner == "operator-dev"
+
+
+async def test_time_cap_during_a_resume_warm_up_cuts_the_warm_up():
+    """The resume's stand-up is the mission's motion, as for Stop mission."""
+    h = Harness()
+    gate_open = asyncio.Event()
+
+    async def slow_warm_up():
+        h.host.warm_ups += 1
+        if h.host.warm_ups == 2:
+            await gate_open.wait()
+
+    h.host.warm_up = slow_warm_up
+    await h.ex.start(RUN, [wait("w", 1000)], 10.2)
+    await settle()
+    await h.clock.advance(10.5)
+    await h.take_control()
+    await h.release()  # resume now blocked in its warm-up, gate still paused
+    await h.clock.advance(0.5)
+    await h.ex.wait_idle()
+    assert h.ended() == ("failed", "timeLimit")
+    assert h.host.stops[-1] == "time limit"
+    assert "resumed" not in h.kinds()
+
+
+# --- Low battery ends a run (operator ruling 2026-10-30) ----------------------
+# A run whose battery falls below SAFETY_MIN_BATTERY_PCT ends itself
+# aborted/lowBattery: running, it lies the robot down (the type's safe-stop
+# state, never `passive`) and releases control; paused, the robot is the
+# operator's and is not moved.
+
+def battery_harness(pct=15.0):
+    h = Harness(min_battery_pct=pct)
+    return h
+
+
+async def test_battery_below_threshold_before_a_step_ends_the_run_and_lies_down():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=14.0)
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert [s[1] for s in h.host.steps] == ["a"]  # "b" never sent
+    assert h.host.lie_downs == ["low battery"]
+    # Lie down first, then hand control back.
+    assert h.host.calls.index("lie_down:low battery") < h.host.calls.index("release")
+    assert h.host.owner is None
+
+
+async def test_battery_below_threshold_mid_step_cuts_it_and_lies_down():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=12.0)
+    await h.clock.advance(1.0)  # the battery watch ticks
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == ["low battery"]
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.calls.index("lie_down:low battery") < h.host.calls.index("release")
+    assert h.host.owner is None
+
+
+async def test_battery_below_threshold_during_a_wait_ends_the_run():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=14.9)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.steps == []
+    assert h.host.lie_downs == ["low battery"]
+    assert h.host.owner is None
+
+
+async def test_battery_low_while_paused_ends_the_run_without_moving_the_robot():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    stops = list(h.host.stops)
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []  # the robot is the operator's
+    assert h.host.stops == stops  # and nothing of theirs is cut
+    assert h.host.owner == "operator-dev"
+
+
+async def test_estop_latched_means_no_lie_down():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.estop = True
+    h.host.view = view(battery_percent=5.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []
+
+
+async def test_unknown_battery_during_a_run_ends_it_and_lies_down():
+    """Review ruling 2026-10-30: a run whose reading goes unknown (threshold
+    > 0) cannot be watched any more, so it ends like a low one."""
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert h.host.lie_downs == ["battery unknown"]
+    assert h.host.steps == []
+    assert h.host.owner is None
+
+
+async def test_unknown_battery_before_a_step_ends_the_run():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+
+async def test_unknown_battery_while_paused_ends_without_moving():
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    h.host.view = view(battery_percent=None)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "batteryUnknown")
+    assert h.host.lie_downs == []
+    assert h.host.owner == "operator-dev"
+
+
+async def test_unknown_battery_with_gating_off_never_ends_a_run():
+    h = battery_harness(0.0)
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=None)
+    await h.clock.advance(5.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("completed", None)
+
+
+async def test_lying_down_is_reported_while_the_lie_down_runs():
+    h = battery_harness()
+    gate = asyncio.Event()
+    original = h.host.lie_down
+
+    async def slow_lie_down(reason):
+        await original(reason)
+        await gate.wait()
+
+    h.host.lie_down = slow_lie_down
+    await h.ex.start(RUN, [wait("w", 60)], None)
+    await settle()
+    assert h.ex.lying_down is False
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    assert h.ex.lying_down is True
+    gate.set()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ex.lying_down is False
+    assert h.ended() == ("aborted", "lowBattery")
+
+
+async def test_a_zero_threshold_never_ends_a_run_for_battery():
+    h = battery_harness(0.0)
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=1.0)
+    await h.clock.advance(5.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("completed", None)
+    assert h.host.lie_downs == []
+
+
+async def test_battery_above_threshold_lets_the_run_complete():
+    h = battery_harness()
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(battery_percent=15.0)  # not below
+    await h.clock.advance(5.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("completed", None)
+    assert h.host.lie_downs == []

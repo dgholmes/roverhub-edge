@@ -244,3 +244,18 @@ def test_failed_connect_does_not_subscribe(make_config):
     fake.on_connect(fake, None, {}, 5)  # rc=5: not authorised
 
     assert fake.subscriptions == []
+
+
+def test_publish_run_event_uses_run_topic_qos1_not_retained(make_config):
+    from shared.schemas.runs import RunEvent
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    manager.publish_run_event(
+        RunEvent(run_id="r1", seq=0, at="2026-10-29T00:00:00Z", kind="run_started")
+    )
+    topic, payload, qos, retain = fake.published[-1]
+    assert topic == "roverhub/site-x/robot-x/run"
+    assert qos == 1
+    assert retain is False
+    assert json.loads(payload)["run_id"] == "r1"

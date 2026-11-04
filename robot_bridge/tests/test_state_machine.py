@@ -124,12 +124,13 @@ def test_estop_still_wins_over_passive():
     assert compute_abstract_state("passive", estop_active=True, obstacle_avoidance_enabled=False) == "E_STOP"
 
 
-def test_ready_maps_to_passive_even_during_a_mission():
-    """PASSIVE_SDK_STATES is checked before the mission branch, so a robot
-    that has lain down mid-mission reports PASSIVE, not AUTO_MISSION."""
+def test_ready_during_a_mission_is_auto_mission_not_passive():
+    """Superseded 2026-10-30: this used to assert PASSIVE. A program lies the
+    robot down in `ready` on purpose, and the run is still executing; only
+    `passive` itself (the robot's own E-Stop) reads PASSIVE under a mission."""
     assert compute_abstract_state(
         "ready", estop_active=False, obstacle_avoidance_enabled=False, mission_active=True,
-    ) == "PASSIVE"
+    ) == "AUTO_MISSION"
 
 
 # --- gait derivation ----------------------------------------------------
@@ -234,3 +235,66 @@ def test_reported_motions_do_not_override_passive_or_stand():
     reported = frozenset({"passive", "balance_stand"})
     assert compute_abstract_state("passive", False, False, reported_motions=reported) == "PASSIVE"
     assert compute_abstract_state("balance_stand", False, False, reported_motions=reported) == "STAND"
+
+
+# --- mission_active: AUTO_MISSION whatever the posture (2026-10-30) -----------
+
+_MISSION_POSTURES = [
+    "balance_stand", "stand_down", "ready", "walk", "wheel_loco",
+    "wave", "groove", "line_walk", "walk_velocity_seq",
+]
+
+
+@pytest.mark.parametrize("sdk_state", _MISSION_POSTURES)
+@pytest.mark.parametrize("avoidance", [True, False])
+def test_a_running_mission_is_auto_mission_in_every_posture(sdk_state, avoidance):
+    assert compute_abstract_state(
+        sdk_state, estop_active=False, obstacle_avoidance_enabled=avoidance, mission_active=True,
+    ) == "AUTO_MISSION"
+
+
+def test_without_a_running_mission_postures_read_as_before():
+    expect = {
+        "balance_stand": "STAND", "stand_down": "PASSIVE", "ready": "PASSIVE",
+        "walk": "ASSISTED", "wave": "ASSISTED",
+    }
+    for sdk_state, want in expect.items():
+        assert compute_abstract_state(
+            sdk_state, estop_active=False, obstacle_avoidance_enabled=True, mission_active=False,
+        ) == want
+
+
+def test_estop_beats_a_running_mission():
+    assert compute_abstract_state(
+        "walk", estop_active=True, obstacle_avoidance_enabled=False, mission_active=True,
+    ) == "E_STOP"
+
+
+def test_the_robots_own_estop_state_is_passive_even_in_a_mission():
+    # `passive` is the robot's own E-Stop and ends the run.
+    assert compute_abstract_state(
+        "passive", estop_active=False, obstacle_avoidance_enabled=False, mission_active=True,
+    ) == "PASSIVE"
+
+
+def test_an_unrecognised_state_is_still_fault_in_a_mission():
+    assert compute_abstract_state(
+        "some-future-sdk-state", estop_active=False, obstacle_avoidance_enabled=False,
+        mission_active=True,
+    ) == "FAULT"
+
+
+def test_fault_states_beat_a_running_mission(monkeypatch):
+    import state_machine
+    monkeypatch.setattr(state_machine, "FAULT_SDK_STATES", {"broken"})
+    assert state_machine.compute_abstract_state(
+        "broken", estop_active=False, obstacle_avoidance_enabled=False, mission_active=True,
+    ) == "FAULT"
+
+
+@pytest.mark.parametrize("phase,want", [("returning", "RETURNING"), ("docking", "DOCKING")])
+def test_return_and_dock_phases_keep_their_handling(phase, want):
+    assert compute_abstract_state(
+        "walk", estop_active=False, obstacle_avoidance_enabled=False,
+        mission_active=True, mission_phase=phase,
+    ) == want

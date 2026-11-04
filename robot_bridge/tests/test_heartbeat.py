@@ -210,3 +210,24 @@ async def test_a_failing_metrics_provider_does_not_cost_the_heartbeat(make_confi
     assert len(payloads) == 1
     assert payloads[0].host_metrics is None
     assert payloads[0].sdk_connected is True
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_reports_mission_active(make_config):
+    payloads = []
+    active = {"value": True}
+    sender = HeartbeatSender(
+        _StubAdapter(), make_config(), payloads.append,
+        mission_active_provider=lambda: active["value"],
+    )
+    await sender.send_once()
+    active["value"] = False
+    await sender.send_once()
+    assert [p.mission_active for p in payloads] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_mission_active_defaults_to_false(make_config):
+    payloads = []
+    await HeartbeatSender(_StubAdapter(), make_config(), payloads.append).send_once()
+    assert payloads[0].mission_active is False

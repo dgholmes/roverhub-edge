@@ -140,17 +140,31 @@ def compute_abstract_state(
         return "E_STOP"
     if sdk_state in FAULT_SDK_STATES:
         return "FAULT"
+    # `passive` is the robot's own E-Stop and ends a run, so it is PASSIVE even
+    # under a mission. Checked before the mission rule below.
+    if sdk_state == "passive":
+        return "PASSIVE"
+    known = (
+        sdk_state in PASSIVE_SDK_STATES
+        or sdk_state in STAND_SDK_STATES
+        or is_active_motion(sdk_state, reported_motions)
+    )
+    if mission_active and known:
+        # While a mission executes the robot is in AUTO_MISSION whatever its
+        # posture: a program stands up, lies down (`ready`/`stand_down`) and
+        # performs gestures, and the SDK state only says which. Judging posture
+        # first showed STAND/ASSISTED through most of a run (2026-10-30). An
+        # unrecognised state still falls through to FAULT below.
+        if mission_phase == "returning":
+            return "RETURNING"
+        if mission_phase == "docking":
+            return "DOCKING"
+        return "AUTO_MISSION"
     if sdk_state in PASSIVE_SDK_STATES:
         return "PASSIVE"
     if sdk_state in STAND_SDK_STATES:
         return "STAND"
     if is_active_motion(sdk_state, reported_motions):
-        if mission_active and mission_phase == "returning":
-            return "RETURNING"
-        if mission_active and mission_phase == "docking":
-            return "DOCKING"
-        if mission_active:
-            return "AUTO_MISSION"
         if obstacle_avoidance_enabled:
             return "ASSISTED"
         return "MANUAL"

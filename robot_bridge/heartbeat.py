@@ -36,11 +36,15 @@ class HeartbeatSender:
         config: BridgeConfig,
         on_heartbeat: HeartbeatHandler,
         host_metrics_provider: Optional[HostMetricsProvider] = None,
+        # True while the mission executor drives the robot (main.py wires it to
+        # MissionExecutor.executing). Paused runs report False.
+        mission_active_provider: Callable[[], bool] = lambda: False,
     ):
         self._adapter = adapter
         self._config = config
         self._on_heartbeat = on_heartbeat
         self._host_metrics_provider = host_metrics_provider
+        self._mission_active_provider = mission_active_provider
         self._running = False
         self._consecutive_failures = 0
 
@@ -107,7 +111,7 @@ class HeartbeatSender:
             dds_connected=self._adapter.dds_connected,
             cloud_connected=True,
             battery_pct=battery_pct,
-            mission_active=False,
+            mission_active=self._mission_active_provider(),
             available_motions=available_motions,
             host_metrics=host_metrics,
         )

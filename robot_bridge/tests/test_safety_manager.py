@@ -1,6 +1,6 @@
 import pytest
 
-from safety_manager import SafetyManager
+from safety_manager import MISSION_FORBIDDEN_STEP_TYPES, SafetyManager
 
 
 def test_estop_command_is_always_approved(make_config):
@@ -34,7 +34,9 @@ def test_clear_estop_unblocks_commands(make_config):
 
 def test_take_control_ignores_connection_state(make_config):
     safety = SafetyManager(make_config())
-    result = safety.check("TAKE_CONTROL", sdk_connected=False, battery_percent=0.0)
+    # 80%, not 0%: TAKE_CONTROL is gated by the battery floor since 2026-10-30
+    # (see the battery tiers below); this test is about the connection.
+    result = safety.check("TAKE_CONTROL", sdk_connected=False, battery_percent=80.0)
     assert result.approved is True
 
 
@@ -47,7 +49,9 @@ def test_no_connection_rejects_sdk_backed_command(make_config):
 
 def test_low_battery_rejects_sdk_backed_command(make_config):
     safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
-    result = safety.check("SET_OBSTACLE_AVOIDANCE", sdk_connected=True, battery_percent=10.0)
+    # LINE_WALK, not SET_OBSTACLE_AVOIDANCE: since 2026-10-30 avoidance is in
+    # the drive-home tier, allowed down to the floor.
+    result = safety.check("LINE_WALK", sdk_connected=True, battery_percent=10.0)
     assert result.approved is False
     assert result.rejection_code == "REJECTED_LOW_BATTERY"
 
@@ -387,3 +391,411 @@ def test_the_same_transitions_are_allowed_from_any_other_down_state(make_config)
     for sdk_state in ("ready", "stand_down"):
         result = safety.check("SET_STATE", sdk_connected=True, battery_percent=80.0, state="balance_stand", sdk_state=sdk_state)
         assert result.approved is True, sdk_state
+
+
+# --- Mission ownership (spec 2026-10-29 section 6.3) ---------------------------
+
+
+def _mission_safety(make_config, owner):
+    safety = SafetyManager(make_config(safety_min_battery_pct=0))
+    safety.acquire_control(owner)
+    return safety
+
+
+def test_operator_can_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.mission_holds_control is True
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="operator-dev", sdk_state="walk")
+    assert r.approved
+
+
+def test_mission_cannot_take_control_from_an_operator(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    assert s.mission_holds_control is False
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
+    # Refused before the owner check: no mission may send TAKE_CONTROL at all.
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_release_control_refused_while_mission_holds_control(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("RELEASE_CONTROL", True, None, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_MISSION_HOLDS_CONTROL"
+
+
+def test_release_control_still_allowed_for_an_operator_owner(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    assert s.check("RELEASE_CONTROL", True, None, "quad", initiated_by="someone-else").approved
+
+
+@pytest.mark.parametrize("t", ["LED_SIGNAL", "SPEAK", "STOP_SPEAK", "SET_OBSTACLE_AVOIDANCE", "SNAPSHOT"])
+def test_shared_commands_pass_while_mission_holds_control(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("t", ["SET_STATE", "LINE_WALK", "DRIVE", "CHANGE_MODE"])
+def test_motion_commands_from_operator_rejected_while_mission_holds_control(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_stop_mission_always_approved_even_under_estop_and_any_owner(make_config):
+    s = _mission_safety(make_config, "operator-dev")
+    s.trigger_estop()
+    assert s.check("STOP_MISSION", False, None, "quad", initiated_by="anyone").approved
+
+
+def test_start_mission_refused_in_passive(make_config):
+    s = SafetyManager(make_config(safety_min_battery_pct=0))
+    r = s.check("START_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_another_mission_cannot_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="mission:r2", sdk_state="walk")
+    # Refused before the owner check: no mission may send TAKE_CONTROL at all.
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_anonymous_cannot_take_control_from_a_mission(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by=None, sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_operator_take_control_from_mission_refused_in_passive(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("TAKE_CONTROL", True, None, "quad", initiated_by="operator-dev", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_shared_command_still_refused_under_estop_while_mission_holds_control(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    s.trigger_estop()
+    r = s.check("LED_SIGNAL", True, None, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_ESTOP"
+
+
+def test_battery_gate_applies_to_shared_command_while_mission_holds_control(make_config):
+    s = SafetyManager(make_config(safety_min_battery_pct=15.0))
+    s.acquire_control("mission:r1")
+    # SET_OBSTACLE_AVOIDANCE, not LED_SIGNAL: lights are battery tier 1 since
+    # 2026-10-30 (never gated); avoidance is drive-home, gated at the floor.
+    r = s.check("SET_OBSTACLE_AVOIDANCE", True, 3.0, "quad", initiated_by="operator-dev")
+    assert r.rejection_code == "REJECTED_BATTERY_CRITICAL"
+
+
+def test_stop_mission_approved_in_passive(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check("STOP_MISSION", True, None, "quad", initiated_by="x", sdk_state="passive").approved
+
+
+# --- What a mission program may send (Task 8 review, 2026-10-29) ---------------
+# A program's steps arrive over an unauthenticated API. The control plane --
+# E-Stop and its release, taking and releasing control, starting and stopping
+# runs -- and DRIVE's held setpoint belong to people, never to automation.
+# command_sender refuses such a program at START_MISSION; this is the second
+# layer, so a step that got past that is still refused at the gate.
+
+
+@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
+                               "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION"])
+def test_control_plane_commands_from_a_mission_are_refused(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_estop_claiming_to_come_from_a_mission_is_still_approved(make_config):
+    """initiated_by is unauthenticated: a spoofed "mission:" label must never
+    block an E-Stop. A program still cannot carry one -- START_MISSION's
+    program check refuses it (MISSION_FORBIDDEN_STEP_TYPES) -- but the gate
+    itself never refuses ESTOP."""
+    s = _mission_safety(make_config, "mission:r1")
+    assert s.check("ESTOP", True, None, "quad", initiated_by="mission:x", sdk_state="walk").approved
+    s.trigger_estop()
+    assert s.check("ESTOP", False, None, "quad", initiated_by="mission:x", sdk_state="passive").approved
+
+
+def test_estop_stays_forbidden_as_a_program_step():
+    from safety_manager import mission_step_allowed
+    assert "ESTOP" in MISSION_FORBIDDEN_STEP_TYPES
+    assert mission_step_allowed("ESTOP") is False
+
+
+def test_reset_estop_from_a_mission_is_refused_even_under_the_latch(make_config):
+    """The exemption that lets an operator's Release through the E-Stop latch
+    must not open for automation: that is how a program would wake a robot
+    the handheld remote had just put in passive."""
+    s = _mission_safety(make_config, "mission:r1")
+    s.trigger_estop()
+    r = s.check("RESET_ESTOP", True, None, "quad", initiated_by="mission:r1", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+@pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "ESTOP"])
+def test_the_same_commands_from_an_operator_are_unchanged(make_config, t):
+    s = SafetyManager(make_config(safety_min_battery_pct=0))
+    if t == "RESET_ESTOP":
+        s.trigger_estop()
+    assert s.check(t, True, None, "quad", initiated_by="operator-dev", sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("t", ["LINE_WALK", "SET_STATE", "LED_SIGNAL", "SPEAK"])
+def test_ordinary_steps_from_the_mission_owner_still_pass(make_config, t):
+    s = _mission_safety(make_config, "mission:r1")
+    params = {"state": "balance_stand"} if t == "SET_STATE" else {}
+    assert s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk",
+                   state=params.get("state")).approved
+
+
+# --- Final review M6: an owner change is published at once -------------------
+def test_on_control_change_fires_only_when_the_owner_changes(make_config):
+    safety = SafetyManager(make_config())
+    changes = []
+    safety.on_control_change = lambda: changes.append(safety.control_owner)
+
+    safety.acquire_control("operator-1")
+    safety.acquire_control("operator-1")  # no change
+    safety.release_control()
+    safety.release_control()  # no change
+    safety.acquire_control("mission:r1")
+
+    assert changes == ["operator-1", None, "mission:r1"]
+
+
+def test_a_failing_control_change_listener_never_breaks_the_hold(make_config):
+    safety = SafetyManager(make_config())
+
+    def boom():
+        raise RuntimeError("publish failed")
+
+    safety.on_control_change = boom
+    safety.acquire_control("operator-1")
+    assert safety.control_owner == "operator-1"
+    safety.release_control()
+    assert safety.control_owner is None
+
+
+# --- Battery tiers (operator ruling 2026-10-30) --------------------------------
+# The battery gate guards NEW work. It must never stop an operator making the
+# robot safe, and below the threshold it must still let them take over and walk
+# the robot home, down to a hard floor.
+
+def _battery_safety(make_config, **over):
+    cfg = dict(safety_min_battery_pct=15.0, safety_drive_floor_battery_pct=5.0)
+    cfg.update(over)
+    return SafetyManager(make_config(**cfg))
+
+
+def _check(safety, t, battery, state=None, robot_type="quad"):
+    return safety.check(t, sdk_connected=True, battery_percent=battery, robot_type=robot_type,
+                        state=state, initiated_by="operator-dev", sdk_state="balance_stand")
+
+
+# Tier 1: making the robot safe, or doing nothing that moves it.
+ALWAYS = [
+    ("ESTOP", None), ("RESET_ESTOP", None), ("STOP_SPEAK", None), ("SET_SPEAK_VOLUME", None),
+    ("STOP_MISSION", None), ("RELEASE_CONTROL", None), ("LED_SIGNAL", None),
+    ("SNAPSHOT", None), ("SPEAK", None),
+    ("SET_STATE", "stand_down"), ("SET_STATE", "ready"),
+]
+# Tier 2: taking over and driving home.
+DRIVE_HOME = [
+    ("TAKE_CONTROL", None), ("DRIVE", None), ("SET_GAIT", None), ("SET_SPEED_RATIO", None),
+    ("SET_OBSTACLE_AVOIDANCE", None),
+    ("SET_STATE", "balance_stand"), ("SET_STATE", "walk"), ("SET_STATE", "flying_trot"),
+]
+# Tier 3: new work.
+NEW_WORK = [
+    ("START_MISSION", None), ("LINE_WALK", None), ("ROTATE", None), ("CIRCLE", None),
+    ("VELOCITY_SEQUENCE", None), ("CHANGE_MODE", None), ("BALANCE_AXIS", None),
+    ("BALANCE_NEUTRAL", None), ("BALANCE_SEQUENCE", None), ("DYNAMIC_POSE", None),
+    ("STATIC_POSE", None), ("SET_STATE", "wave"), ("SET_STATE", "dance0"),
+    ("SET_STATE", "groove"), ("SET_STATE", None),
+]
+
+
+def _id(case):
+    t, state = case
+    return t if state is None else f"{t}:{state}"
+
+
+@pytest.mark.parametrize("battery", [80.0, 10.0, 3.0, 1.0, 0.0, None])
+@pytest.mark.parametrize("case", ALWAYS, ids=_id)
+def test_making_the_robot_safe_is_allowed_at_any_battery(make_config, case, battery):
+    t, state = case
+    s = _battery_safety(make_config)
+    if t == "RESET_ESTOP":
+        s.trigger_estop()
+    result = _check(s, t, battery, state)
+    assert result.approved, result.rejection_code
+
+
+@pytest.mark.parametrize("case", DRIVE_HOME, ids=_id)
+def test_drive_home_commands_are_allowed_above_the_threshold(make_config, case):
+    t, state = case
+    assert _check(_battery_safety(make_config), t, 80.0, state).approved
+
+
+@pytest.mark.parametrize("case", DRIVE_HOME, ids=_id)
+def test_drive_home_commands_are_allowed_between_floor_and_threshold(make_config, case):
+    t, state = case
+    result = _check(_battery_safety(make_config), t, 10.0, state)
+    assert result.approved, result.rejection_code
+
+
+@pytest.mark.parametrize("case", DRIVE_HOME, ids=_id)
+def test_drive_home_commands_are_refused_below_the_floor(make_config, case):
+    t, state = case
+    result = _check(_battery_safety(make_config), t, 3.0, state)
+    assert not result.approved
+    assert result.rejection_code == "REJECTED_BATTERY_CRITICAL"
+
+
+@pytest.mark.parametrize("case", DRIVE_HOME, ids=_id)
+def test_drive_home_commands_are_refused_on_unknown_battery(make_config, case):
+    """Unknown, not critical: the console has distinct text for each, and a
+    missing reading is a telemetry problem, not a flat battery."""
+    t, state = case
+    result = _check(_battery_safety(make_config), t, None, state)
+    assert not result.approved
+    assert result.rejection_code == "REJECTED_BATTERY_UNKNOWN"
+
+
+@pytest.mark.parametrize("case", NEW_WORK, ids=_id)
+def test_new_work_is_allowed_above_the_threshold(make_config, case):
+    t, state = case
+    result = _check(_battery_safety(make_config), t, 80.0, state)
+    assert result.approved, result.rejection_code
+
+
+@pytest.mark.parametrize("battery", [10.0, 3.0])
+@pytest.mark.parametrize("case", NEW_WORK, ids=_id)
+def test_new_work_is_refused_below_the_threshold(make_config, case, battery):
+    t, state = case
+    result = _check(_battery_safety(make_config), t, battery, state)
+    assert not result.approved
+    assert result.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+@pytest.mark.parametrize("case", NEW_WORK, ids=_id)
+def test_new_work_is_refused_on_unknown_battery(make_config, case):
+    t, state = case
+    result = _check(_battery_safety(make_config), t, None, state)
+    assert not result.approved
+    assert result.rejection_code == "REJECTED_BATTERY_UNKNOWN"
+
+
+def test_sit_and_safe_stop_are_allowed_at_one_percent(make_config):
+    s = _battery_safety(make_config)
+    assert _check(s, "SET_STATE", 1.0, "stand_down").approved
+    assert _check(s, "SET_STATE", 1.0, "ready").approved
+
+
+def test_stand_is_allowed_at_ten_percent_and_refused_at_three(make_config):
+    s = _battery_safety(make_config)
+    assert _check(s, "SET_STATE", 10.0, "balance_stand").approved
+    refused = _check(s, "SET_STATE", 3.0, "balance_stand")
+    assert (refused.approved, refused.rejection_code) == (False, "REJECTED_BATTERY_CRITICAL")
+
+
+def test_a_gesture_is_refused_at_ten_percent(make_config):
+    result = _check(_battery_safety(make_config), "SET_STATE", 10.0, "wave")
+    assert (result.approved, result.rejection_code) == (False, "REJECTED_LOW_BATTERY")
+
+
+def test_start_mission_is_refused_at_ten_percent(make_config):
+    result = _check(_battery_safety(make_config), "START_MISSION", 10.0)
+    assert (result.approved, result.rejection_code) == (False, "REJECTED_LOW_BATTERY")
+
+
+def test_wheel_tiers_follow_the_wheel_capability_table(make_config):
+    """wheel_loco is the wheel robot's stand AND its velocity gait; ready and
+    stand_down are its safe-stop and sit targets."""
+    s = _battery_safety(make_config)
+    assert _check(s, "SET_STATE", 1.0, "ready", robot_type="wheel").approved
+    assert _check(s, "SET_STATE", 1.0, "stand_down", robot_type="wheel").approved
+    assert _check(s, "SET_STATE", 10.0, "wheel_loco", robot_type="wheel").approved
+    refused = _check(s, "SET_STATE", 3.0, "wheel_loco", robot_type="wheel")
+    assert refused.rejection_code == "REJECTED_BATTERY_CRITICAL"
+
+
+def test_passive_is_never_a_safe_stop_target(make_config):
+    """`passive` is the robot's own E-Stop; no battery tier lets SET_STATE reach it."""
+    result = _check(_battery_safety(make_config), "SET_STATE", 1.0, "passive")
+    assert result.rejection_code == "REJECTED_PASSIVE_IS_ESTOP"
+
+
+def test_a_zero_floor_disables_the_floor(make_config):
+    s = _battery_safety(make_config, safety_drive_floor_battery_pct=0.0)
+    assert _check(s, "DRIVE", 1.0).approved
+    assert _check(s, "TAKE_CONTROL", None).approved
+    # ...but new work is still refused below the threshold.
+    assert _check(s, "LINE_WALK", 10.0).rejection_code == "REJECTED_LOW_BATTERY"
+
+
+@pytest.mark.parametrize("case", ALWAYS + DRIVE_HOME + NEW_WORK, ids=_id)
+def test_a_zero_threshold_still_disables_all_battery_gating(make_config, case):
+    t, state = case
+    s = _battery_safety(make_config, safety_min_battery_pct=0.0)
+    for battery in (0.0, None):
+        if t == "RESET_ESTOP":
+            s.trigger_estop()
+        result = _check(s, t, battery, state)
+        assert result.approved, (battery, result.rejection_code)
+
+
+def test_the_battery_tiers_never_bypass_the_estop_latch(make_config):
+    s = _battery_safety(make_config)
+    s.trigger_estop()
+    for t, state in [("SET_STATE", "ready"), ("SET_STATE", "stand_down"), ("LED_SIGNAL", None),
+                     ("TAKE_CONTROL", None)]:
+        assert _check(s, t, 1.0, state).rejection_code == "REJECTED_ESTOP"
+
+
+def test_the_battery_tiers_never_bypass_the_owner_check(make_config):
+    s = _battery_safety(make_config)
+    s.acquire_control("operator-a")
+    result = s.check("SET_STATE", True, 1.0, "quad", state="ready",
+                     initiated_by="operator-b", sdk_state="balance_stand")
+    assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_a_mission_safe_stop_step_is_allowed_at_any_battery(make_config):
+    s = _battery_safety(make_config)
+    s.acquire_control("mission:r1")
+    result = s.check("SET_STATE", True, 1.0, "quad", state="ready",
+                     initiated_by="mission:r1", sdk_state="walk")
+    assert result.approved
+    gesture = s.check("SET_STATE", True, 10.0, "quad", state="wave",
+                      initiated_by="mission:r1", sdk_state="walk")
+    assert gesture.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+# Review 2026-10-30: stopping a held gesture is re-sending it, so it must work
+# at any battery, like sit and safe stop.
+def test_resending_the_current_gesture_to_stop_it_is_allowed_at_any_battery(make_config):
+    s = _battery_safety(make_config)
+    for battery in (1.0, None):
+        r = s.check("SET_STATE", True, battery, "quad", state="wave",
+                    initiated_by="operator-dev", sdk_state="wave")
+        assert r.approved, (battery, r.rejection_code)
+
+
+def test_a_different_gesture_while_one_runs_is_still_new_work(make_config):
+    s = _battery_safety(make_config)
+    r = s.check("SET_STATE", True, 10.0, "quad", state="dance0",
+                initiated_by="operator-dev", sdk_state="wave")
+    assert r.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+def test_resending_a_non_gesture_state_gets_no_exemption(make_config):
+    """balance_stand == balance_stand is a stand, not a gesture stop."""
+    s = _battery_safety(make_config)
+    r = s.check("SET_STATE", True, 3.0, "quad", state="balance_stand",
+                initiated_by="operator-dev", sdk_state="balance_stand")
+    assert r.rejection_code == "REJECTED_BATTERY_CRITICAL"

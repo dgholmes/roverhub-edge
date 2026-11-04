@@ -508,9 +508,12 @@ BRIDGE_ID=bridge-pi-01
 SITE_ID=site-dev
 ROBOT_ID=rover-pi
 
-# gRPC carries no battery field, so with DDS off battery reads 0.0 and every
-# command would be rejected REJECTED_LOW_BATTERY. Remove this once DDS is on
-# and real battery values are arriving.
+# gRPC carries no battery field, so with DDS off the battery is UNKNOWN and
+# everything but the always-allowed tier (E-Stop, release, sit/safe stop,
+# lights, speech, snapshot) is refused REJECTED_BATTERY_UNKNOWN. Remove this
+# once DDS is on and real battery values are arriving (guide 06, "The battery
+# gate: three tiers"; the drive-home floor is SAFETY_DRIVE_FLOOR_BATTERY_PCT,
+# default 5).
 SAFETY_MIN_BATTERY_PCT=0
 
 # Phase 1: DDS off.
@@ -624,6 +627,18 @@ mosquitto_sub -h <broker-host> -t 'roverhub/site-dev/rover-pi/lower_state' -v
 
 `dds_connected` in the heartbeat flips to `true` once the first real `rt/lower/state` message arrives. With real battery data now flowing, drop the `SAFETY_MIN_BATTERY_PCT=0` override so the safety check does its job.
 
+The battery gate then works in three tiers. Commands that make the robot safe,
+or move nothing, are allowed at any reading. Taking control and driving home
+are allowed down to `SAFETY_DRIVE_FLOOR_BATTERY_PCT` (default 5,
+`REJECTED_BATTERY_CRITICAL` below it). New work, such as missions, walks and
+gestures, is refused below `SAFETY_MIN_BATTERY_PCT` (`REJECTED_LOW_BATTERY`). A
+missing reading is `REJECTED_BATTERY_UNKNOWN` for tiers 2 and 3. A mission
+running when the battery crosses the threshold ends `lowBattery` (or
+`batteryUnknown` if the reading is lost) and lies the robot down in `ready`. A
+release never stands a robot up when its battery is below the floor or unknown.
+Full table:
+[guide 06, "The battery gate: three tiers"](06-jetson-deployment-testing-guide.md).
+
 Video note: the MJPEG relay works fine on a Pi — it relays frames the robot already JPEG-compressed and does no encoding. Only the future R1 GStreamer+NVENC path is Jetson-specific (the Pi has no NVENC).
 
 ---
@@ -685,7 +700,8 @@ python3 examples/kill_robot.py 192.168.5.2:50051
 | `ip route get 192.168.5.2` shows `via <gateway>` | Wired link isn't configured; traffic is going out WiFi. DDS will bind to the wrong NIC and get nothing. |
 | gRPC times out on `192.168.5.2:50051` while ping works | **Not** an SDK limitation. On our unit this was a robot-side firewall dropping inbound TCP/UDP except ping/SSH. Work through [`02-…`](02-vendor-high-level-examples-testing-guide.md) §4. |
 | DDS runs clean, receives nothing | `echo $CYCLONEDDS_URI` first — empty or stale is the most common cause. Then [`03-…`](03-vendor-low-level-examples-testing-guide.md) §3's tcpdump/UDP-fingerprint sequence. |
-| Every command `REJECTED_LOW_BATTERY` | gRPC reports 0.0 battery with DDS off. `SAFETY_MIN_BATTERY_PCT=0` (§11). |
+| Moves and take-control `REJECTED_BATTERY_UNKNOWN` (E-Stop, sit, lights still work) | No battery reading. With DDS off gRPC has none; set `SAFETY_MIN_BATTERY_PCT=0` (§11). With DDS on, `lower_state` is silent (guide 09 §3.1). |
+| Missions/walks `REJECTED_LOW_BATTERY`, driving still works | As designed: below `SAFETY_MIN_BATTERY_PCT` only new work is refused. Drive home. Under `SAFETY_DRIVE_FLOOR_BATTERY_PCT` driving fails `REJECTED_BATTERY_CRITICAL`; sit or safe-stop instead. |
 | `low_level_enabled is off` despite `.env` | Must be the literal `true`. Also check no real shell env var of that name is set — real env vars beat `.env`. |
 | Random network/USB dropouts | Under-powered supply. Use the official Pi PSU. |
 | Commands acked `COMPLETED` but robot doesn't move | If the Jetson's bridge is also running, both consumed the command — see [`09-…`](09-multi-device-operation.md) §1. |

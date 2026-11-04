@@ -41,6 +41,10 @@ class TelemetryReader:
         clock: Clock = _default_clock,
         on_state_change: Optional[StateChangeHandler] = None,
         estop_active_provider: Callable[[], bool] = lambda: False,
+        # True while the mission executor drives the robot (not while a run is
+        # paused: then an operator is driving). A walking robot then reads
+        # AUTO_MISSION rather than MANUAL/ASSISTED.
+        mission_active_provider: Callable[[], bool] = lambda: False,
     ):
         self._adapter = adapter
         self._config = config
@@ -48,10 +52,12 @@ class TelemetryReader:
         self._clock = clock
         self._on_state_change = on_state_change
         self._estop_active_provider = estop_active_provider
+        self._mission_active_provider = mission_active_provider
         self._last_snapshot: Optional[TelemetrySnapshot] = None
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
         self._last_sdk_state: Optional[str] = None
+        self._last_mission_active = False
         self._warned_unlisted_motions: set[str] = set()
         self._running = False
         self._consecutive_poll_failures = 0
@@ -109,37 +115,59 @@ class TelemetryReader:
         if self._on_state_change is not None:
             reported_motions = self._adapter.reported_motions
             self._warn_if_unlisted_motion(self._last_snapshot.current_state, reported_motions)
-            abstract_state = compute_abstract_state(
-                sdk_state=self._last_snapshot.current_state,
-                estop_active=self._estop_active_provider(),
-                obstacle_avoidance_enabled=self._last_snapshot.obstacle_avoidance_enabled,
-                reported_motions=reported_motions,
-            )
-            sdk_state = self._last_snapshot.current_state
-            # A gesture keeps the abstract state it started from -- see
-            # state_machine.GESTURE_SDK_STATES. E-Stop and FAULT still win.
-            if (
-                sdk_state in GESTURE_SDK_STATES
-                and abstract_state not in ("E_STOP", "FAULT")
-                and self._last_abstract_state not in (None, "E_STOP", "FAULT")
-            ):
-                abstract_state = self._last_abstract_state
-            # Published when EITHER changes. Only the abstract state used to
-            # count, so walk -> wave -> walk (all MANUAL) never reached the
-            # console: it kept showing the gesture after the robot had finished,
-            # the gesture card never closed, and its Stop re-sent the gesture
-            # and started it again (2026-10-29).
-            if abstract_state != self._last_abstract_state or sdk_state != self._last_sdk_state:
-                self._last_abstract_state = abstract_state
-                self._last_sdk_state = sdk_state
-                await self._on_state_change(
-                    self._last_snapshot.current_state,
-                    abstract_state,
-                    gait_for_sdk_state(
-                        self._last_snapshot.current_state, self._last_snapshot.robot_type,
-                    ),
-                    self._last_snapshot.robot_type,
-                )
+            changed = self.refresh_abstract_state()
+            if changed is not None:
+                await self._on_state_change(*changed)
+
+    def refresh_abstract_state(self) -> Optional[tuple[str, str, str, str]]:
+        """Recompute the abstract state from the latest SDK snapshot and the
+        bridge-local context, and record it as published. Returns the
+        on_state_change arguments if sdk or abstract state changed, else None.
+
+        Synchronous so the mission executor's on_change can call it the moment a
+        run starts, pauses, resumes or ends: the abstract state depends on
+        `mission_active`, and the SDK state does not change when that does, so
+        waiting for the next sdk_state change left the console showing the
+        previous run state (ASSISTED/STAND during a run, 2026-10-30). The poll
+        loop uses this same path, so the two can never disagree and flap.
+        """
+        snapshot = self._last_snapshot
+        if snapshot is None:
+            return None
+        sdk_state = snapshot.current_state
+        mission_active = self._mission_active_provider()
+        abstract_state = compute_abstract_state(
+            sdk_state=sdk_state,
+            estop_active=self._estop_active_provider(),
+            obstacle_avoidance_enabled=snapshot.obstacle_avoidance_enabled,
+            mission_active=mission_active,
+            reported_motions=self._adapter.reported_motions,
+        )
+        # A gesture keeps the abstract state it started from -- see
+        # state_machine.GESTURE_SDK_STATES. E-Stop and FAULT still win. Not
+        # across a mission start/pause/end: the state it started from belongs
+        # to the other side of that change.
+        if (
+            sdk_state in GESTURE_SDK_STATES
+            and abstract_state not in ("E_STOP", "FAULT")
+            and self._last_abstract_state not in (None, "E_STOP", "FAULT")
+            and mission_active == self._last_mission_active
+        ):
+            abstract_state = self._last_abstract_state
+        self._last_mission_active = mission_active
+        # Published when EITHER changes. Only the abstract state used to
+        # count, so walk -> wave -> walk (all MANUAL) never reached the
+        # console: it kept showing the gesture after the robot had finished,
+        # the gesture card never closed, and its Stop re-sent the gesture
+        # and started it again (2026-10-29).
+        if abstract_state == self._last_abstract_state and sdk_state == self._last_sdk_state:
+            return None
+        self._last_abstract_state = abstract_state
+        self._last_sdk_state = sdk_state
+        return (
+            sdk_state, abstract_state,
+            gait_for_sdk_state(sdk_state, snapshot.robot_type), snapshot.robot_type,
+        )
 
     def _warn_if_unlisted_motion(self, sdk_state: str, reported_motions: frozenset[str]) -> None:
         """Say so, once per state, when a motion is only recognised because the

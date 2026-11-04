@@ -8,6 +8,7 @@ from config import BridgeConfig
 from shared.schemas.bridge_status import HeartbeatPayload, StateUpdate
 from shared.schemas.commands import Command
 from shared.schemas.low_level_telemetry import LowerStateFrame
+from shared.schemas.runs import RunEvent
 from shared.schemas.telemetry import TelemetryFrame
 from shared.schemas.version import SCHEMA_VERSION
 
@@ -142,6 +143,13 @@ class ConnectionManager:
     def publish_ack(self, command: Command) -> None:
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/ack"
         self._client.publish(topic, command.model_dump_json(), qos=1)
+
+    def publish_run_event(self, event: RunEvent) -> None:
+        # Not retained: a run event is a moment, and the cloud's HTTP upload is
+        # the durable copy. qos 1 so a live viewer does not miss a step.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/run"
+        self._client.publish(topic, event.model_dump_json(), qos=1, retain=False)
+
 
     @staticmethod
     def _parse_broker_url(url: str) -> Tuple[str, int]:

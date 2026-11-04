@@ -5,6 +5,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
 from command_sender import CommandSender
@@ -15,10 +16,13 @@ from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
 from low_level_reader import LowLevelReader
+from mission_executor import BridgeExecutorHost, MissionExecutor
 from position_provider import DeadReckoningPositionProvider
 from posture_detector import PostureDetector
+from program_runner import RobotView
+from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
-from shared.schemas.bridge_status import StateUpdate
+from shared.schemas.bridge_status import ActiveRun, StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
@@ -29,6 +33,20 @@ from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
+
+# Random per bridge process, on every StateUpdate (spec 2026-10-29 sections
+# 6.7, 7.4). The backend fails a `running` run as bridgeRestarted only when
+# this has CHANGED since the run started; the same id with no active_run means
+# the run ended and its events are still on their way. Module level, so MQTT
+# reconnects never mint a new one.
+BRIDGE_BOOT_ID = uuid.uuid4().hex
+
+# How long shutdown waits for an active run to end before giving up on it.
+SHUTDOWN_RUN_TIMEOUT_S = 5.0
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class _LatestBattery:
@@ -63,12 +81,155 @@ class _LatestState:
         self.abstract_state: str | None = None
         self.gait: str | None = None
         self.robot_type: str | None = None
+        # For the mission executor's RobotView (program conditions and guards).
+        # Avoidance comes from the last telemetry frame and sdk_connected from
+        # the last heartbeat. Both start unknown/False: an unknown reading is
+        # never "fine", so nothing heard yet is never a reachable robot.
+        self.obstacle_avoidance: bool | None = None
+        self.sdk_connected: bool = False
 
     def update(self, sdk_state: str, abstract_state: str, gait: str, robot_type: str) -> None:
         self.sdk_state = sdk_state
         self.abstract_state = abstract_state
         self.gait = gait
         self.robot_type = robot_type
+
+
+def build_state_update(
+    config: BridgeConfig,
+    latest_state: _LatestState,
+    posture: str,
+    control_owner: Optional[str],
+    active_run: Optional[ActiveRun],
+    bridge_boot_id: str,
+    updated_at: str,
+) -> StateUpdate:
+    """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
+    a state transition, a posture change, a heartbeat tick, a run change --
+    carries who holds control, the active run and the boot id, so a browser
+    reading the retained topic never has to guess. Needs a first real state:
+    see publish_state_if_known."""
+    return StateUpdate(
+        robot_id=config.robot_id, site_id=config.site_id,
+        abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
+        gait=latest_state.gait, robot_type=latest_state.robot_type,
+        posture=posture,
+        updated_at=updated_at,
+        control_owner=control_owner,
+        active_run=active_run,
+        bridge_boot_id=bridge_boot_id,
+    )
+
+
+def publish_state_if_known(connection, latest_state: _LatestState, build: Callable[[], StateUpdate]) -> bool:
+    """Publish build() unless no state has been computed yet; the first real
+    state transition carries everything then. Returns whether it published."""
+    if latest_state.abstract_state is None:
+        return False
+    connection.publish_state(build())
+    return True
+
+
+def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery, posture: str) -> RobotView:
+    """The bridge's own readings, as a mission program's conditions and guards
+    see them (spec 6.2): DDS battery, posture_detector, the abstract state and
+    the avoidance flag. Unknowns stay unknown (None / "unknown")."""
+    return RobotView(
+        sdk_connected=latest_state.sdk_connected,
+        abstract_state=latest_state.abstract_state,
+        sdk_state=latest_state.sdk_state,
+        posture=posture,
+        battery_percent=latest_battery.read(),
+        obstacle_avoidance=latest_state.obstacle_avoidance,
+    )
+
+
+def make_executor_change_handler(
+    reader, latest_state: _LatestState, status_lights, publish_state: Callable[[], None],
+) -> Callable[[], None]:
+    """The executor's on_change: a run starting, pausing, resuming or ending
+    flips `executor.executing`, which feeds the abstract state, so recompute it
+    from the latest SDK state before publishing. Publishing the stored value
+    left /state showing the previous run state until the SDK state next moved
+    (2026-10-30). `reader` is a callable so it can be bound after the executor
+    exists. Shares the reader's own evaluation, so the next telemetry poll
+    agrees with what this published."""
+    def on_change() -> None:
+        changed = reader().refresh_abstract_state()
+        if changed is not None:
+            sdk_state, abstract_state, gait, robot_type = changed
+            latest_state.update(sdk_state, abstract_state, gait, robot_type)
+            status_lights.update(abstract_state)
+        publish_state()
+    return on_change
+
+
+def make_idle_mission_active(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], bool]:
+    """IdleMonitor's mission_active_provider: a program's long `wait` is not
+    the robot being idle (spec 6.2). Suspended while the executor drives, and
+    also while a mission holds control during a run, so idle can never lower a
+    robot a mission is holding. A mission hold with no run behind it is stale
+    and does not count, or it would suspend idle forever. A paused run (an
+    operator holds control) does not suspend it: the normal timer applies
+    (6.4). IdleMonitor re-arms its timer while this is True, so idle counts
+    from when mission activity ends."""
+    return lambda: executor.executing or (
+        safety.mission_holds_control and executor.active_run is not None)
+
+
+def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], None]:
+    """IdleMonitor's on_release_control. It bypasses handle_command, so the
+    run's side is handled here: idle power-down while a run is paused ends that
+    run aborted/poweredDown, and it does not resume (spec 6.4). A mission's own
+    hold is never released by an idle timer."""
+
+    def on_idle_release() -> None:
+        if safety.mission_holds_control:
+            # make_idle_mission_active should have suspended the timer; refuse
+            # rather than hand a running mission's robot to nobody.
+            logger.warning("idle power-down: not releasing control held by %s", safety.control_owner)
+            return
+        safety.release_control()
+        active = executor.active_run
+        if active is not None and active.status == "paused":
+            executor.abort("poweredDown")
+
+    return on_idle_release
+
+
+def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
+    """IdleMonitor's on_idle_while_down: idle elapsed with the robot already
+    down (a wheel robot's release lands in `ready`). Nothing was powered down
+    and nobody's hold is released, but a run left paused ends
+    aborted/poweredDown just as it would after a power-down (spec 6.4). A
+    running run is left alone; idle is suspended while one executes anyway."""
+
+    def on_idle_while_down() -> None:
+        active = executor.active_run
+        if active is not None and active.status == "paused":
+            executor.abort("poweredDown")
+
+    return on_idle_while_down
+
+
+def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[[], str] = _utc_now_iso):
+    """One RunReporter per run: live on MQTT `.../run`, durable over HTTP.
+    post_run_events is looked up at call time, so tests can replace it."""
+    return lambda run_id: RunReporter(
+        run_id,
+        connection.publish_run_event,
+        lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs),
+        clock_iso,
+    )
+
+
+async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDOWN_RUN_TIMEOUT_S) -> None:
+    """End any active run as failed/bridgeRestarted on the way out, bounded,
+    never blocking on the cloud. Never raises: shutdown must finish."""
+    try:
+        await executor.shutdown(timeout_s)
+    except Exception:
+        logger.exception("mission executor shutdown failed")
 
 
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
@@ -93,6 +254,20 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # rate -- is what filters transients. Constructed even when low-level DDS
     # is off, so `posture` reads "unknown" rather than being undefined.
     posture_detector = PostureDetector()
+    # Built after the CommandSender below (BridgeExecutorHost sends every step
+    # through it); until then a state publish simply reports no active run.
+    executor: MissionExecutor | None = None
+
+    def state_update() -> StateUpdate:
+        return build_state_update(
+            config, latest_state, posture_detector.posture, safety.control_owner,
+            executor.active_run if executor is not None else None,
+            BRIDGE_BOOT_ID, _utc_now_iso(),
+        )
+
+    def publish_state() -> None:
+        # Nothing to describe until the first real state; that one carries it.
+        publish_state_if_known(connection, latest_state, state_update)
 
     def publish_posture_change() -> None:
         """Republish /state when posture changes.
@@ -103,15 +278,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         Safe to call from the DDS callback thread: paho's publish() is
         thread-safe, which is the same property publish_lower_state relies on.
         """
-        if latest_state.abstract_state is None:
-            return  # nothing to describe yet; the first real state carries it
-        connection.publish_state(StateUpdate(
-            robot_id=config.robot_id, site_id=config.site_id,
-            abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
-            gait=latest_state.gait, robot_type=latest_state.robot_type,
-            posture=posture_detector.posture,
-            updated_at=datetime.now(timezone.utc).isoformat(),
-        ))
+        publish_state()
 
     # Edge-device identity (registration `host`) and health (heartbeat
     # `host_metrics`) for the console's Edge device tab. Plain dicts, no new
@@ -199,20 +366,17 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     async def on_frame(frame):
         connection.publish_telemetry(frame)
         latest_battery.update(frame.battery_percent)
+        latest_state.obstacle_avoidance = frame.obstacle_avoidance_enabled
         position.update(frame)
 
     async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
         latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
         status_lights.update(abstract_state)
-        connection.publish_state(StateUpdate(
-            robot_id=config.robot_id, site_id=config.site_id,
-            abstract_state=abstract_state, sdk_state=sdk_state,
-            gait=gait, robot_type=observed_robot_type,
-            posture=posture_detector.posture,
-            updated_at=datetime.now(timezone.utc).isoformat(),
-        ))
+        publish_state()
 
     async def on_heartbeat(payload):
+        # The mission executor's RobotView reads reachability from here.
+        latest_state.sdk_connected = payload.sdk_connected
         # Re-broadcast registration alongside every heartbeat, not just
         # once at startup -- self-heals a backend that started (or
         # restarted) after the one-shot startup registration, independent
@@ -225,14 +389,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # on latest_state.abstract_state being set at all, since the very
         # first heartbeat tick could in principle fire before the first
         # telemetry poll has ever computed a state.
-        if latest_state.abstract_state is not None:
-            connection.publish_state(StateUpdate(
-                robot_id=config.robot_id, site_id=config.site_id,
-                abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
-                gait=latest_state.gait, robot_type=latest_state.robot_type,
-                posture=posture_detector.posture,
-                updated_at=datetime.now(timezone.utc).isoformat(),
-            ))
+        publish_state()
         connection.publish_heartbeat(payload)
 
     # Owns the in-flight velocity sequence for continuous manual control. Held
@@ -250,13 +407,39 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         snapshot_capturer=snapshot_capturer,
     )
 
+    # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
+    # Every step goes back through `sender`, so it meets the console's safety
+    # gate. on_change runs on the loop thread; publish_state only queues a
+    # paho publish, so it never blocks the loop.
+    executor = MissionExecutor(
+        BridgeExecutorHost(
+            sender, safety,
+            lambda: build_robot_view(latest_state, latest_battery, posture_detector.posture),
+            adapter, robot_id=config.robot_id,
+        ),
+        make_reporter_factory(config, connection),
+        on_change=make_executor_change_handler(
+            lambda: reader, latest_state, status_lights, publish_state),
+        # A run that crosses the battery threshold ends itself lowBattery and
+        # lies the robot down (operator ruling 2026-10-30). Same threshold, and
+        # the same reading (latest_battery via the robot view), as the gate.
+        min_battery_pct=config.safety_min_battery_pct,
+    )
+    sender.attach_mission_executor(executor)
+    # Who holds control is part of /state (spec 7.4) and is published as soon
+    # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
+    # release, idle power-down's release (final review M6).
+    safety.on_control_change = publish_state
+
     # Bridge-side so it still fires when the operator closes the browser tab or
     # the cloud uplink drops -- exactly when an unattended energised robot
     # matters most. Disabled by IDLE_PASSIVE_TIMEOUT_S=0.
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
-        on_release_control=safety.release_control,
+        mission_active_provider=make_idle_mission_active(safety, executor),
+        on_release_control=make_idle_release(safety, executor),
+        on_idle_while_down=make_idle_while_down(executor),
     )
 
     loop = asyncio.get_running_loop()
@@ -298,9 +481,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     reader = TelemetryReader(
         adapter, config, on_frame, on_state_change=on_state_change,
         estop_active_provider=lambda: safety.estop_active,
+        mission_active_provider=lambda: executor.executing,
     )
     heartbeat = HeartbeatSender(
         adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,
+        mission_active_provider=lambda: executor.executing,
     )
 
     logger.info(
@@ -310,15 +495,22 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Never set in normal operation -- run() owns the process lifetime. It exists
     # so run_watchdog has the same shutdown contract as the other loops.
     drive_stop = asyncio.Event()
-    await asyncio.gather(
-        reader.run_forever(),
-        heartbeat.run_forever(),
-        idle.run_forever(),
-        # Tops up the held velocity sequence before it decays, and brakes if the
-        # operator's DRIVE refreshes stop arriving.
-        velocity.run_watchdog(drive_stop),
-        *([video_keeper.run_forever()] if video_keeper is not None else []),
-    )
+    try:
+        await asyncio.gather(
+            reader.run_forever(),
+            heartbeat.run_forever(),
+            idle.run_forever(),
+            # Tops up the held velocity sequence before it decays, and brakes if the
+            # operator's DRIVE refreshes stop arriving.
+            velocity.run_watchdog(drive_stop),
+            *([video_keeper.run_forever()] if video_keeper is not None else []),
+        )
+    finally:
+        # Best effort: end an active run as failed/bridgeRestarted, bounded,
+        # without waiting for the cloud. This only runs if the loop unwinds; a
+        # SIGTERM kills the process without it. The backend's boot-id
+        # reconciliation (spec 6.7) is the primary safety net, not this.
+        await shutdown_missions(executor)
 
 
 if __name__ == "__main__":

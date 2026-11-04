@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from command_sender import CommandSender, expected_duration_s
+from dobot_adapter import SdkExecutionError
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command
 
@@ -380,10 +381,13 @@ async def test_low_battery_rejects_and_reports_failure_reason(make_config):
     safety = SafetyManager(make_config(safety_min_battery_pct=15.0))
     sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 5.0)
 
-    await sender.handle_command(_command("SET_OBSTACLE_AVOIDANCE"))
+    # CHANGE_MODE, not SET_OBSTACLE_AVOIDANCE: avoidance is a drive-home
+    # command since 2026-10-30, allowed down to the 5% floor.
+    await sender.handle_command(_command("CHANGE_MODE"))
 
     assert acks[-1].current_stage == "execution_failed"
     assert acks[-1].failure_reason == "REJECTED_LOW_BATTERY"
+    assert adapter.change_mode_called is False
 
 
 @pytest.mark.asyncio
@@ -1395,3 +1399,446 @@ def test_set_state_timeout_budget_covers_the_gesture():
     assert expected_duration_s(_command("SET_STATE", params={"state": "dance0"})) == 126.5
     assert expected_duration_s(_command("SET_STATE", params={"state": "ready"})) == 0.0
     assert expected_duration_s(_command("SET_STATE", params={"state": "groove"})) == 9.0
+
+
+# --- missions (spec 2026-10-29 section 6) ------------------------------------
+# The executor's own lifecycle is covered in test_mission_executor.py against a
+# FakeHost, and end to end in test_mission_integration.py. These pin only what
+# command_sender adds: which executor call each command makes, and in what order.
+
+
+class _FakeExecutor:
+    """Records what CommandSender asks of the mission executor."""
+
+    def __init__(self, adapter=None, paused=False):
+        self._adapter = adapter
+        self.calls = []
+        self.paused = paused
+        self.reject = None
+        self.started = []
+
+    @property
+    def executing(self):
+        return False
+
+    @property
+    def active_run(self):
+        if not self.paused:
+            return None
+        from shared.schemas.bridge_status import ActiveRun
+        return ActiveRun(run_id="r1", status="paused", started_at="2026-10-29T00:00:00Z")
+
+    def _log(self, entry):
+        self.calls.append(entry)
+        if self._adapter is not None:
+            self._adapter.call_log.append(("executor", entry))
+
+    async def start(self, run_id, steps, max_duration_s):
+        self._log(f"start:{run_id}")
+        if self.reject is not None:
+            raise self.reject
+        self.started.append((run_id, steps, max_duration_s))
+
+    async def stop(self, run_id):
+        self._log(f"stop:{run_id}")
+
+    def abort(self, reason, result="aborted"):
+        self._log(f"abort:{reason}")
+
+    async def pause_for_operator(self, operator=None):
+        self._log("pause")
+        self.paused_by = operator
+
+    def resume_after_release(self, released_by):
+        self._log(f"resume:{released_by}")
+
+
+def _start_params(steps=None, run_id="r1", **extra):
+    if steps is None:
+        steps = [{"kind": "command", "blockId": "b1", "label": "Walk", "type": "LINE_WALK",
+                  "params": {"direction": "forward", "distance": 1.0}}]
+    return {"run_id": run_id, "steps": steps, **extra}
+
+
+@pytest.mark.asyncio
+async def test_handle_command_returns_the_command_and_uses_override_ack(make_config):
+    """Mission steps pass a no-op ack so they never reach the ack topic, and
+    read the outcome off the returned command instead."""
+    default_acks, override_acks = [], []
+    sender = CommandSender(
+        _StubAdapter(), SafetyManager(make_config()), default_acks.append,
+        battery_percent_provider=lambda: 80.0,
+    )
+    command = _command("SET_OBSTACLE_AVOIDANCE", params={"enabled": True})
+
+    returned = await sender.handle_command(command, on_ack=override_acks.append)
+
+    assert returned is command
+    assert returned.current_stage == "execution_completed"
+    assert default_acks == []
+    assert override_acks[-1].current_stage == "execution_completed"
+    # Without an override the constructor's handler is used, as before.
+    assert await sender.handle_command(_command("STOP_SPEAK")) is not None
+    assert default_acks and default_acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("robot_type,chain", [
+    ("quad", ["balance_stand", "walk"]),
+    (None, ["balance_stand", "walk"]),
+    ("wheel", ["wheel_loco"]),
+])
+async def test_warm_up_is_the_take_control_chain(make_config, robot_type, chain):
+    adapter = _StubAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: 80.0)
+
+    await sender.warm_up(robot_type)
+
+    assert adapter.set_state_calls == chain
+
+
+@pytest.mark.asyncio
+async def test_stop_all_motion_is_public_and_cancels_motions(make_config):
+    adapter = _StubAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: 80.0)
+
+    await sender.stop_all_motion("Stop mission")
+
+    assert adapter.cancel_motions_calls == ["Stop mission"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_type,params", [
+    ("START_MISSION", _start_params()),
+    ("STOP_MISSION", {"run_id": "r1"}),
+])
+async def test_start_mission_without_executor_fails_with_reason(make_config, command_type, params):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command(command_type, params=params))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert "mission" in (acks[-1].failure_reason or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_start_mission_validates_steps_and_hands_them_to_the_executor(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("START_MISSION", params=_start_params(max_duration_s=600)))
+
+    assert acks[-1].current_stage == "execution_completed"
+    (run_id, steps, cap), = executor.started
+    assert run_id == "r1" and cap == 600
+    assert steps[0].type == "LINE_WALK" and steps[0].blockId == "b1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [
+    _start_params(steps=[{"kind": "teleport", "blockId": "b1", "label": "?"}]),
+    _start_params(steps="not a list"),
+    {"steps": []},  # no run_id
+])
+async def test_start_mission_with_invalid_params_fails_with_a_readable_reason(make_config, params):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("START_MISSION", params=params))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: ")
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_start_mission_rejection_carries_the_code(make_config):
+    """runs/dispatch.py fails the run with the ack's failure_reason; the code
+    leads it so the operator's client can translate it."""
+    from mission_executor import MissionRejected
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    executor.reject = MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active")
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("START_MISSION", params=_start_params()))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_RUN_ACTIVE: a mission run is already active"
+
+
+@pytest.mark.asyncio
+async def test_stop_mission_calls_executor_stop(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("STOP_MISSION", params={"run_id": "r1"}))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert executor.calls == ["stop:r1"]
+
+
+@pytest.mark.asyncio
+async def test_estop_aborts_the_run_before_stopping_motion(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: 80.0)
+    sender.attach_mission_executor(_FakeExecutor(adapter))
+
+    await sender.handle_command(_command("ESTOP"))
+
+    assert adapter.call_log == [
+        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reset_estop_does_not_touch_the_executor(make_config):
+    adapter = _StubAdapter(sdk_state="ready")
+    safety = SafetyManager(make_config())
+    safety.trigger_estop()
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor(adapter, paused=True)
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("RESET_ESTOP"))
+
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_take_control_pauses_the_executor_before_the_warm_up(make_config):
+    """Unconditionally: a start still in its warm-up is not `executing`, and its
+    take-over guard only works if it sees every TAKE_CONTROL."""
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    sender.attach_mission_executor(_FakeExecutor(adapter))
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.call_log == [
+        ("executor", "pause"), ("set_state", "balance_stand"), ("set_state", "walk"),
+    ]
+
+
+class _FailingWarmUpAdapter(_StubAdapter):
+    async def set_state(self, target):
+        await super().set_state(target)
+        if target == "walk":
+            raise RuntimeError("walk refused")
+
+
+@pytest.mark.asyncio
+async def test_take_control_whose_warm_up_fails_ends_a_paused_run(make_config):
+    """The run paused for an operator who never got control: nobody would ever
+    release to resume it, so it ends controlLost rather than hanging paused."""
+    acks = []
+    adapter = _FailingWarmUpAdapter()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor(adapter, paused=True)
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert executor.calls == ["pause", "abort:controlLost"]
+    assert safety.control_owner is None
+
+
+@pytest.mark.asyncio
+async def test_take_control_whose_warm_up_fails_without_a_run_aborts_nothing(make_config):
+    acks = []
+    adapter = _FailingWarmUpAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor(adapter)
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert executor.calls == ["pause"]
+
+
+@pytest.mark.asyncio
+async def test_release_control_with_resume_run_resumes_the_run_after_releasing(make_config):
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+    sender.attach_mission_executor(_FakeExecutor(adapter, paused=True))
+
+    await sender.handle_command(_command("RELEASE_CONTROL", {"resume_run": True}))
+
+    assert adapter.call_log == [
+        ("cancel_motions", "release of control"), ("set_state", "balance_stand"),
+        ("executor", "resume:operator-1"),
+    ]
+    assert safety.control_owner is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [None, {}, {"resume_run": False}, {"resume_run": "true"}, {"resume_run": 1}])
+async def test_release_control_without_resume_run_never_resumes(make_config, params):
+    """Final review C2: the console's deadman auto-release sends no flag, and
+    must not resume a paused run on a robot nobody is watching."""
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+    sender.attach_mission_executor(_FakeExecutor(adapter, paused=True))
+
+    await sender.handle_command(_command("RELEASE_CONTROL", params))
+
+    assert ("executor", "resume:operator-1") not in adapter.call_log
+    assert not any(e[0] == "executor" for e in adapter.call_log)
+    assert safety.control_owner is None
+
+
+# --- Fix round 1 (Task 8 review) ---------------------------------------------
+
+
+def _step(type_, block="s1", **params):
+    return {"kind": "command", "blockId": block, "label": type_, "type": type_, "params": params}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps,bad_type,bad_block", [
+    ([_step("RESET_ESTOP")], "RESET_ESTOP", "s1"),
+    ([_step("LINE_WALK", "w"), _step("TAKE_CONTROL", "tc")], "TAKE_CONTROL", "tc"),
+    ([{"kind": "repeat", "blockId": "r", "label": "r", "times": 2,
+       "body": [_step("ESTOP", "deep")]}], "ESTOP", "deep"),
+    ([{"kind": "if", "blockId": "i", "label": "i", "condition": {"kind": "standing"},
+       "then": [_step("LED_SIGNAL", "ok")],
+       "else": [{"kind": "repeatUntil", "blockId": "ru", "label": "ru",
+                 "condition": {"kind": "fallen"}, "body": [_step("DRIVE", "d")]}]}], "DRIVE", "d"),
+    ([_step("RELEASE_CONTROL", "rc")], "RELEASE_CONTROL", "rc"),
+    ([_step("STOP_MISSION", "sm")], "STOP_MISSION", "sm"),
+    ([_step("START_MISSION", "st")], "START_MISSION", "st"),
+    # Not in WIRED_COMMAND_TYPES: nothing on the bridge handles it.
+    ([_step("RESET_POSITION", "rp")], "RESET_POSITION", "rp"),
+])
+async def test_start_mission_refuses_a_program_with_a_forbidden_step(make_config, steps, bad_type, bad_block):
+    acks = []
+    adapter = _StubAdapter()
+    sender = CommandSender(adapter, SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("START_MISSION", params=_start_params(steps=steps)))
+
+    reason = acks[-1].failure_reason
+    assert acks[-1].current_stage == "execution_failed"
+    assert reason.startswith("REJECTED_INVALID_PROGRAM: ")
+    assert bad_type in reason and bad_block in reason
+    assert executor.calls == []
+    assert adapter.call_log == []
+
+
+class _EstopMidChainAdapter(_StubAdapter):
+    """An E-Stop lands while the first step of the stand-up chain is running."""
+
+    def __init__(self, safety):
+        super().__init__()
+        self._safety = safety
+
+    async def set_state(self, target):
+        await super().set_state(target)
+        if target == "balance_stand":
+            self._safety.trigger_estop()
+
+
+@pytest.mark.asyncio
+async def test_warm_up_stops_when_estop_latches_mid_chain(make_config):
+    safety = SafetyManager(make_config())
+    adapter = _EstopMidChainAdapter(safety)
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+
+    with pytest.raises(SdkExecutionError, match="REJECTED_ESTOP"):
+        await sender.warm_up("quad")
+
+    assert adapter.set_state_calls == ["balance_stand"]  # never on to `walk`
+
+
+@pytest.mark.asyncio
+async def test_take_control_with_estop_mid_chain_fails_and_claims_nothing(make_config):
+    acks = []
+    safety = SafetyManager(make_config())
+    adapter = _EstopMidChainAdapter(safety)
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_failed"
+    assert adapter.set_state_calls == ["balance_stand"]
+    assert safety.control_owner is None
+
+
+# --- Review 2026-10-30: RELEASE_CONTROL and the battery ----------------------
+# Release is battery tier 1, so it must never stand the robot up when the
+# battery could not carry it: a robot that is down stays down, and a standing
+# one below the drive floor (or with no reading) goes to its safe-stop state.
+
+async def _release(make_config, sdk_state, battery, robot_type="quad", **cfg):
+    adapter = _StubAdapter(sdk_state=sdk_state)
+    adapter.robot_type = robot_type
+    safety = SafetyManager(make_config(**cfg))
+    safety.acquire_control("operator-1")
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: battery)
+    command = await sender.handle_command(_command("RELEASE_CONTROL"))
+    assert command.current_stage == "execution_completed", command.failure_reason
+    assert safety.control_owner is None
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("down", ["stand_down", "ready"])
+@pytest.mark.parametrize("battery", [80.0, 3.0, None])
+async def test_release_from_a_lying_down_state_does_not_change_state(make_config, down, battery):
+    adapter = await _release(make_config, down, battery)
+    assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("battery", [3.0, None])
+async def test_release_below_the_floor_or_unknown_lies_down_instead_of_standing(make_config, battery):
+    adapter = await _release(make_config, "walk", battery)
+    assert adapter.set_state_calls == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_release_between_floor_and_threshold_still_stands(make_config):
+    adapter = await _release(make_config, "walk", 10.0)
+    assert adapter.set_state_calls == ["balance_stand"]
+
+
+@pytest.mark.asyncio
+async def test_release_with_battery_gating_off_still_stands(make_config):
+    adapter = await _release(make_config, "walk", 3.0, safety_min_battery_pct=0.0)
+    assert adapter.set_state_calls == ["balance_stand"]
+
+
+@pytest.mark.asyncio
+async def test_wheel_release_below_the_floor_lies_down(make_config):
+    adapter = await _release(make_config, "wheel_loco", 3.0, robot_type="wheel")
+    assert adapter.set_state_calls == ["ready"]

@@ -414,3 +414,79 @@ async def test_gesture_under_manual_control_stays_manual(make_config):
 async def test_non_gesture_motion_is_still_manual(make_config):
     changes = await _states_for(make_config, ["balance_stand", "line_walk"])
     assert changes[-1] == ("line_walk", "MANUAL")
+
+
+@pytest.mark.asyncio
+async def test_abstract_state_is_auto_mission_while_executing_and_walking(make_config):
+    """A walking robot reads AUTO_MISSION while the mission executor drives it,
+    and MANUAL/ASSISTED again once it is not (a paused run is an operator
+    driving)."""
+    executing = {"value": True}
+    states = []
+
+    async def on_frame(frame):
+        pass
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        states.append(abstract_state)
+
+    adapter = _StubAdapter([_snapshot(current_state="walk"), _snapshot(current_state="walk")])
+    reader = TelemetryReader(
+        adapter, make_config(), on_frame, on_state_change=on_state_change,
+        mission_active_provider=lambda: executing["value"],
+    )
+    await reader.poll_once()
+    executing["value"] = False
+    await reader.poll_once()
+
+    # _snapshot reports obstacle avoidance on, so the operator's state is ASSISTED.
+    assert states == ["AUTO_MISSION", "ASSISTED"]
+
+
+async def _poll_with_mission(make_config, sdk_states, flips):
+    """Polls once per sdk state; flips[i] is the executing flag for poll i."""
+    executing = {"value": False}
+    changes = []
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        changes.append((sdk_state, abstract_state))
+
+    adapter = _StubAdapter([_snapshot(current_state=s) for s in sdk_states])
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None, on_state_change=on_state_change,
+        mission_active_provider=lambda: executing["value"],
+    )
+    for flag in flips:
+        executing["value"] = flag
+        await reader.poll_once()
+    return reader, executing, changes
+
+
+@pytest.mark.asyncio
+async def test_standing_robot_in_a_running_mission_is_auto_mission_across_polls(make_config):
+    # No flapping between AUTO_MISSION and STAND/ASSISTED while it runs.
+    _, _, changes = await _poll_with_mission(
+        make_config, ["balance_stand", "walk", "ready", "balance_stand"], [True] * 4)
+    assert {a for _, a in changes} == {"AUTO_MISSION"}
+
+
+@pytest.mark.asyncio
+async def test_refresh_after_the_run_flag_flips_recomputes_without_an_sdk_change(make_config):
+    reader, executing, changes = await _poll_with_mission(make_config, ["balance_stand"], [False])
+    assert changes == [("balance_stand", "STAND")]
+
+    executing["value"] = True
+    assert reader.refresh_abstract_state() == ("balance_stand", "AUTO_MISSION", "walk", "quad")
+    assert reader.refresh_abstract_state() is None  # nothing new
+
+    executing["value"] = False
+    assert reader.refresh_abstract_state() == ("balance_stand", "STAND", "walk", "quad")
+
+
+@pytest.mark.asyncio
+async def test_a_gesture_across_a_run_end_does_not_keep_the_missions_state(make_config):
+    reader, executing, changes = await _poll_with_mission(
+        make_config, ["balance_stand", "wave"], [True, True])
+    assert changes[-1] == ("wave", "AUTO_MISSION")
+    executing["value"] = False
+    assert reader.refresh_abstract_state()[1] == "ASSISTED"
