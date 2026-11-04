@@ -30,6 +30,8 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from cloud_auth import auth_headers, describe_refusal
+
 logger = logging.getLogger("robot_bridge.audio_clips")
 
 # Mirrors the backend's CLIP_ID_RE. Validated here too so a malformed id fails
@@ -98,6 +100,7 @@ def fetch_clip_pcm(
     timeout_s: float = 10.0,
     cache_dir: Optional[str] = DEFAULT_CACHE_DIR,
     max_cache_bytes: int = MAX_CACHE_BYTES,
+    api_key: str = "",
 ) -> bytes:
     """Returns the clip's PCM, from the edge device's own cache when possible.
 
@@ -136,9 +139,13 @@ def fetch_clip_pcm(
 
     url = f"{cloud_api_url.rstrip('/')}/audio-clips/{clip_id}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as response:
+        # A bare URL when there is no key, exactly as before sign-in existed.
+        target = urllib.request.Request(url, headers=auth_headers(api_key)) if api_key else url
+        with urllib.request.urlopen(target, timeout=timeout_s) as response:
             data = response.read(MAX_CLIP_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        if describe_refusal(exc.code):
+            raise AudioClipError(f"could not fetch clip {clip_id}: {describe_refusal(exc.code)}") from exc
         raise AudioClipError(
             f"cloud returned {exc.code} for clip {clip_id}; it may have been lost on a "
             f"backend restart (clips are not persisted across one)"

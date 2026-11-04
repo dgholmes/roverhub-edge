@@ -217,11 +217,11 @@ async def test_a_stale_mission_hold_with_no_run_does_not_suspend_idle(make_confi
 
 
 async def test_reporter_factory_publishes_live_and_uploads_to_the_cloud_api(make_config, monkeypatch):
-    config = make_config()
+    config = make_config(cloud_api_key="k-1")
     conn = _Connection()
     uploads = []
     monkeypatch.setattr(main, "post_run_events",
-                        lambda url, rid, evs: uploads.append((url, rid, [e.kind for e in evs])))
+                        lambda url, rid, evs, api_key="": uploads.append((url, rid, [e.kind for e in evs], api_key)))
 
     reporter = make_reporter_factory(config, conn, lambda: NOW)("r9")
     assert isinstance(reporter, RunReporter)
@@ -229,7 +229,7 @@ async def test_reporter_factory_publishes_live_and_uploads_to_the_cloud_api(make
     assert [e.kind for e in conn.run_events] == ["run_started"]
     assert conn.run_events[0].at == NOW
     assert await reporter.flush_once() is True
-    assert uploads == [(config.cloud_api_url, "r9", ["run_started"])]
+    assert uploads == [(config.cloud_api_url, "r9", ["run_started"], "k-1")]
 
 
 async def test_shutdown_ends_an_active_run_as_bridge_restarted_without_waiting_for_the_cloud(make_config):
