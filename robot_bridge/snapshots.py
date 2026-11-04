@@ -48,6 +48,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from cloud_auth import auth_headers, describe_refusal
+
 logger = logging.getLogger("robot_bridge.snapshots")
 
 # Mirrors dobot_adapter's RGB_TOPICS keys -- the only cameras the robot exposes.
@@ -151,6 +153,7 @@ def upload_snapshot(
     jpeg: bytes,
     metadata: Optional[dict] = None,
     timeout_s: float = 10.0,
+    api_key: str = "",
 ) -> str:
     """POSTs the frame, plus any metadata, to the cloud and returns the id it
     assigned. A None metadata value is omitted rather than sent, so the backend
@@ -183,7 +186,7 @@ def upload_snapshot(
     url = f"{cloud_api_url.rstrip('/')}/robots/{robot_id}/snapshots"
     request = urllib.request.Request(
         url, data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **auth_headers(api_key)},
         method="POST",
     )
 
@@ -191,7 +194,8 @@ def upload_snapshot(
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             payload = json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        raise SnapshotError(f"cloud returned {exc.code} storing the snapshot") from exc
+        reason = describe_refusal(exc.code)
+        raise SnapshotError(reason or f"cloud returned {exc.code} storing the snapshot") from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise SnapshotError(f"could not reach the cloud at {cloud_api_url}: {exc}") from exc
 

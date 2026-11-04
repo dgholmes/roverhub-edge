@@ -26,6 +26,8 @@ import urllib.error
 import urllib.request
 from typing import Callable, List, Optional
 
+from cloud_auth import auth_headers
+
 from shared.schemas.runs import RunEvent, RunEventKind
 
 logger = logging.getLogger("robot_bridge.run_reporter")
@@ -40,14 +42,16 @@ _GIVE_UP_STATUSES = frozenset({404, 422})
 
 
 def post_run_events(
-    cloud_api_url: str, run_id: str, events: List[RunEvent], timeout_s: float = 5.0
+    cloud_api_url: str, run_id: str, events: List[RunEvent], timeout_s: float = 5.0,
+    api_key: str = "",
 ) -> None:
     """POSTs `{"events": [...]}` to the cloud. Raises on any failure (HTTP error,
     unreachable cloud, timeout) so the caller keeps the events queued."""
     url = f"{cloud_api_url.rstrip('/')}/runs/{run_id}/events"
     body = json.dumps({"events": [e.model_dump(mode="json") for e in events]}).encode("utf-8")
     request = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        url, data=body, headers={"Content-Type": "application/json", **auth_headers(api_key)},
+        method="POST",
     )
     with urllib.request.urlopen(request, timeout=timeout_s) as response:
         response.read()

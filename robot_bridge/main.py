@@ -218,7 +218,7 @@ def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[
     return lambda run_id: RunReporter(
         run_id,
         connection.publish_run_event,
-        lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs),
+        lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs, api_key=config.cloud_api_key),
         clock_iso,
     )
 
@@ -311,6 +311,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             frame_source,
             lambda jpeg, metadata: upload_snapshot(
                 config.cloud_api_url, config.robot_id, jpeg, metadata,
+                api_key=config.cloud_api_key,
             ),
             camera,
             # Reported with its provider/quality/freshness, so a dead-reckoning
@@ -401,7 +402,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
-        clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id),
+        clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
         cmd_timeout_s=config.cmd_timeout_s,
         velocity_driver=velocity,
         snapshot_capturer=snapshot_capturer,

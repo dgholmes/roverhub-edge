@@ -34,6 +34,11 @@ class ConnectionManager:
 
     def connect(self) -> None:
         host, port = self._parse_broker_url(self._config.cloud_mqtt_url)
+        key = getattr(self._config, "cloud_api_key", "")
+        if key:
+            # The cloud broker's sign-in (cloud_auth.py): username robot_id,
+            # password this robot's device key.
+            self._client.username_pw_set(self._config.robot_id, key)
         self._client.connect(host, port)
         self._client.loop_start()
 

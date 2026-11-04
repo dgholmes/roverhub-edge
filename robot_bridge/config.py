@@ -51,6 +51,9 @@ class BridgeConfig:
     # test fixtures need no change; SPEAK fails with a clear message if it is
     # somehow empty.
     cloud_api_url: str = ""
+    # This robot's device key (cloud_auth.py). Empty while the cloud's sign-in
+    # is off. The same key is the bridge's broker password, username robot_id.
+    cloud_api_key: str = ""
     dds_config_path: str = ""
     dds_domain_id: int = 0
     # Seconds of command inactivity after which the bridge lowers the robot and
@@ -107,6 +110,7 @@ class BridgeConfig:
                 "CLOUD_API_URL",
                 _default_cloud_api_url(os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883")),
             ),
+            cloud_api_key=os.environ.get("CLOUD_API_KEY", "").strip(),
             bridge_id=os.environ.get("BRIDGE_ID", "bridge-dev-01"),
             site_id=os.environ.get("SITE_ID", "site-dev"),
             robot_id=os.environ.get("ROBOT_ID", "robot-dev-01"),
