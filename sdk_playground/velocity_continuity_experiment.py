@@ -86,7 +86,6 @@ Usage:
 """
 from __future__ import annotations
 
-import argparse
 import statistics
 import sys
 import threading
@@ -357,7 +356,7 @@ def analyse(
             episodes += 1
         prev = flag
 
-    churn = sum(1 for a, b in zip(states, states[1:]) if a != b)
+    churn = sum(1 for a, b in zip(states, states[1:], strict=False) if a != b)
     distinct_states = []
     for s in states:
         if not distinct_states or distinct_states[-1] != s:
@@ -733,7 +732,6 @@ def exp_h_queued_continuation(client, gait, sampler, axis):
     threading.Thread(target=_drain, args=(first, p1), daemon=True).start()
 
     time.sleep(0.3)  # let the first actually start before queueing the second
-    t_queued = time.monotonic()
     second = _raw_stream(client, motion_id, vel)
     p2: list = []
     threading.Thread(target=_drain, args=(second, p2), daemon=True).start()

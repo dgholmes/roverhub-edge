@@ -13,7 +13,6 @@ from program_runner import (
     LIMITS,
     RobotView,
     RunGate,
-    RunLogEntry,
     RunOutcome,
     SendResult,
     evaluate,
@@ -905,7 +904,7 @@ async def test_a_wait_polls_at_least_every_half_second():
     out = await run_program([wait("w", 3)], fx, gate)
     assert out.result == "completed"
     assert clock.t == 3.0
-    gaps = [b - a for a, b in zip([0.0] + polls, polls)]
+    gaps = [b - a for a, b in zip([0.0] + polls, polls, strict=False)]
     assert polls and max(gaps) <= 0.5
 
 

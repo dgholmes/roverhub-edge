@@ -334,21 +334,21 @@ class FakePyDDSMiddleware:
     # qos defaults to {} on all four, mirroring the real binding exactly, so a
     # caller that omits it still works and the test can tell "passed nothing"
     # from "passed a policy".
-    def subscribeLowerState(self, topic: str, callback, qos_config: dict = {}) -> None:
+    def subscribeLowerState(self, topic: str, callback, qos_config: dict | None = None) -> None:
         self.subscriptions[topic] = callback
-        self.reader_qos[topic] = qos_config
+        self.reader_qos[topic] = {} if qos_config is None else qos_config
 
-    def subscribeCompressedImage(self, topic: str, callback, qos_config: dict = {}) -> None:
+    def subscribeCompressedImage(self, topic: str, callback, qos_config: dict | None = None) -> None:
         self.subscriptions[topic] = callback
-        self.reader_qos[topic] = qos_config
+        self.reader_qos[topic] = {} if qos_config is None else qos_config
 
-    def subscribeImage(self, topic: str, callback, qos_config: dict = {}) -> None:
+    def subscribeImage(self, topic: str, callback, qos_config: dict | None = None) -> None:
         self.subscriptions[topic] = callback
-        self.reader_qos[topic] = qos_config
+        self.reader_qos[topic] = {} if qos_config is None else qos_config
 
-    def subscribeVoiceState(self, topic: str, callback, qos_config: dict = {}) -> None:
+    def subscribeVoiceState(self, topic: str, callback, qos_config: dict | None = None) -> None:
         self.subscriptions[topic] = callback
-        self.reader_qos[topic] = qos_config
+        self.reader_qos[topic] = {} if qos_config is None else qos_config
 
     def publishVoiceCmd(self, message) -> None:
         self.published["rt/voice/cmd"].append(message)

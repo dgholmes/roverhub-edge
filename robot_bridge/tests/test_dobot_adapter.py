@@ -788,7 +788,7 @@ async def test_change_mode_leaves_robot_type_unchanged():
 
 
 
-        adapter = DobotAdapter(lambda: client)
+        adapter = DobotAdapter(lambda client=client: client)
 
 
 

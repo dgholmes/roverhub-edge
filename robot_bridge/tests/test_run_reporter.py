@@ -4,7 +4,6 @@ import urllib.request
 
 import pytest
 
-import run_reporter
 from run_reporter import RunReporter, post_run_events
 
 
