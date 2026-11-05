@@ -1,0 +1,235 @@
+"""Manual control over /joy: DRIVE velocities as stick frames at 22 Hz.
+
+WHY
+---
+`velocity_driver.py` drives through gRPC velocity sequences, and every RPC
+boundary costs the robot a settle. The handheld remote has no such boundaries:
+it streams sensor_msgs/Joy on /joy at ~22 Hz and the robot's own locomotion
+reads it. So this sibling turns the same DRIVE intent into stick frames and
+hands them to the joy publisher child (`joy_link.py`) at the remote's rate.
+
+Velocities map to sticks through the measured curves in `joy_mapping.py`; DRIVE
+arrives pre-scaled by the browser for the robot's speed setting, so the target
+per axis is `v * speed_ratio / 100` before the curve.
+
+SAFETY
+------
+  * Every frame comes from `joy_frame` -- only axes 0, 1 and 3 ever move, so no
+    stray button or trigger can fire one of the remote's combos (LB+B is E-Stop).
+  * A stop -- operator release, keepalive loss, E-Stop, RELEASE_CONTROL -- sends
+    rest frames for `REST_S`, then goes silent. The robot stops on a centred
+    stick; silence afterwards leaves /joy free for the remote.
+  * A live remote silences the driver at once, with NO rest frames: two
+    publishers on one topic fight, and the human holding the remote wins.
+  * A lost link (publish refused, or stalled past two periods) silences it too.
+    There is nobody reading, so the router must fall back rather than drive on.
+  * /joy only walks. On the first stick from `balance_stand` the robot is
+    switched to `walk` first, and a failed switch fails the drive before any
+    frame is sent.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from typing import Callable, Optional
+
+from dobot_adapter import SdkExecutionError
+from joy_mapping import FORWARD_CURVE, REST_FRAME, STRAFE_CURVE, TURN_CURVE, joy_frame, stick_for
+from velocity_driver import STOPPED, Velocity
+
+logger = logging.getLogger("robot_bridge.joy_driver")
+
+Clock = Callable[[], float]
+Frame = tuple
+
+JOY_HZ = 22.0
+REST_S = 0.5
+WALK_SWITCH_TIMEOUT_S = 5.0
+
+PUBLISH_TIMEOUT_S = 2 / JOY_HZ
+REST_FRAMES = round(REST_S * JOY_HZ)
+
+
+class JoyDriver:
+    """Holds the current /joy frame for one robot and publishes it each period.
+
+    Three states: idle (silent), driving (publishing the target frame) and
+    resting (publishing REST_FRAME for `REST_FRAMES` periods). `active` covers
+    the latter two.
+    """
+
+    def __init__(self, link, adapter, watchdog_timeout_s: float, clock: Clock = time.monotonic):
+        self._link = link
+        self._adapter = adapter
+        self.watchdog_timeout_s = watchdog_timeout_s
+        self._clock = clock
+
+        self._frame: Optional[Frame] = None
+        self._driving = False
+        self._rest_left = 0
+        self._switching = False
+        self._last_refresh_at = 0.0
+        # Bumped by stop() and every silencing, so a set_velocity parked on the
+        # walk switch cannot resume a drive that was stopped underneath it.
+        self._epoch = 0
+        self._lock = asyncio.Lock()
+
+    # -- internals -------------------------------------------------------
+
+    @staticmethod
+    def _frame_for(velocity: Velocity, speed_ratio: Optional[float]) -> Frame:
+        scale = 1.0 if speed_ratio is None else speed_ratio / 100.0
+        vx, vy, vyaw = (component * scale for component in velocity)
+        axes, buttons = joy_frame(
+            stick_for(vyaw, TURN_CURVE),
+            stick_for(vx, FORWARD_CURVE),
+            stick_for(vy, STRAFE_CURVE),
+        )
+        return axes, buttons
+
+    def _begin_rest(self) -> None:
+        self._driving = False
+        self._frame = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+        self._rest_left = REST_FRAMES
+
+    def _silence(self, reason: str) -> None:
+        if self.active:
+            logger.info("joy driver silent: %s", reason)
+        self._driving = False
+        self._frame = None
+        self._rest_left = 0
+        self._epoch += 1
+
+    # -- public ----------------------------------------------------------
+
+    @property
+    def active(self) -> bool:
+        return self._driving or self._rest_left > 0
+
+    def usable(self, gait: str, robot_type: Optional[str]) -> bool:
+        return (
+            self._link.available
+            and self._link.readers >= 1
+            and not self._link.remote_active()
+            and robot_type == "quad"
+            and gait == "walk"
+        )
+
+    async def set_velocity(
+        self,
+        velocity: Velocity,
+        gait: str,
+        *,
+        speed_ratio: Optional[int] = None,
+        sdk_state: Optional[str] = None,
+    ) -> bool:
+        """Set the held frame. Returns True when the frame changed.
+
+        Re-sending the same velocity is the browser's keepalive: it refreshes
+        the watchdog and changes nothing else.
+        """
+        velocity = tuple(float(component) for component in velocity)  # type: ignore[assignment]
+        # stick_for maps NaN to the far end of the curve -- full reverse.
+        if not all(math.isfinite(c) for c in velocity) or (
+            speed_ratio is not None and not math.isfinite(speed_ratio)
+        ):
+            raise SdkExecutionError(f"non-finite DRIVE velocity {velocity} / ratio {speed_ratio}")
+
+        async with self._lock:
+            self._last_refresh_at = self._clock()
+
+            if velocity == STOPPED:
+                if not self._driving:
+                    return False
+                self._begin_rest()
+                return True
+
+            frame = self._frame_for(velocity, speed_ratio)
+            if self._driving:
+                changed = frame != self._frame
+                self._frame = frame
+                return changed
+
+            if sdk_state == "balance_stand":
+                epoch = self._epoch
+                self._switching = True
+                try:
+                    switched = await self._adapter.try_set_state("walk", WALK_SWITCH_TIMEOUT_S)
+                finally:
+                    self._switching = False
+                if not switched:
+                    self._silence("walk switch failed")
+                    raise SdkExecutionError(
+                        "joy drive could not switch balance_stand → walk "
+                        f"within {WALK_SWITCH_TIMEOUT_S}s"
+                    )
+                if epoch != self._epoch:
+                    return False
+
+            self._driving = True
+            self._rest_left = 0
+            self._last_refresh_at = self._clock()
+            self._frame = frame
+            return True
+
+    async def stop(self) -> None:
+        """Begin rest now (E-Stop, RELEASE_CONTROL). A no-op from idle.
+
+        Deliberately not under `_lock`: an E-Stop must not queue behind a
+        walk switch. The epoch bump makes that pending switch give up.
+        """
+        self._epoch += 1
+        if self._driving:
+            self._begin_rest()
+
+    def stale(self) -> bool:
+        """True when the operator has gone quiet while a drive is still held."""
+        if not self._driving:
+            return False
+        return (self._clock() - self._last_refresh_at) > self.watchdog_timeout_s
+
+    async def tick(self) -> None:
+        """One period's work: watchdog, remote check, publish."""
+        if not self.active or self._switching:
+            return
+        if self._link.remote_active():
+            self._silence("handheld remote is publishing on /joy")
+            return
+        if self.stale():
+            logger.warning(
+                "joy watchdog resting: %s",
+                f"no DRIVE refresh for >{self.watchdog_timeout_s}s (operator uplink lost?)",
+            )
+            self._begin_rest()
+
+        axes, buttons = self._frame
+        try:
+            ok = await asyncio.wait_for(
+                self._link.publish(list(axes), list(buttons)), timeout=PUBLISH_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            ok = False
+        if not ok:
+            logger.warning("joy link lost mid-drive: %s", self._link.unavailable_reason())
+            self._silence("joy link lost")
+            return
+
+        if not self._driving:
+            self._rest_left -= 1
+            if self._rest_left <= 0:
+                self._silence("rest complete")
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Call `tick` every 1/JOY_HZ until `stop_event` is set."""
+        while not stop_event.is_set():
+            try:
+                await self.tick()
+            except Exception:
+                # A driver fault must not kill the bridge's task group.
+                logger.exception("joy driver tick failed")
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0 / JOY_HZ)
+            except asyncio.TimeoutError:
+                pass

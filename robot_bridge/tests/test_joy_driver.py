@@ -1,0 +1,358 @@
+"""DRIVE over /joy: velocities become stick frames, published at 22 Hz.
+
+The driver is stepped with `tick()` against a manual clock, so every test is
+deterministic and nothing sleeps. The safety-relevant behaviour pinned here:
+every frame is one `joy_frame` could build, a stop rests for exactly 0.5 s and
+then goes silent, and a live remote or a lost link silences the driver at once
+-- rest frames would fight the remote, and a dead link has nobody reading.
+"""
+import asyncio
+import logging
+import math
+
+import pytest
+
+from dobot_adapter import SdkExecutionError
+from joy_driver import JOY_HZ, REST_S, WALK_SWITCH_TIMEOUT_S, JoyDriver
+from joy_mapping import (
+    FORWARD_CURVE,
+    REST_FRAME,
+    STRAFE_CURVE,
+    TURN_CURVE,
+    is_safe_frame,
+    stick_for,
+)
+from velocity_driver import STOPPED
+
+PERIOD = 1.0 / JOY_HZ
+REST_FRAMES = round(REST_S * JOY_HZ)  # 11
+
+
+class FakeLink:
+    def __init__(self, log=None):
+        self.available = True
+        self.readers = 1
+        self.remote = False
+        self.ok = True
+        self.frames: list = []
+        self._log = log if log is not None else []
+
+    def remote_active(self):
+        return self.remote
+
+    def unavailable_reason(self):
+        return None if self.ok else "fake link down"
+
+    async def publish(self, axes, buttons):
+        if not self.ok:
+            return False
+        self.frames.append((list(axes), list(buttons)))
+        self._log.append(("frame", list(axes), list(buttons)))
+        return True
+
+
+class HangingLink(FakeLink):
+    """A publish that never returns -- a child whose stdin pipe has stalled."""
+
+    async def publish(self, axes, buttons):
+        await asyncio.Event().wait()
+
+
+class FakeAdapter:
+    def __init__(self, log=None, result=True):
+        self.result = result
+        self.calls: list = []
+        self._log = log if log is not None else []
+
+    async def try_set_state(self, target, timeout_s):
+        self.calls.append((target, timeout_s))
+        self._log.append(("set_state", target, timeout_s))
+        return self.result
+
+
+class ManualClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def _driver(link=None, adapter=None, watchdog_timeout_s=2.0):
+    log: list = []
+    link = link or FakeLink(log)
+    adapter = adapter or FakeAdapter(log)
+    clock = ManualClock()
+    driver = JoyDriver(link, adapter, watchdog_timeout_s, clock=clock)
+    return driver, link, adapter, clock, log
+
+
+async def _ticks(driver, clock, n):
+    for _ in range(n):
+        await driver.tick()
+        clock.advance(PERIOD)
+
+
+def _is_rest(frame):
+    return frame == (list(REST_FRAME[0]), list(REST_FRAME[1]))
+
+
+# --- mapping ----------------------------------------------------------------
+
+
+async def test_forward_request_maps_through_the_curve_after_undoing_the_ratio():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.75, 0.0, 0.0), "walk", speed_ratio=80)
+    await _ticks(driver, clock, 1)
+    axes, _ = link.frames[-1]
+    assert axes[1] == pytest.approx(stick_for(0.6, FORWARD_CURVE))
+    assert axes[0] == 0.0 and axes[3] == 0.0
+
+
+async def test_no_ratio_means_the_velocity_is_used_as_is():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.38, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 1)
+    assert link.frames[-1][0][1] == pytest.approx(0.6)
+
+
+async def test_turn_and_strafe_land_on_axes_0_and_3_with_left_positive():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.0, 0.27, 0.78), "walk")
+    await _ticks(driver, clock, 1)
+    axes, _ = link.frames[-1]
+    assert axes[0] == pytest.approx(stick_for(0.78, TURN_CURVE)) and axes[0] > 0
+    assert axes[3] == pytest.approx(stick_for(0.27, STRAFE_CURVE)) and axes[3] > 0
+    assert axes[1] == 0.0
+
+    await driver.set_velocity((0.0, -0.27, -0.78), "walk")
+    await _ticks(driver, clock, 1)
+    axes, _ = link.frames[-1]
+    assert axes[0] < 0 and axes[3] < 0
+
+
+async def test_every_published_frame_is_safe():
+    driver, link, _, clock, _ = _driver()
+    for velocity in [(0.3, 0.0, 0.0), (5.0, -5.0, 9.0), (-0.64, 0.1, -1.04), STOPPED]:
+        await driver.set_velocity(velocity, "walk", speed_ratio=100)
+        await _ticks(driver, clock, 3)
+    await _ticks(driver, clock, REST_FRAMES)
+    assert link.frames
+    assert all(is_safe_frame(axes, buttons) for axes, buttons in link.frames)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+async def test_non_finite_velocity_or_ratio_is_refused_and_publishes_nothing(bad):
+    driver, link, adapter, clock, _ = _driver()
+    with pytest.raises(SdkExecutionError):
+        await driver.set_velocity((bad, 0.0, 0.0), "walk")
+    with pytest.raises(SdkExecutionError):
+        await driver.set_velocity((0.0, 0.0, bad), "walk", sdk_state="balance_stand")
+    with pytest.raises(SdkExecutionError):
+        await driver.set_velocity((0.3, 0.0, 0.0), "walk", speed_ratio=bad)
+    await _ticks(driver, clock, 3)
+    assert link.frames == []
+    assert adapter.calls == []
+    assert not driver.active
+
+
+async def test_set_velocity_reports_whether_the_frame_changed():
+    driver, _, _, _, _ = _driver()
+    assert await driver.set_velocity(STOPPED, "walk") is False  # idle: no-op
+    assert not driver.active
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "walk") is True
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "walk") is False  # keepalive
+    assert await driver.set_velocity(STOPPED, "walk") is True
+    assert await driver.set_velocity(STOPPED, "walk") is False
+
+
+# --- walk switch ------------------------------------------------------------
+
+
+async def test_balance_stand_switches_to_walk_before_the_first_stick():
+    driver, link, adapter, clock, log = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="balance_stand")
+    await _ticks(driver, clock, 2)
+    assert adapter.calls == [("walk", WALK_SWITCH_TIMEOUT_S)]
+    first_stick = next(i for i, e in enumerate(log) if e[0] == "frame" and not _is_rest(e[1:]))
+    assert log.index(("set_state", "walk", 5.0)) < first_stick
+
+    # Already moving on /joy: a new setpoint never re-triggers the switch.
+    await driver.set_velocity((0.5, 0.0, 0.0), "walk", sdk_state="balance_stand")
+    assert len(adapter.calls) == 1
+
+
+async def test_already_in_walk_needs_no_switch():
+    driver, _, adapter, _, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="walk")
+    assert adapter.calls == []
+
+
+async def test_failed_walk_switch_fails_the_drive_and_publishes_nothing():
+    log: list = []
+    driver, link, adapter, clock, _ = _driver(link=FakeLink(log), adapter=FakeAdapter(log, result=False))
+    with pytest.raises(SdkExecutionError, match="could not switch balance_stand → walk"):
+        await driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="balance_stand")
+    await _ticks(driver, clock, 5)
+    assert link.frames == []
+    assert not driver.active
+
+
+async def test_nothing_is_published_while_the_walk_switch_is_awaited():
+    driver, link, adapter, clock, _ = _driver()
+    gate = asyncio.Event()
+
+    async def slow_switch(target, timeout_s):
+        adapter.calls.append((target, timeout_s))
+        await gate.wait()
+        return True
+
+    adapter.try_set_state = slow_switch
+    # Resting after an earlier drive, so the switch is the only thing holding frames back.
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.set_velocity(STOPPED, "walk")
+    published = len(link.frames)
+
+    pending = asyncio.ensure_future(
+        driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="balance_stand")
+    )
+    await asyncio.sleep(0)
+    await _ticks(driver, clock, 3)
+    assert len(link.frames) == published
+    gate.set()
+    await pending
+    await _ticks(driver, clock, 1)
+    assert not _is_rest(link.frames[-1])
+
+
+async def test_stop_during_the_walk_switch_wins():
+    driver, link, adapter, clock, _ = _driver()
+    gate = asyncio.Event()
+
+    async def slow_switch(target, timeout_s):
+        await gate.wait()
+        return True
+
+    adapter.try_set_state = slow_switch
+    pending = asyncio.ensure_future(
+        driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="balance_stand")
+    )
+    await asyncio.sleep(0)
+    await driver.stop()
+    gate.set()
+    assert await pending is False
+    await _ticks(driver, clock, 3)
+    assert link.frames == []
+    assert not driver.active
+
+
+# --- stopping ---------------------------------------------------------------
+
+
+async def test_stop_rests_for_half_a_second_then_goes_silent():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 3)
+    driving_frames = len(link.frames)
+
+    await driver.stop()
+    await _ticks(driver, clock, REST_FRAMES + 10)
+    rest = link.frames[driving_frames:]
+    assert REST_FRAMES == 11
+    assert len(rest) == 11
+    assert all(_is_rest(f) for f in rest)
+    assert not driver.active
+
+
+async def test_stop_from_idle_publishes_nothing():
+    driver, link, _, clock, _ = _driver()
+    await driver.stop()
+    await _ticks(driver, clock, 3)
+    assert link.frames == []
+
+
+async def test_keepalive_loss_rests_then_goes_silent(caplog):
+    driver, link, _, clock, _ = _driver(watchdog_timeout_s=1.0)
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    # A keepalive re-sending the same velocity counts as a refresh.
+    await _ticks(driver, clock, 15)
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 22)
+    assert all(not _is_rest(f) for f in link.frames)
+
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.joy_driver"):
+        await _ticks(driver, clock, 5 + REST_FRAMES + 10)
+    rest = [f for f in link.frames if _is_rest(f)]
+    assert len(rest) == REST_FRAMES
+    assert _is_rest(link.frames[-1])
+    assert not driver.active
+    assert any("joy watchdog resting" in r.getMessage() for r in caplog.records)
+
+
+async def test_remote_switched_on_mid_drive_goes_silent_without_rest():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 3)
+    link.remote = True
+    await _ticks(driver, clock, REST_FRAMES + 5)
+    assert len(link.frames) == 3
+    assert not any(_is_rest(f) for f in link.frames)
+    assert not driver.active
+
+
+async def test_remote_switched_on_mid_rest_goes_silent_at_once():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 2)
+    await driver.stop()
+    await _ticks(driver, clock, 2)
+    link.remote = True
+    await _ticks(driver, clock, REST_FRAMES)
+    assert len(link.frames) == 4
+    assert not driver.active
+
+
+async def test_link_lost_mid_drive_stops_publishing_and_driver_goes_inactive():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 3)
+    link.ok = False
+    await _ticks(driver, clock, 1)
+    assert not driver.active
+    link.ok = True
+    await _ticks(driver, clock, 5)
+    assert len(link.frames) == 3
+
+
+async def test_a_publish_that_never_returns_counts_as_link_loss():
+    driver, link, _, clock, _ = _driver(link=HangingLink())
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.tick()  # bounded at 2 / JOY_HZ, then gives up
+    assert not driver.active
+
+
+# --- usable -----------------------------------------------------------------
+
+
+async def test_usable_needs_link_reader_quad_walk_and_no_remote():
+    driver, link, _, _, _ = _driver()
+    assert driver.usable("walk", "quad")
+
+    assert not driver.usable("flying_trot", "quad")
+    assert not driver.usable("walk", "wheel")
+    assert not driver.usable("walk", None)
+
+    link.available = False
+    assert not driver.usable("walk", "quad")
+    link.available = True
+
+    link.readers = 0
+    assert not driver.usable("walk", "quad")
+    link.readers = 1
+
+    link.remote = True
+    assert not driver.usable("walk", "quad")
+
