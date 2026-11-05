@@ -241,8 +241,10 @@ async def build_drive_channel(
 ) -> tuple[DriveChannel, Optional[JoyLink]]:
     """DRIVE's router, plus the /joy publisher it needs unless DRIVE_CHANNEL=grpc.
 
-    A publisher that fails to start is not fatal: in auto the router reads it
-    as unusable and drives on gRPC, in joy every DRIVE fails naming why.
+    The link is returned unstarted: run() starts it inside the try whose
+    finally closes it, so no exception can leave the child running. A
+    publisher that fails to start is not fatal: in auto the router reads it as
+    unusable and drives on gRPC, in joy every DRIVE fails naming why.
     """
     # Owns the in-flight velocity sequence for gRPC driving. Held here rather
     # than browser-side because only the bridge can cancel a sequence
@@ -252,15 +254,20 @@ async def build_drive_channel(
     if config.drive_channel == "grpc":
         return DriveChannel(grpc, None, "grpc", robot_type), None
     link = JoyLink(spawn_joy_publisher(sys.executable, config.joy_cyclonedds_home))
-    await link.start()
     joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S)
     return DriveChannel(grpc, joy, config.drive_channel, robot_type), link
 
 
 async def close_drive(drive: DriveChannel, link: Optional[JoyLink]) -> None:
-    """Stop both channels and end the /joy publisher. Never raises."""
+    """Stop both channels and end the /joy publisher. Never raises.
+
+    The rest frames go out before the child is killed: a sibling task raising
+    leaves the joy loop running, and killing the child at once would leave the
+    robot on its last stick.
+    """
     try:
         await drive.stop()
+        await drive.wait_until_rested()
     except Exception:
         logger.exception("stopping the drive channels failed")
     if link is not None:
@@ -534,6 +541,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # so run_watchdog has the same shutdown contract as the other loops.
     drive_stop = asyncio.Event()
     try:
+        if joy_link is not None:
+            await joy_link.start()
         await asyncio.gather(
             reader.run_forever(),
             heartbeat.run_forever(),

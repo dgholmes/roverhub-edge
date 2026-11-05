@@ -58,6 +58,10 @@ class DriveChannel:
         self._robot_type = robot_type
         self._channel: Optional[str] = None
         self._lock = asyncio.Lock()
+        # Bumped by every stop(). A setpoint that saw an older value -- queued
+        # on `_lock`, or parked in a start's awaits -- was issued before the
+        # stop, and must not start a drive after it.
+        self._stop_gen = 0
 
     def _driver(self, channel: str):
         return self._joy if channel == "joy" else self._grpc
@@ -90,7 +94,10 @@ class DriveChannel:
         speed_ratio: Optional[int] = None,
         sdk_state: Optional[str] = None,
     ) -> bool:
+        gen = self._stop_gen  # before the lock: a stop while queued counts
         async with self._lock:
+            if gen != self._stop_gen:
+                return False
             channel = self.channel
             if channel is None:
                 if tuple(float(c) for c in velocity) == STOPPED:
@@ -99,17 +106,33 @@ class DriveChannel:
                 other = self._driver("grpc" if channel == "joy" else "joy")
                 if other is not None:
                     await other.stop()
+                if gen != self._stop_gen:
+                    return False
                 self._channel = channel
+            # No await between the check above and the driver taking its own
+            # lock, so a later stop() lands after the drive starts and stops it.
+            # (A start's own walk switch is covered by JoyDriver's epoch.)
             return await self._driver(channel).set_velocity(
                 velocity, gait, speed_ratio=speed_ratio, sdk_state=sdk_state
             )
 
     async def stop(self) -> None:
         """Stop both channels -- E-Stop, RELEASE_CONTROL, shutdown. Not under
-        `_lock`: a stop must not queue behind a drive start's walk switch."""
-        await self._grpc.stop()
+        `_lock`: a stop must not queue behind a drive start's walk switch.
+
+        /joy first: its stop never yields, while gRPC's waits for any RPC in
+        flight."""
+        self._stop_gen += 1
         if self._joy is not None:
             await self._joy.stop()
+        await self._grpc.stop()
+
+    async def wait_until_rested(self, timeout_s: float = SHUTDOWN_REST_S) -> None:
+        """Wait, bounded, for /joy's rest frames to go out after a stop. Needs
+        the joy loop still running to send them."""
+        deadline = time.monotonic() + timeout_s
+        while self._joy is not None and self._joy.active and time.monotonic() < deadline:
+            await asyncio.sleep(1 / JOY_HZ)
 
     async def run_watchdog(self, stop_event: asyncio.Event) -> None:
         """Run both drivers' loops until `stop_event`, stopping both first.
@@ -126,9 +149,7 @@ class DriveChannel:
         finally:
             try:
                 await self.stop()
-                deadline = time.monotonic() + SHUTDOWN_REST_S
-                while self._joy is not None and self._joy.active and time.monotonic() < deadline:
-                    await asyncio.sleep(1 / JOY_HZ)
+                await self.wait_until_rested()
             finally:
                 loops_stop.set()
                 await asyncio.gather(*loops, return_exceptions=True)

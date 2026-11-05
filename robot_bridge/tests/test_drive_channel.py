@@ -319,3 +319,106 @@ def test_rejects_an_unknown_mode_and_a_missing_joy_driver():
         DriveChannel(FakeGrpc(), None, "jyo", lambda: "quad")
     with pytest.raises(ValueError, match="joy"):
         DriveChannel(FakeGrpc(), None, "auto", lambda: "quad")
+
+
+# --- a stop always wins over a start in progress -----------------------------
+
+
+class SlowStopGrpc(FakeGrpc):
+    """The next stop() parks on `gate`: a brake RPC being cancelled."""
+
+    def __init__(self, log=None):
+        super().__init__(log)
+        self.gate = asyncio.Event()
+        self.park_next = False
+        self.parked = asyncio.Event()
+
+    async def stop(self):
+        if self.park_next:
+            self.park_next = False
+            self.parked.set()
+            await self.gate.wait()
+        await super().stop()
+
+
+class GatedAdapter(FakeAdapter):
+    """try_set_state parks on `gate`: a slow balance_stand -> walk switch."""
+
+    def __init__(self, log=None):
+        super().__init__(log)
+        self.gate = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def try_set_state(self, target, timeout_s):
+        self.entered.set()
+        await self.gate.wait()
+        return await super().try_set_state(target, timeout_s)
+
+
+def _drive_frames(link):
+    return [f for f in link.frames if f[0][0] or f[0][1] or f[0][3]]
+
+
+async def test_a_stop_during_the_other_channels_stop_starts_no_drive():
+    link = FakeLink()
+    clock = ManualClock()
+    joy = JoyDriver(link, FakeAdapter(), 2.0, clock=clock)
+    grpc = SlowStopGrpc()
+    channel = DriveChannel(grpc, joy, "auto", lambda: "quad")
+
+    grpc.park_next = True
+    start = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk"))
+    await asyncio.wait_for(grpc.parked.wait(), 1.0)  # start is stopping gRPC
+    await channel.stop()  # E-Stop / RELEASE_CONTROL lands here
+    grpc.gate.set()
+
+    assert await start is False
+    await _ticks(joy, clock, 5)
+    assert not joy.active
+    assert link.frames == []
+    assert channel.channel is None
+
+
+async def test_a_stop_while_a_start_waits_behind_a_walk_switch_starts_no_drive():
+    """A holds the router through a slow walk switch, B (the keepalive) queues
+    behind it; the stop must end both, not let B start afresh."""
+    link = FakeLink()
+    clock = ManualClock()
+    adapter = GatedAdapter()
+    joy = JoyDriver(link, adapter, 2.0, clock=clock)
+    grpc = FakeGrpc()
+    channel = DriveChannel(grpc, joy, "auto", lambda: "quad")
+
+    first = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk", sdk_state="balance_stand"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    keepalive = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk", sdk_state="walk"))
+    await asyncio.sleep(0)
+    await channel.stop()
+    adapter.gate.set()
+
+    assert await first is False
+    assert await keepalive is False
+    await _ticks(joy, clock, 5)
+    assert not joy.active
+    assert _drive_frames(link) == []
+    assert grpc.setpoints == []
+
+
+async def test_a_setpoint_after_the_stop_starts_a_new_drive():
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk")
+    await channel.stop()
+    await _ticks(joy, clock, REST_FRAMES)
+    assert await channel.set_velocity(FORWARD, "walk") is True
+    assert channel.channel == "joy"
+
+
+async def test_wait_until_rested_is_bounded():
+    class StuckJoy:
+        active = True
+
+        def unusable_reason(self, gait, robot_type):
+            return None
+
+    channel = DriveChannel(FakeGrpc(), StuckJoy(), "auto", lambda: "quad")
+    await asyncio.wait_for(channel.wait_until_rested(timeout_s=0.05), 1.0)

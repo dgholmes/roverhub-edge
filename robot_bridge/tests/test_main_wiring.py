@@ -434,7 +434,7 @@ async def test_grpc_channel_spawns_no_joy_publisher(make_config, monkeypatch):
     assert drive.mode == "grpc"
 
 
-async def test_auto_channel_starts_the_joy_publisher_with_this_python(make_config, monkeypatch):
+async def test_auto_channel_builds_the_joy_publisher_with_this_python(make_config, monkeypatch):
     import sys
     spawned = []
     monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
@@ -444,7 +444,9 @@ async def test_auto_channel_starts_the_joy_publisher_with_this_python(make_confi
 
     assert spawned == [(sys.executable, "/opt/dds")]
     assert drive.mode == "auto"
-    # start() ran: the spawn was attempted, and its failure is what auto falls back on.
+    # Unstarted: run() starts it inside the try that closes it.
+    assert link.unavailable_reason() == "joy publisher not started"
+    await link.start()
     assert link.unavailable_reason().startswith("joy publisher failed to start")
     await link.close()
 
@@ -455,3 +457,40 @@ def test_main_hands_the_drive_channel_to_the_sender_and_closes_the_link():
     assert "velocity_driver=drive" in source
     assert "drive.run_watchdog(drive_stop)" in source
     assert "await close_drive(drive, joy_link)" in source
+    # The child is spawned only inside the try whose finally closes it.
+    gather_at = source.index("await asyncio.gather(")
+    assert source.rfind("try:", 0, gather_at) < source.index("await joy_link.start()") < gather_at
+
+
+async def test_close_drive_lets_the_rest_frames_out_before_killing_the_child():
+    order = []
+
+    class Drive:
+        async def stop(self):
+            order.append("stop")
+
+        async def wait_until_rested(self):
+            await asyncio.sleep(0)
+            order.append("rested")
+
+    class Link:
+        async def close(self):
+            order.append("close")
+
+    await main.close_drive(Drive(), Link())
+    assert order == ["stop", "rested", "close"]
+
+
+async def test_close_drive_closes_the_link_even_if_stopping_fails():
+    closed = []
+
+    class Drive:
+        async def stop(self):
+            raise RuntimeError("boom")
+
+    class Link:
+        async def close(self):
+            closed.append(True)
+
+    await main.close_drive(Drive(), Link())
+    assert closed == [True]
