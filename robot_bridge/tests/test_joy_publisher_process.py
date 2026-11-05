@@ -5,9 +5,12 @@ pinned is the line protocol -- above all that an unsafe frame is refused and
 that importing the module never pulls cyclonedds into the bridge.
 """
 import json
+import threading
 
-from joy_mapping import joy_frame
-from joy_publisher_process import parse_frame_line, watch_loop
+from joy_mapping import REST_FRAME, joy_frame
+from joy_publisher_process import LatestFrame, feed_loop, parse_frame_line, publish_loop, watch_loop
+
+WAIT_S = 5.0  # generous upper bound on thread hand-offs; never reached when passing
 
 
 def test_a_valid_frame_line_parses():
@@ -64,3 +67,69 @@ def test_the_watcher_reports_readers_and_foreign_samples():
 
     watch_loop(take, lambda: 1, out.append, lambda _e: None, sleep=lambda _s: None, clock=lambda: 10.0)
     assert out == [{"readers": 1}, {"foreign": True}]
+
+
+def _line(frame):
+    axes, buttons = frame
+    return json.dumps({"axes": axes, "buttons": buttons}) + "\n"
+
+
+def test_a_slow_publish_skips_to_the_newest_frame():
+    """Latest wins: frames that arrive during a slow write are never queued.
+
+    A Reliable write can block up to 100 ms; a FIFO would then deliver seconds
+    of stale drive sticks before the bridge's rest frames.
+    """
+    slot = LatestFrame()
+    published = []
+    first_started, release, two_done = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_publish(frame):
+        published.append(frame)
+        if len(published) == 1:
+            first_started.set()
+            assert release.wait(WAIT_S)
+        if len(published) == 2:
+            two_done.set()
+
+    worker = threading.Thread(target=publish_loop, args=(slot, slow_publish))
+    worker.start()
+    first = joy_frame(0.0, 0.3, 0.0)
+    slot.put(first)
+    assert first_started.wait(WAIT_S)
+
+    for i in range(50):
+        slot.put(joy_frame(0.0, 0.3 + i / 100, 0.0))
+    rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+    slot.put(rest)
+    release.set()
+    assert two_done.wait(WAIT_S)
+    slot.close()
+    worker.join(WAIT_S)
+
+    assert not worker.is_alive()
+    assert published == [first, rest]
+
+
+def test_close_drops_a_pending_frame_and_ends_the_loop():
+    slot = LatestFrame()
+    slot.put(joy_frame(0.0, 0.5, 0.0))
+    slot.close()
+    published = []
+    publish_loop(slot, published.append)
+    assert published == []
+
+
+def test_feed_loop_parses_rejects_and_closes_on_eof():
+    slot = LatestFrame()
+    emitted = []
+    good = joy_frame(0.3, 0.0, 0.0)
+    bad_axes, bad_buttons = joy_frame(0.0, 0.0, 0.0)
+    bad_buttons[1] = 1
+    lines = ["\n", "garbage\n", _line(good), _line((bad_axes, bad_buttons))]
+    feed_loop(iter(lines), slot, emitted.append)
+
+    assert emitted == [{"rejected": "not json"}, {"rejected": "unsafe frame"}]
+    published = []
+    publish_loop(slot, published.append)  # returns at once: EOF closed the slot
+    assert published == []

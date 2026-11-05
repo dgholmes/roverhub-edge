@@ -22,6 +22,7 @@ rather than doing nothing. The turn stick never goes above 0.8 (higher is
 unmeasured). STRAFE_CURVE deliberately omits the measured 0.6 -> 0.06 point:
 the strafe floor is 0.7, so the curve starts there.
 """
+JOY_HZ = 22.0  # the handheld remote's publish rate, and ours
 JOY_AXES = 8
 JOY_BUTTONS = 11
 TURN_AXIS = 0

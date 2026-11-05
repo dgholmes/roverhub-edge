@@ -6,8 +6,12 @@ dds_middleware_python, and this process needs its own CYCLONEDDS_HOME and
 LD_LIBRARY_PATH (see JOY_CYCLONEDDS_HOME).
 
 stdin  one JSON object per line, {"axes": [8 floats], "buttons": [11 ints]}.
-       Each valid line is published once -- the bridge owns the timing. End of
-       input ends the process.
+       Latest wins: a reader thread keeps only the newest valid frame, and the
+       writer publishes whatever is newest when it is free. Frames that arrive
+       during a slow write are skipped, never queued -- a FIFO behind a Reliable
+       write (up to 100 ms each) would deliver seconds of stale sticks before
+       the bridge's rest frames. The bridge owns the timing. End of input ends
+       the process, and nothing pending is published after it.
 stdout JSON lines: {"ready": true} once the writer and reader exist,
        {"readers": n} whenever the matched-reader count changes,
        {"foreign": true} (at most every 0.25 s) while samples from another
@@ -16,8 +20,9 @@ stdout JSON lines: {"ready": true} once the writer and reader exist,
 `--probe` waits up to 3 s for a matched reader, prints {"readers": n}, exits 0
 if n >= 1 else 2, and publishes nothing.
 
-Only the pure `parse_frame_line` is unit-tested; the DDS half needs cyclonedds
-and the robot, and has been exercised only by the 2026-11-04 spike.
+`parse_frame_line`, the latest-wins slot and its two loops, and the watcher are
+unit-tested; the DDS half needs cyclonedds and the robot, and has been exercised
+only by the 2026-11-04 spike.
 """
 import json
 import os
@@ -57,6 +62,60 @@ def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
     if not is_safe_frame(axes, buttons):
         return "unsafe frame"
     return axes, buttons
+
+
+class LatestFrame:
+    """A one-frame slot: `put` overwrites, `take` blocks for the newest."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._frame = None
+        self._closed = False
+
+    def put(self, frame) -> None:
+        with self._cond:
+            self._frame = frame
+            self._cond.notify()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify()
+
+    def take(self):
+        """The newest unpublished frame, or None once closed (pending dropped)."""
+        with self._cond:
+            while self._frame is None and not self._closed:
+                self._cond.wait()
+            if self._closed:
+                return None
+            frame, self._frame = self._frame, None
+            return frame
+
+
+def feed_loop(lines, slot: LatestFrame, emit) -> None:
+    """Parse stdin lines into the slot; refused lines are reported, not kept."""
+    try:
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            parsed = parse_frame_line(line)
+            if isinstance(parsed, str):
+                emit({"rejected": parsed})
+            else:
+                slot.put(parsed)
+    finally:
+        slot.close()
+
+
+def publish_loop(slot: LatestFrame, publish) -> None:
+    """Publish the newest frame each time the writer is free, until closed."""
+    while True:
+        frame = slot.take()
+        if frame is None:
+            return
+        publish(frame)
 
 
 def _emit(obj: dict) -> None:
@@ -166,16 +225,8 @@ def main() -> int:
     threading.Thread(target=watch, daemon=True).start()
     _emit({"ready": True})
 
-    # stdin is read on this thread and each valid line is published at once.
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        parsed = parse_frame_line(line)
-        if isinstance(parsed, str):
-            _emit({"rejected": parsed})
-            continue
-        axes, buttons = parsed
+    def publish(frame) -> None:
+        axes, buttons = frame
         now = time.time()
         writer.write(
             Joy_(
@@ -187,6 +238,12 @@ def main() -> int:
                 buttons=buttons,
             )
         )
+
+    # stdin is read on its own thread so a slow write never backs up the pipe;
+    # this thread only ever publishes the newest frame.
+    slot = LatestFrame()
+    threading.Thread(target=feed_loop, args=(sys.stdin, slot, _emit), daemon=True).start()
+    publish_loop(slot, publish)
     return 0
 
 

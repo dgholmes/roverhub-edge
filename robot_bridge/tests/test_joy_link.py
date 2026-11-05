@@ -245,6 +245,7 @@ async def test_a_backlog_above_the_limit_fails_the_link_without_writing():
     assert proc.stdin.written == []
     assert not link.available
     assert "not keeping up" in link.unavailable_reason()
+    assert proc.killed  # nothing still in the pipe may reach the robot
 
     # Sticky: the buffer clearing does not bring the pipe back.
     proc.stdin.transport.buffered = 0
@@ -265,3 +266,4 @@ async def test_a_drain_that_times_out_fails_the_link():
     assert await link.publish(AXES, BUTTONS) is False
     assert not link.available
     assert "not keeping up" in link.unavailable_reason()
+    assert proc.killed

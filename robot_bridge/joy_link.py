@@ -11,6 +11,8 @@ import os
 import time
 from typing import Any, Awaitable, Callable, Optional
 
+from joy_mapping import JOY_HZ
+
 logger = logging.getLogger("robot_bridge.joy_link")
 
 ProcessLike = Any  # .stdin.write/drain/transport, .stdout.readline, .returncode, .kill()
@@ -21,8 +23,8 @@ ProcessLike = Any  # .stdin.write/drain/transport, .stdout.readline, .returncode
 # tens of seconds of stale sticks. Two frames of backlog means the child has
 # missed a period; that is "not keeping up", and the link is done.
 MAX_BACKLOG_BYTES = 400
-# Two periods at 22 Hz: the same bound JoyDriver puts on a whole publish.
-DRAIN_TIMEOUT_S = 2 / 22
+# Two periods: the same bound JoyDriver puts on a whole publish.
+DRAIN_TIMEOUT_S = 2 / JOY_HZ
 
 
 class JoyLink:
@@ -97,9 +99,15 @@ class JoyLink:
         return True
 
     def _fail(self, reason: str) -> bool:
-        """Sticky: once the pipe is suspect, nothing more goes down it."""
+        """Sticky, and kills the child: whatever is still in the pipe must never
+        reach the robot after we have given up on it (no rest would follow)."""
         self._failure = reason
         logger.warning(reason)
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                self._proc.kill()
+            except ProcessLookupError:
+                pass
         return False
 
     async def close(self) -> None:

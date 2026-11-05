@@ -36,7 +36,15 @@ import time
 from typing import Callable, Optional
 
 from dobot_adapter import SdkExecutionError
-from joy_mapping import FORWARD_CURVE, REST_FRAME, STRAFE_CURVE, TURN_CURVE, joy_frame, stick_for
+from joy_mapping import (
+    FORWARD_CURVE,
+    JOY_HZ,
+    REST_FRAME,
+    STRAFE_CURVE,
+    TURN_CURVE,
+    joy_frame,
+    stick_for,
+)
 from velocity_driver import STOPPED, Velocity
 
 logger = logging.getLogger("robot_bridge.joy_driver")
@@ -44,7 +52,6 @@ logger = logging.getLogger("robot_bridge.joy_driver")
 Clock = Callable[[], float]
 Frame = tuple
 
-JOY_HZ = 22.0
 REST_S = 0.5
 WALK_SWITCH_TIMEOUT_S = 5.0
 
