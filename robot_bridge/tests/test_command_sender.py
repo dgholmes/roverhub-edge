@@ -1864,3 +1864,99 @@ async def test_release_with_battery_gating_off_still_stands(make_config):
 async def test_wheel_release_below_the_floor_lies_down(make_config):
     adapter = await _release(make_config, "wheel_loco", 3.0, robot_type="wheel")
     assert adapter.set_state_calls == ["ready"]
+
+
+# --- final review I1/I2: no drive outlives a stop or a state change ----------
+
+
+class _GatedRatioAdapter(_StubAdapter):
+    """set_speed_ratio parks on `gate`: a slow robot taking ~3 s to answer."""
+
+    def __init__(self, sdk_state="walk"):
+        super().__init__(sdk_state=sdk_state)
+        self.gate = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def set_speed_ratio(self, ratio):
+        self.entered.set()
+        await self.gate.wait()
+        await super().set_speed_ratio(ratio)
+
+
+@pytest.mark.asyncio
+async def test_a_drive_approved_before_a_stop_does_not_start_after_it(make_config):
+    """DRIVE awaits set_speed_ratio between approval and the driver. An E-Stop
+    or RELEASE_CONTROL landing there must not be followed by the drive."""
+    acks = []
+    adapter = _GatedRatioAdapter()
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config(safety_max_speed_ratio=70)), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    pending = asyncio.ensure_future(
+        sender.handle_command(_command("DRIVE", {"vx": 0.4, "speed_ratio": 90}))
+    )
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    await sender.stop_all_motion("E-Stop")
+    adapter.gate.set()
+    await pending
+
+    assert driver.setpoints == []
+    assert acks[-1].current_stage == "execution_failed"
+    assert "stop request" in acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_a_drive_with_no_stop_in_the_gap_still_starts(make_config):
+    adapter = _GatedRatioAdapter()
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config(safety_max_speed_ratio=70)), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+    adapter.gate.set()
+    await sender.handle_command(_command("DRIVE", {"vx": 0.4, "speed_ratio": 90}))
+    assert driver.setpoints == [((0.4, 0.0, 0.0), "walk")]
+
+
+class _LoggingVelocityDriver(_StubVelocityDriver):
+    def __init__(self, call_log):
+        super().__init__()
+        self._call_log = call_log
+
+    async def stop(self):
+        self._call_log.append(("drive stop",))
+        await super().stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_type, params, first_robot_call", [
+    ("SET_STATE", {"state": "balance_stand"}, ("set_state", "balance_stand")),
+    ("SET_STATE", {"state": "wave"}, ("set_state", "wave")),
+    ("SET_GAIT", {"gait": "flying_trot"}, ("set_state", "flying_trot")),
+    ("CHANGE_MODE", {}, None),
+])
+async def test_state_gait_and_mode_changes_stop_a_held_drive_first(
+    make_config, command_type, params, first_robot_call,
+):
+    """The drive channel is picked once per drive, so a /joy stick would keep
+    being held through a gesture, Sit, Safe stop, a gait or leg change."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _LoggingVelocityDriver(adapter.call_log)
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command(command_type, params))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert driver.stop_calls == 1
+    assert adapter.call_log[0] == ("drive stop",)
+    if first_robot_call is not None:
+        assert adapter.call_log[1] == first_robot_call
+    else:
+        assert adapter.change_mode_called

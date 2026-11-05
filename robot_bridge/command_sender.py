@@ -494,6 +494,11 @@ class CommandSender:
                 raise SdkExecutionError("STOP_MISSION carries no run_id")
             await self._require_mission_executor().stop(str(run_id))
         elif command.type == "SET_STATE":
+            # A held drive is cut first, here and for SET_GAIT / CHANGE_MODE:
+            # its channel was picked once, when it started, so a /joy stick
+            # would otherwise be held straight through a gesture, Sit, Safe
+            # stop, a gait or a leg change (final review I2).
+            await self._stop_drive()
             await self._adapter.set_state(params["state"])
         elif command.type == "SET_GAIT":
             # Gait names double as SDK target-state names (walk/flying_trot on
@@ -501,8 +506,10 @@ class CommandSender:
             # transition. safety_manager has already validated the gait against
             # the connected type and resolved a default if the client omitted
             # one, so this can never reach the SDK with an impossible gait.
+            await self._stop_drive()
             await self._adapter.set_state(resolved_gait)
         elif command.type == "CHANGE_MODE":
+            await self._stop_drive()
             await self._adapter.change_mode()
         elif command.type == "SET_SPEED_RATIO":
             await self._adapter.set_speed_ratio(clamped_speed_ratio if clamped_speed_ratio is not None else params["ratio"])
@@ -531,9 +538,20 @@ class CommandSender:
                 float(params.get("vy", 0.0)),
                 float(params.get("vyaw", 0.0)),
             )
+            # DRIVE is not a CANCELLABLE_MOTION_TYPE, so the check at the top
+            # does not cover it -- and set_speed_ratio above can take seconds
+            # on a slow robot. An E-Stop or RELEASE_CONTROL landing in that gap
+            # has already stopped the drive channel, so a drive started now
+            # would outlive it. No await between this and the driver capturing
+            # its own stop generation (final review I1).
+            if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+                raise SdkExecutionError(
+                    "DRIVE was cancelled by a stop request before it reached the robot"
+                )
             # The ratio and state matter only on /joy (drive_channel.py): the
-            # ratio undoes the browser's pre-scaling, and balance_stand must
-            # become walk before the first stick.
+            # ratio undoes the browser's pre-scaling, and the state decides
+            # whether /joy may drive at all (walk, or balance_stand switched
+            # to walk before the first stick).
             await self._velocity_driver.set_velocity(
                 velocity, resolved_gait, speed_ratio=clamped_speed_ratio, sdk_state=sdk_state,
             )
