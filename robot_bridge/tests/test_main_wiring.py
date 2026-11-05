@@ -412,8 +412,8 @@ async def test_a_run_starting_pausing_and_ending_republishes_the_recomputed_abst
 
 
 def _recording_spawner(spawned):
-    def spawn_joy_publisher(python, cyclonedds_home):
-        spawned.append((python, cyclonedds_home))
+    def spawn_joy_publisher(python, cyclonedds_home, domain_id):
+        spawned.append((python, cyclonedds_home, domain_id))
 
         async def spawn():
             raise RuntimeError("no child in tests")
@@ -440,9 +440,9 @@ async def test_auto_channel_builds_the_joy_publisher_with_this_python(make_confi
     monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
 
     drive, link = await main.build_drive_channel(
-        make_config(drive_channel="auto", joy_cyclonedds_home="/opt/dds"), object(), lambda: "quad")
+        make_config(drive_channel="auto", joy_cyclonedds_home="/opt/dds", dds_domain_id=4), object(), lambda: "quad")
 
-    assert spawned == [(sys.executable, "/opt/dds")]
+    assert spawned == [(sys.executable, "/opt/dds", 4)]
     assert drive.mode == "auto"
     # Unstarted: run() starts it inside the try that closes it.
     assert link.unavailable_reason() == "joy publisher not started"

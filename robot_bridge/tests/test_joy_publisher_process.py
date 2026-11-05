@@ -6,6 +6,7 @@ that importing the module never pulls cyclonedds into the bridge.
 """
 import json
 import threading
+import time
 
 from joy_mapping import REST_FRAME, joy_frame
 from joy_publisher_process import LatestFrame, feed_loop, parse_frame_line, publish_loop, watch_loop
@@ -133,3 +134,72 @@ def test_feed_loop_parses_rejects_and_closes_on_eof():
     published = []
     publish_loop(slot, published.append)  # returns at once: EOF closed the slot
     assert published == []
+
+
+# --- final review minors 1 and 5 ---------------------------------------------
+
+
+class _RecordingStream:
+    def __init__(self, lock):
+        self.lock = lock
+        self.writes: list = []
+        self.flushes = 0
+
+    def write(self, text):
+        self.writes.append((text, self.lock.locked()))
+        return len(text)
+
+    def flush(self):
+        self.flushes += 1
+
+
+def test_emit_writes_each_line_once_under_one_lock(monkeypatch):
+    """print() writes the text and the newline separately; with the watcher,
+    the feeder and main all emitting, lines interleaved and were dropped."""
+    import sys
+
+    import joy_publisher_process as jpp
+
+    stream = _RecordingStream(jpp.EMIT_LOCK)
+    monkeypatch.setattr(sys, "stdout", stream)
+    jpp._emit({"readers": 1})
+    jpp._emit({"foreign": True})
+
+    assert stream.writes == [('{"readers": 1}\n', True), ('{"foreign": true}\n', True)]
+    assert stream.flushes == 2
+
+
+def test_concurrent_emits_never_interleave(monkeypatch):
+    import io
+    import sys
+
+    import joy_publisher_process as jpp
+
+    class SlowStream(io.StringIO):
+        def write(self, text):  # yield mid-write, as a pipe can
+            for ch in text:
+                super().write(ch)
+                time.sleep(0)
+            return len(text)
+
+    stream = SlowStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    threads = [
+        threading.Thread(target=lambda i=i: [jpp._emit({"n": i, "k": k}) for k in range(20)])
+        for i in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT_S)
+    lines = stream.getvalue().splitlines()
+    assert len(lines) == 80
+    assert all(isinstance(json.loads(line), dict) for line in lines)
+
+
+def test_the_child_takes_its_dds_domain_from_the_command_line():
+    from joy_publisher_process import parse_args
+
+    assert parse_args([]) == (False, 0)
+    assert parse_args(["--domain", "7"]) == (False, 7)
+    assert parse_args(["--probe", "--domain", "3"]) == (True, 3)

@@ -17,6 +17,11 @@ stdout JSON lines: {"ready": true} once the writer and reader exist,
        {"foreign": true} (at most every 0.25 s) while samples from another
        writer arrive, {"rejected": "<reason>"} for a line it refused.
 
+Every stdout line is written whole, by `_emit`, under one lock: the watcher, the
+stdin feeder and the main thread all emit, and print() writes the text and the
+newline separately, so lines could interleave and the bridge would drop them.
+
+`--domain N` joins DDS domain N (the bridge's DDS_DOMAIN_ID; default 0).
 `--probe` waits up to 3 s for a matched reader, prints {"readers": n}, exits 0
 if n >= 1 else 2, and publishes nothing.
 
@@ -118,8 +123,26 @@ def publish_loop(slot: LatestFrame, publish) -> None:
         publish(frame)
 
 
+EMIT_LOCK = threading.Lock()
+
+
 def _emit(obj: dict) -> None:
-    print(json.dumps(obj), flush=True)
+    """One JSON line, written in a single write under EMIT_LOCK."""
+    line = json.dumps(obj) + "\n"
+    with EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def parse_args(argv: "list[str]") -> "tuple[bool, int]":
+    """(probe, domain_id) from the command line."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="joy_publisher_process")
+    parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--domain", type=int, default=0)
+    args = parser.parse_args(argv)
+    return args.probe, args.domain
 
 
 def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic) -> None:
@@ -178,9 +201,9 @@ def main() -> int:
         axes: sequence[float32] = field(default_factory=list)
         buttons: sequence[int32] = field(default_factory=list)
 
-    probe = "--probe" in sys.argv[1:]
+    probe, domain_id = parse_args(sys.argv[1:])
 
-    dp = DomainParticipant(0)
+    dp = DomainParticipant(domain_id)
     topic = Topic(dp, TOPIC, Joy_)
     qos = Qos(
         Policy.Reliability.Reliable(max_blocking_time=100_000_000),
@@ -222,8 +245,9 @@ def main() -> int:
     def watch() -> None:
         watch_loop(lambda: reader.take(N=16), lambda: matched["n"], _emit, die)
 
-    threading.Thread(target=watch, daemon=True).start()
+    # "ready" first: the watcher emits from its own thread as soon as it runs.
     _emit({"ready": True})
+    threading.Thread(target=watch, daemon=True).start()
 
     def publish(frame) -> None:
         axes, buttons = frame

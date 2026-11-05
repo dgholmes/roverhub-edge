@@ -253,7 +253,8 @@ async def build_drive_channel(
     grpc = VelocityDriver(adapter, watchdog_timeout_s=DRIVE_WATCHDOG_TIMEOUT_S)
     if config.drive_channel == "grpc":
         return DriveChannel(grpc, None, "grpc", robot_type), None
-    link = JoyLink(spawn_joy_publisher(sys.executable, config.joy_cyclonedds_home))
+    link = JoyLink(spawn_joy_publisher(
+        sys.executable, config.joy_cyclonedds_home, config.dds_domain_id))
     joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S)
     return DriveChannel(grpc, joy, config.drive_channel, robot_type), link
 

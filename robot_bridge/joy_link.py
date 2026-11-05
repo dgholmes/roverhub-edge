@@ -23,8 +23,11 @@ ProcessLike = Any  # .stdin.write/drain/transport, .stdout.readline, .returncode
 # tens of seconds of stale sticks. Two frames of backlog means the child has
 # missed a period; that is "not keeping up", and the link is done.
 MAX_BACKLOG_BYTES = 400
-# Two periods: the same bound JoyDriver puts on a whole publish.
-DRAIN_TIMEOUT_S = 2 / JOY_HZ
+# Strictly inside JoyDriver's bound on a whole publish (2 periods), so a stalled
+# drain is caught here -- failing the link and killing the child -- rather than
+# by the outer timeout. (Equal bounds let the outer always fire first; JoyDriver
+# now also calls fail() when it does.)
+DRAIN_TIMEOUT_S = 1.5 / JOY_HZ
 
 
 class JoyLink:
@@ -98,6 +101,11 @@ class JoyLink:
             return self._fail(f"joy publisher write failed: {exc!r}")
         return True
 
+    def fail(self, reason: str) -> bool:
+        """Give up on the child from outside -- JoyDriver, when a whole publish
+        outran its bound. Same as an internal failure: sticky, and kills it."""
+        return self._fail(reason)
+
     def _fail(self, reason: str) -> bool:
         """Sticky, and kills the child: whatever is still in the pipe must never
         reach the robot after we have given up on it (no rest would follow)."""
@@ -157,8 +165,11 @@ class JoyLink:
             logger.warning("joy publisher rejected a frame: %s", msg["rejected"])
 
 
-def spawn_joy_publisher(python: str, cyclonedds_home: str) -> Callable[[], Awaitable[ProcessLike]]:
-    """The real spawner: the child gets its own CycloneDDS, everything else inherited."""
+def spawn_joy_publisher(
+    python: str, cyclonedds_home: str, domain_id: int = 0,
+) -> Callable[[], Awaitable[ProcessLike]]:
+    """The real spawner: the child gets its own CycloneDDS, everything else
+    inherited, and joins the bridge's DDS domain (DDS_DOMAIN_ID)."""
     bridge_dir = os.path.dirname(os.path.abspath(__file__))
 
     async def spawn() -> ProcessLike:
@@ -170,6 +181,8 @@ def spawn_joy_publisher(python: str, cyclonedds_home: str) -> Callable[[], Await
         return await asyncio.create_subprocess_exec(
             python,
             os.path.join(bridge_dir, "joy_publisher_process.py"),
+            "--domain",
+            str(int(domain_id)),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             env=env,

@@ -267,3 +267,34 @@ async def test_a_drain_that_times_out_fails_the_link():
     assert not link.available
     assert "not keeping up" in link.unavailable_reason()
     assert proc.killed
+
+
+# --- final review minor 5: the child joins the bridge's DDS domain ------------
+
+
+async def test_spawn_passes_the_bridges_dds_domain_to_the_child(monkeypatch):
+    import joy_link
+
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(joy_link.asyncio, "create_subprocess_exec", fake_exec)
+    spawn = joy_link.spawn_joy_publisher("/usr/bin/python3", "/opt/dds", 5)
+    await spawn()
+
+    (args, kwargs), = calls
+    assert args[0] == "/usr/bin/python3"
+    assert args[1].endswith("joy_publisher_process.py")
+    assert list(args[2:]) == ["--domain", "5"]
+    assert kwargs["env"]["CYCLONEDDS_HOME"] == "/opt/dds"
+
+
+async def test_fail_is_public_sticky_and_kills_the_child():
+    link, proc = await ready_link()
+    assert link.fail("joy publish stalled") is False
+    assert proc.killed
+    assert link.unavailable_reason() == "joy publish stalled"
+    assert await link.publish(AXES, BUTTONS) is False

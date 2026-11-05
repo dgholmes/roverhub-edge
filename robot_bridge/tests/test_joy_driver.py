@@ -36,7 +36,14 @@ class FakeLink:
         self.remote = False
         self.ok = True
         self.frames: list = []
+        self.failures: list = []
         self._log = log if log is not None else []
+
+    def fail(self, reason):
+        self.failures.append(reason)
+        self.ok = False
+        self.available = False
+        return False
 
     def remote_active(self):
         return self.remote
@@ -524,3 +531,68 @@ async def test_usable_only_from_the_robots_own_walk_or_balance_stand(state):
         f"robot in {state or 'an unknown state'}"
     )
 
+
+
+# --- final review minors 2 and 3 ---------------------------------------------
+
+
+def test_the_links_drain_bound_sits_inside_the_drivers_publish_bound():
+    """Equal bounds meant the outer always fired first, so the link was never
+    marked failed and the child never killed."""
+    import joy_driver
+    import joy_link
+    assert joy_link.DRAIN_TIMEOUT_S < joy_driver.PUBLISH_TIMEOUT_S
+
+
+async def test_an_outer_publish_timeout_fails_the_link():
+    driver, link, _, clock, _ = _driver(link=HangingLink())
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.tick()
+    assert not driver.active
+    assert len(link.failures) == 1 and "publish" in link.failures[0]
+
+
+async def test_an_outer_publish_timeout_kills_a_real_links_child():
+    from test_joy_link import FakeProcess, make
+
+    proc = FakeProcess()
+    link, _ = await make(proc)
+    proc.say({"ready": True, "readers": 1})
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert link.available
+
+    async def hang(axes, buttons):  # stuck somewhere the drain bound cannot see
+        await asyncio.Event().wait()
+
+    link.publish = hang
+    driver, _, _, clock, _ = _driver(link=link)
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.tick()
+
+    assert not driver.active
+    assert proc.killed
+    assert not link.available
+    assert "publish" in link.unavailable_reason()
+    await link.close()
+
+
+@pytest.mark.parametrize("velocity, ratio", [
+    ((math.nan, 0.0, 0.0), None),
+    ((0.3, 0.0, math.inf), None),
+    ((0.3, 0.0, 0.0), 0),
+    ((0.3, 0.0, 0.0), math.nan),
+])
+async def test_an_invalid_setpoint_mid_drive_rests_before_raising(velocity, ratio):
+    """Raising alone left the previous stick held while driving."""
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.5, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 2)
+
+    with pytest.raises(SdkExecutionError):
+        await driver.set_velocity(velocity, "walk", speed_ratio=ratio)
+    await _ticks(driver, clock, REST_FRAMES + 5)
+
+    assert len(link.frames) == 2 + REST_FRAMES
+    assert all(_is_rest(f) for f in link.frames[2:])
+    assert not driver.active

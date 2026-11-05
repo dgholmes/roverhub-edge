@@ -111,6 +111,13 @@ class JoyDriver:
         self._frame = (list(REST_FRAME[0]), list(REST_FRAME[1]))
         self._rest_left = REST_FRAMES
 
+    def _refuse_mid_drive(self) -> None:
+        """An invalid setpoint while driving rests before it raises: raising
+        alone left the previous stick held (final review minor 3). Not under
+        `_lock`, like stop(): it never yields."""
+        if self._driving:
+            self._begin_rest()
+
     def _silence(self, reason: str, by_remote: bool = False) -> None:
         if self.active:
             logger.info("joy driver silent: %s", reason)
@@ -181,10 +188,12 @@ class JoyDriver:
         if not all(math.isfinite(c) for c in velocity) or (
             speed_ratio is not None and not math.isfinite(speed_ratio)
         ):
+            self._refuse_mid_drive()
             raise SdkExecutionError(f"non-finite DRIVE velocity {velocity} / ratio {speed_ratio}")
         # 0 would map every request to rest while claiming to drive; above 100
         # would scale past what the operator asked for.
         if speed_ratio is not None and not 0 < speed_ratio <= 100:
+            self._refuse_mid_drive()
             raise SdkExecutionError(f"DRIVE speed_ratio {speed_ratio} outside (0, 100]")
 
         async with self._lock:
@@ -265,7 +274,13 @@ class JoyDriver:
             ok = await asyncio.wait_for(
                 self._link.publish(list(axes), list(buttons)), timeout=PUBLISH_TIMEOUT_S
             )
-        except Exception:  # timeout included: a stalled pipe is a lost one
+        except asyncio.TimeoutError:
+            # The link's own drain bound sits inside this one, so this means a
+            # stall it could not see. Give up on the child too: anything still
+            # in its pipe must never reach the robot (final review minor 2).
+            self._link.fail(f"joy publish stalled >{PUBLISH_TIMEOUT_S:.3f}s")
+            ok = False
+        except Exception:  # a broken pipe is a lost one
             logger.warning("joy publish failed", exc_info=True)
             ok = False
         if epoch != self._epoch:
