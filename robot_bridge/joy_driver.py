@@ -71,8 +71,10 @@ class JoyDriver:
         self._rest_left = 0
         self._switching = False
         self._last_refresh_at = 0.0
-        # Bumped by stop() and every silencing, so a set_velocity parked on the
-        # walk switch cannot resume a drive that was stopped underneath it.
+        # Bumped on every transition (drive start, rest, stop, silence). A
+        # set_velocity parked on the walk switch checks it so it cannot resume a
+        # drive stopped underneath it; tick checks it so an in-flight publish
+        # is judged only against the state that sent it.
         self._epoch = 0
         self._lock = asyncio.Lock()
 
@@ -90,6 +92,7 @@ class JoyDriver:
         return axes, buttons
 
     def _begin_rest(self) -> None:
+        self._epoch += 1
         self._driving = False
         self._frame = (list(REST_FRAME[0]), list(REST_FRAME[1]))
         self._rest_left = REST_FRAMES
@@ -136,6 +139,10 @@ class JoyDriver:
             speed_ratio is not None and not math.isfinite(speed_ratio)
         ):
             raise SdkExecutionError(f"non-finite DRIVE velocity {velocity} / ratio {speed_ratio}")
+        # 0 would map every request to rest while claiming to drive; above 100
+        # would scale past what the operator asked for.
+        if speed_ratio is not None and not 0 < speed_ratio <= 100:
+            raise SdkExecutionError(f"DRIVE speed_ratio {speed_ratio} outside (0, 100]")
 
         async with self._lock:
             self._last_refresh_at = self._clock()
@@ -168,6 +175,7 @@ class JoyDriver:
                 if epoch != self._epoch:
                     return False
 
+            self._epoch += 1
             self._driving = True
             self._rest_left = 0
             self._last_refresh_at = self._clock()
@@ -180,9 +188,10 @@ class JoyDriver:
         Deliberately not under `_lock`: an E-Stop must not queue behind a
         walk switch. The epoch bump makes that pending switch give up.
         """
-        self._epoch += 1
         if self._driving:
             self._begin_rest()
+        else:
+            self._epoch += 1
 
     def stale(self) -> bool:
         """True when the operator has gone quiet while a drive is still held."""
@@ -204,19 +213,27 @@ class JoyDriver:
             )
             self._begin_rest()
 
+        # Snapshot: stop() and set_velocity can change state during the await,
+        # and the outcome must be judged against the frame that was sent.
+        was_driving, epoch = self._driving, self._epoch
         axes, buttons = self._frame
         try:
             ok = await asyncio.wait_for(
                 self._link.publish(list(axes), list(buttons)), timeout=PUBLISH_TIMEOUT_S
             )
-        except asyncio.TimeoutError:
+        except Exception:  # timeout included: a stalled pipe is a lost one
+            logger.warning("joy publish failed", exc_info=True)
             ok = False
+        if epoch != self._epoch:
+            # A stop or a new drive landed mid-publish; the next tick publishes
+            # its frame, and finds out about the link then.
+            return
         if not ok:
             logger.warning("joy link lost mid-drive: %s", self._link.unavailable_reason())
             self._silence("joy link lost")
             return
 
-        if not self._driving:
+        if not was_driving:
             self._rest_left -= 1
             if self._rest_left <= 0:
                 self._silence("rest complete")

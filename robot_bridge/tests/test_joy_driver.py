@@ -13,6 +13,7 @@ import math
 import pytest
 
 from dobot_adapter import SdkExecutionError
+from joy_link import MAX_BACKLOG_BYTES, JoyLink
 from joy_driver import JOY_HZ, REST_S, WALK_SWITCH_TIMEOUT_S, JoyDriver
 from joy_mapping import (
     FORWARD_CURVE,
@@ -49,6 +50,23 @@ class FakeLink:
         self.frames.append((list(axes), list(buttons)))
         self._log.append(("frame", list(axes), list(buttons)))
         return True
+
+
+class GatedLink(FakeLink):
+    """Each publish waits for `gate`, then returns `ok` -- a frame in flight."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def publish(self, axes, buttons):
+        await self.gate.wait()
+        return await super().publish(axes, buttons)
+
+
+class RaisingLink(FakeLink):
+    async def publish(self, axes, buttons):
+        raise RuntimeError("child pipe exploded")
 
 
 class HangingLink(FakeLink):
@@ -331,6 +349,112 @@ async def test_a_publish_that_never_returns_counts_as_link_loss():
     driver, link, _, clock, _ = _driver(link=HangingLink())
     await driver.set_velocity((0.3, 0.0, 0.0), "walk")
     await driver.tick()  # bounded at 2 / JOY_HZ, then gives up
+    assert not driver.active
+
+
+async def test_a_publish_that_raises_counts_as_link_loss():
+    driver, _, _, clock, _ = _driver(link=RaisingLink())
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 1)
+    assert not driver.active
+
+
+async def test_a_backlogged_real_link_silences_the_driver():
+    """The real JoyLink refuses once the child falls two frames behind."""
+
+    class Transport:
+        buffered = 0
+
+        def get_write_buffer_size(self):
+            return self.buffered
+
+    class Stdin:
+        transport = Transport()
+        written: list = []
+
+        def write(self, data):
+            self.written.append(data)
+
+        async def drain(self):
+            pass
+
+    class Stdout:
+        def __init__(self):
+            self.lines = [b'{"ready": true, "readers": 1}\n']
+
+        async def readline(self):
+            if self.lines:
+                return self.lines.pop()
+            await asyncio.Event().wait()
+
+    class Proc:
+        stdin = Stdin()
+        stdout = Stdout()
+        returncode = None
+
+        def kill(self):
+            pass
+
+    proc = Proc()
+
+    async def spawn():
+        return proc
+
+    link = JoyLink(spawn)
+    await link.start()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    driver, _, _, clock, _ = _driver(link=link)
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 2)
+    assert len(proc.stdin.written) == 2
+
+    proc.stdin.transport.buffered = MAX_BACKLOG_BYTES + 1
+    await _ticks(driver, clock, 3)
+    assert len(proc.stdin.written) == 2
+    assert not driver.active
+    assert not driver.usable("walk", "quad")
+    await link.close()
+
+
+async def test_stop_during_an_in_flight_drive_publish_still_rests_eleven_frames():
+    driver, link, _, clock, _ = _driver(link=GatedLink())
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    in_flight = asyncio.ensure_future(driver.tick())
+    await asyncio.sleep(0)
+    await driver.stop()
+    link.gate.set()
+    await in_flight
+    clock.advance(PERIOD)
+    await _ticks(driver, clock, REST_FRAMES + 5)
+    assert not _is_rest(link.frames[0])
+    assert len([f for f in link.frames[1:] if _is_rest(f)]) == REST_FRAMES
+    assert len(link.frames) == 1 + REST_FRAMES
+
+
+async def test_a_failed_rest_publish_does_not_silence_a_drive_started_meanwhile():
+    driver, link, _, clock, _ = _driver(link=GatedLink())
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.stop()
+    link.ok = False
+    in_flight = asyncio.ensure_future(driver.tick())  # a rest frame, about to fail
+    await asyncio.sleep(0)
+    await driver.set_velocity((0.5, 0.0, 0.0), "walk")
+    link.gate.set()
+    await in_flight
+    assert driver.active
+    # The link really is down, so the next tick -- the drive's own -- finds out.
+    await _ticks(driver, clock, 1)
+    assert not driver.active
+
+
+@pytest.mark.parametrize("ratio", [0, -10, 101, 1000])
+async def test_speed_ratio_outside_0_to_100_is_refused_and_publishes_nothing(ratio):
+    driver, link, _, clock, _ = _driver()
+    with pytest.raises(SdkExecutionError):
+        await driver.set_velocity((0.3, 0.0, 0.0), "walk", speed_ratio=ratio)
+    await _ticks(driver, clock, 3)
+    assert link.frames == []
     assert not driver.active
 
 

@@ -10,16 +10,26 @@ import logging
 
 import pytest
 
-from joy_link import JoyLink
+from joy_link import MAX_BACKLOG_BYTES, JoyLink
 
 AXES = [0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
 BUTTONS = [0] * 11
+
+
+class FakeTransport:
+    def __init__(self):
+        self.buffered = 0
+
+    def get_write_buffer_size(self):
+        return self.buffered
 
 
 class FakeStdin:
     def __init__(self, fail=None):
         self.written: list[bytes] = []
         self.fail = fail
+        self.transport = FakeTransport()
+        self.stall = False
 
     def write(self, data):
         if self.fail:
@@ -29,6 +39,8 @@ class FakeStdin:
     async def drain(self):
         if self.fail:
             raise self.fail
+        if self.stall:
+            await asyncio.Event().wait()
 
 
 class FakeStdout:
@@ -216,3 +228,40 @@ async def test_close_kills_the_child_and_is_safe_twice():
     await link.close()
     assert proc.killed
     assert not link.available
+
+
+async def ready_link():
+    link, proc = await make()
+    proc.say({"ready": True, "readers": 1})
+    await settle()
+    assert link.available
+    return link, proc
+
+
+async def test_a_backlog_above_the_limit_fails_the_link_without_writing():
+    link, proc = await ready_link()
+    proc.stdin.transport.buffered = MAX_BACKLOG_BYTES + 1
+    assert await link.publish(AXES, BUTTONS) is False
+    assert proc.stdin.written == []
+    assert not link.available
+    assert "not keeping up" in link.unavailable_reason()
+
+    # Sticky: the buffer clearing does not bring the pipe back.
+    proc.stdin.transport.buffered = 0
+    assert await link.publish(AXES, BUTTONS) is False
+    assert proc.stdin.written == []
+
+
+async def test_a_backlog_at_the_limit_still_publishes():
+    link, proc = await ready_link()
+    proc.stdin.transport.buffered = MAX_BACKLOG_BYTES
+    assert await link.publish(AXES, BUTTONS) is True
+    assert len(proc.stdin.written) == 1
+
+
+async def test_a_drain_that_times_out_fails_the_link():
+    link, proc = await ready_link()
+    proc.stdin.stall = True
+    assert await link.publish(AXES, BUTTONS) is False
+    assert not link.available
+    assert "not keeping up" in link.unavailable_reason()

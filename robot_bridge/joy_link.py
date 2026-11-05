@@ -13,7 +13,16 @@ from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger("robot_bridge.joy_link")
 
-ProcessLike = Any  # .stdin.write/drain, .stdout.readline, .returncode, .kill()
+ProcessLike = Any  # .stdin.write/drain/transport, .stdout.readline, .returncode, .kill()
+
+# A drive frame is ~150 B of JSON. `drain()` only blocks once the pipe's buffer
+# passes its high-water mark (~64 KiB), so a stuck child would otherwise queue
+# hundreds of frames -- and a stop's rest frames would reach the robot behind
+# tens of seconds of stale sticks. Two frames of backlog means the child has
+# missed a period; that is "not keeping up", and the link is done.
+MAX_BACKLOG_BYTES = 400
+# Two periods at 22 Hz: the same bound JoyDriver puts on a whole publish.
+DRAIN_TIMEOUT_S = 2 / 22
 
 
 class JoyLink:
@@ -73,15 +82,25 @@ class JoyLink:
     async def publish(self, axes: list[float], buttons: list[int]) -> bool:
         if not self.available:
             return False
+        stdin = self._proc.stdin
+        backlog = stdin.transport.get_write_buffer_size()
+        if backlog > MAX_BACKLOG_BYTES:
+            return self._fail(f"joy publisher not keeping up ({backlog} B unwritten)")
         line = json.dumps({"axes": axes, "buttons": buttons}) + "\n"
         try:
-            self._proc.stdin.write(line.encode())
-            await self._proc.stdin.drain()
+            stdin.write(line.encode())
+            await asyncio.wait_for(stdin.drain(), timeout=DRAIN_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return self._fail(f"joy publisher not keeping up (drain >{DRAIN_TIMEOUT_S:.3f}s)")
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            self._failure = f"joy publisher write failed: {exc!r}"
-            logger.warning(self._failure)
-            return False
+            return self._fail(f"joy publisher write failed: {exc!r}")
         return True
+
+    def _fail(self, reason: str) -> bool:
+        """Sticky: once the pipe is suspect, nothing more goes down it."""
+        self._failure = reason
+        logger.warning(reason)
+        return False
 
     async def close(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
