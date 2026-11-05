@@ -20,6 +20,7 @@ Only the pure `parse_frame_line` is unit-tested; the DDS half needs cyclonedds
 and the robot, and has been exercised only by the 2026-11-04 spike.
 """
 import json
+import os
 import sys
 import threading
 import time
@@ -60,6 +61,30 @@ def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
 
 def _emit(obj: dict) -> None:
     print(json.dumps(obj), flush=True)
+
+
+def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic) -> None:
+    """Report matched-reader changes and foreign samples until something raises.
+
+    Any exception goes to `fail` and ends the loop: silently losing this thread
+    would read as "no other writer", the unsafe direction.
+    """
+    last_reported = 0.0
+    last_readers = None
+    try:
+        while True:
+            n = readers()
+            if n != last_readers:
+                last_readers = n
+                emit({"readers": n})
+            if take():
+                now = clock()
+                if now - last_reported >= FOREIGN_REPORT_S:
+                    last_reported = now
+                    emit({"foreign": True})
+            sleep(0.02)
+    except BaseException as exc:
+        fail(exc)
 
 
 def main() -> int:
@@ -129,19 +154,14 @@ def main() -> int:
     )
     reader = DataReader(dp, topic, qos=reader_qos)
 
+    def die(exc: BaseException) -> None:
+        # A dead watcher would leave the bridge believing no remote is
+        # publishing, so take the whole child down and let it fall back to gRPC.
+        print(f"joy watcher failed: {exc!r}", file=sys.stderr, flush=True)
+        os._exit(1)
+
     def watch() -> None:
-        last_reported = 0.0
-        last_readers = None
-        while True:
-            if matched["n"] != last_readers:
-                last_readers = matched["n"]
-                _emit({"readers": last_readers})
-            if reader.take(N=16):
-                now = time.monotonic()
-                if now - last_reported >= FOREIGN_REPORT_S:
-                    last_reported = now
-                    _emit({"foreign": True})
-            time.sleep(0.02)
+        watch_loop(lambda: reader.take(N=16), lambda: matched["n"], _emit, die)
 
     threading.Thread(target=watch, daemon=True).start()
     _emit({"ready": True})
