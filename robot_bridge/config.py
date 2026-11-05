@@ -99,10 +99,11 @@ class BridgeConfig:
     # turns all battery gating off.
     safety_drive_floor_battery_pct: float = 5.0
     # Where DRIVE goes (drive_channel.py): "auto" drives over /joy when it is
-    # usable -- quad, walk, publisher up and read, remote quiet -- and over
-    # gRPC otherwise; "joy" only over /joy (fails loudly when it is not
-    # usable); "grpc" never spawns the /joy publisher at all.
-    drive_channel: str = "auto"
+    # usable -- quad, robot in walk, publisher up and read, remote quiet -- and
+    # over gRPC otherwise; "joy" only over /joy (fails loudly when it is not
+    # usable); "grpc" never spawns the /joy publisher at all. Defaults to grpc
+    # until /joy is signed off on hardware (plan Task 6, which flips this).
+    drive_channel: str = "grpc"
     # The CycloneDDS the /joy publisher child loads -- the robot's own build,
     # not the one setup_dds_env.sh points the bridge at (joy_link.py).
     joy_cyclonedds_home: str = "/dobot_algs/middleware"
@@ -152,6 +153,6 @@ class BridgeConfig:
             dds_cameras=os.environ.get("DDS_CAMERAS", "depth").strip().lower(),
             go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
-            drive_channel=os.environ.get("DRIVE_CHANNEL", "auto").strip().lower(),
+            drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),
         )

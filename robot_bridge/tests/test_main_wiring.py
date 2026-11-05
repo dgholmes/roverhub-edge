@@ -440,7 +440,7 @@ async def test_auto_channel_builds_the_joy_publisher_with_this_python(make_confi
     monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
 
     drive, link = await main.build_drive_channel(
-        make_config(joy_cyclonedds_home="/opt/dds"), object(), lambda: "quad")
+        make_config(drive_channel="auto", joy_cyclonedds_home="/opt/dds"), object(), lambda: "quad")
 
     assert spawned == [(sys.executable, "/opt/dds")]
     assert drive.mode == "auto"

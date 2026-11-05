@@ -87,11 +87,13 @@ def test_drive_floor_from_env(monkeypatch):
     assert BridgeConfig.from_env().safety_drive_floor_battery_pct == 0.0
 
 
-def test_drive_channel_defaults_to_auto_and_rejects_typos(monkeypatch):
+def test_drive_channel_defaults_to_grpc_and_rejects_typos(monkeypatch):
+    """grpc until Task 6 signs /joy off on hardware (final review I4)."""
     monkeypatch.delenv("DRIVE_CHANNEL", raising=False)
     monkeypatch.delenv("JOY_CYCLONEDDS_HOME", raising=False)
     config = BridgeConfig.from_env()
-    assert config.drive_channel == "auto"
+    assert config.drive_channel == "grpc"
+    assert BridgeConfig.__dataclass_fields__["drive_channel"].default == "grpc"
     assert config.joy_cyclonedds_home == "/dobot_algs/middleware"
 
     for value, expected in (("joy", "joy"), (" GRPC ", "grpc"), ("auto", "auto")):
