@@ -119,13 +119,21 @@ class JoyDriver:
         return self._driving or self._rest_left > 0
 
     def usable(self, gait: str, robot_type: Optional[str]) -> bool:
-        return (
-            self._link.available
-            and self._link.readers >= 1
-            and not self._link.remote_active()
-            and robot_type == "quad"
-            and gait == "walk"
-        )
+        return self.unusable_reason(gait, robot_type) is None
+
+    def unusable_reason(self, gait: str, robot_type: Optional[str]) -> Optional[str]:
+        """Why a drive cannot start on /joy now, or None when it can."""
+        if robot_type != "quad":
+            return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
+        if gait != "walk":
+            return f"gait {gait}"
+        if not self._link.available:
+            return f"link unavailable: {self._link.unavailable_reason()}"
+        if self._link.readers < 1:
+            return "robot not reading /joy"
+        if self._link.remote_active():
+            return "remote active"
+        return None
 
     async def set_velocity(
         self,

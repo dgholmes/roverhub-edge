@@ -170,8 +170,19 @@ class VelocityDriver:
     def active(self) -> bool:
         return self._velocity != STOPPED
 
-    async def set_velocity(self, velocity: Velocity, gait: str) -> bool:
+    async def set_velocity(
+        self,
+        velocity: Velocity,
+        gait: str,
+        *,
+        speed_ratio: Optional[int] = None,
+        sdk_state: Optional[str] = None,
+    ) -> bool:
         """Command a held velocity. Returns True if a sequence was issued.
+
+        `speed_ratio` and `sdk_state` are accepted for joy_driver's sake and
+        ignored: the robot applies its own speed ratio to a sequence, and any
+        moving state accepts one.
 
         Re-commanding the same velocity is a no-op -- that is what makes this
         smooth, and it is why the browser's keepalive costs nothing but a

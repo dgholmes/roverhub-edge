@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import uuid
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -12,9 +13,12 @@ from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
+from drive_channel import DriveChannel
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
+from joy_driver import JoyDriver
+from joy_link import JoyLink, spawn_joy_publisher
 from low_level_reader import LowLevelReader
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from position_provider import DeadReckoningPositionProvider
@@ -232,6 +236,40 @@ async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDO
         logger.exception("mission executor shutdown failed")
 
 
+async def build_drive_channel(
+    config: BridgeConfig, adapter, robot_type: Callable[[], Optional[str]],
+) -> tuple[DriveChannel, Optional[JoyLink]]:
+    """DRIVE's router, plus the /joy publisher it needs unless DRIVE_CHANNEL=grpc.
+
+    A publisher that fails to start is not fatal: in auto the router reads it
+    as unusable and drives on gRPC, in joy every DRIVE fails naming why.
+    """
+    # Owns the in-flight velocity sequence for gRPC driving. Held here rather
+    # than browser-side because only the bridge can cancel a sequence
+    # mid-flight, which is what a new setpoint and E-Stop both require. See
+    # velocity_driver.py.
+    grpc = VelocityDriver(adapter, watchdog_timeout_s=DRIVE_WATCHDOG_TIMEOUT_S)
+    if config.drive_channel == "grpc":
+        return DriveChannel(grpc, None, "grpc", robot_type), None
+    link = JoyLink(spawn_joy_publisher(sys.executable, config.joy_cyclonedds_home))
+    await link.start()
+    joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S)
+    return DriveChannel(grpc, joy, config.drive_channel, robot_type), link
+
+
+async def close_drive(drive: DriveChannel, link: Optional[JoyLink]) -> None:
+    """Stop both channels and end the /joy publisher. Never raises."""
+    try:
+        await drive.stop()
+    except Exception:
+        logger.exception("stopping the drive channels failed")
+    if link is not None:
+        try:
+            await link.close()
+        except Exception:
+            logger.exception("closing the joy publisher failed")
+
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     if client_factory is None:
@@ -393,18 +431,17 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         publish_state()
         connection.publish_heartbeat(payload)
 
-    # Owns the in-flight velocity sequence for continuous manual control. Held
-    # here rather than browser-side because only the bridge can cancel a sequence
-    # mid-flight, which is what a new setpoint and E-Stop both require. See
-    # velocity_driver.py.
-    velocity = VelocityDriver(adapter, watchdog_timeout_s=DRIVE_WATCHDOG_TIMEOUT_S)
+    # Continuous manual control: each drive goes over /joy or gRPC, per
+    # DRIVE_CHANNEL (drive_channel.py). The robot type is read per drive start,
+    # since only the state poll learns it.
+    drive, joy_link = await build_drive_channel(config, adapter, lambda: latest_state.robot_type)
 
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
         clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
         cmd_timeout_s=config.cmd_timeout_s,
-        velocity_driver=velocity,
+        velocity_driver=drive,
         snapshot_capturer=snapshot_capturer,
     )
 
@@ -501,9 +538,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             reader.run_forever(),
             heartbeat.run_forever(),
             idle.run_forever(),
-            # Tops up the held velocity sequence before it decays, and brakes if the
-            # operator's DRIVE refreshes stop arriving.
-            velocity.run_watchdog(drive_stop),
+            # Tops up the held gRPC sequence before it decays and publishes /joy at
+            # 22 Hz; each brakes or rests if the operator's DRIVE refreshes stop.
+            drive.run_watchdog(drive_stop),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
         )
     finally:
@@ -512,6 +549,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # SIGTERM kills the process without it. The backend's boot-id
         # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
+        await close_drive(drive, joy_link)
 
 
 if __name__ == "__main__":

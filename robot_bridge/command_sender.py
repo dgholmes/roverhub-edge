@@ -531,7 +531,12 @@ class CommandSender:
                 float(params.get("vy", 0.0)),
                 float(params.get("vyaw", 0.0)),
             )
-            await self._velocity_driver.set_velocity(velocity, resolved_gait)
+            # The ratio and state matter only on /joy (drive_channel.py): the
+            # ratio undoes the browser's pre-scaling, and balance_stand must
+            # become walk before the first stick.
+            await self._velocity_driver.set_velocity(
+                velocity, resolved_gait, speed_ratio=clamped_speed_ratio, sdk_state=sdk_state,
+            )
         elif command.type == "LINE_WALK":
             await self._adapter.line_walk(params["direction"], params.get("distance", 1.0))
         elif command.type == "ROTATE":

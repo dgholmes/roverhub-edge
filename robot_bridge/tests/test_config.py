@@ -1,3 +1,4 @@
+import pytest
 
 from config import BridgeConfig
 
@@ -84,3 +85,24 @@ def test_drive_floor_from_env(monkeypatch):
     monkeypatch.setenv("SAFETY_DRIVE_FLOOR_BATTERY_PCT", "0")
 
     assert BridgeConfig.from_env().safety_drive_floor_battery_pct == 0.0
+
+
+def test_drive_channel_defaults_to_auto_and_rejects_typos(monkeypatch):
+    monkeypatch.delenv("DRIVE_CHANNEL", raising=False)
+    monkeypatch.delenv("JOY_CYCLONEDDS_HOME", raising=False)
+    config = BridgeConfig.from_env()
+    assert config.drive_channel == "auto"
+    assert config.joy_cyclonedds_home == "/dobot_algs/middleware"
+
+    for value, expected in (("joy", "joy"), (" GRPC ", "grpc"), ("auto", "auto")):
+        monkeypatch.setenv("DRIVE_CHANNEL", value)
+        assert BridgeConfig.from_env().drive_channel == expected
+
+    monkeypatch.setenv("DRIVE_CHANNEL", "jyo")
+    with pytest.raises(ValueError, match="DRIVE_CHANNEL"):
+        BridgeConfig.from_env()
+
+
+def test_joy_cyclonedds_home_from_env(monkeypatch):
+    monkeypatch.setenv("JOY_CYCLONEDDS_HOME", "/opt/cyclonedds")
+    assert BridgeConfig.from_env().joy_cyclonedds_home == "/opt/cyclonedds"

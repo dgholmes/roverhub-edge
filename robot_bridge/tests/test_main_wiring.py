@@ -406,3 +406,52 @@ async def test_a_run_starting_pausing_and_ending_republishes_the_recomputed_abst
     await b.executor.wait_idle()
     assert conn.states[-1].abstract_state == "STAND"
     assert conn.states[-1].active_run is None
+
+
+# --- DRIVE channel (/joy or gRPC) --------------------------------------------
+
+
+def _recording_spawner(spawned):
+    def spawn_joy_publisher(python, cyclonedds_home):
+        spawned.append((python, cyclonedds_home))
+
+        async def spawn():
+            raise RuntimeError("no child in tests")
+
+        return spawn
+
+    return spawn_joy_publisher
+
+
+async def test_grpc_channel_spawns_no_joy_publisher(make_config, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
+
+    drive, link = await main.build_drive_channel(
+        make_config(drive_channel="grpc"), object(), lambda: "quad")
+
+    assert spawned == [] and link is None
+    assert drive.mode == "grpc"
+
+
+async def test_auto_channel_starts_the_joy_publisher_with_this_python(make_config, monkeypatch):
+    import sys
+    spawned = []
+    monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
+
+    drive, link = await main.build_drive_channel(
+        make_config(joy_cyclonedds_home="/opt/dds"), object(), lambda: "quad")
+
+    assert spawned == [(sys.executable, "/opt/dds")]
+    assert drive.mode == "auto"
+    # start() ran: the spawn was attempted, and its failure is what auto falls back on.
+    assert link.unavailable_reason().startswith("joy publisher failed to start")
+    await link.close()
+
+
+def test_main_hands_the_drive_channel_to_the_sender_and_closes_the_link():
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "velocity_driver=drive" in source
+    assert "drive.run_watchdog(drive_stop)" in source
+    assert "await close_drive(drive, joy_link)" in source

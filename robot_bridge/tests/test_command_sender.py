@@ -1116,10 +1116,12 @@ async def test_a_failed_motion_reports_the_stage_it_reached(make_config):
 class _StubVelocityDriver:
     def __init__(self):
         self.setpoints = []
+        self.extras = []
         self.stop_calls = 0
 
-    async def set_velocity(self, velocity, gait):
+    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None):
         self.setpoints.append((velocity, gait))
+        self.extras.append({"speed_ratio": speed_ratio, "sdk_state": sdk_state})
         return True
 
     async def stop(self):
@@ -1142,6 +1144,26 @@ async def test_drive_forwards_the_setpoint_to_the_driver(make_config):
 
     assert acks[-1].current_stage == "execution_completed"
     assert driver.setpoints == [((0.8, 0.0, 0.0), "walk")]
+
+
+@pytest.mark.asyncio
+async def test_drive_passes_speed_ratio_and_sdk_state_to_the_driver(make_config):
+    """/joy needs both: the ratio to undo the browser's pre-scaling, and the SDK
+    state to switch balance_stand -> walk before the first stick."""
+    adapter = _StubAdapter(sdk_state="balance_stand")
+    driver = _StubVelocityDriver()
+    sender = CommandSender(
+        adapter, SafetyManager(make_config(safety_max_speed_ratio=70)), lambda _a: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.4, "gait": "walk", "speed_ratio": 90}))
+    await sender.handle_command(_command("DRIVE", {"vx": 0.4, "gait": "walk"}))
+
+    assert driver.extras == [
+        {"speed_ratio": 70, "sdk_state": "balance_stand"},
+        {"speed_ratio": None, "sdk_state": "balance_stand"},
+    ]
 
 
 @pytest.mark.asyncio
