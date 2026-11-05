@@ -17,9 +17,18 @@ for gRPC after a zero setpoint or a stop, for /joy after its rest frames, or the
 moment it silences itself (remote switched on, link lost). Setpoints inside a
 drive stay on its channel -- flipping mid-drive would hand the robot from one
 input to the other at speed. The next non-zero setpoint after that is a new
-start and is judged afresh, which is what moves a drive the remote interrupted
-onto gRPC instead of back to /joy. Before the chosen channel moves, the other
-is stopped, so a decaying gRPC sequence never overlaps the sticks.
+start and is judged afresh. Before the chosen channel moves, the other is
+stopped, so a decaying gRPC sequence never overlaps the sticks.
+
+A REMOTE TAKEOVER IS LATCHED
+----------------------------
+When the handheld remote silences a /joy drive the operator is still holding,
+the browser keeps sending the same velocity as its 1 Hz keepalive. Treated as
+a new start, that would restart the drive on gRPC against the person holding
+the remote. So such a drive is latched: further non-zero setpoints are
+ignored (False, nothing sent on either channel) until a zero setpoint -- the
+key released -- arrives. The next press after that is a new start, re-judged
+as usual. A lost link or a keepalive rest is not latched: nobody took over.
 
 The DRIVE gate upstream (safety_manager: E-Stop latch, control owner) is
 unchanged; this only decides where an approved setpoint goes.
@@ -63,6 +72,9 @@ class DriveChannel:
         # on `_lock`, or parked in a start's awaits -- was issued before the
         # stop, and must not start a drive after it.
         self._stop_gen = 0
+        # The remote took over the operator's held /joy drive: ignore non-zero
+        # setpoints until a zero one (see the module docstring).
+        self._remote_latched = False
 
     def _driver(self, channel: str):
         return self._joy if channel == "joy" else self._grpc
@@ -101,8 +113,16 @@ class DriveChannel:
                 return False
             channel = self.channel
             if channel is None:
+                if self._channel == "joy" and self._joy.silenced_by_remote:
+                    self._remote_latched = True
+                    self._channel = None  # latch once; joy keeps its flag till its next drive
+                    logger.info("drive latched off: the handheld remote took over; "
+                                "waiting for the key to be released")
                 if tuple(float(c) for c in velocity) == STOPPED:
+                    self._remote_latched = False  # key up: the next press is a new drive
                     return False  # nothing is driving: neither a rest nor a brake
+                if self._remote_latched:
+                    return False
                 channel = self._pick(gait, sdk_state)
                 other = self._driver("grpc" if channel == "joy" else "joy")
                 if other is not None:

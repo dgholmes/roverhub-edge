@@ -135,9 +135,11 @@ async def test_auto_rechecks_at_each_drive_start_not_mid_drive():
     assert len(link.frames) == frames
 
 
-async def test_a_joy_drive_the_remote_silenced_restarts_on_grpc(caplog):
-    """The keepalive after the remote took over is a new drive start, not a
-    continuation -- it must not go back to /joy."""
+async def test_a_drive_the_remote_silenced_stays_off_until_the_key_is_released(caplog):
+    """The browser's 1 Hz keepalive after the remote took over must not
+    restart the drive on gRPC against the person holding the remote (final
+    review I3). Only a zero setpoint -- the key released -- ends the latch;
+    the next press after it is a new drive, judged afresh."""
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel()
     await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
@@ -148,12 +150,60 @@ async def test_a_joy_drive_the_remote_silenced_restarts_on_grpc(caplog):
     assert not joy.active
     frames = len(link.frames)
 
-    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")  # the browser's keepalive
-    await _ticks(joy, clock, 3)
+    for _ in range(3):  # the keepalive, and a changed velocity too
+        assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is False
+        assert await channel.set_velocity((0.6, 0.0, 0.0), "walk", sdk_state="walk") is False
+        await _ticks(joy, clock, 3)
+    assert grpc.setpoints == []
+    assert len(link.frames) == frames
+    assert channel.channel is None
+
+    assert await channel.set_velocity(STOPPED, "walk", sdk_state="walk") is False  # key up
+    assert grpc.setpoints == [] and len(link.frames) == frames
+
+    # A new press: re-judged, and the remote is still live, so gRPC.
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
     assert channel.channel == "grpc"
     assert grpc.setpoints == [(FORWARD, "walk", None, "walk")]
-    assert len(link.frames) == frames
     assert "drive channel: grpc (remote active)" in caplog.text
+
+
+async def test_after_the_key_release_a_quiet_remote_lets_joy_drive_again():
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    link.remote = True
+    await _ticks(joy, clock, 1)
+    await channel.set_velocity(STOPPED, "walk", sdk_state="walk")
+    link.remote = False
+
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    assert channel.channel == "joy"
+    assert grpc.setpoints == []
+
+
+async def test_a_drive_silenced_by_a_lost_link_is_not_latched():
+    """Only the remote's takeover latches; a lost link means nobody is reading
+    /joy, and the keepalive moves the drive onto gRPC as before."""
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    await _ticks(joy, clock, 1)
+    link.ok = False
+    link.available = False  # as the real JoyLink reads once it has failed
+    await _ticks(joy, clock, 1)
+    assert not joy.active
+
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
+    assert channel.channel == "grpc"
+
+
+async def test_a_drive_rested_by_the_keepalive_watchdog_is_not_latched():
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    await _ticks(joy, clock, round(2.5 * JOY_HZ) + REST_FRAMES + 2)  # watchdog 2 s
+    assert not joy.active
+
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
+    assert channel.channel == "joy"
 
 
 async def test_joy_mode_fails_loudly_when_joy_is_unavailable():

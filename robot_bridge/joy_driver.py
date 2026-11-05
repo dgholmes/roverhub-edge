@@ -81,6 +81,10 @@ class JoyDriver:
         self._rest_left = 0
         self._switching = False
         self._last_refresh_at = 0.0
+        # True when the handheld remote took over a drive the operator was
+        # still holding. DriveChannel reads it to latch that drive off until
+        # the key is released (final review I3). Cleared by the next drive.
+        self._silenced_by_remote = False
         # Bumped on every transition (drive start, rest, stop, silence). A
         # set_velocity parked on the walk switch checks it so it cannot resume a
         # drive stopped underneath it; tick checks it so an in-flight publish
@@ -107,9 +111,12 @@ class JoyDriver:
         self._frame = (list(REST_FRAME[0]), list(REST_FRAME[1]))
         self._rest_left = REST_FRAMES
 
-    def _silence(self, reason: str) -> None:
+    def _silence(self, reason: str, by_remote: bool = False) -> None:
         if self.active:
             logger.info("joy driver silent: %s", reason)
+        # Only a takeover of a held stick counts: during the rest after a
+        # release the operator had already let go, so nothing was overridden.
+        self._silenced_by_remote = by_remote and self._driving
         self._driving = False
         self._frame = None
         self._rest_left = 0
@@ -120,6 +127,13 @@ class JoyDriver:
     @property
     def active(self) -> bool:
         return self._driving or self._rest_left > 0
+
+    @property
+    def silenced_by_remote(self) -> bool:
+        """True when this driver last went quiet because the handheld remote
+        took over a drive still being held -- not for a lost link, a watchdog
+        rest or a stop."""
+        return self._silenced_by_remote
 
     def usable(self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]) -> bool:
         return self.unusable_reason(gait, robot_type, sdk_state) is None
@@ -206,6 +220,7 @@ class JoyDriver:
 
             self._epoch += 1
             self._driving = True
+            self._silenced_by_remote = False
             self._rest_left = 0
             self._last_refresh_at = self._clock()
             self._frame = frame
@@ -233,7 +248,7 @@ class JoyDriver:
         if not self.active or self._switching:
             return
         if self._link.remote_active():
-            self._silence("handheld remote is publishing on /joy")
+            self._silence("handheld remote is publishing on /joy", by_remote=True)
             return
         if self.stale():
             logger.warning(

@@ -321,6 +321,38 @@ async def test_remote_switched_on_mid_drive_goes_silent_without_rest():
     assert not driver.active
 
 
+async def test_silenced_by_remote_says_why_the_driver_went_quiet():
+    """DriveChannel latches only a drive the remote took over (final review I3)."""
+    driver, link, _, clock, _ = _driver()
+    assert driver.silenced_by_remote is False
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 1)
+    link.remote = True
+    await _ticks(driver, clock, 1)
+    assert driver.silenced_by_remote is True
+
+    link.remote = False
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")  # a new drive clears it
+    assert driver.silenced_by_remote is False
+
+    link.ok = False
+    await _ticks(driver, clock, 1)
+    assert not driver.active
+    assert driver.silenced_by_remote is False
+
+
+async def test_a_remote_during_the_rest_after_a_release_is_not_a_takeover():
+    """The operator had already let go: nothing of theirs was overridden."""
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.set_velocity(STOPPED, "walk")
+    await _ticks(driver, clock, 2)
+    link.remote = True
+    await _ticks(driver, clock, 1)
+    assert not driver.active
+    assert driver.silenced_by_remote is False
+
+
 async def test_remote_switched_on_mid_rest_goes_silent_at_once():
     driver, link, _, clock, _ = _driver()
     await driver.set_velocity((0.3, 0.0, 0.0), "walk")
