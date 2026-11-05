@@ -3,7 +3,8 @@
 WHY
 ---
 `joy_driver.py` drives through the robot's own /joy input with no RPC settles,
-but only in quad `walk`, only while the joy publisher child is up and the robot
+but only on a quad whose own state is `walk` (or `balance_stand`, switched to
+walk first), only while the joy publisher child is up and the robot
 is reading it, and never while the handheld remote is live. `velocity_driver.py`
 drives everywhere. DRIVE_CHANNEL picks the policy: `grpc` (never /joy), `joy`
 (only /joy -- a drive that cannot use it fails loudly), or `auto` (/joy when
@@ -73,11 +74,11 @@ class DriveChannel:
             return self._channel
         return None
 
-    def _pick(self, gait: str) -> str:
+    def _pick(self, gait: str, sdk_state: Optional[str]) -> str:
         if self.mode == "grpc":
             logger.info("drive channel: grpc (DRIVE_CHANNEL=grpc)")
             return "grpc"
-        reason = self._joy.unusable_reason(gait, self._robot_type())
+        reason = self._joy.unusable_reason(gait, self._robot_type(), sdk_state)
         if reason is None:
             logger.info("drive channel: joy")
             return "joy"
@@ -102,7 +103,7 @@ class DriveChannel:
             if channel is None:
                 if tuple(float(c) for c in velocity) == STOPPED:
                     return False  # nothing is driving: neither a rest nor a brake
-                channel = self._pick(gait)
+                channel = self._pick(gait, sdk_state)
                 other = self._driver("grpc" if channel == "joy" else "joy")
                 if other is not None:
                     await other.stop()

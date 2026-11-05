@@ -53,6 +53,9 @@ Clock = Callable[[], float]
 Frame = tuple
 
 REST_S = 0.5
+# The robot states a /joy drive may start from: walk itself, or balance_stand,
+# which set_velocity switches to walk before the first stick.
+JOY_SDK_STATES = ("walk", "balance_stand")
 WALK_SWITCH_TIMEOUT_S = 5.0
 
 PUBLISH_TIMEOUT_S = 2 / JOY_HZ
@@ -118,13 +121,24 @@ class JoyDriver:
     def active(self) -> bool:
         return self._driving or self._rest_left > 0
 
-    def usable(self, gait: str, robot_type: Optional[str]) -> bool:
-        return self.unusable_reason(gait, robot_type) is None
+    def usable(self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]) -> bool:
+        return self.unusable_reason(gait, robot_type, sdk_state) is None
 
-    def unusable_reason(self, gait: str, robot_type: Optional[str]) -> Optional[str]:
-        """Why a drive cannot start on /joy now, or None when it can."""
+    def unusable_reason(
+        self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]
+    ) -> Optional[str]:
+        """Why a drive cannot start on /joy now, or None when it can.
+
+        The robot's own `sdk_state` decides, not DRIVE's `gait`: the browser
+        sends no gait, so safety_manager defaults every quad DRIVE to "walk",
+        and after SET_GAIT flying_trot a gait check alone would stick-drive
+        trot on walk curves (final review C1). From `balance_stand` the start
+        switches to walk first; any other state is not /joy's to drive.
+        """
         if robot_type != "quad":
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
+        if sdk_state not in JOY_SDK_STATES:
+            return f"robot in {sdk_state or 'an unknown state'}"
         if gait != "walk":
             return f"gait {gait}"
         if not self._link.available:

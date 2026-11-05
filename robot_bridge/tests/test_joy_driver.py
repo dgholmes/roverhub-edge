@@ -413,7 +413,7 @@ async def test_a_backlogged_real_link_silences_the_driver():
     await _ticks(driver, clock, 3)
     assert len(proc.stdin.written) == 2
     assert not driver.active
-    assert not driver.usable("walk", "quad")
+    assert not driver.usable("walk", "quad", "walk")
     await link.close()
 
 
@@ -463,20 +463,32 @@ async def test_speed_ratio_outside_0_to_100_is_refused_and_publishes_nothing(rat
 
 async def test_usable_needs_link_reader_quad_walk_and_no_remote():
     driver, link, _, _, _ = _driver()
-    assert driver.usable("walk", "quad")
+    assert driver.usable("walk", "quad", "walk")
+    assert driver.usable("walk", "quad", "balance_stand")
 
-    assert not driver.usable("flying_trot", "quad")
-    assert not driver.usable("walk", "wheel")
-    assert not driver.usable("walk", None)
+    assert not driver.usable("flying_trot", "quad", "walk")
+    assert not driver.usable("walk", "wheel", "walk")
+    assert not driver.usable("walk", None, "walk")
 
     link.available = False
-    assert not driver.usable("walk", "quad")
+    assert not driver.usable("walk", "quad", "walk")
     link.available = True
 
     link.readers = 0
-    assert not driver.usable("walk", "quad")
+    assert not driver.usable("walk", "quad", "walk")
     link.readers = 1
 
     link.remote = True
-    assert not driver.usable("walk", "quad")
+    assert not driver.usable("walk", "quad", "walk")
+
+
+@pytest.mark.parametrize("state", ["flying_trot", "stand_down", "ready", "wave", None])
+async def test_usable_only_from_the_robots_own_walk_or_balance_stand(state):
+    """The gait argument defaults to "walk" whatever the robot is doing; the
+    robot's state is what /joy will actually drive (final review C1)."""
+    driver, _, _, _, _ = _driver()
+    assert not driver.usable("walk", "quad", state)
+    assert driver.unusable_reason("walk", "quad", state) == (
+        f"robot in {state or 'an unknown state'}"
+    )
 

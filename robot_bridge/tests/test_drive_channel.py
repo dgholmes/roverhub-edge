@@ -83,8 +83,8 @@ async def test_grpc_mode_never_touches_joy():
     channel = DriveChannel(grpc, Untouchable(), "grpc", lambda: "quad")
 
     await channel.set_velocity(FORWARD, "walk", speed_ratio=50, sdk_state="walk")
-    await channel.set_velocity(STOPPED, "walk")
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(STOPPED, "walk", sdk_state="walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await channel.stop()
 
     assert grpc.setpoints[0] == (FORWARD, "walk", 50, "walk")
@@ -95,7 +95,7 @@ async def test_grpc_mode_never_touches_joy():
 async def test_auto_picks_joy_when_usable_and_grpc_when_not(caplog):
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await _ticks(joy, clock, 1)
     assert channel.channel == "joy"
     assert len(link.frames) == 1
@@ -105,32 +105,32 @@ async def test_auto_picks_joy_when_usable_and_grpc_when_not(caplog):
     caplog.clear()
     channel, grpc, joy, link, clock, _ = _channel()
     link.readers = 0
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await _ticks(joy, clock, 1)
     assert channel.channel == "grpc"
-    assert grpc.setpoints == [(FORWARD, "walk", None, None)]
+    assert grpc.setpoints == [(FORWARD, "walk", None, "walk")]
     assert link.frames == []
     assert "drive channel: grpc (robot not reading /joy)" in caplog.text
 
 
 async def test_auto_rechecks_at_each_drive_start_not_mid_drive():
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     link.readers = 0  # no longer usable -- but this drive has already started
 
-    await channel.set_velocity((0.6, 0.0, 0.0), "walk")
+    await channel.set_velocity((0.6, 0.0, 0.0), "walk", sdk_state="walk")
     await _ticks(joy, clock, 2)
     assert channel.channel == "joy"
     assert grpc.setpoints == []
 
-    await channel.set_velocity(STOPPED, "walk")
+    await channel.set_velocity(STOPPED, "walk", sdk_state="walk")
     await _ticks(joy, clock, REST_FRAMES)
     assert not joy.active
     frames = len(link.frames)
 
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert channel.channel == "grpc"
-    assert grpc.setpoints == [(FORWARD, "walk", None, None)]
+    assert grpc.setpoints == [(FORWARD, "walk", None, "walk")]
     await _ticks(joy, clock, 3)
     assert len(link.frames) == frames
 
@@ -140,7 +140,7 @@ async def test_a_joy_drive_the_remote_silenced_restarts_on_grpc(caplog):
     continuation -- it must not go back to /joy."""
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await _ticks(joy, clock, 1)
 
     link.remote = True
@@ -148,10 +148,10 @@ async def test_a_joy_drive_the_remote_silenced_restarts_on_grpc(caplog):
     assert not joy.active
     frames = len(link.frames)
 
-    await channel.set_velocity(FORWARD, "walk")  # the browser's keepalive
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")  # the browser's keepalive
     await _ticks(joy, clock, 3)
     assert channel.channel == "grpc"
-    assert grpc.setpoints == [(FORWARD, "walk", None, None)]
+    assert grpc.setpoints == [(FORWARD, "walk", None, "walk")]
     assert len(link.frames) == frames
     assert "drive channel: grpc (remote active)" in caplog.text
 
@@ -162,14 +162,14 @@ async def test_joy_mode_fails_loudly_when_joy_is_unavailable():
     link.ok = False
 
     with pytest.raises(SdkExecutionError, match="fake link down"):
-        await channel.set_velocity(FORWARD, "walk")
+        await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert grpc.setpoints == []
     assert not joy.active
 
 
 async def test_joy_mode_drives_on_joy_when_usable():
     channel, grpc, joy, link, clock, _ = _channel(mode="joy")
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert channel.channel == "joy"
     assert grpc.setpoints == []
 
@@ -187,7 +187,7 @@ async def test_wheel_robot_always_drives_on_grpc_in_auto(caplog):
 async def test_gait_other_than_walk_drives_on_grpc_in_auto(caplog):
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "flying_trot")
+    await channel.set_velocity(FORWARD, "flying_trot", sdk_state="walk")
     assert channel.channel == "grpc"
     assert "drive channel: grpc (gait flying_trot)" in caplog.text
 
@@ -195,12 +195,12 @@ async def test_gait_other_than_walk_drives_on_grpc_in_auto(caplog):
 async def test_robot_type_is_read_at_each_drive_start():
     """main only learns the type from the first state poll, so it is a callable."""
     channel, grpc, joy, link, clock, kind = _channel(robot_type=None)
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert channel.channel == "grpc"
-    await channel.set_velocity(STOPPED, "walk")
+    await channel.set_velocity(STOPPED, "walk", sdk_state="walk")
 
     kind["value"] = "quad"
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert channel.channel == "joy"
 
 
@@ -209,7 +209,7 @@ async def test_link_unavailable_reason_is_logged(caplog):
     channel, grpc, joy, link, clock, _ = _channel()
     link.available = False
     link.ok = False
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert "drive channel: grpc (link unavailable: fake link down)" in caplog.text
 
 
@@ -229,11 +229,11 @@ async def test_switching_to_joy_stops_the_grpc_sequence_first():
     log: list = []
     channel, grpc, joy, link, clock, _ = _channel(log=log)
     link.readers = 0
-    await channel.set_velocity(FORWARD, "walk")
-    await channel.set_velocity(STOPPED, "walk")  # brake, still decaying robot-side
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    await channel.set_velocity(STOPPED, "walk", sdk_state="walk")  # brake, still decaying robot-side
     link.readers = 1
 
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await _ticks(joy, clock, 1)
     assert channel.channel == "joy"
     stop_at = log.index(("grpc stop",))
@@ -253,13 +253,13 @@ async def test_switching_to_grpc_stops_joy_first():
 
     joy.stop = recording_stop
     link.readers = 0
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     assert joy_stops == [0]  # before gRPC got the setpoint
 
 
 async def test_zero_velocity_with_no_active_channel_is_a_no_op():
     channel, grpc, joy, link, clock, _ = _channel()
-    assert await channel.set_velocity(STOPPED, "walk") is False
+    assert await channel.set_velocity(STOPPED, "walk", sdk_state="walk") is False
     await _ticks(joy, clock, 3)
     assert grpc.setpoints == [] and grpc.stops == 0
     assert link.frames == []
@@ -268,7 +268,7 @@ async def test_zero_velocity_with_no_active_channel_is_a_no_op():
 
 async def test_stop_stops_both_channels():
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await _ticks(joy, clock, 1)
     stops = grpc.stops  # starting on /joy stopped gRPC once already
 
@@ -288,7 +288,7 @@ async def test_run_watchdog_stops_both_channels_before_its_loops_exit():
     class FakeJoy:
         active = False
 
-        def usable(self, gait, robot_type):
+        def usable(self, gait, robot_type, sdk_state):
             return True
 
         async def stop(self):
@@ -367,7 +367,7 @@ async def test_a_stop_during_the_other_channels_stop_starts_no_drive():
     channel = DriveChannel(grpc, joy, "auto", lambda: "quad")
 
     grpc.park_next = True
-    start = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk"))
+    start = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk", sdk_state="walk"))
     await asyncio.wait_for(grpc.parked.wait(), 1.0)  # start is stopping gRPC
     await channel.stop()  # E-Stop / RELEASE_CONTROL lands here
     grpc.gate.set()
@@ -406,10 +406,10 @@ async def test_a_stop_while_a_start_waits_behind_a_walk_switch_starts_no_drive()
 
 async def test_a_setpoint_after_the_stop_starts_a_new_drive():
     channel, grpc, joy, link, clock, _ = _channel()
-    await channel.set_velocity(FORWARD, "walk")
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
     await channel.stop()
     await _ticks(joy, clock, REST_FRAMES)
-    assert await channel.set_velocity(FORWARD, "walk") is True
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
     assert channel.channel == "joy"
 
 
@@ -417,8 +417,46 @@ async def test_wait_until_rested_is_bounded():
     class StuckJoy:
         active = True
 
-        def unusable_reason(self, gait, robot_type):
+        def unusable_reason(self, gait, robot_type, sdk_state):
             return None
 
     channel = DriveChannel(FakeGrpc(), StuckJoy(), "auto", lambda: "quad")
     await asyncio.wait_for(channel.wait_until_rested(timeout_s=0.05), 1.0)
+
+
+# --- /joy only in the robot's real walk (final review C1) --------------------
+
+
+async def test_auto_drives_grpc_when_the_robot_is_not_in_walk_whatever_the_gait(caplog):
+    """The browser sends no gait, so safety_manager defaults every quad DRIVE
+    to "walk"; after SET_GAIT flying_trot the gait argument still says walk.
+    Only the robot's own state can tell /joy apart from walk curves on trot."""
+    caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="flying_trot")
+    await _ticks(joy, clock, 3)
+    assert channel.channel == "grpc"
+    assert link.frames == []
+    assert grpc.setpoints == [(FORWARD, "walk", None, "flying_trot")]
+    assert "drive channel: grpc (robot in flying_trot)" in caplog.text
+
+
+async def test_auto_drives_grpc_when_the_robot_state_is_unknown():
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state=None)
+    assert channel.channel == "grpc"
+
+
+async def test_joy_mode_names_the_robot_state_it_cannot_drive_in():
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy")
+    with pytest.raises(SdkExecutionError, match="flying_trot"):
+        await channel.set_velocity(FORWARD, "walk", sdk_state="flying_trot")
+    assert grpc.setpoints == []
+    assert not joy.active
+
+
+async def test_auto_drives_joy_from_walk_and_from_balance_stand():
+    for state in ("walk", "balance_stand"):
+        channel, grpc, joy, link, clock, _ = _channel()
+        await channel.set_velocity(FORWARD, "walk", sdk_state=state)
+        assert channel.channel == "joy", state
