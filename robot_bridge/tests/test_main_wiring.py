@@ -71,7 +71,15 @@ async def test_state_update_carries_owner_active_run_and_boot_id(make_config):
     assert update.bridge_boot_id == BRIDGE_BOOT_ID
     assert update.abstract_state == "STAND" and update.sdk_state == "balance_stand"
     assert update.posture == "upright" and update.updated_at == NOW
+    assert update.leg_config == "unknown"
     assert update.robot_id == config.robot_id and update.site_id == config.site_id
+
+
+def test_state_update_carries_leg_config(make_config):
+    update = build_state_update(
+        make_config(), _state(), "upright", None, None, BRIDGE_BOOT_ID, NOW, "x",
+    )
+    assert update.leg_config == "x"
 
 
 async def test_state_update_with_no_run_and_no_owner(make_config):

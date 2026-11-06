@@ -22,6 +22,7 @@ from joy_link import JoyLink, spawn_joy_publisher
 from low_level_reader import LowLevelReader
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from position_provider import DeadReckoningPositionProvider
+from leg_config_detector import LegConfigDetector
 from posture_detector import PostureDetector
 from program_runner import RobotView
 from run_reporter import RunReporter, post_run_events
@@ -107,6 +108,7 @@ def build_state_update(
     active_run: Optional[ActiveRun],
     bridge_boot_id: str,
     updated_at: str,
+    leg_config: str = "unknown",
 ) -> StateUpdate:
     """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
     a state transition, a posture change, a heartbeat tick, a run change --
@@ -118,6 +120,8 @@ def build_state_update(
         abstract_state=latest_state.abstract_state, sdk_state=latest_state.sdk_state,
         gait=latest_state.gait, robot_type=latest_state.robot_type,
         posture=posture,
+        # A keyword, not an imported name: shared 0.0.11 drops it (version.py).
+        leg_config=leg_config,
         updated_at=updated_at,
         control_owner=control_owner,
         active_run=active_run,
@@ -300,6 +304,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # rate -- is what filters transients. Constructed even when low-level DDS
     # is off, so `posture` reads "unknown" rather than being undefined.
     posture_detector = PostureDetector()
+    # Same feed and reasoning, from the rear knee angles: change_mode() has no
+    # read-back. Classifies nothing until robot_type is known (set below).
+    leg_config_detector = LegConfigDetector()
     # Built after the CommandSender below (BridgeExecutorHost sends every step
     # through it); until then a state publish simply reports no active run.
     executor: MissionExecutor | None = None
@@ -308,7 +315,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         return build_state_update(
             config, latest_state, posture_detector.posture, safety.control_owner,
             executor.active_run if executor is not None else None,
-            BRIDGE_BOOT_ID, _utc_now_iso(),
+            BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
         )
 
     def publish_state() -> None:
@@ -316,7 +323,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         publish_state_if_known(connection, latest_state, state_update)
 
     def publish_posture_change() -> None:
-        """Republish /state when posture changes.
+        """Republish /state when posture or leg configuration changes.
 
         /state is otherwise only published on an abstract-state transition and
         on each heartbeat tick. A robot can fall without either happening for
@@ -335,6 +342,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     await adapter.connect()
     robot_type = await adapter.get_robot_config()
+    leg_config_detector.robot_type = robot_type
     connection.connect()
     connection.publish_registration(robot_type, host=host_static)
 
@@ -395,7 +403,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
         def on_lower_state(imu, motors, battery_level):
             low_level_reader.on_lower_state(imu, motors, battery_level)
-            if posture_detector.update(imu.quaternion):
+            posture_changed = posture_detector.update(imu.quaternion)
+            legs_changed = leg_config_detector.update(motors)
+            if posture_changed or legs_changed:
                 publish_posture_change()
 
         await adapter.subscribe_lower_state(on_lower_state)
