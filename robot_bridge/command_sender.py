@@ -426,6 +426,9 @@ class CommandSender:
                 await executor.pause_for_operator(command.initiated_by)
                 active = executor.active_run
                 run_paused = active is not None and active.status == "paused"
+            # A drive held from another tab of the same operator is cut
+            # before the stand-up chain, as for SET_STATE below.
+            await self._stop_drive()
             try:
                 await self.warm_up(robot_type)
             except BaseException:

@@ -1960,3 +1960,24 @@ async def test_state_gait_and_mode_changes_stop_a_held_drive_first(
         assert adapter.call_log[1] == first_robot_call
     else:
         assert adapter.change_mode_called
+
+
+@pytest.mark.asyncio
+async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
+    """A second tab of the same operator re-taking control runs the stand-up
+    chain; a /joy stick held from the first tab must not ride through it
+    (parked after the joy driver's final review)."""
+    acks = []
+    adapter = _StubAdapter(sdk_state="walk")
+    driver = _LoggingVelocityDriver(adapter.call_log)
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert driver.stop_calls == 1
+    assert adapter.call_log[0] == ("drive stop",)
+    assert adapter.call_log[1][0] == "set_state"
