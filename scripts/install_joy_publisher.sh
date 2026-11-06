@@ -18,6 +18,12 @@ VENV_PYTHON="${VENV_PYTHON:-$BRIDGE_DIR/.venv/bin/python}"
 JOY_CYCLONEDDS_HOME="${JOY_CYCLONEDDS_HOME:-/dobot_algs/middleware}"
 DDS_CONFIG="${DDS_CONFIG:-$HOME/.config/roverhub/cyclonedds.xml}"
 CYCLONEDDS_PIN="cyclonedds==0.10.5"
+# The bridge's domain: the environment, else its .env, else 0 -- so the probe
+# looks for the reader on the domain the bridge will publish on.
+if [ -z "${DDS_DOMAIN_ID:-}" ] && [ -f "$BRIDGE_DIR/.env" ]; then
+    DDS_DOMAIN_ID="$(sed -n 's/^DDS_DOMAIN_ID=\([0-9]*\).*/\1/p' "$BRIDGE_DIR/.env" | tail -n 1)"
+fi
+DDS_DOMAIN_ID="${DDS_DOMAIN_ID:-0}"
 
 if [ ! -d "$JOY_CYCLONEDDS_HOME/lib" ]; then
     echo "no $JOY_CYCLONEDDS_HOME/lib on this device -- this device stays on gRPC"
@@ -40,10 +46,10 @@ if [ -z "${CYCLONEDDS_URI:-}" ] && [ -f "$DDS_CONFIG" ]; then
     export CYCLONEDDS_URI="file://$DDS_CONFIG"
 fi
 
-echo "probing for the robot's /joy reader (publishes nothing)"
+echo "probing for the robot's /joy reader on DDS domain $DDS_DOMAIN_ID (publishes nothing)"
 cd "$BRIDGE_DIR"
 set +e
-"$VENV_PYTHON" joy_publisher_process.py --probe
+"$VENV_PYTHON" joy_publisher_process.py --probe --domain "$DDS_DOMAIN_ID"
 rc=$?
 set -e
 case "$rc" in

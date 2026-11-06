@@ -181,6 +181,35 @@ async def test_after_the_key_release_a_quiet_remote_lets_joy_drive_again():
     assert grpc.setpoints == []
 
 
+async def test_a_stop_clears_a_latch_the_key_never_released():
+    """E-Stop or Release ends the takeover: the first press after recovery
+    is a new drive, not swallowed by the old latch (parked N1)."""
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    link.remote = True
+    await _ticks(joy, clock, 1)
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is False  # latched
+    await channel.stop()
+    link.remote = False
+
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
+    assert channel.channel == "joy"
+
+
+async def test_a_stop_before_any_setpoint_saw_the_takeover_leaves_no_latch():
+    """The takeover flag was never read when the stop came; it must not latch
+    the first press after it (parked N1)."""
+    channel, grpc, joy, link, clock, _ = _channel()
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    link.remote = True
+    await _ticks(joy, clock, 1)
+    await channel.stop()
+    link.remote = False
+
+    assert await channel.set_velocity(FORWARD, "walk", sdk_state="walk") is True
+    assert channel.channel == "joy"
+
+
 async def test_a_drive_silenced_by_a_lost_link_is_not_latched():
     """Only the remote's takeover latches; a lost link means nobody is reading
     /joy, and the keepalive moves the drive onto gRPC as before."""

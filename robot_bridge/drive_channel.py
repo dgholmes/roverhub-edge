@@ -27,7 +27,7 @@ the browser keeps sending the same velocity as its 1 Hz keepalive. Treated as
 a new start, that would restart the drive on gRPC against the person holding
 the remote. So such a drive is latched: further non-zero setpoints are
 ignored (False, nothing sent on either channel) until a zero setpoint -- the
-key released -- arrives. The next press after that is a new start, re-judged
+key released -- arrives, or a stop (E-Stop, Release) ends the drive. The next press after that is a new start, re-judged
 as usual. A lost link or a keepalive rest is not latched: nobody took over.
 
 The DRIVE gate upstream (safety_manager: E-Stop latch, control owner) is
@@ -144,6 +144,10 @@ class DriveChannel:
         /joy first: its stop never yields, while gRPC's waits for any RPC in
         flight."""
         self._stop_gen += 1
+        # A stop ends any remote takeover too: forget the drive, so neither the
+        # latch nor joy's takeover flag swallows the first press after it.
+        self._remote_latched = False
+        self._channel = None
         if self._joy is not None:
             await self._joy.stop()
         await self._grpc.stop()
