@@ -1,6 +1,6 @@
-# bms_reader — the BMS fields Python cannot see, plus a DDS topic scanner
+# bms_reader — the DDS the Python binding cannot reach
 
-Two small C++ diagnostics that run on an edge device. Neither is part of the
+Three small C++ diagnostics that run on an edge device. Neither is part of the
 bridge; both link the SDK's bundled DDS middleware directly, which is why they
 are C++ and why they live outside `robot_bridge/` (the SDK-import-boundary rule
 in CLAUDE.md is about the Python bridge).
@@ -11,6 +11,8 @@ roverhub-edge/bms_reader/build.sh          # on the device; needs no root
 source roverhub-edge/scripts/setup_dds_env.sh
 ./build/bms_reader --hz 2                  # JSON lines on stdout
 ./build/dds_topic_scan --scan-s 12         # every topic the robot publishes
+./build/nav_probe --seconds 20            # the SLAM / map / localization topics
+./build/nav_probe --only can/info --stream   # live pack voltage
 ```
 
 ## Why `bms_reader` exists
@@ -68,3 +70,39 @@ ordinary user, and `CMakeLists.txt` sets an RPATH so the binaries find it.
 
 `build.sh` re-unpacks whenever the `.deb` is newer than what it unpacked, so an
 SDK pin bump cannot silently leave you building against the old middleware.
+
+## Why `nav_probe` exists
+
+The `dobot_algo` types are in neither the Python binding nor any ROS message
+package we have, so until now nothing could read `SlamState_`, `MapState_`,
+`LocRes_` or `PoseState_`. The generated C++ headers for all of them ship in
+the `.deb` we already vendor, which is what makes this possible.
+
+It answered the autonomous-patrol design's biggest open question on
+2026-11-08: **the robot's own navigation server is not running.** The request
+topics have a publisher and no subscriber, the response and state topics have a
+subscriber and no publisher — one participant running the client half, talking
+to nobody. Twenty seconds of typed subscription returned 0 samples on all six,
+against controls of 4,002 (`rt/avoid_obstacle/state`) and 148
+(`rt/can/info`). Evidence:
+`docs/research-notes/_inbox/2026-11-08-robot-nav-subsystem-probe.log`.
+
+**It is read-only on purpose.** `rt/map/req`, `rt/loc/req` and
+`rt/navigation/param_req` would start or stop mapping on a live robot, and
+nothing here publishes anything.
+
+### The charging experiment
+
+`rt/can/info` carries `vbus` and `vin` in decivolts, live at ~10 Hz — 535 and
+560 at a 55% pack, i.e. 53.5 V and 56.0 V. No shipped header mentions charging,
+plug state or battery current anywhere, so pack voltage is the only practical
+signal, and it moves in seconds where `battery_level` takes minutes.
+
+To test it, run this across a plug-in and watch the numbers:
+
+```bash
+./build/nav_probe --only can/info --stream --seconds 600 | tee charge-test.log
+```
+
+Leave it unplugged for a minute, connect the charger, leave it another few
+minutes. A pack on charge sits several volts above its resting voltage.

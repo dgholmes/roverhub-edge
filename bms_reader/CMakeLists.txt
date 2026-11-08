@@ -38,12 +38,16 @@ add_executable(bms_reader bms_reader.cc)
 target_include_directories(bms_reader PRIVATE ${MW_INCLUDES})
 target_link_libraries(bms_reader PRIVATE ${DDS_MIDDLEWARE_LIB} ${DDSCXX_LIB} ${DDSC_LIB} pthread)
 
+add_executable(nav_probe nav_probe.cc)
+target_include_directories(nav_probe PRIVATE ${MW_INCLUDES})
+target_link_libraries(nav_probe PRIVATE ${DDS_MIDDLEWARE_LIB} ${DDSCXX_LIB} ${DDSC_LIB} pthread)
+
 add_executable(dds_topic_scan dds_topic_scan.cc)
 target_include_directories(dds_topic_scan PRIVATE ${MW_INCLUDES})
 target_link_libraries(dds_topic_scan PRIVATE ${DDSC_LIB} pthread)
 
 # Without this the binaries find no libddscxx at run time, because the prefix is
 # not on the default loader path -- the whole point of not installing it.
-set_target_properties(bms_reader dds_topic_scan PROPERTIES
+set_target_properties(bms_reader nav_probe dds_topic_scan PROPERTIES
     BUILD_RPATH "${DOBOT_MW_PREFIX}/lib"
     INSTALL_RPATH "${DOBOT_MW_PREFIX}/lib")
