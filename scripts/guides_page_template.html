@@ -1,0 +1,634 @@
+<title>RoverHub Edge Guides</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: guide index on the left, the guide in a reading column, its outline on the
+   right when there is room. Tokens follow the house UI design system (Outfit, iOS blue,
+   neutral greys); dark is the default. */
+:root {
+  --bg: #181819;
+  --surface: #1f1f21;
+  --bar: #232325;
+  --sunk: #242426;
+  --hover: rgba(255,255,255,0.04);
+  --active: rgba(255,255,255,0.08);
+  --ink: #e8e8ea;
+  --muted: #aeaeb2;
+  --faint: #636366;
+  --line: #2c2c2e;
+  --inp: #2a2a2c;
+  --inp-b: #3a3a3c;
+  --accent: #0a84ff;
+  --accent-soft: rgba(10,132,255,0.12);
+  --amber: #ff9f0a;
+  --amber-bg: rgba(255,159,10,0.12);
+  --green: #30d158;
+  --code-bg: #141415;
+  --code-bar: #1c1c1e;
+  --code-ink: #e8e8ea;
+  --code-dim: #8e8e93;
+  --mark: rgba(255,159,10,0.35);
+  --font-body: "Outfit", "Pretendard Variable", "Noto Sans KR", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg: #f0f0f3; --surface: #ffffff; --bar: #e8e8ed; --sunk: #e8e8ed;
+  --hover: rgba(0,0,0,0.04); --active: rgba(0,0,0,0.07);
+  --ink: #1c1c1e; --muted: #48484a; --faint: #8e8e93; --line: #e5e5ea;
+  --inp: #f0f0f3; --inp-b: #d1d1d6;
+  --accent-soft: rgba(10,132,255,0.08); --amber-bg: rgba(255,159,10,0.14);
+  --code-bg: #1c1c1e; --code-bar: #232325; --mark: rgba(255,159,10,0.40);
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html { scroll-padding-top: 72px; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.6;
+}
+body::before {
+  content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px);
+  z-index: 10; background: var(--bar);
+}
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.25); border-radius: 2px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(128,128,128,0.45); }
+
+/* Top bar */
+.topbar {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  height: 48px; background: var(--bar); border-bottom: 1px solid var(--line);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; align-items: center; gap: 12px;
+}
+.brand { display: flex; align-items: baseline; gap: 12px; min-width: 0; cursor: pointer; background: none; border: 0; padding: 0; }
+.brand b { font-size: 15px; font-weight: 700; letter-spacing: -0.015em; white-space: nowrap; }
+.brand span { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spacer { flex: 1; }
+.tool {
+  width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted); cursor: pointer; flex: none;
+}
+.tool:hover { background: var(--hover); }
+.tool svg { width: 15px; height: 15px; }
+.menu-btn {
+  display: none; align-items: center; gap: 8px; border: 0; border-radius: 7px;
+  background: var(--active); padding: 4px 12px; cursor: pointer; font-weight: 600; font-size: 13px;
+}
+.menu-btn svg { width: 15px; height: 15px; }
+
+/* Shell */
+.shell { display: grid; grid-template-columns: 288px minmax(0, 1fr); }
+.side {
+  position: sticky; top: calc(env(safe-area-inset-top, 0px) + 48px);
+  height: calc(100vh - 48px - env(safe-area-inset-top, 0px));
+  overflow-y: auto; background: var(--surface); border-right: 1px solid var(--line);
+  padding: 16px 12px 40px max(12px, env(safe-area-inset-left, 0px));
+  display: flex; flex-direction: column; gap: 16px;
+}
+.search { position: relative; }
+.search input {
+  width: 100%; height: 32px; border: 1px solid var(--inp-b); border-radius: 7px; background: var(--inp); color: var(--ink);
+  padding: 0 12px 0 32px; font: inherit; font-size: 13px;
+}
+.search input::placeholder { color: var(--faint); }
+.search input:focus { outline: none; border-color: var(--accent); }
+.search svg { position: absolute; left: 10px; top: 50%; translate: 0 -50%; width: 14px; height: 14px; color: var(--faint); }
+.nav-home {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  border: 0; border-radius: 7px; background: transparent; padding: 7px 12px; cursor: pointer; font-weight: 600; font-size: 13px;
+}
+#nav { display: flex; flex-direction: column; gap: 16px; }
+.nav-group h3 {
+  margin: 0 0 4px 12px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--faint);
+}
+.nav-group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.nav-item {
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: baseline; gap: 8px;
+  width: 100%; text-align: left; border: 0; border-radius: 7px; background: transparent;
+  padding: 7px 12px; cursor: pointer; font-size: 13px; line-height: 1.35; color: var(--muted);
+}
+.nav-item .n { font-family: var(--font-mono); font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.nav-item .hits { font-size: 11px; color: var(--accent); font-weight: 600; }
+.nav-item:hover, .nav-home:hover { background: var(--hover); }
+.nav-item[aria-current="page"], .nav-home[aria-current="page"] { background: var(--active); color: var(--ink); font-weight: 500; }
+.nav-empty { color: var(--faint); font-size: 13px; padding: 0 12px; margin: 0; }
+
+.main {
+  min-width: 0;
+  padding-block: 32px 80px;
+  padding-left: max(32px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { display: grid; grid-template-columns: minmax(0, 46rem) 220px; gap: 48px; justify-content: start; }
+.outline-rail { position: sticky; top: 80px; align-self: start; max-height: calc(100vh - 104px); overflow-y: auto; font-size: 13px; }
+.outline-rail h4, .outline-inline summary { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--faint); margin: 0 0 8px; }
+.outline-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.outline-list button {
+  border: 0; background: none; text-align: left; padding: 4px 0; cursor: pointer; color: var(--muted); line-height: 1.35; width: 100%;
+}
+.outline-list button:hover { color: var(--accent); }
+.outline-list .h3 button { padding-left: 12px; font-size: 12px; color: var(--faint); }
+.outline-inline { display: none; background: var(--surface); border-radius: 10px; padding: 12px 16px; margin-bottom: 24px; }
+.outline-inline summary { cursor: pointer; margin: 0; }
+.outline-inline[open] summary { margin-bottom: 8px; }
+
+/* Guide header */
+.ghead { display: flex; flex-direction: column; gap: 4px; margin-bottom: 28px; }
+.ghead .eyebrow { font-size: 10px; font-weight: 700; color: var(--accent); letter-spacing: 0.08em; }
+.ghead h1 { font-size: 32px; font-weight: 700; line-height: 1.15; margin: 0; letter-spacing: -0.02em; text-wrap: balance; }
+.ghead .sub { font-size: 18px; color: var(--muted); margin: 0; text-wrap: balance; }
+.ghead .src { font-size: 12px; color: var(--faint); font-family: var(--font-mono); margin-top: 4px; }
+
+/* Rendered markdown */
+.md { overflow-wrap: anywhere; }
+.md > * + * { margin-top: 0.9em; }
+.md p, .md ul, .md ol { margin-block: 0; }
+.md * + p, .md * + ul, .md * + ol { margin-top: 0.9em; }
+.md h2 {
+  font-size: 24px; font-weight: 700; line-height: 1.25; margin: 2.2em 0 0.2em; letter-spacing: -0.015em; text-wrap: balance;
+  padding-top: 0.9em; border-top: 1px solid var(--line);
+}
+.md h3 { font-size: 19px; font-weight: 600; line-height: 1.3; margin: 1.8em 0 0.1em; text-wrap: balance; }
+.md h4 { font-size: 16px; font-weight: 600; margin: 1.4em 0 0; }
+.md strong { font-weight: 600; }
+.md ul, .md ol { padding-left: 1.4em; }
+.md li + li { margin-top: 0.35em; }
+.md li > ul, .md li > ol { margin-top: 0.35em; }
+.md a { color: var(--accent); text-underline-offset: 2px; }
+.md a.xref { text-decoration: none; background: var(--accent-soft); border-radius: 4px; padding: 0 4px; font-weight: 500; cursor: pointer; }
+.md a.xref:hover { text-decoration: underline; }
+.md .ref { font-family: var(--font-mono); font-size: 0.86em; color: var(--muted); }
+.md :not(pre) > code {
+  font-family: var(--font-mono); font-size: 0.84em; background: var(--sunk); padding: 0.1em 0.35em; border-radius: 4px;
+}
+.md hr { border: 0; height: 1px; background: var(--line); margin: 2em 0; }
+.md blockquote { margin: 0; padding: 12px 16px; background: var(--surface); border-radius: 10px; color: var(--muted); }
+.md .warn { background: var(--amber-bg); padding: 12px 16px; border-radius: 10px; }
+.md mark { background: var(--mark); color: inherit; border-radius: 2px; }
+
+.tablewrap { overflow-x: auto; background: var(--surface); border-radius: 10px; }
+.md table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.45; }
+.md th { text-align: left; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--faint); background: var(--sunk); }
+.md th, .md td { padding: 8px 12px; vertical-align: top; }
+.md tr + tr td { border-top: 1px solid var(--line); }
+.md td code { white-space: nowrap; }
+
+/* Command blocks: dark in both themes */
+.cmd { margin: 0; border-radius: 10px; overflow: hidden; background: var(--code-bg); }
+.md * + .cmd, .md .cmd + * { margin-top: 1em; }
+.cmd-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: var(--code-bar); padding: 4px 4px 4px 16px;
+  font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--code-dim); letter-spacing: 0.08em;
+}
+.copy {
+  display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: 6px; cursor: pointer;
+  background: transparent; color: var(--code-ink); padding: 4px 12px; font-size: 12px; font-weight: 600; text-transform: none; letter-spacing: 0;
+}
+.copy:hover { background: rgba(255,255,255,0.08); }
+.copy svg { width: 14px; height: 14px; }
+.copy.done { color: var(--green); }
+.cmd pre { margin: 0; padding: 12px 16px 16px; overflow-x: auto; }
+.cmd code { font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6; color: var(--code-ink); white-space: pre; }
+.cmd .c { color: var(--code-dim); font-style: italic; }
+
+/* Home */
+.home { display: flex; flex-direction: column; gap: 40px; max-width: 64rem; }
+.hero h1 { font-size: 32px; font-weight: 700; margin: 0; letter-spacing: -0.02em; line-height: 1.15; }
+.hero p { margin: 8px 0 0; color: var(--muted); font-size: 17px; max-width: 44rem; }
+.hero code { font-family: var(--font-mono); font-size: 0.84em; background: var(--sunk); padding: 0.1em 0.35em; border-radius: 4px; }
+.task { background: var(--surface); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 20px; }
+.task-head { display: flex; flex-direction: column; gap: 4px; }
+.task-head .eyebrow { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); font-weight: 700; }
+.task-head h2 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }
+.task-head p { margin: 0; color: var(--muted); max-width: 46rem; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; padding: 12px 0; counter-increment: s; }
+.steps li + li { border-top: 1px solid var(--line); }
+.steps li::before {
+  content: counter(s); width: 28px; height: 28px; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+  display: grid; place-items: center; font-weight: 600; font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.steps b { display: block; font-weight: 600; }
+.steps .what { color: var(--muted); font-size: 15px; }
+.steps code, .pane code { font-family: var(--font-mono); font-size: 0.82em; background: var(--sunk); padding: 0.1em 0.35em; border-radius: 4px; }
+.pane code { background: var(--surface); }
+.go {
+  display: inline-flex; align-items: baseline; border: 0; cursor: pointer; padding: 0 8px; border-radius: 5px;
+  background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: 13px; white-space: nowrap;
+}
+.go:hover { text-decoration: underline; }
+.split { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 16px; }
+.pane { background: var(--sunk); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pane h3 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+.pane p, .pane ul { margin: 0; font-size: 15px; }
+.pane p { color: var(--muted); }
+.pane ul { padding-left: 1.2em; display: flex; flex-direction: column; gap: 8px; }
+.pane .tag { display: inline-flex; align-items: center; gap: 8px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; }
+.pane .tag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+.lib h2 { font-size: 24px; font-weight: 700; letter-spacing: -0.015em; margin: 0 0 16px; }
+.lib-group + .lib-group { margin-top: 24px; }
+.lib-group h3 { margin: 0 0 8px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--faint); }
+.lib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 12px; }
+.card {
+  display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 8px; text-align: left; cursor: pointer;
+  border: 0; border-radius: 10px; background: var(--surface); padding: 12px 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+}
+.card:hover { background: var(--sunk); transform: translateY(-1px); }
+.card .n { font-family: var(--font-mono); color: var(--accent); font-weight: 600; font-size: 13px; padding-top: 1px; }
+.card b { display: block; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+.card span { display: block; color: var(--faint); font-size: 12px; line-height: 1.4; margin-top: 4px; }
+.foot { color: var(--faint); font-size: 12px; }
+.foot code { font-family: var(--font-mono); }
+
+.toast {
+  position: fixed; left: 50%; translate: -50% 0; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  background: var(--ink); color: var(--bg); padding: 8px 16px; border-radius: 8px; font-size: 13px; z-index: 20;
+}
+
+@media (max-width: 1180px) {
+  .page { grid-template-columns: minmax(0, 46rem); }
+  .outline-rail { display: none; }
+  .outline-inline { display: block; }
+}
+@media (max-width: 880px) {
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .menu-btn { display: inline-flex; }
+  .main { padding-left: max(16px, env(safe-area-inset-left, 0px)); }
+  .side {
+    position: fixed; z-index: 8; left: 0; right: 0; top: calc(env(safe-area-inset-top, 0px) + 48px);
+    height: auto; max-height: calc(100vh - 48px - env(safe-area-inset-top, 0px)); border-right: 0;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.3);
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  .side:not(.open) { display: none; }
+  .brand span { display: none; }
+  .task { padding: 20px 16px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .nav-item, .card, .copy, .tool { transition: background-color 120ms, transform 120ms; }
+}
+</style>
+
+<header class="topbar">
+  <button class="menu-btn" id="menu-btn" aria-expanded="false" aria-controls="side">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Guides
+  </button>
+  <button class="brand" id="brand" aria-label="Start page"><b>RoverHub Edge Guides</b><span id="brand-sub">Jetson · Raspberry Pi · robot link · lidar</span></button>
+  <span class="spacer"></span>
+  <button class="tool" id="theme-btn" type="button"></button>
+</header>
+
+<div class="shell">
+  <nav class="side" id="side" aria-label="Guides">
+    <div class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="q" type="search" placeholder="Search all guides" autocomplete="off" aria-label="Search all guides">
+    </div>
+    <button class="nav-home" id="nav-home">Start here</button>
+    <div id="nav"></div>
+  </nav>
+
+  <main class="main" id="main">
+    <section class="home" id="home">
+      <div class="hero">
+        <h1>Edge guides</h1>
+        <p>Every guide from <code>roverhub-edge/docs</code> in one place. Click a command's Copy button and paste it into your SSH window.</p>
+      </div>
+
+      <section class="task" aria-labelledby="map-h">
+        <div class="task-head">
+          <span class="eyebrow">Doing today</span>
+          <h2 id="map-h">Mapping with the lidar on the robot</h2>
+          <p>Follow guide 13 from top to bottom. It is the checklist. Guide 12 explains the same steps in depth, so open it only for the topics listed under "When to open guide 12".</p>
+        </div>
+        <ol class="steps">
+          <li><div><b>Power on and check the lidar link</b><span class="what">Lidar first, then the Jetson. Ping the lidar from the Jetson.</span> <button class="go" data-go="g13" data-sec="1">13 §1–2</button></div></li>
+          <li><div><b>Start the driver, FAST-LIO2 and Foxglove bridge</b><span class="what">Four SSH windows to the Jetson. The FAST-LIO2 command includes the dense-map setting. The robot must be completely still when FAST-LIO2 starts.</span> <button class="go" data-go="g13" data-sec="3">13 §3</button></div></li>
+          <li><div><b>Record a bag in a fifth window</b><span class="what">Optional, and worth it for the first robot runs: a smeared map can be rebuilt offline from it.</span> <button class="go" data-go="g12" data-sec="7">12 §7</button></div></li>
+          <li><div><b>Open Foxglove on the PC</b><span class="what"><code>ws://10.0.12.116:8765</code>, a 3D panel, frame <code>camera_init</code>, <code>/cloud_registered</code> with decay 600. Keep it light: point clouds share the Jetson's WiFi with the bridge.</span> <button class="go" data-go="g13" data-sec="4">13 §4</button></div></li>
+          <li><div><b>Drive the robot slowly from RoverHub LiveOps</b><span class="what">Watch Foxglove, keep walls in view, finish where you started.</span> <button class="go" data-go="g13" data-sec="5">13 §5</button></div></li>
+          <li><div><b>Save the map, then copy it to the PC</b><span class="what">Call <code>/map_save</code> before stopping FAST-LIO2. Ctrl+C saves nothing.</span> <button class="go" data-go="g13" data-sec="6">13 §6</button></div></li>
+          <li><div><b>Shut down in order</b><span class="what">FAST-LIO2, then Foxglove bridge, then the driver.</span> <button class="go" data-go="g13" data-sec="7">13 §7</button></div></li>
+        </ol>
+        <div class="split">
+          <div class="pane">
+            <h3>When to open guide 12</h3>
+            <ul>
+              <li>What the dense setting does: <button class="go" data-go="g12" data-sec="5">12 §5</button></li>
+              <li>A map with real colours (needs a camera): <button class="go" data-go="g12" data-sec="6.3">12 §6.3</button></li>
+              <li>Recording a bag: <button class="go" data-go="g12" data-sec="7">12 §7</button></li>
+              <li>Viewing the saved map in CloudCompare: <button class="go" data-go="g12" data-sec="6.2">12 §6.2</button></li>
+              <li>Something's wrong with FAST-LIO2: <button class="go" data-go="g12" data-sec="8">12 §8</button></li>
+            </ul>
+            <p>Window numbers differ: guide 12 calls the spare window W3 when Foxglove isn't running. With Foxglove, both guides use W3 for Foxglove and W4 for saving and checks.</p>
+          </div>
+          <div class="pane">
+            <h3>When to open guide 11</h3>
+            <ul>
+              <li>The lidar doesn't answer ping, or the driver never goes quiet: <button class="go" data-go="g11" data-sec="8">11 §8</button></li>
+              <li>The lidar network or driver needs setting up again on a fresh device: <button class="go" data-go="g11">guide 11</button></li>
+            </ul>
+          </div>
+          <div class="pane new">
+            <span class="tag">On the robot</span>
+            <ul>
+              <li>"Hold still for 2–3 s" means the whole robot. Start FAST-LIO2 with the robot standing or lying still, not walking.</li>
+              <li>Drive slowly and avoid spinning on the spot. Fast turns are where FAST-LIO2 breaks. <button class="go" data-go="g13" data-sec="5">13 §5</button></li>
+              <li>If the console shows the Jetson's robot frozen while mapping, the WiFi upload is full. Hide <code>/cloud_registered</code> in Foxglove and close camera panels. <button class="go" data-go="g13" data-sec="4.2">13 §4.2</button></li>
+              <li>Drive from the console only. Foxglove can publish to the robot's own topics, which bypasses every safety check.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="lib" aria-labelledby="lib-h">
+        <h2 id="lib-h">All guides</h2>
+        <div id="lib"></div>
+      </section>
+
+      <p class="foot" id="foot"></p>
+    </section>
+
+    <div class="page" id="guide-page" hidden>
+      <article id="article" class="md-host"></article>
+      <aside class="outline-rail" aria-label="On this page"><h4>On this page</h4><ul class="outline-list" id="outline-rail"></ul></aside>
+    </div>
+  </main>
+</div>
+
+<script type="application/json" id="guide-data">__GUIDE_DATA__</script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script>
+(function () {
+  const D = JSON.parse(document.getElementById('guide-data').textContent);
+  const ALL = D.groups.flatMap(g => g.items);
+  const byId = Object.fromEntries(ALL.map(i => [i.id, i]));
+  const byNum = Object.fromEntries(ALL.filter(i => i.num).map(i => [i.num, i]));
+  const $ = id => document.getElementById(id);
+  const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const COPY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+  let current = 'home';
+  let sections = {};
+  let query = '';
+
+  // ---------- sidebar + library ----------
+  function buildNav() {
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0;
+    $('nav').innerHTML = D.groups.map(g => {
+      const items = g.items.map(it => {
+        let hits = '';
+        if (terms.length) {
+          const hay = (it.title + ' ' + it.subtitle + ' ' + it.md).toLowerCase();
+          if (!terms.every(t => hay.includes(t))) return '';
+          hits = String(hay.split(terms[0]).length - 1);
+        }
+        shown++;
+        return `<li><button class="nav-item" data-go="${it.id}" ${it.id === current ? 'aria-current="page"' : ''}>
+          <span class="n">${it.num || '·'}</span><span>${esc(it.title)}</span><span class="hits">${hits}</span></button></li>`;
+      }).join('');
+      return items ? `<div class="nav-group"><h3>${esc(g.name)}</h3><ul>${items}</ul></div>` : '';
+    }).join('') || '';
+    if (!shown) $('nav').innerHTML = `<p class="nav-empty">No guide mentions “${esc(query)}”.</p>`;
+    if (current === 'home') $('nav-home').setAttribute('aria-current', 'page');
+    else $('nav-home').removeAttribute('aria-current');
+  }
+  function buildLib() {
+    $('lib').innerHTML = D.groups.map(g => `<div class="lib-group"><h3>${esc(g.name)}</h3><div class="lib-grid">${
+      g.items.map(it => `<button class="card" data-go="${it.id}"><span class="n">${it.num || '·'}</span><span><b>${esc(it.title)}</b><span>${esc(it.subtitle)}</span></span></button>`).join('')
+    }</div></div>`).join('');
+    $('foot').innerHTML = `${ALL.length} guides, built ${esc(D.built)} from roverhub-edge <code>${esc(D.commit)}</code>. To change a guide, edit its <code>.md</code> file in <code>docs/guides/</code> and rebuild with <code>scripts/build_guides_page.py</code>.`;
+  }
+
+  // ---------- rendering a guide ----------
+  const LANG = { bash: 'bash', sh: 'bash', shell: 'bash', console: 'bash', powershell: 'PowerShell · on the PC', ps1: 'PowerShell · on the PC',
+    yaml: 'yaml', yml: 'yaml', python: 'python', py: 'python', ini: 'config', toml: 'toml', json: 'json', xml: 'xml', text: 'text' };
+  const HASH_COMMENT = new Set(['bash', 'sh', 'shell', 'console', 'powershell', 'ps1', 'yaml', 'yml', 'python', 'py', 'ini', 'toml', '']);
+
+  function dimComments(text, lang) {
+    if (!HASH_COMMENT.has(lang)) return esc(text);
+    return text.split('\n').map(line => {
+      let q = null;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (q) { if (ch === q) q = null; continue; }
+        if (ch === '"' || ch === "'") { q = ch; continue; }
+        if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+          return esc(line.slice(0, i)) + '<span class="c">' + esc(line.slice(i)) + '</span>';
+        }
+      }
+      return esc(line);
+    }).join('\n');
+  }
+
+  function slug(s) { return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60); }
+  function secKey(text) { const m = text.match(/^§?\s*(\d+(?:\.\d+)*)\.?\s/); return m ? m[1] : null; }
+
+  function linkify(root, guide) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => n.parentElement.closest('pre, code, a, button, h1, h2, h3, h4') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const re = /\b([Gg]uides?) (\d{2})(?:\s?§\s?(\d+(?:\.\d+)?))?|§\s?(\d+(?:\.\d+)?)/g;
+    for (const node of nodes) {
+      const text = node.nodeValue;
+      if (!re.test(text)) continue;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let last = 0, m;
+      while ((m = re.exec(text))) {
+        let target = null, sec = null;
+        if (m[2]) { if (byNum[m[2]]) { target = byNum[m[2]].id; sec = m[3] || null; } }
+        else {
+          // A bare "§x" right after inline code (e.g. `docs/10` §2.2) refers to that file, not this guide.
+          const prev = node.previousSibling;
+          const afterCode = m.index === 0 || /^\s*$/.test(text.slice(0, m.index));
+          if (!(afterCode && prev && prev.nodeName === 'CODE') && sections[m[4]]) { target = guide.id; sec = m[4]; }
+        }
+        if (!target) continue;
+        frag.append(text.slice(last, m.index));
+        const a = document.createElement('a');
+        a.className = 'xref'; a.href = '#' + target; a.dataset.go = target;
+        if (sec) a.dataset.sec = sec;
+        a.textContent = m[0];
+        frag.append(a);
+        last = m.index + m[0].length;
+      }
+      if (last === 0) continue;
+      frag.append(text.slice(last));
+      node.replaceWith(frag);
+    }
+  }
+
+  function markQuery(root) {
+    const terms = query.toLowerCase().split(/\s+/).filter(t => t.length > 1);
+    if (!terms.length) return null;
+    const re = new RegExp(terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => n.parentElement.closest('button, .cmd-bar') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    const nodes = []; while (walker.nextNode()) nodes.push(walker.currentNode);
+    let first = null, count = 0;
+    for (const node of nodes) {
+      const text = node.nodeValue; re.lastIndex = 0;
+      if (!re.test(text) || count > 400) continue;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment(); let last = 0, m;
+      while ((m = re.exec(text))) {
+        frag.append(text.slice(last, m.index));
+        const mk = document.createElement('mark'); mk.textContent = m[0]; frag.append(mk);
+        first = first || mk; count++; last = m.index + m[0].length;
+      }
+      frag.append(text.slice(last)); node.replaceWith(frag);
+    }
+    return first;
+  }
+
+  function renderGuide(g) {
+    const art = $('article');
+    const body = marked.parse(g.md, { gfm: true });
+    art.innerHTML = `<header class="ghead"><span class="eyebrow">${g.num ? 'GUIDE ' + g.num : 'CHEAT SHEET'}</span>
+      <h1>${esc(g.title)}</h1>${g.subtitle ? `<p class="sub">${esc(g.subtitle)}</p>` : ''}<span class="src">${esc(g.file)}</span></header>
+      <details class="outline-inline" id="outline-inline"><summary>On this page</summary><ul class="outline-list" id="outline-list-inline"></ul></details>
+      <div class="md">${body}</div>`;
+    const md = art.querySelector('.md');
+
+    sections = {};
+    const outline = [];
+    md.querySelectorAll('h2, h3').forEach(h => {
+      h.id = g.id + '-' + slug(h.textContent);
+      const k = secKey(h.textContent);
+      if (k && !sections[k]) sections[k] = h.id;
+      outline.push(`<li class="${h.tagName.toLowerCase()}"><button data-scroll="${h.id}">${esc(h.textContent)}</button></li>`);
+    });
+    $('outline-rail').innerHTML = outline.join('');
+    $('outline-list-inline').innerHTML = outline.join('');
+    $('outline-inline').hidden = outline.length < 3;
+
+    md.querySelectorAll('table').forEach(t => { const w = document.createElement('div'); w.className = 'tablewrap'; t.replaceWith(w); w.append(t); });
+
+    md.querySelectorAll('pre > code').forEach(code => {
+      const lang = ((code.className.match(/language-(\S+)/) || [])[1] || '').toLowerCase();
+      const raw = code.textContent.replace(/\n$/, '');
+      code.innerHTML = dimComments(raw, lang);
+      const pre = code.parentElement;
+      const fig = document.createElement('figure'); fig.className = 'cmd';
+      fig.innerHTML = `<div class="cmd-bar"><span>${esc(LANG[lang] || lang || 'command')}</span><button class="copy" type="button">${COPY_SVG}Copy</button></div>`;
+      pre.replaceWith(fig); fig.append(pre);
+      fig.querySelector('.copy').dataset.copy = raw;
+    });
+
+    md.querySelectorAll('p').forEach(p => { if (/^\s*⚠/.test(p.textContent)) p.classList.add('warn'); });
+
+    md.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href');
+      if (/^https?:/i.test(href)) { a.target = '_blank'; a.rel = 'noopener'; return; }
+      const m = href.match(/(?:^|\/)(\d{2})-[^/#]*\.md(?:#.*)?$/);
+      // Only sibling guides: "07-x.md", "./07-x.md" or ".../guides/07-x.md" -- not repo docs like docs/07-tracker.md.
+      const sibling = !href.includes('/') || href.startsWith('./') || /(^|\/)guides\/\d{2}-/.test(href);
+      if (m && byNum[m[1]] && sibling) {
+        a.classList.add('xref'); a.dataset.go = byNum[m[1]].id; a.setAttribute('href', '#' + byNum[m[1]].id); return;
+      }
+      if (href.startsWith('#')) { const t = md.querySelector('[id$="-' + slug(href.slice(1)) + '"]'); if (t) { a.dataset.scroll = t.id; } return; }
+      const span = document.createElement('span'); span.className = 'ref'; span.title = href + ' (in the repo)';
+      span.textContent = a.textContent; a.replaceWith(span);
+    });
+
+    linkify(md, g);
+    return markQuery(md);
+  }
+
+  function go(id, sec, push) {
+    if (id !== 'home' && !byId[id]) id = 'home';
+    current = id;
+    closeMenu();
+    if (id === 'home') {
+      $('home').hidden = false; $('guide-page').hidden = true;
+      document.title = 'RoverHub Edge Guides';
+      window.scrollTo(0, 0);
+    } else {
+      const g = byId[id];
+      $('home').hidden = true; $('guide-page').hidden = false;
+      const firstMark = renderGuide(g);
+      const target = sec && sections[sec] ? $(sections[sec]) : null;
+      if (target) target.scrollIntoView();
+      else if (firstMark) firstMark.scrollIntoView({ block: 'center' });
+      else window.scrollTo(0, 0);
+    }
+    buildNav();
+    if (push !== false) { try { history.replaceState(null, '', '#' + id); } catch (e) { /* hash is optional */ } }
+  }
+
+  // ---------- events ----------
+  function toast(msg) {
+    const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; t.setAttribute('role', 'status');
+    document.body.append(t); setTimeout(() => t.remove(), 1800);
+  }
+  async function copy(btn) {
+    const text = btn.dataset.copy;
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.classList.add('done'); btn.lastChild.nodeValue = 'Copied';
+      setTimeout(() => { btn.classList.remove('done'); btn.lastChild.nodeValue = 'Copy'; }, 1500);
+    } catch (e) {
+      const code = btn.closest('.cmd').querySelector('code');
+      const r = document.createRange(); r.selectNodeContents(code);
+      const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+      toast('Selected. Press Ctrl+C to copy');
+    }
+  }
+  document.addEventListener('click', e => {
+    const c = e.target.closest('.copy'); if (c) { copy(c); return; }
+    const s = e.target.closest('[data-scroll]');
+    if (s) { e.preventDefault(); const t = $(s.dataset.scroll); if (t) t.scrollIntoView(); const d = $('outline-inline'); if (d && s.closest('#outline-inline')) d.open = false; return; }
+    const g = e.target.closest('[data-go]');
+    if (g) { e.preventDefault(); go(g.dataset.go, g.dataset.sec || null); }
+  });
+  $('brand').addEventListener('click', () => go('home'));
+  $('nav-home').addEventListener('click', () => go('home'));
+  let qTimer;
+  $('q').addEventListener('input', e => {
+    clearTimeout(qTimer);
+    qTimer = setTimeout(() => { query = e.target.value.trim(); buildNav(); if (current !== 'home') go(current, null, false); }, 150);
+  });
+  function closeMenu() { $('side').classList.remove('open'); $('menu-btn').setAttribute('aria-expanded', 'false'); }
+  $('menu-btn').addEventListener('click', () => {
+    const open = $('side').classList.toggle('open');
+    $('menu-btn').setAttribute('aria-expanded', String(open));
+  });
+  window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (h && h !== current) go(h, null, false); });
+
+  // Theme: dark unless the reader picked light on this device.
+  const MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+  const SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  function setTheme(t, save) {
+    document.documentElement.setAttribute('data-theme', t);
+    $('theme-btn').innerHTML = t === 'dark' ? MOON : SUN;
+    $('theme-btn').title = t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+    $('theme-btn').setAttribute('aria-label', $('theme-btn').title);
+    if (save) { try { localStorage.setItem('guides-theme', t); } catch (e) { /* not stored; still switches */ } }
+  }
+  let stored = null;
+  try { stored = localStorage.getItem('guides-theme'); } catch (e) { /* storage blocked */ }
+  setTheme(stored === 'light' ? 'light' : 'dark', false);
+  $('theme-btn').addEventListener('click', () =>
+    setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true));
+
+  buildLib();
+  const start = location.hash.slice(1);
+  go(byId[start] ? start : 'home', null, false);
+})();
+</script>
