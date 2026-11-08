@@ -91,18 +91,29 @@ against controls of 4,002 (`rt/avoid_obstacle/state`) and 148
 `rt/navigation/param_req` would start or stop mapping on a live robot, and
 nothing here publishes anything.
 
-### The charging experiment
+### The charging experiment — run, and negative
 
-`rt/can/info` carries `vbus` and `vin` in decivolts, live at ~10 Hz — 535 and
-560 at a 55% pack, i.e. 53.5 V and 56.0 V. No shipped header mentions charging,
-plug state or battery current anywhere, so pack voltage is the only practical
-signal, and it moves in seconds where `battery_level` takes minutes.
+`rt/can/info` carries `vbus` and `vin` in decivolts, live at ~10 Hz. No shipped
+header mentions charging, plug state or battery current anywhere, so these were
+the only candidate for a fast "is it charging" signal.
 
-To test it, run this across a plug-in and watch the numbers:
+**They do not track the charger.** Logged across an unplug and a re-plug,
+2026-11-08:
+
+| | plugged, 360 s | unplugged, 420 s |
+|---|---|---|
+| `vbus` | median 535 throughout | **constant 535, zero variation** |
+| `vin` | jitter {535, 552, 560, 569, 585} | jitter {535, 552, 560, 594} |
+
+Identical in and out. These are internal rails downstream of the pack, and the
+jitter is most likely per-CAN-node samples multiplexed onto one field, which
+fits a struct called `CanErrdata_`. Don't retry this.
+
+What works is `battery_level`'s **direction**: ~55% → 60% over ~32 min on
+charge, against 60 → 59 → 58 within five minutes off it. So "not charging"
+takes 3–5 minutes to see and "charging" 10–15, never less.
 
 ```bash
-./build/nav_probe --only can/info --stream --seconds 600 | tee charge-test.log
+./build/bms_reader --hz 0.2 | tee charge-watch.log          # the signal that works
+./build/nav_probe --only can/info --stream --seconds 600    # the one that doesn't
 ```
-
-Leave it unplugged for a minute, connect the charger, leave it another few
-minutes. A pack on charge sits several volts above its resting voltage.

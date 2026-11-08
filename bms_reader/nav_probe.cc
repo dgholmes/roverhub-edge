@@ -206,9 +206,15 @@ int main(int argc, char** argv) {
 
     // Charging: the SDK has no charge flag, no battery current and no "plugged
     // in" anywhere (grepped every header). CanErrdata_ carries vbus and vin,
-    // which are the only voltages the robot reports at all -- if either tracks
-    // the charger, this is the signal. Untested, and it lives inside a struct
-    // named for error data, so it may be a fault snapshot rather than live.
+    // the only voltages the robot reports at all, so they were the obvious
+    // candidate.
+    //
+    // They do not work, tested 2026-11-08 across an unplug and a re-plug: with
+    // the charger OUT for 420 s vbus held a constant 535 with zero variation,
+    // and vin jittered over the same set as when plugged. Internal rails, not
+    // charger input. Kept here anyway -- it is live pack-side telemetry nothing
+    // else reports, and the next person to have this idea should find the
+    // measurement rather than repeat it.
     probe<dobotmh4::msg::dds_::CanInfo_>(
         middleware, "rt/can/info", "CHARGING CANDIDATE -- vbus / vin",
         [](const dobotmh4::msg::dds_::CanInfo_& s) {
