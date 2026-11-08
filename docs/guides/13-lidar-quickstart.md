@@ -54,14 +54,22 @@ Commands work from **any folder**.
 ros2 launch livox_ros_driver2 msg_MID360s_launch.py
 ```
 
-**W2 — FAST-LIO2.** Keep the lidar **completely still** for the first 2–3 s:
+**W2 — FAST-LIO2.** Keep the lidar **completely still** for the first 2–3 s.
+On the robot, that means the whole robot: start this while it is standing or
+lying still, not walking.
 
 ```bash
 mkdir -p ~/maps
 ros2 run fast_lio fastlio_mapping --ros-args \
   --params-file ~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.yaml \
-  -p map_file_path:=$HOME/maps/map_$(date +%Y%m%d_%H%M).pcd
+  -p map_file_path:=$HOME/maps/map_$(date +%Y%m%d_%H%M).pcd \
+  -p publish.dense_publish_en:=true
 ```
+
+`dense_publish_en:=true` saves full scans instead of 0.5 m-downsampled ones, so
+the map has solid surfaces rather than loose dots (guide 12 §5). It also makes
+the live `/cloud_registered` several MB/s, which is why §4.2 says to keep
+Foxglove light. Leave the line out for the old sparse map.
 
 **W3 — Foxglove bridge** (already installed, nothing to install):
 
@@ -111,20 +119,43 @@ ros2 topic hz /Odometry        # expect ~10 Hz. Ctrl+C to stop checking
 Open the connection to `ws://10.0.12.116:8765` and pick the `Lidar mapping`
 layout. Points should appear within a second or two.
 
+⚠️ **Foxglove shares the Jetson's WiFi with the RoverHub bridge.** On
+2026-11-06, while mapping, the Jetson's upload filled up: its telemetry stopped
+reaching the console for up to **27 s** at a time, and up to 238 KB of bridge
+data sat queued, while the WiFi signal stayed good (−52 to −59 dBm). The
+bridge stayed connected and caught up, so the console showed **stale** data
+rather than "offline". The Pi, on the same network, had no gaps. Point clouds
+going to Foxglove are by far the Jetson's biggest upload, and Foxglove only
+sends the topics you are viewing, so:
+- Show only `/cloud_registered` and `/path`.
+- With the dense setting (§3), consider hiding `/cloud_registered` while you
+  drive and keeping only `/path`. Check the map afterwards (§6.1).
+- Close camera panels in Foxglove, and the LiveOps video if you don't need it.
+
 ⚠️ **Don't use these:**
 - `/livox/lidar`. It's the Livox `CustomMsg` format, which Foxglove can't
   draw. The live lidar view **is** `/cloud_registered`, which needs FAST-LIO2
   (W2) running.
 - `/Laser_map`. It resends the entire map once a second and grows without
-  limit, which clogs the WiFi.
+  limit, which clogs the WiFi. For the whole map, look at the saved file
+  (§6.1).
 - **Publish panels.** The robot's own ROS 2 topics (`/planner/vel_cmd` and
   more) also appear in Foxglove. Publishing to them bypasses every RoverHub
   safety check, so view only.
 
 ## 5. Map
 
-Walk **slowly and smoothly**, keep walls and furniture in view, and end where
+Move **slowly and smoothly**, keep walls and furniture in view, and end where
 you started.
+
+**With the lidar on the robot:**
+- Drive from RoverHub LiveOps, slowly, and avoid spinning on the spot. Fast
+  turns are where FAST-LIO2 breaks.
+- If the robot's own body shows up as a blob around the path, add
+  `-p preprocess.blind:=0.8` to the W2 command. The default ignores points
+  closer than 0.5 m. _Not yet tried._
+- Record a bag on the early robot runs (guide 12 §7), so a smeared map can be
+  rebuilt offline.
 
 ## 6. Save, then copy to the PC
 
@@ -144,8 +175,19 @@ mkdir $HOME\Downloads\maps -Force
 scp rover@10.0.12.116:~/maps/*.pcd $HOME\Downloads\maps\
 ```
 
-Open the `.pcd` in **CloudCompare** (guide 12 §6.2). Use the **Top view**
-button to judge the walls.
+### 6.1 Look at the map
+
+FAST-LIO2's map **is** a point cloud; there is no other map. CloudCompare
+(guide 12 §6.2) turns it into something easier to read:
+
+| You want | In CloudCompare |
+|---|---|
+| The whole map in 3D | Open the `.pcd`. Colour by height (Edit → Scalar fields → Export coordinate(s) to SF → Z) or by intensity, which shows surface and material differences. **Top view** to judge the walls |
+| A floor plan | Tools → Projection → Rasterize, grid step `0.05` m, coloured by height: a 2D picture from above |
+| Solid surfaces | Edit → Normals → Compute, then Plugins → Poisson Surface Reconstruction to build a mesh. Needs the dense setting (§3) |
+
+A picture with **real colours** needs a camera as well as the lidar. See
+guide 12 §6.3.
 
 ## 7. Shut down
 
@@ -168,3 +210,4 @@ button to judge the walls.
 | Foxglove: connected, but just a grid | Topic eye icons are off, or the display frame isn't `camera_init` |
 | Foxglove: only one scan shows, no map builds up | **Decay time** on `/cloud_registered` is `0`. Set it to `600` (§4.1) |
 | Map drifts or smears | Moved during the 2–3 s start, or walked too fast. Restart W2 holding still |
+| Console shows the Jetson's robot frozen or stale while mapping | WiFi upload full from Foxglove (§4.2). Hide `/cloud_registered`, close camera panels |

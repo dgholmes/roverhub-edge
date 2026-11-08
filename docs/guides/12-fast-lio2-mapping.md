@@ -28,6 +28,7 @@ source /opt/ros/humble/setup.bash && source ~/livox_ws/install/setup.bash
 | Dependencies | already present: `libpcl-dev` 1.12.1, `libeigen3-dev` 3.4.0, `pcl_ros`, `pcl_conversions`, colcon, rosbag2 MCAP |
 | Build | ✅ `fastlio_mapping` installed in `~/livox_ws/install/fast_lio` |
 | First map | ✅ 2026-10-26 (rechecked 2026-10-28), hand-carried indoors: `/Odometry` and `/cloud_registered` at 10 Hz, `/map_save` → `Map saved.`, `map_20261026_1702.pcd` = 127,354 points, 3.9 MB, binary PCD (`x y z intensity normal_xyz curvature`); opens in CloudCompare |
+| First robot-mounted map | ✅ 2026-11-06, driven from LiveOps: `map_20261106_1757.pcd` = 894,191 points, 28.6 MB. Mapping traffic to Foxglove stalled the bridge's telemetry over WiFi (§6.1) |
 
 ---
 
@@ -88,14 +89,19 @@ ros2 launch livox_ros_driver2 msg_MID360s_launch.py
 ```
 
 **W2 — FAST-LIO2.** Keep the sensor **completely still** for the first 2–3
-seconds while it initialises the IMU (gravity direction and biases):
+seconds while it initialises the IMU (gravity direction and biases). On the
+robot, the whole robot must be still: standing or lying, not walking.
 
 ```bash
 mkdir -p ~/maps
 ros2 run fast_lio fastlio_mapping --ros-args \
   --params-file ~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.yaml \
-  -p map_file_path:=$HOME/maps/map_$(date +%Y%m%d_%H%M).pcd
+  -p map_file_path:=$HOME/maps/map_$(date +%Y%m%d_%H%M).pcd \
+  -p publish.dense_publish_en:=true
 ```
+
+The last line turns on the dense map (§5). Drop it for the original sparse
+one, which is lighter on WiFi if you watch live in Foxglove.
 
 **Why `ros2 run` and not the package's `mapping.launch.py`:**
 - The launch file only passes `config_file`, `config_path`, `rviz`, `rviz_cfg`
@@ -122,8 +128,12 @@ Holding still, it should stay put within a few cm.
   corridor or an open field degrades it.
 - **Finish where you started** if you can. FAST-LIO2 won't close the loop, but
   comparing start and end in the map shows how much it drifted.
-- Robot test space: carrying the sensor by hand is fine for first maps, and
-  needs no robot motion at all.
+- Carrying the sensor by hand is fine for first maps, and needs no robot
+  motion at all.
+- **On the robot:** drive from RoverHub LiveOps, slowly, and avoid spinning
+  on the spot. If the robot's own body shows up as a blob around the path,
+  raise `preprocess.blind` (§2) with `-p preprocess.blind:=0.8` on the W2
+  command. _Not yet tried._ Record a bag (§7) on the early robot runs.
 
 ## 5. Save the map
 
@@ -155,7 +165,7 @@ adds **one** scan, which means 1 of every 10 frames. With
 **0.5 m voxel-downsampled** one. The first map came out at 127k points, as a
 loose cloud rather than solid surfaces.
 
-For a denser map, add this to the W2 command:
+**The W2 command in §4 now turns on the dense map** with:
 
 ```bash
   -p publish.dense_publish_en:=true
@@ -163,10 +173,11 @@ For a denser map, add this to the W2 command:
 
 Each tick then adds the full undistorted scan (about 20k points), so expect
 roughly 10× the points and the file size. It also makes `/cloud_registered`
-full-density at 10 Hz, which is several MB/s over WiFi into Foxglove. _Not yet
-tried on this device._ If the live view lags, untick `/cloud_registered` in
-Foxglove (the bridge only sends topics that are being viewed) and keep `/path`,
-or record a bag (§7) and rebuild offline.
+full-density at 10 Hz, which is several MB/s over WiFi into Foxglove (§6.1).
+If the live view lags or the console goes stale, untick `/cloud_registered` in
+Foxglove (it only sends topics that are being viewed) and keep `/path`, or
+record a bag (§7) and rebuild offline. Remove the line to get the sparse map
+back.
 
 ## 6. View the map
 
@@ -222,6 +233,26 @@ and both need FAST-LIO2 running.
 ⚠️ Leave **`/Laser_map`** off over WiFi. It republishes the entire accumulated
 map once a second and grows without bound. The scans from `/cloud_registered`
 build up the picture in Foxglove anyway, if you set a decay time on that topic.
+For the whole map, open the saved file (§6.2).
+
+⚠️ **Foxglove shares the Jetson's WiFi upload with the RoverHub bridge.**
+Measured 2026-11-06 during a robot mapping run, with a per-second logger on
+the Jetson and an MQTT listener on the PC:
+- The Jetson's telemetry stopped reaching the console dozens of times between
+  17:46 and 17:57. The longest silences were **27 s** and 14 s.
+- Up to **238 KB** of bridge MQTT data sat in the Jetson's send queue
+  (normally 0), and pings to the PC failed meanwhile.
+- The WiFi signal stayed good (−52 to −59 dBm) on the same access point, so
+  this was a full upload, not weak signal.
+- The bridge never dropped its MQTT connection. It caught up, so the console
+  showed **stale** data, not "offline".
+- The Pi, on the same network, had no gaps.
+
+Foxglove can't be proven to be the cause, since it keeps no log on the
+Jetson, but point clouds are by far the Jetson's largest upload. While
+mapping: show only `/cloud_registered` and `/path`; with the dense map,
+consider hiding `/cloud_registered` while driving; close camera panels here
+and the LiveOps video if not needed.
 
 **Window layout with live viewing:**
 
@@ -252,11 +283,37 @@ scp rover@10.0.12.116:~/maps/*.pcd $HOME\Downloads\maps\
 Then open it in **CloudCompare** (free, opens `.pcd` directly; installed on the
 dev PC at `C:\Program Files\CloudCompare`).
 
-In CloudCompare, colour by height (Edit → Scalar fields → Export coordinate(s)
-to SF → Z) to make walls and floor easy to read.
+FAST-LIO2's map **is** a point cloud; there is no other map. CloudCompare
+turns it into something easier to read:
+
+| You want | In CloudCompare |
+|---|---|
+| The whole map in 3D | Open the `.pcd`. Colour by height (Edit → Scalar fields → Export coordinate(s) to SF → Z) to make walls and floor easy to read, or by intensity, which shows surface and material differences |
+| A floor plan | Tools → Projection → Rasterize, grid step `0.05` m, coloured by height: a 2D picture from above. (A real 2D occupancy grid for Nav2 is a later stage, §9) |
+| Solid surfaces | Edit → Normals → Compute, then Plugins → Poisson Surface Reconstruction (if your install has it) to build a mesh. Needs the dense map (§5); the sparse one is too thin to mesh |
 
 What a good first map looks like: straight walls stay single and thin. Doubled
 or "ghost" walls mean drift or a bad extrinsic.
+
+### 6.3 Colour needs a camera
+
+The lidar measures only shape and how strongly each surface reflects
+(intensity), so a map with **real colours**, a textured mesh or a photo-like
+view needs camera images as well. That brings three requirements the lidar
+alone doesn't have:
+
+1. **Camera intrinsics:** the camera's own lens calibration.
+2. **Camera-to-lidar extrinsics:** where the camera sits relative to the
+   lidar, calibrated once after both are mounted.
+3. **Time sync:** each image paired with the right scan. The robot's cameras
+   stamp on the robot's clock, and the lidar is read on the Jetson's.
+
+The robot's front and rear cameras are already reachable from the Jetson (RTSP
+through the bridge, and the robot's ROS 2 topics, §6.1). The usual tools:
+**FAST-LIVO2** (same lab; lidar + IMU + camera into a coloured map; built for
+ROS 1) and **Gaussian splatting** (photo-real views from images plus the poses
+FAST-LIO2 already produces). Both are research-grade projects, not settings.
+Get the geometry right first.
 
 ## 7. Record bags (do this every time)
 
@@ -283,7 +340,8 @@ free. To replay through FAST-LIO2 later, stop the driver and run
 | Pose drifts while holding still, or jumps at start | Sensor moved during the first 2–3 s IMU init. Restart it held still |
 | Map smeared or doubled walls | Moving too fast, or a wrong extrinsic (§2). Re-run a recorded bag slower or with different settings |
 | `/map_save` returns `Map save disabled.` | `pcd_save.pcd_save_en` is false in the config |
-| Saved map is sparse or loose, not solid surfaces | Expected with the shipped config: 1 downsampled scan per second (§5). Try `publish.dense_publish_en:=true` |
+| Saved map is sparse or loose, not solid surfaces | The dense line is missing from the W2 command: 1 downsampled scan per second (§5). Add `-p publish.dense_publish_en:=true` |
+| RoverHub console shows the robot frozen or stale while mapping | WiFi upload full from Foxglove point clouds (§6.1). Hide `/cloud_registered`, never open `/Laser_map`, close camera panels |
 | No map file after Ctrl+C | Expected. Shutdown saves nothing on this branch. Use `/map_save` first (§5) |
 
 ## 9. Next
