@@ -1,0 +1,27 @@
+from setuptools import setup
+
+package_name = "nav_stack"
+
+setup(
+    name=package_name,
+    version="0.1.0",
+    packages=[package_name],
+    data_files=[
+        ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
+        ("share/" + package_name, ["package.xml"]),
+        ("share/" + package_name + "/config", ["config/nav2_quad.yaml"]),
+        ("share/" + package_name + "/launch", ["launch/nav.launch.py"]),
+    ],
+    install_requires=["setuptools"],
+    zip_safe=True,
+    maintainer="dgholmes",
+    maintainer_email="dogaragani@pict.kr",
+    description="RoverHub navigation: AMCL against a surveyed map.",
+    license="Proprietary",
+    entry_points={
+        "console_scripts": [
+            "cloud_to_scan = nav_stack.cloud_to_scan:main",
+            "odom_tf = nav_stack.odom_tf:main",
+        ],
+    },
+)

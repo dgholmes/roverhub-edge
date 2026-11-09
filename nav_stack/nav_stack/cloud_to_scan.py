@@ -1,0 +1,207 @@
+"""Flatten the Mid-360S cloud into a 360 degree LaserScan for AMCL.
+
+WHY THIS EXISTS
+---------------
+AMCL's likelihood-field model matches a planar scan against the occupancy grid
+`tools/map_prep/pcd_to_floorgrid.py` produces. The robot already publishes two
+`LaserScan`s of its own -- `/front_scan` and `/back_scan` -- and they look like
+exactly the right input. They are not.
+
+    ⚠️ /front_scan is 73.8 degrees wide and reaches 3.5 m (measured
+    2026-11-09, docs/research-notes/_inbox/2026-11-09-robot-ros2-graph-is-
+    natively-usable.md). Two such scans leave large blind sides. AMCL would
+    accept them, lock on, and localise CONFIDENTLY WRONG -- which is worse
+    than not localising, because every interlock downstream believes the pose.
+
+So localisation uses the lidar, which sees all the way round. This module is
+the conversion, kept as a pure function over an (N, 3) array so the arithmetic
+can be tested without a lidar, a robot, or ROS 2 installed.
+
+THREE WAYS TO GET THIS SUBTLY WRONG
+-----------------------------------
+Each produces a scan that looks plausible in RViz and localises badly:
+
+  * An empty bin reading 0.0. To AMCL that is an obstacle AT the sensor, not an
+    absent reading. Empty bins must be infinity.
+  * Clamping a point beyond range_max to range_max. That invents a wall at the
+    sensor's horizon, all the way round, and AMCL will happily match the robot
+    to the middle of any room.
+  * Keeping points nearer than range_min. The lidar sees the robot's own back,
+    so those are the backpack, not the room.
+
+A fourth, from the data rather than the design: Livox emits NaN and inf for
+returnless shots. Every NaN comparison is False, so an unguarded reduction
+propagates one into a bin and that bin becomes NaN forever.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Sequence
+
+import numpy as np
+
+TWO_PI = 2.0 * math.pi
+
+
+@dataclass(frozen=True)
+class ScanArray:
+    """The numbers a sensor_msgs/LaserScan needs, without depending on ROS 2."""
+
+    angle_min: float
+    angle_max: float
+    angle_increment: float
+    range_min: float
+    range_max: float
+    ranges: tuple[float, ...]
+
+
+def cloud_to_scan(
+    points: Sequence[Sequence[float]] | np.ndarray,
+    band_lo: float,
+    band_hi: float,
+    bins: int,
+    range_max: float,
+    range_min: float = 0.1,
+) -> ScanArray:
+    """Project `points` (N x 3, sensor frame, metres) onto a full-turn scan.
+
+    Points are kept when `band_lo <= z <= band_hi` and their horizontal range
+    falls within [`range_min`, `range_max`]; each angular bin reports the
+    NEAREST surviving point, and bins with none report infinity.
+
+    The band is how a 3-D lidar becomes a 2-D scan: take a horizontal slice at
+    roughly the height the map was built from. Too thin and sparse returns
+    leave gaps; too thick and the floor or a table top folds into the walls.
+    """
+    if bins <= 0:
+        raise ValueError(f"bins must be positive, got {bins}")
+    if band_hi < band_lo:
+        raise ValueError(f"band_hi {band_hi} is below band_lo {band_lo}")
+    if not (0.0 <= range_min < range_max):
+        raise ValueError(f"need 0 <= range_min < range_max, got {range_min}, {range_max}")
+
+    increment = TWO_PI / bins
+    ranges = np.full(bins, math.inf, dtype=float)
+
+    pts = np.asarray(points, dtype=float)
+    if pts.size:
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError(f"points must be N x 3, got shape {pts.shape}")
+
+        # NaN/inf first: every later comparison against a NaN is False, so a
+        # survivor would sail through the range filter and poison its bin.
+        pts = pts[np.isfinite(pts).all(axis=1)]
+
+    if pts.size:
+        z = pts[:, 2]
+        pts = pts[(z >= band_lo) & (z <= band_hi)]
+
+    if pts.size:
+        r = np.hypot(pts[:, 0], pts[:, 1])
+        keep = (r >= range_min) & (r <= range_max)   # dropped, never clamped
+        pts, r = pts[keep], r[keep]
+
+    if pts.size:
+        theta = np.arctan2(pts[:, 1], pts[:, 0])
+        idx = ((theta + math.pi) / increment).astype(np.intp)
+        # atan2 returns exactly +pi for a point on the -x axis, which indexes
+        # one past the end. Clip rather than wrap: the two are the same bin
+        # edge, and wrapping hides an out-of-range index that is a real bug.
+        np.clip(idx, 0, bins - 1, out=idx)
+
+        # Nearest-wins per bin. Sorting by (bin, range) and taking each bin's
+        # first entry is the vectorised form of a scatter-min: np.minimum.at
+        # is the obvious spelling and is an order of magnitude slower, which
+        # matters at ~20k points and 10 Hz on a Jetson that is also running
+        # Nav2, AMCL and the bridge.
+        order = np.lexsort((r, idx))
+        idx_s, r_s = idx[order], r[order]
+        first = np.empty(idx_s.shape, dtype=bool)
+        first[0] = True
+        np.not_equal(idx_s[1:], idx_s[:-1], out=first[1:])
+        ranges[idx_s[first]] = r_s[first]
+
+    return ScanArray(
+        angle_min=-math.pi,
+        angle_max=-math.pi + bins * increment,
+        angle_increment=increment,
+        range_min=range_min,
+        range_max=range_max,
+        ranges=tuple(ranges.tolist()),
+    )
+
+
+def main(argv=None) -> None:
+    """ROS 2 entry point: /livox/lidar (PointCloud2) -> /scan (LaserScan).
+
+    rclpy is imported HERE, not at module scope, so the pure function above
+    stays importable -- and testable -- on a machine with no ROS 2 installed.
+
+    ⚠️ Expects the driver's PointCloud2 output, i.e. `xfer_format: 0`. The
+    MID360 launch file used for surveying publishes livox_ros_driver2/CustomMsg
+    instead, because that is what FAST-LIO2 consumes. FAST-LIO2 is not running
+    during navigation, so the nav launch file sets the PointCloud2 format; if
+    this node reports no input, that parameter is the first thing to check.
+    """
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import LaserScan, PointCloud2
+    from sensor_msgs_py import point_cloud2
+
+    rclpy.init(args=argv)
+    node = Node("cloud_to_scan")
+    p = node.declare_parameters("", [
+        ("input_topic", "/livox/lidar"),
+        ("output_topic", "/scan"),
+        ("band_lo", 0.2),
+        ("band_hi", 0.8),
+        ("bins", 360),
+        ("range_min", 0.3),
+        ("range_max", 40.0),
+        ("frame_id", ""),          # empty: keep the cloud's own frame
+    ])
+    cfg = {x.name: x.value for x in p}
+
+    # A scan is a sensor stream: best effort, keep the newest. A reliable
+    # reader here would also fail to match a best-effort driver, which is the
+    # silent no-match that costs an afternoon every time.
+    qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                     history=HistoryPolicy.KEEP_LAST, depth=1)
+    pub = node.create_publisher(LaserScan, cfg["output_topic"], qos)
+
+    def on_cloud(msg: PointCloud2) -> None:
+        pts = point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"))
+        scan = cloud_to_scan(
+            pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
+            range_max=cfg["range_max"], range_min=cfg["range_min"],
+        )
+        out = LaserScan()
+        out.header = msg.header
+        if cfg["frame_id"]:
+            out.header.frame_id = cfg["frame_id"]
+        out.angle_min = scan.angle_min
+        out.angle_max = scan.angle_max
+        out.angle_increment = scan.angle_increment
+        out.range_min = scan.range_min
+        out.range_max = scan.range_max
+        # scan_time/time_increment stay 0.0: the Mid-360 is non-repetitive, so
+        # a per-beam time would be a fiction. AMCL does not use them.
+        out.ranges = [float(r) for r in scan.ranges]
+        pub.publish(out)
+
+    node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
+    node.get_logger().info(
+        f"cloud_to_scan: {cfg['input_topic']} -> {cfg['output_topic']}, "
+        f"band {cfg['band_lo']}-{cfg['band_hi']} m, {cfg['bins']} bins, "
+        f"range {cfg['range_min']}-{cfg['range_max']} m")
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
