@@ -71,6 +71,9 @@ class PerceptionConfig:
     pose_model: str = "vitpose_plus_s.onnx"
     face_model: str = "face_detection_yunet_2023mar.onnx"
     status_interval_s: float = 5.0
+    # This robot's device key (the backend's DEVICE_KEYS), the same value as
+    # robot_bridge's CLOUD_API_KEY. Empty = sign-in off, nothing sent.
+    cloud_api_key: str = ""
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "PerceptionConfig":
@@ -92,4 +95,5 @@ class PerceptionConfig:
             pose_model=_str(env, "PERCEPTION_POSE_MODEL", cls.pose_model),
             face_model=_str(env, "PERCEPTION_FACE_MODEL", cls.face_model),
             status_interval_s=_float(env, "PERCEPTION_STATUS_INTERVAL_S", cls.status_interval_s),
+            cloud_api_key=(env.get("CLOUD_API_KEY") or "").strip(),
         )
