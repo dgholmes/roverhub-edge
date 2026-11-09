@@ -195,3 +195,66 @@ def test_a_truncated_buffer_raises_rather_than_reading_garbage():
 
 def test_the_float32_constant_matches_sensor_msgs():
     assert FLOAT32 == 7   # sensor_msgs/PointField.FLOAT32
+
+
+# --- levelling: the lidar is mounted pitched ~5 degrees ----------------------
+#
+# Measured 2026-11-09 by fitting a plane to the sensor's own path in two
+# surveys: every map came out rigidly tilted about y (4.7 and 5.6 degrees, 3 cm
+# residual). Banding in the lidar's own frame then slices the floor ahead as a
+# phantom wall and floats over real walls behind. These pin the fix.
+
+from nav_stack.cloud_to_scan import level_rotation  # noqa: E402
+
+SURVEY1_SLOPE = (0.0967, 0.0145)   # robot standing, z = a*x + b*y in the lidar frame
+
+
+def test_level_rotation_of_a_flat_floor_is_identity():
+    assert np.allclose(level_rotation(0.0, 0.0), np.eye(3))
+
+
+def test_level_rotation_maps_the_floor_normal_to_vertical():
+    a, b = SURVEY1_SLOPE
+    n = np.array([-a, -b, 1.0]) / np.linalg.norm([-a, -b, 1.0])
+    assert np.allclose(level_rotation(a, b) @ n, [0.0, 0.0, 1.0], atol=1e-9)
+
+
+def test_level_rotation_is_a_proper_rotation():
+    R = level_rotation(0.08, -0.03)
+    assert np.allclose(R @ R.T, np.eye(3))
+    assert np.isclose(np.linalg.det(R), 1.0)   # not a reflection
+
+
+def test_levelling_flattens_a_tilted_floor():
+    a, b = SURVEY1_SLOPE
+    xs, ys = np.meshgrid(np.linspace(-10, 10, 21), np.linspace(-10, 10, 21))
+    floor = np.column_stack([xs.ravel(), ys.ravel(), (a * xs + b * ys - 0.6).ravel()])
+    assert (floor @ level_rotation(a, b).T)[:, 2].std() < 1e-9
+
+
+def test_an_unlevelled_band_takes_the_floor_for_a_wall_and_levelling_does_not():
+    # A floor 0.6 m below a sensor pitched as measured rises into a -0.3..0.8 m
+    # band from ~3.1 m ahead. Unlevelled, the floor at 5 m lands in the scan as
+    # a wall that does not exist; levelled, it is correctly dropped.
+    a = SURVEY1_SLOPE[0]
+    floor_ahead = [[5.0, 0.0, a * 5.0 - 0.6]]
+    raw = scan_of(floor_ahead, band_lo=-0.3, band_hi=0.8)
+    lev = scan_of(floor_ahead, band_lo=-0.3, band_hi=0.8, rotation=level_rotation(a, 0.0))
+    assert not math.isinf(raw.ranges[bin_of(raw, 5.0, 0.0)])
+    assert all(math.isinf(r) for r in lev.ranges)
+
+
+def test_levelling_keeps_a_wall_the_tilt_would_have_lifted_out_of_the_band():
+    # The mirror case, behind the robot: a wall point 0.75 m above the floor at
+    # 8 m BEHIND sits below a sloping band unlevelled... and in it once levelled.
+    a = SURVEY1_SLOPE[0]
+    behind = [[-8.0, 0.0, a * -8.0 - 0.6 + 0.75]]
+    raw = scan_of(behind, band_lo=-0.3, band_hi=0.8)
+    lev = scan_of(behind, band_lo=-0.3, band_hi=0.8, rotation=level_rotation(a, 0.0))
+    assert all(math.isinf(r) for r in raw.ranges)            # the wall, lost
+    assert not math.isinf(lev.ranges[bin_of(lev, -8.0, 0.0)])  # the wall, kept
+
+
+def test_no_rotation_is_the_old_behaviour():
+    pts = [[2.0, 1.0, 0.5], [-3.0, 0.5, 0.1]]
+    assert scan_of(pts).ranges == scan_of(pts, rotation=None).ranges

@@ -81,6 +81,33 @@ def xyz_from_pointcloud2(fields, data, point_step: int, n_points: int,
     return np.column_stack([view["x"], view["y"], view["z"]]).astype(float)
 
 
+def level_rotation(slope_x: float, slope_y: float) -> np.ndarray:
+    """Rotation that levels a floor lying on z = slope_x*x + slope_y*y in the
+    lidar's frame. Apply as `points @ R.T`.
+
+    ⚠️ WHY: the lidar is mounted pitched ~5 degrees on the backpack. Measured
+    2026-11-09 by fitting a plane to the sensor's own path on a flat floor:
+    two surveys came out rigidly tilted about y by 4.7 and 5.6 degrees with a
+    3 cm residual (docs/research-notes/_inbox/2026-11-09-survey2-clean-map-
+    and-the-5-degree-tilt.md). Banding in the lidar's own frame then reads the
+    floor a few metres ahead as a wall, and floats over real walls behind.
+
+    Slopes rather than angles because they are what that measurement produces
+    directly, which removes every sign convention from the hand-off: the floor
+    normal is (-slope_x, -slope_y, 1), and this rotates it onto +z.
+    """
+    n = np.array([-slope_x, -slope_y, 1.0])
+    n /= np.linalg.norm(n)
+    axis = np.cross(n, np.array([0.0, 0.0, 1.0]))
+    s = float(np.linalg.norm(axis))
+    if s < 1e-12:
+        return np.eye(3)
+    k = axis / s
+    K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    theta = math.atan2(s, float(n[2]))
+    return np.eye(3) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
+
+
 @dataclass(frozen=True)
 class ScanArray:
     """The numbers a sensor_msgs/LaserScan needs, without depending on ROS 2."""
@@ -100,8 +127,13 @@ def cloud_to_scan(
     bins: int,
     range_max: float,
     range_min: float = 0.1,
+    rotation: np.ndarray | None = None,
 ) -> ScanArray:
     """Project `points` (N x 3, sensor frame, metres) onto a full-turn scan.
+
+    `rotation` (3 x 3, from `level_rotation`) is applied before anything else
+    is decided, so the band is a slice parallel to the FLOOR rather than to a
+    pitched sensor. The scan is then in a level frame at the lidar's position.
 
     Points are kept when `band_lo <= z <= band_hi` and their horizontal range
     falls within [`range_min`, `range_max`]; each angular bin reports the
@@ -129,6 +161,8 @@ def cloud_to_scan(
         # NaN/inf first: every later comparison against a NaN is False, so a
         # survivor would sail through the range filter and poison its bin.
         pts = pts[np.isfinite(pts).all(axis=1)]
+        if rotation is not None:
+            pts = pts @ np.asarray(rotation, dtype=float).T
 
     if pts.size:
         z = pts[:, 2]
@@ -197,8 +231,21 @@ def main(argv=None) -> None:
         ("range_min", 0.3),
         ("range_max", 40.0),
         ("frame_id", ""),          # empty: keep the cloud's own frame
+        # How the floor slopes in the LIDAR's frame, z = x*floor_slope_x +
+        # y*floor_slope_y, as tilt.py measures it from a survey. 0, 0 = mounted
+        # level. Non-zero levels every frame before banding, which puts the
+        # scan in a frame that is NOT the lidar's -- so set frame_id to a level
+        # frame at the lidar (nav.launch.py's livox_level) whenever these are.
+        ("floor_slope_x", 0.0),
+        ("floor_slope_y", 0.0),
     ])
     cfg = {x.name: x.value for x in p}
+    slopes = (float(cfg["floor_slope_x"]), float(cfg["floor_slope_y"]))
+    rotation = None if slopes == (0.0, 0.0) else level_rotation(*slopes)
+    if rotation is not None and not cfg["frame_id"]:
+        node.get_logger().warn(
+            "levelling is on but frame_id is empty, so the level scan will be "
+            "stamped with the PITCHED lidar frame -- set frame_id to a level frame")
 
     # A scan is a sensor stream: best effort, keep the newest. A reliable
     # reader here would also fail to match a best-effort driver, which is the
@@ -212,7 +259,7 @@ def main(argv=None) -> None:
                                    msg.width * msg.height, msg.is_bigendian)
         scan = cloud_to_scan(
             pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
-            range_max=cfg["range_max"], range_min=cfg["range_min"],
+            range_max=cfg["range_max"], range_min=cfg["range_min"], rotation=rotation,
         )
         out = LaserScan()
         out.header = msg.header
