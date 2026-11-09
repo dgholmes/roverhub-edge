@@ -208,13 +208,18 @@ def main(argv: list[str]) -> int:
         phase = "zero_tail"
         try:
             stop = Twist()
-            deadline = time.monotonic() + ZERO_TAIL_S
-            next_emit = time.monotonic()
+            tail_start = time.monotonic()
+            deadline = tail_start + ZERO_TAIL_S
+            next_emit = tail_start
             while time.monotonic() < deadline:
                 vel_pub.publish(stop)
                 now = time.monotonic()
                 if now >= next_emit:
-                    emit({"phase": phase, "cmd_wz": 0.0, "odom_wz": latest["wz"],
+                    # `t` matters here: this phase measures how fast an explicit
+                    # zero stops the robot, and samples without elapsed time
+                    # cannot answer that.
+                    emit({"t": round(now - tail_start, 3), "phase": phase,
+                          "cmd_wz": 0.0, "odom_wz": latest["wz"],
                           "yaw_deg": None if latest["yaw"] is None else round(math.degrees(latest["yaw"]), 2)})
                     next_emit += SAMPLE_EVERY_S
                 rclpy.spin_once(node, timeout_sec=0.005)
