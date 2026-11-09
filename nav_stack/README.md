@@ -2,10 +2,22 @@
 
 Task 9 of `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md`.
 
-**Status: the arithmetic is tested, nothing has run on hardware.** `cloud_to_scan`
-has 15 passing unit tests and a measured throughput of 1.26 ms per 20k-point
-frame. Everything else here is reasoned configuration that has never been
-launched. Treat the ⚠️ items below as the list of things that will bite first.
+**Status (2026-11-09): `cloud_to_scan` runs on the real lidar; nothing else has.**
+On rover-jetson's Mid-360S it publishes `/scan` at **10 Hz with all 360 bins
+populated** (walls 0.33–6.8 m), exits cleanly on SIGTERM, and has 21 unit tests
+plus a measured 1.26 ms per 20k-point frame. `odom_tf`, AMCL, the costmaps and
+Nav2 are reasoned configuration that has never been launched. Treat the ⚠️ items
+below as the list of things that will bite first.
+
+Two bugs only real data exposed, both fixed and now pinned by tests:
+
+- `sensor_msgs_py.point_cloud2.read_points_numpy` refuses any cloud whose fields
+  are not all one datatype — **including fields not requested** — and the Livox
+  PointXYZRTL mixes float32, uint8 and float64. It crashed on the first frame.
+  `xyz_from_pointcloud2` reads just x/y/z through a strided view instead.
+- Humble reports SIGTERM by raising `ExternalShutdownException` out of `spin()`,
+  and a second `rclpy.shutdown()` then raises too. Every clean stop read as a
+  crash in the logs, with exit code 1.
 
 ## What this package is for
 
@@ -38,9 +50,22 @@ exactly what the costmaps want.
 
 ## Running it
 
+⚠️ **This lidar is a Mid-360S. Use the `MID360s` config, lowercase `s`.** The
+plain `MID360` files are for SDK device type 9; the Mid-360S is type 35 with a
+different config block. With the wrong one the lidar streams ~3 MB/s onto the NIC,
+the driver binds only discovery port 56000, and **no topic ever appears, with no
+error.** `GetFreeIndex key:…` in the log is config parsing, *not* discovery — it
+proves nothing. Guide 11 §5 documents this from 2026-10-23, and it was re-learned
+the hard way on 2026-11-09.
+
 ```bash
-# 1. the lidar driver, in PointCloud2 form (NOT the surveying launch file)
-ros2 launch livox_ros_driver2 msg_MID360_launch.py   # then set xfer_format: 0
+# 1. the lidar driver, as PointCloud2 (xfer_format 0). The packaged launch file
+#    hardcodes xfer_format 1 for FAST-LIO2, so run the node directly:
+CFG=~/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json
+ros2 run livox_ros_driver2 livox_ros_driver2_node --ros-args \
+  -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 -p publish_freq:=10.0 \
+  -p output_data_type:=0 -p frame_id:=livox_frame \
+  -p user_config_path:=$CFG -p cmdline_input_bd_code:=livox0000000001
 
 # 2. localisation only — check this before letting anything plan
 ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
@@ -67,14 +92,29 @@ will work until that is fixed.
 2. ⚠️ **The lidar driver's `xfer_format`.** Surveying runs it as CustomMsg for
    FAST-LIO2; this package needs PointCloud2. If `cloud_to_scan` logs no input,
    check that first.
-3. ⚠️ **The height band** (`band_lo` 0.2, `band_hi` 0.8 m, in `base_link`'s
-   sense via the lidar transform) is a guess at a slice that sees walls and not
-   the floor. Too thin, sparse returns leave gaps; too thick, the floor or a
-   table top folds into the walls. Tune it against the first real cloud.
-4. ⚠️ **`map-venue` is 86 % unknown and 0.9 % free.** AMCL against a map that
+3. ⚠️ **The height band is in the LIDAR's own frame**, not `base_link`'s —
+   `cloud_to_scan` applies no transform. Measured on the real cloud (robot on
+   charge, indoors):
+
+   | band (m, lidar frame) | bins populated | nearest / median / farthest |
+   |---|---|---|
+   | 0.2 … 0.8 | 360 / 360 | 0.37 / 1.18 / 6.77 m |
+   | −0.3 … 0.3 | 360 / 360 | 0.33 / 1.14 / 3.20 m |
+   | −0.6 … 0.0 | 352 / 360 | 0.39 / 1.26 / 3.52 m |
+
+   The higher band sees nearly twice as far, which suggests the lower ones are
+   catching furniture. **What matters is not which looks best but which matches
+   the map**: AMCL compares this scan against the slice `pcd_to_floorgrid.py`
+   cut, so the two must be the same height above the floor. Set the band from
+   the floorgrid's slice and the lidar's mounting height, not from these numbers.
+4. **Two bins (82–83°, 0.48 m) are near in every frame** — a 2° sliver to the
+   lidar's left, measured while the robot was on charge, so possibly the
+   charging cable. Recheck off charge; if it persists it is the mount, and AMCL
+   at 120 beams will rarely sample it anyway.
+5. ⚠️ **`map-venue` is 86 % unknown and 0.9 % free.** AMCL against a map that
    empty is the single most likely cause of a bad first run. Measure the new
    survey's free-cell fraction *before* trusting any result.
-5. **Jetson headroom is unmeasured.** Nav2 + AMCL + the bridge + the video relay
+6. **Jetson headroom is unmeasured.** Nav2 + AMCL + the bridge + the video relay
    on 6 cores has never run together. `cloud_to_scan` itself is cheap (1.26 ms
    per frame on a dev machine); the costmaps are not.
 

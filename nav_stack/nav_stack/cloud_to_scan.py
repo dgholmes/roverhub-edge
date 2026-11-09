@@ -42,6 +42,43 @@ from typing import Sequence
 import numpy as np
 
 TWO_PI = 2.0 * math.pi
+FLOAT32 = 7  # sensor_msgs/PointField.FLOAT32
+
+
+def xyz_from_pointcloud2(fields, data, point_step: int, n_points: int,
+                         is_bigendian: bool) -> np.ndarray:
+    """Pull x/y/z out of a PointCloud2 buffer as an (N, 3) float array.
+
+    ⚠️ Not `sensor_msgs_py.point_cloud2.read_points_numpy`. That asserts every
+    field in the cloud shares one datatype -- including fields nobody asked
+    for -- and the Livox driver's PointXYZRTL mixes float32 x/y/z/intensity,
+    uint8 tag and line, and a float64 timestamp. It crashed this node on the
+    very first real frame (2026-11-09). A strided view over just the three
+    fields needed is also the fastest way to read them.
+
+    Takes the message's pieces rather than the message, so it is testable
+    with no ROS 2 installed.
+    """
+    by_name = {f.name: f for f in fields}
+    for axis in ("x", "y", "z"):
+        if axis not in by_name:
+            raise ValueError(f"cloud has no {axis!r} field")
+        if by_name[axis].datatype != FLOAT32:
+            raise ValueError(f"field {axis!r} is datatype {by_name[axis].datatype}; "
+                             f"only float32 ({FLOAT32}) is supported")
+    if n_points == 0:
+        return np.zeros((0, 3))
+    if len(data) < point_step * n_points:
+        raise ValueError(f"buffer holds {len(data)} bytes, need {point_step * n_points} "
+                         f"for {n_points} points of {point_step}")
+    order = ">" if is_bigendian else "<"
+    view = np.frombuffer(data, count=n_points, dtype=np.dtype({
+        "names": ["x", "y", "z"],
+        "formats": [order + "f4"] * 3,
+        "offsets": [by_name[a].offset for a in ("x", "y", "z")],
+        "itemsize": point_step,
+    }))
+    return np.column_stack([view["x"], view["y"], view["z"]]).astype(float)
 
 
 @dataclass(frozen=True)
@@ -139,7 +176,7 @@ def main(argv=None) -> None:
     stays importable -- and testable -- on a machine with no ROS 2 installed.
 
     ⚠️ Expects the driver's PointCloud2 output, i.e. `xfer_format: 0`. The
-    MID360 launch file used for surveying publishes livox_ros_driver2/CustomMsg
+    MID360s launch file used for surveying publishes livox_ros_driver2/CustomMsg
     instead, because that is what FAST-LIO2 consumes. FAST-LIO2 is not running
     during navigation, so the nav launch file sets the PointCloud2 format; if
     this node reports no input, that parameter is the first thing to check.
@@ -148,7 +185,6 @@ def main(argv=None) -> None:
     from rclpy.node import Node
     from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import LaserScan, PointCloud2
-    from sensor_msgs_py import point_cloud2
 
     rclpy.init(args=argv)
     node = Node("cloud_to_scan")
@@ -172,7 +208,8 @@ def main(argv=None) -> None:
     pub = node.create_publisher(LaserScan, cfg["output_topic"], qos)
 
     def on_cloud(msg: PointCloud2) -> None:
-        pts = point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"))
+        pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
+                                   msg.width * msg.height, msg.is_bigendian)
         scan = cloud_to_scan(
             pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
             range_max=cfg["range_max"], range_min=cfg["range_min"],
@@ -196,11 +233,21 @@ def main(argv=None) -> None:
         f"cloud_to_scan: {cfg['input_topic']} -> {cfg['output_topic']}, "
         f"band {cfg['band_lo']}-{cfg['band_hi']} m, {cfg['bins']} bins, "
         f"range {cfg['range_min']}-{cfg['range_max']} m")
+    from rclpy.executors import ExternalShutdownException
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # SIGINT / SIGTERM: launch, systemd and Ctrl-C all stop a node this
+        # way, and Humble reports it by raising out of spin(). It is the
+        # normal end of the node's life, not a fault.
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # rclpy installs its own SIGINT/SIGTERM handler that already shuts the
+        # context down; a second shutdown raises RCLError and makes a clean stop
+        # read as a crash in every launch log.
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

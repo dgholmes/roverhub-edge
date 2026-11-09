@@ -59,11 +59,21 @@ def main(argv=None) -> None:
     node.get_logger().info(
         f"odom_tf: {cfg['odom_topic']} -> {cfg['odom_frame']}->{cfg['base_frame']} "
         f"at {cfg['publish_hz']} Hz")
+    from rclpy.executors import ExternalShutdownException
     try:
         rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # SIGINT / SIGTERM: launch, systemd and Ctrl-C all stop a node this
+        # way, and Humble reports it by raising out of spin(). It is the
+        # normal end of the node's life, not a fault.
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # rclpy installs its own SIGINT/SIGTERM handler that already shuts the
+        # context down; a second shutdown raises RCLError and makes a clean stop
+        # read as a crash in every launch log.
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

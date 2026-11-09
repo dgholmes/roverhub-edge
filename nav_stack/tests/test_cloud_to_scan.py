@@ -134,3 +134,64 @@ def test_rejects_a_band_that_is_inverted():
 def test_rejects_a_non_positive_bin_count():
     with pytest.raises(ValueError):
         scan_of([[2.0, 0.0, 0.5]], bins=0)
+
+
+# --- reading the real Livox PointCloud2 layout ------------------------------
+#
+# Found on hardware 2026-11-09: sensor_msgs_py's read_points_numpy() asserts
+# that EVERY field shares one datatype, including fields not requested, and
+# the Livox driver's PointXYZRTL mixes float32 x/y/z/intensity, uint8 tag and
+# line, and a float64 timestamp. It crashed the node on the first frame.
+# This layout is the driver's, so these tests reproduce that frame without ROS.
+
+import struct  # noqa: E402
+from types import SimpleNamespace as F  # noqa: E402
+
+from nav_stack.cloud_to_scan import FLOAT32, xyz_from_pointcloud2  # noqa: E402
+
+LIVOX_FIELDS = [
+    F(name="x", offset=0, datatype=7), F(name="y", offset=4, datatype=7),
+    F(name="z", offset=8, datatype=7), F(name="intensity", offset=12, datatype=7),
+    F(name="tag", offset=16, datatype=2), F(name="line", offset=17, datatype=2),
+    F(name="timestamp", offset=18, datatype=8),
+]
+LIVOX_STEP = 26
+
+
+def livox_bytes(points):
+    out = b""
+    for x, y, z in points:
+        out += struct.pack("<ffffBBd", x, y, z, 42.0, 0, 3, 1.5e9)
+    return out
+
+
+def test_reads_xyz_from_the_livox_mixed_type_layout():
+    data = livox_bytes([(1.0, 2.0, 0.5), (-3.0, 0.25, 0.125)])
+    xyz = xyz_from_pointcloud2(LIVOX_FIELDS, data, LIVOX_STEP, 2, is_bigendian=False)
+    assert xyz.shape == (2, 3)
+    assert xyz.tolist() == [[1.0, 2.0, 0.5], [-3.0, 0.25, 0.125]]
+
+
+def test_an_empty_cloud_reads_as_zero_by_three():
+    assert xyz_from_pointcloud2(LIVOX_FIELDS, b"", LIVOX_STEP, 0, is_bigendian=False).shape == (0, 3)
+
+
+def test_refuses_a_cloud_whose_xyz_is_not_float32():
+    fields = [F(name=n, offset=i * 8, datatype=8) for i, n in enumerate("xyz")]
+    with pytest.raises(ValueError, match="float32"):
+        xyz_from_pointcloud2(fields, b"\0" * 24, 24, 1, is_bigendian=False)
+
+
+def test_refuses_a_cloud_with_no_z():
+    with pytest.raises(ValueError, match="z"):
+        xyz_from_pointcloud2(LIVOX_FIELDS[:2], b"\0" * 26, 26, 1, is_bigendian=False)
+
+
+def test_a_truncated_buffer_raises_rather_than_reading_garbage():
+    with pytest.raises(ValueError):
+        xyz_from_pointcloud2(LIVOX_FIELDS, livox_bytes([(1.0, 2.0, 0.5)])[:-5], LIVOX_STEP, 1,
+                             is_bigendian=False)
+
+
+def test_the_float32_constant_matches_sensor_msgs():
+    assert FLOAT32 == 7   # sensor_msgs/PointField.FLOAT32
