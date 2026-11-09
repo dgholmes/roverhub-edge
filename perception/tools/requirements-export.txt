@@ -1,0 +1,11 @@
+# Model export only -- runs on the dev machine, never on the Jetson.
+# Install CPU torch first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r perception/tools/requirements-export.txt
+torch
+transformers>=4.48
+onnx
+onnxruntime
+# transformers' image processors and hub downloads
+pillow
+huggingface_hub
