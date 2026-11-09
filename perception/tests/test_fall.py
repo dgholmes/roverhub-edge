@@ -143,3 +143,36 @@ def test_tracks_are_independent_and_forgotten():
     # Long after "a" disappeared its state is gone: it fires afresh if seen again.
     again = run(fc, steps(30.0, 32.5, DOWN), tid="a")
     assert len(again) == 1
+
+
+def test_retracked_during_the_fall_is_still_fallen():
+    # The box changes shape so fast that the tracker gives the person a new id:
+    # upright as t1, down as t2 at the same spot. Still a fall, not "lying".
+    fc = FallClassifier()
+    up = det(UP, bbox=(0.4, 0.3, 0.05, 0.4))
+    down = det(DOWN, bbox=(0.38, 0.55, 0.2, 0.1))
+    events = []
+    for t, _ in steps(0.0, 1.0, UP):
+        events += fc.update([track("t1", up, t)], now=t)
+    for t, _ in steps(1.1, 3.5, DOWN):
+        events += fc.update([track("t2", down, t)], now=t)
+    assert [(e.label, e.track_id) for e in events] == [("fallen_person", "t2")]
+
+
+def test_down_far_from_anyone_upright_is_lying():
+    fc = FallClassifier()
+    up = det(UP, bbox=(0.05, 0.3, 0.05, 0.4))
+    down = det(DOWN, bbox=(0.7, 0.55, 0.2, 0.1))
+    events = []
+    for t, _ in steps(0.0, 1.0, UP):
+        events += fc.update([track("t1", up, t)], now=t)
+    for t, _ in steps(1.1, 3.5, DOWN):
+        events += fc.update([track("t2", down, t)], now=t)
+    assert [e.label for e in events] == ["person_lying"]
+
+
+def test_reset_forgets_everything():
+    fc = FallClassifier()
+    run(fc, steps(0.0, 1.0, DOWN))
+    fc.reset()
+    assert run(fc, steps(1.1, 2.0, DOWN)) == []   # the 2 s clock restarted

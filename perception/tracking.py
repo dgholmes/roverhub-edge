@@ -39,6 +39,10 @@ class IouTracker:
         self._tracks: Dict[str, Track] = {}
         self._counter = 0
 
+    def reset(self) -> None:
+        """Drop every track (ids keep counting up, so none is ever reused)."""
+        self._tracks = {}
+
     def update(self, detections: List[Detection], now: float) -> List[Track]:
         self._tracks = {tid: t for tid, t in self._tracks.items()
                         if now - t.last_seen <= self.max_missed_s}

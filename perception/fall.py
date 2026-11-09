@@ -11,6 +11,11 @@ Per frame, each tracked person is "upright", "down" or "unknown"
     reset "down", so a few occluded frames don't restart the clock.
 A crouch that comes back up inside PERSIST_S never fires.
 
+A fall changes the box from tall to wide so fast that the tracker may give
+the person a new id. So "upright just before" also counts any OTHER track
+that was upright within FALL_TRANSITION_S at an overlapping box; without
+that, a real fall would be reported as the milder person_lying.
+
 The constants are starting values; the phase 1 gate tunes them on recorded
 footage and records the final numbers here and in docs/perception/phase1-gate.md.
 """
@@ -21,7 +26,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 from shared.schemas.detection import Detection
-from tracking import Track
+from tracking import Box, Track, iou
 
 KP_MIN_CONF = 0.3
 DOWN_TORSO_ANGLE_DEG = 40.0
@@ -78,6 +83,7 @@ class FallEvent:
 class _TrackState:
     last_seen: float
     last_upright: Optional[float] = None   # last time seen upright
+    last_upright_bbox: Optional[Box] = None
     upright_since: Optional[float] = None  # start of the current upright run
     down_since: Optional[float] = None     # start of the current down run
     fired: bool = False                    # an event is out and not yet recovered
@@ -87,6 +93,18 @@ class FallClassifier:
     def __init__(self, frame_aspect: float = 16 / 9) -> None:
         self.frame_aspect = frame_aspect
         self._state: Dict[str, _TrackState] = {}
+
+    def reset(self) -> None:
+        """Forget every track, e.g. after the camera feed was lost."""
+        self._state = {}
+
+    def _upright_nearby(self, track_id: str, bbox: Box, down_since: float) -> bool:
+        for tid, s in self._state.items():
+            if tid == track_id or s.last_upright is None or s.last_upright_bbox is None:
+                continue
+            if 0 <= down_since - s.last_upright <= FALL_TRANSITION_S and iou(s.last_upright_bbox, bbox) > 0:
+                return True
+        return False
 
     def update(self, tracks: List[Track], now: float) -> List[FallEvent]:
         self._state = {tid: s for tid, s in self._state.items()
@@ -103,6 +121,7 @@ class FallClassifier:
                 if s.upright_since is None:
                     s.upright_since = now
                 s.last_upright = now
+                s.last_upright_bbox = d.bbox
                 if s.fired and now - s.upright_since >= RECOVER_S:
                     s.fired = False
             elif posture == "down":
@@ -110,8 +129,9 @@ class FallClassifier:
                 if s.down_since is None:
                     s.down_since = now
                 if not s.fired and now - s.down_since >= PERSIST_S:
-                    fast = (s.last_upright is not None
-                            and s.down_since - s.last_upright <= FALL_TRANSITION_S)
+                    fast = ((s.last_upright is not None
+                             and s.down_since - s.last_upright <= FALL_TRANSITION_S)
+                            or self._upright_nearby(tr.track_id, d.bbox, s.down_since))
                     events.append(FallEvent(tr.track_id, "fallen_person" if fast else "person_lying",
                                             d, now))
                     s.fired = True
