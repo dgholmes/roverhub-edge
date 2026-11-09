@@ -42,17 +42,21 @@ def generate_launch_description() -> LaunchDescription:
              parameters=[params], output="screen"),
 
         # ---- TF ----------------------------------------------------------
-        # base_link -> livox_frame: where the lidar sits on the backpack.
-        # ⚠️ PLACEHOLDER. These are a guess at the mounting and must be
-        # measured on the real backpack before any goal is trusted: an error
-        # here is a constant offset between what the robot sees and where it
-        # thinks it is, which AMCL will absorb into a wrong pose rather than
-        # report as a failure. Measure x/y/z from base_link to the lidar's
-        # optical centre and the yaw of its forward axis.
+        # base_link -> livox_level: the scan's frame. cloud_to_scan levels the
+        # cloud by the lidar's measured ~5 deg pitch before slicing it, so the
+        # scan is NOT in the pitched livox_frame -- it is in a level frame at
+        # the lidar's position, hence no rotation here. Stamping the level scan
+        # with livox_frame would make every consumer re-apply a pitch that has
+        # already been removed.
+        # ⚠️ The x/y/z is still a PLACEHOLDER. An error in it is a constant
+        # offset AMCL absorbs into a wrong pose rather than reports; measure
+        # base_link to the lidar's optical centre on the real backpack, and the
+        # yaw of its forward axis (assumed 0 -- consistent with 2026-11-09's
+        # localisation, not proven by it).
         Node(package="tf2_ros", executable="static_transform_publisher",
-             name="base_to_livox", output="screen",
-             arguments=["0.0", "0.0", "0.25", "0.0", "0.0", "0.0",
-                        "base_link", "livox_frame"]),
+             name="base_to_livox_level", output="screen",
+             arguments=["--x", "0.0", "--y", "0.0", "--z", "0.25",
+                        "--frame-id", "base_link", "--child-frame-id", "livox_level"]),
         # base_link -> base_footprint: the robot's own scans are published in
         # base_footprint, so the costmaps need the link.
         Node(package="tf2_ros", executable="static_transform_publisher",

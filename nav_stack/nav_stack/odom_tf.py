@@ -41,12 +41,21 @@ def main(argv=None) -> None:
                      history=HistoryPolicy.KEEP_LAST, depth=10)
 
     def on_odom(msg: Odometry) -> None:
-        now = node.get_clock().now().nanoseconds * 1e-9
+        stamp = node.get_clock().now()
+        now = stamp.nanoseconds * 1e-9
         if now - last["t"] < period:
             return
         last["t"] = now
         t = TransformStamped()
-        t.header = msg.header
+        # ⚠️ Stamped with THIS host's clock, never msg.header.stamp. The robot's
+        # ROS clock is not wall time: measured 2026-11-09, /foot_odom/data is
+        # stamped ~1.79e9 s before the Jetson's NTP-synced clock, i.e. near
+        # 1970 -- it counts from about zero. The lidar stamps in real time. Mixed
+        # in one TF tree, AMCL cannot find a transform for any scan and drops
+        # every one ("timestamp ... earlier than all the data in the transform
+        # cache"), so it never publishes a pose. Re-stamping on receipt costs a
+        # few ms of latency, which is nothing at walking pace.
+        t.header.stamp = stamp.to_msg()
         t.header.frame_id = cfg["odom_frame"]
         t.child_frame_id = cfg["base_frame"]
         t.transform.translation.x = msg.pose.pose.position.x

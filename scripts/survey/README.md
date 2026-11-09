@@ -24,3 +24,15 @@ Findings these encode: `docs/research-notes/_inbox/2026-11-09-*` — the 5° mou
 pitch, the stairs/carry failure, and localising on a slice above the furniture.
 ⚠️ Kill the driver with `pkill -x livox_ros_drive` (comm truncates to 15 chars),
 and never `pkill -f` a pattern that appears in your own `ssh` command line.
+
+## Localisation (added 2026-11-09)
+
+| Script | Does |
+|---|---|
+| `amcl_test.sh X Y YAW` | Whole chain + AMCL from a deliberately wrong pose; `AMCL_EXTRA="-p ..."` overrides |
+| `amcl_converge.py X Y YAW [N]` | Sets `/initialpose`, forces N no-motion updates, prints the estimate |
+| `clocks.py` | Each stream's stamp against this host's clock — **the robot's is not wall time** |
+| `heading_check.py SCRATCH SCANS` | Scores + overlays a scan at candidate poses; heading sweep |
+
+Needs `/tmp/cdds-robot.xml` binding DDS to the robot NIC (by route), and the
+structure map built with `--obstacle-band 1.2,2.0`.
