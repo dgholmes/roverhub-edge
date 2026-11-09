@@ -66,6 +66,13 @@ can reach `:8554`; the stream there is unblurred.
 | `PERCEPTION_TARGET_FPS` | `10` | |
 | `PERCEPTION_DETECTOR_MODEL` | `dfine_s.onnx` | `rtdetr_r18.onnx` has the same contract |
 | `PERCEPTION_EVIDENCE_DIR` | `perception/evidence` | Blurred evidence, one folder per incident |
+| `PERCEPTION_EVIDENCE_MAX_DAYS` | `30` | Older incident folders are deleted (0 = no age limit) |
+| `PERCEPTION_EVIDENCE_MAX_MB` | `2000` | Beyond this total, the oldest folders go first (0 = no size limit) |
+
+Every 5 minutes a background thread re-sends evidence whose upload failed
+(folders holding a `pending` file; `snapshot_id` once uploaded) and applies the
+two limits above. `install_perception.sh` writes `.env` with mode 600, because
+it holds the device key.
 
 ## 4. Verify
 
@@ -77,7 +84,11 @@ mosquitto_sub -h <broker> -p 1884 -t 'roverhub/+/+/perception/status' -v -C 1
 
 A healthy status has `source_state: "live"`, an `fps` near the target, and every
 detector `running`. `degraded` means fps is below 80% of the target;
-`unavailable` with a reason means no camera for 5 s, or perception stopped.
+`unavailable` with a reason means no camera yet ("waiting for the camera"), no
+frame for 4–5 s, or perception stopped. An `unavailable` status with an empty
+`detectors` list is the broker's last will: perception lost its connection
+without saying goodbye. Its `at` is when that connection began, not when it
+died; MQTT fixes a will's content at connect time.
 
 ## 5. Troubleshooting
 

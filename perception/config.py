@@ -74,6 +74,10 @@ class PerceptionConfig:
     # This robot's device key (the backend's DEVICE_KEYS), the same value as
     # robot_bridge's CLOUD_API_KEY. Empty = sign-in off, nothing sent.
     cloud_api_key: str = ""
+    # Evidence kept on the device: incidents older than this, or beyond this
+    # total size (oldest first), are deleted. 0 disables that limit.
+    evidence_max_days: float = 30.0
+    evidence_max_mb: float = 2000.0
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "PerceptionConfig":
@@ -96,4 +100,6 @@ class PerceptionConfig:
             face_model=_str(env, "PERCEPTION_FACE_MODEL", cls.face_model),
             status_interval_s=_float(env, "PERCEPTION_STATUS_INTERVAL_S", cls.status_interval_s),
             cloud_api_key=(env.get("CLOUD_API_KEY") or "").strip(),
+            evidence_max_days=_float(env, "PERCEPTION_EVIDENCE_MAX_DAYS", cls.evidence_max_days),
+            evidence_max_mb=_float(env, "PERCEPTION_EVIDENCE_MAX_MB", cls.evidence_max_mb),
         )

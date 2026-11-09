@@ -48,7 +48,22 @@ def build(config):
     source = open_frame_source(config.frame_source, config.camera)
     pipeline = Pipeline(config, source, detector, pose, IouTracker(), FallClassifier(), alert,
                         blurrer, publisher)
-    return pipeline, publisher, source
+    return pipeline, publisher, source, evidence
+
+
+MAINTENANCE_INTERVAL_S = 300.0
+
+
+def maintain(config, evidence, stop: threading.Event) -> None:
+    """Every 5 minutes, off the frame loop: re-send evidence still pending, and
+    keep the evidence folder within its age and size limits."""
+    log = logging.getLogger("perception.maintenance")
+    while not stop.wait(MAINTENANCE_INTERVAL_S):
+        try:
+            evidence.retry_pending()
+            evidence.prune(config.evidence_max_days * 86400.0, config.evidence_max_mb * 1024 * 1024)
+        except Exception:
+            log.exception("evidence maintenance failed")
 
 
 def main() -> int:
@@ -65,10 +80,11 @@ def main() -> int:
              config.site_id, config.robot_id, config.camera, config.frame_source,
              config.target_fps, config.detector_model)
 
-    pipeline, publisher, source = build(config)
+    pipeline, publisher, source, evidence = build(config)
     publisher.connect()
 
     stop = threading.Event()
+    threading.Thread(target=maintain, args=(config, evidence, stop), name="maintenance", daemon=True).start()
 
     def _stop(signum, _frame):
         log.info("signal %s: stopping", signum)

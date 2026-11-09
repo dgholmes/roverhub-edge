@@ -10,6 +10,10 @@ copy is kept so it can be re-sent later. Uploads run on a worker thread and
 save() waits at most upload_wait_s for one (review I4): a silent network must
 not stall the frame loop, so a slow upload is reported as pending and still
 completes -- the evidence lands in the snapshot library late.
+
+Each incident folder holds evidence.jpg plus either `snapshot_id` (uploaded)
+or `pending` (not yet). retry_pending() re-sends the pending ones; prune()
+deletes the oldest folders beyond an age or a total size.
 """
 from __future__ import annotations
 
@@ -17,6 +21,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -109,6 +115,7 @@ class EvidenceStore:
         os.makedirs(folder, exist_ok=True)
         path = folder / "evidence.jpg"
         path.write_bytes(jpeg)
+        (folder / "pending").write_text(captured_at + "\n" + camera, encoding="utf-8")
         future = self._uploads.submit(self._upload, incident_id, path, jpeg, camera, captured_at)
         try:
             snapshot_id = future.result(timeout=self.upload_wait_s)
@@ -126,4 +133,46 @@ class EvidenceStore:
             log.warning("evidence upload for %s failed, kept locally at %s: %s", incident_id, path, exc)
             return None
         log.info("evidence for %s uploaded as %s", incident_id, snapshot_id)
+        (path.parent / "snapshot_id").write_text(snapshot_id, encoding="utf-8")
+        (path.parent / "pending").unlink(missing_ok=True)
         return snapshot_id
+
+    def retry_pending(self) -> int:
+        """Upload every incident still marked pending; returns how many went up.
+        Synchronous -- call it off the frame loop (main.py's maintenance thread)."""
+        sent = 0
+        if not self.evidence_dir.is_dir():
+            return 0
+        for marker in sorted(self.evidence_dir.glob("*/pending")):
+            folder = marker.parent
+            jpeg_path = folder / "evidence.jpg"
+            if not jpeg_path.exists():
+                continue
+            try:
+                captured_at, _, camera = marker.read_text(encoding="utf-8").partition("\n")
+            except OSError:
+                continue
+            if self._upload(folder.name, jpeg_path, jpeg_path.read_bytes(), camera or "front", captured_at):
+                sent += 1
+        return sent
+
+    def prune(self, max_age_s: float, max_bytes: float) -> int:
+        """Delete incident folders older than max_age_s, then the oldest until
+        the total is within max_bytes (0 disables a limit). Returns how many."""
+        if not self.evidence_dir.is_dir():
+            return 0
+        folders = sorted((p for p in self.evidence_dir.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
+        now, removed = time.time(), 0
+        sizes = {p: sum(f.stat().st_size for f in p.iterdir() if f.is_file()) for p in folders}
+        total = sum(sizes.values())
+        for p in folders:
+            too_old = max_age_s > 0 and now - p.stat().st_mtime > max_age_s
+            too_big = max_bytes > 0 and total > max_bytes
+            if not (too_old or too_big):
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+            total -= sizes[p]
+            removed += 1
+        if removed:
+            log.info("pruned %d evidence folder(s)", removed)
+        return removed

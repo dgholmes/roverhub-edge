@@ -92,13 +92,13 @@ done
 if _ssh "test -f $P/.env"; then
     _say OK env "$P/.env kept as it is"
 else
-    _ssh "cd $P && cp .env.example .env && \
-          for k in CLOUD_MQTT_URL SITE_ID ROBOT_ID CLOUD_API_URL CLOUD_API_KEY; do \
-              v=\$(grep -E \"^\$k=\" ../robot_bridge/.env 2>/dev/null | tail -1 | cut -d= -f2-); \
-              [ -n \"\$v\" ] || continue; \
-              if grep -qE \"^#? ?\$k=\" .env; then sed -i -E \"s|^#? ?\$k=.*|\$k=\$v|\" .env; else echo \"\$k=\$v\" >> .env; fi; \
-          done" && _say OK env "written from .env.example + robot_bridge/.env" || { _say FAIL env "could not write"; exit 1; }
+    # perception/tools/seed_env.py copies the shared keys verbatim (no sed: a
+    # device key may hold & or |) and writes the file 0600 -- it holds the key.
+    _ssh "cd $P && python3 tools/seed_env.py ../robot_bridge/.env .env.example .env" \
+        && _say OK env "written from .env.example + robot_bridge/.env (mode 600)" \
+        || { _say FAIL env "could not write"; exit 1; }
 fi
+_ssh "chmod 600 $P/.env" || _say WARN env "could not make $P/.env private"
 
 scp -q -o BatchMode=yes "$UNIT_SRC" "${EDGE_USER}@${EDGE_HOST}:/tmp/$UNIT_NAME" || { _say FAIL copy "unit file"; exit 1; }
 _say OK unit "staged at /tmp/$UNIT_NAME"

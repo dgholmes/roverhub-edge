@@ -206,6 +206,9 @@ class FileFrameSource:
 
     def read(self, timeout_s: float) -> Optional[Frame]:
         if self._done:
+            # Like a live source with nothing to give: wait out the timeout,
+            # so a caller looping on read() does not spin a core at the end.
+            time.sleep(max(0.0, timeout_s))
             return None
         ok, image = self._cap.read()
         if not ok or image is None:

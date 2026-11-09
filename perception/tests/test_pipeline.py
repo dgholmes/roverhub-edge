@@ -133,9 +133,9 @@ def test_source_failure_marks_unavailable_and_recovers():
     assert states[states.index("unavailable"):].count("live") >= 1
     gone = next(s for s in pub.statuses if s.source_state == "unavailable")
     assert all(d.status == "unavailable" and d.reason for d in gone.detectors)
-    # The last frame arrived just before 1001.0: unavailable 5 s later, give or
-    # take one read timeout -- not sooner, and not much later.
-    assert 1005.9 <= p.last_unavailable_at <= 1007.0
+    # The last frame arrived just before 1001.0: unavailable within 5 s of it,
+    # and not before the 4 s threshold.
+    assert 1004.9 <= p.last_unavailable_at <= 1006.0
     assert tracker.resets == 1 and fall.resets == 1
 
 

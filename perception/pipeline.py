@@ -6,6 +6,9 @@ the source, are skipped to hold target_fps, and are dropped when more than
 "unavailable" after 5 s without a frame; on recovery the tracker and fall
 classifier are reset, so nothing seen before the gap can fire after it.
 
+Until the first frame arrives the source is "unavailable" ("waiting for
+the camera"), never "live"; that first frame is not a recovery.
+
 One clock throughout, wall time by default: Frame.ts is time.time() at decode,
 and the stale check compares against it.
 """
@@ -24,7 +27,9 @@ log = logging.getLogger(__name__)
 
 READ_TIMEOUT_S = 1.0
 STALE_FRAME_S = 1.0
-UNAVAILABLE_AFTER_S = 5.0
+# 4 s plus at most one 1 s read timeout: "unavailable" goes out within 5 s of
+# the last frame.
+UNAVAILABLE_AFTER_S = 4.0
 DEGRADED_BELOW = 0.8          # of target_fps
 WINDOW = 100                  # frames in the rolling fps / latency window
 
@@ -41,7 +46,8 @@ class Pipeline:
         self._next_due = now
         self._last_frame_at = now
         self._last_status_at: Optional[float] = None
-        self.source_state = "live"
+        self.source_state = "unavailable"
+        self._seen_frame = False
         self.last_unavailable_at: Optional[float] = None
         self._processed: Deque[float] = deque(maxlen=WINDOW)
         self.latency_ms: Deque[float] = deque(maxlen=WINDOW)
@@ -58,7 +64,14 @@ class Pipeline:
             return
 
         self._last_frame_at = now
-        if self.source_state == "unavailable":
+        if not self._seen_frame:
+            self._seen_frame = True
+            # The fall rules measure angles in pixels: use the real frame shape.
+            h, w = frame.image.shape[:2]
+            if h and hasattr(self.fall, "frame_aspect"):
+                self.fall.frame_aspect = w / h
+            self._set_source("live", now)
+        elif self.source_state == "unavailable":
             # Back after a gap: forget who was where, so stale state can't fire.
             self.tracker.reset()
             self.fall.reset()
@@ -127,7 +140,8 @@ class Pipeline:
         cfg = self.config
         fps = self.fps()
         if self.source_state == "unavailable" or reason:
-            state, why = "unavailable", reason or "camera stream unavailable"
+            waiting = "waiting for the camera" if not self._seen_frame else "camera stream unavailable"
+            state, why = "unavailable", reason or waiting
         elif fps is not None and fps < DEGRADED_BELOW * cfg.target_fps:
             state, why = "degraded", f"{fps:.1f} fps, below {DEGRADED_BELOW:.0%} of {cfg.target_fps:g}"
         else:
