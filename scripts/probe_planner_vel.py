@@ -53,13 +53,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--angular", type=float, default=0.0, help="yaw rad/s")
     p.add_argument("--duration", type=float, default=1.5, help="seconds to publish for")
     p.add_argument("--rate", type=float, default=20.0, help="publish Hz")
+    p.add_argument("--sweep", action="store_true",
+                   help="characterise the channel in ONE run: hold several yaw rates long enough "
+                        "to see steady state, then measure the no-command stop. In-place yaw "
+                        "throughout, so it needs no floor space. Ignores --linear/--angular.")
     p.add_argument("--watchdog", action="store_true",
                    help="after the run, publish NOTHING and keep reading odometry, to measure "
                         "how long the robot keeps moving with no commands. Sets the permit TTL.")
     p.add_argument("--yes-it-is-clear", action="store_true",
                    help="required for any non-zero velocity: confirms the preconditions above")
     args = p.parse_args(argv)
-    moving = abs(args.linear) > 1e-9 or abs(args.angular) > 1e-9
+    moving = abs(args.linear) > 1e-9 or abs(args.angular) > 1e-9 or args.sweep
     if moving and not args.yes_it_is_clear:
         p.error("non-zero velocity needs --yes-it-is-clear (read the preconditions in this file)")
     if args.duration <= 0 or args.rate <= 0:
@@ -90,7 +94,11 @@ def main(argv: list[str]) -> int:
     # exactly the failure mode this probe exists to distinguish from "ignored".
     qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                      history=HistoryPolicy.KEEP_LAST, depth=10)
-    pub = node.create_publisher(Twist, TOPIC, qos)
+    # Named `vel_pub`, not `pub`: a `for ... in SWEEP` loop unpacking a
+    # publish-or-not flag into `pub` shadowed this publisher and broke both the
+    # sweep AND the zero-tail stop in the same stroke (caught 2026-11-09, before
+    # it ever published). A velocity publisher's name must not be a tempting one.
+    vel_pub = node.create_publisher(Twist, TOPIC, qos)
 
     latest = {"vx": None, "wz": None, "x": None, "y": None, "yaw": None, "t": None}
 
@@ -130,7 +138,7 @@ def main(argv: list[str]) -> int:
             if now - start >= seconds:
                 return
             if publish and now >= next_pub:
-                pub.publish(msg)
+                vel_pub.publish(msg)
                 next_pub += period
             if now >= next_sample:
                 emit({"t": round(now - start, 3), "phase": phase,
@@ -146,7 +154,7 @@ def main(argv: list[str]) -> int:
           "linear": args.linear, "angular": args.angular,
           "duration_s": args.duration, "rate_hz": args.rate,
           "watchdog": args.watchdog,
-          "subscribers_seen": pub.get_subscription_count()})
+          "subscribers_seen": vel_pub.get_subscription_count()})
 
     # Let discovery settle and odometry arrive before commanding anything, so a
     # silent run is distinguishable from a dead odometry feed.
@@ -156,10 +164,32 @@ def main(argv: list[str]) -> int:
         emit({"error": f"no {ODOM_TOPIC} in 1 s -- check CYCLONEDDS_URI and the wired link"})
         node.destroy_node(); rclpy.shutdown()
         return 2
-    if pub.get_subscription_count() == 0:
+    if vel_pub.get_subscription_count() == 0:
         emit({"warning": f"nothing is subscribed to {TOPIC}; a no-move result proves nothing"})
 
+    # (yaw rad/s, seconds, publish) -- each rate held long enough that a decay
+    # separates from a steady low gain, with a zero gap between so each starts
+    # from rest. The last pair stops publishing to time the robot's own stop.
+    #
+    # ⚠️ Signs ALTERNATE, and that is a safety property, not a measurement
+    # choice. Same-sign phases sum to 7.2 rad of commanded yaw -- over a full
+    # turn in one direction if the robot ever honours the command fully, which
+    # would wrap a tether in the confined test space. Alternating nets -0.6 rad.
+    # Each phase is still scored against its own command, so per-phase gain is
+    # unaffected; a left/right asymmetry would simply show up as one, which is
+    # itself worth knowing.
+    SWEEP = [(+0.1, 3.0, True), (0.0, 1.5, True),
+             (-0.3, 3.0, True), (0.0, 1.5, True),
+             (+0.6, 3.0, True), (0.0, 1.5, True),
+             (-1.0, 3.0, True), (0.0, 1.5, True),
+             (+0.6, 2.0, True), (0.0, 5.0, False)]
+
     try:
+        if args.sweep:
+            for yaw_cmd, secs, do_pub in SWEEP:
+                phase = (f"sweep_{yaw_cmd:+g}" if do_pub else "sweep_nocommand")
+                spin(secs, 0.0, publish=do_pub, yaw=yaw_cmd)
+            return 0
         phase = "commanding"
         spin(args.duration, args.linear, publish=True, yaw=args.angular)
         if args.watchdog:
@@ -169,10 +199,26 @@ def main(argv: list[str]) -> int:
             phase = "watchdog_no_commands"
             spin(WATCHDOG_WATCH_S, 0.0, publish=False)
     finally:
-        # Always, including on Ctrl-C and on an exception.
+        # Always, including on Ctrl-C and on an exception. Deliberately a bare
+        # publish loop rather than a spin() call: the stop must not depend on
+        # any of the machinery that might be what failed. The shadowing bug
+        # above took out the stop as collateral precisely because it went
+        # through spin(), and a stop that shares a failure mode with the thing
+        # it is stopping is not a stop.
         phase = "zero_tail"
         try:
-            spin(ZERO_TAIL_S, 0.0, publish=True, yaw=0.0)
+            stop = Twist()
+            deadline = time.monotonic() + ZERO_TAIL_S
+            next_emit = time.monotonic()
+            while time.monotonic() < deadline:
+                vel_pub.publish(stop)
+                now = time.monotonic()
+                if now >= next_emit:
+                    emit({"phase": phase, "cmd_wz": 0.0, "odom_wz": latest["wz"],
+                          "yaw_deg": None if latest["yaw"] is None else round(math.degrees(latest["yaw"]), 2)})
+                    next_emit += SAMPLE_EVERY_S
+                rclpy.spin_once(node, timeout_sec=0.005)
+                time.sleep(max(0.0, 1.0 / args.rate - 0.005))
         finally:
             emit({"done": True, "final_x": latest["x"], "final_y": latest["y"]})
             node.destroy_node()
