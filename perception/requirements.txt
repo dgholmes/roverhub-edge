@@ -1,0 +1,12 @@
+# Perception service. Deliberately NOT here:
+#   - OpenCV: the Jetson uses the system OpenCV (python3-opencv, built with
+#     GStreamer for nvv4l2decoder). pip's opencv-python has no GStreamer and
+#     would shadow it. On a dev machine: pip install opencv-python
+#   - onnxruntime: onnxruntime-gpu on the Jetson comes from the Jetson AI Lab
+#     JP6/cu126 wheel (installed by the deploy script). Dev: pip install onnxruntime
+numpy<2
+pydantic>=2
+paho-mqtt>=1.6,<2
+python-dotenv>=1.0
+pytest>=7
+onnx  # tests only
