@@ -6,7 +6,10 @@ POST /robots/{id}/snapshots (the same endpoint and multipart shape as
 robot_bridge/snapshots.py -- copied, not imported, since perception never
 imports the bridge), so evidence appears in the console's snapshot library.
 An upload that fails is logged and reported as "no snapshot id"; the local
-copy is kept so it can be re-sent later.
+copy is kept so it can be re-sent later. Uploads run on a worker thread and
+save() waits at most upload_wait_s for one (review I4): a silent network must
+not stall the frame loop, so a slow upload is reported as pending and still
+completes -- the evidence lands in the snapshot library late.
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ import re
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -80,12 +85,15 @@ def upload_jpeg(cloud_api_url: str, robot_id: str, jpeg: bytes, camera: str, cap
 
 class EvidenceStore:
     def __init__(self, evidence_dir: str, cloud_api_url: str, robot_id: str,
-                 uploader: Callable[..., str] = upload_jpeg, api_key: str = "") -> None:
+                 uploader: Callable[..., str] = upload_jpeg, api_key: str = "",
+                 upload_wait_s: float = 1.0) -> None:
         self.evidence_dir = Path(evidence_dir)
         self.cloud_api_url = cloud_api_url
         self.robot_id = robot_id
         self.uploader = uploader
         self.api_key = api_key
+        self.upload_wait_s = upload_wait_s
+        self._uploads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="evidence-upload")
 
     def save(self, incident_id: str, redacted: np.ndarray, camera: str,
              captured_at: str) -> Tuple[Optional[str], str]:
@@ -101,10 +109,21 @@ class EvidenceStore:
         os.makedirs(folder, exist_ok=True)
         path = folder / "evidence.jpg"
         path.write_bytes(jpeg)
+        future = self._uploads.submit(self._upload, incident_id, path, jpeg, camera, captured_at)
+        try:
+            snapshot_id = future.result(timeout=self.upload_wait_s)
+        except FutureTimeout:
+            log.warning("evidence upload for %s still running; incident goes out as pending", incident_id)
+            snapshot_id = None
+        return snapshot_id, str(path)
+
+    def _upload(self, incident_id: str, path: Path, jpeg: bytes, camera: str,
+                captured_at: str) -> Optional[str]:
         try:
             snapshot_id = self.uploader(self.cloud_api_url, self.robot_id, jpeg, camera, captured_at,
                                         api_key=self.api_key)
         except Exception as exc:
             log.warning("evidence upload for %s failed, kept locally at %s: %s", incident_id, path, exc)
-            snapshot_id = None
-        return snapshot_id, str(path)
+            return None
+        log.info("evidence for %s uploaded as %s", incident_id, snapshot_id)
+        return snapshot_id

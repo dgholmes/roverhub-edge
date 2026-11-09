@@ -48,7 +48,10 @@ class PerceptionPublisher:
                                 source_state="unavailable", detectors=[])
         self._client.will_set(self.status_topic, gone.model_dump_json(), qos=1, retain=True)
         host, port = _broker(cfg.cloud_mqtt_url)
-        self._client.connect(host, port)
+        # Asynchronous: with the cloud away, perception still starts, detects
+        # and keeps evidence; paho queues QoS 1 messages and reconnects
+        # (review I5).
+        self._client.connect_async(host, port)
         self._client.loop_start()
 
     def disconnect(self) -> None:

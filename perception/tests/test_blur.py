@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("cv2")
 
-from blur import FaceBlurrer, blur_regions, head_region, redact  # noqa: E402
+from blur import FaceBlurrer, blur_regions, head_regions, redact  # noqa: E402
 from shared.schemas.detection import Detection  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[1] / "models"
@@ -67,16 +67,17 @@ def test_head_region_from_keypoints():
     kp[1] = (310 / 640, 92 / 360, 0.9)    # left eye
     kp[2] = (290 / 640, 92 / 360, 0.9)    # right eye
     det = person((0.4, 0.2, 0.2, 0.7), keypoints=kp)
-    x0, y0, x1, y1 = head_region(det, (640, 360))
+    kp_box = head_regions(det, (640, 360))[-1]   # the keypoint box comes last
+    x0, y0, x1, y1 = kp_box
     assert x0 < 290 and x1 > 310 and y0 < 92 and y1 > 100
-    # Padded 60% each side of the 20x8 px span.
-    assert x0 == pytest.approx(290 - 12, abs=1) and x1 == pytest.approx(310 + 12, abs=1)
+    # Square, and at least half the 128 px person width.
+    assert x1 - x0 == y1 - y0 >= 64
 
 
 def test_head_region_ignores_low_confidence_keypoints():
     kp = [(0.5, 0.5, 0.1)] * 17   # everything below 0.2
     det = person((0.25, 0.2, 0.25, 0.6), keypoints=kp)
-    assert head_region(det, (640, 360)) == (160, 72, 320, 126)
+    assert head_regions(det, (640, 360)) == [(160, 72, 320, 126)]
 
 
 def test_missing_model_yields_no_faces_without_raising(tmp_path):

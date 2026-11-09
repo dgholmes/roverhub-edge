@@ -41,7 +41,11 @@ class FrameSource(Protocol):
 
 def build_gst_pipeline(url: str, hw_decode: bool) -> str:
     decode = "nvv4l2decoder ! nvvidconv" if hw_decode else "avdec_h264"
-    return (f"rtspsrc location={url} latency=0 drop-on-latency=true ! rtph264depay ! "
+    # TCP with a 3 s timeout: a go2rtc session left open with nothing behind
+    # it (robot rebooting, cable pulled) must error out so the source
+    # reconnects, not block read() forever (review I6).
+    return (f"rtspsrc location={url} protocols=tcp tcp-timeout=3000000 latency=0 "
+            "drop-on-latency=true ! rtph264depay ! "
             f"h264parse ! {decode} ! video/x-raw,format=BGRx ! videoconvert ! "
             "video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false")
 

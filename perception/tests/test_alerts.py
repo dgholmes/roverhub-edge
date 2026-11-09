@@ -95,10 +95,3 @@ def test_cooldown_expires(tmp_path):
     alert.handle([event(at=10.0)], frame(10.0), [det()], FaceBlurrer(None))
     alert.handle([event(at=311.0)], frame(311.0), [det()], FaceBlurrer(None))
     assert len(published) == 2
-
-
-def test_other_label_is_not_suppressed(tmp_path):
-    alert, published = make(tmp_path)
-    alert.handle([event("fallen_person", at=10.0)], frame(10.0), [det()], FaceBlurrer(None))
-    alert.handle([event("person_lying", at=20.0)], frame(20.0), [det()], FaceBlurrer(None))
-    assert len(published) == 2

@@ -16,6 +16,11 @@ class FakeClient:
         self.will = (topic, payload, qos, retain)
 
     def connect(self, host, port):
+        # review I5: a blocking connect stops perception starting while the
+        # cloud is away; it must queue and retry instead.
+        raise AssertionError("must not block on the broker: use connect_async")
+
+    def connect_async(self, host, port):
         self.calls.append(("connect", host, port))
 
     def loop_start(self):

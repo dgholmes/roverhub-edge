@@ -72,12 +72,18 @@ class Pipeline:
         self._next_due = max(self._next_due + self.period, now)
 
         started = self.clock()
-        people = self.detector.detect(frame)
+        if hasattr(self.detector, "detect_all"):
+            everyone = self.detector.detect_all(frame)
+            people = [d for d in everyone if d.confidence >= self.detector.threshold]
+            unsure = [d for d in everyone if d.confidence < self.detector.threshold]
+        else:
+            people, unsure = self.detector.detect(frame), []
         people = self.pose.estimate(frame, people) if people else people
         tracks = self.tracker.update(people, now=frame.ts)
         events = self.fall.update(tracks, now=frame.ts)
         if events:
-            self.alert.handle(events, frame, [t.detection for t in tracks], self.blurrer)
+            # Redact everyone seen, including people too uncertain to track.
+            self.alert.handle(events, frame, [t.detection for t in tracks] + unsure, self.blurrer)
         done = self.clock()
         self.latency_ms.append((done - started) * 1000.0)
         self._processed.append(done)

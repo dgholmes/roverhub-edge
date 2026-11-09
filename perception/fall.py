@@ -36,11 +36,20 @@ PERSIST_S = 2.0
 RECOVER_S = 3.0
 # Per-track state is kept this long after the track was last seen, then dropped.
 TRACK_FORGET_S = 5.0
+# Unseen for longer than this, a track's "down"/"upright" runs restart: PERSIST_S
+# must be time actually observed down, not a dip, a gap and one more frame
+# (review I2). 1 s, not less: lying people are the hardest to keep detected.
+MAX_UNSEEN_S = 1.0
+# A horizontal torso is only "down" if the legs are not hanging well below the
+# hips -- otherwise it is someone bent over at the waist (review I2). In units
+# of the torso's own length.
+LEGS_BELOW_HIPS = 0.5
 
 Posture = Literal["upright", "down", "unknown"]
 FallLabel = Literal["fallen_person", "person_lying"]
 
 _L_SHOULDER, _R_SHOULDER, _L_HIP, _R_HIP = 5, 6, 11, 12
+_LEGS = (13, 14, 15, 16)  # knees, ankles
 
 
 def _midpoint(kp: Sequence[Sequence[float]], a: int, b: int) -> Optional[Tuple[float, float]]:
@@ -64,7 +73,13 @@ def classify_posture(keypoints, bbox: Tuple[float, float, float, float],
             dy = hips[1] - shoulders[1]
             if dx != 0 or dy != 0:
                 angle = math.degrees(math.atan2(abs(dy), abs(dx)))
-                return "down" if angle <= DOWN_TORSO_ANGLE_DEG else "upright"
+                if angle > DOWN_TORSO_ANGLE_DEG:
+                    return "upright"
+                torso = math.hypot(dx, dy)
+                drops = [keypoints[i][1] - hips[1] for i in _LEGS if keypoints[i][2] >= KP_MIN_CONF]
+                if drops and max(drops) > LEGS_BELOW_HIPS * torso:
+                    return "upright"   # bent over at the waist, standing on its legs
+                return "down"
     _, _, w, h = bbox
     if w <= 0 or h <= 0:
         return "unknown"
@@ -112,6 +127,9 @@ class FallClassifier:
         events: List[FallEvent] = []
         for tr in tracks:
             s = self._state.setdefault(tr.track_id, _TrackState(last_seen=now))
+            if now - s.last_seen > MAX_UNSEEN_S:
+                s.down_since = None
+                s.upright_since = None
             s.last_seen = now
             d = tr.detection
             posture = classify_posture(d.keypoints, d.bbox, self.frame_aspect)

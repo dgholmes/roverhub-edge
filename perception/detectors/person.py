@@ -61,15 +61,25 @@ def iso_ts(ts: float) -> str:
 
 
 class PersonDetector:
-    def __init__(self, model, detector_id: str, threshold: float = 0.5) -> None:
+    def __init__(self, model, detector_id: str, threshold: float = 0.5,
+                 redact_threshold: float = 0.2) -> None:
         self.model = model
         self.detector_id = detector_id
         self.threshold = threshold
+        # Lower than `threshold`: a half-seen bystander too uncertain to track
+        # is still certain enough to blur (review I8).
+        self.redact_threshold = min(redact_threshold, threshold)
         self.model_name = getattr(model, "name", detector_id)
 
     def detect(self, frame: Frame) -> List[Detection]:
+        """People confident enough to track and alert on."""
+        return [d for d in self.detect_all(frame) if d.confidence >= self.threshold]
+
+    def detect_all(self, frame: Frame) -> List[Detection]:
+        """Every person at or above redact_threshold, best first: the list
+        evidence redaction must cover."""
         outs = self.model.run({self.model.input_name: preprocess_detr(frame.image)})
-        found = decode_detr(outs["logits"], outs["pred_boxes"], self.threshold, COCO_PERSON)
+        found = decode_detr(outs["logits"], outs["pred_boxes"], self.redact_threshold, COCO_PERSON)
         ts = iso_ts(frame.ts)
         dets = []
         for score, box in found:

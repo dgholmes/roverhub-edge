@@ -2,8 +2,9 @@
 
 redact() is the ONLY function evidence code may call. It blurs the union of
   - every face YuNet finds, and
-  - every detected person's head region: from nose/eye/ear keypoints when they
-    are confident, else the top 25% of the person's box.
+  - every detected person's head regions: the top quarter of an upright
+    person's box or both ends of a lying one, ALWAYS, plus a box around the
+    nose/eye/ear keypoints when they are confident (head_regions).
 So a person facing away, too small for the face detector, or seen on a host
 where YuNet cannot load (the Jetson's OpenCV 4.5.4 predates
 cv2.FaceDetectorYN) still has their head blurred. A face YuNet finds that the
@@ -25,29 +26,54 @@ Box = Tuple[int, int, int, int]  # x0, y0, x1, y1 in pixels
 HEAD_KP_MIN_CONF = 0.2
 HEAD_KP = (0, 1, 2, 3, 4)       # nose, eyes, ears (COCO-17)
 HEAD_PAD = 0.6                  # of the head keypoints' larger span, each side
+HEAD_MIN_FRACTION = 0.5         # a keypoint head box is at least this x the person width
 HEAD_BOX_FRACTION = 0.25        # top of the person box when keypoints are unusable
 BLUR_PAD = 0.2
 PIXELATE_GRID = 8               # each region becomes 8x8 cells, then is smoothed
 FACE_SCORE_THRESHOLD = 0.6
 
 
-def head_region(det: Detection, frame_wh: Tuple[int, int]) -> Box:
-    fw, fh = frame_wh
+def _keypoint_box(det: Detection, fw: int, fh: int) -> Optional[Box]:
+    """A box around the confident nose/eye/ear keypoints, padded, and never
+    smaller than half the person's width: one visible ear, or nose and eyes
+    nearly in a line, must still cover a whole face (review C1)."""
     kp = det.keypoints
-    if kp is not None and len(kp) >= 5:
-        pts = [(kp[i][0] * fw, kp[i][1] * fh) for i in HEAD_KP if kp[i][2] >= HEAD_KP_MIN_CONF]
-        if pts:
-            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-            # Pad by the larger span on both axes: nose and eyes are nearly in
-            # a line, so padding the short axis by its own span would leave
-            # most of the face outside the box.
-            pad = HEAD_PAD * max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
-            return (int(round(min(xs) - pad)), int(round(min(ys) - pad)),
-                    int(round(max(xs) + pad)), int(round(max(ys) + pad)))
+    if kp is None or len(kp) < 5:
+        return None
+    pts = [(kp[i][0] * fw, kp[i][1] * fh) for i in HEAD_KP if kp[i][2] >= HEAD_KP_MIN_CONF]
+    if not pts:
+        return None
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    span = max(max(xs) - min(xs), max(ys) - min(ys))
+    half = max(span / 2.0 + HEAD_PAD * span, HEAD_MIN_FRACTION * det.bbox[2] * fw / 2.0, 1.0)
+    cx, cy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+    return (int(round(cx - half)), int(round(cy - half)), int(round(cx + half)), int(round(cy + half)))
+
+
+def _box_fallback(det: Detection, fw: int, fh: int) -> List[Box]:
+    """Where the head must be, from the person box alone. Upright (taller
+    than wide): the top quarter. Lying (wider than tall): the head is at one
+    end at full height, and we cannot tell which, so both end thirds."""
     x, y, w, h = det.bbox
-    x0, y0 = x * fw, y * fh
-    return (int(round(x0)), int(round(y0)),
-            int(round(x0 + w * fw)), int(round(y0 + HEAD_BOX_FRACTION * h * fh)))
+    x0, y0, pw, ph = x * fw, y * fh, w * fw, h * fh
+    if pw > ph:
+        end = pw / 3.0
+        return [(int(round(x0)), int(round(y0)), int(round(x0 + end)), int(round(y0 + ph))),
+                (int(round(x0 + pw - end)), int(round(y0)), int(round(x0 + pw)), int(round(y0 + ph)))]
+    return [(int(round(x0)), int(round(y0)), int(round(x0 + pw)), int(round(y0 + HEAD_BOX_FRACTION * ph)))]
+
+
+def head_regions(det: Detection, frame_wh: Tuple[int, int]) -> List[Box]:
+    """Every region that may hold this person's head: the box-based fallback
+    ALWAYS, plus the keypoint box when head keypoints are confident.
+    Keypoints can be confidently wrong, so they add to the fallback, never
+    replace it."""
+    fw, fh = frame_wh
+    boxes = _box_fallback(det, fw, fh)
+    kp_box = _keypoint_box(det, fw, fh)
+    if kp_box is not None:
+        boxes.append(kp_box)
+    return boxes
 
 
 class FaceBlurrer:
@@ -111,5 +137,7 @@ def blur_regions(image: np.ndarray, boxes: Sequence[Box]) -> np.ndarray:
 
 def redact(image: np.ndarray, people: List[Detection], blurrer: FaceBlurrer) -> np.ndarray:
     h, w = image.shape[:2]
-    boxes = blurrer.faces(image) + [head_region(p, (w, h)) for p in people]
+    boxes = blurrer.faces(image)
+    for p in people:
+        boxes.extend(head_regions(p, (w, h)))
     return blur_regions(image, boxes)

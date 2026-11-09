@@ -15,6 +15,8 @@ import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# ViTPose's batch is the number of people posed per frame: 1-4, usually 1-2.
+POSE_PROFILE = ("pixel_values", (1, 3, 256, 192), (2, 3, 256, 192), (4, 3, 256, 192))
 
 
 def build(config):
@@ -33,7 +35,8 @@ def build(config):
     models = Path(config.models_dir)
     detector = PersonDetector(OnnxModel(str(models / config.detector_model), config.trt_cache_dir),
                               detector_id="base.person")
-    pose = PoseEstimator(OnnxModel(str(models / config.pose_model), config.trt_cache_dir))
+    pose = PoseEstimator(OnnxModel(str(models / config.pose_model), config.trt_cache_dir,
+                                   trt_profile=POSE_PROFILE), max_people=POSE_PROFILE[3][0])
     face_path = models / config.face_model
     blurrer = FaceBlurrer(str(face_path) if face_path.exists() else None)
 
