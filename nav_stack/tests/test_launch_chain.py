@@ -105,8 +105,8 @@ def test_collision_monitor_is_under_a_lifecycle_manager():
 def test_monitor_sources_and_frames_match_the_robots_scans(params):
     cm = params["collision_monitor"]["ros__parameters"]
     assert cm["observation_sources"] == ["front", "back"]
-    assert cm["front"]["topic"] == "/front_scan"
-    assert cm["back"]["topic"] == "/back_scan"
+    assert cm["front"]["topic"] == "/front_scan_now"  # re-stamped: scan_restamp.py
+    assert cm["back"]["topic"] == "/back_scan_now"
     assert cm["base_frame_id"] == "base_link"      # base_footprint is a static child of it
     assert cm["stop_zone"]["action_type"] == "stop"
     # Humble spells the trigger `max_points` (stop when MORE than this many
@@ -122,3 +122,26 @@ def test_the_scan_converter_is_respawned():
     (node,) = _by_executable("cloud_to_scan")
     assert node.get("respawn") is True
     assert 0 < node.get("respawn_delay", 0) <= 2.0
+
+
+def test_the_robots_scans_are_re_stamped_before_anything_uses_them(params):
+    """On 2026-11-10 the robot's scans arrived ~7 s in the Jetson's future and
+    the collision monitor failed every transform lookup, holding the robot
+    still. Every consumer reads scan_restamp's copies, never the raw topics."""
+    (node,) = _by_executable("scan_restamp")
+    assert node.get("respawn") is True
+    raw = {"/front_scan", "/back_scan"}
+    for section in ("local_costmap", "global_costmap"):
+        layers = params[section][section]["ros__parameters"]
+        for layer in layers.values():
+            if isinstance(layer, dict) and "observation_sources" in layer:
+                for src in layer["observation_sources"].split():
+                    assert layer[src]["topic"] not in raw, (section, src)
+
+
+def test_restamped_topic_names():
+    import sys
+    sys.path.insert(0, str(LAUNCH.parents[1]))
+    from nav_stack.scan_restamp import restamped_topic
+    assert restamped_topic("/front_scan") == "/front_scan_now"
+    assert restamped_topic("/back_scan/") == "/back_scan_now"

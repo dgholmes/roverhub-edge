@@ -266,10 +266,11 @@ def main(argv=None) -> None:
 
     import time
 
-    rx = {"last": time.monotonic()}
+    rx = {"last": time.monotonic(), "seen": False}
 
     def on_cloud(msg: PointCloud2) -> None:
         rx["last"] = time.monotonic()
+        rx["seen"] = True
         pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
                                    msg.width * msg.height, msg.is_bigendian)
         scan = cloud_to_scan(
@@ -278,6 +279,10 @@ def main(argv=None) -> None:
         )
         out = LaserScan()
         out.header = msg.header
+        # Stamped with THIS host's clock, as odom_tf stamps odometry: the
+        # lidar's stamps are not this host's (~7 s ahead on 2026-11-10), and a
+        # scan from the future makes AMCL's transform lookups fail.
+        out.header.stamp = node.get_clock().now().to_msg()
         if cfg["frame_id"]:
             out.header.frame_id = cfg["frame_id"]
         out.angle_min = scan.angle_min
@@ -299,11 +304,15 @@ def main(argv=None) -> None:
     # so the node exits and nav.launch.py respawns it. AMCL meanwhile reads
     # nothing and the robot goes lost, which fails safe. Cause not yet known.
     timeout_s = 3.0
+    # Until the first cloud, discovery on a busy host can take several seconds;
+    # a 3 s limit there respawned healthy nodes in a loop on 2026-11-10.
+    startup_s = 15.0
 
     def watchdog() -> None:
-        if input_is_silent(rx["last"], time.monotonic(), timeout_s):
+        limit = timeout_s if rx["seen"] else startup_s
+        if input_is_silent(rx["last"], time.monotonic(), limit):
             node.get_logger().error(
-                f"no {cfg['input_topic']} for {timeout_s:.0f} s -- exiting so the "
+                f"no {cfg['input_topic']} for {limit:.0f} s -- exiting so the "
                 f"launch file respawns this node")
             raise SystemExit(1)
 

@@ -195,14 +195,14 @@ local_costmap:
         # strength. The lidar scan covers everything they miss.
         observation_sources: front back lidar
         front:
-          topic: /front_scan
+          topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
           data_type: LaserScan
           marking: true
           clearing: true
           obstacle_max_range: 3.0
           raytrace_max_range: 3.5
         back:
-          topic: /back_scan
+          topic: /back_scan_now
           data_type: LaserScan
           marking: true
           clearing: true
@@ -319,10 +319,10 @@ collision_monitor:
     observation_sources: [front, back]
     front:
       type: scan
-      topic: /front_scan
+      topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
     back:
       type: scan
-      topic: /back_scan
+      topic: /back_scan_now
 
 velocity_smoother:
   ros__parameters:

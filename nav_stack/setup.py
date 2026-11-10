@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "cloud_to_scan = nav_stack.cloud_to_scan:main",
             "odom_tf = nav_stack.odom_tf:main",
+            "scan_restamp = nav_stack.scan_restamp:main",
         ],
     },
 )

@@ -47,6 +47,11 @@ def generate_launch_description() -> LaunchDescription:
         # received the lidar again (cloud_to_scan.py's watchdog).
         Node(package="nav_stack", executable="cloud_to_scan", name="cloud_to_scan",
              parameters=[params], output="screen", respawn=True, respawn_delay=1.0),
+        # The robot's /front_scan and /back_scan carry the robot's clock, not this
+        # host's (~7 s ahead on 2026-11-10): every consumer reads these
+        # re-stamped copies instead (scan_restamp.py).
+        Node(package="nav_stack", executable="scan_restamp", name="scan_restamp",
+             output="screen", respawn=True, respawn_delay=1.0),
 
         # ---- TF ----------------------------------------------------------
         # base_link -> livox_level: the scan's frame. cloud_to_scan levels the
