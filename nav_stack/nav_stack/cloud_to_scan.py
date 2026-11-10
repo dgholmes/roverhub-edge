@@ -203,6 +203,178 @@ def cloud_to_scan(
     )
 
 
+def level_points(points: Sequence[Sequence[float]] | np.ndarray,
+                 rotation: np.ndarray | None) -> np.ndarray:
+    """Finite rows of `points`, rotated into the level frame: exactly the first
+    two steps `cloud_to_scan` takes, done once so the obstacle cloud can reuse
+    them. `cloud_to_scan(level_points(p, R), ..., rotation=None)` equals
+    `cloud_to_scan(p, ..., rotation=R)` (pinned by tests/test_obstacle_cloud.py).
+    """
+    pts = np.asarray(points, dtype=float)
+    if pts.size == 0:
+        return np.zeros((0, 3))
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"points must be N x 3, got shape {pts.shape}")
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if rotation is not None:
+        pts = pts @ np.asarray(rotation, dtype=float).T
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# The obstacle cloud: a thinned, host-stamped low band for the local costmap.
+# OFF by default (parameter `obstacle_cloud`, launch argument of the same name);
+# nav_stack/README.md "The obstacle cloud" has the what, the why and the checks.
+# ---------------------------------------------------------------------------
+
+# The Mid-360's lowest beam, below the sensor's own horizon (datasheet FOV
+# -7 .. +52 deg). A property of the sensor, not of the mount.
+LOWER_FOV_DEG = 7.0
+
+
+def lidar_height_above_floor(base_link_height: float, lidar_z: float) -> float:
+    """The lidar's height above the floor, from the two numbers the rest of the
+    stack already uses, so the node and the TF tree cannot disagree:
+    base_link's height above the floor, and the base_link -> livox_level z
+    the launch file's static transform publishes (launch argument lidar_z)."""
+    return base_link_height + lidar_z
+
+
+def band_in_level_frame(lo_above_floor: float, hi_above_floor: float,
+                        base_link_height: float, lidar_z: float) -> tuple[float, float]:
+    """The obstacle band as z limits in the LEVEL frame at the lidar
+    (livox_level), whose origin is the lidar and in which the floor is at
+    z = -(lidar height above the floor)."""
+    h = lidar_height_above_floor(base_link_height, lidar_z)
+    return lo_above_floor - h, hi_above_floor - h
+
+
+def band_in_odom(lo_above_floor: float, hi_above_floor: float,
+                 base_link_height: float) -> tuple[float, float]:
+    """The same band as z limits in `odom`, the local costmap's global frame,
+    where the costmap compares heights (min/max_obstacle_height).
+
+    odom_tf publishes odom -> base_link with z = 0 and no roll or pitch, so in
+    `odom` base_link sits at z = 0 and the floor at z = -base_link_height:
+    a height h above the floor is z = h - base_link_height."""
+    return lo_above_floor - base_link_height, hi_above_floor - base_link_height
+
+
+def floor_visible_from(lidar_height: float, floor_slope_x: float,
+                       floor_slope_y: float = 0.0,
+                       lower_fov_deg: float = LOWER_FOV_DEG) -> float:
+    """Horizontal distance at which the lidar's lowest beam first reaches the
+    floor, in the direction it is tilted down most. Inf if it never does.
+
+    ⚠️ Why it matters: a floor return inside the obstacle band is a phantom
+    obstacle. The mount is tilted nose-DOWN (floor_slope_x > 0: the floor
+    rises ahead in the lidar's frame), which brings the floor ahead much
+    nearer than a level -7 deg beam would (0.75 m / tan(7 deg) = 6.1 m level;
+    ~3.3 m at 5.9 deg nose-down). A larger tilt on the final case brings it
+    nearer still, so obstacle_range_max must stay inside this distance.
+    """
+    tilt_down = math.atan(math.hypot(floor_slope_x, floor_slope_y))
+    angle = math.radians(lower_fov_deg) + tilt_down
+    if angle <= 0.0 or lidar_height <= 0.0:
+        return math.inf
+    return lidar_height / math.tan(angle)
+
+
+def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
+                    range_min: float, range_max: float, cell: float,
+                    max_points: int) -> np.ndarray:
+    """The obstacle cloud: levelled points in the band, thinned and capped.
+
+    `levelled` is `level_points(...)`'s output (finite, level frame). Kept:
+    z_lo <= z <= z_hi and range_min <= horizontal range <= range_max. Then
+    one point per `cell`-sized voxel (the costmap cannot resolve two in one
+    cell, and each costs a raytrace), then at most `max_points`, evenly
+    strided. Returns float32 (M, 3), M <= max_points.
+
+    The cost is bounded by the input: one mask over N points, then a sort of
+    the in-band survivors only.
+    """
+    if z_hi < z_lo:
+        raise ValueError(f"z_hi {z_hi} is below z_lo {z_lo}")
+    if not (0.0 <= range_min < range_max):
+        raise ValueError(f"need 0 <= range_min < range_max, got {range_min}, {range_max}")
+    if cell <= 0.0:
+        raise ValueError(f"cell must be positive, got {cell}")
+    if max_points <= 0:
+        raise ValueError(f"max_points must be positive, got {max_points}")
+
+    pts = np.asarray(levelled, dtype=float).reshape(-1, 3)
+    if pts.size:
+        z = pts[:, 2]
+        pts = pts[(z >= z_lo) & (z <= z_hi)]
+    if pts.size:
+        r = np.hypot(pts[:, 0], pts[:, 1])
+        pts = pts[(r >= range_min) & (r <= range_max)]
+    if pts.size:
+        # One per voxel. Coordinates are bounded (|x|, |y| <= range_max, z in
+        # the band), so 21 bits per axis is ample at any sane cell size.
+        ijk = np.floor(pts / cell).astype(np.int64) + (1 << 20)
+        key = (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
+        _, first = np.unique(key, return_index=True)
+        pts = pts[np.sort(first)]
+    if len(pts) > max_points:
+        pts = pts[np.linspace(0, len(pts) - 1, max_points).astype(np.intp)]
+    return np.ascontiguousarray(pts, dtype=np.float32).reshape(-1, 3)
+
+
+# The node's obstacle-cloud parameters and their defaults. `obstacle_cloud` is
+# False: with it False the node does exactly what it did before the obstacle
+# cloud existed. The two heights default to NaN, so turning it on without the
+# overlay (config/obstacle_cloud.yaml) and the launch's lidar_z refuses rather
+# than slicing at a height nobody chose.
+OBSTACLE_PARAMS: dict[str, object] = {
+    "obstacle_cloud": False,
+    "obstacle_topic": "/obstacle_cloud",
+    "obstacle_lo": 0.05,               # m above the floor
+    "obstacle_hi": 0.9,                # m above the floor
+    "base_link_height": math.nan,      # m, base_link above the floor (overlay)
+    "lidar_z": math.nan,               # m, base_link -> livox_level z (launch)
+    "obstacle_range_min": 0.45,        # m, horizontal from the lidar
+    "obstacle_range_max": 2.5,         # m, horizontal from the lidar
+    "obstacle_cell": 0.05,             # m, one point per voxel this size
+    "obstacle_max_points": 3000,
+}
+
+
+def obstacle_config_problem(cfg: dict) -> str | None:
+    """Why the obstacle cloud cannot run with this configuration, or None.
+
+    The band is only meaningful in a LEVEL frame placed in the TF tree
+    (nav.launch.py's livox_level), at heights somebody set."""
+    if not cfg.get("frame_id"):
+        return ("frame_id is empty: the obstacle band is cut in the level frame and "
+                "must be stamped with it (livox_level)")
+    for name in ("base_link_height", "lidar_z"):
+        v = float(cfg[name])
+        if not math.isfinite(v):
+            return f"{name} is not set (it comes from config/obstacle_cloud.yaml / nav.launch.py)"
+    if float(cfg["obstacle_hi"]) <= float(cfg["obstacle_lo"]):
+        return f"obstacle_hi {cfg['obstacle_hi']} is not above obstacle_lo {cfg['obstacle_lo']}"
+    if lidar_height_above_floor(float(cfg["base_link_height"]), float(cfg["lidar_z"])) <= 0.0:
+        return "base_link_height + lidar_z puts the lidar at or below the floor"
+    try:  # the slicer's own argument checks, on no points
+        obstacle_points(np.zeros((0, 3)), 0.0, 1.0, float(cfg["obstacle_range_min"]),
+                        float(cfg["obstacle_range_max"]), float(cfg["obstacle_cell"]),
+                        int(cfg["obstacle_max_points"]))
+    except ValueError as e:
+        return str(e)
+    return None
+
+
+XYZ_POINT_STEP = 12  # three float32s
+
+
+def xyz_pointcloud2_data(points: np.ndarray) -> bytes:
+    """The PointCloud2 `data` buffer for (M, 3) points laid out as x, y, z
+    float32 at offsets 0, 4, 8 (point_step 12), little-endian."""
+    return np.ascontiguousarray(points, dtype="<f4").reshape(-1, 3).tobytes()
+
+
 def input_is_silent(last_rx: float, now: float, timeout_s: float) -> bool:
     """Whether no cloud has arrived for longer than `timeout_s`.
 
@@ -248,6 +420,9 @@ def main(argv=None) -> None:
         # frame at the lidar (nav.launch.py's livox_level) whenever these are.
         ("floor_slope_x", 0.0),
         ("floor_slope_y", 0.0),
+        # The obstacle cloud (OFF unless config/obstacle_cloud.yaml is loaded,
+        # i.e. nav.launch.py obstacle_cloud:=true). OBSTACLE_PARAMS above.
+        *OBSTACLE_PARAMS.items(),
     ])
     cfg = {x.name: x.value for x in p}
     slopes = (float(cfg["floor_slope_x"]), float(cfg["floor_slope_y"]))
@@ -257,13 +432,49 @@ def main(argv=None) -> None:
             "levelling is on but frame_id is empty, so the level scan will be "
             "stamped with the PITCHED lidar frame -- set frame_id to a level frame")
 
+    # ---- the obstacle cloud, only when asked for ----------------------------
+    # With obstacle_cloud False nothing below is created and on_cloud takes
+    # exactly the path it always took. A configuration that cannot work logs
+    # an error and leaves the node as it was without the obstacle cloud: /scan,
+    # and so localisation, never depends on it.
+    obstacle = None
+    if cfg["obstacle_cloud"]:
+        problem = obstacle_config_problem(cfg)
+        if problem:
+            node.get_logger().error(f"obstacle cloud NOT published: {problem}")
+        else:
+            h_link, lidar_z = float(cfg["base_link_height"]), float(cfg["lidar_z"])
+            z_lo, z_hi = band_in_level_frame(cfg["obstacle_lo"], cfg["obstacle_hi"],
+                                             h_link, lidar_z)
+            o_lo, o_hi = band_in_odom(cfg["obstacle_lo"], cfg["obstacle_hi"], h_link)
+            obstacle = {"z_lo": z_lo, "z_hi": z_hi, "capped": 0, "warned": 0.0}
+            floor_at = floor_visible_from(lidar_height_above_floor(h_link, lidar_z), *slopes)
+            if cfg["obstacle_range_max"] >= floor_at:
+                node.get_logger().warn(
+                    f"obstacle_range_max {cfg['obstacle_range_max']} m reaches the floor, "
+                    f"which this mount sees from {floor_at:.2f} m: floor returns in the "
+                    f"band will be marked as obstacles")
+            node.get_logger().info(
+                f"obstacle cloud ON: {cfg['obstacle_topic']}, "
+                f"{cfg['obstacle_lo']}-{cfg['obstacle_hi']} m above the floor = "
+                f"z {z_lo:.3f}..{z_hi:.3f} in {cfg['frame_id']}, {o_lo:.3f}..{o_hi:.3f} in odom; "
+                f"range {cfg['obstacle_range_min']}-{cfg['obstacle_range_max']} m, "
+                f"cell {cfg['obstacle_cell']} m, cap {cfg['obstacle_max_points']} points; "
+                f"floor visible from {floor_at:.2f} m")
+
     # A scan is a sensor stream: best effort, keep the newest. A reliable
     # reader here would also fail to match a best-effort driver, which is the
     # silent no-match that costs an afternoon every time.
     qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
     pub = node.create_publisher(LaserScan, cfg["output_topic"], qos)
+    if obstacle is not None:
+        from sensor_msgs.msg import PointField
+        obstacle["pub"] = node.create_publisher(PointCloud2, cfg["obstacle_topic"], qos)
+        obstacle["fields"] = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32,
+                                         count=1) for i, n in enumerate("xyz")]
 
+    import array
     import time
 
     rx = {"last": time.monotonic(), "seen": False}
@@ -273,10 +484,18 @@ def main(argv=None) -> None:
         rx["seen"] = True
         pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
                                    msg.width * msg.height, msg.is_bigendian)
-        scan = cloud_to_scan(
-            pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
-            range_max=cfg["range_max"], range_min=cfg["range_min"], rotation=rotation,
-        )
+        if obstacle is None:
+            scan = cloud_to_scan(
+                pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
+                range_max=cfg["range_max"], range_min=cfg["range_min"], rotation=rotation,
+            )
+        else:
+            # Level once, reuse for both. Same scan as the branch above.
+            pts = level_points(pts, rotation)
+            scan = cloud_to_scan(
+                pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
+                range_max=cfg["range_max"], range_min=cfg["range_min"], rotation=None,
+            )
         out = LaserScan()
         out.header = msg.header
         # Stamped with THIS host's clock, as odom_tf stamps odometry: the
@@ -294,6 +513,39 @@ def main(argv=None) -> None:
         # a per-beam time would be a fiction. AMCL does not use them.
         out.ranges = [float(r) for r in scan.ranges]
         pub.publish(out)
+        if obstacle is not None:
+            publish_obstacles(pts, out.header.stamp)
+
+    def publish_obstacles(levelled, stamp) -> None:
+        """After /scan, so AMCL's input is never delayed by this. Same stamp
+        (this host's clock, on receipt) and the level frame, so the costmap's
+        TF lookup resolves exactly as it does for /scan."""
+        low = obstacle_points(levelled, obstacle["z_lo"], obstacle["z_hi"],
+                              cfg["obstacle_range_min"], cfg["obstacle_range_max"],
+                              cfg["obstacle_cell"], int(cfg["obstacle_max_points"]))
+        if len(low) >= int(cfg["obstacle_max_points"]):
+            obstacle["capped"] += 1
+            now = time.monotonic()
+            if now - obstacle["warned"] > 10.0:
+                obstacle["warned"] = now
+                node.get_logger().warn(
+                    f"obstacle cloud hit its {cfg['obstacle_max_points']}-point cap "
+                    f"({obstacle['capped']} frames so far): points are being thinned "
+                    f"evenly, so small things may be missed")
+        cloud = PointCloud2()
+        cloud.header.stamp = stamp
+        cloud.header.frame_id = cfg["frame_id"]
+        cloud.height = 1
+        cloud.width = len(low)
+        cloud.fields = obstacle["fields"]
+        cloud.is_bigendian = False
+        cloud.point_step = XYZ_POINT_STEP
+        cloud.row_step = XYZ_POINT_STEP * len(low)
+        # An array('B') is taken as is; plain bytes would be checked element
+        # by element in Python by the generated setter.
+        cloud.data = array.array("B", xyz_pointcloud2_data(low))
+        cloud.is_dense = True
+        obstacle["pub"].publish(cloud)
 
     node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
 

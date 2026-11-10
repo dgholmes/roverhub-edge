@@ -2,6 +2,19 @@
 
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
+    ros2 launch nav_stack nav.launch.py map:=... planning_map:=... obstacle_cloud:=true
+
+obstacle_cloud (default false) adds the live low band, 0.05-0.9 m above the
+floor, to the local costmap: cloud_to_scan publishes /obstacle_cloud and a
+VoxelLayer reads it (config/obstacle_cloud.yaml, loaded on top of
+nav2_quad.yaml only when true). Off, nothing changes. See nav_stack/README.md
+"The obstacle cloud" for what it sees, what it cannot, and what to check first.
+
+lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
+relative to base_link. All three are placeholders until measured on the
+backpack; the obstacle band's height arithmetic uses lidar_z. The lidar's TILT
+is not here: it is cloud_to_scan's floor_slope_x/_y in nav2_quad.yaml, measured
+from a survey (tilt.py), and changes with the mount.
 
 Two maps, two jobs. `map` is the survey's high slice: AMCL localises on it
 (map_server, /map). `planning_map` is the PLANNING GRID: free only where the
@@ -25,12 +38,14 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, OpaqueFunction
+from launch.actions import (DeclareLaunchArgument, GroupAction, OpaqueFunction,
+                            SetLaunchConfiguration)
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import planning_map_problem
+from nav_stack.launch_checks import obstacle_cloud_params, planning_map_problem
 
 
 def _require_planning_map(context):
@@ -48,9 +63,26 @@ def _require_planning_map(context):
     return []
 
 
+def _obstacle_cloud_params(context, base, overlay):
+    """Resolve obstacle_cloud into the parameter file cloud_to_scan and
+    controller_server load after nav2_quad.yaml: the overlay when true, the
+    base file again when false (same values, so nothing changes). A value
+    that is not true/false refuses the launch before any node starts.
+    Pure logic in launch_checks.obstacle_cloud_params (tests/test_obstacle_cloud.py).
+    """
+    try:
+        chosen = obstacle_cloud_params(
+            LaunchConfiguration("obstacle_cloud").perform(context), base, overlay)
+    except ValueError as e:
+        raise RuntimeError(f"nav.launch.py: {e}") from None
+    return [SetLaunchConfiguration("obstacle_cloud_params", chosen)]
+
+
 def generate_launch_description() -> LaunchDescription:
     share = get_package_share_directory("nav_stack")
     params = os.path.join(share, "config", "nav2_quad.yaml")
+    # Loaded on top of params only with obstacle_cloud:=true (see above).
+    obstacle_overlay = os.path.join(share, "config", "obstacle_cloud.yaml")
     # Nav2's stock trees end their recoveries with BackUp; these are the same
     # trees without it (final review M3 -- reverse is unmeasured and the rear
     # costmap is thin). Both navigators load their tree at activation.
@@ -59,6 +91,9 @@ def generate_launch_description() -> LaunchDescription:
     map_yaml = LaunchConfiguration("map")
     planning_map_yaml = LaunchConfiguration("planning_map")
     use_nav2 = LaunchConfiguration("nav2")
+    # nav2_quad.yaml again, or config/obstacle_cloud.yaml: set by
+    # _obstacle_cloud_params before any node is created.
+    obstacle_params = LaunchConfiguration("obstacle_cloud_params")
 
     return LaunchDescription([
         DeclareLaunchArgument("map", description="Path to the map .yaml from tools/map_prep"),
@@ -71,15 +106,39 @@ def generate_launch_description() -> LaunchDescription:
                               description="Path to the PLANNING GRID .yaml "
                                           "(tools/map_prep/planning_grid.py). Required "
                                           "with nav2:=true; unused with nav2:=false"),
+        DeclareLaunchArgument("obstacle_cloud", default_value="false",
+                              description="true adds the live 0.05-0.9 m obstacle band "
+                                          "to the local costmap (config/obstacle_cloud.yaml). "
+                                          "Off by default: its CPU and clock behaviour on "
+                                          "the device are unmeasured"),
+        # ⚠️ PLACEHOLDERS, all three: base_link -> livox_level, the lidar's
+        # optical centre relative to the body centre. Measure them on the
+        # backpack. An error is a constant offset AMCL absorbs into a wrong
+        # pose rather than reports, and lidar_z also sets where the obstacle
+        # band sits above the floor (config/obstacle_cloud.yaml).
+        DeclareLaunchArgument("lidar_x", default_value="0.0",
+                              description="base_link -> livox_level x, m (placeholder)"),
+        DeclareLaunchArgument("lidar_y", default_value="0.0",
+                              description="base_link -> livox_level y, m (placeholder)"),
+        DeclareLaunchArgument("lidar_z", default_value="0.25",
+                              description="base_link -> livox_level z, m (placeholder)"),
         # Before ANY node: a refused launch starts nothing.
         OpaqueFunction(function=_require_planning_map),
+        OpaqueFunction(function=_obstacle_cloud_params,
+                       kwargs={"base": params, "overlay": obstacle_overlay}),
 
         # ---- the scan AMCL localises from -------------------------------
         # Respawned: the node exits when its input goes silent, because on
         # 2026-11-10 its whole DDS participant went deaf and only a new process
         # received the lidar again (cloud_to_scan.py's watchdog).
+        # With obstacle_cloud:=true it also publishes /obstacle_cloud, from the
+        # same levelled points (obstacle_params); lidar_z is the static
+        # transform's below, so the band and the TF tree agree.
         Node(package="nav_stack", executable="cloud_to_scan", name="cloud_to_scan",
-             parameters=[params], output="screen", respawn=True, respawn_delay=1.0),
+             parameters=[params, obstacle_params,
+                         {"lidar_z": ParameterValue(LaunchConfiguration("lidar_z"),
+                                                    value_type=float)}],
+             output="screen", respawn=True, respawn_delay=1.0),
         # The robot's /front_scan and /back_scan carry the robot's clock, not this
         # host's (~7 s ahead on 2026-11-10): every consumer reads these
         # re-stamped copies instead (scan_restamp.py).
@@ -93,14 +152,17 @@ def generate_launch_description() -> LaunchDescription:
         # the lidar's position, hence no rotation here. Stamping the level scan
         # with livox_frame would make every consumer re-apply a pitch that has
         # already been removed.
-        # ⚠️ The x/y/z is still a PLACEHOLDER. An error in it is a constant
-        # offset AMCL absorbs into a wrong pose rather than reports; measure
-        # base_link to the lidar's optical centre on the real backpack, and the
-        # yaw of its forward axis (assumed 0 -- consistent with 2026-11-09's
-        # localisation, not proven by it).
+        # ⚠️ The x/y/z is still a PLACEHOLDER (launch arguments lidar_x/y/z,
+        # defaults 0, 0, 0.25 -- what was hardcoded here before). An error in it
+        # is a constant offset AMCL absorbs into a wrong pose rather than
+        # reports; measure base_link to the lidar's optical centre on the real
+        # backpack, and the yaw of its forward axis (assumed 0 -- consistent
+        # with 2026-11-09's localisation, not proven by it).
         Node(package="tf2_ros", executable="static_transform_publisher",
              name="base_to_livox_level", output="screen",
-             arguments=["--x", "0.0", "--y", "0.0", "--z", "0.25",
+             arguments=["--x", LaunchConfiguration("lidar_x"),
+                        "--y", LaunchConfiguration("lidar_y"),
+                        "--z", LaunchConfiguration("lidar_z"),
                         "--frame-id", "base_link", "--child-frame-id", "livox_level"]),
         # base_link -> base_footprint: the robot's own scans are published in
         # base_footprint, so the costmaps need the link.
@@ -154,8 +216,11 @@ def generate_launch_description() -> LaunchDescription:
                 Node(package="nav2_map_server", executable="map_server",
                      name="planning_map_server", output="screen",
                      parameters=[params, {"yaml_filename": planning_map_yaml}]),
+                # Hosts the local costmap, so it gets obstacle_params too: with
+                # obstacle_cloud:=true the costmap gains low_obstacle_layer.
                 Node(package="nav2_controller", executable="controller_server",
-                     name="controller_server", output="screen", parameters=[params],
+                     name="controller_server", output="screen",
+                     parameters=[params, obstacle_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 Node(package="nav2_smoother", executable="smoother_server",
                      name="smoother_server", output="screen", parameters=[params]),

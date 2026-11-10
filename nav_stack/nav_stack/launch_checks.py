@@ -1,6 +1,6 @@
 """Launch-time checks for nav.launch.py, kept free of ROS so tests can run them.
 
-nav.launch.py calls these from an OpaqueFunction placed before any node, and
+nav.launch.py calls these from OpaqueFunctions placed before any node, and
 raises on a problem: `ros2 launch` then prints the message and exits non-zero
 with nothing started.
 """
@@ -43,3 +43,27 @@ def planning_map_problem(nav2: str, planning_map: str,
         return (f"planning_map:={path} does not exist. Make it with "
                 f"{PLANNING_GRID_TOOL}.")
     return None
+
+
+_TRUE = ("true", "1")
+
+
+def obstacle_cloud_params(obstacle_cloud: str, base: str, overlay: str) -> str:
+    """The parameter file to load AFTER `base` for obstacle_cloud:=<value>.
+
+    On: `overlay` (config/obstacle_cloud.yaml), which turns the low band on in
+    cloud_to_scan and adds the voxel layer to the local costmap. Off: `base`
+    again -- loading the same file twice sets the same values, so the effective
+    parameters are exactly `base`'s, i.e. the stack as it is without the
+    obstacle cloud.
+
+    Strict, unlike nav2_requested: an argument that is not plainly true or
+    false (true/false/1/0, any case) is refused, because a typo that silently
+    left a safety layer off -- or on, untested -- is worse than no launch.
+    """
+    value = obstacle_cloud.strip().lower()
+    if value in _TRUE:
+        return overlay
+    if value in _FALSE:
+        return base
+    raise ValueError(f"obstacle_cloud:={obstacle_cloud!r} -- use true or false")

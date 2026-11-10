@@ -9,7 +9,8 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/config", ["config/nav2_quad.yaml"]),
+        ("share/" + package_name + "/config", ["config/nav2_quad.yaml",
+                                               "config/obstacle_cloud.yaml"]),
         ("share/" + package_name + "/launch", ["launch/nav.launch.py"]),
         ("share/" + package_name + "/behavior_trees", [
             "behavior_trees/navigate_to_pose_no_backup.xml",

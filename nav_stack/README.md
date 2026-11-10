@@ -122,11 +122,14 @@ will work until that is fixed.
 
 ## What will bite first
 
-1. ⚠️ **`base_link → livox_frame` is a placeholder.** `nav.launch.py` guesses
-   the lidar 0.25 m above `base_link` with no rotation. Measure it on the real
+1. ⚠️ **`base_link → livox_level` is a placeholder.** `nav.launch.py` guesses
+   the lidar 0.25 m above `base_link` with no rotation (launch arguments
+   `lidar_x`, `lidar_y`, `lidar_z`, defaults 0, 0, 0.25). Measure it on the real
    backpack. An error here is a constant offset between what the robot sees and
    where it thinks it is — and AMCL absorbs it into a wrong pose rather than
-   reporting a failure.
+   reporting a failure. The lidar's tilt is `cloud_to_scan`'s
+   `floor_slope_x`/`_y` in `nav2_quad.yaml`, re-measured whenever the mount
+   changes.
 2. ⚠️ **The lidar driver's `xfer_format`.** Surveying runs it as CustomMsg for
    FAST-LIO2; this package needs PointCloud2. If `cloud_to_scan` logs no input,
    check that first.
@@ -183,7 +186,8 @@ driver by hand as in "Running it" above (PointCloud2, `MID360s` config), and
 leave FAST-LIO2 off, since it is the surveying tool (guide 13 is the procedure
 for both). Nothing here starts them for you.
 
-1. `cloud_to_scan` — `/livox/lidar` to `/scan`.
+1. `cloud_to_scan` — `/livox/lidar` to `/scan` (and `/obstacle_cloud` with
+   `obstacle_cloud:=true`).
 2. TF: `base_link→livox_level`, `base_link→base_footprint`, and `odom_tf`
    (`odom→base_link`).
 3. `map_server` (`/map`) and `amcl` under `lifecycle_manager_localization`.
@@ -247,8 +251,8 @@ itself — the operator takes control. The flanks beside the body are outside bo
   cleared it), and its only source was a torso-height scan, which says nothing
   about what a dog trips over. **Cost:** the planner no longer routes around
   something new. The local costmap, RPP and the collision monitor still stop
-  for it, and the goal then fails for lack of progress. A live 3-D obstacle
-  layer returns in the next work step.
+  for it, and the goal then fails for lack of progress. The obstacle cloud
+  (next section) is local only and does not change this.
 
 ⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
 the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
@@ -256,6 +260,137 @@ loaded, `bt_navigator` gets the stock trees minus `BackUp`
 (`behavior_trees/`, passed by `nav.launch.py`), the velocity smoother's
 `min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
 `tests/test_behavior_trees.py` pins all four.
+
+## The obstacle cloud (off by default)
+
+```bash
+ros2 launch nav_stack nav.launch.py map:=<map.yaml> planning_map:=<planning.yaml> obstacle_cloud:=true
+```
+
+**What it is.** Today the local costmap marks only from `/scan` (a slice
+1.2–2.0 m above the floor) and the robot's two narrow near-field scans. Nothing
+marks between the floor and 1.2 m elsewhere, so a chair or a box can be
+invisible to the controller. With `obstacle_cloud:=true`, `cloud_to_scan` also
+cuts **0.05–0.9 m above the floor** out of the cloud it has already levelled for
+`/scan`, keeps one point per 5 cm voxel, caps the result at 3000 points, and
+publishes it on `/obstacle_cloud` (frame `livox_level`, stamped on receipt with
+the Jetson's clock, exactly like `/scan`). A separate `VoxelLayer`,
+`low_obstacle_layer`, marks and clears from it in the **local** costmap only.
+
+**Why this path, and not Nav2 reading `/livox/lidar` directly.** The direct path
+is all C++, but it needs a `base_link → livox_frame` transform with the pitch,
+and it needs the driver's stamps on the Jetson's clock: a costmap source drops
+every cloud TF cannot resolve, and the driver's stamps against this host's clock
+are unmeasured (PTP is not configured; `nav_check.sh` now prints the offset). It
+would also deliver a second full copy of every ~20k-point cloud to
+`controller_server` and transform all of it, 10 times a second. Reusing
+`cloud_to_scan` costs one mask, one hypot and one sort of the in-band points per
+cloud — measured on the dev machine: 0.27 ms for `obstacle_points` on 20k points,
+2.28 ms for level + scan + obstacles against 1.63 ms for the scan alone (the
+Jetson will be slower) — and the costmap then receives at most 3000 points,
+already in a frame TF resolves the same way as `/scan`. The price: it is Python,
+it shares a process (and its deafness and respawns) with `/scan`, so the two stop
+together — which the bridge's scan-freshness gate already turns into a stop —
+and the levelling is the fixed `floor_slope_x`, not the live posture.
+
+**Why a separate voxel layer.** Each obstacle layer clears only its own marks:
+inside `obstacle_layer`, `/scan`'s torso-height rays would clear a chair seat
+every update. And the lidar cannot see a low object once it is close, so a 2-D
+layer would erase a box as the robot approached it (rays to farther points pass
+over it). A voxel is cleared only by a ray that passes *through* it, so
+something seen from afar stays marked as the robot closes in. The cost: an
+object removed while out of view stays marked until it leaves the 6 m window.
+That fails towards stopping.
+
+**The height arithmetic** (`config/obstacle_cloud.yaml` spells it out, and
+`tests/test_obstacle_cloud.py` recomputes it). `odom_tf` publishes `odom →
+base_link` with z = 0, so in `odom` — where the costmap compares heights — the
+floor is at `−base_link_height`. `base_link` is the **body centre**, at a height
+nobody has measured: `base_link_height: 0.50` is a ⚠️ **PLACEHOLDER**, chosen so
+that it plus `lidar_z` (0.25) gives the one measured number, the lidar ~0.75 m
+up when standing. The band is therefore −0.45…0.40 m in `odom` and −0.70…0.15 m
+in `livox_level`. If `base_link_height` is wrong by d the whole band slides by
+d: 5 cm too low and floor returns become obstacles.
+
+**What it sees.** The lidar's lowest beam is 7° below its own horizon, and the
+mount is tilted nose-down (≈5.3° standing, 5.9° walking — that is what a
+positive `floor_slope_x` means), so the view depends on direction. With the
+lidar 0.75 m up:
+
+| direction | lowest beam | lowest thing seen at 1 / 2 / 2.5 m | floor first seen |
+|---|---|---|---|
+| ahead | ~12.3° down | 0.53 / 0.31 / 0.20 m | ~3.4 m |
+| sideways | ~7° down | 0.63 / 0.50 / 0.44 m | ~6 m |
+| behind | ~1.7° down | 0.72 / 0.69 / 0.68 m | ~25 m |
+
+So: a box 0.3 m tall is seen from ~2 m ahead and then held; a chair seat from
+~1.4 m ahead; tables and desks at any distance. **It never sees** anything lower
+than ~0.2 m within its 2.5 m range, anything low beside or behind the robot,
+or a drop of any kind — stairwells and edges still need keepout zones. It is
+not "the robot sees obstacles now". The range stops at 2.5 m because the floor
+ahead comes into view at ~3.4 m, and a floor return in the band would be held
+as a phantom obstacle; the node logs where the floor becomes visible at start
+and warns if the range reaches it. A steeper final mount brings the floor
+closer: re-measure `floor_slope_x` and re-check this before using it there.
+
+**Why it is off by default.** Its CPU cost on the Jetson and its effect on
+`/scan` (already 5.7 Hz with perception running) are unmeasured, the placeholder
+heights are unmeasured, and tomorrow's first walk tests one change at a time.
+Off, nothing changes: `nav.launch.py` loads `nav2_quad.yaml` a second time in
+place of the overlay, so every parameter is today's (pinned by the tests). Only
+`cloud_to_scan` and `controller_server` ever load the overlay; the global
+costmap still has no live obstacle layer. A configuration the node cannot use
+(heights unset, no level frame) logs `obstacle cloud NOT published` and leaves
+`/scan` running as before.
+
+⚠️ **Fixed 2026-11-11, found by reading, not yet confirmed on the device:**
+In Nav2 Humble a source's `min_obstacle_height` and `max_obstacle_height` both
+default to 0.0, and the existing sources set neither. `/scan`'s points sit at
+`lidar_z` (0.25 m) in `odom`, so the local costmap was most likely dropping
+**every** `/scan` point. `nav2_quad.yaml` now sets −1.0…2.0 on `front`, `back`
+and `lidar` and on `obstacle_layer` itself, pinned by
+`tests/test_costmap_sources.py`. These are planar scans, so the window selects
+nothing; it only has to contain each frame's height. `scripts/nav_check.sh`
+reads the value the running costmap uses.
+
+### Before turning it on, on the device
+
+1. Measure, robot standing: floor to the body centre (`base_link_height`) and
+   floor to the lidar's optical centre. Set `base_link_height` and
+   `origin_z: −base_link_height` in `config/obstacle_cloud.yaml`, pass
+   `lidar_z:=<lidar − base_link_height>` to the launch, and keep
+   `tests/test_obstacle_cloud.py` green.
+2. Rebuild once — `setup.py` installs a new file: `colcon build
+   --symlink-install --packages-select nav_stack` in `~/roverhub/nav_ws`.
+3. Baseline, obstacle cloud off, perception running as it will in use:
+   `scripts/nav_check.sh`, then `scripts/measure_nav_load.sh 60`. Note `/scan`
+   Hz and the CPU of `cloud_to_scan` and `controller_serv`.
+4. Restart the stack with `scripts/nav_up.sh --nav2 ... --obstacle-cloud
+   --lidar-z <m>` (`--dry-run` prints the launch line first). In
+   `~/nav_logs/nav.log`, find `obstacle cloud ON`: the band should read
+   0.05–0.9 m, and "floor visible from" should be at least 0.5 m beyond 2.5 m.
+   There must be no `NOT published` error and no "reaches the floor" warning.
+5. `scripts/nav_check.sh`: `/obstacle_cloud` ≥ 5 Hz with a stamp age under
+   0.2 s, `low_obstacle_layer` loaded, no plugin or parameter error in the log,
+   and `/scan` still ≥ 5 Hz.
+6. `scripts/measure_nav_load.sh 60` again and compare with step 3: the extra CPU
+   of `cloud_to_scan` and `controller_serv`, and the `/scan` rate. Do not go on
+   if `/scan` falls below 5 Hz or a core is saturated. Grep the log for
+   `point cap`: frequent hits mean the cap thins the cloud.
+7. Stamp age of the driver's cloud (`nav_check.sh`, "/livox/lidar stamp age"):
+   record it. It does not affect this design. It decides whether anything
+   could ever read `/livox/lidar` directly.
+8. Robot standing still in an open corridor: the local costmap (RViz,
+   `/local_costmap/costmap`) must show nothing new around the robot or ahead
+   on open floor. Marks there are floor or body returns: recheck step 1 and
+   the tilt, and check the 0.48 m sliver at 82–83° seen on 2026-11-09.
+9. Robot still: put a ~0.3 m box 2 m ahead and a chair 1.5 m ahead. Both must
+   be marked. Remove the box: it stays marked (expected, see above).
+10. Turn in place by hand near the box and watch for a smeared trail of marks.
+   Stamping on receipt smears a turning cloud (audit 2026-11-10, defect 8), and
+   the voxel layer keeps the smear.
+11. `nav_check.sh`'s "/scan height limit" line must read PASS (the fix above).
+12. Only then walk with it on, as a change of its own.
 
 ## Velocity floors
 
@@ -273,8 +408,16 @@ re-measuring them (Task 3) fails the test if a limit now sits below a floor.
 ## Tests
 
 ```bash
-python -m pytest tests/ -q      # 135 tests, no ROS 2 required; needs PyYAML
+python -m pytest tests/ -q      # 244 tests, no ROS 2 required; needs PyYAML
 ```
+
+`tests/test_obstacle_cloud.py` pins the obstacle cloud: off is today's stack,
+on adds one local voxel layer, and the band is 0.05–0.9 m above the floor after
+the frame arithmetic. `tests/test_device_scripts.py` checks
+`scripts/nav_check.sh` and `scripts/measure_nav_load.sh` with `bash` (skipped
+without one): syntax, LF, read-only by construction, argument handling, and
+every parser against canned `ros2` and `/proc` output. Neither proves the
+scripts against a live ROS graph.
 
 They run anywhere: `cloud_to_scan` is a pure function over an `(N, 3)` array,
 `odom_tf`'s helpers and `launch_checks` are plain Python,

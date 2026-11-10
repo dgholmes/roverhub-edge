@@ -11,6 +11,10 @@ in §2–§6 is one that ran; the traps in §8 are ones that were hit.
 check-list in §7 were written on 2026-11-11 from the code, at the desk. They
 have not been run on the device yet.** The Jetson was unreachable that day.
 Treat them as the procedure to try, and correct this guide from what happens.
+The same holds for everything added later on 2026-11-11, also from the code
+and not yet run on the device: `scripts/nav_check.sh` and
+`scripts/measure_nav_load.sh` in §7, §7.1 (the obstacle cloud), and the last
+three rows of §8.
 
 Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
@@ -231,17 +235,48 @@ mid-walk, and what each measured.* Preconditions: handheld remote off, tether
 on, E-Stop in hand, both §4 (with `--nav2`) and §5 done.
 
 **Before the robot stands up**, with the stack running, check what the desk
-could not (the 2026-11-11 changes):
+could not (the 2026-11-11 changes). *Written from the code on 2026-11-11, not
+yet run on the device.*
 
 ```bash
-ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml; timeout 6 ros2 topic hz /odom | grep -m1 "average rate"; ros2 topic info /planning_map -v | grep -c global_costmap; ros2 topic list | grep -E "stop_zone|slow_zone"; grep -iE "error|exception|failed to" ~/nav_logs/nav.log | tail -5'
+ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_check.sh'
 ```
 
-Expect `/odom` near 50 Hz, `global_costmap` subscribed to `/planning_map`,
-both zone topics listed, and no parameter errors in the log. If the collision
-monitor rejects `points`, the installed Nav2 is newer than Humble and wants
-the polygon as a string. If `odom_tf` warns that it refused a twist, the
-robot's foot odometry carries no usable speed; the transform still goes out.
+It prints one line per check, PASS / WARN / FAIL / SKIP, and exits non-zero
+on any FAIL. It is read-only: it queries the graph, and starts, stops and
+commands nothing. It takes about a minute, because it measures the rates one
+topic at a time. Expect:
+
+- `/odom` near 50 Hz (WARN outside 40–60). Each of `/livox/lidar`, `/scan`
+  (WARN under 5 Hz), `/front_scan_now`, `/back_scan_now` and
+  `/foot_odom/data` has a publisher and a rate.
+- `/planning_map` published and read by `global_costmap`.
+- `/stop_zone` and `/slow_zone` listed.
+- `map_server`, `amcl`, `planning_map_server`, `controller_server`,
+  `planner_server` and `collision_monitor` all `active`.
+- TF `odom → base_link` resolves. `map → odom` is a WARN until the robot is
+  placed (§6).
+- `/scan height limit` PASS (§8 explains a WARN there).
+- No parameter or plugin errors in `~/nav_logs/nav.log`.
+- `/roverhub_nav_relay` on the graph (§5).
+
+Without `--nav2`, the Nav2 checks read `SKIP  Nav2 not running, skipped`. If
+the collision monitor rejects `points`, the installed Nav2 is newer than Humble
+and wants the polygon as a string. If `odom_tf` warns that it refused a twist,
+the robot's foot odometry carries no usable speed; the transform still goes
+out.
+
+Then record the load baseline, with perception running as it will in use:
+
+```bash
+ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/measure_nav_load.sh 60'
+```
+
+It prints CPU % per core and resident memory for each nav and perception
+process, the machine's CPU and free memory, and the `/livox/lidar` and
+`/scan` rates over the same 60 s. It also appends the table, timestamped, to
+`~/nav_logs/load.log`. Its own two `ros2 topic hz` processes are on a line of
+their own; discount them.
 
 **Then, in this order, each result written down here:**
 
@@ -261,6 +296,104 @@ robot's foot odometry carries no usable speed; the transform still goes out.
 6. In the bridge log, look for `joy publisher watchdog tripped`. Any line
    means the bridge stalled for more than 150 ms during a drive.
 
+### 7.1 The obstacle cloud (off by default)
+
+*Written from the code on 2026-11-11, not yet run on the device.* Design and
+numbers: `nav_stack/README.md`, "The obstacle cloud".
+
+The local costmap marks from `/scan`, which is cut 1.2–2.0 m above the floor,
+and from the robot's two narrow near-field scans. Between the floor and 1.2 m
+nothing else marks, so a chair or a box can be invisible to the controller.
+`--obstacle-cloud` changes that:
+
+- `cloud_to_scan` also cuts **0.05–0.9 m above the floor** out of the levelled
+  cloud.
+- It thins the result to one point per 5 cm voxel, at most 3000 points.
+- It publishes it on `/obstacle_cloud`, stamped like `/scan`.
+- A voxel layer in the local costmap, `low_obstacle_layer`, marks from it and
+  clears from it.
+
+It is off unless asked for. With it off, every parameter is what it was. Turn
+it on only after the first walk has passed without it, so that one change is
+tested at a time.
+
+```bash
+ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml> --obstacle-cloud --lidar-z <m>'
+```
+
+`--obstacle-cloud` needs `--nav2`. `--lidar-z` replaces the 0.25 m
+placeholder for the lidar's height above `base_link`. Add `--dry-run` to print
+the launch line without starting anything.
+
+**What it sees, and what it cannot.** The lidar's lowest beam is 7° below its
+own horizon. The mount is tilted nose-down, about 5.3° standing and 5.9°
+walking. *That direction is derived from the sign of the measured
+`floor_slope_x`, not measured directly.* With the lidar about 0.75 m up:
+
+| direction | lowest thing seen at 1 / 2 / 2.5 m | floor first seen |
+|---|---|---|
+| ahead | 0.53 / 0.31 / 0.20 m | ~3.4 m |
+| sideways | 0.63 / 0.50 / 0.44 m | ~6 m |
+| behind | 0.72 / 0.69 / 0.68 m | ~25 m |
+
+- **Ahead:** a 0.3 m box is seen from about 2 m and then held as the robot
+  closes in. A chair seat is seen from about 1.4 m. Desks and tables are seen
+  at any range.
+- **It never sees:**
+  - anything under about 0.2 m within its 2.5 m range;
+  - low things beside or behind the robot;
+  - drops of any kind. Stairwells and edges still need no-go zones.
+- **Why the range stops at 2.5 m:** the floor ahead comes into view at about
+  3.4 m. A floor return in the band would be held as an obstacle. A steeper
+  final mount brings the floor closer; re-measure the tilt before using this
+  there.
+
+**Before turning it on:**
+
+1. Measure, with the robot standing:
+   - floor to the body centre: `base_link_height`;
+   - floor to the lidar's optical centre.
+   Then set two values in `nav_stack/config/obstacle_cloud.yaml`:
+   `base_link_height`, and `origin_z` = −`base_link_height`. Keep
+   `tests/test_obstacle_cloud.py` green. Pass the lidar height minus
+   `base_link_height` as `--lidar-z`.
+2. Rebuild once, because a new data file is installed:
+   `cd ~/roverhub/nav_ws && colcon build --symlink-install --packages-select nav_stack`.
+3. Baseline with it off and perception running: `scripts/nav_check.sh`, then
+   `scripts/measure_nav_load.sh 60`. Note three numbers: the `/scan` rate, and
+   the CPU of `cloud_to_scan` and of `controller_serv`.
+4. Restart with `nav_down.sh`, then `nav_up.sh --nav2 ... --obstacle-cloud
+   --lidar-z <m>`. In `~/nav_logs/nav.log`, find the `obstacle cloud ON` line
+   and check:
+   - the band reads 0.05–0.9 m;
+   - "floor visible from" is at least 0.5 m beyond 2.5 m;
+   - there is no `NOT published` error;
+   - there is no "reaches the floor" warning.
+5. Run `scripts/nav_check.sh` and check:
+   - `/obstacle_cloud` runs at 5 Hz or more, with a stamp age under 0.2 s;
+   - `low_obstacle_layer` is loaded and `local_costmap` subscribes to it;
+   - there are no plugin or parameter errors;
+   - `/scan` is still at 5 Hz or more.
+6. Run `scripts/measure_nav_load.sh 60` again and compare it with step 3. Stop
+   if `/scan` falls under 5 Hz or a core is saturated. Grep `nav.log` for
+   `point cap`: frequent hits mean the cap is thinning the cloud.
+7. Write down the `/livox/lidar stamp age` line from `nav_check.sh`. It does
+   not affect this design. It decides whether anything could ever read the
+   raw cloud through TF.
+8. With the robot standing still in an open corridor, look at the local
+   costmap. Nothing new may appear on open floor or around the body. If
+   something does, it is a floor or body return: recheck step 1 and the tilt,
+   and look for the 0.48 m sliver at 82–83° seen on 2026-11-09.
+9. With the robot still, put a box of about 0.3 m 2 m ahead, and a chair
+   1.5 m ahead. Both must be marked. Remove the box: it stays marked, which is
+   expected (a voxel is cleared only by a ray through it).
+10. Turn the robot in place by hand near the box and watch for a smeared
+    trail of marks. A cloud stamped on receipt smears while turning, and the
+    voxel layer keeps the smear.
+11. Check that `nav_check.sh`'s `/scan height limit` line reads PASS (§8).
+12. Only then walk with it on, as a change of its own, and write the results
+    here.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
@@ -279,3 +412,6 @@ robot's foot odometry carries no usable speed; the transform still goes out.
 | Robot stops facing a wall and will not turn | The collision monitor's stop zone reaches 0.95 m ahead of the robot's centre, and a stop also zeroes turning. Take control and turn it away. |
 | Nav goals refused "joy_unusable" | `DRIVE_CHANNEL` is not `joy`, the robot is not in a walk state, or the handheld remote is on. |
 | Low-level telemetry (battery, IMU) goes silent after a nav change | ROS 2 sourced into the bridge's own environment: its CycloneDDS libraries shadow the ones `dds_middleware_python` bundles. Only `NAV_PYTHON` (the relay child) may load ROS 2. |
+| The local costmap shows nothing from the lidar: only the robot's two narrow scans mark, and walls beyond 3.5 m never appear (*from the code, 2026-11-11, not seen on the device*) | The height-limit trap. In Nav2 Humble a costmap source's `min_obstacle_height` and `max_obstacle_height` both default to 0.0. Points outside that window, measured in `odom`, are dropped. `/scan` arrives `lidar_z` (0.25 m) above `base_link`, so it fell outside. `nav2_quad.yaml` now sets −1.0…2.0 on all three sources and on the layer. `nav_check.sh`'s `/scan height limit` line reads the value the running costmap uses: a WARN means the installed yaml is older than the fix, so pull and restart. Found by reading the configuration, not on the device. |
+| With `--obstacle-cloud`, the local costmap marks open floor ahead, or a ring around the robot (*from the code, 2026-11-11, not seen on the device*) | Floor or body returns in the 0.05–0.9 m band. Either `base_link_height` / `--lidar-z` is wrong, which slides the band down by the error, or the tilt is wrong: `floor_slope_x` is a fixed measurement, and the real tilt moves with posture. Measure both standing (§7.1 step 1). Check the "floor visible from" figure on the `obstacle cloud ON` line in `nav.log` against `obstacle_range_max` (2.5 m). Turn it off (drop `--obstacle-cloud`) while you do. |
+| `obstacle cloud hit its 3000-point cap` in `nav.log` (*from the code, 2026-11-11, not seen on the device*) | More than 3000 voxels were in the band within 2.5 m, so the cloud was thinned evenly and small things may be missed. Occasional hits in clutter are expected. If it happens on most frames, raise `obstacle_max_points` in `config/obstacle_cloud.yaml` and re-measure the CPU with `measure_nav_load.sh` before keeping it. |
