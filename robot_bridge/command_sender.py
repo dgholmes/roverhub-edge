@@ -238,8 +238,36 @@ class CommandSender:
         steps pass a no-op, so the run's internal commands never reach the ack
         topic; they read their outcome off the returned command instead."""
         ack = on_ack if on_ack is not None else self._on_ack
+        # E-Stop acts before it asks the robot anything (Review Focus #3, fix
+        # round 2). get_sdk_state below is a gRPC round trip that blocks ~3 s
+        # when the robot does not answer, and /joy is DDS, independent of
+        # gRPC: a nav goal left armed through that wait would keep walking.
+        # So, synchronously, before any await: latch the E-Stop (every later
+        # command is refused; ESTOP is approved under the latch and the branch
+        # below latches again, a no-op) and disarm nav. Then the drive stop,
+        # which takes no lock. Everything else stays where it was: the branch
+        # below still cancels motions, stops the drive, sends `emergency`, and
+        # only then cancels the Nav2 goal, using the tail started here.
+        estop_nav_tail = None
+        if command.type == "ESTOP":
+            self._safety.trigger_estop()
+            # With the latch set this early, a mission step dispatched while
+            # the robot is slow to answer is refused REJECTED_ESTOP; ending the
+            # run first keeps its end reason `estop`, as the branch below
+            # intends (abort is first-reason-wins, so its second call is a no-op).
+            if self._mission_executor is not None:
+                self._mission_executor.abort("estop")
+            if self._nav is not None:
+                estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
         self._advance(command, "cloud_received", ack)
         self._advance(command, "cloud_validated", ack)
+        if command.type == "ESTOP":
+            try:
+                await self._stop_drive()
+            except Exception:
+                # Never in the way of the E-Stop itself: the branch stops the
+                # drive again and sends `emergency` regardless.
+                logger.exception("early drive stop for E-Stop failed; continuing")
 
         try:
             sdk_state: Optional[str] = await self._adapter.get_sdk_state()
@@ -325,7 +353,7 @@ class CommandSender:
             await asyncio.wait_for(
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
-                    dispatch_epoch=dispatch_epoch,
+                    dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
                 ),
                 timeout=budget_s,
             )
@@ -364,7 +392,7 @@ class CommandSender:
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
-        dispatch_epoch: Optional[int] = None,
+        dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
     ) -> None:
         params = command.params or {}
         if not self._mission_step_may_dispatch(command):
@@ -416,15 +444,21 @@ class CommandSender:
             # write to the relay child, which a wedged child can hold for
             # WRITE_TIMEOUT_S: `emergency` never waits on it. The cancel goes
             # after, in a finally so it still happens (fix round 1, Task 8).
-            # (stop_all_motion's own nav halt is then a no-op.)
-            nav_tail = (self._nav.halt("canceled", "estop", cancel=False)
-                        if self._nav is not None else None)
+            # (stop_all_motion's own nav halt is then a no-op.) The halt
+            # normally happened already, before handle_command asked the robot
+            # anything; its tail is carried here so the cancel still follows
+            # `emergency`. A goal registered since then is halted now.
+            nav_tails = [estop_nav_tail]
+            if self._nav is not None:
+                nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
+            nav_tails = [tail for tail in nav_tails if tail is not None]
             try:
                 await self.stop_all_motion("E-Stop", nav_reason="estop")
                 await self._adapter.set_state(ESTOP_TARGET_STATE)
             finally:
-                if nav_tail is not None:
-                    await nav_tail
+                if nav_tails:
+                    for tail in nav_tails:
+                        await tail
                     await self._nav.cancel_nav2_goal()
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the

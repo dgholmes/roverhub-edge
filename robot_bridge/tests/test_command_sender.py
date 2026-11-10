@@ -1261,7 +1261,9 @@ async def test_estop_cuts_a_held_drive_before_changing_state(make_config):
     )
 
     await sender.handle_command(_command("ESTOP"))
-    assert driver.stop_calls == 1
+    # Twice since fix round 2 (Task 8): once before the robot is asked
+    # anything, and again with every other motion right before `emergency`.
+    assert driver.stop_calls == 2
     assert adapter.set_state_calls == ["emergency"]
 
 
@@ -1333,7 +1335,7 @@ async def test_estop_still_changes_state_if_cancelling_motions_fails(make_config
 
     await sender.handle_command(_command("ESTOP"))
 
-    assert driver.stop_calls == 1
+    assert driver.stop_calls == 2  # the early stop, and the one with every motion
     assert adapter.set_state_calls == ["emergency"]
     assert acks[-1].current_stage == "execution_completed"
 
@@ -1624,8 +1626,11 @@ async def test_estop_aborts_the_run_before_stopping_motion(make_config):
 
     await sender.handle_command(_command("ESTOP"))
 
+    # The run is ended before the robot is asked anything (fix round 2), and
+    # the branch's own abort is a first-reason-wins no-op.
     assert adapter.call_log == [
-        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+        ("executor", "abort:estop"), ("executor", "abort:estop"),
+        ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
     ]
 
 
@@ -2429,20 +2434,97 @@ async def test_estop_cancels_an_active_goal_and_stops_the_drive(make_config):
     assert rig.safety.control_owner is None and not rig.sup.armed
 
 
-async def test_estop_disarms_nav_before_its_first_await(make_config):
-    """Nothing may be forwarded while the E-Stop is on its way to the robot."""
-    armed_at_first_await = []
+async def test_estop_disarms_nav_and_latches_before_it_awaits_anything(make_config):
+    """Nothing may be forwarded while the E-Stop is on its way to the robot:
+    at E-Stop's first await (the early drive stop) nav is already disarmed
+    and the latch set, and the robot has not yet been asked anything."""
+    seen_at_first_await = []
 
-    class Probe(_StubAdapter):
-        async def cancel_motions(self, reason):
-            armed_at_first_await.append(rig.sup.armed)
-            return await super().cancel_motions(reason)
+    class ProbedDrive(_NavDrive):
+        async def stop(self):
+            if not seen_at_first_await:
+                seen_at_first_await.append(
+                    (rig.sup.armed, rig.safety.estop_active, ("get_sdk_state",) in rig.log))
+            await super().stop()
 
-    rig = await nav_rig(make_config, adapter=Probe(sdk_state="balance_stand"))
+    class LoggedState(_StubAdapter):
+        async def get_sdk_state(self):
+            self.call_log.append(("get_sdk_state",))
+            return await super().get_sdk_state()
+
+    rig = await nav_rig(make_config, adapter=LoggedState(sdk_state="balance_stand"))
+    rig.drive.__class__ = ProbedDrive
     await rig.goto()
     assert rig.sup.armed
+    rig.log.clear()
     await rig.send("ESTOP", "operator-9")
-    assert armed_at_first_await == [False]
+    assert seen_at_first_await == [(False, True, False)]
+
+
+async def test_estop_ends_a_mission_run_before_it_asks_the_robot_anything(make_config):
+    """The latch is set before get_sdk_state now, so a step dispatched while
+    the robot is slow to answer is refused REJECTED_ESTOP. The run is ended
+    `estop` first, so that refusal is never read as a failed step."""
+
+    class LoggedState(_StubAdapter):
+        async def get_sdk_state(self):
+            self.call_log.append(("get_sdk_state",))
+            return await super().get_sdk_state()
+
+    adapter = LoggedState(sdk_state="walk")
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda _a: None,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor(adapter)
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_command("ESTOP"))
+    assert adapter.call_log[0] == ("executor", "abort:estop")
+    assert adapter.call_log[1] == ("get_sdk_state",)
+
+
+async def test_estop_stops_nav_while_the_robot_is_slow_to_answer(make_config):
+    """Review Focus #3. handle_command asks the robot its state before the
+    E-Stop branch -- a gRPC round trip measured at 3 s when the robot does not
+    answer. /joy is DDS, independent of gRPC, so a still-armed supervisor
+    would keep driving the whole time. It must not."""
+
+    class SlowState(_StubAdapter):
+        def __init__(self):
+            super().__init__(sdk_state="balance_stand")
+            self.gate = asyncio.Event()
+            self.gate.set()
+            self.entered = asyncio.Event()
+
+        async def get_sdk_state(self):
+            self.entered.set()
+            await self.gate.wait()
+            return await super().get_sdk_state()
+
+    adapter = SlowState()
+    rig = await nav_rig(make_config, adapter=adapter)
+    await rig.goto()
+    assert rig.sup.armed
+    adapter.gate.clear()
+    adapter.entered.clear()
+    rig.log.clear()
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+
+    # The robot has not answered, and yet:
+    assert not rig.sup.armed
+    assert rig.safety.estop_active
+    assert DRIVE_STOP in rig.log
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+    rig.link.last_cmd_vel = CmdVel(0.3, 0.0, 0.0, captured_at=rig.link._clock())
+    sets = list(rig.drive.sets)
+    await rig.sup.tick()
+    assert rig.drive.sets == sets  # not one more sample goes out
+    assert ("set_state", "emergency") not in rig.log
+
+    adapter.gate.set()
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None
 
 
 async def test_estop_reaches_the_robot_promptly_when_the_nav_child_is_wedged(make_config, monkeypatch):
