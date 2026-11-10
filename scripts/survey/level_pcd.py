@@ -8,7 +8,6 @@ which on a flat floor is parallel to it.
     level_pcd.py IN.pcd OUT.pcd A B
 """
 import math
-import struct
 import sys
 from pathlib import Path
 
@@ -21,9 +20,12 @@ from pcd_to_floorgrid import read_xyz  # noqa: E402  the converter's own reader
 src, dst, a, b = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 xyz = read_xyz(Path(src))
 
-n = np.array([-a, -b, 1.0]); n /= np.linalg.norm(n)
+n = np.array([-a, -b, 1.0])
+n /= np.linalg.norm(n)
 ez = np.array([0.0, 0.0, 1.0])
-axis = np.cross(n, ez); s = np.linalg.norm(axis); c = float(n @ ez)
+axis = np.cross(n, ez)
+s = np.linalg.norm(axis)
+c = float(n @ ez)
 if s < 1e-12:
     R = np.eye(3)
 else:

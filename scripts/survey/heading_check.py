@@ -39,9 +39,11 @@ def score(x, y, yaw, tol=0.10):
     hits = []
     for ep in EP:
         w = world(ep, x, y, yaw)
-        col = ((w[:, 0] - OX) / RES).astype(int); row = ((YMAX - w[:, 1]) / RES).astype(int)
+        col = ((w[:, 0] - OX) / RES).astype(int)
+        row = ((YMAX - w[:, 1]) / RES).astype(int)
         ok = (col >= 0) & (col < W) & (row >= 0) & (row < H)
-        d = np.full(len(w), 99.0); d[ok] = dist[row[ok], col[ok]]
+        d = np.full(len(w), 99.0)
+        d[ok] = dist[row[ok], col[ok]]
         hits.append((d < tol).mean())
     return float(np.mean(hits))
 
@@ -52,12 +54,8 @@ for name, (x, y, yaw) in CANDS.items():
     print(f"  {name:<12} x {x:+.2f} y {y:+.2f} heading {yaw:5.1f}:  {score(x, y, yaw)*100:5.1f}%")
 
 # fresh no-prior refinement around both: position +-0.6 m, heading 290..360
-best = (0, None)
-for yaw in np.arange(290, 360, 0.5):
-    for x in np.arange(-0.6, 0.61, 0.05):
-        for y in np.arange(-0.6, 0.61, 0.05):
-            pass
-xs = np.arange(-0.6, 0.61, 0.05); ys = np.arange(-0.6, 0.61, 0.05)
+xs = np.arange(-0.6, 0.61, 0.05)
+ys = np.arange(-0.6, 0.61, 0.05)
 curve = []
 for yaw in np.arange(290, 360.01, 1.0):
     s = max(score(x, y, yaw) for x in xs[::2] for y in ys[::2])
@@ -73,7 +71,7 @@ half = int(7.0 / RES)
 cx, cy = int((0 - OX) / RES), int((YMAX - 0) / RES)
 crop = img[cy - half: cy + half, cx - half: cx + half]
 panels = []
-for name, (x, y, yaw), colour in (("brute force", CANDS["brute force"], (40, 200, 60)),
+for _name, (x, y, yaw), colour in (("brute force", CANDS["brute force"], (40, 200, 60)),
                                   ("AMCL", CANDS["AMCL"], (230, 60, 200))):
     rgb = np.stack([np.where(crop == 0, 30, np.where(crop == 254, 245, 200))] * 3, axis=-1).astype(np.uint8)
     for ep in EP:
@@ -81,12 +79,13 @@ for name, (x, y, yaw), colour in (("brute force", CANDS["brute force"], (40, 200
         col = ((w[:, 0] - OX) / RES).astype(int) - (cx - half)
         row = ((YMAX - w[:, 1]) / RES).astype(int) - (cy - half)
         ok = (col >= 0) & (col < 2 * half) & (row >= 0) & (row < 2 * half)
-        for r, c in zip(row[ok], col[ok]):
+        for r, c in zip(row[ok], col[ok], strict=False):
             rgb[max(r-1,0):r+2, max(c-1,0):c+2] = colour
     # robot marker and heading arrow
     rr, rc = int((YMAX - y) / RES) - (cy - half), int((x - OX) / RES) - (cx - half)
     for t in np.linspace(0, 1.0, 40):
-        pr = int(rr - t * 20 * math.sin(math.radians(yaw))); pc = int(rc + t * 20 * math.cos(math.radians(yaw)))
+        pr = int(rr - t * 20 * math.sin(math.radians(yaw)))
+        pc = int(rc + t * 20 * math.cos(math.radians(yaw)))
         rgb[max(pr-1,0):pr+2, max(pc-1,0):pc+2] = (220, 30, 30)
     rgb[rr-3:rr+4, rc-3:rc+4] = (220, 30, 30)
     panels.append(np.kron(rgb, np.ones((2, 2, 1), np.uint8)))

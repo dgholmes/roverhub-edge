@@ -1,4 +1,5 @@
 """Grab live LEVELLED scans exactly as the node would make them, as JSON."""
+import numpy as np
 import json
 import math
 import sys
@@ -23,8 +24,9 @@ n.create_subscription(PointCloud2, "/livox/lidar", frames.append,
 t = time.time()
 while time.time() - t < 3:
     rclpy.spin_once(n, timeout_sec=0.1)
-import numpy as np
-m_ = np.mean(acc, axis=0); SLOPE = (float(-m_[0]/m_[2]), float(-m_[1]/m_[2])); R = level_rotation(*SLOPE)
+m_ = np.mean(acc, axis=0)
+SLOPE = (float(-m_[0]/m_[2]), float(-m_[1]/m_[2]))
+R = level_rotation(*SLOPE)
 BAND = (float(sys.argv[1]), float(sys.argv[2]))
 scans = []
 for m in frames[-6:]:

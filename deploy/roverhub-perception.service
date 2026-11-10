@@ -1,0 +1,30 @@
+[Unit]
+Description=RoverHub perception (person, pose, fall detection on the front camera)
+Documentation=https://github.com/dgholmes/roverhub-edge/blob/master/docs/guides/14-perception.md
+After=network-online.target roverhub-go2rtc.service
+Wants=network-online.target
+# A camera or broker that is away is transient; keep retrying forever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rover
+Group=rover
+# main.py imports its modules by plain name, like robot_bridge, so it runs
+# from its own directory. Settings come from perception/.env.
+WorkingDirectory=/home/rover/roverhub/roverhub-edge/perception
+ExecStart=/home/rover/roverhub/roverhub-edge/perception/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+# Perception is the lowest-priority thing on the device: it sheds frames, and
+# the kernel kills it, before the bridge or the patrol stack go short.
+MemoryMax=2.5G
+Nice=10
+# SIGTERM (the default) is right: perception owns no robot state, and its
+# handler publishes a final "perception stopped" status.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roverhub-perception
+
+[Install]
+WantedBy=multi-user.target

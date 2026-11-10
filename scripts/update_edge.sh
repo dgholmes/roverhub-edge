@@ -239,7 +239,11 @@ fi
 
 # --- 7: is a bridge running on the old code? --------------------------------
 # Never restarted automatically: that drops control of a physical robot.
-running="$(_ssh "pgrep -f '[.]venv/bin/python main' || pgrep -f '[p]ython main.py' || true" | tr -d ' \r')"
+# Matched by working directory as well as command line: perception
+# (perception/.venv/bin/python main.py) has the same command line shape, and
+# must never be reported -- or killed -- as the bridge.
+running="$(_ssh 'for p in $(pgrep -f "[p]ython main.py"); do \
+    case "$(readlink /proc/$p/cwd)" in */robot_bridge) echo "$p";; esac; done | head -1' | tr -d ' \r')"
 echo
 if [ -n "$running" ]; then
     if [ -n "$DRY_RUN" ]; then
@@ -268,6 +272,20 @@ else
     echo "     ssh ${EDGE_USER}@${EDGE_HOST}"
     echo "     cd ~/roverhub/roverhub-edge && source scripts/setup_dds_env.sh"
     echo "     cd robot_bridge && python main.py"
+fi
+
+# --- 7b: perception, if installed -------------------------------------------
+# Restarting perception is harmless (it owns no robot state), but systemctl
+# needs sudo, which wants a password on the Jetson -- so print, don't run.
+# Never installs it: that is scripts/install_perception.sh.
+if _ssh "systemctl list-unit-files roverhub-perception.service 2>/dev/null | grep -q roverhub-perception"; then
+    echo
+    if [ -z "$DRY_RUN" ] && [ "$DID_CHANGE" != "0" ]; then
+        echo "Perception is installed and the code changed; restart it to pick that up:"
+        echo "     ssh ${EDGE_USER}@${EDGE_HOST} sudo systemctl restart roverhub-perception"
+    else
+        echo "Perception is installed; nothing changed, so no restart needed."
+    fi
 fi
 
 # --- 8: independent verification -------------------------------------------

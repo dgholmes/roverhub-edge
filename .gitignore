@@ -31,3 +31,7 @@ cyclonedds_auto.xml
 rgb_images/
 depth_images/
 *.wav
+
+# Exported perception models (perception/tools/export_models.py) and their
+# TensorRT engines -- large, regenerated per device, never committed.
+perception/models/

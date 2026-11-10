@@ -29,7 +29,8 @@ occ = img == 0
 dist = distance_transform_edt(~occ) * RES          # metres to the nearest wall cell
 YMAX = OY + H * RES
 known = np.argwhere(img != 205)
-r0, c0 = known.min(0); r1, c1 = known.max(0)
+r0, c0 = known.min(0)
+r1, c1 = known.max(0)
 x_lo, x_hi = OX + c0 * RES, OX + c1 * RES
 y_lo, y_hi = YMAX - r1 * RES, YMAX - r0 * RES
 

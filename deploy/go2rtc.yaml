@@ -12,8 +12,11 @@ api:
   listen: "127.0.0.1:1984"
 
 rtsp:
-  # Not needed: nothing on this host re-serves RTSP.
-  listen: ""
+  # Loopback ONLY. The perception service (perception/) reads the front camera
+  # from this restream, so the robot serves one RTSP session per camera however
+  # many local consumers there are. Nothing off this host may pull it: the
+  # stream is unblurred and go2rtc's RTSP server has no authentication.
+  listen: "127.0.0.1:8554"
 
 webrtc:
   # Media only, no control surface. The browser reaches this directly once the

@@ -8,7 +8,6 @@ import asyncio
 import json
 import logging
 
-import pytest
 
 from joy_link import MAX_BACKLOG_BYTES, JoyLink
 
