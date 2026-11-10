@@ -1,10 +1,16 @@
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.telemetry import TelemetryFrame
 
-from position_provider import compose_map_pose, DeadReckoningPositionProvider, PositionProvider
+from nav_link import PoseSample
+from position_provider import (
+    AmclPositionProvider,
+    compose_map_pose,
+    DeadReckoningPositionProvider,
+    PositionProvider,
+)
 
 
 def _transform(dx=0.0, dy=0.0, dyaw=0.0):
@@ -164,3 +170,183 @@ def test_dead_reckoning_provider_satisfies_the_protocol():
     # renamed or dropped method. runtime_checkable only verifies method
     # presence, which is exactly the drift worth catching here.
     assert isinstance(DeadReckoningPositionProvider(), PositionProvider)
+
+
+# -- AmclPositionProvider ------------------------------------------------------
+#
+# Quality has two inputs that must both agree for "localized": the sample's age
+# and AMCL's own covariance. "estimated" is the wire's word for "usable but not
+# to be trusted for fine work" (there is no "degraded" in PositionQuality).
+
+
+class _Mono:
+    def __init__(self, t=100.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _sample(x=1.0, y=2.0, yaw=0.0, cov_xy=0.05, cov_yaw=0.02, at=100.0):
+    return PoseSample(x_m=x, y_m=y, yaw_rad=yaw, cov_xy=cov_xy, cov_yaw=cov_yaw, captured_at=at)
+
+
+def _amcl(sample=None, clock=None, **kwargs):
+    clock = clock or _Mono()
+    box = {"sample": sample}
+    provider = AmclPositionProvider(
+        clock=clock, source=lambda: box["sample"],
+        wall_clock=_fixed_clock, **kwargs,
+    )
+    return provider, clock, box
+
+
+def test_amcl_reports_lost_before_any_sample():
+    p, _, _ = _amcl(None)
+    pos = p.get_position()
+    assert pos.quality == "lost"
+    assert pos.freshness == "missing"
+    assert pos.provider == "slam"
+    assert pos.accuracy_m is None
+
+
+def test_amcl_reports_localized_for_a_fresh_confident_sample():
+    p, _, _ = _amcl(_sample(x=3.0, y=-4.0, yaw=math.pi / 2, cov_xy=0.05))
+    p.update(_frame())
+    pos = p.get_position()
+    assert pos.quality == "localized"
+    assert pos.freshness == "live"
+    assert (pos.x_m, pos.y_m) == (3.0, -4.0)
+    assert round(pos.heading_deg, 6) == 90.0
+    assert round(pos.accuracy_m, 6) == round(math.sqrt(0.05), 6)
+
+
+def test_amcl_reports_estimated_for_a_fresh_but_uncertain_sample():
+    # cov_xy 0.9 at age 0.0 -- the case age alone cannot see.
+    p, _, _ = _amcl(_sample(cov_xy=0.9, at=100.0))
+    pos = p.get_position()
+    assert pos.quality == "estimated"
+    assert pos.freshness == "live"
+
+
+def test_amcl_covariance_exactly_at_the_limit_is_still_localized():
+    p, _, _ = _amcl(_sample(cov_xy=0.25))
+    assert p.get_position().quality == "localized"
+
+
+def test_amcl_estimates_then_loses_as_the_sample_ages():
+    p, clock, _ = _amcl(_sample(at=100.0))
+    clock.t = 100.5
+    assert p.get_position().quality == "localized"
+    clock.t = 101.5
+    pos = p.get_position()
+    assert pos.quality == "estimated"
+    assert pos.freshness == "stale"
+    clock.t = 103.5
+    pos = p.get_position()
+    assert pos.quality == "lost"
+    assert pos.freshness == "stale"
+    # Past "lost" it stops claiming an accuracy it no longer has.
+    assert pos.accuracy_m is None
+
+
+def test_amcl_ageing_thresholds_follow_stale_after_s():
+    p, clock, _ = _amcl(_sample(at=100.0), stale_after_s=2.0)
+    clock.t = 101.5
+    assert p.get_position().quality == "localized"
+    clock.t = 103.0
+    assert p.get_position().quality == "estimated"
+    clock.t = 106.5
+    assert p.get_position().quality == "lost"
+
+
+def test_amcl_cov_limit_is_configurable():
+    p, _, _ = _amcl(_sample(cov_xy=0.9), cov_xy_limit=1.0)
+    assert p.get_position().quality == "localized"
+
+
+def test_amcl_recovers_when_a_fresh_sample_arrives():
+    p, clock, box = _amcl(_sample(at=100.0))
+    clock.t = 110.0
+    assert p.get_position().quality == "lost"
+    box["sample"] = _sample(at=110.0)
+    assert p.get_position().quality == "localized"
+
+
+def test_amcl_get_provider_is_slam():
+    p, _, _ = _amcl()
+    assert p.get_provider() == "slam"
+
+
+def test_amcl_update_does_not_raise_when_the_source_raises():
+    def boom():
+        raise RuntimeError("nav link exploded")
+
+    p = AmclPositionProvider(clock=_Mono(), source=boom, wall_clock=_fixed_clock)
+    p.update(_frame())  # the Protocol's hard rule: never raises on the telemetry path
+    assert p.get_position().quality == "lost"
+
+
+def test_amcl_update_does_not_raise_on_a_malformed_sample():
+    for bad in ("garbage", 42, object(), _sample(x=float("nan")), _sample(cov_xy=float("inf")),
+                _sample(yaw=float("nan")), _sample(at=float("nan"))):
+        p, _, _ = _amcl(bad)
+        p.update(_frame())
+        assert p.get_position().quality == "lost"
+
+
+def test_amcl_malformed_sample_keeps_the_previous_good_one_which_then_ages():
+    p, clock, box = _amcl(_sample(x=5.0, at=100.0))
+    assert p.get_position().x_m == 5.0
+    box["sample"] = "garbage"
+    clock.t = 101.5
+    pos = p.get_position()
+    assert pos.x_m == 5.0
+    assert pos.quality == "estimated"
+
+
+def test_amcl_get_position_does_not_raise_when_the_source_raises_later():
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("gone")
+        return _sample()
+
+    p = AmclPositionProvider(clock=_Mono(), source=flaky, wall_clock=_fixed_clock)
+    assert p.get_position().quality == "localized"
+    assert p.get_position().quality == "localized"  # last good sample still fresh
+
+
+def test_amcl_heading_is_normalised_into_zero_to_360():
+    p, _, _ = _amcl(_sample(yaw=-math.pi / 2))
+    assert round(p.get_position().heading_deg, 6) == 270.0
+
+
+def test_amcl_set_map_origin_does_not_shift_the_reported_pose():
+    # AMCL already reports in the map frame; passing it through map<-odom would
+    # transform it twice. The operator places the robot via AMCL's initial pose.
+    p, _, _ = _amcl(_sample(x=1.0, y=2.0, yaw=0.0))
+    p.set_map_origin(_transform(dx=10.0, dy=20.0, dyaw=90.0))
+    pos = p.get_position()
+    assert (pos.x_m, pos.y_m, round(pos.heading_deg, 6)) == (1.0, 2.0, 0.0)
+
+
+def test_amcl_reset_origin_is_a_no_op_for_the_pose():
+    p, _, _ = _amcl(_sample(x=1.0, y=2.0))
+    p.reset_origin()
+    pos = p.get_position()
+    assert (pos.x_m, pos.y_m) == (1.0, 2.0)
+    assert pos.quality == "localized"
+
+
+def test_amcl_updated_at_is_when_the_pose_was_taken_not_when_it_was_asked():
+    p, clock, _ = _amcl(_sample(at=100.0))
+    clock.t = 102.0
+    pos = p.get_position()
+    assert pos.updated_at == (_fixed_clock() - timedelta(seconds=2.0)).isoformat()
+
+
+def test_amcl_still_implements_the_protocol():
+    assert isinstance(AmclPositionProvider(clock=_Mono(), source=lambda: None), PositionProvider)

@@ -13,9 +13,10 @@ Spec: docs/superpowers/specs/2026-09-15-position-seam-and-mission-contracts-desi
 """
 from __future__ import annotations
 
+import logging
 import math
-from datetime import datetime, timezone
-from typing import Callable, Optional, Protocol, Tuple, runtime_checkable
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional, Protocol, Tuple, runtime_checkable
 
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.robot_state import (
@@ -24,6 +25,8 @@ from shared.schemas.robot_state import (
     RobotPosition,
 )
 from shared.schemas.telemetry import TelemetryFrame
+
+logger = logging.getLogger("robot_bridge.position_provider")
 
 Clock = Callable[[], datetime]
 
@@ -180,3 +183,127 @@ class DeadReckoningPositionProvider:
     def _heading_deg(frame: TelemetryFrame) -> float:
         # ori_body is (roll, pitch, yaw) in radians -- PRD §17.2.
         return math.degrees(frame.ori_body[2]) % 360.0
+
+
+class AmclPositionProvider:
+    """The pose Nav2 navigates on, reported as the console's position.
+
+    `source` is `lambda: nav_link.last_pose` -- a plain attribute read, so this
+    does no I/O and cannot block. It is pulled on every `update()` (the 10 Hz
+    telemetry frame) and again in `get_position()`, so a consumer that asks
+    between frames still sees a current age.
+
+    **Frame.** AMCL's pose is already in the `map` frame. It is reported as-is:
+    passing it through `compose_map_pose` would apply `map <- odom` to a pose
+    that is not in odom. `set_map_origin()` and `reset_origin()` are therefore
+    no-ops for the pose -- an operator re-places the robot by seeding AMCL's
+    initial pose (NavLink.set_initial_pose), which is what moves this estimate.
+
+    **Quality has two inputs and both must agree for "localized".**
+      - age: a sample no older than `stale_after_s`;
+      - confidence: `cov_xy` (m^2) at or under `cov_xy_limit`. A fresh pose AMCL
+        has no confidence in is exactly the "driving on a bad pose" case, and
+        age alone cannot see it.
+    "estimated" is a fresh-but-uncertain sample, or one aged between
+    `stale_after_s` and 3x that. "lost" is older than 3x, or never sampled --
+    the signal NavSupervisor stops the drive on.
+
+    Like every PositionProvider, `update()` must not block and must not raise:
+    it runs on the unguarded telemetry handler. A source that raises, or a
+    sample with a non-finite field, is ignored and the previous good sample
+    simply keeps ageing toward "lost".
+    """
+
+    LOST_AFTER_STALE_MULTIPLE = 3.0
+
+    def __init__(
+        self,
+        clock: Callable[[], float],
+        source: Callable[[], Any],
+        stale_after_s: float = 1.0,
+        cov_xy_limit: float = 0.25,
+        wall_clock: Clock = _default_clock,
+    ) -> None:
+        # `clock` is monotonic seconds, the same clock PoseSample.captured_at
+        # is stamped with (time.monotonic). `wall_clock` only stamps
+        # `updated_at` on the wire.
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._source = source
+        self._stale_after_s = stale_after_s
+        self._cov_xy_limit = cov_xy_limit
+        self._sample: Any = None
+        self._failures = 0
+
+    def update(self, frame: TelemetryFrame) -> None:
+        self._pull()
+
+    def get_provider(self) -> PositionProviderKind:
+        return "slam"
+
+    def get_position(self) -> RobotPosition:
+        self._pull()
+        sample = self._sample
+        wall_now = self._wall_clock()
+        if sample is None:
+            return RobotPosition(
+                x_m=0.0, y_m=0.0, z_m=0.0, heading_deg=0.0,
+                provider="slam", quality="lost",
+                accuracy_m=None, freshness="missing",
+                updated_at=wall_now.isoformat(),
+            )
+        try:
+            age_s = max(0.0, self._clock() - sample.captured_at)
+        except Exception:  # noqa: BLE001 -- a bad clock must not break telemetry
+            age_s = math.inf
+        quality = self._quality(sample, age_s)
+        return RobotPosition(
+            x_m=sample.x_m, y_m=sample.y_m, z_m=0.0,
+            heading_deg=math.degrees(sample.yaw_rad) % 360.0,
+            provider="slam", quality=quality,
+            accuracy_m=None if quality == "lost" else math.sqrt(max(0.0, sample.cov_xy)),
+            freshness="live" if age_s <= self._stale_after_s else "stale",
+            updated_at=(wall_now - timedelta(seconds=age_s)).isoformat()
+            if math.isfinite(age_s) else wall_now.isoformat(),
+        )
+
+    def set_map_origin(self, transform: MapOdomTransform) -> None:
+        """No-op: AMCL's pose is already in the map frame. See the class doc."""
+
+    def reset_origin(self) -> None:
+        """No-op: AMCL's pose is already in the map frame. See the class doc."""
+
+    def _quality(self, sample: Any, age_s: float) -> PositionQuality:
+        if age_s > self.LOST_AFTER_STALE_MULTIPLE * self._stale_after_s:
+            return "lost"
+        if age_s > self._stale_after_s or sample.cov_xy > self._cov_xy_limit:
+            return "estimated"
+        return "localized"
+
+    def _pull(self) -> None:
+        try:
+            sample = self._source()
+            if sample is not None and self._well_formed(sample):
+                self._sample = sample
+            elif sample is not None:
+                self._note_failure(f"malformed pose sample: {sample!r}")
+        except Exception as exc:  # noqa: BLE001 -- must never raise on the telemetry path
+            self._note_failure(f"pose source failed: {exc!r}")
+
+    @staticmethod
+    def _well_formed(sample: Any) -> bool:
+        try:
+            return all(
+                type(v) in (int, float) and math.isfinite(v)
+                for v in (sample.x_m, sample.y_m, sample.yaw_rad,
+                          sample.cov_xy, sample.cov_yaw, sample.captured_at)
+            )
+        except Exception:  # noqa: BLE001 -- anything unreadable is malformed
+            return False
+
+    def _note_failure(self, message: str) -> None:
+        # Warn on the first and then every 100th: at 10 Hz a broken source
+        # must not flood the journal.
+        self._failures += 1
+        if self._failures == 1 or self._failures % 100 == 0:
+            logger.warning("%s (%d so far)", message[:200], self._failures)
