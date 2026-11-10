@@ -2546,6 +2546,27 @@ async def test_estop_reaches_the_robot_promptly_when_the_nav_child_is_wedged(mak
     assert not rig.link.available  # the link gave up on the child and killed it
 
 
+async def test_estop_with_no_goal_still_sends_a_defensive_nav2_cancel_after_emergency(make_config):
+    """Final review M2: the child can hold a Nav2 goal this side has let go of
+    (a replacement that was refused or never sent). E-Stop cancels it anyway,
+    as NAV_CANCEL does -- after `emergency`, never before it."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.send("ESTOP", "operator-9")
+    assert cmd.current_stage == "execution_completed"
+    assert CANCEL in rig.log
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+
+
+async def test_estop_with_the_nav_child_down_still_reaches_the_robot(make_config):
+    rig = await nav_rig(make_config)
+    rig.proc.die(1)
+    await _nav_settle()
+    cmd = await rig.send("ESTOP", "operator-9")
+    assert cmd.current_stage == "execution_completed"
+    assert ("set_state", "emergency") in rig.log
+    assert CANCEL not in rig.log
+
+
 async def test_estop_is_accepted_while_nav_owns_control(make_config):
     """E-Stop is never gated by ownership."""
     rig = await nav_rig(make_config)

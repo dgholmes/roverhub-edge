@@ -27,6 +27,7 @@ from nav_relay_process import (
     pose_from_transform,
     pose_report,
     quaternion_to_yaw,
+    supersede_previous_goal,
     tf_pose_report,
     transform_is_fresh,
     yaw_to_quaternion,
@@ -335,6 +336,57 @@ def test_cancel_before_the_goal_is_accepted_is_remembered():
     assert tracker.cancel_requested(token)
     # a goal begun afterwards starts clean
     assert not tracker.cancel_requested(tracker.begin())
+
+
+# ---- a new goal line ends the previous goal (final review M2) ---------------
+
+
+class _FakeHandle:
+    def __init__(self):
+        self.cancels = 0
+
+    def cancel_goal_async(self):
+        self.cancels += 1
+
+
+def test_a_new_goal_cancels_the_previous_active_handle():
+    """Otherwise a replacement Nav2 rejects, or that never reaches Nav2, leaves
+    the old goal walking in Nav2 with no handle the parent can cancel."""
+    tracker = GoalTracker()
+    old = tracker.begin()
+    handle = _FakeHandle()
+    state = {"handle": handle}
+    token = supersede_previous_goal(tracker, state, threading.Lock())
+    assert handle.cancels == 1
+    assert state["handle"] is None
+    assert tracker.is_current(token) and not tracker.is_current(old)
+
+
+def test_a_new_goal_with_no_previous_handle_cancels_nothing():
+    tracker = GoalTracker()
+    state = {"handle": None}
+    token = supersede_previous_goal(tracker, state, threading.Lock())
+    assert tracker.is_current(token) and state["handle"] is None
+
+
+def test_a_previous_goal_still_in_flight_is_superseded_too():
+    # Not yet accepted, so there is no handle to cancel: its token stops being
+    # current, and on_goal_response cancels it the moment Nav2 accepts it --
+    # even if the new goal then never reaches Nav2.
+    tracker = GoalTracker()
+    in_flight = tracker.begin()
+    supersede_previous_goal(tracker, {"handle": None}, threading.Lock())
+    assert not tracker.is_current(in_flight)
+
+
+def test_send_goal_supersedes_before_it_waits_for_the_server():
+    """The ROS half cannot run here: pin that send_goal ends the previous goal
+    first, so a server that is down (the goal rejected without being sent)
+    cannot leave the old one running."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    body = source[source.index("    def send_goal(goal: dict)"):source.index("    def cancel_goal()")]
+    assert body.index("supersede_previous_goal(") < body.index("wait_for_server(")
+    assert "tracker.begin()" not in body
 
 
 # ---- emit ----------------------------------------------------------------

@@ -18,8 +18,10 @@ stdin  one JSON object per line:
        direction of travel": the yaw of the vector from the latest /amcl_pose
        to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
        number for the goal (a natural number; optional) and is echoed on every
-       goal_state line about it. End of input cancels any active goal and ends
-       the process.
+       goal_state line about it. Every goal line first cancels the previous
+       goal, so a replacement Nav2 rejects cannot orphan it
+       (`supersede_previous_goal`). End of input cancels any active goal and
+       ends the process.
 stdout one JSON object per line:
          {"ready": true}
          {"cmd_vel": {"vx", "vy", "wz", "t"}}   one per /cmd_vel sample, clamped
@@ -328,6 +330,26 @@ class GoalTracker:
             return self._active == token and self._cancel
 
 
+def supersede_previous_goal(tracker: GoalTracker, state: dict, lock) -> int:
+    """Start a new goal's token, ending the previous goal in Nav2 (final
+    review M2). Returns the new token.
+
+    Called on every goal line BEFORE the new goal is sent. Nav2 preempts the
+    old goal when it accepts a new one -- but a replacement it rejects, or that
+    never reaches it (the action server is down), would leave the old goal
+    walking with its handle unreachable: the parent has already let go of it,
+    and NAV_CANCEL finds no current goal to cancel. So the previous active
+    handle is cancelled here; a previous goal still in flight stops being
+    current, and on_goal_response cancels it the moment Nav2 accepts it.
+    """
+    token = tracker.begin()
+    with lock:
+        previous, state["handle"] = state["handle"], None
+    if previous is not None:
+        previous.cancel_goal_async()
+    return token
+
+
 EMIT_LOCK = threading.Lock()
 
 
@@ -488,16 +510,18 @@ def main() -> int:
 
     def send_goal(goal: dict) -> None:
         gid = goal.get("id")
+        # First, whatever becomes of this goal: the previous one is over.
+        token = supersede_previous_goal(tracker, state, state_lock)
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": "navigate_to_pose action server is not available"})
             _emit(goal_state_line("rejected", gid))
+            tracker.end(token)
             return
         with state_lock:
             pose = state["pose"]
         yaw = goal_yaw(goal["yaw"], goal["x"], goal["y"], pose)
         request = NavigateToPose.Goal()
         request.pose = stamped(goal["x"], goal["y"], yaw)
-        token = tracker.begin()
         client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
 
     def cancel_goal() -> None:

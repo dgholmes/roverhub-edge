@@ -456,9 +456,12 @@ class CommandSender:
                 await self.stop_all_motion("E-Stop", nav_reason="estop")
                 await self._adapter.set_state(ESTOP_TARGET_STATE)
             finally:
-                if nav_tails:
+                if self._nav is not None:
                     for tail in nav_tails:
                         await tail
+                    # Always, goal or no goal (final review M2), as NAV_CANCEL
+                    # does: the child can hold a Nav2 goal this side has
+                    # already let go of. Never raises.
                     await self._nav.cancel_nav2_goal()
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
