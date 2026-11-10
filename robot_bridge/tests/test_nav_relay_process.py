@@ -89,6 +89,16 @@ def test_parse_initial_pose_requires_a_yaw():
     assert isinstance(parse_command_line('{"initial_pose": {"x": 1, "y": 2}}'), str)
 
 
+def test_parse_command_line_refuses_an_integer_too_large_for_a_float():
+    assert isinstance(parse_command_line('{"goal": {"x": %s, "y": 1}}' % ("9" * 400)), str)
+    assert isinstance(parse_command_line('{"initial_pose": {"x": 1, "y": 1, "yaw": %s}}' % ("9" * 400)), str)
+
+
+def test_parse_command_line_refuses_absurdly_deep_nesting():
+    assert isinstance(parse_command_line("[" * 100000), str)
+    assert isinstance(parse_command_line('{"goal": ' + "[" * 100000), str)
+
+
 # ---- clamp_cmd_vel -------------------------------------------------------
 
 

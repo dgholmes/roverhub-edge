@@ -58,7 +58,12 @@ COV_X, COV_Y, COV_YAW = 0, 7, 35
 
 def _finite(value) -> bool:
     # bool is an int subclass; a true/false where a number belongs is a bug.
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float is not a usable coordinate
+        return False
 
 
 def _pose_fields(obj, need_yaw: bool) -> "dict | str":
@@ -84,7 +89,7 @@ def parse_command_line(line: str) -> "dict | str":
     """
     try:
         obj = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):  # deeply nested input is refused, not fatal
         return "not json"
     if not isinstance(obj, dict):
         return "not an object"
@@ -257,7 +262,12 @@ def main() -> int:
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-    rclpy.init(args=None, domain_id=domain)
+    from rclpy.signals import SignalHandlerOptions
+
+    # No rclpy signal handlers: they would shut the context down on SIGTERM while
+    # this thread stays blocked on stdin, so a terminate()d child would linger.
+    # Default Python signal behaviour ends the process instead.
+    rclpy.init(args=None, domain_id=domain, signal_handler_options=SignalHandlerOptions.NO)
     node = Node("roverhub_nav_relay")
     tracker = GoalTracker()
     state = {"pose": None, "handle": None}
@@ -410,7 +420,8 @@ def main() -> int:
         finally:
             executor.shutdown()
             node.destroy_node()
-            rclpy.shutdown()
+            if rclpy.ok():
+                rclpy.shutdown()
     return 0
 
 
