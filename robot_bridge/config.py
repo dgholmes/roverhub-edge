@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,6 +108,21 @@ class BridgeConfig:
     # The CycloneDDS the /joy publisher child loads -- the robot's own build,
     # not the one setup_dds_env.sh points the bridge at (joy_link.py).
     joy_cyclonedds_home: str = "/dobot_algs/middleware"
+    # Tap-to-walk (nav_link.py, nav_supervisor.py). Off by default: it needs
+    # Nav2 running on this host and DRIVE_CHANNEL=joy.
+    nav_enabled: bool = False
+    # The interpreter for the Nav2 relay child, which imports rclpy. Defaults
+    # to the bridge's own, as the /joy child's does; a bridge in a venv
+    # without rclpy sets NAV_PYTHON to the ROS 2 one (e.g. /usr/bin/python3).
+    # Either way the ROS 2 setup must be sourced in the bridge's environment,
+    # which the child inherits.
+    nav_python: str = sys.executable
+    # A /cmd_vel sample older than this stops the drive: Nav2 going quiet is a
+    # stop, not a hold (nav_supervisor.py).
+    nav_cmd_vel_stale_ms: int = 300
+    # The relay child's linear speed ceiling (--max-speed), applied to every
+    # /cmd_vel before the bridge sees it.
+    nav_max_speed_mps: float = 0.5
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -155,4 +171,8 @@ class BridgeConfig:
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
             drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),
+            nav_enabled=os.environ.get("NAV_ENABLED", "false").lower() == "true",
+            nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
+            nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
+            nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
         )

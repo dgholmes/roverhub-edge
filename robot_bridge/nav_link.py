@@ -1,0 +1,323 @@
+"""The bridge's handle on the Nav2 relay child (nav_relay_process.py).
+
+The child is a ROS 2 subscriber and action client and publishes nothing the
+robot reads. This side keeps the latest of what it reports -- `last_cmd_vel`,
+`last_pose`, `goal_state` -- and writes goals, cancels and initial poses to it.
+It never drives: NavSupervisor reads `last_cmd_vel` and alone decides whether
+it reaches DriveChannel.
+
+Like JoyLink, anything wrong with the child -- it never said ready, its stdout
+closed, it exited, a write to it failed -- reads as unavailable, with a reason.
+A child that dies mid-goal stops sending cmd_vel, and NavSupervisor's stale
+rule stops the drive; nothing here has to.
+
+`captured_at` on a sample is this process's clock when the line was read, not
+the child's `t`. The two are both time.monotonic() and agree on Linux, but the
+stale rule asks how long since the bridge last heard Nav2, and receipt time
+answers that without trusting another process's clock.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Optional
+
+from nav_relay_process import CANCEL_WAIT_S
+
+logger = logging.getLogger("robot_bridge.nav_link")
+
+ProcessLike = Any  # .stdin.write/drain/close, .stdout.readline, .returncode, .wait(), .terminate(), .kill()
+
+# rclpy init, the action client and the subscriptions on a Jetson: seconds, not
+# tens of them. A child that has said nothing by then is not coming up.
+READY_TIMEOUT_S = 15.0
+# Goals and cancels are a few lines a minute; a drain that takes this long
+# means the child has stopped reading its stdin.
+WRITE_TIMEOUT_S = 1.0
+# On EOF the child cancels its goal and waits up to CANCEL_WAIT_S for Nav2 to
+# confirm before it exits; give it that, plus a little, before terminating.
+CLOSE_WAIT_S = CANCEL_WAIT_S + 1.0
+TERMINATE_WAIT_S = 1.0
+
+GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
+
+
+class NavLinkError(RuntimeError):
+    """A goal or an initial pose could not be handed to the child."""
+
+
+@dataclass(frozen=True)
+class PoseSample:
+    """One /amcl_pose, in the map frame."""
+
+    x_m: float
+    y_m: float
+    yaw_rad: float
+    cov_xy: float
+    cov_yaw: float
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class CmdVel:
+    """One /cmd_vel sample, already clamped to the child's --max-speed."""
+
+    vx: float
+    vy: float
+    wz: float
+    captured_at: float  # monotonic, this process's clock
+
+
+def _finite(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _fields(obj, names: tuple[str, ...]) -> Optional[tuple[float, ...]]:
+    """The named fields as floats, or None if any is missing or not finite."""
+    if not isinstance(obj, dict):
+        return None
+    values = tuple(obj.get(name) for name in names)
+    if not all(_finite(v) for v in values):
+        return None
+    return tuple(float(v) for v in values)
+
+
+class NavLink:
+    def __init__(
+        self,
+        spawn: Callable[[], Awaitable[ProcessLike]],
+        clock: Callable[[], float] = time.monotonic,
+        ready_timeout_s: float = READY_TIMEOUT_S,
+    ) -> None:
+        self._spawn = spawn
+        self._clock = clock
+        self._ready_timeout_s = ready_timeout_s
+        self._proc: Optional[ProcessLike] = None
+        self._task: Optional[asyncio.Task] = None
+        self._ready = asyncio.Event()
+        self._write_lock = asyncio.Lock()
+        self._started = False
+        self._closed = False
+        self._stdout_closed = False
+        self._failure: Optional[str] = None
+        self._skipped_lines = 0
+        self.last_cmd_vel: Optional[CmdVel] = None
+        self.last_pose: Optional[PoseSample] = None
+        # The child's word on the latest goal; None from send_goal until it
+        # answers. One known gap: a terminal word for the previous goal that is
+        # already in the pipe when a new goal is sent lands after the reset.
+        self.goal_state: Optional[str] = None
+
+    @property
+    def available(self) -> bool:
+        return self.unavailable_reason() is None
+
+    def unavailable_reason(self) -> Optional[str]:
+        if self._failure:
+            return self._failure
+        if self._proc is None:
+            return "nav relay not started"
+        if self._stdout_closed or self._proc.returncode is not None:
+            return f"nav relay exited (code {self._proc.returncode})"
+        if not self._ready.is_set():
+            return "nav relay not ready yet"
+        return None
+
+    async def start(self) -> None:
+        """Spawn the child and wait for its `{"ready": true}`. Never raises:
+        a child that fails to spawn, dies or stays silent leaves the link
+        unavailable with the reason."""
+        if self._started:
+            return
+        self._started = True
+        try:
+            self._proc = await self._spawn()
+        except Exception as exc:
+            self._failure = f"nav relay failed to start: {exc}"
+            logger.warning(self._failure)
+            return
+        self._task = asyncio.create_task(self._read_stdout())
+        ready = asyncio.create_task(self._ready.wait())
+        await asyncio.wait({ready, self._task}, timeout=self._ready_timeout_s,
+                           return_when=asyncio.FIRST_COMPLETED)
+        ready.cancel()
+        await asyncio.gather(ready, return_exceptions=True)
+        if self._ready.is_set():
+            return
+        if self._task.done():  # stdout closed or failed: the child is gone
+            logger.warning("nav relay did not come up: %s", self.unavailable_reason())
+            return
+        self._fail(f"nav relay not ready within {self._ready_timeout_s:g}s")
+
+    async def send_goal(self, x: float, y: float, yaw: Optional[float]) -> None:
+        """NavigateToPose to (x, y) in the map frame; a None yaw faces the
+        direction of travel. Raises NavLinkError if it cannot be handed over."""
+        self.goal_state = None
+        await self._send({"goal": {"x": x, "y": y, "yaw": yaw}})
+
+    async def set_initial_pose(self, x: float, y: float, yaw: float) -> None:
+        """Seed AMCL. Raises NavLinkError if it cannot be handed over."""
+        await self._send({"initial_pose": {"x": x, "y": y, "yaw": yaw}})
+
+    async def cancel_goal(self) -> bool:
+        """Ask the child to cancel the active goal. Never raises: it is called
+        on the stop path, after the drive is already stopped. False when it
+        could not be sent."""
+        try:
+            await self._send({"cancel": True})
+        except NavLinkError as exc:
+            logger.warning("nav goal cancel not sent: %s", exc)
+            return False
+        return True
+
+    async def close(self) -> None:
+        """Cancel any goal, then end the child: EOF first (it cancels again and
+        exits cleanly), terminate if it lingers, kill if that fails. Never
+        raises, safe twice."""
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            if self.available:
+                await self.cancel_goal()
+            try:
+                proc.stdin.close()
+            except Exception:  # noqa: BLE001 -- closing a dead pipe
+                pass
+            if not await self._wait_exit(proc, CLOSE_WAIT_S):
+                self._signal(proc, "terminate")
+                if not await self._wait_exit(proc, TERMINATE_WAIT_S):
+                    self._signal(proc, "kill")
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        if self._failure is None:
+            self._failure = "nav relay closed"
+
+    # -- internals -------------------------------------------------------
+
+    async def _send(self, obj: dict) -> None:
+        reason = self.unavailable_reason()
+        if reason is not None:
+            raise NavLinkError(reason)
+        line = (json.dumps(obj) + "\n").encode()
+        stdin = self._proc.stdin
+        async with self._write_lock:
+            try:
+                stdin.write(line)
+                await asyncio.wait_for(stdin.drain(), timeout=WRITE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                reason = self._fail(f"nav relay not reading (drain >{WRITE_TIMEOUT_S:g}s)")
+                raise NavLinkError(reason) from None
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise NavLinkError(self._fail(f"nav relay write failed: {exc!r}")) from exc
+
+    def _fail(self, reason: str) -> str:
+        """Sticky, and kills the child: a child we have given up on must not
+        keep a goal running behind our back."""
+        self._failure = reason
+        logger.warning(reason)
+        if self._proc is not None and self._proc.returncode is None:
+            self._signal(self._proc, "kill")
+        return reason
+
+    @staticmethod
+    def _signal(proc: ProcessLike, how: str) -> None:
+        try:
+            getattr(proc, how)()
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    async def _wait_exit(proc: ProcessLike, timeout_s: float) -> bool:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def _read_stdout(self) -> None:
+        try:
+            while True:
+                raw = await self._proc.stdout.readline()
+                if not raw:
+                    self._stdout_closed = True
+                    logger.warning("nav relay stdout closed (exit code %s)", self._proc.returncode)
+                    return
+                self._handle(raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._failure = f"nav relay stdout failed: {exc!r}"
+            logger.warning(self._failure)
+
+    def _skip(self, raw) -> None:
+        self._skipped_lines += 1
+        # Warn once, then quietly count: a child gone wrong at 20 Hz must not
+        # flood the journal.
+        log = logger.warning if self._skipped_lines == 1 else logger.debug
+        log("skipping malformed nav relay line (%d so far): %r", self._skipped_lines, raw[:200])
+
+    def _handle(self, raw) -> None:
+        try:
+            msg = json.loads(raw)
+        except ValueError:  # includes undecodable bytes
+            msg = None
+        if not isinstance(msg, dict):
+            self._skip(raw)
+            return
+        if msg.get("ready") is True:
+            self._ready.set()
+        elif "cmd_vel" in msg:
+            values = _fields(msg["cmd_vel"], ("vx", "vy", "wz"))
+            if values is None:
+                self._skip(raw)
+                return
+            self.last_cmd_vel = CmdVel(*values, captured_at=self._clock())
+        elif "pose" in msg:
+            values = _fields(msg["pose"], ("x", "y", "yaw", "cov_xy", "cov_yaw"))
+            if values is None:
+                self._skip(raw)
+                return
+            self.last_pose = PoseSample(*values, captured_at=self._clock())
+        elif "goal_state" in msg:
+            if msg["goal_state"] not in GOAL_STATES:
+                self._skip(raw)
+                return
+            self.goal_state = msg["goal_state"]
+            logger.info("nav goal %s", self.goal_state)
+        elif "error" in msg:
+            logger.warning("nav relay: %s", msg["error"])
+        else:
+            self._skip(raw)
+
+
+def spawn_nav_relay(
+    python: str, domain_id: int, max_speed_mps: float,
+) -> Callable[[], Awaitable[ProcessLike]]:
+    """The real spawner. The child inherits the bridge's environment, so the
+    ROS 2 setup must already be sourced there, and `python` must be one that
+    can import rclpy (NAV_PYTHON)."""
+    bridge_dir = os.path.dirname(os.path.abspath(__file__))
+
+    async def spawn() -> ProcessLike:
+        return await asyncio.create_subprocess_exec(
+            python,
+            os.path.join(bridge_dir, "nav_relay_process.py"),
+            "--domain",
+            str(int(domain_id)),
+            "--max-speed",
+            str(float(max_speed_mps)),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            cwd=bridge_dir,
+        )
+
+    return spawn

@@ -108,3 +108,28 @@ def test_drive_channel_defaults_to_grpc_and_rejects_typos(monkeypatch):
 def test_joy_cyclonedds_home_from_env(monkeypatch):
     monkeypatch.setenv("JOY_CYCLONEDDS_HOME", "/opt/cyclonedds")
     assert BridgeConfig.from_env().joy_cyclonedds_home == "/opt/cyclonedds"
+
+
+def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
+    import sys
+
+    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS"):
+        monkeypatch.delenv(key, raising=False)
+    config = BridgeConfig.from_env()
+    assert config.nav_enabled is False
+    # The /joy child runs on the bridge's own interpreter; so does nav's, unless told.
+    assert config.nav_python == sys.executable
+    assert config.nav_cmd_vel_stale_ms == 300
+    assert config.nav_max_speed_mps == 0.5
+
+
+def test_nav_settings_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_ENABLED", "TRUE")
+    monkeypatch.setenv("NAV_PYTHON", " /usr/bin/python3 ")
+    monkeypatch.setenv("NAV_CMD_VEL_STALE_MS", "250")
+    monkeypatch.setenv("NAV_MAX_SPEED_MPS", "0.3")
+    config = BridgeConfig.from_env()
+    assert config.nav_enabled is True
+    assert config.nav_python == "/usr/bin/python3"
+    assert config.nav_cmd_vel_stale_ms == 250
+    assert config.nav_max_speed_mps == 0.3

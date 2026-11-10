@@ -1,0 +1,395 @@
+"""NavLink: the bridge's handle on the Nav2 relay child.
+
+Against a fake process, as test_joy_link does. Every line NavLink writes is
+also fed through the child's own parser (nav_relay_process.parse_command_line),
+so the two halves of the protocol cannot drift apart unnoticed.
+"""
+import asyncio
+import json
+import logging
+import math
+
+import pytest
+
+import nav_link
+from nav_link import CmdVel, NavLink, NavLinkError, PoseSample
+from nav_relay_process import parse_command_line
+
+
+class FakeStdin:
+    def __init__(self, log, fail=None):
+        self.written: list[bytes] = []
+        self.fail = fail
+        self.stall = False
+        self.closed = False
+        self._log = log
+
+    def write(self, data):
+        if self.fail:
+            raise self.fail
+        self.written.append(data)
+        self._log.append(("write", json.loads(data)))
+
+    async def drain(self):
+        if self.fail:
+            raise self.fail
+        if self.stall:
+            await asyncio.Event().wait()
+
+    def close(self):
+        self.closed = True
+        self._log.append(("close_stdin",))
+
+
+class FakeStdout:
+    def __init__(self):
+        self.queue: asyncio.Queue = asyncio.Queue()
+
+    async def readline(self):
+        return await self.queue.get()
+
+
+class FakeProcess:
+    """`exits_on_eof`: the real child exits once its stdin closes."""
+
+    def __init__(self, stdin_fail=None, exits_on_eof=True, ignores_terminate=False):
+        self.log: list = []
+        self.stdin = FakeStdin(self.log, stdin_fail)
+        self.stdout = FakeStdout()
+        self.returncode = None
+        self.exits_on_eof = exits_on_eof
+        self.ignores_terminate = ignores_terminate
+        self._exited = asyncio.Event()
+        orig_close = self.stdin.close
+
+        def close():
+            orig_close()
+            if self.exits_on_eof:
+                self.die(0)
+
+        self.stdin.close = close
+
+    def say(self, obj):
+        self.stdout.queue.put_nowait((json.dumps(obj) + "\n").encode())
+
+    def raw(self, line: bytes):
+        self.stdout.queue.put_nowait(line)
+
+    def die(self, code=1):
+        if self.returncode is None:
+            self.returncode = code
+            self._exited.set()
+            self.stdout.queue.put_nowait(b"")  # EOF
+
+    async def wait(self):
+        await self._exited.wait()
+        return self.returncode
+
+    def terminate(self):
+        self.log.append(("terminate",))
+        if not self.ignores_terminate:
+            self.die(-15)
+
+    def kill(self):
+        self.log.append(("kill",))
+        self.die(-9)
+
+    def sent(self):
+        return [entry[1] for entry in self.log if entry[0] == "write"]
+
+
+class Clock:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+async def settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def make(proc=None, clock=None, ready_timeout_s=1.0, ready=True):
+    proc = proc or FakeProcess()
+
+    async def spawn():
+        return proc
+
+    if ready:
+        proc.say({"ready": True})
+    link = NavLink(spawn, clock=clock or Clock(), ready_timeout_s=ready_timeout_s)
+    await link.start()
+    return link, proc
+
+
+# --- start ---------------------------------------------------------------------
+
+
+async def test_start_waits_for_ready():
+    proc = FakeProcess()
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, ready_timeout_s=2.0)
+    starting = asyncio.create_task(link.start())
+    await settle()
+    assert not starting.done()
+    assert not link.available
+    assert "ready" in link.unavailable_reason()
+    proc.say({"ready": True})
+    await asyncio.wait_for(starting, timeout=1.0)
+    assert link.available
+    await link.close()
+
+
+async def test_start_times_out_without_ready_and_kills_the_child():
+    link, proc = await make(ready_timeout_s=0.05, ready=False)
+    assert not link.available
+    assert "not ready within" in link.unavailable_reason()
+    assert ("kill",) in proc.log
+    await link.close()
+
+
+async def test_a_child_that_dies_before_ready_ends_start_at_once():
+    proc = FakeProcess()
+    proc.die(2)
+    link, _ = await make(proc, ready_timeout_s=30.0, ready=False)  # does not wait 30 s
+    assert not link.available
+    assert "exited (code 2)" in link.unavailable_reason()
+    await link.close()
+
+
+async def test_spawn_failure_is_unavailable_and_never_raises(caplog):
+    async def spawn():
+        raise FileNotFoundError("no python")
+
+    link = NavLink(spawn)
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.nav_link"):
+        await link.start()
+        await link.start()
+    assert not link.available
+    assert "no python" in link.unavailable_reason()
+    assert len([r for r in caplog.records if r.name == "robot_bridge.nav_link"]) == 1
+    await link.close()
+
+
+async def test_a_dead_child_is_unavailable_and_says_why():
+    link, proc = await make()
+    assert link.available
+    proc.die(3)
+    await settle()
+    assert not link.available
+    assert "exited (code 3)" in link.unavailable_reason()
+    await link.close()
+
+
+async def test_returncode_alone_marks_it_unavailable():
+    link, proc = await make()
+    proc.returncode = 1  # stdout has not reported EOF yet
+    assert not link.available
+    await link.close()
+
+
+# --- what the child reports ------------------------------------------------------
+
+
+async def test_cmd_vel_lines_land_in_last_cmd_vel_stamped_on_receipt():
+    clock = Clock(42.0)
+    link, proc = await make(clock=clock)
+    assert link.last_cmd_vel is None
+    proc.say({"cmd_vel": {"vx": 0.3, "vy": -0.1, "wz": 0.2, "t": 9999.0}})
+    await settle()
+    assert link.last_cmd_vel == CmdVel(vx=0.3, vy=-0.1, wz=0.2, captured_at=42.0)
+    clock.t = 43.0
+    proc.say({"cmd_vel": {"vx": 0, "vy": 0, "wz": 0, "t": 1.0}})
+    await settle()
+    assert link.last_cmd_vel == CmdVel(0.0, 0.0, 0.0, captured_at=43.0)
+    await link.close()
+
+
+async def test_pose_lines_land_in_last_pose():
+    clock = Clock(7.0)
+    link, proc = await make(clock=clock)
+    proc.say({"pose": {"x": 1.5, "y": -2.0, "yaw": 0.5, "cov_xy": 0.04, "cov_yaw": 0.01, "t": 1.0}})
+    await settle()
+    assert link.last_pose == PoseSample(
+        x_m=1.5, y_m=-2.0, yaw_rad=0.5, cov_xy=0.04, cov_yaw=0.01, captured_at=7.0)
+    await link.close()
+
+
+async def test_goal_state_tracks_the_childs_events():
+    link, proc = await make()
+    assert link.goal_state is None
+    await link.send_goal(1.0, 2.0, None)
+    for word in ("accepted", "succeeded"):
+        proc.say({"goal_state": word})
+        await settle()
+        assert link.goal_state == word
+    # A new goal has no answer yet: the previous goal's word must not stand for it.
+    await link.send_goal(3.0, 4.0, 0.0)
+    assert link.goal_state is None
+    proc.say({"goal_state": "rejected"})
+    await settle()
+    assert link.goal_state == "rejected"
+    await link.close()
+
+
+async def test_malformed_stdout_lines_are_logged_and_never_raise(caplog):
+    link, proc = await make()
+    proc.say({"cmd_vel": {"vx": 0.2, "vy": 0.0, "wz": 0.0, "t": 1.0}})
+    await settle()
+    good = link.last_cmd_vel
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.nav_link"):
+        proc.raw(b'{"cmd_vel": {"vx": 0.\n')
+        proc.raw(b"\xff\xfe\n")
+        proc.raw(b"[1, 2]\n")
+        proc.raw(b'{"cmd_vel": {"vx": NaN, "vy": 0, "wz": 0, "t": 1}}\n')
+        proc.say({"cmd_vel": {"vx": "fast", "vy": 0, "wz": 0}})
+        proc.say({"cmd_vel": {"vx": True, "vy": 0, "wz": 0}})
+        proc.say({"pose": {"x": 1.0}})
+        proc.say({"goal_state": "exploded"})
+        proc.say({"surprise": 1})
+        await settle()
+    assert link.available
+    assert link.last_cmd_vel is good  # nothing malformed replaced it
+    assert link.last_pose is None and link.goal_state is None
+    assert any("malformed" in r.getMessage() for r in caplog.records)
+    # Still reading afterwards.
+    proc.say({"cmd_vel": {"vx": 0.1, "vy": 0.0, "wz": 0.0, "t": 2.0}})
+    await settle()
+    assert link.last_cmd_vel.vx == 0.1
+    await link.close()
+
+
+async def test_child_errors_are_logged(caplog):
+    link, proc = await make()
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.nav_link"):
+        proc.say({"error": "navigate_to_pose action server is not available"})
+        await settle()
+    assert any("action server" in r.getMessage() for r in caplog.records)
+    assert link.available
+    await link.close()
+
+
+# --- what the bridge sends --------------------------------------------------------
+
+
+async def test_commands_are_one_line_each_and_the_child_accepts_them():
+    link, proc = await make()
+    await link.send_goal(1.0, 2.0, None)
+    await link.send_goal(1.0, 2.0, math.pi / 2)
+    await link.set_initial_pose(0.5, -0.5, 0.1)
+    assert await link.cancel_goal() is True
+    assert proc.sent() == [
+        {"goal": {"x": 1.0, "y": 2.0, "yaw": None}},
+        {"goal": {"x": 1.0, "y": 2.0, "yaw": math.pi / 2}},
+        {"initial_pose": {"x": 0.5, "y": -0.5, "yaw": 0.1}},
+        {"cancel": True},
+    ]
+    for raw in proc.stdin.written:
+        assert raw.endswith(b"\n") and raw.count(b"\n") == 1
+        assert isinstance(parse_command_line(raw.decode()), dict), raw
+    await link.close()
+
+
+async def test_send_goal_raises_when_the_child_is_unavailable():
+    link, proc = await make()
+    proc.die(1)
+    await settle()
+    with pytest.raises(NavLinkError, match="exited"):
+        await link.send_goal(1.0, 2.0, None)
+    with pytest.raises(NavLinkError, match="exited"):
+        await link.set_initial_pose(1.0, 2.0, 0.0)
+    assert proc.sent() == []
+    await link.close()
+
+
+async def test_cancel_goal_never_raises_when_the_child_is_unavailable():
+    link, proc = await make()
+    proc.die(1)
+    await settle()
+    assert await link.cancel_goal() is False
+    assert proc.sent() == []
+    await link.close()
+
+
+async def test_a_failing_write_fails_the_link():
+    link, proc = await make(FakeProcess(stdin_fail=BrokenPipeError("pipe")))
+    with pytest.raises(NavLinkError, match="write failed"):
+        await link.send_goal(1.0, 2.0, None)
+    assert not link.available
+    assert "write failed" in link.unavailable_reason()
+    await link.close()
+
+
+async def test_a_stalled_write_fails_the_link_and_kills_the_child(monkeypatch):
+    monkeypatch.setattr(nav_link, "WRITE_TIMEOUT_S", 0.02)
+    link, proc = await make()
+    proc.stdin.stall = True
+    assert await link.cancel_goal() is False
+    assert not link.available
+    assert "not reading" in link.unavailable_reason()
+    assert ("kill",) in proc.log
+    await link.close()
+
+
+# --- close ---------------------------------------------------------------------------
+
+
+async def test_close_cancels_the_goal_before_ending_the_child():
+    link, proc = await make()
+    await link.close()
+    assert proc.log == [("write", {"cancel": True}), ("close_stdin",)]
+    assert proc.returncode == 0  # it exited on EOF; no signal was needed
+    assert not link.available
+
+
+async def test_close_terminates_a_child_that_lingers_after_the_cancel(monkeypatch):
+    monkeypatch.setattr(nav_link, "CLOSE_WAIT_S", 0.02)
+    link, proc = await make(FakeProcess(exits_on_eof=False))
+    await link.close()
+    assert proc.log == [("write", {"cancel": True}), ("close_stdin",), ("terminate",)]
+
+
+async def test_close_kills_a_child_that_ignores_terminate(monkeypatch):
+    monkeypatch.setattr(nav_link, "CLOSE_WAIT_S", 0.02)
+    monkeypatch.setattr(nav_link, "TERMINATE_WAIT_S", 0.02)
+    link, proc = await make(FakeProcess(exits_on_eof=False, ignores_terminate=True))
+    await link.close()
+    assert proc.log == [
+        ("write", {"cancel": True}), ("close_stdin",), ("terminate",), ("kill",)]
+
+
+async def test_close_is_safe_twice_and_on_a_dead_child():
+    link, proc = await make()
+    proc.die(1)
+    await settle()
+    await link.close()
+    await link.close()
+    assert proc.log == []
+    assert not link.available
+
+
+# --- spawn -------------------------------------------------------------------------
+
+
+async def test_spawn_passes_the_domain_and_the_speed_ceiling(monkeypatch):
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(nav_link.asyncio, "create_subprocess_exec", fake_exec)
+    spawn = nav_link.spawn_nav_relay("/usr/bin/python3", 7, 0.5)
+    await spawn()
+
+    (args, kwargs), = calls
+    assert args[0] == "/usr/bin/python3"
+    assert args[1].endswith("nav_relay_process.py")
+    assert list(args[2:]) == ["--domain", "7", "--max-speed", "0.5"]
+    assert kwargs["stdin"] is asyncio.subprocess.PIPE
+    assert kwargs["stdout"] is asyncio.subprocess.PIPE
