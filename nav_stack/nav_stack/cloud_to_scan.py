@@ -266,7 +266,7 @@ def main(argv=None) -> None:
 
     import time
 
-    rx = {"last": time.monotonic(), "resubscribes": 0}
+    rx = {"last": time.monotonic()}
 
     def on_cloud(msg: PointCloud2) -> None:
         rx["last"] = time.monotonic()
@@ -290,26 +290,22 @@ def main(argv=None) -> None:
         out.ranges = [float(r) for r in scan.ranges]
         pub.publish(out)
 
-    sub = {"handle": node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)}
+    node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
 
-    # Input watchdog. Three times on 2026-11-10 this node's subscription went
-    # stale: the node alive at 1-3% CPU, receiving nothing, while the driver
-    # kept publishing and a fresh subscriber got every cloud. AMCL then never
-    # updated and the robot read lost (which fails safe -- nav refuses). The
-    # cause is not known; recreating the subscription is what a restart did.
-    timeout_s = 2.0
+    # Input watchdog. Several times on 2026-11-10 this node went deaf: alive at
+    # 1-3% CPU, receiving nothing, while the driver kept publishing and a NEW
+    # PROCESS got every cloud. Recreating the subscription inside this process
+    # did not help (31 attempts, nothing) -- the whole participant goes deaf --
+    # so the node exits and nav.launch.py respawns it. AMCL meanwhile reads
+    # nothing and the robot goes lost, which fails safe. Cause not yet known.
+    timeout_s = 3.0
 
     def watchdog() -> None:
-        now = time.monotonic()
-        if not input_is_silent(rx["last"], now, timeout_s):
-            return
-        node.destroy_subscription(sub["handle"])
-        sub["handle"] = node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
-        rx["last"] = now  # give the new subscription the whole timeout
-        rx["resubscribes"] += 1
-        node.get_logger().warn(
-            f"no {cfg['input_topic']} for {timeout_s:.0f} s -- resubscribed "
-            f"({rx['resubscribes']} so far)")
+        if input_is_silent(rx["last"], time.monotonic(), timeout_s):
+            node.get_logger().error(
+                f"no {cfg['input_topic']} for {timeout_s:.0f} s -- exiting so the "
+                f"launch file respawns this node")
+            raise SystemExit(1)
 
     node.create_timer(1.0, watchdog)
     node.get_logger().info(

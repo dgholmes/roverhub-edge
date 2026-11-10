@@ -113,3 +113,12 @@ def test_monitor_sources_and_frames_match_the_robots_scans(params):
     # points are inside); later releases spell it `min_points` (AT LEAST this
     # many). Both are set, and must describe the same threshold.
     assert cm["stop_zone"]["max_points"] + 1 == cm["stop_zone"]["min_points"]
+
+
+def test_the_scan_converter_is_respawned():
+    """cloud_to_scan exits when its input goes silent (its participant went
+    deaf on 2026-11-10 and only a new process recovered); the launch must
+    bring it back or AMCL stays blind."""
+    (node,) = _by_executable("cloud_to_scan")
+    assert node.get("respawn") is True
+    assert 0 < node.get("respawn_delay", 0) <= 2.0

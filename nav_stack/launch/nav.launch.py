@@ -42,8 +42,11 @@ def generate_launch_description() -> LaunchDescription:
                                           "anything plan a path"),
 
         # ---- the scan AMCL localises from -------------------------------
+        # Respawned: the node exits when its input goes silent, because on
+        # 2026-11-10 its whole DDS participant went deaf and only a new process
+        # received the lidar again (cloud_to_scan.py's watchdog).
         Node(package="nav_stack", executable="cloud_to_scan", name="cloud_to_scan",
-             parameters=[params], output="screen"),
+             parameters=[params], output="screen", respawn=True, respawn_delay=1.0),
 
         # ---- TF ----------------------------------------------------------
         # base_link -> livox_level: the scan's frame. cloud_to_scan levels the
