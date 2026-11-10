@@ -8,8 +8,16 @@ import json
 import threading
 import time
 
-from joy_mapping import REST_FRAME, joy_frame
-from joy_publisher_process import LatestFrame, feed_loop, parse_frame_line, publish_loop, watch_loop
+from joy_mapping import JOY_HZ, REST_FRAME, is_safe_frame, joy_frame
+from joy_publisher_process import (
+    REST_ON_EOF_FRAMES,
+    LatestFrame,
+    feed_loop,
+    parse_frame_line,
+    publish_loop,
+    publish_until_eof,
+    watch_loop,
+)
 
 WAIT_S = 5.0  # generous upper bound on thread hand-offs; never reached when passing
 
@@ -134,6 +142,60 @@ def test_feed_loop_parses_rejects_and_closes_on_eof():
     published = []
     publish_loop(slot, published.append)  # returns at once: EOF closed the slot
     assert published == []
+
+
+# --- a killed parent: EOF must leave the robot resting, not holding a stick ---
+
+
+def _eof_run(driving_frames):
+    """Feed driving frames then EOF through the real loops; return (published, sleeps)."""
+    slot = LatestFrame()
+    published, sleeps = [], []
+    feed_loop(iter([_line(f) for f in driving_frames]), slot, lambda _m: None)  # EOF closes the slot
+    publish_until_eof(slot, published.append, sleep=sleeps.append)
+    return published, sleeps
+
+
+def test_eof_publishes_rest_frames_before_exiting():
+    # A live writer thread: one driving frame goes out, then stdin closes.
+    slot = LatestFrame()
+    published, sleeps = [], []
+    driving = joy_frame(0.4, 0.0, 0.0)
+    first_out = threading.Event()
+
+    def publish(frame):
+        published.append(frame)
+        first_out.set()
+
+    worker = threading.Thread(target=publish_until_eof, args=(slot, publish, sleeps.append))
+    worker.start()
+    slot.put(driving)
+    assert first_out.wait(WAIT_S)
+    slot.close()
+    worker.join(WAIT_S)
+
+    assert not worker.is_alive()
+    rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+    assert published[0] == driving
+    assert published[1:] == [rest] * REST_ON_EOF_FRAMES
+    assert REST_ON_EOF_FRAMES > 0
+    # paced at the remote's rate, between frames only
+    assert sleeps == [1.0 / JOY_HZ] * (REST_ON_EOF_FRAMES - 1)
+
+
+def test_eof_rest_frames_are_safe_frames():
+    published, _ = _eof_run([joy_frame(0.4, 0.0, 0.0)])
+    assert published, "EOF must publish something"
+    assert all(is_safe_frame(*frame) for frame in published)
+    assert tuple(map(list, published[-1])) == tuple(map(list, REST_FRAME))
+
+
+def test_eof_rest_does_not_republish_a_stale_driving_frame():
+    # feed_loop fills the slot with a driving frame and closes it before the
+    # writer runs: the pending stick must be dropped, only rest goes out.
+    published, _ = _eof_run([joy_frame(0.4, 0.0, 0.0), joy_frame(0.0, 0.5, 0.0)])
+    rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+    assert published == [rest] * REST_ON_EOF_FRAMES
 
 
 # --- final review minors 1 and 5 ---------------------------------------------

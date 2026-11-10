@@ -11,7 +11,11 @@ stdin  one JSON object per line, {"axes": [8 floats], "buttons": [11 ints]}.
        during a slow write are skipped, never queued -- a FIFO behind a Reliable
        write (up to 100 ms each) would deliver seconds of stale sticks before
        the bridge's rest frames. The bridge owns the timing. End of input ends
-       the process, and nothing pending is published after it.
+       the process. Nothing *pending* is published after it -- a queued stale
+       stick must never go out -- but REST_ON_EOF_FRAMES rest frames do, at
+       JOY_HZ. A SIGTERMed bridge has already rested the robot; a SIGKILLed
+       one has not, and if the robot latches its last stick (as it does
+       /planner/vel_cmd) this child is the only thing left alive to stop it.
 stdout JSON lines: {"ready": true} once the writer and reader exist,
        {"readers": n} whenever the matched-reader count changes,
        {"foreign": true} (at most every 0.25 s) while samples from another
@@ -35,12 +39,13 @@ import sys
 import threading
 import time
 
-from joy_mapping import JOY_AXES, JOY_BUTTONS, is_safe_frame
+from joy_mapping import JOY_AXES, JOY_BUTTONS, JOY_HZ, REST_FRAME, is_safe_frame
 
 TOPIC = "rt/joy"
 FRAME_ID = "joy"
 FOREIGN_REPORT_S = 0.25
 PROBE_WAIT_S = 3.0
+REST_ON_EOF_FRAMES = 11  # 0.5 s at JOY_HZ
 
 
 def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
@@ -121,6 +126,21 @@ def publish_loop(slot: LatestFrame, publish) -> None:
         if frame is None:
             return
         publish(frame)
+
+
+def rest_on_eof(publish, sleep=time.sleep) -> None:
+    """Publish REST_ON_EOF_FRAMES rest frames at JOY_HZ (no sleep after the last)."""
+    rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+    for i in range(REST_ON_EOF_FRAMES):
+        if i:
+            sleep(1.0 / JOY_HZ)
+        publish(rest)
+
+
+def publish_until_eof(slot: LatestFrame, publish, sleep=time.sleep) -> None:
+    """`publish_loop`, then the rest frames a dead parent can no longer send."""
+    publish_loop(slot, publish)
+    rest_on_eof(publish, sleep)
 
 
 EMIT_LOCK = threading.Lock()
@@ -267,7 +287,7 @@ def main() -> int:
     # this thread only ever publishes the newest frame.
     slot = LatestFrame()
     threading.Thread(target=feed_loop, args=(sys.stdin, slot, _emit), daemon=True).start()
-    publish_loop(slot, publish)
+    publish_until_eof(slot, publish)
     return 0
 
 
