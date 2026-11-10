@@ -1,0 +1,297 @@
+"""The Nav2 relay child: only its pure parts run here.
+
+rclpy exists only on the edge devices, so what is pinned is the line protocol
+(a malformed line must never kill the child mid-goal), the velocity clamp, the
+quaternion and covariance arithmetic, and that importing the module pulls in
+neither ROS 2 nor either Dobot SDK. The ROS half needs Nav2 and the robot.
+"""
+import ast
+import io
+import json
+import math
+import pathlib
+import subprocess
+import sys
+import threading
+
+import pytest
+
+import nav_relay_process
+from nav_relay_process import (
+    GoalTracker,
+    clamp_cmd_vel,
+    goal_state_for_status,
+    goal_yaw,
+    parse_command_line,
+    pose_report,
+    quaternion_to_yaw,
+    yaw_to_quaternion,
+)
+
+# ---- parse_command_line --------------------------------------------------
+
+
+def test_parse_command_line_rejects_unknown_keys():
+    assert isinstance(parse_command_line('{"fly": true}'), str)
+
+
+def test_parse_command_line_rejects_malformed_json():
+    assert isinstance(parse_command_line("{nope"), str)
+
+
+def test_parse_command_line_rejects_a_non_object():
+    assert isinstance(parse_command_line("[1, 2]"), str)
+    assert isinstance(parse_command_line("3"), str)
+
+
+def test_parse_command_line_rejects_more_than_one_command_per_line():
+    assert isinstance(parse_command_line('{"cancel": true, "goal": {"x": 1, "y": 2}}'), str)
+
+
+def test_parse_goal_requires_finite_coordinates():
+    assert isinstance(parse_command_line('{"goal": {"x": "NaN", "y": 1}}'), str)
+    assert isinstance(parse_command_line('{"goal": {"x": NaN, "y": 1}}'), str)
+    assert isinstance(parse_command_line('{"goal": {"x": Infinity, "y": 1}}'), str)
+    assert isinstance(parse_command_line('{"goal": {"x": true, "y": 1}}'), str)
+    assert isinstance(parse_command_line('{"goal": {"x": 1}}'), str)
+
+
+def test_parse_goal_accepts_a_null_yaw():
+    assert parse_command_line('{"goal": {"x": 1.0, "y": 2.0, "yaw": null}}')["goal"]["yaw"] is None
+
+
+def test_parse_goal_treats_a_missing_yaw_as_null():
+    assert parse_command_line('{"goal": {"x": 1.0, "y": 2.0}}')["goal"]["yaw"] is None
+
+
+def test_parse_goal_rejects_a_non_finite_yaw():
+    assert isinstance(parse_command_line('{"goal": {"x": 1, "y": 2, "yaw": "up"}}'), str)
+    assert isinstance(parse_command_line('{"goal": {"x": 1, "y": 2, "yaw": NaN}}'), str)
+
+
+def test_parse_goal_returns_floats():
+    goal = parse_command_line('{"goal": {"x": 1, "y": 2, "yaw": 3}}')["goal"]
+    assert goal == {"x": 1.0, "y": 2.0, "yaw": 3.0}
+    assert all(isinstance(v, float) for v in goal.values())
+
+
+def test_parse_cancel_must_be_true():
+    assert parse_command_line('{"cancel": true}') == {"cancel": True}
+    assert isinstance(parse_command_line('{"cancel": false}'), str)
+    assert isinstance(parse_command_line('{"cancel": 1}'), str)
+
+
+def test_parse_initial_pose_requires_a_yaw():
+    assert parse_command_line('{"initial_pose": {"x": 1, "y": 2, "yaw": 0.5}}') == {
+        "initial_pose": {"x": 1.0, "y": 2.0, "yaw": 0.5}
+    }
+    assert isinstance(parse_command_line('{"initial_pose": {"x": 1, "y": 2, "yaw": null}}'), str)
+    assert isinstance(parse_command_line('{"initial_pose": {"x": 1, "y": 2}}'), str)
+
+
+# ---- clamp_cmd_vel -------------------------------------------------------
+
+
+def test_clamp_scales_the_vector_rather_than_each_axis():
+    # (3.0, 4.0, 0.0) at max 1.0 -> magnitude 1.0, direction preserved.
+    # Clamping axes independently turns a diagonal into a different heading.
+    vx, vy, _ = clamp_cmd_vel(3.0, 4.0, 0.0, 1.0)
+    assert round((vx**2 + vy**2) ** 0.5, 6) == 1.0
+    assert round(vy / vx, 6) == round(4.0 / 3.0, 6)
+
+
+def test_clamp_leaves_yaw_alone():
+    # yaw is rad/s and is not part of the linear magnitude
+    assert clamp_cmd_vel(3.0, 4.0, 2.5, 1.0)[2] == 2.5
+    assert clamp_cmd_vel(0.0, 0.0, -2.5, 0.1)[2] == -2.5
+
+
+def test_clamp_passes_through_a_vector_within_the_limit():
+    assert clamp_cmd_vel(0.3, -0.4, 0.2, 0.5) == (0.3, -0.4, 0.2)
+
+
+def test_clamp_a_non_finite_axis_becomes_zero():
+    assert clamp_cmd_vel(float("nan"), 0.2, float("inf"), 0.5) == (0.0, 0.2, 0.0)
+
+
+def test_clamp_with_no_speed_allowance_stops_the_linear_axes():
+    assert clamp_cmd_vel(0.3, 0.4, 0.1, 0.0) == (0.0, 0.0, 0.1)
+
+
+# ---- quaternion and pose arithmetic --------------------------------------
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.5, math.pi / 2, -2.0, math.pi - 0.01])
+def test_yaw_round_trips_through_a_quaternion(yaw):
+    _, _, z, w = yaw_to_quaternion(yaw)
+    assert quaternion_to_yaw(0.0, 0.0, z, w) == pytest.approx(yaw)
+
+
+def test_yaw_quaternion_is_unit_length_about_z():
+    x, y, z, w = yaw_to_quaternion(1.234)
+    assert (x, y) == (0.0, 0.0)
+    assert z * z + w * w == pytest.approx(1.0)
+
+
+def test_pose_report_takes_the_larger_xy_variance_and_the_yaw_variance():
+    cov = [0.0] * 36
+    cov[0], cov[7], cov[35] = 0.04, 0.09, 0.2
+    report = pose_report(1.0, 2.0, 0.0, 0.0, 0.0, 1.0, cov, t=7.5)
+    assert report == {
+        "x": 1.0,
+        "y": 2.0,
+        "yaw": pytest.approx(0.0),
+        "cov_xy": 0.09,
+        "cov_yaw": 0.2,
+        "t": 7.5,
+    }
+
+
+def test_pose_report_cov_xy_uses_the_x_variance_when_it_is_larger():
+    cov = [0.0] * 36
+    cov[0], cov[7] = 0.5, 0.1
+    assert pose_report(0, 0, 0, 0, 0, 1, cov, t=0.0)["cov_xy"] == 0.5
+
+
+# ---- goal_yaw ------------------------------------------------------------
+
+
+def test_goal_yaw_keeps_an_explicit_yaw():
+    assert goal_yaw(1.2, 5.0, 5.0, (0.0, 0.0)) == 1.2
+
+
+def test_a_null_goal_yaw_faces_the_direction_of_travel():
+    assert goal_yaw(None, 0.0, 3.0, (0.0, 0.0)) == pytest.approx(math.pi / 2)
+    assert goal_yaw(None, -2.0, 1.0, (-1.0, 1.0)) == pytest.approx(math.pi)
+    assert goal_yaw(None, 4.0, 3.0, (1.0, 1.0)) == pytest.approx(math.atan2(2.0, 3.0))
+
+
+def test_a_null_goal_yaw_with_no_pose_yet_falls_back_to_zero():
+    assert goal_yaw(None, 3.0, 4.0, None) == 0.0
+
+
+def test_a_null_goal_yaw_on_the_robot_itself_falls_back_to_zero():
+    # atan2(0, 0) is 0 anyway, but the intent is pinned: no direction, no turn.
+    assert goal_yaw(None, 1.0, 1.0, (1.0, 1.0)) == 0.0
+
+
+# ---- goal status mapping and the tracker ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "status,state",
+    [(4, "succeeded"), (5, "canceled"), (6, "aborted")],
+)
+def test_terminal_goal_statuses_map_to_wire_states(status, state):
+    assert goal_state_for_status(status) == state
+
+
+@pytest.mark.parametrize("status", [0, 1, 2, 3, 7, 99])
+def test_a_non_terminal_or_unknown_status_is_aborted_not_silent(status):
+    # Whatever a result callback reports, the parent must hear a terminal word.
+    assert goal_state_for_status(status) == "aborted"
+
+
+def test_a_superseded_goal_is_no_longer_current():
+    tracker = GoalTracker()
+    first = tracker.begin()
+    assert tracker.is_current(first)
+    second = tracker.begin()
+    assert not tracker.is_current(first)
+    assert tracker.is_current(second)
+
+
+def test_finishing_a_goal_leaves_nothing_current():
+    tracker = GoalTracker()
+    token = tracker.begin()
+    tracker.end(token)
+    assert not tracker.is_current(token)
+    assert tracker.active() is None
+
+
+def test_ending_a_stale_token_does_not_end_the_current_goal():
+    tracker = GoalTracker()
+    old = tracker.begin()
+    new = tracker.begin()
+    tracker.end(old)
+    assert tracker.is_current(new)
+    assert tracker.active() == new
+
+
+def test_cancel_before_the_goal_is_accepted_is_remembered():
+    tracker = GoalTracker()
+    token = tracker.begin()
+    tracker.request_cancel()
+    assert tracker.cancel_requested(token)
+    # a goal begun afterwards starts clean
+    assert not tracker.cancel_requested(tracker.begin())
+
+
+# ---- emit ----------------------------------------------------------------
+
+
+def test_emit_writes_whole_lines_under_contention(monkeypatch):
+    out = io.StringIO()
+    monkeypatch.setattr(nav_relay_process.sys, "stdout", out)
+
+    def spam(n):
+        for i in range(200):
+            nav_relay_process._emit({"cmd_vel": {"vx": float(n), "vy": 0.0, "wz": 0.0, "t": float(i)}})
+
+    threads = [threading.Thread(target=spam, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 800
+    assert all("cmd_vel" in json.loads(line) for line in lines)
+
+
+# ---- structural guarantees ----------------------------------------------
+
+
+def test_importing_the_module_does_not_import_ros_or_the_sdk():
+    # A fresh interpreter: other tests in the suite install fake SDK modules.
+    code = (
+        "import sys, nav_relay_process; "
+        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'dobot_quad', "
+        "'dds_middleware_python') if m in sys.modules]; "
+        "sys.exit(1 if bad else 0)"
+    )
+    here = pathlib.Path(nav_relay_process.__file__).parent
+    result = subprocess.run([sys.executable, "-c", code], cwd=here, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_child_has_no_robot_bound_publisher():
+    """The one publisher this file may create is /initialpose.
+
+    Stopping the robot is the parent's job through DriveChannel; a velocity or
+    /joy publisher here would be the second control path the plan exists to avoid.
+    """
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    publishers = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "create_publisher"
+    ]
+    assert len(publishers) == 1
+    assert publishers[0].args[1].value == "/initialpose"
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not imported & {"dobot_quad", "dds_middleware_python", "cyclonedds"}
+    # No robot-bound topic is even named as a string the code could publish to.
+    code_strings = {
+        n.value
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith(("/", "rt/"))
+    }
+    assert not code_strings & {"/joy", "rt/joy", "/planner/vel_cmd", "rt/planner/vel_cmd"}
