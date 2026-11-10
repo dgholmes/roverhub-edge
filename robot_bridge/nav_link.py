@@ -11,6 +11,12 @@ closed, it exited, a write to it failed -- reads as unavailable, with a reason.
 A child that dies mid-goal stops sending cmd_vel, and NavSupervisor's stale
 rule stops the drive; nothing here has to.
 
+Goals are numbered. `send_goal` returns the number and the child echoes it on
+every goal_state line, so a word about an earlier goal -- already in the pipe
+when the next goal was sent -- is dropped rather than read as the new goal's
+outcome (Task 8; the gap the Task 5 review found). `on_goal_state(seq, word)`
+hears only the latest goal's words.
+
 `captured_at` on a sample is this process's clock when the line was read, not
 the child's `t`. The two are both time.monotonic() and agree on Linux, but the
 stale rule asks how long since the bridge last heard Nav2, and receipt time
@@ -108,10 +114,15 @@ class NavLink:
         self._skipped_lines = 0
         self.last_cmd_vel: Optional[CmdVel] = None
         self.last_pose: Optional[PoseSample] = None
+        # The number of the latest goal sent (0: none yet). The child echoes
+        # it, and a goal_state line naming any other number is dropped.
+        self.goal_seq = 0
         # The child's word on the latest goal; None from send_goal until it
-        # answers. One known gap: a terminal word for the previous goal that is
-        # already in the pipe when a new goal is sent lands after the reset.
+        # answers about that goal.
         self.goal_state: Optional[str] = None
+        # Called on the loop thread with (goal_seq, word) for each word about
+        # the latest goal. A failure in it never affects the link.
+        self.on_goal_state: Optional[Callable[[int, str], None]] = None
 
     @property
     def available(self) -> bool:
@@ -154,11 +165,20 @@ class NavLink:
             return
         self._fail(f"nav relay not ready within {self._ready_timeout_s:g}s")
 
-    async def send_goal(self, x: float, y: float, yaw: Optional[float]) -> None:
+    async def send_goal(self, x: float, y: float, yaw: Optional[float]) -> int:
         """NavigateToPose to (x, y) in the map frame; a None yaw faces the
-        direction of travel. Raises NavLinkError if it cannot be handed over."""
+        direction of travel. Returns the goal's number. Raises NavLinkError if
+        it cannot be handed over.
+
+        Everything before the write is synchronous, so from the moment this is
+        called no word about an earlier goal counts, and no /cmd_vel sample
+        that steered toward it can be forwarded under this one."""
+        self.goal_seq += 1
+        seq = self.goal_seq
         self.goal_state = None
-        await self._send({"goal": {"x": x, "y": y, "yaw": yaw}})
+        self.last_cmd_vel = None
+        await self._send({"goal": {"x": x, "y": y, "yaw": yaw, "id": seq}})
+        return seq
 
     async def set_initial_pose(self, x: float, y: float, yaw: float) -> None:
         """Seed AMCL. Raises NavLinkError if it cannot be handed over."""
@@ -255,8 +275,9 @@ class NavLink:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._failure = f"nav relay stdout failed: {exc!r}"
-            logger.warning(self._failure)
+            # _fail, not just the reason: a child we can no longer hear must
+            # not keep a goal running behind our back.
+            self._fail(f"nav relay stdout failed: {exc!r}")
 
     def _skip(self, raw) -> None:
         self._skipped_lines += 1
@@ -288,11 +309,23 @@ class NavLink:
                 return
             self.last_pose = PoseSample(*values, captured_at=self._clock())
         elif "goal_state" in msg:
-            if msg["goal_state"] not in GOAL_STATES:
+            word = msg["goal_state"]
+            if word not in GOAL_STATES:
                 self._skip(raw)
                 return
-            self.goal_state = msg["goal_state"]
-            logger.info("nav goal %s", self.goal_state)
+            seq = msg.get("goal")
+            if type(seq) is not int or seq != self.goal_seq:
+                logger.info("nav goal %s for goal %r ignored: the latest goal is %d",
+                            word, seq, self.goal_seq)
+                return
+            self.goal_state = word
+            logger.info("nav goal %d %s", seq, word)
+            listener = self.on_goal_state
+            if listener is not None:
+                try:
+                    listener(seq, word)
+                except Exception:
+                    logger.exception("nav goal_state listener failed")
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:

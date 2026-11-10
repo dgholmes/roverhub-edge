@@ -1,6 +1,6 @@
 import pytest
 
-from safety_manager import MISSION_FORBIDDEN_STEP_TYPES, SafetyManager
+from safety_manager import MISSION_FORBIDDEN_STEP_TYPES, NAV_OWNER_PREFIX, SafetyManager
 
 
 def test_estop_command_is_always_approved(make_config):
@@ -502,7 +502,8 @@ def test_stop_mission_approved_in_passive(make_config):
 
 
 @pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
-                               "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION"])
+                               "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION",
+                               "NAV_GOTO", "NAV_CANCEL"])
 def test_control_plane_commands_from_a_mission_are_refused(make_config, t):
     s = _mission_safety(make_config, "mission:r1")
     r = s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
@@ -799,3 +800,105 @@ def test_resending_a_non_gesture_state_gets_no_exemption(make_config):
     r = s.check("SET_STATE", True, 3.0, "quad", state="balance_stand",
                 initiated_by="operator-dev", sdk_state="balance_stand")
     assert r.rejection_code == "REJECTED_BATTERY_CRITICAL"
+
+
+# --- Nav goals (tap-to-walk, Task 8) -------------------------------------------
+# A nav goal holds control as "nav:<goal_id>" while it walks. Unlike a mission
+# it is ended by anyone who wants it stopped: NAV_CANCEL needs no ownership, an
+# operator's TAKE_CONTROL wins (Review Focus #4), and E-Stop is never gated.
+
+
+def test_nav_goals_and_position_resets_are_mission_forbidden():
+    assert {"NAV_GOTO", "NAV_CANCEL", "RESET_POSITION"} <= MISSION_FORBIDDEN_STEP_TYPES
+
+
+def _nav_safety(make_config, **over):
+    s = _battery_safety(make_config, **over)
+    s.acquire_control(f"{NAV_OWNER_PREFIX}goal-1")
+    return s
+
+
+def test_nav_holds_control_only_for_a_nav_owner(make_config):
+    s = _battery_safety(make_config)
+    assert s.nav_holds_control is False
+    s.acquire_control("operator-dev")
+    assert s.nav_holds_control is False
+    s.acquire_control(f"{NAV_OWNER_PREFIX}goal-1")
+    assert s.nav_holds_control is True and s.mission_holds_control is False
+
+
+def test_an_operator_takes_control_from_a_nav_goal(make_config):
+    s = _nav_safety(make_config)
+    assert s.check("TAKE_CONTROL", True, 80.0, "quad", initiated_by="operator-dev",
+                   sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("who", ["mission:r1", "nav:goal-2", None])
+def test_only_an_operator_takes_control_from_a_nav_goal(make_config, who):
+    s = _nav_safety(make_config)
+    r = s.check("TAKE_CONTROL", True, 80.0, "quad", initiated_by=who, sdk_state="walk")
+    assert not r.approved
+
+
+def test_estop_is_approved_while_nav_holds_control(make_config):
+    s = _nav_safety(make_config)
+    assert s.check("ESTOP", False, None, "quad", initiated_by="anyone").approved
+
+
+@pytest.mark.parametrize("owner", [None, "operator-dev", "mission:r1", "nav:goal-1"])
+def test_nav_cancel_needs_no_ownership_battery_or_release_of_the_latch(make_config, owner):
+    """Stopping must never be harder than moving."""
+    s = _battery_safety(make_config)
+    if owner:
+        s.acquire_control(owner)
+    s.trigger_estop()
+    r = s.check("NAV_CANCEL", False, None, "quad", initiated_by="someone-else", sdk_state="passive")
+    assert r.approved
+
+
+@pytest.mark.parametrize("t", ["NAV_GOTO", "RESET_POSITION", "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT"])
+def test_what_anyone_may_send_while_a_nav_goal_holds_control(make_config, t):
+    """A new goal replaces the one walking; RESET_POSITION reaches the bridge,
+    which refuses it with a reason while a goal runs; release ends the goal;
+    the commands that move nothing keep working, as under a mission."""
+    s = _nav_safety(make_config)
+    r = s.check(t, True, 80.0, "quad", initiated_by="operator-dev", sdk_state="walk")
+    assert r.approved, r.rejection_code
+
+
+@pytest.mark.parametrize("t", ["DRIVE", "SET_STATE", "LINE_WALK", "START_MISSION"])
+def test_motion_from_anyone_else_is_refused_while_a_nav_goal_holds_control(make_config, t):
+    s = _nav_safety(make_config)
+    r = s.check(t, True, 80.0, "quad", state="stand_down" if t == "SET_STATE" else None,
+                initiated_by="operator-dev", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_a_nav_goal_is_new_work_for_the_battery(make_config):
+    s = _battery_safety(make_config)
+    assert s.check("NAV_GOTO", True, 10.0, "quad", sdk_state="walk").rejection_code == "REJECTED_LOW_BATTERY"
+    assert s.check("NAV_GOTO", True, None, "quad", sdk_state="walk").rejection_code == "REJECTED_BATTERY_UNKNOWN"
+    assert s.check("NAV_GOTO", True, 80.0, "quad", sdk_state="walk").approved
+
+
+@pytest.mark.parametrize("t", ["NAV_CANCEL", "RESET_POSITION"])
+@pytest.mark.parametrize("battery", [1.0, None])
+def test_cancelling_a_goal_and_placing_the_robot_are_never_battery_gated(make_config, t, battery):
+    s = _battery_safety(make_config)
+    r = s.check(t, True, battery, "quad", sdk_state="walk")
+    assert r.approved, r.rejection_code
+
+
+def test_a_nav_goal_is_refused_while_the_robot_is_in_passive(make_config):
+    s = _battery_safety(make_config)
+    r = s.check("NAV_GOTO", True, 80.0, "quad", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_battery_rejection_is_public(make_config):
+    """nav_supervisor asks the gate for DRIVE's tier rather than re-deriving it."""
+    s = _battery_safety(make_config)
+    assert s.battery_rejection("drive_home", 3.0) == "REJECTED_BATTERY_CRITICAL"
+    assert s.battery_rejection("drive_home", None) == "REJECTED_BATTERY_UNKNOWN"
+    assert s.battery_rejection("new_work", 10.0) == "REJECTED_LOW_BATTERY"
+    assert s.battery_rejection("always", None) is None

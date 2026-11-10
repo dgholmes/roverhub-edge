@@ -152,6 +152,31 @@ class DeadReckoningPositionProvider:
     def set_map_origin(self, transform: MapOdomTransform) -> None:
         self._transform = transform
 
+    def place(self, x_m: float, y_m: float, heading_deg: float) -> bool:
+        """The robot is standing at (x_m, y_m), facing heading_deg, on the map:
+        RESET_POSITION on a bridge without nav (Task 8).
+
+        Sets the map<-odom transform that sends the current odom pose there, so
+        every later frame moves from that point. False, changing nothing, when
+        no frame has arrived: there is no odom pose to anchor, and the
+        transform would place a fictional one.
+        """
+        if self._last_frame is None:
+            return False
+        frame = self._last_frame
+        dyaw_deg = (heading_deg - self._heading_deg(frame)) % 360.0
+        radians = math.radians(dyaw_deg)
+        cos_r, sin_r = math.cos(radians), math.sin(radians)
+        ox, oy = frame.pos_body[0], frame.pos_body[1]
+        self._transform = MapOdomTransform(
+            dx_m=x_m - (ox * cos_r - oy * sin_r),
+            dy_m=y_m - (ox * sin_r + oy * cos_r),
+            dyaw_deg=dyaw_deg,
+            set_by="operator",
+            set_at=self._clock().isoformat(),
+        )
+        return True
+
     def reset_origin(self) -> None:
         """Make the current pose read as map-frame (0, 0, 0°).
 

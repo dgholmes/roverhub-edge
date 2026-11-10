@@ -113,7 +113,7 @@ def test_joy_cyclonedds_home_from_env(monkeypatch):
 def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     import sys
 
-    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS"):
+    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID"):
         monkeypatch.delenv(key, raising=False)
     config = BridgeConfig.from_env()
     assert config.nav_enabled is False
@@ -121,6 +121,8 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     assert config.nav_python == sys.executable
     assert config.nav_cmd_vel_stale_ms == 300
     assert config.nav_max_speed_mps == 0.5
+    # No map named: nav fails closed rather than guess the frame (Task 8).
+    assert config.nav_map_id == ""
 
 
 def test_nav_settings_from_env(monkeypatch):
@@ -128,7 +130,9 @@ def test_nav_settings_from_env(monkeypatch):
     monkeypatch.setenv("NAV_PYTHON", " /usr/bin/python3 ")
     monkeypatch.setenv("NAV_CMD_VEL_STALE_MS", "250")
     monkeypatch.setenv("NAV_MAX_SPEED_MPS", "0.3")
+    monkeypatch.setenv("NAV_MAP_ID", " map-venue ")
     config = BridgeConfig.from_env()
+    assert config.nav_map_id == "map-venue"
     assert config.nav_enabled is True
     assert config.nav_python == "/usr/bin/python3"
     assert config.nav_cmd_vel_stale_ms == 250

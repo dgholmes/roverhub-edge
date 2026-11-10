@@ -1,6 +1,8 @@
 import math
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.telemetry import TelemetryFrame
 
@@ -149,6 +151,36 @@ def test_after_reset_further_motion_is_relative_to_the_new_origin():
 def test_reset_origin_before_any_frame_leaves_identity():
     p = DeadReckoningPositionProvider(clock=_fixed_clock)
     p.reset_origin()
+    p.update(_frame(x=2.0, y=0.0))
+    assert round(p.get_position().x_m, 6) == 2.0
+
+
+# RESET_POSITION on a bridge without nav (Task 8): "the robot is standing at
+# (x, y, heading) on the map" is the map<-odom transform that sends the current
+# odom pose there. Unambiguous once a frame has arrived; refused before.
+
+
+@pytest.mark.parametrize("odom", [(0.0, 0.0, 0.0), (3.0, 4.0, math.pi / 2), (-1.5, 2.0, -2.5)])
+def test_place_puts_the_current_pose_at_the_given_map_point(odom):
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=odom[0], y=odom[1], yaw_rad=odom[2]))
+    assert p.place(7.0, -2.0, 135.0) is True
+    pos = p.get_position()
+    assert (round(pos.x_m, 6), round(pos.y_m, 6), round(pos.heading_deg, 6)) == (7.0, -2.0, 135.0)
+
+
+def test_after_place_motion_is_carried_through_the_new_transform():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    p.update(_frame(x=1.0, y=1.0, yaw_rad=0.0))
+    p.place(10.0, 0.0, 90.0)  # the robot's odom +x now points along map +y
+    p.update(_frame(x=2.0, y=1.0, yaw_rad=0.0))  # one metre forward in odom
+    pos = p.get_position()
+    assert (round(pos.x_m, 6), round(pos.y_m, 6)) == (10.0, 1.0)
+
+
+def test_place_before_any_frame_is_refused_and_changes_nothing():
+    p = DeadReckoningPositionProvider(clock=_fixed_clock)
+    assert p.place(7.0, -2.0, 135.0) is False
     p.update(_frame(x=2.0, y=0.0))
     assert round(p.get_position().x_m, 6) == 2.0
 

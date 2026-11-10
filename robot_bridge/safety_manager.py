@@ -37,7 +37,8 @@ GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 # work in `passive` and stay allowed; RESET_ESTOP and RELEASE_CONTROL handle
 # `passive` themselves in command_sender.
 PASSIVE_LOCKED_COMMAND_TYPES = {
-    "TAKE_CONTROL", "START_MISSION", "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
+    "TAKE_CONTROL", "START_MISSION", "NAV_GOTO",
+    "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
 }
@@ -52,10 +53,31 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
 # Starting and stopping runs, and handing control over, belong to people.
 # command_sender refuses such a program at START_MISSION; check() refuses the
 # step again in case one gets past that.
+#
+# NAV_GOTO, NAV_CANCEL and RESET_POSITION joined 2026-11-10 (tap-to-walk): a
+# nav goal outlives the command that starts it -- its ack completes when Nav2
+# accepts it -- and the executor has no notion of a step that keeps running
+# after it returns, so a program could neither wait for the walk nor stop it.
+# Placing the robot moves where every later goal lands. Until the executor
+# learns about runs that outlive a step, all three belong to people.
 MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
     "START_MISSION", "STOP_MISSION", "DRIVE",
+    "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION",
 })
+
+# A nav goal holds control as f"nav:{goal_id}" while it walks (nav_goals.py).
+# Never sent on the wire: it is the bridge's own label for its own hold.
+NAV_OWNER_PREFIX = "nav:"
+
+# What anyone may send while a nav goal holds control, beyond what moves
+# nothing (MISSION_SHARED_COMMAND_TYPES). NAV_GOTO replaces the goal walking;
+# RESET_POSITION reaches command_sender, which refuses it with a reason while a
+# goal runs (moving the robot's believed position would silently redirect the
+# walk); RELEASE_CONTROL ends the goal. NAV_CANCEL and ESTOP are approved
+# before any of this. An operator's TAKE_CONTROL is handled separately: the
+# person wins (Review Focus #4).
+NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CONTROL"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -93,9 +115,13 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
 # meet the same tiers; a run that crosses the threshold ends itself
 # (mission_executor, `lowBattery`). SAFETY_MIN_BATTERY_PCT=0 turns all of this
 # off, as it always has (a gRPC-only host has no reading to gate on).
+# NAV_CANCEL ends a walk and RESET_POSITION moves nothing (it seeds the
+# localiser), so both are tier 1. NAV_GOTO is new work and falls through to
+# tier 3 like every type not listed here.
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
+    "NAV_CANCEL", "RESET_POSITION",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
@@ -209,7 +235,13 @@ class SafetyManager:
         owner = self._control_owner
         return owner is not None and owner.startswith(MISSION_OWNER_PREFIX)
 
-    def _battery_rejection(self, tier: BatteryTier, battery_percent: Optional[float]) -> Optional[str]:
+    @property
+    def nav_holds_control(self) -> bool:
+        """True while a nav goal, not an operator, owns control."""
+        owner = self._control_owner
+        return owner is not None and owner.startswith(NAV_OWNER_PREFIX)
+
+    def battery_rejection(self, tier: BatteryTier, battery_percent: Optional[float]) -> Optional[str]:
         """The rejection code the battery gate gives a command in `tier`, or None.
 
         A threshold of 0 is the explicit opt-out from battery gating, and the
@@ -303,7 +335,11 @@ class SafetyManager:
         # blaring announcement precisely when things have gone wrong.
         # STOP_MISSION joins them: ending a run must work under any owner and
         # under the E-Stop latch, or a mission could not be called off.
-        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION"):
+        # NAV_CANCEL too, for the same reason (tap-to-walk, 2026-11-10):
+        # stopping a walk must never be harder than starting one -- no owner,
+        # no battery, not even the latch (E-Stop has already cancelled the
+        # goal; a cancel then is a harmless no-op).
+        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL"):
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":
@@ -342,6 +378,22 @@ class SafetyManager:
                 skip_owner_check = (
                     operator_takeover or command_type in MISSION_SHARED_COMMAND_TYPES
                 )
+            elif self.nav_holds_control:
+                # A nav goal is automation acting for whoever tapped the map,
+                # and anyone may end it. An operator taking control wins: the
+                # goal is cancelled and DRIVE takes the channel (Review Focus
+                # #4; command_sender does the cancelling). Never a mission or
+                # another nav label: only a person takes over.
+                operator_takeover = (
+                    command_type == "TAKE_CONTROL"
+                    and initiated_by is not None
+                    and not initiated_by.startswith((MISSION_OWNER_PREFIX, NAV_OWNER_PREFIX))
+                )
+                skip_owner_check = (
+                    operator_takeover
+                    or command_type in NAV_SHARED_COMMAND_TYPES
+                    or command_type in MISSION_SHARED_COMMAND_TYPES
+                )
             else:
                 skip_owner_check = command_type == "RELEASE_CONTROL"
             if not skip_owner_check and initiated_by != self._control_owner:
@@ -360,7 +412,7 @@ class SafetyManager:
         # it stands the robot up (command_sender.warm_up), so it is a
         # drive-home command, refused under the floor.
         if command_type == "TAKE_CONTROL":
-            rejection = self._battery_rejection(battery_tier(command_type, state, caps), battery_percent)
+            rejection = self.battery_rejection(battery_tier(command_type, state, caps), battery_percent)
             if rejection is not None:
                 return SafetyCheckResult(approved=False, rejection_code=rejection)
 
@@ -391,7 +443,7 @@ class SafetyManager:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
-        rejection = self._battery_rejection(
+        rejection = self.battery_rejection(
             battery_tier(command_type, state, caps, sdk_state), battery_percent)
         if rejection is not None:
             return SafetyCheckResult(approved=False, rejection_code=rejection)

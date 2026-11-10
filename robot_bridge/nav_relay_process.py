@@ -11,21 +11,30 @@ sends it to the robot through DriveChannel. Stopping the robot is likewise the
 parent's job; a velocity publisher here would be a second control path.
 
 stdin  one JSON object per line:
-         {"goal": {"x": f, "y": f, "yaw": f | null}}  send a NavigateToPose goal
+         {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
          {"initial_pose": {"x": f, "y": f, "yaw": f}}  publish /initialpose
        Goals and poses are in the `map` frame. A null goal yaw means "face the
        direction of travel": the yaw of the vector from the latest /amcl_pose
-       to the goal, or 0.0 if no pose has arrived yet. End of input cancels any
-       active goal and ends the process.
+       to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
+       number for the goal (a natural number; optional) and is echoed on every
+       goal_state line about it. End of input cancels any active goal and ends
+       the process.
 stdout one JSON object per line:
          {"ready": true}
          {"cmd_vel": {"vx", "vy", "wz", "t"}}   one per /cmd_vel sample, clamped
          {"pose": {"x", "y", "yaw", "cov_xy", "cov_yaw", "t"}}   per /amcl_pose
-         {"goal_state": "accepted"|"succeeded"|"aborted"|"canceled"|"rejected"}
+         {"goal_state": "accepted"|"succeeded"|"aborted"|"canceled"|"rejected",
+          "goal": n}                             `goal` echoes the goal's id
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance.
+
+Why the id (Task 8): GoalTracker silences a superseded goal's callbacks once
+the new goal's line has been read, but a terminal word written just BEFORE that
+is already in the pipe, and the parent would read it as the new goal's
+outcome -- "succeeded" for a walk that has not started. With the id echoed,
+the parent counts a word only for the goal it last sent.
 
 `--domain N` joins ROS domain N (the bridge's ROS_DOMAIN_ID; default 0).
 `--max-speed M` is the linear speed ceiling in m/s applied to every cmd_vel.
@@ -81,6 +90,17 @@ def _pose_fields(obj, need_yaw: bool) -> "dict | str":
     return {"x": float(x), "y": float(y), "yaw": None if yaw is None else float(yaw)}
 
 
+def _goal_id(obj: dict) -> "int | None | str":
+    """The goal's optional `id`: a natural number, or None when absent; a
+    string is the reason it is refused."""
+    if "id" not in obj:
+        return None
+    gid = obj["id"]
+    if type(gid) is not int or gid < 0:  # bool is an int subclass; refused too
+        return "id must be a natural number"
+    return gid
+
+
 def parse_command_line(line: str) -> "dict | str":
     """The command on this line, or the reason it is refused. Never raises.
 
@@ -100,7 +120,14 @@ def parse_command_line(line: str) -> "dict | str":
         return {"cancel": True} if value is True else "cancel must be true"
     if key == "goal":
         pose = _pose_fields(value, need_yaw=False)
-        return pose if isinstance(pose, str) else {"goal": pose}
+        if isinstance(pose, str):
+            return pose
+        gid = _goal_id(value)
+        if isinstance(gid, str):
+            return gid
+        if gid is not None:
+            pose["id"] = gid
+        return {"goal": pose}
     if key == "initial_pose":
         pose = _pose_fields(value, need_yaw=True)
         return pose if isinstance(pose, str) else {"initial_pose": pose}
@@ -180,6 +207,14 @@ def goal_state_for_status(status: int) -> str:
     if status == STATUS_CANCELED:
         return "canceled"
     return "aborted"
+
+
+def goal_state_line(word: str, goal_id: "int | None") -> dict:
+    """The goal_state line for the goal the parent numbered `goal_id`."""
+    line = {"goal_state": word}
+    if goal_id is not None:
+        line["goal"] = goal_id
+    return line
 
 
 class GoalTracker:
@@ -310,28 +345,28 @@ def main() -> int:
         msg.pose.orientation.z, msg.pose.orientation.w = z, w
         return msg
 
-    def on_result(token: int, future) -> None:
+    def on_result(token: int, gid: "int | None", future) -> None:
         try:
             status = future.result().status
         except Exception as exc:  # noqa: BLE001 -- the parent must hear about it
             if tracker.is_current(token):
                 _emit({"error": f"goal result failed: {exc!r}"})
-                _emit({"goal_state": "aborted"})
+                _emit(goal_state_line("aborted", gid))
                 tracker.end(token)
             return
         if tracker.is_current(token):
-            _emit({"goal_state": goal_state_for_status(status)})
+            _emit(goal_state_line(goal_state_for_status(status), gid))
             tracker.end(token)
             with state_lock:
                 state["handle"] = None
 
-    def on_goal_response(token: int, future) -> None:
+    def on_goal_response(token: int, gid: "int | None", future) -> None:
         try:
             handle = future.result()
         except Exception as exc:  # noqa: BLE001
             if tracker.is_current(token):
                 _emit({"error": f"goal request failed: {exc!r}"})
-                _emit({"goal_state": "rejected"})
+                _emit(goal_state_line("rejected", gid))
                 tracker.end(token)
             return
         if not tracker.is_current(token):
@@ -340,20 +375,21 @@ def main() -> int:
                 handle.cancel_goal_async()
             return
         if not handle.accepted:
-            _emit({"goal_state": "rejected"})
+            _emit(goal_state_line("rejected", gid))
             tracker.end(token)
             return
         with state_lock:
             state["handle"] = handle
-        _emit({"goal_state": "accepted"})
+        _emit(goal_state_line("accepted", gid))
         if tracker.cancel_requested(token):
             handle.cancel_goal_async()
-        handle.get_result_async().add_done_callback(lambda f: on_result(token, f))
+        handle.get_result_async().add_done_callback(lambda f: on_result(token, gid, f))
 
     def send_goal(goal: dict) -> None:
+        gid = goal.get("id")
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": "navigate_to_pose action server is not available"})
-            _emit({"goal_state": "rejected"})
+            _emit(goal_state_line("rejected", gid))
             return
         with state_lock:
             pose = state["pose"]
@@ -361,7 +397,7 @@ def main() -> int:
         request = NavigateToPose.Goal()
         request.pose = stamped(goal["x"], goal["y"], yaw)
         token = tracker.begin()
-        client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, f))
+        client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
 
     def cancel_goal() -> None:
         if tracker.active() is None:

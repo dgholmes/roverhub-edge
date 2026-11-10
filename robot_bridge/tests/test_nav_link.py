@@ -223,17 +223,68 @@ async def test_pose_lines_land_in_last_pose():
 async def test_goal_state_tracks_the_childs_events():
     link, proc = await make()
     assert link.goal_state is None
-    await link.send_goal(1.0, 2.0, None)
+    first = await link.send_goal(1.0, 2.0, None)
     for word in ("accepted", "succeeded"):
-        proc.say({"goal_state": word})
+        proc.say({"goal_state": word, "goal": first})
         await settle()
         assert link.goal_state == word
     # A new goal has no answer yet: the previous goal's word must not stand for it.
-    await link.send_goal(3.0, 4.0, 0.0)
+    second = await link.send_goal(3.0, 4.0, 0.0)
+    assert second == first + 1
     assert link.goal_state is None
-    proc.say({"goal_state": "rejected"})
+    proc.say({"goal_state": "rejected", "goal": second})
     await settle()
     assert link.goal_state == "rejected"
+    await link.close()
+
+
+async def test_a_previous_goals_word_arriving_after_a_new_goal_is_ignored():
+    """The stale-terminal-word gap (Task 5 review): a word for goal 1 already in
+    the pipe when goal 2 is sent must never read as goal 2's outcome. The child
+    echoes each goal's id, and only the latest goal's words count."""
+    heard = []
+    link, proc = await make()
+    link.on_goal_state = lambda seq, word: heard.append((seq, word))
+    first = await link.send_goal(1.0, 2.0, None)
+    proc.say({"goal_state": "accepted", "goal": first})
+    await settle()
+    second = await link.send_goal(3.0, 4.0, None)
+    proc.say({"goal_state": "succeeded", "goal": first})  # was in the pipe
+    proc.say({"goal_state": "succeeded"})  # no id: cannot be attributed
+    await settle()
+    assert link.goal_state is None
+    proc.say({"goal_state": "accepted", "goal": second})
+    await settle()
+    assert link.goal_state == "accepted"
+    assert heard == [(first, "accepted"), (second, "accepted")]
+    await link.close()
+
+
+async def test_send_goal_drops_the_previous_goals_cmd_vel():
+    """A sample steering toward the old goal must not be forwarded under the new one."""
+    link, proc = await make()
+    proc.say({"cmd_vel": {"vx": 0.3, "vy": 0.0, "wz": 0.0, "t": 1.0}})
+    await settle()
+    assert link.last_cmd_vel is not None
+    await link.send_goal(1.0, 2.0, None)
+    assert link.last_cmd_vel is None
+    await link.close()
+
+
+async def test_a_failing_read_gives_up_on_the_child_and_kills_it():
+    """A child we can no longer hear must not keep a goal running behind us."""
+    proc = FakeProcess()
+
+    async def broken_readline():
+        raise OSError("read failed")
+
+    link, proc = await make(proc)
+    proc.stdout.readline = broken_readline
+    proc.say({"cmd_vel": {"vx": 0.1, "vy": 0.0, "wz": 0.0, "t": 1.0}})  # wake the reader
+    await settle()
+    assert not link.available
+    assert "stdout failed" in link.unavailable_reason()
+    assert ("kill",) in proc.log
     await link.close()
 
 
@@ -279,13 +330,13 @@ async def test_child_errors_are_logged(caplog):
 
 async def test_commands_are_one_line_each_and_the_child_accepts_them():
     link, proc = await make()
-    await link.send_goal(1.0, 2.0, None)
-    await link.send_goal(1.0, 2.0, math.pi / 2)
+    first = await link.send_goal(1.0, 2.0, None)
+    second = await link.send_goal(1.0, 2.0, math.pi / 2)
     await link.set_initial_pose(0.5, -0.5, 0.1)
     assert await link.cancel_goal() is True
     assert proc.sent() == [
-        {"goal": {"x": 1.0, "y": 2.0, "yaw": None}},
-        {"goal": {"x": 1.0, "y": 2.0, "yaw": math.pi / 2}},
+        {"goal": {"x": 1.0, "y": 2.0, "yaw": None, "id": first}},
+        {"goal": {"x": 1.0, "y": 2.0, "yaw": math.pi / 2, "id": second}},
         {"initial_pose": {"x": 0.5, "y": -0.5, "yaw": 0.1}},
         {"cancel": True},
     ]

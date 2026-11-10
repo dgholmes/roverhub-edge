@@ -21,6 +21,7 @@ from nav_relay_process import (
     GoalTracker,
     clamp_cmd_vel,
     goal_state_for_status,
+    goal_state_line,
     goal_yaw,
     parse_command_line,
     pose_report,
@@ -73,6 +74,23 @@ def test_parse_goal_returns_floats():
     goal = parse_command_line('{"goal": {"x": 1, "y": 2, "yaw": 3}}')["goal"]
     assert goal == {"x": 1.0, "y": 2.0, "yaw": 3.0}
     assert all(isinstance(v, float) for v in goal.values())
+
+
+def test_parse_goal_carries_the_bridges_goal_id():
+    goal = parse_command_line('{"goal": {"x": 1, "y": 2, "yaw": null, "id": 7}}')["goal"]
+    assert goal == {"x": 1.0, "y": 2.0, "yaw": None, "id": 7}
+
+
+@pytest.mark.parametrize("bad", ['"7"', "true", "1.5", "-1", "null"])
+def test_parse_goal_refuses_an_id_that_is_not_a_natural_number(bad):
+    assert isinstance(parse_command_line('{"goal": {"x": 1, "y": 2, "id": %s}}' % bad), str)
+
+
+def test_goal_state_lines_echo_the_goal_id():
+    """The parent counts a word only for the goal it last sent (Task 8): a
+    terminal word for an earlier goal still in the pipe must be attributable."""
+    assert goal_state_line("succeeded", 3) == {"goal_state": "succeeded", "goal": 3}
+    assert goal_state_line("rejected", None) == {"goal_state": "rejected"}
 
 
 def test_parse_cancel_must_be_true():

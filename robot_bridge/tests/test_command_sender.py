@@ -1756,8 +1756,11 @@ def _step(type_, block="s1", **params):
     ([_step("RELEASE_CONTROL", "rc")], "RELEASE_CONTROL", "rc"),
     ([_step("STOP_MISSION", "sm")], "STOP_MISSION", "sm"),
     ([_step("START_MISSION", "st")], "START_MISSION", "st"),
-    # Not in WIRED_COMMAND_TYPES: nothing on the bridge handles it.
+    # Wired since 2026-11-10 (tap-to-walk), and forbidden in a program: a nav
+    # goal outlives its step, and placing the robot moves every later goal.
     ([_step("RESET_POSITION", "rp")], "RESET_POSITION", "rp"),
+    ([_step("NAV_GOTO", "ng")], "NAV_GOTO", "ng"),
+    ([_step("NAV_CANCEL", "nc")], "NAV_CANCEL", "nc"),
 ])
 async def test_start_mission_refuses_a_program_with_a_forbidden_step(make_config, steps, bad_type, bad_block):
     acks = []

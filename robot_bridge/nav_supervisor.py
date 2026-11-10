@@ -50,6 +50,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
+from safety_manager import NAV_OWNER_PREFIX
 
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
     from drive_channel import DriveChannel
@@ -61,8 +62,8 @@ if TYPE_CHECKING:  # main imports this module; only the type is wanted here
 
 logger = logging.getLogger("robot_bridge.nav_supervisor")
 
-# Control held by a nav goal: "nav:<goal_id>". Any other owner is a rival.
-NAV_OWNER_PREFIX = "nav:"
+# Control held by a nav goal: "nav:<goal_id>" (NAV_OWNER_PREFIX, defined with
+# the gate that honours it). Any other owner is a rival.
 NAV_GAIT = "walk"
 NAV_SPEED_RATIO = 100
 
@@ -135,7 +136,7 @@ class NavSupervisor:
             return "operator_has_control"
         # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
         # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
-        rejection = self._safety._battery_rejection("drive_home", self._battery())
+        rejection = self._safety.battery_rejection("drive_home", self._battery())
         if rejection is not None:
             return _BATTERY_REASONS.get(rejection, rejection)
         if self._position.get_position().quality == "lost":

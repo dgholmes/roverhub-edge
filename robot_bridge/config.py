@@ -123,6 +123,12 @@ class BridgeConfig:
     # The relay child's linear speed ceiling (--max-speed), applied to every
     # /cmd_vel before the bridge sees it.
     nav_max_speed_mps: float = 0.5
+    # The map this host's AMCL is localised on (the SiteMap id the console
+    # shows). NAV_GOTO and RESET_POSITION name the map they were picked on and
+    # are refused when it differs -- the console can hold a stale map after a
+    # re-survey. Empty with nav enabled fails closed: both are refused rather
+    # than walk or place the robot in a frame nobody named (Task 8).
+    nav_map_id: str = ""
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -175,4 +181,5 @@ class BridgeConfig:
             nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
+            nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
         )
