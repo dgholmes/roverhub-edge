@@ -316,10 +316,11 @@ button { font: inherit; color: inherit; }
         <ol class="steps">
           <li><div><b>One-time install</b><span class="what">Check the Nav2 packages, then build <code>nav_stack</code> as a workspace linked to the repo.</span> <button class="go" data-go="g15" data-sec="2">15 §2</button></div></li>
           <li><div><b>Put the same map in both places</b><span class="what">The structure-slice grid in <code>~/maps/</code> on the Jetson, and the packed bundle in the console. Freeze it to active on Missions › Maps.</span> <button class="go" data-go="g15" data-sec="3">15 §3</button></div></li>
-          <li><div><b>Start the stack</b><span class="what"><code>scripts/nav_up.sh</code> with the map; add <code>--nav2</code> for planning. Nothing moves yet.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
-          <li><div><b>Turn nav on in the bridge</b><span class="what">Four <code>.env</code> lines, then restart with SIGINT. A standing robot lies down.</span> <button class="go" data-go="g15" data-sec="5">15 §5</button></div></li>
+          <li><div><b>Make the planning grid and the zone file</b><span class="what">Export the survey path, run <code>planning_grid.py</code>, copy the grid and <code>zones.json</code> to the Jetson. Redo it when a zone changes. Not yet run on the device.</span> <button class="go" data-go="g15" data-sec="3.1">15 §3.1</button></div></li>
+          <li><div><b>Start the stack</b><span class="what"><code>scripts/nav_up.sh</code> with the map; for planning add <code>--nav2 --planning-map</code>. Nothing moves yet.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
+          <li><div><b>Turn nav on in the bridge</b><span class="what">Five <code>.env</code> lines, the zone file among them, then restart with SIGINT. A standing robot lies down.</span> <button class="go" data-go="g15" data-sec="5">15 §5</button></div></li>
           <li><div><b>Place the robot</b><span class="what">LiveOps › Set position: press where it stands, drag the way it faces.</span> <button class="go" data-go="g15" data-sec="6">15 §6</button></div></li>
-          <li><div><b>First walk</b><span class="what">Remote off, tether on, E-Stop in hand.</span> <button class="go" data-go="g15" data-sec="7">15 §7</button></div></li>
+          <li><div><b>First walk</b><span class="what">Check the stack first, then six tests in order. Remote off, tether on, E-Stop in hand.</span> <button class="go" data-go="g15" data-sec="7">15 §7</button></div></li>
           <li><div><b>Stop the stack</b><span class="what"><code>scripts/nav_down.sh</code>. Never <code>pkill -f</code> over ssh.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
         </ol>
         <div class="split">

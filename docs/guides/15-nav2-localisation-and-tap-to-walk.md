@@ -5,7 +5,12 @@ send to a tapped point. Guides 11–13 come first: they get the Mid-360S working
 and produce the survey this guide navigates in.
 
 Written from the first bring-up, 2026-11-10, on rover-jetson. Every command
-here is one that ran; the traps in §8 are ones that were hit.
+in §2–§6 is one that ran; the traps in §8 are ones that were hit.
+
+⚠️ **§3.1, the `--planning-map` half of §4, the new `.env` lines in §5 and the
+check-list in §7 were written on 2026-11-11 from the code, at the desk. They
+have not been run on the device yet.** The Jetson was unreachable that day.
+Treat them as the procedure to try, and correct this guide from what happens.
 
 Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
@@ -13,13 +18,25 @@ Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
 ```
 Mid-360S ─► livox_ros_driver2 ─► /livox/lidar ─► cloud_to_scan ─► /scan ─► AMCL ─► map → odom
-robot ─► /foot_odom/data (200 Hz) ─► odom_tf ─► odom → base_link
-                                     map_server ◄── the survey's 2D grid
-                                     Nav2 (--nav2 only): planner, RPP controller,
-                                       velocity smoother, collision monitor ─► /cmd_vel
-bridge ─► nav relay child (ROS 2) ◄─► /amcl_pose, /initialpose, navigate_to_pose, /cmd_vel
+robot ─► /foot_odom/data (200 Hz) ─► odom_tf ─► odom → base_link (x, y, heading only)
+                                             └─► /odom (reliable, Jetson clock) ─► Nav2
+                                     map_server ◄── the survey's high slice (localisation)
+                                     Nav2 (--nav2 only): planning_map_server ◄── the planning grid,
+                                       planner, RPP controller, velocity smoother,
+                                       collision monitor (stop zone + slow zone) ─► /cmd_vel
+bridge ─► nav relay child (ROS 2) ◄─► /amcl_pose, /initialpose, navigate_to_pose, /cmd_vel,
+                                      and the age of /scan, /front_scan_now, /back_scan_now
         ─► NavSupervisor ─► DriveChannel ─► /joy ─► robot
 ```
+
+- **Two maps, two jobs.** AMCL localises on the survey's high slice (`/map`).
+  The planner plans only on the **planning grid** (`/planning_map`, §3.1): free
+  where the robot itself walked during the survey, occupied for everything
+  seen 0.05–0.9 m above the floor and for no-go zones, unknown elsewhere. The
+  planner refuses unknown space.
+- **The bridge refuses to drive** when a scan is older than 0.5 s, when the
+  robot is in or near a no-go zone or outside the site boundary, or when it
+  has no zone file for the map (§5).
 
 - **Nothing in the ROS 2 stack publishes to the robot.** Nav2's `/cmd_vel`
   reaches it only through the bridge, under its safety gates (E-Stop, control
@@ -73,6 +90,54 @@ map is active.
 The map id (`map-office-survey2` here) is what the bridge's `NAV_MAP_ID` must
 say (§5).
 
+### 3.1 The planning grid and the zone file
+
+Needed for `--nav2`. Why: measured 2026-11-11, the office localisation map is
+97.7 % unknown and its free cells are 3,690 separate patches, the largest
+4.9 m². Nothing can be planned on it. The planning grid is made from the same
+survey plus the path the robot walked.
+
+**1. Export the survey path, on the Jetson.** `A B` are the same two numbers
+that were given to `level_pcd.py` for this survey's cloud:
+
+```bash
+ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; python3 ~/roverhub/roverhub-edge/scripts/survey/export_track.py <bag_dir> ~/maps/office-survey2/track.csv --level A B'
+scp rover@10.0.12.116:maps/office-survey2/track.csv <survey>/
+```
+
+**2. Build the grid, on the dev machine.** `--map-json` is the backend's stored
+map; its zones are burnt into the grid and written to `zones.json`:
+
+```bash
+python tools/map_prep/planning_grid.py <survey>/survey2-levelled.pcd <survey>/track.csv \
+    --like <survey>/survey2-structure_floor0.yaml --out build/planning/office --name survey2 \
+    --map-json roverhub-backend/data/maps/map-office-survey2/map.json
+```
+
+Read what it prints before using the result:
+
+- `path_coverage` should be close to 1.0. Below 0.95 the tool refuses and
+  writes no grid: the walked path is cut in two somewhere.
+- `tilt_deg` should be about 0. If it is near 5, the track was not levelled
+  like the cloud (wrong `A B`).
+- `height_above_floor_m` should be the lidar's height on the robot.
+- Open `survey2_planning.png`. The free strip must lie along the corridors
+  the robot walked.
+
+**3. Copy it to the Jetson**, beside the localisation map:
+
+```bash
+scp build/planning/office/survey2_planning.pgm build/planning/office/survey2_planning.yaml build/planning/office/zones.json rover@10.0.12.116:maps/office-survey2/
+```
+
+**Redo steps 2 and 3 whenever a zone changes in the console**, then restart
+the stack and the bridge. The robot enforces the zone file it was given, not
+what the console shows.
+
+⚠️ The lidar cannot see a drop (stairs down, a ledge) or a low object close
+to the robot. A no-go zone is the only protection at a drop. Draw one at every
+drop before any walk near it.
+
 ## 4. Start the stack
 
 ```bash
@@ -80,8 +145,15 @@ ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_up.sh ~/maps/office-
 ```
 
 That is **localisation only** — driver, scan, transforms, map server, AMCL.
-Add `--nav2` for the planner, controller and collision monitor; nothing moves
-until a goal is sent from the console either way. Logs: `~/nav_logs/`.
+For the planner, controller and collision monitor add `--nav2` and the
+planning grid from §3.1:
+
+```bash
+ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_up.sh --nav2 ~/maps/office-survey2/survey2-structure_floor0.yaml --planning-map ~/maps/office-survey2/survey2_planning.yaml'
+```
+
+`--nav2` without `--planning-map` refuses to start. Nothing moves until a goal
+is sent from the console either way. Logs: `~/nav_logs/`.
 
 Check it:
 
@@ -101,14 +173,22 @@ ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_down.sh'
 
 ## 5. Turn nav on in the bridge
 
-Four lines in `robot_bridge/.env` on the Jetson (keep a backup first):
+Five lines in `robot_bridge/.env` on the Jetson (keep a backup first):
 
 ```
 DRIVE_CHANNEL=joy
 NAV_ENABLED=true
 NAV_MAP_ID=map-office-survey2
 NAV_PYTHON=/home/rover/roverhub/roverhub-edge/scripts/ros2_python.sh
+NAV_ZONES_FILE=/home/rover/maps/office-survey2/zones.json
 ```
+
+- `NAV_ZONES_FILE` is the `zones.json` from §3.1. Without it, or if it is for
+  another map, every walk-to-point is refused (`zones_not_loaded`). A file
+  with an empty zone list is valid: it says the map has no zones.
+- Optional: `NAV_ZONE_MARGIN_M` (default 0.4) is how close the robot's centre
+  may come to a no-go zone or the site boundary. `NAV_SCAN_STALE_MS` (default
+  500, range 200–2000) is how old a scan may be before the walk stops.
 
 - `DRIVE_CHANNEL=joy`, not `auto`: under `auto` an unusable `/joy` falls back
   silently to gRPC, which cannot drive continuously. Nav refuses instead.
@@ -150,6 +230,37 @@ AMCL (provider `slam`).
 mid-walk, and what each measured.* Preconditions: handheld remote off, tether
 on, E-Stop in hand, both §4 (with `--nav2`) and §5 done.
 
+**Before the robot stands up**, with the stack running, check what the desk
+could not (the 2026-11-11 changes):
+
+```bash
+ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml; timeout 6 ros2 topic hz /odom | grep -m1 "average rate"; ros2 topic info /planning_map -v | grep -c global_costmap; ros2 topic list | grep -E "stop_zone|slow_zone"; grep -iE "error|exception|failed to" ~/nav_logs/nav.log | tail -5'
+```
+
+Expect `/odom` near 50 Hz, `global_costmap` subscribed to `/planning_map`,
+both zone topics listed, and no parameter errors in the log. If the collision
+monitor rejects `points`, the installed Nav2 is newer than Humble and wants
+the polygon as a string. If `odom_tf` warns that it refused a twist, the
+robot's foot odometry carries no usable speed; the transform still goes out.
+
+**Then, in this order, each result written down here:**
+
+1. Send a goal 1 m ahead, on the walked corridor, with at least 1 m of clear
+   floor beyond it. A wall within 0.95 m straight ahead stops the robot and
+   it cannot turn away by itself; take control if that happens.
+2. Fire E-Stop mid-walk. Record the stop time.
+3. Mid-walk, stop the lidar driver (`pkill -x livox_ros_drive` on the Jetson).
+   The robot must stop within about a second, and the console must say it can
+   no longer see obstacles.
+4. Draw a no-go zone, rebuild and copy the zone file (§3.1), restart the
+   stack and the bridge, and tap inside the zone. The goal must be refused.
+5. `/joy` silence: with the bridge stopped, run `scripts/probe_joy_silence.py`
+   (its header has the safety rules) to see whether the robot keeps walking
+   when drive frames stop. The publisher now rests the robot itself after
+   150 ms without a fresh frame; this measures what happens if that fails too.
+6. In the bridge log, look for `joy publisher watchdog tripped`. Any line
+   means the bridge stalled for more than 150 ms during a drive.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
@@ -160,5 +271,11 @@ on, E-Stop in hand, both §4 (with `--nav2`) and §5 done.
 | ⚠️ **Open issue:** `/scan` stops (AMCL never updates; the robot reads `lost` and nav refuses) | Seen three times on 2026-11-10 -- after two bridge restarts and once after another process subscribed to the lidar -- leaving `cloud_to_scan` alive at ~1% CPU receiving nothing, while the driver kept publishing `/livox/lidar` and a fresh subscriber got it fine. Its subscription is already best-effort, so it is not a wedged reliable reader; the cause is not yet known. **Workaround: restart the stack after the bridge** (`nav_down.sh` then `nav_up.sh`), then set the position again (§6). It fails safe. Recreating the subscription inside the process does not help (31 tries, nothing): the whole participant goes deaf, and only a new process hears the lidar again. So `cloud_to_scan` exits after 3 s of silence (`exiting so the launch file respawns this node` in `~/nav_logs/nav.log`) and `nav.launch.py` respawns it a second later. AMCL keeps its pose across the gap. |
 | AMCL never leaves "set the initial pose" | Nobody placed the robot (§6), or `NAV_MAP_ID` does not match the console map the position was set on — the bridge refuses a pose on a different map. |
 | Robot reads "lost" a few seconds after being placed | Fixed 2026-11-10: AMCL publishes `/amcl_pose` only after the robot moves, so the relay now reports the pose from TF `map → base_link` at 10 Hz. If it recurs, check `/tf` is flowing. |
+| `nav_up: --nav2 needs --planning-map` | No planning grid given, or the path is wrong. Make one (§3.1). The localisation map is never planned on. |
+| A goal is refused or aborts at once though the floor is clear | The goal, or the robot, is outside the walked corridor of the planning grid, so it is in unknown space. Tap on the path the robot walked during the survey, or re-survey to widen it. |
+| Walk refused or stopped "it can no longer see obstacles" (`scan_stale: lidar`, `front` or `back`) | That scan stopped arriving at the relay child for longer than `NAV_SCAN_STALE_MS`. `lidar` is `/scan` (the driver or `cloud_to_scan`); `front` and `back` are the robot's own scans through `scan_restamp`. Check `ros2 topic hz` on each. If `/scan` is only slow under load, raise the limit, up to 2000. |
+| Walk refused `zones_not_loaded` | `NAV_ZONES_FILE` is unset, unreadable, malformed, or made for a different map than `NAV_MAP_ID`. The bridge log says which at start-up. |
+| Walk refused or stopped "in or too close to a no-go zone" or "outside the site boundary" | The robot's own position is within `NAV_ZONE_MARGIN_M` of a zone. Drive it clear by hand; nav will not. |
+| Robot stops facing a wall and will not turn | The collision monitor's stop zone reaches 0.95 m ahead of the robot's centre, and a stop also zeroes turning. Take control and turn it away. |
 | Nav goals refused "joy_unusable" | `DRIVE_CHANNEL` is not `joy`, the robot is not in a walk state, or the handheld remote is on. |
 | Low-level telemetry (battery, IMU) goes silent after a nav change | ROS 2 sourced into the bridge's own environment: its CycloneDDS libraries shadow the ones `dds_middleware_python` bundles. Only `NAV_PYTHON` (the relay child) may load ROS 2. |
