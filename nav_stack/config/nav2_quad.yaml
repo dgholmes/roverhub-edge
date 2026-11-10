@@ -231,11 +231,32 @@ local_costmap:
         # are not: near-field obstacles and people, which is exactly their 3.5 m
         # strength. The lidar scan covers everything they miss.
         observation_sources: front back lidar
+        # ⚠️ HEIGHT LIMITS, on every source AND on the layer. In Nav2 Humble a
+        # source's min_obstacle_height and max_obstacle_height BOTH default to
+        # 0.0, and points outside that window -- compared in odom, this
+        # costmap's global frame -- are dropped before they mark or clear
+        # anything (the stock Nav2 params set max_obstacle_height: 2.0 on their
+        # scan source for this reason). Until 2026-11-11 none was set here, so
+        # /scan was most likely dropped ENTIRELY: its points arrive in
+        # livox_level, lidar_z (0.25) above base_link, i.e. z = +0.25 in odom
+        # (odom -> base_link is planar, z = 0). The local costmap then saw only
+        # the robot's two narrow scans, which sit at z = 0.0 (base_footprint =
+        # base_link) and squeaked through the 0..0 window. Found by READING the
+        # configuration, not on the device: scripts/nav_check.sh prints the
+        # value the running costmap uses.
+        # These are planar scans: every point arrives at its frame's height,
+        # so the window selects nothing -- it only has to contain 0.0 and the
+        # lidar's height with room for the mount to change (-1.0 .. 2.0).
+        # tests/test_costmap_sources.py checks it against the launch file.
+        min_obstacle_height: -1.0
+        max_obstacle_height: 2.0
         front:
           topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
           data_type: LaserScan
           marking: true
           clearing: true
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
           obstacle_max_range: 3.0
           raytrace_max_range: 3.5
         back:
@@ -243,6 +264,8 @@ local_costmap:
           data_type: LaserScan
           marking: true
           clearing: true
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
           obstacle_max_range: 3.0
           raytrace_max_range: 3.5
         lidar:
@@ -250,6 +273,8 @@ local_costmap:
           data_type: LaserScan
           marking: true
           clearing: true
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
           obstacle_max_range: 8.0
           raytrace_max_range: 10.0
 
