@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Check the running nav stack before the robot stands up (guide 15 §7).
+#
+#   scripts/nav_check.sh                 # 5 s per rate measurement
+#   scripts/nav_check.sh --window 8      # longer windows, steadier rates
+#
+# RUN ON THE DEVICE, with the stack up (scripts/nav_up.sh, with or without
+# --nav2). One line per check, PASS / WARN / FAIL / SKIP; exits 1 if anything
+# FAILed, 2 on bad arguments, 0 otherwise. Takes about a minute: the rates are
+# measured one topic at a time, so the measuring does not load the CPU it is
+# measuring.
+#
+# READ-ONLY. It starts, stops and commands nothing: every ros2 call is a query
+# (topic info / hz / delay, node list, lifecycle get, param get, tf2_echo),
+# bounded with `timeout`, and run with --no-daemon where the verb takes it so it
+# does not leave a ros2 daemon behind either. Never `pkill -f` here or anywhere
+# run over ssh (guide 15 §8).
+#
+# The environment is nav_up.sh's: Humble, rmw_cyclonedds_cpp, and the bridge's
+# ~/.config/roverhub/cyclonedds.xml when it exists.
+#
+# For tests: NAV_CHECK_LIB=1 source scripts/nav_check.sh  loads the parsing
+# functions and returns without checking anything.
+set -u
+set -o pipefail
+
+USAGE="usage: nav_check.sh [--window <seconds>]"
+LOGS="$HOME/nav_logs"
+DDS_XML="$HOME/.config/roverhub/cyclonedds.xml"
+ROS_SETUP="${ROS_SETUP:-/opt/ros/humble/setup.bash}"
+WINDOW=5
+
+# ---- parsing (pure: stdin in, stdout out; tested with canned output) ---------
+
+# The last "average rate: X" of `ros2 topic hz` -> X, or nothing.
+hz_rate() { sed -n 's/^[[:space:]]*average rate:[[:space:]]*\([0-9.eE+-]*\).*/\1/p' | tail -n 1; }
+
+# The last "average delay: X" of `ros2 topic delay` -> X (seconds), or nothing.
+delay_avg() { sed -n 's/^[[:space:]]*average delay:[[:space:]]*\([0-9.eE+-]*\).*/\1/p' | tail -n 1; }
+
+# `ros2 topic info` -> the publisher count, or nothing (unknown topic).
+publisher_count() { sed -n 's/^Publisher count:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1; }
+
+# `ros2 topic info -v` -> how many subscriptions are from node $1.
+subscribed_by() {
+    awk -v node="$1" '
+        /^Subscription count:/ { subs = 1; next }
+        /^Publisher count:/    { subs = 0; next }
+        subs && $1 == "Node" && $2 == "name:" && $3 == node { n++ }
+        END { print n + 0 }'
+}
+
+# `ros2 lifecycle get /x` -> the state ("active", "inactive", ...), or nothing.
+lifecycle_state() { sed -n 's/^\([a-z_]*\) \[[0-9]*\].*/\1/p' | head -n 1; }
+
+# `ros2 param get` -> the value after "... value is: ", or nothing.
+param_value() { sed -n 's/^.*[Vv]alue is:[[:space:]]*//p' | head -n 1; }
+
+# `ros2 run tf2_ros tf2_echo a b` -> exit 0 if it printed a transform.
+tf_resolved() { grep -q 'Translation:'; }
+
+# Lines in a launch log that are parameter or plugin load errors.
+LOAD_ERROR_RE='PluginlibException|Failed to (load|create)|could not (load|find|create).*(plugin|class|library)|Parameter(Type|Value|NotDeclared|Uninitialized|AlreadyDeclared)?Exception|InvalidParameter|parameter.*(wrong type|invalid|not declared|must be)|\[ERROR\].*(param|plugin|yaml)|Error loading|terminate called|what\(\):'
+load_errors() { grep -iE "$LOAD_ERROR_RE"; }
+
+# Float comparison: fcmp A OP B, OP one of < <= > >=. Exit 0 if true.
+fcmp() { awk -v a="$1" -v b="$3" -v op="$2" 'BEGIN {
+    if (op == "<")  exit !(a + 0 <  b + 0)
+    if (op == "<=") exit !(a + 0 <= b + 0)
+    if (op == ">")  exit !(a + 0 >  b + 0)
+    if (op == ">=") exit !(a + 0 >= b + 0)
+    exit 2 }'; }
+
+# Verdict for a measured rate: rate_verdict RATE [MIN [MAX]] -> PASS or WARN.
+rate_verdict() {
+    local rate="$1" lo="${2:-}" hi="${3:-}"
+    if [ -n "$lo" ] && fcmp "$rate" "<" "$lo"; then echo WARN; return; fi
+    if [ -n "$hi" ] && fcmp "$rate" ">" "$hi"; then echo WARN; return; fi
+    echo PASS
+}
+
+if [ "${NAV_CHECK_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+# ---- arguments ----------------------------------------------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --window)
+            if [ $# -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+                echo "$USAGE   (--window needs whole seconds, 1 or more)" >&2; exit 2
+            fi
+            WINDOW="$2"; shift ;;
+        -h|--help) echo "$USAGE"; exit 0 ;;
+        *) echo "$USAGE   (unknown argument '$1')" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+N_PASS=0; N_WARN=0; N_FAIL=0; N_SKIP=0
+say() {
+    printf '%-4s  %-30s %s\n' "$1" "$2" "${3:-}"
+    case "$1" in
+        PASS) N_PASS=$((N_PASS + 1)) ;;
+        WARN) N_WARN=$((N_WARN + 1)) ;;
+        FAIL) N_FAIL=$((N_FAIL + 1)) ;;
+        SKIP) N_SKIP=$((N_SKIP + 1)) ;;
+    esac
+}
+
+# A bounded ros2 query. SIGINT first (ros2 shuts down cleanly and flushes its
+# output), SIGKILL 3 s later if it has not. --no-daemon where the verb takes
+# it; a verb that does not is retried without.
+ros2q() {
+    local secs="$1"; shift
+    local out
+    out="$(timeout -s INT -k 3 "$secs" ros2 "$@" --no-daemon 2>&1)"
+    if grep -q -- 'unrecognized arguments: --no-daemon' <<<"$out"; then
+        out="$(timeout -s INT -k 3 "$secs" ros2 "$@" 2>&1)"
+    fi
+    printf '%s\n' "$out"
+}
+# Measurements run for exactly WINDOW seconds and are expected to be cut off.
+ros2_for() {
+    local secs="$1"; shift
+    timeout -s INT -k 3 "$secs" ros2 "$@" 2>&1
+}
+
+echo "nav_check: $(hostname) $(date -Iseconds), ${WINDOW} s windows"
+echo
+
+# ---- environment -----------------------------------------------------------------
+if [ ! -f "$ROS_SETUP" ]; then
+    say FAIL "ROS 2 Humble" "no $ROS_SETUP -- nothing else can be checked"
+    exit 1
+fi
+# setup.bash reads unset variables.
+set +u
+# shellcheck disable=SC1090
+source "$ROS_SETUP"
+set -u
+if ! command -v ros2 >/dev/null 2>&1; then
+    say FAIL "ROS 2 Humble" "sourced $ROS_SETUP but there is no ros2 command"
+    exit 1
+fi
+say PASS "ROS 2 Humble" "$ROS_SETUP"
+
+if [ -n "${RMW_IMPLEMENTATION:-}" ] && [ "$RMW_IMPLEMENTATION" != rmw_cyclonedds_cpp ]; then
+    say WARN "RMW_IMPLEMENTATION" "was $RMW_IMPLEMENTATION; using rmw_cyclonedds_cpp, as nav_up.sh does"
+else
+    say PASS "RMW_IMPLEMENTATION" "rmw_cyclonedds_cpp"
+fi
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+if [ -f "$DDS_XML" ]; then
+    export CYCLONEDDS_URI="file://$DDS_XML"
+    say PASS "CYCLONEDDS_URI" "$CYCLONEDDS_URI"
+else
+    say WARN "CYCLONEDDS_URI" "no $DDS_XML: nav_up.sh then runs on default discovery, and the bridge's relay child may not see the stack"
+fi
+export PYTHONUNBUFFERED=1
+
+NODES="$(ros2q 15 node list)"
+# Here-strings, not `printf | grep -q`: under pipefail an early-exiting grep
+# can fail the pipe with the writer's SIGPIPE.
+has_node() { grep -qx -- "$1" <<<"$NODES"; }
+NAV2=false
+has_node /controller_server && NAV2=true
+echo
+
+# ---- topics: a publisher, and a measured rate ---------------------------------------
+# check_rate TOPIC [MIN_HZ [MAX_HZ]]
+check_rate() {
+    local topic="$1" lo="${2:-}" hi="${3:-}" pubs rate verdict bounds=""
+    pubs="$(ros2q 10 topic info "$topic" | publisher_count)"
+    if [ -z "$pubs" ] || [ "$pubs" -eq 0 ]; then
+        say FAIL "$topic" "no publisher"
+        return
+    fi
+    rate="$(ros2_for "$WINDOW" topic hz "$topic" | hz_rate)"
+    if [ -z "$rate" ]; then
+        say FAIL "$topic" "$pubs publisher(s), but no message in ${WINDOW} s"
+        return
+    fi
+    verdict="$(rate_verdict "$rate" "$lo" "$hi")"
+    [ -n "$lo" ] && bounds=" (expect >= $lo${hi:+ and <= $hi})"
+    say "$verdict" "$topic" "$(printf '%.2f Hz' "$rate")$([ "$verdict" = WARN ] && echo "$bounds")"
+}
+
+check_rate /livox/lidar
+check_rate /scan 5
+check_rate /front_scan_now
+check_rate /back_scan_now
+check_rate /foot_odom/data
+check_rate /odom 40 60
+
+# ---- clocks: how old the driver's stamps are on THIS host's clock -------------------
+# /scan and /obstacle_cloud are re-stamped on receipt, so this does not affect
+# them; it is the number that decides whether anything could ever read
+# /livox/lidar directly through TF (nav_stack/README.md, "The obstacle cloud").
+d="$(ros2_for "$WINDOW" topic delay /livox/lidar | delay_avg)"
+if [ -z "$d" ]; then
+    say WARN "/livox/lidar stamp age" "not measured (no delay output in ${WINDOW} s)"
+elif fcmp "${d#-}" "<=" 0.1; then
+    say PASS "/livox/lidar stamp age" "$(printf '%+.3f s' "$d") against this host's clock"
+else
+    say WARN "/livox/lidar stamp age" "$(printf '%+.3f s' "$d") against this host's clock: not usable through TF unre-stamped"
+fi
+
+# ---- the obstacle cloud, if it was asked for ---------------------------------------
+oc="$(ros2q 10 param get /cloud_to_scan obstacle_cloud | param_value)"
+case "$oc" in
+    True)
+        check_rate /obstacle_cloud 5
+        d="$(ros2_for "$WINDOW" topic delay /obstacle_cloud | delay_avg)"
+        if [ -n "$d" ]; then
+            if fcmp "${d#-}" "<=" 0.2; then
+                say PASS "/obstacle_cloud stamp age" "$(printf '%+.3f s' "$d")"
+            else
+                say WARN "/obstacle_cloud stamp age" "$(printf '%+.3f s' "$d") -- it is stamped on receipt, so this is the node falling behind"
+            fi
+        fi
+        if [ "$NAV2" = true ]; then
+            plugins="$(ros2q 10 param get /local_costmap/local_costmap plugins | param_value)"
+            if grep -q low_obstacle_layer <<<"$plugins"; then
+                say PASS "low_obstacle_layer" "loaded: $plugins"
+            else
+                say FAIL "low_obstacle_layer" "cloud_to_scan publishes it but the local costmap has $plugins"
+            fi
+            # Matched, not just declared: a reader whose QoS does not match
+            # the best-effort publisher is the silent no-match.
+            subs="$(ros2q 10 topic info -v /obstacle_cloud | subscribed_by local_costmap)"
+            if [ "$subs" -gt 0 ]; then
+                say PASS "/obstacle_cloud reader" "local_costmap is subscribed"
+            else
+                say FAIL "/obstacle_cloud reader" "local_costmap is not subscribed"
+            fi
+        fi ;;
+    False) say PASS "obstacle cloud" "off (the default)" ;;
+    *)     say WARN "obstacle cloud" "could not read /cloud_to_scan obstacle_cloud (${oc:-no answer})" ;;
+esac
+
+# ---- Nav2-only: the planning grid and the monitor's zones ------------------------------
+if [ "$NAV2" = true ]; then
+    info="$(ros2q 10 topic info -v /planning_map)"
+    pubs="$(printf '%s\n' "$info" | publisher_count)"
+    subs="$(printf '%s\n' "$info" | subscribed_by global_costmap)"
+    if [ -z "$pubs" ] || [ "$pubs" -eq 0 ]; then
+        say FAIL "/planning_map" "no publisher (planning_map_server)"
+    elif [ "$subs" -eq 0 ]; then
+        say FAIL "/planning_map" "published, but global_costmap is not subscribed"
+    else
+        say PASS "/planning_map" "$pubs publisher(s), read by global_costmap"
+    fi
+    topics="$(ros2q 10 topic list)"
+    for z in /stop_zone /slow_zone; do
+        if grep -qx -- "$z" <<<"$topics"; then
+            say PASS "$z" "listed"
+        else
+            say FAIL "$z" "not listed: is collision_monitor up, and did it accept its polygons?"
+        fi
+    done
+else
+    say SKIP "/planning_map" "Nav2 not running, skipped"
+    say SKIP "/stop_zone /slow_zone" "Nav2 not running, skipped"
+fi
+
+# ---- lifecycle ----------------------------------------------------------------------------
+LIFECYCLE=(map_server amcl)
+if [ "$NAV2" = true ]; then
+    LIFECYCLE+=(planning_map_server controller_server planner_server collision_monitor)
+else
+    say SKIP "Nav2 lifecycle" "Nav2 not running, skipped"
+fi
+for n in "${LIFECYCLE[@]}"; do
+    out="$(ros2q 10 lifecycle get "/$n")"
+    state="$(printf '%s\n' "$out" | lifecycle_state)"
+    if [ "$state" = active ]; then
+        say PASS "lifecycle $n" active
+    else
+        say FAIL "lifecycle $n" "${state:-$(printf '%s' "$out" | tail -n 1)}"
+    fi
+done
+
+# ---- TF -------------------------------------------------------------------------------------
+# Output captured first: under pipefail, timeout's 124 would fail `a | b`.
+out="$(ros2_for 4 run tf2_ros tf2_echo odom base_link)"
+if tf_resolved <<<"$out"; then
+    say PASS "TF odom -> base_link" resolves
+else
+    say FAIL "TF odom -> base_link" "does not resolve: odom_tf, or /foot_odom/data"
+fi
+out="$(ros2_for 4 run tf2_ros tf2_echo map odom)"
+if tf_resolved <<<"$out"; then
+    say PASS "TF map -> odom" resolves
+else
+    say WARN "TF map -> odom" "does not resolve: expected until the robot is placed (LiveOps > Set position)"
+fi
+
+# ---- the /scan source's height limit in the local costmap --------------------------------------
+# /scan is in livox_level, lidar_z above base_link; in odom (base_link at z = 0)
+# its points sit at z = lidar_z. Nav2 Humble's per-source max_obstacle_height
+# defaults to 0.0, and until 2026-11-11 nav2_quad.yaml did not set it, so /scan
+# was most likely marking nothing at all (found by reading, not on the device).
+# The yaml now sets -1.0 .. 2.0; this reads what the RUNNING costmap uses, so a
+# WARN means the installed yaml is older than that fix.
+if [ "$NAV2" = true ]; then
+    mh="$(ros2q 10 param get /local_costmap/local_costmap obstacle_layer.lidar.max_obstacle_height | param_value)"
+    lz="$(ros2q 10 param get /cloud_to_scan lidar_z | param_value)"
+    if [ -z "$mh" ]; then
+        say WARN "/scan height limit" "could not read obstacle_layer.lidar.max_obstacle_height"
+    elif [ -n "$lz" ] && fcmp "$mh" "<" "$lz"; then
+        say WARN "/scan height limit" "max_obstacle_height $mh < /scan's height $lz in odom: the local costmap drops every /scan point"
+    else
+        say PASS "/scan height limit" "max_obstacle_height $mh (/scan at ${lz:-?} in odom)"
+    fi
+else
+    say SKIP "/scan height limit" "Nav2 not running, skipped"
+fi
+
+# ---- the launch log ------------------------------------------------------------------------------
+if [ ! -f "$LOGS/nav.log" ]; then
+    say WARN "nav.log" "no $LOGS/nav.log -- was the stack started with nav_up.sh?"
+else
+    errs="$(load_errors <"$LOGS/nav.log")"
+    if [ -n "$errs" ]; then
+        say FAIL "nav.log" "$(printf '%s\n' "$errs" | wc -l) parameter/plugin error line(s); the last few:"
+        printf '%s\n' "$errs" | tail -n 5 | sed 's/^/        /'
+    else
+        say PASS "nav.log" "no parameter or plugin load errors"
+    fi
+    died="$(grep -c 'process has died' "$LOGS/nav.log")"
+    if [ "${died:-0}" -gt 0 ]; then
+        say WARN "nav.log respawns" "$died 'process has died' line(s) (cloud_to_scan's watchdog exits on purpose; anything else is a crash):"
+        grep 'process has died' "$LOGS/nav.log" | tail -n 3 | sed 's/^/        /'
+    fi
+fi
+
+# ---- the bridge's relay child ----------------------------------------------------------------------
+if has_node /roverhub_nav_relay; then
+    say PASS "/roverhub_nav_relay" "on the graph"
+else
+    say FAIL "/roverhub_nav_relay" "not on the graph: NAV_ENABLED / NAV_PYTHON in robot_bridge/.env, then restart the bridge (guide 15 §5)"
+fi
+
+echo
+echo "nav_check: $N_PASS pass, $N_WARN warn, $N_FAIL fail, $N_SKIP skipped (Nav2 $([ "$NAV2" = true ] && echo up || echo not running))"
+[ "$N_FAIL" -eq 0 ]
