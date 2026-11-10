@@ -17,7 +17,7 @@ import pytest
 from drive_channel import DriveChannel
 from joy_driver import JoyDriver
 from main import _LatestState
-from nav_link import CmdVel
+from nav_link import SCAN_SOURCES, CmdVel, NavLink
 from nav_supervisor import NAV_OWNER_PREFIX, NavSupervisor
 from safety_manager import SafetyManager
 from shared.schemas.robot_state import RobotPosition
@@ -37,12 +37,24 @@ class Clock:
 
 
 class FakeNavLink:
-    """NavLink's surface the supervisor reads: the latest sample, and cancel."""
+    """NavLink's surface the supervisor reads: the latest sample, the scan
+    ages, and cancel.
+
+    Every scan source starts fresh, so a test about another rule is not
+    refused for scans; the scan rule's own tests set `scan_ages`. `scan_nows`
+    records the clock the supervisor read them at.
+    """
 
     def __init__(self, log):
         self.last_cmd_vel = None
         self.cancels = 0
+        self.scan_ages = {source: 0.0 for source in SCAN_SOURCES}
+        self.scan_nows: list = []
         self._log = log
+
+    def scan_age_s(self, source, now=None):
+        self.scan_nows.append(now)
+        return self.scan_ages.get(source)
 
     async def cancel_goal(self):
         self.cancels += 1
@@ -76,15 +88,31 @@ class FakeDrive:
 class FakePosition:
     def __init__(self, quality="localized"):
         self.quality = quality
+        self.x_m, self.y_m = 1.0, 2.0
         self.fault = None  # an exception to raise instead of answering
+        self.calls = 0
 
     def get_position(self):
+        self.calls += 1
         if self.fault is not None:
             raise self.fault
         return RobotPosition(
-            x_m=1.0, y_m=2.0, heading_deg=0.0, provider="slam",
+            x_m=self.x_m, y_m=self.y_m, heading_deg=0.0, provider="slam",
             quality=self.quality, freshness="live", updated_at="2026-11-10T00:00:00+00:00",
         )
+
+
+class FakeZones:
+    """The zone check the supervisor is given. Passes unless a test sets
+    `reason`; records every point it was asked about."""
+
+    def __init__(self):
+        self.reason = None
+        self.points: list = []
+
+    def check(self, x, y):
+        self.points.append((x, y))
+        return self.reason
 
 
 class Battery:
@@ -115,7 +143,7 @@ def walking_state():
 
 class Rig:
     def __init__(self, make_config, *, drive=None, link=None, joy=None, joy_link=None,
-                 on_set=None, clock=None, **config):
+                 on_set=None, clock=None, scan_stale_ms=None, zone_check=None, **config):
         self.log: list = []
         self.clock = clock or Clock()
         self.safety = SafetyManager(make_config(**{
@@ -129,9 +157,12 @@ class Rig:
         self.battery = Battery()
         self.link = link or FakeNavLink(self.log)
         self.drive = drive if drive is not None else FakeDrive(self.log, on_set)
+        options = {} if scan_stale_ms is None else {"scan_stale_ms": scan_stale_ms}
+        self.zones = FakeZones()
         self.sup = NavSupervisor(
             self.link, self.drive, self.safety, self.position, self.joy, self.state,
             self.battery.read, cmd_vel_stale_ms=300, clock=self.clock, period_s=PERIOD_S,
+            zone_check=zone_check or self.zones.check, **options,
         )
 
     def fresh(self, sample=FORWARD):
@@ -271,6 +302,256 @@ def test_may_drive_reports_the_first_refusal_in_order(rig):
     assert r.sup.may_drive() == "joy_unusable: remote active"
 
 
+def test_scans_are_checked_after_zones_and_before_joy(rig):
+    r = rig()
+    r.joy_link.remote = True
+    r.link.scan_ages = {"lidar": None, "front": 9.0, "back": 9.0}
+    r.zones.reason = "in_no_go_zone: Stairs"
+    r.position.quality = "lost"
+    assert r.sup.may_drive() == "localization_lost"
+    r.position.quality = "localized"
+    assert r.sup.may_drive() == "in_no_go_zone: Stairs"
+    r.zones.reason = None
+    assert r.sup.may_drive() == "scan_stale: lidar"
+    r.link.scan_ages["lidar"] = 0.0
+    assert r.sup.may_drive() == "scan_stale: front"
+    r.link.scan_ages["front"] = 0.0
+    assert r.sup.may_drive() == "scan_stale: back"
+    r.link.scan_ages["back"] = 0.0
+    assert r.sup.may_drive() == "joy_unusable: remote active"
+
+
+def test_every_earlier_refusal_comes_before_a_stale_scan(rig):
+    r = rig()
+    r.link.scan_ages = {source: None for source in SCAN_SOURCES}
+    r.safety.trigger_estop()
+    assert r.sup.may_drive() == "estop"
+    r.safety.clear_estop()
+    r.safety.acquire_control("operator-dev")
+    assert r.sup.may_drive() == "operator_has_control"
+    r.safety.release_control()
+    r.battery.percent = None
+    assert r.sup.may_drive() == "battery_unknown"
+    r.battery.percent = 80.0
+    assert r.sup.may_drive() == "scan_stale: lidar"
+
+
+# --- may_drive: no-go zones and the site boundary ----------------------------------
+#
+# The lidar cannot see a drop, so a zone on the map is the only protection
+# there. The check is on the bridge, whatever Nav2 plans.
+
+STAIRS = ((0.0, 1.0), (2.0, 1.0), (2.0, 3.0), (0.0, 3.0))   # around FakePosition's (1, 2)
+SITE = ((-9.0, -9.0), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0))
+
+
+def _gate(*zones, margin_m=0.4):
+    from nav_zones import NavZoneGate, Zone, ZoneSet
+
+    built = [Zone(zone_id=z, kind=k, label=label, polygon=p) for z, k, label, p in zones]
+    return NavZoneGate(ZoneSet(
+        map_id="map-venue",
+        no_go=tuple(z for z in built if z.kind == "no_go"),
+        geofences=tuple(z for z in built if z.kind == "geofence"),
+    ), margin_m)
+
+
+def test_may_drive_refuses_inside_a_no_go_zone(rig):
+    gate = _gate(("stairs", "no_go", "Stairs down", STAIRS))
+    assert rig(zone_check=gate.check).sup.may_drive() == "in_no_go_zone: Stairs down"
+
+
+def test_may_drive_refuses_outside_the_geofence(rig):
+    far = tuple((x + 50.0, y) for x, y in SITE)
+    gate = _gate(("site", "geofence", "Site", far))
+    assert rig(zone_check=gate.check).sup.may_drive() == "outside_geofence"
+
+
+def test_may_drive_allows_well_inside_the_geofence_and_clear_of_no_go(rig):
+    elsewhere = tuple((x + 5.0, y) for x, y in STAIRS)
+    gate = _gate(("site", "geofence", "Site", SITE), ("stairs", "no_go", "Stairs", elsewhere))
+    assert rig(zone_check=gate.check).sup.may_drive() is None
+
+
+def test_may_drive_refuses_when_zones_are_not_loaded(rig):
+    from nav_zones import build_zone_gate
+
+    gate = build_zone_gate("", "map-venue", 0.4)
+    assert rig(zone_check=gate.check).sup.may_drive() == "zones_not_loaded: NAV_ZONES_FILE is not set"
+
+
+def test_the_zone_check_gets_the_positions_map_coordinates(rig):
+    r = rig()
+    r.position.x_m, r.position.y_m = 3.5, -1.25
+    assert r.sup.may_drive() is None
+    assert r.zones.points == [(3.5, -1.25)]
+
+
+@pytest.mark.parametrize("x,y", [(float("nan"), 0.0), (0.0, float("inf")), (None, 0.0)])
+def test_a_position_that_is_not_finite_is_refused_before_the_zones(rig, x, y):
+    # RobotPosition's float fields accept NaN; a fake may even hand back None.
+    r = rig()
+
+    class Weird:
+        quality = "localized"
+
+    weird = Weird()
+    weird.x_m, weird.y_m = x, y
+    r.position.get_position = lambda: weird
+    assert r.sup.may_drive() == "position_not_finite"
+    assert r.zones.points == []
+
+
+def test_localisation_comes_before_zones(rig):
+    r = rig()
+    r.zones.reason = "outside_geofence"
+    r.position.quality = "lost"
+    assert r.sup.may_drive() == "localization_lost"
+    assert r.zones.points == []  # a lost pose is never checked against the map
+
+
+def test_every_earlier_refusal_comes_before_the_zones(rig):
+    r = rig()
+    r.zones.reason = "in_no_go_zone: Stairs"
+    r.safety.trigger_estop()
+    assert r.sup.may_drive() == "estop"
+    r.safety.clear_estop()
+    r.safety.acquire_control("operator-dev")
+    assert r.sup.may_drive() == "operator_has_control"
+    r.safety.release_control()
+    r.battery.percent = None
+    assert r.sup.may_drive() == "battery_unknown"
+    r.battery.percent = 80.0
+    assert r.sup.may_drive() == "in_no_go_zone: Stairs"
+
+
+def test_the_position_is_read_once_per_check(rig):
+    r = rig()
+    assert r.sup.may_drive() is None
+    assert r.position.calls == 1
+
+
+async def test_the_position_is_read_once_per_tick(rig):
+    r = rig()
+    r.fresh()
+    r.sup.arm()
+    await r.sup.tick()
+    assert r.position.calls == 1 and len(r.drive.sets) == 1
+
+
+async def test_walking_into_a_no_go_zone_stops_cancels_and_stays_stopped(rig):
+    gate = _gate(("ledge", "no_go", "Ledge", ((4.0, 0.0), (6.0, 0.0), (6.0, 4.0), (4.0, 4.0))))
+    r = rig(zone_check=gate.check)
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.fresh()
+    r.sup.arm()
+    async with Running(r.sup):
+        await wait_for(lambda: len(r.drive.sets) >= 2)
+        r.position.x_m = 3.7  # 0.3 m from the ledge: inside the margin
+        await wait_for(lambda: reasons)
+        sets_at_refusal = len(r.drive.sets)
+        assert r.log[sets_at_refusal:] == [("stop",), ("cancel",)]
+        # Backing out of the zone does not restart the goal: a person must.
+        r.position.x_m = 1.0
+        assert r.sup.may_drive() is None
+        for _ in range(20):
+            r.fresh()
+            await asyncio.sleep(PERIOD_S)
+        assert len(r.drive.sets) == sets_at_refusal
+    assert reasons == ["in_no_go_zone: Ledge"]
+    assert r.sup.refusal == "in_no_go_zone: Ledge" and not r.sup.armed
+    assert r.link.cancels == 1
+
+
+# --- may_drive: scan freshness ------------------------------------------------
+#
+# Nav2 Humble's collision monitor ignores a source that has timed out and
+# carries on, so a lidar or near-field scan dying mid-walk would leave the robot
+# walking blind. The gate refuses instead.
+
+
+def test_the_scan_sources_are_checked_in_order_lidar_front_back():
+    assert SCAN_SOURCES == ("lidar", "front", "back")
+
+
+@pytest.mark.parametrize("source", ["lidar", "front", "back"])
+def test_may_drive_refuses_a_stale_scan(rig, source):
+    r = rig()
+    r.link.scan_ages[source] = 0.6  # the default limit is 500 ms
+    assert r.sup.may_drive() == f"scan_stale: {source}"
+
+
+@pytest.mark.parametrize("source", ["lidar", "front", "back"])
+def test_may_drive_refuses_a_scan_never_heard(rig, source):
+    r = rig()
+    r.link.scan_ages[source] = None
+    assert r.sup.may_drive() == f"scan_stale: {source}"
+
+
+def test_may_drive_refuses_when_no_scan_report_has_arrived(rig):
+    r = rig()
+    r.link.scan_ages = {}
+    assert r.sup.may_drive() == "scan_stale: lidar"
+
+
+def test_may_drive_refuses_a_non_finite_scan_age(rig):
+    # Fail closed: NaN compares false against any limit.
+    r = rig()
+    r.link.scan_ages["front"] = float("nan")
+    assert r.sup.may_drive() == "scan_stale: front"
+
+
+def test_may_drive_allows_scans_at_the_limit_and_refuses_just_past_it(rig):
+    r = rig()
+    r.link.scan_ages = {source: 0.5 for source in SCAN_SOURCES}
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["back"] = 0.501
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+def test_the_scan_limit_defaults_to_500_ms_and_can_be_set(rig):
+    r = rig(scan_stale_ms=1000)
+    r.link.scan_ages = {source: 0.8 for source in SCAN_SOURCES}
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["lidar"] = 1.01
+    assert r.sup.may_drive() == "scan_stale: lidar"
+
+
+def test_scan_ages_are_read_on_the_supervisors_clock(rig):
+    clock = Clock(123.0)
+    r = rig(clock=clock)
+    assert r.sup.may_drive() is None
+    assert r.link.scan_nows == [123.0, 123.0, 123.0]
+
+
+async def test_a_relay_that_stops_reporting_reads_as_stale_scans(rig):
+    """Against the real NavLink: the child reports fresh scans, then goes
+    quiet. The ages grow on the shared clock until the gate refuses."""
+    from test_nav_link import FakeProcess
+
+    clock = Clock(10.0)
+    proc = FakeProcess()
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, clock=clock, ready_timeout_s=1.0)
+    r = rig(link=link, clock=clock)
+    proc.say({"ready": True})
+    await link.start()
+    assert r.sup.may_drive() == "scan_stale: lidar"  # nothing reported yet
+    proc.say({"scans": {"lidar": 0.1, "front": 0.1, "back": 0.1, "t": 1.0}})
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert r.sup.may_drive() is None
+    clock.t = 10.35  # 0.1 reported + 0.35 since: under 500 ms
+    assert r.sup.may_drive() is None
+    clock.t = 10.45  # 0.55: the child has gone quiet too long
+    assert r.sup.may_drive() == "scan_stale: lidar"
+    await link.close()
+
+
 def test_construction_refuses_a_drive_channel_that_is_not_joy(make_config):
     # Under `auto` an unusable /joy falls back to gRPC silently; nav must not.
     r = Rig(make_config)
@@ -278,7 +559,15 @@ def test_construction_refuses_a_drive_channel_that_is_not_joy(make_config):
         drive = FakeDrive([])
         drive.mode = mode
         with pytest.raises(ValueError, match="DRIVE_CHANNEL=joy"):
-            NavSupervisor(r.link, drive, r.safety, r.position, r.joy, r.state, r.battery.read)
+            NavSupervisor(r.link, drive, r.safety, r.position, r.joy, r.state, r.battery.read,
+                          zone_check=r.zones.check)
+
+
+def test_construction_requires_a_zone_check(make_config):
+    # There is no supervisor that walks past the zones: no default, no None.
+    r = Rig(make_config)
+    with pytest.raises(TypeError, match="zone_check"):
+        NavSupervisor(r.link, r.drive, r.safety, r.position, r.joy, r.state, r.battery.read)
 
 
 # --- run(): the loop ------------------------------------------------------------
@@ -347,6 +636,30 @@ async def test_run_tells_the_operator_why_it_stopped(rig):
         r.position.quality = "lost"
         await wait_for(lambda: reasons)
     assert reasons == ["localization_lost"]
+
+
+async def test_a_scan_going_stale_mid_drive_stops_cancels_and_says_so(rig):
+    # The collision monitor would carry on without the scan; the gate does not.
+    r = rig()
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.fresh()
+    r.sup.arm()
+    async with Running(r.sup):
+        await wait_for(lambda: len(r.drive.sets) >= 2)
+        r.link.scan_ages["front"] = 0.7
+        await wait_for(lambda: reasons)
+        sets_at_refusal = len(r.drive.sets)
+        assert r.log[sets_at_refusal:] == [("stop",), ("cancel",)]
+        # The scan coming back does not restart the goal: a person must.
+        r.link.scan_ages["front"] = 0.0
+        for _ in range(20):
+            r.fresh()
+            await asyncio.sleep(PERIOD_S)
+        assert len(r.drive.sets) == sets_at_refusal
+    assert reasons == ["scan_stale: front"]
+    assert r.sup.refusal == "scan_stale: front" and not r.sup.armed
+    assert r.link.cancels == 1
 
 
 async def test_run_stops_the_drive_when_cmd_vel_goes_stale(rig):

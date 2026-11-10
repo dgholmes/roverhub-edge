@@ -25,6 +25,7 @@ from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
 from nav_supervisor import NavSupervisor
+from nav_zones import NavZoneGate, build_zone_gate
 from position_provider import AmclPositionProvider, DeadReckoningPositionProvider
 from leg_config_detector import LegConfigDetector
 from posture_detector import PostureDetector
@@ -352,13 +353,14 @@ def with_position(frame, provider):
 def build_nav_controller(
     config: BridgeConfig, link: NavLink, drive: DriveChannel, safety: SafetyManager,
     position, latest_state: _LatestState, battery_read: Callable[[], Optional[float]],
-    on_status: Callable[[NavGoalStatus], None], clock: Callable[[], float] = NAV_CLOCK,
+    on_status: Callable[[NavGoalStatus], None], clock: Callable[[], float] = NAV_CLOCK, *, zone_gate: NavZoneGate,
 ) -> NavGoalController:
     """The supervisor over the same DriveChannel and JoyDriver DRIVE uses, the
     robot state the telemetry loop keeps, and the gate's battery reading."""
     supervisor = NavSupervisor(
         link, drive, safety, position, drive.joy, latest_state, battery_read,
-        config.nav_cmd_vel_stale_ms, clock=clock,
+        config.nav_cmd_vel_stale_ms, clock=clock, scan_stale_ms=config.nav_scan_stale_ms,
+        zone_check=zone_gate.check,
     )
     return NavGoalController(
         link, supervisor, drive, safety, drive.joy, on_status,
@@ -594,10 +596,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Nav goals: the supervisor gates Nav2's /cmd_vel onto the same drive
     # channel, and the controller runs each goal from NAV_GOTO to its end.
     nav: NavGoalController | None = None
+    zone_gate = None
     if nav_link is not None:
+        zone_gate = build_zone_gate(config.nav_zones_file, config.nav_map_id, config.nav_zone_margin_m)
         nav = build_nav_controller(
             config, nav_link, drive, safety, position, latest_state, latest_battery.read,
-            make_nav_status_handler(latest_state, publish_state),
+            make_nav_status_handler(latest_state, publish_state), zone_gate=zone_gate,
         )
 
     sender = CommandSender(
@@ -610,6 +614,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav=nav,
         nav_unavailable_reason=nav_off_reason,
         nav_map_id=config.nav_map_id,
+        nav_zone_gate=zone_gate,
         position_provider=position,
     )
 

@@ -114,7 +114,7 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     import sys
 
     for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID",
-                "NAV_SILENT_GOAL_S"):
+                "NAV_SILENT_GOAL_S", "NAV_SCAN_STALE_MS", "NAV_ZONES_FILE", "NAV_ZONE_MARGIN_M"):
         monkeypatch.delenv(key, raising=False)
     config = BridgeConfig.from_env()
     assert config.nav_enabled is False
@@ -126,6 +126,37 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     assert config.nav_map_id == ""
     # Longer than Nav2's own wait/recovery behaviours (Task 8 fix round 1).
     assert config.nav_silent_goal_s == 45.0
+    # Twice the child's 5 Hz report period plus the lidar's own slack.
+    assert config.nav_scan_stale_ms == 500
+    # No zones file: the bridge still starts, and every nav goal is refused.
+    assert config.nav_zones_file == ""
+    # The body reaches 0.37 m from its centre.
+    assert config.nav_zone_margin_m == 0.4
+
+
+def test_nav_zone_settings_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_ZONES_FILE", " /home/rover/maps/venue/zones.json ")
+    monkeypatch.setenv("NAV_ZONE_MARGIN_M", "0.6")
+    config = BridgeConfig.from_env()
+    assert config.nav_zones_file == "/home/rover/maps/venue/zones.json"
+    assert config.nav_zone_margin_m == 0.6
+
+
+@pytest.mark.parametrize("value", [-0.01, 2.01, float("nan"), float("inf"), True, "0.4"])
+def test_nav_zone_margin_m_out_of_range_fails_at_startup(value):
+    with pytest.raises(ValueError, match="nav_zone_margin_m"):
+        BridgeConfig(**_base(nav_zone_margin_m=value))
+
+
+@pytest.mark.parametrize("value", [0.0, 0, 0.4, 2.0, 2])
+def test_nav_zone_margin_m_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_zone_margin_m=value)).nav_zone_margin_m == value
+
+
+def test_a_bad_nav_zone_margin_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_ZONE_MARGIN_M", "3")
+    with pytest.raises(ValueError, match="NAV_ZONE_MARGIN_M"):
+        BridgeConfig.from_env()
 
 
 def test_nav_settings_from_env(monkeypatch):
@@ -135,7 +166,9 @@ def test_nav_settings_from_env(monkeypatch):
     monkeypatch.setenv("NAV_MAX_SPEED_MPS", "0.3")
     monkeypatch.setenv("NAV_MAP_ID", " map-venue ")
     monkeypatch.setenv("NAV_SILENT_GOAL_S", "60")
+    monkeypatch.setenv("NAV_SCAN_STALE_MS", "800")
     config = BridgeConfig.from_env()
+    assert config.nav_scan_stale_ms == 800
     assert config.nav_silent_goal_s == 60.0
     assert config.nav_map_id == "map-venue"
     assert config.nav_enabled is True
@@ -168,6 +201,24 @@ def test_nav_cmd_vel_stale_ms_out_of_range_fails_at_startup(value):
 @pytest.mark.parametrize("value", [1, 300, 1000])
 def test_nav_cmd_vel_stale_ms_in_range_is_accepted(value):
     assert BridgeConfig(**_base(nav_cmd_vel_stale_ms=value)).nav_cmd_vel_stale_ms == value
+
+
+@pytest.mark.parametrize("value", [0, 199, 2001, -500, 500.0, True, "500"])
+def test_nav_scan_stale_ms_out_of_range_fails_at_startup(value):
+    # Under 200 ms the child's 5 Hz report gap alone would refuse every walk.
+    with pytest.raises(ValueError, match="nav_scan_stale_ms"):
+        BridgeConfig(**_base(nav_scan_stale_ms=value))
+
+
+@pytest.mark.parametrize("value", [200, 500, 2000])
+def test_nav_scan_stale_ms_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_scan_stale_ms=value)).nav_scan_stale_ms == value
+
+
+def test_a_bad_nav_scan_stale_ms_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_SCAN_STALE_MS", "100")
+    with pytest.raises(ValueError, match="NAV_SCAN_STALE_MS"):
+        BridgeConfig.from_env()
 
 
 @pytest.mark.parametrize("value", [0.0, -5.0, float("nan"), float("inf")])

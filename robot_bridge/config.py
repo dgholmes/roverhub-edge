@@ -136,6 +136,18 @@ class BridgeConfig:
     # long is ended aborted ("nav2_silent"), releasing control and letting
     # idle power-down run again. Must exceed Nav2's own wait/recovery.
     nav_silent_goal_s: float = 45.0
+    # A scan -- the lidar's /scan or either of the robot's own -- older than
+    # this, or never heard, refuses nav (nav_supervisor.py): Nav2's collision
+    # monitor carries on without a source that has timed out. 500 is about two
+    # of /scan's periods at its loaded 5.7 Hz plus a report gap from the child.
+    nav_scan_stale_ms: int = 500
+    # The map's no-go zones and site boundary (nav_zones.py), written by the
+    # map tool beside the planning grid. Empty does not stop the bridge, but
+    # every nav goal is then refused -- like an empty NAV_MAP_ID.
+    nav_zones_file: str = ""
+    # How far from a zone's edge the robot's centre must stay: the body reaches
+    # 0.37 m from it.
+    nav_zone_margin_m: float = 0.4
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -153,6 +165,20 @@ class BridgeConfig:
             raise ValueError(
                 "nav_cmd_vel_stale_ms (NAV_CMD_VEL_STALE_MS) must be an integer in 1..1000 ms "
                 f"-- a /cmd_vel older than this stops the drive -- got {stale!r}"
+            )
+        # The floor is the relay child's 5 Hz report period: any lower and the
+        # gap between two reports alone would refuse every walk.
+        scan = self.nav_scan_stale_ms
+        if type(scan) is not int or not 200 <= scan <= 2000:
+            raise ValueError(
+                "nav_scan_stale_ms (NAV_SCAN_STALE_MS) must be an integer in 200..2000 ms "
+                f"-- a scan older than this stops the walk -- got {scan!r}"
+            )
+        margin = self.nav_zone_margin_m
+        if type(margin) not in (int, float) or not (math.isfinite(margin) and 0 <= margin <= 2.0):
+            raise ValueError(
+                "nav_zone_margin_m (NAV_ZONE_MARGIN_M) must be a finite number in 0..2.0 m "
+                f"-- the robot's centre stays this far from every zone edge -- got {margin!r}"
             )
         silent = self.nav_silent_goal_s
         if not (math.isfinite(silent) and silent > 0):
@@ -217,4 +243,7 @@ class BridgeConfig:
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
             nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
             nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
+            nav_scan_stale_ms=int(os.environ.get("NAV_SCAN_STALE_MS", "500")),
+            nav_zones_file=os.environ.get("NAV_ZONES_FILE", "").strip(),
+            nav_zone_margin_m=float(os.environ.get("NAV_ZONE_MARGIN_M", "0.4")),
         )

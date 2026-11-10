@@ -552,7 +552,7 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
     config = make_config(nav_enabled=True, drive_channel="joy", nav_python="/usr/bin/python3",
                          dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250,
-                         nav_silent_goal_s=50.0)
+                         nav_silent_goal_s=50.0, nav_scan_stale_ms=750)
     link, reason = main.build_nav_link(config)
     assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4)]
     assert link._clock is main.NAV_CLOCK is time.monotonic
@@ -568,16 +568,42 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     latest = _LatestState()
     battery = _LatestBattery()
     seen = []
-    nav = main.build_nav_controller(config, link, drive, safety, position, latest, battery.read, seen.append)
+    gate = main.build_zone_gate("", config.nav_map_id, config.nav_zone_margin_m)
+    nav = main.build_nav_controller(config, link, drive, safety, position, latest, battery.read, seen.append,
+                                    zone_gate=gate)
 
     assert isinstance(nav, NavGoalController)
     sup = nav.supervisor
+    assert sup._zone_check.__self__ is gate and sup._zone_check.__func__ is type(gate).check
     assert sup._clock is main.NAV_CLOCK
     assert sup._joy is joy and sup._drive is drive and sup._state is latest
     assert sup._battery == battery.read and sup._position is position and sup._safety is safety
     assert sup._stale_s == 0.25
+    assert sup._scan_stale_s == 0.75  # NAV_SCAN_STALE_MS reaches the gate
     assert nav._clock is main.NAV_CLOCK and nav._silent_goal_s == 50.0
     await link.close()
+
+
+def test_main_builds_one_zone_gate_from_config_and_hands_it_to_both(make_config):
+    """The supervisor (walking) and the sender (NAV_GOTO's goal point) judge
+    the same zones: one gate, built only when nav is, from NAV_ZONES_FILE,
+    NAV_MAP_ID and NAV_ZONE_MARGIN_M."""
+    import inspect
+    source = inspect.getsource(main.run)
+    build = "zone_gate = build_zone_gate(config.nav_zones_file, config.nav_map_id, config.nav_zone_margin_m)"
+    assert source.count(build) == 1
+    # Only inside the nav block: with nav off nothing is built or logged.
+    assert source.index("if nav_link is not None:") < source.index(build) < source.index("nav = build_nav_controller(")
+    assert "zone_gate = None" in source
+    assert "zone_gate=zone_gate" in source[source.index("nav = build_nav_controller("):source.index("sender = CommandSender(")]
+    sender_call = source[source.index("sender = CommandSender("):]
+    assert "nav_zone_gate=zone_gate" in sender_call[:sender_call.index(")\n")]
+
+
+def test_build_nav_controller_requires_the_zone_gate(make_config):
+    import inspect
+    parameter = inspect.signature(main.build_nav_controller).parameters["zone_gate"]
+    assert parameter.default is inspect.Parameter.empty
 
 
 def test_state_update_carries_the_nav_goal_from_latest_state(make_config):

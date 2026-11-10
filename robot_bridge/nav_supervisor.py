@@ -9,10 +9,24 @@ deliberately small: each tick at JOY_HZ it asks `may_drive()`, then either
 stops, or forwards the latest sample.
 
   * A refusal -- E-Stop, someone else holding control, a battery under the
-    drive floor or unknown, localisation lost, /joy unusable -- stops the
-    drive *before anything else is awaited*, so no queued setpoint can follow
-    the stop; then cancels the Nav2 goal; then disarms. A tick that raises
-    is a refusal too (`supervisor_error: ...`): the gate fails closed.
+    drive floor or unknown, localisation lost, the robot in a no-go zone or
+    outside the site boundary (or the zones not loaded), a scan older than
+    `scan_stale_ms` or never heard, /joy unusable -- stops the drive *before
+    anything else is awaited*, so no queued setpoint can follow the stop;
+    then cancels the Nav2 goal; then disarms. A tick that raises is a refusal
+    too (`supervisor_error: ...`): the gate fails closed.
+  * The zone rule exists because the lidar cannot see a drop: a no-go zone on
+    the map (stairs down, a ledge) is the only protection there, and Nav2 is
+    not the safety authority. `zone_check` (nav_zones.NavZoneGate.check)
+    judges the same pose the localisation rule just read, and its reason --
+    `in_no_go_zone: <name>`, `outside_geofence`, `zones_not_loaded: <why>` --
+    is the refusal. A pose that is not a finite number is `position_not_finite`.
+  * The scan rule exists because Nav2 Humble's collision monitor ignores a
+    source that has timed out and carries on: with the lidar driver or one of
+    the robot's own scans dead, Nav2 would keep walking the robot blind. The
+    relay child reports each scan's age (nav_link `scan_age_s`); a scan that
+    is stale, has never been heard, or whose child has stopped reporting is
+    `scan_stale: <source>`. There is no setting that turns it off.
   * A sample older than `cmd_vel_stale_ms` is a stop, not a hold: the robot
     keeps walking on its last stick (plan Task 1), so Nav2 going quiet must
     not mean "carry on". The goal stands, and a fresh sample drives again.
@@ -46,10 +60,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
+from nav_link import SCAN_SOURCES
 from safety_manager import NAV_OWNER_PREFIX
 
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
@@ -66,6 +82,12 @@ logger = logging.getLogger("robot_bridge.nav_supervisor")
 # the gate that honours it). Any other owner is a rival.
 NAV_GAIT = "walk"
 NAV_SPEED_RATIO = 100
+
+def _finite(value) -> bool:
+    if type(value) not in (int, float):  # None, and bool, are not coordinates
+        return False
+    return math.isfinite(value)
+
 
 _BATTERY_REASONS = {
     "REJECTED_BATTERY_CRITICAL": "battery_critical",
@@ -87,6 +109,8 @@ class NavSupervisor:
         *,
         clock: Callable[[], float] = time.monotonic,
         period_s: float = 1.0 / JOY_HZ,
+        scan_stale_ms: int = 500,
+        zone_check: Callable[[float, float], Optional[str]],
     ) -> None:
         if drive.mode != "joy":
             raise ValueError(
@@ -101,6 +125,10 @@ class NavSupervisor:
         self._state = latest_state
         self._battery = battery_percent_provider
         self._stale_s = cmd_vel_stale_ms / 1000.0
+        self._scan_stale_s = scan_stale_ms / 1000.0
+        # NavZoneGate.check in the bridge. Required, with no default: there is
+        # no supervisor that walks past the map's no-go zones and boundary.
+        self._zone_check = zone_check
         self._clock = clock
         self._period_s = period_s
         self._armed = False
@@ -128,7 +156,8 @@ class NavSupervisor:
 
     def may_drive(self) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
-        this order: E-Stop, control, battery, localisation, /joy. No I/O."""
+        this order: E-Stop, control, battery, localisation, zones, scans
+        (lidar, front, back), /joy. No I/O."""
         if self._safety.estop_active:
             return "estop"
         owner = self._safety.control_owner
@@ -139,8 +168,21 @@ class NavSupervisor:
         rejection = self._safety.battery_rejection("drive_home", self._battery())
         if rejection is not None:
             return _BATTERY_REASONS.get(rejection, rejection)
-        if self._position.get_position().quality == "lost":
+        position = self._position.get_position()  # once: both rules judge the same pose
+        if position.quality == "lost":
             return "localization_lost"
+        x, y = position.x_m, position.y_m
+        if not (_finite(x) and _finite(y)):
+            return "position_not_finite"
+        reason = self._zone_check(x, y)
+        if reason is not None:
+            return reason
+        now = self._clock()
+        for source in SCAN_SOURCES:
+            age = self._link.scan_age_s(source, now)
+            # Written so that None and NaN both refuse: NaN compares false.
+            if age is None or not age <= self._scan_stale_s:
+                return f"scan_stale: {source}"
         state = self._state
         reason = self._joy.unusable_reason(state.gait, state.robot_type, state.sdk_state)
         if reason is not None:

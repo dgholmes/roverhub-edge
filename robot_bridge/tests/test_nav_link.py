@@ -12,8 +12,8 @@ import math
 import pytest
 
 import nav_link
-from nav_link import CmdVel, NavLink, NavLinkError, PoseSample
-from nav_relay_process import parse_command_line
+from nav_link import CmdVel, NavLink, NavLinkError, PoseSample, ScanReport
+from nav_relay_process import parse_command_line, scan_report
 
 
 class FakeStdin:
@@ -217,6 +217,132 @@ async def test_pose_lines_land_in_last_pose():
     await settle()
     assert link.last_pose == PoseSample(
         x_m=1.5, y_m=-2.0, yaw_rad=0.5, cov_xy=0.04, cov_yaw=0.01, captured_at=7.0)
+    await link.close()
+
+
+FRESH = {"lidar": 0.1, "front": 0.05, "back": 0.2, "t": 1.0}
+
+
+async def test_scan_ages_are_none_before_any_report():
+    link, proc = await make()
+    assert link.last_scans is None
+    for source in ("lidar", "front", "back"):
+        assert link.scan_age_s(source) is None
+    await link.close()
+
+
+async def test_scan_lines_land_in_last_scans_stamped_on_receipt():
+    clock = Clock(42.0)
+    link, proc = await make(clock=clock)
+    proc.say({"scans": FRESH})
+    await settle()
+    assert link.last_scans == ScanReport(ages={"lidar": 0.1, "front": 0.05, "back": 0.2}, captured_at=42.0)
+    assert link.scan_age_s("lidar") == pytest.approx(0.1)
+    assert link.scan_age_s("front") == pytest.approx(0.05)
+    assert link.scan_age_s("back") == pytest.approx(0.2)
+    await link.close()
+
+
+async def test_scan_ages_grow_on_the_bridges_clock_until_the_next_report():
+    """A child that stops reporting makes every scan read older, so a dead
+    child reads as stale scans rather than as the last good report."""
+    clock = Clock(10.0)
+    link, proc = await make(clock=clock)
+    proc.say({"scans": FRESH})
+    await settle()
+    clock.t = 10.5
+    assert link.scan_age_s("lidar") == pytest.approx(0.6)
+    assert link.scan_age_s("back", now=11.0) == pytest.approx(1.2)
+    # A `now` before the report cannot make a scan look fresher than reported.
+    assert link.scan_age_s("lidar", now=9.0) == pytest.approx(0.1)
+    proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 2.0}})
+    await settle()
+    assert link.scan_age_s("lidar") == pytest.approx(0.0)
+    await link.close()
+
+
+async def test_a_source_never_heard_reads_none():
+    link, proc = await make()
+    proc.say({"scans": {"lidar": 0.1, "front": None, "t": 1.0}})  # back missing
+    await settle()
+    assert link.scan_age_s("lidar") == pytest.approx(0.1)
+    assert link.scan_age_s("front") is None
+    assert link.scan_age_s("back") is None
+    await link.close()
+
+
+async def test_unknown_scan_sources_are_ignored():
+    link, proc = await make()
+    proc.say({"scans": {**FRESH, "rear_left": 0.0, "side": "x"}})
+    await settle()
+    assert set(link.last_scans.ages) == {"lidar", "front", "back"}
+    assert link.scan_age_s("rear_left") is None
+    await link.close()
+
+
+@pytest.mark.parametrize("bad", [
+    "not an object",
+    {"lidar": -0.1, "front": 0.0, "back": 0.0},
+    {"lidar": "0.1", "front": 0.0, "back": 0.0},
+    {"lidar": True, "front": 0.0, "back": 0.0},
+    {"lidar": 0.1, "front": [0.1], "back": 0.0},
+])
+async def test_a_malformed_scan_line_is_skipped_and_keeps_the_last_report(bad):
+    clock = Clock(5.0)
+    link, proc = await make(clock=clock)
+    proc.say({"scans": FRESH})
+    await settle()
+    good = link.last_scans
+    clock.t = 6.0
+    proc.say({"scans": bad})
+    await settle()
+    assert link.last_scans is good
+    assert link._skipped_lines == 1
+    # The skipped line did not refresh anything: the ages kept growing.
+    assert link.scan_age_s("lidar") == pytest.approx(1.1)
+    await link.close()
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"scans": {"lidar": NaN, "front": 0.0, "back": 0.0}}\n',
+    b'{"scans": {"lidar": Infinity, "front": 0.0, "back": 0.0}}\n',
+])
+async def test_a_non_finite_scan_age_is_skipped(raw):
+    link, proc = await make()
+    proc.raw(raw)
+    await settle()
+    assert link.last_scans is None
+    assert link.scan_age_s("lidar") is None
+    await link.close()
+
+
+async def test_an_age_too_large_for_a_float_is_skipped_not_fatal():
+    # math.isfinite raises OverflowError on such an int; that must not reach
+    # the reader loop, which would give up on the child.
+    link, proc = await make()
+    proc.raw(b'{"scans": {"lidar": 1' + b"0" * 400 + b', "front": 0.0, "back": 0.0}}\n')
+    await settle()
+    assert link.available
+    assert link.last_scans is None
+    await link.close()
+
+
+async def test_a_non_finite_clock_reading_makes_every_scan_infinitely_old():
+    link, proc = await make(clock=Clock(1.0))
+    proc.say({"scans": FRESH})
+    await settle()
+    assert link.scan_age_s("lidar", now=math.nan) == math.inf
+    await link.close()
+
+
+async def test_the_childs_own_scan_report_parses():
+    """The two halves of the protocol cannot drift apart unnoticed."""
+    link, proc = await make(clock=Clock(3.0))
+    proc.say({"scans": scan_report({"lidar": 0.9, "front": 0.8}, now=1.0)})
+    await settle()
+    assert link.scan_age_s("lidar") == pytest.approx(0.1)
+    assert link.scan_age_s("front") == pytest.approx(0.2)
+    assert link.scan_age_s("back") is None
     await link.close()
 
 

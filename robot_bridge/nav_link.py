@@ -2,7 +2,7 @@
 
 The child is a ROS 2 subscriber and action client and publishes nothing the
 robot reads. This side keeps the latest of what it reports -- `last_cmd_vel`,
-`last_pose`, `goal_state` -- and writes goals, cancels and initial poses to it.
+`last_pose`, `last_scans`, `goal_state` -- and writes goals, cancels and initial poses to it.
 It never drives: NavSupervisor reads `last_cmd_vel` and alone decides whether
 it reaches DriveChannel.
 
@@ -21,6 +21,12 @@ hears only the latest goal's words.
 the child's `t`. The two are both time.monotonic() and agree on Linux, but the
 stale rule asks how long since the bridge last heard Nav2, and receipt time
 answers that without trusting another process's clock.
+
+Scan ages (`last_scans`, `scan_age_s`) work the same way: the child says how
+old each scan was when it wrote the line, and this side adds the time since it
+read it. So a child that stops reporting -- hung, dead, or its stdout stuck --
+makes every scan read older by the second, and the supervisor's scan rule
+refuses as if the scans themselves had stopped. Nothing here has to notice.
 """
 from __future__ import annotations
 
@@ -33,7 +39,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from nav_relay_process import CANCEL_WAIT_S
+from nav_relay_process import CANCEL_WAIT_S, SCAN_TOPICS
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -51,6 +57,9 @@ CLOSE_WAIT_S = CANCEL_WAIT_S + 1.0
 TERMINATE_WAIT_S = 1.0
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
+
+# The scan sources the child reports, in the order the supervisor checks them.
+SCAN_SOURCES: tuple[str, ...] = tuple(SCAN_TOPICS)
 
 
 class NavLinkError(RuntimeError):
@@ -80,8 +89,42 @@ class CmdVel:
     captured_at: float  # monotonic, this process's clock
 
 
+@dataclass(frozen=True)
+class ScanReport:
+    """The child's latest `scans` line: each SCAN_SOURCES source's age in
+    seconds when the child wrote it, None for one it has never heard."""
+
+    ages: dict[str, Optional[float]]
+    captured_at: float  # monotonic, this process's clock
+
+
 def _finite(value) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float: malformed, not fatal
+        return False
+
+
+def _scan_ages(obj) -> Optional[dict[str, Optional[float]]]:
+    """The known sources' ages, or None if the line is malformed.
+
+    An age is a finite number >= 0, or null. A known source left out reads as
+    never heard; a name the child did not mean (`t` among them) is ignored.
+    """
+    if not isinstance(obj, dict):
+        return None
+    ages: dict[str, Optional[float]] = {}
+    for source in SCAN_SOURCES:
+        age = obj.get(source)
+        if age is None:
+            ages[source] = None
+        elif _finite(age) and age >= 0:
+            ages[source] = float(age)
+        else:
+            return None
+    return ages
 
 
 def _fields(obj, names: tuple[str, ...]) -> Optional[tuple[float, ...]]:
@@ -115,6 +158,8 @@ class NavLink:
         self._skipped_lines = 0
         self.last_cmd_vel: Optional[CmdVel] = None
         self.last_pose: Optional[PoseSample] = None
+        # None until the child's first `scans` line: every scan reads unheard.
+        self.last_scans: Optional[ScanReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -139,6 +184,27 @@ class NavLink:
         if not self._ready.is_set():
             return "nav relay not ready yet"
         return None
+
+    def scan_age_s(self, source: str, now: Optional[float] = None) -> Optional[float]:
+        """How old `source`'s latest scan is at `now` (this process's clock;
+        default: now), in seconds: the age the child reported plus the time
+        since that report was read. None when no report has arrived yet or the
+        child has never heard that source. No I/O."""
+        report = self.last_scans
+        if report is None:
+            return None
+        age = report.ages.get(source)
+        if age is None:
+            return None
+        now = self._clock() if now is None else now
+        elapsed = now - report.captured_at
+        if not math.isfinite(elapsed):
+            # A broken clock reading says nothing about the scan: infinitely
+            # old, so the gate refuses.
+            return math.inf
+        # A `now` from before the report must not make a scan look fresher
+        # than the child said it was.
+        return age + max(0.0, elapsed)
 
     async def start(self) -> None:
         """Spawn the child and wait for its `{"ready": true}`. Never raises:
@@ -309,6 +375,14 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_pose = PoseSample(*values, captured_at=self._clock())
+        elif "scans" in msg:
+            ages = _scan_ages(msg["scans"])
+            if ages is None:
+                # Skipped, not cleared: the last good report keeps ageing, so
+                # a child that only ever writes garbage still reads as stale.
+                self._skip(raw)
+                return
+            self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
         elif "goal_state" in msg:
             word = msg["goal_state"]
             if word not in GOAL_STATES:

@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
+from nav_zones import goal_zone_rejection
 from safety_manager import SafetyManager, mission_step_allowed
 from shared.schemas.commands import (
     MISSION_OWNER_PREFIX,
@@ -166,6 +167,7 @@ class CommandSender:
         nav_unavailable_reason: Optional[str] = None,
         nav_map_id: Optional[str] = None,
         position_provider=None,
+        nav_zone_gate=None,
     ):
         # Tap-to-walk (nav_goals.NavGoalController). None while NAV_ENABLED is
         # off -- an un-updated device -- and then NAV_GOTO / NAV_CANCEL are
@@ -177,6 +179,9 @@ class CommandSender:
         # RESET_POSITION names the map it was picked on, and is refused when
         # it differs; with nav on and none configured, both are refused.
         self._nav_map_id = nav_map_id or None
+        # The map's no-go zones and boundary (nav_zones.NavZoneGate), checked
+        # against each NAV_GOTO's point; None with nav on refuses every goal.
+        self._nav_zone_gate = nav_zone_gate
         # RESET_POSITION without nav places this provider's estimate (dead
         # reckoning's map<-odom transform). Optional, like the others.
         self._position_provider = position_provider
@@ -866,6 +871,9 @@ class CommandSender:
         nav = self._require_nav()
         goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
         self._check_map(goal.map_id)
+        zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
+        if zone_rejection is not None:
+            raise SdkExecutionError(zone_rejection)
 
         def may_start() -> Optional[str]:
             if self._takeovers:

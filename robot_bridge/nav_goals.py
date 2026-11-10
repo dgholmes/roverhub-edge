@@ -13,8 +13,10 @@ STARTING
 `start()` is NAV_GOTO's body. Synchronously -- no await between the checks and
 the registration, so no stop can land in between -- it refuses a goal the
 supervisor would refuse (`may_drive()`: E-Stop, an operator holding control,
-the drive floor, localisation lost, /joy unusable or the remote live) or that
-the caller's own check refuses; then takes control as `nav:<goal_id>`,
+the drive floor, localisation lost, the robot in a no-go zone or outside the
+site boundary or the zones not loaded, a scan stale or never heard, /joy
+unusable or the remote live) or that the caller's own check refuses; then
+takes control as `nav:<goal_id>`,
 publishes the goal `active` and hands it to the relay child. It returns once
 Nav2 has ACCEPTED it, so the command's ack means "walking", never "arrived":
 a walk can far outlast the command timeout, and its outcome travels on

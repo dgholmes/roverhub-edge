@@ -2014,8 +2014,23 @@ from position_provider import DeadReckoningPositionProvider  # noqa: E402
 from test_joy_driver import FakeLink as FakeJoyLink  # noqa: E402
 from test_nav_link import FakeProcess  # noqa: E402
 from test_nav_supervisor import FakePosition  # noqa: E402
+from nav_zones import NavZoneGate, Zone, ZoneSet, build_zone_gate  # noqa: E402
 
 NAV_MAP = "map-venue"
+
+
+def _zone_gate(*zones, margin_m=0.4):
+    """A loaded gate for NAV_MAP; each zone is (zone_id, kind, label, polygon).
+    No zones: every point passes."""
+    built = [Zone(zone_id=z, kind=k, label=label, polygon=tuple(p)) for z, k, label, p in zones]
+    return NavZoneGate(ZoneSet(
+        map_id=NAV_MAP,
+        no_go=tuple(z for z in built if z.kind == "no_go"),
+        geofences=tuple(z for z in built if z.kind == "geofence"),
+    ), margin_m)
+
+
+_NO_GATE = object()
 CANCEL = ("write", {"cancel": True})
 DRIVE_STOP = ("drive_stop",)
 
@@ -2048,7 +2063,10 @@ class _NavDrive:
 class _NavRig:
     def __init__(self, make_config, *, map_id=NAV_MAP, sdk_state="balance_stand",
                  battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0,
-                 clock=None, silent_goal_s=45.0):
+                 clock=None, silent_goal_s=45.0, zone_gate=None):
+        # One zone gate for the supervisor and the sender, as main builds it.
+        # Default: loaded with no zones. _NO_GATE: the sender is given none.
+        self.zone_gate = _zone_gate() if zone_gate is None else zone_gate
         self.proc = FakeProcess()
         # One log: what the child is sent, drive stops, and robot calls.
         self.log = self.proc.log
@@ -2071,7 +2089,8 @@ class _NavRig:
         self.link = NavLink(spawn, clock=clock, ready_timeout_s=1.0)
         self.sup = NavSupervisor(
             self.link, self.drive, self.safety, self.position, self.joy, self.state,
-            lambda: self.battery, period_s=0.001, clock=clock)
+            lambda: self.battery, period_s=0.001, clock=clock,
+            zone_check=_zone_gate().check if self.zone_gate is _NO_GATE else self.zone_gate.check)
         self.statuses = []
         self.nav = NavGoalController(
             self.link, self.sup, self.drive, self.safety, self.joy, self.statuses.append,
@@ -2080,9 +2099,14 @@ class _NavRig:
         self.sender = CommandSender(
             self.adapter, self.safety, self.acks.append,
             battery_percent_provider=lambda: self.battery, velocity_driver=self.drive,
-            nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s)
+            nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s,
+            **({} if self.zone_gate is _NO_GATE else {"nav_zone_gate": self.zone_gate}))
 
     async def start(self):
+        # The real child reports scan ages from the start; without one every
+        # goal is refused scan_stale (nav_supervisor's scan rule). Said before
+        # ready, so it has landed by the time start() returns.
+        self.proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 0.0}})
         self.proc.say({"ready": True})
         await self.link.start()
         return self
@@ -2208,6 +2232,101 @@ async def test_nav_without_a_configured_map_fails_closed(make_config):
         assert cmd.failure_reason.startswith("REJECTED_NAV_NO_MAP: "), cmd.failure_reason
         assert "NAV_MAP_ID" in cmd.failure_reason
     assert rig.proc.sent() == []
+
+
+# --- NAV_GOTO and the map's zones (nav_zones.py) -----------------------------------
+#
+# The lidar cannot see a drop: a goal point in a no-go zone, outside the site
+# boundary, or with no zones loaded is refused before anything reaches Nav2.
+
+# The default goal is (1.5, -2.0).
+AROUND_GOAL = ((1.0, -3.0), (2.0, -3.0), (2.0, -1.0), (1.0, -1.0))
+WEST_OF_GOAL = ((-1.0, -3.0), (1.0, -3.0), (1.0, -1.0), (-1.0, -1.0))   # edge 0.5 m from it
+SITE = ((-9.0, -9.0), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0))
+
+
+def _assert_nothing_started(rig):
+    assert rig.goals() == [] and rig.safety.control_owner is None
+    assert rig.statuses == [] and not rig.sup.armed
+
+
+async def test_nav_goto_into_a_no_go_zone_is_refused(make_config):
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("stairs", "no_go", "Stairs down", AROUND_GOAL)))
+    cmd = await rig.goto(accept=False)
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason == "REJECTED_NAV_GOAL_IN_NO_GO_ZONE: Stairs down"
+    _assert_nothing_started(rig)
+
+
+async def test_nav_goto_within_the_margin_of_a_no_go_zone_is_refused(make_config):
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("ledge", "no_go", "", WEST_OF_GOAL)))
+    cmd = await rig.goto(accept=False, x_m=1.35)   # 0.35 m from the edge
+    assert cmd.failure_reason == "REJECTED_NAV_GOAL_IN_NO_GO_ZONE: ledge"
+    _assert_nothing_started(rig)
+
+
+async def test_nav_goto_just_beyond_the_margin_is_accepted(make_config):
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("ledge", "no_go", "", WEST_OF_GOAL),
+                                                          ("site", "geofence", "Site", SITE)))
+    cmd = await rig.goto()   # 0.5 m from the ledge, well inside the site
+    assert cmd.current_stage == "execution_completed"
+    assert rig.goals() == [{"x": 1.5, "y": -2.0, "yaw": None, "id": 1}]
+
+
+async def test_nav_goto_outside_the_geofence_is_refused(make_config):
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("site", "geofence", "Site", SITE)))
+    cmd = await rig.goto(accept=False, x_m=8.8)   # inside, but 0.2 m from the boundary
+    assert cmd.failure_reason == "REJECTED_NAV_GOAL_OUTSIDE_GEOFENCE"
+    _assert_nothing_started(rig)
+
+
+async def test_nav_goto_with_the_zones_not_loaded_is_refused(make_config):
+    rig = await nav_rig(make_config, zone_gate=build_zone_gate("", NAV_MAP, 0.4))
+    cmd = await rig.goto(accept=False)
+    assert cmd.failure_reason == "REJECTED_NAV_ZONES_NOT_LOADED: NAV_ZONES_FILE is not set"
+    _assert_nothing_started(rig)
+
+
+async def test_nav_goto_on_a_bridge_given_no_zone_gate_is_refused(make_config):
+    # Fail closed: nav running without a gate cannot start a goal past the zones.
+    rig = await nav_rig(make_config, zone_gate=_NO_GATE)
+    cmd = await rig.goto(accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_NAV_ZONES_NOT_LOADED: ")
+    _assert_nothing_started(rig)
+
+
+async def test_the_map_is_checked_before_the_zones(make_config):
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("stairs", "no_go", "Stairs", AROUND_GOAL)))
+    cmd = await rig.goto(accept=False, map_id="map-old")
+    assert cmd.failure_reason.startswith("REJECTED_NAV_MAP_MISMATCH: ")
+
+
+async def test_reset_position_inside_a_no_go_zone_is_accepted_and_then_nav_refuses_to_walk(make_config):
+    """Placing the robot's estimate where it really stands must always work,
+    even in a zone; walking out is then for a person, not for Nav2."""
+    around_reset = ((2.0, 3.0), (4.0, 3.0), (4.0, 5.0), (2.0, 5.0))   # RESET's point is (3, 4)
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("dock", "no_go", "Loading dock", around_reset)))
+    cmd = await rig.send("RESET_POSITION", params=_reset_params())
+    assert cmd.current_stage == "execution_completed"
+    assert len(rig.initial_poses()) == 1
+
+    rig.position.x_m, rig.position.y_m = 3.0, 4.0   # AMCL now has the robot there
+    goto = await rig.goto(accept=False)              # the goal itself is clear
+    assert goto.failure_reason == "REJECTED_NAV_REFUSED: in_no_go_zone: Loading dock"
+    _assert_nothing_started(rig)
+
+
+async def test_a_bridge_with_nav_off_is_unaffected_by_zones(make_config):
+    from test_position_provider import _frame
+    position = DeadReckoningPositionProvider()
+    position.update(_frame(x=1.0, y=1.0, yaw_rad=0.0))
+    refusing = build_zone_gate("", NAV_MAP, 0.4)
+    sender, acks = _plain_sender(make_config, position=position, nav_zone_gate=refusing)
+    await sender.handle_command(_command(
+        "NAV_GOTO", {"x_m": 1.0, "y_m": 2.0, "map_id": NAV_MAP, "floor_id": "f1"}))
+    assert acks[-1].failure_reason.startswith("REJECTED_NAV_DISABLED: ")
+    await sender.handle_command(_command("RESET_POSITION", _reset_params()))
+    assert acks[-1].current_stage == "execution_completed"
 
 
 @pytest.mark.parametrize("params", [

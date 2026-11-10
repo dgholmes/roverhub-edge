@@ -29,9 +29,20 @@ stdout one JSON object per line:
                                                 and from TF at TF_POSE_HZ
          {"goal_state": "accepted"|"succeeded"|"aborted"|"canceled"|"rejected",
           "goal": n}                             `goal` echoes the goal's id
+         {"scans": {"lidar": age | null, "front": age | null,
+                    "back": age | null, "t"}}    at SCAN_REPORT_HZ
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
-       x and y variances, cov_yaw its yaw variance.
+       x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
+       since that source's last message arrived here, null if none ever has;
+       the sources are SCAN_TOPICS.
+
+Why the scan ages. Nav2 Humble's collision monitor ignores a source that has
+timed out and carries on, so if the lidar driver or one of the robot's scans
+dies mid-walk, Nav2 keeps steering blind. The bridge's gate (nav_supervisor)
+refuses instead, and it can only do that if it hears how old each scan is.
+Arrival is all that matters, so the messages are taken raw and never
+deserialised: this box is CPU-tight.
 
 Two sources of `pose` (final review C1). AMCL publishes /amcl_pose only after
 odometry has moved update_min_d / update_min_a, so a robot standing still hears
@@ -77,6 +88,19 @@ TF_POSE_HZ = 10.0
 TF_POSE_MAX_AGE_S = 0.5
 CANCEL_WAIT_S = 2.0
 SERVER_WAIT_S = 1.0
+
+# The scans Nav2 steers by, by the name the bridge gates on, in the order it
+# checks them. /scan is the lidar flattened by cloud_to_scan (AMCL and both
+# costmaps read it); the other two are the robot's own near-field scans,
+# re-stamped on this host, and the collision monitor's only sources.
+SCAN_TOPICS = {
+    "lidar": "/scan",
+    "front": "/front_scan_now",
+    "back": "/back_scan_now",
+}
+# How often the ages are reported. The bridge's limit (NAV_SCAN_STALE_MS) has a
+# floor of 200 ms because of this: a gap between two reports is an age too.
+SCAN_REPORT_HZ = 5.0
 
 # action_msgs/msg/GoalStatus
 STATUS_SUCCEEDED = 4
@@ -244,6 +268,23 @@ def tf_pose_report(translation, rotation, stamp_s: float, now_s: float, covarian
             "cov_yaw": float(covariance[1]), "t": t}
 
 
+def scan_report(last_seen: dict, now: float) -> dict:
+    """The `scans` line: each SCAN_TOPICS source's age at `now`, in seconds.
+
+    `last_seen` maps a source name to the time.monotonic() its last message
+    arrived. A source with no entry has never been heard and reads null, and so
+    does a non-finite time: the bridge must never be handed an age it could
+    compare as fresh. Names outside SCAN_TOPICS are not reported.
+    """
+    report = {}
+    for name in SCAN_TOPICS:
+        seen = last_seen.get(name)
+        age = None if seen is None else now - seen
+        report[name] = age if age is not None and math.isfinite(age) else None
+    report["t"] = now
+    return report
+
+
 def goal_yaw(yaw: "float | None", goal_x: float, goal_y: float, pose: "tuple[float, float] | None") -> float:
     """The yaw to send with a goal.
 
@@ -403,7 +444,8 @@ def main() -> int:
     from rclpy.action import ActionClient
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from sensor_msgs.msg import LaserScan
 
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
@@ -417,7 +459,8 @@ def main() -> int:
     tracker = GoalTracker()
     # "cov": (cov_xy, cov_yaw) of the last /amcl_pose; None until AMCL has
     # published one, and until then the TF pose says nothing.
-    state = {"pose": None, "handle": None, "cov": None}
+    # "scans": source name -> time.monotonic() of its last message.
+    state = {"pose": None, "handle": None, "cov": None, "scans": {}}
     state_lock = threading.Lock()
     # Subscriptions only (/tf, /tf_static), spun by the executor below. Held by
     # name for the life of main(): Humble's TransformListener unregisters its
@@ -469,8 +512,27 @@ def main() -> int:
             state["pose"] = (report["x"], report["y"])
         _emit({"pose": report})
 
+    def on_scan_from(name: str):
+        def on_scan(_raw) -> None:  # undeserialised bytes: only the arrival matters
+            arrived = time.monotonic()
+            with state_lock:
+                state["scans"][name] = arrived
+        return on_scan
+
+    def on_scan_tick() -> None:
+        with state_lock:
+            seen = dict(state["scans"])
+        # The clock is read after the copy, so no arrival in it is later than
+        # `now` and no age comes out negative.
+        _emit({"scans": scan_report(seen, time.monotonic())})
+
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
     node.create_timer(1.0 / TF_POSE_HZ, on_tf_tick)
+    # Sensor-data QoS is best effort, which matches a reliable writer and a
+    # best-effort one alike; a reliable reader would silently miss the latter.
+    for name, topic in SCAN_TOPICS.items():
+        node.create_subscription(LaserScan, topic, on_scan_from(name), qos_profile_sensor_data, raw=True)
+    node.create_timer(1.0 / SCAN_REPORT_HZ, on_scan_tick)
     # AMCL publishes /amcl_pose RELIABLE + TRANSIENT_LOCAL; a Volatile reader
     # would miss the last pose published before this child started.
     amcl_qos = QoSProfile(

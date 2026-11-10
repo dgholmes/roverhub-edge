@@ -27,7 +27,9 @@ from nav_relay_process import (
     pose_from_transform,
     pose_report,
     quaternion_to_yaw,
+    SCAN_TOPICS,
     claim_accepted_goal,
+    scan_report,
     supersede_previous_goal,
     tf_pose_report,
     transform_is_fresh,
@@ -287,6 +289,60 @@ def test_a_null_goal_yaw_on_the_robot_itself_falls_back_to_zero():
     assert goal_yaw(None, 1.0, 1.0, (1.0, 1.0)) == 0.0
 
 
+# ---- scan freshness --------------------------------------------------------
+
+
+def test_the_scan_sources_are_the_lidar_scan_and_the_robots_two():
+    # The names the bridge gates on, in the order it checks them.
+    assert SCAN_TOPICS == {"lidar": "/scan", "front": "/front_scan_now", "back": "/back_scan_now"}
+    assert list(SCAN_TOPICS) == ["lidar", "front", "back"]
+
+
+def test_scan_report_gives_each_sources_age_since_its_last_arrival():
+    report = scan_report({"lidar": 99.9, "front": 99.5, "back": 98.0}, now=100.0)
+    assert report == {
+        "lidar": pytest.approx(0.1), "front": pytest.approx(0.5), "back": pytest.approx(2.0), "t": 100.0,
+    }
+
+
+def test_scan_report_says_null_for_a_source_never_heard():
+    assert scan_report({"front": 99.0}, now=100.0) == {
+        "lidar": None, "front": pytest.approx(1.0), "back": None, "t": 100.0,
+    }
+    assert scan_report({}, now=5.0) == {"lidar": None, "front": None, "back": None, "t": 5.0}
+
+
+def test_scan_report_names_only_the_known_sources():
+    report = scan_report({"lidar": 1.0, "front": 1.0, "back": 1.0, "rear_left": 1.0}, now=1.0)
+    assert set(report) == {"lidar", "front", "back", "t"}
+
+
+def test_scan_report_says_null_rather_than_a_non_finite_age():
+    # A NaN age must never reach the bridge as a number it could compare.
+    report = scan_report({"lidar": math.nan, "front": math.inf, "back": 1.0}, now=2.0)
+    assert report["lidar"] is None and report["front"] is None
+    assert report["back"] == pytest.approx(1.0)
+
+
+def test_scan_report_lines_are_plain_json():
+    line = json.dumps({"scans": scan_report({"lidar": 1.0}, now=1.25)})
+    assert json.loads(line) == {"scans": {"lidar": 0.25, "front": None, "back": None, "t": 1.25}}
+
+
+def test_the_child_reports_scan_ages_on_a_timer():
+    """The ROS half cannot run here: pin that main() subscribes to every scan
+    source with the sensor-data QoS, undeserialised, and reports their ages on
+    a timer at SCAN_REPORT_HZ."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    main_body = source[source.index("def main() -> int:"):]
+    assert "qos_profile_sensor_data" in main_body
+    assert "raw=True" in main_body
+    assert "for name, topic in SCAN_TOPICS.items()" in main_body
+    assert "create_timer(1.0 / SCAN_REPORT_HZ" in main_body
+    assert '_emit({"scans": scan_report(' in main_body
+    assert nav_relay_process.SCAN_REPORT_HZ == 5.0
+
+
 # ---- goal status mapping and the tracker ---------------------------------
 
 
@@ -494,7 +550,7 @@ def test_importing_the_module_does_not_import_ros_or_the_sdk():
     # A fresh interpreter: other tests in the suite install fake SDK modules.
     code = (
         "import sys, nav_relay_process; "
-        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'tf2_ros', 'dobot_quad', "
+        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'sensor_msgs', 'tf2_ros', 'dobot_quad', "
         "'dds_middleware_python') if m in sys.modules]; "
         "sys.exit(1 if bad else 0)"
     )
