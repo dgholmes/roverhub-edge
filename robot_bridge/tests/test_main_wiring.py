@@ -715,3 +715,54 @@ def test_nav_coroutines_with_nav_off_is_empty():
     from main import nav_coroutines
 
     assert nav_coroutines(None, None, asyncio.Event()) == []
+
+
+# ---- the bridge's position on the wire (2026-11-10) --------------------------
+
+
+def _telemetry_frame():
+    from shared.schemas.telemetry import TelemetryFrame
+
+    zero = (0.0, 0.0, 0.0)
+    return TelemetryFrame(
+        robot_id="rover-jetson", site_id="site-dev", robot_type="quad",
+        pos_body=(-0.95, -3.60, 0.43), vel_body=zero, acc_body=zero, omega_body=zero, ori_body=zero,
+        jpos_leg=[0.0] * 12, jvel_leg=[0.0] * 12, jtau_leg=[0.0] * 12, grf_left=zero, grf_right=zero,
+        speed_ratio=50, battery_percent=80.0, obstacle_avoidance_enabled=True,
+        grpc_freshness="live", captured_at="2026-11-10T08:00:00Z",
+    )
+
+
+class _FixedProvider:
+    def __init__(self, position):
+        self.position = position
+
+    def get_position(self):
+        return self.position
+
+
+def test_with_position_puts_the_providers_answer_on_the_frame():
+    """Until 2026-11-10 AMCL's map pose never left the bridge: the console drew
+    raw pos_body as dead_reckoning and tap-to-walk refused every goal."""
+    from shared.schemas.robot_state import RobotPosition
+
+    pos = RobotPosition(
+        x_m=-0.94, y_m=-3.70, heading_deg=66.3, provider="slam", quality="localized",
+        accuracy_m=0.47, freshness="live", updated_at="2026-11-10T08:00:00Z",
+    )
+    frame = main.with_position(_telemetry_frame(), _FixedProvider(pos))
+    assert frame.position == pos
+    assert frame.pos_body == (-0.95, -3.60, 0.43)  # raw odometry untouched
+
+
+def test_with_position_never_costs_the_frame():
+    """It runs on the unguarded 10 Hz telemetry path: a provider that raises
+    must not stop telemetry, only leave the position off."""
+
+    class Broken:
+        def get_position(self):
+            raise RuntimeError("boom")
+
+    frame = main.with_position(_telemetry_frame(), Broken())
+    assert frame.position is None
+    assert frame.robot_id == "rover-jetson"

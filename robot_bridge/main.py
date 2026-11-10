@@ -337,6 +337,18 @@ def build_position_provider(nav_link: Optional[NavLink], clock: Callable[[], flo
     return AmclPositionProvider(clock, lambda: nav_link.last_pose)
 
 
+def with_position(frame, provider):
+    """The telemetry frame with the position provider's answer on it, so the
+    console draws the pose the bridge -- and Nav2 -- actually use, not raw
+    odometry. Runs on the unguarded 10 Hz telemetry path, so a provider fault
+    leaves the position off rather than costing the frame."""
+    try:
+        return frame.model_copy(update={"position": provider.get_position()})
+    except Exception:  # noqa: BLE001 -- telemetry must keep flowing
+        logger.exception("position provider failed; telemetry sent without a position")
+        return frame
+
+
 def build_nav_controller(
     config: BridgeConfig, link: NavLink, drive: DriveChannel, safety: SafetyManager,
     position, latest_state: _LatestState, battery_read: Callable[[], Optional[float]],
@@ -545,10 +557,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         )
 
     async def on_frame(frame):
-        connection.publish_telemetry(frame)
+        # Fed first, so the position published with this frame is current.
+        position.update(frame)
+        connection.publish_telemetry(with_position(frame, position))
         latest_battery.update(frame.battery_percent)
         latest_state.obstacle_avoidance = frame.obstacle_avoidance_enabled
-        position.update(frame)
 
     async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
         latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
