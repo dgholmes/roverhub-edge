@@ -10,7 +10,13 @@ from pydantic import TypeAdapter, ValidationError
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
 from safety_manager import SafetyManager, mission_step_allowed
-from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, CommandStageEvent
+from shared.schemas.commands import (
+    MISSION_OWNER_PREFIX,
+    Command,
+    CommandStageEvent,
+    NavGotoParams,
+    ResetPositionParams,
+)
 from shared.schemas.missions import CommandStep, IfStep, ProgramStep, RepeatStep, RepeatUntilStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
@@ -46,6 +52,24 @@ PASSIVE_WAKE_TIMEOUT_S = 10.0
 # boundary, so a malformed program fails its start with a reason instead of
 # failing somewhere mid-run (spec 2026-10-29 section 6.6).
 _PROGRAM_STEPS = TypeAdapter(List[ProgramStep])
+
+
+def _validated(model, params: Optional[dict], numeric: tuple):
+    """`params` as `model`, validated at the edge's own boundary: the backend
+    validates leniently and publishes the raw dict. A number sent as a string
+    ("1.5") is read as the number; a bool is refused outright -- pydantic would
+    read True as 1.0, a coordinate nobody meant. Raises SdkExecutionError
+    ("REJECTED_INVALID_PARAMS: ...") naming the first problem."""
+    params = params or {}
+    for name in numeric:
+        if isinstance(params.get(name), bool):
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: {name} must be a number, not {params[name]!r}")
+    try:
+        return model.model_validate(params)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(part) for part in first["loc"]) or "params"
+        raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: {where}: {first['msg']}") from None
 
 
 def _forbidden_step(steps: List[ProgramStep]) -> Optional[CommandStep]:
@@ -138,7 +162,28 @@ class CommandSender:
         cmd_timeout_s: float = DEFAULT_CMD_TIMEOUT_S,
         velocity_driver=None,
         snapshot_capturer: Optional[Callable[[str], dict]] = None,
+        nav=None,
+        nav_unavailable_reason: Optional[str] = None,
+        nav_map_id: Optional[str] = None,
+        position_provider=None,
     ):
+        # Tap-to-walk (nav_goals.NavGoalController). None while NAV_ENABLED is
+        # off -- an un-updated device -- and then NAV_GOTO / NAV_CANCEL are
+        # refused with a reason; `nav_unavailable_reason` says why when nav is
+        # on but could not be built (it needs DRIVE_CHANNEL=joy).
+        self._nav = nav
+        self._nav_unavailable_reason = nav_unavailable_reason
+        # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
+        # RESET_POSITION names the map it was picked on, and is refused when
+        # it differs; with nav on and none configured, both are refused.
+        self._nav_map_id = nav_map_id or None
+        # RESET_POSITION without nav places this provider's estimate (dead
+        # reckoning's map<-odom transform). Optional, like the others.
+        self._position_provider = position_provider
+        # TAKE_CONTROLs in flight. Between ending a nav goal and claiming
+        # control nobody owns the robot; a NAV_GOTO in that window would walk
+        # off under the operator, so it is refused while this is non-zero.
+        self._takeovers = 0
         # Takes a camera name, returns the Command.result payload. Injected for
         # the same reason clip_fetcher is: it does HTTP, and neither the HTTP
         # dependency nor stream_manager belongs in this module's import surface.
@@ -365,7 +410,9 @@ class CommandSender:
             # unknown (2026-08-12 audit F3). Cancelling first means the stop is
             # the only thing the robot is being told. No ramp: that is the
             # difference between an E-Stop and a key release.
-            await self.stop_all_motion("E-Stop")
+            # A nav goal is part of "every motion": its drive is stopped and
+            # its Nav2 goal cancelled inside this, before `emergency`.
+            await self.stop_all_motion("E-Stop", nav_reason="estop")
             await self._adapter.set_state(ESTOP_TARGET_STATE)
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
@@ -422,26 +469,36 @@ class CommandSender:
                 # handle_command, across its awaits.
                 raise SdkExecutionError(
                     "REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
-            if executor is not None:
-                await executor.pause_for_operator(command.initiated_by)
-                active = executor.active_run
-                run_paused = active is not None and active.status == "paused"
-            # A drive held from another tab of the same operator is cut
-            # before the stand-up chain, as for SET_STATE below.
-            await self._stop_drive()
+            self._takeovers += 1
             try:
-                await self.warm_up(robot_type)
-            except BaseException:
-                # The run paused for an operator who never got control, so
-                # nobody will release to resume it: end it rather than leave
-                # it paused forever with the mission's hold still on the robot.
-                if run_paused:
-                    executor.abort("controlLost")
-                raise
-            # Claimed only after the warm-up chain succeeds -- a failed
-            # bring-up must not leave the robot locked to an operator who never
-            # actually got control of it.
-            self._safety.acquire_control(command.initiated_by)
+                if executor is not None:
+                    await executor.pause_for_operator(command.initiated_by)
+                    active = executor.active_run
+                    run_paused = active is not None and active.status == "paused"
+                # A nav goal walking is cancelled, not paused: the person wins
+                # (Review Focus #4). Here, in the handler, with the drive stop
+                # and the cancel awaited -- not left to the supervisor's next
+                # tick, which a walk switch can block for seconds.
+                if self._nav is not None:
+                    await self._nav.stop("canceled", "operator_took_control")
+                # A drive held from another tab of the same operator is cut
+                # before the stand-up chain, as for SET_STATE below.
+                await self._stop_drive()
+                try:
+                    await self.warm_up(robot_type)
+                except BaseException:
+                    # The run paused for an operator who never got control, so
+                    # nobody will release to resume it: end it rather than leave
+                    # it paused forever with the mission's hold still on the robot.
+                    if run_paused:
+                        executor.abort("controlLost")
+                    raise
+                # Claimed only after the warm-up chain succeeds -- a failed
+                # bring-up must not leave the robot locked to an operator who never
+                # actually got control of it.
+                self._safety.acquire_control(command.initiated_by)
+            finally:
+                self._takeovers -= 1
         elif command.type == "RELEASE_CONTROL":
             # Mirrors TAKE_CONTROL: abstract_state is derived purely from
             # sdk_state (state_machine.compute_abstract_state), which keeps
@@ -459,7 +516,7 @@ class CommandSender:
             # executing -- first: the robot is leaving manual control, so a
             # sequence still in flight would keep driving it through (and past)
             # the transition out.
-            await self.stop_all_motion("release of control")
+            await self.stop_all_motion("release of control", nav_reason="release_control")
             # A robot in `passive` cannot be moved over the SDK; the release
             # itself must still go through so nobody is left holding it.
             # A robot lying down (`ready`, `stand_down`) is left lying down:
@@ -496,6 +553,12 @@ class CommandSender:
             if not run_id:
                 raise SdkExecutionError("STOP_MISSION carries no run_id")
             await self._require_mission_executor().stop(str(run_id))
+        elif command.type == "NAV_GOTO":
+            await self._nav_goto(params, command.command_id, dispatch_epoch)
+        elif command.type == "NAV_CANCEL":
+            await self._nav_cancel()
+        elif command.type == "RESET_POSITION":
+            await self._reset_position(params)
         elif command.type == "SET_STATE":
             # A held drive is cut first, here and for SET_GAIT / CHANGE_MODE:
             # its channel was picked once, when it started, so a /joy stick
@@ -723,11 +786,87 @@ class CommandSender:
         except MissionRejected as rejected:
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
 
-    async def stop_all_motion(self, reason: str) -> None:
-        """Cut every motion in flight: discrete ones (via the adapter) and the
-        held DRIVE sequence (via velocity_driver). Used by ESTOP and
-        RELEASE_CONTROL, and by the mission executor (BridgeExecutorHost) to
-        pause, stop or time out a run.
+    # -- tap-to-walk (Task 8) ----------------------------------------------
+
+    def _require_nav(self):
+        if self._nav is not None:
+            return self._nav
+        if self._nav_unavailable_reason:
+            raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {self._nav_unavailable_reason}")
+        raise SdkExecutionError(
+            "REJECTED_NAV_DISABLED: tap-to-walk is off on this bridge (NAV_ENABLED is not true)")
+
+    def _check_map(self, map_id: str) -> None:
+        """The plan's map check: a coordinate means something only in the frame
+        it was picked in, and the console can hold a stale map after a
+        re-survey."""
+        if self._nav_map_id is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_NO_MAP: this bridge has no NAV_MAP_ID, so it cannot tell which "
+                "map it is localised on -- refusing rather than use an unknown frame")
+        if map_id != self._nav_map_id:
+            raise SdkExecutionError(
+                f"REJECTED_NAV_MAP_MISMATCH: the point is on map {map_id!r} but this robot is "
+                f"localised on {self._nav_map_id!r} -- reload the map in the console")
+
+    async def _nav_goto(self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None) -> None:
+        """NAV_GOTO: walk to a map point. New work (battery tier 3, checked by
+        the gate); refused if the supervisor would refuse it, so the remote,
+        an operator holding control, localisation and /joy all count. Returns
+        once Nav2 accepts the goal; the walk's outcome is StateUpdate.nav_goal."""
+        nav = self._require_nav()
+        goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
+        self._check_map(goal.map_id)
+
+        def may_start() -> Optional[str]:
+            if self._takeovers:
+                return "REJECTED_NOT_CONTROL_OWNER: an operator is taking control"
+            # A stop (E-Stop, release) that landed since the gate approved this.
+            if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+                return "REJECTED_NAV_CANCELLED: a stop request landed before the goal was sent"
+            return None
+
+        await nav.start(goal_id, goal, may_start)
+
+    async def _nav_cancel(self) -> None:
+        """NAV_CANCEL: never needs ownership -- stopping is never harder than
+        moving (the gate approves it unconditionally)."""
+        await self._require_nav().cancel()
+
+    async def _reset_position(self, params: dict) -> None:
+        """RESET_POSITION: the operator says where the robot stands on the map.
+
+        With nav: AMCL is seeded (NavLink.set_initial_pose) after the map
+        check, and refused while a goal walks. Without nav: dead reckoning's
+        map<-odom transform is set so the current odom pose reads as the given
+        point (DeadReckoningPositionProvider.place) -- checked against
+        NAV_MAP_ID only when one is configured, since dead reckoning has no
+        map of its own. Ownership is the gate's: an operator holding control
+        may place the robot, and anyone may while nobody holds it."""
+        place = _validated(ResetPositionParams, params, ("x_m", "y_m", "heading_deg"))
+        if self._nav is not None:
+            self._check_map(place.map_id)
+            await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
+            return
+        if self._nav_unavailable_reason:
+            raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {self._nav_unavailable_reason}")
+        if self._nav_map_id is not None:
+            self._check_map(place.map_id)
+        placer = getattr(self._position_provider, "place", None)
+        if placer is None:
+            raise SdkExecutionError(
+                "REJECTED_POSITION_UNAVAILABLE: this bridge has no position estimate that can be placed")
+        if not placer(place.x_m, place.y_m, place.heading_deg):
+            raise SdkExecutionError(
+                "REJECTED_NO_ODOMETRY: no odometry has arrived from the robot yet, so there is "
+                "no pose to place -- try again once telemetry is flowing")
+
+    async def stop_all_motion(self, reason: str, nav_reason: Optional[str] = None) -> None:
+        """Cut every motion in flight: discrete ones (via the adapter), the
+        held DRIVE sequence (via velocity_driver) and a nav goal (its drive
+        stopped and its Nav2 goal cancelled, as `canceled` / `nav_reason`).
+        Used by ESTOP and RELEASE_CONTROL, and by the mission executor
+        (BridgeExecutorHost) to pause, stop or time out a run.
 
         Only those. A new motion arriving while another runs is NOT
         preempted -- each command is its own coroutine and nothing serialises
@@ -738,11 +877,18 @@ class CommandSender:
         happen regardless. (It is a flag flip plus a non-blocking call.cancel(),
         so it should not fail; this is the belt to that brace.)
         """
+        # The nav goal's bookkeeping first, before any await: the supervisor
+        # is disarmed here, so no /cmd_vel sample can follow the stop.
+        nav_tail = self._nav.halt("canceled", nav_reason or reason) if self._nav is not None else None
         try:
-            await self._adapter.cancel_motions(reason)
-        except Exception:
-            logger.exception("cancelling in-flight motions for %s failed; continuing", reason)
-        await self._stop_drive()
+            try:
+                await self._adapter.cancel_motions(reason)
+            except Exception:
+                logger.exception("cancelling in-flight motions for %s failed; continuing", reason)
+            await self._stop_drive()
+        finally:
+            if nav_tail is not None:
+                await nav_tail
 
     async def _stop_drive(self) -> None:
         """Cut any held DRIVE sequence immediately, with no braking ramp.

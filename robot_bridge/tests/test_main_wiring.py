@@ -502,3 +502,162 @@ async def test_close_drive_closes_the_link_even_if_stopping_fails():
 
     await main.close_drive(Drive(), Link())
     assert closed == [True]
+
+
+# --- Tap-to-walk (Task 8): nav behind NAV_ENABLED ------------------------------
+
+
+def _nav_spawner(spawned):
+    def spawn_nav_relay(python, domain_id, max_speed_mps):
+        spawned.append((python, domain_id, max_speed_mps))
+
+        async def spawn():
+            raise RuntimeError("no child in tests")
+
+        return spawn
+
+    return spawn_nav_relay
+
+
+def test_nav_disabled_builds_no_nav_link(make_config, monkeypatch):
+    """An un-updated device: nothing spawned, and dead reckoning stays."""
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    assert main.build_nav_link(make_config()) == (None, None)
+    assert spawned == []
+    assert isinstance(main.build_position_provider(None), main.DeadReckoningPositionProvider)
+
+
+def test_nav_enabled_off_joy_spawns_nothing_and_says_why(make_config, monkeypatch):
+    """Under auto an unusable /joy would fall back to gRPC silently: nav fails
+    loudly instead -- every goal refused with this reason, the bridge still up."""
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    link, reason = main.build_nav_link(make_config(nav_enabled=True, drive_channel="auto"))
+    assert link is None and spawned == []
+    assert "DRIVE_CHANNEL=joy" in reason and "'auto'" in reason
+
+
+async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(make_config, monkeypatch):
+    import time
+
+    from drive_channel import DriveChannel
+    from joy_driver import JoyDriver
+    from nav_goals import NavGoalController
+    from position_provider import AmclPositionProvider
+    from test_joy_driver import FakeAdapter, FakeLink
+    from velocity_driver import VelocityDriver
+
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    config = make_config(nav_enabled=True, drive_channel="joy", nav_python="/usr/bin/python3",
+                         dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250)
+    link, reason = main.build_nav_link(config)
+    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4)]
+    assert link._clock is main.NAV_CLOCK is time.monotonic
+
+    position = main.build_position_provider(link)
+    assert isinstance(position, AmclPositionProvider)
+    assert position._clock is main.NAV_CLOCK  # monotonic, like PoseSample.captured_at
+
+    joy = JoyDriver(FakeLink(), FakeAdapter([]), 2.0)
+    drive = DriveChannel(VelocityDriver(object()), joy, "joy", lambda: "quad")
+    from safety_manager import SafetyManager
+    safety = SafetyManager(config)
+    latest = _LatestState()
+    battery = _LatestBattery()
+    seen = []
+    nav = main.build_nav_controller(config, link, drive, safety, position, latest, battery.read, seen.append)
+
+    assert isinstance(nav, NavGoalController)
+    sup = nav.supervisor
+    assert sup._clock is main.NAV_CLOCK
+    assert sup._joy is joy and sup._drive is drive and sup._state is latest
+    assert sup._battery == battery.read and sup._position is position and sup._safety is safety
+    assert sup._stale_s == 0.25
+    await link.close()
+
+
+def test_state_update_carries_the_nav_goal_from_latest_state(make_config):
+    """The backend replaces nav_goal on every /state, so every publish --
+    the heartbeat republish included -- must carry the current one."""
+    from shared.schemas.robot_state import NavGoalStatus
+
+    latest = _state()
+    assert build_state_update(make_config(), latest, "upright", None, None, BRIDGE_BOOT_ID, NOW).nav_goal is None
+    latest.nav_goal = NavGoalStatus(goal_id="g1", x_m=1.0, y_m=2.0, map_id="m", state="aborted",
+                                    reason="nav2_aborted", updated_at=NOW)
+    update = build_state_update(make_config(), latest, "upright", None, None, BRIDGE_BOOT_ID, NOW)
+    assert update.nav_goal == latest.nav_goal
+
+
+def test_nav_status_changes_land_on_latest_state_and_publish():
+    from shared.schemas.robot_state import NavGoalStatus
+
+    latest = _state()
+    published = []
+    on_status = main.make_nav_status_handler(latest, lambda: published.append(latest.nav_goal))
+    status = NavGoalStatus(goal_id="g1", x_m=1.0, y_m=2.0, map_id="m", state="active", updated_at=NOW)
+    on_status(status)
+    assert latest.nav_goal == status and published == [status]
+
+
+async def test_idle_is_suspended_while_a_nav_goal_walks(make_config):
+    """Idle power-down would lie the robot down and release nav's hold mid-walk."""
+
+    class Nav:
+        active = False
+
+    b = Bridge(make_config)
+    nav = Nav()
+    active = make_idle_mission_active(b.safety, b.executor, nav)
+    assert active() is False
+    nav.active = True
+    assert active() is True
+
+
+def test_main_wires_nav_into_the_sender_and_closes_it_first():
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "nav_link, nav_off_reason = build_nav_link(config)" in source
+    assert "position = build_position_provider(nav_link)" in source
+    assert "nav=nav" in source and "nav_unavailable_reason=nav_off_reason" in source
+    assert "position_provider=position" in source
+    assert "make_idle_mission_active(safety, executor, nav)" in source
+    gather_at = source.index("await asyncio.gather(")
+    # The child is spawned only inside the try whose finally closes it.
+    assert source.rfind("try:", 0, gather_at) < source.index("await nav_link.start()") < gather_at
+    assert "nav.supervisor.run(drive_stop)" in source and "nav.run(drive_stop)" in source
+    # The goal is cancelled before the drive is rested and the /joy child closed.
+    assert source.index("await close_nav(nav, nav_link)") < source.index("await close_drive(drive, joy_link)")
+
+
+async def test_close_nav_ends_the_goal_then_closes_the_child():
+    order = []
+
+    class Nav:
+        async def stop(self, state, reason):
+            order.append(("stop", state, reason))
+
+    class Link:
+        async def close(self):
+            order.append(("close",))
+
+    await main.close_nav(Nav(), Link())
+    assert order == [("stop", "canceled", "bridge_stopping"), ("close",)]
+    await main.close_nav(None, None)  # nav off: nothing to do
+
+
+async def test_close_nav_closes_the_child_even_if_stopping_fails():
+    closed = []
+
+    class Nav:
+        async def stop(self, state, reason):
+            raise RuntimeError("boom")
+
+    class Link:
+        async def close(self):
+            closed.append(True)
+
+    await main.close_nav(Nav(), Link())
+    assert closed == [True]
