@@ -378,6 +378,28 @@ async def close_nav(nav: Optional[NavGoalController], link: Optional[NavLink]) -
             logger.exception("closing the nav relay failed")
 
 
+def nav_coroutines(
+    nav: Optional[NavGoalController], link: Optional[NavLink], stop: asyncio.Event,
+) -> list:
+    """Nav's part of run()'s gather: the relay child's start, the supervisor
+    loop and the goal controller's own check.
+
+    The start is one of them rather than awaited before the gather (final
+    review M4): it can wait READY_TIMEOUT_S (15 s) for the child, and until the
+    gather begins nothing publishes the heartbeat or telemetry and the drive
+    watchdog is not running -- while commands are already being received.
+    Until the child says ready the link reads unavailable, and every NAV_GOTO
+    and RESET_POSITION is refused with that reason, so nav needs no start
+    ordering of its own.
+    """
+    coros: list = []
+    if link is not None:
+        coros.append(link.start())
+    if nav is not None:
+        coros += [nav.supervisor.run(stop), nav.run(stop)]
+    return coros
+
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     if client_factory is None:
@@ -669,8 +691,6 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     try:
         if joy_link is not None:
             await joy_link.start()
-        if nav_link is not None:
-            await nav_link.start()
         await asyncio.gather(
             reader.run_forever(),
             heartbeat.run_forever(),
@@ -679,9 +699,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # 22 Hz; each brakes or rests if the operator's DRIVE refreshes stop.
             drive.run_watchdog(drive_stop),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
-            # Nav: the supervisor forwards /cmd_vel while a goal is armed; the
-            # controller watches for the remote and a dead relay child.
-            *([nav.supervisor.run(drive_stop), nav.run(drive_stop)] if nav is not None else []),
+            # Nav: the relay child's start (never ahead of the gather -- it can
+            # take 15 s), the supervisor forwarding /cmd_vel while a goal is
+            # armed, and the controller watching for the remote and a dead child.
+            *nav_coroutines(nav, nav_link, drive_stop),
         )
     finally:
         # Best effort: end an active run as failed/bridgeRestarted, bounded,

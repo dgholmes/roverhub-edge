@@ -627,9 +627,11 @@ def test_main_wires_nav_into_the_sender_and_closes_it_first():
     assert "position_provider=position" in source
     assert "make_idle_mission_active(safety, executor, nav)" in source
     gather_at = source.index("await asyncio.gather(")
-    # The child is spawned only inside the try whose finally closes it.
-    assert source.rfind("try:", 0, gather_at) < source.index("await nav_link.start()") < gather_at
-    assert "nav.supervisor.run(drive_stop)" in source and "nav.run(drive_stop)" in source
+    # The child is started INSIDE the gather (final review M4), which is inside
+    # the try whose finally closes it -- never awaited ahead of the heartbeat.
+    assert "await nav_link.start()" not in source
+    nav_at = source.index("*nav_coroutines(nav, nav_link, drive_stop)")
+    assert source.rfind("try:", 0, gather_at) < gather_at < nav_at
     # The goal is cancelled before the drive is rested and the /joy child closed.
     assert source.index("await close_nav(nav, nav_link)") < source.index("await close_drive(drive, joy_link)")
 
@@ -663,3 +665,53 @@ async def test_close_nav_closes_the_child_even_if_stopping_fails():
 
     await main.close_nav(Nav(), Link())
     assert closed == [True]
+
+
+# --- final review M4: the relay child starts inside the gather -----------------
+
+
+async def test_a_slow_nav_child_start_does_not_hold_up_the_bridges_loops():
+    """nav_link.start() can wait READY_TIMEOUT_S (15 s). Until the gather begins
+    there is no heartbeat, no telemetry and no drive watchdog, while commands
+    are already arriving -- so the start is one of the gathered coroutines."""
+    from main import nav_coroutines
+
+    started, release = asyncio.Event(), asyncio.Event()
+    ran = []
+
+    class Link:
+        async def start(self):
+            started.set()
+            await release.wait()
+            ran.append("link ready")
+
+    class Supervisor:
+        async def run(self, stop):
+            ran.append("supervisor")
+            await stop.wait()
+
+    class Nav:
+        supervisor = Supervisor()
+
+        async def run(self, stop):
+            ran.append("nav check")
+            await stop.wait()
+
+    stop = asyncio.Event()
+
+    async def heartbeat():
+        await started.wait()
+        ran.append("heartbeat")
+        release.set()
+        stop.set()
+
+    await asyncio.wait_for(asyncio.gather(heartbeat(), *nav_coroutines(Nav(), Link(), stop)), 1.0)
+    # The heartbeat and both nav loops ran while the child was still coming up.
+    assert ran.index("heartbeat") < ran.index("link ready")
+    assert {"supervisor", "nav check"} <= set(ran[:ran.index("link ready")])
+
+
+def test_nav_coroutines_with_nav_off_is_empty():
+    from main import nav_coroutines
+
+    assert nav_coroutines(None, None, asyncio.Event()) == []
