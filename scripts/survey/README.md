@@ -17,6 +17,7 @@ console site-setup flow — this is what that flow automates.
 | `tilt.py BAG [start_s]` | Map tilt from a plane fitted to the sensor path |
 | `imu_tilt.py live` / `BAG S0 S1` | Lidar tilt from its accelerometer |
 | `level_pcd.py IN OUT A B` | Rotate a cloud level (run from the repo root) |
+| `export_track.py BAG OUT.csv --level A B [--every 0.05]` | `/Odometry` → `t,x,y,z` CSV for `tools/map_prep/planning_grid.py`; same `A B` as `level_pcd.py`. Untested on a bag |
 | `grab_scans.py LO HI` | Live scans, IMU-levelled, sliced LO..HI m above the lidar |
 | `match.py SCRATCH GRID` | Brute-force a scan against a map, no prior pose |
 
