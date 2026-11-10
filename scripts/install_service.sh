@@ -82,8 +82,12 @@ fi
 
 # A bridge started by hand still holds the robot's gRPC connection; leaving it
 # running would have systemd's copy fighting it for the same robot.
-if _ssh "pgrep -f '[.]venv/bin/python main.py' >/dev/null"; then
-    _ssh "pkill -f '[.]venv/bin/python main[.]py'" || true
+# Matched by working directory: perception runs `.venv/bin/python main.py` too,
+# from perception/, and must not be killed as if it were the bridge.
+bridge_pids="$(_ssh 'for p in $(pgrep -f "[.]venv/bin/python main[.]py"); do \
+    case "$(readlink /proc/$p/cwd)" in */robot_bridge) echo "$p";; esac; done' | tr -d '\r')"
+if [ -n "$bridge_pids" ]; then
+    _ssh "kill $(echo $bridge_pids)" || true
     _say OK "manual bridge" "stopped (systemd takes over supervision)"
     sleep 2
 fi
