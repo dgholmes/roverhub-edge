@@ -168,6 +168,13 @@ checks the declared chain. The monitor also stops the robot when either robot
 scan goes quiet for `source_timeout`: a dead `/front_scan` means the robot
 stands still, not that it walks on blind.
 
+⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
+the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
+loaded, `bt_navigator` gets the stock trees minus `BackUp`
+(`behavior_trees/`, passed by `nav.launch.py`), the velocity smoother's
+`min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
+`tests/test_behavior_trees.py` pins all four.
+
 ## Velocity floors
 
 ⚠️ `joy_mapping.stick_for()` jumps **any** smaller non-zero request up to the

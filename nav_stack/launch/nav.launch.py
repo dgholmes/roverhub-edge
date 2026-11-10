@@ -26,6 +26,11 @@ from launch_ros.actions import Node
 def generate_launch_description() -> LaunchDescription:
     share = get_package_share_directory("nav_stack")
     params = os.path.join(share, "config", "nav2_quad.yaml")
+    # Nav2's stock trees end their recoveries with BackUp; these are the same
+    # trees without it (final review M3 -- reverse is unmeasured and the rear
+    # costmap is thin). Both navigators load their tree at activation.
+    bt_to_pose = os.path.join(share, "behavior_trees", "navigate_to_pose_no_backup.xml")
+    bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")
     use_nav2 = LaunchConfiguration("nav2")
 
@@ -86,7 +91,7 @@ def generate_launch_description() -> LaunchDescription:
         # after it. The velocity chain, topic by topic:
         #
         #   controller_server  --cmd_vel_nav-->  velocity_smoother
-        #   behavior_server    --cmd_vel_nav-->  velocity_smoother   (spin/backup)
+        #   behavior_server    --cmd_vel_nav-->  velocity_smoother   (spin; no backup)
         #   velocity_smoother  --cmd_vel_smoothed-->  collision_monitor
         #   collision_monitor  --/cmd_vel-->  robot_bridge's nav relay
         #
@@ -108,7 +113,9 @@ def generate_launch_description() -> LaunchDescription:
                      name="behavior_server", output="screen", parameters=[params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 Node(package="nav2_bt_navigator", executable="bt_navigator",
-                     name="bt_navigator", output="screen", parameters=[params]),
+                     name="bt_navigator", output="screen",
+                     parameters=[params, {"default_nav_to_pose_bt_xml": bt_to_pose,
+                                          "default_nav_through_poses_bt_xml": bt_through_poses}]),
                 Node(package="nav2_waypoint_follower", executable="waypoint_follower",
                      name="waypoint_follower", output="screen", parameters=[params]),
                 # Reads cmd_vel_nav, publishes cmd_vel_smoothed (its default).

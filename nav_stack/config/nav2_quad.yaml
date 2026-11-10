@@ -277,17 +277,18 @@ behavior_server:
     local_frame: odom
     global_frame: map
     robot_base_frame: base_link
-    behavior_plugins: [spin, backup, wait]
+    behavior_plugins: [spin, wait]
     spin:
       plugin: nav2_behaviors/Spin
-    backup:
-      plugin: nav2_behaviors/BackUp
     wait:
       plugin: nav2_behaviors/Wait
-    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. They
-    # are left enabled because a stuck robot with no recovery just fails, but
-    # `backup` is the one to watch: the rear costmap is fed only by /back_scan
-    # at 3.5 m, and the robot's stopping distance is most of a metre.
+    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. Spin
+    # and wait are left enabled because a stuck robot with no recovery just
+    # fails. `backup` is NOT loaded (final review M3): reverse has never been
+    # measured on this robot, the rear costmap is fed only by /back_scan at
+    # 3.5 m, and the stopping distance is most of a metre. The stock trees
+    # call BackUp, so bt_navigator is given backup-free ones by nav.launch.py
+    # (behavior_trees/); tests/test_behavior_trees.py pins all of it.
     max_rotational_vel: 0.5
     min_rotational_vel: 0.18     # TURN_CURVE[0], the joy floor: stick_for jumps smaller requests up to it
     rotational_acc_lim: 1.0
@@ -332,7 +333,9 @@ velocity_smoother:
     # Ceilings stay inside the curves' tops (forward 0.64 m/s, turn 1.04 rad/s);
     # a faster request would saturate at the stick's end, not go faster.
     max_velocity: [0.5, 0.0, 1.0]     # vy is 0.0: no strafe under Nav2
-    min_velocity: [-0.5, 0.0, -1.0]
+    # vx floor 0.0: no reverse under Nav2 (final review M3) -- unmeasured,
+    # and the rear costmap is thin.
+    min_velocity: [0.0, 0.0, -1.0]
     max_accel: [1.0, 0.0, 2.0]
     max_decel: [-1.0, 0.0, -2.0]
     odom_topic: /foot_odom/data
