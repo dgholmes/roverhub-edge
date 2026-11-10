@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from joy_mapping import FORWARD_CURVE
 
 
 # Resolved off __file__, never cwd: the vendor example only worked because it
@@ -138,6 +141,33 @@ class BridgeConfig:
         if self.drive_channel not in ("auto", "joy", "grpc"):
             raise ValueError(
                 f"DRIVE_CHANNEL must be auto, joy or grpc, got {self.drive_channel!r}"
+            )
+        self._check_nav_limits()
+
+    def _check_nav_limits(self) -> None:
+        """Fail at startup, naming the field, on a nav limit that would make
+        the stop rules meaningless (final review M1). Checked whether or not
+        nav is enabled: the defaults always pass."""
+        stale = self.nav_cmd_vel_stale_ms
+        if type(stale) is not int or not 0 < stale <= 1000:
+            raise ValueError(
+                "nav_cmd_vel_stale_ms (NAV_CMD_VEL_STALE_MS) must be an integer in 1..1000 ms "
+                f"-- a /cmd_vel older than this stops the drive -- got {stale!r}"
+            )
+        silent = self.nav_silent_goal_s
+        if not (math.isfinite(silent) and silent > 0):
+            raise ValueError(
+                "nav_silent_goal_s (NAV_SILENT_GOAL_S) must be a positive number of seconds "
+                f"-- a silent Nav2 goal must end -- got {silent!r}"
+            )
+        # The robot cannot go faster than the end of its forward stick curve;
+        # a ceiling above it would only saturate the stick (joy_mapping).
+        top = FORWARD_CURVE[-1][1]
+        speed = self.nav_max_speed_mps
+        if not (math.isfinite(speed) and 0 < speed <= top):
+            raise ValueError(
+                f"nav_max_speed_mps (NAV_MAX_SPEED_MPS) must be > 0 and <= {top} m/s "
+                f"(the top of joy_mapping.FORWARD_CURVE), got {speed!r}"
             )
 
     @staticmethod

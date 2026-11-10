@@ -142,3 +142,56 @@ def test_nav_settings_from_env(monkeypatch):
     assert config.nav_python == "/usr/bin/python3"
     assert config.nav_cmd_vel_stale_ms == 250
     assert config.nav_max_speed_mps == 0.3
+
+
+# --- final review M1: nav limits are range-checked at startup ------------------
+
+
+def _base(**overrides):
+    base = dict(
+        robot_ip="192.168.5.2:50051", cloud_mqtt_url="mqtt://localhost:1883",
+        bridge_id="bridge-dev-01", site_id="site-dev", robot_id="robot-dev-01",
+        telemetry_poll_hz=10, heartbeat_interval_s=5.0,
+        safety_max_speed_ratio=80, safety_min_battery_pct=15.0,
+        stale_telemetry_threshold_s=3.0, cmd_timeout_s=10.0,
+    )
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("value", [0, -1, 1001, 5000])
+def test_nav_cmd_vel_stale_ms_out_of_range_fails_at_startup(value):
+    with pytest.raises(ValueError, match="nav_cmd_vel_stale_ms"):
+        BridgeConfig(**_base(nav_cmd_vel_stale_ms=value))
+
+
+@pytest.mark.parametrize("value", [1, 300, 1000])
+def test_nav_cmd_vel_stale_ms_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_cmd_vel_stale_ms=value)).nav_cmd_vel_stale_ms == value
+
+
+@pytest.mark.parametrize("value", [0.0, -5.0, float("nan"), float("inf")])
+def test_nav_silent_goal_s_must_be_a_positive_finite_number(value):
+    with pytest.raises(ValueError, match="nav_silent_goal_s"):
+        BridgeConfig(**_base(nav_silent_goal_s=value))
+
+
+def test_nav_max_speed_mps_may_not_exceed_the_top_of_the_forward_curve():
+    from joy_mapping import FORWARD_CURVE
+
+    top = FORWARD_CURVE[-1][1]
+    assert BridgeConfig(**_base(nav_max_speed_mps=top)).nav_max_speed_mps == top
+    with pytest.raises(ValueError, match="nav_max_speed_mps"):
+        BridgeConfig(**_base(nav_max_speed_mps=top + 0.01))
+
+
+@pytest.mark.parametrize("value", [0.0, -0.3, float("nan")])
+def test_nav_max_speed_mps_must_be_positive(value):
+    with pytest.raises(ValueError, match="nav_max_speed_mps"):
+        BridgeConfig(**_base(nav_max_speed_mps=value))
+
+
+def test_a_bad_nav_limit_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_MAX_SPEED_MPS", "2.0")
+    with pytest.raises(ValueError, match="NAV_MAX_SPEED_MPS"):
+        BridgeConfig.from_env()
