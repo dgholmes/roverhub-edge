@@ -59,7 +59,8 @@ class NavLinkError(RuntimeError):
 
 @dataclass(frozen=True)
 class PoseSample:
-    """One /amcl_pose, in the map frame."""
+    """One pose from the relay child, in the map frame: an /amcl_pose, or
+    map -> base_link from TF while AMCL is alive (nav_relay_process.py, C1)."""
 
     x_m: float
     y_m: float

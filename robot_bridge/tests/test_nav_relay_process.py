@@ -24,8 +24,11 @@ from nav_relay_process import (
     goal_state_line,
     goal_yaw,
     parse_command_line,
+    pose_from_transform,
     pose_report,
     quaternion_to_yaw,
+    tf_pose_report,
+    transform_is_fresh,
     yaw_to_quaternion,
 )
 
@@ -181,6 +184,85 @@ def test_pose_report_cov_xy_uses_the_x_variance_when_it_is_larger():
     assert pose_report(0, 0, 0, 0, 0, 1, cov, t=0.0)["cov_xy"] == 0.5
 
 
+# ---- the TF pose (final review C1) -----------------------------------------
+#
+# AMCL publishes /amcl_pose only after the robot moves update_min_d / _a, so a
+# standing robot would get one pose and read "lost" 3 s later. The child also
+# reports map -> base_link from TF at TF_POSE_HZ while that transform is fresh,
+# with the covariance of the last /amcl_pose.
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.7, math.pi / 2, -2.5, math.pi - 0.01])
+def test_pose_from_transform_extracts_x_y_and_yaw(yaw):
+    q = yaw_to_quaternion(yaw)
+    x, y, got = pose_from_transform((1.5, -2.25, 0.3), q)
+    assert (x, y) == (1.5, -2.25)
+    assert got == pytest.approx(yaw)
+
+
+def test_pose_from_transform_ignores_z_and_returns_floats():
+    x, y, yaw = pose_from_transform((1, 2, 99), (0, 0, 0, 1))
+    assert (x, y, yaw) == (1.0, 2.0, 0.0)
+    assert all(type(v) is float for v in (x, y, yaw))
+
+
+def test_a_transform_stamped_just_now_is_fresh():
+    assert transform_is_fresh(100.0, 100.0)
+    assert transform_is_fresh(99.6, 100.0)
+
+
+def test_a_transform_older_than_the_limit_is_stale():
+    # The robot's odom (odom_tf) or AMCL's map -> odom has stopped: the
+    # transform's latest common time stops advancing.
+    assert not transform_is_fresh(99.4, 100.0)
+    assert not transform_is_fresh(0.0, 100.0)   # an all-static chain stamps 0
+
+
+def test_a_transform_stamped_far_in_the_future_is_not_fresh():
+    # Clocks that disagree are not evidence AMCL is alive.
+    assert transform_is_fresh(100.4, 100.0)
+    assert not transform_is_fresh(101.0, 100.0)
+
+
+def test_a_non_finite_stamp_or_clock_is_not_fresh():
+    assert not transform_is_fresh(math.nan, 100.0)
+    assert not transform_is_fresh(100.0, math.inf)
+
+
+def test_tf_pose_report_carries_the_last_amcl_covariance():
+    report = tf_pose_report((1.0, 2.0, 0.0), yaw_to_quaternion(0.5), stamp_s=50.0, now_s=50.1,
+                            covariance=(0.04, 0.02), t=7.0)
+    assert report == {"x": 1.0, "y": 2.0, "yaw": pytest.approx(0.5),
+                      "cov_xy": 0.04, "cov_yaw": 0.02, "t": 7.0}
+
+
+def test_tf_pose_report_is_silent_before_amcl_has_vouched_for_any_pose():
+    # map -> base_link can exist before any /amcl_pose; "localized" is AMCL's
+    # word, and a pose it has never vouched for must not earn it.
+    assert tf_pose_report((1.0, 2.0, 0.0), (0, 0, 0, 1), 50.0, 50.0, covariance=None, t=0.0) is None
+
+
+def test_tf_pose_report_is_silent_on_a_stale_transform():
+    assert tf_pose_report((1.0, 2.0, 0.0), (0, 0, 0, 1), 49.0, 50.0, covariance=(0.04, 0.02), t=0.0) is None
+
+
+def test_tf_pose_report_is_silent_on_a_non_finite_transform():
+    assert tf_pose_report((math.nan, 2.0, 0.0), (0, 0, 0, 1), 50.0, 50.0, (0.04, 0.02), 0.0) is None
+
+
+def test_the_child_reports_the_tf_pose_on_a_timer():
+    """The ROS half cannot run here; pin that main() wires a TF listener and a
+    timer at TF_POSE_HZ that looks up map -> base_link, and that it still
+    subscribes to /amcl_pose for the covariance."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    assert "TransformListener(" in source
+    assert "create_timer(1.0 / TF_POSE_HZ" in source
+    assert "lookup_transform(MAP_FRAME, BASE_FRAME" in source
+    assert '"/amcl_pose"' in source
+    assert nav_relay_process.TF_POSE_HZ >= 5.0
+    assert nav_relay_process.BASE_FRAME == "base_link"
+
+
 # ---- goal_yaw ------------------------------------------------------------
 
 
@@ -283,7 +365,7 @@ def test_importing_the_module_does_not_import_ros_or_the_sdk():
     # A fresh interpreter: other tests in the suite install fake SDK modules.
     code = (
         "import sys, nav_relay_process; "
-        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'dobot_quad', "
+        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'tf2_ros', 'dobot_quad', "
         "'dds_middleware_python') if m in sys.modules]; "
         "sys.exit(1 if bad else 0)"
     )

@@ -23,12 +23,27 @@ stdin  one JSON object per line:
 stdout one JSON object per line:
          {"ready": true}
          {"cmd_vel": {"vx", "vy", "wz", "t"}}   one per /cmd_vel sample, clamped
-         {"pose": {"x", "y", "yaw", "cov_xy", "cov_yaw", "t"}}   per /amcl_pose
+         {"pose": {"x", "y", "yaw", "cov_xy", "cov_yaw", "t"}}   per /amcl_pose,
+                                                and from TF at TF_POSE_HZ
          {"goal_state": "accepted"|"succeeded"|"aborted"|"canceled"|"rejected",
           "goal": n}                             `goal` echoes the goal's id
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance.
+
+Two sources of `pose` (final review C1). AMCL publishes /amcl_pose only after
+odometry has moved update_min_d / update_min_a, so a robot standing still hears
+one pose and then nothing -- and the bridge reads a pose that stops arriving as
+"lost" after 3 s, which would refuse every goal for a robot just placed and end
+any goal with a false loss the moment the collision monitor holds the robot
+for a person. So the child also looks up map -> base_link in TF at TF_POSE_HZ
+and reports it while its stamp is within TF_POSE_MAX_AGE_S of this host's
+clock: AMCL re-broadcasts map -> odom on every scan even without a filter
+update, and odom_tf restamps odom -> base_link with this host's clock, so a
+fresh transform means both are alive. Those lines carry the covariance of the
+LAST /amcl_pose. Before any /amcl_pose has arrived, nothing is reported from
+TF at all: a pose AMCL has never vouched for must not read as localised.
+/amcl_pose itself is still reported the moment it arrives.
 
 Why the id (Task 8): GoalTracker silences a superseded goal's callbacks once
 the new goal's line has been read, but a terminal word written just BEFORE that
@@ -53,6 +68,11 @@ import threading
 import time
 
 MAP_FRAME = "map"
+BASE_FRAME = "base_link"  # AMCL's base_frame_id in nav2_quad.yaml
+# The TF pose (see the module doc): how often map -> base_link is looked up,
+# and how old its stamp may be and still count as AMCL being alive.
+TF_POSE_HZ = 10.0
+TF_POSE_MAX_AGE_S = 0.5
 CANCEL_WAIT_S = 2.0
 SERVER_WAIT_S = 1.0
 
@@ -174,6 +194,52 @@ def pose_report(px, py, qx, qy, qz, qw, covariance, t: float) -> dict:
         "cov_yaw": float(covariance[COV_YAW]),
         "t": t,
     }
+
+
+def pose_from_transform(translation, rotation) -> "tuple[float, float, float]":
+    """(x, y, yaw) of a map -> base_link transform.
+
+    `translation` is (x, y, z) -- base_link's origin in the map frame; z is
+    ignored, the map is a plane. `rotation` is the (x, y, z, w) quaternion.
+    """
+    qx, qy, qz, qw = rotation
+    return float(translation[0]), float(translation[1]), float(quaternion_to_yaw(qx, qy, qz, qw))
+
+
+def transform_is_fresh(stamp_s: float, now_s: float, max_age_s: float = TF_POSE_MAX_AGE_S) -> bool:
+    """Whether a transform stamped `stamp_s` is current at `now_s` (both on
+    this host's clock, seconds).
+
+    A lookup at the latest available time stamps the result with the latest
+    time every link in the chain shares. map -> odom is AMCL's, post-dated by
+    its transform_tolerance, so the bound is odom -> base_link (odom_tf, 200 Hz,
+    restamped with this host's clock): fresh while both are alive. If AMCL
+    stops, its last map -> odom stops covering `now` once its post-dating runs
+    out and the stamp starts to age. A stamp further in the future than
+    `max_age_s` means clocks that disagree -- not evidence of anything -- and
+    an all-static chain stamps 0; neither is fresh.
+    """
+    if not (math.isfinite(stamp_s) and math.isfinite(now_s)):
+        return False
+    return -max_age_s <= now_s - stamp_s <= max_age_s
+
+
+def tf_pose_report(translation, rotation, stamp_s: float, now_s: float, covariance, t: float) -> "dict | None":
+    """The `pose` line for one TF lookup of map -> base_link, or None when
+    there is nothing honest to say.
+
+    `covariance` is (cov_xy, cov_yaw) of the last /amcl_pose, or None before
+    any has arrived. None means no line: a transform AMCL has never vouched for
+    with a pose of its own must not read as localised. A stale or non-finite
+    transform gives no line either, and the bridge's pose simply ages.
+    """
+    if covariance is None or not transform_is_fresh(stamp_s, now_s):
+        return None
+    x, y, yaw = pose_from_transform(translation, rotation)
+    if not all(math.isfinite(v) for v in (x, y, yaw)):
+        return None
+    return {"x": x, "y": y, "yaw": yaw, "cov_xy": float(covariance[0]),
+            "cov_yaw": float(covariance[1]), "t": t}
 
 
 def goal_yaw(yaw: "float | None", goal_x: float, goal_y: float, pose: "tuple[float, float] | None") -> float:
@@ -298,6 +364,8 @@ def main() -> int:
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
     from rclpy.signals import SignalHandlerOptions
+    from rclpy.time import Time
+    from tf2_ros import Buffer, TransformListener
 
     # No rclpy signal handlers: they would shut the context down on SIGTERM while
     # this thread stays blocked on stdin, so a terminate()d child would linger.
@@ -305,8 +373,13 @@ def main() -> int:
     rclpy.init(args=None, domain_id=domain, signal_handler_options=SignalHandlerOptions.NO)
     node = Node("roverhub_nav_relay")
     tracker = GoalTracker()
-    state = {"pose": None, "handle": None}
+    # "cov": (cov_xy, cov_yaw) of the last /amcl_pose; None until AMCL has
+    # published one, and until then the TF pose says nothing.
+    state = {"pose": None, "handle": None, "cov": None}
     state_lock = threading.Lock()
+    # Subscriptions only (/tf, /tf_static), spun by the executor below.
+    tf_buffer = Buffer()
+    TransformListener(tf_buffer, node)
 
     def on_cmd_vel(msg: "Twist") -> None:
         vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
@@ -314,18 +387,46 @@ def main() -> int:
 
     def on_amcl_pose(msg: "PoseWithCovarianceStamped") -> None:
         p = msg.pose.pose
+        o = p.orientation
+        report = pose_report(
+            p.position.x, p.position.y, o.x, o.y, o.z, o.w, msg.pose.covariance, time.monotonic()
+        )
         with state_lock:
             state["pose"] = (p.position.x, p.position.y)
-        o = p.orientation
-        _emit(
-            {
-                "pose": pose_report(
-                    p.position.x, p.position.y, o.x, o.y, o.z, o.w, msg.pose.covariance, time.monotonic()
-                )
-            }
+            state["cov"] = (report["cov_xy"], report["cov_yaw"])
+        _emit({"pose": report})
+
+    def on_tf_tick() -> None:
+        # Final review C1: AMCL publishes /amcl_pose only after the robot has
+        # moved update_min_d / update_min_a, so a robot standing still -- just
+        # placed, or held by the collision monitor for a person -- would hear
+        # one pose and read "lost" 3 s later. AMCL re-broadcasts map -> odom on
+        # every scan whether or not the filter updated, so a fresh
+        # map -> base_link is the honest "AMCL is alive" signal; it carries the
+        # covariance of the last /amcl_pose.
+        with state_lock:
+            cov = state["cov"]
+        if cov is None:
+            return
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+        except Exception:  # noqa: BLE001 -- no transform yet, or a broken chain: say nothing
+            return
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        report = tf_pose_report(
+            (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w),
+            Time.from_msg(tf.header.stamp).nanoseconds * 1e-9,
+            node.get_clock().now().nanoseconds * 1e-9,
+            cov, time.monotonic(),
         )
+        if report is None:
+            return
+        with state_lock:
+            state["pose"] = (report["x"], report["y"])
+        _emit({"pose": report})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+    node.create_timer(1.0 / TF_POSE_HZ, on_tf_tick)
     # AMCL publishes /amcl_pose RELIABLE + TRANSIENT_LOCAL; a Volatile reader
     # would miss the last pose published before this child started.
     amcl_qos = QoSProfile(

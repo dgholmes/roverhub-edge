@@ -382,3 +382,49 @@ def test_amcl_updated_at_is_when_the_pose_was_taken_not_when_it_was_asked():
 
 def test_amcl_still_implements_the_protocol():
     assert isinstance(AmclPositionProvider(clock=_Mono(), source=lambda: None), PositionProvider)
+
+
+# -- a standing robot (final review C1) ----------------------------------------
+#
+# AMCL publishes /amcl_pose only once the robot has moved update_min_d / _a.
+# The relay child therefore also reports map -> base_link from TF at 10 Hz, with
+# unchanged values while the robot stands. Fed through NavLink exactly as the
+# child's lines arrive, that steady stream must keep the robot "localized" --
+# and a stream that stops must still go "lost".
+
+
+def _pose_line(x=1.0, y=2.0, yaw=0.3, cov_xy=0.04, cov_yaw=0.01):
+    import json
+    return (json.dumps({"pose": {"x": x, "y": y, "yaw": yaw, "cov_xy": cov_xy,
+                                 "cov_yaw": cov_yaw, "t": 0.0}}) + "\n").encode()
+
+
+def test_a_standing_robot_with_a_steady_tf_pose_stream_stays_localized():
+    from nav_link import NavLink
+
+    clock = _Mono(100.0)
+    link = NavLink(spawn=None, clock=clock)
+    p = AmclPositionProvider(clock=clock, source=lambda: link.last_pose, wall_clock=_fixed_clock)
+    for _ in range(300):  # 30 s standing still at 10 Hz, values never change
+        link._handle(_pose_line())
+        p.update(None)
+        assert p.get_position().quality == "localized"
+        clock.t += 0.1
+    pos = p.get_position()
+    assert (pos.x_m, pos.y_m) == (1.0, 2.0)
+
+
+def test_a_tf_pose_stream_that_stops_still_goes_lost():
+    from nav_link import NavLink
+
+    clock = _Mono(100.0)
+    link = NavLink(spawn=None, clock=clock)
+    p = AmclPositionProvider(clock=clock, source=lambda: link.last_pose, wall_clock=_fixed_clock)
+    for _ in range(20):
+        link._handle(_pose_line())
+        clock.t += 0.1
+    assert p.get_position().quality == "localized"
+    clock.t += 1.5
+    assert p.get_position().quality == "estimated"
+    clock.t += 2.0
+    assert p.get_position().quality == "lost"
