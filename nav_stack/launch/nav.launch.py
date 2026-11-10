@@ -1,4 +1,4 @@
-"""Bring up navigation: cloud_to_scan, TF, map_server, AMCL and Nav2.
+"""Bring up navigation: cloud_to_scan, TF, map_server, AMCL, Nav2 and the collision monitor.
 
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml
 
@@ -17,9 +17,8 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction
 from launch.conditions import IfCondition
-from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -81,10 +80,60 @@ def generate_launch_description() -> LaunchDescription:
              parameters=[{"autostart": True, "node_names": ["map_server", "amcl"]}]),
 
         # ---- planning and control ----------------------------------------
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(os.path.join(
-                get_package_share_directory("nav2_bringup"), "launch", "navigation_launch.py")),
-            launch_arguments={"params_file": params, "use_sim_time": "false"}.items(),
+        # The Nav2 servers are launched here rather than through nav2_bringup's
+        # navigation_launch.py, because that file ends the velocity chain at the
+        # smoother (smoother -> /cmd_vel) and the collision monitor has to come
+        # after it. The velocity chain, topic by topic:
+        #
+        #   controller_server  --cmd_vel_nav-->  velocity_smoother
+        #   behavior_server    --cmd_vel_nav-->  velocity_smoother   (spin/backup)
+        #   velocity_smoother  --cmd_vel_smoothed-->  collision_monitor
+        #   collision_monitor  --/cmd_vel-->  robot_bridge's nav relay
+        #
+        # Nothing else is remapped onto /cmd_vel; tests/test_launch_chain.py
+        # keeps it that way. Humble's behavior_server publishes a bare `cmd_vel`,
+        # which stock bringup leaves pointing straight at the robot -- here its
+        # recoveries go through the smoother and the monitor like everything else.
+        GroupAction(
             condition=IfCondition(use_nav2),
+            actions=[
+                Node(package="nav2_controller", executable="controller_server",
+                     name="controller_server", output="screen", parameters=[params],
+                     remappings=[("cmd_vel", "cmd_vel_nav")]),
+                Node(package="nav2_smoother", executable="smoother_server",
+                     name="smoother_server", output="screen", parameters=[params]),
+                Node(package="nav2_planner", executable="planner_server",
+                     name="planner_server", output="screen", parameters=[params]),
+                Node(package="nav2_behaviors", executable="behavior_server",
+                     name="behavior_server", output="screen", parameters=[params],
+                     remappings=[("cmd_vel", "cmd_vel_nav")]),
+                Node(package="nav2_bt_navigator", executable="bt_navigator",
+                     name="bt_navigator", output="screen", parameters=[params]),
+                Node(package="nav2_waypoint_follower", executable="waypoint_follower",
+                     name="waypoint_follower", output="screen", parameters=[params]),
+                # Reads cmd_vel_nav, publishes cmd_vel_smoothed (its default).
+                Node(package="nav2_velocity_smoother", executable="velocity_smoother",
+                     name="velocity_smoother", output="screen", parameters=[params],
+                     remappings=[("cmd_vel", "cmd_vel_nav")]),
+                # The LAST node before /cmd_vel: reads /cmd_vel_smoothed and
+                # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the
+                # yaml). A person inside its stop zone zeroes the velocity no
+                # matter what the planner wants. ⚠️ It also zeroes it when
+                # /front_scan or /back_scan stop arriving (source_timeout), so a
+                # dead robot scan stops the robot rather than leaving it blind.
+                Node(package="nav2_collision_monitor", executable="collision_monitor",
+                     name="collision_monitor", output="screen", parameters=[params]),
+                Node(package="nav2_lifecycle_manager", executable="lifecycle_manager",
+                     name="lifecycle_manager_navigation", output="screen",
+                     parameters=[{"autostart": True,
+                                  "node_names": ["controller_server",
+                                                 "smoother_server",
+                                                 "planner_server",
+                                                 "behavior_server",
+                                                 "bt_navigator",
+                                                 "waypoint_follower",
+                                                 "velocity_smoother",
+                                                 "collision_monitor"]}]),
+            ],
         ),
     ])
