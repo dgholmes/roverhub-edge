@@ -162,7 +162,8 @@ def main(argv: list[str]) -> int:
     spin(1.0, 0.0, publish=False)
     if latest["vx"] is None:
         emit({"error": f"no {ODOM_TOPIC} in 1 s -- check CYCLONEDDS_URI and the wired link"})
-        node.destroy_node(); rclpy.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
         return 2
     if vel_pub.get_subscription_count() == 0:
         emit({"warning": f"nothing is subscribed to {TOPIC}; a no-move result proves nothing"})

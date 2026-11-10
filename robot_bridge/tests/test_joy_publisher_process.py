@@ -64,7 +64,7 @@ def test_the_watcher_reports_readers_and_foreign_samples():
         try:
             return next(ticks)
         except StopIteration:
-            raise RuntimeError("end")
+            raise RuntimeError("end") from None
 
     watch_loop(take, lambda: 1, out.append, lambda _e: None, sleep=lambda _s: None, clock=lambda: 10.0)
     assert out == [{"readers": 1}, {"foreign": True}]

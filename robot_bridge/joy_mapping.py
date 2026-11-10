@@ -49,7 +49,7 @@ def stick_for(speed: float, curve: tuple[tuple[float, float], ...]) -> float:
     mag = abs(speed)
     if mag <= curve[0][1]:
         return sign * curve[0][0]
-    for (s0, v0), (s1, v1) in zip(curve, curve[1:]):
+    for (s0, v0), (s1, v1) in zip(curve, curve[1:], strict=False):
         if mag <= v1:
             return sign * (s0 + (s1 - s0) * (mag - v0) / (v1 - v0))
     return sign * curve[-1][0]

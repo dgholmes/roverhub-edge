@@ -224,7 +224,8 @@ def main(argv: list[str]) -> int:
     run_phase("settle", 1.0, 0.0, "silent")
     if latest["wz"] is None:
         emit({"error": f"no {ODOM_TOPIC} in 1 s -- check CYCLONEDDS_URI and the wired link"})
-        node.destroy_node(); rclpy.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
         return 2
 
     # ⚠️ Counting publishers on /joy proves NOTHING about whether anyone is
@@ -240,7 +241,8 @@ def main(argv: list[str]) -> int:
         emit({"error": f"{joy_seen['n']} frame(s) arrived on {TOPIC} during settle -- something is "
                        f"driving. Turn the handheld remote off, stop any console drive, and stop "
                        f"the bridge (sudo systemctl stop roverhub-bridge) before measuring"})
-        node.destroy_node(); rclpy.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
         return 3
     emit({"joy_quiet": True, "registered_publishers": node.count_publishers(TOPIC) - 1,
           "note": "publishers registered but silent -- joy_node and the bridge child both idle here"})

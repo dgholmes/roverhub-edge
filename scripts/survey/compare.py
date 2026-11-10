@@ -1,6 +1,8 @@
 """Original run vs a replay, aligned on header stamps (the lidar's own clock),
 so playback rate does not matter. Usage: compare.py ORIGINAL_BAG REPLAY_BAG"""
-import bisect, math, sys
+import bisect
+import math
+import sys
 import rosbag2_py
 from rclpy.serialization import deserialize_message
 from nav_msgs.msg import Odometry
@@ -22,7 +24,8 @@ t0 = orig[0][0]
 rt = [s[0] for s in rep]
 def near(sec):
     i = bisect.bisect_left(rt, t0 + sec)
-    if i >= len(rep): return None
+    if i >= len(rep):
+        return None
     return rep[i] if abs(rep[i][0] - (t0 + sec)) < 1.0 else None
 def first_bad(seq):
     s = next((s for s in seq if abs(s[3]) > 1.0), None)
@@ -36,6 +39,7 @@ ot = [s[0] for s in orig]
 for sec in range(int(rep[0][0] - t0) // 30 * 30 + 30, int(rep[-1][0] - t0) + 1, 30):
     o = orig[min(bisect.bisect_left(ot, t0 + sec), len(orig) - 1)]
     r = near(sec)
-    if r is None: continue
+    if r is None:
+        continue
     print(f"  {sec:4d}  {o[1]:+6.2f},{o[2]:+6.2f},{o[3]:+5.2f}   {r[1]:+6.2f},{r[2]:+6.2f},{r[3]:+5.2f}"
           f"   {math.dist(o[1:3], r[1:3]):5.2f} m")
