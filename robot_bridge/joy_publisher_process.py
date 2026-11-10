@@ -21,10 +21,26 @@ stdin  one JSON object per line, {"axes": [8 floats], "buttons": [11 ints]}.
        reaches the whole cgroup and would end it before the EOF; and the rest
        is skipped -- or cut short -- while the handheld remote has been heard
        within FOREIGN_REST_SKIP_S, because the remote wins.
+       A bridge that stalls without dying (a hung event loop, SIGSTOP) sends
+       no EOF, so a staleness watchdog covers it: when the last frame published
+       was a stick and nothing new arrives within STALE_FRAME_S, the same rest
+       goes out, under the same remote rule, and a fresh frame from the bridge
+       ends it at once and is published next. After a rest frame the watchdog
+       does nothing -- rest then silence is how every drive ends, and that
+       silence leaves /joy to the remote.
+       At start, before any frame from the bridge, the same rest goes out once
+       (`start_rest`): a child killed outright never ran its EOF rest, and the
+       robot may still hold its last stick. Only once a reader has matched
+       (within START_READER_WAIT_S) and the remote has not been heard for
+       START_LISTEN_S; a frame from the bridge ends it at once. Never in --probe.
 stdout JSON lines: {"ready": true} once the writer and reader exist,
        {"readers": n} whenever the matched-reader count changes,
        {"foreign": true} (at most every 0.25 s) while samples from another
-       writer arrive, {"rejected": "<reason>"} for a line it refused.
+       writer arrive, {"rejected": "<reason>"} for a line it refused,
+       {"start_rest": n} once after ready, with the rest frames the start rest
+       published (0 if skipped), and {"watchdog": "rested"} once per watchdog
+       trip -- {"watchdog": "remote"} when the remote was live and nothing was
+       published. Either watchdog line means the bridge stalled mid-drive.
 
 Every stdout line is written whole, by `_emit`, under one lock: the watcher, the
 stdin feeder and the main thread all emit, and print() writes the text and the
@@ -34,8 +50,12 @@ newline separately, so lines could interleave and the bridge would drop them.
 `--probe` waits up to 3 s for a matched reader, prints {"readers": n}, exits 0
 if n >= 1 else 2, and publishes nothing.
 
-`parse_frame_line`, the latest-wins slot and its two loops, and the watcher are
-unit-tested; the DDS half needs cyclonedds and the robot, and has been exercised
+There is one publishing thread, main: it runs the start rest, then the loop, the
+watchdog rest inside it and the EOF rest after it, so no two rests and no rest
+and bridge frame can interleave.
+
+`parse_frame_line`, the latest-wins slot and its two loops, the three rests and
+the watcher are unit-tested; the DDS half needs cyclonedds and the robot, and has been exercised
 only by the 2026-11-04 spike.
 """
 import json
@@ -58,6 +78,15 @@ REST_ON_EOF_FRAMES = 11  # 0.5 s at JOY_HZ
 # {"foreign": true} report (and those are sent every FOREIGN_REPORT_S while the
 # remote publishes).
 FOREIGN_REST_SKIP_S = 1.0
+# A stick with nothing behind it for this long means the bridge has stalled
+# mid-drive, and the child rests the robot itself. About three missed periods at
+# JOY_HZ (45 ms each): one late frame is jitter, three in a row is not.
+STALE_FRAME_S = 0.15
+# The start rest waits this long for the robot's reader to match, as --probe
+# does, then listens this long for the remote before publishing anything.
+START_READER_WAIT_S = PROBE_WAIT_S
+START_LISTEN_S = 0.3
+START_POLL_S = 0.05
 
 
 def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
@@ -86,6 +115,16 @@ def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
     return axes, buttons
 
 
+def is_rest_frame(frame) -> bool:
+    axes, buttons = frame
+    return list(axes) == list(REST_FRAME[0]) and list(buttons) == list(REST_FRAME[1])
+
+
+# What `take` returns when its timeout passes with nothing new. Not None: None
+# already means input closed, and the two lead to different rests.
+TIMED_OUT = object()
+
+
 class LatestFrame:
     """A one-frame slot: `put` overwrites, `take` blocks for the newest."""
 
@@ -104,11 +143,25 @@ class LatestFrame:
             self._closed = True
             self._cond.notify()
 
-    def take(self):
-        """The newest unpublished frame, or None once closed (pending dropped)."""
+    def _news(self) -> bool:
+        return self._frame is not None or self._closed
+
+    def pending(self) -> bool:
+        """True when `take` would return at once: a frame waits, or input closed."""
         with self._cond:
-            while self._frame is None and not self._closed:
-                self._cond.wait()
+            return self._news()
+
+    def wait(self, timeout: float) -> None:
+        """Sleep up to `timeout`, waking early once `pending` is true."""
+        with self._cond:
+            self._cond.wait_for(self._news, timeout)
+
+    def take(self, timeout: "float | None" = None):
+        """The newest unpublished frame; None once closed (pending dropped);
+        TIMED_OUT if `timeout` passes first. No timeout waits for ever."""
+        with self._cond:
+            if not self._cond.wait_for(self._news, timeout):
+                return TIMED_OUT
             if self._closed:
                 return None
             frame, self._frame = self._frame, None
@@ -131,13 +184,50 @@ def feed_loop(lines, slot: LatestFrame, emit) -> None:
         slot.close()
 
 
-def publish_loop(slot: LatestFrame, publish) -> None:
-    """Publish the newest frame each time the writer is free, until closed."""
+def publish_loop(slot: LatestFrame, publish, remote_recent=lambda: False,
+                 emit=lambda _m: None, stale_s: float = STALE_FRAME_S) -> None:
+    """Publish the newest frame each time the writer is free, until closed.
+
+    The staleness watchdog lives here because only this loop knows what went
+    out last. Behind a stick, no new frame within `stale_s` means the bridge
+    has stalled mid-drive -- its loop hung or was stopped, stdin still open, so
+    no EOF ever comes -- and the robot may hold that stick, so rest it as EOF
+    would. Behind a rest frame, silence is the bridge's normal end of a drive
+    and is what hands /joy back to the remote, so it is left silent.
+    """
+    armed = False  # the last frame published was a stick
     while True:
-        frame = slot.take()
+        frame = slot.take(stale_s if armed else None)
+        report = None
+        if frame is TIMED_OUT:
+            frame, report = _watchdog_rest(slot, publish, remote_recent)
+        got_frame = frame is not None and frame is not TIMED_OUT
+        if got_frame:
+            publish(frame)
+        armed = got_frame and not is_rest_frame(frame)
+        # After the bridge's frame, never before it: a bridge that recovered
+        # mid-rest must not wait behind a stdout write.
+        if report is not None:
+            emit(report)
         if frame is None:
             return
-        publish(frame)
+
+
+def _watchdog_rest(slot: LatestFrame, publish, remote_recent):
+    """One watchdog trip: rest frames until they run out, the remote is heard,
+    or the bridge speaks again. Returns what the bridge said (a frame, None for
+    EOF, or TIMED_OUT for nothing) and the one report line for the trip."""
+    news = []
+
+    def pause(seconds: float) -> bool:
+        got = slot.take(seconds)
+        if got is TIMED_OUT:
+            return False
+        news.append(got)
+        return True
+
+    sent = rest_frames(publish, pause, remote_recent)
+    return (news[0] if news else TIMED_OUT), {"watchdog": "rested" if sent else "remote"}
 
 
 class ForeignSeen:
@@ -162,23 +252,79 @@ class ForeignSeen:
             return self._last is not None and now - self._last <= self._window_s
 
 
-def rest_on_eof(publish, sleep=time.sleep, remote_recent=lambda: False) -> None:
-    """Publish REST_ON_EOF_FRAMES rest frames at JOY_HZ (no sleep after the
-    last) -- none at all, or no more, once the handheld remote is live: the
-    remote wins, and rest frames would fight the person holding it."""
+def rest_frames(publish, pause, remote_recent) -> int:
+    """Publish up to REST_ON_EOF_FRAMES rest frames at JOY_HZ; return how many.
+
+    `pause(s)` waits between frames (not after the last) and returns True to
+    end the rest early: the bridge has spoken again, and its newest frame wins.
+    The remote is asked before every frame -- none at all, or no more, once it
+    is live: the remote wins, and rest frames would fight the person holding it.
+    The EOF rest, the watchdog and the start rest all go through here.
+    """
     rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
+    sent = 0
     for i in range(REST_ON_EOF_FRAMES):
-        if i:
-            sleep(1.0 / JOY_HZ)
+        if i and pause(1.0 / JOY_HZ):
+            break
         if remote_recent():
-            return
+            break
         publish(rest)
+        sent += 1
+    return sent
 
 
-def publish_until_eof(slot: LatestFrame, publish, sleep=time.sleep, remote_recent=lambda: False) -> None:
+def rest_on_eof(publish, sleep=time.sleep, remote_recent=lambda: False) -> None:
+    """`rest_frames`, never cut short by the bridge: after EOF it cannot speak."""
+
+    def pause(seconds: float) -> bool:
+        sleep(seconds)
+        return False
+
+    rest_frames(publish, pause, remote_recent)
+
+
+def publish_until_eof(slot: LatestFrame, publish, sleep=time.sleep, remote_recent=lambda: False,
+                      emit=lambda _m: None, stale_s: float = STALE_FRAME_S) -> None:
     """`publish_loop`, then the rest frames a dead parent can no longer send."""
-    publish_loop(slot, publish)
+    publish_loop(slot, publish, remote_recent, emit, stale_s)
     rest_on_eof(publish, sleep, remote_recent)
+
+
+def start_rest(publish, readers, remote_recent, frame_pending, sleep=time.sleep,
+               clock=time.monotonic, reader_wait_s: float = START_READER_WAIT_S,
+               listen_s: float = START_LISTEN_S, poll_s: float = START_POLL_S) -> int:
+    """Rest the robot once at startup; return how many rest frames went out.
+
+    A child killed outright (SIGKILL, OOM) never ran its EOF rest, so the robot
+    may still hold the stick it last published; the next child rests it. Only
+    with the robot's reader matched -- otherwise nobody hears it -- and only
+    after `listen_s` without the remote, because the remote wins. The bridge
+    comes first: whatever `frame_pending` reports, checked before the start and
+    after every sleep, ends this at once. In main, `sleep` is the slot's wait,
+    which wakes on a put, so a frame from the bridge is never held back a poll.
+    """
+    if frame_pending():
+        return 0
+    deadline = clock() + reader_wait_s
+    while readers() < 1:
+        if clock() >= deadline:
+            return 0
+        sleep(poll_s)
+        if frame_pending():
+            return 0
+    listen_until = clock() + listen_s
+    while clock() < listen_until:
+        if remote_recent():
+            return 0
+        sleep(poll_s)
+        if frame_pending():
+            return 0
+
+    def pause(seconds: float) -> bool:
+        sleep(seconds)
+        return frame_pending()
+
+    return rest_frames(publish, pause, remote_recent)
 
 
 def install_signal_policy() -> None:
@@ -351,7 +497,17 @@ def main() -> int:
     # this thread only ever publishes the newest frame.
     slot = LatestFrame()
     threading.Thread(target=feed_loop, args=(sys.stdin, slot, _emit), daemon=True).start()
-    publish_until_eof(slot, publish, remote_recent=lambda: seen.recent(time.monotonic()))
+
+    def remote_recent() -> bool:
+        return seen.recent(time.monotonic())
+
+    # This thread is the only one that publishes. The start rest runs on it
+    # before the loop, so a rest frame and one of the bridge's can never
+    # interleave; the feeder is already filling the slot, and a frame landing
+    # meanwhile wakes slot.wait, ends the start rest and goes out next.
+    sent = start_rest(publish, lambda: matched["n"], remote_recent, slot.pending, sleep=slot.wait)
+    _emit({"start_rest": sent})
+    publish_until_eof(slot, publish, remote_recent=remote_recent, emit=_emit)
     return 0
 
 

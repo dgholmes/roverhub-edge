@@ -12,6 +12,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 from joy_mapping import JOY_HZ
+from joy_publisher_process import STALE_FRAME_S  # its pure half: no cyclonedds at import
 
 logger = logging.getLogger("robot_bridge.joy_link")
 
@@ -49,6 +50,11 @@ class JoyLink:
         self._last_foreign: Optional[float] = None
         self._skipped_lines = 0
         self.readers = 0
+        # Times the child's watchdog had to rest the robot: this bridge stopped
+        # feeding it mid-drive. Any trip at all is a bridge stall worth finding.
+        # A trip with the remote live is not counted: JoyDriver goes silent on
+        # purpose when the remote takes over, and the child publishes nothing.
+        self.watchdog_trips = 0
 
     @property
     def available(self) -> bool:
@@ -163,6 +169,22 @@ class JoyLink:
             self._last_foreign = self._clock()
         if "rejected" in msg:
             logger.warning("joy publisher rejected a frame: %s", msg["rejected"])
+        # Reports only: neither says anything about whether the child is usable.
+        if "watchdog" in msg:
+            if msg["watchdog"] == "remote":
+                # The expected end of a drive the remote took over: JoyDriver
+                # stops feeding at once, with no rest frames, and the child
+                # sees the remote and publishes nothing either.
+                logger.info("joy publisher watchdog: the remote is live, nothing published")
+            else:
+                self.watchdog_trips += 1
+                logger.warning(
+                    "joy publisher watchdog tripped (%s, trip %d): the bridge stalled "
+                    ">%.0f ms mid-drive, so the child rested the robot",
+                    msg["watchdog"], self.watchdog_trips, STALE_FRAME_S * 1000,
+                )
+        if "start_rest" in msg:
+            logger.info("joy publisher start rest: %s rest frames published", msg["start_rest"])
 
 
 def spawn_joy_publisher(

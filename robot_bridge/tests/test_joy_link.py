@@ -297,3 +297,52 @@ async def test_fail_is_public_sticky_and_kills_the_child():
     assert proc.killed
     assert link.unavailable_reason() == "joy publish stalled"
     assert await link.publish(AXES, BUTTONS) is False
+
+
+# --- the child's watchdog and start rest report themselves -------------------
+
+
+async def test_a_watchdog_line_is_counted_and_warned_not_skipped(caplog):
+    link, proc = await ready_link()
+    assert link.watchdog_trips == 0
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.joy_link"):
+        proc.say({"watchdog": "rested"})
+        proc.say({"watchdog": "rested"})
+        await settle()
+    assert link.watchdog_trips == 2
+    assert link._skipped_lines == 0
+    assert link.available
+    warnings = [r for r in caplog.records if r.name == "robot_bridge.joy_link"]
+    assert len(warnings) == 2 and all(r.levelno == logging.WARNING for r in warnings)
+    assert "stalled" in warnings[0].getMessage()
+    await link.close()
+
+
+async def test_a_watchdog_trip_with_the_remote_live_is_not_a_stall(caplog):
+    # JoyDriver goes silent on purpose when the remote takes over a drive, so
+    # the child's watchdog always fires then and finds the remote: expected,
+    # not a bridge stall, and it must not bury the real ones.
+    link, proc = await ready_link()
+    with caplog.at_level(logging.INFO, logger="robot_bridge.joy_link"):
+        proc.say({"watchdog": "remote"})
+        await settle()
+    assert link.watchdog_trips == 0
+    assert link._skipped_lines == 0
+    assert link.available
+    records = [r for r in caplog.records if r.name == "robot_bridge.joy_link"]
+    assert len(records) == 1 and records[0].levelno == logging.INFO
+    await link.close()
+
+
+async def test_a_start_rest_line_is_logged_at_info_and_changes_nothing(caplog):
+    link, proc = await ready_link()
+    with caplog.at_level(logging.INFO, logger="robot_bridge.joy_link"):
+        proc.say({"start_rest": 11})
+        await settle()
+    assert link.available
+    assert link.watchdog_trips == 0
+    assert link._skipped_lines == 0
+    records = [r for r in caplog.records if r.name == "robot_bridge.joy_link"]
+    assert len(records) == 1 and records[0].levelno == logging.INFO
+    assert "11" in records[0].getMessage()
+    await link.close()
