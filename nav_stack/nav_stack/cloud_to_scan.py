@@ -203,6 +203,16 @@ def cloud_to_scan(
     )
 
 
+def input_is_silent(last_rx: float, now: float, timeout_s: float) -> bool:
+    """Whether no cloud has arrived for longer than `timeout_s`.
+
+    `last_rx` is the time of the last cloud, or the node's start before the
+    first one, so a driver still coming up gets the whole timeout. Both on one
+    monotonic clock.
+    """
+    return now - last_rx > timeout_s
+
+
 def main(argv=None) -> None:
     """ROS 2 entry point: /livox/lidar (PointCloud2) -> /scan (LaserScan).
 
@@ -254,7 +264,12 @@ def main(argv=None) -> None:
                      history=HistoryPolicy.KEEP_LAST, depth=1)
     pub = node.create_publisher(LaserScan, cfg["output_topic"], qos)
 
+    import time
+
+    rx = {"last": time.monotonic(), "resubscribes": 0}
+
     def on_cloud(msg: PointCloud2) -> None:
+        rx["last"] = time.monotonic()
         pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
                                    msg.width * msg.height, msg.is_bigendian)
         scan = cloud_to_scan(
@@ -275,7 +290,28 @@ def main(argv=None) -> None:
         out.ranges = [float(r) for r in scan.ranges]
         pub.publish(out)
 
-    node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
+    sub = {"handle": node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)}
+
+    # Input watchdog. Three times on 2026-11-10 this node's subscription went
+    # stale: the node alive at 1-3% CPU, receiving nothing, while the driver
+    # kept publishing and a fresh subscriber got every cloud. AMCL then never
+    # updated and the robot read lost (which fails safe -- nav refuses). The
+    # cause is not known; recreating the subscription is what a restart did.
+    timeout_s = 2.0
+
+    def watchdog() -> None:
+        now = time.monotonic()
+        if not input_is_silent(rx["last"], now, timeout_s):
+            return
+        node.destroy_subscription(sub["handle"])
+        sub["handle"] = node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
+        rx["last"] = now  # give the new subscription the whole timeout
+        rx["resubscribes"] += 1
+        node.get_logger().warn(
+            f"no {cfg['input_topic']} for {timeout_s:.0f} s -- resubscribed "
+            f"({rx['resubscribes']} so far)")
+
+    node.create_timer(1.0, watchdog)
     node.get_logger().info(
         f"cloud_to_scan: {cfg['input_topic']} -> {cfg['output_topic']}, "
         f"band {cfg['band_lo']}-{cfg['band_hi']} m, {cfg['bins']} bins, "
