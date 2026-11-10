@@ -1297,7 +1297,11 @@ async def test_estop_cancels_in_flight_motions_before_changing_state(make_config
 
     await sender.handle_command(_command("ESTOP"))
 
-    assert adapter.call_log == [("cancel_motions", "E-Stop"), ("set_state", "emergency")]
+    # Twice: once before the robot is asked its state (2026-11-10 audit), and
+    # again with every other motion right before `emergency`.
+    assert adapter.call_log == [
+        ("cancel_motions", "E-Stop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1627,10 +1631,11 @@ async def test_estop_aborts_the_run_before_stopping_motion(make_config):
     await sender.handle_command(_command("ESTOP"))
 
     # The run is ended before the robot is asked anything (fix round 2), and
-    # the branch's own abort is a first-reason-wins no-op.
+    # before its motion is cut, both times; the branch's own abort is a
+    # first-reason-wins no-op.
     assert adapter.call_log == [
-        ("executor", "abort:estop"), ("executor", "abort:estop"),
-        ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"),
+        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
     ]
 
 
@@ -2006,14 +2011,13 @@ import time  # noqa: E402
 import nav_link  # noqa: E402
 
 from joy_driver import JoyDriver  # noqa: E402
-from main import _LatestState  # noqa: E402
 from nav_goals import NavGoalController  # noqa: E402
 from nav_link import CmdVel, NavLink  # noqa: E402
 from nav_supervisor import NavSupervisor  # noqa: E402
 from position_provider import DeadReckoningPositionProvider  # noqa: E402
 from test_joy_driver import FakeLink as FakeJoyLink  # noqa: E402
 from test_nav_link import FakeProcess  # noqa: E402
-from test_nav_supervisor import FakePosition  # noqa: E402
+from test_nav_supervisor import FakePosition, LiveState  # noqa: E402
 from nav_zones import NavZoneGate, Zone, ZoneSet, build_zone_gate  # noqa: E402
 
 NAV_MAP = "map-venue"
@@ -2075,7 +2079,9 @@ class _NavRig:
         self.battery = battery
         self.safety = SafetyManager(make_config(
             safety_min_battery_pct=15.0, safety_drive_floor_battery_pct=5.0))
-        self.state = _LatestState()
+        # Refreshed on every read: some of these tests jump the clock 45 s
+        # for the silent-goal rule. The staleness rule has its own tests.
+        self.state = LiveState(clock or time.monotonic)
         self.state.update(sdk_state, "STAND", "walk", "quad")
         self.joy_link = FakeJoyLink()
         self.joy = JoyDriver(self.joy_link, self.adapter, 2.0)
@@ -2597,14 +2603,19 @@ async def test_estop_ends_a_mission_run_before_it_asks_the_robot_anything(make_c
     sender.attach_mission_executor(executor)
     await sender.handle_command(_command("ESTOP"))
     assert adapter.call_log[0] == ("executor", "abort:estop")
-    assert adapter.call_log[1] == ("get_sdk_state",)
+    # Then the motion is cut, and the robot is never asked its state at all:
+    # nothing on the E-Stop path reads it (2026-11-10 audit follow-up).
+    assert adapter.call_log[1] == ("cancel_motions", "E-Stop")
+    assert ("get_sdk_state",) not in adapter.call_log
+    assert adapter.call_log[-1] == ("set_state", "emergency")
 
 
 async def test_estop_stops_nav_while_the_robot_is_slow_to_answer(make_config):
-    """Review Focus #3. handle_command asks the robot its state before the
-    E-Stop branch -- a gRPC round trip measured at 3 s when the robot does not
-    answer. /joy is DDS, independent of gRPC, so a still-armed supervisor
-    would keep driving the whole time. It must not."""
+    """Review Focus #3. A state query is a gRPC round trip measured at 3 s when
+    the robot does not answer, and /joy is DDS, independent of gRPC, so a
+    still-armed supervisor would keep driving through it. Since the 2026-11-10
+    follow-up E-Stop does not ask at all: with every state query stuck, nav
+    is stopped and `emergency` reaches the robot anyway."""
 
     class SlowState(_StubAdapter):
         def __init__(self):
@@ -2622,25 +2633,20 @@ async def test_estop_stops_nav_while_the_robot_is_slow_to_answer(make_config):
     rig = await nav_rig(make_config, adapter=adapter)
     await rig.goto()
     assert rig.sup.armed
-    adapter.gate.clear()
+    adapter.gate.clear()  # from here no state query is ever answered
     adapter.entered.clear()
     rig.log.clear()
-    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
-    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    cmd = await asyncio.wait_for(rig.send("ESTOP", "operator-9"), 1.0)
 
-    # The robot has not answered, and yet:
+    assert not adapter.entered.is_set()  # never asked
     assert not rig.sup.armed
     assert rig.safety.estop_active
-    assert DRIVE_STOP in rig.log
     assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
     rig.link.last_cmd_vel = CmdVel(0.3, 0.0, 0.0, captured_at=rig.link._clock())
     sets = list(rig.drive.sets)
     await rig.sup.tick()
     assert rig.drive.sets == sets  # not one more sample goes out
-    assert ("set_state", "emergency") not in rig.log
-
     adapter.gate.set()
-    cmd = await estop
     assert cmd.current_stage == "execution_completed"
     assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
     assert rig.safety.control_owner is None
@@ -2956,3 +2962,75 @@ async def test_reset_position_without_nav_or_a_position_provider_is_refused(make
     sender, acks = _plain_sender(make_config)
     await sender.handle_command(_command("RESET_POSITION", _reset_params()))
     assert acks[-1].failure_reason.startswith("REJECTED_POSITION_UNAVAILABLE: ")
+
+
+
+# --- a fallen robot does not start driving (2026-11-10 audit) -----------------
+
+
+@pytest.mark.asyncio
+async def test_a_moving_drive_is_refused_while_the_robot_is_fallen(make_config):
+    acks = []
+    safety = SafetyManager(make_config())
+    safety.posture_source = lambda: "fallen"
+    driver = _StubVelocityDriver()
+    sender = CommandSender(_StubAdapter(sdk_state="walk"), safety, acks.append,
+                           battery_percent_provider=lambda: 80.0, velocity_driver=driver)
+
+    await sender.handle_command(_command("DRIVE", params={"vx": 0.3, "gait": "walk"}))
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason == "REJECTED_ROBOT_FALLEN"
+
+    await sender.handle_command(_command("DRIVE", params={"vx": 0.0, "gait": "walk"}))
+    assert acks[-1].current_stage == "execution_completed"
+    assert driver.setpoints == [((0.0, 0.0, 0.0), "walk")]  # only the stop reached it
+    await sender.handle_command(_command("ESTOP"))
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_posture_drives_as_before(make_config):
+    acks = []
+    driver = _StubVelocityDriver()
+    sender = CommandSender(_StubAdapter(sdk_state="walk"), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0, velocity_driver=driver)
+    await sender.handle_command(_command("DRIVE", params={"vx": 0.3, "gait": "walk"}))
+    assert acks[-1].current_stage == "execution_completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_type, params", [
+    ("LINE_WALK", {"direction": "forward", "distance": 0.3}),
+    ("ROTATE", {"direction": "left", "angle": 30.0}),
+    ("CIRCLE", {"direction": "left", "turns": 1}),
+    ("VELOCITY_SEQUENCE", {"steps": [[0.2, 0.0, 0.0, 1.0]], "gait": "walk"}),
+    ("DYNAMIC_POSE", {"duration": 2.0, "pitch_deg": 5.0}),
+])
+async def test_a_fallen_robot_is_never_sent_a_walk_or_a_leg_motion(make_config, command_type, params):
+    acks = []
+    safety = SafetyManager(make_config())
+    safety.posture_source = lambda: "fallen"
+    adapter = _StubAdapter(sdk_state="balance_stand")
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command(command_type, params=params))
+
+    assert acks[-1].failure_reason == "REJECTED_ROBOT_FALLEN"
+    assert adapter.line_walk_calls == adapter.rotate_calls == adapter.circle_calls == []
+    assert adapter.velocity_sequence_calls == adapter.dynamic_pose_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_fallen_robot_can_still_be_taken_over_and_stood_up(make_config):
+    acks = []
+    safety = SafetyManager(make_config())
+    safety.posture_source = lambda: "fallen"
+    adapter = _StubAdapter(sdk_state="stand_down")
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+    assert acks[-1].current_stage == "execution_completed"
+    safety.release_control()
+    await sender.handle_command(_command("SET_STATE", params={"state": "recovery"}))
+    assert acks[-1].current_stage == "execution_completed"
+    assert adapter.set_state_calls[-1] == "recovery"

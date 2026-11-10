@@ -3571,3 +3571,29 @@ async def test_subscribe_rgb_frame_can_read_the_primary_cameras():
 
     assert "rt/camera/camera0/image_compressed" in middleware.subscriptions
     assert "rt/camera/camera1/image_compressed" in middleware.subscriptions
+
+
+@pytest.mark.asyncio
+async def test_battery_percent_is_the_live_dds_reading_whatever_grpc_does():
+    """Audit follow-up: read straight from the DDS cache with its age rule, so
+    a gRPC poll -- failed or not -- never refreshes it."""
+    from fake_dds_middleware import FakePyDDSMiddleware, FakeLowerStateData
+
+    now = [1000.0]
+    middleware = FakePyDDSMiddleware(0)
+    client = FakeRobotClient(battery_percent=None)
+    adapter = DobotAdapter(
+        lambda: client, dds_middleware_factory=lambda: middleware,
+        dds_stale_after_s=5.0, monotonic=lambda: now[0],
+    )
+    await adapter.connect()
+    await adapter.subscribe_lower_state(lambda imu, motors, battery_level: None)
+    middleware.subscriptions["rt/lower/state"](FakeLowerStateData(battery_level=63))
+    assert adapter.battery_percent() == 63.0
+
+    def dead():
+        raise RuntimeError("UNAVAILABLE")
+
+    client.get_state = dead  # gRPC down from here
+    now[0] += 5.1
+    assert adapter.battery_percent() is None

@@ -38,6 +38,7 @@ def view(**over) -> RobotView:
         posture="upright",
         battery_percent=80.0,
         obstacle_avoidance=False,
+        state_age_s=0.0,
     )
     base.update(over)
     return RobotView(**base)

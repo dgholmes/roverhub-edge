@@ -76,14 +76,18 @@ class _LatestBattery:
     real threshold is configured. See the 2026-08-12 PRD-vs-SDK audit, F1.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, source: Callable[[], float | None] | None = None) -> None:
         self.percent: float | None = None
+        # The adapter's live DDS reading, in run(). Frames then cannot touch
+        # it: a failed gRPC poll re-served the last snapshot's battery, so
+        # nothing missing it for > 5 s could fire (2026-11-10 audit follow-up).
+        self._source = source
 
     def update(self, percent: float | None) -> None:
         self.percent = percent
 
     def read(self) -> float | None:
-        return self.percent
+        return self._source() if self._source is not None else self.percent
 
 
 class _LatestState:
@@ -109,6 +113,13 @@ class _LatestState:
         # publish -- the heartbeat republish included -- and changes only when
         # a goal starts or ends. None until the first goal.
         self.nav_goal: NavGoalStatus | None = None
+        # NAV_CLOCK time of the last poll the robot answered; None before the
+        # first. A failed poll keeps everything above, so only this says it
+        # is current (nav_supervisor.STATE_STALE_S).
+        self.refreshed_at: float | None = None
+
+    def mark_refreshed(self, at: float) -> None:
+        self.refreshed_at = at
 
     def update(self, sdk_state: str, abstract_state: str, gait: str, robot_type: str) -> None:
         self.sdk_state = sdk_state
@@ -167,6 +178,7 @@ def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery,
         posture=posture,
         battery_percent=latest_battery.read(),
         obstacle_avoidance=latest_state.obstacle_avoidance,
+        state_age_s=None if latest_state.refreshed_at is None else NAV_CLOCK() - latest_state.refreshed_at,
     )
 
 
@@ -266,7 +278,7 @@ async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDO
 
 
 async def build_drive_channel(
-    config: BridgeConfig, adapter, robot_type: Callable[[], Optional[str]],
+    config: BridgeConfig, adapter, robot_type: Callable[[], Optional[str]], fallen: Callable[[], bool],
 ) -> tuple[DriveChannel, Optional[JoyLink]]:
     """DRIVE's router, plus the /joy publisher it needs unless DRIVE_CHANNEL=grpc.
 
@@ -281,11 +293,11 @@ async def build_drive_channel(
     # velocity_driver.py.
     grpc = VelocityDriver(adapter, watchdog_timeout_s=DRIVE_WATCHDOG_TIMEOUT_S)
     if config.drive_channel == "grpc":
-        return DriveChannel(grpc, None, "grpc", robot_type), None
+        return DriveChannel(grpc, None, "grpc", robot_type, fallen=fallen), None
     link = JoyLink(spawn_joy_publisher(
         sys.executable, config.joy_cyclonedds_home, config.dds_domain_id))
     joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S)
-    return DriveChannel(grpc, joy, config.drive_channel, robot_type), link
+    return DriveChannel(grpc, joy, config.drive_channel, robot_type, fallen=fallen), link
 
 
 async def close_drive(drive: DriveChannel, link: Optional[JoyLink]) -> None:
@@ -427,7 +439,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     )
     connection = ConnectionManager(config, mqtt_client_factory)
     safety = SafetyManager(config)
-    latest_battery = _LatestBattery()
+    latest_battery = _LatestBattery(adapter.battery_percent)
     latest_state = _LatestState()
     status_lights = StatusLights(adapter, enabled=config.status_lights_enabled)
     # Fed from the RAW DDS callback rather than LowLevelReader's decimated
@@ -439,6 +451,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Same feed and reasoning, from the rear knee angles: change_mode() has no
     # read-back. Classifies nothing until robot_type is known (set below).
     leg_config_detector = LegConfigDetector()
+    safety.posture_source = lambda: posture_detector.posture
     # Built after the CommandSender below (BridgeExecutorHost sends every step
     # through it); until then a state publish simply reports no active run.
     executor: MissionExecutor | None = None
@@ -591,7 +604,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Continuous manual control: each drive goes over /joy or gRPC, per
     # DRIVE_CHANNEL (drive_channel.py). The robot type is read per drive start,
     # since only the state poll learns it.
-    drive, joy_link = await build_drive_channel(config, adapter, lambda: latest_state.robot_type)
+    drive, joy_link = await build_drive_channel(
+        config, adapter, lambda: latest_state.robot_type, lambda: safety.robot_fallen)
 
     # Nav goals: the supervisor gates Nav2's /cmd_vel onto the same drive
     # channel, and the controller runs each goal from NAV_GOTO to its end.
@@ -693,6 +707,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         adapter, config, on_frame, on_state_change=on_state_change,
         estop_active_provider=lambda: safety.estop_active,
         mission_active_provider=lambda: executor.executing,
+        on_poll_success=lambda: latest_state.mark_refreshed(NAV_CLOCK()),
     )
     heartbeat = HeartbeatSender(
         adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,

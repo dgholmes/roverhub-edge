@@ -9,7 +9,9 @@ deliberately small: each tick at JOY_HZ it asks `may_drive()`, then either
 stops, or forwards the latest sample.
 
   * A refusal -- E-Stop, someone else holding control, a battery under the
-    drive floor or unknown, localisation lost, the robot in a no-go zone or
+    drive floor or unknown, a picture of the robot older than `STATE_STALE_S`
+    (`robot_state_stale`), the robot fallen (`robot_fallen`; "unknown" is not
+    fallen), localisation lost, the robot in a no-go zone or
     outside the site boundary (or the zones not loaded), a scan older than
     `scan_stale_ms` or never heard, /joy unusable -- stops the drive *before
     anything else is awaited*, so no queued setpoint can follow the stop;
@@ -52,6 +54,8 @@ WHAT IT NEVER DOES
 It never touches the adapter. Robot state comes from main's `_LatestState`,
 which the telemetry loop refreshes at 10 Hz: a gRPC round trip per tick
 blocks 3 s on a robot that does not answer, with the robot still walking.
+When that loop stops getting answers it keeps its last snapshot, so the
+state's own age (`refreshed_at`) is checked, never assumed.
 And it only runs over DRIVE_CHANNEL=joy -- under `auto` an unusable /joy falls
 back to gRPC silently, whose RPC settles make continuous control unusable --
 so construction refuses any other mode.
@@ -82,6 +86,21 @@ logger = logging.getLogger("robot_bridge.nav_supervisor")
 # the gate that honours it). Any other owner is a rival.
 NAV_GAIT = "walk"
 NAV_SPEED_RATIO = 100
+
+# How old main's _LatestState may be before nav stops trusting it (2026-11-10
+# audit). The telemetry loop polls at 10 Hz and a failed poll blocks about 3 s
+# (get_state() on a robot that does not answer), keeping the last snapshot --
+# state, gait and battery frozen. 1.5 s is several missed polls and less than
+# one failed one, so a robot that stops answering stops nav before the first
+# failure has even returned.
+STATE_STALE_S = 1.5
+
+
+def robot_state_stale(refreshed_at: Optional[float], now: float) -> bool:
+    """Whether a picture of the robot last refreshed at `refreshed_at` (None:
+    never) is too old to drive on at `now`. NaN is stale."""
+    return refreshed_at is None or not (now - refreshed_at) <= STATE_STALE_S
+
 
 def _finite(value) -> bool:
     if type(value) not in (int, float):  # None, and bool, are not coordinates
@@ -156,8 +175,8 @@ class NavSupervisor:
 
     def may_drive(self) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
-        this order: E-Stop, control, battery, localisation, zones, scans
-        (lidar, front, back), /joy. No I/O."""
+        this order: E-Stop, control, battery, robot state (stale, then
+        fallen), localisation, zones, scans (lidar, front, back), /joy. No I/O."""
         if self._safety.estop_active:
             return "estop"
         owner = self._safety.control_owner
@@ -168,6 +187,15 @@ class NavSupervisor:
         rejection = self._safety.battery_rejection("drive_home", self._battery())
         if rejection is not None:
             return _BATTERY_REASONS.get(rejection, rejection)
+        # The battery above, and the state the /joy rule below reads, come from
+        # the same telemetry snapshot, which a failed poll keeps: a stale one
+        # is refused here before anything else trusts it.
+        if robot_state_stale(self._state.refreshed_at, self._clock()):
+            return "robot_state_stale"
+        # posture_detector's committed answer (its own 1 s sustain is the only
+        # debounce). "unknown" -- no IMU, or no reading yet -- is not fallen.
+        if self._safety.robot_fallen:
+            return "robot_fallen"
         position = self._position.get_position()  # once: both rules judge the same pose
         if position.quality == "lost":
             return "localization_lost"

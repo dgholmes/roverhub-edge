@@ -249,8 +249,8 @@ class CommandSender:
         # gRPC: a nav goal left armed through that wait would keep walking.
         # So, synchronously, before any await: latch the E-Stop (every later
         # command is refused; ESTOP is approved under the latch and the branch
-        # below latches again, a no-op) and disarm nav. Then the drive stop,
-        # which takes no lock. Everything else stays where it was: the branch
+        # below latches again, a no-op) and disarm nav. Then the motion cancel
+        # and the drive stop. Everything else stays where it was: the branch
         # below still cancels motions, stops the drive, sends `emergency`, and
         # only then cancels the Nav2 goal, using the tail started here.
         estop_nav_tail = None
@@ -267,15 +267,23 @@ class CommandSender:
         self._advance(command, "cloud_received", ack)
         self._advance(command, "cloud_validated", ack)
         if command.type == "ESTOP":
-            try:
-                await self._stop_drive()
-            except Exception:
-                # Never in the way of the E-Stop itself: the branch stops the
-                # drive again and sends `emergency` regardless.
-                logger.exception("early drive stop for E-Stop failed; continuing")
+            # Every motion cut that needs no answer from the robot, before it is
+            # asked anything: tracked motions first (a LINE_WALK kept walking
+            # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive.
+            for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive):
+                try:
+                    await cut()
+                except Exception:
+                    # Never in the way of the E-Stop itself: the branch cuts
+                    # both again and sends `emergency` regardless.
+                    logger.exception("early motion stop for E-Stop failed; continuing")
 
         try:
-            sdk_state: Optional[str] = await self._adapter.get_sdk_state()
+            # Not for ESTOP: check() approves it before reading either value
+            # and its branch never reads the state, so `emergency` must not
+            # wait on a query that blocks ~3 s when the robot does not answer.
+            sdk_state: Optional[str] = (
+                None if command.type == "ESTOP" else await self._adapter.get_sdk_state())
             sdk_connected = True
         except Exception:
             sdk_state = None
@@ -301,6 +309,7 @@ class CommandSender:
             gait=command_params.get("gait"),
             initiated_by=command.initiated_by,
             sdk_state=sdk_state,
+            params=command_params,
         )
         if not check.approved:
             command.failure_reason = check.rejection_code

@@ -92,6 +92,12 @@ class RobotView:
     posture: str
     battery_percent: Optional[float]
     obstacle_avoidance: Optional[bool]
+    # Seconds since the telemetry loop last had an answer from the robot, or
+    # None if it never has. The gRPC fields above are a frozen picture once it
+    # grows: START_MISSION is refused past nav_supervisor.STATE_STALE_S, and a
+    # run ends `unreachable` past mission_executor.UNREACHABLE_AFTER_S. No
+    # default, so every builder has to say.
+    state_age_s: Optional[float]
 
 
 @dataclass

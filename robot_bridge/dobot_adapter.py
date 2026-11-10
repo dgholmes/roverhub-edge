@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 import time
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -183,6 +185,35 @@ LATEST_ONLY_READER_QOS = {
 # message. Generous: the topic publishes at hundreds of Hz, so anything past a
 # second or two already means the link is gone rather than merely jittery.
 DEFAULT_DDS_STALE_AFTER_S = 5.0
+
+# Stop-class SDK calls get their own threads (2026-11-10 audit, section 5.1).
+# Everything else offloads through asyncio.to_thread, i.e. the loop's default
+# executor: min(32, cpu_count + 4) workers -- 8 on a 4-core Pi, 10 on a
+# 6-core Orin Nano. With a robot that stops answering that pool fills: the
+# telemetry poll and heartbeat each hold a worker 3.07 s per get_state(),
+# every command holds one for its own state query (nothing serialises
+# commands, and the console's DRIVE keepalive alone sends one a second), a
+# discrete motion holds one for its whole length, and snapshot / clip / run-
+# event HTTP holds one up to its 5-10 s timeout with the cloud down. An
+# E-Stop's cancels and its `emergency` queued behind all of that. These calls
+# never wait for a default worker: the cancels (cancel_motions, try_set_state's
+# timeout, velocity_driver's drive cut) and set_state to STOP_CLASS_STATES.
+# Four workers: a cancel is a non-blocking flag flip on a gRPC call, but an
+# `emergency` to a robot that does not answer can itself hold one ~3 s, and an
+# operator pressing E-Stop repeatedly must not fill this pool too.
+STOP_EXECUTOR_WORKERS = 4
+_STOP_EXECUTOR = ThreadPoolExecutor(max_workers=STOP_EXECUTOR_WORKERS, thread_name_prefix="robot-stop")
+
+# set_state targets that are a stop, and so go through the stop executor.
+# `emergency` is E-Stop's target (command_sender.ESTOP_TARGET_STATE).
+STOP_CLASS_STATES = frozenset({"emergency"})
+
+
+async def run_stop_call(fn, *args, **kwargs):
+    """Run a stop-class SDK call on the stop executor, never the default one.
+    Public so velocity_driver can cut its drive stream the same way."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_STOP_EXECUTOR, functools.partial(fn, *args, **kwargs))
 
 # Streaming-mode voice audio, per the vendored low_level.md "Streaming Mode"
 # requirements and e7/e8's own constants: 24kHz, 16-bit, mono. 100ms chunks match
@@ -420,6 +451,12 @@ class DobotAdapter:
         self._require_success(description, result)
         return result
 
+    async def _stop_call_checked(self, description: str, fn, *args, **kwargs):
+        """`_call_checked` on the stop executor (see STOP_EXECUTOR_WORKERS)."""
+        result = await run_stop_call(fn, *args, **kwargs)
+        self._require_success(description, result)
+        return result
+
     async def _run_motion(self, description: str, fn, *args, **kwargs):
         """`_call_checked` for a motion that E-Stop must be able to interrupt.
 
@@ -504,8 +541,10 @@ class DobotAdapter:
         for call in calls:
             try:
                 # Non-blocking on a gRPC call object; offloaded for consistency
-                # with every other SDK touch (CLAUDE.md), as velocity_driver does.
-                await asyncio.to_thread(call.cancel)
+                # with every other SDK touch (CLAUDE.md), as velocity_driver does
+                # -- on the stop executor, so a full default pool cannot hold
+                # back the cancel that frees it.
+                await run_stop_call(call.cancel)
             except Exception:  # cancelling an already-finished call must never propagate
                 pass
         return len(handles)
@@ -612,7 +651,9 @@ class DobotAdapter:
                 f"atomic_action({target})", self._client.execute, target, show_progress=False,
             )
         else:
-            await self._call_checked(
+            # E-Stop's `emergency` never queues behind the default executor.
+            checked = self._stop_call_checked if target in STOP_CLASS_STATES else self._call_checked
+            await checked(
                 f"set_state({target})", self._client.set_target_state, target, show_progress=False,
             )
         await self._settle(target)
@@ -688,7 +729,7 @@ class DobotAdapter:
                     h.cancel_reason = f"no response within {timeout_s:g}s"
             for call in calls:
                 try:
-                    await asyncio.to_thread(call.cancel)
+                    await run_stop_call(call.cancel)
                 except Exception:
                     pass
             try:
@@ -1269,6 +1310,13 @@ class DobotAdapter:
             battery_percent=self._battery_percent(),
             captured_at=datetime.now(timezone.utc).isoformat(),
         )
+
+    def battery_percent(self) -> Optional[float]:
+        """The battery as of now: the DDS reading under its own age rule, no
+        RPC. main's gate, nav and missions read this rather than the telemetry
+        frame's copy, which a failed gRPC poll kept re-serving (2026-11-10
+        audit follow-up)."""
+        return self._battery_percent()
 
     def _battery_percent(self) -> Optional[float]:
         level = self._fresh_dds_battery_level()

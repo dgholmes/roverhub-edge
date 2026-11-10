@@ -56,7 +56,10 @@ SHUTDOWN_REST_S = REST_S + 2 / JOY_HZ
 class DriveChannel:
     """Presents VelocityDriver's surface to CommandSender, routing each drive."""
 
-    def __init__(self, grpc, joy, mode: str, robot_type: Callable[[], Optional[str]]):
+    def __init__(
+        self, grpc, joy, mode: str, robot_type: Callable[[], Optional[str]], *,
+        fallen: Callable[[], bool],
+    ):
         if mode not in DRIVE_CHANNELS:
             raise ValueError(f"DRIVE_CHANNEL must be one of {DRIVE_CHANNELS}, got {mode!r}")
         if mode != "grpc" and joy is None:
@@ -75,6 +78,10 @@ class DriveChannel:
         # The remote took over the operator's held /joy drive: ignore non-zero
         # setpoints until a zero one (see the module docstring).
         self._remote_latched = False
+        # Whether the robot is fallen (SafetyManager.robot_fallen in the
+        # bridge). Required: there is no drive channel that drives on through a
+        # fall. See stop_if_fallen.
+        self._fallen = fallen
 
     @property
     def joy(self):
@@ -148,8 +155,9 @@ class DriveChannel:
         """Stop both channels -- E-Stop, RELEASE_CONTROL, shutdown. Not under
         `_lock`: a stop must not queue behind a drive start's walk switch.
 
-        /joy first: its stop never yields, while gRPC's waits for any RPC in
-        flight."""
+        /joy first: its stop never yields, while gRPC's awaits its stream's
+        cancel (on the stop executor; it no longer waits for a start in
+        flight -- VelocityDriver.stop)."""
         self._stop_gen += 1
         # A stop ends any remote takeover too: forget the drive, so neither the
         # latch nor joy's takeover flag swallows the first press after it.
@@ -158,6 +166,42 @@ class DriveChannel:
         if self._joy is not None:
             await self._joy.stop()
         await self._grpc.stop()
+
+    async def stop_if_fallen(self) -> bool:
+        """Stop the drive in progress if the robot has fallen; True if it did.
+
+        A fallen robot does not start driving (safety_manager's
+        REJECTED_ROBOT_FALLEN, the nav supervisor's `robot_fallen`), but a
+        drive already held keeps going: gRPC's sequence runs to its 12 s
+        horizon and /joy repeats its last stick until a watchdog notices the
+        refreshes stopping. Checked from this channel's own loop at JOY_HZ --
+        never from the DDS callback that feeds posture_detector, and with no
+        gRPC call: `fallen` is the detector's committed answer, which is
+        already debounced. A check that raises stops the drive (fail closed).
+        """
+        if self.channel is None:
+            return False
+        try:
+            fallen = self._fallen()
+        except Exception:
+            logger.exception("the fall check failed; stopping the drive")
+            fallen = True
+        if not fallen:
+            return False
+        logger.warning("the robot has fallen: stopping the %s drive", self.channel)
+        await self.stop()
+        return True
+
+    async def _watch_for_falls(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await self.stop_if_fallen()
+            except Exception:  # a stop that failed must not end the watch
+                logger.exception("stopping the drive for a fall failed")
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1 / JOY_HZ)
+            except asyncio.TimeoutError:
+                pass
 
     async def wait_until_rested(self, timeout_s: float = SHUTDOWN_REST_S) -> None:
         """Wait, bounded, for /joy's rest frames to go out after a stop. Needs
@@ -173,7 +217,10 @@ class DriveChannel:
         out; exiting at once would leave the robot on its last stick.
         """
         loops_stop = asyncio.Event()
-        loops = [asyncio.ensure_future(self._grpc.run_watchdog(loops_stop))]
+        loops = [
+            asyncio.ensure_future(self._grpc.run_watchdog(loops_stop)),
+            asyncio.ensure_future(self._watch_for_falls(loops_stop)),
+        ]
         if self._joy is not None:
             loops.append(asyncio.ensure_future(self._joy.run(loops_stop)))
         try:

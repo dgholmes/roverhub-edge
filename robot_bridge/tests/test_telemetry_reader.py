@@ -490,3 +490,26 @@ async def test_a_gesture_across_a_run_end_does_not_keep_the_missions_state(make_
     assert changes[-1] == ("wave", "AUTO_MISSION")
     executing["value"] = False
     assert reader.refresh_abstract_state()[1] == "ASSISTED"
+
+
+
+# --- the poll's own success, for _LatestState's age (2026-11-10 audit) --------
+
+
+@pytest.mark.asyncio
+async def test_on_poll_success_fires_only_when_the_robot_answered(make_config):
+    """A failed poll reuses the last snapshot and still emits a frame; only a
+    poll the robot answered may say the bridge's picture of it is current."""
+    successes = []
+    adapter = _StubAdapter([_snapshot(), RuntimeError("gRPC timeout"), _snapshot()])
+    reader = TelemetryReader(
+        adapter, make_config(), lambda f: None, clock=lambda: datetime.now(timezone.utc),
+        on_poll_success=lambda: successes.append(len(successes)),
+    )
+
+    await reader.poll_once()
+    assert successes == [0]
+    await reader.poll_once()
+    assert successes == [0]
+    await reader.poll_once()
+    assert successes == [0, 1]

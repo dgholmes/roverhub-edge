@@ -130,6 +130,70 @@ BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
 BatteryTier = Literal["always", "drive_home", "new_work"]
 
 
+# A fallen robot is not walked, nor its legs worked (2026-11-10 audit and its
+# follow-up). Like PASSIVE_LOCKED_COMMAND_TYPES, a set of what is refused
+# rather than of what is allowed, so everything an operator needs to recover
+# the robot stays available: ESTOP, RESET_ESTOP, RELEASE_CONTROL,
+# STOP_MISSION, NAV_CANCEL, TAKE_CONTROL, and every SET_STATE (standing a
+# fallen robot back up, `recovery` included, is a state command). Locked:
+#   - the walks: DRIVE and VELOCITY_SEQUENCE unless every velocity is zero
+#     (the key let go -- drive_is_stop / velocity_sequence_is_stop), LINE_WALK,
+#     ROTATE, CIRCLE;
+#   - balance and pose: the vendored SDK's wrappers (robot_client.py
+#     _balance_motion, balance_sequence, _pose_motion) all lead their sequence
+#     with a `balance_stand` motion and then move the body on the legs, so on
+#     a robot lying on its side they command the legs into a stand.
+# NAV_GOTO is refused by the nav supervisor (`robot_fallen`) and START_MISSION
+# by the executor (REJECTED_ROBOT_FALLEN). "fallen" is posture_detector's
+# committed answer, already debounced by its sustain window; "unknown" is
+# never fallen.
+FALLEN_LOCKED_COMMAND_TYPES = frozenset({
+    "DRIVE", "VELOCITY_SEQUENCE", "LINE_WALK", "ROTATE", "CIRCLE",
+    "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
+})
+
+
+def velocity_sequence_is_stop(params: Optional[dict]) -> bool:
+    """A VELOCITY_SEQUENCE whose every step's vx, vy and vyaw read as zero.
+    Steps are (vx, vy, vyaw, duration). Missing or malformed steps, and
+    anything unreadable, NaN included, are not a stop (fail closed)."""
+    if params is None:
+        return False
+    steps = params.get("steps")
+    if not isinstance(steps, (list, tuple)):
+        return False
+    try:
+        return all(
+            isinstance(step, (list, tuple)) and len(step) >= 3
+            and all(float(component) == 0.0 for component in step[:3])
+            for step in steps
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _fall_exempt(command_type: str, params: Optional[dict]) -> bool:
+    """A locked command that does not move anything after all."""
+    if command_type == "DRIVE":
+        return drive_is_stop(params)
+    if command_type == "VELOCITY_SEQUENCE":
+        return velocity_sequence_is_stop(params)
+    return False
+
+
+def drive_is_stop(params: Optional[dict]) -> bool:
+    """A DRIVE whose vx, vy and vyaw all read as zero (absent counts as zero,
+    as command_sender reads them). No params at all (a caller that gave the
+    gate none) and anything unreadable, NaN included, is not a stop: the fall
+    rule fails closed."""
+    if params is None:
+        return False
+    try:
+        return all(float(params.get(axis, 0.0)) == 0.0 for axis in ("vx", "vy", "vyaw"))
+    except (TypeError, ValueError):
+        return False
+
+
 def battery_tier(
     command_type: str, state: Optional[str], caps: RobotCapabilities,
     sdk_state: Optional[str] = None,
@@ -183,6 +247,15 @@ class SafetyManager:
         # next heartbeat (spec 2026-10-29 section 7.4; final review M6). main
         # wires it to the state publish. A failure in it never affects the hold.
         self.on_control_change: Optional[Callable[[], None]] = None
+        # The robot's posture ("upright" | "fallen" | "unknown"), for the fall
+        # rule here and the nav supervisor's. main wires it to posture_detector;
+        # until then it reads "unknown", the detector's own starting value --
+        # and a gRPC-only host's forever -- which is never fallen.
+        self.posture_source: Callable[[], str] = lambda: "unknown"
+
+    @property
+    def robot_fallen(self) -> bool:
+        return self.posture_source() == "fallen"
 
     @property
     def estop_active(self) -> bool:
@@ -310,6 +383,7 @@ class SafetyManager:
         gait: Optional[str] = None,
         initiated_by: Optional[str] = None,
         sdk_state: Optional[str] = None,
+        params: Optional[dict] = None,
     ) -> SafetyCheckResult:
         # First, before any exemption below: ESTOP's and STOP_MISSION's
         # always-approve, RESET_ESTOP's pass through the latch and the battery
@@ -405,6 +479,14 @@ class SafetyManager:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_PASSIVE_IS_ESTOP")
         if sdk_state == "passive" and command_type in PASSIVE_LOCKED_COMMAND_TYPES:
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ROBOT_IN_PASSIVE")
+        # See FALLEN_LOCKED_COMMAND_TYPES. `params` is the command's own (a
+        # caller that passes none is read as moving).
+        if (
+            command_type in FALLEN_LOCKED_COMMAND_TYPES
+            and self.robot_fallen
+            and not _fall_exempt(command_type, params)
+        ):
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_ROBOT_FALLEN")
 
         caps = capabilities_for(robot_type)
 

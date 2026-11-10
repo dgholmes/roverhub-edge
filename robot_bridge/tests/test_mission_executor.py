@@ -9,8 +9,8 @@ import asyncio
 
 import pytest
 
-from mission_executor import MissionExecutor, MissionRejected
-from program_runner import RobotView, SendResult
+from mission_executor import UNREACHABLE_AFTER_S, MissionExecutor, MissionRejected
+from program_runner import RobotView, SendResult, guard_failure
 from run_reporter import RunReporter
 from shared.schemas.missions import CommandStep, SpeechSpec, WaitStep
 
@@ -26,6 +26,7 @@ def view(**over) -> RobotView:
         posture="upright",
         battery_percent=80.0,
         obstacle_avoidance=False,
+        state_age_s=0.0,
     )
     base.update(over)
     return RobotView(**base)
@@ -233,6 +234,10 @@ async def test_start_rejects_when_someone_holds_control(holder):
     "setup, steps, code",
     [
         (lambda host: setattr(host, "view", view(posture="fallen")), [cmd("a")], "REJECTED_ROBOT_FALLEN"),
+        (lambda host: setattr(host, "view", view(state_age_s=1.6)), [cmd("a")],
+         "REJECTED_ROBOT_STATE_STALE"),
+        (lambda host: setattr(host, "view", view(state_age_s=None)), [cmd("a")],
+         "REJECTED_ROBOT_STATE_STALE"),
         (lambda host: setattr(host, "view", view(abstract_state="FAULT")), [cmd("a")], "REJECTED_ROBOT_FAULT"),
         (lambda host: setattr(host, "estop", True), [cmd("a")], "REJECTED_ESTOP"),
         (lambda host: setattr(host, "view", view(abstract_state="E_STOP")), [cmd("a")], "REJECTED_ESTOP"),
@@ -1116,3 +1121,197 @@ async def test_battery_above_threshold_lets_the_run_complete():
 
     assert h.ended() == ("completed", None)
     assert h.host.lie_downs == []
+
+
+
+# --- A stale picture of the robot, and a fall (2026-11-10 audit) --------------
+
+
+async def test_start_refuses_a_stale_state_before_it_reads_fault_or_fallen():
+    # A frozen snapshot says nothing about FAULT; E-Stop (the bridge's own
+    # latch) still comes first.
+    h = Harness()
+    h.host.view = view(state_age_s=2.0, abstract_state="FAULT", posture="fallen")
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert e.value.code == "REJECTED_ROBOT_STATE_STALE"
+    h.host.estop = True
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.start(RUN, [cmd("a")], None)
+    assert e.value.code == "REJECTED_ESTOP"
+    assert h.host.warm_ups == 0 and h.host.owner is None and h.events == []
+
+
+async def test_a_fall_mid_step_cuts_the_motion_and_ends_the_run_fallen():
+    # With battery gating off: the fall watch does not depend on it.
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(posture="fallen")
+    await h.clock.advance(1.0)  # the watch ticks
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "fallen")
+    assert h.host.stops == ["fallen"]
+    assert h.host.lie_downs == []  # a fallen robot is not laid down
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.calls.index("stop_motion:fallen") < h.host.calls.index("release")
+    assert h.host.owner is None
+
+
+async def test_a_fall_during_a_wait_ends_the_run_fallen():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.view = view(posture="fallen")
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "fallen")
+    assert h.host.steps == []
+    assert h.host.owner is None
+
+
+async def test_a_fall_while_paused_ends_the_run_without_cutting_the_operators_motion():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    stops = list(h.host.stops)
+    h.host.view = view(posture="fallen")
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "fallen")
+    assert h.host.stops == stops  # the drive channel's own fall watch stops theirs
+    assert h.host.owner == "operator-dev"
+
+
+async def test_an_unknown_posture_never_ends_a_run():
+    # A gRPC-only host reads "unknown" forever and must run missions as before.
+    h = Harness()
+    h.host.view = view(posture="unknown")
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    await h.clock.advance(5.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["b"]
+
+
+async def test_a_fall_watch_never_overrides_an_earlier_end():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.ex.stop(RUN)
+    h.host.view = view(posture="fallen")
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "stopped")
+
+
+async def test_start_accepts_a_state_at_the_stale_limit():
+    h = Harness()
+    h.host.view = view(state_age_s=1.5)
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    assert h.ex.active_run is not None
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+# --- A robot that stops answering ends a running run (audit follow-up) -------
+
+
+def test_the_unreachable_limit_is_five_seconds():
+    assert UNREACHABLE_AFTER_S == 5.0
+
+
+def test_the_watch_reuses_the_runners_own_unreachable_reason():
+    assert guard_failure(view(sdk_connected=False), True, False) == "unreachable"
+
+
+async def test_a_robot_unanswered_past_the_limit_mid_step_ends_the_run_unreachable():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(state_age_s=UNREACHABLE_AFTER_S + 0.1)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "unreachable")
+    assert h.host.stops == ["unreachable"]  # the in-flight step is cut
+    assert h.host.lie_downs == []
+    assert [s[1] for s in h.host.steps] == ["a"]
+    assert h.host.owner is None
+
+
+async def test_a_robot_unanswered_during_a_wait_ends_the_run_unreachable():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 60), cmd("b")], None)
+    await settle()
+    h.host.view = view(state_age_s=None)  # never refreshed reads the same
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "unreachable")
+    assert h.host.steps == []
+
+
+@pytest.mark.parametrize("age", [3.0, UNREACHABLE_AFTER_S])
+async def test_one_failed_poll_is_not_unreachable(age):
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 3), cmd("b")], None)
+    await settle()
+    h.host.view = view(state_age_s=age)
+    await h.clock.advance(1.0)
+    h.host.view = view()
+    await h.clock.advance(3.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+
+
+async def test_unreachable_while_paused_ends_the_run_without_cutting_the_operators_motion():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    await h.take_control("operator-dev")
+    stops = list(h.host.stops)
+    h.host.view = view(state_age_s=9.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "unreachable")
+    assert h.host.stops == stops
+    assert h.host.owner == "operator-dev"
+
+
+async def test_unreachable_wins_over_a_fall_and_the_battery():
+    # A frozen picture: its posture and battery mean nothing, and the battery
+    # rule's lie-down would only be sent to a robot that is not answering.
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    h.host.view = view(state_age_s=9.0, posture="fallen", battery_percent=None)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "unreachable")
+    assert h.host.lie_downs == []
+
+
+async def test_unreachable_is_also_checked_before_a_step_is_sent():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+    h.host.view = view(state_age_s=9.0)
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "unreachable")
+    assert [s[1] for s in h.host.steps] == ["a"]

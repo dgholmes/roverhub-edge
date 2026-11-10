@@ -902,3 +902,136 @@ def test_battery_rejection_is_public(make_config):
     assert s.battery_rejection("drive_home", None) == "REJECTED_BATTERY_UNKNOWN"
     assert s.battery_rejection("new_work", 10.0) == "REJECTED_LOW_BATTERY"
     assert s.battery_rejection("always", None) is None
+
+
+
+# --- a fallen robot does not start driving (2026-11-10 audit) -----------------
+
+
+def _fallen(make_config, posture="fallen", **config):
+    safety = SafetyManager(make_config(**config))
+    safety.posture_source = lambda: posture
+    return safety
+
+
+def test_posture_is_unknown_until_the_bridge_wires_it(make_config):
+    # The detector's own starting value, and a gRPC-only host's forever.
+    safety = SafetyManager(make_config())
+    assert safety.posture_source() == "unknown"
+    assert safety.robot_fallen is False
+
+
+@pytest.mark.parametrize("params", [{"vx": 0.3}, {"vy": -0.1}, {"vyaw": 0.5}, {"vx": "0.2"}])
+def test_a_moving_drive_is_refused_while_fallen(make_config, params):
+    result = _fallen(make_config).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0, params=params)
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_ROBOT_FALLEN"
+
+
+@pytest.mark.parametrize("params", [{"vx": "fast"}, {"vx": float("nan")}, {"vx": None}])
+def test_an_unreadable_drive_is_not_a_stop(make_config, params):
+    # Fail closed: only a drive that is plainly zero counts as letting go.
+    result = _fallen(make_config).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0, params=params)
+    assert result.rejection_code == "REJECTED_ROBOT_FALLEN"
+
+
+def test_a_drive_with_no_params_given_to_the_gate_is_refused_while_fallen(make_config):
+    result = _fallen(make_config).check("DRIVE", sdk_connected=True, battery_percent=80.0)
+    assert result.rejection_code == "REJECTED_ROBOT_FALLEN"
+
+
+@pytest.mark.parametrize("params", [{}, {"vx": 0, "vy": 0.0, "vyaw": "0"}, {"vx": -0.0}])
+def test_a_zero_drive_is_allowed_while_fallen(make_config, params):
+    # The key released: stopping is never refused.
+    result = _fallen(make_config).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0, params=params)
+    assert result.approved is True
+
+
+@pytest.mark.parametrize("posture", ["unknown", "upright"])
+def test_unknown_or_upright_never_refuses_a_drive(make_config, posture):
+    result = _fallen(make_config, posture).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0, params={"vx": 0.3})
+    assert result.approved is True
+
+
+@pytest.mark.parametrize("command_type, state", [
+    ("ESTOP", None), ("RESET_ESTOP", None), ("RELEASE_CONTROL", None), ("STOP_MISSION", None),
+    ("NAV_CANCEL", None), ("STOP_SPEAK", None), ("TAKE_CONTROL", None),
+    ("SET_STATE", "stand_down"), ("SET_STATE", "ready"), ("SET_STATE", "balance_stand"),
+    ("SET_STATE", "recovery"), ("SET_STATE", "walk"),
+])
+def test_stop_class_commands_are_never_refused_for_a_fall(make_config, command_type, state):
+    # An operator must be able to recover a fallen robot.
+    result = _fallen(make_config).check(
+        command_type, sdk_connected=True, battery_percent=80.0, state=state)
+    assert result.approved is True
+
+
+def test_the_fall_rule_meets_the_estop_latch_and_owner_first(make_config):
+    safety = _fallen(make_config)
+    safety.acquire_control("operator-1")
+    result = safety.check("DRIVE", sdk_connected=True, battery_percent=80.0,
+                          initiated_by="operator-2", params={"vx": 0.3})
+    assert result.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+    safety.trigger_estop()
+    result = safety.check("DRIVE", sdk_connected=True, battery_percent=80.0,
+                          initiated_by="operator-1", params={"vx": 0.3})
+    assert result.rejection_code == "REJECTED_ESTOP"
+
+
+# --- the fall lock covers every command that walks the robot (follow-up) -----
+
+MOVING = {
+    "LINE_WALK": {"direction": "forward", "distance": 0.3},
+    "ROTATE": {"direction": "left", "angle": 30.0},
+    "CIRCLE": {"direction": "left", "turns": 1},
+    "VELOCITY_SEQUENCE": {"steps": [[0.0, 0.0, 0.0, 0.5], [0.2, 0.0, 0.0, 1.0]]},
+    # Every balance and pose wrapper in the vendored SDK leads its sequence
+    # with a `balance_stand` motion and then moves the body on the legs.
+    "BALANCE_AXIS": {"axis": "pitch", "value": 5.0, "duration": 2.0, "mode": "dynamic"},
+    "BALANCE_NEUTRAL": {},
+    "BALANCE_SEQUENCE": {"steps": [["balance_pitch", 5.0, 1.0, "dynamic"]]},
+    "DYNAMIC_POSE": {"duration": 2.0, "pitch_deg": 5.0},
+    "STATIC_POSE": {"duration": 2.0, "pitch_deg": 5.0},
+}
+
+
+def test_the_fall_lock_is_exactly_the_commands_that_move_the_legs():
+    from safety_manager import FALLEN_LOCKED_COMMAND_TYPES
+    assert FALLEN_LOCKED_COMMAND_TYPES == frozenset({"DRIVE", *MOVING})
+
+
+@pytest.mark.parametrize("command_type", sorted(MOVING))
+def test_every_walking_and_leg_command_is_refused_while_fallen(make_config, command_type):
+    result = _fallen(make_config).check(
+        command_type, sdk_connected=True, battery_percent=80.0, params=MOVING[command_type])
+    assert result.approved is False
+    assert result.rejection_code == "REJECTED_ROBOT_FALLEN"
+
+
+@pytest.mark.parametrize("command_type", sorted(MOVING))
+@pytest.mark.parametrize("posture", ["unknown", "upright"])
+def test_unknown_or_upright_never_refuses_them(make_config, command_type, posture):
+    result = _fallen(make_config, posture).check(
+        command_type, sdk_connected=True, battery_percent=80.0, params=MOVING[command_type])
+    assert result.rejection_code != "REJECTED_ROBOT_FALLEN"
+
+
+@pytest.mark.parametrize("steps", [[], [[0, 0, 0, 1.0]], [[0.0, -0.0, "0", 2.0], [0, 0, 0, 0.5]]])
+def test_a_zero_velocity_sequence_is_allowed_while_fallen(make_config, steps):
+    result = _fallen(make_config).check(
+        "VELOCITY_SEQUENCE", sdk_connected=True, battery_percent=80.0, params={"steps": steps})
+    assert result.approved is True
+
+
+@pytest.mark.parametrize("params", [
+    None, {}, {"steps": "fast"}, {"steps": [[0.1]]}, {"steps": [["x", 0, 0, 1.0]]},
+    {"steps": [[float("nan"), 0, 0, 1.0]]},
+])
+def test_an_unreadable_velocity_sequence_is_not_a_stop(make_config, params):
+    result = _fallen(make_config).check(
+        "VELOCITY_SEQUENCE", sdk_connected=True, battery_percent=80.0, params=params)
+    assert result.rejection_code == "REJECTED_ROBOT_FALLEN"

@@ -48,6 +48,8 @@ import logging
 import time
 from typing import Callable, Optional, Sequence, Tuple
 
+from dobot_adapter import run_stop_call
+
 logger = logging.getLogger("robot_bridge.velocity_driver")
 
 Velocity = Tuple[float, float, float]
@@ -73,6 +75,14 @@ class VelocityDriver:
     are already serialised by the loop. `_issue` awaits the adapter, so two
     concurrent callers could interleave -- hence the `_lock`, which is cheap and
     removes that as a thing to reason about.
+
+    stop() deliberately does NOT take the lock (2026-11-10 audit follow-up),
+    as JoyDriver.stop() does not: a start holds it while its stream opens, and
+    that open runs on the default executor, which a robot that stops
+    answering can fill -- so an E-Stop's drive cut queued behind it. Instead
+    stop() bumps `_epoch` synchronously; a start or top-up that sees the epoch
+    move gives up, and one whose stream opens after the stop cancels that
+    stream itself rather than leave the robot walking.
     """
 
     def __init__(
@@ -102,6 +112,8 @@ class VelocityDriver:
         self._expires_at = 0.0
         self._last_refresh_at = 0.0
         self._lock = asyncio.Lock()
+        # Bumped by every stop(), synchronously. See the class docstring.
+        self._epoch = 0
         self.rpc_count = 0
 
     # -- step construction (pure) ----------------------------------------
@@ -146,19 +158,36 @@ class VelocityDriver:
 
     async def _cancel(self) -> None:
         call, self._call = self._call, None
+        await self._cancel_call(call)
+
+    @staticmethod
+    async def _cancel_call(call) -> None:
         if call is None:
             return
         try:
             # .cancel() is non-blocking on a gRPC call object, but keep it off the
-            # loop for consistency with every other SDK touch (CLAUDE.md).
-            await asyncio.to_thread(call.cancel)
+            # loop for consistency with every other SDK touch (CLAUDE.md) -- on
+            # the stop executor, so E-Stop's drive cut never waits for a worker
+            # a robot that stopped answering is holding (dobot_adapter).
+            await run_stop_call(call.cancel)
         except Exception:  # cancelling an already-dead call must never propagate
             logger.debug("velocity stream cancel raised; ignoring", exc_info=True)
 
-    async def _issue(self, steps: Sequence, gait: str, expires_in: float) -> None:
-        self._call = await self._adapter.open_velocity_stream(steps, gait)
+    async def _issue(self, steps: Sequence, gait: str, expires_in: float, epoch: int) -> bool:
+        """Open a sequence unless a stop landed since `epoch`; True if it is
+        now the held one."""
+        if epoch != self._epoch:
+            return False
+        call = await self._adapter.open_velocity_stream(steps, gait)
         self.rpc_count += 1
+        if epoch != self._epoch:
+            # A stop landed while it opened: it already cut what was held,
+            # and this one must not outlive it.
+            await self._cancel_call(call)
+            return False
+        self._call = call
         self._expires_at = self._clock() + expires_in
+        return True
 
     # -- public ----------------------------------------------------------
 
@@ -189,7 +218,10 @@ class VelocityDriver:
         watchdog refresh.
         """
         velocity = tuple(float(component) for component in velocity)  # type: ignore[assignment]
+        epoch = self._epoch  # before the lock: a stop while queued counts
         async with self._lock:
+            if epoch != self._epoch:
+                return False
             self._last_refresh_at = self._clock()
 
             unchanged = velocity == self._velocity and gait == self._gait
@@ -203,17 +235,16 @@ class VelocityDriver:
 
             if velocity == STOPPED:
                 if previous != STOPPED and self.brake_s > 0:
-                    await self._issue(self.brake_steps(previous), gait, expires_in=0.0)
-                    return True
+                    return await self._issue(self.brake_steps(previous), gait, 0.0, epoch)
                 return False
 
             ramp_in = previous == STOPPED
-            await self._issue(
+            return await self._issue(
                 self.drive_steps(velocity, ramp_in=ramp_in),
                 gait,
-                expires_in=self.horizon_s + (self.launch_ramp_s if ramp_in else 0.0),
+                self.horizon_s + (self.launch_ramp_s if ramp_in else 0.0),
+                epoch,
             )
-            return True
 
     async def top_up(self) -> bool:
         """Re-issue before the horizon decays into its failsafe tail."""
@@ -222,15 +253,14 @@ class VelocityDriver:
                 return False
             if self._clock() < self._expires_at - self.step_s * 2:
                 return False
+            epoch = self._epoch
+            velocity, gait = self._velocity, self._gait
             await self._cancel()
             # No launch ramp: already at speed, so ramping would command a
             # slow-down mid-hold.
-            await self._issue(
-                self.drive_steps(self._velocity, ramp_in=False),
-                self._gait,
-                expires_in=self.horizon_s,
+            return await self._issue(
+                self.drive_steps(velocity, ramp_in=False), gait, self.horizon_s, epoch,
             )
-            return True
 
     def stale(self) -> bool:
         """True when the operator has gone quiet while a drive is still held."""
@@ -250,10 +280,13 @@ class VelocityDriver:
 
         E-Stop, release-control and shutdown. A ramp here would keep the robot
         moving after an explicit stop request.
+
+        Not under `_lock` (see the class docstring): the epoch bump makes any
+        start or top-up in flight give up, or cancel the stream it opens.
         """
-        async with self._lock:
-            self._velocity = STOPPED
-            await self._cancel()
+        self._epoch += 1
+        self._velocity = STOPPED
+        await self._cancel()
 
     async def run_watchdog(self, stop_event: asyncio.Event) -> None:
         """Top up the horizon, and brake if the operator goes silent.

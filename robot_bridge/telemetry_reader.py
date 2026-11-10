@@ -45,6 +45,11 @@ class TelemetryReader:
         # paused: then an operator is driving). A walking robot then reads
         # AUTO_MISSION rather than MANUAL/ASSISTED.
         mission_active_provider: Callable[[], bool] = lambda: False,
+        # Called once per poll the robot actually answered, after its frame and
+        # state change are handled. A failed poll still emits a frame from the
+        # last snapshot, so this is the only signal that the picture is current
+        # (main stamps _LatestState with it; nav refuses a stale one).
+        on_poll_success: Optional[Callable[[], None]] = None,
     ):
         self._adapter = adapter
         self._config = config
@@ -53,6 +58,7 @@ class TelemetryReader:
         self._on_state_change = on_state_change
         self._estop_active_provider = estop_active_provider
         self._mission_active_provider = mission_active_provider
+        self._on_poll_success = on_poll_success
         self._last_snapshot: Optional[TelemetrySnapshot] = None
         self._last_received_at: Optional[float] = None
         self._last_abstract_state: Optional[str] = None
@@ -78,10 +84,12 @@ class TelemetryReader:
 
     async def poll_once(self) -> None:
         now_ts = self._clock().timestamp()
+        answered = False
         try:
             self._last_snapshot = await self._adapter.get_telemetry_snapshot()
             self._last_received_at = now_ts
             self._note_poll_success()
+            answered = True
         except Exception as exc:
             self._note_poll_failure(exc)
 
@@ -118,6 +126,9 @@ class TelemetryReader:
             changed = self.refresh_abstract_state()
             if changed is not None:
                 await self._on_state_change(*changed)
+
+        if answered and self._on_poll_success is not None:
+            self._on_poll_success()
 
     def refresh_abstract_state(self) -> Optional[tuple[str, str, str, str]]:
         """Recompute the abstract state from the latest SDK snapshot and the

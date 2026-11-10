@@ -18,7 +18,7 @@ from drive_channel import DriveChannel
 from joy_driver import JoyDriver
 from main import _LatestState
 from nav_link import SCAN_SOURCES, CmdVel, NavLink
-from nav_supervisor import NAV_OWNER_PREFIX, NavSupervisor
+from nav_supervisor import NAV_OWNER_PREFIX, STATE_STALE_S, NavSupervisor
 from safety_manager import SafetyManager
 from shared.schemas.robot_state import RobotPosition
 from test_joy_driver import FakeLink as FakeJoyLink
@@ -135,10 +135,32 @@ class StrictAdapter:
         raise AssertionError(f"the adapter was touched: {name}")
 
 
-def walking_state():
+def walking_state(clock):
+    """A walking quad, as the telemetry loop left it at `clock()`. Tests about
+    other rules move the clock by well under STATE_STALE_S."""
     state = _LatestState()
     state.update("walk", "MANUAL", "walk", "quad")
+    state.mark_refreshed(clock())
     return state
+
+
+class LiveState(_LatestState):
+    """_LatestState kept by a telemetry loop that never misses a poll: fresh
+    as of every read of `clock`. For rigs whose clock jumps for other reasons
+    (a 45 s silent-goal test); the staleness rule's own tests use the real
+    class and move the clock."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self._live_clock = clock
+
+    @property
+    def refreshed_at(self):
+        return self._live_clock()
+
+    @refreshed_at.setter
+    def refreshed_at(self, _value):
+        pass
 
 
 class Rig:
@@ -153,7 +175,7 @@ class Rig:
         self.joy_link = joy_link or FakeJoyLink()
         self.touched: list = []
         self.joy = joy or JoyDriver(self.joy_link, StrictAdapter(self.touched), watchdog_timeout_s=1.0)
-        self.state = walking_state()
+        self.state = walking_state(self.clock)
         self.battery = Battery()
         self.link = link or FakeNavLink(self.log)
         self.drive = drive if drive is not None else FakeDrive(self.log, on_set)
@@ -288,6 +310,8 @@ def test_may_drive_reports_the_first_refusal_in_order(rig):
     r = rig()
     r.joy_link.remote = True
     r.position.quality = "lost"
+    r.safety.posture_source = lambda: "fallen"
+    r.state.refreshed_at = None
     r.battery.percent = None
     r.safety.acquire_control("operator-dev")
     r.safety.trigger_estop()
@@ -297,6 +321,10 @@ def test_may_drive_reports_the_first_refusal_in_order(rig):
     r.safety.release_control()
     assert r.sup.may_drive() == "battery_unknown"
     r.battery.percent = 50.0
+    assert r.sup.may_drive() == "robot_state_stale"
+    r.state.mark_refreshed(r.clock())
+    assert r.sup.may_drive() == "robot_fallen"
+    r.safety.posture_source = lambda: "upright"
     assert r.sup.may_drive() == "localization_lost"
     r.position.quality = "localized"
     assert r.sup.may_drive() == "joy_unusable: remote active"
@@ -837,7 +865,8 @@ async def test_run_never_calls_the_adapter(rig):
     strict = StrictAdapter(touched)
     joy_link = FakeJoyLink()
     joy = JoyDriver(joy_link, strict, watchdog_timeout_s=1.0)
-    drive = DriveChannel(VelocityDriver(strict, watchdog_timeout_s=1.0), joy, "joy", lambda: "quad")
+    drive = DriveChannel(VelocityDriver(strict, watchdog_timeout_s=1.0), joy, "joy", lambda: "quad",
+                         fallen=lambda: False)
     reads = {"n": 0}
     clock = Clock()
 
@@ -868,3 +897,112 @@ async def test_run_never_calls_the_adapter(rig):
     await joy_loop
     assert touched == []
     assert joy_link.frames  # it really drove
+
+
+# --- the robot's own state: stale, or fallen (2026-11-10 audit) ----------------
+
+
+def test_the_state_stale_limit_is_one_and_a_half_seconds():
+    assert STATE_STALE_S == 1.5
+
+
+def test_may_drive_refuses_a_robot_state_never_refreshed(rig):
+    # Before the first successful poll there is no picture of the robot at all.
+    r = rig()
+    r.state.refreshed_at = None
+    assert r.sup.may_drive() == "robot_state_stale"
+
+
+def test_may_drive_allows_the_state_at_the_limit_and_refuses_just_past_it(rig):
+    r = rig(clock=Clock(100.0))
+    r.clock.t = 100.0 + STATE_STALE_S
+    assert r.sup.may_drive() is None
+    r.clock.t = 100.0 + STATE_STALE_S + 0.01
+    assert r.sup.may_drive() == "robot_state_stale"
+    r.state.mark_refreshed(r.clock())
+    assert r.sup.may_drive() is None
+
+
+def test_a_failed_poll_does_not_refresh_the_state(rig):
+    # The telemetry loop reuses its last snapshot when gRPC fails, and
+    # _LatestState.update() is only called on a change: neither is a refresh.
+    r = rig(clock=Clock(100.0))
+    r.clock.t = 102.0
+    r.state.update("walk", "MANUAL", "walk", "quad")
+    assert r.sup.may_drive() == "robot_state_stale"
+
+
+def test_may_drive_refuses_a_non_finite_state_age(rig):
+    r = rig()
+    r.state.refreshed_at = float("nan")
+    assert r.sup.may_drive() == "robot_state_stale"
+
+
+def test_the_robot_state_is_checked_after_the_battery_and_before_localisation(rig):
+    r = rig(clock=Clock(100.0))
+    r.clock.t = 105.0
+    r.position.quality = "lost"
+    r.battery.percent = None
+    assert r.sup.may_drive() == "battery_unknown"
+    r.battery.percent = 50.0
+    assert r.sup.may_drive() == "robot_state_stale"
+    r.state.mark_refreshed(r.clock())
+    assert r.sup.may_drive() == "localization_lost"
+
+
+def test_may_drive_refuses_a_fallen_robot(rig):
+    r = rig()
+    r.safety.posture_source = lambda: "fallen"
+    assert r.sup.may_drive() == "robot_fallen"
+
+
+@pytest.mark.parametrize("posture", ["unknown", "upright"])
+def test_an_unknown_or_upright_posture_does_not_stop_nav(rig, posture):
+    # A gRPC-only host has no IMU and reads "unknown" forever: unchanged.
+    r = rig()
+    r.safety.posture_source = lambda: posture
+    assert r.sup.may_drive() is None
+
+
+def test_fallen_is_checked_after_the_robot_state_and_before_localisation(rig):
+    r = rig()
+    r.safety.posture_source = lambda: "fallen"
+    r.position.quality = "lost"
+    r.state.refreshed_at = None
+    assert r.sup.may_drive() == "robot_state_stale"
+    r.state.mark_refreshed(r.clock())
+    assert r.sup.may_drive() == "robot_fallen"
+    r.safety.posture_source = lambda: "unknown"
+    assert r.sup.may_drive() == "localization_lost"
+
+
+async def test_a_state_going_stale_mid_drive_stops_cancels_and_says_so(rig):
+    clock = Clock(10.0)
+    r = rig(clock=clock)
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.sup.arm()
+    async with Running(r.sup):
+        r.fresh()
+        await wait_for(lambda: r.drive.sets)
+        clock.t = 10.0 + STATE_STALE_S + 0.1  # the telemetry loop has stopped answering
+        r.fresh()
+        await wait_for(lambda: reasons)
+    assert reasons == ["robot_state_stale"]
+    assert r.log.index(("stop",)) < r.log.index(("cancel",))
+    assert not r.sup.armed
+
+
+async def test_a_fall_mid_drive_stops_cancels_and_says_so(rig):
+    r = rig()
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.sup.arm()
+    async with Running(r.sup):
+        r.fresh()
+        await wait_for(lambda: r.drive.sets)
+        r.safety.posture_source = lambda: "fallen"
+        await wait_for(lambda: reasons)
+    assert reasons == ["robot_fallen"]
+    assert r.log.index(("stop",)) < r.log.index(("cancel",))
+    assert not r.sup.armed

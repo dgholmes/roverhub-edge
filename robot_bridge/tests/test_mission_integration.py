@@ -84,6 +84,7 @@ class Bridge:
             return RobotView(
                 sdk_connected=True, abstract_state="STAND", sdk_state=self.adapter._sdk_state,
                 posture="upright", battery_percent=self.battery, obstacle_avoidance=False,
+                state_age_s=0.0,
             )
 
         self.host = BridgeExecutorHost(self.sender, self.safety, robot_view, self.adapter,

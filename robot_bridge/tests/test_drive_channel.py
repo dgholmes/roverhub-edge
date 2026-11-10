@@ -25,6 +25,11 @@ REST_FRAMES = round(REST_S * JOY_HZ)
 FORWARD = (0.4, 0.0, 0.0)
 
 
+def UPRIGHT():
+    """DriveChannel's `fallen` for every test not about falling."""
+    return False
+
+
 class FakeGrpc:
     """VelocityDriver's surface: active while a non-zero velocity is held."""
 
@@ -65,7 +70,7 @@ def _channel(mode="auto", robot_type="quad", link=None, log=None):
     joy = JoyDriver(link, FakeAdapter(log), 2.0, clock=clock)
     grpc = FakeGrpc(log)
     kind = {"value": robot_type}
-    channel = DriveChannel(grpc, joy, mode, lambda: kind["value"])
+    channel = DriveChannel(grpc, joy, mode, lambda: kind["value"], fallen=UPRIGHT)
     return channel, grpc, joy, link, clock, kind
 
 
@@ -80,7 +85,7 @@ async def _ticks(joy, clock, n):
 
 async def test_grpc_mode_never_touches_joy():
     grpc = FakeGrpc()
-    channel = DriveChannel(grpc, Untouchable(), "grpc", lambda: "quad")
+    channel = DriveChannel(grpc, Untouchable(), "grpc", lambda: "quad", fallen=UPRIGHT)
 
     await channel.set_velocity(FORWARD, "walk", speed_ratio=50, sdk_state="walk")
     await channel.set_velocity(STOPPED, "walk", sdk_state="walk")
@@ -383,7 +388,7 @@ async def test_run_watchdog_stops_both_channels_before_its_loops_exit():
             stopped_before_exit.append(("grpc", self.stops > 0))
 
     grpc = Grpc()
-    channel = DriveChannel(grpc, FakeJoy(), "auto", lambda: "quad")
+    channel = DriveChannel(grpc, FakeJoy(), "auto", lambda: "quad", fallen=UPRIGHT)
     drive_stop = asyncio.Event()
     task = asyncio.ensure_future(channel.run_watchdog(drive_stop))
     await asyncio.sleep(0)
@@ -395,9 +400,9 @@ async def test_run_watchdog_stops_both_channels_before_its_loops_exit():
 
 def test_rejects_an_unknown_mode_and_a_missing_joy_driver():
     with pytest.raises(ValueError, match="DRIVE_CHANNEL"):
-        DriveChannel(FakeGrpc(), None, "jyo", lambda: "quad")
+        DriveChannel(FakeGrpc(), None, "jyo", lambda: "quad", fallen=UPRIGHT)
     with pytest.raises(ValueError, match="joy"):
-        DriveChannel(FakeGrpc(), None, "auto", lambda: "quad")
+        DriveChannel(FakeGrpc(), None, "auto", lambda: "quad", fallen=UPRIGHT)
 
 
 # --- a stop always wins over a start in progress -----------------------------
@@ -443,7 +448,7 @@ async def test_a_stop_during_the_other_channels_stop_starts_no_drive():
     clock = ManualClock()
     joy = JoyDriver(link, FakeAdapter(), 2.0, clock=clock)
     grpc = SlowStopGrpc()
-    channel = DriveChannel(grpc, joy, "auto", lambda: "quad")
+    channel = DriveChannel(grpc, joy, "auto", lambda: "quad", fallen=UPRIGHT)
 
     grpc.park_next = True
     start = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk", sdk_state="walk"))
@@ -466,7 +471,7 @@ async def test_a_stop_while_a_start_waits_behind_a_walk_switch_starts_no_drive()
     adapter = GatedAdapter()
     joy = JoyDriver(link, adapter, 2.0, clock=clock)
     grpc = FakeGrpc()
-    channel = DriveChannel(grpc, joy, "auto", lambda: "quad")
+    channel = DriveChannel(grpc, joy, "auto", lambda: "quad", fallen=UPRIGHT)
 
     first = asyncio.ensure_future(channel.set_velocity(FORWARD, "walk", sdk_state="balance_stand"))
     await asyncio.wait_for(adapter.entered.wait(), 1.0)
@@ -499,7 +504,7 @@ async def test_wait_until_rested_is_bounded():
         def unusable_reason(self, gait, robot_type, sdk_state):
             return None
 
-    channel = DriveChannel(FakeGrpc(), StuckJoy(), "auto", lambda: "quad")
+    channel = DriveChannel(FakeGrpc(), StuckJoy(), "auto", lambda: "quad", fallen=UPRIGHT)
     await asyncio.wait_for(channel.wait_until_rested(timeout_s=0.05), 1.0)
 
 
@@ -545,5 +550,89 @@ def test_the_joy_driver_is_exposed_for_nav_and_absent_in_grpc_mode():
     """main hands the same JoyDriver to NavSupervisor (Task 8)."""
     channel, _, joy, _, _, _ = _channel("joy")
     assert channel.joy is joy
-    grpc_only = DriveChannel(FakeGrpc([]), None, "grpc", lambda: "quad")
+    grpc_only = DriveChannel(FakeGrpc([]), None, "grpc", lambda: "quad", fallen=UPRIGHT)
     assert grpc_only.joy is None
+
+
+
+# --- a fallen robot stops driving (2026-11-10 audit) ---------------------------
+
+
+class Posture:
+    def __init__(self, value="unknown"):
+        self.value = value
+
+    def fallen(self):
+        return self.value == "fallen"
+
+
+async def test_a_fall_stops_a_drive_in_progress_from_the_channels_own_loop():
+    posture = Posture("upright")
+    grpc = FakeGrpc()
+    channel = DriveChannel(grpc, None, "grpc", lambda: "quad", fallen=posture.fallen)
+    stop = asyncio.Event()
+    task = asyncio.create_task(channel.run_watchdog(stop))
+    try:
+        await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+        await asyncio.sleep(3 * PERIOD)
+        assert grpc.stops == 0 and channel.channel == "grpc"
+        posture.value = "fallen"
+        for _ in range(100):
+            if grpc.stops:
+                break
+            await asyncio.sleep(PERIOD / 2)
+        assert grpc.stops == 1
+        assert channel.channel is None
+        await asyncio.sleep(3 * PERIOD)
+        assert grpc.stops == 1  # once per drive, not once per tick
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, 2.0)
+
+
+async def test_a_fall_stops_a_joy_drive_too():
+    posture = Posture("upright")
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy")
+    channel._fallen = posture.fallen
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    await _ticks(joy, clock, 1)
+    assert channel.channel == "joy"
+    posture.value = "fallen"
+    assert await channel.stop_if_fallen() is True
+    assert channel.channel is None
+    await _ticks(joy, clock, REST_FRAMES + 2)
+    assert not joy.active
+
+
+@pytest.mark.parametrize("value", ["unknown", "upright"])
+async def test_an_unknown_or_upright_posture_never_stops_a_drive(value):
+    # A gRPC-only host reads "unknown" forever and must drive exactly as before.
+    grpc = FakeGrpc()
+    channel = DriveChannel(grpc, None, "grpc", lambda: "quad", fallen=Posture(value).fallen)
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    assert await channel.stop_if_fallen() is False
+    assert grpc.stops == 0 and channel.channel == "grpc"
+
+
+async def test_a_fallen_robot_with_no_drive_is_left_alone():
+    grpc = FakeGrpc()
+    channel = DriveChannel(grpc, None, "grpc", lambda: "quad", fallen=Posture("fallen").fallen)
+    assert await channel.stop_if_fallen() is False
+    assert grpc.stops == 0
+
+
+async def test_a_posture_check_that_raises_stops_the_drive():
+    # Fail closed: a fault in the check is never "carry on".
+    def broken():
+        raise RuntimeError("detector gone")
+
+    grpc = FakeGrpc()
+    channel = DriveChannel(grpc, None, "grpc", lambda: "quad", fallen=broken)
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    assert await channel.stop_if_fallen() is True
+    assert grpc.stops == 1
+
+
+def test_the_fall_check_is_required():
+    with pytest.raises(TypeError):
+        DriveChannel(FakeGrpc(), None, "grpc", lambda: "quad")

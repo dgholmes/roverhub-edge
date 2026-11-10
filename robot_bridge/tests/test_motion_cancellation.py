@@ -448,3 +448,151 @@ async def test_try_set_state_succeeds_when_the_robot_answers():
     assert await adapter.try_set_state("ready", timeout_s=2.0) is True
     assert client.get_current_state_name() == "ready"
     assert adapter.motions_in_flight == 0
+
+
+# --- E-Stop cancels first, on its own threads (2026-11-10 audit, section 5.1) ---
+
+
+async def _until(predicate, timeout: float = 5.0) -> None:
+    """Poll on the loop, never through an executor: some of these tests fill
+    the default one on purpose."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        assert asyncio.get_running_loop().time() < deadline, "condition never became true"
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_estop_cuts_motion_and_sends_emergency_while_a_state_query_is_stuck(make_config):
+    """A state query blocks ~3 s on a robot that does not answer (UNAVAILABLE
+    by timeout, measured). With another command's query stuck there, an
+    E-Stop must still cut a LINE_WALK and a held DRIVE and reach the robot
+    with `emergency` -- before that query returns, and without one of its own
+    (2026-11-10 audit and its follow-up)."""
+    client = FakeRobotClient()
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    await adapter.connect()
+    driver = VelocityDriver(adapter)
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), lambda _c: None,
+        battery_percent_provider=lambda: 80.0, velocity_driver=driver,
+    )
+    await sender.handle_command(_command("DRIVE", {"vx": 0.2, "gait": "walk"}, command_id="drive"))
+    drive_call = client.stub.calls[-1]
+    client.stub.hold_motions()
+    client.stub.started.clear()
+    walk = asyncio.create_task(
+        sender.handle_command(_command("LINE_WALK", MOTIONS["LINE_WALK"], command_id="walk")))
+    await _until(client.stub.started.is_set)
+    walk_call = client.stub.calls[-1]
+
+    # From here the robot is slow to answer a state query; another command
+    # is stuck in one.
+    asked = []
+    answer = threading.Event()
+    real_state_name = client.get_current_state_name
+
+    def slow_state_name():
+        asked.append(True)
+        answer.wait(5.0)
+        return real_state_name()
+
+    client.get_current_state_name = slow_state_name
+    stuck = asyncio.create_task(
+        sender.handle_command(_command("SET_OBSTACLE_AVOIDANCE", {"enabled": True}, command_id="other")))
+    try:
+        await _until(lambda: asked)
+        done = await asyncio.wait_for(
+            sender.handle_command(_command("ESTOP", command_id="estop")), timeout=2.0)
+        # The other query is still stuck, and yet:
+        assert not answer.is_set() and not stuck.done()
+        assert walk_call.cancelled and drive_call.cancelled
+        assert done.current_stage == "execution_completed"
+        assert client._state == "passive"
+        assert len(asked) == 1  # the E-Stop asked nothing itself
+    finally:
+        answer.set()
+    await asyncio.wait_for(asyncio.gather(walk, stuck), timeout=5.0)
+
+
+@pytest.fixture
+async def saturated_default_executor():
+    """The loop's default executor with every worker blocked, as a robot that
+    stops answering leaves it: each get_state() holds a worker 3.07 s, and a
+    discrete motion holds one for its whole length. Yields the blocker's
+    release; released (and the pool shut down) afterwards."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(pool)
+    release = threading.Event()
+    blocked = [loop.run_in_executor(None, release.wait, 10.0) for _ in range(2)]
+    yield release
+    release.set()
+    await asyncio.gather(*blocked)
+    pool.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_motions_does_not_queue_behind_a_full_default_executor(saturated_default_executor):
+    client = FakeRobotClient()
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    adapter._client = client  # connect() itself would need the full executor
+    call = client.stub.ExecuteSequence(object())
+    with adapter._motion_lock:
+        from dobot_adapter import _MotionHandle
+        handle = _MotionHandle("line_walk")
+        handle.calls.append(call)
+        adapter._active_motions.add(handle)
+
+    assert await asyncio.wait_for(adapter.cancel_motions("E-Stop"), timeout=1.0) == 1
+    assert call.cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_the_emergency_transition_does_not_queue_behind_a_full_default_executor(saturated_default_executor):
+    client = FakeRobotClient()
+    client._state = "walk"
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    adapter._client = client
+
+    await asyncio.wait_for(adapter.set_state("emergency"), timeout=1.0)
+    assert client.get_current_state_name() == "passive"
+
+
+@pytest.mark.asyncio
+async def test_a_drive_stop_does_not_queue_behind_a_full_default_executor():
+    """VelocityDriver.stop() is the E-Stop's drive cut; its cancel is a stop
+    call too. The drive is opened before the executor fills."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = FakeRobotClient()
+    adapter = DobotAdapter(lambda: client, state_settle_s=0)
+    await adapter.connect()
+    driver = VelocityDriver(adapter)
+    await driver.set_velocity((0.2, 0.0, 0.0), "walk")
+    drive_call = client.stub.calls[-1]
+
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(pool)
+    release = threading.Event()
+    blocked = [loop.run_in_executor(None, release.wait, 10.0) for _ in range(2)]
+    try:
+        await asyncio.wait_for(driver.stop(), timeout=1.0)
+        assert drive_call.cancelled is True
+    finally:
+        release.set()
+        await asyncio.gather(*blocked)
+        pool.shutdown(wait=True)
+
+
+def test_the_stop_executor_is_its_own_small_pool():
+    from concurrent.futures import ThreadPoolExecutor
+
+    import dobot_adapter
+
+    assert isinstance(dobot_adapter._STOP_EXECUTOR, ThreadPoolExecutor)
+    assert dobot_adapter._STOP_EXECUTOR._max_workers == dobot_adapter.STOP_EXECUTOR_WORKERS
+    assert dobot_adapter.STOP_CLASS_STATES == frozenset({"emergency"})

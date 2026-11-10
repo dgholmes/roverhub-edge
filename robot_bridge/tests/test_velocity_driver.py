@@ -348,3 +348,113 @@ async def test_open_velocity_stream_rejects_an_unknown_gait():
 
     with pytest.raises(SdkExecutionError, match="no velocity motion"):
         await adapter.open_velocity_stream([(0.8, 0.0, 0.0, 0.25)], "moonwalk")
+
+
+
+# --- stop() never queues behind a drive start (2026-11-10 audit follow-up) ----
+
+
+class GatedAdapter(FakeAdapter):
+    """open_velocity_stream parks until `gate` is set: a start whose open is
+    stuck behind a full default executor."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def open_velocity_stream(self, steps, gait):
+        self.entered.set()
+        try:  # bounded, so a failing test fails rather than hangs
+            await asyncio.wait_for(self.gate.wait(), 3.0)
+        except asyncio.TimeoutError:
+            pass
+        return await super().open_velocity_stream(steps, gait)
+
+
+def _gated_driver():
+    adapter = GatedAdapter()
+    driver = VelocityDriver(adapter, clock=ManualClock(), step_s=0.25, horizon_s=4.0,
+                            failsafe_tail_s=1.0, launch_ramp_s=0.5, brake_s=0.5)
+    return driver, adapter
+
+
+async def test_stop_returns_while_a_drive_start_is_stuck_opening():
+    driver, adapter = _gated_driver()
+    start = asyncio.ensure_future(driver.set_velocity((0.3, 0.0, 0.0), "walk"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+
+    await asyncio.wait_for(driver.stop(), 0.5)  # not behind the start's lock
+    assert not driver.active
+
+    adapter.gate.set()
+    assert await asyncio.wait_for(start, 1.0) is False
+
+
+async def test_a_stream_that_opens_after_a_stop_is_cancelled_not_left_walking():
+    driver, adapter = _gated_driver()
+    start = asyncio.ensure_future(driver.set_velocity((0.3, 0.0, 0.0), "walk"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    await driver.stop()
+    adapter.gate.set()
+    await asyncio.wait_for(start, 1.0)
+
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0].cancelled is True
+    assert all(call.cancelled for call in adapter.calls)  # no stream left open
+    assert driver._call is None and not driver.active
+
+
+async def test_a_stop_cuts_a_live_stream_while_a_course_change_is_stuck_opening():
+    driver, adapter = _gated_driver()
+    adapter.gate.set()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    first = adapter.calls[-1]
+    adapter.gate.clear()
+    adapter.entered.clear()
+    change = asyncio.ensure_future(driver.set_velocity((0.5, 0.0, 0.0), "walk"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    assert first.cancelled  # the change cut the old one before opening
+
+    await asyncio.wait_for(driver.stop(), 0.5)
+    adapter.gate.set()
+    assert await asyncio.wait_for(change, 1.0) is False
+    assert all(call.cancelled for call in adapter.calls)
+    assert not driver.active
+
+
+async def test_a_setpoint_queued_before_a_stop_does_not_start_after_it():
+    driver, adapter = _gated_driver()
+    first = asyncio.ensure_future(driver.set_velocity((0.3, 0.0, 0.0), "walk"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    queued = asyncio.ensure_future(driver.set_velocity((0.4, 0.0, 0.0), "walk"))
+    await asyncio.sleep(0)
+    await driver.stop()
+    adapter.gate.set()
+    assert await asyncio.wait_for(first, 1.0) is False
+    assert await asyncio.wait_for(queued, 1.0) is False
+    assert len(adapter.calls) == 1 and adapter.calls[0].cancelled
+    assert not driver.active
+
+
+async def test_a_top_up_that_opens_after_a_stop_is_cancelled():
+    driver, adapter = _gated_driver()
+    adapter.gate.set()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    driver._clock.advance(10.0)  # past the horizon: due for a top-up
+    adapter.gate.clear()
+    adapter.entered.clear()
+    top_up = asyncio.ensure_future(driver.top_up())
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    await asyncio.wait_for(driver.stop(), 0.5)
+    adapter.gate.set()
+    assert await asyncio.wait_for(top_up, 1.0) is False
+    assert all(call.cancelled for call in adapter.calls)
+
+
+async def test_a_new_drive_after_a_stop_starts_normally():
+    driver, adapter, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await driver.stop()
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "walk") is True
+    assert driver.active and not adapter.calls[-1].cancelled

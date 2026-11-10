@@ -29,6 +29,17 @@ halt; this module owns everything around it:
   `lying_down` is True and command_sender refuses TAKE_CONTROL. A paused run's
   robot belongs to the operator and is not moved. Nothing is laid down under
   the E-Stop latch. With the threshold at 0 none of this happens.
+- A robot that stops answering, and a fall (2026-11-10 audit): a run whose
+  picture of the robot is older than `UNREACHABLE_AFTER_S` ends
+  aborted/unreachable, and one whose robot reads `fallen` ends aborted/fallen
+  -- the runner guard's own reasons, which it gives only before a command
+  step; these end the run mid-step and mid-wait too. One watch every
+  `BATTERY_POLL_S`, whatever the battery setting, checks in this order:
+  unreachable (a frozen picture's posture and battery mean nothing), fallen,
+  battery; the same check runs before every command step. For the first two
+  a running run's motion is cut (as stop() cuts it) and nothing is laid down;
+  a paused run's robot is the operator's, and only the run ends. "unknown"
+  is not fallen.
 
 What it never does: send `passive`, or take control from a person. A resume
 that finds the robot in `passive` ends the run instead (§6.4), and a resume that
@@ -48,6 +59,7 @@ from typing import (
     TYPE_CHECKING, Awaitable, Callable, Dict, List, Literal, Optional, Protocol, Set, Tuple, Union,
 )
 
+from nav_supervisor import STATE_STALE_S
 from program_runner import (
     RobotView,
     RunGate,
@@ -82,6 +94,14 @@ WATCHDOG_TICK_S = 1.0
 # every command step. program_runner.POLL_S, the passive check's cadence.
 BATTERY_POLL_S = 0.5
 
+# How long a running mission goes on without an answer from the robot
+# (RobotView.state_age_s) before it ends `unreachable`. One failed poll blocks
+# ~3 s (get_state() on a robot that does not answer); two in a row is not a
+# blip. Longer than nav's STATE_STALE_S on purpose: nav drives continuously
+# over /joy, while a run's steps each go through the gate, which asks the
+# robot itself.
+UNREACHABLE_AFTER_S = 5.0
+
 _LOG_TO_EVENT = {
     "started": "step_started",
     "done": "step_done",
@@ -97,7 +117,8 @@ _LOG_TO_EVENT = {
 class MissionRejected(Exception):
     """A START_MISSION the executor refuses (§6.6). `code` is a REJECTED_* code:
     REJECTED_RUN_ACTIVE, REJECTED_CONTROL_HELD, REJECTED_ROBOT_FALLEN,
-    REJECTED_ROBOT_FAULT, REJECTED_ESTOP, REJECTED_NO_STEPS, and
+    REJECTED_ROBOT_FAULT, REJECTED_ROBOT_STATE_STALE, REJECTED_ESTOP,
+    REJECTED_NO_STEPS, and
     REJECTED_STOPPED (a Stop or abort arrived while the start was warming up)."""
 
     def __init__(self, code: str, message: str) -> None:
@@ -164,7 +185,8 @@ class _Run:
     task: Optional[asyncio.Task] = None
     watchdog: Optional[asyncio.Task] = None
     resume_task: Optional[asyncio.Task] = None
-    battery_watch: Optional[asyncio.Task] = None
+    # Unreachable, fallen and battery (see _watch_problem).
+    watch: Optional[asyncio.Task] = None
     # The low-battery lie-down, once started. The run's task awaits it before
     # releasing control, so the robot is down before anyone else can have it.
     lie_down: Optional[asyncio.Future] = None
@@ -187,13 +209,14 @@ class _Effects:
 
     async def send(self, step: CommandStep) -> SendResult:
         ex, run = self._ex, self._run
-        battery = ex._battery_problem()
-        if battery is not None:
+        problem = ex._watch_problem()
+        if problem is not None:
             # Before every step, whatever it is: a stand or a gait change is
             # still allowed at the gate below the threshold (an operator's
-            # drive home), but a run must not go on. Ending the gate first
-            # makes the runner read this "cancelled" as the stop's own reason.
-            await ex._end_for_battery(run, battery)
+            # drive home), but a run must not go on -- nor on a picture of the
+            # robot nobody has refreshed. Ending the gate first makes the
+            # runner read this "cancelled" as the stop's own reason.
+            await ex._end_for(run, problem)
             return SendResult("cancelled")
         if step.type == "SPEAK" and step.speech is not None and not step.speech.untilDone:
             # Speak without waiting: the program moves on while the clip plays.
@@ -327,6 +350,11 @@ class MissionExecutor:
         robot = self._host.robot()
         if self._host.estop_active() or (robot is not None and robot.abstract_state == "E_STOP"):
             raise MissionRejected("REJECTED_ESTOP", "the robot is in E-Stop")
+        if robot is not None and (robot.state_age_s is None or not robot.state_age_s <= STATE_STALE_S):
+            # Before FAULT: a frozen snapshot says nothing about it (2026-11-10 audit).
+            raise MissionRejected(
+                "REJECTED_ROBOT_STATE_STALE",
+                "the bridge has had no answer from the robot recently, so its state is not known")
         if robot is not None and robot.abstract_state == "FAULT":
             raise MissionRejected("REJECTED_ROBOT_FAULT", "the robot is faulted")
         if robot is not None and robot.posture == "fallen":
@@ -381,8 +409,7 @@ class MissionExecutor:
             self._last_task = run.task
             if max_duration_s is not None:
                 run.watchdog = asyncio.create_task(self._watchdog(run, max_duration_s))
-            if self._min_battery_pct > 0:
-                run.battery_watch = asyncio.create_task(self._battery_watch(run))
+            run.watch = asyncio.create_task(self._watch(run))
         except BaseException:
             # Never leave the mission holding control with no run to give it back.
             if run.task is not None:
@@ -420,7 +447,7 @@ class MissionExecutor:
             self._finish(run, result, reason)
 
     def _finish(self, run: _Run, result: str, reason: Optional[str]) -> None:
-        for t in (run.watchdog, run.resume_task, run.battery_watch):
+        for t in (run.watchdog, run.resume_task, run.watch):
             if t is not None and not t.done():
                 t.cancel()
         run.reporter.emit("run_ended", result=result, reason=reason)
@@ -477,15 +504,34 @@ class MissionExecutor:
             return "lowBattery"
         return None
 
-    async def _battery_watch(self, run: _Run) -> None:
+    async def _watch(self, run: _Run) -> None:
         while run.gate.stopped is None:
             await self._sleep(BATTERY_POLL_S)
             if run.gate.stopped is not None or self._run is not run:
                 return
-            battery = self._battery_problem()
-            if battery is not None:
-                await self._end_for_battery(run, battery)
+            problem = self._watch_problem()
+            if problem is not None:
+                await self._end_for(run, problem)
                 return
+
+    def _watch_problem(self) -> Optional[str]:
+        """The run-end reason the robot's state calls for, or None, in this
+        order: `unreachable`, `fallen`, then the battery's. No robot view at
+        all is the guards' business, as for the battery."""
+        robot = self._host.robot()
+        if robot is not None:
+            age = robot.state_age_s
+            if age is None or not age <= UNREACHABLE_AFTER_S:  # NaN too
+                return "unreachable"
+            if robot.posture == "fallen":
+                return "fallen"
+        return self._battery_problem()
+
+    async def _end_for(self, run: _Run, reason: str) -> None:
+        if reason in ("lowBattery", "batteryUnknown"):
+            await self._end_for_battery(run, reason)
+        else:
+            await self._end_cutting_motion(run, reason)
 
     async def _end_for_battery(self, run: _Run, reason: str) -> None:
         """End `run` aborted/`reason` (lowBattery or batteryUnknown; operator
@@ -525,6 +571,25 @@ class MissionExecutor:
         except Exception as exc:
             logger.exception("lie-down for %s on run %s failed", why, run.run_id)
             run.reporter.emit("alert", message=f"{why}: lying down failed: {exc}")
+
+    # --- unreachable, or fallen -----------------------------------------------
+    async def _end_cutting_motion(self, run: _Run, reason: str) -> None:
+        """End `run` aborted/`reason` (unreachable or fallen). As stop() does
+        with its own reason: a running run's motion (or a resume still warming
+        up) is cut; while genuinely paused the operator is driving, and only
+        the run ends. Nothing is laid down."""
+        if self._run is not run or run.gate.stopped is not None:
+            return
+        logger.warning("run %s: ending it %s", run.run_id, reason)
+        resume = run.resume_task
+        resuming = resume is not None and not resume.done() and resume is not asyncio.current_task()
+        paused = run.gate.paused
+        if resuming:
+            resume.cancel()
+        run.gate.stop(reason, "aborted")
+        if resuming or not paused:
+            # Shielded: _finish cancels the watch task this runs in.
+            await asyncio.shield(self._host.stop_motion(reason))
 
     # --- stop / abort --------------------------------------------------------
     async def stop(self, run_id: str) -> None:

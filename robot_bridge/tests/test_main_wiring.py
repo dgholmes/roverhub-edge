@@ -152,6 +152,7 @@ def test_robot_view_before_anything_is_known_is_never_fine():
     """An unknown reading is never "fine": nothing heard yet reads as
     disconnected, with battery and avoidance unknown."""
     view = build_robot_view(_LatestState(), _LatestBattery(), "unknown")
+    assert view.state_age_s is None  # never refreshed
     assert view.sdk_connected is False
     assert view.abstract_state is None and view.sdk_state is None
     assert view.battery_percent is None and view.obstacle_avoidance is None
@@ -436,7 +437,7 @@ async def test_grpc_channel_spawns_no_joy_publisher(make_config, monkeypatch):
     monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
 
     drive, link = await main.build_drive_channel(
-        make_config(drive_channel="grpc"), object(), lambda: "quad")
+        make_config(drive_channel="grpc"), object(), lambda: "quad", lambda: False)
 
     assert spawned == [] and link is None
     assert drive.mode == "grpc"
@@ -448,7 +449,8 @@ async def test_auto_channel_builds_the_joy_publisher_with_this_python(make_confi
     monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
 
     drive, link = await main.build_drive_channel(
-        make_config(drive_channel="auto", joy_cyclonedds_home="/opt/dds", dds_domain_id=4), object(), lambda: "quad")
+        make_config(drive_channel="auto", joy_cyclonedds_home="/opt/dds", dds_domain_id=4), object(), lambda: "quad",
+        lambda: False)
 
     assert spawned == [(sys.executable, "/opt/dds", 4)]
     assert drive.mode == "auto"
@@ -562,7 +564,7 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     assert position._clock is main.NAV_CLOCK  # monotonic, like PoseSample.captured_at
 
     joy = JoyDriver(FakeLink(), FakeAdapter([]), 2.0)
-    drive = DriveChannel(VelocityDriver(object()), joy, "joy", lambda: "quad")
+    drive = DriveChannel(VelocityDriver(object()), joy, "joy", lambda: "quad", fallen=lambda: False)
     from safety_manager import SafetyManager
     safety = SafetyManager(config)
     latest = _LatestState()
@@ -792,3 +794,41 @@ def test_with_position_never_costs_the_frame():
     frame = main.with_position(_telemetry_frame(), Broken())
     assert frame.position is None
     assert frame.robot_id == "rover-jetson"
+
+
+
+# --- _LatestState's age (2026-11-10 audit) -----------------------------------
+
+
+def test_robot_view_carries_the_states_age(monkeypatch):
+    clock = {"t": 50.0}
+    monkeypatch.setattr(main, "NAV_CLOCK", lambda: clock["t"])
+    latest = _state("MANUAL")
+    latest.mark_refreshed(50.0)
+    assert build_robot_view(latest, _LatestBattery(), "upright").state_age_s == 0.0
+    clock["t"] = 51.5
+    assert build_robot_view(latest, _LatestBattery(), "upright").state_age_s == 1.5
+
+
+def test_a_live_battery_source_is_never_overwritten_by_a_polled_frame():
+    """Audit follow-up: the battery is DDS, read through the adapter's own
+    5 s age rule. Taken from each telemetry frame, a failed gRPC poll kept
+    re-serving the last snapshot's value, so the run's batteryUnknown rule
+    could never fire while gRPC was down. With a source, frames cannot touch it."""
+    live = {"pct": 61.0}
+    battery = _LatestBattery(lambda: live["pct"])
+    battery.update(80.0)  # what a (possibly frozen) frame carries
+    assert battery.read() == 61.0
+    live["pct"] = None  # the DDS reading aged out
+    battery.update(80.0)
+    assert battery.read() is None
+
+
+def test_a_new_latest_state_has_never_been_refreshed():
+    assert _LatestState().refreshed_at is None
+
+
+async def test_build_drive_channel_hands_the_fall_check_to_the_channel(make_config):
+    drive, _link = await main.build_drive_channel(
+        make_config(drive_channel="grpc"), object(), lambda: "quad", lambda: True)
+    assert drive._fallen() is True
