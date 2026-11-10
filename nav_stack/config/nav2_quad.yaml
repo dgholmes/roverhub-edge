@@ -24,6 +24,18 @@ cloud_to_scan:
     floor_slope_y: 0.0
     frame_id: livox_level        # level frame at the lidar; nav.launch.py
 
+odom_tf:
+  ros__parameters:
+    # The ONLY reader of the robot's odometry. The robot writes it BEST_EFFORT
+    # and stamped with its own clock (not wall time); every Nav2 server reads
+    # RELIABLE, so none of them can match it. odom_tf re-stamps it with this
+    # host's clock, flattens it to x, y and heading, and republishes it
+    # RELIABLE on /odom, which is what every odom_topic below names.
+    # tests/test_odom_tf.py fails if anything else names /foot_odom/data.
+    odom_in_topic: /foot_odom/data
+    odom_out_topic: /odom
+    publish_hz: 50.0
+
 amcl:
   ros__parameters:
     use_sim_time: false
@@ -83,6 +95,10 @@ controller_server:
   ros__parameters:
     use_sim_time: false
     controller_frequency: 10.0     # matches the telemetry/pose rate
+    # odom_tf's republished odometry. Unset, this defaults to /odom too, but
+    # until 2026-11-10 nothing published /odom and the measured speed handed to
+    # RPP was zero, always -- so it is named, not left to a default.
+    odom_topic: /odom
     min_x_velocity_threshold: 0.03
     min_theta_velocity_threshold: 0.05
     progress_checker_plugin: progress_checker
@@ -156,6 +172,11 @@ controller_server:
       # the costmap behind it is thin.
       allow_reversing: false
       max_allowed_time_to_collision_up_to_carrot: 1.5
+      # RPP turns a cell's inflated cost back into a distance to the obstacle
+      # with this factor, for its cost-regulated slowdown. It must equal the
+      # local costmap's cost_scaling_factor or that distance is wrong. RPP's
+      # default (3.0) matched the old 3.0 by accident; tests pin it now.
+      inflation_cost_scaling_factor: 2.5
 
 planner_server:
   ros__parameters:
@@ -166,8 +187,21 @@ planner_server:
       plugin: nav2_navfn_planner/NavfnPlanner
       tolerance: 0.25
       use_astar: true
-      allow_unknown: true    # a one-pass survey leaves most cells unknown;
-                             # refusing them would make the map unusable
+      # ⚠️ NO planning through unknown space. The planner plans on the
+      # PLANNING GRID (global_costmap's static_layer reads /planning_map), not
+      # on the survey map AMCL uses. Its free cells are only the corridor the
+      # robot itself walked during the survey; unknown means "never walked",
+      # and the lidar cannot see a drop -- a stairwell or a loading-dock edge
+      # has no floor return to land. Treating unknown as free would route the
+      # robot over exactly those.
+      # A goal in unknown space is therefore refused by the planner (navfn
+      # treats unknown as an obstacle) unless a free cell lies within
+      # `tolerance` above, in which case the path ends at that free cell; a
+      # robot standing in unknown space cannot plan out of it (navfn clears
+      # only the robot's own cell). That refusal is intended: goals belong on
+      # the walked corridor. (The survey map itself is 97.7 % unknown, so this
+      # setting on it would plan nothing -- hence the separate grid.)
+      allow_unknown: false
 
 local_costmap:
   local_costmap:
@@ -181,10 +215,13 @@ local_costmap:
       width: 6
       height: 6
       resolution: 0.05
-      # The X1 is ~0.65 x 0.35 m; a circle of 0.35 m covers it with margin for
-      # the legs swinging. A footprint polygon is more accurate and is the
-      # upgrade once the robot is actually walking paths.
-      robot_radius: 0.35
+      # The body, 0.65 x 0.35 m with base_link at its centre: nose and tail
+      # 0.325 m out, flanks 0.175 m. The controller (RPP's collision check)
+      # and the spin recovery check this polygon, so a doorway the body fits
+      # through is not refused for a circle that would not. No robot_radius:
+      # with a footprint set, costmap_2d ignores it.
+      # ⚠️ No allowance for the legs' swing beyond the body outline; unmeasured.
+      footprint: "[[0.325, 0.175], [0.325, -0.175], [-0.325, -0.175], [-0.325, 0.175]]"
       plugins: [obstacle_layer, inflation_layer]
 
       obstacle_layer:
@@ -218,10 +255,21 @@ local_costmap:
 
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        # 0.55 m from the robot's edge. Generous on purpose: 45 cm of worst-case
-        # stopping distance means a tight inflation leaves nowhere to stop.
-        inflation_radius: 0.55
-        cost_scaling_factor: 3.0
+        # What these numbers actually give. Inflation cost depends on a cell's
+        # distance d from the nearest obstacle: certain collision while d is
+        # under the footprint's INSCRIBED radius (here the half-width, 0.175 m),
+        # then 252 * exp(-cost_scaling_factor * (d - 0.175)), falling to zero
+        # past inflation_radius. So the graded band is d = 0.175 .. 0.80 m:
+        # 0.625 m of graded cost beyond the flanks, 0.475 m beyond the nose
+        # (0.80 - 0.325). The cost is still ~53 at the band's edge.
+        # (Until 2026-11-10 this was 0.55 with a 0.35 m circle: 0.20 m of
+        # graded cost, while the comment claimed 0.55.)
+        # Generous on purpose: up to 45 cm of coast after the last command
+        # (worst 891 ms at 0.5 m/s) means a tight inflation leaves nowhere to
+        # stop. ⚠️ Judgement call, not measured: 0.8 m may refuse narrow
+        # corridors; RPP's inflation_cost_scaling_factor must match 2.5.
+        inflation_radius: 0.8
+        cost_scaling_factor: 2.5
 
 global_costmap:
   global_costmap:
@@ -232,42 +280,72 @@ global_costmap:
       update_frequency: 1.0
       publish_frequency: 1.0
       resolution: 0.05
-      robot_radius: 0.35
+      # A circle, deliberately: the footprint's circumscribed radius
+      # (hypot(0.325, 0.175) = 0.369 m, rounded up). A path planned for this
+      # circle always leaves room to turn in place anywhere along it, which
+      # RPP's rotate-to-heading and the spin recovery both do.
+      robot_radius: 0.37
+      # Unknown stays unknown, so allow_unknown: false in planner_server can
+      # refuse it. Without this every unknown cell would read as free.
       track_unknown_space: true
-      plugins: [static_layer, obstacle_layer, inflation_layer]
+      # The planning grid, from planning_map_server (nav.launch.py), not /map.
+      # Set here AND on static_layer: which of the two a given Humble build's
+      # StaticLayer reads is not certain, and both naming /planning_map makes
+      # the question moot. AMCL and map_server stay on /map.
+      map_topic: /planning_map
+      # ⚠️ NO obstacle_layer here, deliberately (2026-11-11). It did two
+      # things wrong: its clearing rays turned the static map's UNKNOWN cells
+      # free (it merges by maximum, and a raytraced cell is FREE in its own
+      # grid), so a /scan ray passing over a stairwell cleared exactly what
+      # allow_unknown: false exists to refuse; and its only source was /scan,
+      # sliced at torso height, which says nothing about what a dog trips
+      # over. COST, plainly: the planner no longer routes around something
+      # new. The local costmap, RPP's collision check and the collision
+      # monitor still stop for it, and the goal then fails for lack of
+      # progress (progress_checker). A live 3-D obstacle layer returns in the
+      # next work step.
+      plugins: [static_layer, inflation_layer]
 
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
+        map_topic: /planning_map
         map_subscribe_transient_local: true
-
-      obstacle_layer:
-        plugin: nav2_costmap_2d::ObstacleLayer
-        enabled: true
-        observation_sources: lidar
-        lidar:
-          topic: /scan
-          data_type: LaserScan
-          marking: true
-          clearing: true
-          obstacle_max_range: 8.0
-          raytrace_max_range: 10.0
 
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.55
-        cost_scaling_factor: 3.0
+        # Same radius and decay as the local costmap, so the planner and the
+        # controller agree on what "near a wall" costs. With the 0.37 m circle
+        # (inscribed = circumscribed) the graded band is d = 0.37 .. 0.80 m:
+        # 0.43 m of graded cost beyond the circle, ~86 at its edge.
+        inflation_radius: 0.8
+        cost_scaling_factor: 2.5
 
 map_server:
   ros__parameters:
     use_sim_time: false
     yaml_filename: ""      # supplied by the launch file
 
+# The PLANNING GRID: same frame, origin, size and resolution as the map above,
+# but free only along the corridor the robot walked during the survey, and
+# occupied for everything seen 0.05-0.9 m above the floor, the structure above,
+# no-go zones and everything outside the geofence (tools/map_prep in the root
+# repo). Only the global costmap reads it; AMCL never does -- it localises on
+# the high slice above, which this grid would only confuse.
+planning_map_server:
+  ros__parameters:
+    use_sim_time: false
+    yaml_filename: ""      # supplied by the launch file (planning_map:=)
+    topic_name: planning_map
+    frame_id: map
+
 bt_navigator:
   ros__parameters:
     use_sim_time: false
     global_frame: map
     robot_base_frame: base_link
-    odom_topic: /foot_odom/data
+    # odom_tf's RELIABLE, host-stamped copy. /foot_odom/data never matched
+    # here: the robot writes it BEST_EFFORT and this server reads RELIABLE.
+    odom_topic: /odom
     bt_loop_duration: 10
     default_server_timeout: 20
 
@@ -301,21 +379,69 @@ collision_monitor:
     cmd_vel_in_topic: /cmd_vel_smoothed
     cmd_vel_out_topic: /cmd_vel
     transform_tolerance: 0.2
+    # ⚠️ In Humble a source older than this is IGNORED, not treated as a
+    # stop: a dead /front_scan leaves the monitor blind ahead, and it keeps
+    # passing velocity through. The stop for a dead scan is the bridge's drive
+    # gate (robot_bridge/nav_supervisor.py), not this node.
     source_timeout: 1.0
     # A hard stop independent of the controller, on the robot's own near-field
     # scans. This is the layer that stops for a person stepping in.
-    polygons: [stop_zone]
+    #
+    # Two rectangles in base_link (x forward, y left; base_link is the body's
+    # centre). Rectangles, not circles: the old 0.75 m stop circle was both
+    # too short ahead (see below) and as wide as it was long, so it stopped
+    # the robot in every 0.9 m doorway.
+    #
+    # Derivation, from the stop measured 2026-11-09 (worst 891 ms after the
+    # last command; 0.45 m of coast at the 0.5 m/s cruise, 0.18 m at 0.2):
+    #   stop front  >= nose 0.325 + worst coast at cruise 0.4455 = 0.7705
+    #                  -> 0.95 (0.18 m margin for the monitor's own latency
+    #                  and the scans' rate, both unmeasured)
+    #   slow front  >= stop front 0.95 + 0.4455, the distance covered while
+    #                  the slowdown takes effect = 1.3955 -> 1.50 (0.10 m
+    #                  margin; 1.40 cleared it by 4.5 mm)
+    #   rear         = tail 0.325 + 0.125 margin -> -0.45. Nav2 never reverses
+    #                  here, but a turn in place sweeps the tail.
+    #   stop width   = half-width 0.175 + 0.125 -> +-0.30, under a 0.9 m
+    #                  doorway's 0.45 half-width so a doorway does not stop it
+    #   slow width   = +-0.45: slows (does not stop) for a doorframe
+    # tests/test_footprint_and_zones.py recomputes every one of these
+    # relationships from this file and the RPP cruise speed.
+    #
+    # ⚠️ KNOWN COST: an obstacle within 0.95 m straight ahead of the centre
+    # (0.625 m of the nose) stops the robot, and since `stop` zeroes rotation
+    # too, it cannot turn away by itself. The operator takes control.
+    # ⚠️ The flanks beside the body are outside both scans' 73.8 deg cones
+    # (sensor positions unmeasured), so the zones' sides near the body are
+    # blind; and a turn in place sweeps the corners out to 0.37 m, past the
+    # stop zone's 0.30. There the only cover is RPP's footprint check on the
+    # local costmap, which knows only what /scan (torso height) and the two
+    # cones have marked -- a low object beside the body is in neither.
+    polygons: [stop_zone, slow_zone]
     stop_zone:
-      type: circle
-      radius: 0.75          # robot_radius + most of a stopping distance
+      type: polygon
+      # Humble: a flat [x1, y1, x2, y2, ...] list.
+      points: [0.95, 0.30, 0.95, -0.30, -0.45, -0.30, -0.45, 0.30]
       action_type: stop
-      # Humble spells the trigger max_points (stop on MORE than 3 points), later
-      # releases min_points (stop on AT LEAST 4). Same threshold, both spellings,
+      # Humble spells the trigger max_points (act on MORE than 3 points), later
+      # releases min_points (act on AT LEAST 4). Same threshold, both spellings,
       # because the installed version could not be read off the device.
       max_points: 3
       min_points: 4
       visualize: true
       polygon_pub_topic: stop_zone
+    slow_zone:
+      type: polygon
+      points: [1.50, 0.45, 1.50, -0.45, -0.45, -0.45, -0.45, 0.45]
+      action_type: slowdown
+      # 0.5 -> 0.2 m/s: the cruise where the worst coast is 0.18 m, not 0.45.
+      # Never below joy_mapping's floors: 0.4 x RPP's slowest 0.2 m/s is 0.08
+      # (floor 0.07), 0.4 x the 0.5 rad/s turn-to-heading is 0.2 (floor 0.18).
+      slowdown_ratio: 0.4
+      max_points: 3
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: slow_zone
     observation_sources: [front, back]
     front:
       type: scan
@@ -338,5 +464,8 @@ velocity_smoother:
     min_velocity: [0.0, 0.0, -1.0]
     max_accel: [1.0, 0.0, 2.0]
     max_decel: [-1.0, 0.0, -2.0]
-    odom_topic: /foot_odom/data
+    # Read only in CLOSED_LOOP; named anyway so switching feedback mode does
+    # not silently bring back a topic this server cannot match (BEST_EFFORT
+    # writer, RELIABLE reader).
+    odom_topic: /odom
     odom_duration: 0.1

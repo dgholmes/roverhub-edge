@@ -2,7 +2,13 @@
 # Start the Mid-360S driver and the Nav2 stack on the edge device (guide 15).
 #
 #   scripts/nav_up.sh ~/maps/office-survey2/survey2-structure_floor0.yaml          # localisation only
-#   scripts/nav_up.sh --nav2 ~/maps/office-survey2/survey2-structure_floor0.yaml   # + planner, controller, collision monitor
+#   scripts/nav_up.sh --nav2 ~/maps/office-survey2/survey2-structure_floor0.yaml \
+#       --planning-map ~/maps/office-survey2/survey2-planning.yaml              # + planner, controller, collision monitor
+#
+# Two maps: the first localises (AMCL, /map); --planning-map is the PLANNING
+# GRID the planner plans on (/planning_map), made by tools/map_prep/planning_grid.py
+# in the root repo. --nav2 refuses to start without it -- the localisation map
+# is never planned on (nav_stack/README.md, "Running it").
 #
 # RUN ON THE DEVICE. Each process gets its own session (setsid) and its process
 # group id is written to ~/nav_logs/pids, so scripts/nav_down.sh can stop exactly
@@ -12,14 +18,46 @@
 # bridge, and only once NAV_ENABLED=true and a goal is sent from the console.
 set -o pipefail
 
+USAGE="usage: nav_up.sh [--nav2 --planning-map <planning.yaml>] <map.yaml>"
 NAV2=false
-if [ "${1:-}" = "--nav2" ]; then NAV2=true; shift; fi
-MAP_YAML="${1:-}"
+MAP_YAML=""
+PLANNING_YAML=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --nav2) NAV2=true ;;
+        --planning-map)
+            if [ $# -lt 2 ]; then echo "$USAGE   (--planning-map needs a path)" >&2; exit 2; fi
+            PLANNING_YAML="$2"; shift ;;
+        -*) echo "$USAGE   (unknown option '$1')" >&2; exit 2 ;;
+        *)
+            if [ -n "$MAP_YAML" ]; then echo "$USAGE   (one map.yaml only)" >&2; exit 2; fi
+            MAP_YAML="$1" ;;
+    esac
+    shift
+done
 if [ -z "$MAP_YAML" ] || [ ! -f "$MAP_YAML" ]; then
-    echo "usage: nav_up.sh [--nav2] <map.yaml>   (no map at '${MAP_YAML}')" >&2
+    echo "$USAGE   (no map at '${MAP_YAML}')" >&2
     exit 2
 fi
 MAP_YAML="$(readlink -f "$MAP_YAML")"
+
+# --nav2 plans, and the planner plans ONLY on the planning grid: never fall
+# back to the localisation map, whose unknown space is not "never walked".
+# nav.launch.py refuses this too; refusing here says so before the driver starts.
+LAUNCH_ARGS=(map:="$MAP_YAML" nav2:="$NAV2")
+if [ "$NAV2" = true ]; then
+    if [ -z "$PLANNING_YAML" ] || [ ! -f "$PLANNING_YAML" ]; then
+        echo "nav_up: --nav2 needs --planning-map <planning.yaml> (no planning map at '${PLANNING_YAML}')." >&2
+        echo "        Make it from the survey with tools/map_prep/planning_grid.py in the root repo." >&2
+        echo "        The localisation map is not a planning map. For localisation only, drop --nav2." >&2
+        exit 2
+    fi
+    PLANNING_YAML="$(readlink -f "$PLANNING_YAML")"
+    LAUNCH_ARGS+=(planning_map:="$PLANNING_YAML")
+elif [ -n "$PLANNING_YAML" ]; then
+    echo "nav_up: --planning-map ignored without --nav2 (nothing plans)." >&2
+    PLANNING_YAML=""
+fi
 
 LOGS="$HOME/nav_logs"
 PIDS="$LOGS/pids"
@@ -55,13 +93,14 @@ setsid ros2 run livox_ros_driver2 livox_ros_driver2_node --ros-args \
 echo $! >"$PIDS"
 sleep 6
 
-setsid ros2 launch nav_stack nav.launch.py map:="$MAP_YAML" nav2:="$NAV2" \
+setsid ros2 launch nav_stack nav.launch.py "${LAUNCH_ARGS[@]}" \
     >"$LOGS/nav.log" 2>&1 </dev/null &
 echo $! >>"$PIDS"
 sleep 12
 
 if grep -q "Managed nodes are active" "$LOGS/nav.log"; then
-    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML). AMCL waits for an initial pose:"
+    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML${PLANNING_YAML:+, planning map $PLANNING_YAML})."
+    echo "        AMCL waits for an initial pose:"
     echo "        set it from the console (LiveOps > Set position)."
 else
     echo "nav_up: the stack did not report active within 12 s -- read $LOGS/nav.log" >&2

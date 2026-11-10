@@ -31,10 +31,33 @@ cloud.
 
 ```
 /livox/lidar (PointCloud2) ──cloud_to_scan──▶ /scan ──▶ amcl ──▶ map→odom
-/foot_odom/data ───────────────odom_tf──────▶ odom→base_link
+/foot_odom/data ───────────────odom_tf──────▶ odom→base_link  (TF, planar)
+                                      └─────▶ /odom           (RELIABLE, planar)
                                                   │
                             map_server + Nav2 ────┴──▶ /cmd_vel
 ```
+
+`odom_tf` is the **only** reader of `/foot_odom/data`. The robot writes it
+BEST_EFFORT and on its own clock; Nav2's odometry subscribers are RELIABLE and
+never match it. Until 2026-11-10 `controller_server` listened on an `/odom`
+nobody published and `bt_navigator` / `velocity_smoother` on that unmatchable
+topic, so Nav2's measured speed was zero, always. Now `odom_tf` republishes
+`/odom` (RELIABLE, host clock) and every `odom_topic` in the yaml names it;
+`tests/test_odom_tf.py` fails if anything else names `/foot_odom/data`.
+
+Both outputs carry **x, y and heading only**. The foot odometry's height, roll
+and pitch are dropped: a drifting height moves `base_link` against the
+costmaps' height band and silently drops obstacles out of it.
+
+**The TF depends on the pose only.** A bad pose (non-finite, or an all-zero
+quaternion) publishes nothing. A bad twist (non-finite) skips `/odom` only —
+Nav2's speed is unknown for that sample — and the transform still goes out.
+Before `/odom` existed the node never read the twist and the TF worked on the
+robot; nobody has looked at what the robot puts in it, so it must never be able
+to stop localisation. Each kind of refusal is logged at most every 5 s
+(`outputs_for()` in `odom_tf.py`, pinned by `tests/test_odom_tf.py`).
+⚠️ The twist is assumed to be in the body frame, as `nav_msgs` specifies —
+unverified on the robot, as is whether it is populated at all.
 
 `/cmd_vel` is consumed by `robot_bridge`'s nav relay, **not** published to the
 robot. Nothing in this package talks to the robot.
@@ -70,12 +93,27 @@ ros2 run livox_ros_driver2 livox_ros_driver2_node --ros-args \
 # 2. localisation only — check this before letting anything plan
 ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
 
-# 3. the whole stack
-ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml
+# 3. the whole stack -- needs the PLANNING GRID as well
+ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
+
+# or both steps through the script, which also starts the driver:
+scripts/nav_up.sh <map.yaml>                                   # localisation only
+scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml>
 ```
 
 `nav2:=false` exists because localisation is the part most likely to be wrong,
 and debugging it with a planner running is much harder.
+
+**Two maps, two jobs.** `map:=` is the survey's high slice; AMCL localises on it
+(`map_server`, `/map`). `planning_map:=` is the **planning grid** made by
+`tools/map_prep/planning_grid.py` in the root repo: same frame, origin, size and
+resolution, but free only along the corridor the robot walked during the survey,
+and occupied for everything seen 0.05–0.9 m above the floor, the structure
+above, no-go zones and everything outside the geofence. Only the planner sees it
+(`planning_map_server`, `/planning_map`). The survey map is 97.7 % unknown —
+planning on it with unknown refused plans nothing. ⚠️ **With Nav2 on (the
+default) and no planning map, the launch fails before any node starts**; it never
+falls back to the localisation map.
 
 **Set the initial pose from the console** (LiveOps' set-initial-pose mode), then
 drive the robot 2–3 m by hand and watch `/amcl_pose` covariance **shrink**. If
@@ -113,7 +151,9 @@ will work until that is fixed.
    at 120 beams will rarely sample it anyway.
 5. ⚠️ **`map-venue` is 86 % unknown and 0.9 % free.** AMCL against a map that
    empty is the single most likely cause of a bad first run. Measure the new
-   survey's free-cell fraction *before* trusting any result.
+   survey's free-cell fraction *before* trusting any result. Since the planner
+   no longer plans through unknown space, a sparse map also limits where a
+   goal can be placed at all: a refused goal there is the map, not a bug.
 6. **Jetson headroom is unmeasured.** Nav2 + AMCL + the bridge + the video relay
    on 6 cores has never run together. `cloud_to_scan` itself is cheap (1.26 ms
    per frame on a dev machine); the costmaps are not.
@@ -146,9 +186,10 @@ for both). Nothing here starts them for you.
 1. `cloud_to_scan` — `/livox/lidar` to `/scan`.
 2. TF: `base_link→livox_level`, `base_link→base_footprint`, and `odom_tf`
    (`odom→base_link`).
-3. `map_server` and `amcl` under `lifecycle_manager_localization`. With
-   `nav2:=false` the launch stops here.
-4. Under `lifecycle_manager_navigation`: `controller_server`, `smoother_server`,
+3. `map_server` (`/map`) and `amcl` under `lifecycle_manager_localization`.
+   With `nav2:=false` the launch stops here.
+4. Under `lifecycle_manager_navigation`: `planning_map_server` (`/planning_map`,
+   first, so the grid is up before anything plans), `controller_server`, `smoother_server`,
    `planner_server`, `behavior_server`, `bt_navigator`, `waypoint_follower`,
    `velocity_smoother`, and **`collision_monitor` last**.
 
@@ -158,15 +199,56 @@ The velocity chain, topic by topic — the monitor is the only thing that writes
 ```
 controller_server ─┐
                    ├─ cmd_vel_nav ─▶ velocity_smoother ─ cmd_vel_smoothed ─▶ collision_monitor ─ /cmd_vel ─▶ nav relay
-behavior_server ───┘                                                           ▲ /front_scan, /back_scan
+behavior_server ───┘                                                           ▲ /front_scan_now, /back_scan_now
 ```
 
 ⚠️ Nav2's stock `navigation_launch.py` ends at the smoother and leaves
 `behavior_server` (spin / backup) publishing `cmd_vel` straight to the robot, so
 the servers are launched explicitly here instead. `tests/test_launch_chain.py`
-checks the declared chain. The monitor also stops the robot when either robot
-scan goes quiet for `source_timeout`: a dead `/front_scan` means the robot
-stands still, not that it walks on blind.
+checks the declared chain.
+
+⚠️ **The monitor does NOT stop the robot when a scan goes quiet.** In Humble a
+source older than `source_timeout` is ignored and velocity keeps passing
+through, blind on that side. The stop for a dead scan is `robot_bridge`'s drive
+gate (`nav_supervisor.py`), not this package.
+
+## Stop and slow-down zones, footprint, unknown space
+
+All in `config/nav2_quad.yaml`, derived from the body (0.65 × 0.35 m, `base_link`
+at its centre) and the measured stop (worst 891 ms after the last command: 0.45 m
+of coast at 0.5 m/s, 0.18 m at 0.2 m/s). `tests/test_footprint_and_zones.py`
+recomputes every relationship from the yaml.
+
+| | x (m) | y (m) | why |
+|---|---|---|---|
+| `stop_zone` (stop) | −0.45 … +0.95 | ±0.30 | front ≥ nose 0.325 + coast 0.45 + margin; rear = tail + margin (a turn in place sweeps it); narrower than a 0.9 m doorway |
+| `slow_zone` (×0.4) | −0.45 … +1.50 | ±0.45 | front ≥ stop front 0.95 + 0.4455 covered while slowing = 1.3955, plus 0.10 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
+
+⚠️ **Known cost:** an obstacle within 0.95 m straight ahead of the centre stops
+the robot, and because `stop` zeroes rotation too it cannot turn away by
+itself — the operator takes control. The flanks beside the body are outside both
+73.8° scan cones, so the zones are blind there.
+
+- **Footprint.** The local costmap uses the 0.65 × 0.35 m polygon (what RPP and
+  the spin recovery check); the global costmap a 0.37 m circle, the polygon's
+  circumscribed radius, so a planned path always leaves room to turn in place.
+- **Inflation** 0.8 m, `cost_scaling_factor` 2.5, in both. The graded band runs
+  from the inscribed radius to 0.8 m from an obstacle: 0.625 m beyond the
+  flanks and 0.475 m beyond the nose locally, 0.43 m beyond the global circle.
+  (It was 0.20 m before 2026-11-10, while the comment said 0.55.) RPP's
+  `inflation_cost_scaling_factor` must equal the local factor and is pinned.
+- **Unknown space is not planned through** (`allow_unknown: false`, with
+  `track_unknown_space: true`), and the planner plans on the planning grid, not
+  the survey map. Its free cells are only the corridor the robot walked, so
+  unknown means never walked — and the lidar cannot see a drop.
+- ⚠️ **The global costmap has no live obstacle layer** (`static_layer` +
+  `inflation_layer` only). It had two faults: its clearing rays turned the
+  static map's unknown cells free (a `/scan` ray passing over a stairwell
+  cleared it), and its only source was a torso-height scan, which says nothing
+  about what a dog trips over. **Cost:** the planner no longer routes around
+  something new. The local costmap, RPP and the collision monitor still stop
+  for it, and the goal then fails for lack of progress. A live 3-D obstacle
+  layer returns in the next work step.
 
 ⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
 the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
@@ -191,11 +273,12 @@ re-measuring them (Task 3) fails the test if a limit now sits below a floor.
 ## Tests
 
 ```bash
-python -m pytest tests/ -q      # 46 tests, no ROS 2 required; needs PyYAML
+python -m pytest tests/ -q      # 135 tests, no ROS 2 required; needs PyYAML
 ```
 
-They run anywhere: `cloud_to_scan` is a pure function over an `(N, 3)` array and
-`rclpy` is imported inside `main()`, never at module scope. Three of the tests
+They run anywhere: `cloud_to_scan` is a pure function over an `(N, 3)` array,
+`odom_tf`'s helpers and `launch_checks` are plain Python,
+and `rclpy` is imported inside `main()`, never at module scope. Three of the tests
 guard failure modes that produce a scan which looks fine in RViz and localises
 badly — empty bins reading `0.0`, out-of-range points clamped rather than
 dropped, and NaN returns poisoning a bin.

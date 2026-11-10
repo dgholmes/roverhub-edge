@@ -1,6 +1,14 @@
 """Bring up navigation: cloud_to_scan, TF, map_server, AMCL, Nav2 and the collision monitor.
 
-    ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml
+    ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
+    ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
+
+Two maps, two jobs. `map` is the survey's high slice: AMCL localises on it
+(map_server, /map). `planning_map` is the PLANNING GRID: free only where the
+robot walked during the survey, and the only map the planner sees
+(planning_map_server, /planning_map). With Nav2 on (the default) a missing
+planning map stops the launch before anything starts; it is never replaced by
+the localisation map.
 
 ⚠️ This does NOT launch the lidar driver, and does NOT launch FAST-LIO2.
 
@@ -17,10 +25,27 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.actions import DeclareLaunchArgument, GroupAction, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+from nav_stack.launch_checks import planning_map_problem
+
+
+def _require_planning_map(context):
+    """Refuse nav2:=true without a planning grid, before any node starts.
+
+    A required-only-when-nav2 argument cannot be declared directly, so
+    planning_map defaults to "" and this check (a pure function, tested in
+    tests/test_planning_map.py) raises instead. `ros2 launch` prints the
+    message and exits non-zero.
+    """
+    problem = planning_map_problem(LaunchConfiguration("nav2").perform(context),
+                                   LaunchConfiguration("planning_map").perform(context))
+    if problem:
+        raise RuntimeError(f"nav.launch.py: {problem}")
+    return []
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -32,6 +57,7 @@ def generate_launch_description() -> LaunchDescription:
     bt_to_pose = os.path.join(share, "behavior_trees", "navigate_to_pose_no_backup.xml")
     bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")
+    planning_map_yaml = LaunchConfiguration("planning_map")
     use_nav2 = LaunchConfiguration("nav2")
 
     return LaunchDescription([
@@ -40,6 +66,13 @@ def generate_launch_description() -> LaunchDescription:
                               description="false brings up only scan + TF + AMCL, "
                                           "for checking localisation before letting "
                                           "anything plan a path"),
+        # No usable default: "" is refused under nav2:=true by the check below.
+        DeclareLaunchArgument("planning_map", default_value="",
+                              description="Path to the PLANNING GRID .yaml "
+                                          "(tools/map_prep/planning_grid.py). Required "
+                                          "with nav2:=true; unused with nav2:=false"),
+        # Before ANY node: a refused launch starts nothing.
+        OpaqueFunction(function=_require_planning_map),
 
         # ---- the scan AMCL localises from -------------------------------
         # Respawned: the node exits when its input goes silent, because on
@@ -79,7 +112,10 @@ def generate_launch_description() -> LaunchDescription:
         # ---- odom -> base_link ------------------------------------------
         # The robot publishes /foot_odom/data at 200 Hz but does NOT broadcast
         # the matching transform, so without this node the TF tree has a hole
-        # at exactly the joint AMCL corrects, and nothing localises.
+        # at exactly the joint AMCL corrects, and nothing localises. It also
+        # republishes /odom (RELIABLE, this host's clock, planar), the only
+        # odometry the Nav2 servers read: they cannot match the robot's
+        # BEST_EFFORT topic.
         Node(package="nav_stack", executable="odom_tf", name="odom_tf",
              parameters=[params], output="screen"),
 
@@ -110,6 +146,14 @@ def generate_launch_description() -> LaunchDescription:
         GroupAction(
             condition=IfCondition(use_nav2),
             actions=[
+                # The planning grid, on /planning_map (topic_name in the yaml).
+                # A second map_server instance: the global costmap's static
+                # layer reads this, AMCL keeps reading /map. Listed before
+                # planner_server in the lifecycle manager so the grid is up
+                # (transient-local) before anything plans.
+                Node(package="nav2_map_server", executable="map_server",
+                     name="planning_map_server", output="screen",
+                     parameters=[params, {"yaml_filename": planning_map_yaml}]),
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen", parameters=[params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
@@ -133,15 +177,19 @@ def generate_launch_description() -> LaunchDescription:
                 # The LAST node before /cmd_vel: reads /cmd_vel_smoothed and
                 # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the
                 # yaml). A person inside its stop zone zeroes the velocity no
-                # matter what the planner wants. ⚠️ It also zeroes it when
-                # /front_scan or /back_scan stop arriving (source_timeout), so a
-                # dead robot scan stops the robot rather than leaving it blind.
+                # matter what the planner wants; inside its slow zone it scales
+                # it down. ⚠️ It does NOT stop the robot when /front_scan_now or
+                # /back_scan_now stop arriving: in Humble a source older than
+                # source_timeout is ignored, and the monitor goes on passing
+                # velocity through, blind on that side. The stop for a dead
+                # scan is robot_bridge's drive gate (nav_supervisor.py).
                 Node(package="nav2_collision_monitor", executable="collision_monitor",
                      name="collision_monitor", output="screen", parameters=[params]),
                 Node(package="nav2_lifecycle_manager", executable="lifecycle_manager",
                      name="lifecycle_manager_navigation", output="screen",
                      parameters=[{"autostart": True,
-                                  "node_names": ["controller_server",
+                                  "node_names": ["planning_map_server",
+                                                 "controller_server",
                                                  "smoother_server",
                                                  "planner_server",
                                                  "behavior_server",
