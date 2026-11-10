@@ -1996,11 +1996,14 @@ async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
 # =============================================================================
 
 import math  # noqa: E402
+import time  # noqa: E402
+
+import nav_link  # noqa: E402
 
 from joy_driver import JoyDriver  # noqa: E402
 from main import _LatestState  # noqa: E402
 from nav_goals import NavGoalController  # noqa: E402
-from nav_link import NavLink  # noqa: E402
+from nav_link import CmdVel, NavLink  # noqa: E402
 from nav_supervisor import NavSupervisor  # noqa: E402
 from position_provider import DeadReckoningPositionProvider  # noqa: E402
 from test_joy_driver import FakeLink as FakeJoyLink  # noqa: E402
@@ -2039,7 +2042,8 @@ class _NavDrive:
 
 class _NavRig:
     def __init__(self, make_config, *, map_id=NAV_MAP, sdk_state="balance_stand",
-                 battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0):
+                 battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0,
+                 clock=None, silent_goal_s=45.0):
         self.proc = FakeProcess()
         # One log: what the child is sent, drive stops, and robot calls.
         self.log = self.proc.log
@@ -2058,14 +2062,15 @@ class _NavRig:
         async def spawn():
             return self.proc
 
-        self.link = NavLink(spawn, ready_timeout_s=1.0)
+        clock = clock or time.monotonic
+        self.link = NavLink(spawn, clock=clock, ready_timeout_s=1.0)
         self.sup = NavSupervisor(
             self.link, self.drive, self.safety, self.position, self.joy, self.state,
-            lambda: self.battery, period_s=0.001)
+            lambda: self.battery, period_s=0.001, clock=clock)
         self.statuses = []
         self.nav = NavGoalController(
             self.link, self.sup, self.drive, self.safety, self.joy, self.statuses.append,
-            accept_timeout_s=accept_timeout_s)
+            accept_timeout_s=accept_timeout_s, clock=clock, silent_goal_s=silent_goal_s)
         self.acks = []
         self.sender = CommandSender(
             self.adapter, self.safety, self.acks.append,
@@ -2357,12 +2362,39 @@ async def test_a_stale_terminal_word_never_ends_the_next_goal(make_config):
 async def test_a_new_goal_replaces_the_one_walking(make_config):
     rig = await nav_rig(make_config)
     await rig.goto("goal-1")
-    cmd = await rig.goto("goal-2", x_m=5.0)
+    task = rig.goto_task("goal-2", x_m=5.0)
+    await rig.until_goal_sent(2, task)
+    # Nav2 is still steering the OLD goal until it accepts the new one: nothing
+    # it sends may be forwarded meanwhile.
+    assert not rig.sup.armed
+    await rig.answer("accepted")
+    cmd = await task
 
     assert cmd.current_stage == "execution_completed"
     assert rig.safety.control_owner == "nav:goal-2" and rig.sup.armed
-    assert [(s.goal_id, s.state) for s in rig.statuses] == [("goal-1", "active"), ("goal-2", "active")]
+    assert [(s.goal_id, s.state, s.reason) for s in rig.statuses] == [
+        ("goal-1", "active", None), ("goal-1", "canceled", "superseded"), ("goal-2", "active", None)]
     assert CANCEL not in rig.log  # Nav2 preempts; no cancel may chase the new goal
+
+
+async def test_a_rejected_replacement_leaves_the_robot_undriven(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto("goal-1")
+    task = rig.goto_task("goal-2", x_m=5.0)
+    await rig.until_goal_sent(2, task)
+    await rig.answer("rejected")
+    cmd = await task
+    await _nav_settle()
+
+    assert cmd.failure_reason.startswith("REJECTED_NAV2_REJECTED: ")
+    assert (rig.nav.status.goal_id, rig.nav.status.state) == ("goal-2", "refused")
+    assert rig.statuses[-1] == rig.nav.status  # the console reads the refusal last
+    assert not rig.sup.armed and rig.safety.control_owner is None
+    # Nav2 may still steer the old goal; nothing it sends reaches the robot.
+    rig.link.last_cmd_vel = CmdVel(0.3, 0.0, 0.0, captured_at=rig.link._clock())
+    sets = list(rig.drive.sets)
+    await rig.sup.tick()
+    assert rig.drive.sets == sets
 
 
 async def test_a_terminal_word_before_accepted_is_never_read_as_arrival(make_config):
@@ -2390,10 +2422,46 @@ async def test_estop_cancels_an_active_goal_and_stops_the_drive(make_config):
     cmd = await rig.send("ESTOP", "operator-9")
 
     assert cmd.current_stage == "execution_completed"
-    # Already done when the handler returns, in this order: the drive, the goal, the robot.
-    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL) < rig.log.index(("set_state", "emergency"))
+    # Already done when the handler returns, in this order: the drive, the
+    # robot, then the Nav2 goal -- emergency never waits on the relay child.
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
     assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
     assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_estop_disarms_nav_before_its_first_await(make_config):
+    """Nothing may be forwarded while the E-Stop is on its way to the robot."""
+    armed_at_first_await = []
+
+    class Probe(_StubAdapter):
+        async def cancel_motions(self, reason):
+            armed_at_first_await.append(rig.sup.armed)
+            return await super().cancel_motions(reason)
+
+    rig = await nav_rig(make_config, adapter=Probe(sdk_state="balance_stand"))
+    await rig.goto()
+    assert rig.sup.armed
+    await rig.send("ESTOP", "operator-9")
+    assert armed_at_first_await == [False]
+
+
+async def test_estop_reaches_the_robot_promptly_when_the_nav_child_is_wedged(make_config, monkeypatch):
+    """A relay child that stops reading must not hold back `emergency`."""
+    monkeypatch.setattr(nav_link, "WRITE_TIMEOUT_S", 0.3)
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.proc.stdin.stall = True  # every drain now hangs until the link gives up
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    while ("set_state", "emergency") not in rig.log:
+        assert loop.time() - started < 0.5, "emergency waited on the nav cancel"
+        await asyncio.sleep(0.005)
+    assert not estop.done()  # still waiting on the wedged child -- after emergency
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert not rig.link.available  # the link gave up on the child and killed it
 
 
 async def test_estop_is_accepted_while_nav_owns_control(make_config):
@@ -2506,6 +2574,62 @@ async def test_losing_the_nav_child_mid_goal_ends_the_goal(make_config):
     assert rig.nav.status.reason.startswith("nav_link: nav relay exited")
     assert DRIVE_STOP in rig.log
     assert rig.safety.control_owner is None
+
+
+class _Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+async def test_a_goal_nav2_has_gone_silent_on_ends_and_lets_go(make_config):
+    """No /cmd_vel and no terminal word for NAV_SILENT_GOAL_S: the goal ends
+    aborted, control is released and idle power-down can run again."""
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    await rig.goto()
+    clock.t += 44.0
+    await rig.nav.check_once()
+    assert rig.nav.active
+    clock.t += 2.0
+    await rig.nav.check_once()
+
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("aborted", "nav2_silent")
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None and not rig.sup.armed and not rig.nav.active
+
+
+async def test_fresh_cmd_vel_keeps_a_long_goal_alive(make_config):
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    await rig.goto()
+    clock.t += 40.0
+    rig.proc.say({"cmd_vel": {"vx": 0.2, "vy": 0.0, "wz": 0.0, "t": 1.0}})
+    await _nav_settle()
+    clock.t += 40.0  # 80 s into the walk, 40 s since Nav2 last spoke
+    await rig.nav.check_once()
+    assert rig.nav.active
+    clock.t += 6.0
+    await rig.nav.check_once()
+    assert rig.nav.status.reason == "nav2_silent"
+
+
+async def test_the_silence_limit_does_not_apply_before_nav2_accepts(make_config):
+    """Before acceptance the accept timeout governs; the silence limit is for
+    a goal that is walking."""
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    clock.t += 100.0
+    await rig.nav.check_once()
+    assert rig.nav.active and not task.done()
+    await rig.answer("accepted")
+    assert (await task).current_stage == "execution_completed"
+    await rig.nav.check_once()
+    assert rig.nav.active  # the walk's silence counts from acceptance
 
 
 async def test_while_a_goal_walks_only_its_stoppers_may_move_the_robot(make_config):

@@ -22,8 +22,11 @@ a walk can far outlast the command timeout, and its outcome travels on
 acceptance, so nothing drives a goal Nav2 has not taken. No answer within
 `accept_timeout_s` fails closed: the goal is cancelled and refused.
 
-A NAV_GOTO while a goal walks replaces it -- Nav2 preempts the old goal -- and
-the old one's status is simply superseded by the new `active` one.
+A NAV_GOTO while a goal walks replaces it -- Nav2 preempts the old goal. The
+supervisor is disarmed at once, because until Nav2 accepts the new goal its
+/cmd_vel still steers toward the OLD one; it re-arms on the new goal's
+acceptance. The old goal is published `canceled` ("superseded") and then the
+new one `active`, so the new goal is what stays on the wire.
 
 ENDING
 ------
@@ -44,6 +47,15 @@ holds it. The ends:
     balance_stand -> walk switch can block for WALK_SWITCH_TIMEOUT_S.
   * the handheld remote going live, or the relay child dying -- `check_once()`
     on this module's own loop, again independent of the supervisor's tick.
+  * Nav2 going silent: an accepted goal with no /cmd_vel and no outcome for
+    `silent_goal_s` ends aborted ("nav2_silent"), so a hung Nav2 cannot hold
+    control -- and keep idle power-down suspended -- forever.
+
+E-Stop is the one stop that does not wait for the Nav2 cancel: `emergency`
+must never queue behind a pipe write to the relay child, so it halts here
+with `cancel=False`, reaches the robot, and only then sends the cancel
+(`cancel_nav2_goal()`). Disarming is synchronous, so nothing is forwarded in
+between.
 
 The last terminal status stays on the wire until the next goal starts, so an
 operator can read why the robot stopped after the fact.
@@ -62,6 +74,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -85,6 +98,11 @@ logger = logging.getLogger("robot_bridge.nav_goals")
 # Nav2 answers in well under a second. Inside cmd_timeout_s's 30 s grace.
 ACCEPT_TIMEOUT_S = 5.0
 
+# An armed goal with no /cmd_vel and no terminal word for this long ends
+# aborted ("nav2_silent"). Longer than Nav2's own wait and recovery behaviours,
+# which can legitimately go quiet for tens of seconds. NAV_SILENT_GOAL_S.
+SILENT_GOAL_S = 45.0
+
 StatusListener = Callable[[NavGoalStatus], None]
 StartCheck = Callable[[], Optional[str]]
 
@@ -106,7 +124,11 @@ class NavGoalController:
         accept_timeout_s: float = ACCEPT_TIMEOUT_S,
         period_s: float = 1.0 / JOY_HZ,
         wall_clock: Callable[[], str] = _utc_now_iso,
+        clock: Callable[[], float] = time.monotonic,
+        silent_goal_s: float = SILENT_GOAL_S,
     ) -> None:
+        self._clock = clock
+        self._silent_goal_s = silent_goal_s
         self._link = link
         self._supervisor = supervisor
         self._drive = drive
@@ -121,8 +143,9 @@ class NavGoalController:
         # Bumped on every start and every end: a start that finds it moved
         # across an await knows its goal ended (or was replaced) meanwhile.
         self._gen = 0
-        # Whether Nav2 has accepted the current goal.
+        # Whether Nav2 has accepted the current goal, and when (self._clock).
         self._accepted = False
+        self._accepted_at = 0.0
         # Set when the current goal is accepted or ends; start() waits on it.
         self._settled: Optional[asyncio.Event] = None
         # The async half of each end in flight (drive stop, cancel, release).
@@ -171,6 +194,15 @@ class NavGoalController:
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
+        if self.active:
+            # Replacing a goal. Until Nav2 accepts the new one, its /cmd_vel
+            # still steers toward the old goal: stop forwarding it now. The
+            # old goal is told it was superseded; the new one's `active`,
+            # published below, is what stays on the wire.
+            self._supervisor.disarm()
+            self._status = self._status.model_copy(update={
+                "state": "canceled", "reason": "superseded", "updated_at": self._wall_clock()})
+            self._publish()
         self._gen += 1
         gen = self._gen
         if self._settled is not None:
@@ -241,12 +273,18 @@ class NavGoalController:
 
     # -- ending -------------------------------------------------------------
 
-    def halt(self, state: NavGoalState, reason: str) -> Optional[asyncio.Task]:
+    def halt(self, state: NavGoalState, reason: str, *, cancel: bool = True) -> Optional[asyncio.Task]:
         """End the goal now, if one is active: the synchronous part happens
         before this returns (disarmed, status published), and the returned
-        task stops the drive, cancels the Nav2 goal and releases control. For
-        stop paths that must not await before their own first step."""
-        return self._end(self._gen, state, reason, stop=True, cancel=True)
+        task stops the drive, cancels the Nav2 goal (unless `cancel=False`)
+        and releases control. For stop paths that must not await before their
+        own first step. With `cancel=False` the caller sends the cancel itself
+        with cancel_nav2_goal() -- E-Stop does, after `emergency`."""
+        return self._end(self._gen, state, reason, stop=True, cancel=cancel)
+
+    async def cancel_nav2_goal(self) -> None:
+        """Tell the relay child to cancel its goal. Never raises."""
+        await self._link.cancel_goal()
 
     async def stop(self, state: NavGoalState, reason: str) -> None:
         """End the goal, if one is active, and wait for the drive stop and the
@@ -277,6 +315,21 @@ class NavGoalController:
             # Cancelled, not paused: the person holding the remote wins, and
             # nav does not resume behind them.
             await self.stop("refused", "joy_unusable: remote active")
+        elif self._silent_for() > self._silent_goal_s:
+            await self.stop("aborted", "nav2_silent")
+
+    def _silent_for(self) -> float:
+        """Seconds since Nav2 last showed this accepted goal is alive: its
+        acceptance or the newest /cmd_vel, whichever is later. 0 before
+        acceptance -- the accept timeout governs that. send_goal cleared
+        last_cmd_vel, so an older goal's sample cannot count."""
+        if not self._accepted:
+            return 0.0
+        last = self._accepted_at
+        sample = self._link.last_cmd_vel
+        if sample is not None:
+            last = max(last, sample.captured_at)
+        return self._clock() - last
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """check_once() every `period_s` until `stop_event`. Never raises."""
@@ -305,6 +358,7 @@ class NavGoalController:
         gen = self._gen
         if word == "accepted":
             self._accepted = True
+            self._accepted_at = self._clock()
             if self._settled is not None:
                 self._settled.set()
         elif word == "rejected":

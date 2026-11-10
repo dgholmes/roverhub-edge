@@ -129,6 +129,10 @@ class BridgeConfig:
     # re-survey. Empty with nav enabled fails closed: both are refused rather
     # than walk or place the robot in a frame nobody named (Task 8).
     nav_map_id: str = ""
+    # A walking goal whose Nav2 has sent no /cmd_vel and no outcome for this
+    # long is ended aborted ("nav2_silent"), releasing control and letting
+    # idle power-down run again. Must exceed Nav2's own wait/recovery.
+    nav_silent_goal_s: float = 45.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -182,4 +186,5 @@ class BridgeConfig:
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
             nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
+            nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
         )

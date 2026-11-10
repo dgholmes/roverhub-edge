@@ -551,7 +551,8 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     spawned = []
     monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
     config = make_config(nav_enabled=True, drive_channel="joy", nav_python="/usr/bin/python3",
-                         dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250)
+                         dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250,
+                         nav_silent_goal_s=50.0)
     link, reason = main.build_nav_link(config)
     assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4)]
     assert link._clock is main.NAV_CLOCK is time.monotonic
@@ -575,6 +576,7 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     assert sup._joy is joy and sup._drive is drive and sup._state is latest
     assert sup._battery == battery.read and sup._position is position and sup._safety is safety
     assert sup._stale_s == 0.25
+    assert nav._clock is main.NAV_CLOCK and nav._silent_goal_s == 50.0
     await link.close()
 
 

@@ -410,10 +410,22 @@ class CommandSender:
             # unknown (2026-08-12 audit F3). Cancelling first means the stop is
             # the only thing the robot is being told. No ramp: that is the
             # difference between an E-Stop and a key release.
-            # A nav goal is part of "every motion": its drive is stopped and
-            # its Nav2 goal cancelled inside this, before `emergency`.
-            await self.stop_all_motion("E-Stop", nav_reason="estop")
-            await self._adapter.set_state(ESTOP_TARGET_STATE)
+            # A nav goal is ended first, synchronously -- disarmed, so not one
+            # more /cmd_vel sample is forwarded -- and its drive is stopped
+            # with every other motion below. But its Nav2 cancel is a pipe
+            # write to the relay child, which a wedged child can hold for
+            # WRITE_TIMEOUT_S: `emergency` never waits on it. The cancel goes
+            # after, in a finally so it still happens (fix round 1, Task 8).
+            # (stop_all_motion's own nav halt is then a no-op.)
+            nav_tail = (self._nav.halt("canceled", "estop", cancel=False)
+                        if self._nav is not None else None)
+            try:
+                await self.stop_all_motion("E-Stop", nav_reason="estop")
+                await self._adapter.set_state(ESTOP_TARGET_STATE)
+            finally:
+                if nav_tail is not None:
+                    await nav_tail
+                    await self._nav.cancel_nav2_goal()
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
             # motors back to `ready` (lying down, energised). It never stands

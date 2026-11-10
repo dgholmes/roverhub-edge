@@ -348,7 +348,10 @@ def build_nav_controller(
         link, drive, safety, position, drive.joy, latest_state, battery_read,
         config.nav_cmd_vel_stale_ms, clock=clock,
     )
-    return NavGoalController(link, supervisor, drive, safety, drive.joy, on_status)
+    return NavGoalController(
+        link, supervisor, drive, safety, drive.joy, on_status,
+        clock=clock, silent_goal_s=config.nav_silent_goal_s,
+    )
 
 
 def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None]):

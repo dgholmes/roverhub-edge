@@ -113,7 +113,8 @@ def test_joy_cyclonedds_home_from_env(monkeypatch):
 def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     import sys
 
-    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID"):
+    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID",
+                "NAV_SILENT_GOAL_S"):
         monkeypatch.delenv(key, raising=False)
     config = BridgeConfig.from_env()
     assert config.nav_enabled is False
@@ -123,6 +124,8 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     assert config.nav_max_speed_mps == 0.5
     # No map named: nav fails closed rather than guess the frame (Task 8).
     assert config.nav_map_id == ""
+    # Longer than Nav2's own wait/recovery behaviours (Task 8 fix round 1).
+    assert config.nav_silent_goal_s == 45.0
 
 
 def test_nav_settings_from_env(monkeypatch):
@@ -131,7 +134,9 @@ def test_nav_settings_from_env(monkeypatch):
     monkeypatch.setenv("NAV_CMD_VEL_STALE_MS", "250")
     monkeypatch.setenv("NAV_MAX_SPEED_MPS", "0.3")
     monkeypatch.setenv("NAV_MAP_ID", " map-venue ")
+    monkeypatch.setenv("NAV_SILENT_GOAL_S", "60")
     config = BridgeConfig.from_env()
+    assert config.nav_silent_goal_s == 60.0
     assert config.nav_map_id == "map-venue"
     assert config.nav_enabled is True
     assert config.nav_python == "/usr/bin/python3"
