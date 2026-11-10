@@ -336,9 +336,9 @@ class NavLink:
 def spawn_nav_relay(
     python: str, domain_id: int, max_speed_mps: float,
 ) -> Callable[[], Awaitable[ProcessLike]]:
-    """The real spawner. The child inherits the bridge's environment, so the
-    ROS 2 setup must already be sourced there, and `python` must be one that
-    can import rclpy (NAV_PYTHON)."""
+    """The real spawner. The child inherits the bridge's environment, and
+    `python` (NAV_PYTHON) must be one that can import rclpy: on a device,
+    scripts/ros2_python.sh, which loads ROS 2 for the child alone."""
     bridge_dir = os.path.dirname(os.path.abspath(__file__))
 
     async def spawn() -> ProcessLike:
