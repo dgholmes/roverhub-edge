@@ -16,6 +16,11 @@ stdin  one JSON object per line, {"axes": [8 floats], "buttons": [11 ints]}.
        JOY_HZ. A SIGTERMed bridge has already rested the robot; a SIGKILLed
        one has not, and if the robot latches its last stick (as it does
        /planner/vel_cmd) this child is the only thing left alive to stop it.
+       Two rules keep that rest honest (final review I1): this child ignores
+       SIGINT (`install_signal_policy`), because systemd's KillSignal=SIGINT
+       reaches the whole cgroup and would end it before the EOF; and the rest
+       is skipped -- or cut short -- while the handheld remote has been heard
+       within FOREIGN_REST_SKIP_S, because the remote wins.
 stdout JSON lines: {"ready": true} once the writer and reader exist,
        {"readers": n} whenever the matched-reader count changes,
        {"foreign": true} (at most every 0.25 s) while samples from another
@@ -35,6 +40,7 @@ only by the 2026-11-04 spike.
 """
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -46,6 +52,12 @@ FRAME_ID = "joy"
 FOREIGN_REPORT_S = 0.25
 PROBE_WAIT_S = 3.0
 REST_ON_EOF_FRAMES = 11  # 0.5 s at JOY_HZ
+# A foreign /joy sample this recent means the handheld remote is live, and the
+# EOF rest is skipped. The same span the bridge uses: JoyLink's default
+# foreign_window_s, for which it reads the remote as active after the last
+# {"foreign": true} report (and those are sent every FOREIGN_REPORT_S while the
+# remote publishes).
+FOREIGN_REST_SKIP_S = 1.0
 
 
 def parse_frame_line(line: str) -> "tuple[list[float], list[int]] | str":
@@ -128,19 +140,61 @@ def publish_loop(slot: LatestFrame, publish) -> None:
         publish(frame)
 
 
-def rest_on_eof(publish, sleep=time.sleep) -> None:
-    """Publish REST_ON_EOF_FRAMES rest frames at JOY_HZ (no sleep after the last)."""
+class ForeignSeen:
+    """When another /joy writer -- the handheld remote -- was last heard.
+
+    The watcher notes every foreign sample (not only the ones it reports, which
+    are rate-limited); the EOF rest asks whether one is recent. Thread-safe:
+    the watcher and the writer are different threads.
+    """
+
+    def __init__(self, window_s: float = FOREIGN_REST_SKIP_S) -> None:
+        self._lock = threading.Lock()
+        self._last: "float | None" = None
+        self._window_s = window_s
+
+    def note(self, now: float) -> None:
+        with self._lock:
+            self._last = now
+
+    def recent(self, now: float) -> bool:
+        with self._lock:
+            return self._last is not None and now - self._last <= self._window_s
+
+
+def rest_on_eof(publish, sleep=time.sleep, remote_recent=lambda: False) -> None:
+    """Publish REST_ON_EOF_FRAMES rest frames at JOY_HZ (no sleep after the
+    last) -- none at all, or no more, once the handheld remote is live: the
+    remote wins, and rest frames would fight the person holding it."""
     rest = (list(REST_FRAME[0]), list(REST_FRAME[1]))
     for i in range(REST_ON_EOF_FRAMES):
         if i:
             sleep(1.0 / JOY_HZ)
+        if remote_recent():
+            return
         publish(rest)
 
 
-def publish_until_eof(slot: LatestFrame, publish, sleep=time.sleep) -> None:
+def publish_until_eof(slot: LatestFrame, publish, sleep=time.sleep, remote_recent=lambda: False) -> None:
     """`publish_loop`, then the rest frames a dead parent can no longer send."""
     publish_loop(slot, publish)
-    rest_on_eof(publish, sleep)
+    rest_on_eof(publish, sleep, remote_recent)
+
+
+def install_signal_policy() -> None:
+    """Ignore SIGINT (final review I1).
+
+    deploy/roverhub-bridge.service stops the bridge with KillSignal=SIGINT and
+    the default KillMode=control-group, so systemd sends SIGINT to every
+    process in the unit -- this child included -- and Ctrl+C in a terminal
+    reaches the whole foreground process group. Python's default SIGINT
+    handler would raise KeyboardInterrupt here and exit before the EOF rest,
+    on exactly the stop the bridge's own shutdown rests through this child.
+    Ignored, the child lives until the dying bridge closes its stdin, and that
+    EOF drives the rest. SIGTERM and SIGKILL are untouched: a terminate()d or
+    killed child still ends at once.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 EMIT_LOCK = threading.Lock()
@@ -165,8 +219,10 @@ def parse_args(argv: "list[str]") -> "tuple[bool, int]":
     return args.probe, args.domain
 
 
-def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic) -> None:
+def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic,
+               seen: "ForeignSeen | None" = None) -> None:
     """Report matched-reader changes and foreign samples until something raises.
+    Every foreign sample is also noted in `seen`, for the EOF rest.
 
     Any exception goes to `fail` and ends the loop: silently losing this thread
     would read as "no other writer", the unsafe direction.
@@ -181,6 +237,8 @@ def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic
                 emit({"readers": n})
             if take():
                 now = clock()
+                if seen is not None:
+                    seen.note(now)
                 if now - last_reported >= FOREIGN_REPORT_S:
                     last_reported = now
                     emit({"foreign": True})
@@ -190,6 +248,10 @@ def watch_loop(take, readers, emit, fail, sleep=time.sleep, clock=time.monotonic
 
 
 def main() -> int:
+    # First, before anything that can take time: a SIGINT for the whole
+    # cgroup or process group must not end this child before its EOF rest.
+    install_signal_policy()
+
     # Imported here, never at module level: the bridge imports this module's
     # helpers and must stay free of cyclonedds.
     from dataclasses import dataclass, field
@@ -262,8 +324,10 @@ def main() -> int:
         print(f"joy watcher failed: {exc!r}", file=sys.stderr, flush=True)
         os._exit(1)
 
+    seen = ForeignSeen()
+
     def watch() -> None:
-        watch_loop(lambda: reader.take(N=16), lambda: matched["n"], _emit, die)
+        watch_loop(lambda: reader.take(N=16), lambda: matched["n"], _emit, die, seen=seen)
 
     # "ready" first: the watcher emits from its own thread as soon as it runs.
     _emit({"ready": True})
@@ -287,7 +351,7 @@ def main() -> int:
     # this thread only ever publishes the newest frame.
     slot = LatestFrame()
     threading.Thread(target=feed_loop, args=(sys.stdin, slot, _emit), daemon=True).start()
-    publish_until_eof(slot, publish)
+    publish_until_eof(slot, publish, remote_recent=lambda: seen.recent(time.monotonic()))
     return 0
 
 
