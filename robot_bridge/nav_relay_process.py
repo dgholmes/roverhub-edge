@@ -342,12 +342,32 @@ def supersede_previous_goal(tracker: GoalTracker, state: dict, lock) -> int:
     handle is cancelled here; a previous goal still in flight stops being
     current, and on_goal_response cancels it the moment Nav2 accepts it.
     """
-    token = tracker.begin()
+    # The token and the handle change together, under the lock claim_accepted_goal
+    # takes: otherwise a goal accepted between the two could store its handle
+    # after the pop -- current in Nav2, untracked here.
     with lock:
+        token = tracker.begin()
         previous, state["handle"] = state["handle"], None
     if previous is not None:
         previous.cancel_goal_async()
     return token
+
+
+def claim_accepted_goal(tracker: GoalTracker, state: dict, lock, token: int, handle) -> bool:
+    """Store an accepted goal's handle if its goal is still the current one.
+
+    Returns True when it was stored. A goal superseded while its request was in
+    flight is cancelled instead: Nav2 accepted a goal nobody wants now. The
+    check and the store share supersede_previous_goal's lock, so a new goal
+    line cannot slip between them.
+    """
+    with lock:
+        current = tracker.is_current(token)
+        if current:
+            state["handle"] = handle
+    if not current:
+        handle.cancel_goal_async()
+    return current
 
 
 EMIT_LOCK = threading.Lock()
@@ -399,9 +419,11 @@ def main() -> int:
     # published one, and until then the TF pose says nothing.
     state = {"pose": None, "handle": None, "cov": None}
     state_lock = threading.Lock()
-    # Subscriptions only (/tf, /tf_static), spun by the executor below.
+    # Subscriptions only (/tf, /tf_static), spun by the executor below. Held by
+    # name for the life of main(): Humble's TransformListener unregisters its
+    # subscriptions in __del__, and a dropped one would stop the TF pose.
     tf_buffer = Buffer()
-    TransformListener(tf_buffer, node)
+    tf_listener = TransformListener(tf_buffer, node)
 
     def on_cmd_vel(msg: "Twist") -> None:
         vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
@@ -492,17 +514,13 @@ def main() -> int:
                 _emit(goal_state_line("rejected", gid))
                 tracker.end(token)
             return
-        if not tracker.is_current(token):
-            # Superseded while in flight: Nav2 accepted a goal nobody wants now.
-            if handle.accepted:
-                handle.cancel_goal_async()
-            return
         if not handle.accepted:
-            _emit(goal_state_line("rejected", gid))
-            tracker.end(token)
+            if tracker.is_current(token):
+                _emit(goal_state_line("rejected", gid))
+                tracker.end(token)
             return
-        with state_lock:
-            state["handle"] = handle
+        if not claim_accepted_goal(tracker, state, state_lock, token, handle):
+            return
         _emit(goal_state_line("accepted", gid))
         if tracker.cancel_requested(token):
             handle.cancel_goal_async()
@@ -580,6 +598,7 @@ def main() -> int:
                 time.sleep(0.02)
         finally:
             executor.shutdown()
+            tf_listener.unregister()
             node.destroy_node()
             if rclpy.ok():
                 rclpy.shutdown()

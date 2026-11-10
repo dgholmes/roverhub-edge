@@ -27,6 +27,7 @@ from nav_relay_process import (
     pose_from_transform,
     pose_report,
     quaternion_to_yaw,
+    claim_accepted_goal,
     supersede_previous_goal,
     tf_pose_report,
     transform_is_fresh,
@@ -377,6 +378,82 @@ def test_a_previous_goal_still_in_flight_is_superseded_too():
     in_flight = tracker.begin()
     supersede_previous_goal(tracker, {"handle": None}, threading.Lock())
     assert not tracker.is_current(in_flight)
+
+
+class _RecordingLock:
+    """A lock that remembers whether it is held, so a test can ask a tracker
+    call whether it ran inside the critical section."""
+
+    def __init__(self):
+        self.held = False
+
+    def __enter__(self):
+        assert not self.held, "not re-entrant"
+        self.held = True
+        return self
+
+    def __exit__(self, *exc):
+        self.held = False
+        return False
+
+
+class _LockCheckingTracker(GoalTracker):
+    def __init__(self, lock):
+        super().__init__()
+        self.lock = lock
+        self.begun_under_lock = None
+        self.checked_under_lock = []
+
+    def begin(self):
+        self.begun_under_lock = self.lock.held
+        return super().begin()
+
+    def is_current(self, token):
+        self.checked_under_lock.append(self.lock.held)
+        return super().is_current(token)
+
+
+def test_supersede_takes_the_token_and_the_handle_in_one_critical_section():
+    """Final review M2 residual: begin() outside the lock let a goal accepted
+    between it and the handle pop store its handle AFTER the pop -- current in
+    Nav2, untracked here, unreachable by NAV_CANCEL or E-Stop's cancel."""
+    lock = _RecordingLock()
+    tracker = _LockCheckingTracker(lock)
+    supersede_previous_goal(tracker, {"handle": None}, lock)
+    assert tracker.begun_under_lock is True
+
+
+def test_an_accepted_current_goal_is_claimed_under_the_lock():
+    lock = _RecordingLock()
+    tracker = _LockCheckingTracker(lock)
+    token = tracker.begin()
+    state = {"handle": None}
+    handle = _FakeHandle()
+    assert claim_accepted_goal(tracker, state, lock, token, handle) is True
+    assert state["handle"] is handle
+    assert tracker.checked_under_lock == [True]
+    assert handle.cancels == 0
+
+
+def test_an_accepted_goal_superseded_in_flight_is_cancelled_not_stored():
+    lock = _RecordingLock()
+    tracker = _LockCheckingTracker(lock)
+    stale = tracker.begin()
+    supersede_previous_goal(tracker, {"handle": None}, lock)
+    state = {"handle": None}
+    handle = _FakeHandle()
+    assert claim_accepted_goal(tracker, state, lock, stale, handle) is False
+    assert state["handle"] is None
+    assert handle.cancels == 1
+
+
+def test_the_transform_listener_is_held_for_the_life_of_main():
+    """Humble's TransformListener unregisters its /tf subscriptions in __del__:
+    an unnamed one stays alive only by the node's reference to its callback,
+    and if that ever went, the TF pose would stop and every robot read lost."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    main_body = source[source.index("def main() -> int:"):]
+    assert "tf_listener = TransformListener(" in main_body
 
 
 def test_send_goal_supersedes_before_it_waits_for_the_server():
