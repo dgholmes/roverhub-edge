@@ -76,8 +76,11 @@ class FakeDrive:
 class FakePosition:
     def __init__(self, quality="localized"):
         self.quality = quality
+        self.fault = None  # an exception to raise instead of answering
 
     def get_position(self):
+        if self.fault is not None:
+            raise self.fault
         return RobotPosition(
             x_m=1.0, y_m=2.0, heading_deg=0.0, provider="slam",
             quality=self.quality, freshness="live", updated_at="2026-11-10T00:00:00+00:00",
@@ -446,6 +449,60 @@ async def test_a_drive_that_raises_is_a_refusal(rig):
     assert len(r.drive.sets) == 1
     assert log == [("set", (0.3, 0.0, 0.1)), ("stop",), ("cancel",)]
     assert r.sup.refusal.startswith("drive_failed: ")
+
+
+async def test_a_position_fault_mid_drive_stops_cancels_and_says_so(rig):
+    # A get_position that raises is a localisation fault: fail closed, never
+    # loop on with the robot holding Nav2's last setpoint.
+    r = rig()
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.fresh()
+    r.sup.arm()
+    async with Running(r.sup):
+        await wait_for(lambda: len(r.drive.sets) >= 2)
+        r.position.fault = RuntimeError("amcl pose unreadable")
+        await wait_for(lambda: reasons)
+        sets_at_fault = len(r.drive.sets)
+        assert r.log[sets_at_fault:] == [("stop",), ("cancel",)]
+        assert reasons == ["supervisor_error: RuntimeError('amcl pose unreadable')"]
+        assert r.sup.refusal == reasons[0] and not r.sup.armed
+
+        # Fault cleared: still nothing until a person sends a new goal.
+        r.position.fault = None
+        for _ in range(20):
+            r.fresh()
+            await asyncio.sleep(PERIOD_S)
+        assert len(r.drive.sets) == sets_at_fault
+        r.sup.arm()
+        await wait_for(lambda: len(r.drive.sets) > sets_at_fault)
+    assert reasons == ["supervisor_error: RuntimeError('amcl pose unreadable')"]
+
+
+async def test_a_stop_that_raises_still_cancels_the_goal_and_says_so(rig):
+    class StopRaisingDrive(FakeDrive):
+        async def stop(self):
+            await super().stop()
+            raise RuntimeError("joy stop failed")
+
+    log: list = []
+    r = rig(drive=StopRaisingDrive(log))
+    r.log = log
+    r.link._log = log
+    reasons = []
+    r.sup.on_refusal = reasons.append
+    r.fresh()
+    r.sup.arm()
+    async with Running(r.sup) as running:
+        await wait_for(lambda: len(r.drive.sets) >= 1)
+        sets_before = len(r.drive.sets)
+        r.safety.trigger_estop()
+        await wait_for(lambda: reasons)
+        await asyncio.sleep(10 * PERIOD_S)
+        assert not running.task.done()  # the loop survived the failed stop
+    assert reasons == ["estop"]
+    assert log[sets_before:] == [("stop",), ("cancel",)]
+    assert len(r.drive.sets) == sets_before
 
 
 async def test_run_stops_a_drive_in_progress_on_exit(rig):

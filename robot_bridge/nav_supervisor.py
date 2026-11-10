@@ -11,7 +11,8 @@ stops, or forwards the latest sample.
   * A refusal -- E-Stop, someone else holding control, a battery under the
     drive floor or unknown, localisation lost, /joy unusable -- stops the
     drive *before anything else is awaited*, so no queued setpoint can follow
-    the stop; then cancels the Nav2 goal; then disarms.
+    the stop; then cancels the Nav2 goal; then disarms. A tick that raises
+    is a refusal too (`supervisor_error: ...`): the gate fails closed.
   * A sample older than `cmd_vel_stale_ms` is a stop, not a hold: the robot
     keeps walking on its last stick (plan Task 1), so Nav2 going quiet must
     not mean "carry on". The goal stands, and a fresh sample drives again.
@@ -152,9 +153,17 @@ class NavSupervisor:
             while not stop_event.is_set():
                 try:
                     await self.tick()
-                except Exception:
-                    # A fault here must not kill the bridge's task group.
+                except Exception as exc:
+                    # Fail closed: a fault in the gate -- get_position, the
+                    # battery, the joy check -- is a refusal, never a pass.
+                    # Looping on would leave the robot on Nav2's last setpoint
+                    # until JoyDriver's watchdog, with the goal still running
+                    # and nobody told. Nor may it kill the bridge's task group.
                     logger.exception("nav supervisor tick failed")
+                    try:
+                        await self._refuse(f"supervisor_error: {exc!r}")
+                    except Exception:
+                        logger.exception("nav supervisor could not refuse after a fault")
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=self._period_s)
                 except asyncio.TimeoutError:
@@ -191,18 +200,25 @@ class NavSupervisor:
             await self._drive.stop()
 
     async def _refuse(self, reason: str) -> None:
+        """Stop, cancel the goal, tell the operator -- each step attempted
+        whatever the one before it did. Never raises an Exception."""
         # Flags first and the stop the first await: nothing may slip in ahead.
         self._armed = False
         self._driving = False
         self.refusal = reason
         try:
             await self._drive.stop()
+        except Exception:
+            logger.exception("nav drive stop failed while refusing (%s)", reason)
         finally:
-            await self._link.cancel_goal()
-        logger.warning("nav stopped: %s", reason)
-        listener = self.on_refusal
-        if listener is not None:
             try:
-                listener(reason)
+                await self._link.cancel_goal()
             except Exception:
-                logger.exception("nav refusal listener failed")
+                logger.exception("nav goal cancel failed while refusing (%s)", reason)
+            logger.warning("nav stopped: %s", reason)
+            listener = self.on_refusal
+            if listener is not None:
+                try:
+                    listener(reason)
+                except Exception:
+                    logger.exception("nav refusal listener failed")
