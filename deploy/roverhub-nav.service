@@ -1,0 +1,55 @@
+[Unit]
+Description=RoverHub nav stack (Mid-360S driver + Nav2 localisation and planning)
+Documentation=https://github.com/dgholmes/roverhub-edge/blob/master/docs/guides/15-nav2-localisation-and-tap-to-walk.md
+# The lidar is on the wired link and the bridge's nav relay finds this stack
+# over DDS, so start once the network is up -- the same ordering as the bridge.
+After=network-online.target
+Wants=network-online.target
+# Never stop retrying (the bridge's rule): a lidar that is unpowered at boot or
+# a crash is transient on an edge device. A config error is not, and exits 78,
+# which RestartPreventExitStatus below keeps from looping.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rover
+Group=rover
+WorkingDirectory=/home/rover
+# Which maps to load: KEY=value lines, example in deploy/nav.env.example.
+# Read by nav_service.sh itself rather than EnvironmentFile=, so that
+# `nav_service.sh --dry-run` by hand reads it the way the service does.
+Environment=NAV_ENV_FILE=/home/rover/.config/roverhub/nav.env
+# One unit, both processes: the driver and `ros2 launch nav_stack`, exactly
+# what scripts/nav_up.sh starts, held in the foreground (nav_up.sh detaches
+# and exits). Run through bash so a lost executable bit cannot stop a boot.
+# Starting it moves nothing: no goal, no pose (nav_service.sh header).
+ExecStart=/bin/bash /home/rover/roverhub/roverhub-edge/scripts/nav_service.sh
+
+Restart=always
+# Ubuntu 22.04's systemd (249) has no RestartSteps/RestartMaxDelaySec, so the
+# backoff is a fixed 10 s: a full Nav2 start costs several seconds of CPU on
+# the Orin Nano, and a crash loop at the default 100 ms would starve the
+# bridge beside it.
+RestartSec=10
+# 78 = EX_CONFIG from nav_service.sh: no env file, a missing map, a bad value,
+# ROS 2 or a workspace not built. Retrying cannot fix those; it logs why and
+# the unit stays failed until `systemctl restart` after the edit.
+RestartPreventExitStatus=78
+
+# Stopping takes EVERY process in the unit's cgroup down -- the driver, the
+# `ros2 run`/`ros2 launch` wrappers, every node, respawned ones included --
+# whatever its name. That is what nav_down.sh's name list could not promise.
+KillMode=control-group
+# SIGINT, not the default SIGTERM: ros2 launch shuts its nodes down in order
+# on SIGINT, and on SIGTERM cancels at once and warns it may orphan them.
+KillSignal=SIGINT
+# launch escalates on its own (SIGTERM after 5 s, SIGKILL after 10); systemd
+# SIGKILLs anything still in the cgroup after this.
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roverhub-nav
+
+[Install]
+WantedBy=multi-user.target

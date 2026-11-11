@@ -317,6 +317,10 @@ Two things that look like failures and aren't:
 Full unit rationale — including why `KillSignal=SIGINT` is load-bearing for
 robot safety — is in guide 06 §9 and `deploy/roverhub-bridge.service` itself.
 
+The bridge is not the only thing that has to survive a reboot on a nav
+device. The lidar driver and Nav2 have their own unit, `roverhub-nav.service`,
+installed with `scripts/install_nav_service.sh`: see guide 15 §4.1.
+
 ### 2.6 Deploy checklist, and the surprises it avoids
 
 Run this whole list every time. Each step exists because skipping it once cost a

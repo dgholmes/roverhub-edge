@@ -15,3 +15,6 @@ scripts/*.py    text eol=lf
 # CycloneDDS reads these; keep them LF for consistency with the generator script.
 *.xml           text eol=lf
 deploy/*.yaml   text eol=lf
+# Copied to the device as ~/.config/roverhub/nav.env (nav_service.sh strips a
+# CR anyway, but the copy should not need it to).
+deploy/*.example text eol=lf

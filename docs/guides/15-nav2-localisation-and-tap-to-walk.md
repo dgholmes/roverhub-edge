@@ -14,7 +14,8 @@ Treat them as the procedure to try, and correct this guide from what happens.
 The same holds for everything added later on 2026-11-11, also from the code
 and not yet run on the device: `scripts/nav_check.sh` and
 `scripts/measure_nav_load.sh` in §7, §7.1 (the obstacle cloud), and the last
-three rows of §8.
+three rows of §8. The same goes for §4.1 (`roverhub-nav.service`) and the
+§8 rows about it.
 
 Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
@@ -174,6 +175,123 @@ Stop it:
 ```bash
 ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_down.sh'
 ```
+
+It exits 1 and names any process that is still alive after it. Once the
+service below is installed and running, it stops nothing and prints the
+`systemctl` commands instead.
+
+### 4.1 Run it as a service, so it comes back after a power loss
+
+*Written 2026-11-11 from the code, at the desk. Not yet installed on the
+device: correct this section from what happens.*
+
+`nav_up.sh` is for bring-up and experiments. Started by hand, the stack stays
+down after every reboot until someone starts it again; on 2026-11-11 the Jetson
+lost power twice and Nav2 stayed down both times. `roverhub-nav.service` runs
+the same two processes — the Mid-360S driver, then `ros2 launch nav_stack` —
+under systemd, as `rover`, after the network is up:
+
+| Choice | Why |
+|---|---|
+| One unit for driver and stack | One name to start, stop and read. The recovery for a dead scan is already "restart the whole stack" (§8), and a driver crash costs only AMCL's pose. |
+| `scripts/nav_service.sh`, not `nav_up.sh` | `nav_up.sh` detaches both processes and exits, so systemd would supervise nothing. The wrapper stays in the foreground and exits when either process dies. |
+| Maps from `~/.config/roverhub/nav.env` | Changing maps is an edit and a restart, not a unit change. The wrapper reads the file itself, so `nav_service.sh --dry-run` by hand shows exactly what the service will start. |
+| `Restart=always`, `RestartSec=10`, no start limit | Comes back from any crash. 10 s, not 100 ms: a crash-looping Nav2 would starve the bridge. Ubuntu 22.04's systemd has no growing backoff. |
+| Exit 78 is not retried | A missing map or a bad `nav.env` value cannot fix itself; the unit stays failed and says why. |
+| `KillMode=control-group`, `KillSignal=SIGINT`, `TimeoutStopSec=20` | Stopping takes every process in the unit down, whatever its name, respawned nodes included. SIGINT because `ros2 launch` shuts its nodes down in order on it, and on SIGTERM cancels and warns it may orphan them. |
+
+**Starting it never moves the robot.** It sends no goal and no pose, and Nav2
+without a goal publishes no velocity. Velocity reaches the robot only through
+the bridge (§5), and only for a goal sent from the console. That holds at boot
+too.
+
+**Install** (from the dev machine; deploy the code first with `update_edge.sh`):
+
+```bash
+roverhub-edge/scripts/install_nav_service.sh
+```
+
+It checks that ROS 2, `livox_ws` and `nav_ws` are built on the device, and
+writes `~/.config/roverhub/nav.env` from `deploy/nav.env.example` if the device
+has none. The example's maps are rover-jetson's office maps (§3); on any
+other device, edit the file. Then it runs `nav_service.sh --dry-run` on the
+device to prove the file is good, and stages the unit in
+`~/roverhub/staging/`, not in `/tmp`. The Jetson's sudo needs a password, so
+it stops there, exits 2, and prints the commands to run on the device:
+
+```bash
+ssh rover@10.0.12.116
+~/roverhub/roverhub-edge/scripts/nav_down.sh      # only if a stack was started by hand
+sudo install -m 644 /home/rover/roverhub/staging/roverhub-nav.service /etc/systemd/system/roverhub-nav.service
+sudo systemctl daemon-reload && sudo systemctl enable --now roverhub-nav.service
+```
+
+**Check it**, about 30 s later:
+
+```bash
+roverhub-edge/scripts/install_nav_service.sh --verify     # from the dev machine, read-only
+```
+
+That reports whether the unit is enabled and active, and counts the
+`Managed nodes are active` lines in `~/nav_logs/nav.log`. With Nav2 there are
+two: localisation and navigation. On the device:
+
+```bash
+systemctl status roverhub-nav.service --no-pager
+journalctl -u roverhub-nav.service -n 40 --no-pager
+journalctl -u roverhub-nav.service -f                    # follow it
+~/roverhub/roverhub-edge/scripts/nav_check.sh            # the full check (§7)
+```
+
+The output goes to the journal and also to `~/nav_logs/driver.log` and
+`~/nav_logs/nav.log`, as with `nav_up.sh`. So `nav_check.sh` and the greps in
+§7 work unchanged. Each start moves the previous log to `.log.1`; older runs
+are only in the journal.
+
+**Change maps:**
+
+```bash
+ssh rover@10.0.12.116
+nano ~/.config/roverhub/nav.env                          # NAV_MAP_YAML, NAV_PLANNING_YAML, ...
+~/roverhub/roverhub-edge/scripts/nav_service.sh --dry-run   # must print "would run"
+sudo systemctl restart roverhub-nav.service
+```
+
+Then set `NAV_MAP_ID` and `NAV_ZONES_FILE` in the bridge for the new map (§5),
+and place the robot again (§6). A key the file does not list is refused, so a
+typo stops the service rather than silently changing what the robot plans on.
+
+**Restart without sudo.** For the §8 workaround, for example. Stopping the
+wrapper by itself makes systemd start it again:
+
+```bash
+ssh rover@10.0.12.116 'kill -INT $(systemctl show -p MainPID --value roverhub-nav.service)'
+```
+
+The wrapper passes the SIGINT to the driver and the stack, waits for both to
+shut down, and exits; `Restart=always` starts it again 10 s later. (Run from
+Command Prompt, not PowerShell, as in §5.)
+
+**Stop it.** Before a FAST-LIO2 survey, for example (guide 12): its driver
+and this one cannot share the lidar.
+
+```bash
+sudo systemctl stop roverhub-nav.service              # until the next boot
+sudo systemctl disable --now roverhub-nav.service     # and keep it off across reboots
+```
+
+Don't use `nav_down.sh` or `pkill` on it: systemd would start it again within
+10 s. `nav_up.sh` refuses while the service runs, because it finds the
+service's driver.
+
+**After a power loss.** The bridge and this unit both start once the network
+is up. The stack is back in roughly 20–30 s: the driver, a 6 s settle, then
+Nav2's lifecycle managers. AMCL has **no pose**: it logs *"Please set the
+initial pose"* and the robot reads `lost` until someone places it (§6).
+**A walk that was in progress is not resumed.** The bridge stops the robot when
+Nav2's `/cmd_vel` goes quiet for 300 ms, and goals are sent only from the
+console. Send it again after placing the robot. The same holds when only the
+stack crashes and systemd restarts it.
 
 ## 5. Turn nav on in the bridge
 
@@ -430,9 +548,14 @@ walking. *That direction is derived from the sign of the measured
 | Symptom | Cause |
 |---|---|
 | Map, scripts or workspace gone after a reboot | They were in `/tmp`, which the Jetson wipes on every boot. Keep maps in `~/maps/` and use `nav_ws` (§2–3). The Jetson has also been rebooting on its own (power, under investigation) — check `uptime -s` before blaming software. |
-| `nav_up: a lidar driver ... is already running` | A driver from an earlier run. `nav_down.sh` stops it. The kernel truncates its name to 15 characters, so `pgrep -x livox_ros_drive` finds it and `pkill -x livox_ros_driver2_node` silently matches nothing. |
+| `nav_up: a lidar driver ... is already running` | A driver from an earlier run, or `roverhub-nav.service` is running (§4.1). For the first, `nav_down.sh` stops it. For the second, use `systemctl`, not `nav_down.sh`. The kernel truncates the driver's name to 15 characters, so `pgrep -x livox_ros_drive` finds it and `pkill -x livox_ros_driver2_node` silently matches nothing. |
+| `nav_down: the nav stack runs as roverhub-nav.service; nothing stopped` (exit 3) | Correct: killing it would only make systemd restart it. Stop it with `sudo systemctl stop roverhub-nav.service` (§4.1). |
+| `nav_down: still alive after SIGKILL` (exit 1) | A process in uninterruptible sleep, usually a driver stuck on the network. It names the pids. Check `cat /proc/<pid>/stack` before rebooting. |
+| Processes left after `nav_down.sh` that had to be killed by pid (before 2026-11-11) | `nav_down.sh` SIGKILLed only names on its list, and nothing else in the process groups `nav_up.sh` recorded. It now kills those groups whole. Under the service, the unit's cgroup does it. A contributing cause is that `nav_up.sh`'s `&` starts its children with SIGINT ignored (bash, job control off), so the `ros2 run` wrapper sits through the first SIGINT. |
+| `roverhub-nav.service` failed, `status=78` | `nav_service.sh` refused the config: no `nav.env`, a missing map, an unknown key, a bad value, or ROS 2 / a workspace not built. `journalctl -u roverhub-nav.service -n 20` names it. Fix it, check with `nav_service.sh --dry-run`, then `sudo systemctl restart roverhub-nav.service`. |
+| `roverhub-nav.service` restarts every 10 s: `a lidar driver or AMCL is already running` | A stack started by hand with `nav_up.sh` while the unit was stopped. Run `nav_down.sh` (it works while the unit is between restarts), and the unit takes over on its next try. |
 | An ssh session dies the moment you run `pkill -f ...` | The pattern is on ssh's own command line, so the kill matches the session. Use `pkill -x <name>`, or a bracketed pattern (`"[l]ivox"`). |
-| ⚠️ **Open issue:** `/scan` stops (AMCL never updates; the robot reads `lost` and nav refuses) | Seen three times on 2026-11-10 -- after two bridge restarts and once after another process subscribed to the lidar -- leaving `cloud_to_scan` alive at ~1% CPU receiving nothing, while the driver kept publishing `/livox/lidar` and a fresh subscriber got it fine. Its subscription is already best-effort, so it is not a wedged reliable reader; the cause is not yet known. **Workaround: restart the stack after the bridge** (`nav_down.sh` then `nav_up.sh`), then set the position again (§6). It fails safe. Recreating the subscription inside the process does not help (31 tries, nothing): the whole participant goes deaf, and only a new process hears the lidar again. So `cloud_to_scan` exits after 3 s of silence (`exiting so the launch file respawns this node` in `~/nav_logs/nav.log`) and `nav.launch.py` respawns it a second later. AMCL keeps its pose across the gap. |
+| ⚠️ **Open issue:** `/scan` stops (AMCL never updates; the robot reads `lost` and nav refuses) | Seen three times on 2026-11-10 -- after two bridge restarts and once after another process subscribed to the lidar -- leaving `cloud_to_scan` alive at ~1% CPU receiving nothing, while the driver kept publishing `/livox/lidar` and a fresh subscriber got it fine. Its subscription is already best-effort, so it is not a wedged reliable reader; the cause is not yet known. **Workaround: restart the stack after the bridge** (`nav_down.sh` then `nav_up.sh`; under the service, the no-sudo restart in §4.1), then set the position again (§6). It fails safe. Recreating the subscription inside the process does not help (31 tries, nothing): the whole participant goes deaf, and only a new process hears the lidar again. So `cloud_to_scan` exits after 3 s of silence (`exiting so the launch file respawns this node` in `~/nav_logs/nav.log`) and `nav.launch.py` respawns it a second later. AMCL keeps its pose across the gap. |
 | AMCL never leaves "set the initial pose" | Nobody placed the robot (§6), or `NAV_MAP_ID` does not match the console map the position was set on — the bridge refuses a pose on a different map. |
 | Robot reads "lost" a few seconds after being placed | Fixed 2026-11-10: AMCL publishes `/amcl_pose` only after the robot moves, so the relay now reports the pose from TF `map → base_link` at 10 Hz. If it recurs, check `/tf` is flowing. |
 | `nav_up: --nav2 needs --planning-map` | No planning grid given, or the path is wrong. Make one (§3.1). The localisation map is never planned on. |
