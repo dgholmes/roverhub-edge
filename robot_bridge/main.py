@@ -562,6 +562,23 @@ def make_robot_link_listener(
     return on_change
 
 
+
+async def retry_until_started(start, what: str, first_delay_s: float = 5.0, max_delay_s: float = 30.0,
+                              sleep=asyncio.sleep) -> None:
+    """Call `start` until it succeeds, 5 s apart doubling to 30 s; returns then.
+    For a start that fails while the robot is off (low-level DDS)."""
+    delay = first_delay_s
+    while True:
+        await sleep(delay)
+        try:
+            await start()
+        except Exception as exc:  # noqa: BLE001 -- logged, and tried again
+            logger.warning("%s still not started (%s); next try in %.0f s", what, exc, min(delay * 2, max_delay_s))
+            delay = min(delay * 2, max_delay_s)
+            continue
+        logger.info("%s started after the robot's link came up", what)
+        return
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     # Before anything is stamped: one attempt to take the backend's time, so a
@@ -724,16 +741,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     elif config.video_source != "dds":
         logger.warning("unknown VIDEO_SOURCE %r -- expected dds or rtsp; video disabled", config.video_source)
 
+    low_level_retry = None
     if config.low_level_enabled:
+        camera_set = config.dds_cameras
         if config.video_source == "dds":
             stream_manager = StreamManager(host=config.video_stream_host, port=config.video_stream_port)
             stream_manager.start()
-            camera_set = config.dds_cameras
             if camera_set not in ("primary", "depth"):
                 logger.warning("unknown DDS_CAMERAS %r -- expected primary or depth; using depth", camera_set)
                 camera_set = "depth"
-            for camera in ("front", "back"):
-                await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera), camera_set)
             # SNAPSHOT reads the same latest-frame buffers the MJPEG relay serves
             # from, so enabling video is all a capture needs -- see snapshots.py.
             snapshot_capturer = make_snapshot_capturer(stream_manager)
@@ -747,12 +763,36 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             if posture_changed or legs_changed:
                 publish_posture_change()
 
-        await adapter.subscribe_lower_state(on_lower_state)
+        subscribed: set = set()
 
-        logger.info(
-            "low-level DDS features started: video source %s on port %s, lower_state telemetry at %sHz",
-            config.video_source, config.video_stream_port, config.lower_state_publish_hz,
-        )
+        async def start_low_level() -> None:
+            """Every DDS subscription not yet made; safe to call again."""
+            if config.video_source == "dds":
+                for camera in ("front", "back"):
+                    if camera not in subscribed:
+                        await adapter.subscribe_rgb_frame(camera, stream_manager.frame_handler(camera), camera_set)
+                        subscribed.add(camera)
+            if "lower_state" not in subscribed:
+                await adapter.subscribe_lower_state(on_lower_state)
+                subscribed.add("lower_state")
+            logger.info(
+                "low-level DDS features started: video source %s on port %s, lower_state telemetry at %sHz",
+                config.video_source, config.video_stream_port, config.lower_state_publish_hz,
+            )
+
+        # Not fatal (2026-11-12). With the robot powered off the wired NIC has
+        # no carrier, CycloneDDS cannot bind the interface its config names, and
+        # PyDDSMiddleware raises "Could not create DomainParticipant". Before
+        # 2-02 the bridge had already exited at the robot connect, so this never
+        # showed; now it starts with the robot link down and must not crash-loop
+        # here instead. Retried in the gather until the robot's link is up.
+        try:
+            await start_low_level()
+        except Exception as exc:  # noqa: BLE001 -- any DDS start failure is the same case
+            logger.error("low-level DDS could not start (%s) -- the robot's wired link is probably down; "
+                         "retrying in the background (no IMU/motor/battery telemetry or DDS video until then)",
+                         exc)
+            low_level_retry = retry_until_started(start_low_level, "low-level DDS")
     else:
         logger.info(
             "low_level_enabled is off -- IMU/motor/BMS telemetry will not be available%s",
@@ -1009,6 +1049,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             cloud_loss.run(drive_stop),
             CLOCK.run(config.cloud_api_url),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
+            # Low-level DDS, if it could not start with the robot's link down.
+            *([low_level_retry] if low_level_retry is not None else []),
             # Nav: the relay child's start (never ahead of the gather -- it can
             # take 15 s), the supervisor forwarding /cmd_vel while a goal is
             # armed, and the controller watching for the remote and a dead child.

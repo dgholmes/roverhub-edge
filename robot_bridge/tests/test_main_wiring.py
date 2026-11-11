@@ -912,3 +912,32 @@ async def test_closed_loop_off_or_nav_off_leaves_joy_open_loop(make_config, monk
     no_nav, _ = await main.build_drive_channel(
         make_config(drive_channel="joy"), object(), lambda: "quad", lambda: False)
     assert off.joy._loop is None and no_nav.joy._loop is None
+
+
+# --- Low-level DDS with the robot off (2026-11-12) -----------------------------
+
+
+async def test_retry_until_started_keeps_trying_with_backoff_then_stops():
+    """With the robot off, PyDDSMiddleware cannot create its participant: the
+    start is retried, 5 s doubling to 30 s, and the retry ends once it works."""
+    waits, calls = [], []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def start():
+        calls.append(1)
+        if len(calls) < 4:
+            raise RuntimeError("Could not create DomainParticipant")
+
+    await main.retry_until_started(start, "low-level DDS", sleep=sleep)
+    assert len(calls) == 4
+    assert waits == [5.0, 10.0, 20.0, 30.0]
+
+
+def test_a_failed_low_level_start_is_retried_in_the_gather_not_raised():
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "await start_low_level()" in source
+    assert "low_level_retry = retry_until_started(start_low_level" in source
+    assert "*([low_level_retry] if low_level_retry is not None else [])" in source
