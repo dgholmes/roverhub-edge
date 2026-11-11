@@ -2,13 +2,22 @@
 
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
-    ros2 launch nav_stack nav.launch.py map:=... planning_map:=... obstacle_cloud:=true
+    ros2 launch nav_stack nav.launch.py map:=... planning_map:=... obstacle_cloud:=false
 
-obstacle_cloud (default false) adds the live low band, 0.05-0.9 m above the
-floor, to the local costmap: cloud_to_scan publishes /obstacle_cloud and a
-VoxelLayer reads it (config/obstacle_cloud.yaml, loaded on top of
-nav2_quad.yaml only when true). Off, nothing changes. See nav_stack/README.md
-"The obstacle cloud" for what it sees, what it cannot, and what to check first.
+obstacle_cloud (default auto = on whenever nav2 is) adds the live low band,
+0.05-0.9 m above the floor, to BOTH costmaps: cloud_to_scan publishes
+/obstacle_cloud, a VoxelLayer in each costmap reads it, and the global costmap
+also takes the robot's two near-field scans -- so the planner routes round
+what it sees live instead of the controller stopping in front of it
+(config/obstacle_cloud.yaml, RENDERED with the heights filled in from
+base_link_height and loaded on top of nav2_quad.yaml). With it on, the
+planning grid is served with every unknown cell turned occupied, because a
+live layer's clearing would otherwise free never-walked space
+(nav_stack/unknown_as_occupied.py). obstacle_cloud:=false is exactly
+nav2_quad.yaml's stack with the grid as it is. Both generated files go to
+~/.cache/roverhub/nav_stack ($ROVERHUB_NAV_CACHE overrides). See
+nav_stack/README.md "The obstacle cloud" for what it sees, what it cannot,
+and what to check on the device.
 
 lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
 relative to base_link. All three are placeholders until measured on the
@@ -38,15 +47,25 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, GroupAction, OpaqueFunction,
+from launch.actions import (DeclareLaunchArgument, GroupAction, LogInfo, OpaqueFunction,
                             SetLaunchConfiguration)
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import (obstacle_cloud_params, planning_map_problem,
-                                     tf2_deadlock_problem)
+from nav_stack.launch_checks import (obstacle_cloud_enabled, planning_map_problem,
+                                     planning_map_to_serve, tf2_deadlock_problem)
+from nav_stack.obstacle_overlay import write_rendered_overlay
+from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
+
+
+def _cache_dir() -> str:
+    """Where the launch writes the files it generates: the rendered obstacle
+    overlay and the planning grid with unknown as occupied. Rewritten on every
+    launch; kept (not a temp dir) so they can be read after the fact."""
+    return os.environ.get("ROVERHUB_NAV_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "roverhub", "nav_stack")
 
 
 def _refuse_deadlocking_tf2(context):
@@ -81,24 +100,64 @@ def _require_planning_map(context):
 
 
 def _obstacle_cloud_params(context, base, overlay):
-    """Resolve obstacle_cloud into the parameter file cloud_to_scan and
-    controller_server load after nav2_quad.yaml: the overlay when true, the
-    base file again when false (same values, so nothing changes). A value
-    that is not true/false refuses the launch before any node starts.
-    Pure logic in launch_checks.obstacle_cloud_params (tests/test_obstacle_cloud.py).
+    """Resolve obstacle_cloud into the parameter file cloud_to_scan,
+    controller_server (local costmap) and planner_server (global costmap) load
+    after nav2_quad.yaml: on, the overlay RENDERED with every height derived
+    from base_link_height and lidar_z (obstacle_overlay.py); off, the base
+    file again (same values, so nothing changes). A value that is not
+    auto/true/false, or a height pair no costmap could use, refuses the launch
+    before any node starts. Pure logic in launch_checks.obstacle_cloud_enabled
+    and obstacle_overlay.render_overlay (tests/test_obstacle_cloud.py).
     """
     try:
-        chosen = obstacle_cloud_params(
-            LaunchConfiguration("obstacle_cloud").perform(context), base, overlay)
-    except ValueError as e:
+        on = obstacle_cloud_enabled(LaunchConfiguration("obstacle_cloud").perform(context),
+                                    LaunchConfiguration("nav2").perform(context))
+        if not on:
+            return [SetLaunchConfiguration("obstacle_cloud_params", base),
+                    LogInfo(msg="nav.launch.py: obstacle cloud OFF -- nav2_quad.yaml alone; "
+                                "the planner sees only the planning grid")]
+        lidar_z = float(LaunchConfiguration("lidar_z").perform(context))
+        chosen = write_rendered_overlay(base, overlay, lidar_z, _cache_dir())
+    except (ValueError, OSError) as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
-    return [SetLaunchConfiguration("obstacle_cloud_params", chosen)]
+    return [SetLaunchConfiguration("obstacle_cloud_params", chosen),
+            LogInfo(msg=f"nav.launch.py: obstacle cloud ON -- {chosen}")]
+
+
+def _serve_planning_map(context):
+    """Set planning_map_served: the planning grid itself, or -- with the
+    obstacle cloud on under Nav2 -- a copy with every unknown cell turned
+    occupied, so the global costmap's live layers can never make never-walked
+    space plannable (unknown_as_occupied.py). A grid that cannot be converted
+    faithfully refuses the launch: serving its unknown cells to a costmap
+    with a clearing layer is exactly the hole this closes. Pure logic in
+    launch_checks.planning_map_to_serve (tests/test_global_live_layer.py).
+    """
+    planning_map = LaunchConfiguration("planning_map").perform(context)
+    log = []
+
+    def convert(path):
+        served = serve_unknown_as_occupied(path, os.path.join(_cache_dir(), "planning_map"))
+        log.append(LogInfo(msg=f"nav.launch.py: planning grid served with unknown as "
+                               f"occupied ({served.converted} of {served.cells} cells): "
+                               f"{served.yaml_path}"))
+        return served.yaml_path
+
+    try:
+        served = planning_map_to_serve(LaunchConfiguration("nav2").perform(context),
+                                       LaunchConfiguration("obstacle_cloud").perform(context),
+                                       planning_map, convert)
+    except (ValueError, OSError) as e:
+        raise RuntimeError(f"nav.launch.py: cannot serve planning_map:={planning_map} with "
+                           f"unknown as occupied: {e}. Fix the grid, or launch with "
+                           "obstacle_cloud:=false (no live layers, grid served as it is)") from None
+    return [SetLaunchConfiguration("planning_map_served", served), *log]
 
 
 def generate_launch_description() -> LaunchDescription:
     share = get_package_share_directory("nav_stack")
     params = os.path.join(share, "config", "nav2_quad.yaml")
-    # Loaded on top of params only with obstacle_cloud:=true (see above).
+    # Rendered and loaded on top of params only with the obstacle cloud on.
     obstacle_overlay = os.path.join(share, "config", "obstacle_cloud.yaml")
     # Nav2's stock trees end their recoveries with BackUp; these are the same
     # trees without it (final review M3 -- reverse is unmeasured and the rear
@@ -106,11 +165,12 @@ def generate_launch_description() -> LaunchDescription:
     bt_to_pose = os.path.join(share, "behavior_trees", "navigate_to_pose_no_backup.xml")
     bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")
-    planning_map_yaml = LaunchConfiguration("planning_map")
     use_nav2 = LaunchConfiguration("nav2")
-    # nav2_quad.yaml again, or config/obstacle_cloud.yaml: set by
-    # _obstacle_cloud_params before any node is created.
+    # nav2_quad.yaml again, or the rendered config/obstacle_cloud.yaml: set
+    # by _obstacle_cloud_params before any node is created.
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
+    # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
+    planning_map_served = LaunchConfiguration("planning_map_served")
 
     return LaunchDescription([
         DeclareLaunchArgument("map", description="Path to the map .yaml from tools/map_prep"),
@@ -123,11 +183,14 @@ def generate_launch_description() -> LaunchDescription:
                               description="Path to the PLANNING GRID .yaml "
                                           "(tools/map_prep/planning_grid.py). Required "
                                           "with nav2:=true; unused with nav2:=false"),
-        DeclareLaunchArgument("obstacle_cloud", default_value="false",
-                              description="true adds the live 0.05-0.9 m obstacle band "
-                                          "to the local costmap (config/obstacle_cloud.yaml). "
-                                          "Off by default: its CPU and clock behaviour on "
-                                          "the device are unmeasured"),
+        DeclareLaunchArgument("obstacle_cloud", default_value="auto",
+                              description="auto (on with nav2) / true / false: the live "
+                                          "0.05-0.9 m obstacle band in both costmaps, plus "
+                                          "the robot's scans in the global one, so the "
+                                          "planner routes round new obstacles "
+                                          "(config/obstacle_cloud.yaml). false = "
+                                          "nav2_quad.yaml alone. Its CPU on the device "
+                                          "is unmeasured"),
         # ⚠️ PLACEHOLDERS, all three: base_link -> livox_level, the lidar's
         # optical centre relative to the body centre. Measure them on the
         # backpack. An error is a constant offset AMCL absorbs into a wrong
@@ -144,13 +207,14 @@ def generate_launch_description() -> LaunchDescription:
         OpaqueFunction(function=_require_planning_map),
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
+        OpaqueFunction(function=_serve_planning_map),
 
         # ---- the scan AMCL localises from -------------------------------
         # Respawned: the node exits when its input goes silent, because on
         # 2026-11-10 its whole DDS participant went deaf and only a new process
         # received the lidar again (cloud_to_scan.py's watchdog).
-        # With obstacle_cloud:=true it also publishes /obstacle_cloud, from the
-        # same levelled points (obstacle_params); lidar_z is the static
+        # With the obstacle cloud on it also publishes /obstacle_cloud, from
+        # the same levelled points (obstacle_params); lidar_z is the static
         # transform's below, so the band and the TF tree agree.
         Node(package="nav_stack", executable="cloud_to_scan", name="cloud_to_scan",
              parameters=[params, obstacle_params,
@@ -230,20 +294,27 @@ def generate_launch_description() -> LaunchDescription:
                 # A second map_server instance: the global costmap's static
                 # layer reads this, AMCL keeps reading /map. Listed before
                 # planner_server in the lifecycle manager so the grid is up
-                # (transient-local) before anything plans.
+                # (transient-local) before anything plans. With the obstacle
+                # cloud on it serves the unknown-as-occupied COPY
+                # (_serve_planning_map); AMCL's map_server never does.
                 Node(package="nav2_map_server", executable="map_server",
                      name="planning_map_server", output="screen",
-                     parameters=[params, {"yaml_filename": planning_map_yaml}]),
+                     parameters=[params, {"yaml_filename": planning_map_served}]),
                 # Hosts the local costmap, so it gets obstacle_params too: with
-                # obstacle_cloud:=true the costmap gains low_obstacle_layer.
+                # the obstacle cloud on the costmap gains low_obstacle_layer.
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen",
                      parameters=[params, obstacle_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 Node(package="nav2_smoother", executable="smoother_server",
                      name="smoother_server", output="screen", parameters=[params]),
+                # Hosts the global costmap, so it gets obstacle_params too:
+                # with the obstacle cloud on the costmap gains
+                # scan_obstacle_layer and low_obstacle_layer, and navfn's 1 Hz
+                # replan routes round what they mark.
                 Node(package="nav2_planner", executable="planner_server",
-                     name="planner_server", output="screen", parameters=[params]),
+                     name="planner_server", output="screen",
+                     parameters=[params, obstacle_params]),
                 Node(package="nav2_behaviors", executable="behavior_server",
                      name="behavior_server", output="screen", parameters=[params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),

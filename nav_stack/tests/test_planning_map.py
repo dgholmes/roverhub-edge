@@ -107,7 +107,14 @@ def test_the_planning_map_server_is_a_map_server_reading_the_planning_map():
     node = _node("planning_map_server")
     assert ast.literal_eval(_kw(node, "package")) == "nav2_map_server"
     assert ast.literal_eval(_kw(node, "executable")) == "map_server"
-    assert _param_overrides(node)["yaml_filename"] == "LaunchConfiguration('planning_map')"
+    # The planning map as served: the grid itself, or with the obstacle cloud
+    # on its unknown-as-occupied copy (tests/test_global_live_layer.py).
+    assert _param_overrides(node)["yaml_filename"] == "LaunchConfiguration('planning_map_served')"
+    (serve,) = [f for f in ast.walk(TREE)
+                if isinstance(f, ast.FunctionDef) and f.name == "_serve_planning_map"]
+    src = ast.unparse(serve)
+    assert "LaunchConfiguration('planning_map').perform(context)" in src
+    assert "SetLaunchConfiguration('planning_map_served'" in src
 
 
 def test_the_planning_map_server_publishes_planning_map(params):

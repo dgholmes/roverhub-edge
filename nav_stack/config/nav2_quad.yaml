@@ -214,6 +214,14 @@ planner_server:
       # only the robot's own cell). That refusal is intended: goals belong on
       # the walked corridor. (The survey map itself is 97.7 % unknown, so this
       # setting on it would plan nothing -- hence the separate grid.)
+      # With the obstacle cloud on (the default under Nav2) the global costmap
+      # also has live layers, whose clearing rays would turn an UNKNOWN cell
+      # free (see global_costmap below) -- so the launch then serves the grid
+      # with every unknown cell turned OCCUPIED, and none is left for this
+      # setting to refuse. It stays false regardless: it is what refuses
+      # unknown with the obstacle cloud off, and a guard if the conversion
+      # were ever skipped. The guard itself still holds, because "never
+      # walked" now reaches the planner as lethal rather than as unknown.
       allow_unknown: false
 
 local_costmap:
@@ -332,24 +340,35 @@ global_costmap:
       footprint: "[[0.325, 0.175], [0.325, -0.175], [-0.325, -0.175], [-0.325, 0.175]]"
       footprint_padding: 0.025
       # Unknown stays unknown, so allow_unknown: false in planner_server can
-      # refuse it. Without this every unknown cell would read as free.
+      # refuse it. Without this every unknown cell would read as free. (With
+      # the obstacle cloud on, the grid arrives with no unknown cells at all;
+      # this then only keeps the live layers' untouched cells out of the
+      # combination.)
       track_unknown_space: true
       # The planning grid, from planning_map_server (nav.launch.py), not /map.
       # Set here AND on static_layer: which of the two a given Humble build's
       # StaticLayer reads is not certain, and both naming /planning_map makes
       # the question moot. AMCL and map_server stay on /map.
       map_topic: /planning_map
-      # ⚠️ NO obstacle_layer here, deliberately (2026-11-11). It did two
-      # things wrong: its clearing rays turned the static map's UNKNOWN cells
-      # free (it merges by maximum, and a raytraced cell is FREE in its own
-      # grid), so a /scan ray passing over a stairwell cleared exactly what
-      # allow_unknown: false exists to refuse; and its only source was /scan,
-      # sliced at torso height, which says nothing about what a dog trips
-      # over. COST, plainly: the planner no longer routes around something
-      # new. The local costmap, RPP's collision check and the collision
-      # monitor still stop for it, and the goal then fails for lack of
-      # progress (progress_checker). A live 3-D obstacle layer returns in the
-      # next work step.
+      # ⚠️ NO live layer in THIS file, deliberately (2026-11-11 morning). The
+      # old obstacle_layer did two things wrong: its clearing rays turned the
+      # static map's UNKNOWN cells free (it merges by maximum, but a master
+      # cell holding NO_INFORMATION is overwritten by the layer's FREE), so a
+      # /scan ray passing over a stairwell cleared exactly what allow_unknown:
+      # false exists to refuse; and its only source was /scan, sliced at
+      # 1.2-2.0 m, which says nothing about what a dog trips over.
+      # The live layers are back (2026-11-11 evening) in
+      # config/obstacle_cloud.yaml, which nav.launch.py loads on top of this
+      # file whenever Nav2 runs (obstacle_cloud defaults to auto): the 3-D low
+      # band (/obstacle_cloud, a VoxelLayer) and the robot's two near-field
+      # scans, between static_layer and inflation_layer, so navfn's 1 Hz
+      # replan routes round a box or a chair the grid does not hold. Both
+      # faults are fixed there: the grid is served with unknown turned
+      # occupied, so the layers can only add cost, and the sources are the
+      # band a dog walks into. This list -- the grid alone -- is what
+      # obstacle_cloud:=false runs; the planner then cannot route round
+      # anything new, and the controller and the collision monitor stop for it
+      # until the goal fails for lack of progress (progress_checker).
       plugins: [static_layer, inflation_layer]
 
       static_layer:

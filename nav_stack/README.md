@@ -93,12 +93,15 @@ ros2 run livox_ros_driver2 livox_ros_driver2_node --ros-args \
 # 2. localisation only — check this before letting anything plan
 ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
 
-# 3. the whole stack -- needs the PLANNING GRID as well
+# 3. the whole stack -- needs the PLANNING GRID as well. The obstacle cloud
+#    (live obstacles in both costmaps) is on by default; obstacle_cloud:=false
+#    runs the planner on the grid alone
 ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
 
 # or both steps through the script, which also starts the driver:
 scripts/nav_up.sh <map.yaml>                                   # localisation only
 scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml>
+scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml> --no-obstacle-cloud
 ```
 
 `nav2:=false` exists because localisation is the part most likely to be wrong,
@@ -186,14 +189,20 @@ driver by hand as in "Running it" above (PointCloud2, `MID360s` config), and
 leave FAST-LIO2 off, since it is the surveying tool (guide 13 is the procedure
 for both). Nothing here starts them for you.
 
-1. `cloud_to_scan` — `/livox/lidar` to `/scan` (and `/obstacle_cloud` with
-   `obstacle_cloud:=true`).
+0. Before any node: the tf2 version check, the planning-map check, and — with
+   the obstacle cloud on — the two generated files in `~/.cache/roverhub/nav_stack`
+   (`$ROVERHUB_NAV_CACHE` overrides): `obstacle_cloud.rendered.yaml` and
+   `planning_map/<name>.unknown-occupied.{yaml,pgm}`. A failure in any of them
+   refuses the launch with nothing started.
+1. `cloud_to_scan` — `/livox/lidar` to `/scan` (and `/obstacle_cloud` with the
+   obstacle cloud on, the default under Nav2).
 2. TF: `base_link→livox_level`, `base_link→base_footprint`, and `odom_tf`
    (`odom→base_link`).
 3. `map_server` (`/map`) and `amcl` under `lifecycle_manager_localization`.
    With `nav2:=false` the launch stops here.
 4. Under `lifecycle_manager_navigation`: `planning_map_server` (`/planning_map`,
-   first, so the grid is up before anything plans), `controller_server`, `smoother_server`,
+   first, so the grid is up before anything plans; with the obstacle cloud on
+   it serves the unknown-as-occupied copy), `controller_server`, `smoother_server`,
    `planner_server`, `behavior_server`, `bt_navigator`, `waypoint_follower`,
    `velocity_smoother`, and **`collision_monitor` last**.
 
@@ -233,26 +242,31 @@ the robot, and because `stop` zeroes rotation too it cannot turn away by
 itself — the operator takes control. The flanks beside the body are outside both
 73.8° scan cones, so the zones are blind there.
 
-- **Footprint.** The local costmap uses the 0.65 × 0.35 m polygon (what RPP and
-  the spin recovery check); the global costmap a 0.37 m circle, the polygon's
-  circumscribed radius, so a planned path always leaves room to turn in place.
+- **Footprint.** Both costmaps use the 0.65 × 0.35 m polygon (what RPP and the
+  spin recovery check); the global one pads it 2.5 cm. Until 2026-11-11 the
+  global costmap used a 0.37 m circle, which left 1.9 m² of the office's
+  135.6 m² plannable; a path no longer promises room to turn on it.
 - **Inflation** 0.8 m, `cost_scaling_factor` 2.5, in both. The graded band runs
   from the inscribed radius to 0.8 m from an obstacle: 0.625 m beyond the
-  flanks and 0.475 m beyond the nose locally, 0.43 m beyond the global circle.
-  (It was 0.20 m before 2026-11-10, while the comment said 0.55.) RPP's
-  `inflation_cost_scaling_factor` must equal the local factor and is pinned.
+  flanks and 0.475 m beyond the nose locally, from 0.20 m (the padded
+  half-width) globally. (It was 0.20 m before 2026-11-10, while the comment
+  said 0.55.) RPP's `inflation_cost_scaling_factor` must equal the local
+  factor and is pinned.
 - **Unknown space is not planned through** (`allow_unknown: false`, with
   `track_unknown_space: true`), and the planner plans on the planning grid, not
   the survey map. Its free cells are only the corridor the robot walked, so
-  unknown means never walked — and the lidar cannot see a drop.
-- ⚠️ **The global costmap has no live obstacle layer** (`static_layer` +
-  `inflation_layer` only). It had two faults: its clearing rays turned the
-  static map's unknown cells free (a `/scan` ray passing over a stairwell
-  cleared it), and its only source was a torso-height scan, which says nothing
-  about what a dog trips over. **Cost:** the planner no longer routes around
-  something new. The local costmap, RPP and the collision monitor still stop
-  for it, and the goal then fails for lack of progress. The obstacle cloud
-  (next section) is local only and does not change this.
+  unknown means never walked — and the lidar cannot see a drop. With the
+  obstacle cloud on (the default under Nav2) the grid reaches the planner with
+  unknown already turned **occupied** (next section), so the refusal now comes
+  from the grid itself; `allow_unknown: false` stays as the guard when the
+  obstacle cloud is off.
+- **The global costmap's live layers** come from `config/obstacle_cloud.yaml`,
+  so they exist only with the obstacle cloud on. `nav2_quad.yaml` alone
+  (`obstacle_cloud:=false`) is `static_layer` + `inflation_layer`: the planner
+  cannot route round anything new, and the local costmap, RPP and the collision
+  monitor stop for it until the goal fails for lack of progress. See the next
+  section for what the live layers are, and why the fault that removed the old
+  one (its clearing turned unknown free) cannot recur.
 
 ⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
 the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
@@ -261,21 +275,89 @@ loaded, `bt_navigator` gets the stock trees minus `BackUp`
 `min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
 `tests/test_behavior_trees.py` pins all four.
 
-## The obstacle cloud (off by default)
+## The obstacle cloud (on by default with Nav2, since 2026-11-11)
 
 ```bash
-ros2 launch nav_stack nav.launch.py map:=<map.yaml> planning_map:=<planning.yaml> obstacle_cloud:=true
+# on: the default whenever Nav2 runs (obstacle_cloud:=auto)
+ros2 launch nav_stack nav.launch.py map:=<map.yaml> planning_map:=<planning.yaml>
+# off: nav2_quad.yaml alone, the planning grid served as it is
+ros2 launch nav_stack nav.launch.py map:=<map.yaml> planning_map:=<planning.yaml> obstacle_cloud:=false
 ```
 
-**What it is.** Today the local costmap marks only from `/scan` (a slice
-1.2–2.0 m above the floor) and the robot's two narrow near-field scans. Nothing
-marks between the floor and 1.2 m elsewhere, so a chair or a box can be
-invisible to the controller. With `obstacle_cloud:=true`, `cloud_to_scan` also
-cuts **0.05–0.9 m above the floor** out of the cloud it has already levelled for
-`/scan`, keeps one point per 5 cm voxel, caps the result at 3000 points, and
-publishes it on `/obstacle_cloud` (frame `livox_level`, stamped on receipt with
-the Jetson's clock, exactly like `/scan`). A separate `VoxelLayer`,
-`low_obstacle_layer`, marks and clears from it in the **local** costmap only.
+**What it is.** Without it the local costmap marks only from `/scan` (a slice
+1.2–2.0 m above the floor) and the robot's two narrow near-field scans, and the
+global costmap marks nothing at all. Nothing marks between the floor and 1.2 m
+elsewhere, so a chair or a box can be invisible to the controller, and the
+planner never routes round anything. With the obstacle cloud on,
+`cloud_to_scan` also cuts **0.05–0.9 m above the floor** out of the cloud it has
+already levelled for `/scan`, keeps one point per 5 cm voxel, caps the result at
+3000 points, and publishes it on `/obstacle_cloud` (frame `livox_level`, stamped
+on receipt with the Jetson's clock, exactly like `/scan`). A separate
+`VoxelLayer`, `low_obstacle_layer`, marks and clears from it in **both**
+costmaps, and the global costmap also takes the robot's two near-field scans
+(`scan_obstacle_layer`).
+
+**The planner now routes round what it sees (2026-11-11).** The global costmap
+is `static_layer` → `scan_obstacle_layer` → `low_obstacle_layer` →
+`inflation_layer`. The tree replans at 1 Hz *while* it follows
+(`PipelineSequence` re-ticks the `RateController`-wrapped `ComputePathToPose`
+while `FollowPath` runs), both share `{path}`, and Humble's `FollowPath` sends
+the controller a new goal whenever `{path}` changes — so a path bent round a new
+box replaces the old one mid-walk. The behaviour tree needed no change for this.
+The global costmap updates at 2 Hz (was 1), so a new obstacle reaches a new
+path within ~1.5 s: it is marked from 3.0 m (front scan) or 1.7 m (cloud), and
+RPP's collision check looks ~0.9 m ahead, which leaves about 4 s at 0.5 m/s for
+what the front scan sees — but only ~1.6 s for a low box that only the cloud
+sees, which is about one replan. Expect some of those to end in a stop and a
+retry rather than a smooth bend.
+If RPP or the collision monitor stops first anyway, `FollowPath` fails, the
+tree clears the local costmap and retries, and the 6-round recovery loop
+follows — not an immediate abort.
+
+- *Why the near-field scans too:* the collision monitor stops on them and RPP's
+  costmap holds them; a planner that cannot see what the controller stops for
+  keeps planning straight through it. They are a 2-D `ObstacleLayer` of their
+  own (planar scans, `z = 0`), separate so that their rays at body-centre height
+  can never clear a low box the cloud is holding, and vice versa.
+- *Why not `/scan`:* 1.2–2.0 m above the floor — people's heads and walls the
+  grid already has. It would add only people, and nothing a dog walks into.
+- *Why a voxel layer globally too:* as locally (below) — a low box seen from
+  afar must stay in the plan as the robot closes in and loses sight of it, or
+  the path would swing back through it every replan.
+
+**Why the unknown-cell fault cannot recur.** The live layer was taken out of
+the global costmap on the morning of 2026-11-11 because layers combine by
+maximum, *except* that a master cell holding `NO_INFORMATION` is overwritten by
+whatever a layer says — `FREE` included — and a clearing ray is `FREE` in its
+layer's grid. On the planning grid, unknown means never walked (maybe a
+stairwell), so a ray passing over it made it plannable and `allow_unknown: false`
+had nothing left to refuse. Now, with the obstacle cloud on, `nav.launch.py`
+writes a copy of the planning grid with every unknown cell turned **occupied**
+(`nav_stack/unknown_as_occupied.py`, following map_server's own pixel rules for
+the yaml's `mode`, `negate` and thresholds; trinary, raw and scale are
+supported, PGM only — anything else refuses the launch) and points
+`planning_map_server` at it. The master grid then has no unknown cell, and
+maximum can only add cost. AMCL's `/map` and the source files are untouched.
+A Humble-native alternative exists — set the costmap's `unknown_cost_value` to
+a value the map never holds, so unknown falls through to `>= lethal` — but it
+rests on an unsigned-char cast and the order of three comparisons inside
+`StaticLayer::interpretValue`, and is invisible in the yaml; the file is
+explicit and testable here.
+
+**What that costs.** Never-walked space is now lethal and inflated like a wall,
+so the robot's centre stays at least 0.20 m (the padded half-width) inside the
+walked corridor — before, its body could overhang unknown space by that much.
+On the office survey-2 grid that is 82.7 → 79.6 m² plannable (largest piece
+79.9 → 78.3 m²). A goal tapped within ~0.2 m of the walked edge now plans to a
+point up to `tolerance` (0.25 m) away, or is refused.
+
+**One number to change.** Every derived height in the costmaps (each cloud
+layer's `origin_z` and `min/max_obstacle_height`, on the layer and on its
+source — twelve numbers across the two costmaps) is **rendered at launch** from
+`base_link_height` (`nav_stack/obstacle_overlay.py`); writing one into
+`config/obstacle_cloud.yaml` refuses the launch. The launch also refuses a
+`base_link_height` / `lidar_z` pair whose voxel column cannot hold both the band
+and the lidar, or a source range short of the farthest published point.
 
 **Why this path, and not Nav2 reading `/livox/lidar` directly.** The direct path
 is all C++, but it needs a `base_link → livox_frame` transform with the pitch,
@@ -299,49 +381,105 @@ every update. And the lidar cannot see a low object once it is close, so a 2-D
 layer would erase a box as the robot approached it (rays to farther points pass
 over it). A voxel is cleared only by a ray that passes *through* it, so
 something seen from afar stays marked as the robot closes in. The cost: an
-object removed while out of view stays marked until it leaves the 6 m window.
-That fails towards stopping.
+object removed while out of view stays marked — locally until it leaves the
+6 m window, and **globally until a ray passes through it or the costmap is
+cleared**, because the global costmap does not roll. That fails towards
+stopping locally and towards a detour globally; when a stale mark blocks the
+only way through, planning fails and the tree's recovery clears the global
+costmap (`ClearEntireCostmap`), which drops every live mark and re-applies the
+grid.
 
-**The height arithmetic** (`config/obstacle_cloud.yaml` spells it out, and
-`tests/test_obstacle_cloud.py` recomputes it). `odom_tf` publishes `odom →
-base_link` with z = 0, so in `odom` — where the costmap compares heights — the
-floor is at `−base_link_height`. `base_link` is the **body centre**, at a height
-nobody has measured: `base_link_height: 0.50` is a ⚠️ **PLACEHOLDER**, chosen so
-that it plus `lidar_z` (0.25) gives the one measured number, the lidar ~0.75 m
-up when standing. The band is therefore −0.45…0.40 m in `odom` and −0.70…0.15 m
-in `livox_level`. If `base_link_height` is wrong by d the whole band slides by
-d: 5 cm too low and floor returns become obstacles.
+**⚠️ The lidar is lower than first assumed, so the band is cut against a floor
+fitted in every cloud (2026-11-11).** The office survey's FAST-LIO2 track,
+against the fitted floor plane, put the lidar **0.445 m** above the floor on
+average over 134 m of walking, and 0.59 m at the start — not the 0.75 m these
+files assumed. At 0.45 m the old band (−0.70…0.15 in `livox_level`) held the
+floor itself, and the lowest beam (7° plus the ~5° nose-down mount) reaches the
+floor from ~2.0 m, inside the old 2.5 m range: the old configuration marks 116
+floor points per cloud on a synthetic flat floor at that height
+(`tests/test_floor_estimate.py`'s scene), in both costmaps. Three changes:
+
+- **The floor is fitted per cloud** (`cloud_to_scan.estimate_floor`). Each
+  0.5 m column 1–8 m out contributes its lowest *patch* — its points within
+  4 cm of its lowest, which must be flat in two directions; a wall's lowest
+  returns form a line and are refused, which is how a walls-only room once
+  fitted a "floor" 0.27 m below the lidar. A plane is found among the patches by
+  seeded RANSAC and refitted. It is refused when fewer than half the patches
+  agree, when more than a fifth lie below it (the floor is the lowest surface),
+  when its residual slope exceeds 0.2 (11° of pitch or roll beyond the
+  levelling), or when it is more than 0.25 m from the configured floor. The band
+  is cut against it, and the published z is re-expressed as if that floor were
+  at the configured height — so the costmaps' windows, rendered from the
+  configuration, agree with the cloud whatever the lidar's height or the body's
+  pitch was in that cloud.
+- **A cloud with no fittable floor** reuses the last floor fitted within
+  `floor_hold_s` (0.5 s), and only then falls back to the configured height.
+- **The configured height is the survey's**: `base_link_height: 0.20` =
+  0.45 (⚠️ *from survey track, 2026-11-11, to be tape-measured*) − `lidar_z`
+  0.25. **`obstacle_range_max` is 1.7 m**: the floor appears at 1.96 m for that
+  height and the walking tilt, so the fallback cannot see floor either unless
+  the body pitches ~1.5° beyond the mount's tilt.
+
+On synthetic Mid-360 clouds (20,000 rays, 2 cm range noise, rooms from
+4 × 1.6 m to 20 × 16 m, lidar 0.40–0.65 m up, total nose-down tilt 3–14°,
+750 scenes): every fitted floor's height was within 0.057 m (p95 0.017 m), no
+walls-only cloud produced a floor, and a 0.3 m box at 1.5 m was always marked
+when the lidar could see it at all. The fallback still marked floor in the
+smallest rooms (4 × 1.6 and 6 × 2.4 m), where too little floor is in view to
+fit, with the body pitched ≥ 4° beyond the mount (or the lidar 4.5 cm below
+the configured height). Cost: +1.1 ms per 20k-point cloud on the dev machine
+(level + scan + obstacles 1.2 → 2.3 ms median; the scan alone 0.75 ms). The
+Jetson will be several times slower.
+
+**The height arithmetic** (`config/obstacle_cloud.yaml` spells it out,
+`nav_stack/obstacle_overlay.py` renders it, and `tests/test_obstacle_cloud.py`
+recomputes it). `odom_tf` publishes `odom → base_link` with z = 0, and AMCL's
+`map → odom` is planar too, so in both costmaps' frames the floor is at
+`−base_link_height`. `base_link` is the **body centre**; its height and
+`lidar_z` are both unmeasured, but only their sum, the lidar height, matters
+here. The band is −0.15…0.70 m in `odom`/`map` and −0.40…0.45 m in
+`livox_level`. With the floor fitted, a wrong configured height costs little:
+it decides the fallback, where the floor search looks, and the range limit.
+If it is too HIGH, a fallback cloud can mark floor once the floor is in range —
+**in the global costmap too**, where a phantom bends or refuses every plan near
+it until the tree clears the costmap.
 
 **What it sees.** The lidar's lowest beam is 7° below its own horizon, and the
 mount is tilted nose-down (≈5.3° standing, 5.9° walking — that is what a
 positive `floor_slope_x` means), so the view depends on direction. With the
-lidar 0.75 m up:
+lidar 0.45 m up:
 
-| direction | lowest beam | lowest thing seen at 1 / 2 / 2.5 m | floor first seen |
+| direction | lowest beam | lowest thing seen at 1 / 1.5 / 1.7 m | floor first seen |
 |---|---|---|---|
-| ahead | ~12.3° down | 0.53 / 0.31 / 0.20 m | ~3.4 m |
-| sideways | ~7° down | 0.63 / 0.50 / 0.44 m | ~6 m |
-| behind | ~1.7° down | 0.72 / 0.69 / 0.68 m | ~25 m |
+| ahead | ~12.3° down | 0.23 / 0.12 / 0.08 m | ~2.1 m |
+| sideways | ~7° down | 0.33 / 0.27 / 0.24 m | ~3.7 m |
+| behind | ~1.7° down | 0.42 / 0.41 / 0.40 m | ~15 m |
 
-So: a box 0.3 m tall is seen from ~2 m ahead and then held; a chair seat from
-~1.4 m ahead; tables and desks at any distance. **It never sees** anything lower
-than ~0.2 m within its 2.5 m range, anything low beside or behind the robot,
-or a drop of any kind — stairwells and edges still need keepout zones. It is
-not "the robot sees obstacles now". The range stops at 2.5 m because the floor
-ahead comes into view at ~3.4 m, and a floor return in the band would be held
-as a phantom obstacle; the node logs where the floor becomes visible at start
-and warns if the range reaches it. A steeper final mount brings the floor
-closer: re-measure `floor_slope_x` and re-check this before using it there.
+So: a box 0.3 m tall is seen from 1.7 m ahead (the range limit) and then held; a
+chair seat from about 1 m; tables and desks at any distance. **It never sees**
+anything beyond 1.7 m, anything lower than ~0.1 m within that range, anything
+low beside or behind the robot, or a drop of any kind — stairwells and edges
+still need keepout zones. It is not "the robot sees obstacles now". The node
+logs at start where the floor becomes visible at the configured height and warns
+if the range reaches it, and every 30 s how many clouds found a floor and where.
+A steeper final mount brings the floor closer: re-measure `floor_slope_x` and
+re-check this before using it there.
 
-**Why it is off by default.** Its CPU cost on the Jetson and its effect on
-`/scan` (already 5.7 Hz with perception running) are unmeasured, the placeholder
-heights are unmeasured, and tomorrow's first walk tests one change at a time.
-Off, nothing changes: `nav.launch.py` loads `nav2_quad.yaml` a second time in
-place of the overlay, so every parameter is today's (pinned by the tests). Only
-`cloud_to_scan` and `controller_server` ever load the overlay; the global
-costmap still has no live obstacle layer. A configuration the node cannot use
+**Why it is on by default, and what that leaves unmeasured.** The planner's
+only way round something new is the global costmap's live layers, and they
+read `/obstacle_cloud`; off, a box in an aisle ends the goal. But its CPU cost
+on the Jetson (now two voxel layers, a 2 Hz global update, and the slicing in
+`cloud_to_scan`), its effect on `/scan` (already 5.7 Hz with perception
+running) and the placeholder heights are all **still unmeasured** — the list
+below is what to run before trusting it. `obstacle_cloud:=false`
+(`nav_up.sh --no-obstacle-cloud`) is the fallback: `nav.launch.py` then loads
+`nav2_quad.yaml` a second time in place of the overlay and serves the planning
+grid as it is, so every parameter is `nav2_quad.yaml`'s (pinned by the tests).
+Only `cloud_to_scan`, `controller_server` (local costmap) and `planner_server`
+(global costmap) ever load the overlay. A configuration the node cannot use
 (heights unset, no level frame) logs `obstacle cloud NOT published` and leaves
-`/scan` running as before.
+`/scan` running as before — the costmaps then simply receive nothing on
+`/obstacle_cloud`, and the global costmap still has the near-field scans.
 
 ⚠️ **Fixed 2026-11-11, found by reading, not yet confirmed on the device:**
 In Nav2 Humble a source's `min_obstacle_height` and `max_obstacle_height` both
@@ -353,44 +491,86 @@ and `lidar` and on `obstacle_layer` itself, pinned by
 nothing; it only has to contain each frame's height. `scripts/nav_check.sh`
 reads the value the running costmap uses.
 
-### Before turning it on, on the device
+### Before trusting it, on the device
 
-1. Measure, robot standing: floor to the body centre (`base_link_height`) and
-   floor to the lidar's optical centre. Set `base_link_height` and
-   `origin_z: −base_link_height` in `config/obstacle_cloud.yaml`, pass
-   `lidar_z:=<lidar − base_link_height>` to the launch, and keep
-   `tests/test_obstacle_cloud.py` green.
-2. Rebuild once — `setup.py` installs a new file: `colcon build
+1. Tape-measure, robot standing: floor to the lidar's optical centre (L; the
+   survey track says ~0.445 m walking, 0.59 m at rest — which posture is which
+   is itself worth knowing) and, if you can, floor to the body centre. Set
+   `base_link_height` = body-centre height (or L − 0.25 if unmeasured) in
+   `config/obstacle_cloud.yaml` — **only that**; every costmap height is
+   rendered from it — pass `lidar_z:=<L − base_link_height>` to the launch
+   (`nav_up.sh --lidar-z`), and update `LIDAR_HEIGHT_STANDING` in
+   `tests/test_obstacle_cloud.py`. If L comes out below 0.445, lower
+   `obstacle_range_max` too: the test that keeps it 0.25 m inside where the
+   floor appears will say by how much.
+2. Rebuild once — `setup.py`'s package now has two new modules
+   (`obstacle_overlay.py`, `unknown_as_occupied.py`): `colcon build
    --symlink-install --packages-select nav_stack` in `~/roverhub/nav_ws`.
 3. Baseline, obstacle cloud off, perception running as it will in use:
-   `scripts/nav_check.sh`, then `scripts/measure_nav_load.sh 60`. Note `/scan`
-   Hz and the CPU of `cloud_to_scan` and `controller_serv`.
-4. Restart the stack with `scripts/nav_up.sh --nav2 ... --obstacle-cloud
-   --lidar-z <m>` (`--dry-run` prints the launch line first). In
-   `~/nav_logs/nav.log`, find `obstacle cloud ON`: the band should read
-   0.05–0.9 m, and "floor visible from" should be at least 0.5 m beyond 2.5 m.
-   There must be no `NOT published` error and no "reaches the floor" warning.
+   `scripts/nav_up.sh --nav2 ... --no-obstacle-cloud`, then
+   `scripts/nav_check.sh` and `scripts/measure_nav_load.sh 60`. Note `/scan`
+   Hz and the CPU of `cloud_to_scan`, `controller_serv` and `planner_server`.
+4. Restart the stack without the flag (`--dry-run` prints the launch line
+   first). In `~/nav_logs/nav.log`, find `obstacle cloud ON` twice — the
+   launch's (the rendered file's path) and the node's: the band should read
+   0.05–0.9 m, "floor visible from" should be at least 0.25 m beyond 1.7 m,
+   and "floor fitted per cloud: ON".
+   Find `planning grid served with unknown as occupied (N of M cells)`: N is
+   the grid's unknown count. There must be no `NOT published` error, no
+   "reaches the floor" warning, and no plugin or parameter error from
+   `global_costmap`.
 5. `scripts/nav_check.sh`: `/obstacle_cloud` ≥ 5 Hz with a stamp age under
-   0.2 s, `low_obstacle_layer` loaded, no plugin or parameter error in the log,
-   and `/scan` still ≥ 5 Hz.
+   0.2 s and `/scan` still ≥ 5 Hz. ⚠️ `nav_check.sh` predates the global
+   layers: it calls the obstacle cloud "off (the default)" when off, and checks
+   only that `local_costmap` subscribes to `/obstacle_cloud`. Check the global
+   one by hand: `ros2 topic info -v /obstacle_cloud` must list `global_costmap`
+   too, `ros2 topic info -v /front_scan_now` likewise, and
+   `ros2 param get /global_costmap/global_costmap plugins` must list
+   `scan_obstacle_layer` and `low_obstacle_layer`;
+   `ros2 param get /global_costmap/global_costmap low_obstacle_layer.origin_z`
+   must read `−base_link_height`.
 6. `scripts/measure_nav_load.sh 60` again and compare with step 3: the extra CPU
-   of `cloud_to_scan` and `controller_serv`, and the `/scan` rate. Do not go on
-   if `/scan` falls below 5 Hz or a core is saturated. Grep the log for
-   `point cap`: frequent hits mean the cap thins the cloud.
+   of `cloud_to_scan`, `controller_serv` and `planner_server` (the global
+   costmap now updates at 2 Hz with two live layers), and the `/scan` rate.
+   `ros2 topic hz /global_costmap/costmap_updates` should be close to 2 Hz. Do
+   not go on if `/scan` falls below 5 Hz or a core is saturated. Grep the log
+   for `point cap`: frequent hits mean the cap thins the cloud.
 7. Stamp age of the driver's cloud (`nav_check.sh`, "/livox/lidar stamp age"):
    record it. It does not affect this design. It decides whether anything
    could ever read `/livox/lidar` directly.
 8. Robot standing still in an open corridor: the local costmap (RViz,
-   `/local_costmap/costmap`) must show nothing new around the robot or ahead
-   on open floor. Marks there are floor or body returns: recheck step 1 and
-   the tilt, and check the 0.48 m sliver at 82–83° seen on 2026-11-09.
-9. Robot still: put a ~0.3 m box 2 m ahead and a chair 1.5 m ahead. Both must
-   be marked. Remove the box: it stays marked (expected, see above).
+   `/local_costmap/costmap`) **and the global one** (`/global_costmap/costmap`)
+   must show nothing new around the robot or ahead on open floor. Marks there
+   are floor or body returns: recheck step 1 and the tilt, and check the 0.48 m
+   sliver at 82–83° seen on 2026-11-09. In the global costmap, also check the
+   walked corridor's edges: they should now be inflated like walls.
+   **Then walk it by hand** (remote, Nav2 not driving) for a minute through an
+   open area and down an aisle, and read the node's 30 s line, `floor fitted in
+   N of M clouds, the last one held in K, …`: N/M should be close to 1 in open
+   space (each fallback cloud is one that can mark floor once the body pitches),
+   the fitted height should match step 1's tape within ~2 cm, and the slope it
+   prints is the body's pitch beyond the mount — the number nobody has measured.
+   If it approaches 0.2 the fit is refused; if fallbacks are common in the
+   aisles, watch the costmaps there for floor marks. Repeat while lying and
+   standing: 0.445 vs 0.59 m suggests the posture moves the lidar ~15 cm.
+9. Robot still: put a ~0.3 m box 1.5 m ahead and a chair 1.2 m ahead. Both must
+   be marked in both costmaps. Remove the box: it stays marked (expected, see
+   above); `ros2 service call /global_costmap/clear_entirely_global_costmap
+   nav2_msgs/srv/ClearEntireCostmap` must drop it from the global one.
 10. Turn in place by hand near the box and watch for a smeared trail of marks.
    Stamping on receipt smears a turning cloud (audit 2026-11-10, defect 8), and
-   the voxel layer keeps the smear.
+   the voxel layers keep the smear — the global one until it is cleared.
 11. `nav_check.sh`'s "/scan height limit" line must read PASS (the fix above).
-12. Only then walk with it on, as a change of its own.
+12. The planner: with the box in an aisle that has room beside it, send a goal
+   past it and watch `/plan` (RViz): the path must bend round the box within
+   ~2 s of the box being marked, and the robot must follow the new path
+   without stopping. A goal whose only way is through the box must fail to
+   plan, clear the global costmap, and retry. ⚠️ After that clear the planner
+   may route through the box again until it is re-marked — the cloud cannot
+   see a low box once the robot is close — and then only the front scan, RPP
+   and the collision monitor stand between the robot and the box. Watch for
+   exactly that, standing by to take control.
+13. Only then walk with it on, as a change of its own.
 
 ## Velocity floors
 
@@ -408,12 +588,26 @@ re-measuring them (Task 3) fails the test if a limit now sits below a floor.
 ## Tests
 
 ```bash
-python -m pytest tests/ -q      # 244 tests, no ROS 2 required; needs PyYAML
+python -m pytest tests/ -q      # 387 tests, no ROS 2 required; needs PyYAML and numpy
 ```
 
-`tests/test_obstacle_cloud.py` pins the obstacle cloud: off is today's stack,
-on adds one local voxel layer, and the band is 0.05–0.9 m above the floor after
-the frame arithmetic. `tests/test_device_scripts.py` checks
+`tests/test_obstacle_cloud.py` pins the obstacle cloud: `auto` is on with Nav2
+and off without, off is `nav2_quad.yaml`'s stack, on adds one local voxel
+layer, the band is 0.05–0.9 m above the floor after the frame arithmetic, and
+`base_link_height` is the only height written by hand.
+`tests/test_global_live_layer.py` pins the global costmap's live layers (order,
+sources, heights and ranges against the floor-visibility limit, maximum
+combination), that the planning grid is served unknown-as-occupied exactly
+when they exist, and that the tree replans while it follows.
+`tests/test_floor_estimate.py` runs the node's obstacle step on synthetic
+Mid-360 clouds (a raycast room, 2 cm range noise): a flat floor at 0.45 and
+0.60 m with the 5° tilt gives no points, a 0.3 m box at 1.5 m does, a body
+pitched 5° more is handled by the fit and not by the configured height, and a
+wall's lowest returns are never taken for floor.
+`tests/test_unknown_as_occupied.py` checks the grid conversion against
+map_server's pixel rules in trinary (both `negate`), raw and scale modes, and
+shows the unknown-cell hole closing on a copy of `updateWithMax`.
+`tests/test_device_scripts.py` checks
 `scripts/nav_check.sh` and `scripts/measure_nav_load.sh` with `bash` (skipped
 without one): syntax, LF, read-only by construction, argument handling, and
 every parser against canned `ros2` and `/proc` output. Neither proves the

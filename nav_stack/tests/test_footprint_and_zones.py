@@ -103,8 +103,11 @@ def test_the_global_costmap_keeps_unknown_as_unknown(params):
 
 
 def test_the_global_costmap_has_no_live_obstacle_layer(params):
-    # Its clearing rays turned the static map's unknown cells free, and its
-    # only source was a torso-height scan. The planning grid alone decides.
+    # In nav2_quad.yaml ALONE (obstacle_cloud:=false). The old layer's clearing
+    # rays turned the static map's unknown cells free, and its only source was
+    # a torso-height scan. The live layers that came back live in
+    # config/obstacle_cloud.yaml, with the grid served unknown-as-occupied:
+    # tests/test_global_live_layer.py.
     gc = costmap(params, "global_costmap")
     assert gc["plugins"] == ["static_layer", "inflation_layer"]
     assert "obstacle_layer" not in gc

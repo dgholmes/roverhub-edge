@@ -222,8 +222,9 @@ def level_points(points: Sequence[Sequence[float]] | np.ndarray,
 
 
 # ---------------------------------------------------------------------------
-# The obstacle cloud: a thinned, host-stamped low band for the local costmap.
-# OFF by default (parameter `obstacle_cloud`, launch argument of the same name);
+# The obstacle cloud: a thinned, host-stamped low band for both costmaps.
+# OFF in the node by default (parameter `obstacle_cloud`); nav.launch.py turns
+# it on whenever Nav2 runs (launch argument obstacle_cloud, default auto).
 # nav_stack/README.md "The obstacle cloud" has the what, the why and the checks.
 # ---------------------------------------------------------------------------
 
@@ -322,6 +323,245 @@ def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
     return np.ascontiguousarray(pts, dtype=np.float32).reshape(-1, 3)
 
 
+# ---------------------------------------------------------------------------
+# The floor, found in each cloud.
+#
+# ⚠️ WHY: the band is "0.05-0.9 m above the FLOOR", and the floor's height
+# below the lidar is not a constant. The survey of 2026-11-11 put the lidar
+# 0.445 m above the floor on average over 134 m of walking, and 0.59 m at the
+# start -- not the 0.75 m these files first assumed -- and the body pitches
+# with every step. Cut at a fixed height, a lidar 0.15 m lower than configured
+# puts the floor itself inside the band; with the mount's ~5 deg nose-down
+# tilt the lowest beam (7 deg) reaches it from ~2 m, and every floor return
+# becomes an obstacle in BOTH costmaps. So each cloud's floor is fitted as a
+# plane from the lowest returns in a ring around the robot, and the band is
+# cut relative to it. Only when no floor can be fitted does the configured
+# height stand in (and obstacle_range_max is held inside where the floor
+# appears for that configured height, so the fallback cannot see floor
+# either).
+#
+# The published points are then re-expressed as if the floor were exactly
+# where the configuration puts it (z = -lidar height in livox_level): x and
+# y are as measured, z is height above the fitted floor minus the configured
+# lidar height. The costmaps' height windows and voxel columns are rendered
+# from the configured heights (obstacle_overlay.py), so they then agree with
+# the cloud whatever the lidar's true height or pitch was in that cloud.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FloorPlane:
+    """z = a*x + b*y + c in the level frame (livox_level, origin at the lidar)."""
+
+    a: float
+    b: float
+    c: float
+    inliers: int
+
+    def z_at(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return self.a * x + self.b * y + self.c
+
+    @property
+    def slope(self) -> float:
+        return math.hypot(self.a, self.b)
+
+
+def _fit_shape(xy: np.ndarray, min_spread_m: float) -> np.ndarray | None:
+    """How much tilt these horizontal positions can fix. Returns the
+    directions the slope may be fitted along: both axes (a full plane), the
+    one axis they spread along (a corridor seen ahead: slope along it, none
+    across), or None (too bunched: a level plane). Decided on the column
+    PATCHES, one vote per column, never on raw points, whose density is
+    dominated by the floor just ahead (found by the sweep: a dense strip at
+    1.2-1.9 m out-voted the side floor and erased a 6 deg pitch)."""
+    if len(xy) < 3:
+        return None
+    evals, evecs = np.linalg.eigh(np.cov(xy.T))
+    if float(evals[0]) >= min_spread_m ** 2:
+        return np.eye(2)
+    if float(evals[1]) >= min_spread_m ** 2:
+        return evecs[:, 1:2]
+    return None
+
+
+def _fit_plane(pts: np.ndarray, shape: np.ndarray | None) -> tuple[float, float, float]:
+    """Least-squares z = a x + b y + c, with the slope only along `shape`'s
+    directions (see _fit_shape)."""
+    if shape is None:
+        return 0.0, 0.0, float(pts[:, 2].mean())
+    u = pts[:, :2] @ shape
+    A = np.column_stack([u, np.ones(len(pts))])
+    sol, *_ = np.linalg.lstsq(A, pts[:, 2], rcond=None)
+    a, b = shape @ sol[:-1]
+    return float(a), float(b), float(sol[-1])
+
+
+def _column_patches(cand: np.ndarray, cell: float, inlier: float,
+                    min_patch: float) -> np.ndarray:
+    """(M, 3) one row per `cell`-sized column whose lowest patch is flat in two
+    directions: the centroid of the column's points within `inlier` of its
+    lowest point."""
+    ij = np.floor(cand[:, :2] / cell).astype(np.int64) + (1 << 20)
+    key = (ij[:, 0] << 21) | ij[:, 1]
+    order = np.lexsort((cand[:, 2], key))        # by column, lowest first
+    k, pts = key[order], cand[order]
+    start = np.empty(len(k), dtype=bool)
+    start[0] = True
+    np.not_equal(k[1:], k[:-1], out=start[1:])
+    col = np.cumsum(start) - 1
+    zmin = pts[start, 2]
+    near = pts[:, 2] - zmin[col] <= inlier
+    c, q = col[near], pts[near]
+    ncol = len(zmin)
+    n = np.bincount(c, minlength=ncol).astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mx = np.bincount(c, q[:, 0], ncol) / n
+        my = np.bincount(c, q[:, 1], ncol) / n
+        mz = np.bincount(c, q[:, 2], ncol) / n
+        vxx = np.bincount(c, q[:, 0] ** 2, ncol) / n - mx ** 2
+        vyy = np.bincount(c, q[:, 1] ** 2, ncol) / n - my ** 2
+        vxy = np.bincount(c, q[:, 0] * q[:, 1], ncol) / n - mx * my
+        thin = (vxx + vyy) / 2 - np.sqrt(((vxx - vyy) / 2) ** 2 + vxy ** 2)
+    # ⚠️ A column counts only if that patch is FLAT IN TWO DIRECTIONS. Where
+    # no floor is in view, a column's lowest returns are where the lowest
+    # beam meets a wall -- a horizontal LINE along the wall, at a height set
+    # by the beam, not the floor -- and those lines around a room can fit a
+    # plausible "floor" (found by tests/test_floor_estimate.py: a walls-only
+    # cloud gave a floor 0.27 m below the lidar). Floor returns cover the
+    # column's area instead.
+    flat = (n >= 4) & (thin >= min_patch ** 2)
+    return np.column_stack([mx[flat], my[flat], mz[flat]])
+
+
+def estimate_floor(levelled: np.ndarray, floor_z: float, window: float = 0.25,
+                   ring_min: float = 1.0, ring_max: float = 8.0, cell: float = 0.5,
+                   inlier: float = 0.04, min_cells: int = 8, max_slope: float = 0.2,
+                   tries: int = 60, min_spread: float = 0.15,
+                   min_patch: float = 0.05, min_agree: float = 0.5,
+                   max_below: float = 0.2) -> FloorPlane | None:
+    """The floor in this cloud, or None when it cannot be told apart.
+
+    `floor_z` is where the configuration puts the floor in the level frame
+    (-lidar height). Candidates: points `ring_min`..`ring_max` m out
+    horizontally, within `window` of floor_z (a lidar 0.45-0.6 m up, a table
+    top or a seat never qualifies). Each `cell`-sized column contributes its
+    lowest PATCH -- its points within `inlier` of its lowest, averaged -- and
+    only if that patch is flat in two directions (the smaller horizontal
+    standard deviation >= `min_patch`), which tells floor from the line where
+    the lowest beam meets a wall. A plane is found among the patches by RANSAC
+    (deterministic: seeded), keeping the one with the most patches within
+    `inlier` m (ties: the lower), then refitted to every candidate point
+    within `inlier` of it.
+
+    Refused (None) -- and the configured floor stands in -- when:
+      * fewer than `min_cells` patches, or fewer than `min_agree` of them,
+        agree with the plane: a plane through a strip of a pitched floor, or
+        through box tops, agrees with a minority;
+      * more than `max_below` of the patches lie below it: the floor is the
+        lowest surface, so a plane with floor beneath it is not the floor (a
+        stairwell going down is refused the same way);
+      * its slope exceeds `max_slope` (the levelling removed the mount's tilt;
+        what is left is the body's pitch and roll -- 0.2 is 11 deg of it), or
+        its height is outside `window`.
+    """
+    pts = np.asarray(levelled, dtype=float).reshape(-1, 3)
+    if len(pts) == 0:
+        return None
+    r = np.hypot(pts[:, 0], pts[:, 1])
+    cand = pts[(r >= ring_min) & (r <= ring_max) & (np.abs(pts[:, 2] - floor_z) <= window)]
+    if len(cand) < min_cells:
+        return None
+    lows = _column_patches(cand, cell, inlier, min_patch)
+    if len(lows) < min_cells:
+        return None
+
+    A = np.column_stack([lows[:, 0], lows[:, 1], np.ones(len(lows))])
+    z = lows[:, 2]
+    rng = np.random.default_rng(0)
+    # All triples at once (a Python loop of small solves cost ~3 ms a cloud).
+    # Level planes through a few low quantiles join them, so a ring whose
+    # patches all lie along one line still gets a candidate.
+    idx = np.argsort(rng.random((tries, len(lows))), axis=1)[:, :3]
+    M = A[idx]                                              # (tries, 3, 3)
+    ok = np.abs(np.linalg.det(M)) >= 1e-6
+    planes = np.linalg.solve(M[ok], z[idx[ok]][..., None])[..., 0] if ok.any() \
+        else np.zeros((0, 3))
+    level = np.column_stack([np.zeros((3, 2)), np.quantile(z, [0.1, 0.25, 0.5])])
+    planes = np.vstack([level, planes])
+    planes = planes[np.hypot(planes[:, 0], planes[:, 1]) <= max_slope]
+    if len(planes) == 0:
+        return None
+    counts = (np.abs(planes @ A.T - z) <= inlier).sum(axis=1)
+    # most agreeing patches; among equals, the LOWER plane (the floor is lowest)
+    best_i = np.lexsort((planes[:, 2], -counts))[0]
+    if counts[best_i] < min_cells:
+        return None
+
+    plane = planes[best_i]
+    for _ in range(2):   # refit on the patches near it, twice
+        agree = np.abs(A @ plane - z) <= inlier
+        if agree.sum() < min_cells:
+            return None
+        shape = _fit_shape(lows[agree, :2], min_spread)
+        plane = np.array(_fit_plane(lows[agree], shape))
+    resid = cand[:, 2] - (cand[:, 0] * plane[0] + cand[:, 1] * plane[1] + plane[2])
+    near = cand[np.abs(resid) <= inlier]
+    if len(near) < min_cells:
+        return None
+    a, b, c = _fit_plane(near, shape)
+    final = A @ np.array([a, b, c]) - z
+    if (np.abs(final) <= inlier).sum() < max(min_cells, min_agree * len(lows)):
+        return None
+    if (final > 2 * inlier).sum() > max_below * len(lows):     # patches BELOW the plane
+        return None
+    if math.hypot(a, b) > max_slope or abs(c - floor_z) > window:
+        return None
+    return FloorPlane(a, b, c, int(len(near)))
+
+
+def normalise_to_floor(levelled: np.ndarray, plane: FloorPlane | None,
+                       floor_z: float) -> np.ndarray:
+    """Points with z replaced by (height above `plane`) + floor_z: as if the
+    floor were level and exactly where the configuration puts it. No plane:
+    the points unchanged (the configured floor stands in)."""
+    pts = np.asarray(levelled, dtype=float).reshape(-1, 3)
+    if plane is None or len(pts) == 0:
+        return pts
+    out = pts.copy()
+    out[:, 2] = pts[:, 2] - plane.z_at(pts[:, 0], pts[:, 1]) + floor_z
+    return out
+
+
+# Defaults of the floor estimate (estimate_floor's arguments); the node
+# exposes each as a parameter `floor_<name>`.
+FLOOR_PARAMS: dict[str, object] = {
+    "floor_estimate": True,
+    "floor_window": 0.25,       # m either side of the configured floor
+    "floor_ring_min": 1.0,      # m, horizontal
+    "floor_ring_max": 8.0,      # m, horizontal
+    "floor_cell": 0.5,          # m, one lowest point per column this size
+    "floor_inlier": 0.04,       # m
+    "floor_min_cells": 8,
+    "floor_max_slope": 0.2,     # residual pitch/roll after levelling, ~11 deg
+    # A cloud with no fittable floor reuses the last one fitted this recently
+    # (s) before the configured height stands in: a step or two of occlusion
+    # should not drop to the fallback. Short, because the body's pitch moves.
+    "floor_hold_s": 0.5,
+}
+
+
+def floor_from_cloud(levelled: np.ndarray, floor_z: float, cfg: dict) -> FloorPlane | None:
+    """estimate_floor with the node's parameters (FLOOR_PARAMS keys; any
+    missing one takes its default)."""
+    cfg = {**FLOOR_PARAMS, **{k: cfg[k] for k in FLOOR_PARAMS if k in cfg}}
+    if not cfg["floor_estimate"]:
+        return None
+    return estimate_floor(
+        levelled, floor_z, window=float(cfg["floor_window"]),
+        ring_min=float(cfg["floor_ring_min"]), ring_max=float(cfg["floor_ring_max"]),
+        cell=float(cfg["floor_cell"]), inlier=float(cfg["floor_inlier"]),
+        min_cells=int(cfg["floor_min_cells"]), max_slope=float(cfg["floor_max_slope"]))
+
+
 # The node's obstacle-cloud parameters and their defaults. `obstacle_cloud` is
 # False: with it False the node does exactly what it did before the obstacle
 # cloud existed. The two heights default to NaN, so turning it on without the
@@ -335,10 +575,32 @@ OBSTACLE_PARAMS: dict[str, object] = {
     "base_link_height": math.nan,      # m, base_link above the floor (overlay)
     "lidar_z": math.nan,               # m, base_link -> livox_level z (launch)
     "obstacle_range_min": 0.45,        # m, horizontal from the lidar
-    "obstacle_range_max": 2.5,         # m, horizontal from the lidar
+    "obstacle_range_max": 1.7,         # m, horizontal from the lidar
     "obstacle_cell": 0.05,             # m, one point per voxel this size
     "obstacle_max_points": 3000,
+    **FLOOR_PARAMS,
 }
+
+
+def obstacle_cloud_from(levelled: np.ndarray, cfg: dict,
+                        recent: FloorPlane | None = None) -> tuple[np.ndarray, FloorPlane | None]:
+    """The whole obstacle-cloud step for one levelled cloud, as the node runs
+    it: find the floor, re-express heights against it, cut the band, thin and
+    cap. `cfg` is the node's parameters plus lidar_z (obstacle_config_problem
+    must have accepted it). `recent` is the last floor fitted within
+    floor_hold_s, used when this cloud's floor cannot be fitted; only without
+    either does the configured floor stand in. Returns (float32 points to
+    publish, the floor fitted in THIS cloud or None)."""
+    h_link, lidar_z = float(cfg["base_link_height"]), float(cfg["lidar_z"])
+    floor_z = -lidar_height_above_floor(h_link, lidar_z)
+    z_lo, z_hi = band_in_level_frame(float(cfg["obstacle_lo"]), float(cfg["obstacle_hi"]),
+                                     h_link, lidar_z)
+    plane = floor_from_cloud(levelled, floor_z, cfg)
+    pts = normalise_to_floor(levelled, plane if plane is not None else recent, floor_z)
+    low = obstacle_points(pts, z_lo, z_hi, float(cfg["obstacle_range_min"]),
+                          float(cfg["obstacle_range_max"]), float(cfg["obstacle_cell"]),
+                          int(cfg["obstacle_max_points"]))
+    return low, plane
 
 
 def obstacle_config_problem(cfg: dict) -> str | None:
@@ -363,6 +625,17 @@ def obstacle_config_problem(cfg: dict) -> str | None:
                         int(cfg["obstacle_max_points"]))
     except ValueError as e:
         return str(e)
+    f = dict(FLOOR_PARAMS)
+    f.update({k: cfg[k] for k in FLOOR_PARAMS if k in cfg})
+    if f["floor_estimate"]:
+        if not 0.0 < float(f["floor_window"]) < lidar_height_above_floor(
+                float(cfg["base_link_height"]), float(cfg["lidar_z"])):
+            return "floor_window must be positive and less than the lidar's height"
+        if not 0.0 <= float(f["floor_ring_min"]) < float(f["floor_ring_max"]):
+            return "need 0 <= floor_ring_min < floor_ring_max"
+        if float(f["floor_cell"]) <= 0.0 or float(f["floor_inlier"]) <= 0.0 \
+                or int(f["floor_min_cells"]) < 3:
+            return "floor_cell and floor_inlier must be positive, floor_min_cells >= 3"
     return None
 
 
@@ -447,7 +720,10 @@ def main(argv=None) -> None:
             z_lo, z_hi = band_in_level_frame(cfg["obstacle_lo"], cfg["obstacle_hi"],
                                              h_link, lidar_z)
             o_lo, o_hi = band_in_odom(cfg["obstacle_lo"], cfg["obstacle_hi"], h_link)
-            obstacle = {"z_lo": z_lo, "z_hi": z_hi, "capped": 0, "warned": 0.0}
+            obstacle = {"z_lo": z_lo, "z_hi": z_hi, "capped": 0, "warned": 0.0,
+                        "floor_z": -lidar_height_above_floor(h_link, lidar_z),
+                        "clouds": 0, "floors": 0, "held": 0, "last_floor": None,
+                        "last_floor_at": -math.inf, "reported": 0.0}
             floor_at = floor_visible_from(lidar_height_above_floor(h_link, lidar_z), *slopes)
             if cfg["obstacle_range_max"] >= floor_at:
                 node.get_logger().warn(
@@ -460,7 +736,9 @@ def main(argv=None) -> None:
                 f"z {z_lo:.3f}..{z_hi:.3f} in {cfg['frame_id']}, {o_lo:.3f}..{o_hi:.3f} in odom; "
                 f"range {cfg['obstacle_range_min']}-{cfg['obstacle_range_max']} m, "
                 f"cell {cfg['obstacle_cell']} m, cap {cfg['obstacle_max_points']} points; "
-                f"floor visible from {floor_at:.2f} m")
+                f"floor visible from {floor_at:.2f} m at the configured height; "
+                f"floor fitted per cloud: "
+                f"{'ON' if cfg['floor_estimate'] else 'OFF (configured height only)'}")
 
     # A scan is a sensor stream: best effort, keep the newest. A reliable
     # reader here would also fail to match a best-effort driver, which is the
@@ -520,9 +798,28 @@ def main(argv=None) -> None:
         """After /scan, so AMCL's input is never delayed by this. Same stamp
         (this host's clock, on receipt) and the level frame, so the costmap's
         TF lookup resolves exactly as it does for /scan."""
-        low = obstacle_points(levelled, obstacle["z_lo"], obstacle["z_hi"],
-                              cfg["obstacle_range_min"], cfg["obstacle_range_max"],
-                              cfg["obstacle_cell"], int(cfg["obstacle_max_points"]))
+        now = time.monotonic()
+        recent = obstacle["last_floor"] \
+            if now - obstacle["last_floor_at"] <= float(cfg["floor_hold_s"]) else None
+        low, plane = obstacle_cloud_from(levelled, cfg, recent)
+        # How often the floor was found, and where, every 30 s: the first
+        # thing to read when the band misbehaves (README, "Before trusting it").
+        obstacle["clouds"] += 1
+        if plane is not None:
+            obstacle["floors"] += 1
+            obstacle["last_floor"] = plane
+            obstacle["last_floor_at"] = now
+        elif recent is not None:
+            obstacle["held"] += 1
+        if now - obstacle["reported"] > 30.0:
+            obstacle["reported"] = now
+            f = obstacle["last_floor"]
+            seen = (f"last floor {-f.c:.3f} m below the lidar, slope {f.slope:.3f}, "
+                    f"{f.inliers} points" if f is not None else "no floor fitted yet")
+            node.get_logger().info(
+                f"obstacle cloud: floor fitted in {obstacle['floors']} of "
+                f"{obstacle['clouds']} clouds, the last one held in {obstacle['held']}, "
+                f"the rest at the configured {-obstacle['floor_z']:.3f} m; {seen}")
         if len(low) >= int(cfg["obstacle_max_points"]):
             obstacle["capped"] += 1
             now = time.monotonic()

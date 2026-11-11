@@ -1,21 +1,27 @@
-"""The obstacle cloud: a live 0.05-0.9 m band for the local costmap, OFF by default.
+"""The obstacle cloud: a live 0.05-0.9 m band, ON by default whenever Nav2 runs.
 
 What these pin, none of which needs ROS 2:
 
   * OFF changes nothing. obstacle_cloud:=false loads nav2_quad.yaml a second
     time instead of the overlay, so the effective parameters are exactly
-    today's; the node's own default is off too.
-  * ON adds one separate voxel layer that marks AND clears, before inflation,
-    and leaves the global costmap without any live obstacle layer.
+    nav2_quad.yaml's; the node's own default is off too. The launch default is
+    `auto`: on with nav2, off without.
+  * ON adds one separate voxel layer to the local costmap that marks AND
+    clears, before inflation. (The global costmap's live layers are pinned in
+    tests/test_global_live_layer.py.)
   * The height arithmetic. The node cuts the band in livox_level (origin at the
     lidar); the costmap compares heights in odom (origin at base_link, z = 0,
     odom_tf.py). Both must describe 0.05-0.9 m above the floor, from one
-    placeholder (base_link_height) and one launch argument (lidar_z).
+    placeholder (base_link_height) and one launch argument (lidar_z) -- and
+    base_link_height is the ONLY place to change: the costmaps' derived
+    heights are rendered from it at launch (obstacle_overlay.py), never
+    written in the overlay.
   * The slicer itself: band, range, one point per voxel, a hard cap.
 
-Every number is read from config/obstacle_cloud.yaml, nav2_quad.yaml and the
-launch file's syntax tree, never written twice here except the requirement
-itself (0.05-0.9 m) and the one measured height (lidar ~0.75 m standing).
+Every number is read from config/obstacle_cloud.yaml (as the launch renders
+it), nav2_quad.yaml and the launch file's syntax tree, never written twice
+here except the requirement itself (0.05-0.9 m) and the one measured height
+(lidar 0.445 m, from the office survey's track, 2026-11-11).
 """
 import ast
 import math
@@ -46,7 +52,14 @@ from nav_stack.cloud_to_scan import (  # noqa: E402
     xyz_from_pointcloud2,
     xyz_pointcloud2_data,
 )
-from nav_stack.launch_checks import obstacle_cloud_params  # noqa: E402
+from nav_stack.launch_checks import obstacle_cloud_enabled  # noqa: E402
+from nav_stack.obstacle_overlay import (  # noqa: E402
+    DERIVED_LAYER_KEYS,
+    DERIVED_SOURCE_KEYS,
+    cloud_layers,
+    render_overlay,
+    write_rendered_overlay,
+)
 
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
 OVERLAY = NAV_STACK / "config" / "obstacle_cloud.yaml"
@@ -55,13 +68,19 @@ SETUP = NAV_STACK / "setup.py"
 
 # The requirement, and the one measured height the placeholders must agree with.
 BAND_ABOVE_FLOOR = (0.05, 0.9)
-LIDAR_HEIGHT_STANDING = 0.75     # "about 0.75 m", robot standing
+# From the office survey's FAST-LIO2 track against the fitted floor plane,
+# 2026-11-11: 0.445 m on average over 134 m of walking (0.59 m at the start).
+# Not yet tape-measured. Was 0.75 ("about 0.75 m standing"), which put the
+# floor inside the band.
+LIDAR_HEIGHT_STANDING = 0.445
 LIDAR_HEIGHT_TOLERANCE = 0.05
 # The footprint's circumscribed radius from base_link (0.65 x 0.35 m body).
 CIRCUMSCRIBED = math.hypot(0.325, 0.175)
-# How far inside the floor-visible distance the band's range must stop: the
-# lidar height is approximate and the tilt moves 4.2-5.9 deg with posture.
-FLOOR_MARGIN = 0.5
+# How far inside the floor-visible distance (configured height, walking tilt)
+# the band's range must stop. Only the FALLBACK -- a cloud with no fitted
+# floor -- relies on it; 0.25 m is ~1.5 deg of extra nose-down pitch at a
+# 0.45 m lidar. (It was 0.5 m when the range was the only defence.)
+FLOOR_MARGIN = 0.25
 VOXEL_LAYER_MAX_Z_VOXELS = 16    # VoxelLayer packs a column into one uint32
 
 
@@ -83,12 +102,20 @@ def _flatten(tree, prefix=""):
 
 
 def _effective(*files):
-    """Several params files loaded in order, later values winning -- what
-    `parameters=[a, b]` in a launch file gives a node."""
+    """Several params files (paths or already-loaded dicts) loaded in order,
+    later values winning -- what `parameters=[a, b]` in a launch file gives a
+    node."""
     merged = {}
     for f in files:
-        merged.update(_flatten(_yaml(f)))
+        merged.update(_flatten(f if isinstance(f, dict) else _yaml(f)))
     return merged
+
+
+def _rendered(lidar_z=None):
+    """The overlay as nav.launch.py renders it before any node starts."""
+    if lidar_z is None:
+        lidar_z = float(_launch_defaults()["lidar_z"])
+    return render_overlay(_yaml(BASE), _yaml(OVERLAY), lidar_z)
 
 
 def _section(flat, prefix):
@@ -138,7 +165,7 @@ def _launch_configs_in(node_ast):
 
 @pytest.fixture(scope="module")
 def on():
-    return _effective(BASE, OVERLAY)
+    return _effective(BASE, _rendered())
 
 
 @pytest.fixture(scope="module")
@@ -153,8 +180,13 @@ def heights(on):
 
 # ---- OFF is today's stack ---------------------------------------------------
 
-def test_the_launch_argument_defaults_to_off():
-    assert _launch_defaults()["obstacle_cloud"] == "false"
+def test_the_launch_argument_defaults_to_auto_which_is_on_with_nav2():
+    assert _launch_defaults()["obstacle_cloud"] == "auto"
+    assert obstacle_cloud_enabled("auto", "true") is True
+    assert obstacle_cloud_enabled(" AUTO ", "1") is True
+    # without Nav2 nothing reads it
+    assert obstacle_cloud_enabled("auto", "false") is False
+    assert obstacle_cloud_enabled("auto", "0") is False
 
 
 def test_the_node_defaults_to_off():
@@ -163,10 +195,12 @@ def test_the_node_defaults_to_off():
 
 
 def test_off_loads_the_base_file_again_so_nothing_changes():
-    base, overlay = str(BASE), str(OVERLAY)
     for off in ("false", "False", " 0 "):
-        assert obstacle_cloud_params(off, base, overlay) == base
+        for nav2 in ("true", "false"):
+            assert obstacle_cloud_enabled(off, nav2) is False
     assert _effective(BASE, BASE) == _effective(BASE)
+    src = LAUNCH.read_text(encoding="utf-8")
+    assert '"obstacle_cloud_params", base)' in src
 
 
 def test_the_base_file_alone_has_no_low_layer():
@@ -176,14 +210,21 @@ def test_the_base_file_alone_has_no_low_layer():
 
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1"])
-def test_on_loads_the_overlay(value):
-    assert obstacle_cloud_params(value, "base.yaml", "overlay.yaml") == "overlay.yaml"
+def test_true_forces_it_on_even_without_nav2(value):
+    assert obstacle_cloud_enabled(value, "true") is True
+    assert obstacle_cloud_enabled(value, "false") is True
 
 
-@pytest.mark.parametrize("value", ["", "yes", "ture", "on", "2"])
+@pytest.mark.parametrize("value", ["", "yes", "ture", "on", "2", "automatic"])
 def test_anything_else_refuses_the_launch(value):
     with pytest.raises(ValueError, match="obstacle_cloud"):
-        obstacle_cloud_params(value, "base.yaml", "overlay.yaml")
+        obstacle_cloud_enabled(value, "true")
+
+
+def test_on_loads_the_rendered_overlay_written_to_disk(tmp_path):
+    path = write_rendered_overlay(BASE, OVERLAY, 0.25, tmp_path)
+    assert Path(path).parent == tmp_path.resolve()
+    assert _yaml(Path(path)) == _rendered(0.25)
 
 
 # ---- ON adds exactly one layer, locally -------------------------------------
@@ -212,13 +253,19 @@ def test_on_leaves_every_existing_local_parameter_alone(on):
             assert local[key] == value, key
 
 
-def test_on_leaves_the_global_costmap_without_a_live_obstacle_layer(on):
-    base = _section(_effective(BASE), GLOBAL)
-    glob = _section(on, GLOBAL)
-    assert glob == base
+def test_off_leaves_the_global_costmap_without_a_live_obstacle_layer():
+    glob = _section(_effective(BASE), GLOBAL)
     assert glob["plugins"] == ["static_layer", "inflation_layer"]
     plugins = {v for k, v in glob.items() if k.endswith(".plugin")}
     assert not plugins & {"nav2_costmap_2d::ObstacleLayer", "nav2_costmap_2d::VoxelLayer"}
+
+
+def test_on_leaves_every_existing_global_parameter_alone_but_the_list_and_rate(on):
+    base = _section(_effective(BASE), GLOBAL)
+    glob = _section(on, GLOBAL)
+    for key, value in base.items():
+        if key not in ("plugins", "update_frequency"):
+            assert glob[key] == value, key
 
 
 def test_on_leaves_the_existing_scan_source_amcl_and_monitor_alone(on):
@@ -235,7 +282,59 @@ def test_on_leaves_the_existing_scan_source_amcl_and_monitor_alone(on):
 
 
 def test_the_overlay_touches_nothing_else():
-    assert set(_yaml(OVERLAY)) == {"cloud_to_scan", "local_costmap"}
+    assert set(_yaml(OVERLAY)) == {"cloud_to_scan", "local_costmap", "global_costmap"}
+
+
+# ---- base_link_height is the one place to change ------------------------------
+
+def test_the_overlay_never_writes_a_derived_height():
+    overlay = _yaml(OVERLAY)
+    layers = list(cloud_layers(overlay, "/obstacle_cloud"))
+    assert {c for c, *_ in layers} == {"local_costmap", "global_costmap"}
+    for costmap, name, layer, src in layers:
+        for key in DERIVED_LAYER_KEYS:
+            assert key not in layer, f"{costmap}.{name}.{key}"
+        for key in DERIVED_SOURCE_KEYS:
+            assert key not in layer[src], f"{costmap}.{name}.{src}.{key}"
+
+
+def test_a_derived_height_written_in_the_overlay_refuses_the_launch():
+    overlay = _yaml(OVERLAY)
+    overlay["global_costmap"]["global_costmap"]["ros__parameters"][
+        "low_obstacle_layer"]["origin_z"] = -0.5
+    with pytest.raises(ValueError, match="base_link_height"):
+        render_overlay(_yaml(BASE), overlay, 0.25)
+
+
+@pytest.mark.parametrize("h", [0.15, 0.20, 0.30])
+def test_changing_base_link_height_alone_moves_every_costmap_band(h):
+    overlay = _yaml(OVERLAY)
+    overlay["cloud_to_scan"]["ros__parameters"]["base_link_height"] = h
+    lidar_z = LIDAR_HEIGHT_STANDING - h          # what the launch would be given
+    rendered = render_overlay(_yaml(BASE), overlay, lidar_z)
+    for _c, _n, layer, src in cloud_layers(rendered, "/obstacle_cloud"):
+        assert layer["origin_z"] == pytest.approx(-h)
+        for d in (layer, layer[src]):
+            assert d["min_obstacle_height"] + h == pytest.approx(BAND_ABOVE_FLOOR[0])
+            assert d["max_obstacle_height"] + h == pytest.approx(BAND_ABOVE_FLOOR[1])
+
+
+@pytest.mark.parametrize("h, lidar_z", [(1.2, 0.25),     # column top 0.24: lidar outside
+                                        (0.5, 0.60),     # lidar above the column
+                                        (math.nan, 0.25)])
+def test_a_height_pair_no_costmap_could_use_refuses_the_launch(h, lidar_z):
+    overlay = _yaml(OVERLAY)
+    overlay["cloud_to_scan"]["ros__parameters"]["base_link_height"] = h
+    with pytest.raises(ValueError):
+        render_overlay(_yaml(BASE), overlay, lidar_z)
+
+
+def test_a_source_short_of_the_farthest_point_refuses_the_launch():
+    overlay = _yaml(OVERLAY)
+    overlay["local_costmap"]["local_costmap"]["ros__parameters"][
+        "low_obstacle_layer"]["low"]["raytrace_max_range"] = 1.5
+    with pytest.raises(ValueError, match="farthest"):
+        render_overlay(_yaml(BASE), overlay, 0.25)
 
 
 # ---- the height arithmetic ---------------------------------------------------
@@ -266,8 +365,9 @@ def test_the_node_band_lands_on_the_same_heights_after_the_tf(heights):
 
 def test_the_placeholders_agree_with_the_measured_lidar_height(heights):
     """base_link_height + lidar_z is the lidar's height above the floor; the
-    only measured number is ~0.75 m standing. Changing one placeholder without
-    the other moves the band off the floor, so this fails instead."""
+    only measured number is the survey track's 0.445 m. Changing one
+    placeholder without the other moves the configured floor -- the fallback
+    when no floor is fitted -- so this fails instead."""
     assert lidar_height_above_floor(heights.h, heights.lidar_z) == pytest.approx(
         LIDAR_HEIGHT_STANDING, abs=LIDAR_HEIGHT_TOLERANCE)
 
@@ -329,7 +429,7 @@ def test_the_lidar_pose_is_launch_arguments_with_todays_defaults():
     assert _launch_configs_in(_kw(tf, "arguments")) == {"lidar_x", "lidar_y", "lidar_z"}
 
 
-def test_only_the_scan_node_and_the_controller_load_the_overlay():
+def test_only_the_scan_node_and_the_two_costmap_hosts_load_the_overlay():
     tree = _launch_tree()
     assigned = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "obstacle_params" for t in n.targets)]
@@ -341,7 +441,8 @@ def test_only_the_scan_node_and_the_controller_load_the_overlay():
         if params is not None and any(isinstance(n, ast.Name) and n.id == "obstacle_params"
                                       for n in ast.walk(params)):
             loaders.add(_kw(call, "executable").value)
-    assert loaders == {"cloud_to_scan", "controller_server"}
+    # controller_server hosts the local costmap, planner_server the global one
+    assert loaders == {"cloud_to_scan", "controller_server", "planner_server"}
 
 
 def test_the_scan_node_gets_lidar_z_from_the_launch():
@@ -500,6 +601,13 @@ def test_a_level_lidar_sees_the_floor_from_about_six_metres():
 def test_the_measured_tilt_brings_the_floor_to_about_three_metres():
     # 0.1035 is atan -> 5.9 deg nose-down: lowest beam 12.9 deg below level
     assert floor_visible_from(0.75, 0.1035) == pytest.approx(3.27, abs=0.05)
+
+
+def test_at_the_surveyed_lidar_height_the_floor_is_under_two_metres_ahead():
+    # 0.445 m (survey track, 2026-11-11) with the walking tilt: 1.94 m. The old
+    # 2.5 m range reached past it -- every floor return there an obstacle.
+    assert floor_visible_from(0.445, 0.1035) == pytest.approx(1.94, abs=0.02)
+    assert floor_visible_from(0.445, 0.1035) < 2.5
 
 
 def test_a_steeper_mount_brings_the_floor_closer():

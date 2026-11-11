@@ -82,6 +82,29 @@ def test_nav_up_parses_and_is_lf():
     assert b"\r\n" not in NAV_UP.read_bytes()
 
 
+def _code_lines(path):
+    return [ln for ln in path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def test_background_starts_run_under_job_control_and_record_their_group():
+    """Measured with bash 5.1.16 on Ubuntu 22.04 (the Jetson's), 2026-11-11:
+    without `set -m` an `&` job starts with SIGINT ignored (SigIgn ...1006) and
+    `ros2 run` sits through nav_down.sh's SIGINT; with `set -m` AND `setsid`,
+    setsid forks (the job already leads a group), $! dies, and the process
+    lands in a group nav_down.sh was never told about. So: `set -m` before the
+    first `&`, no setsid, and $! recorded right after each start."""
+    lines = _code_lines(NAV_UP)
+    starts = [i for i, ln in enumerate(lines) if ln.rstrip().endswith("&")]
+    assert len(starts) == 2, starts
+    set_m = [i for i, ln in enumerate(lines) if ln.strip() == "set -m"]
+    assert set_m and set_m[0] < starts[0]
+    assert not any(re.search(r"\bsetsid\b", ln) for ln in lines)
+    first, second = starts
+    assert lines[first + 1].strip() == 'echo $! >"$PIDS"'
+    assert lines[second + 1].strip() == 'echo $! >>"$PIDS"'
+
+
 def test_obstacle_cloud_without_nav2_is_refused(tmp_path, maps):
     r = _up(tmp_path, "--obstacle-cloud", maps[0], "--dry-run")
     assert r.returncode == 2
@@ -110,6 +133,38 @@ def test_dry_run_without_flags_keeps_the_launch_defaults(tmp_path, maps):
     assert r.returncode == 0, r.stderr
     assert "nav2:=false" in r.stdout
     assert "obstacle_cloud" not in r.stdout and "lidar_z" not in r.stdout
+
+
+def test_nav2_alone_leaves_the_obstacle_cloud_to_the_launch_default(tmp_path, maps):
+    # The launch's default is auto, i.e. on with nav2: nothing to pass.
+    r = _up(tmp_path, "--nav2", maps[0], "--planning-map", maps[1], "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "obstacle_cloud" not in r.stdout
+
+
+def test_no_obstacle_cloud_turns_it_off(tmp_path, maps):
+    r = _up(tmp_path, "--nav2", maps[0], "--planning-map", maps[1],
+            "--no-obstacle-cloud", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "obstacle_cloud:=false" in r.stdout
+
+
+def test_both_obstacle_cloud_flags_are_refused(tmp_path, maps):
+    r = _up(tmp_path, "--nav2", maps[0], "--planning-map", maps[1],
+            "--obstacle-cloud", "--no-obstacle-cloud", "--dry-run")
+    assert r.returncode == 2
+    assert "together" in r.stderr
+
+
+def test_the_launch_default_is_auto_as_the_script_assumes():
+    tree = ast.parse(LAUNCH.read_text(encoding="utf-8"))
+    for call in ast.walk(tree):
+        if (isinstance(call, ast.Call) and getattr(call.func, "id", None) == "DeclareLaunchArgument"
+                and ast.literal_eval(call.args[0]) == "obstacle_cloud"):
+            default = next(k.value for k in call.keywords if k.arg == "default_value")
+            assert ast.literal_eval(default) == "auto"
+            return
+    raise AssertionError("no obstacle_cloud launch argument")
 
 
 def test_lidar_z_works_without_nav2(tmp_path, maps):

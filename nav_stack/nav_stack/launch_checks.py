@@ -2,7 +2,9 @@
 
 nav.launch.py calls these from OpaqueFunctions placed before any node, and
 raises on a problem: `ros2 launch` then prints the message and exits non-zero
-with nothing started.
+with nothing started. (The files those OpaqueFunctions WRITE -- the rendered
+obstacle overlay and the planning grid with unknown as occupied -- are made by
+obstacle_overlay.py and unknown_as_occupied.py.)
 """
 from __future__ import annotations
 
@@ -47,27 +49,55 @@ def planning_map_problem(nav2: str, planning_map: str,
 
 
 _TRUE = ("true", "1")
+_AUTO = "auto"
 
 
-def obstacle_cloud_params(obstacle_cloud: str, base: str, overlay: str) -> str:
-    """The parameter file to load AFTER `base` for obstacle_cloud:=<value>.
+def obstacle_cloud_enabled(obstacle_cloud: str, nav2: str) -> bool:
+    """Whether obstacle_cloud:=<value> turns the obstacle cloud on.
 
-    On: `overlay` (config/obstacle_cloud.yaml), which turns the low band on in
-    cloud_to_scan and adds the voxel layer to the local costmap. Off: `base`
-    again -- loading the same file twice sets the same values, so the effective
-    parameters are exactly `base`'s, i.e. the stack as it is without the
-    obstacle cloud.
+    `auto`, the launch default, means "on whenever Nav2 plans": with nav2 on
+    the planning map is required, and the global costmap's live layers -- the
+    planner's only way round something new -- read /obstacle_cloud. With
+    nav2:=false nothing reads it, so auto is off. true/false force it.
 
-    Strict, unlike nav2_requested: an argument that is not plainly true or
-    false (true/false/1/0, any case) is refused, because a typo that silently
-    left a safety layer off -- or on, untested -- is worse than no launch.
+    On, nav.launch.py loads the rendered config/obstacle_cloud.yaml after
+    nav2_quad.yaml (the low band in cloud_to_scan, a voxel layer in the local
+    costmap, two live layers in the global one) and serves the planning grid
+    with unknown as occupied. Off, it loads nav2_quad.yaml a second time --
+    the same values, so the stack is exactly nav2_quad.yaml's -- and serves
+    the planning grid as it is.
+
+    Strict, unlike nav2_requested: an argument that is not plainly auto, true
+    or false (true/false/1/0, any case) is refused, because a typo that
+    silently left a safety layer off -- or on, untested -- is worse than no
+    launch.
     """
     value = obstacle_cloud.strip().lower()
     if value in _TRUE:
-        return overlay
+        return True
     if value in _FALSE:
-        return base
-    raise ValueError(f"obstacle_cloud:={obstacle_cloud!r} -- use true or false")
+        return False
+    if value == _AUTO:
+        return nav2_requested(nav2)
+    raise ValueError(f"obstacle_cloud:={obstacle_cloud!r} -- use auto, true or false")
+
+
+def planning_map_to_serve(nav2: str, obstacle_cloud: str, planning_map: str,
+                          convert: Callable[[str], str]) -> str:
+    """The yaml planning_map_server is given.
+
+    With the obstacle cloud on under Nav2, the global costmap has live layers
+    that combine onto the planning grid by maximum, and a FREE cell from one of
+    their clearing rays overwrites an UNKNOWN grid cell (never-walked space)
+    -- so the grid must reach the costmap with no unknown cells at all:
+    `convert` (unknown_as_occupied.serve_unknown_as_occupied, bound to a cache
+    directory) writes that copy and returns its yaml. Otherwise the grid is
+    served as it is, exactly as before the live layers existed.
+    """
+    path = planning_map.strip()
+    if nav2_requested(nav2) and obstacle_cloud_enabled(obstacle_cloud, nav2):
+        return convert(path)
+    return path
 
 
 # ⚠️ tf2 0.25.23 (Humble) deadlocks any costmap with an obstacle layer.

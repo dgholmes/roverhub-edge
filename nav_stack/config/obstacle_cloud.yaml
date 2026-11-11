@@ -1,38 +1,74 @@
-# The OBSTACLE CLOUD: a live low band (0.05-0.9 m above the floor) for the
-# local costmap. Loaded ON TOP of nav2_quad.yaml, and only when nav.launch.py
-# is given obstacle_cloud:=true; without it this file is never read and the
-# stack is exactly what nav2_quad.yaml alone describes.
+# The OBSTACLE CLOUD: a live low band (0.05-0.9 m above the floor) for BOTH
+# costmaps. Loaded ON TOP of nav2_quad.yaml whenever Nav2 plans -- nav.launch.py
+# obstacle_cloud defaults to `auto`, i.e. on with nav2:=true -- and turned off
+# with obstacle_cloud:=false, which leaves the stack exactly what
+# nav2_quad.yaml alone describes.
 #
-# ⚠️ OFF BY DEFAULT, deliberately: its CPU cost on the Jetson and its effect on
-# the /scan rate are unmeasured, and the first walk tests one change at a time.
-# nav_stack/README.md "The obstacle cloud" lists what to check on the device
-# before turning it on, and what it can and cannot see.
+# ⚠️ ON BY DEFAULT since 2026-11-11, because the global costmap's live layers
+# depend on it: without them the planner cannot route around anything that is
+# not in the planning grid, and a box in an aisle ends the goal. Its CPU cost
+# on the Jetson and its effect on the /scan rate are STILL UNMEASURED;
+# nav_stack/README.md "The obstacle cloud" lists what to check on the device.
+#
+# ⚠️ This file is NOT loaded as it is. nav.launch.py renders it first
+# (nav_stack/obstacle_overlay.py): every height that follows from
+# base_link_height -- each cloud layer's origin_z and min/max_obstacle_height,
+# on the layer and on its source -- is filled in at launch, and the rendered
+# copy is what the nodes load (~/.cache/roverhub/nav_stack/
+# obstacle_cloud.rendered.yaml, or $ROVERHUB_NAV_CACHE). base_link_height is
+# therefore the ONE place to change; writing a derived key here refuses the
+# launch.
 #
 # How it works: cloud_to_scan already holds every cloud LEVELLED in numpy for
-# /scan. With this file loaded it also cuts the low band out of the same
-# levelled points, keeps one point per 5 cm voxel, caps the count, and
-# publishes it on /obstacle_cloud in livox_level, stamped on receipt with this
-# host's clock exactly like /scan. A VoxelLayer in the local costmap marks and
-# clears from it.
+# /scan. With this file loaded it also fits the FLOOR in each cloud (a plane
+# through the lowest returns 1-8 m around the robot), cuts the low band
+# relative to that floor out of the same levelled points, keeps one point per
+# 5 cm voxel, caps the count, and publishes it on /obstacle_cloud in
+# livox_level, stamped on receipt with this host's clock exactly like /scan.
+# A VoxelLayer in EACH costmap marks and clears from it; the global costmap
+# also takes the robot's two near-field scans (scan_obstacle_layer below).
+#
+# ⚠️ THE LIDAR IS LOWER THAN THESE FILES FIRST ASSUMED (2026-11-11). From the
+# office survey's FAST-LIO2 track against the fitted floor plane
+# (planning_grid.py stats): the lidar rode 0.445 m above the floor on average
+# over 134 m of walking (track tilt 0.04 deg), and was 0.59 m up at the start.
+# The configuration assumed 0.75 m. At 0.45 m the old band (-0.70..0.15 in
+# livox_level) held the floor itself (-0.45), and the lowest beam (7 deg, plus
+# ~5 deg nose-down mount) reaches the floor from ~2.0 m -- inside the old
+# 2.5 m range -- so every floor return would have been an obstacle in both
+# costmaps. Hence three changes: the floor is FITTED per cloud and the band cut
+# against it (cloud_to_scan.estimate_floor), the configured height is the
+# survey's, and the range stops short of where the floor appears even for the
+# configured height (the fallback when no floor can be fitted).
 #
 # THE HEIGHT ARITHMETIC (tests/test_obstacle_cloud.py recomputes all of it):
 #
-#   base_link_height (H)  base_link above the floor           ⚠️ PLACEHOLDER 0.50
-#   lidar_z               base_link -> livox_level z           nav.launch.py, default 0.25 (also a placeholder)
-#   lidar height L = H + lidar_z = 0.75 m                      matches "about 0.75 m standing"
+#   lidar height L = H + lidar_z = 0.45 m    ⚠️ FROM SURVEY TRACK, 2026-11-11, TO BE TAPE-MEASURED
+#   lidar_z            base_link -> livox_level z    nav.launch.py, default 0.25 (a placeholder)
+#   base_link_height H = L - lidar_z = 0.20          so H is what is set below
 #
-#   odom -> base_link is planar with z = 0 (odom_tf.py), so in odom the floor
-#   is at z = -H, and a height h above the floor is z = h - H:
-#       band in odom         0.05 - 0.50 = -0.45  ..  0.90 - 0.50 = 0.40
-#   The node cuts in livox_level, whose origin is the lidar (floor at -L):
-#       band in livox_level  0.05 - 0.75 = -0.70  ..  0.90 - 0.75 = 0.15
+#   odom -> base_link is planar with z = 0 (odom_tf.py), and so is AMCL's
+#   map -> odom, so in BOTH costmaps' frames (odom, map) the floor is at z = -H
+#   and a height h above the floor is z = h - H:
+#       band in odom/map     0.05 - 0.20 = -0.15  ..  0.90 - 0.20 = 0.70
+#       voxel column floor   origin_z = -H = -0.20
+#   (what the launch renders today; never write them here). The node cuts in
+#   livox_level, whose origin is the lidar (floor at -L):
+#       band in livox_level  0.05 - 0.45 = -0.40  ..  0.90 - 0.45 = 0.45
+#   and it publishes heights against the floor it FITTED, re-expressed as if
+#   that floor were at -L: so the costmaps' windows above, computed from the
+#   configured heights, hold whatever the lidar's true height or pitch was in
+#   that cloud.
 #
-#   ⚠️ base_link is the BODY CENTRE, not the ground point, and its height has
-#   not been measured. If H is wrong by d, the band slides by d above or below
-#   the floor: too low by 5 cm and floor returns become obstacles; too high and
-#   a low box is missed. Measure it standing (tape, floor to the body's centre)
-#   and set it here; then set origin_z below to -H and keep the tests green.
-#   lidar_z must then be L_measured - H, passed as nav.launch.py lidar_z:=...
+#   ⚠️ What the configured height still decides: the floor when none can be
+#   fitted (a cramped space, a floor the lidar does not see), where the floor
+#   search looks (floor_window either side of -L), and the range limit below.
+#   If L is set too HIGH, a fallback cloud puts the floor inside the band once
+#   it is in range -- the range limit is what prevents that; too LOW and the
+#   fallback misses low things. Tape-measure floor to the lidar's optical
+#   centre, robot standing, then set H = L - lidar_z below and pass lidar_z:=
+#   to the launch. The launch refuses a pair whose voxel column cannot hold
+#   the band and the lidar.
 
 cloud_to_scan:
   ros__parameters:
@@ -40,20 +76,34 @@ cloud_to_scan:
     obstacle_topic: /obstacle_cloud
     obstacle_lo: 0.05              # m above the floor
     obstacle_hi: 0.9               # m above the floor
-    base_link_height: 0.50         # ⚠️ PLACEHOLDER: base_link (body centre) above the floor, standing
+    # ⚠️ = lidar height 0.45 (FROM SURVEY TRACK, 2026-11-11, TO BE
+    # TAPE-MEASURED) - lidar_z 0.25 (placeholder). Was 0.50, i.e. a lidar at
+    # 0.75 m. The ONE height to change; the costmaps' are rendered from it.
+    base_link_height: 0.20
     # Horizontal, from the lidar. range_min keeps the robot's own body and
     # legs out (the footprint's circumscribed radius is 0.37 m from base_link);
     # the lidar cannot see low that close anyway (its lowest beam is 7 deg
-    # down). range_max is held well inside the distance at which the lowest
-    # beam reaches the FLOOR: the mount is tilted ~5 deg nose-down, so the floor
-    # ahead is visible from ~3.3-3.4 m (0.75 / tan(7 + 5.3..5.9 deg)), not the
-    # 6 m a level mount would give. A floor return in the band is a phantom
-    # obstacle the voxel layer would then hold. The node warns at start if
-    # range_max reaches the floor; a steeper final mount brings it closer.
+    # down). range_max is held inside the distance at which the lowest beam
+    # reaches the FLOOR at the configured height and the walking tilt:
+    # 0.45 / tan(7 + 5.9 deg) = 1.96 m (it was 2.5 m against a 0.75 m lidar,
+    # whose floor appeared at ~3.3 m). 1.7 leaves 0.26 m, ~1.5 deg of extra
+    # nose-down pitch, before a FALLBACK cloud (no floor fitted) could see
+    # floor; a fitted floor removes floor returns at any range. The node warns
+    # at start if range_max reaches the floor; a steeper final mount, or a
+    # lower lidar, brings it closer. What 1.7 m still sees: a box 0.3 m tall
+    # from 1.5 m ahead, anything over ~0.1 m at the range limit.
     obstacle_range_min: 0.45
-    obstacle_range_max: 2.5
+    obstacle_range_max: 1.7
     obstacle_cell: 0.05            # one point per 5 cm voxel: the costmap's resolution
     obstacle_max_points: 3000      # hard cap per cloud; logged (every 10 s) when hit
+    # The per-cloud floor fit (cloud_to_scan.estimate_floor; its other knobs
+    # -- ring 1-8 m, 0.5 m columns, 4 cm inliers, >= 8 columns, slope <= 0.1
+    # -- are node defaults, FLOOR_PARAMS). floor_window is how far from the
+    # configured floor a fitted one may sit: 0.25 m either side of -0.45
+    # covers a lidar 0.20-0.70 m up, the survey's 0.45-0.59 included. The
+    # node logs every 30 s how many clouds found a floor, and where.
+    floor_estimate: true
+    floor_window: 0.25
 
 local_costmap:
   local_costmap:
@@ -80,20 +130,18 @@ local_costmap:
         enabled: true
         footprint_clearing_enabled: true
         publish_voxel_map: false   # CPU; turn on only to inspect it in RViz
-        # The voxel column, in odom: from the floor (-H) up 16 x 0.06 = 0.96 m,
-        # which holds the band (-0.45 .. 0.40) AND the lidar itself (+0.25):
-        # a sensor origin outside the column cannot raytrace, so nothing would
-        # ever clear. 16 is VoxelLayer's maximum.
-        origin_z: -0.50            # = -base_link_height: the floor in odom
+        # The voxel column, in odom: from the floor (origin_z = -H, rendered)
+        # up 16 x 0.06 = 0.96 m, which holds the band (-0.15 .. 0.70 at
+        # H = 0.20) AND the lidar itself (+lidar_z): a sensor origin outside
+        # the column cannot raytrace, so nothing would ever clear. 16 is
+        # VoxelLayer's maximum. The launch refuses a column that misses either.
+        # origin_z and min/max_obstacle_height -- on the layer AND on `low`,
+        # whose defaults (0.0 / 0.0) would drop every point not exactly at
+        # base_link's height -- are RENDERED from base_link_height. Never here.
         z_resolution: 0.06
         z_voxels: 16
         mark_threshold: 0
         unknown_threshold: 15
-        # Heights in odom (= above the floor - H). Set on the layer AND the
-        # source: the source's defaults are 0.0 / 0.0, which would drop every
-        # point that is not exactly at base_link's height.
-        min_obstacle_height: -0.45
-        max_obstacle_height: 0.40
         combination_method: 1      # maximum with the layers below
         observation_sources: low
         low:
@@ -101,12 +149,133 @@ local_costmap:
           data_type: PointCloud2
           marking: true
           clearing: true
-          min_obstacle_height: -0.45
-          max_obstacle_height: 0.40
           # 3-D distance from the lidar here (the node's limit is horizontal):
-          # hypot(2.5, 0.70) = 2.6 m is the farthest point it publishes.
+          # hypot(1.7, 0.45) = 1.76 m is the farthest point it publishes, and
+          # the floor ahead first comes into view at ~1.96 m (configured
+          # height, walking tilt), so 1.9 takes every published point and
+          # nothing from where the floor could be. The launch refuses a range
+          # short of the farthest point.
+          obstacle_max_range: 1.9
+          raytrace_max_range: 1.9
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
+          inf_is_valid: false
+
+# ---- the GLOBAL costmap: the planner routes round what it sees live -----------
+#
+# nav2_quad.yaml alone gives the global costmap [static_layer, inflation_layer]:
+# the planner then knows only the planning grid, so a box or a chair in an
+# aisle is found by the local costmap, RPP and the collision monitor, which
+# STOP for it, and the goal fails for lack of progress. Here two live layers
+# go between the grid and inflation, so navfn's 1 Hz replan (the BT's
+# RateController) bends the path round it and FollowPath takes the new path.
+#
+# ⚠️ THE UNKNOWN-CELL HOLE, and why it is closed. Layers combine by maximum,
+# but a master cell holding NO_INFORMATION is overwritten by whatever a layer
+# says, FREE included (CostmapLayer::updateWithMax), and a clearing ray is
+# FREE in its layer's grid. On the planning grid, unknown means "never walked"
+# -- possibly a stairwell -- and a ray passing over one made it plannable,
+# defeating allow_unknown: false. That is why the live layer was removed on
+# the morning of 2026-11-11. Now nav.launch.py serves planning_map_server a
+# copy of the grid with every unknown cell turned OCCUPIED (nav_stack/
+# unknown_as_occupied.py, honouring the grid yaml's mode, negate and
+# thresholds), so the master grid has no unknown cell for a layer to
+# overwrite, and maximum can only ADD cost. Only with the obstacle cloud on:
+# off, the grid is served as it is and no live layer exists.
+# COST, plainly: never-walked space is now LETHAL and is inflated like a wall,
+# so the robot's centre stays >= 0.20 m (the padded half-width) inside the
+# walked corridor's edge -- before, its body could overhang unknown space by
+# that much. On the office survey-2 grid: 82.7 -> 79.6 m2 plannable. A goal
+# tapped within ~0.2 m of the walked edge now ends up to `tolerance` (0.25 m)
+# short of where it was tapped, or is refused.
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      # Was 1.0. A new obstacle reaches a new path after at most one costmap
+      # update plus one replan: 0.5 + 1.0 s here instead of 1.0 + 1.0 s. The
+      # front scan marks from 3.0 m and the cloud from 1.7 m, and RPP's
+      # collision check looks ~0.9 m ahead, so at 0.5 m/s the replan has
+      # about 4 s (front scan) or 1.6 s (cloud only: a low box the front scan
+      # misses) before the controller would stop. ⚠️ CPU unmeasured: the live
+      # layers update only their ~3 m window, then inflation over it.
+      update_frequency: 2.0
+      plugins: [static_layer, scan_obstacle_layer, low_obstacle_layer, inflation_layer]
+
+      # The robot's own near-field scans, the same two the local costmap and
+      # the collision monitor use. The planner has to know what the controller
+      # and the monitor will stop for, or it keeps planning straight through
+      # it. A plain 2-D ObstacleLayer: they are planar scans (every point at
+      # base_footprint's height, z = 0 in map), so a voxel column adds nothing.
+      # Separate from low_obstacle_layer on purpose -- each layer clears only
+      # its own marks, so these rays at body-centre height can never erase a
+      # low box the cloud is holding, and the cloud's rays cannot erase what
+      # these mark. /scan is NOT here: it is a slice 1.2-2.0 m above the floor
+      # (people's heads, walls already in the grid), not what a dog walks into.
+      scan_obstacle_layer:
+        plugin: nav2_costmap_2d::ObstacleLayer
+        enabled: true
+        footprint_clearing_enabled: true
+        combination_method: 1      # maximum: can only add cost to the grid
+        observation_sources: front back
+        # Planar scans: the window only has to hold z = 0 (base_footprint),
+        # with room for the frame to move, as in nav2_quad.yaml's local layer.
+        # Humble's defaults (0.0 / 0.0 on the source) would drop everything.
+        min_obstacle_height: -1.0
+        max_obstacle_height: 2.0
+        front:
+          topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
+          data_type: LaserScan
+          marking: true
+          clearing: true
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
+          obstacle_max_range: 3.0  # as in the local costmap: the scans reach 3.5 m
+          raytrace_max_range: 3.5
+        back:
+          topic: /back_scan_now
+          data_type: LaserScan
+          marking: true
+          clearing: true
+          min_obstacle_height: -1.0
+          max_obstacle_height: 2.0
           obstacle_max_range: 3.0
-          raytrace_max_range: 3.0
+          raytrace_max_range: 3.5
+
+      # The low band, as in the local costmap and for the same reason a VOXEL
+      # layer: the lidar loses a low object as it closes on it (lowest beam
+      # 7 deg down), and a 2-D layer would erase it with rays to farther points
+      # passing OVER it -- the plan would swing back through the box on every
+      # replan as the robot approached. A voxel is cleared only by a ray that
+      # passes THROUGH it, so the box stays in the plan. Heights in map, where
+      # base_link is at z = 0 exactly as in odom (AMCL's map -> odom is
+      # planar), so the rendered numbers are the local layer's.
+      # COST: the global costmap does not roll, so a mark is held until a ray
+      # passes through it -- something moved away while out of view stays in
+      # every plan. When that blocks the only way through, planning fails and
+      # the BT's recovery clears the global costmap (ClearEntireCostmap), which
+      # drops every live mark and re-applies the grid. Memory: one uint32 per
+      # cell of the planning grid (3.6 MB for the office's 1020 x 880).
+      low_obstacle_layer:
+        plugin: nav2_costmap_2d::VoxelLayer
+        enabled: true
+        footprint_clearing_enabled: true
+        publish_voxel_map: false
+        # origin_z and min/max_obstacle_height (layer and `low`): RENDERED.
+        z_resolution: 0.06
+        z_voxels: 16
+        mark_threshold: 0
+        unknown_threshold: 15
+        combination_method: 1      # maximum: can only add cost to the grid
+        observation_sources: low
+        low:
+          topic: /obstacle_cloud
+          data_type: PointCloud2
+          marking: true
+          clearing: true
+          # Same as the local layer: every published point (<= 1.76 m) and
+          # nothing from where the floor could be (>= ~1.96 m ahead).
+          obstacle_max_range: 1.9
+          raytrace_max_range: 1.9
           observation_persistence: 0.0
           expected_update_rate: 0.0
           inf_is_valid: false
