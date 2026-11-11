@@ -520,11 +520,10 @@ reads the value the running costmap uses.
    "reaches the floor" warning, and no plugin or parameter error from
    `global_costmap`.
 5. `scripts/nav_check.sh`: `/obstacle_cloud` ≥ 5 Hz with a stamp age under
-   0.2 s and `/scan` still ≥ 5 Hz. ⚠️ `nav_check.sh` predates the global
-   layers: it calls the obstacle cloud "off (the default)" when off, and checks
-   only that `local_costmap` subscribes to `/obstacle_cloud`. Check the global
-   one by hand: `ros2 topic info -v /obstacle_cloud` must list `global_costmap`
-   too, `ros2 topic info -v /front_scan_now` likewise, and
+   0.2 s and `/scan` still ≥ 5 Hz. It checks that both costmaps load
+   `low_obstacle_layer` and subscribe to `/obstacle_cloud`, and warns when the
+   cloud is off (edge 051e609). By hand: `ros2 topic info -v /obstacle_cloud`
+   lists `global_costmap`, `ros2 topic info -v /front_scan_now` likewise, and
    `ros2 param get /global_costmap/global_costmap plugins` must list
    `scan_obstacle_layer` and `low_obstacle_layer`;
    `ros2 param get /global_costmap/global_costmap low_obstacle_layer.origin_z`

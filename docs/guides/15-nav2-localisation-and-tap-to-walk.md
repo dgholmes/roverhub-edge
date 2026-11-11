@@ -15,7 +15,10 @@ The same holds for everything added later on 2026-11-11, also from the code
 and not yet run on the device: `scripts/nav_check.sh` and
 `scripts/measure_nav_load.sh` in §7, §7.1 (the obstacle cloud), and the last
 three rows of §8. The same goes for §4.1 (`roverhub-nav.service`) and the
-§8 rows about it.
+§8 rows about it, and for what was added on the evening of 2026-11-11: the
+`--free boundary` grid in §3.1, §5.1 (the new bridge unit), §7.1 (the
+obstacle cloud, now on by default), §7.2 (walking round a box) and the §8
+rows that mention them.
 
 Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
@@ -23,6 +26,7 @@ Design: `docs/superpowers/plans/2026-11-09-tap-to-walk-autonomy.md` (root repo).
 
 ```
 Mid-360S ─► livox_ros_driver2 ─► /livox/lidar ─► cloud_to_scan ─► /scan ─► AMCL ─► map → odom
+                                                              └─► /obstacle_cloud ─► both costmaps (--nav2)
 robot ─► /foot_odom/data (200 Hz) ─► odom_tf ─► odom → base_link (x, y, heading only)
                                              └─► /odom (reliable, Jetson clock) ─► Nav2
                                      map_server ◄── the survey's high slice (localisation)
@@ -35,10 +39,14 @@ bridge ─► nav relay child (ROS 2) ◄─► /amcl_pose, /initialpose, naviga
 ```
 
 - **Two maps, two jobs.** AMCL localises on the survey's high slice (`/map`).
-  The planner plans only on the **planning grid** (`/planning_map`, §3.1): free
-  where the robot itself walked during the survey, occupied for everything
-  seen 0.05–0.9 m above the floor and for no-go zones, unknown elsewhere. The
-  planner refuses unknown space.
+  The planner plans only on the **planning grid** (`/planning_map`, §3.1). With
+  `--free boundary` it is free anywhere inside the boundary drawn in the
+  console that the robot can reach from where it walked, and occupied for
+  everything seen 0.05–0.9 m above the floor, for no-go zones and outside the
+  boundary. The planner never plans through unknown space.
+- **Live obstacles.** The grid knows only the day of the survey. The obstacle
+  cloud (§7.1) marks what the lidar sees 0.05–0.9 m above the floor now, in
+  both costmaps, so the planner routes round a box the grid does not hold.
 - **The bridge refuses to drive** when a scan is older than 0.5 s, when the
   robot is in or near a no-go zone or outside the site boundary, or when it
   has no zone file for the map (§5).
@@ -102,46 +110,111 @@ Needed for `--nav2`. Why: measured 2026-11-11, the office localisation map is
 4.9 m². Nothing can be planned on it. The planning grid is made from the same
 survey plus the path the robot walked.
 
-**1. Export the survey path, on the Jetson.** `A B` are the same two numbers
-that were given to `level_pcd.py` for this survey's cloud:
+**Build the office grid with `--free boundary`** (operator decision,
+2026-11-11). The robot may then walk anywhere inside a boundary you draw,
+minus walls, furniture and no-go zones, as long as it can get there from the
+path it walked in the survey. The stricter `--free walked` is at the end of
+this section.
+
+**1. Draw the boundary, in the console.** On **Missions › Maps**, on the
+office map, draw a **geofence** round the office. Then draw a **no-go** zone
+over every drop and every stair inside it.
+
+- Draw the geofence round the outside of the walls, not along their inside.
+  The bridge refuses a goal, and stops a walk, when the robot's centre is
+  within `NAV_ZONE_MARGIN_M` (0.4 m) of the geofence's edge (§5). The walls
+  themselves stay obstacles in the grid.
+- Stairs are drawn as no-go for now. They will become a zone kind of their
+  own, crossed only by a Stairs mission step (the stair-climbing workstream).
+
+**2. Export the survey path, on the Jetson.** Skip this if `track.csv` from
+this survey already exists. `A B` are the same two numbers that were given to
+`level_pcd.py` for this survey's cloud:
 
 ```bash
 ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; python3 ~/roverhub/roverhub-edge/scripts/survey/export_track.py <bag_dir> ~/maps/office-survey2/track.csv --level A B'
 scp rover@10.0.12.116:maps/office-survey2/track.csv <survey>/
 ```
 
-**2. Build the grid, on the dev machine.** `--map-json` is the backend's stored
-map; its zones are burnt into the grid and written to `zones.json`:
+**3. Build the grid, on the dev machine**, from the root repo. Fetch the map
+from the backend first: its zones are burnt into the grid and written to
+`zones.json`. Fetch it again after every zone change. A copy saved before the
+geofence was drawn has none, and the run is refused.
 
 ```bash
+mkdir -p build/planning/office
+curl -sf http://localhost:8000/maps/map-office-survey2 -o build/planning/office/map.json
+#   (with sign-in on, add  -H "Authorization: Bearer $TOKEN")
 python tools/map_prep/planning_grid.py <survey>/survey2-levelled.pcd <survey>/track.csv \
     --like <survey>/survey2-structure_floor0.yaml --out build/planning/office --name survey2 \
-    --map-json roverhub-backend/data/maps/map-office-survey2/map.json
+    --map-json build/planning/office/map.json --free boundary
 ```
+
+It writes `survey2_planning.pgm`, `.yaml`, `.png`, `.json` and `zones.json`.
+A refused run (exit code 3) writes the `.png`, `.json` and `zones.json` so
+you can see why, but no `.pgm` or `.yaml`, and it deletes an older pair with
+the same name.
 
 Read what it prints before using the result:
 
-- `path_coverage` should be close to 1.0. Below 0.95 the tool refuses and
-  writes no grid: the walked path is cut in two somewhere.
-- `tilt_deg` should be about 0. If it is near 5, the track was not levelled
-  like the cloud (wrong `A B`).
-- `height_above_floor_m` should be the lidar's height on the robot.
-- Open `survey2_planning.png`. The free strip must lie along the corridors
-  the robot walked.
+- `accepted` must be `true`. If not, `rejected_because` says why:
+  `no_geofence` (no geofence in the map json, or no `--map-json`),
+  `path_coverage` or `cloud_not_level`.
+- `path_coverage` should be close to 1.0. Below 0.95 the tool refuses: the
+  walked path must lie in the free area. If it does not, the boundary or the
+  obstacles are wrong.
+- `trajectory.tilt_deg` should be about 0. Over 1° it warns: the track was
+  not levelled like the cloud (wrong `A B`).
+- `trajectory.height_above_floor_m` is the lidar's height over the floor. It
+  should be steady. Compare it with your tape measure (§7.1, step 1).
+- `free_components` and `largest_component_m2`: one big piece is the goal.
+- `boundary.unreachable_open_m2` is open floor inside the boundary that the
+  path cannot reach. A large number usually means a doorway came out as an
+  obstacle.
+- `floor_evidence.free_no_floor_far_m2` and `free_below_floor_m2`. Each also
+  prints a `WARNING:` line when it is not zero. Look at every patch (below).
+- `zone_swept_cells_removed`: path cells a zone took away. Any at all prints a
+  warning naming the zone. It may be right; check it.
 
-**3. Copy it to the Jetson**, beside the localisation map:
+Then open `survey2_planning.png`. In this mode it is in colour:
+
+| Colour | Meaning |
+|---|---|
+| white | free |
+| amber | free, but no floor return and more than 3.5 m from the path. Nobody saw floor there |
+| red | free, with returns more than 0.15 m below the floor: a stairwell, a ramp down, or a reflection |
+| blue | the walked path |
+| black | obstacle: low-band returns, or the localisation map's structure |
+| purple | inside a no-go zone |
+| dark grey | outside the boundary |
+| light grey | open floor inside the boundary that the path cannot reach |
+
+Draw a no-go zone over any amber or red patch that is not floor, then go back
+to step 3. Neither colour changes a cell by itself.
+
+**4. Copy it to the Jetson**, beside the localisation map:
 
 ```bash
 scp build/planning/office/survey2_planning.pgm build/planning/office/survey2_planning.yaml build/planning/office/zones.json rover@10.0.12.116:maps/office-survey2/
 ```
 
-**Redo steps 2 and 3 whenever a zone changes in the console**, then restart
+**Redo steps 3 and 4 whenever a zone changes in the console**, then restart
 the stack and the bridge. The robot enforces the zone file it was given, not
 what the console shows.
 
-⚠️ The lidar cannot see a drop (stairs down, a ledge) or a low object close
-to the robot. A no-go zone is the only protection at a drop. Draw one at every
-drop before any walk near it.
+⚠️ **The lidar cannot see a drop** (stairs down, a ledge, a hole) or a low
+object close to the robot. In boundary mode a drop **anywhere inside the
+boundary is free** unless you draw it, and so is glass at floor level, which
+the lidar sees through. A no-go zone is the only protection. Draw one over
+every drop and every stair, and look at every amber and red patch, before any
+walk.
+
+**The stricter alternative: `--free walked`.** Leave out `--free boundary`
+(walked is the tool's default). Free is then only within 0.25 m of the walked
+path, or within 0.75 m of it with a clear line back to it; everything else is
+unknown, and the planner refuses unknown. It needs no geofence, and a drop
+matters only next to the walked path. The preview is the grid in grey; the
+free strip must lie along the corridors the robot walked.
 
 ## 4. Start the stack
 
@@ -337,6 +410,64 @@ ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTAT
 
 Expect `/roverhub_nav_relay`, and one publisher and one subscriber on each topic.
 
+### 5.1 Deploy first, then the new bridge unit (2026-11-11)
+
+*Written from the code (edge `764b163`), not yet run on the device.*
+
+Since 2026-11-11 the bridge:
+
+- keeps a latched E-Stop and the control owner across a restart, in
+  `~/.local/state/roverhub/bridge-state.json` (`BRIDGE_STATE_DIR`). A latched
+  E-Stop comes back latched until Release E-Stop. A file it cannot read
+  starts it with the E-Stop latched. An operator's control comes back only if
+  the last command is younger than idle power-down's window; a mission's or a
+  walk's never does;
+- restarts a dead Nav2 relay or `/joy` child, 1–60 s apart, stopping the
+  walk or drive that needed it first;
+- runs under a new unit: `Type=notify`, `WatchdogSec=30`. It tells systemd it
+  is ready once it is connected to the broker. A bridge whose event loop
+  stops for 30 s is killed and started again;
+- starts with the robot unreachable and reconnects to it, and to the broker,
+  without a restart. `systemctl status` says `robot link up (quad)` or
+  `robot link DOWN (reason)`; while it is down every command is refused at
+  once. An E-Stop sent while the link is down is not re-sent when it comes
+  back: the latch stays set, so press E-Stop again if the robot needs it.
+
+**The order matters.** The old unit runs the new code fine. The new unit
+cannot run the old code: it never hears "ready" and stops the bridge after
+90 s (§8).
+
+1. Deploy: `roverhub-edge/scripts/update_edge.sh` (guide 07 §2.4). It does
+   not restart the bridge. Then rebuild `nav_ws` once (§7.1, step 2).
+2. Install the unit, from the dev machine:
+
+   ```bash
+   roverhub-edge/scripts/install_service.sh
+   ```
+
+   The Jetson's sudo needs a password, so it stages the unit in `/tmp`, exits
+   2 and prints the commands. Run them on the device, but **restart** rather
+   than `enable --now`, which leaves an already-running bridge on the old
+   unit:
+
+   ```bash
+   ssh rover@10.0.12.116
+   sudo install -m 644 /tmp/roverhub-bridge.service /etc/systemd/system/roverhub-bridge.service
+   sudo systemctl daemon-reload && sudo systemctl restart roverhub-bridge
+   ```
+
+   ⚠️ A standing robot lies down, as in §5.
+3. Check it. `systemctl is-active roverhub-bridge` reads `activating` until
+   the bridge is connected to the broker, then `active`. The robot link is in
+   the status line, not in `active`:
+
+   ```bash
+   systemctl status roverhub-bridge --no-pager
+   journalctl -u roverhub-bridge -n 40 --no-pager
+   ```
+
+Install the nav unit the same way, after the same deploy: §4.1.
+
 ## 6. Place the robot
 
 On LiveOps, **Set position**: press where the robot stands on the floorplan,
@@ -348,9 +479,14 @@ AMCL (provider `slam`).
 
 A drag by eye on a blank floorplan can be well off: one left AMCL 1.8 m and
 75° from the truth, and AMCL went on saying it was localised. So your pose is
-now a hint. The relay matches the newest `/scan` against the localisation map
-(`/map`) within 3 m of it, at every heading, and places the robot where the
-scan fits, if it fits clearly. The console shows one of three outcomes:
+now a hint. The relay matches the lidar against the localisation map (`/map`)
+within 3 m of it, at every heading, and places the robot where the scan fits,
+if it fits clearly. Since 2026-11-11 (edge `3b7b707`, not yet run on the
+robot) it combines every `/scan` from the last 2 s taken while the robot stood
+still, one point per 5 cm, at most 1500 points; if the robot has only just
+stopped it uses the newest scan alone. One scan was not enough: at one office
+spot a single scan matched at 85 % once and at 57 % seventeen minutes later.
+The console shows one of three outcomes:
 
 | Outcome | What happened |
 |---|---|
@@ -400,6 +536,10 @@ topic at a time. Expect:
   (WARN under 5 Hz), `/front_scan_now`, `/back_scan_now` and
   `/foot_odom/data` has a publisher and a rate.
 - `/planning_map` published and read by `global_costmap`.
+- `/obstacle_cloud` at 5 Hz or more, and PASS for `low_obstacle_layer` and
+  `/obstacle_cloud reader` on both `local_costmap` and `global_costmap`
+  (§7.1). `WARN obstacle cloud off` means the stack was started with
+  `--no-obstacle-cloud`: the planner will not route round anything new.
 - `/stop_zone` and `/slow_zone` listed.
 - `map_server`, `amcl`, `planning_map_server`, `controller_server`,
   `planner_server` and `collision_monitor` all `active`.
@@ -445,103 +585,189 @@ their own; discount them.
 6. In the bridge log, look for `joy publisher watchdog tripped`. Any line
    means the bridge stalled for more than 150 ms during a drive.
 
-### 7.1 The obstacle cloud (off by default)
+### 7.1 The obstacle cloud (on by default with Nav2)
 
-*Written from the code on 2026-11-11, not yet run on the device.* Design and
-numbers: `nav_stack/README.md`, "The obstacle cloud".
+*Written from the code on 2026-11-11 (edge `1cc7227`, `051e609`), not yet run
+on the device.* Design and numbers: `nav_stack/README.md`, "The obstacle
+cloud".
 
-The local costmap marks from `/scan`, which is cut 1.2–2.0 m above the floor,
-and from the robot's two narrow near-field scans. Between the floor and 1.2 m
-nothing else marks, so a chair or a box can be invisible to the controller.
-`--obstacle-cloud` changes that:
+The planning grid knows only the day of the survey. A box put down since then
+is not on it. The obstacle cloud is how the robot sees it:
 
-- `cloud_to_scan` also cuts **0.05–0.9 m above the floor** out of the levelled
-  cloud.
-- It thins the result to one point per 5 cm voxel, at most 3000 points.
-- It publishes it on `/obstacle_cloud`, stamped like `/scan`.
-- A voxel layer in the local costmap, `low_obstacle_layer`, marks from it and
-  clears from it.
+- `cloud_to_scan` fits the floor in **every** cloud, cuts **0.05–0.9 m above
+  that floor**, keeps one point per 5 cm voxel, at most 3000, and publishes
+  the result on `/obstacle_cloud`, stamped like `/scan`.
+- A voxel layer, `low_obstacle_layer`, marks from it in **both** costmaps:
+  - **global** — the planner. It replans at 1 Hz while the robot walks, so the
+    path bends round a new box and the robot follows the new path. The global
+    costmap also takes the robot's two near-field scans
+    (`scan_obstacle_layer`), and now updates at 2 Hz;
+  - **local** — the controller stops for it.
+- With it on, the planning grid is served with every **unknown cell turned
+  occupied**, so a clearing ray can never make unseen space plannable. A
+  `--free boundary` grid has no unknown cells anyway. On a `--free walked`
+  grid this costs about 0.2 m at each edge of the free area (§8).
 
-It is off unless asked for. With it off, every parameter is what it was. Turn
-it on only after the first walk has passed without it, so that one change is
-tested at a time.
+It is **on by default with `--nav2`**, under `nav_up.sh` and under the service
+(`NAV_OBSTACLE_CLOUD=` left empty in `nav.env`). To turn it off, add
+`--no-obstacle-cloud` to `nav_up.sh`, or set `NAV_OBSTACLE_CLOUD=false` and
+restart the service. Off, the planner sees only the grid: a box in an aisle
+stops the robot, and the goal fails. `nav_check.sh` warns while it is off.
 
-```bash
-ssh rover@10.0.12.116 '~/roverhub/roverhub-edge/scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml> --obstacle-cloud --lidar-z <m>'
-```
+The first walk to a tapped point (2026-11-11) ran before this change, with the
+cloud off. A walk with it on is a change of its own.
 
-`--obstacle-cloud` needs `--nav2`. `--lidar-z` replaces the 0.25 m
-placeholder for the lidar's height above `base_link`. Add `--dry-run` to print
-the launch line without starting anything.
+**The lidar height.** The survey put the lidar **0.445 m** above the floor
+while walking (0.59 m at the start), not the 0.75 m first assumed. At 0.45 m
+the old settings would have marked the floor itself as an obstacle. The
+configuration now uses the survey's figure: `base_link_height: 0.20` in
+`nav_stack/config/obstacle_cloud.yaml`, plus `lidar_z` 0.25 (the launch's
+placeholder), makes 0.45 m. It still needs a tape measure (step 1 below).
+Because the floor is fitted per cloud, a wrong height costs little. It still
+decides three things: the floor used when none can be fitted (a cramped
+space), where the fit looks for the floor (0.25 m either side), and the range
+limit.
 
-**What it sees, and what it cannot.** The lidar's lowest beam is 7° below its
-own horizon. The mount is tilted nose-down, about 5.3° standing and 5.9°
-walking. *That direction is derived from the sign of the measured
-`floor_slope_x`, not measured directly.* With the lidar about 0.75 m up:
+**The range is 1.7 m.** At 0.45 m and the walking tilt, the lowest beam
+reaches the floor at 1.96 m. Stopping at 1.7 m means a cloud with no fitted
+floor still sees no floor, unless the body pitches about 1.5° more than the
+mount.
 
-| direction | lowest thing seen at 1 / 2 / 2.5 m | floor first seen |
+**What it sees**, with the lidar 0.45 m up:
+
+| direction | lowest thing seen at 1 / 1.5 / 1.7 m | floor first seen |
 |---|---|---|
-| ahead | 0.53 / 0.31 / 0.20 m | ~3.4 m |
-| sideways | 0.63 / 0.50 / 0.44 m | ~6 m |
-| behind | 0.72 / 0.69 / 0.68 m | ~25 m |
+| ahead | 0.23 / 0.12 / 0.08 m | ~2.1 m |
+| sideways | 0.33 / 0.27 / 0.24 m | ~3.7 m |
+| behind | 0.42 / 0.41 / 0.40 m | ~15 m |
 
-- **Ahead:** a 0.3 m box is seen from about 2 m and then held as the robot
-  closes in. A chair seat is seen from about 1.4 m. Desks and tables are seen
-  at any range.
+- **Ahead:** a 0.3 m box is seen from 1.7 m and then held as the robot closes
+  in. A chair seat is seen from about 1 m. Desks and tables at any distance.
 - **It never sees:**
-  - anything under about 0.2 m within its 2.5 m range;
+  - anything beyond 1.7 m;
+  - anything lower than about 0.1 m within that range;
   - low things beside or behind the robot;
-  - drops of any kind. Stairwells and edges still need no-go zones.
-- **Why the range stops at 2.5 m:** the floor ahead comes into view at about
-  3.4 m. A floor return in the band would be held as an obstacle. A steeper
-  final mount brings the floor closer; re-measure the tilt before using this
-  there.
+  - drops of any kind. Stairwells and edges still need no-go zones (§3.1).
+- **A mark stays until a ray passes through it.** Locally, until it leaves
+  the 6 m window. Globally, until a ray passes through it or the global
+  costmap is cleared. So a box that was moved while out of view can keep
+  bending plans. When it blocks the only way through, planning fails and Nav2
+  clears the global costmap by itself.
 
-**Before turning it on:**
+**Before trusting it**, in this order:
 
-1. Measure, with the robot standing:
-   - floor to the body centre: `base_link_height`;
-   - floor to the lidar's optical centre.
-   Then set two values in `nav_stack/config/obstacle_cloud.yaml`:
-   `base_link_height`, and `origin_z` = −`base_link_height`. Keep
-   `tests/test_obstacle_cloud.py` green. Pass the lidar height minus
-   `base_link_height` as `--lidar-z`.
-2. Rebuild once, because a new data file is installed:
+1. Tape-measure, robot standing: floor to the lidar's optical centre (L), and
+   if you can, floor to the body centre. If L is not 0.45 m, change it **in
+   the repo**, not on the device:
+   - set `base_link_height` in `nav_stack/config/obstacle_cloud.yaml` to the
+     body-centre height, or L − 0.25 if you could not measure it. Change only
+     that: every costmap height is worked out from it at launch;
+   - if `base_link_height` + 0.25 is not L, pass the difference as `lidar_z`:
+     `nav_up.sh --lidar-z <L − base_link_height>`, or `NAV_LIDAR_Z=` in
+     `nav.env`;
+   - set `LIDAR_HEIGHT_STANDING` in `nav_stack/tests/test_obstacle_cloud.py`
+     to L, and run that test. If L is under 0.445, the test says how far to
+     lower `obstacle_range_max`;
+   - commit, push, and deploy (§5.1).
+2. Rebuild once, because the package has two new modules:
    `cd ~/roverhub/nav_ws && colcon build --symlink-install --packages-select nav_stack`.
-3. Baseline with it off and perception running: `scripts/nav_check.sh`, then
-   `scripts/measure_nav_load.sh 60`. Note three numbers: the `/scan` rate, and
-   the CPU of `cloud_to_scan` and of `controller_serv`.
-4. Restart with `nav_down.sh`, then `nav_up.sh --nav2 ... --obstacle-cloud
-   --lidar-z <m>`. In `~/nav_logs/nav.log`, find the `obstacle cloud ON` line
-   and check:
-   - the band reads 0.05–0.9 m;
-   - "floor visible from" is at least 0.5 m beyond 2.5 m;
-   - there is no `NOT published` error;
-   - there is no "reaches the floor" warning.
-5. Run `scripts/nav_check.sh` and check:
-   - `/obstacle_cloud` runs at 5 Hz or more, with a stamp age under 0.2 s;
-   - `low_obstacle_layer` is loaded and `local_costmap` subscribes to it;
-   - there are no plugin or parameter errors;
-   - `/scan` is still at 5 Hz or more.
-6. Run `scripts/measure_nav_load.sh 60` again and compare it with step 3. Stop
-   if `/scan` falls under 5 Hz or a core is saturated. Grep `nav.log` for
-   `point cap`: frequent hits mean the cap is thinning the cloud.
+3. Baseline with it off and perception running: start with
+   `--no-obstacle-cloud`, then `scripts/nav_check.sh` and
+   `scripts/measure_nav_load.sh 60`. Note the `/scan` rate and the CPU of
+   `cloud_to_scan`, `controller_serv` and `planner_server`.
+4. Restart without the flag (`--dry-run` prints the launch line first). In
+   `~/nav_logs/nav.log`:
+   - `obstacle cloud ON` appears twice, once from the launch and once from
+     `cloud_to_scan`;
+   - the band reads 0.05–0.9 m above the floor;
+   - "floor visible from" is at least 1.95 m (0.25 m beyond 1.7 m);
+   - "floor fitted per cloud: ON";
+   - `planning grid served with unknown as occupied (N of M cells)`;
+   - no `NOT published` error, no "reaches the floor" warning, and no plugin
+     or parameter error from `global_costmap`.
+5. Run `scripts/nav_check.sh`:
+   - `/obstacle_cloud` at 5 Hz or more, stamp age under 0.2 s;
+   - `low_obstacle_layer` and `/obstacle_cloud reader` PASS for both
+     `local_costmap` and `global_costmap`. The global PASS line lists the
+     plugins: `scan_obstacle_layer` must be among them;
+   - `/scan` still at 5 Hz or more.
+
+   By hand, `ros2 param get /global_costmap/global_costmap low_obstacle_layer.origin_z`
+   must read −`base_link_height`.
+6. Run `scripts/measure_nav_load.sh 60` again and compare it with step 3.
+   `ros2 topic hz /global_costmap/costmap_updates` should be close to 2 Hz.
+   Stop if `/scan` falls under 5 Hz or a core is saturated. Grep `nav.log`
+   for `point cap`: frequent hits mean the cap is thinning the cloud.
 7. Write down the `/livox/lidar stamp age` line from `nav_check.sh`. It does
-   not affect this design. It decides whether anything could ever read the
-   raw cloud through TF.
-8. With the robot standing still in an open corridor, look at the local
-   costmap. Nothing new may appear on open floor or around the body. If
-   something does, it is a floor or body return: recheck step 1 and the tilt,
-   and look for the 0.48 m sliver at 82–83° seen on 2026-11-09.
-9. With the robot still, put a box of about 0.3 m 2 m ahead, and a chair
-   1.5 m ahead. Both must be marked. Remove the box: it stays marked, which is
-   expected (a voxel is cleared only by a ray through it).
+   not affect this design.
+8. Robot standing still in an open corridor. In RViz, the local costmap
+   (`/local_costmap/costmap`) **and** the global one
+   (`/global_costmap/costmap`) must show nothing new around the robot or
+   ahead on open floor. Marks there are floor or body returns (§8). In the
+   global costmap the edges of the free area should be inflated like walls.
+   **Then walk it by hand** with the remote, Nav2 not driving, for a minute
+   through open floor and down an aisle. Read the line `cloud_to_scan` logs
+   every 30 s, `obstacle cloud: floor fitted in N of M clouds, …`:
+   - N/M close to 1 in open space;
+   - "last floor … m below the lidar" within about 2 cm of your tape;
+   - the slope is the body's pitch beyond the mount. Near 0.2 the fit is
+     refused.
+
+   Repeat lying and standing. Turn the remote off again afterwards.
+9. Robot still: a box about 0.3 m tall 1.5 m ahead, and a chair 1.2 m ahead.
+   Both must be marked in both costmaps. Remove the box: it stays marked,
+   which is expected. This must drop it from the global costmap:
+   `ros2 service call /global_costmap/clear_entirely_global_costmap nav2_msgs/srv/ClearEntireCostmap`.
 10. Turn the robot in place by hand near the box and watch for a smeared
     trail of marks. A cloud stamped on receipt smears while turning, and the
-    voxel layer keeps the smear.
-11. Check that `nav_check.sh`'s `/scan height limit` line reads PASS (§8).
-12. Only then walk with it on, as a change of its own, and write the results
-    here.
+    voxel layers keep the smear; the global one until it is cleared.
+11. `nav_check.sh`'s `/scan height limit` line reads PASS (§8).
+12. The planner: §7.2.
+13. Only then use it for other walks, and write the results here.
+
+### 7.2 Walk round an obstacle
+
+*Written from the code on 2026-11-11, not yet run on the device.* This is the
+test the obstacle cloud is for. Do §7.1 steps 1–11 first.
+
+Preconditions: handheld remote off, tether on, E-Stop in hand. Both stacks
+running (§4 with `--nav2`, §5), `nav_check.sh` clean, the robot placed (§6)
+and the outcome `confirmed` or `corrected`. In RViz show `/plan`,
+`/global_costmap/costmap` and `/local_costmap/costmap`.
+
+**1. A box with a way round it.**
+
+1. Pick a straight aisle in the free area of the planning grid, wide enough
+   for the robot (0.35 m) to pass beside a box with room to spare.
+2. Put a box about 0.3 m tall in the middle of it.
+3. Stand the robot 3 m or more before the box, facing it.
+4. Tap a goal about 2 m beyond the box, in the same aisle.
+
+Expected: once the box is marked (from about 1.7 m), `/plan` bends round it
+within about 2 s, and the robot follows the new path without stopping. A low
+box that only the cloud sees leaves about one replan before the controller
+would stop, so it may stop instead. Then Nav2 clears the local costmap and
+tries again; that is not an immediate abort.
+
+Write down: the time from the box being marked to the bent plan, whether the
+robot stopped, and how far it passed from the box.
+
+**2. A box with no way past.**
+
+1. Block the aisle (a second box, or the box moved to a narrow spot).
+2. Tap the same goal.
+
+Expected: the plan fails, Nav2 clears the global costmap and tries again.
+After its recovery rounds the goal aborts.
+
+⚠️ After that clear the planner may route **through** the box again until it
+is marked again, and the cloud cannot see a low box once the robot is close.
+Then only the front scan, the controller and the collision monitor stand
+between the robot and the box. Watch for exactly that and stand by to take
+control. If the robot stops facing the box and will not turn, take control
+and turn it away (§8).
+
+Afterwards, remove the boxes and clear the global costmap (§7.1, step 9).
 
 ## 8. When something's wrong
 
@@ -559,7 +785,8 @@ walking. *That direction is derived from the sign of the measured
 | AMCL never leaves "set the initial pose" | Nobody placed the robot (§6), or `NAV_MAP_ID` does not match the console map the position was set on — the bridge refuses a pose on a different map. |
 | Robot reads "lost" a few seconds after being placed | Fixed 2026-11-10: AMCL publishes `/amcl_pose` only after the robot moves, so the relay now reports the pose from TF `map → base_link` at 10 Hz. If it recurs, check `/tf` is flowing. |
 | `nav_up: --nav2 needs --planning-map` | No planning grid given, or the path is wrong. Make one (§3.1). The localisation map is never planned on. |
-| A goal is refused or aborts at once though the floor is clear | The goal, or the robot, is outside the walked corridor of the planning grid, so it is in unknown space. Tap on the path the robot walked during the survey, or re-survey to widen it. |
+| A goal is refused or aborts at once though the floor is clear | The goal, or the robot, is outside the free area of the planning grid. With `--free boundary`: outside the geofence, in a no-go zone, or in open floor the walked path cannot reach (light grey in the preview, §3.1). With `--free walked`: off the walked corridor, in unknown space. Tap inside the free area, or fix the boundary and rebuild (§3.1). |
+| A goal tapped near the edge of the free area is refused, or the walk ends short of it (*from the code, 2026-11-11, not seen on the device*) | Everything outside the free area is lethal to the planner and inflated like a wall. Since 2026-11-11, with the obstacle cloud on, that includes unknown cells: the grid is served with them turned occupied (`planning grid served with unknown as occupied` in `nav.log`). The robot's centre stays at least 0.20 m (the padded half-width) inside the edge, so a goal tapped within about 0.2 m of it plans to a point up to 0.25 m away (the goal tolerance), or is refused. On the office's walked-mode grid this took the plannable area from 82.7 to 79.6 m². The bridge adds its own margin at a no-go zone or the geofence: 0.4 m (`NAV_ZONE_MARGIN_M`, §5). Tap further in. |
 | Walk refused or stopped "it can no longer see obstacles" (`scan_stale: lidar`, `front` or `back`) | That scan stopped arriving at the relay child for longer than `NAV_SCAN_STALE_MS`. `lidar` is `/scan` (the driver or `cloud_to_scan`); `front` and `back` are the robot's own scans through `scan_restamp`. Check `ros2 topic hz` on each. If `/scan` is only slow under load, raise the limit, up to 2000. |
 | Walk refused `REJECTED_NOT_LOCALISED` | The pre-walk check (§6.2): the scan does not match the map where AMCL has the robot, or no recent `/scan` / no `/map` reached the relay. Set the position again; if it comes back `unconfirmed`, its reason says which. |
 | Walk refused `zones_not_loaded` | `NAV_ZONES_FILE` is unset, unreadable, malformed, or made for a different map than `NAV_MAP_ID`. The bridge log says which at start-up. |
@@ -568,5 +795,6 @@ walking. *That direction is derived from the sign of the measured
 | Nav goals refused "joy_unusable" | `DRIVE_CHANNEL` is not `joy`, the robot is not in a walk state, or the handheld remote is on. |
 | Low-level telemetry (battery, IMU) goes silent after a nav change | ROS 2 sourced into the bridge's own environment: its CycloneDDS libraries shadow the ones `dds_middleware_python` bundles. Only `NAV_PYTHON` (the relay child) may load ROS 2. |
 | The local costmap shows nothing from the lidar: only the robot's two narrow scans mark, and walls beyond 3.5 m never appear (*from the code, 2026-11-11, not seen on the device*) | The height-limit trap. In Nav2 Humble a costmap source's `min_obstacle_height` and `max_obstacle_height` both default to 0.0. Points outside that window, measured in `odom`, are dropped. `/scan` arrives `lidar_z` (0.25 m) above `base_link`, so it fell outside. `nav2_quad.yaml` now sets −1.0…2.0 on all three sources and on the layer. `nav_check.sh`'s `/scan height limit` line reads the value the running costmap uses: a WARN means the installed yaml is older than the fix, so pull and restart. Found by reading the configuration, not on the device. |
-| With `--obstacle-cloud`, the local costmap marks open floor ahead, or a ring around the robot (*from the code, 2026-11-11, not seen on the device*) | Floor or body returns in the 0.05–0.9 m band. Either `base_link_height` / `--lidar-z` is wrong, which slides the band down by the error, or the tilt is wrong: `floor_slope_x` is a fixed measurement, and the real tilt moves with posture. Measure both standing (§7.1 step 1). Check the "floor visible from" figure on the `obstacle cloud ON` line in `nav.log` against `obstacle_range_max` (2.5 m). Turn it off (drop `--obstacle-cloud`) while you do. |
-| `obstacle cloud hit its 3000-point cap` in `nav.log` (*from the code, 2026-11-11, not seen on the device*) | More than 3000 voxels were in the band within 2.5 m, so the cloud was thinned evenly and small things may be missed. Occasional hits in clutter are expected. If it happens on most frames, raise `obstacle_max_points` in `config/obstacle_cloud.yaml` and re-measure the CPU with `measure_nav_load.sh` before keeping it. |
+| Phantom obstacles on open floor: marks ahead of the robot or a ring round it, in either costmap, and plans that bend round nothing or are refused (*from the code, 2026-11-11, not seen on the device*) | Floor or body returns in the 0.05–0.9 m band. Read the line `cloud_to_scan` logs every 30 s in `nav.log`: `obstacle cloud: floor fitted in N of M clouds, …`. If N is well below M, many clouds fall back to the configured floor, so the configured lidar height decides, and it is wrong: `base_link_height` + `lidar_z` must be the taped height (§7.1 step 1). "last floor … m below the lidar" should be within about 2 cm of the tape; if it is not, tape it again, standing. Also check "floor visible from" on the `obstacle cloud ON` line: it must be beyond `obstacle_range_max` (1.7 m), with no "reaches the floor" warning. A height set too HIGH is the one that marks floor. Marks in the global costmap stay until it is cleared, so clear it after the fix (§7.1 step 9). While you fix it, `--no-obstacle-cloud` turns it off. |
+| `obstacle cloud hit its 3000-point cap` in `nav.log` (*from the code, 2026-11-11, not seen on the device*) | More than 3000 voxels were in the band within 1.7 m, so the cloud was thinned evenly and small things may be missed. Occasional hits in clutter are expected. If it happens on most frames, raise `obstacle_max_points` in `config/obstacle_cloud.yaml` and re-measure the CPU with `measure_nav_load.sh` before keeping it. |
+| `roverhub-bridge` stays `activating`, then is stopped and started again about every 95 s; a standing robot lies down each time (*from the code, 2026-11-11, not seen on the device*) | The new unit (`Type=notify`, §5.1) was installed before the new code was deployed. A bridge older than edge `764b163` never tells systemd it is ready, so systemd stops it when `TimeoutStartSec` (90 s) runs out, with SIGINT, and `Restart=always` starts it again 5 s later. Deploy first (`update_edge.sh`), then `sudo systemctl restart roverhub-bridge`. If the code is new and it still never goes `active`, the bridge has not reached the broker (the robot link is not needed for `active`): `journalctl -u roverhub-bridge -n 40`. |

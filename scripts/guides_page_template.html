@@ -310,18 +310,17 @@ button { font: inherit; color: inherit; }
       <section class="task" aria-labelledby="map-h">
         <div class="task-head">
           <span class="eyebrow">Doing today</span>
-          <h2 id="map-h">Tap-to-walk: Nav2 on the Jetson</h2>
-          <p>Follow guide 15 from top to bottom. The map comes from a survey (guide 13); perception (guide 14) can run beside it.</p>
+          <h2 id="map-h">Tap-to-walk: round an obstacle</h2>
+          <p>Guide 15, in this order. The obstacle cloud is now on with Nav2, and the grid is walkable anywhere inside the boundary you draw. The new parts were written from the code on 2026-11-11 and have not run on the device yet.</p>
         </div>
         <ol class="steps">
-          <li><div><b>One-time install</b><span class="what">Check the Nav2 packages, then build <code>nav_stack</code> as a workspace linked to the repo.</span> <button class="go" data-go="g15" data-sec="2">15 §2</button></div></li>
-          <li><div><b>Put the same map in both places</b><span class="what">The structure-slice grid in <code>~/maps/</code> on the Jetson, and the packed bundle in the console. Freeze it to active on Missions › Maps.</span> <button class="go" data-go="g15" data-sec="3">15 §3</button></div></li>
-          <li><div><b>Make the planning grid and the zone file</b><span class="what">Export the survey path, run <code>planning_grid.py</code>, copy the grid and <code>zones.json</code> to the Jetson. Redo it when a zone changes. Not yet run on the device.</span> <button class="go" data-go="g15" data-sec="3.1">15 §3.1</button></div></li>
-          <li><div><b>Start the stack</b><span class="what"><code>scripts/nav_up.sh</code> with the map; for planning add <code>--nav2 --planning-map</code>. Nothing moves yet.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
-          <li><div><b>Turn nav on in the bridge</b><span class="what">Five <code>.env</code> lines, the zone file among them, then restart with SIGINT. A standing robot lies down.</span> <button class="go" data-go="g15" data-sec="5">15 §5</button></div></li>
-          <li><div><b>Place the robot</b><span class="what">LiveOps › Set position: press where it stands, drag the way it faces.</span> <button class="go" data-go="g15" data-sec="6">15 §6</button></div></li>
-          <li><div><b>First walk</b><span class="what">Check the stack first, then six tests in order. Remote off, tether on, E-Stop in hand.</span> <button class="go" data-go="g15" data-sec="7">15 §7</button></div></li>
-          <li><div><b>Stop the stack</b><span class="what"><code>scripts/nav_down.sh</code>. Never <code>pkill -f</code> over ssh.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
+          <li><div><b>Tape-measure the lidar height</b><span class="what">Robot standing, floor to the lidar's optical centre. The config assumes 0.45 m; if it is not, change <code>base_link_height</code> in the repo, commit and push.</span> <button class="go" data-go="g15" data-sec="7.1">15 §7.1</button></div></li>
+          <li><div><b>Deploy</b><span class="what"><code>scripts/update_edge.sh</code>, then rebuild <code>nav_ws</code> once. Code first: the new bridge unit cannot run the old code.</span> <button class="go" data-go="g15" data-sec="5.1">15 §5.1</button> <button class="go" data-go="g07" data-sec="2.4">07 §2.4</button></div></li>
+          <li><div><b>Install the bridge and nav units</b><span class="what"><code>install_service.sh</code> and <code>install_nav_service.sh</code>, then the <code>sudo</code> lines they print, on the device. Restart the bridge: a standing robot lies down.</span> <button class="go" data-go="g15" data-sec="5.1">15 §5.1</button> <button class="go" data-go="g15" data-sec="4.1">15 §4.1</button></div></li>
+          <li><div><b>Draw the boundary and rebuild the grid</b><span class="what">A geofence round the office and no-go zones at every drop and stair, on Missions › Maps. Then <code>planning_grid.py --free boundary</code>, check the amber and red patches, copy the grid and <code>zones.json</code>, restart the stack and the bridge.</span> <button class="go" data-go="g15" data-sec="3.1">15 §3.1</button></div></li>
+          <li><div><b>Start and verify the stack</b><span class="what"><code>scripts/nav_check.sh</code>: the obstacle cloud must reach both costmaps. Then the checks before trusting it, with the robot still or driven by hand.</span> <button class="go" data-go="g15" data-sec="7">15 §7</button> <button class="go" data-go="g15" data-sec="7.1">15 §7.1</button></div></li>
+          <li><div><b>Place the robot</b><span class="what">LiveOps › Set position: press where it stands, drag the way it faces. Look for <i>confirmed</i> or <i>corrected</i>.</span> <button class="go" data-go="g15" data-sec="6">15 §6</button></div></li>
+          <li><div><b>Walk round a box</b><span class="what">A 0.3 m box in an aisle with room beside it: the plan should bend round it within about 2 s. Then with no way past. Remote off, tether on, E-Stop in hand.</span> <button class="go" data-go="g15" data-sec="7.2">15 §7.2</button></div></li>
         </ol>
         <div class="split">
           <div class="pane">
