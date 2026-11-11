@@ -136,11 +136,16 @@ def test_the_local_costmap_has_a_footprint_and_no_radius(params):
     assert "robot_radius" not in costmap(params, "local_costmap")
 
 
-def test_the_global_circle_covers_the_footprint_turning_in_place(params):
-    # A path planned for this circle always leaves room to turn on the spot.
-    pts = footprint(params)
-    circumscribed = max(math.hypot(x, y) for x, y in pts)
-    assert costmap(params, "global_costmap")["robot_radius"] >= circumscribed
+def test_the_planner_plans_for_the_body_not_the_circle_it_turns_in(params):
+    # A 0.74 m circle (the body turning on the spot) left 1.9 m2 of the PICT
+    # office's 135.6 m2 plannable from where rover-jetson stood (2026-11-11):
+    # its aisles are 0.6-0.8 m. The body with a margin left 80 m2. The planner
+    # plans for the body; turning room is the controller's and the collision
+    # monitor's to check where the robot actually turns.
+    gc = costmap(params, "global_costmap")
+    assert "robot_radius" not in gc
+    assert ast.literal_eval(gc["footprint"]) == footprint(params)
+    assert 0.0 < gc["footprint_padding"] <= 0.05
 
 
 @pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])

@@ -318,11 +318,19 @@ global_costmap:
       update_frequency: 1.0
       publish_frequency: 1.0
       resolution: 0.05
-      # A circle, deliberately: the footprint's circumscribed radius
-      # (hypot(0.325, 0.175) = 0.369 m, rounded up). A path planned for this
-      # circle always leaves room to turn in place anywhere along it, which
-      # RPP's rotate-to-heading and the spin recovery both do.
-      robot_radius: 0.37
+      # The body, as in the local costmap, padded 2.5 cm for the legs' swing
+      # (unmeasured). Until 2026-11-11 this was a 0.37 m circle -- the body
+      # turning on the spot -- so every path left room to turn anywhere along
+      # it. In the PICT office, whose aisles run 0.6-0.8 m between desks, that
+      # left 1.9 m2 of 135.6 m2 plannable from where rover-jetson stood, and
+      # every goal in an aisle was refused; the body leaves 80 m2.
+      # COST, plainly: a path no longer promises room to turn on it. RPP's
+      # rotate-to-heading and the spin recovery still turn where the robot is,
+      # and in a narrow aisle the collision monitor's stop zone (it covers the
+      # tail) stops a turn that would sweep into something; the goal then
+      # fails rather than the robot hitting it.
+      footprint: "[[0.325, 0.175], [0.325, -0.175], [-0.325, -0.175], [-0.325, 0.175]]"
+      footprint_padding: 0.025
       # Unknown stays unknown, so allow_unknown: false in planner_server can
       # refuse it. Without this every unknown cell would read as free.
       track_unknown_space: true
@@ -352,9 +360,9 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         # Same radius and decay as the local costmap, so the planner and the
-        # controller agree on what "near a wall" costs. With the 0.37 m circle
-        # (inscribed = circumscribed) the graded band is d = 0.37 .. 0.80 m:
-        # 0.43 m of graded cost beyond the circle, ~86 at its edge.
+        # controller agree on what "near a wall" costs. With the padded body
+        # (inscribed 0.20 m, the padded half-width) the graded band is
+        # d = 0.20 .. 0.80 m, so paths still keep to the middle of an aisle.
         inflation_radius: 0.8
         cost_scaling_factor: 2.5
 
