@@ -1148,8 +1148,9 @@ async def test_drive_forwards_the_setpoint_to_the_driver(make_config):
 
 @pytest.mark.asyncio
 async def test_drive_passes_speed_ratio_and_sdk_state_to_the_driver(make_config):
-    """/joy needs both: the ratio to undo the browser's pre-scaling, and the SDK
-    state to switch balance_stand -> walk before the first stick."""
+    """/joy needs both: the ratio to refuse a bad one (the robot already holds
+    it as its speed %), and the SDK state to switch balance_stand -> walk
+    before the first stick."""
     adapter = _StubAdapter(sdk_state="balance_stand")
     driver = _StubVelocityDriver()
     sender = CommandSender(

@@ -668,10 +668,11 @@ class CommandSender:
                 raise SdkExecutionError(
                     "DRIVE was cancelled by a stop request before it reached the robot"
                 )
-            # The ratio and state matter only on /joy (drive_channel.py): the
-            # ratio undoes the browser's pre-scaling, and the state decides
-            # whether /joy may drive at all (walk, or balance_stand switched
-            # to walk before the first stick).
+            # The ratio and state matter only on /joy (drive_channel.py). The
+            # ratio is the robot's own speed %, already set above with
+            # set_speed_ratio; /joy no longer scales by it, only refuses a bad
+            # one. The state decides whether /joy may drive at all (walk, or
+            # balance_stand switched to walk before the first stick).
             await self._velocity_driver.set_velocity(
                 velocity, resolved_gait, speed_ratio=clamped_speed_ratio, sdk_state=sdk_state,
             )

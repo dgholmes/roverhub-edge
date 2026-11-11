@@ -128,13 +128,45 @@ def _is_rest(frame):
 # --- mapping ----------------------------------------------------------------
 
 
-async def test_forward_request_maps_through_the_curve_after_undoing_the_ratio():
+async def test_forward_request_maps_straight_through_the_curve():
     driver, link, _, clock, _ = _driver()
-    await driver.set_velocity((0.75, 0.0, 0.0), "walk", speed_ratio=80)
+    await driver.set_velocity((0.51, 0.0, 0.0), "walk", speed_ratio=80)
     await _ticks(driver, clock, 1)
     axes, _ = link.frames[-1]
-    assert axes[1] == pytest.approx(stick_for(0.6, FORWARD_CURVE))
+    assert axes[1] == pytest.approx(stick_for(0.51, FORWARD_CURVE))
+    assert axes[1] == pytest.approx(0.8)
     assert axes[0] == 0.0 and axes[3] == 0.0
+
+
+async def test_the_speed_ratio_does_not_scale_the_stick():
+    """The robot applies its own speed % to the stick, as it does for the
+    remote; scaling here as well would apply it twice."""
+    frames = []
+    for ratio in (30, 80):
+        driver, link, _, clock, _ = _driver()
+        await driver.set_velocity((0.38, -0.27, 0.78), "walk", speed_ratio=ratio)
+        await _ticks(driver, clock, 1)
+        frames.append(link.frames[-1])
+    assert frames[0] == frames[1]
+
+
+async def test_full_stick_velocities_give_full_stick():
+    """The console's held key sends each curve's top point: full forward and
+    strafe, and the turn stick's measured ceiling of 0.8."""
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.64, 0.32, 1.04), "walk", speed_ratio=30)
+    await _ticks(driver, clock, 1)
+    axes, _ = link.frames[-1]
+    assert axes[1] == pytest.approx(1.0)  # forward
+    assert axes[3] == pytest.approx(1.0)  # strafe
+    assert axes[0] == pytest.approx(0.8)  # turn
+
+    await driver.set_velocity((-0.64, -0.32, -1.04), "walk", speed_ratio=30)
+    await _ticks(driver, clock, 1)
+    axes, _ = link.frames[-1]
+    assert axes[1] == pytest.approx(-1.0)
+    assert axes[3] == pytest.approx(-1.0)
+    assert axes[0] == pytest.approx(-0.8)
 
 
 async def test_no_ratio_means_the_velocity_is_used_as_is():

@@ -8,9 +8,12 @@ it streams sensor_msgs/Joy on /joy at ~22 Hz and the robot's own locomotion
 reads it. So this sibling turns the same DRIVE intent into stick frames and
 hands them to the joy publisher child (`joy_link.py`) at the remote's rate.
 
-Velocities map to sticks through the measured curves in `joy_mapping.py`; DRIVE
-arrives pre-scaled by the browser for the robot's speed setting, so the target
-per axis is `v * speed_ratio / 100` before the curve.
+Velocities map straight to sticks through the measured curves in
+`joy_mapping.py`, with no speed_ratio scaling here. The ratio is the robot's own
+speed % -- command_sender sets it with `set_speed_ratio` before every DRIVE --
+and the robot scales the stick by it itself, exactly as it does for the
+handheld remote. So the console's speed tier sets that %, a held key sends a
+full-stick velocity, and pushing harder can never exceed the set speed.
 
 SAFETY
 ------
@@ -95,9 +98,9 @@ class JoyDriver:
     # -- internals -------------------------------------------------------
 
     @staticmethod
-    def _frame_for(velocity: Velocity, speed_ratio: Optional[float]) -> Frame:
-        scale = 1.0 if speed_ratio is None else speed_ratio / 100.0
-        vx, vy, vyaw = (component * scale for component in velocity)
+    def _frame_for(velocity: Velocity) -> Frame:
+        # No speed_ratio here: the robot applies its own speed % to the stick.
+        vx, vy, vyaw = velocity
         axes, buttons = joy_frame(
             stick_for(vyaw, TURN_CURVE),
             stick_for(vx, FORWARD_CURVE),
@@ -195,8 +198,9 @@ class JoyDriver:
         ):
             self._refuse_mid_drive()
             raise SdkExecutionError(f"non-finite DRIVE velocity {velocity} / ratio {speed_ratio}")
-        # 0 would map every request to rest while claiming to drive; above 100
-        # would scale past what the operator asked for.
+        # The ratio no longer shapes the frame -- the robot already holds it as
+        # its speed % -- but a bad one still means a bad DRIVE: 0 would claim
+        # to drive at no speed, and above 100 is no speed the robot has.
         if speed_ratio is not None and not 0 < speed_ratio <= 100:
             self._refuse_mid_drive()
             raise SdkExecutionError(f"DRIVE speed_ratio {speed_ratio} outside (0, 100]")
@@ -210,7 +214,7 @@ class JoyDriver:
                 self._begin_rest()
                 return True
 
-            frame = self._frame_for(velocity, speed_ratio)
+            frame = self._frame_for(velocity)
             if self._driving:
                 changed = frame != self._frame
                 self._frame = frame
