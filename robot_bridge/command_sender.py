@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
 
+from clock import utc_now
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
 from safety_manager import SafetyManager, mission_step_allowed
@@ -767,5 +767,5 @@ class CommandSender:
 
     def _advance(self, command: Command, stage: str, ack: AckHandler) -> None:
         command.current_stage = stage
-        command.stages.append(CommandStageEvent(stage=stage, at=datetime.now(timezone.utc).isoformat()))
+        command.stages.append(CommandStageEvent(stage=stage, at=utc_now().isoformat()))
         ack(command)

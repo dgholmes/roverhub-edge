@@ -43,11 +43,11 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING, Awaitable, Callable, Dict, List, Literal, Optional, Protocol, Set, Tuple, Union,
 )
 
+from clock import utc_now
 from program_runner import (
     RobotView,
     RunGate,
@@ -136,7 +136,7 @@ class ExecutorHost(Protocol):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
 
 
 @dataclass

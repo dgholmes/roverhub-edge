@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
+from clock import utc_now
 from shared.schemas.low_level_telemetry import ImuState, LowerStateFrame, MotorState
 
 LowerStateFrameHandler = Callable[[LowerStateFrame], None]
@@ -38,6 +38,6 @@ class LowLevelReader:
             imu=imu,
             motors=motors,
             battery_level=battery_level,
-            captured_at=datetime.now(timezone.utc).isoformat(),
+            captured_at=utc_now().isoformat(),
         )
         self._on_frame(frame)

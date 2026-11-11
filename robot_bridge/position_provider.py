@@ -14,9 +14,10 @@ Spec: docs/superpowers/specs/2026-09-15-position-seam-and-mission-contracts-desi
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Callable, Optional, Protocol, Tuple, runtime_checkable
 
+from clock import utc_now
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.robot_state import (
     PositionProviderKind,
@@ -29,7 +30,7 @@ Clock = Callable[[], datetime]
 
 
 def _default_clock() -> datetime:
-    return datetime.now(timezone.utc)
+    return utc_now()
 
 
 def compose_map_pose(

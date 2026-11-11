@@ -5,10 +5,10 @@ import json
 import logging
 import sys
 import uuid
-from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
+from clock import CLOCK, utc_now
 from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
@@ -51,7 +51,7 @@ SHUTDOWN_RUN_TIMEOUT_S = 5.0
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
 
 
 class _LatestBattery:
@@ -284,6 +284,12 @@ async def close_drive(drive: DriveChannel, link: Optional[JoyLink]) -> None:
 
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
+    # Before anything is stamped: one attempt to take the backend's time, so a
+    # device that booted with a stale clock (no RTC battery) does not send its
+    # registration and first state 37 min in the past (2026-11-10). A failure
+    # is instant when the network is down and leaves the system clock in use;
+    # CLOCK.run keeps retrying below. See clock.py.
+    await asyncio.to_thread(CLOCK.sync_once, config.cloud_api_url)
     if client_factory is None:
         client_factory = lambda: real_client_factory(config)
 
@@ -561,6 +567,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # Tops up the held gRPC sequence before it decays and publishes /joy at
             # 22 Hz; each brakes or rests if the operator's DRIVE refreshes stop.
             drive.run_watchdog(drive_stop),
+            CLOCK.run(config.cloud_api_url),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
         )
     finally:

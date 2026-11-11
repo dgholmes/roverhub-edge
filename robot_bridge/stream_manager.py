@@ -4,9 +4,11 @@ import logging
 import select
 import socket
 import threading
-from datetime import datetime, timezone
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Optional, Tuple
+
+from clock import utc_now
 
 logger = logging.getLogger("robot_bridge.stream_manager")
 
@@ -73,7 +75,7 @@ class _FrameBuffer:
     def update(self, jpeg_bytes: bytes) -> None:
         with self._cond:
             self._jpeg = jpeg_bytes
-            self._received_at = datetime.now(timezone.utc)
+            self._received_at = utc_now()
             self._seq += 1
             self._cond.notify_all()
 
