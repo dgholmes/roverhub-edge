@@ -1249,3 +1249,137 @@ def test_iter_steps_looks_inside_every_kind_and_refuses_an_unknown_one():
     stranger = dataclasses.make_dataclass("Stranger", [("kind", str), ("blockId", str)])
     with pytest.raises(UnknownStepKind):
         list(iter_steps([stranger("teleport", "x")]))
+
+
+# --- Stairs steps (0.0.21) ----------------------------------------------------------
+
+from shared.schemas.missions import StairsStep  # noqa: E402
+from stairs_step import StairsOutcome  # noqa: E402
+
+
+def flight(block_id: str = "st", direction: str = "up") -> StairsStep:
+    return StairsStep(kind="stairs", blockId=block_id, label=block_id, zoneId="s1", direction=direction)
+
+
+class StairsEffects(FakeEffects):
+    """FakeEffects that answers Stairs steps from a script of StairsOutcome
+    tuples (or callables, run as the attempt)."""
+
+    def __init__(self, answers, **kw):
+        super().__init__(**kw)
+        self.answers = list(answers)
+        self.flights = []
+
+    async def stairs(self, step):
+        self.flights.append(step.blockId)
+        answer = self.answers.pop(0) if self.answers else ("done", None)
+        if callable(answer):
+            answer = await answer()
+        return answer
+
+
+def _logged(fx):
+    return [(e.block_id, e.result, e.reason, e.step_kind) for e in fx.log_entries]
+
+
+async def test_a_stairs_step_that_walks_is_one_command_and_carries_on():
+    fx = StairsEffects([("done", None)])
+    gate, _ = make_gate()
+    out = await run_program([flight(), cmd("after")], fx, gate)
+    assert out == RunOutcome("completed", None, 2)
+    assert fx.flights == ["st"] and fx.sent == ["after"]
+    assert _logged(fx)[:2] == [("st", "started", None, "stairs"), ("st", "done", None, "stairs")]
+
+
+async def test_a_refused_flight_ends_the_run_with_the_consoles_reason_and_logs_its_own():
+    fx = StairsEffects([StairsOutcome("refused", "stairs_not_supported_by_sdk")])
+    gate, _ = make_gate()
+    out = await run_program([flight(), cmd("never")], fx, gate)
+    assert out == RunOutcome("failed", "stairsNotSupported", 1)
+    assert fx.sent == []
+    assert _logged(fx)[-1] == ("st", "failed", "stairs_not_supported_by_sdk", "stairs")
+
+
+@pytest.mark.parametrize("reason, ended", [
+    ("leg_config_unknown", ("failed", "legConfigUnknown")),
+    ("leg_config_unchanged: legs read x 10 s after the switch", ("failed", "legConfigUnchanged")),
+    ("not_at_stairs_entry: 1.20 m and 4 deg from the bottom landing of Main stairs",
+     ("failed", "notAtStairsEntry")),
+    ("not_localised: position is estimated/live", ("failed", "notLocalised")),
+    ("stairs_zone_unknown: s1", ("failed", "stairsZoneUnknown")),
+    ("low_battery", ("aborted", "lowBattery")),
+    ("battery_unknown", ("aborted", "batteryUnknown")),
+])
+async def test_each_refusal_ends_the_run_as_the_table_says(reason, ended):
+    fx = StairsEffects([StairsOutcome("refused", reason)])
+    gate, _ = make_gate()
+    out = await run_program([flight()], fx, gate)
+    assert (out.result, out.reason) == ended
+
+
+async def test_a_take_over_mid_flight_redoes_the_whole_step_after_resume():
+    gate, _ = make_gate()
+
+    async def taken_over():
+        gate.pause()
+        asyncio.get_running_loop().call_soon(gate.resume)
+        return StairsOutcome("cancelled", None)
+
+    fx = StairsEffects([taken_over, ("done", None)])
+    out = await run_program([flight()], fx, gate)
+    assert out == RunOutcome("completed", None, 1)        # a redo is not a new command
+    assert fx.flights == ["st", "st"] and fx.redos == ["st"]
+    assert [r for _, r, _, _ in _logged(fx)] == ["started", "cancelled", "started", "done"]
+
+
+async def test_an_estop_mid_flight_aborts_and_is_never_redone():
+    latched = False
+
+    async def estopped():
+        nonlocal latched
+        latched = True
+        return StairsOutcome("cancelled", None)
+
+    fx = StairsEffects([estopped], estop=lambda: latched)
+    gate, _ = make_gate()
+    out = await run_program([flight(), cmd("never")], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.flights == ["st"] and fx.sent == []
+
+
+async def test_a_stop_mid_flight_ends_with_the_stops_reason():
+    gate, _ = make_gate()
+
+    async def stopped():
+        gate.stop("stopped")
+        return StairsOutcome("cancelled", None)
+
+    fx = StairsEffects([stopped])
+    out = await run_program([flight()], fx, gate)
+    assert out == RunOutcome("aborted", "stopped", 1)
+
+
+async def test_a_flight_is_not_tried_on_a_robot_the_guards_refuse():
+    fx = StairsEffects([], owns=lambda: False)
+    gate, _ = make_gate()
+    out = await run_program([flight()], fx, gate)
+    assert out == RunOutcome("aborted", "controlLost", 0) and fx.flights == []
+
+
+async def test_an_effects_fault_is_never_a_climb():
+    async def broken():
+        raise RuntimeError("boom")
+
+    fx = StairsEffects([broken])
+    gate, _ = make_gate()
+    out = await run_program([flight()], fx, gate)
+    assert out == RunOutcome("failed", "commandFailed", 1)
+
+
+def test_the_stairs_step_kind_is_a_leaf():
+    from program_runner import LEAF_STEP_KINDS
+    assert "stairs" in STEP_KINDS and "stairs" in LEAF_STEP_KINDS
+
+
+def test_a_robot_view_reads_unknown_legs_unless_told():
+    assert view().leg_config == "unknown"

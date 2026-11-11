@@ -414,3 +414,94 @@ def test_goal_zone_rejection_when_not_loaded():
         "REJECTED_NAV_ZONES_NOT_LOADED: NAV_ZONES_FILE is not set"
     # No gate at all on a nav bridge is the same: fail closed.
     assert goal_zone_rejection(None, 0.0, 0.0).startswith("REJECTED_NAV_ZONES_NOT_LOADED: ")
+
+
+# --- stairs zones (0.0.21) -------------------------------------------------------
+#
+# A flight of stairs: walking treats it as no-go with its own reason (only a
+# Stairs step crosses it), and it carries the landings that step starts from.
+
+FLIGHT = ((1.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.0, 1.0))
+
+
+def stairs_json(zone_id="s1", polygon=FLIGHT, label="Main stairs", **stairs):
+    landings = {"bottom_xy_m": [0.5, 0.5], "top_xy_m": [3.5, 0.5], "length_m": None,
+                "lower_floor": None, "upper_floor": None}
+    landings.update(stairs)
+    return {**zone_json(zone_id, "stairs", polygon, label), "stairs": landings}
+
+
+def test_a_stairs_zone_loads_with_its_landings(tmp_path):
+    zones = load_zones(write(tmp_path, doc(stairs_json(length_m=2.4, lower_floor=0, upper_floor=1))))
+    (flight,) = zones.stairs
+    assert zones.no_go == () and flight.kind == "stairs"
+    assert flight.stairs.bottom == (0.5, 0.5) and flight.stairs.top == (3.5, 0.5)
+    assert flight.stairs.walk_length_m == pytest.approx(2.4)
+    assert flight.stairs.run_m == pytest.approx(3.0)
+    assert flight.stairs.ascent_heading_rad == pytest.approx(0.0)
+    assert (flight.stairs.lower_floor, flight.stairs.upper_floor) == (0, 1)
+    assert zones.stairs_zone("s1") is flight and zones.stairs_zone("z1") is None
+
+
+@pytest.mark.parametrize("bad, words", [
+    ({**zone_json("s1", "stairs", FLIGHT)}, "needs its landings"),
+    (stairs_json(bottom_xy_m=[2.0, 0.5]), "inside the zone"),
+    (stairs_json(top_xy_m=[0.5, 0.6]), "apart"),
+    (stairs_json(bottom_xy_m=[0.5]), "bottom_xy_m"),
+    (stairs_json(top_xy_m=[3.5, float("nan")]), "top_xy_m"),
+    (stairs_json(length_m=0), "length_m"),
+    (stairs_json(length_m=31), "length_m"),
+    (stairs_json(lower_floor=-1), "lower_floor"),
+    (stairs_json(upper_floor=True), "upper_floor"),
+    (stairs_json(lower_floor=2, upper_floor=1), "above"),
+    ({**zone_json("z1", "no_go"), "stairs": {"bottom_xy_m": [0, 0], "top_xy_m": [5, 5]}}, "may not carry"),
+])
+def test_a_bad_stairs_zone_refuses_the_whole_file(tmp_path, bad, words):
+    with pytest.raises(NavZonesError, match=words):
+        load_zones(write(tmp_path, doc(zone_json("z9", "no_go", ((10, 10), (11, 10), (11, 11))), bad)))
+
+
+def test_a_no_go_zone_with_a_null_stairs_field_still_loads(tmp_path):
+    zones = load_zones(write(tmp_path, doc({**zone_json(), "stairs": None})))
+    assert len(zones.no_go) == 1 and zones.stairs == ()
+
+
+def _stairs_gate(tmp_path, *more, margin_m=0.4):
+    return build_zone_gate(write(tmp_path, doc(stairs_json(), *more)), "map-venue", margin_m)
+
+
+@pytest.mark.parametrize("x, y", [(2.0, 0.5), (1.0, 0.5), (0.7, 0.5), (3.3, 0.5)])
+def test_walking_into_a_flight_or_within_the_margin_is_refused_with_its_own_reason(tmp_path, x, y):
+    gate = _stairs_gate(tmp_path)
+    assert gate.check(x, y) == "in_stairs_zone: Main stairs"
+    assert goal_zone_rejection(gate, x, y) == "REJECTED_NAV_GOAL_IN_STAIRS_ZONE: Main stairs"
+
+
+def test_the_landings_themselves_can_be_walked_to_when_clear_of_the_margin(tmp_path):
+    # The landings are 0.5 m from the flight: clear of the default 0.4 m margin,
+    # so tap-to-walk (or a route leg) can bring the robot there.
+    gate = _stairs_gate(tmp_path, margin_m=0.4)
+    assert gate.check(0.5, 0.5) is None and gate.check(3.5, 0.5) is None
+    # A landing inside the margin could never be walked to (the backend refuses
+    # to start a Stairs step from one, runs/dispatch.py).
+    tight = _stairs_gate(tmp_path, margin_m=0.6)
+    assert tight.check(0.5, 0.5) == "in_stairs_zone: Main stairs"
+
+
+def test_no_go_is_reported_before_stairs(tmp_path):
+    gate = _stairs_gate(tmp_path, zone_json("z1", "no_go", FLIGHT, "Overlap"))
+    assert gate.check(2.0, 0.5) == "in_no_go_zone: Overlap"
+
+
+def test_the_gate_answers_stairs_lookups_only_when_loaded(tmp_path):
+    gate = _stairs_gate(tmp_path, zone_json("z1", "no_go", ((10, 10), (11, 10), (11, 11))))
+    assert gate.stairs_zone("s1").stairs.top == (3.5, 0.5)
+    assert gate.stairs_zone("z1") is None and gate.stairs_zone("nope") is None
+    assert "1 stairs" in gate.summary
+    unloaded = build_zone_gate(write(tmp_path, doc(stairs_json()), "other.json"), "map-elsewhere", 0.4)
+    assert not unloaded.loaded and unloaded.stairs_zone("s1") is None
+
+
+def test_a_zone_set_built_without_stairs_has_none():
+    # Callers that predate 0.0.21 build ZoneSet(map_id, no_go, geofences).
+    assert zone_set(zone()).stairs == () and zone_set(zone()).stairs_zone("z1") is None

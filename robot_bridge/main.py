@@ -175,10 +175,13 @@ def publish_state_if_known(connection, latest_state: _LatestState, build: Callab
     return True
 
 
-def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery, posture: str) -> RobotView:
+def build_robot_view(
+    latest_state: _LatestState, latest_battery: _LatestBattery, posture: str, leg_config: str = "unknown",
+) -> RobotView:
     """The bridge's own readings, as a mission program's conditions and guards
     see them (spec 6.2): DDS battery, posture_detector, the abstract state and
-    the avoidance flag. Unknowns stay unknown (None / "unknown")."""
+    the avoidance flag, and leg_config_detector's reading for a Stairs step
+    (0.0.21). Unknowns stay unknown (None / "unknown")."""
     return RobotView(
         sdk_connected=latest_state.sdk_connected,
         abstract_state=latest_state.abstract_state,
@@ -187,6 +190,7 @@ def build_robot_view(latest_state: _LatestState, latest_battery: _LatestBattery,
         battery_percent=latest_battery.read(),
         obstacle_avoidance=latest_state.obstacle_avoidance,
         state_age_s=None if latest_state.refreshed_at is None else NAV_CLOCK() - latest_state.refreshed_at,
+        leg_config=leg_config,
     )
 
 
@@ -905,8 +909,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     executor = MissionExecutor(
         BridgeExecutorHost(
             sender, safety,
-            lambda: build_robot_view(latest_state, latest_battery, posture_detector.posture),
+            lambda: build_robot_view(latest_state, latest_battery, posture_detector.posture,
+                                     leg_config_detector.leg_config),
             adapter, robot_id=config.robot_id, nav=nav, position=position,
+            # A Stairs step's flight comes from the same zones file nav enforces.
+            zone_gate=zone_gate,
         ),
         make_reporter_factory(config, connection),
         on_change=make_executor_change_handler(

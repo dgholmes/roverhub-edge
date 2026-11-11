@@ -42,6 +42,11 @@ Where it differs from run.ts, on purpose:
   the run as blocked (`RunnerEffects.block`) and redo the leg once someone
   resumes it, or end the run. Unknown reasons pause -- never retry forever,
   never read as arrived.
+- `stairs` (0.0.21) has no run.ts counterpart: a Stairs step is one attempt
+  through `RunnerEffects.stairs` (stairs_step.run_stairs on the bridge), which
+  answers `StairsOutcome(outcome, reason)`. A take-over redoes it whole after
+  resume (which re-reads the legs); a refusal or failure ends the run with
+  `stairs_step.stairs_run_end(reason)`, the step's own reason in its log.
 - An unknown step kind is never guessed at: `run_step` raises
   `UnknownStepKind`, and START_MISSION refuses a program whose kinds are not
   all in `STEP_KINDS` before anything moves.
@@ -81,6 +86,7 @@ from shared.schemas.missions import (
     WaitStep,
     WaitUntilStep,
 )
+from stairs_step import StairsOutcome, stairs_run_end
 from state_machine import PASSIVE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.program_runner")
@@ -108,10 +114,10 @@ LogResult = Literal["started", "done", "failed", "cancelled", "unknown", "skippe
 # (command_sender), and run_step raises on one (UnknownStepKind), so a newer
 # shared/ with a kind this runner predates can never be half-run. A test pins
 # it to missions.ProgramStep's union.
-STEP_KINDS = frozenset({"command", "wait", "waitUntil", "repeat", "repeatUntil", "if", "navigate"})
+STEP_KINDS = frozenset({"command", "wait", "waitUntil", "repeat", "repeatUntil", "if", "navigate", "stairs"})
 # The ones that are "executing" themselves (bridge_status.ActiveStepKind); a
 # repeat or an if is never executing, its body is.
-LEAF_STEP_KINDS = frozenset({"command", "wait", "waitUntil", "navigate"})
+LEAF_STEP_KINDS = frozenset({"command", "wait", "waitUntil", "navigate", "stairs"})
 
 
 class UnknownStepKind(RuntimeError):
@@ -196,6 +202,8 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     # Only a person can fix these.
     "joy_unusable: remote active": ("block", None),
     "in_no_go_zone": ("block", None),
+    # A flight of stairs (0.0.21): walking never enters one, only a Stairs step.
+    "in_stairs_zone": ("block", None),
     "outside_geofence": ("block", None),
     "operator": ("block", None),
     "operator_took_control": ("block", None),
@@ -225,6 +233,7 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     "REJECTED_NAV_ZONES_NOT_LOADED": ("abort", "navUnavailable"),
     "REJECTED_NAV_GOAL_IN_NO_GO_ZONE": ("abort", "navGoalForbidden"),
     "REJECTED_NAV_GOAL_OUTSIDE_GEOFENCE": ("abort", "navGoalForbidden"),
+    "REJECTED_NAV_GOAL_IN_STAIRS_ZONE": ("abort", "navGoalForbidden"),
     "REJECTED_NAV_GOAL_ZONE": ("abort", "navGoalForbidden"),
     "REJECTED_INVALID_PARAMS": ("abort", "navGoalForbidden"),
     "REJECTED_NOT_ALLOWED_IN_MISSION": ("abort", "commandFailed"),
@@ -274,6 +283,9 @@ class RobotView:
     # run ends `unreachable` past mission_executor.UNREACHABLE_AFTER_S. No
     # default, so every builder has to say.
     state_age_s: Optional[float]
+    # leg_config_detector's reading: "normal" | "x" | "unknown" (0.0.21, for
+    # the Stairs step). Defaults to "unknown", which is never normal.
+    leg_config: str = "unknown"
 
 
 @dataclass
@@ -316,7 +328,7 @@ class RunnerEffects(Protocol):
 
     def highlight(self, block_id: Optional[str]) -> None: ...
 
-    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep, NavStep]) -> None:
+    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep, NavStep, Any]) -> None:
         """The step was interrupted by a pause and will be redone on resume.
 
         Called once per interruption, so the executor can publish the step it
@@ -335,6 +347,11 @@ class RunnerEffects(Protocol):
 
     async def warm_up(self) -> None:
         """Stand the robot up and into walk before a leg is retried."""
+        ...
+
+    async def stairs(self, step: Any) -> StairsOutcome:
+        """One attempt at a Stairs step (0.0.21): its checks, the leg switch if
+        needed, the flight. See stairs_step.run_stairs."""
         ...
 
 
@@ -671,6 +688,52 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                 return h
             attempt = 0
 
+    async def run_flight(step) -> Optional[_Halt]:
+        """One Stairs step (0.0.21): an attempt through fx.stairs, redone whole
+        after a take-over. Counts as one command against the budget."""
+        nonlocal commands_sent
+        guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+        if guard:
+            return halt(step, "aborted", guard, "skipped")
+        if commands_sent >= LIMITS.max_commands_per_run:
+            return halt(step, "failed", "commandLimit", "skipped")
+        commands_sent += 1
+        note(step, "started")
+        while True:
+            epoch = gate.pause_epoch
+            try:
+                r = StairsOutcome(*await fx.stairs(step))
+            except Exception as exc:
+                # An executor fault is never a climb.
+                logger.exception("stairs for step %s raised", step.blockId)
+                r = StairsOutcome("failed", f"stairs_failed: {exc!r}")
+            if r.outcome == "done":
+                note(step, "done")
+                return None
+            if _estop_seen(fx):
+                return halt(step, "aborted", "estop", "cancelled")
+            if gate.stopped is not None:
+                reason, result = gate.stopped
+                return halt(step, result, reason, "cancelled")
+            if gate.pause_epoch != epoch:
+                # A take-over cut the attempt: redo it whole, legs re-read.
+                note(step, "cancelled", r.reason)
+                fx.on_redo(step)
+                if not await gate.wait_resumed():
+                    return stop_halt(step)
+                guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+                if guard:
+                    return halt(step, "aborted", guard, "skipped")
+                note(step, "started")
+                continue
+            if r.outcome == "cancelled":
+                return halt(step, "aborted", "commandCancelled", "cancelled")
+            # Refused or failed: the step's log keeps its own reason
+            # ("stairs_not_supported_by_sdk"), the run ends with the console's.
+            result, run_reason = stairs_run_end(r.reason)
+            note(step, "failed", r.reason)
+            return _Halt(result, run_reason)  # type: ignore[arg-type]
+
     async def run_list(lst: List[ProgramStep]) -> Optional[_Halt]:
         for step in lst:
             h = await run_step(step)
@@ -813,6 +876,9 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
 
         if step.kind == "navigate":
             return await run_leg(step)
+
+        if step.kind == "stairs":
+            return await run_flight(step)
 
         if step.kind != "repeatUntil":
             # Never fall through to a branch for another kind (it crashed on an

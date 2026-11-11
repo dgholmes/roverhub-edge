@@ -20,10 +20,20 @@ Two rules:
     and /joy answers are left out: nobody holds control yet (the executor
     refuses a held robot itself), and the start's warm-up is what brings the
     robot into walk.
+
+And for a program with Stairs steps (0.0.21): every step's zone must be one of
+this bridge's own stairs zones (REJECTED_STAIRS_ZONE_UNKNOWN), and this bridge
+must be able to walk a flight at all (REJECTED_STAIRS_NOT_SUPPORTED -- today
+never, the SDK has no stair motion; stairs_step.py). Refused before anything
+moves rather than at the step, after the run has walked somewhere. The legs,
+the battery and the entry landing are the step's own checks: they can change
+during the run.
 """
 from __future__ import annotations
 
 from typing import Callable, List, Optional
+
+import stairs_step
 
 from nav_zones import goal_zone_rejection
 from program_runner import iter_steps
@@ -41,14 +51,19 @@ def start_problem(
     check_map: Callable[..., None],
     zone_gate,
     require_nav: Callable[[], object],
+    stairs_unsupported: Optional[Callable[[], Optional[str]]] = None,
 ) -> Optional[str]:
     """The "<CODE>: <why>" START_MISSION must be refused with, or None.
 
     `nav` is the NavGoalController or None; `check_map` and `require_nav` are
     the sender's own NAV_GOTO checks (they raise SdkExecutionError), so a leg
-    meets exactly what a tapped goal does. Raises UnknownStepKind (via
-    iter_steps) for a kind this bridge cannot run."""
+    meets exactly what a tapped goal does. `stairs_unsupported()` says why this
+    bridge cannot walk a flight (None: it can); without it, it cannot. Raises
+    UnknownStepKind (via iter_steps) for a kind this bridge cannot run."""
     every = list(iter_steps(steps))
+    problem = _stairs_problem(every, zone_gate, stairs_unsupported)
+    if problem is not None:
+        return problem
     if nav is not None:
         for step in every:
             if isinstance(step, CommandStep) and blind_motion(step.type, step.params):
@@ -71,4 +86,24 @@ def start_problem(
     refusal = nav.supervisor.may_drive()
     if refusal is not None and (refusal == _REMOTE or not refusal.startswith(_NOT_FOR_START)):
         return f"REJECTED_NAV_REFUSED: {refusal}"
+    return None
+
+
+def _stairs_problem(every, zone_gate, stairs_unsupported) -> Optional[str]:
+    flights = [step for step in every if getattr(step, "kind", None) == "stairs"]
+    if not flights:
+        return None
+    for flight in flights:
+        if zone_gate is None:
+            return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: this bridge has no zones file, so it "
+                    f"cannot know where the stairs {flight.zoneId!r} are (block {flight.blockId})")
+        if zone_gate.stairs_zone(flight.zoneId) is None:
+            why = (f"its zones are not loaded ({zone_gate.problem})" if zone_gate.problem is not None
+                   else "its zones file has no stairs zone with that id")
+            return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: {flight.zoneId!r} (block {flight.blockId}): "
+                    f"{why} -- copy the map's zones.json to the robot again")
+    reason = stairs_unsupported() if stairs_unsupported is not None else stairs_step.STAIRS_NOT_SUPPORTED_BY_SDK
+    if reason is not None:
+        return (f"{stairs_step.REJECTED_STAIRS_NOT_SUPPORTED}: this robot cannot climb stairs yet "
+                f"({reason}) -- remove the Stairs step (block {flights[0].blockId})")
     return None

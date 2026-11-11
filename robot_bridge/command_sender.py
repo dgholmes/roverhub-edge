@@ -910,8 +910,13 @@ class CommandSender:
         # safety_manager refuses the same steps again at the gate.
         try:
             forbidden = _forbidden_step(steps)
-            # Route legs and blind walking (route_checks, 0.0.16).
-            problem = start_problem(steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav)
+            # Route legs and blind walking (route_checks, 0.0.16); Stairs steps
+            # (0.0.21): their zones, and whether this bridge can climb at all.
+            robot_type = getattr(self._adapter, "robot_type", None)
+            problem = start_problem(
+                steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav,
+                stairs_unsupported=lambda: executor.stairs_unsupported_reason(robot_type),
+            )
         except UnknownStepKind as exc:
             raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
         if forbidden is not None:

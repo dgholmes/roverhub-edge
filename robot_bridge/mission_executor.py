@@ -51,6 +51,12 @@ halt; this module owns everything around it:
   (`pause_for_operator` turns the blocked pause into that operator's pause).
   Idle power-down ends it `blocked`; low battery lies the robot down if nobody
   holds it.
+- Stairs (0.0.21): a StairsStep is one attempt through `ExecutorHost.stairs`
+  (stairs_step.run_stairs on the bridge), after the same watch check a command
+  step gets. Every check it makes comes before anything moves, and today it
+  refuses every flight (stairs_not_supported_by_sdk) -- the SDK has no stair
+  motion. START_MISSION refuses such a program up front for the same reason
+  (`stairs_unsupported_reason`).
 
 What it never does: send `passive`, or take control from a person. A resume
 that finds the robot in `passive` ends the run instead (§6.4), and a resume that
@@ -84,6 +90,7 @@ from program_runner import (
     run_program,
 )
 from run_reporter import RunReporter
+from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, run_stairs
 from shared.schemas.bridge_status import ActiveRun
 from shared.schemas.commands import MISSION_OWNER_PREFIX, Command
 from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
@@ -182,6 +189,11 @@ class ExecutorHost(Protocol):
     async def hand_back(self, reason: str, owner: str) -> None:
         """A blocked run lets go: cut the mission's motion, bring the robot to
         its release posture, then release `owner`'s hold (0.0.16)."""
+        ...
+
+    async def stairs(self, step, owner: str, may_continue: Callable[[], bool]) -> StairsOutcome:
+        """One attempt at a Stairs step as `owner` (0.0.21). `may_continue()`
+        is False once the run is paused or stopped."""
         ...
 
 
@@ -301,6 +313,16 @@ class _Effects:
     async def warm_up(self) -> None:
         await self._ex._host.warm_up()
 
+    async def stairs(self, step) -> StairsOutcome:
+        ex, run = self._ex, self._run
+        problem = ex._watch_problem()
+        if problem is not None:
+            # As send(): the watch's check runs before a flight too.
+            await ex._end_for(run, problem)
+            return StairsOutcome("cancelled", problem)
+        return StairsOutcome(*await ex._host.stairs(
+            step, run.owner, lambda: ex.step_may_dispatch(run.owner)))
+
     def log(self, entry: RunLogEntry) -> None:
         run = self._run
         # Track the step in flight before reporting, so whatever reacts to the
@@ -401,6 +423,14 @@ class MissionExecutor:
             and not run.gate.paused
             and run.gate.stopped is None
         )
+
+    def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
+        """Why this bridge cannot walk a flight (START_MISSION refuses a program
+        with a Stairs step on it), or None. A host without stairs cannot."""
+        ask = getattr(self._host, "stairs_unsupported_reason", None)
+        if ask is None:
+            return NoStairsTraversal().unsupported_reason(robot_type)
+        return ask(robot_type)
 
     def _update(self, run: _Run, **fields) -> None:
         """Replace `run.active` with these fields changed; on_change() if anything did."""
@@ -949,6 +979,8 @@ class BridgeExecutorHost(ExecutorHost):
         robot_id: str = "",
         nav=None,
         position=None,
+        zone_gate=None,
+        stairs_traversal: Optional[StairsTraversal] = None,
     ) -> None:
         self._sender = sender
         self._safety = safety
@@ -959,6 +991,11 @@ class BridgeExecutorHost(ExecutorHost):
         # None on a bridge without nav, which START_MISSION refuses routes on.
         self._nav = nav
         self._position = position
+        # Stairs (0.0.21): the nav_zones.NavZoneGate a Stairs step reads its
+        # flight from (None without nav: every flight is then unknown), and the
+        # hook that walks one (stairs_step.StairsTraversal; today it refuses).
+        self._zone_gate = zone_gate
+        self._stairs_traversal: StairsTraversal = stairs_traversal or NoStairsTraversal()
         # Stamped on each step's Command (a required field). The steps never
         # leave the bridge, so this is for logs and parity only.
         self._robot_id = robot_id
@@ -1084,6 +1121,31 @@ class BridgeExecutorHost(ExecutorHost):
         if not _within(position, step.goal.x_m, step.goal.y_m, step.toleranceM):
             return LegResult("failed", "off_target", position)
         return LegResult("arrived", None, position)
+
+    def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
+        return self._stairs_traversal.unsupported_reason(robot_type)
+
+    async def stairs(self, step, owner: str, may_continue: Callable[[], bool]) -> StairsOutcome:
+        """One attempt at a Stairs step (stairs_step.run_stairs): the flight
+        from this bridge's own zones file, the battery's new-work tier, the
+        legs, the position; the leg switch and the flight go through
+        run_step, so the gate sees them as the mission's commands."""
+        try:
+            robot_type = await self._adapter.get_robot_config()
+        except Exception:
+            robot_type = None
+        gate = self._zone_gate
+        return await run_stairs(
+            step,
+            zone_lookup=gate.stairs_zone if gate is not None else (lambda _zone_id: None),
+            robot=self._robot_view,
+            position=self._where,
+            battery_rejection=lambda pct: self._safety.battery_rejection("new_work", pct),
+            send=lambda type, params, label: self.run_step(type, params, label, owner),
+            may_continue=lambda: may_continue() and not self._safety.estop_active,
+            traversal=self._stairs_traversal,
+            robot_type=robot_type,
+        )
 
     def _where(self):
         try:

@@ -13,18 +13,28 @@ in one (nav_supervisor.may_drive), whatever Nav2 thinks.
 THE FILE (untrusted: written by another program, read at startup)
 --------
     {"version": 1, "map_id": "<id> | null",
-     "zones": [{"zone_id": "...", "kind": "no_go" | "geofence",
-                "label": "...", "polygon": [[x, y], ...]}]}
+     "zones": [{"zone_id": "...", "kind": "no_go" | "geofence" | "stairs",
+                "label": "...", "polygon": [[x, y], ...],
+                "stairs": {"bottom_xy_m": [x, y], "top_xy_m": [x, y],     # stairs only
+                           "length_m": n | null, "lower_floor": n | null,
+                           "upper_floor": n | null}}]}
 
 Polygons are in map-frame metres, >= 3 points, open or closed, either winding,
 possibly concave. An empty `zones` list means the map has no zones. Loading is
 strict and all-or-nothing: one bad zone refuses the whole file, because a file
 that loads partly could drop exactly the zone that matters.
 
+A `stairs` zone (schema 0.0.21) is a flight of stairs: for walking it is a
+no-go zone with its own reason, because only a Stairs mission step may cross
+it (stairs_step.py), and that step reads the flight's landings from here --
+this file, not anything a command carries, is the bridge's word on where a
+staircase is. A bridge older than this refuses the whole file on a stairs zone
+(unknown kind), which fails closed.
+
 THE RULES (every tie goes to the conservative side)
 ---------
   * a no-go zone refuses a point inside it, on its edge, or within the margin
-    of its edge;
+    of its edge; so does a stairs zone, with its own reason ("in_stairs_zone");
   * if there is any geofence, a point must be inside one AND at least the
     margin from that one's edge; on the edge is outside;
   * a point that is not a finite number is refused.
@@ -50,9 +60,16 @@ logger = logging.getLogger("robot_bridge.nav_zones")
 ZONES_FILE_VERSION = 1
 NO_GO = "no_go"
 GEOFENCE = "geofence"
+STAIRS = "stairs"
+ZONE_KINDS = (NO_GO, GEOFENCE, STAIRS)
 # A polygon smaller than this (m^2) is a line or a point: it encloses nothing,
 # and a zone that encloses nothing is a mistake in the file, not a zone.
 MIN_AREA_M2 = 1e-6
+# A flight's landings closer than this are a slipped click; a length above the
+# max a typo. Same numbers as shared/schemas/maps.py (not imported: this module
+# reads only its file, and a device's shared/ may lag the bridge).
+STAIRS_MIN_RUN_M = 0.3
+STAIRS_MAX_LENGTH_M = 30.0
 
 Point = tuple[float, float]
 
@@ -125,11 +142,39 @@ def polygon_area(polygon: tuple[Point, ...]) -> float:
 
 
 @dataclass(frozen=True)
+class StairsLandings:
+    """A stairs zone's flight: where a Stairs step starts and how far it walks.
+    Map frame, metres; the landings lie outside the zone's polygon."""
+
+    bottom: Point
+    top: Point
+    # Tape-measured, or None to use the landings' distance (walk_length_m).
+    length_m: Optional[float]
+    lower_floor: Optional[int]
+    upper_floor: Optional[int]
+
+    @property
+    def run_m(self) -> float:
+        return math.hypot(self.top[0] - self.bottom[0], self.top[1] - self.bottom[1])
+
+    @property
+    def walk_length_m(self) -> float:
+        return self.length_m if self.length_m is not None else self.run_m
+
+    @property
+    def ascent_heading_rad(self) -> float:
+        """Bottom -> top, anticlockwise from map +x (RobotPosition's convention)."""
+        return math.atan2(self.top[1] - self.bottom[1], self.top[0] - self.bottom[0])
+
+
+@dataclass(frozen=True)
 class Zone:
     zone_id: str
-    kind: str  # NO_GO or GEOFENCE
+    kind: str  # NO_GO, GEOFENCE or STAIRS
     label: Optional[str]
     polygon: tuple[Point, ...]
+    # STAIRS only.
+    stairs: Optional[StairsLandings] = None
 
     @property
     def name(self) -> str:
@@ -137,26 +182,42 @@ class Zone:
         return self.label or self.zone_id
 
 
+def _excludes(zone: Zone, x: float, y: float, margin_m: float) -> bool:
+    # Distance first: on the edge, or within the margin, is in.
+    return boundary_distance(x, y, zone.polygon) <= margin_m or point_in_polygon(x, y, zone.polygon)
+
+
 @dataclass(frozen=True)
 class ZoneSet:
     map_id: Optional[str]
     no_go: tuple[Zone, ...]
     geofences: tuple[Zone, ...]
+    # 0.0.21. A default, so a set built without stairs (every older caller) has none.
+    stairs: tuple[Zone, ...] = ()
 
     def violation(self, x, y, margin_m: float) -> Optional[str]:
         """None if (x, y) is allowed, else why not: "position_not_finite",
-        "in_no_go_zone: <name>" (first in file order) or "outside_geofence"."""
+        "in_no_go_zone: <name>" (first in file order), "in_stairs_zone:
+        <name>" or "outside_geofence"."""
         if not (_finite(margin_m) and margin_m >= 0):
             raise ValueError(f"zone margin must be a finite number >= 0, got {margin_m!r}")
         if not (_finite(x) and _finite(y)):
             return "position_not_finite"
         for zone in self.no_go:
-            # Distance first: on the edge, or within the margin, is in.
-            if boundary_distance(x, y, zone.polygon) <= margin_m or point_in_polygon(x, y, zone.polygon):
+            if _excludes(zone, x, y, margin_m):
                 return f"in_no_go_zone: {zone.name}"
+        for zone in self.stairs:
+            # Walked onto only by a Stairs step, never by a goal or a drive.
+            if _excludes(zone, x, y, margin_m):
+                return f"in_stairs_zone: {zone.name}"
         if self.geofences and not any(self._well_inside(zone, x, y, margin_m) for zone in self.geofences):
             return "outside_geofence"
         return None
+
+    def stairs_zone(self, zone_id: str) -> Optional[Zone]:
+        """The stairs zone with this id, or None (unknown, or another kind)."""
+        return next((zone for zone in self.stairs if zone.zone_id == zone_id
+                     and zone.kind == STAIRS and zone.stairs is not None), None)
 
     @staticmethod
     def _well_inside(zone: Zone, x: float, y: float, margin_m: float) -> bool:
@@ -183,8 +244,8 @@ def _parse_zone(index: int, raw) -> Zone:
     if not isinstance(zone_id, str) or not zone_id:
         raise NavZonesError(f"{where}: zone_id must be a non-empty string")
     kind = raw.get("kind")
-    if kind not in (NO_GO, GEOFENCE):
-        raise NavZonesError(f"{where}: kind must be {NO_GO!r} or {GEOFENCE!r}, got {kind!r}")
+    if kind not in ZONE_KINDS:
+        raise NavZonesError(f"{where}: kind must be one of {', '.join(map(repr, ZONE_KINDS))}, got {kind!r}")
     if "label" not in raw:
         raise NavZonesError(f"{where}: label is missing")
     label = raw["label"]
@@ -204,7 +265,47 @@ def _parse_zone(index: int, raw) -> Zone:
         polygon.append((float(point[0]), float(point[1])))
     if polygon_area(tuple(polygon)) < MIN_AREA_M2:
         raise NavZonesError(f"{where}: polygon has zero area (its points are coincident or in a line)")
-    return Zone(zone_id=zone_id, kind=kind, label=label, polygon=tuple(polygon))
+    stairs = None
+    if kind == STAIRS:
+        stairs = _parse_stairs(where, raw.get("stairs"), tuple(polygon))
+    elif raw.get("stairs") is not None:
+        raise NavZonesError(f"{where}: a {kind} zone may not carry stairs landings")
+    return Zone(zone_id=zone_id, kind=kind, label=label, polygon=tuple(polygon), stairs=stairs)
+
+
+def _parse_stairs(where: str, raw, polygon: tuple[Point, ...]) -> StairsLandings:
+    """A stairs zone's landings, as strictly as the rest of the file."""
+    if not isinstance(raw, dict):
+        raise NavZonesError(f"{where}: a stairs zone needs its landings (stairs.bottom_xy_m, stairs.top_xy_m)")
+    points = {}
+    for name in ("bottom_xy_m", "top_xy_m"):
+        point = raw.get(name)
+        if not (isinstance(point, list) and len(point) == 2 and all(_finite(v) for v in point)):
+            raise NavZonesError(f"{where}: stairs.{name} must be [x, y] with finite numbers, got {point!r}")
+        points[name] = (float(point[0]), float(point[1]))
+        if point_in_polygon(*points[name], polygon):
+            raise NavZonesError(f"{where}: stairs.{name} lies inside the zone; a landing is where the "
+                                "robot stands before the flight, outside it")
+    length = raw.get("length_m")
+    if length is not None and not (_finite(length) and 0 < length <= STAIRS_MAX_LENGTH_M):
+        raise NavZonesError(f"{where}: stairs.length_m must be in (0, {STAIRS_MAX_LENGTH_M:g}] m or null, "
+                            f"got {length!r}")
+    floors = {}
+    for name in ("lower_floor", "upper_floor"):
+        value = raw.get(name)
+        if value is not None and not (type(value) is int and value >= 0):
+            raise NavZonesError(f"{where}: stairs.{name} must be a floor index or null, got {value!r}")
+        floors[name] = value
+    landings = StairsLandings(points["bottom_xy_m"], points["top_xy_m"],
+                              None if length is None else float(length),
+                              floors["lower_floor"], floors["upper_floor"])
+    if landings.run_m < STAIRS_MIN_RUN_M:
+        raise NavZonesError(f"{where}: the stairs' landings are {landings.run_m:.2f} m apart, "
+                            f"less than {STAIRS_MIN_RUN_M:g} m")
+    if (landings.lower_floor is not None and landings.upper_floor is not None
+            and landings.lower_floor > landings.upper_floor):
+        raise NavZonesError(f"{where}: stairs.lower_floor is above stairs.upper_floor")
+    return landings
 
 
 def parse_zones(document) -> ZoneSet:
@@ -229,6 +330,7 @@ def parse_zones(document) -> ZoneSet:
         map_id=map_id,
         no_go=tuple(z for z in zones if z.kind == NO_GO),
         geofences=tuple(z for z in zones if z.kind == GEOFENCE),
+        stairs=tuple(z for z in zones if z.kind == STAIRS),
     )
 
 
@@ -277,7 +379,14 @@ class NavZoneGate:
             return f"zones not loaded: {self.problem}"
         zones = self.zones
         return (f"zones for map {zones.map_id}: {len(zones.no_go)} no-go, "
-                f"{len(zones.geofences)} geofence, margin {self.margin_m:g} m")
+                f"{len(zones.geofences)} geofence, {len(zones.stairs)} stairs, margin {self.margin_m:g} m")
+
+    def stairs_zone(self, zone_id: str) -> Optional[Zone]:
+        """The loaded stairs zone with this id, or None: not loaded, unknown,
+        or a zone of another kind. A Stairs step trusts only this answer."""
+        if self.problem is not None:
+            return None
+        return self.zones.stairs_zone(zone_id)
 
 
 def build_zone_gate(path: str, expected_map_id: str, margin_m: float) -> NavZoneGate:
@@ -328,6 +437,9 @@ def goal_zone_rejection(gate: Optional[NavZoneGate], x, y) -> Optional[str]:
         return "REJECTED_NAV_ZONES_NOT_LOADED: " + reason[len("zones_not_loaded: "):]
     if reason.startswith("in_no_go_zone: "):
         return "REJECTED_NAV_GOAL_IN_NO_GO_ZONE: " + reason[len("in_no_go_zone: "):]
+    if reason.startswith("in_stairs_zone: "):
+        # Its own code: the operator's fix is a Stairs step, not moving the goal.
+        return "REJECTED_NAV_GOAL_IN_STAIRS_ZONE: " + reason[len("in_stairs_zone: "):]
     if reason == "outside_geofence":
         return "REJECTED_NAV_GOAL_OUTSIDE_GEOFENCE"
     if reason == "position_not_finite":

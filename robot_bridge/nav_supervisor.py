@@ -21,7 +21,9 @@ stops, or forwards the latest sample.
     the map (stairs down, a ledge) is the only protection there, and Nav2 is
     not the safety authority. `zone_check` (nav_zones.NavZoneGate.check)
     judges the same pose the localisation rule just read, and its reason --
-    `in_no_go_zone: <name>`, `outside_geofence`, `zones_not_loaded: <why>` --
+    `in_no_go_zone: <name>`, `in_stairs_zone: <name>` (0.0.21: walking never
+    enters a flight; only a Stairs step does), `outside_geofence`,
+    `zones_not_loaded: <why>` --
     is the refusal. A pose that is not a finite number is `position_not_finite`.
   * The scan rule exists because Nav2 Humble's collision monitor ignores a
     source that has timed out and carries on: with the lidar driver or one of
