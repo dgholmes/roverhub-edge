@@ -33,6 +33,7 @@ from posture_detector import PostureDetector
 from program_runner import RobotView
 from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
+from scan_feed import attach_scan_feed
 from shared.schemas.bridge_status import ActiveRun, StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
 from shared.schemas.robot_state import NavGoalStatus
@@ -345,7 +346,8 @@ def build_nav_link(config: BridgeConfig, clock: Callable[[], float] = NAV_CLOCK)
         return None, reason
     if not config.nav_map_id:
         logger.error("NAV_ENABLED but NAV_MAP_ID is empty: every nav goal will be refused")
-    spawn = spawn_nav_relay(config.nav_python, config.dds_domain_id, config.nav_max_speed_mps)
+    spawn = spawn_nav_relay(config.nav_python, config.dds_domain_id, config.nav_max_speed_mps,
+                            scan_hz=config.nav_scan_hz)
     return NavLink(spawn, clock=clock), None
 
 
@@ -508,6 +510,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # bridge is unchanged). The link is built unstarted; run() starts it
     # inside the try whose finally closes it.
     nav_link, nav_off_reason = build_nav_link(config)
+    # The lidar on the console's map (scan_feed.py): each scan line the relay
+    # sends goes straight out as a ScanFrame. Nothing when nav is off,
+    # NAV_SCAN_HZ is 0 or no map is named.
+    attach_scan_feed(nav_link, config, connection.publish_scan)
 
     # Owns the map<-odom transform, or AMCL's map pose when nav runs. Fed from
     # on_frame rather than polling the adapter -- see position_provider.py's

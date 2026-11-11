@@ -280,3 +280,18 @@ def test_registration_carries_nav_map_id_only_while_nav_runs(make_config, config
     payload = json.loads(fake.published[0][1])
     assert payload["nav_map_id"] == expected
     assert BridgeRegistration.model_validate(payload).nav_map_id == expected
+
+
+def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):
+    from shared.schemas.scan import ScanFrame, SensorPose
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    frame = ScanFrame(robot_id="robot-dev-01", site_id="site-dev", map_id="map-office",
+                      captured_at="2026-11-11T05:00:00+00:00",
+                      sensor_pose=SensorPose(x_m=1.0, y_m=2.0, yaw_rad=0.5), points=[(1.0, 2.0)])
+    manager.publish_scan(frame)
+    topic, payload, qos, retain = fake.published[-1]
+    assert topic == "roverhub/site-dev/robot-dev-01/scan"
+    assert qos == 0 and retain is False
+    assert ScanFrame.model_validate_json(payload) == frame

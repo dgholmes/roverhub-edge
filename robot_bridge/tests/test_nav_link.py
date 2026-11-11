@@ -752,6 +752,110 @@ async def test_spawn_passes_the_domain_and_the_speed_ceiling(monkeypatch):
     (args, kwargs), = calls
     assert args[0] == "/usr/bin/python3"
     assert args[1].endswith("nav_relay_process.py")
-    assert list(args[2:]) == ["--domain", "7", "--max-speed", "0.5"]
+    assert list(args[2:]) == ["--domain", "7", "--max-speed", "0.5", "--scan-hz", "2.0"]
     assert kwargs["stdin"] is asyncio.subprocess.PIPE
     assert kwargs["stdout"] is asyncio.subprocess.PIPE
+
+
+# --- the scan feed ---------------------------------------------------------------
+
+from nav_link import ScanSample  # noqa: E402
+from nav_relay_process import scan_feed_line  # noqa: E402
+
+
+async def test_scan_lines_are_handed_to_on_scan():
+    link, proc = await make()
+    heard = []
+    link.on_scan = heard.append
+    proc.say({"scan": {"t": 1_794_300_000.25, "pose": [1.0, 2.0, 0.5], "points": [[1.5, 2.0], [-0.25, 3]]}})
+    await settle()
+    assert heard == [ScanSample(1_794_300_000.25, (1.0, 2.0, 0.5), ((1.5, 2.0), (-0.25, 3.0)))]
+    await link.close()
+
+
+async def test_the_childs_own_scan_line_parses():
+    """The child's line, as scan_feed_line builds it, is what NavLink reads."""
+    link, proc = await make()
+    heard = []
+    link.on_scan = heard.append
+    proc.say(scan_feed_line([2.0, 3.0], 0.0, math.pi / 2, 0.1, 30.0, (1.0, 1.0, 0.0),
+                            (0.0, 0.0, 0.0, 1.0), 1_794_300_000.0))
+    await settle()
+    (sample,) = heard
+    assert sample.points == ((3.0, 1.0), (1.0, 4.0)) and sample.pose == (1.0, 1.0, 0.0)
+    await link.close()
+
+
+async def test_scan_lines_without_a_listener_are_read_and_dropped():
+    link, proc = await make()
+    proc.say({"scan": {"t": 1.0, "pose": [0, 0, 0], "points": []}})
+    await settle()
+    assert link.available
+    await link.close()
+
+
+@pytest.mark.parametrize("bad", [
+    "not an object",
+    {"pose": [0, 0, 0], "points": []},                       # no t
+    {"t": 0, "pose": [0, 0, 0], "points": []},               # no real stamp
+    {"t": True, "pose": [0, 0, 0], "points": []},
+    {"t": 1.0, "pose": [0, 0], "points": []},
+    {"t": 1.0, "pose": [0, 0, "north"], "points": []},
+    {"t": 1.0, "pose": {"x": 0, "y": 0, "yaw": 0}, "points": []},
+    {"t": 1.0, "pose": [0, 0, 0], "points": "many"},
+    {"t": 1.0, "pose": [0, 0, 0], "points": [[1.0, 2.0, 3.0]]},
+    {"t": 1.0, "pose": [0, 0, 0], "points": [[1.0, None]]},
+    {"t": 1.0, "pose": [0, 0, 0], "points": [[1.0, 2.0], [1e400, 0]]},
+])
+async def test_a_malformed_scan_line_is_skipped_and_warned_about_once(bad, caplog):
+    link, proc = await make()
+    heard = []
+    link.on_scan = heard.append
+    with caplog.at_level(logging.DEBUG, logger="robot_bridge.nav_link"):
+        proc.say({"scan": bad})
+        proc.say({"scan": bad})
+        await settle()
+    assert heard == [] and link.available
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "malformed" in r.getMessage()]
+    assert len(warnings) == 1  # then quietly counted
+    await link.close()
+
+
+async def test_non_finite_scan_numbers_from_the_wire_are_skipped():
+    link, proc = await make()
+    heard = []
+    link.on_scan = heard.append
+    proc.raw(b'{"scan": {"t": 1.0, "pose": [NaN, 0, 0], "points": []}}\n')
+    proc.raw(b'{"scan": {"t": 1.0, "pose": [0, 0, 0], "points": [[Infinity, 0]]}}\n')
+    await settle()
+    assert heard == []
+    await link.close()
+
+
+async def test_a_failing_scan_listener_never_affects_the_link(caplog):
+    link, proc = await make()
+
+    def boom(sample):
+        raise RuntimeError("listener broke")
+
+    link.on_scan = boom
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.nav_link"):
+        for _ in range(3):
+            proc.say({"scan": {"t": 1.0, "pose": [0, 0, 0], "points": []}})
+        proc.say({"cmd_vel": {"vx": 0.1, "vy": 0.0, "wz": 0.0, "t": 1.0}})
+        await settle()
+    assert link.available and link.last_cmd_vel.vx == 0.1
+    assert sum("scan listener failed" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_spawn_passes_the_scan_rate(monkeypatch):
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(nav_link.asyncio, "create_subprocess_exec", fake_exec)
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5, scan_hz=0)()
+    (args,) = calls
+    assert list(args[-2:]) == ["--scan-hz", "0.0"]

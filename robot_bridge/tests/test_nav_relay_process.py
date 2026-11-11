@@ -590,3 +590,121 @@ def test_the_child_has_no_robot_bound_publisher():
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith(("/", "rt/"))
     }
     assert not code_strings & {"/joy", "rt/joy", "/planner/vel_cmd", "rt/planner/vel_cmd"}
+
+
+# --- the scan feed (THE SCAN FEED in the module doc) ---------------------------
+
+from nav_relay_process import SCAN_FEED_HZ, SCAN_FEED_MAX_POINTS, parse_args, scan_feed_line  # noqa: E402
+
+IDENTITY = (0.0, 0.0, 0.0, 1.0)
+
+
+def _yaw_q(yaw):
+    return (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+
+
+def _feed(ranges, translation=(0.0, 0.0, 0.0), rotation=IDENTITY, t=1_794_300_000.5,
+          angle_min=0.0, angle_increment=math.pi / 2, range_min=0.1, range_max=30.0, **kwargs):
+    return scan_feed_line(ranges, angle_min, angle_increment, range_min, range_max,
+                          translation, rotation, t, **kwargs)
+
+
+def test_a_known_transform_puts_a_known_range_on_the_right_map_point():
+    """The lidar at (2, 1) facing +y (yaw 90 deg): a 3 m return straight
+    ahead (bin 0) is 3 m up the map's y axis from it, and one 1 m to its left
+    (bin 1, +90 deg) is 1 m along the map's -x."""
+    line = _feed([3.0, 1.0], translation=(2.0, 1.0, 0.4), rotation=_yaw_q(math.pi / 2))
+    body = line["scan"]
+    assert body["points"] == [[2.0, 4.0], [1.0, 1.0]]
+    assert body["pose"] == [2.0, 1.0, round(math.pi / 2, 4)]
+    assert body["t"] == 1_794_300_000.5
+    json.dumps(line)  # one stdout line, as written
+
+
+def test_the_full_rotation_is_applied_not_just_its_yaw():
+    """A frame rolled 180 deg about x mirrors y: what the scan calls left is
+    the map's right. Taking only the yaw would put it on the wrong side."""
+    rolled = (1.0, 0.0, 0.0, 0.0)
+    body = _feed([2.0, 2.0], rotation=rolled)["scan"]
+    assert body["points"] == [[2.0, 0.0], [0.0, -2.0]]
+
+
+def test_points_are_rounded_to_the_centimetre():
+    body = _feed([1.23456], angle_increment=0.0, translation=(0.004, -0.006, 0.0))["scan"]
+    assert body["points"] == [[1.24, -0.01]]
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"), 0.05, 31.0])
+def test_ranges_that_are_not_finite_or_out_of_range_are_dropped(bad):
+    # cloud_to_scan writes inf for an empty bin; range_min/max bound the rest.
+    body = _feed([1.0, bad, 2.0, bad], angle_increment=0.1)["scan"]
+    assert len(body["points"]) == 2
+    assert all(math.isfinite(v) for point in body["points"] for v in point)
+
+
+def test_a_scan_with_no_valid_range_still_says_where_the_lidar_is():
+    body = _feed([float("inf")] * 4, translation=(1.0, 2.0, 0.0))["scan"]
+    assert body["points"] == [] and body["pose"][:2] == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("bins", [181, 360, 720, 1440, 1000])
+def test_the_point_count_is_capped_by_keeping_every_kth_valid_bin(bins):
+    ranges = [5.0] * bins
+    body = _feed(ranges, angle_min=-math.pi, angle_increment=2 * math.pi / bins)["scan"]
+    assert 0 < len(body["points"]) <= SCAN_FEED_MAX_POINTS
+    # Evenly thinned: the kept points still go all the way round the room.
+    angles = sorted(math.atan2(y, x) for x, y in body["points"])
+    assert angles[0] < -3.0 and angles[-1] > 2.9
+
+
+def test_thinning_counts_valid_bins_only():
+    """Every other bin empty: 360 valid of 720 thin to every 2nd valid one,
+    never to every 4th bin of the raw scan."""
+    ranges = [4.0 if i % 2 == 0 else float("inf") for i in range(720)]
+    body = _feed(ranges, angle_increment=2 * math.pi / 720)["scan"]
+    assert len(body["points"]) == 180
+
+
+def test_a_scan_under_the_cap_is_sent_whole():
+    body = _feed([2.0] * 100, angle_increment=0.01)["scan"]
+    assert len(body["points"]) == 100
+
+
+def test_the_feeds_cap_fits_the_wire_schemas():
+    from shared.schemas.scan import MAX_SCAN_POINTS
+    assert SCAN_FEED_MAX_POINTS <= MAX_SCAN_POINTS
+
+
+@pytest.mark.parametrize("translation,rotation,t", [
+    ((float("nan"), 0.0, 0.0), IDENTITY, 1.0),
+    ((0.0, float("inf"), 0.0), IDENTITY, 1.0),
+    ((0.0, 0.0, 0.0), (0.0, 0.0, float("nan"), 1.0), 1.0),
+    ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), 1.0),
+    ((0.0, 0.0, 0.0), IDENTITY, float("nan")),
+])
+def test_a_transform_or_stamp_that_is_not_finite_sends_nothing(translation, rotation, t):
+    assert _feed([1.0], translation=translation, rotation=rotation, t=t) is None
+
+
+def test_an_unnormalised_rotation_is_normalised():
+    body = _feed([3.0], rotation=tuple(2.0 * v for v in _yaw_q(math.pi)))["scan"]
+    assert body["points"] == [[-3.0, 0.0]]
+
+
+def test_the_scan_feed_rate_comes_from_the_command_line():
+    assert parse_args(["--max-speed", "0.5"]) == (0, 0.5, SCAN_FEED_HZ)
+    assert parse_args(["--domain", "3", "--max-speed", "0.4", "--scan-hz", "1.5"]) == (3, 0.4, 1.5)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_a_scan_rate_that_is_not_a_positive_number_turns_the_feed_off(value):
+    assert parse_args(["--max-speed", "0.5", "--scan-hz", value])[2] == 0.0
+
+
+def test_the_scan_feed_runs_in_its_own_callback_group():
+    """Everything else is in the node's default, mutually exclusive group, so
+    a feed tick there would hold up /cmd_vel. Pinned in the source, since the
+    ROS half cannot run here."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text()
+    timer = source[source.index("node.create_timer(1.0 / scan_hz"):]
+    assert "callback_group=MutuallyExclusiveCallbackGroup()" in timer[:timer.index(")\n") + 60]

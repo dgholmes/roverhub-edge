@@ -36,6 +36,12 @@ waits forever: `set_initial_pose` gives up after RESULT_TIMEOUT_S and returns
 None -- the pose may well have been published, it just went unconfirmed --
 while `check_localisation` raises, because a check nobody answered is not a
 pass.
+
+The scan feed (2026-11-11, nav_relay_process.py THE SCAN FEED) is the lidar
+in the map frame, about twice a second while the robot is placed. Each line
+becomes a ScanSample handed to `on_scan` and nothing is kept: it is for the
+console to draw, and no rule here reads it. A malformed one is skipped like
+any other bad line, warned about once.
 """
 from __future__ import annotations
 
@@ -48,7 +54,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from nav_relay_process import CANCEL_WAIT_S, LOCATE_OUTCOMES, SCAN_TOPICS
+from nav_relay_process import CANCEL_WAIT_S, LOCATE_OUTCOMES, SCAN_FEED_HZ, SCAN_TOPICS
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -113,6 +119,20 @@ class ScanReport:
 
     ages: dict[str, Optional[float]]
     captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class ScanSample:
+    """One `scan` line from the child: the lidar's points in the map frame.
+    `t` is the scan's stamp in Unix seconds on this host's system clock (ROS
+    time); clock.utc_from_system puts it on the bridge's anchored clock.
+    `pose` is the lidar's (x_m, y_m, yaw_rad) in the map. The points are
+    checked finite here and nothing more: how many a frame may carry is the
+    wire schema's rule (shared.schemas.scan), applied where the frame is built."""
+
+    t: float
+    pose: tuple[float, float, float]
+    points: tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True)
@@ -210,6 +230,25 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
 
 
+def _scan_sample(obj) -> Optional[ScanSample]:
+    """A `scan` body, or None if it is malformed."""
+    if not isinstance(obj, dict):
+        return None
+    t, pose, points = obj.get("t"), obj.get("pose"), obj.get("points")
+    if not _finite(t) or t <= 0:
+        return None
+    if not isinstance(pose, list) or len(pose) != 3 or not all(_finite(v) for v in pose):
+        return None
+    if not isinstance(points, list):
+        return None
+    parsed = []
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2 or not all(_finite(v) for v in point):
+            return None
+        parsed.append((float(point[0]), float(point[1])))
+    return ScanSample(float(t), (float(pose[0]), float(pose[1]), float(pose[2])), tuple(parsed))
+
+
 def _scan_ages(obj) -> Optional[dict[str, Optional[float]]]:
     """The known sources' ages, or None if the line is malformed.
 
@@ -278,6 +317,10 @@ class NavLink:
         # Called on the loop thread with (goal_seq, word) for each word about
         # the latest goal. A failure in it never affects the link.
         self.on_goal_state: Optional[Callable[[int, str], None]] = None
+        # Called on the loop thread with each scan feed line. A failure in it
+        # never affects the link.
+        self.on_scan: Optional[Callable[[ScanSample], None]] = None
+        self._scan_listener_failures = 0
 
     @property
     def available(self) -> bool:
@@ -535,6 +578,20 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_pose = PoseSample(*values, captured_at=self._clock())
+        elif "scan" in msg:
+            sample = _scan_sample(msg["scan"])
+            if sample is None:
+                self._skip(raw)
+                return
+            listener = self.on_scan
+            if listener is not None:
+                try:
+                    listener(sample)
+                except Exception:
+                    # Twice a second: say it once, then count quietly.
+                    self._scan_listener_failures += 1
+                    if self._scan_listener_failures == 1:
+                        logger.exception("nav scan listener failed")
         elif "scans" in msg:
             ages = _scan_ages(msg["scans"])
             if ages is None:
@@ -584,11 +641,12 @@ class NavLink:
 
 
 def spawn_nav_relay(
-    python: str, domain_id: int, max_speed_mps: float,
+    python: str, domain_id: int, max_speed_mps: float, scan_hz: float = SCAN_FEED_HZ,
 ) -> Callable[[], Awaitable[ProcessLike]]:
     """The real spawner. The child inherits the bridge's environment, and
     `python` (NAV_PYTHON) must be one that can import rclpy: on a device,
-    scripts/ros2_python.sh, which loads ROS 2 for the child alone."""
+    scripts/ros2_python.sh, which loads ROS 2 for the child alone. `scan_hz`
+    (NAV_SCAN_HZ) is the scan feed's rate; 0 turns it off in the child."""
     bridge_dir = os.path.dirname(os.path.abspath(__file__))
 
     async def spawn() -> ProcessLike:
@@ -599,6 +657,8 @@ def spawn_nav_relay(
             str(int(domain_id)),
             "--max-speed",
             str(float(max_speed_mps)),
+            "--scan-hz",
+            str(float(scan_hz)),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             cwd=bridge_dir,

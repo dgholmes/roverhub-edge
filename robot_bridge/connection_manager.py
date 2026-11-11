@@ -9,6 +9,7 @@ from shared.schemas.bridge_status import HeartbeatPayload, StateUpdate
 from shared.schemas.commands import Command
 from shared.schemas.low_level_telemetry import LowerStateFrame
 from shared.schemas.runs import RunEvent
+from shared.schemas.scan import ScanFrame
 from shared.schemas.telemetry import TelemetryFrame
 from shared.schemas.version import SCHEMA_VERSION
 
@@ -157,6 +158,13 @@ class ConnectionManager:
         # the durable copy. qos 1 so a live viewer does not miss a step.
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/run"
         self._client.publish(topic, event.model_dump_json(), qos=1, retain=False)
+
+    def publish_scan(self, frame: ScanFrame) -> None:
+        # The lidar in the map frame (scan_feed.py), about twice a second.
+        # qos 0 like telemetry, and never retained: a frame is out of date
+        # half a second later, and a viewer arriving late wants the next one.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/scan"
+        self._client.publish(topic, frame.model_dump_json(), qos=0, retain=False)
 
 
     @staticmethod

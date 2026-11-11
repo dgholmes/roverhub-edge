@@ -104,6 +104,17 @@ class AnchoredClock:
     def now(self) -> datetime:
         return datetime.fromtimestamp(self._now_s(), tz=timezone.utc)
 
+    def from_system(self, system_s: float) -> datetime:
+        """A time this host's SYSTEM clock gave -- time.time(), or a ROS stamp
+        made here, such as a /scan's -- moved onto the anchored clock.
+
+        It is shifted by the current offset, which is right for a reading
+        taken moments ago: an NTP step moves the system clock and the offset
+        together. Before a sync it is the system time unchanged, like now().
+        Raises OverflowError, OSError or ValueError for a time no datetime
+        can hold."""
+        return datetime.fromtimestamp(system_s + (self.offset_s or 0.0), tz=timezone.utc)
+
     def anchor(self, server_s: float, rtt_s: float, at_mono_s: Optional[float] = None) -> None:
         """Record that the backend read `server_s` half a round trip before
         `at_mono_s` (default: now)."""
@@ -153,3 +164,9 @@ CLOCK = AnchoredClock()
 def utc_now() -> datetime:
     """Use this, not datetime.now(timezone.utc), for any time the bridge sends."""
     return CLOCK.now()
+
+
+def utc_from_system(system_s: float) -> datetime:
+    """Use this for a time another process stamped from this host's system
+    clock (the Nav2 relay's scan feed): see AnchoredClock.from_system."""
+    return CLOCK.from_system(system_s)

@@ -510,8 +510,8 @@ async def test_close_drive_closes_the_link_even_if_stopping_fails():
 
 
 def _nav_spawner(spawned):
-    def spawn_nav_relay(python, domain_id, max_speed_mps):
-        spawned.append((python, domain_id, max_speed_mps))
+    def spawn_nav_relay(python, domain_id, max_speed_mps, scan_hz):
+        spawned.append((python, domain_id, max_speed_mps, scan_hz))
 
         async def spawn():
             raise RuntimeError("no child in tests")
@@ -554,9 +554,10 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
     config = make_config(nav_enabled=True, drive_channel="joy", nav_python="/usr/bin/python3",
                          dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250,
-                         nav_silent_goal_s=50.0, nav_scan_stale_ms=750)
+                         nav_silent_goal_s=50.0, nav_scan_stale_ms=750, nav_scan_hz=1.5)
     link, reason = main.build_nav_link(config)
-    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4)]
+    # NAV_SCAN_HZ reaches the child, which alone decides whether to send scans.
+    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4, 1.5)]
     assert link._clock is main.NAV_CLOCK is time.monotonic
 
     position = main.build_position_provider(link)

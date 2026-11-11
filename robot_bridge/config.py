@@ -163,6 +163,11 @@ class BridgeConfig:
     # deliberately: walks then trust AMCL alone. Set position's own match is
     # not affected.
     nav_locate_check: bool = True
+    # The lidar scan feed (scan_feed.py): how often the relay child sends the
+    # newest /scan in the map frame, for the console to draw on the map --
+    # points on the walls mean the position is right. 0 turns it off. Only
+    # sent while nav runs, the robot is placed, and NAV_MAP_ID names the map.
+    nav_scan_hz: float = 2.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -209,6 +214,14 @@ class BridgeConfig:
             raise ValueError(
                 f"nav_max_speed_mps (NAV_MAX_SPEED_MPS) must be > 0 and <= {top} m/s "
                 f"(the top of joy_mapping.FORWARD_CURVE), got {speed!r}"
+            )
+        # Above 10 Hz the feed would only cost the Jetson CPU and the uplink
+        # bandwidth: /scan itself runs at ~5.7 Hz loaded.
+        hz = self.nav_scan_hz
+        if type(hz) not in (int, float) or not (math.isfinite(hz) and 0 <= hz <= 10.0):
+            raise ValueError(
+                "nav_scan_hz (NAV_SCAN_HZ) must be a finite number in 0..10 Hz "
+                f"-- 0 turns the lidar scan feed off -- got {hz!r}"
             )
 
     @staticmethod
@@ -265,4 +278,5 @@ class BridgeConfig:
             # Anything but an explicit "false" keeps the check on: a typo must
             # not turn off a safety gate.
             nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
+            nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
         )

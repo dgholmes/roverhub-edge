@@ -173,3 +173,17 @@ def test_no_bridge_module_stamps_from_the_system_clock():
         if pattern.search(line) and (path.name, line.strip()) not in allowed
     ]
     assert offenders == []
+
+
+def test_from_system_moves_a_system_clock_reading_onto_the_anchored_clock():
+    """The relay's scan stamps come from the system clock (ROS time on this
+    host); a device 37 min slow must not file them 37 min early."""
+    t = FakeTime(wall_s=SERVER_MS / 1000.0 - SKEW_S)
+    c = clock.AnchoredClock(wall=t.wall, mono=t.mono)
+    stamp = t.wall_s - 0.25  # a scan taken a quarter second ago
+    assert c.from_system(stamp) == datetime.fromtimestamp(stamp, tz=timezone.utc)  # before a sync
+    c.anchor(SERVER_MS / 1000.0, rtt_s=0.0)
+    assert c.from_system(stamp).timestamp() == pytest.approx(SERVER_MS / 1000.0 - 0.25)
+    # NTP steps the system clock right later: the offset shrinks with it.
+    t.wall_s += SKEW_S
+    assert c.from_system(t.wall_s - 0.25).timestamp() == pytest.approx(SERVER_MS / 1000.0 - 0.25)

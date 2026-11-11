@@ -45,6 +45,9 @@ stdout one JSON object per line:
                             without a pose), "from": {"x","y","yaw"} | null,
                             "fit": f | null, "settled": bool}}
                                                  one per locate_check
+         {"scan": {"t": unix s, "pose": [x, y, yaw],
+                   "points": [[x, y], ...]}}     at --scan-hz while localised
+                                                 (see THE SCAN FEED)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -69,6 +72,22 @@ The matching is numpy work of up to a few seconds on the Jetson, so it runs on
 its own worker thread, one request at a time: never on the stdin thread, where
 it would hold up a cancel, nor on the executor's, where it would hold up
 /cmd_vel. The map's distance field is built there too, once per /map.
+
+THE SCAN FEED (2026-11-11). The same wrong position took a scan matched by
+hand to find. Drawn on the console's map, the lidar's points either land on
+the walls (the position is right) or beside them (it is not), so the child
+sends the newest /scan, in the map frame, at --scan-hz (default
+SCAN_FEED_HZ; 0 sends none). Each valid range is moved into the map with the
+map <- scan-frame transform at the scan's own stamp, or the latest one if TF
+cannot give that; every k-th valid bin is kept so at most
+SCAN_FEED_MAX_POINTS remain, rounded to the centimetre. `pose` is the scan
+frame's own pose in the map, and `t` the scan's stamp: this host's ROS time,
+which is its system clock in Unix seconds -- the bridge moves it onto its
+anchored clock (clock.py). Nothing is sent before AMCL has published a pose
+or while there is no map transform: a robot that is not localised has no map
+to draw on. The work runs on a timer in its own callback group, so it never
+waits behind -- or holds up -- /cmd_vel, and never touches the stdin thread
+a cancel arrives on.
 
 Why the scan ages. Nav2 Humble's collision monitor ignores a source that has
 timed out and carries on, so if the lidar driver or one of the robot's scans
@@ -100,6 +119,7 @@ the parent counts a word only for the goal it last sent.
 
 `--domain N` joins ROS domain N (the bridge's ROS_DOMAIN_ID; default 0).
 `--max-speed M` is the linear speed ceiling in m/s applied to every cmd_vel.
+`--scan-hz H` is how often the scan feed is sent (default 2.0; 0 turns it off).
 
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
@@ -161,6 +181,16 @@ RESEED_SETTLE_S = 1.0
 RESEED_POLL_S = 0.05
 
 LOCATE_OUTCOMES = ("ok", "reseeded", "lost", "unavailable")
+
+# The scan feed (THE SCAN FEED in the module doc). Twice a second is enough to
+# see whether the points sit on the walls; 180 points (a 360-bin scan, every
+# other bin) draw a room's outline and stay under shared.schemas.scan's
+# MAX_SCAN_POINTS with room to spare. A line is ~3 KB.
+SCAN_FEED_HZ = 2.0
+SCAN_FEED_MAX_POINTS = 180
+# A failing feed says so at most this often: it runs twice a second, and the
+# bridge's journal is shared with everything else.
+SCAN_FEED_ERROR_EVERY_S = 30.0
 
 
 def _finite(value) -> bool:
@@ -346,6 +376,59 @@ def scan_report(last_seen: dict, now: float) -> dict:
         report[name] = age if age is not None and math.isfinite(age) else None
     report["t"] = now
     return report
+
+
+def scan_feed_line(ranges, angle_min: float, angle_increment: float, range_min: float,
+                   range_max: float, translation, rotation, t: float,
+                   max_points: int = SCAN_FEED_MAX_POINTS) -> "dict | None":
+    """The `scan` line for one LaserScan, its points moved into the map frame,
+    or None when there is nothing honest to send.
+
+    `translation` (x, y, z) and `rotation` (x, y, z, w) are the map <- scan
+    frame transform: the scan frame's origin and orientation in the map. The
+    full rotation is applied, not just its yaw, so a frame that is not quite
+    level still lands its points where they are; z is dropped, the map is a
+    plane. Valid ranges are scan_locate.scan_points's -- the same points the
+    matcher reads -- and every k-th of them is kept, k the smallest that
+    leaves at most `max_points`, so the outline thins evenly instead of
+    losing one side. A transform or a stamp that is not finite, or a rotation
+    of zero length, gives None.
+
+    numpy (through scan_locate) is imported here, never at module level: the
+    bridge imports this module for its constants.
+    """
+    import numpy as np
+
+    import scan_locate
+
+    values = (*translation[:2], *rotation, t)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        return None
+    qx, qy, qz, qw = (float(v) for v in rotation)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm == 0.0:
+        return None
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    # The rotation matrix's top two rows, the only ones a point with z = 0
+    # and a planar answer need.
+    r00, r01 = 1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw)
+    r10, r11 = 2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz)
+    tx, ty = float(translation[0]), float(translation[1])
+
+    local = scan_locate.scan_points(ranges, angle_min, angle_increment, range_min, range_max)
+    if max_points <= 0:
+        local = local[:0]
+    elif len(local) > max_points:
+        local = local[::-(-len(local) // max_points)]  # every k-th, k = ceil(n / max)
+    xs = r00 * local[:, 0] + r01 * local[:, 1] + tx
+    ys = r10 * local[:, 0] + r11 * local[:, 1] + ty
+    points = np.round(np.stack([xs, ys], axis=1), 2)
+    # A huge range times a finite matrix is still finite; this is for a range
+    # that overflowed -- no point that is not finite may leave this process.
+    points = points[np.all(np.isfinite(points), axis=1)]
+    yaw = quaternion_to_yaw(qx, qy, qz, qw)
+    return {"scan": {"t": float(t), "pose": [round(tx, 3), round(ty, 3), round(yaw, 4)],
+                     "points": points.tolist()}}
 
 
 def goal_yaw(yaw: "float | None", goal_x: float, goal_y: float, pose: "tuple[float, float] | None") -> float:
@@ -636,26 +719,30 @@ def _emit(obj: dict) -> None:
         sys.stdout.flush()
 
 
-def parse_args(argv: "list[str]") -> "tuple[int, float]":
-    """(domain_id, max_speed) from the command line."""
+def parse_args(argv: "list[str]") -> "tuple[int, float, float]":
+    """(domain_id, max_speed, scan_hz) from the command line. A scan_hz that
+    is not a finite number above zero turns the scan feed off."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="nav_relay_process")
     parser.add_argument("--domain", type=int, default=0)
     parser.add_argument("--max-speed", type=float, required=True)
+    parser.add_argument("--scan-hz", type=float, default=SCAN_FEED_HZ)
     args = parser.parse_args(argv)
-    return args.domain, args.max_speed
+    scan_hz = args.scan_hz if math.isfinite(args.scan_hz) and args.scan_hz > 0 else 0.0
+    return args.domain, args.max_speed, scan_hz
 
 
 def main() -> int:
     # Imported here, never at module level: the bridge and the tests import this
     # module's helpers and must stay free of rclpy.
-    domain, max_speed = parse_args(sys.argv[1:])
+    domain, max_speed, scan_hz = parse_args(sys.argv[1:])
 
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import NavigateToPose
     from rclpy.action import ActionClient
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from nav_msgs.msg import OccupancyGrid
@@ -757,6 +844,57 @@ def main() -> int:
         # `now` and no age comes out negative.
         _emit({"scans": scan_report(seen, time.monotonic())})
 
+    # The scan feed's own bookkeeping, touched only by its timer: which /scan
+    # was last sent (the same bytes are never sent twice), and when an error
+    # was last reported.
+    feed = {"sent": None, "error_at": None}
+
+    def map_from_scan_frame(frame_id: str, stamp: "Time"):
+        """map <- frame_id at the scan's stamp, else the latest; None when
+        TF has no map transform at all -- AMCL has not placed the robot."""
+        for at in (stamp, Time()):
+            try:
+                return tf_buffer.lookup_transform(MAP_FRAME, frame_id, at)
+            except Exception:  # noqa: BLE001 -- no transform at that time: try the next
+                continue
+        return None
+
+    def send_scan_feed() -> None:
+        with state_lock:
+            newest, vouched = state["lidar_raw"], state["cov"] is not None
+        # Before AMCL's first pose, a map transform has nobody's word behind
+        # it (the same rule as the TF pose), so nothing is drawn.
+        if not vouched or newest is None or newest is feed["sent"]:
+            return
+        if time.monotonic() - newest[1] > SCAN_MAX_AGE_S:
+            return
+        feed["sent"] = newest
+        scan = deserialize_message(newest[0], LaserScan)
+        stamp = Time.from_msg(scan.header.stamp)
+        tf = map_from_scan_frame(scan.header.frame_id, stamp)
+        if tf is None:
+            return
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        # An unstamped scan is dated now rather than 1970.
+        t = stamp.nanoseconds * 1e-9 or node.get_clock().now().nanoseconds * 1e-9
+        line = scan_feed_line(scan.ranges, scan.angle_min, scan.angle_increment,
+                              scan.range_min, scan.range_max,
+                              (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w), t)
+        if line is not None:
+            _emit(line)
+
+    def on_scan_feed_tick() -> None:
+        # An exception out of a timer callback would end the executor's spin,
+        # and with it /cmd_vel and every subscription: never let one out.
+        try:
+            send_scan_feed()
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            last = feed["error_at"]
+            if last is None or now - last >= SCAN_FEED_ERROR_EVERY_S:
+                feed["error_at"] = now
+                _emit({"error": f"scan feed failed: {exc!r}"})
+
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
     node.create_timer(1.0 / TF_POSE_HZ, on_tf_tick)
     # Sensor-data QoS is best effort, which matches a reliable writer and a
@@ -764,6 +902,13 @@ def main() -> int:
     for name, topic in SCAN_TOPICS.items():
         node.create_subscription(LaserScan, topic, on_scan_from(name), qos_profile_sensor_data, raw=True)
     node.create_timer(1.0 / SCAN_REPORT_HZ, on_scan_tick)
+    if scan_hz > 0:
+        # Its own callback group. Everything above is in the node's default
+        # group, which is mutually exclusive: a feed tick there would make
+        # /cmd_vel wait behind a deserialise and a transform. Here the
+        # MultiThreadedExecutor runs it on another thread, beside them.
+        node.create_timer(1.0 / scan_hz, on_scan_feed_tick,
+                          callback_group=MutuallyExclusiveCallbackGroup())
     # AMCL publishes /amcl_pose RELIABLE + TRANSIENT_LOCAL; a Volatile reader
     # would miss the last pose published before this child started.
     amcl_qos = QoSProfile(

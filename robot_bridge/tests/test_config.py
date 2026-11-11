@@ -258,3 +258,35 @@ def test_a_bad_nav_limit_from_the_environment_fails_from_env(monkeypatch):
     monkeypatch.setenv("NAV_MAX_SPEED_MPS", "2.0")
     with pytest.raises(ValueError, match="NAV_MAX_SPEED_MPS"):
         BridgeConfig.from_env()
+
+
+# --- the lidar scan feed (scan_feed.py) ------------------------------------------
+
+
+def test_nav_scan_hz_defaults_to_twice_a_second(monkeypatch):
+    monkeypatch.delenv("NAV_SCAN_HZ", raising=False)
+    assert BridgeConfig.from_env().nav_scan_hz == 2.0
+
+
+def test_nav_scan_hz_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_SCAN_HZ", "0")
+    assert BridgeConfig.from_env().nav_scan_hz == 0.0
+    monkeypatch.setenv("NAV_SCAN_HZ", "5")
+    assert BridgeConfig.from_env().nav_scan_hz == 5.0
+
+
+@pytest.mark.parametrize("value", [-0.5, 10.5, float("nan"), float("inf"), True, "2"])
+def test_nav_scan_hz_out_of_range_fails_at_startup(value):
+    with pytest.raises(ValueError, match="nav_scan_hz"):
+        BridgeConfig(**_base(nav_scan_hz=value))
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 0.5, 2.0, 10])
+def test_nav_scan_hz_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_scan_hz=value)).nav_scan_hz == value
+
+
+def test_a_bad_nav_scan_hz_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_SCAN_HZ", "20")
+    with pytest.raises(ValueError, match="NAV_SCAN_HZ"):
+        BridgeConfig.from_env()
