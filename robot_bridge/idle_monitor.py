@@ -4,9 +4,9 @@ import asyncio
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from clock import utc_now
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.events import TimelineEvent
@@ -140,7 +140,7 @@ class IdleMonitor:
                     f"Idle for {int(timeout)}s - robot lowered and motors "
                     "de-energised automatically."
                 ),
-                ts=datetime.now(timezone.utc).isoformat(),
+                ts=utc_now().isoformat(),
             ))
         return True
 

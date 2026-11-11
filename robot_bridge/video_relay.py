@@ -30,10 +30,11 @@ import logging
 import threading
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional, Tuple
 
+from clock import utc_now
 from snapshots import SnapshotError
 
 logger = logging.getLogger("robot_bridge.video_relay")
@@ -260,7 +261,7 @@ class Go2rtcFrameSource:
     about DDS, which is not involved here.
     """
 
-    def __init__(self, go2rtc_api_url: str, get: Getter = _http_get, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, go2rtc_api_url: str, get: Getter = _http_get, clock=lambda: utc_now()):
         self._go2rtc = go2rtc_api_url.rstrip("/")
         self._get = get
         self._clock = clock

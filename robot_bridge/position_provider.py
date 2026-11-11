@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, Optional, Protocol, Tuple, runtime_checkable
 
+from clock import utc_now
 from shared.schemas.maps import MapOdomTransform
 from shared.schemas.robot_state import (
     PositionProviderKind,
@@ -32,7 +33,7 @@ Clock = Callable[[], datetime]
 
 
 def _default_clock() -> datetime:
-    return datetime.now(timezone.utc)
+    return utc_now()
 
 
 def compose_map_pose(

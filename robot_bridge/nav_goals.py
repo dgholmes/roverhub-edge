@@ -77,9 +77,9 @@ import asyncio
 import logging
 import math
 import time
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Optional
 
+from clock import utc_now
 from dobot_adapter import SdkExecutionError
 from joy_mapping import JOY_HZ
 from nav_link import NavLinkError
@@ -110,7 +110,7 @@ StartCheck = Callable[[], Optional[str]]
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utc_now().isoformat()
 
 
 class NavGoalController:
