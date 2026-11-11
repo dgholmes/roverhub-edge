@@ -2080,7 +2080,7 @@ def _unmatched_placement(request):
 class _NavRig:
     def __init__(self, make_config, *, map_id=NAV_MAP, sdk_state="balance_stand",
                  battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0,
-                 clock=None, silent_goal_s=45.0, zone_gate=None, locate_check=True,
+                 clock=None, silent_goal_s=45.0, zone_gate=None, locate_check=True, nav_speed_ratio=None,
                  result_timeout_s=1.0):
         # One zone gate for the supervisor and the sender, as main builds it.
         # Default: loaded with no zones. _NO_GATE: the sender is given none.
@@ -2126,6 +2126,7 @@ class _NavRig:
             self.adapter, self.safety, self.acks.append,
             battery_percent_provider=lambda: self.battery, velocity_driver=self.drive,
             nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s, nav_locate_check=locate_check,
+            nav_speed_ratio=nav_speed_ratio,
             **({} if self.zone_gate is _NO_GATE else {"nav_zone_gate": self.zone_gate}))
 
     def _answer_requests(self):
@@ -3340,6 +3341,23 @@ async def test_a_route_leg_under_its_mission_is_checked_and_an_operators_hold_is
         rig.safety.acquire_control(owner)
     await rig.sender._localisation_gate(rig.nav)
     assert len(rig.checks()) == (1 if checked else 0)
+
+
+async def test_a_walk_sets_the_robots_walking_speed_before_the_goal_goes_out(make_config):
+    """/joy carries Nav2's sticks and the robot scales them by its own speed %,
+    which manual DRIVE leaves wherever the operator's tier put it. On
+    2026-11-11 it sat at 10 %, and a rotate-to-heading at 0.1 rad/s barely
+    turned the robot: "Failed to make progress" after 20 s."""
+    rig = await nav_rig(make_config, nav_speed_ratio=80)
+    cmd = await rig.goto()
+    assert cmd.current_stage == "execution_completed"
+    assert rig.adapter.set_speed_ratio_calls == [80] and len(rig.goals()) == 1
+
+
+async def test_without_a_walking_speed_a_walk_leaves_the_speed_alone(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    assert rig.adapter.set_speed_ratio_calls == []
 
 
 async def test_nav_locate_check_off_walks_without_asking(make_config):

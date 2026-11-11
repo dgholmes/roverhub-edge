@@ -216,11 +216,17 @@ class CommandSender:
         position_provider=None,
         nav_zone_gate=None,
         nav_locate_check: bool = True,
+        nav_speed_ratio: Optional[int] = None,
     ):
         # NAV_LOCATE_CHECK: before every walk, the lidar scan is matched
         # against the map where AMCL believes the robot is (_localisation_gate).
         # Off only for a site whose map cannot support it, deliberately.
         self._nav_locate_check = nav_locate_check
+        # NAV_SPEED_RATIO: the robot's speed % for a walk, set as it starts.
+        # Nav2's sticks reach the robot over /joy, which the robot scales by
+        # its own speed % -- the one manual DRIVE leaves at the operator's tier.
+        # None leaves it alone.
+        self._nav_speed_ratio = nav_speed_ratio
         # Tap-to-walk (nav_goals.NavGoalController). None while NAV_ENABLED is
         # off -- an un-updated device -- and then NAV_GOTO / NAV_CANCEL are
         # refused with a reason; `nav_unavailable_reason` says why when nav is
@@ -965,6 +971,13 @@ class CommandSender:
             # take-over count, which may_start then refuses on. Nothing it
             # does between here and the hand-over can be skipped by a stop.
             await self._localisation_gate(nav)
+        if self._nav_speed_ratio is not None:
+            # The walk's own speed %, not whatever manual driving last set: on
+            # 2026-11-11 the robot sat at 10 % from the console's slider, a
+            # rotate-to-heading at 0.1 rad/s barely turned it, and every goal
+            # ended "Failed to make progress". Before may_start, like the
+            # check: a stop landing during this RPC still refuses the goal.
+            await self._adapter.set_speed_ratio(self._nav_speed_ratio)
 
         def may_start() -> Optional[str]:
             if self._takeovers:

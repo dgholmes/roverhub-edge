@@ -168,6 +168,14 @@ class BridgeConfig:
     # points on the walls mean the position is right. 0 turns it off. Only
     # sent while nav runs, the robot is placed, and NAV_MAP_ID names the map.
     nav_scan_hz: float = 2.0
+    # The robot's speed % while Nav2 walks it, set as each walk starts.
+    # Nav2's sticks go over /joy and the robot scales them by this, exactly as
+    # it scales the remote's; manual DRIVE sets it to the operator's tier, so
+    # without this a walk ran at whatever was last chosen for driving (10 % on
+    # 2026-11-11: no progress). 80 is about the setting the /joy curves were
+    # measured at (a full turn stick gave 1.16 rad/s at 80 %, the curve says
+    # 1.04). Clamped to SAFETY_MAX_SPEED_RATIO in main; 0 leaves it alone.
+    nav_speed_ratio: int = 80
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -279,4 +287,5 @@ class BridgeConfig:
             # not turn off a safety gate.
             nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
+            nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
         )

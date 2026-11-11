@@ -650,6 +650,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_zone_gate=zone_gate,
         position_provider=position,
         nav_locate_check=config.nav_locate_check,
+        nav_speed_ratio=(min(config.nav_speed_ratio, config.safety_max_speed_ratio)
+                         if config.nav_speed_ratio > 0 else None),
     )
 
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
