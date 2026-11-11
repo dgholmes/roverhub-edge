@@ -7,7 +7,7 @@ from typing import Awaitable, Callable, Optional
 
 from clock import utc_now
 from config import BridgeConfig
-from dobot_adapter import DobotAdapter
+from dobot_adapter import DobotAdapter, RobotLinkDown
 from shared.schemas.bridge_status import HeartbeatPayload
 
 logger = logging.getLogger("robot_bridge.heartbeat")
@@ -39,12 +39,20 @@ class HeartbeatSender:
         # True while the mission executor drives the robot (main.py wires it to
         # MissionExecutor.executing). Paused runs report False.
         mission_active_provider: Callable[[], bool] = lambda: False,
+        # Whether the broker connection is up right now (main wires it to
+        # ConnectionManager.cloud_connected). It used to be a hardcoded True.
+        # A heartbeat built while it is False is dropped by paho (QoS 0), so
+        # the cloud never reads False here; the honest value is for everything
+        # on this side that reads the payload, and for the first heartbeat
+        # after a reconnect, which must not claim the link never went away.
+        cloud_connected_provider: Callable[[], bool] = lambda: True,
     ):
         self._adapter = adapter
         self._config = config
         self._on_heartbeat = on_heartbeat
         self._host_metrics_provider = host_metrics_provider
         self._mission_active_provider = mission_active_provider
+        self._cloud_connected_provider = cloud_connected_provider
         self._running = False
         self._consecutive_failures = 0
 
@@ -78,7 +86,10 @@ class HeartbeatSender:
             # loop; the first failure keeps its traceback because that's the
             # diagnostic one.
             self._consecutive_failures += 1
-            if self._consecutive_failures == 1:
+            if self._consecutive_failures == 1 and isinstance(exc, RobotLinkDown):
+                # robot_link.py already logged why; a traceback adds nothing.
+                logger.warning("heartbeat: %s; reporting sdk_connected=False", exc)
+            elif self._consecutive_failures == 1:
                 logger.exception("heartbeat: adapter call failed, reporting sdk_connected=False")
             elif self._consecutive_failures % _FAILURE_LOG_EVERY == 0:
                 logger.warning(
@@ -109,7 +120,7 @@ class HeartbeatSender:
             timestamp=utc_now().isoformat(),
             sdk_connected=sdk_connected,
             dds_connected=self._adapter.dds_connected,
-            cloud_connected=True,
+            cloud_connected=bool(self._cloud_connected_provider()),
             battery_pct=battery_pct,
             mission_active=self._mission_active_provider(),
             available_motions=available_motions,

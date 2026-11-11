@@ -41,6 +41,18 @@ stops, or forwards the latest sample.
     included: what actually goes to the robot. Each goal starts the trim from
     nothing (`arm()`), and its end -- disarm or refusal -- logs how well it
     tracked, once.
+  * The walk check (2026-11-11). Everything else here trusts AMCL's pose; this
+    rule asks the lidar. While a goal walks, the relay child matches the scan
+    against the map round AMCL's pose about once a second and reports how
+    well it fits there, how far the best fit nearby is, and how far AMCL
+    jumped beyond odometry (nav_relay_process.py WALK CHECK).
+    WalkLocalisationGate judges those reports, and a walk whose scan stopped
+    fitting, whose best fit sits clearly elsewhere, or whose pose jumped is
+    refused like any other rule -- stop, cancel, and a reason under
+    `localization_lost: ...`, the family a lost pose already had, so a route
+    leg is retried through the pre-walk check (program_runner) -- and the
+    operator sets the position again. It only stops: AMCL's pose is never
+    moved under a walk. Off with NAV_WALK_CHECK=false.
 
 ARMING
 ------
@@ -77,13 +89,14 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
 from nav_link import SCAN_SOURCES
+from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
 
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
     from drive_channel import DriveChannel
     from joy_driver import JoyDriver
     from main import _LatestState
-    from nav_link import NavLink
+    from nav_link import NavLink, WalkCheckSample
     from position_provider import PositionProvider
     from safety_manager import SafetyManager
 
@@ -115,6 +128,216 @@ def _finite(value) -> bool:
     return math.isfinite(value)
 
 
+# --- the walk check (WalkLocalisationGate) -------------------------------------------
+#
+# Set against the recorded office scans (tests/fixtures/office_survey2_*, three
+# spots, each also with 40 % of its points dropped and 3 cm of noise added, as
+# a walking scan might be), through scan_locate.walk_check
+# (tests/test_walk_check.py pins every number here):
+#
+#                       fit at AMCL's pose   offset to the best fit   gain
+#   the true pose            0.64-0.92        <= 0.04 m, <= 1.3 deg   <= 1.01
+#   0.5 m off (8 ways)       0.08-0.55           0.47-0.53 m          >= 1.49
+#   15 deg off               0.20-0.38          13.5-16.5 deg         >= 1.97
+#
+# (`gain` is the best nearby pose's score over AMCL's; the best nearby pose
+# fitted >= 0.62 in every wrong case.) The offset rule alone separates them
+# with wide margins; the fit rule cannot -- a 0.5 m error along a wall still
+# fits 0.55 -- and is there for what the narrow search
+# cannot reach: a robot carried beyond its 0.5 m, a scene the map does not
+# hold. None of it is measured on a WALKING robot yet: each goal's end logs
+# what its checks saw ("walk check: ..."), to set these from.
+
+# The scan's fit at AMCL's pose below this is poor. The true poses scored 0.64
+# at worst (scan_locate's own measurement: 0.62-0.89), AMCL's wrong poses
+# 0.13-0.44 and 15 deg off 0.20-0.38: 0.40 leaves the truth 0.24 of margin for
+# a walking scan's smear and people in the way.
+WALK_MIN_FIT = 0.40
+# ...for this many checks in a row (~3 s at WALK_CHECK_HZ): one scan full of
+# people, or smeared by a stumble, is not a lost robot.
+WALK_POOR_FIT_CHECKS = 3
+# The best fit nearby is "elsewhere" beyond either of these. 0.3 m is twice
+# the pre-walk check's own "same pose" (scan_locate.OK_DIST_M, 0.15 m, AMCL's
+# noise) and under the zone margin (0.4 m); 8 deg is 0.4 m at 3 m range. The
+# truth's own offset was at most 0.04 m and 1.3 deg; the errors' at least
+# 0.47 m and 13.5 deg.
+WALK_MAX_OFFSET_M = 0.30
+WALK_MAX_OFFSET_DEG = 8.0
+# ...and only when that fit is clearly better than AMCL's pose and a real
+# match by itself: in a corridor the best fit can sit anywhere along it at a
+# gain of ~1.0, which is no evidence AMCL is wrong. 1.3 sits between the
+# truth's 1.01 and the weakest error's 1.49; 0.50 is scan_locate.MIN_FIT (not
+# imported: the bridge never loads numpy).
+WALK_OFFSET_MIN_GAIN = 1.3
+WALK_OFFSET_MIN_BEST_FIT = 0.50
+# ...for this many checks in a row: the evidence is strong, but a walking scan
+# is one frame, and two is still a stop within ~2 s.
+WALK_OFFSET_CHECKS = 2
+# AMCL moving the robot's pose this far beyond odometry between two checks is
+# a jump, and one is enough: nothing legitimate moves AMCL that far under a
+# walk (the relay never reseeds during one, and skips its checks while a
+# reseed sent before the walk lands). The offset rule's distance; NOT
+# measured -- each goal's summary logs its largest jump to check it against.
+WALK_JUMP_M = 0.30
+WALK_JUMP_DEG = 10.0
+# Checks that could not run -- no transform at the scan's stamp nor a latest
+# one within 0.15 s of it (nav_relay_process.WALK_LATEST_MAX_SKEW_S), no fresh
+# scan, too few points -- this many in a row stop the walk: the pre-walk check
+# refuses a check it cannot run, and a walk whose lidar check has gone blind
+# is in the same place. (A stale scan is the scan rule's, and sooner.)
+WALK_UNAVAILABLE_CHECKS = 5
+# Once a goal's first walk check has arrived, none for this long stops it: the
+# child's check has died under it. Not before the first -- a relay that sends
+# none (an older child, or --no-walk-check) is not judged by it.
+WALK_SILENT_S = 5.0
+
+
+def _walk_offset(sample: "WalkCheckSample") -> bool:
+    if not (sample.offset_m > WALK_MAX_OFFSET_M or sample.offset_deg > WALK_MAX_OFFSET_DEG):
+        return False
+    if sample.best_fit < WALK_OFFSET_MIN_BEST_FIT:
+        return False
+    if sample.score <= 0.0:
+        return sample.best_score > 0.0
+    return sample.best_score >= WALK_OFFSET_MIN_GAIN * sample.score
+
+
+# What one walk check breaks (walk_check_failure). Not refusal reasons: the
+# gate words those itself, all under localization_lost.
+WALK_JUMP, WALK_OFFSET, WALK_POOR_FIT = "jump", "offset", "poor_fit"
+
+
+def walk_check_failure(sample: "WalkCheckSample") -> Optional[str]:
+    """The rule one sample breaks on its own -- WALK_JUMP, WALK_OFFSET or
+    WALK_POOR_FIT -- or None. Only a jump stops a walk by itself; the others
+    need several in a row (WalkLocalisationGate)."""
+    if sample.jump_m is not None and sample.jump_m > WALK_JUMP_M:
+        return WALK_JUMP
+    if sample.jump_deg is not None and sample.jump_deg > WALK_JUMP_DEG:
+        return WALK_JUMP
+    if sample.outcome != "checked":
+        return None
+    if _walk_offset(sample):
+        return WALK_OFFSET
+    if sample.fit < WALK_MIN_FIT:
+        return WALK_POOR_FIT
+    return None
+
+
+class WalkLocalisationGate:
+    """Judges the relay child's walk checks for the goal armed now.
+
+    `begin()` at arm, `end()` at every disarm and refusal; `add()` takes each
+    sample (NavLink.on_walk_check) and counts it only between the two.
+    `refusal(now)` is the first rule broken, latched until the next begin():
+
+      * a jump: one check;
+      * the best fit nearby clearly elsewhere: WALK_OFFSET_CHECKS in a row;
+      * the fit at AMCL's pose under WALK_MIN_FIT: WALK_POOR_FIT_CHECKS in a row;
+      * the check unable to run: WALK_UNAVAILABLE_CHECKS in a row;
+      * no check for WALK_SILENT_S after the first.
+
+    A check skipped by design (turning fast, a reseed landing) counts neither
+    way and breaks no run. Never raises; no I/O but logging."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._active = False
+        self._refusal: Optional[str] = None
+        self._reset()
+
+    def _reset(self) -> None:
+        self._last_at: Optional[float] = None
+        self._poor: list = []  # the current run of poor fits
+        self._offsets = 0
+        self._unavailable = 0
+        self._counts = {"checked": 0, "skipped": 0, "unavailable": 0}
+        # Checked samples by where their pose came from (the child's
+        # pose_from): TF at the scan's stamp, or the latest transform.
+        self._sources = {"stamped": 0, "latest": 0}
+        self._min_fit: Optional[float] = None
+        self._max_offset = (0.0, 0.0)
+        self._max_jump = (0.0, 0.0)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def begin(self) -> None:
+        self._active = self.enabled
+        self._refusal = None
+        self._reset()
+
+    def end(self) -> None:
+        """The goal is over: log what its checks saw, once."""
+        if not self._active:
+            return
+        self._active = False
+        counts = self._counts
+        if not any(counts.values()):
+            return
+        logger.info(
+            "walk check: %d checked (pose at the scan's stamp %d, latest transform %d), %d skipped, "
+            "%d unavailable; fit min %s, best fit nearby at most %.2f m / %.1f deg away, AMCL "
+            "jumped at most %.2f m / %.1f deg%s",
+            counts["checked"], self._sources["stamped"], self._sources["latest"],
+            counts["skipped"], counts["unavailable"],
+            "?" if self._min_fit is None else f"{self._min_fit:.2f}",
+            *self._max_offset, *self._max_jump,
+            f" -- stopped: {self._refusal}" if self._refusal else "")
+
+    def add(self, sample: "WalkCheckSample") -> None:
+        if not self._active or self._refusal is not None:
+            return
+        self._last_at = sample.captured_at
+        self._counts[sample.outcome] = self._counts.get(sample.outcome, 0) + 1
+        logger.debug("walk check: %s", sample)
+        if sample.jump_m is not None or sample.jump_deg is not None:
+            self._max_jump = (max(self._max_jump[0], sample.jump_m or 0.0),
+                              max(self._max_jump[1], sample.jump_deg or 0.0))
+        failure = walk_check_failure(sample)
+        if failure == WALK_JUMP:
+            self._refusal = (f"localization_lost: position jumped {sample.jump_m or 0.0:.2f} m / "
+                             f"{sample.jump_deg or 0.0:.0f} deg in {sample.jump_s or 0.0:.1f} s, "
+                             "more than odometry moved")
+            return
+        if sample.outcome == "skipped":
+            return
+        if sample.outcome == "unavailable":
+            self._unavailable += 1
+            if self._unavailable >= WALK_UNAVAILABLE_CHECKS:
+                self._refusal = (f"localization_lost: the lidar check could not run ({sample.reason}) "
+                                 f"for {self._unavailable} checks")
+            return
+        self._unavailable = 0
+        if sample.pose_from in self._sources:
+            self._sources[sample.pose_from] += 1
+        self._min_fit = sample.fit if self._min_fit is None else min(self._min_fit, sample.fit)
+        self._max_offset = (max(self._max_offset[0], sample.offset_m),
+                            max(self._max_offset[1], sample.offset_deg))
+        self._offsets = self._offsets + 1 if failure == WALK_OFFSET else 0
+        if self._offsets >= WALK_OFFSET_CHECKS:
+            self._refusal = (f"localization_lost: the scan fits {sample.offset_m:.2f} m / "
+                             f"{sample.offset_deg:.0f} deg from where AMCL has the robot")
+            return
+        if sample.fit < WALK_MIN_FIT:
+            self._poor.append(sample)
+        else:
+            self._poor = []
+        if len(self._poor) >= WALK_POOR_FIT_CHECKS:
+            span = self._poor[-1].captured_at - self._poor[0].captured_at + 1.0 / WALK_CHECK_HZ
+            self._refusal = (f"localization_lost: scan no longer matches the map "
+                             f"(fit {sample.fit:.2f} for {span:.0f} s)")
+
+    def refusal(self, now: float) -> Optional[str]:
+        """Why the armed goal must stop, or None; always None while inactive."""
+        if not self._active:
+            return None
+        if self._refusal is None and self._last_at is not None and not (now - self._last_at) <= WALK_SILENT_S:
+            self._refusal = f"localization_lost: no lidar check for {now - self._last_at:.0f} s"
+        return self._refusal
+
+
 _BATTERY_REASONS = {
     "REJECTED_BATTERY_CRITICAL": "battery_critical",
     "REJECTED_BATTERY_UNKNOWN": "battery_unknown",
@@ -137,6 +360,7 @@ class NavSupervisor:
         period_s: float = 1.0 / JOY_HZ,
         scan_stale_ms: int = 500,
         zone_check: Callable[[float, float], Optional[str]],
+        walk_check: bool = True,
     ) -> None:
         if drive.mode != "joy":
             raise ValueError(
@@ -172,6 +396,10 @@ class NavSupervisor:
         # Called with the reason after a refusal has stopped the drive and
         # cancelled the goal, so the operator can be told. Never affects the stop.
         self.on_refusal: Optional[Callable[[str], None]] = None
+        # The walk check (NAV_WALK_CHECK): judges the relay child's reports on
+        # the armed goal; the link hands it each one as it is read.
+        self.walk_gate = WalkLocalisationGate(enabled=walk_check)
+        link.on_walk_check = self.walk_gate.add
 
     @property
     def armed(self) -> bool:
@@ -194,6 +422,7 @@ class NavSupervisor:
         self._owner = owner
         self._speed_cap = speed_cap
         self.refusal = None
+        self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
 
     def disarm(self) -> None:
@@ -201,7 +430,15 @@ class NavSupervisor:
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._end_walk_gate()
         self._closed_loop_goal(begin=False)
+
+    def _end_walk_gate(self) -> None:
+        """The goal's walk checks are over. Bookkeeping only; never raises."""
+        try:
+            self.walk_gate.end()
+        except Exception:
+            logger.exception("walk check summary failed")
 
     def _closed_loop_goal(self, begin: bool) -> None:
         """A goal's start or end for JoyDriver's closed loop: no trim carries
@@ -219,7 +456,8 @@ class NavSupervisor:
     def may_drive(self, owner: Optional[str] = None) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
         this order: E-Stop, control, battery, robot state (stale, then
-        fallen), localisation, zones, scans (lidar, front, back), /joy. No I/O.
+        fallen), localisation, zones, scans (lidar, front, back), /joy, and --
+        between arm() and the goal's end -- the walk check. No I/O.
 
         Control: nobody, a `nav:` goal, or the goal's own owner -- `owner`
         when given (NavGoalController.start checks before it arms), else the
@@ -263,7 +501,7 @@ class NavSupervisor:
         reason = self._joy.unusable_reason(state.gait, state.robot_type, state.sdk_state)
         if reason is not None:
             return f"joy_unusable: {reason}"
-        return None
+        return self.walk_gate.refusal(now)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Tick every `period_s` until `stop_event`; a drive still going when
@@ -343,6 +581,7 @@ class NavSupervisor:
             logger.exception("nav drive stop failed while refusing (%s)", reason)
         finally:
             # After the stop: bookkeeping only, and it never raises.
+            self._end_walk_gate()
             self._closed_loop_goal(begin=False)
             try:
                 await self._link.cancel_goal()

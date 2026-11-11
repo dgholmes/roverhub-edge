@@ -90,7 +90,10 @@ class _Mqtt:
     def username_pw_set(self, username, password):
         self.credentials = (username, password)
 
-    def connect(self, host, port):
+    def connect(self, host, port, keepalive=60):
+        pass
+
+    def reconnect_delay_set(self, min_delay=1, max_delay=120):
         pass
 
     def loop_start(self):

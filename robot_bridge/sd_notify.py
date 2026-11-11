@@ -13,9 +13,11 @@ itself: a loop that is blocked stops saying it, and systemd kills the process
 (SIGABRT; faulthandler, enabled in main, writes every thread's stack to the
 journal first) and Restart=always starts a fresh one.
 
-READY=1 goes out once the robot and the broker are connected and the command
-intake is wired, just before the bridge's loops start. Until then systemd
-shows the unit `activating`, so `systemctl is-active` means "connected".
+READY=1 goes out once the broker is connected and the command intake is wired,
+just before the bridge's loops start. Until then systemd shows the unit
+`activating`, so `systemctl is-active` means "connected to the cloud". The
+robot link is not part of it: the bridge starts with the robot unreachable and
+reconnects in-process (robot_link.py); STATUS says which.
 
 The protocol is one datagram per message to the socket in $NOTIFY_SOCKET (a
 leading "@" is Linux's abstract namespace). The `systemd` package is not a

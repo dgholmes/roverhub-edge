@@ -231,3 +231,31 @@ async def test_heartbeat_mission_active_defaults_to_false(make_config):
     payloads = []
     await HeartbeatSender(_StubAdapter(), make_config(), payloads.append).send_once()
     assert payloads[0].mission_active is False
+
+
+# --- honest link flags (tracker 2-01 / 2-02) -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cloud_connected_is_whatever_the_connection_says_not_a_constant(make_config):
+    payloads = []
+    connected = [True]
+    sender = HeartbeatSender(_StubAdapter(), make_config(), payloads.append,
+                             cloud_connected_provider=lambda: connected[0])
+    await sender.send_once()
+    connected[0] = False
+    await sender.send_once()
+    assert [p.cloud_connected for p in payloads] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_a_robot_link_marked_down_reports_sdk_disconnected(make_config):
+    from dobot_adapter import RobotLinkDown
+
+    class _Down(_StubAdapter):
+        async def get_sdk_state(self):
+            raise RobotLinkDown("3 reads in a row failed")
+
+    payloads = []
+    await HeartbeatSender(_Down(), make_config(), payloads.append).send_once()
+    assert payloads[0].sdk_connected is False and payloads[0].battery_pct is None

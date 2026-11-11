@@ -33,6 +33,7 @@ from position_provider import AmclPositionProvider, DeadReckoningPositionProvide
 from leg_config_detector import LegConfigDetector
 from posture_detector import PostureDetector
 from program_runner import RobotView
+from robot_link import RobotLinkSupervisor
 from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
 from scan_feed import attach_scan_feed
@@ -356,7 +357,8 @@ def build_nav_link(config: BridgeConfig, clock: Callable[[], float] = NAV_CLOCK)
     if not config.nav_map_id:
         logger.error("NAV_ENABLED but NAV_MAP_ID is empty: every nav goal will be refused")
     spawn = spawn_nav_relay(config.nav_python, config.dds_domain_id, config.nav_max_speed_mps,
-                            scan_hz=config.nav_scan_hz, idle_relocalise=config.nav_idle_relocalise)
+                            scan_hz=config.nav_scan_hz, idle_relocalise=config.nav_idle_relocalise,
+                            walk_check=config.nav_walk_check)
     return NavLink(spawn, clock=clock), None
 
 
@@ -391,6 +393,7 @@ def build_nav_controller(
         link, drive, safety, position, drive.joy, latest_state, battery_read,
         config.nav_cmd_vel_stale_ms, clock=clock, scan_stale_ms=config.nav_scan_stale_ms,
         zone_check=zone_gate.check,
+        walk_check=config.nav_walk_check,
     )
     return NavGoalController(
         link, supervisor, drive, safety, drive.joy, on_status,
@@ -489,6 +492,58 @@ def describe_safety(safety: SafetyManager) -> str:
     return f"{latch}, control: {safety.control_owner or 'nobody'}"
 
 
+def describe_robot_link(adapter) -> str:
+    """The robot link's part of systemd's STATUS: `systemctl status` shows at
+    a glance whether a running bridge can reach its robot."""
+    if adapter.link_up:
+        return f"robot link up ({adapter.robot_type})"
+    return f"robot link DOWN ({adapter.link_down_reason})"
+
+
+def make_robot_link_listener(
+    adapter, latest_state: _LatestState, leg_config_detector, publish_registration: Callable[[], None],
+    drive, send_heartbeat: Callable[[], object], set_status: Callable[[], None],
+) -> Callable[[bool, Optional[str]], None]:
+    """DobotAdapter's link listener (tracker 2-02), on the event loop.
+
+    Down: the drive is stopped, so neither channel holds a stick or a velocity
+    sequence it could top up once the link is back -- nothing is replayed. A
+    mission run and a nav goal end themselves as the state goes stale
+    (mission_executor `unreachable`, nav_supervisor `robot_state_stale`), and
+    every command is refused REJECTED_NO_CONNECTION meanwhile.
+
+    Up: the robot type (a bridge that started without the robot learns it
+    now) reaches the leg detector and the registration. Nothing resumes; the
+    next poll reads the robot's state fresh.
+
+    Either way the heartbeat goes out now rather than at its next tick, and
+    systemd's STATUS says which it is."""
+    tasks: set = set()
+
+    def spawn(coro, what: str) -> None:
+        task = asyncio.ensure_future(coro)
+        tasks.add(task)
+
+        def done(t: asyncio.Future) -> None:
+            tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("robot link change: %s failed: %r", what, t.exception())
+
+        task.add_done_callback(done)
+
+    def on_change(up: bool, reason: Optional[str]) -> None:
+        latest_state.sdk_connected = up
+        if up:
+            leg_config_detector.robot_type = adapter.robot_type
+            publish_registration()
+        else:
+            spawn(drive.stop(), "stopping the drive")
+        spawn(send_heartbeat(), "the heartbeat")
+        set_status()
+
+    return on_change
+
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     # Before anything is stamped: one attempt to take the backend's time, so a
@@ -505,6 +560,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     adapter = DobotAdapter(
         client_factory,
         dds_middleware_factory=lambda: real_dds_middleware_factory(config),
+        # When the robot link counts as down, and how long a reconnect try may
+        # take (tracker 2-02, robot_link.py).
+        link_failures=config.robot_link_failures,
+        read_stuck_s=config.robot_read_stuck_s,
+        connect_timeout_s=config.robot_connect_timeout_s,
     )
     connection = ConnectionManager(config, mqtt_client_factory)
     safety = SafetyManager(config)
@@ -563,11 +623,31 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     host_info = HostInfoCollector()
     host_static = await asyncio.to_thread(host_info.static_info)
 
-    await adapter.connect()
-    robot_type = await adapter.get_robot_config()
-    leg_config_detector.robot_type = robot_type
+    # The robot may be unreachable now, and the bridge starts anyway (tracker
+    # 2-02): the link is then down from the start, every command is refused
+    # REJECTED_NO_CONNECTION, and robot_link.py connects once the robot
+    # answers. Until 2026-11-11 this raised and the process exited, so a
+    # powered-off robot meant a crash loop every ~8 s under systemd -- a new
+    # boot id, a fresh /joy child and nav relay each time -- and a console
+    # that could not tell "edge device dead" from "robot off". The broker
+    # below is still required to start: without it no command can arrive.
+    try:
+        await adapter.connect()
+    except Exception:
+        logger.error("robot unreachable at start -- starting with the robot link down: %s",
+                     adapter.link_down_reason)
+    leg_config_detector.robot_type = adapter.robot_type
     connection.connect()
-    connection.publish_registration(robot_type, host=host_static)
+
+    def publish_registration() -> None:
+        # Not until the robot type is known: the backend's registry takes the
+        # type from this message, and "unknown" would be drawn as a robot.
+        # The retained registration from the last run stays on the broker
+        # meanwhile; the link coming up publishes this one.
+        if adapter.robot_type is not None:
+            connection.publish_registration(adapter.robot_type, host=host_static)
+
+    publish_registration()
 
     # Tap-to-walk, behind NAV_ENABLED (default off: nothing here runs and the
     # bridge is unchanged). The link is built unstarted; run() starts it
@@ -668,20 +748,34 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     async def on_heartbeat(payload):
         # The mission executor's RobotView reads reachability from here.
         latest_state.sdk_connected = payload.sdk_connected
-        # Re-broadcast registration alongside every heartbeat, not just
-        # once at startup -- self-heals a backend that started (or
-        # restarted) after the one-shot startup registration, independent
-        # of whether the broker's retained-message support survives a
-        # broker restart (this project's mosquitto.conf sets persistence
-        # false, so a retained message alone wouldn't survive that case).
-        connection.publish_registration(robot_type, host=host_static)
-        # Same self-heal for state -- re-publish the last known state on
-        # every heartbeat tick, not just on an actual transition. Guarded
-        # on latest_state.abstract_state being set at all, since the very
-        # first heartbeat tick could in principle fire before the first
-        # telemetry poll has ever computed a state.
-        publish_state()
+        # Only while the broker is connected: both are QoS 1, so paho queues
+        # what is published during an outage and sends it all on reconnect --
+        # two messages per tick, for as long as the outage lasts, every one
+        # stale. The reconnect republishes both itself (on_cloud_connected).
+        if connection.cloud_connected:
+            # Re-broadcast registration alongside every heartbeat, not just
+            # once at startup -- self-heals a backend that started (or
+            # restarted) after the one-shot startup registration, independent
+            # of whether the broker's retained-message support survives a
+            # broker restart (this project's mosquitto.conf sets persistence
+            # false, so a retained message alone wouldn't survive that case).
+            publish_registration()
+            # Same self-heal for state -- re-publish the last known state on
+            # every heartbeat tick, not just on an actual transition. Guarded
+            # on latest_state.abstract_state being set at all, since the very
+            # first heartbeat tick could in principle fire before the first
+            # telemetry poll has ever computed a state.
+            publish_state()
         connection.publish_heartbeat(payload)
+
+    def on_cloud_connected() -> None:
+        """Every broker (re)connect, on the event loop (the connection's
+        listener hands it over from paho's thread): the subscription is
+        already back (ConnectionManager), so send the retained registration
+        and the current state again -- a broker that restarted has neither,
+        and a state change during the outage reached nobody."""
+        publish_registration()
+        publish_state()
 
     # Continuous manual control: each drive goes over /joy or gRPC, per
     # DRIVE_CHANNEL (drive_channel.py). The robot type is read per drive start,
@@ -779,7 +873,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         except Exception:
             logger.warning("dropping unparseable command payload: %r", payload)
             return
-        admission = intake.admit(data)  # repeats dropped; expiry logged (command_intake)
+        admission = intake.admit(data)  # repeats refused; expired refused once the clock syncs (command_intake)
         if not admission.run:
             if admission.rejection is not None:
                 refuse(command, admission.rejection, connection.publish_ack)
@@ -810,14 +904,34 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     heartbeat = HeartbeatSender(
         adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,
         mission_active_provider=lambda: executor.executing,
+        cloud_connected_provider=lambda: connection.cloud_connected,
     )
 
     # Restarts a dead /joy publisher or nav relay with backoff (child_supervisor).
     child_supervisors = build_child_supervisors(config, joy_link, nav_link, drive, nav)
 
+    # Reconnecting without a restart (tracker 2-02). The robot link: marked
+    # down on a run of failed or stuck reads, brought back with a fresh client
+    # and backoff (robot_link.py). The broker: paho reconnects by itself, and
+    # every (re)connect resubscribes and republishes registration and state.
+    robot_link = RobotLinkSupervisor(
+        adapter, backoff_min_s=config.reconnect_backoff_min_s,
+        backoff_max_s=config.reconnect_backoff_max_s, connect_timeout_s=config.robot_connect_timeout_s,
+    )
+
+    def set_status() -> None:
+        notifier.status(f"running: {describe_robot_link(adapter)}, {describe_safety(safety)}")
+
+    adapter.add_link_listener(make_robot_link_listener(
+        adapter, latest_state, leg_config_detector, publish_registration, drive,
+        heartbeat.send_once, set_status,
+    ))
+    connection.add_connect_listener(lambda: loop.call_soon_threadsafe(on_cloud_connected))
+
     logger.info(
-        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s, %s",
-        robot_type, config.bridge_id, config.idle_passive_timeout_s, describe_safety(safety),
+        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s, %s, %s",
+        adapter.robot_type or "unknown", config.bridge_id, config.idle_passive_timeout_s,
+        describe_robot_link(adapter), describe_safety(safety),
     )
     # Never set in normal operation -- run() owns the process lifetime. It exists
     # so run_watchdog has the same shutdown contract as the other loops.
@@ -825,12 +939,17 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     try:
         if joy_link is not None:
             await joy_link.start()
-        # Connected to the robot and the broker, commands wired: systemd's
-        # start is complete (TimeoutStartSec covers everything before this).
-        notifier.ready(f"running: {describe_safety(safety)}")
+        # Connected to the broker, commands wired: systemd's start is complete
+        # (TimeoutStartSec covers everything before this). The robot link may
+        # still be down -- since 2026-11-11 that no longer holds the start, so
+        # a powered-off robot is not a start timeout -- and STATUS says which.
+        notifier.ready(f"running: {describe_robot_link(adapter)}, {describe_safety(safety)}")
         await asyncio.gather(
             reader.run_forever(),
             heartbeat.run_forever(),
+            # Marks the robot link down on a stuck read, and brings a down link
+            # back with backoff (robot_link.py).
+            robot_link.run(drive_stop),
             idle.run_forever(),
             # Tops up the held gRPC sequence before it decays and publishes /joy at
             # 22 Hz; each brakes or rests if the operator's DRIVE refreshes stop.

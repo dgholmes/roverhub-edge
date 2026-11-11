@@ -149,3 +149,28 @@ async def test_draining_returns_while_a_finished_tail_awaits_its_done_callback(m
     await _nav_settle()
     rig.nav._tails.add(finished)  # its discard callback has not run
     await asyncio.wait_for(rig.nav._drain_tails(), 1.0)
+
+
+async def test_a_walk_check_that_loses_the_map_ends_the_goal_like_any_refusal(make_config):
+    """The relay's walk_check lines, read by the real NavLink, judged by the
+    supervisor's gate: the goal ends refused with the gate's reason, the
+    drive stopped, Nav2 told to cancel, and the walk's own hold released --
+    the same end as every other supervisor refusal."""
+    from nav_relay_process import walk_check_line
+    from scan_locate import WalkCheck
+
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    assert rig.sup.armed and rig.safety.control_owner == "nav:goal-1"
+    poor = WalkCheck(0.27, 0.2, (1.0, 2.0, 0.0), 0.3, 0.21, 0.1, 1.0)
+    for at in range(3):
+        rig.proc.say(walk_check_line(rig.link.goal_seq, "checked", None, poor, None, 0.1, float(at),
+                                     "stamped"))
+    await _nav_settle()
+    await rig.sup.tick()
+    await rig.nav._drain_tails()
+    status = rig.nav.status
+    assert status.state == "refused"
+    assert status.reason.startswith("localization_lost: scan no longer matches the map (fit 0.27")
+    assert not rig.sup.armed and rig.safety.control_owner is None
+    assert {"cancel": True} in rig.proc.sent()

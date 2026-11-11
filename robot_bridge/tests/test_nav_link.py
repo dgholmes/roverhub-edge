@@ -1022,3 +1022,143 @@ async def test_spawn_turns_idle_relocalising_off_only_when_asked(monkeypatch):
     # The child's own parser reads what the bridge passes.
     from nav_relay_process import parse_args
     assert parse_args(list(off[2:]))[3] is False and parse_args(list(on[2:]))[3] is True
+
+
+# --- the walk check (nav_relay_process.py WALK CHECK, 2026-11-11) ---------------------
+
+from nav_link import WalkCheckSample  # noqa: E402
+from nav_relay_process import walk_check_line  # noqa: E402
+from scan_locate import WalkCheck  # noqa: E402
+
+GOOD = WalkCheck(0.82, 0.7, (1.0, 2.0, 0.3), 0.84, 0.72, 0.03, 0.5)
+
+
+def _walk(goal, outcome="checked", reason=None, result=GOOD, jump=(0.02, 0.4, 1.0), pose_from="stamped"):
+    checked = outcome == "checked"
+    return walk_check_line(goal, outcome, reason, result if checked else None, jump, 0.1, 9.0,
+                           pose_from if checked else None)
+
+
+async def test_a_walk_check_about_the_latest_goal_is_kept_and_handed_on():
+    clock = Clock(12.0)
+    link, proc = await make(clock=clock)
+    heard = []
+    link.on_walk_check = heard.append
+    seq = await link.send_goal(1.0, 2.0, None)
+    proc.say(_walk(seq))
+    await settle()
+    sample, = heard
+    assert isinstance(sample, WalkCheckSample) and link.last_walk_check is sample
+    assert (sample.goal, sample.outcome, sample.reason, sample.captured_at) == (seq, "checked", None, 12.0)
+    assert (sample.fit, sample.best_fit, sample.score, sample.best_score) == (0.82, 0.84, 0.7, 0.72)
+    assert (sample.offset_m, sample.offset_deg, sample.jump_m, sample.jump_deg, sample.jump_s) == (
+        0.03, 0.5, 0.02, 0.4, 1.0)
+    assert sample.pose_from == "stamped"
+    await link.close()
+
+
+async def test_a_check_made_at_the_latest_transform_says_so():
+    link, proc = await make()
+    seq = await link.send_goal(1.0, 2.0, None)
+    proc.say(_walk(seq, pose_from="latest"))
+    await settle()
+    assert link.last_walk_check.pose_from == "latest"
+    await link.close()
+
+
+async def test_a_walk_check_about_an_earlier_goal_is_dropped():
+    link, proc = await make()
+    heard = []
+    link.on_walk_check = heard.append
+    first = await link.send_goal(1.0, 2.0, None)
+    await link.send_goal(3.0, 4.0, None)
+    proc.say(_walk(first))
+    await settle()
+    assert heard == [] and link.last_walk_check is None and link._skipped_lines == 0
+    await link.close()
+
+
+async def test_a_new_goal_forgets_the_last_walk_check():
+    link, proc = await make()
+    seq = await link.send_goal(1.0, 2.0, None)
+    proc.say(_walk(seq))
+    await settle()
+    assert link.last_walk_check is not None
+    await link.send_goal(3.0, 4.0, None)
+    assert link.last_walk_check is None
+    await link.close()
+
+
+@pytest.mark.parametrize("outcome,reason", [("skipped", "turning"), ("unavailable", "no_pose")])
+async def test_skipped_and_unavailable_checks_carry_no_match_numbers(outcome, reason):
+    link, proc = await make()
+    seq = await link.send_goal(1.0, 2.0, None)
+    proc.say(_walk(seq, outcome, reason, jump=None))
+    await settle()
+    sample = link.last_walk_check
+    assert (sample.outcome, sample.reason, sample.fit, sample.offset_m, sample.jump_m) == (
+        outcome, reason, None, None, None)
+    await link.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"outcome": "ok"},
+    {"reason": "turning"},                 # a checked line has no reason
+    {"outcome": "skipped", "reason": None},
+    {"outcome": "skipped", "reason": "bored"},
+    {"outcome": "unavailable", "reason": "no_map"},  # ...and carries no match numbers
+    {"fit": None},                         # a checked line carries all of them
+    {"fit": 1.2},
+    {"best_score": -0.1},
+    {"offset_m": -0.1},
+    {"offset_deg": float("nan")},
+    {"jump_m": "far"},
+    {"goal": None},
+    {"goal": True},
+    {"goal": -1},
+    {"pose_from": None},                   # a checked line says where its pose came from
+    {"pose_from": "guessed"},
+])
+async def test_a_malformed_walk_check_is_skipped(change):
+    link, proc = await make()
+    heard = []
+    link.on_walk_check = heard.append
+    seq = await link.send_goal(1.0, 2.0, None)
+    body = {**_walk(seq)["walk_check"], **change}
+    proc.raw((json.dumps({"walk_check": body}) + "\n").encode())
+    await settle()
+    assert heard == [] and link.last_walk_check is None and link._skipped_lines == 1
+    await link.close()
+
+
+async def test_a_walk_check_listener_that_raises_does_not_break_the_link():
+    link, proc = await make()
+
+    def boom(sample):
+        raise RuntimeError("listener")
+
+    link.on_walk_check = boom
+    seq = await link.send_goal(1.0, 2.0, None)
+    proc.say(_walk(seq))
+    proc.say({"cmd_vel": {"vx": 0.1, "vy": 0.0, "wz": 0.0, "t": 0.0}})
+    await settle()
+    assert link.available and link.last_cmd_vel is not None
+    await link.close()
+
+
+async def test_spawn_turns_the_walk_check_off_only_when_asked(monkeypatch):
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(nav_link.asyncio, "create_subprocess_exec", fake_exec)
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5)()
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5, walk_check=False)()
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5, idle_relocalise=False, walk_check=False)()
+    on, off, both = calls
+    assert "--no-walk-check" not in on and "--no-walk-check" in off
+    from nav_relay_process import parse_args
+    assert parse_args(list(on[2:]))[4] is True and parse_args(list(off[2:]))[4] is False
+    assert parse_args(list(both[2:]))[3:] == (False, False)

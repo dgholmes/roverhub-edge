@@ -48,6 +48,19 @@ def test_anchors_to_the_server_time_from_a_sync():
     assert c.offset_s == pytest.approx(SKEW_S)
 
 
+def test_is_synced_only_after_a_sync(monkeypatch):
+    fake = FakeTime(wall_s=SERVER_MS / 1000 - SKEW_S)
+    c = make(fake)
+    assert c.synced is False
+    c.anchor(SERVER_MS / 1000, rtt_s=0.1)
+    assert c.synced is True
+    # The module-level answer is the shared clock's.
+    monkeypatch.setattr(clock, "CLOCK", c)
+    assert clock.clock_synced() is True
+    monkeypatch.setattr(clock, "CLOCK", make(fake))
+    assert clock.clock_synced() is False
+
+
 def test_adds_half_the_round_trip():
     fake = FakeTime(wall_s=SERVER_MS / 1000)
     c = make(fake)

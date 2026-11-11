@@ -16,9 +16,22 @@ class _FakeMqttClient:
         self.on_message = None
         self.on_connect = None
         self.on_disconnect = None
+        self.keepalive = None
+        self.reconnect_delay = None
 
-    def connect(self, host, port):
+    def connect(self, host, port, keepalive=60):
         self.connected_to = (host, port)
+        self.keepalive = keepalive
+
+    def reconnect_delay_set(self, min_delay=1, max_delay=120):
+        self.reconnect_delay = (min_delay, max_delay)
+
+    # What paho's network thread does on a CONNACK and on a drop.
+    def broker_accepts(self, rc=0):
+        self.on_connect(self, None, {}, rc)
+
+    def broker_drops(self, rc=7):
+        self.on_disconnect(self, None, rc)
 
     def loop_start(self):
         self.loop_started = True
@@ -44,6 +57,83 @@ def test_connect_parses_broker_url_and_starts_loop(make_config):
     manager.connect()
     assert fake.connected_to == ("broker.local", 1883)
     assert fake.loop_started is True
+
+
+# --- reconnecting (tracker 2-02) ---------------------------------------------
+
+
+def test_connect_sets_the_keepalive_and_the_reconnect_backoff(make_config):
+    """paho's defaults are a 60 s keepalive (a dead path noticed in ~2 min) and
+    a 120 s reconnect cap; both come from config instead."""
+    fake = _FakeMqttClient()
+    ConnectionManager(make_config(mqtt_keepalive_s=20, reconnect_backoff_min_s=2.0,
+                                  reconnect_backoff_max_s=30.0), lambda: fake).connect()
+    assert fake.keepalive == 20
+    assert fake.reconnect_delay == (2.0, 30.0)
+
+
+def test_cloud_connected_is_true_only_from_connack_to_drop(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.connect()
+    assert manager.cloud_connected is False  # the socket is open; the broker has not said yes
+    fake.broker_accepts()
+    assert manager.cloud_connected is True
+    fake.broker_drops()
+    assert manager.cloud_connected is False
+    fake.broker_accepts(rc=5)  # refused: not authorised
+    assert manager.cloud_connected is False
+    fake.broker_accepts()
+    assert manager.cloud_connected is True
+
+
+def test_a_broker_drop_then_reconnect_resubscribes_and_calls_the_listeners(make_config):
+    """The whole reconnect: the subscription comes back on the new session, and
+    main's listener (which republishes the retained registration and state) runs
+    after it, on every connect -- the first one included."""
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    order = []
+    manager.add_connect_listener(lambda: order.append(("listener", len(fake.subscriptions))))
+    manager.connect()
+    manager.subscribe_commands(lambda payload: None)
+    fake.broker_accepts()
+    fake.broker_drops()
+    fake.subscriptions.clear()  # the broker forgot them with the session
+    fake.broker_accepts()
+
+    assert fake.subscriptions == [("roverhub/site-x/robot-x/commands", 1)]
+    assert order == [("listener", 2), ("listener", 1)]  # each after its resubscribe
+
+
+def test_a_listener_or_handler_that_raises_never_reaches_paho(make_config):
+    """paho re-raises a callback's exception out of its network loop, which
+    ends the thread and every reconnect after it, while the process lives on."""
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    calls = []
+
+    def bad_listener():
+        raise RuntimeError("boom")
+
+    manager.add_connect_listener(bad_listener)
+    manager.add_connect_listener(lambda: calls.append("second"))
+    manager.subscribe_commands(lambda payload: 1 / 0)
+    fake.broker_accepts()  # does not raise
+    assert calls == ["second"]  # one listener failing does not stop the next
+
+    class _Message:
+        payload = b"{}"
+
+    fake.on_message(fake, None, _Message())  # does not raise
+    fake.broker_drops()  # nor does this
+
+
+def test_the_real_client_is_built_to_survive_a_raising_callback():
+    from connection_manager import real_mqtt_client_factory
+
+    client = real_mqtt_client_factory()
+    assert client.suppress_exceptions is True
 
 
 def test_publish_registration_uses_admin_topic(make_config):

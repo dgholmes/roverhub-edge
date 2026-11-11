@@ -31,16 +31,46 @@ def test_from_env_uses_defaults_when_unset(monkeypatch):
 
 def test_dead_settings_are_not_config(monkeypatch):
     # DDS_INTERFACE named a NIC nothing used (CycloneDDS takes it from
-    # CYCLONEDDS_URI, detected by route), and RECONNECT_BACKOFF_MAX_S tuned a
-    # reconnect loop that was never written. Setting either must not look like
-    # it does something.
+    # CYCLONEDDS_URI, detected by route). Setting it must not look like it
+    # does something. (RECONNECT_BACKOFF_MAX_S was dead too, until the
+    # reconnect loops it tunes were written: tracker 2-02.)
     monkeypatch.setenv("DDS_INTERFACE", "eth0")
-    monkeypatch.setenv("RECONNECT_BACKOFF_MAX_S", "60")
 
     config = BridgeConfig.from_env()
 
     assert not hasattr(config, "dds_interface")
-    assert not hasattr(config, "reconnect_backoff_max_s")
+
+
+def test_reconnect_settings_default_and_read_from_env(monkeypatch):
+    config = BridgeConfig.from_env()
+    assert (config.reconnect_backoff_min_s, config.reconnect_backoff_max_s) == (1.0, 10.0)
+    assert config.mqtt_keepalive_s == 15
+    assert (config.robot_link_failures, config.robot_read_stuck_s, config.robot_connect_timeout_s) == (
+        3, 6.0, 10.0)
+
+    for name, value in (("RECONNECT_BACKOFF_MIN_S", "2"), ("RECONNECT_BACKOFF_MAX_S", "60"),
+                        ("MQTT_KEEPALIVE_S", "30"), ("ROBOT_LINK_FAILURES", "5"),
+                        ("ROBOT_READ_STUCK_S", "8"), ("ROBOT_CONNECT_TIMEOUT_S", "4")):
+        monkeypatch.setenv(name, value)
+    config = BridgeConfig.from_env()
+    assert (config.reconnect_backoff_min_s, config.reconnect_backoff_max_s) == (2.0, 60.0)
+    assert config.mqtt_keepalive_s == 30
+    assert (config.robot_link_failures, config.robot_read_stuck_s, config.robot_connect_timeout_s) == (
+        5, 8.0, 4.0)
+
+
+@pytest.mark.parametrize("overrides, named", [
+    (dict(reconnect_backoff_min_s=0.0), "RECONNECT_BACKOFF"),
+    (dict(reconnect_backoff_min_s=20.0, reconnect_backoff_max_s=10.0), "RECONNECT_BACKOFF"),
+    (dict(reconnect_backoff_max_s=float("inf")), "RECONNECT_BACKOFF"),
+    (dict(mqtt_keepalive_s=0), "MQTT_KEEPALIVE_S"),
+    (dict(robot_link_failures=0), "ROBOT_LINK_FAILURES"),
+    (dict(robot_read_stuck_s=0.0), "ROBOT_READ_STUCK_S"),
+    (dict(robot_connect_timeout_s=float("nan")), "ROBOT_CONNECT_TIMEOUT_S"),
+])
+def test_a_reconnect_setting_that_would_spin_or_never_decide_fails_at_startup(make_config, overrides, named):
+    with pytest.raises(ValueError, match=named):
+        make_config(**overrides)
 
 
 def test_from_env_reads_overrides(monkeypatch):

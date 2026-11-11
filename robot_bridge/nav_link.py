@@ -63,6 +63,13 @@ nearby. Nothing here asks for it or waits on it. Each `idle_relocalise` line
 is kept as `last_idle_relocalise` and logged -- a correction at INFO, a scan
 that matches nothing at WARNING at most once every IDLE_LOST_LOG_EVERY_S --
 and the quiet "ok" checks it counts add up in `idle_relocalise_oks`.
+
+The walk check (2026-11-11, nav_relay_process.py WALK CHECK) is the child's
+too: while it holds a goal it matches the scan against the map round AMCL's
+pose about once a second. Each `walk_check` line about the latest goal sent
+becomes a WalkCheckSample, kept as `last_walk_check` and handed to
+`on_walk_check` -- NavSupervisor's WalkLocalisationGate, which alone judges
+it. A line naming an earlier goal is dropped, like a goal_state word.
 """
 from __future__ import annotations
 
@@ -75,7 +82,16 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from nav_relay_process import CANCEL_WAIT_S, IDLE_OUTCOMES, LOCATE_OUTCOMES, SCAN_FEED_HZ, SCAN_TOPICS
+from nav_relay_process import (
+    CANCEL_WAIT_S,
+    IDLE_OUTCOMES,
+    LOCATE_OUTCOMES,
+    SCAN_FEED_HZ,
+    SCAN_TOPICS,
+    WALK_OUTCOMES,
+    WALK_POSE_SOURCES,
+    WALK_REASONS,
+)
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -232,6 +248,35 @@ class IdleRelocalisation:
     captured_at: float  # monotonic, this process's clock
 
 
+@dataclass(frozen=True)
+class WalkCheckSample:
+    """One `walk_check` line (nav_relay_process.WALK_OUTCOMES). `fit` and
+    `score` are the scan's at AMCL's pose; `best_fit`, `best_score` the best
+    pose's within the narrow search, `offset_m` / `offset_deg` the gap to it
+    -- all six None unless `outcome` is "checked". `jump_m` / `jump_deg` is
+    how far AMCL moved the robot's pose beyond odometry over `jump_s`
+    seconds, None when unmeasured. `goal` is the goal's number. `pose_from`
+    is where the scan's pose came from -- "stamped" (TF at the scan's stamp)
+    or "latest" (the latest transform, within 0.15 s of it) -- and None when
+    no pose was read; every checked line has one."""
+
+    goal: int
+    outcome: str
+    reason: Optional[str]
+    fit: Optional[float]
+    best_fit: Optional[float]
+    score: Optional[float]
+    best_score: Optional[float]
+    offset_m: Optional[float]
+    offset_deg: Optional[float]
+    jump_m: Optional[float]
+    jump_deg: Optional[float]
+    jump_s: Optional[float]
+    scan_age_s: Optional[float]
+    captured_at: float  # monotonic, this process's clock
+    pose_from: Optional[str] = None
+
+
 def _finite(value) -> bool:
     if type(value) not in (int, float):
         return False
@@ -326,6 +371,50 @@ def _idle_relocalisation(obj, captured_at: float) -> Optional[IdleRelocalisation
         return None  # a correction must say where it put the robot
     return IdleRelocalisation(obj["outcome"], reason, moved, turned, fit, fit_before, oks, pose,
                               captured_at)
+
+
+_WALK_SHARES = ("fit", "best_fit", "score", "best_score")
+_WALK_NUMBERS = ("offset_m", "offset_deg", "jump_m", "jump_deg", "jump_s", "scan_age_s")
+
+
+def _walk_check(obj, captured_at: float) -> Optional[WalkCheckSample]:
+    """A walk_check body, or None if it is malformed. Shares are in [0, 1],
+    distances, angles and times finite and >= 0; a checked line carries all
+    six match numbers, any other none of them."""
+    if not isinstance(obj, dict) or obj.get("outcome") not in WALK_OUTCOMES:
+        return None
+    goal = obj.get("goal")
+    if type(goal) is not int or goal < 0:
+        return None
+    reason = obj.get("reason")
+    if obj["outcome"] == "checked":
+        if reason is not None:
+            return None
+    elif reason not in WALK_REASONS:
+        return None
+    values = {}
+    for name in _WALK_SHARES:
+        share = _share(obj.get(name))
+        if share is False:
+            return None
+        values[name] = share
+    for name in _WALK_NUMBERS:
+        number = _optional_number(obj.get(name))
+        if number is False or (number is not None and number < 0):
+            return None
+        values[name] = number
+    match = [values[name] for name in (*_WALK_SHARES, "offset_m", "offset_deg")]
+    if obj["outcome"] == "checked" and any(value is None for value in match):
+        return None
+    if obj["outcome"] != "checked" and any(value is not None for value in match):
+        return None
+    pose_from = obj.get("pose_from")
+    if pose_from is not None and pose_from not in WALK_POSE_SOURCES:
+        return None
+    if obj["outcome"] == "checked" and pose_from is None:
+        return None  # a match was made at some pose: the line must say which
+    return WalkCheckSample(goal, obj["outcome"], reason, captured_at=captured_at, pose_from=pose_from,
+                           **values)
 
 
 def _scan_sample(obj) -> Optional[ScanSample]:
@@ -425,6 +514,11 @@ class NavLink:
         # checks it has counted in all.
         self.last_idle_relocalise: Optional[IdleRelocalisation] = None
         self.idle_relocalise_oks = 0
+        # The child's walk check: its latest line about the latest goal, and
+        # the listener that judges each (NavSupervisor's). A failure in the
+        # listener never affects the link.
+        self.last_walk_check: Optional[WalkCheckSample] = None
+        self.on_walk_check: Optional[Callable[[WalkCheckSample], None]] = None
         # When a "lost" was last logged, and how many have gone unlogged since.
         self._idle_lost_logged_at: Optional[float] = None
         self._idle_lost_unlogged = 0
@@ -584,6 +678,7 @@ class NavLink:
         seq = self.goal_seq
         self.goal_state = None
         self.last_cmd_vel = None
+        self.last_walk_check = None
         await self._send({"goal": {"x": x, "y": y, "yaw": yaw, "id": seq}})
         return seq
 
@@ -867,6 +962,22 @@ class NavLink:
             self.last_idle_relocalise = sample
             self.idle_relocalise_oks += sample.oks
             self._log_idle_relocalisation(sample)
+        elif "walk_check" in msg:
+            sample = _walk_check(msg["walk_check"], self._clock())
+            if sample is None:
+                self._skip(raw)
+                return
+            if sample.goal != self.goal_seq:
+                logger.debug("nav walk check for goal %d ignored: the latest goal is %d",
+                             sample.goal, self.goal_seq)
+                return
+            self.last_walk_check = sample
+            listener = self.on_walk_check
+            if listener is not None:
+                try:
+                    listener(sample)
+                except Exception:
+                    logger.exception("nav walk check listener failed")
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:
@@ -875,16 +986,19 @@ class NavLink:
 
 def spawn_nav_relay(
     python: str, domain_id: int, max_speed_mps: float, scan_hz: float = SCAN_FEED_HZ,
-    idle_relocalise: bool = True,
+    idle_relocalise: bool = True, walk_check: bool = True,
 ) -> Callable[[], Awaitable[ProcessLike]]:
     """The real spawner. The child inherits the bridge's environment, and
     `python` (NAV_PYTHON) must be one that can import rclpy: on a device,
     scripts/ros2_python.sh, which loads ROS 2 for the child alone. `scan_hz`
     (NAV_SCAN_HZ) is the scan feed's rate; 0 turns it off in the child.
     `idle_relocalise` False (NAV_IDLE_RELOCALISE=false) passes
-    --no-idle-relocalise, and the child then never re-checks on its own."""
+    --no-idle-relocalise, and the child then never re-checks on its own.
+    `walk_check` False (NAV_WALK_CHECK=false) passes --no-walk-check, and
+    the child then sends no walk_check lines."""
     bridge_dir = os.path.dirname(os.path.abspath(__file__))
-    extra = () if idle_relocalise else ("--no-idle-relocalise",)
+    extra = (() if idle_relocalise else ("--no-idle-relocalise",)) + (
+        () if walk_check else ("--no-walk-check",))
 
     async def spawn() -> ProcessLike:
         return await asyncio.create_subprocess_exec(

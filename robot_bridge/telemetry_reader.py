@@ -8,7 +8,7 @@ from typing import Awaitable, Callable, Optional
 
 from clock import utc_now
 from config import BridgeConfig
-from dobot_adapter import DobotAdapter
+from dobot_adapter import DobotAdapter, RobotLinkDown
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
 from state_machine import (
     GESTURE_SDK_STATES, compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state,
@@ -208,6 +208,11 @@ class TelemetryReader:
         are counted and reported periodically as a single line.
         """
         self._consecutive_poll_failures += 1
+        if self._consecutive_poll_failures == 1 and isinstance(exc, RobotLinkDown):
+            # Refused without asking the robot (robot_link.py logged why). The
+            # poll goes on at its rate; each one is free until the link is up.
+            logger.warning("telemetry poll: %s; reusing last known snapshot if any", exc)
+            return
         if self._consecutive_poll_failures == 1:
             logger.exception("telemetry poll failed; reusing last known snapshot if any")
             return

@@ -87,6 +87,24 @@ class FakeRpcCancelled(Exception):
     returns None. Its own class here so this fixture needs no grpc import."""
 
 
+class FakeRpcError(Exception):
+    """What a unary RPC raises when the robot does not answer: the real one is
+    grpc's _InactiveRpcError, carrying code() and details(). UNAVAILABLE is an
+    unreachable robot (~3.07 s on hardware), DEADLINE_EXCEEDED a deadline;
+    CANCELLED is what a call still open on a channel gets when it is closed."""
+
+    def __init__(self, code_name: str = "UNAVAILABLE", details: str = "failed to connect to all addresses"):
+        super().__init__(f"{code_name}: {details}")
+        self._code = SimpleNamespace(name=code_name)
+        self._details = details
+
+    def code(self):
+        return self._code
+
+    def details(self):
+        return self._details
+
+
 # How long a held call waits for a cancel or release before giving up. A test
 # that forgets to release must fail, not hang the suite.
 HOLD_TIMEOUT_S = 5.0
@@ -241,6 +259,40 @@ class FakeRobotClient:
         self.led_calls: list[tuple] = []
         self.leds_accepted = True
         self.video = FakeVideoManager()
+        # The robot link (tracker 2-02). When set, every read (get_state,
+        # get_current_state_name, get_motions) raises it -- the robot not
+        # answering. While `_read_hold` is set, every read instead blocks until
+        # released or until close(), which ends it CANCELLED as closing a real
+        # channel does: a read stuck on a connection that died without a reset.
+        self.read_error: Exception | None = None
+        self._read_hold: threading.Event | None = None
+        self.reads_held = 0
+        self.closed = False
+
+    def fail_reads(self, error: Exception | None = None) -> None:
+        self.read_error = error if error is not None else FakeRpcError("UNAVAILABLE")
+
+    def answer_reads(self) -> None:
+        self.read_error = None
+
+    def hold_reads(self) -> None:
+        self._read_hold = threading.Event()
+
+    def release_reads(self) -> None:
+        if self._read_hold is not None:
+            self._read_hold.set()
+            self._read_hold = None
+
+    def _before_read(self) -> None:
+        hold = self._read_hold
+        if hold is not None:
+            self.reads_held += 1
+            if not hold.wait(timeout=HOLD_TIMEOUT_S):
+                raise AssertionError("held fake read was never released or closed")
+            if self.closed:
+                raise FakeRpcError("CANCELLED", "Channel closed!")
+        if self.read_error is not None:
+            raise self.read_error
 
     def set_all_legs_rgb(self, r, g, b, brightness=255, verbose=False) -> bool:
         self.led_calls.append(("set", r, g, b, brightness))
@@ -323,6 +375,7 @@ class FakeRobotClient:
         return self.robot_type == "wheel"
 
     def get_current_state_name(self) -> str:
+        self._before_read()
         return self._state
 
     def _states(self) -> set:
@@ -444,10 +497,12 @@ class FakeRobotClient:
         return self._execute("static_pose", duration=duration, roll=roll_deg, pitch=pitch_deg, yaw=yaw_deg, height=height_m)
 
     def get_motions(self):
+        self._before_read()
         names = WHEEL_MOTIONS if self.robot_type == "wheel" else QUAD_MOTIONS
         return FakeMotionsResponse(success=True, motion_ids=list(names))
 
     def get_state(self) -> FakeStateResponse:
+        self._before_read()
         return FakeStateResponse(
             success=True,
             current_state=self._state,
@@ -457,4 +512,8 @@ class FakeRobotClient:
         )
 
     def close(self) -> None:
-        pass
+        # Closing a real channel ends every RPC still open on it (CANCELLED).
+        self.closed = True
+        hold = self._read_hold
+        if hold is not None:
+            hold.set()

@@ -42,7 +42,9 @@ holds it. The ends:
     ("nav2_aborted") / canceled ("nav2_canceled"); no cancel is sent.
   * Nav2 rejects it, or does not answer         -> refused.
   * the supervisor refuses (it has already stopped and cancelled)
-                                                -> refused, with its reason.
+                                                -> refused, with its reason --
+    among them the walk check's `localization_lost: ...`, when the lidar
+    stops agreeing with AMCL mid-walk (nav_supervisor.WalkLocalisationGate).
   * E-Stop, RELEASE_CONTROL, an operator's TAKE_CONTROL, NAV_CANCEL -- each
     handler calls `stop()`/`halt()` itself and awaits the drive stop and the
     cancel, rather than waiting for the supervisor's next tick, which a

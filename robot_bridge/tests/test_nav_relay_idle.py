@@ -517,7 +517,7 @@ def _main_body():
 
 def test_the_idle_check_exists_only_when_turned_on_and_ticks_in_its_own_group():
     body = _main_body()
-    assert "domain, max_speed, scan_hz, idle_relocalise = parse_args(" in body
+    assert "domain, max_speed, scan_hz, idle_relocalise, walk_check = parse_args(" in body
     timer = body[body.index("if idle_relocalise:"):]
     timer = timer[:timer.index("def on_map(")]
     assert "node.create_timer(1.0 / IDLE_TICK_HZ, on_idle_tick" in timer

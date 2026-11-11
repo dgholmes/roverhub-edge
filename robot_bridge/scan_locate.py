@@ -657,3 +657,67 @@ def decide_check(lmap: Optional[LocateMap], points, believed: Pose) -> Check:
     if believed_fit >= MIN_FIT and local * MIN_RIVAL_RATIO >= (wide.score or 0.0):
         return Check("ok", None, believed, believed_fit)
     return Check("lost", wide.reason, believed, believed_fit)
+
+
+# --- the walking check (WALK CHECK in nav_relay_process.py) ---------------------------
+
+# How far round AMCL's pose the walking check looks. It is a consistency check,
+# not a relocalisation: it asks "is the best fit near here where AMCL says?",
+# so it only has to reach past the offset the bridge stops at
+# (nav_supervisor.WALK_MAX_OFFSET_M, 0.3 m) with room to find the peak beyond
+# it. Smaller than NEAR_RADIUS_M (0.6 m) and NEAR_YAW_DEG (25), which cover a
+# quarter of an hour of creep: the walk began from a checked pose a moment ago.
+WALK_RADIUS_M = 0.5
+WALK_YAW_DEG = 16.0
+
+
+@dataclass(frozen=True)
+class WalkCheck:
+    """The walking check's answer for AMCL's pose `believed`: the fit and
+    score there, and the best pose within WALK_RADIUS_M / WALK_YAW_DEG with
+    its fit and score. `offset_m` / `offset_deg` are the gap from `believed`
+    to that best pose; both 0 when nothing nearby beats `believed` itself."""
+
+    fit: float
+    score: float
+    best_pose: Pose
+    best_fit: float
+    best_score: float
+    offset_m: float
+    offset_deg: float
+
+    @property
+    def gain(self) -> float:
+        """How much better the best nearby pose scores than `believed`."""
+        if self.score <= 0.0:
+            return math.inf if self.best_score > 0.0 else 1.0
+        return self.best_score / self.score
+
+
+def walk_check(lmap: Optional[LocateMap], points, believed: Pose) -> Optional[WalkCheck]:
+    """While a goal walks: how well the scan fits AMCL's pose, and how far
+    the best fit nearby is from it. None without a map or enough points
+    (`_missing` says which).
+
+    One coarse pass over the near grid (NEAR_STEP_M, NEAR_STEP_DEG) within
+    WALK_RADIUS_M / WALK_YAW_DEG, then the best peak refined as the other
+    searches refine -- no rivals: nothing here decides where the robot is,
+    only whether AMCL's pose still agrees with the lidar. About a third of
+    locate_near's work (one refinement, not eight).
+    """
+    if _missing(lmap, points) is not None:
+        return None
+    pts = _as_points(points)
+    fit, score = score_pose(lmap, pts, believed)
+    k = int(round(WALK_YAW_DEG / NEAR_STEP_DEG))
+    yaws = believed[2] + np.radians(NEAR_STEP_DEG * np.arange(-k, k + 1, dtype=np.float64))
+    scores, xs, ys = _search(lmap, lmap.score_table, _subsample(pts, COARSE_MAX_POINTS), believed,
+                             WALK_RADIUS_M, NEAR_STEP_M, yaws)
+    k_i, j_i, i_i = np.unravel_index(int(np.argmax(scores)), scores.shape)
+    peak = (float(xs[i_i]), float(ys[j_i]), _wrap(float(yaws[k_i])))
+    best_pose, _ = _refine(lmap, pts, peak, NEAR_STEP_M, NEAR_STEP_DEG)
+    best_fit, best_score = score_pose(lmap, pts, best_pose)
+    if best_score <= score:
+        return WalkCheck(fit, score, believed, fit, score, 0.0, 0.0)
+    dist, dyaw = pose_gap(best_pose, believed)
+    return WalkCheck(fit, score, best_pose, best_fit, best_score, dist, math.degrees(dyaw))

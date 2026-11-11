@@ -136,11 +136,13 @@ class BridgeConfig:
     # re-survey. Empty with nav enabled fails closed: both are refused rather
     # than walk or place the robot in a frame nobody named (Task 8).
     nav_map_id: str = ""
-    # Command expiry (command_intake.py, 0.0.16). Off: an expired command is
-    # only logged ("would expire") and still runs, until the clock offset
-    # between this device and the backend has been measured. On: dropped and
-    # acked REJECTED_EXPIRED. Repeated command ids are dropped either way.
-    command_ttl_enforced: bool = False
+    # Command expiry (command_intake.py; on by default since 0.0.19). On: a
+    # command older than its ttl_s is dropped and acked REJECTED_EXPIRED --
+    # once this device's clock has synced with the backend's (clock.py);
+    # before that it is only logged, since an unsynced clock can be minutes
+    # off. Off: only ever logged ("would expire") and run. Repeated command
+    # ids are dropped either way.
+    command_ttl_enforced: bool = True
     # A walking goal whose Nav2 has sent no /cmd_vel and no outcome for this
     # long is ended aborted ("nav2_silent"), releasing control and letting
     # idle power-down run again. Must exceed Nav2's own wait/recovery.
@@ -175,6 +177,15 @@ class BridgeConfig:
     # no walk to correct it (2026-11-11), and the console drew the robot and
     # its lidar there. Only "false" turns it off. Walks are checked either way.
     nav_idle_relocalise: bool = True
+    # While a goal walks, the relay child matches the lidar scan against the
+    # map round AMCL's pose once a second, and the supervisor stops the walk
+    # (`localization_lost: ...`) when the scan stops fitting there, fits
+    # clearly better nearby, or AMCL's pose jumps beyond odometry
+    # (nav_relay_process.py WALK CHECK, nav_supervisor.WalkLocalisationGate). It only ever stops a walk,
+    # never moves AMCL's pose. On by default: without it a robot that loses
+    # itself mid-walk, or is carried, walks on until Nav2 gives up. Only
+    # "false" turns it off -- the child's check and the bridge's rule together.
+    nav_walk_check: bool = True
     # The lidar scan feed (scan_feed.py): how often the relay child sends the
     # newest /scan in the map frame, for the console to draw on the map --
     # points on the walls mean the position is right. 0 turns it off. Only
@@ -200,6 +211,29 @@ class BridgeConfig:
     # and every NAV_GOTO is refused naming why, and a walk in progress stops.
     child_restart_backoff_min_s: float = 1.0
     child_restart_backoff_max_s: float = 60.0
+    # Reconnecting without a restart (tracker 2-02). Both links wait this long
+    # before their first retry, doubling up to the max: the broker through
+    # paho's reconnect_delay_set, the robot through robot_link.py, which builds
+    # a fresh gRPC channel each try. 10 s, not paho's own 120: a try costs one
+    # TCP connect, and a robot coming back from a reboot should not then wait
+    # two minutes for the bridge to notice.
+    reconnect_backoff_min_s: float = 1.0
+    reconnect_backoff_max_s: float = 10.0
+    # MQTT keepalive. paho pings when nothing has come in for this long and
+    # drops the connection when the ping goes unanswered as long again, so a
+    # dead TCP path is noticed within ~2x this. paho's default, 60 s, left a
+    # bridge "connected" to a broker it could not reach for two minutes.
+    mqtt_keepalive_s: int = 15
+    # The robot link (gRPC) is marked down after this many reads in a row fail
+    # UNAVAILABLE / DEADLINE_EXCEEDED, or as soon as one read has been waiting
+    # longer than robot_read_stuck_s (a read answers in ~0 ms, and an
+    # unreachable robot fails one in ~3.07 s). While it is down every command
+    # but E-Stop is refused REJECTED_NO_CONNECTION without asking the robot.
+    robot_link_failures: int = 3
+    robot_read_stuck_s: float = 6.0
+    # How long one reconnect try may take: building the client asks the robot
+    # its state, which blocks with no deadline of its own.
+    robot_connect_timeout_s: float = 10.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -217,6 +251,27 @@ class BridgeConfig:
                 "CHILD_RESTART_BACKOFF_MIN_S / CHILD_RESTART_BACKOFF_MAX_S must be finite, "
                 f"with 0 < min <= max, got {low!r} / {high!r}"
             )
+        self._check_reconnect_limits()
+
+    def _check_reconnect_limits(self) -> None:
+        """Fail at startup, naming the setting, on a reconnect value that would
+        spin (a zero backoff) or never decide (a non-positive limit)."""
+        low, high = self.reconnect_backoff_min_s, self.reconnect_backoff_max_s
+        if not (math.isfinite(low) and math.isfinite(high) and 0 < low <= high):
+            raise ValueError(
+                "RECONNECT_BACKOFF_MIN_S / RECONNECT_BACKOFF_MAX_S must be finite, "
+                f"with 0 < min <= max, got {low!r} / {high!r}"
+            )
+        keepalive = self.mqtt_keepalive_s
+        if type(keepalive) is not int or not 5 <= keepalive <= 300:
+            raise ValueError(f"MQTT_KEEPALIVE_S must be an integer in 5..300 s, got {keepalive!r}")
+        failures = self.robot_link_failures
+        if type(failures) is not int or failures < 1:
+            raise ValueError(f"ROBOT_LINK_FAILURES must be an integer >= 1, got {failures!r}")
+        for name, value in (("ROBOT_READ_STUCK_S", self.robot_read_stuck_s),
+                            ("ROBOT_CONNECT_TIMEOUT_S", self.robot_connect_timeout_s)):
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be a positive number of seconds, got {value!r}")
 
     def _check_nav_limits(self) -> None:
         """Fail at startup, naming the field, on a nav limit that would make
@@ -313,7 +368,9 @@ class BridgeConfig:
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
             nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
-            command_ttl_enforced=os.environ.get("COMMAND_TTL_ENFORCED", "false").lower() == "true",
+            # Safe by default: only an explicit "off" value turns expiry off.
+            command_ttl_enforced=os.environ.get("COMMAND_TTL_ENFORCED", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
             nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
             nav_scan_stale_ms=int(os.environ.get("NAV_SCAN_STALE_MS", "500")),
             nav_zones_file=os.environ.get("NAV_ZONES_FILE", "").strip(),
@@ -322,9 +379,16 @@ class BridgeConfig:
             # not turn off a safety gate.
             nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
             nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
+            nav_walk_check=os.environ.get("NAV_WALK_CHECK", "true").strip().lower() != "false",
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
             bridge_state_dir=os.environ.get("BRIDGE_STATE_DIR", "").strip(),
             child_restart_backoff_min_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MIN_S", "1.0")),
             child_restart_backoff_max_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MAX_S", "60.0")),
+            reconnect_backoff_min_s=float(os.environ.get("RECONNECT_BACKOFF_MIN_S", "1.0")),
+            reconnect_backoff_max_s=float(os.environ.get("RECONNECT_BACKOFF_MAX_S", "10.0")),
+            mqtt_keepalive_s=int(os.environ.get("MQTT_KEEPALIVE_S", "15")),
+            robot_link_failures=int(os.environ.get("ROBOT_LINK_FAILURES", "3")),
+            robot_read_stuck_s=float(os.environ.get("ROBOT_READ_STUCK_S", "6.0")),
+            robot_connect_timeout_s=float(os.environ.get("ROBOT_CONNECT_TIMEOUT_S", "10.0")),
         )

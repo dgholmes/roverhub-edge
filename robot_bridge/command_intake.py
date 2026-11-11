@@ -1,45 +1,85 @@
-"""What the bridge does with a command off the wire before handling it (0.0.16).
+"""What the bridge does with a command off the wire before handling it
+(0.0.16; expiry enforced since 0.0.19, tracker 2-06).
 
 main.on_command_bytes calls `CommandIntake.admit(data)` with the raw command
-dict before handle_command. Mission-internal commands never come through here:
-they never left the bridge.
+dict before handle_command, and acks `admission.rejection` (via refuse()) when
+there is one. Mission-internal commands never come through here: they never
+left the bridge.
 
-REPEATS -- enforced. A command_id seen before (the last `remember` ids, or
-`remember_s`) is dropped with a log line and no ack: MQTT QoS 1 redelivers,
-and a second run of a walk is the danger, while the first command's acks
-already stand (a second set would overwrite them in the backend's
-CommandStore). No clock is involved.
+A command carries its identity and its age on the wire: `command_id` (a uuid4
+the backend makes per request), `stages[0].at` (the backend's "requested"
+stamp, its issue time) and `ttl_s` (how stale it may be, per type:
+shared/schemas/commands.py command_ttl_s).
 
-EXPIRY -- logged only, unless COMMAND_TTL_ENFORCED (orchestrator's ruling 1,
-2026-11-11). A command's age is now minus `stages[0].at`, the backend's
-"requested" stamp: two machines' clocks. Until the offset between the edge
-devices and the backend is measured, a bridge whose clock ran ahead would drop
-every non-exempt command -- DRIVE's 2 s limit first -- so an expired command
-is logged ("would expire: age X s, limit Y s") and still run. With enforcement
-on it is dropped and acked `REJECTED_EXPIRED: issued X s ago, limit Y s`.
-Types in COMMAND_TTL_EXEMPT never expire (a late stop is still a stop); a
-command with no `ttl_s` (an older backend) or no readable issue time has no
-limit; and an age below -CLOCK_SKEW_S is logged as clock skew and treated as
-fresh -- expiry fails open, so a bad clock can never block a command.
+REPEATS -- always enforced, no clock involved. A command_id seen before
+(seen_ids.SeenIds: the last 4096 ids, for 30 min) is refused and NOT run
+again. It is logged as REJECTED_DUPLICATE but deliberately not acked: an ack
+carries the command_id, and both the backend's CommandStore and the console
+key a command's record by it, so a second, failed ack would overwrite the
+first delivery's real outcome -- a walk that is under way, or done, would
+read "failed". The first delivery's acks stand.
+
+EXPIRY -- a command older than its ttl_s is refused and acked
+`REJECTED_EXPIRED: arrived X s after it was sent, limit Y s for TYPE`. The
+age is the bridge's clock minus the backend's stamp, so it is honest only
+when the two clocks agree:
+
+  * The bridge's clock is anchored to the backend's (clock.py syncs from
+    GET /healthz; error at most half a round trip, under 1 s). Expiry is
+    enforced only once that sync has happened (clock.CLOCK.synced).
+  * Before the first sync the bridge stamps from its own system clock, which
+    can be minutes off either way (37 min slow after a power cut on
+    2026-11-10). Then an expired-looking command is logged ("would expire ...
+    not synced") and RUN: failing closed would refuse every walk on a device
+    that cannot reach /healthz, and a clock that is behind would let late
+    commands through anyway. Fail open, loudly. In practice the first sync
+    lands within seconds of the bridge starting, before anyone drives.
+  * An age below -CLOCK_SKEW_S means the clocks disagree after all (the
+    backend's clock stepped since the last sync): logged as skew, treated as
+    fresh -- the same fail-open rule.
+  * COMMAND_TTL_ENFORCED=false (config.py) turns enforcement off entirely;
+    then expired commands are only logged.
+
+Never expired, whatever the clocks say: command_ttl_exempt() -- ESTOP,
+STOP_MISSION, NAV_CANCEL, STOP_SPEAK, SET_SPEAK_VOLUME and a plain
+RELEASE_CONTROL (a late stop is still a stop) -- checked here as well as by
+the backend leaving ttl_s unset, so no backend can make the bridge drop an
+E-Stop. A command with no `ttl_s` (an older backend) or no readable issue
+time has no limit.
 """
 from __future__ import annotations
 
 import logging
 import math
-import time
-from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Callable, NamedTuple, Optional
 
-from clock import utc_now
+from clock import clock_synced, utc_now
+from seen_ids import MAX_AGE_S, MAX_IDS, SeenIds
+from shared.schemas import commands as _commands
 from shared.schemas.commands import COMMAND_TTL_EXEMPT, Command, CommandStageEvent
 
 logger = logging.getLogger("robot_bridge.command_intake")
 
 # An age below minus this is the two clocks disagreeing, not a command from the future.
 CLOCK_SKEW_S = 2.0
-REMEMBER_IDS = 512
-REMEMBER_S = 15 * 60.0
+# How much the duplicate memory holds (seen_ids.py).
+REMEMBER_IDS = MAX_IDS
+REMEMBER_S = MAX_AGE_S
+
+REJECTED_EXPIRED = "REJECTED_EXPIRED"
+# Logged, never acked: see REPEATS above.
+REJECTED_DUPLICATE = "REJECTED_DUPLICATE"
+
+
+def _type_only_exempt(command_type: object, params: Optional[dict] = None) -> bool:
+    return command_type in COMMAND_TTL_EXEMPT
+
+
+# shared/ 0.0.19 judges a Release & resume (it sets a mission walking) not
+# exempt. Read with getattr so this bridge still imports on a device whose
+# shared/ is 0.0.18: there a Release & resume simply stays exempt.
+_ttl_exempt: Callable[..., bool] = getattr(_commands, "command_ttl_exempt", _type_only_exempt)
 
 
 class Admission(NamedTuple):
@@ -75,37 +115,33 @@ def _ttl(data: dict) -> Optional[float]:
 class CommandIntake:
     def __init__(
         self,
-        ttl_enforced: bool = False,
+        ttl_enforced: bool = True,
         *,
         # The backend's time, as clock.py syncs it: a command's age compares
         # the backend's stamp with this, and the device's own clock was 1.3 s
         # off it on 2026-11-11.
         wall_clock: Callable[[], float] = lambda: utc_now().timestamp(),
-        monotonic: Callable[[], float] = time.monotonic,
-        remember: int = REMEMBER_IDS,
-        remember_s: float = REMEMBER_S,
+        # Whether wall_clock is the backend's time yet (clock.CLOCK.synced).
+        clock_synced: Callable[[], bool] = clock_synced,
+        seen: Optional[SeenIds] = None,
     ) -> None:
         self._ttl_enforced = ttl_enforced
         self._wall_clock = wall_clock
-        self._monotonic = monotonic
-        self._remember = remember
-        self._remember_s = remember_s
-        self._seen: "OrderedDict[str, float]" = OrderedDict()
+        self._clock_synced = clock_synced
+        self._seen = seen if seen is not None else SeenIds()
 
     def admit(self, data: dict) -> Admission:
         command_id = data.get("command_id")
         command_type = data.get("type")
         if isinstance(command_id, str) and command_id:
-            now = self._monotonic()
-            while self._seen and (len(self._seen) >= self._remember
-                                  or now - next(iter(self._seen.values())) > self._remember_s):
-                self._seen.popitem(last=False)
-            if command_id in self._seen:
-                logger.info("dropping a repeated command %s (%s): its first delivery stands",
-                            command_id, command_type)
+            first_seen_s = self._seen.check_and_remember(command_id)
+            if first_seen_s is not None:
+                logger.warning("%s: command %s (%s) was already received %.1f s ago; not running it "
+                               "again (its first delivery's acks stand)",
+                               REJECTED_DUPLICATE, command_id, command_type, first_seen_s)
                 return Admission(False)
-            self._seen[command_id] = now
-        if command_type in COMMAND_TTL_EXEMPT:
+        params = data.get("params")
+        if _ttl_exempt(command_type, params if isinstance(params, dict) else None):
             return Admission(True)
         ttl = _ttl(data)
         issued = _issued_at(data)
@@ -113,18 +149,24 @@ class CommandIntake:
             return Admission(True)
         age = self._wall_clock() - issued
         if age < -CLOCK_SKEW_S:
-            logger.warning("command %s (%s) issued %.0f s in the future: clock skew between "
+            logger.warning("command %s (%s) issued %.1f s in the future: clock skew between "
                            "this device and the backend; treated as fresh", command_id, command_type, -age)
             return Admission(True)
         if age <= ttl:
             return Admission(True)
         if not self._ttl_enforced:
-            logger.warning("command %s (%s) would expire: age %.0f s, limit %g s (COMMAND_TTL_ENFORCED "
+            logger.warning("command %s (%s) would expire: age %.1f s, limit %g s (COMMAND_TTL_ENFORCED "
                            "is off, so it runs)", command_id, command_type, age, ttl)
             return Admission(True)
-        logger.warning("dropping expired command %s (%s): age %.0f s, limit %g s",
+        if not self._clock_synced():
+            logger.warning("command %s (%s) would expire: age %.1f s, limit %g s -- but this device's "
+                           "clock is not synced with the backend yet, so the age cannot be trusted and "
+                           "it runs", command_id, command_type, age, ttl)
+            return Admission(True)
+        logger.warning("dropping expired command %s (%s): age %.1f s, limit %g s",
                        command_id, command_type, age, ttl)
-        return Admission(False, f"REJECTED_EXPIRED: issued {age:.0f} s ago, limit {ttl:g} s")
+        return Admission(False, f"{REJECTED_EXPIRED}: arrived {age:.1f} s after it was sent, "
+                                f"limit {ttl:g} s for {command_type}")
 
 
 def refuse(command: Command, reason: str, ack: Callable[[Command], None]) -> None:

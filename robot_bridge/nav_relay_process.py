@@ -64,6 +64,19 @@ stdout one JSON object per line:
          {"scan": {"t": unix s, "pose": [x, y, yaw],
                    "points": [[x, y], ...]}}     at --scan-hz while localised
                                                  (see THE SCAN FEED)
+         {"walk_check": {"goal": n | null, "outcome": "checked" | "skipped"
+                                                      | "unavailable",
+                         "reason": null | "turning" | "reseeded" | "no_map"
+                                   | "no_scan" | "no_pose" | "few_points",
+                         "fit", "best_fit", "score", "best_score",
+                         "offset_m", "offset_deg": f | null (all six null
+                                                 unless checked),
+                         "jump_m", "jump_deg", "jump_s": f | null,
+                         "scan_age_s": f | null,
+                         "pose_from": "stamped" | "latest" | null, "t"}}
+                                                 at WALK_CHECK_HZ while a goal
+                                                 is held (see WALK CHECK);
+                                                 `goal` echoes the goal's id
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -71,6 +84,48 @@ stdout one JSON object per line:
        the sources are SCAN_TOPICS. A result's `scans` is how many /scan
        messages were combined into the points it matched (COMBINING SCANS;
        0 when there were none). The bridge reads none of it yet.
+
+WALK CHECK (2026-11-11). Everything above protects the robot standing still:
+Set position, the pre-walk check and the idle re-check all refuse to move
+AMCL's pose under a walk, and nothing watched it DURING one -- AMCL diverging,
+or the robot pushed or carried (tracker 1-4-08), went unnoticed until the goal
+failed. So while this child holds a goal, at WALK_CHECK_HZ, it asks a narrow
+question (WalkMonitor): does the newest /scan still fit the map where AMCL
+puts it?
+
+  * The scan's frame is placed with map <- scan frame AT THE SCAN'S STAMP:
+    walking, the latest transform is up to a tenth of a metre ahead of it.
+    When TF cannot give that, the latest transform stands in if its stamp is
+    within WALK_LATEST_MAX_SKEW_S (0.15 s: <= 8 cm / 3 deg of pose error)
+    of the scan's; the line's `pose_from` says which ("stamped" | "latest").
+    Neither: "unavailable", "no_pose". Alone, never combined -- the robot is
+    moving -- and gridded like every other check's points.
+  * scan_locate.walk_check scores that pose (`fit`, `score`) and searches only
+    +-WALK_RADIUS_M / +-WALK_YAW_DEG round it for the best fit (`best_fit`,
+    `best_score`, `offset_m`, `offset_deg`): a consistency check, not a
+    relocalisation. It names no new pose to move to and publishes nothing.
+  * The jump: AMCL's map -> odom now against the previous check's, applied
+    where the robot stands (map_odom_jump). That change is the part of
+    map -> base_link's motion odometry does not explain: AMCL hopping.
+  * Not checked ("skipped"): while the odom report says the robot turns faster
+    than WALK_CHECK_MAX_WZ (a frame smeared by the turn would read as a bad
+    fit), and for WALK_RESEED_GRACE_S after an /initialpose (AMCL applying the
+    pre-walk check's reseed would read as a jump and an offset).
+
+The child reports; the bridge judges (nav_supervisor.WalkLocalisationGate)
+and, when it stops the walk, ends the goal the way every other refusal does.
+Each check is submitted only into an idle worker (submit_if_idle), as the idle
+re-check is, so it never queues behind a placement or holds one up; the two
+never overlap anyway, the idle re-check needing no goal and this one a goal.
+Turned off by --no-walk-check (the bridge's NAV_WALK_CHECK=false).
+
+What it cannot see: a robot moved less than the bridge's limits (0.3 m or
+8 deg, nav_supervisor.WALK_MAX_OFFSET_M -- 0.15 m is AMCL's own noise), a
+move while it turns fast or within the reseed grace, and a jump while AMCL
+has no map -> odom to read; odometry
+against the commanded velocity is not compared here -- the closed loop
+(joy_trim.py) already trims one against the other, and a robot pushed or
+carried shows in the scan, which does not slip.
 
 LOCALISING (2026-11-11). "Set position" is dragged by eye, and one drag left
 AMCL 1.8 m and 75 deg from the truth while it went on reporting itself
@@ -198,6 +253,7 @@ the parent counts a word only for the goal it last sent.
 `--max-speed M` is the linear speed ceiling in m/s applied to every cmd_vel.
 `--scan-hz H` is how often the scan feed is sent (default 2.0; 0 turns it off).
 `--no-idle-relocalise` turns off IDLE RE-LOCALISING (default on).
+`--no-walk-check` turns off the WALK CHECK (default on).
 
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
@@ -324,6 +380,47 @@ SCAN_FEED_MAX_POINTS = 180
 # A failing feed says so at most this often: it runs twice a second, and the
 # bridge's journal is shared with everything else.
 SCAN_FEED_ERROR_EVERY_S = 30.0
+
+# The walk check (WALK CHECK in the module doc).
+# Once a second. One check is ~0.012 s of one core on a desktop over the
+# recorded office scans (a third of locate_near's), so several times that on
+# the Jetson: ~5-10 % of a core at 1 Hz. At 0.5 m/s a check every 0.5 m is
+# enough to catch a pose that is drifting away, which grows over metres, and
+# the bridge stops on two checks in a row (nav_supervisor.WalkLocalisationGate)
+# -- a pose gone wrong is stopped within ~2-3 s. Twice the rate would halve
+# that at twice the cost; the Jetson's CPU is what Nav2 and AMCL run on.
+WALK_CHECK_HZ = 1.0
+# Turning faster than this, a scan is not checked ("skipped", "turning"). The
+# lidar integrates a frame over 0.1 s and cloud_to_scan does not de-skew it, so
+# at 0.35 rad/s a frame is smeared 2 deg end to end -- 10 cm at 3 m, where most
+# indoor points are, already FIT_TOL_M. Nav2's in-place turns run faster than
+# this and would read as a pose gone wrong. NOT measured on a walking robot.
+WALK_CHECK_MAX_WZ = 0.35
+# An odom report older than this says nothing about how fast the robot turns
+# now; the check then runs (it fails towards checking).
+WALK_ODOM_MAX_AGE_S = 0.5
+# For this long after an /initialpose, nothing is judged ("skipped",
+# "reseeded"): AMCL applies one on its next scan, and the pre-walk check lets
+# a walk start before TF has shown its reseed (`settled` false) -- AMCL
+# catching up would otherwise read as a jump, and the old pose as an offset.
+WALK_RESEED_GRACE_S = 3.0
+# The reasons a walk_check line can carry.
+WALK_OUTCOMES = ("checked", "skipped", "unavailable")
+WALK_REASONS = ("turning", "reseeded", "no_map", "no_scan", "no_pose", "few_points")
+# A failing walk-check tick says so at most this often.
+WALK_ERROR_EVERY_S = 30.0
+# When TF cannot give map <- scan frame at the scan's own stamp (the scan feed
+# falls back the same way, so it can happen on the device), the latest
+# transform stands in -- but only if its stamp is within this of the scan's.
+# The pose error that costs is at most the robot's motion over the skew: at
+# the 0.5 m/s speed ceiling (NAV_MAX_SPEED_MPS; 0.64 m/s at its maximum) and
+# the turn rate a check is still made at (WALK_CHECK_MAX_WZ, 0.35 rad/s),
+# 0.15 s is <= 0.075 m (0.096 m) and <= 3.0 deg -- a quarter of the bridge's
+# 0.3 m offset limit and under half its 8 deg. Beyond it the check is
+# "unavailable" ("no_pose"), never matched against a pose from another moment.
+WALK_LATEST_MAX_SKEW_S = 0.15
+# Where a walk check's pose came from (WalkScan.source, the line's `pose_from`).
+WALK_POSE_SOURCES = ("stamped", "latest")
 
 
 def _finite(value) -> bool:
@@ -1104,6 +1201,191 @@ class IdleRelocaliser:
         self._oks = 0
 
 
+# --- the walk check (WALK CHECK in the module doc) --------------------------------
+
+
+def compose(a, b) -> "tuple[float, float, float]":
+    """Pose `b`, given in frame `a`, in `a`'s parent: a * b for planar poses."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], _wrap(a[2] + b[2]))
+
+
+def map_odom_jump(before, after, base_in_odom) -> "tuple[float, float]":
+    """(metres, |degrees|) the robot moved in the map because map -> odom
+    changed from `before` to `after`, with base_link at `base_in_odom`.
+
+    map -> base_link is map -> odom times odom -> base_link. Over any
+    interval, the part of its change odometry explains is the change in
+    odom -> base_link; what is left is AMCL moving map -> odom. So that
+    change, applied where the robot stands now, is exactly the jump
+    odometry does not explain."""
+    was, now = compose(before, base_in_odom), compose(after, base_in_odom)
+    return (math.hypot(now[0] - was[0], now[1] - was[1]),
+            abs(math.degrees(_wrap(after[2] - before[2]))))
+
+
+def _rounded(value, digits: int):
+    return None if value is None else round(float(value), digits)
+
+
+def walk_check_line(goal_id: "int | None", outcome: str, reason: "str | None", result=None,
+                    jump=None, scan_age_s: "float | None" = None, t: float = 0.0,
+                    pose_from: "str | None" = None) -> dict:
+    """The line for one walk check. `result` is scan_locate.WalkCheck (None
+    unless checked); `jump` is (metres, degrees, seconds) since the previous
+    check of this goal, None when there was nothing to measure it against;
+    `pose_from` is where the scan's pose came from (WALK_POSE_SOURCES), None
+    when no pose was read."""
+    body = {"goal": goal_id, "outcome": outcome, "reason": reason}
+    if result is None:
+        body.update({"fit": None, "best_fit": None, "score": None, "best_score": None,
+                     "offset_m": None, "offset_deg": None})
+    else:
+        body.update({"fit": _rounded(result.fit, 3), "best_fit": _rounded(result.best_fit, 3),
+                     "score": _rounded(result.score, 4), "best_score": _rounded(result.best_score, 4),
+                     "offset_m": _rounded(result.offset_m, 3), "offset_deg": _rounded(result.offset_deg, 2)})
+    jm, jd, js = (None, None, None) if jump is None else jump
+    body.update({"jump_m": _rounded(jm, 3), "jump_deg": _rounded(jd, 2), "jump_s": _rounded(js, 3),
+                 "scan_age_s": _rounded(scan_age_s, 3), "pose_from": pose_from, "t": t})
+    return {"walk_check": body}
+
+
+def pose_at_scan(stamped, latest, scan_stamp_s: float,
+                 max_skew_s: float = WALK_LATEST_MAX_SKEW_S) -> "tuple[object, str | None]":
+    """(pose, source) of the scan frame in the map for a walk check:
+    (pose, "stamped") from TF at the scan's own stamp; failing that,
+    (pose, "latest") from the latest transform when its stamp is within
+    `max_skew_s` of the scan's (WALK_LATEST_MAX_SKEW_S says why that is
+    safe); else (None, None).
+
+      stamped() -> (x, y, yaw) at the scan's stamp, or None
+      latest()  -> ((x, y, yaw), stamp in seconds) of the latest, or None
+    """
+    pose = stamped()
+    if pose is not None:
+        return pose, "stamped"
+    found = latest()
+    if found is None:
+        return None, None
+    pose, stamp_s = found
+    if not (math.isfinite(stamp_s) and math.isfinite(scan_stamp_s)):
+        return None, None
+    if abs(stamp_s - scan_stamp_s) <= max_skew_s:
+        return pose, "latest"
+    return None, None
+
+
+class WalkScan:
+    """The newest scan for a walk check: its points in its own frame
+    (gridded, scan_locate.combine_scans), when it arrived (time.monotonic()),
+    and AMCL's pose of its frame in the map (pose_at_scan): at its stamp
+    (`source` "stamped"), or the latest transform within
+    WALK_LATEST_MAX_SKEW_S of it ("latest"); None (and source None) when
+    neither -- walking at 0.5 m/s, a transform 0.2 s off is 0.1 m off."""
+
+    __slots__ = ("points", "arrived", "pose", "source")
+
+    def __init__(self, points, arrived: float, pose, source: "str | None" = "stamped") -> None:
+        self.points, self.arrived, self.pose = points, arrived, pose
+        self.source = source if pose is not None else None
+
+
+class WalkMonitor:
+    """The walk check, without ROS (WALK CHECK in the module doc).
+
+      current_goal()  -> (token, goal id) of the goal this child holds, None
+      scan()          -> WalkScan of the newest /scan, None if none newer
+                         than SCAN_MAX_AGE_S
+      locate_map()    -> as Localiser's
+      map_odom()      -> AMCL's map -> odom (x, y, yaw) now, None if none
+      base_in_odom()  -> odom -> base_link (x, y, yaw) now, None if none
+      yaw_rate()      -> the latest odom report's (wz, time.monotonic()), None
+      initial_pose_at() -> time.monotonic() of the last /initialpose, None
+      emit(line)
+
+    `tick` runs on a timer and only submits; `check` runs on the worker.
+    Only `check` touches the jump reference."""
+
+    def __init__(self, locate, current_goal, scan, locate_map, map_odom, base_in_odom, yaw_rate,
+                 initial_pose_at, emit, clock=time.monotonic) -> None:
+        self._locate = locate
+        self._current_goal = current_goal
+        self._scan = scan
+        self._locate_map = locate_map
+        self._map_odom = map_odom
+        self._base_in_odom = base_in_odom
+        self._yaw_rate = yaw_rate
+        self._initial_pose_at = initial_pose_at
+        self._emit = emit
+        self._clock = clock
+        # (token, map -> odom, time) of the previous check that read one.
+        self._reference = None
+
+    def tick(self, submit_if_idle) -> "str | None":
+        """Submit a check while a goal is held and the worker is idle.
+        Returns why not, or None when one was submitted."""
+        goal = self._current_goal()
+        if goal is None:
+            return "no_goal"
+        if not submit_if_idle("walk_check", self.check, goal[0], goal[1]):
+            return "busy"
+        return None
+
+    def _jump(self, token: int, now: float, reseeding: bool):
+        """(metres, degrees, seconds) since the previous check of this goal,
+        or None; moves the reference on. While reseeding, the reference is
+        taken afresh: the jump is AMCL applying a pose this child sent."""
+        after = self._map_odom()
+        if after is None:
+            return None
+        previous, self._reference = self._reference, (token, after, now)
+        if previous is None or previous[0] != token or reseeding:
+            return None
+        base = self._base_in_odom()
+        if base is None:
+            return None
+        metres, degrees = map_odom_jump(previous[1], after, base)
+        return metres, degrees, now - previous[2]
+
+    def check(self, token: int, goal_id: "int | None") -> None:
+        goal = self._current_goal()
+        if goal is None or goal[0] != token:
+            return  # the goal ended while this waited: nothing to say about it
+        now = self._clock()
+        sent = self._initial_pose_at()
+        reseeding = sent is not None and now - sent < WALK_RESEED_GRACE_S
+        jump = self._jump(token, now, reseeding)
+
+        def say(outcome, reason, result=None, age=None, source=None):
+            self._emit(walk_check_line(goal_id, outcome, reason, result, jump, age, now, source))
+
+        if reseeding:
+            say("skipped", "reseeded")
+            return
+        rate = self._yaw_rate()
+        if (rate is not None and now - rate[1] <= WALK_ODOM_MAX_AGE_S
+                and abs(rate[0]) > WALK_CHECK_MAX_WZ):
+            say("skipped", "turning")
+            return
+        lmap = self._locate_map()
+        if lmap is None:
+            say("unavailable", "no_map")
+            return
+        scan = self._scan()
+        if scan is None:
+            say("unavailable", "no_scan")
+            return
+        age = now - scan.arrived
+        if scan.pose is None:
+            say("unavailable", "no_pose", age=age)
+            return
+        result = self._locate.walk_check(lmap, scan.points, scan.pose)
+        if result is None:
+            say("unavailable", "few_points", age=age, source=scan.source)
+            return
+        say("checked", None, result, age, scan.source)
+
+
 class JobQueue:
     """One worker thread running jobs in the order they were submitted. A job
     that raises is reported on stdout and the worker carries on.
@@ -1180,11 +1462,12 @@ def _emit(obj: dict) -> None:
         sys.stdout.flush()
 
 
-def parse_args(argv: "list[str]") -> "tuple[int, float, float, bool]":
-    """(domain_id, max_speed, scan_hz, idle_relocalise) from the command line.
-    A scan_hz that is not a finite number above zero turns the scan feed off.
-    Idle re-localising is on unless --no-idle-relocalise is given, so a child
-    started by a bridge that predates the flag runs it too."""
+def parse_args(argv: "list[str]") -> "tuple[int, float, float, bool, bool]":
+    """(domain_id, max_speed, scan_hz, idle_relocalise, walk_check) from the
+    command line. A scan_hz that is not a finite number above zero turns the
+    scan feed off. Idle re-localising and the walk check are on unless
+    --no-idle-relocalise / --no-walk-check is given, so a child started by a
+    bridge that predates a flag runs it too."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="nav_relay_process")
@@ -1192,15 +1475,16 @@ def parse_args(argv: "list[str]") -> "tuple[int, float, float, bool]":
     parser.add_argument("--max-speed", type=float, required=True)
     parser.add_argument("--scan-hz", type=float, default=SCAN_FEED_HZ)
     parser.add_argument("--no-idle-relocalise", action="store_true")
+    parser.add_argument("--no-walk-check", action="store_true")
     args = parser.parse_args(argv)
     scan_hz = args.scan_hz if math.isfinite(args.scan_hz) and args.scan_hz > 0 else 0.0
-    return args.domain, args.max_speed, scan_hz, not args.no_idle_relocalise
+    return args.domain, args.max_speed, scan_hz, not args.no_idle_relocalise, not args.no_walk_check
 
 
 def main() -> int:
     # Imported here, never at module level: the bridge and the tests import this
     # module's helpers and must stay free of rclpy.
-    domain, max_speed, scan_hz, idle_relocalise = parse_args(sys.argv[1:])
+    domain, max_speed, scan_hz, idle_relocalise, walk_check = parse_args(sys.argv[1:])
 
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -1235,8 +1519,12 @@ def main() -> int:
     # only when a placement or a check needs it.
     # "locate_map": scan_locate.LocateMap of the newest /map, built on the
     # worker; None until then.
+    # "walk_goal": (token, goal id) of the goal last begun, for the walk check.
+    # "odom_wz": (wz, time.monotonic()) of the latest odom report.
+    # "initial_pose_at": time.monotonic() of the last /initialpose published.
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
-             "lidar_raw": None, "locate_map": None}
+             "lidar_raw": None, "locate_map": None, "walk_goal": None,
+             "odom_wz": None, "initial_pose_at": None}
     state_lock = threading.Lock()
     # Subscriptions only (/tf, /tf_static), spun by the executor below. Held by
     # name for the life of main(): Humble's TransformListener unregisters its
@@ -1264,6 +1552,8 @@ def main() -> int:
                 _emit(line)
                 report = line["odom"]
                 still.add(report["vx"], report["vy"], report["wz"], report["t"])
+                with state_lock:
+                    state["odom_wz"] = (report["wz"], report["t"])
         except Exception as exc:  # noqa: BLE001
             if not odom_failed["said"]:
                 odom_failed["said"] = True
@@ -1465,6 +1755,8 @@ def main() -> int:
         gid = goal.get("id")
         # First, whatever becomes of this goal: the previous one is over.
         token = supersede_previous_goal(tracker, state, state_lock)
+        with state_lock:
+            state["walk_goal"] = (token, gid)
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": "navigate_to_pose action server is not available"})
             _emit(goal_state_line("rejected", gid))
@@ -1499,6 +1791,8 @@ def main() -> int:
         msg.pose.covariance[COV_Y] = covariance[1]
         msg.pose.covariance[COV_YAW] = covariance[2]
         initial_pose_pub.publish(msg)
+        with state_lock:
+            state["initial_pose_at"] = time.monotonic()
 
     # --- localising: everything below runs on the worker thread -------------
 
@@ -1617,6 +1911,94 @@ def main() -> int:
         # and must never make /cmd_vel wait. It only ever submits; the match
         # runs on the worker.
         node.create_timer(1.0 / IDLE_TICK_HZ, on_idle_tick,
+                          callback_group=MutuallyExclusiveCallbackGroup())
+
+    # --- the walk check (WALK CHECK): its callables run on the worker -------
+
+    def current_walk_goal():
+        token = tracker.active()
+        with state_lock:
+            walk_goal = state["walk_goal"]
+        if token is None or walk_goal is None or walk_goal[0] != token:
+            return None
+        return walk_goal
+
+    def newest_walk_scan():
+        """The newest /scan alone -- the robot is moving, so nothing older can
+        be put beside it -- gridded as every check's points are, with its
+        frame's map pose at its stamp, or the latest within
+        WALK_LATEST_MAX_SKEW_S of it (pose_at_scan)."""
+        with state_lock:
+            newest = state["lidar_raw"]
+        if newest is None or time.monotonic() - newest[1] > SCAN_MAX_AGE_S:
+            return None
+        scan = deserialize_message(newest[0], LaserScan)
+        points = scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
+                                         scan.range_min, scan.range_max)
+        points = scan_locate.combine_scans([(points, None)]).points
+        stamp = Time.from_msg(scan.header.stamp)
+        frame = scan.header.frame_id
+
+        def as_pose(tf):
+            tr, rot = tf.transform.translation, tf.transform.rotation
+            return pose_from_transform((tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w))
+
+        def at_stamp():
+            if stamp.nanoseconds == 0:  # an unstamped scan has no moment to look up
+                return None
+            try:
+                return as_pose(tf_buffer.lookup_transform(MAP_FRAME, frame, stamp,
+                                                          timeout=Duration(seconds=COMBINE_TF_WAIT_S)))
+            except Exception:  # noqa: BLE001 -- not at that moment: try the latest
+                return None
+
+        def latest():
+            try:
+                tf = tf_buffer.lookup_transform(MAP_FRAME, frame, Time())
+            except Exception:  # noqa: BLE001 -- no map transform at all: "no_pose"
+                return None
+            return as_pose(tf), Time.from_msg(tf.header.stamp).nanoseconds * 1e-9
+
+        pose, source = pose_at_scan(at_stamp, latest, stamp.nanoseconds * 1e-9)
+        return WalkScan(points, newest[1], pose, source)
+
+    def latest_pose(parent: str, child: str):
+        try:
+            tf = tf_buffer.lookup_transform(parent, child, Time())
+        except Exception:  # noqa: BLE001 -- not there: nothing to measure
+            return None
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        return pose_from_transform((tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w))
+
+    def latest_odom_wz():
+        with state_lock:
+            return state["odom_wz"]
+
+    def last_initial_pose_at():
+        with state_lock:
+            return state["initial_pose_at"]
+
+    walk_monitor = WalkMonitor(
+        scan_locate, current_walk_goal, newest_walk_scan, current_locate_map,
+        lambda: latest_pose(MAP_FRAME, ODOM_FRAME), lambda: latest_pose(ODOM_FRAME, BASE_FRAME),
+        latest_odom_wz, last_initial_pose_at, _emit)
+    walk_failed = {"at": None}
+
+    def on_walk_tick() -> None:
+        # Never let an exception out of a timer: it would end the spin.
+        try:
+            walk_monitor.tick(worker.submit_if_idle)
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            if walk_failed["at"] is None or now - walk_failed["at"] >= WALK_ERROR_EVERY_S:
+                walk_failed["at"] = now
+                _emit({"error": f"walk check tick failed: {exc!r}"})
+
+    if walk_check:
+        # Its own callback group, like the idle tick; it only ever submits,
+        # and only into an idle worker, so the match never holds up /cmd_vel
+        # or a cancel.
+        node.create_timer(1.0 / WALK_CHECK_HZ, on_walk_tick,
                           callback_group=MutuallyExclusiveCallbackGroup())
 
     def on_map(msg: "OccupancyGrid") -> None:

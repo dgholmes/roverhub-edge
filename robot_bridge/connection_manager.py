@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from typing import Callable, Optional, Tuple
 
 from config import BridgeConfig
@@ -21,17 +23,77 @@ MqttClientFactory = Callable[[], object]
 def real_mqtt_client_factory():
     import paho.mqtt.client as mqtt
 
-    return mqtt.Client()
+    client = mqtt.Client()
+    # paho re-raises an exception from a callback out of its network loop by
+    # default, which ends the loop thread -- and with it every reconnect, for
+    # good, while the process stays up. Our callbacks catch their own; this is
+    # the second line, and enable_logger is where paho then says so.
+    client.suppress_exceptions = True
+    client.enable_logger(logging.getLogger("robot_bridge.paho"))
+    return client
+
+
+ConnectListener = Callable[[], None]
 
 
 class ConnectionManager:
     """Wraps the outbound MQTT connection from the bridge to the cloud
     broker. The bridge always connects outbound -- the cloud never dials
-    in (see docs/02-system-architecture.md)."""
+    in (see docs/02-system-architecture.md).
+
+    RECONNECTING (tracker 2-02)
+    ---------------------------
+    paho's loop_start() thread reconnects on its own after a drop: it waits
+    reconnect_delay_set's delay (RECONNECT_BACKOFF_MIN_S, doubling up to
+    RECONNECT_BACKOFF_MAX_S, reset by a successful CONNACK) and dials again,
+    forever. What it does not restore is everything else:
+
+      * Subscriptions. The client is clean_session=True (paho's default), so
+        the broker forgets them with the session; only on_connect re-issues
+        them. This class keeps the list and re-subscribes on every connect.
+      * Retained registration and state. They stay on the broker across OUR
+        drop, but not across a broker restart (mosquitto.conf has persistence
+        false), and a state change during the outage never reached anyone.
+        Connect listeners (main) send both again on every connect.
+      * Publishes made while down. QoS 1 ones (state, acks, run events,
+        registration) wait in paho's queue and go out after the reconnect, in
+        order; QoS 0 ones (telemetry, heartbeat, lower_state, scan) are
+        dropped. Nothing here replays a command: a command that arrives is
+        executed once, when it arrives.
+
+    A drop is noticed when the socket errors or, for a path that silently
+    stops carrying anything, when a keepalive ping (MQTT_KEEPALIVE_S) goes
+    unanswered -- within about twice the keepalive. `cloud_connected` is the
+    honest answer in between: True only from a CONNACK to the next drop.
+    """
 
     def __init__(self, config: BridgeConfig, mqtt_client_factory: MqttClientFactory):
         self._config = config
         self._client = mqtt_client_factory()
+        # Set and cleared on paho's thread, read anywhere: a bool is enough.
+        self._connected = False
+        self._lock = threading.Lock()
+        # topic -> qos, re-subscribed on every connect.
+        self._subscriptions: dict[str, int] = {}
+        self._connect_listeners: list[ConnectListener] = []
+        self._connects = 0
+        self._dropped_at: Optional[float] = None
+        # Installed before connect(), so the first CONNACK goes through the
+        # same path as every later one.
+        self._client.on_connect = self._on_connect
+        self._client.on_disconnect = self._on_disconnect
+
+    @property
+    def cloud_connected(self) -> bool:
+        """True between a successful CONNACK and the next drop -- never
+        assumed. What the heartbeat reports as cloud_connected."""
+        return self._connected
+
+    def add_connect_listener(self, listener: ConnectListener) -> None:
+        """Called after every successful connect, the first included, once the
+        subscriptions have been re-issued. Runs on paho's network thread: it
+        must not block, and should hand real work to the event loop."""
+        self._connect_listeners.append(listener)
 
     def connect(self) -> None:
         host, port = self._parse_broker_url(self._config.cloud_mqtt_url)
@@ -40,12 +102,66 @@ class ConnectionManager:
             # The cloud broker's sign-in (cloud_auth.py): username robot_id,
             # password this robot's device key.
             self._client.username_pw_set(self._config.robot_id, key)
-        self._client.connect(host, port)
+        self._client.reconnect_delay_set(
+            min_delay=self._config.reconnect_backoff_min_s,
+            max_delay=self._config.reconnect_backoff_max_s,
+        )
+        # Synchronous on purpose: a broker that refuses at startup still ends
+        # the start (systemd retries it). From here on paho's own thread
+        # reconnects.
+        self._client.connect(host, port, keepalive=self._config.mqtt_keepalive_s)
         self._client.loop_start()
 
     def disconnect(self) -> None:
         self._client.loop_stop()
         self._client.disconnect()
+
+    def _on_connect(self, client, userdata, flags, rc, *args) -> None:
+        """paho's thread, on every CONNACK. Never raises (see
+        real_mqtt_client_factory)."""
+        try:
+            if rc != 0:
+                # Refused (5: not authorised -- a wrong CLOUD_API_KEY). paho
+                # keeps retrying with backoff; nothing is subscribed meanwhile.
+                self._connected = False
+                logger.error("MQTT connect refused (rc=%s); commands will not arrive, retrying", rc)
+                return
+            with self._lock:
+                self._connected = True
+                self._connects += 1
+                first = self._connects == 1
+                down_for = None if self._dropped_at is None else time.monotonic() - self._dropped_at
+                self._dropped_at = None
+                subscriptions = list(self._subscriptions.items())
+            for topic, qos in subscriptions:
+                client.subscribe(topic, qos=qos)
+                logger.info("subscribed to %s", topic)
+            if first:
+                logger.info("MQTT connected")
+            else:
+                logger.warning("MQTT reconnected%s; resubscribed and republishing registration and state",
+                               "" if down_for is None else f" after {down_for:.0f}s")
+        except Exception:
+            logger.exception("MQTT on_connect failed")
+            return
+        for listener in list(self._connect_listeners):
+            try:
+                listener()
+            except Exception:
+                logger.exception("MQTT connect listener failed")
+
+    def _on_disconnect(self, client, userdata, rc, *args) -> None:
+        try:
+            with self._lock:
+                self._connected = False
+                if self._dropped_at is None:
+                    self._dropped_at = time.monotonic()
+            # rc != 0 is an unexpected drop. Logged because the bridge stays
+            # outwardly healthy through one, so there is otherwise no trace.
+            if rc != 0:
+                logger.warning("MQTT connection lost (rc=%s); reconnecting with backoff", rc)
+        except Exception:
+            logger.exception("MQTT on_disconnect failed")
 
     def publish_registration(self, robot_type: str, host: Optional[dict] = None) -> None:
         # Retained so a backend that starts (or restarts) after this
@@ -130,23 +246,19 @@ class ConnectionManager:
         "Sending..." forever.
         """
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/commands"
-        self._client.on_message = lambda client, userdata, message: on_command(message.payload)
 
-        def _on_connect(client, userdata, flags, rc, *args) -> None:
-            if rc != 0:
-                logger.error("MQTT connect failed (rc=%s); commands will not arrive", rc)
-                return
-            client.subscribe(topic, qos=1)
-            logger.info("subscribed to %s", topic)
+        def _on_message(client, userdata, message) -> None:
+            # Never raises: an exception here would end paho's loop thread.
+            try:
+                on_command(message.payload)
+            except Exception:
+                logger.exception("command handler failed for a message on %s", topic)
 
-        def _on_disconnect(client, userdata, rc, *args) -> None:
-            # rc != 0 is an unexpected drop. Logged because the bridge stays
-            # outwardly healthy through one, so there is otherwise no trace.
-            if rc != 0:
-                logger.warning("MQTT connection lost (rc=%s); will resubscribe on reconnect", rc)
-
-        self._client.on_connect = _on_connect
-        self._client.on_disconnect = _on_disconnect
+        self._client.on_message = _on_message
+        with self._lock:
+            self._subscriptions[topic] = 1
+        # Now as well as on every connect: the first CONNACK may already have
+        # come and gone. A second SUBSCRIBE to the same topic is harmless.
         self._client.subscribe(topic, qos=1)
 
     def publish_ack(self, command: Command) -> None:

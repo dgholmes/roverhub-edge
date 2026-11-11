@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import threading
 import time
 from array import array
@@ -14,7 +15,103 @@ from config import BridgeConfig
 from shared.schemas.low_level_telemetry import ImuState, MotorState
 from shared.schemas.telemetry import TelemetrySnapshot
 
+logger = logging.getLogger("robot_bridge.dobot_adapter")
+
 ClientFactory = Callable[[], object]
+# (link_up, reason): reason is None when up. Called on the event loop.
+LinkListener = Callable[[bool, Optional[str]], None]
+
+# gRPC status codes that mean "the robot did not answer", as opposed to "the
+# robot answered no". Names, not grpc.StatusCode members: this module does not
+# import grpc, and the fakes raise their own errors carrying the same names.
+TRANSPORT_FAILURE_CODES = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+
+# The defaults the bridge's config also uses (config.py, tracker 2-02).
+DEFAULT_LINK_FAILURES = 3
+DEFAULT_READ_STUCK_S = 6.0
+DEFAULT_CONNECT_TIMEOUT_S = 10.0
+
+
+class RobotLinkDown(RuntimeError):
+    """The bridge has no working gRPC link to the robot, and so refuses to
+    send it anything -- at once, without the ~3.07 s an unanswered RPC costs.
+
+    Raised by every adapter call that talks to the robot over gRPC while the
+    link is down: before the first connect, and between `mark_link_down()` and
+    a successful reconnect (robot_link.py). command_sender reads it as the
+    robot being unreachable, so a command is refused REJECTED_NO_CONNECTION.
+    A RuntimeError, as "connect() must be called first" always was."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"robot link down: {reason}")
+        self.reason = reason
+
+
+def is_transport_failure(exc: BaseException) -> bool:
+    """True when `exc` says the robot did not answer: a gRPC error whose
+    code() is UNAVAILABLE or DEADLINE_EXCEEDED. Read by duck typing, so this
+    module needs no grpc import."""
+    code = getattr(exc, "code", None)
+    if not callable(code):
+        return False
+    try:
+        status = code()
+    except Exception:
+        return False
+    return str(getattr(status, "name", status)) in TRANSPORT_FAILURE_CODES
+
+
+def _describe(exc: BaseException) -> str:
+    """One line for a gRPC error: its code and details, not the repr that
+    _InactiveRpcError prints over several."""
+    code = getattr(exc, "code", None)
+    details = getattr(exc, "details", None)
+    if callable(code):
+        try:
+            name = getattr(code(), "name", code())
+            text = details() if callable(details) else ""
+            return f"{name}: {text}" if text else str(name)
+        except Exception:
+            pass
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _in_daemon_thread(fn) -> "asyncio.Future":
+    """Run `fn` on a thread of its own and return a future for its result.
+
+    For building the gRPC client, whose constructor asks the robot its state
+    with no deadline. Not the default executor: a constructor that never
+    returns would hold one of its workers for good, and the telemetry poll,
+    heartbeat and every command share them. Not a pool at all: a pool joins
+    its threads at exit, and one stuck thread would then hold the bridge's
+    shutdown. A daemon thread is simply abandoned."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def _settle(result=None, error=None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def _run() -> None:
+        try:
+            result = fn()
+        except BaseException as exc:  # noqa: BLE001 -- handed to the awaiting coroutine
+            try:
+                loop.call_soon_threadsafe(_settle, None, exc)
+            except RuntimeError:  # loop closed: nobody is waiting
+                pass
+            return
+        try:
+            loop.call_soon_threadsafe(_settle, result)
+        except RuntimeError:
+            pass
+
+    threading.Thread(target=_run, name="robot-connect", daemon=True).start()
+    return future
 
 
 class SdkExecutionError(RuntimeError):
@@ -355,6 +452,9 @@ class DobotAdapter:
         sleep=asyncio.sleep,
         dds_stale_after_s: float = DEFAULT_DDS_STALE_AFTER_S,
         monotonic=time.monotonic,
+        link_failures: int = DEFAULT_LINK_FAILURES,
+        read_stuck_s: float = DEFAULT_READ_STUCK_S,
+        connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
     ):
         self._state_settle_s = state_settle_s
         # Injected so tests exercise the real ordering without actually waiting.
@@ -412,6 +512,29 @@ class DobotAdapter:
         # One event per gesture wait in progress (see _settle). Setting them ends
         # those waits early.
         self._settle_wakes: set = set()
+        # The robot link (tracker 2-02): see mark_link_down / reconnect and
+        # robot_link.py. Down until the first connect succeeds.
+        self._link_up = False
+        self._link_down_reason = "not connected yet"
+        self._link_down_at: Optional[float] = None
+        self._link_listeners: list[LinkListener] = []
+        self._link_failures = link_failures
+        self._read_stuck_s = read_stuck_s
+        self._connect_timeout_s = connect_timeout_s
+        # Transport failures in a row from reads (get_state and friends), and
+        # the last one's text; reset by any read the robot answers.
+        self._read_failures = 0
+        self._last_read_error: Optional[str] = None
+        # Reads waiting on the robot right now: token -> monotonic start.
+        self._reads_in_flight: dict = {}
+        # One client build at a time (reconnect). A build that outlives its
+        # timeout is kept, and the next try waits on it rather than starting
+        # a second thread.
+        self._connect_lock = asyncio.Lock()
+        self._connect_future: Optional[asyncio.Future] = None
+        self._last_connect_error: Optional[str] = None
+        # Set by robot_link.py between tries ("next try in 4s").
+        self.link_retry_note: Optional[str] = None
 
 
     async def _call(self, fn, *args, **kwargs):
@@ -564,29 +687,232 @@ class DobotAdapter:
             raise SdkExecutionError(f"{description}: {message}")
 
     async def connect(self) -> None:
-        self._client = self._client_factory()
+        """Build the gRPC client and bring the link up. Raises what building
+        it raised (the real RobotClient's constructor asks the robot its state,
+        so an unreachable robot raises UNAVAILABLE after ~3 s), or RobotLinkDown
+        when it has not answered within connect_timeout_s. On failure the link
+        stays down, with the failure as its reason; `reconnect()` tries again."""
+        try:
+            await self._connect_once(self._connect_timeout_s)
+        except Exception as exc:
+            self._last_connect_error = _describe(exc)
+            raise
+
+    async def reconnect(self, timeout_s: Optional[float] = None) -> bool:
+        """One try at bringing a down link back up: a FRESH client, so a fresh
+        gRPC channel and TCP connection, never the old one. True if the robot
+        answered and the link is up (also when it already was). Never raises.
+
+        Nothing is resumed: the link comes back with no motion in flight (every
+        tracked one was cancelled when it went down), and the robot's state is
+        whatever the next read says it is."""
+        try:
+            await self._connect_once(self._connect_timeout_s if timeout_s is None else timeout_s)
+        except Exception as exc:
+            self._last_connect_error = _describe(exc)
+            return False
+        return True
+
+    async def _connect_once(self, timeout_s: float) -> None:
+        async with self._connect_lock:
+            if self._link_up:
+                return
+            future = self._connect_future
+            if future is None or future.done():
+                future = self._connect_future = _in_daemon_thread(self._build_client)
+            try:
+                client, robot_type = await asyncio.wait_for(asyncio.shield(future), timeout_s)
+            except asyncio.TimeoutError:
+                # The build is still running; the next try waits on it.
+                raise RobotLinkDown(f"no answer from the robot within {timeout_s:g}s") from None
+            except asyncio.CancelledError:
+                raise
+            except BaseException:
+                self._connect_future = None
+                raise
+            self._connect_future = None
+            try:
+                self._prepare_client(client)
+            except BaseException:
+                self._close_client_in_background(client)
+                raise
+            self._bring_link_up(client, robot_type)
+
+    def _build_client(self) -> tuple:
+        """The robot-connect thread's work: build the client (which asks the
+        robot its state) and read the robot type. Both talk to the robot, and
+        neither may hold a default-executor worker: E-Stop's own reconnect try
+        has to work with that pool full (STOP_EXECUTOR_WORKERS). Robot type is
+        read on every connect: it is physical, but a bridge that started with
+        the robot unreachable has never learned it."""
+        client = self._client_factory()
+        try:
+            robot_type = "wheel" if client.is_quad_wheel() else "quad"
+        except BaseException:
+            try:
+                client.close()
+            except Exception:
+                pass
+            raise
+        return client, robot_type
+
+    def _prepare_client(self, client) -> None:
         # NOT offloaded via _call, deliberately. enable_safety_ready() installs a
         # SIGINT handler (robot_client.py: signal.signal(signal.SIGINT, ...)) so
         # Ctrl+C lies the robot down before exit, and CPython only permits
         # signal.signal() on the main thread -- calling it in a worker raises
         # "ValueError: signal only works in main thread of the main interpreter"
         # and the bridge dies at startup. It performs no network I/O either, so
-        # there is nothing to offload.
-        self._client.enable_safety_ready()
+        # there is nothing to offload. The event loop runs on the main thread,
+        # so this holds on every reconnect too; each one re-installs the handler
+        # for the new client (the old client's atexit hook stays registered but
+        # does nothing unless its own handler fired).
+        client.enable_safety_ready()
         # Route the client's own ExecuteSequence calls through the tracker so
         # discrete motions become cancellable. See _MotionTrackingStub.
         # (Guarded only for minimal test doubles that model no stub at all; the
         # real RobotClient always has one, created in its __init__.)
-        stub = getattr(self._client, "stub", None)
+        stub = getattr(client, "stub", None)
         if stub is not None and not isinstance(stub, _MotionTrackingStub):
-            self._client.stub = _MotionTrackingStub(stub, self)
-        self._robot_type = "wheel" if await self._call(self._client.is_quad_wheel) else "quad"
+            client.stub = _MotionTrackingStub(stub, self)
+
+    def _bring_link_up(self, client, robot_type: str) -> None:
+        old = self._client
+        self._client = client
+        self._robot_type = robot_type
+        self._read_failures = 0
+        self._last_read_error = None
+        self._reads_in_flight.clear()
+        self._last_connect_error = None
+        self.link_retry_note = None
+        down_for = None if self._link_down_at is None else self._monotonic() - self._link_down_at
+        self._link_up = True
+        self._link_down_reason = ""
+        self._link_down_at = None
+        if down_for is None:
+            logger.info("robot link up (%s)", robot_type)
+        else:
+            logger.warning("robot link up again after %.0fs down (%s); nothing resumed", down_for, robot_type)
+        if old is not None and old is not client:
+            self._close_client_in_background(old)
+        self._notify_link(True, None)
+
+    async def mark_link_down(self, reason: str) -> bool:
+        """Mark the link down: from this moment every gRPC call but E-Stop's
+        is refused RobotLinkDown, without asking the robot. Then every tracked
+        motion in flight is cancelled and the old client closed -- which ends
+        every RPC still open on its channel, so a read stuck on a dead
+        connection gives its worker thread back. Returns False if the link was
+        already down. Nothing is remembered to replay later."""
+        if not self._link_up:
+            return False
+        self._link_up = False
+        self._link_down_reason = reason
+        self._link_down_at = self._monotonic()
+        old = self._client
+        self._client = None
+        self._read_failures = 0
+        self._reads_in_flight.clear()
+        logger.warning("robot link down: %s -- refusing commands, reconnecting", reason)
+        self._notify_link(False, reason)
+        cancelled = await self.cancel_motions(f"robot link down ({reason})")
+        if cancelled:
+            logger.warning("robot link down: cancelled %d motion(s) in flight", cancelled)
+        if old is not None:
+            self._close_client_in_background(old)
+        return True
+
+    @property
+    def link_up(self) -> bool:
+        return self._link_up
+
+    @property
+    def link_down_reason(self) -> Optional[str]:
+        """Why the link is down, with the last reconnect failure and when the
+        next try is; None while it is up."""
+        if self._link_up:
+            return None
+        parts = [self._link_down_reason]
+        if self._last_connect_error:
+            parts.append(f"last try: {self._last_connect_error}")
+        if self.link_retry_note:
+            parts.append(self.link_retry_note)
+        return "; ".join(parts)
+
+    @property
+    def robot_type(self) -> Optional[str]:
+        """"quad" / "wheel" once any connect has succeeded -- kept while the
+        link is down, since it is the hardware -- else None."""
+        return self._robot_type
+
+    def add_link_listener(self, listener: LinkListener) -> None:
+        self._link_listeners.append(listener)
+
+    def _notify_link(self, up: bool, reason: Optional[str]) -> None:
+        for listener in list(self._link_listeners):
+            try:
+                listener(up, reason)
+            except Exception:
+                logger.exception("robot link listener failed")
+
+    def link_problem(self) -> Optional[str]:
+        """Why the link should be marked down now, or None. robot_link.py asks
+        every tick; the failure count is also acted on by the read that
+        reaches it. A read that never returns is the case only this catches:
+        nothing ever fails, the poll and the heartbeat simply stop."""
+        if not self._link_up:
+            return None
+        if self._read_failures >= self._link_failures:
+            return f"{self._read_failures} reads in a row failed ({self._last_read_error})"
+        if self._reads_in_flight:
+            age = self._monotonic() - min(self._reads_in_flight.values())
+            if age > self._read_stuck_s:
+                return f"a read has had no answer for {age:.1f}s"
+        return None
+
+    def _close_client_in_background(self, client) -> None:
+        """close() ends the channel and every RPC open on it. On its own daemon
+        thread: nothing waits for it, and nothing may hold the loop."""
+        def _close() -> None:
+            try:
+                client.close()
+            except Exception:
+                logger.warning("closing the old robot client failed", exc_info=True)
+        threading.Thread(target=_close, name="robot-close", daemon=True).start()
+
+    async def _read(self, method: str, *args):
+        """A read (get_state and friends) on the current client, counted for
+        the link's health: a transport failure (UNAVAILABLE, DEADLINE_EXCEEDED)
+        counts toward robot_link_failures, any answer resets the count, and a
+        read waiting longer than robot_read_stuck_s is caught by link_problem().
+        A read finishing on a client that has since been replaced counts for
+        nothing."""
+        self._require_connected()
+        client = self._client
+        token = object()
+        self._reads_in_flight[token] = self._monotonic()
+        try:
+            result = await self._call(getattr(client, method), *args)
+        except Exception as exc:
+            if client is self._client and is_transport_failure(exc):
+                self._read_failures += 1
+                self._last_read_error = _describe(exc)
+                if self._read_failures >= self._link_failures:
+                    await self.mark_link_down(self.link_problem() or self._last_read_error)
+            raise
+        finally:
+            self._reads_in_flight.pop(token, None)
+        if client is self._client:
+            self._read_failures = 0
+        return result
 
     async def disconnect(self) -> None:
         if self._client is not None:
             self._client.close()
         self._client = None
         self._robot_type = None
+        self._link_up = False
+        self._link_down_reason = "disconnected"
 
     @property
     def dds_connected(self) -> bool:
@@ -614,11 +940,13 @@ class DobotAdapter:
         return self._latest_dds_battery_level
 
     async def get_sdk_state(self) -> str:
-        self._require_connected()
-        return (await self._call(self._client.get_current_state_name)).lower()
+        return (await self._read("get_current_state_name")).lower()
 
     async def get_robot_config(self) -> str:
-        self._require_connected()
+        """The robot type. Known since the first connect, and kept while the
+        link is down: it is the hardware."""
+        if self._robot_type is None:
+            self._require_connected()
         return self._robot_type
 
     async def set_state(self, target: str) -> None:
@@ -641,7 +969,26 @@ class DobotAdapter:
         (Ctrl+C to stop)" plus a per-motion progress line to stdout -- which in
         a long-running daemon goes straight into the bridge log on every single
         state change.
+
+        E-Stop's `emergency` is still attempted while the link is down: it
+        first makes one reconnect try of its own, now rather than at the next
+        backoff, and goes out if the robot answers. If it does not, this raises
+        RobotLinkDown saying the robot did not get it; the bridge's latch, the
+        cancels and the drive stop have happened by then regardless.
         """
+        if target in STOP_CLASS_STATES and not self._link_up:
+            # Bounded as a whole: a supervisor try already in progress holds
+            # the connect lock, and this must not wait out that try and then
+            # one of its own.
+            try:
+                await asyncio.wait_for(self.reconnect(), self._connect_timeout_s)
+            except asyncio.TimeoutError:
+                pass
+            if not self._link_up:
+                raise RobotLinkDown(
+                    f"{self.link_down_reason} -- `{target}` was NOT delivered to the robot "
+                    "(the bridge's E-Stop latch is set)"
+                )
         self._require_connected()
         # The robot is being told to do something else, so whatever gesture an
         # earlier command was waiting out is over -- tapping a held gesture
@@ -876,8 +1223,7 @@ class DobotAdapter:
         )
 
     async def get_motions(self) -> list:
-        self._require_connected()
-        response = await self._call(self._client.get_motions)
+        response = await self._read("get_motions")
         motions = getattr(response, "motions", None)
         if motions is not None:
             ids = [m.motion_id for m in motions]
@@ -1186,7 +1532,8 @@ class DobotAdapter:
         output to every 500ms). Also caches battery_level so
         get_telemetry_snapshot() can report real battery instead of the
         gRPC-only 0.0 fallback."""
-        self._require_connected()
+        # DDS only, so not gated on the gRPC link: the bridge subscribes at
+        # startup even when the robot's gRPC side has not answered yet.
         middleware = self._get_dds_middleware()
 
         def _callback(state) -> None:
@@ -1227,7 +1574,8 @@ class DobotAdapter:
         own camera stack (E1: Format: jpeg) -- on_frame receives the raw JPEG
         bytes as-is, no re-encoding needed, ready to relay directly (see
         stream_manager.py)."""
-        self._require_connected()
+        # DDS only, so not gated on the gRPC link: the bridge subscribes at
+        # startup even when the robot's gRPC side has not answered yet.
         middleware = self._get_dds_middleware()
         topic = RGB_TOPIC_SETS[camera_set][camera]
 
@@ -1242,7 +1590,8 @@ class DobotAdapter:
         (16-bit depth values). Not started by default in main.py (no
         current consumer) -- available for the low-level playground and
         future features."""
-        self._require_connected()
+        # DDS only, so not gated on the gRPC link: the bridge subscribes at
+        # startup even when the robot's gRPC side has not answered yet.
         middleware = self._get_dds_middleware()
         topic = DEPTH_TOPICS[camera]
 
@@ -1259,7 +1608,8 @@ class DobotAdapter:
         sound-source direction. Not started by default in main.py (no
         current consumer) -- available for the low-level playground and
         future features."""
-        self._require_connected()
+        # DDS only, so not gated on the gRPC link: the bridge subscribes at
+        # startup even when the robot's gRPC side has not answered yet.
         middleware = self._get_dds_middleware()
 
         def _callback(voice_state_msg) -> None:
@@ -1268,8 +1618,7 @@ class DobotAdapter:
         middleware.subscribeVoiceState("rt/voice/state", _callback, LATEST_ONLY_READER_QOS)
 
     async def get_telemetry_snapshot(self) -> TelemetrySnapshot:
-        self._require_connected()
-        state = await self._call(self._client.get_state)
+        state = await self._read("get_state")
         return TelemetrySnapshot(
             # Normalize case here, at the sole SDK boundary -- the real SDK
             # returns state names uppercase (e.g. "WALK"), but every
@@ -1328,8 +1677,10 @@ class DobotAdapter:
         return getattr(self._client, "battery_percent", None)
 
     def _require_connected(self) -> None:
-        if self._client is None:
-            raise RuntimeError("DobotAdapter.connect() must be called first")
+        """Refuse a gRPC call at once while the link is down (RobotLinkDown,
+        a RuntimeError) -- never spend the ~3 s an unanswered RPC costs."""
+        if self._client is None or not self._link_up:
+            raise RobotLinkDown(self.link_down_reason or "DobotAdapter.connect() must be called first")
 
     def _get_dds_middleware(self):
         if self._dds_middleware is None:

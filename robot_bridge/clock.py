@@ -90,6 +90,13 @@ class AnchoredClock:
         self._anchor_mono_s: float = 0.0
 
     @property
+    def synced(self) -> bool:
+        """Whether now() is the backend's time (to within half a round trip,
+        at most MAX_RTT_S / 2) rather than this host's system clock. Command
+        expiry (command_intake.py) is enforced only while this is true."""
+        return self._anchor_server_s is not None
+
+    @property
     def offset_s(self) -> Optional[float]:
         """Backend time minus system time, in seconds; None before a sync."""
         if self._anchor_server_s is None:
@@ -170,3 +177,8 @@ def utc_from_system(system_s: float) -> datetime:
     """Use this for a time another process stamped from this host's system
     clock (the Nav2 relay's scan feed): see AnchoredClock.from_system."""
     return CLOCK.from_system(system_s)
+
+
+def clock_synced() -> bool:
+    """Whether utc_now() is the backend's time yet: AnchoredClock.synced."""
+    return CLOCK.synced
