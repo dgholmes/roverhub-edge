@@ -398,8 +398,17 @@ bt_navigator:
 behavior_server:
   ros__parameters:
     use_sim_time: false
+    # ⚠️ odom, NOT map, on Humble (nav2_behaviors 1.1.20 on the device). Humble
+    # has no `local_frame`: every behaviour reads `global_frame`
+    # (timed_behavior.hpp) as the frame of the robot pose it checks against
+    # the LOCAL costmap (local_costmap/costmap_raw), which is in odom. With
+    # global_frame: map, Spin checked a map-frame pose against an odom grid
+    # and failed "Pose Goes Off Grid" -> "Collision Ahead - Exiting Spin" on
+    # every recovery (2026-11-11, rover-jetson). The local_frame/global_frame
+    # pair is Iron and later; local_frame is ignored here and kept only so an
+    # upgrade reads the same frame. tests/test_nav_limits.py pins both.
     local_frame: odom
-    global_frame: map
+    global_frame: odom
     robot_base_frame: base_link
     behavior_plugins: [spin, wait]
     spin:

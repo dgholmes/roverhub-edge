@@ -7,6 +7,7 @@ with nothing started.
 from __future__ import annotations
 
 import os
+import re
 from typing import Callable
 
 PLANNING_GRID_TOOL = "tools/map_prep/planning_grid.py (root repo)"
@@ -67,3 +68,45 @@ def obstacle_cloud_params(obstacle_cloud: str, base: str, overlay: str) -> str:
     if value in _FALSE:
         return base
     raise ValueError(f"obstacle_cloud:={obstacle_cloud!r} -- use true or false")
+
+
+# ⚠️ tf2 0.25.23 (Humble) deadlocks any costmap with an obstacle layer.
+# BufferCore::testTransformableRequests (the TF listener thread) holds
+# transformable_requests_mutex_ while calling tf2_ros::Buffer's waitForTransform
+# callback, which takes timer_to_request_map_mutex_; waitForTransform (the
+# costmap's scan callback, via tf2_ros::MessageFilter::add) takes them in the
+# opposite order. A scan and a /tf message arriving together lock both threads
+# forever. Seen 2026-11-11 on rover-jetson: the local costmap's TF froze 1.4 s
+# after activation, before AMCL had published map -> odom, so every FollowPath
+# failed '"map" ... does not exist'. Had it frozen AFTER map arrived, the
+# controller would have steered from a frozen pose on a frozen costmap.
+# Fixed upstream in 0.25.24 (ros2/geometry2 #982, Humble backport #990), which
+# changes only tf2/src/buffer_core.cpp, so upgrading ros-humble-tf2 alone is
+# enough.
+TF2_DEADLOCK_FIXED = (0, 25, 24)
+_HUMBLE_LINE = (0, 25)
+
+
+def tf2_version(package_xml: str) -> tuple[int, ...] | None:
+    """The <version> of a package.xml as a tuple of ints, or None."""
+    m = re.search(r"<version>\s*(\d+)\.(\d+)\.(\d+)\s*</version>", package_xml)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def tf2_deadlock_problem(package_xml: str) -> str | None:
+    """Why this launch must not start on the installed tf2, or None if it may.
+
+    Only the Humble line (0.25.x) is judged: below 0.25.24 it is refused. Any
+    other line, or an unreadable version, passes -- this check knows one bug in
+    one release line, and guessing about others would only block a launch.
+    """
+    version = tf2_version(package_xml)
+    if version is None or version[:2] != _HUMBLE_LINE or version >= TF2_DEADLOCK_FIXED:
+        return None
+    have = ".".join(map(str, version))
+    need = ".".join(map(str, TF2_DEADLOCK_FIXED))
+    return (f"tf2 {have} is installed. Below {need} its TF buffer can deadlock "
+            "the local costmap's TF listener (ros2/geometry2 #982): the controller "
+            "then steers from a frozen pose, or fails every path with '\"map\" ... "
+            "does not exist'. Upgrade it first: "
+            "sudo apt install --only-upgrade ros-humble-tf2")

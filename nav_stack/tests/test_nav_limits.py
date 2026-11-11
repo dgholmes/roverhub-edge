@@ -126,3 +126,15 @@ def test_amcl_motion_noise_is_the_measured_one_not_nav2s_default(params):
     # 0.2 the filter smears every turn into a ring again.
     amcl = params["amcl"]["ros__parameters"]
     assert (amcl["alpha1"], amcl["alpha2"], amcl["alpha3"], amcl["alpha4"]) == (0.005, 0.005, 0.02, 0.005)
+
+
+def test_recovery_behaviours_check_an_odom_pose_against_the_odom_costmap(params):
+    # Humble's behaviours (nav2_behaviors 1.1.x) have no local_frame: they read
+    # the robot's pose in `global_frame` and check it against the LOCAL costmap
+    # (local_costmap/costmap_raw). With global_frame: map every Spin failed
+    # "Pose Goes Off Grid" (2026-11-11). Both must name the local costmap's frame.
+    b = params["behavior_server"]["ros__parameters"]
+    local = params["local_costmap"]["local_costmap"]["ros__parameters"]["global_frame"]
+    assert local == "odom"
+    assert b["global_frame"] == local
+    assert b["local_frame"] == local

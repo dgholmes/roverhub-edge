@@ -45,7 +45,24 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import obstacle_cloud_params, planning_map_problem
+from nav_stack.launch_checks import (obstacle_cloud_params, planning_map_problem,
+                                     tf2_deadlock_problem)
+
+
+def _refuse_deadlocking_tf2(context):
+    """Refuse to start on a tf2 whose TF buffer can deadlock, before any node.
+
+    tf2 0.25.23 froze the local costmap's TF listener 1.4 s after activation on
+    2026-11-11 (launch_checks.tf2_deadlock_problem has the mechanism). It
+    applies with nav2:=false too: AMCL filters its scans through the same
+    tf2_ros::MessageFilter. Pure logic tested in tests/test_tf2_deadlock.py.
+    """
+    with open(os.path.join(get_package_share_directory("tf2"), "package.xml"),
+              encoding="utf-8") as f:
+        problem = tf2_deadlock_problem(f.read())
+    if problem:
+        raise RuntimeError(f"nav.launch.py: {problem}")
+    return []
 
 
 def _require_planning_map(context):
@@ -123,6 +140,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("lidar_z", default_value="0.25",
                               description="base_link -> livox_level z, m (placeholder)"),
         # Before ANY node: a refused launch starts nothing.
+        OpaqueFunction(function=_refuse_deadlocking_tf2),
         OpaqueFunction(function=_require_planning_map),
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
