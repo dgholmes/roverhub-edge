@@ -11,6 +11,13 @@ closed, it exited, a write to it failed -- reads as unavailable, with a reason.
 A child that dies mid-goal stops sending cmd_vel, and NavSupervisor's stale
 rule stops the drive; nothing here has to.
 
+Like JoyLink too, a dead child is replaced rather than mourned (tracker 2-07):
+`down_reason()` says it is gone and `restart()` spawns a fresh one, keeping
+every listener and the goal numbering. ChildSupervisor decides when. The last
+pose, scan report and measured speed are kept and age as before -- Nav2 and
+AMCL run on, only the relay died -- while the last /cmd_vel is dropped, so
+nothing the dead child relayed can be forwarded under a later goal.
+
 Goals are numbered. `send_goal` returns the number and the child echoes it on
 every goal_state line, so a word about an earlier goal -- already in the pipe
 when the next goal was sent -- is dropped rather than read as the new goal's
@@ -84,6 +91,8 @@ WRITE_TIMEOUT_S = 1.0
 # confirm before it exits; give it that, plus a little, before terminating.
 CLOSE_WAIT_S = CANCEL_WAIT_S + 1.0
 TERMINATE_WAIT_S = 1.0
+# How long reap() waits for a killed child to be gone.
+REAP_TIMEOUT_S = 2.0
 
 # How long a placement or a check may take to be answered. The child's
 # worst case on the Jetson: building the map's distance field if /map has
@@ -419,12 +428,24 @@ class NavLink:
         # When a "lost" was last logged, and how many have gone unlogged since.
         self._idle_lost_logged_at: Optional[float] = None
         self._idle_lost_unlogged = 0
+        # Set by ChildSupervisor while a dead child waits for its restart, and
+        # appended to every unavailable reason, so a refused NAV_GOTO says when
+        # nav is coming back. None otherwise.
+        self.restart_note: Optional[str] = None
+        # Fresh children started by restart().
+        self.restarts = 0
 
     @property
     def available(self) -> bool:
         return self.unavailable_reason() is None
 
     def unavailable_reason(self) -> Optional[str]:
+        reason = self._unavailable_reason()
+        if reason is not None and self.restart_note:
+            return f"{reason} -- {self.restart_note}"
+        return reason
+
+    def _unavailable_reason(self) -> Optional[str]:
         if self._failure:
             return self._failure
         if self._proc is None:
@@ -466,11 +487,67 @@ class NavLink:
         now = self._clock() if now is None else now
         return BodyVelocity(sample.vx, sample.vy, sample.wz, age_s=now - sample.captured_at)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def down_reason(self) -> Optional[str]:
+        """Why the child is gone and wants restarting, or None while it runs,
+        is still coming up, was never started, or the link is closed."""
+        if self._closed or not self._started:
+            return None
+        if self._failure:
+            return self._failure
+        if self._proc is None:
+            return None  # the spawn is still in flight
+        if self._stdout_closed or self._proc.returncode is not None:
+            return f"nav relay exited (code {self._proc.returncode})"
+        return None
+
+    async def reap(self, timeout_s: float = REAP_TIMEOUT_S) -> Optional[int]:
+        """Make sure the child is gone -- killed if it lingers -- and return its
+        exit code (None if it could not be seen to exit). Never raises."""
+        proc = self._proc
+        if proc is None:
+            return None
+        if proc.returncode is None:
+            self._signal(proc, "kill")
+            try:
+                await self._wait_exit(proc, timeout_s)
+            except Exception:  # noqa: BLE001 -- reaping must not fail a restart
+                logger.debug("waiting for the nav relay to exit failed", exc_info=True)
+        return proc.returncode
+
+    async def restart(self) -> None:
+        """Replace a dead child with a fresh one and wait for it to say ready,
+        as start() does. Never raises; a fresh child that fails reads as down
+        again. A no-op once closed."""
+        if self._closed:
+            return
+        await self.reap()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        if self._closed:
+            return
+        self._fail_pending("nav relay restarting")
+        self._proc = None
+        self._ready = asyncio.Event()
+        self._started = False
+        self._stdout_closed = False
+        self._failure = None
+        self._skipped_lines = 0
+        self.last_cmd_vel = None
+        self.goal_state = None
+        self.restarts += 1
+        await self.start()
+
     async def start(self) -> None:
         """Spawn the child and wait for its `{"ready": true}`. Never raises:
         a child that fails to spawn, dies or stays silent leaves the link
         unavailable with the reason."""
-        if self._started:
+        if self._started or self._closed:
             return
         self._started = True
         try:
@@ -478,6 +555,9 @@ class NavLink:
         except Exception as exc:
             self._failure = f"nav relay failed to start: {exc}"
             logger.warning(self._failure)
+            return
+        if self._closed:  # closed while it spawned
+            self._signal(self._proc, "kill")
             return
         self._task = asyncio.create_task(self._read_stdout())
         ready = asyncio.create_task(self._ready.wait())
@@ -577,6 +657,7 @@ class NavLink:
         if self._closed:
             return
         self._closed = True
+        self.restart_note = None
         proc = self._proc
         if proc is not None and proc.returncode is None:
             if self.available:

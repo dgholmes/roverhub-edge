@@ -9,6 +9,8 @@ import uuid
 from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
+from bridge_state import open_bridge_state
+from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
@@ -34,6 +36,7 @@ from program_runner import RobotView
 from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
 from scan_feed import attach_scan_feed
+from sd_notify import SystemdNotifier
 from shared.schemas.bridge_status import ActiveRun, StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
 from shared.schemas.robot_state import NavGoalStatus
@@ -441,6 +444,51 @@ def nav_coroutines(
     return coros
 
 
+def make_nav_down_handler(nav: NavGoalController):
+    """The relay child died: end any walk now, with the link's reason, rather
+    than leave it to NavGoalController's next check -- which must never race a
+    restart that has already made the link look healthy (child_supervisor)."""
+    async def on_down(reason: str) -> None:
+        await nav.stop("refused", f"nav_link: {reason}")
+    return on_down
+
+
+def make_joy_down_handler(drive: DriveChannel, nav: Optional[NavGoalController]):
+    """The /joy child died: end any walk, and stop a /joy drive in progress so
+    the drive is over on the bridge's side too. A gRPC drive (DRIVE_CHANNEL=
+    auto) never touched /joy and is left alone."""
+    async def on_down(reason: str) -> None:
+        if nav is not None:
+            await nav.stop("refused", f"joy_unusable: link unavailable: {reason}")
+        if drive.channel == "joy":
+            await drive.stop()
+    return on_down
+
+
+def build_child_supervisors(
+    config: BridgeConfig, joy_link: Optional[JoyLink], nav_link: Optional[NavLink],
+    drive: DriveChannel, nav: Optional[NavGoalController],
+) -> list[ChildSupervisor]:
+    """One supervisor per child the bridge runs (tracker 2-07): each restarts
+    its child with backoff when it dies, after stopping what depended on it."""
+    backoff = dict(backoff_min_s=config.child_restart_backoff_min_s,
+                   backoff_max_s=config.child_restart_backoff_max_s)
+    supervisors = []
+    if joy_link is not None:
+        supervisors.append(ChildSupervisor(
+            "joy publisher", joy_link, on_down=make_joy_down_handler(drive, nav), **backoff))
+    if nav_link is not None and nav is not None:
+        supervisors.append(ChildSupervisor(
+            "nav relay", nav_link, on_down=make_nav_down_handler(nav), **backoff))
+    return supervisors
+
+
+def describe_safety(safety: SafetyManager) -> str:
+    """One line for systemd's STATUS and the start log."""
+    latch = "E-Stop LATCHED" if safety.estop_active else "E-Stop clear"
+    return f"{latch}, control: {safety.control_owner or 'nobody'}"
+
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     # Before anything is stamped: one attempt to take the backend's time, so a
@@ -460,6 +508,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     )
     connection = ConnectionManager(config, mqtt_client_factory)
     safety = SafetyManager(config)
+    # Before anything can deliver a command (tracker 2-05): the E-Stop latch
+    # and the control owner the previous bridge left, and every later change
+    # written back. A latched E-Stop stays latched until RESET_ESTOP; an
+    # unreadable file starts latched. The restored latch is on the first /state
+    # the telemetry loop publishes (abstract_state E_STOP), within one poll of
+    # the loops starting. See bridge_state.py.
+    restored, state_persister = open_bridge_state(config, safety, BRIDGE_BOOT_ID)
+    # systemd's Type=notify and watchdog; a no-op off systemd (sd_notify.py).
+    notifier = SystemdNotifier()
     latest_battery = _LatestBattery(adapter.battery_percent)
     latest_state = _LatestState()
     status_lights = StatusLights(adapter, enabled=config.status_lights_enabled)
@@ -695,6 +752,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         on_release_control=make_idle_release(safety, executor),
         on_idle_while_down=make_idle_while_down(executor),
     )
+    if restored.owner_idle_s is not None:
+        # The restored hold is released when it would have been had the bridge
+        # never stopped (bridge_state.py).
+        idle.prime(restored.owner_idle_s)
 
     loop = asyncio.get_running_loop()
     intake = CommandIntake(config.command_ttl_enforced)
@@ -733,6 +794,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # check runs -- an operator issuing commands is present whether or not
         # each one is approved.
         idle.record_command()
+        # The same activity, for a restored hold's age after a restart.
+        loop.call_soon_threadsafe(state_persister.note_command)
         future = asyncio.run_coroutine_threadsafe(sender.handle_command(command), loop)
         future.add_done_callback(_log_command_failure)
 
@@ -749,9 +812,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         mission_active_provider=lambda: executor.executing,
     )
 
+    # Restarts a dead /joy publisher or nav relay with backoff (child_supervisor).
+    child_supervisors = build_child_supervisors(config, joy_link, nav_link, drive, nav)
+
     logger.info(
-        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s",
-        robot_type, config.bridge_id, config.idle_passive_timeout_s,
+        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s, %s",
+        robot_type, config.bridge_id, config.idle_passive_timeout_s, describe_safety(safety),
     )
     # Never set in normal operation -- run() owns the process lifetime. It exists
     # so run_watchdog has the same shutdown contract as the other loops.
@@ -759,6 +825,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     try:
         if joy_link is not None:
             await joy_link.start()
+        # Connected to the robot and the broker, commands wired: systemd's
+        # start is complete (TimeoutStartSec covers everything before this).
+        notifier.ready(f"running: {describe_safety(safety)}")
         await asyncio.gather(
             reader.run_forever(),
             heartbeat.run_forever(),
@@ -772,8 +841,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # take 15 s), the supervisor forwarding /cmd_vel while a goal is
             # armed, and the controller watching for the remote and a dead child.
             *nav_coroutines(nav, nav_link, drive_stop),
+            *[supervisor.run(drive_stop) for supervisor in child_supervisors],
+            # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
+            # systemd restarts the bridge (WatchdogSec in the unit).
+            notifier.run_watchdog(drive_stop),
         )
     finally:
+        notifier.stopping()
         # Best effort: end an active run as failed/bridgeRestarted, bounded,
         # without waiting for the cloud. This only runs if the loop unwinds; a
         # SIGTERM kills the process without it. The backend's boot-id
@@ -783,10 +857,19 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # running, so it is disarmed here before the drive is rested.
         await close_nav(nav, nav_link)
         await close_drive(drive, joy_link)
+        # The last latch / owner change on disk before the process goes.
+        await asyncio.to_thread(state_persister.close)
 
 
 if __name__ == "__main__":
+    import faulthandler
+
     from dotenv import load_dotenv
+
+    # Every thread's stack to stderr (the journal) on SIGABRT -- what systemd's
+    # watchdog sends a bridge whose loop has stopped -- so the log says where
+    # it was stuck.
+    faulthandler.enable()
 
     load_dotenv()  # loads .env in this directory, if present; real env vars still win
     asyncio.run(run())

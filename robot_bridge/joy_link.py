@@ -3,8 +3,14 @@
 Anything wrong with the child -- it never said ready, its stdout closed, it
 exited, a write to it failed -- reads as unavailable, so the caller falls back
 to gRPC rather than driving into a pipe nobody is reading.
+
+Each child is given up on for good, but the link is not: `down_reason()` says
+when the child is gone, and `restart()` starts a fresh one in its place
+(child_supervisor.py, tracker 2-07). The fresh child's start rest is what
+stops a robot that may still hold the dead child's last stick.
 """
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -29,6 +35,8 @@ MAX_BACKLOG_BYTES = 400
 # by the outer timeout. (Equal bounds let the outer always fire first; JoyDriver
 # now also calls fail() when it does.)
 DRAIN_TIMEOUT_S = 1.5 / JOY_HZ
+# How long reap() waits for a killed child to be gone.
+REAP_TIMEOUT_S = 2.0
 
 
 class JoyLink:
@@ -44,12 +52,19 @@ class JoyLink:
         self._proc: Optional[ProcessLike] = None
         self._task: Optional[asyncio.Task] = None
         self._started = False
+        self._closed = False
         self._ready = False
         self._stdout_closed = False
         self._failure: Optional[str] = None
         self._last_foreign: Optional[float] = None
         self._skipped_lines = 0
         self.readers = 0
+        # Set by ChildSupervisor while a dead child waits for its restart, and
+        # appended to every unavailable reason, so a refused DRIVE says when
+        # /joy is coming back. None otherwise.
+        self.restart_note: Optional[str] = None
+        # Fresh children started by restart().
+        self.restarts = 0
         # Times the child's watchdog had to rest the robot: this bridge stopped
         # feeding it mid-drive. Any trip at all is a bridge stall worth finding.
         # A trip with the remote live is not counted: JoyDriver goes silent on
@@ -61,6 +76,12 @@ class JoyLink:
         return self.unavailable_reason() is None
 
     def unavailable_reason(self) -> Optional[str]:
+        reason = self._unavailable_reason()
+        if reason is not None and self.restart_note:
+            return f"{reason} -- {self.restart_note}"
+        return reason
+
+    def _unavailable_reason(self) -> Optional[str]:
         if self._failure:
             return self._failure
         if self._proc is None:
@@ -78,8 +99,63 @@ class JoyLink:
             return False
         return self._clock() - self._last_foreign <= self._foreign_window_s
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def down_reason(self) -> Optional[str]:
+        """Why the child is gone and wants restarting, or None while it runs,
+        is still coming up, was never started, or the link is closed."""
+        if self._closed or not self._started:
+            return None
+        if self._failure:
+            return self._failure
+        if self._proc is None:
+            return None  # the spawn is still in flight
+        if self._stdout_closed or self._proc.returncode is not None:
+            return f"joy publisher exited (code {self._proc.returncode})"
+        return None
+
+    async def reap(self, timeout_s: float = REAP_TIMEOUT_S) -> Optional[int]:
+        """Make sure the child is gone -- killed if it lingers -- and return its
+        exit code (None if it could not be seen to exit). Never raises."""
+        proc = self._proc
+        if proc is None:
+            return None
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        wait = getattr(proc, "wait", None)
+        if wait is not None and proc.returncode is None:
+            with contextlib.suppress(Exception):  # a timeout included: the code stays None
+                await asyncio.wait_for(wait(), timeout=timeout_s)
+        return proc.returncode
+
+    async def restart(self) -> None:
+        """Replace a dead child with a fresh one. Never raises; a fresh child
+        that fails reads as down again. A no-op once closed."""
+        if self._closed:
+            return
+        await self.reap()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        if self._closed:
+            return
+        self._proc = None
+        self._started = False
+        self._ready = False
+        self._stdout_closed = False
+        self._failure = None
+        self._last_foreign = None
+        self._skipped_lines = 0
+        self.readers = 0
+        self.restarts += 1
+        await self.start()
+
     async def start(self) -> None:
-        if self._started:
+        if self._started or self._closed:
             return
         self._started = True
         try:
@@ -87,6 +163,10 @@ class JoyLink:
         except Exception as exc:
             self._failure = f"joy publisher failed to start: {exc}"
             logger.warning(self._failure)
+            return
+        if self._closed:  # closed while it spawned
+            with contextlib.suppress(ProcessLookupError):
+                self._proc.kill()
             return
         self._task = asyncio.create_task(self._read_stdout())
 
@@ -125,6 +205,8 @@ class JoyLink:
         return False
 
     async def close(self) -> None:
+        self._closed = True
+        self.restart_note = None
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._proc.kill()

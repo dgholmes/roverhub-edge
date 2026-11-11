@@ -188,6 +188,18 @@ class BridgeConfig:
     # measured at (a full turn stick gave 1.16 rad/s at 80 %, the curve says
     # 1.04). Clamped to SAFETY_MAX_SPEED_RATIO in main; 0 leaves it alone.
     nav_speed_ratio: int = 80
+    # Where the bridge keeps the E-Stop latch and the control owner across a
+    # restart (bridge_state.py): a small JSON file, rewritten atomically on
+    # every change and read back before any command is accepted. Empty means
+    # $XDG_STATE_HOME/roverhub, else ~/.local/state/roverhub. A file that
+    # cannot be read restores the E-Stop LATCHED; no file is a first boot.
+    bridge_state_dir: str = ""
+    # A dead child process -- the /joy publisher or the Nav2 relay -- is
+    # restarted after this many seconds, doubling on each death in a row up to
+    # the max (child_supervisor.py). While it is down, every DRIVE over /joy
+    # and every NAV_GOTO is refused naming why, and a walk in progress stops.
+    child_restart_backoff_min_s: float = 1.0
+    child_restart_backoff_max_s: float = 60.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -199,6 +211,12 @@ class BridgeConfig:
                 f"JOY_CLOSED_LOOP must be nav or off, got {self.joy_closed_loop!r}"
             )
         self._check_nav_limits()
+        low, high = self.child_restart_backoff_min_s, self.child_restart_backoff_max_s
+        if not (math.isfinite(low) and math.isfinite(high) and 0 < low <= high):
+            raise ValueError(
+                "CHILD_RESTART_BACKOFF_MIN_S / CHILD_RESTART_BACKOFF_MAX_S must be finite, "
+                f"with 0 < min <= max, got {low!r} / {high!r}"
+            )
 
     def _check_nav_limits(self) -> None:
         """Fail at startup, naming the field, on a nav limit that would make
@@ -306,4 +324,7 @@ class BridgeConfig:
             nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
+            bridge_state_dir=os.environ.get("BRIDGE_STATE_DIR", "").strip(),
+            child_restart_backoff_min_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MIN_S", "1.0")),
+            child_restart_backoff_max_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MAX_S", "60.0")),
         )

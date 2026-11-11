@@ -74,6 +74,14 @@ class IdleMonitor:
         self._last_command_at = self._clock()
         self._fired = False
 
+    def prime(self, idle_for_s: float) -> None:
+        """Start as if the last command arrived `idle_for_s` ago. A restarted
+        bridge that restored an operator's hold (bridge_state.py) calls it, so
+        idle power-down releases that hold when it would have released it had
+        the bridge never stopped -- never later."""
+        self._last_command_at = self._clock() - max(0.0, idle_for_s)
+        self._fired = False
+
     async def check_once(self) -> bool:
         """Returns True only if this call actually powered the robot down."""
         timeout = self._config.idle_passive_timeout_s

@@ -12,7 +12,13 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# notify, not simple (2026-11-11, tracker 2-07): the bridge says READY=1 once it
+# is connected to the robot and the broker and its command intake is wired
+# (robot_bridge/sd_notify.py), so `systemctl is-active` means "connected" and
+# `systemctl start`/`restart` wait for that. start_bridge.sh exec's python, so
+# the bridge is the main process and NotifyAccess=main is enough.
+Type=notify
+NotifyAccess=main
 User=rover
 Group=rover
 WorkingDirectory=/home/rover/roverhub/roverhub-edge/robot_bridge
@@ -22,6 +28,28 @@ ExecStart=/home/rover/roverhub/roverhub-edge/scripts/start_bridge.sh
 
 Restart=always
 RestartSec=5
+
+# How long a start may take before READY=1. A healthy start is seconds: the
+# clock sync (3 s at most), the robot's first gRPC answer, the broker, the DDS
+# subscriptions. 90 s is several times that, so a slow start is never killed
+# half-way. It does not fight Restart=always when the robot is unreachable:
+# then the bridge exits by itself within ~3 s (RobotClient's first get_state
+# fails), the start fails, and Restart=always tries again after RestartSec, as
+# it did under Type=simple -- StartLimitIntervalSec=0 above keeps that going
+# forever. The timeout only ends a start that hangs without exiting (a TCP
+# connect to a broker that never answers takes ~2 min to fail on its own).
+TimeoutStartSec=90
+
+# The bridge says WATCHDOG=1 from its asyncio event loop every 10 s. A loop
+# blocked for 30 s gets the process killed with SIGABRT -- faulthandler writes
+# every thread's stack to the journal first -- and Restart=always starts a fresh
+# one, which restores the E-Stop latch and the control owner from its state
+# file. 30 s, not less: nothing on the loop should ever block for seconds (every
+# SDK call is offloaded), so only a real hang trips it, never a busy moment.
+# The robot is not what this protects -- a stalled bridge's /joy child rests
+# the robot after 0.15 s and a held gRPC sequence decays on its own -- but the
+# bridge's E-Stop and commands, which a stalled loop would never process.
+WatchdogSec=30
 
 # IMPORTANT: SIGINT, not systemd's default SIGTERM.
 #

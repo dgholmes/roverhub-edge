@@ -294,6 +294,11 @@ class SafetyManager:
         # until then it reads "unknown", the detector's own starting value --
         # and a gRPC-only host's forever -- which is never fallen.
         self.posture_source: Callable[[], str] = lambda: "unknown"
+        # Called (on the loop thread) after the E-Stop latch or the control
+        # owner changes, so a restarted bridge can restore both
+        # (bridge_state.py, tracker 2-05). It only queues a write, and a
+        # failure in it never affects the latch or the hold.
+        self.on_persist: Optional[Callable[[], None]] = None
 
     @property
     def robot_fallen(self) -> bool:
@@ -304,10 +309,31 @@ class SafetyManager:
         return self._estop_active
 
     def trigger_estop(self) -> None:
+        if self._estop_active:
+            return
         self._estop_active = True
+        self._persist()
 
     def clear_estop(self) -> None:
+        if not self._estop_active:
+            return
         self._estop_active = False
+        self._persist()
+
+    def restore(self, estop_latched: bool, control_owner: Optional[str]) -> None:
+        """Start from what the previous bridge left (bridge_state.py), before
+        any command is accepted. Calls no listener: nothing changed, and nothing
+        is listening yet."""
+        self._estop_active = bool(estop_latched)
+        self._control_owner = control_owner
+
+    def _persist(self) -> None:
+        persist = self.on_persist
+        if persist is not None:
+            try:
+                persist()
+            except Exception:
+                logger.exception("persisting the E-Stop latch / control owner failed")
 
     @property
     def control_owner(self) -> Optional[str]:
@@ -337,6 +363,7 @@ class SafetyManager:
         if owner == self._control_owner:
             return
         self._control_owner = owner
+        self._persist()
         listener = self.on_control_change
         if listener is not None:
             try:

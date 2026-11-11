@@ -324,3 +324,24 @@ def test_an_unknown_joy_closed_loop_fails_at_startup(monkeypatch):
     monkeypatch.setenv("JOY_CLOSED_LOOP", "always")
     with pytest.raises(ValueError, match="JOY_CLOSED_LOOP"):
         BridgeConfig.from_env()
+
+
+def test_fault_recovery_settings_default_and_from_env(monkeypatch):
+    for key in ("BRIDGE_STATE_DIR", "CHILD_RESTART_BACKOFF_MIN_S", "CHILD_RESTART_BACKOFF_MAX_S"):
+        monkeypatch.delenv(key, raising=False)
+    config = BridgeConfig.from_env()
+    assert config.bridge_state_dir == ""  # bridge_state.default_state_dir()
+    assert (config.child_restart_backoff_min_s, config.child_restart_backoff_max_s) == (1.0, 60.0)
+    monkeypatch.setenv("BRIDGE_STATE_DIR", " /var/lib/roverhub ")
+    monkeypatch.setenv("CHILD_RESTART_BACKOFF_MIN_S", "2")
+    monkeypatch.setenv("CHILD_RESTART_BACKOFF_MAX_S", "30")
+    config = BridgeConfig.from_env()
+    assert config.bridge_state_dir == "/var/lib/roverhub"
+    assert (config.child_restart_backoff_min_s, config.child_restart_backoff_max_s) == (2.0, 30.0)
+
+
+@pytest.mark.parametrize("low, high", [(0.0, 60.0), (-1.0, 60.0), (10.0, 5.0), (float("nan"), 60.0),
+                                       (1.0, float("inf"))])
+def test_a_bad_child_restart_backoff_fails_at_startup(make_config, low, high):
+    with pytest.raises(ValueError, match="CHILD_RESTART_BACKOFF"):
+        make_config(child_restart_backoff_min_s=low, child_restart_backoff_max_s=high)
