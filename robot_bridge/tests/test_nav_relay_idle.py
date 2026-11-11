@@ -30,6 +30,7 @@ from nav_relay_process import (
     IdleRelocaliser,
     JobQueue,
     OdomAverager,
+    ScanSet,
     StillWindow,
     idle_relocalise_line,
 )
@@ -144,12 +145,18 @@ class _Rig:
         self.published = []
         self.lines = []
         self.submitted = []
+        self.used = 1
+        self.scan_asked = []  # the `since` each scan() was asked for
         self.relocaliser = IdleRelocaliser(
-            locate, lambda: None if self.arrived is None else (self.points, self.arrived),
+            locate, self._scan,
             lambda: self.arrived, lambda: self.lmap, lambda: self.believed, self._publish,
             lambda: self.goal, self.still.since, lambda: self.waiting, self.lock, self.lines.append,
             clock=self.clock)
         self.stand_until(101.0)
+
+    def _scan(self, since):
+        self.scan_asked.append(since)
+        return None if self.arrived is None else ScanSet(self.points, self.arrived, self.used)
 
     def _publish(self, pose, cov):
         # The last confirmation and the publish happen under the goal lock.
@@ -416,10 +423,13 @@ def test_ok_publishes_nothing_and_says_nothing():
 
 def test_a_reseed_is_published_and_reported():
     rig = _Rig(locate=_ScriptedLocate(RESEED))
+    rig.used = 9
     rig.relocaliser.check(100.0)
     assert rig.published == [((2.0, 2.5, 0.4), MATCHED_COV)]
     body = rig.lines[-1]["idle_relocalise"]
     assert body["outcome"] == "reseeded"
+    # COMBINING SCANS: the scans of the spell it was submitted in, and how many.
+    assert rig.scan_asked == [100.0] and body["scans"] == 9
     assert body["moved_m"] == pytest.approx(math.hypot(1.0, 0.5))
     assert body["turned_deg"] == pytest.approx(math.degrees(0.1))
     assert (body["fit"], body["fit_before"]) == (0.85, 0.42)
@@ -490,7 +500,7 @@ def test_the_line_is_plain_json_and_every_outcome_is_known():
     line = idle_relocalise_line("lost", "poor_fit", (1.0, 2.0, 0.0), None, 0.31, 0.31, 3)
     assert json.loads(json.dumps(line)) == {"idle_relocalise": {
         "outcome": "lost", "reason": "poor_fit", "moved_m": None, "turned_deg": None,
-        "fit": 0.31, "fit_before": 0.31, "oks": 3, "x": None, "y": None, "yaw": None}}
+        "fit": 0.31, "fit_before": 0.31, "oks": 3, "x": None, "y": None, "yaw": None, "scans": 0}}
     assert "ok" not in IDLE_OUTCOMES
     reseeded = idle_relocalise_line("reseeded", None, (0.0, 0.0, math.radians(179.0)),
                                     (0.0, 1.0, math.radians(-179.0)), 0.8, 0.4, 0)

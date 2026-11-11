@@ -1,4 +1,4 @@
-"""Where the lidar says the robot is: one /scan matched against the localisation map.
+"""Where the lidar says the robot is: /scan matched against the localisation map.
 
 WHY THIS EXISTS
 ---------------
@@ -19,8 +19,9 @@ run before every walk.
 WHAT IT DOES
 ------------
 Pure functions over numpy, no ROS: the relay child (nav_relay_process.py)
-feeds it the newest /scan and /map and acts on the answer, and the tests feed
-it the recorded office scans (tests/fixtures/office_survey2_*).
+feeds it the /scans taken since the robot stopped and /map, and acts on the
+answer; the tests feed it the recorded office scans
+(tests/fixtures/office_survey2_*).
 
   * `build_locate_map` turns the occupied cells into a distance field, capped
     at DIST_CAP_M, once per map.
@@ -36,6 +37,53 @@ it the recorded office scans (tests/fixtures/office_survey2_*).
     it: its rivals are all local, so it cannot tell a wrong pose from a right
     one (decide_check says how that was found).
   * `decide_placement` and `decide_check` turn those into what the relay does.
+  * `combine_scans` merges the scans taken while the robot stood still into
+    one point set, one point per MERGE_CELL_M cell (COMBINING SCANS below).
+
+COMBINING SCANS (2026-11-11)
+----------------------------
+One scan is sometimes not enough evidence. On rover-jetson, lying still at
+one spot in the PICT office, a scan at ~20:50 matched clearly (85 % of points
+on a wall at the best pose, rivals far behind); a scan from the same spot at
+~21:07 gave 57 % at the same pose with rivals at 56, 55 and 53 % -- refused as
+"ambiguous", so the idle re-check left a 1.8 m error alone. The structure
+slice is sparse there, and glass and people make returns come and go: each
+360-bin scan catches a different few of the things that tell the spot from
+its neighbours. Fewer points also make the rivals noisier: a rival is the
+best of thousands of poses, and that best rises as the evidence thins. On the
+recorded creep scan with 40 % of points dropped at random (12 seeds), single
+scans' rival ratio spread 1.09-1.33 and one was refused; the union of five
+such scans spread 1.14-1.24 and none was. At 60 % dropped: singles 1.04-1.37,
+two refused; unions 1.17-1.25, none.
+
+So the relay hands the matcher every scan from the current still spell,
+combined (nav_relay_process.py says which scans, and when it falls back to
+one). The rules here are unchanged, and that is the decision, measured:
+
+  * The combined set is gridded: one point per MERGE_CELL_M cell, the map's
+    own resolution, at the centroid of the points in it. Two points in one
+    cell read the same distance-field cells, so they are one piece of
+    evidence. Without the grid, a wall seen in all of ten scans counts ten
+    times while the one corner seen once counts once: on the two-room
+    flicker case (tests), where no scan alone reaches a rival ratio of
+    1.07, eight scans concatenated raw were refused at 1.05 and the same
+    scans gridded accepted at 1.22-1.24 (four seeds).
+  * A single scan is gridded too, so combining N copies of one scan IS that
+    scan, and every number below means one thing whichever path made the
+    set. On the recorded office scans gridding moved fit by -0.006 to +0.018
+    and the rival ratio by -0.04 to +0.02; all three still pass.
+  * MIN_FIT and MIN_RIVAL_RATIO are shares and ratios, so they carry over:
+    ten noisy (1.5 cm), 40 %-dropped copies of each office scan, combined,
+    fit 0.70-0.92 against 0.68-0.92 for the raw scans alone, and rival
+    ratios 1.22-1.36 against 1.22-1.40.
+  * MIN_SCAN_POINTS now counts distinct 5 cm cells of surface -- "enough
+    evidence" more honestly than bins did: 60 bins on half a metre of wall
+    a step away are a dozen cells, and a dozen cells locate nothing. The
+    office scans hold 213-228 cells (226-272 bins), so 60 is still under a
+    third of a normal scan.
+  * MERGE_MAX_POINTS caps the set so the refinement's cost stays bounded:
+    the coarse pass already scores at most COARSE_MAX_POINTS; refinement
+    scores all of them.
 
 The scan's points are in the lidar's level frame (livox_level), x forward,
 y left. That frame shares x, y and yaw with base_link: the odometry's step
@@ -71,7 +119,9 @@ DIST_CAP_M = 0.5
 OCCUPIED_MIN = 65
 # Fewer points than this is not a scan to judge a pose by. The office scans
 # held 226-272 of 360 bins; a lidar that sees under a sixth of that is
-# blocked, starting up, or looking at open space.
+# blocked, starting up, or looking at open space. The relay's sets are
+# gridded (combine_scans), so there it counts 5 cm cells: 213-228 of them
+# in the office scans.
 MIN_SCAN_POINTS = 60
 
 # --- accepting a match -----------------------------------------------------------
@@ -124,6 +174,21 @@ REFINE_CANDIDATES = 8
 # (0.2 m measured) is outside it, and is corrected.
 OK_DIST_M = 0.15
 OK_YAW_DEG = 5.0
+
+# --- combining scans (COMBINING SCANS in the module doc) ---------------------------
+
+# Two scans are combined only if the scan frame stood within this of the
+# newest scan's pose (odometry, between their stamps). The robot is still,
+# so they should coincide; 5 cm and 2 deg are where they visibly would not:
+# 2 deg is 17 cm of smear at 5 m, beyond FIT_TOL_M.
+MERGE_MAX_DIST_M = 0.05
+MERGE_MAX_YAW_DEG = 2.0
+# One point per cell of this: the localisation map's own 0.05 m.
+MERGE_CELL_M = 0.05
+# The most points a combined set keeps. Ten office scans gridded hold
+# ~380-410; the cap is for a big open space seen many times. At the cap the
+# wide search over the office map takes ~2x one scan's.
+MERGE_MAX_POINTS = 1500
 
 
 @dataclass(frozen=True)
@@ -284,6 +349,81 @@ def _subsample(points: np.ndarray, most: int) -> np.ndarray:
     if len(points) <= most:
         return points
     return points[np.linspace(0, len(points) - 1, most).astype(np.int64)]
+
+
+# --- combining scans ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Combined:
+    """combine_scans's answer: the points, in the newest scan's frame, and
+    how many scans went into them (0 when there was no scan)."""
+
+    points: np.ndarray  # (N, 2), one per MERGE_CELL_M cell, in bearing order
+    used: int
+
+
+def to_frame(points, src: Pose, dst: Pose) -> np.ndarray:
+    """Points given in frame `src` as seen from frame `dst`, both frames'
+    poses in one fixed frame (the relay uses odom)."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    turn = src[2] - dst[2]
+    c, s = math.cos(turn), math.sin(turn)
+    # src's origin in dst: the offset between them, rotated into dst.
+    dx, dy = src[0] - dst[0], src[1] - dst[1]
+    cd, sd = math.cos(dst[2]), math.sin(dst[2])
+    tx, ty = cd * dx + sd * dy, -sd * dx + cd * dy
+    return np.stack([c * pts[:, 0] - s * pts[:, 1] + tx, s * pts[:, 0] + c * pts[:, 1] + ty], axis=1)
+
+
+def grid_points(points, cell_m: float = MERGE_CELL_M, most: int = MERGE_MAX_POINTS) -> np.ndarray:
+    """One point per `cell_m` cell -- the centroid of the points in it -- in
+    bearing order (as a scan's are, so the coarse pass's even subsample
+    still spreads round the robot), at most `most` of them, evenly spaced
+    in that order. Non-finite points are dropped."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if len(pts) == 0:
+        return pts
+    cells = np.floor(pts / cell_m).astype(np.int64)
+    cells -= cells.min(axis=0)
+    # One integer per cell, so np.unique works on a flat array (its axis=
+    # form changed shape between numpy releases; the Jetson has 1.21).
+    keys = cells[:, 0] * (int(cells[:, 1].max()) + 1) + cells[:, 1]
+    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    centroids = np.stack([np.bincount(inverse, weights=pts[:, 0]),
+                          np.bincount(inverse, weights=pts[:, 1])], axis=1) / counts[:, None]
+    order = np.argsort(np.arctan2(centroids[:, 1], centroids[:, 0]), kind="stable")
+    return _subsample(centroids[order], most)
+
+
+def _same_spot(a: Pose, b: Pose) -> bool:
+    dist, dyaw = pose_gap(a, b)
+    return dist <= MERGE_MAX_DIST_M and dyaw <= math.radians(MERGE_MAX_YAW_DEG)
+
+
+def combine_scans(scans: Sequence[Tuple[object, Optional[Pose]]]) -> Combined:
+    """The scans as one gridded point set in the newest scan's frame.
+
+    `scans` is oldest first, newest last: each its points in its own scan
+    frame and the pose that frame had in a fixed frame when the scan was
+    taken (None when TF could not say). The newest is always used. An older
+    scan is used only if its pose is known and within MERGE_MAX_DIST_M /
+    MERGE_MAX_YAW_DEG of the newest's: one taken somewhere else would smear
+    every wall. Without the newest's pose, nothing can be related to it,
+    and it is used alone. Gridded (grid_points) even when alone -- see
+    COMBINING SCANS in the module doc for why.
+    """
+    if not scans:
+        return Combined(np.zeros((0, 2)), 0)
+    newest_points, newest_pose = scans[-1]
+    parts = [np.asarray(newest_points, dtype=np.float64).reshape(-1, 2)]
+    if newest_pose is not None:
+        for points, pose in scans[:-1]:
+            if pose is not None and _same_spot(pose, newest_pose):
+                parts.append(to_frame(points, pose, newest_pose))
+    return Combined(grid_points(np.concatenate(parts)), len(parts))
 
 
 # --- scoring poses -----------------------------------------------------------------

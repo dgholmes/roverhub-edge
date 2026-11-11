@@ -16,10 +16,15 @@ import pytest
 import nav_relay_process
 import scan_locate
 from nav_relay_process import (
+    COMBINE_MIN_STILL_S,
     MATCHED_COV,
     OPERATOR_COV,
+    SCAN_MAX_AGE_S,
+    SCAN_RING_S,
     JobQueue,
     Localiser,
+    ScanRing,
+    ScanSet,
     initial_pose_result_line,
     locate_result_line,
     parse_command_line,
@@ -51,11 +56,14 @@ def test_parse_locate_check_needs_a_natural_number_id(bad):
 def test_result_lines_are_plain_json():
     placed = initial_pose_result_line(2, True, None, (1.0, 2.0, 0.5), 0.8)
     assert json.loads(json.dumps(placed)) == {"initial_pose_result": {
-        "id": 2, "matched": True, "reason": None, "x": 1.0, "y": 2.0, "yaw": 0.5, "fit": 0.8}}
+        "id": 2, "matched": True, "reason": None, "x": 1.0, "y": 2.0, "yaw": 0.5, "fit": 0.8,
+        "scans": 0}}
     checked = locate_result_line(3, "unavailable", "no_pose", None, None, None)
     assert json.loads(json.dumps(checked)) == {"locate_result": {
         "id": 3, "outcome": "unavailable", "reason": "no_pose", "x": None, "y": None, "yaw": None,
-        "from": None, "fit": None, "settled": False}}
+        "from": None, "fit": None, "settled": False, "scans": 0}}
+    assert initial_pose_result_line(2, True, None, (1.0, 2.0, 0.5), 0.8, 7)["initial_pose_result"]["scans"] == 7
+    assert locate_result_line(3, "ok", None, (1.0, 2.0, 0.5), None, 0.8, scans=4)["locate_result"]["scans"] == 4
 
 
 def test_poses_agree_within_the_settle_tolerance():
@@ -91,14 +99,16 @@ def _near(pose, truth, metres=0.10, degrees=3.0):
 
 
 class _Rig:
-    """The Localiser over fakes: what it publishes, what it says."""
+    """The Localiser over fakes: what it publishes, what it says. `used` is
+    how many scans the fake ScanSet says its points came from."""
 
-    def __init__(self, lmap, points, believed=None, goal_active=False, settles=True):
+    def __init__(self, lmap, points, believed=None, goal_active=False, settles=True, used=1):
         self.published = []
         self.lines = []
         self.settle_asked = []
+        scan = None if points is None else ScanSet(points, 0.0, used)
         self.localiser = Localiser(
-            scan_locate, lambda: points, lambda: lmap, lambda: believed,
+            scan_locate, lambda: scan, lambda: lmap, lambda: believed,
             lambda pose, cov: self.published.append((tuple(pose), cov)),
             lambda: goal_active,
             lambda pose: self.settle_asked.append(tuple(pose)) or settles,
@@ -108,14 +118,14 @@ class _Rig:
 def test_set_position_publishes_the_match_with_a_tight_covariance(office):
     lmap, cases = office
     case = cases[0]   # dragged 1.8 m and 75 deg off
-    rig = _Rig(lmap, case["points"])
+    rig = _Rig(lmap, case["points"], used=6)
     operator = _pose(case["believed"])
     rig.localiser.place({"x": operator[0], "y": operator[1], "yaw": operator[2], "id": 7})
     (pose, cov), = rig.published
     assert cov == MATCHED_COV and _near(pose, _pose(case["truth"]))
     line, = rig.lines
     body = line["initial_pose_result"]
-    assert (body["id"], body["matched"], body["reason"]) == (7, True, None)
+    assert (body["id"], body["matched"], body["reason"], body["scans"]) == (7, True, None, 6)
     assert (body["x"], body["y"], body["yaw"]) == pose
     assert body["fit"] >= scan_locate.MIN_FIT
 
@@ -157,13 +167,13 @@ def test_the_check_reseeds_amcls_wrong_pose_and_waits_for_tf(office, index):
     lmap, cases = office
     case = cases[index]
     believed, truth = _pose(case["believed"]), _pose(case["truth"])
-    rig = _Rig(lmap, case["points"], believed=believed)
+    rig = _Rig(lmap, case["points"], believed=believed, used=3)
     rig.localiser.check({"id": 5})
     (pose, cov), = rig.published
     assert cov == MATCHED_COV and _near(pose, truth)
     assert rig.settle_asked == [pose]
     body = rig.lines[-1]["locate_result"]
-    assert (body["id"], body["outcome"], body["settled"]) == (5, "reseeded", True)
+    assert (body["id"], body["outcome"], body["settled"], body["scans"]) == (5, "reseeded", True, 3)
     assert (body["x"], body["y"], body["yaw"]) == pose
     assert body["from"] == {"x": believed[0], "y": believed[1], "yaw": believed[2]}
 
@@ -263,9 +273,90 @@ def test_matching_runs_on_the_worker_never_on_stdin_or_the_executor():
 def test_the_scan_is_still_taken_raw_and_only_deserialised_on_demand():
     body = _main_body()
     assert "raw=True" in body
-    newest = body[body.index("def newest_scan()"):body.index("def current_locate_map")]
-    assert "deserialize_message(newest[0], LaserScan)" in newest
-    assert "SCAN_MAX_AGE_S" in newest
+    on_scan = body[body.index("def on_scan_from("):body.index("def on_scan_tick(")]
+    assert "scan_ring.add(raw, arrived)" in on_scan and "deserialize_message" not in on_scan
+    combine = body[body.index("def scan_set("):body.index("def newest_scan_arrived")]
+    assert "deserialize_message(raw, LaserScan)" in combine
+    assert "scan_ring.pick(since, time.monotonic())" in combine
+    assert "scan_locate.combine_scans(scans)" in combine
     # The idle tick reads only the arrival time, twice a second: no deserialising.
-    arrived = newest[newest.index("def newest_scan_arrived"):]
+    arrived = body[body.index("def newest_scan_arrived"):body.index("def current_locate_map")]
     assert "deserialize_message" not in arrived
+
+
+def test_every_check_matches_the_scans_combined_since_the_robot_stopped():
+    """COMBINING SCANS: the placement and the pre-walk check read the still
+    spell now; the idle re-check passes the spell it was submitted in."""
+    body = _main_body()
+    since_stopped = body[body.index("def scan_since_stopped("):body.index("def newest_scan_arrived")]
+    assert "scan_set(still.since(time.monotonic()))" in since_stopped
+    assert "Localiser(scan_locate, scan_since_stopped," in body
+    assert "scan_locate, scan_set, newest_scan_arrived," in body
+
+
+def test_each_scans_pose_is_odometrys_at_its_own_stamp():
+    """odom, never map: a reseed between two scans jumps map -> odom and
+    would read as the robot moving. At the stamp, never the latest."""
+    body = _main_body()
+    pose = body[body.index("def scan_pose_in_odom("):body.index("def scan_set(")]
+    assert "lookup_transform(ODOM_FRAME, frame_id, stamp," in pose
+    assert "Time()" not in pose
+    assert nav_relay_process.ODOM_FRAME == "odom"
+
+
+# ---- which scans a check combines (COMBINING SCANS) ------------------------------
+
+
+def _ring(*arrivals):
+    ring = ScanRing()
+    for t in arrivals:
+        ring.add(f"scan@{t}", t)
+    return ring
+
+
+def _picked(ring, since, now):
+    return [arrived for _, arrived in ring.pick(since, now)]
+
+
+def test_the_ring_keeps_the_last_two_seconds_and_no_more_than_its_cap():
+    ring = _ring(*[100.0 + 0.1 * i for i in range(31)])     # 100.0 .. 103.0 at 10 Hz
+    kept = _picked(ring, 0.0, 103.0)
+    assert kept[-1] == pytest.approx(103.0) and len(kept) >= 20
+    assert all(103.0 - t <= SCAN_RING_S + 1e-9 for t in kept)
+    crowded = ScanRing(keep_s=10.0, most=5)
+    for i in range(9):
+        crowded.add(i, 100.0 + 0.01 * i)
+    assert len(crowded.pick(0.0, 100.1)) == 5
+
+
+def test_a_robot_still_for_a_while_combines_every_scan_since_it_stopped():
+    ring = _ring(100.0, 100.2, 100.4, 100.6, 100.8, 101.0)
+    # Stopped at 100.3: the scans that arrived before were taken moving.
+    assert _picked(ring, 100.3, 101.05) == [100.4, 100.6, 100.8, 101.0]
+
+
+@pytest.mark.parametrize("since,why", [
+    (None, "not known to be still"),
+    (101.0 - COMBINE_MIN_STILL_S / 2, "stopped less than a scan period ago"),
+    (101.02, "the newest scan was taken before it stopped"),
+])
+def test_otherwise_the_newest_scan_alone_as_before(since, why):
+    ring = _ring(100.6, 100.8, 101.0)
+    assert _picked(ring, since, 101.05) == [101.0], why
+
+
+def test_no_fresh_scan_is_no_scan():
+    assert ScanRing().pick(100.0, 101.0) == []
+    ring = _ring(100.0, 100.2)
+    assert ring.pick(None, 100.2 + SCAN_MAX_AGE_S + 0.01) == []
+    assert ring.pick(99.0, 100.2 + SCAN_MAX_AGE_S + 0.01) == []
+
+
+def test_a_placement_and_a_check_say_how_many_scans_they_matched(office):
+    lmap, cases = office
+    rig = _Rig(lmap, cases[2]["points"], believed=_pose(cases[2]["truth"]), used=11)
+    rig.localiser.check({"id": 8})
+    assert rig.lines[-1]["locate_result"]["scans"] == 11
+    lonely = _Rig(lmap, None)
+    lonely.localiser.place({"x": 1.0, "y": 2.0, "yaw": 0.5, "id": 9})
+    assert lonely.lines[-1]["initial_pose_result"]["scans"] == 0

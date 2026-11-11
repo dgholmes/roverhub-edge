@@ -39,21 +39,23 @@ stdout one JSON object per line:
          {"initial_pose_result": {"id": n | null, "matched": bool,
                                   "reason": null | "no_scan" | "no_map"
                                             | "poor_fit" | "ambiguous",
-                                  "x", "y", "yaw", "fit": f | null}}
+                                  "x", "y", "yaw", "fit": f | null,
+                                  "scans": n}}
                                                  one per initial_pose; x/y/yaw
                                                  is the pose published
          {"locate_result": {"id": n, "outcome": "ok" | "reseeded" | "lost"
                                                 | "unavailable",
                             "reason": str | null, "x", "y", "yaw" (all null
                             without a pose), "from": {"x","y","yaw"} | null,
-                            "fit": f | null, "settled": bool}}
+                            "fit": f | null, "settled": bool, "scans": n}}
                                                  one per locate_check
          {"idle_relocalise": {"outcome": "reseeded" | "lost" | "unavailable"
                                          | "dropped",
                               "reason": str | null, "moved_m": f | null,
                               "turned_deg": f | null, "fit": f | null,
                               "fit_before": f | null, "oks": n,
-                              "x", "y", "yaw" (null unless reseeded)}}
+                              "x", "y", "yaw" (null unless reseeded),
+                              "scans": n}}
                                                  one per idle check that did
                                                  something or found a problem
                                                  (see IDLE RE-LOCALISING); `oks`
@@ -66,12 +68,15 @@ stdout one JSON object per line:
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
        since that source's last message arrived here, null if none ever has;
-       the sources are SCAN_TOPICS.
+       the sources are SCAN_TOPICS. A result's `scans` is how many /scan
+       messages were combined into the points it matched (COMBINING SCANS;
+       0 when there were none). The bridge reads none of it yet.
 
 LOCALISING (2026-11-11). "Set position" is dragged by eye, and one drag left
 AMCL 1.8 m and 75 deg from the truth while it went on reporting itself
 localised. So an initial_pose is now a hint: the newest /scan (no older than
-SCAN_MAX_AGE_S) is matched against the localisation map (/map, map_server's,
+SCAN_MAX_AGE_S), with the scans before it while the robot stood still
+(COMBINING SCANS), is matched against the localisation map (/map, map_server's,
 never /planning_map) within 3 m of it at every heading (scan_locate.py). A
 clear match is published instead, with a tight covariance; anything else
 publishes the operator's pose exactly as before. A locate_check takes AMCL's
@@ -108,6 +113,29 @@ still going, and no other job has been queued; otherwise the result is
 dropped. "lost" publishes nothing, exactly as the pre-walk check. Turned off
 by --no-idle-relocalise (the bridge's NAV_IDLE_RELOCALISE=false).
 
+COMBINING SCANS (2026-11-11). One scan was not always enough: lying still at
+one spot, a scan matched at 85 % with its rivals far behind, and a scan from
+the same spot seventeen minutes later at 57 % against rivals at 56, 55 and
+53 % -- "ambiguous", so a 1.8 m error stood (scan_locate's COMBINING SCANS
+has the measurements). So every /scan is kept raw for SCAN_RING_S (ScanRing),
+and a check matches all of them taken since the robot last stopped, merged by
+scan_locate.combine_scans into the newest scan's frame. Which scans:
+
+  * the idle re-check: those that arrived inside the still spell it was
+    submitted in -- the same spell its eligibility was judged on;
+  * Set position's placement and the pre-walk check: those that arrived
+    inside the current still spell (StillWindow, now). If the robot is not
+    known to be still, or stopped less than COMBINE_MIN_STILL_S ago, or the
+    newest scan predates the spell, the newest scan alone, as before.
+
+Each scan's pose is odom <- scan frame looked up in TF at the scan's own
+stamp: odom, not map, because AMCL's corrections jump map -> odom, and a
+reseed between two scans would read as the robot moving. A scan whose pose TF
+cannot give at its stamp is left out; if that is the newest, it is matched
+alone. combine_scans leaves out any scan more than 5 cm / 2 deg from the
+newest's pose. The work is all on the worker: a few deserialises and TF
+lookups, then the grid.
+
 THE SCAN FEED (2026-11-11). The same wrong position took a scan matched by
 hand to find. Drawn on the console's map, the lidar's points either land on
 the walls (the position is right) or beside them (it is not), so the child
@@ -143,8 +171,8 @@ timed out and carries on, so if the lidar driver or one of the robot's scans
 dies mid-walk, Nav2 keeps steering blind. The bridge's gate (nav_supervisor)
 refuses instead, and it can only do that if it hears how old each scan is.
 Arrival is all that matters, so the messages are taken raw and never
-deserialised: this box is CPU-tight. The newest /scan's bytes are kept, and
-deserialised only when a placement or a check needs the points.
+deserialised: this box is CPU-tight. The last SCAN_RING_S of /scan's bytes
+are kept, and deserialised only when a placement or a check needs the points.
 
 Two sources of `pose` (final review C1). AMCL publishes /amcl_pose only after
 odometry has moved update_min_d / update_min_a, so a robot standing still hears
@@ -186,6 +214,7 @@ import time
 
 MAP_FRAME = "map"
 BASE_FRAME = "base_link"  # AMCL's base_frame_id in nav2_quad.yaml
+ODOM_FRAME = "odom"       # AMCL's odom_frame_id in nav2_quad.yaml
 # The TF pose (see the module doc): how often map -> base_link is looked up,
 # and how old its stamp may be and still count as AMCL being alive.
 TF_POSE_HZ = 10.0
@@ -237,6 +266,20 @@ RESEED_SETTLE_S = 1.0
 RESEED_POLL_S = 0.05
 
 LOCATE_OUTCOMES = ("ok", "reseeded", "lost", "unavailable")
+
+# Combining scans (COMBINING SCANS in the module doc). How far back raw /scan
+# messages are kept: ~11 scans at the ~5.7 Hz measured loaded, 20 at the
+# lidar's 10 Hz. Odometry creeps ~4 cm/min lying still, so 2 s is ~1 mm.
+SCAN_RING_S = 2.0
+# A backstop on the ring's length, whatever the rate.
+SCAN_RING_MAX = 32
+# A still spell shorter than this -- about one /scan period -- has had no
+# scan of its own yet: the newest alone is matched.
+COMBINE_MIN_STILL_S = 0.2
+# How long the newest scan's odom pose is waited for in TF, if its stamp is
+# a moment ahead of odom -> base_link (200 Hz). Only the newest's: an older
+# scan's transform is in the buffer already or never will be.
+COMBINE_TF_WAIT_S = 0.1
 
 # Idle re-localising (IDLE RE-LOCALISING in the module doc).
 # How long the robot must have stood still before its scan is matched. A scan
@@ -708,14 +751,15 @@ def _fit(fit) -> "float | None":
 
 
 def initial_pose_result_line(request_id: "int | None", matched: bool, reason: "str | None",
-                             pose, fit) -> dict:
-    """The line answering one initial_pose: the pose that was published."""
+                             pose, fit, scans: int = 0) -> dict:
+    """The line answering one initial_pose: the pose that was published.
+    `scans` is how many were combined into the points matched."""
     return {"initial_pose_result": {"id": request_id, "matched": bool(matched), "reason": reason,
-                                    **_xyz(pose), "fit": _fit(fit)}}
+                                    **_xyz(pose), "fit": _fit(fit), "scans": int(scans)}}
 
 
 def locate_result_line(request_id: int, outcome: str, reason: "str | None", pose, previous,
-                       fit, settled: bool = False) -> dict:
+                       fit, settled: bool = False, scans: int = 0) -> dict:
     """The line answering one locate_check. `pose` is where the robot is now
     believed to be, `previous` where AMCL had it before; either may be None
     when there was no pose to check."""
@@ -724,7 +768,58 @@ def locate_result_line(request_id: int, outcome: str, reason: "str | None", pose
     body["from"] = None if previous is None else _xyz(previous)
     body["fit"] = _fit(fit)
     body["settled"] = bool(settled)
+    body["scans"] = int(scans)
     return {"locate_result": body}
+
+
+class ScanSet:
+    """The points a check matches (scan_locate.combine_scans's, in the newest
+    scan's frame), when the newest of the scans in them arrived
+    (time.monotonic()), and how many scans they came from."""
+
+    __slots__ = ("points", "arrived", "used")
+
+    def __init__(self, points, arrived: float, used: int) -> None:
+        self.points, self.arrived, self.used = points, arrived, used
+
+
+class ScanRing:
+    """The recent raw /scan messages, each with the time.monotonic() it
+    arrived (COMBINING SCANS in the module doc). Fed by the /scan callback,
+    read by the worker: thread-safe. Never deserialises: what is in a scan is
+    the reader's business."""
+
+    def __init__(self, keep_s: float = SCAN_RING_S, most: int = SCAN_RING_MAX) -> None:
+        import collections
+
+        self._lock = threading.Lock()
+        self._keep_s = keep_s
+        self._entries = collections.deque(maxlen=most)  # (raw, arrived), oldest first
+
+    def add(self, raw, arrived: float) -> None:
+        with self._lock:
+            self._entries.append((raw, arrived))
+            while self._entries and arrived - self._entries[0][1] > self._keep_s:
+                self._entries.popleft()
+
+    def pick(self, since: "float | None", now: float) -> list:
+        """The scans to combine for a check at `now`, oldest first, newest
+        last; [] when the newest is missing or older than SCAN_MAX_AGE_S.
+
+        `since` is when the robot's current still spell began (None when it
+        is not known to be still). Every scan that arrived inside it, if it
+        has lasted COMBINE_MIN_STILL_S; otherwise the newest alone -- as is
+        the newest when it arrived before the spell began: it was taken
+        moving, and nothing taken since can be put beside it.
+        """
+        with self._lock:
+            entries = list(self._entries)
+        if not entries or now - entries[-1][1] > SCAN_MAX_AGE_S:
+            return []
+        newest = entries[-1]
+        if since is None or now - since < COMBINE_MIN_STILL_S or newest[1] < since:
+            return [newest]
+        return [entry for entry in entries if entry[1] >= since and now - entry[1] <= self._keep_s]
 
 
 class Localiser:
@@ -736,7 +831,8 @@ class Localiser:
     this file never imports numpy (the bridge imports it for its constants).
     Its methods run on the worker thread, one at a time.
 
-      scan_points()   -> the newest scan's points, None if none or too old
+      scan()          -> ScanSet of the scans since the robot last stopped
+                         (COMBINING SCANS), None if none or too old
       locate_map()    -> scan_locate.LocateMap, None before /map
       believed()      -> AMCL's (x, y, yaw) now, from TF; None if it has none
       publish(pose, covariance)   /initialpose
@@ -745,9 +841,9 @@ class Localiser:
       emit(line)
     """
 
-    def __init__(self, locate, scan_points, locate_map, believed, publish, goal_active, settled, emit):
+    def __init__(self, locate, scan, locate_map, believed, publish, goal_active, settled, emit):
         self._locate = locate
-        self._scan_points = scan_points
+        self._scan = scan
         self._locate_map = locate_map
         self._believed = believed
         self._publish = publish
@@ -755,11 +851,18 @@ class Localiser:
         self._settled = settled
         self._emit = emit
 
+    def _points(self) -> "tuple[object, int]":
+        """(points, how many scans) to match; (None, 0) without a scan."""
+        scan = self._scan()
+        return (None, 0) if scan is None else (scan.points, scan.used)
+
     def place(self, request: dict) -> None:
         """initial_pose: publish the scan's clear match, or the operator's pose."""
         operator = (request["x"], request["y"], request["yaw"])
+        used = 0
         try:
-            placement = self._locate.decide_placement(self._locate_map(), self._scan_points(), operator)
+            points, used = self._points()
+            placement = self._locate.decide_placement(self._locate_map(), points, operator)
         except Exception as exc:  # noqa: BLE001 -- the operator's pose still goes out
             self._emit({"error": f"scan match failed: {exc!r}"})
             placement = None
@@ -769,10 +872,10 @@ class Localiser:
             pose, cov = operator, OPERATOR_COV
         self._publish(pose, cov)
         if placement is None:
-            line = initial_pose_result_line(request.get("id"), False, "unavailable", operator, None)
+            line = initial_pose_result_line(request.get("id"), False, "unavailable", operator, None, used)
         else:
             line = initial_pose_result_line(request.get("id"), placement.matched, placement.reason,
-                                            pose, placement.fit)
+                                            pose, placement.fit, used)
         self._emit(line)
 
     def check(self, request: dict) -> None:
@@ -782,22 +885,27 @@ class Localiser:
         if believed is None:
             self._emit(locate_result_line(rid, "unavailable", "no_pose", None, None, None))
             return
+        used = 0
         try:
-            check = self._locate.decide_check(self._locate_map(), self._scan_points(), believed)
+            points, used = self._points()
+            check = self._locate.decide_check(self._locate_map(), points, believed)
         except Exception as exc:  # noqa: BLE001 -- the bridge must hear an answer
             self._emit({"error": f"scan match failed: {exc!r}"})
-            self._emit(locate_result_line(rid, "unavailable", "error", believed, believed, None))
+            self._emit(locate_result_line(rid, "unavailable", "error", believed, believed, None, scans=used))
             return
         if check.outcome != "reseeded":
-            self._emit(locate_result_line(rid, check.outcome, check.reason, check.pose, believed, check.fit))
+            self._emit(locate_result_line(rid, check.outcome, check.reason, check.pose, believed, check.fit,
+                                          scans=used))
             return
         if self._goal_active():
             # The backstop (module doc): never move AMCL's pose under a walk.
-            self._emit(locate_result_line(rid, "unavailable", "goal_active", believed, believed, None))
+            self._emit(locate_result_line(rid, "unavailable", "goal_active", believed, believed, None,
+                                          scans=used))
             return
         self._publish(check.pose, MATCHED_COV)
         settled = self._settled(check.pose)
-        self._emit(locate_result_line(rid, "reseeded", None, check.pose, believed, check.fit, settled))
+        self._emit(locate_result_line(rid, "reseeded", None, check.pose, believed, check.fit, settled,
+                                      scans=used))
 
 
 # --- idle re-localising (IDLE RE-LOCALISING in the module doc) -------------------
@@ -839,10 +947,11 @@ class StillWindow:
 
 
 def idle_relocalise_line(outcome: str, reason: "str | None", believed, pose, fit, fit_before,
-                         oks: int) -> dict:
+                         oks: int, scans: int = 0) -> dict:
     """The line for one idle check that did something or found a problem.
     `pose` is the reseed's (None otherwise); moved_m / turned_deg are its
-    distance and signed turn from `believed`, AMCL's pose when it was found."""
+    distance and signed turn from `believed`, AMCL's pose when it was found;
+    `scans` how many scans were combined into the points matched."""
     moved_m = turned_deg = None
     if pose is not None and believed is not None:
         moved_m = math.hypot(pose[0] - believed[0], pose[1] - believed[1])
@@ -850,6 +959,7 @@ def idle_relocalise_line(outcome: str, reason: "str | None", believed, pose, fit
     body = {"outcome": outcome, "reason": reason, "moved_m": moved_m, "turned_deg": turned_deg,
             "fit": _fit(fit), "fit_before": _fit(fit_before), "oks": int(oks)}
     body.update(_xyz(pose) if pose is not None else {"x": None, "y": None, "yaw": None})
+    body["scans"] = int(scans)
     return {"idle_relocalise": body}
 
 
@@ -857,8 +967,10 @@ class IdleRelocaliser:
     """The pre-walk check, asked by the child itself while the robot stands
     still (IDLE RE-LOCALISING in the module doc). Without ROS, like Localiser:
 
-      scan()          -> (points, arrived) of the newest scan, None if none
-                         or older than SCAN_MAX_AGE_S
+      scan(since)     -> ScanSet of the scans that arrived inside the still
+                         spell that began at `since`, combined (COMBINING
+                         SCANS); None if none, or the newest is older than
+                         SCAN_MAX_AGE_S
       scan_arrived()  -> time.monotonic() the newest scan arrived, None if none
                          (no deserialising: the tick reads it twice a second)
       locate_map(), believed(), publish(pose, covariance), goal_active(), emit
@@ -892,8 +1004,10 @@ class IdleRelocaliser:
         # The tick's: when it last submitted a check, and in which still spell.
         self._last_at: "float | None" = None
         self._last_spell: "float | None" = None
-        # The worker's: quiet "ok" checks since the last line sent.
+        # The worker's: quiet "ok" checks since the last line sent, and how
+        # many scans the current check combined.
         self._oks = 0
+        self._used = 0
 
     def blocked(self, now: "float | None" = None) -> "str | None":
         """Why no idle check may start now, or None when one may (bar the
@@ -955,10 +1069,13 @@ class IdleRelocaliser:
         # was done, so nothing is said; the next tick decides afresh.
         if self._interrupted(since) is not None:
             return
-        lmap, believed, scan = self._locate_map(), self._believed(), self._scan()
-        if lmap is None or believed is None or scan is None or scan[1] < since:
+        lmap, believed, scan = self._locate_map(), self._believed(), self._scan(since)
+        # The newest scan must be from inside the spell (ScanRing.pick falls
+        # back to a newest from before it, which the pre-walk check may use
+        # and this check never does).
+        if lmap is None or believed is None or scan is None or scan.arrived < since:
             return
-        points = scan[0]
+        points, self._used = scan.points, scan.used
         check = self._locate.decide_check(lmap, points, believed)
         if check.outcome == "ok":
             self._oks += 1
@@ -982,7 +1099,8 @@ class IdleRelocaliser:
         self._say(check.outcome, check.reason, believed, None, check.fit, fit_before)
 
     def _say(self, outcome, reason, believed, pose, fit, fit_before) -> None:
-        self._emit(idle_relocalise_line(outcome, reason, believed, pose, fit, fit_before, self._oks))
+        self._emit(idle_relocalise_line(outcome, reason, believed, pose, fit, fit_before, self._oks,
+                                        self._used))
         self._oks = 0
 
 
@@ -1089,6 +1207,7 @@ def main() -> int:
     from nav2_msgs.action import NavigateToPose
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    from rclpy.duration import Duration
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from nav_msgs.msg import OccupancyGrid, Odometry
@@ -1195,6 +1314,10 @@ def main() -> int:
             state["pose"] = (report["x"], report["y"])
         _emit({"pose": report})
 
+    # The last SCAN_RING_S of /scan, raw, for the checks to combine
+    # (COMBINING SCANS).
+    scan_ring = ScanRing()
+
     def on_scan_from(name: str):
         def on_scan(raw) -> None:  # undeserialised bytes: only the arrival matters
             arrived = time.monotonic()
@@ -1202,6 +1325,8 @@ def main() -> int:
                 state["scans"][name] = arrived
                 if name == "lidar":
                     state["lidar_raw"] = (raw, arrived)
+            if name == "lidar":
+                scan_ring.add(raw, arrived)
         return on_scan
 
     def on_scan_tick() -> None:
@@ -1377,19 +1502,49 @@ def main() -> int:
 
     # --- localising: everything below runs on the worker thread -------------
 
-    def newest_scan():
-        """(points, arrived) of the newest /scan, None if none or too old."""
-        with state_lock:
-            newest = state["lidar_raw"]
-        if newest is None or time.monotonic() - newest[1] > SCAN_MAX_AGE_S:
+    def scan_pose_in_odom(frame_id: str, stamp: "Time", wait_s: float = 0.0):
+        """(x, y, yaw) of the scan frame in odom at the scan's stamp, None if
+        TF cannot say. At the stamp only, never the latest: the latest would
+        put an older scan where the robot is now, and combine_scans would
+        believe it. An unstamped scan has no moment to look up. `wait_s` is
+        for the newest scan, whose stamp odom -> base_link may not have
+        reached yet; an older scan's transform is in the buffer or never
+        will be."""
+        if stamp.nanoseconds == 0:
             return None
-        scan = deserialize_message(newest[0], LaserScan)
-        return scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
-                                       scan.range_min, scan.range_max), newest[1]
+        try:
+            tf = tf_buffer.lookup_transform(ODOM_FRAME, frame_id, stamp, timeout=Duration(seconds=wait_s))
+        except Exception:  # noqa: BLE001 -- not in the buffer: this scan is matched alone or not at all
+            return None
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        return pose_from_transform((tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w))
 
-    def newest_scan_points():
-        scan = newest_scan()
-        return None if scan is None else scan[0]
+    def scan_set(since):
+        """ScanSet of the scans ScanRing.pick chooses for a still spell that
+        began at `since` (None: not known to be still), combined in the
+        newest's frame; None if there is no fresh scan."""
+        entries = scan_ring.pick(since, time.monotonic())
+        if not entries:
+            return None
+        scans = []
+        for index, (raw, _) in enumerate(entries):
+            scan = deserialize_message(raw, LaserScan)
+            points = scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
+                                             scan.range_min, scan.range_max)
+            if len(entries) == 1:
+                pose = None  # alone: there is nothing to relate it to
+            else:
+                newest = index == len(entries) - 1
+                pose = scan_pose_in_odom(scan.header.frame_id, Time.from_msg(scan.header.stamp),
+                                         COMBINE_TF_WAIT_S if newest else 0.0)
+            scans.append((points, pose))
+        combined = scan_locate.combine_scans(scans)
+        return ScanSet(combined.points, entries[-1][1], combined.used)
+
+    def scan_since_stopped():
+        """For a placement or a pre-walk check: the scans since the robot
+        last stopped, or the newest alone (ScanRing.pick)."""
+        return scan_set(still.since(time.monotonic()))
 
     def newest_scan_arrived():
         with state_lock:
@@ -1437,13 +1592,13 @@ def main() -> int:
             state["locate_map"] = built
 
     worker = JobQueue(_emit)
-    localiser = Localiser(scan_locate, newest_scan_points, current_locate_map, believed_pose,
+    localiser = Localiser(scan_locate, scan_since_stopped, current_locate_map, believed_pose,
                           publish_initial_pose, goal_active, wait_settled, _emit)
     # IDLE RE-LOCALISING. Its last confirmation and publish hold state_lock,
     # the lock supersede_previous_goal begins a goal's token under, so a goal
     # line cannot slip between "no goal" and /initialpose.
     idle_relocaliser = IdleRelocaliser(
-        scan_locate, newest_scan, newest_scan_arrived, current_locate_map, believed_pose,
+        scan_locate, scan_set, newest_scan_arrived, current_locate_map, believed_pose,
         publish_initial_pose, goal_active, still.since, worker.waiting, state_lock, _emit)
     idle_failed = {"at": None}
 
