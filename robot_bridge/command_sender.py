@@ -987,11 +987,15 @@ class CommandSender:
                 return "REJECTED_NAV_CANCELLED: a stop request landed before the goal was sent"
             return None
 
-        # A route leg (0.0.16) runs under its mission's hold, at its speed cap.
+        # A route leg (0.0.16) runs under its mission's hold. Its top speed is
+        # the goal's own max_speed_mps (0.0.18), validated above with the rest
+        # of the params, for a leg (the step's maxSpeedMps) and a tapped goal
+        # (the operator's Speed tier) alike; before 0.0.18 only a leg's was
+        # used, raw. None walks at the stack's cruise. The relay child has
+        # already clamped Nav2's linear speed to NAV_MAX_SPEED_MPS before the
+        # supervisor applies this cap, so the smaller of the two always wins.
         mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
-        cap = params.get("max_speed_mps") if mission else None
-        await nav.start(goal_id, goal, may_start, owner=mission,
-                        speed_cap=float(cap) if cap is not None else None)
+        await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps)
 
     async def _localisation_gate(self, nav) -> None:
         """NAV_GOTO's pre-walk check (NAV_LOCATE_CHECK): the lidar scan must

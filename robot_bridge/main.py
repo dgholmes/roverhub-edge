@@ -287,8 +287,13 @@ async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDO
 
 async def build_drive_channel(
     config: BridgeConfig, adapter, robot_type: Callable[[], Optional[str]], fallen: Callable[[], bool],
+    measured_velocity: Optional[Callable[[], object]] = None,
 ) -> tuple[DriveChannel, Optional[JoyLink]]:
     """DRIVE's router, plus the /joy publisher it needs unless DRIVE_CHANNEL=grpc.
+
+    `measured_velocity` is the robot's measured body velocity (the nav relay's
+    NavLink.body_velocity), which the /joy driver trims Nav2's sticks against
+    under JOY_CLOSED_LOOP=nav. None -- nav off -- leaves every drive open loop.
 
     The link is returned unstarted: run() starts it inside the try whose
     finally closes it, so no exception can leave the child running. A
@@ -304,7 +309,8 @@ async def build_drive_channel(
         return DriveChannel(grpc, None, "grpc", robot_type, fallen=fallen), None
     link = JoyLink(spawn_joy_publisher(
         sys.executable, config.joy_cyclonedds_home, config.dds_domain_id))
-    joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S)
+    joy = JoyDriver(link, adapter, DRIVE_WATCHDOG_TIMEOUT_S,
+                    measured_velocity=measured_velocity, closed_loop=config.joy_closed_loop)
     return DriveChannel(grpc, joy, config.drive_channel, robot_type, fallen=fallen), link
 
 
@@ -624,7 +630,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # DRIVE_CHANNEL (drive_channel.py). The robot type is read per drive start,
     # since only the state poll learns it.
     drive, joy_link = await build_drive_channel(
-        config, adapter, lambda: latest_state.robot_type, lambda: safety.robot_fallen)
+        config, adapter, lambda: latest_state.robot_type, lambda: safety.robot_fallen,
+        nav_link.body_velocity if nav_link is not None else None)
 
     # Nav goals: the supervisor gates Nav2's /cmd_vel onto the same drive
     # channel, and the controller runs each goal from NAV_GOTO to its end.

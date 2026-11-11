@@ -290,3 +290,22 @@ def test_a_bad_nav_scan_hz_from_the_environment_fails_from_env(monkeypatch):
     monkeypatch.setenv("NAV_SCAN_HZ", "20")
     with pytest.raises(ValueError, match="NAV_SCAN_HZ"):
         BridgeConfig.from_env()
+
+
+# --- JOY_CLOSED_LOOP (joy_trim.py, 2026-11-11) -----------------------------------
+
+
+def test_joy_closed_loop_is_on_for_nav_by_default(monkeypatch):
+    monkeypatch.delenv("JOY_CLOSED_LOOP", raising=False)
+    assert BridgeConfig.from_env().joy_closed_loop == "nav"
+
+
+def test_joy_closed_loop_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("JOY_CLOSED_LOOP", " Off ")
+    assert BridgeConfig.from_env().joy_closed_loop == "off"
+
+
+def test_an_unknown_joy_closed_loop_fails_at_startup(monkeypatch):
+    monkeypatch.setenv("JOY_CLOSED_LOOP", "always")
+    with pytest.raises(ValueError, match="JOY_CLOSED_LOOP"):
+        BridgeConfig.from_env()

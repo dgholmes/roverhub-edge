@@ -2055,7 +2055,7 @@ class _NavDrive:
         self.sets = []
         self.stops = 0
 
-    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None):
+    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None, closed_loop=False):
         self.sets.append(tuple(velocity))
         self.log.append(("set", tuple(velocity)))
         return True
@@ -3366,3 +3366,42 @@ async def test_nav_locate_check_off_walks_without_asking(make_config):
     cmd = await rig.goto()
     assert cmd.current_stage == "execution_completed"
     assert rig.checks() == [] and rig.nav.active
+
+
+# --- a walk's top speed (NavGotoParams.max_speed_mps, 0.0.18) -------------------
+
+
+async def test_an_operators_goal_walks_at_its_own_top_speed(make_config):
+    """A tapped goal carries the operator's Speed tier. Before 0.0.18 only a
+    route leg's cap was used, and a tapped goal walked at the stack's cruise."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(max_speed_mps=0.2)
+    assert cmd.current_stage == "execution_completed"
+    assert rig.sup.armed and rig.sup.speed_cap == 0.2 and rig.sup.owner is None
+
+
+async def test_an_operators_goal_with_no_top_speed_has_no_cap(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    assert rig.sup.armed and rig.sup.speed_cap is None
+
+
+async def test_an_operators_top_speed_is_validated_like_the_rest(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(accept=False, max_speed_mps=1.5)
+    assert cmd.failure_reason.startswith("REJECTED_INVALID_PARAMS: max_speed_mps"), cmd.failure_reason
+    assert rig.goals() == [] and not rig.sup.armed
+
+
+async def test_a_route_leg_still_walks_at_its_steps_cap(make_config):
+    """A leg reaches _nav_goto as a NAV_GOTO under its run's hold (the run's
+    own dispatch is test_route_missions'); its cap is unchanged."""
+    rig = await nav_rig(make_config)
+    rig.safety.acquire_control("mission:run-1")
+    params = {"x_m": 1.5, "y_m": -2.0, "yaw_rad": None, "map_id": NAV_MAP, "floor_id": "f1",
+              "max_speed_mps": 0.3}
+    task = asyncio.ensure_future(rig.sender._nav_goto(params, "leg-1", None, "mission:run-1"))
+    await rig.until_goal_sent(1, task)
+    await rig.answer("accepted")
+    await task
+    assert rig.sup.armed and rig.sup.speed_cap == 0.3 and rig.sup.owner == "mission:run-1"

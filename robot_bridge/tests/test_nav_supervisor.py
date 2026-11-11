@@ -69,12 +69,14 @@ class FakeDrive:
 
     def __init__(self, log, on_set=None):
         self.sets = []
+        self.closed_loops = []  # each set's closed_loop flag
         self.stops = 0
         self._log = log
         self._on_set = on_set
 
-    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None):
+    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None, closed_loop=False):
         self.sets.append((tuple(velocity), gait, speed_ratio, sdk_state))
+        self.closed_loops.append(closed_loop)
         self._log.append(("set", tuple(velocity)))
         if self._on_set is not None:
             self._on_set(len(self.sets))
@@ -1080,3 +1082,82 @@ async def test_no_cap_forwards_nav2_as_is(rig):
     r.link.last_cmd_vel = CmdVel(0.9, 0.0, 0.2, captured_at=r.clock())
     await r.sup.tick()
     assert r.drive.sets[-1][0] == (0.9, 0.0, 0.2)
+
+
+# --- the /joy closed loop (joy_trim.py, 2026-11-11) ------------------------------
+
+
+class GoalSpyJoy(JoyDriver):
+    """A real JoyDriver that notes each goal start and end it is told of."""
+
+    def __init__(self, link, adapter, goals, **kwargs):
+        super().__init__(link, adapter, watchdog_timeout_s=1.0, **kwargs)
+        self.goals = goals
+
+    def begin_closed_loop_goal(self):
+        self.goals.append("begin")
+        super().begin_closed_loop_goal()
+
+    def end_closed_loop_goal(self):
+        self.goals.append("end")
+        super().end_closed_loop_goal()
+
+
+def _spy_rig(rig, **kwargs):
+    goals: list = []
+    joy_link = FakeJoyLink()
+    joy = GoalSpyJoy(joy_link, StrictAdapter([]), goals, **kwargs)
+    return rig(joy=joy, joy_link=joy_link), goals
+
+
+async def test_nav2_setpoints_go_out_closed_loop(rig):
+    """Only the supervisor asks for the trim: what it forwards is the sample
+    after every clamp, the speed cap included -- what reaches the robot."""
+    r = rig()
+    r.sup.arm(speed_cap=0.25)
+    r.link.last_cmd_vel = CmdVel(0.5, 0.0, 0.4, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.closed_loops == [True]
+    assert r.drive.sets[-1][0] == pytest.approx((0.25, 0.0, 0.2))
+
+
+def test_each_goal_starts_and_ends_the_closed_loop(rig):
+    r, goals = _spy_rig(rig)
+    r.sup.arm()
+    r.sup.disarm()
+    r.sup.arm(owner="mission:run-1", speed_cap=0.2)
+    assert goals == ["begin", "end", "begin"]
+
+
+async def test_a_refusal_stops_first_and_then_ends_the_closed_loop(rig):
+    r, goals = _spy_rig(rig)
+    r.sup.arm()
+    r.fresh()
+    await r.sup.tick()
+    r.safety.trigger_estop()
+    seen_at_stop = []
+    original_stop = r.drive.stop
+
+    async def stop():
+        seen_at_stop.append(list(goals))
+        await original_stop()
+
+    r.drive.stop = stop
+    await r.sup.tick()
+    assert r.sup.refusal == "estop"
+    assert seen_at_stop == [["begin"]]  # the stop went out before any bookkeeping
+    assert goals == ["begin", "end"]
+
+
+def test_closed_loop_bookkeeping_that_raises_never_fails_arming(rig):
+    r = rig()
+
+    def broken():
+        raise RuntimeError("log line exploded")
+
+    r.joy.begin_closed_loop_goal = broken
+    r.joy.end_closed_loop_goal = broken
+    r.sup.arm(speed_cap=0.3)
+    assert r.sup.armed and r.sup.speed_cap == 0.3
+    r.sup.disarm()
+    assert not r.sup.armed and r.sup.speed_cap is None

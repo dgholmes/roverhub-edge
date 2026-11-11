@@ -708,3 +708,50 @@ def test_the_scan_feed_runs_in_its_own_callback_group():
     source = pathlib.Path(nav_relay_process.__file__).read_text()
     timer = source[source.index("node.create_timer(1.0 / scan_hz"):]
     assert "callback_group=MutuallyExclusiveCallbackGroup()" in timer[:timer.index(")\n") + 60]
+
+
+# --- the measured speed (THE MEASURED SPEED in the module doc) ---------------------
+
+from nav_relay_process import ODOM_REPORT_HZ, OdomAverager  # noqa: E402
+
+
+def test_the_first_twist_is_reported_at_once():
+    avg = OdomAverager()
+    assert avg.add(0.3, 0.0, 0.1, now=10.0) == {
+        "odom": {"vx": 0.3, "vy": 0.0, "wz": 0.1, "n": 1, "t": 10.0}}
+
+
+def test_twists_between_reports_are_averaged_into_the_next():
+    avg = OdomAverager(hz=20.0)
+    avg.add(0.0, 0.0, 0.0, now=0.0)
+    assert avg.add(0.2, 0.0, 0.1, now=0.02) is None  # sooner than 1/20 s
+    line = avg.add(0.4, 0.02, 0.3, now=0.05)
+    assert line["odom"]["n"] == 2
+    assert (line["odom"]["vx"], line["odom"]["vy"], line["odom"]["wz"]) == pytest.approx((0.3, 0.01, 0.2))
+
+
+def test_reports_come_at_the_report_rate_from_a_44_hz_topic():
+    avg = OdomAverager()
+    lines = [avg.add(0.1, 0.0, 0.0, now=i / 44.0) for i in range(440)]
+    sent = [line for line in lines if line is not None]
+    # 10 s of /odom: about ODOM_REPORT_HZ reports a second, each two samples.
+    assert len(sent) == pytest.approx(10 * ODOM_REPORT_HZ, abs=12)
+    assert sum(line["odom"]["n"] for line in sent) <= 440
+
+
+@pytest.mark.parametrize("bad", [(float("nan"), 0.0, 0.0), (0.0, float("inf"), 0.0), (0.0, 0.0, float("-inf"))])
+def test_a_non_finite_twist_is_dropped_not_averaged(bad):
+    avg = OdomAverager(hz=20.0)
+    avg.add(0.0, 0.0, 0.0, now=0.0)
+    assert avg.add(*bad, now=0.1) is None
+    line = avg.add(0.2, 0.0, 0.1, now=0.11)
+    assert line["odom"]["n"] == 1 and line["odom"]["vx"] == 0.2
+    assert all(math.isfinite(line["odom"][k]) for k in ("vx", "vy", "wz"))
+
+
+def test_the_child_subscribes_to_odom_and_still_publishes_nothing_new():
+    """The measured speed is a subscription: the one publisher is still
+    /initialpose (test_the_child_has_no_robot_bound_publisher pins that)."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    assert nav_relay_process.ODOM_TOPIC == "/odom"
+    assert "create_subscription(Odometry, ODOM_TOPIC, on_odom" in source

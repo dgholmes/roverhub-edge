@@ -111,6 +111,10 @@ class BridgeConfig:
     # The CycloneDDS the /joy publisher child loads -- the robot's own build,
     # not the one setup_dds_env.sh points the bridge at (joy_link.py).
     joy_cyclonedds_home: str = "/dobot_algs/middleware"
+    # While Nav2 walks the robot over /joy, trim its sticks against the robot's
+    # measured speed (joy_trim.py): "nav" (default) or "off" (open loop through
+    # the curves, as before 2026-11-11). Manual DRIVE is open loop either way.
+    joy_closed_loop: str = "nav"
     # Tap-to-walk (nav_link.py, nav_supervisor.py). Off by default: it needs
     # Nav2 running on this host and DRIVE_CHANNEL=joy.
     nav_enabled: bool = False
@@ -181,6 +185,10 @@ class BridgeConfig:
         if self.drive_channel not in ("auto", "joy", "grpc"):
             raise ValueError(
                 f"DRIVE_CHANNEL must be auto, joy or grpc, got {self.drive_channel!r}"
+            )
+        if self.joy_closed_loop not in ("nav", "off"):
+            raise ValueError(
+                f"JOY_CLOSED_LOOP must be nav or off, got {self.joy_closed_loop!r}"
             )
         self._check_nav_limits()
 
@@ -273,6 +281,7 @@ class BridgeConfig:
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
             drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),
+            joy_closed_loop=os.environ.get("JOY_CLOSED_LOOP", "nav").strip().lower(),
             nav_enabled=os.environ.get("NAV_ENABLED", "false").lower() == "true",
             nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),

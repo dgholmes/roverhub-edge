@@ -9,6 +9,7 @@ then goes silent, and a live remote or a lost link silences the driver at once
 import asyncio
 import logging
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -637,3 +638,146 @@ def test_remote_active_is_the_links_word_and_never_publishes():
     link.remote = True
     assert driver.remote_active() is True
     assert log == []
+
+
+# --- closed loop while Nav2 drives (joy_trim.py, 2026-11-11) -----------------
+
+
+class Odom:
+    """The measured body velocity a JoyDriver reads: settable, and countable."""
+
+    def __init__(self, vx=0.0, wz=0.0, age_s=0.0):
+        self.value = SimpleNamespace(vx=vx, vy=0.0, wz=wz, age_s=age_s)
+        self.reads = 0
+        self.fault = None
+
+    def __call__(self):
+        self.reads += 1
+        if self.fault is not None:
+            raise self.fault
+        return self.value
+
+
+def _loop_driver(odom=None, mode="nav"):
+    link, adapter, clock = FakeLink(), FakeAdapter(), ManualClock()
+    odom = odom if odom is not None else Odom()
+    driver = JoyDriver(link, adapter, 2.0, clock=clock, measured_velocity=odom, closed_loop=mode)
+    return driver, link, clock, odom
+
+
+async def _nav_ticks(driver, clock, velocity, n):
+    """`n` supervisor ticks: each forwards the setpoint closed loop, then the
+    driver publishes once."""
+    for _ in range(n):
+        await driver.set_velocity(velocity, "walk", speed_ratio=100, closed_loop=True)
+        await driver.tick()
+        clock.advance(PERIOD)
+
+
+async def test_a_nav_setpoint_is_trimmed_toward_the_speed_asked_for():
+    """The robot turns at a fraction of what it was asked: the turn stick
+    climbs above the curve's, and only the turn axis moves."""
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.03))
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    sticks = [axes[0] for axes, _ in link.frames]
+    assert sticks[0] == pytest.approx(stick_for(0.1, TURN_CURVE))  # no trim yet
+    assert sticks[-1] > sticks[0] + 0.05
+    assert all(axes[1] == 0.0 and axes[3] == 0.0 for axes, _ in link.frames)
+    assert all(is_safe_frame(*f) for f in link.frames)
+
+
+async def test_manual_drive_stays_open_loop_whatever_the_measurement_says():
+    """The operator closes that loop with their eyes: a DRIVE setpoint is the
+    curve's stick, every time, and never reads the measurement."""
+    driver, link, clock, odom = _loop_driver(Odom(vx=0.0, wz=0.0))
+    for _ in range(30):
+        await driver.set_velocity((0.3, 0.0, 0.1), "walk", speed_ratio=80)
+        await driver.tick()
+        clock.advance(PERIOD)
+    open_loop = driver._frame_for((0.3, 0.0, 0.1))
+    assert all(f == (list(open_loop[0]), list(open_loop[1])) for f in link.frames)
+    assert odom.reads == 0
+
+
+@pytest.mark.parametrize("mode, odom", [("off", Odom(wz=0.0)), ("nav", None)])
+async def test_closed_loop_off_or_unmeasured_drives_nav_open_loop(mode, odom):
+    link, clock = FakeLink(), ManualClock()
+    driver = JoyDriver(link, FakeAdapter(), 2.0, clock=clock, measured_velocity=odom, closed_loop=mode)
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    assert {axes[0] for axes, _ in link.frames} == {stick_for(0.1, TURN_CURVE)}
+
+
+def test_an_unknown_closed_loop_mode_is_refused():
+    with pytest.raises(ValueError, match="JOY_CLOSED_LOOP"):
+        JoyDriver(FakeLink(), FakeAdapter(), 2.0, measured_velocity=Odom(), closed_loop="on")
+
+
+async def test_a_stale_measurement_never_trims():
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.0, age_s=0.31))
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    assert {axes[0] for axes, _ in link.frames} == {stick_for(0.1, TURN_CURVE)}
+
+
+async def test_a_measurement_that_raises_is_open_loop_not_a_failed_drive():
+    odom = Odom(wz=0.0)
+    odom.fault = RuntimeError("relay child gone")
+    driver, link, clock, _ = _loop_driver(odom)
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 5)
+    assert driver.active and {axes[0] for axes, _ in link.frames} == {stick_for(0.1, TURN_CURVE)}
+
+
+async def test_a_stop_rests_at_once_and_the_next_drive_starts_with_no_trim():
+    """A collision monitor's zero, a cancel, keepalive loss: the very next
+    frame is a rest frame, however large the trim had grown, and the drive
+    after it starts from the curve again."""
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.0))
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    assert link.frames[-1][0][0] > stick_for(0.1, TURN_CURVE) + 0.05
+    driving = len(link.frames)
+
+    await driver.set_velocity(STOPPED, "walk", speed_ratio=100, closed_loop=True)
+    await _ticks(driver, clock, REST_FRAMES + 3)
+    assert len(link.frames) == driving + REST_FRAMES
+    assert all(_is_rest(f) for f in link.frames[driving:])
+    assert not driver.active
+
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 1)
+    assert link.frames[-1][0][0] == pytest.approx(stick_for(0.1, TURN_CURVE))
+
+
+@pytest.mark.parametrize("how", ["stop", "watchdog", "remote"])
+async def test_every_other_way_a_drive_ends_drops_the_trim(how):
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.0))
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    if how == "stop":
+        await driver.stop()
+    elif how == "watchdog":
+        clock.advance(driver.watchdog_timeout_s + 0.1)
+    else:
+        link.remote = True
+    await _ticks(driver, clock, REST_FRAMES + 3)
+    assert not driver.active
+    link.remote = False
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 1)
+    assert link.frames[-1][0][0] == pytest.approx(stick_for(0.1, TURN_CURVE))
+
+
+async def test_each_nav_goal_logs_its_tracking_once(caplog):
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.05))
+    driver.begin_closed_loop_goal()
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 10)
+    with caplog.at_level(logging.INFO, logger="robot_bridge.joy_driver"):
+        driver.end_closed_loop_goal()
+        driver.end_closed_loop_goal()  # a second disarm: nothing more to say
+    lines = [r.getMessage() for r in caplog.records if "joy closed loop" in r.getMessage()]
+    assert len(lines) == 1
+    assert "turn mean |error| 0.050 rad/s over 10 ticks" in lines[0]
+    assert "forward mean |error| not asked to move" in lines[0]
+
+
+async def test_a_new_goal_starts_from_no_trim():
+    driver, link, clock, odom = _loop_driver(Odom(wz=0.0))
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 30)
+    driver.begin_closed_loop_goal()
+    await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 1)
+    assert link.frames[-1][0][0] == pytest.approx(stick_for(0.1, TURN_CURVE))

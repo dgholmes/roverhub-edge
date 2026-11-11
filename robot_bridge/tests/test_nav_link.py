@@ -859,3 +859,38 @@ async def test_spawn_passes_the_scan_rate(monkeypatch):
     await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5, scan_hz=0)()
     (args,) = calls
     assert list(args[-2:]) == ["--scan-hz", "0.0"]
+
+
+# --- the measured speed (THE MEASURED SPEED, 2026-11-11) ---------------------------
+
+
+async def test_odom_lines_land_in_last_odom_and_body_velocity_ages_on_this_clock():
+    clock = Clock(42.0)
+    link, proc = await make(clock=clock)
+    assert link.last_odom is None and link.body_velocity() is None
+    proc.say({"odom": {"vx": 0.3, "vy": 0.01, "wz": -0.2, "n": 2, "t": 9999.0}})
+    await settle()
+    assert link.last_odom == nav_link.OdomTwist(vx=0.3, vy=0.01, wz=-0.2, captured_at=42.0)
+    clock.t = 42.25
+    assert link.body_velocity() == nav_link.BodyVelocity(vx=0.3, vy=0.01, wz=-0.2, age_s=0.25)
+    assert link.body_velocity(now=43.0).age_s == pytest.approx(1.0)
+    await link.close()
+
+
+@pytest.mark.parametrize("bad", [
+    {"vx": "fast", "vy": 0.0, "wz": 0.0},
+    {"vx": float("nan"), "vy": 0.0, "wz": 0.0},
+    {"vx": 0.1, "wz": 0.0},
+    [0.1, 0.0, 0.0],
+])
+async def test_a_malformed_odom_line_is_skipped_and_the_last_good_one_ages(bad):
+    clock = Clock(1.0)
+    link, proc = await make(clock=clock)
+    proc.say({"odom": {"vx": 0.2, "vy": 0.0, "wz": 0.1, "n": 1, "t": 0.0}})
+    await settle()
+    clock.t = 2.0
+    proc.raw((json.dumps({"odom": bad}) + "\n").encode())
+    await settle()
+    assert link.last_odom.captured_at == 1.0
+    assert link.body_velocity().age_s == pytest.approx(1.0)
+    await link.close()

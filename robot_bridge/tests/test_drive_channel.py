@@ -636,3 +636,39 @@ async def test_a_posture_check_that_raises_stops_the_drive():
 def test_the_fall_check_is_required():
     with pytest.raises(TypeError):
         DriveChannel(FakeGrpc(), None, "grpc", lambda: "quad")
+
+
+# --- the closed-loop flag (joy_trim.py, 2026-11-11) ---------------------------
+
+
+class RecordingJoy:
+    """Records the keyword arguments each joy setpoint arrives with."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.kwargs: list = []
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    async def set_velocity(self, velocity, gait, **kwargs):
+        self.kwargs.append(kwargs)
+        return await self.inner.set_velocity(velocity, gait, **kwargs)
+
+
+async def test_the_closed_loop_flag_reaches_joy_and_only_when_asked():
+    log: list = []
+    joy = RecordingJoy(JoyDriver(FakeLink(log), FakeAdapter(log), 2.0, clock=ManualClock()))
+    channel = DriveChannel(FakeGrpc(log), joy, "joy", lambda: "quad", fallen=UPRIGHT)
+    await channel.set_velocity(FORWARD, "walk", speed_ratio=100, sdk_state="walk", closed_loop=True)
+    await channel.set_velocity(FORWARD, "walk", speed_ratio=80, sdk_state="walk")
+    assert [k.get("closed_loop") for k in joy.kwargs] == [True, None]
+
+
+async def test_grpc_never_sees_the_closed_loop_flag():
+    """gRPC has no sticks to trim: a closed-loop setpoint that lands on it (auto,
+    /joy unusable) goes through exactly as a manual one."""
+    channel, grpc, _joy, link, _clock, _kind = _channel("auto")
+    link.readers = 0
+    await channel.set_velocity(FORWARD, "walk", speed_ratio=100, sdk_state="walk", closed_loop=True)
+    assert grpc.setpoints == [(FORWARD, "walk", 100, "walk")]

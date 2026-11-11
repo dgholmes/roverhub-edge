@@ -27,6 +27,9 @@ stdin  one JSON object per line:
 stdout one JSON object per line:
          {"ready": true}
          {"cmd_vel": {"vx", "vy", "wz", "t"}}   one per /cmd_vel sample, clamped
+         {"odom": {"vx", "vy", "wz", "n", "t"}}  the robot's measured body
+                                                velocity, at ODOM_REPORT_HZ (see
+                                                THE MEASURED SPEED)
          {"pose": {"x", "y", "yaw", "cov_xy", "cov_yaw", "t"}}   per /amcl_pose,
                                                 and from TF at TF_POSE_HZ
          {"goal_state": "accepted"|"succeeded"|"aborted"|"canceled"|"rejected",
@@ -88,6 +91,20 @@ or while there is no map transform: a robot that is not localised has no map
 to draw on. The work runs on a timer in its own callback group, so it never
 waits behind -- or holds up -- /cmd_vel, and never touches the stdin thread
 a cancel arrives on.
+
+THE MEASURED SPEED (2026-11-11). The bridge trims Nav2's /joy sticks against
+the speed the robot actually walks at (joy_trim.py), so the child forwards the
+twist of /odom: odom_tf's republish of the robot's foot odometry, ~44 Hz,
+restamped on this host. Its twist is in the BODY frame (vx forward, wz the yaw
+rate), checked 2026-11-11 against the room_20261109_1810 survey bag on
+rover-jetson: over 17,194 moving samples at 0.32 m/s mean, the twist differed
+from the pose's own 0.2 s finite difference by 0.057 m/s rotated into the body
+frame and by 0.40 m/s left in the odom frame. It was chosen over the gRPC
+poll's vel_body (10 Hz, frame undocumented -- "Body linear velocity" -- and
+behind a poll that blocks 3 s on a robot that does not answer). Each line is
+the mean of the samples since the last (`n` of them), which halves the gait's
+sway in one sample for free; non-finite samples are dropped, never averaged.
+The subscription has its own callback group, so it never delays /cmd_vel.
 
 Why the scan ages. Nav2 Humble's collision monitor ignores a source that has
 timed out and carries on, so if the lidar driver or one of the robot's scans
@@ -155,6 +172,12 @@ SCAN_TOPICS = {
 # How often the ages are reported. The bridge's limit (NAV_SCAN_STALE_MS) has a
 # floor of 200 ms because of this: a gap between two reports is an age too.
 SCAN_REPORT_HZ = 5.0
+
+# The measured speed (THE MEASURED SPEED in the module doc): reported at the
+# rate the bridge's closed loop runs (joy_mapping.JOY_HZ), each report the mean
+# of the /odom twists since the last. /odom arrives at ~44 Hz, so about two.
+ODOM_TOPIC = "/odom"
+ODOM_REPORT_HZ = 22.0
 
 # action_msgs/msg/GoalStatus
 STATUS_SUCCEEDED = 4
@@ -291,6 +314,40 @@ def clamp_cmd_vel(vx: float, vy: float, wz: float, max_speed: float) -> "tuple[f
         scale = max_speed / speed
         vx, vy = vx * scale, vy * scale
     return vx, vy, wz
+
+
+class OdomAverager:
+    """The `odom` lines from /odom twists: one per 1/hz, the mean of the
+    finite samples since the last. Touched only by the /odom callback."""
+
+    def __init__(self, hz: float = ODOM_REPORT_HZ) -> None:
+        # A tenth early rather than a whole sample late: at 44 Hz in, two
+        # samples span exactly 1/22 s, and a strict wait for the full period
+        # held every other report for a third sample (~15 Hz out, not 22).
+        self._period = 0.9 / hz
+        self._last: "float | None" = None
+        self._sum = [0.0, 0.0, 0.0]
+        self._n = 0
+
+    def add(self, vx: float, vy: float, wz: float, now: float) -> "dict | None":
+        """Take one twist (body frame) at `now` (time.monotonic()); the line
+        to emit when a report is due, else None. A non-finite twist is
+        dropped: averaged in, one NaN would poison the whole report."""
+        if not all(math.isfinite(v) for v in (vx, vy, wz)):
+            return None
+        self._sum[0] += vx
+        self._sum[1] += vy
+        self._sum[2] += wz
+        self._n += 1
+        if self._last is not None and now - self._last < self._period:
+            return None
+        n = self._n
+        line = {"odom": {"vx": self._sum[0] / n, "vy": self._sum[1] / n,
+                         "wz": self._sum[2] / n, "n": n, "t": now}}
+        self._last = now
+        self._sum = [0.0, 0.0, 0.0]
+        self._n = 0
+        return line
 
 
 def yaw_to_quaternion(yaw: float) -> "tuple[float, float, float, float]":
@@ -745,7 +802,7 @@ def main() -> int:
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
-    from nav_msgs.msg import OccupancyGrid
+    from nav_msgs.msg import OccupancyGrid, Odometry
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import LaserScan
@@ -782,6 +839,23 @@ def main() -> int:
     def on_cmd_vel(msg: "Twist") -> None:
         vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
         _emit({"cmd_vel": {"vx": vx, "vy": vy, "wz": wz, "t": time.monotonic()}})
+
+    odom_average = OdomAverager()
+    odom_failed = {"said": False}
+
+    def on_odom(msg: "Odometry") -> None:
+        # Never let an exception out: like a timer's, it would end the
+        # executor's spin, and /cmd_vel with it. Said once; the bridge's loop
+        # simply reads the measurement as stale and goes open loop.
+        try:
+            tw = msg.twist.twist
+            line = odom_average.add(tw.linear.x, tw.linear.y, tw.angular.z, time.monotonic())
+            if line is not None:
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            if not odom_failed["said"]:
+                odom_failed["said"] = True
+                _emit({"error": f"odom report failed: {exc!r}"})
 
     def on_amcl_pose(msg: "PoseWithCovarianceStamped") -> None:
         p = msg.pose.pose
@@ -896,6 +970,11 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+    # Its own callback group, like the scan feed: ~44 Hz in the default group
+    # would queue /cmd_vel behind it. Sensor-data QoS (best effort) matches
+    # odom_tf's reliable writer, and a late twist is worth nothing anyway.
+    node.create_subscription(Odometry, ODOM_TOPIC, on_odom, qos_profile_sensor_data,
+                             callback_group=MutuallyExclusiveCallbackGroup())
     node.create_timer(1.0 / TF_POSE_HZ, on_tf_tick)
     # Sensor-data QoS is best effort, which matches a reliable writer and a
     # best-effort one alike; a reliable reader would silently miss the latter.

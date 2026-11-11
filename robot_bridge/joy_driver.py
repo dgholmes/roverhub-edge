@@ -29,6 +29,20 @@ SAFETY
   * /joy only walks. On the first stick from `balance_stand` the robot is
     switched to `walk` first, and a failed switch fails the drive before any
     frame is sent.
+
+CLOSED LOOP WHILE NAV2 DRIVES (2026-11-11)
+------------------------------------------
+A setpoint NavSupervisor forwards (`closed_loop=True`) gets its forward and
+turn sticks from `joy_trim.ClosedLoop`: the curve's stick plus a trim learnt
+from the robot's foot odometry, so a walk tracks the speeds Nav2 asks for the
+way a person with the remote does by watching. Manual DRIVE stays open loop,
+exactly as before -- the operator closes that loop with their eyes -- and so
+does everything under JOY_CLOSED_LOOP=off or with no measurement wired.
+
+The trim never touches a stop. STOPPED is checked before any trim is worked
+out and rests at once, exactly as open loop; every rest, stop and silence
+drops the trims; an axis asked for 0 gets stick 0. The measurement is a plain
+attribute read (NavLink.body_velocity), never an await.
 """
 from __future__ import annotations
 
@@ -48,6 +62,7 @@ from joy_mapping import (
     joy_frame,
     stick_for,
 )
+from joy_trim import ClosedLoop, fresh
 from velocity_driver import STOPPED, Velocity
 
 logger = logging.getLogger("robot_bridge.joy_driver")
@@ -64,6 +79,11 @@ WALK_SWITCH_TIMEOUT_S = 5.0
 PUBLISH_TIMEOUT_S = 2 / JOY_HZ
 REST_FRAMES = round(REST_S * JOY_HZ)
 
+# JOY_CLOSED_LOOP: "nav" trims Nav2's sticks against the measured speed (see
+# CLOSED LOOP above); "off" drives Nav2 open loop through the curves, as
+# manual DRIVE always is.
+CLOSED_LOOP_MODES = ("nav", "off")
+
 
 class JoyDriver:
     """Holds the current /joy frame for one robot and publishes it each period.
@@ -73,11 +93,25 @@ class JoyDriver:
     the latter two.
     """
 
-    def __init__(self, link, adapter, watchdog_timeout_s: float, clock: Clock = time.monotonic):
+    def __init__(
+        self, link, adapter, watchdog_timeout_s: float, clock: Clock = time.monotonic, *,
+        measured_velocity: Optional[Callable[[], object]] = None, closed_loop: str = "nav",
+    ):
+        if closed_loop not in CLOSED_LOOP_MODES:
+            raise ValueError(f"JOY_CLOSED_LOOP must be one of {CLOSED_LOOP_MODES}, got {closed_loop!r}")
         self._link = link
         self._adapter = adapter
         self.watchdog_timeout_s = watchdog_timeout_s
         self._clock = clock
+        # The robot's measured body velocity (NavLink.body_velocity: vx, wz and
+        # its age), and the trims it feeds. None when JOY_CLOSED_LOOP=off or
+        # nothing measures: closed-loop setpoints then go through the curves.
+        self._measured = measured_velocity
+        self._loop: Optional[ClosedLoop] = (
+            ClosedLoop() if closed_loop == "nav" and measured_velocity is not None else None)
+        # When the last closed-loop frame was worked out (self._clock), for the
+        # integrator's dt; None after any rest, stop or silence.
+        self._loop_at: Optional[float] = None
 
         self._frame: Optional[Frame] = None
         self._driving = False
@@ -108,7 +142,48 @@ class JoyDriver:
         )
         return axes, buttons
 
+    def _closed_loop_frame(self, velocity: Velocity) -> Frame:
+        """The frame for a setpoint Nav2 sent: forward and turn trimmed against
+        the measurement, strafe (0 under Nav2) through its curve as ever."""
+        vx, vy, vyaw = velocity
+        now = self._clock()
+        dt = 0.0 if self._loop_at is None else now - self._loop_at
+        self._loop_at = now
+        try:
+            measured = fresh(self._measured())
+        except Exception:  # a broken measurement is a missing one: open loop
+            logger.debug("measured velocity unreadable", exc_info=True)
+            measured = None
+        forward, turn = self._loop.sticks(vx, vyaw, measured, dt)
+        return joy_frame(turn, forward, stick_for(vy, STRAFE_CURVE))
+
+    def _reset_trim(self) -> None:
+        if self._loop is not None:
+            self._loop.reset()
+        self._loop_at = None
+
+    def begin_closed_loop_goal(self) -> None:
+        """A nav goal (or route leg) starts: no trim or number from the last
+        one carries over (a goal nobody ended is summed up now). NavSupervisor.arm
+        calls it."""
+        self._close_goal()
+
+    def end_closed_loop_goal(self) -> None:
+        """A nav goal ended: log how well it tracked, once, and reset. Safe to
+        call any number of times -- a goal with no closed-loop ticks logs
+        nothing. NavSupervisor's disarm and refusals call it."""
+        self._close_goal()
+
+    def _close_goal(self) -> None:
+        if self._loop is None:
+            return
+        summary = self._loop.end_goal()
+        self._loop_at = None
+        if summary is not None:
+            logger.info("joy closed loop, last nav goal: %s", summary)
+
     def _begin_rest(self) -> None:
+        self._reset_trim()
         self._epoch += 1
         self._driving = False
         self._frame = (list(REST_FRAME[0]), list(REST_FRAME[1]))
@@ -127,6 +202,7 @@ class JoyDriver:
         # Only a takeover of a held stick counts: during the rest after a
         # release the operator had already let go, so nothing was overridden.
         self._silenced_by_remote = by_remote and self._driving
+        self._reset_trim()
         self._driving = False
         self._frame = None
         self._rest_left = 0
@@ -185,11 +261,13 @@ class JoyDriver:
         *,
         speed_ratio: Optional[int] = None,
         sdk_state: Optional[str] = None,
+        closed_loop: bool = False,
     ) -> bool:
         """Set the held frame. Returns True when the frame changed.
 
         Re-sending the same velocity is the browser's keepalive: it refreshes
-        the watchdog and changes nothing else.
+        the watchdog and changes nothing else. `closed_loop` is NavSupervisor's
+        alone: the frame is trimmed against the measured speed (CLOSED LOOP).
         """
         velocity = tuple(float(component) for component in velocity)  # type: ignore[assignment]
         # stick_for maps NaN to the far end of the curve -- full reverse.
@@ -208,13 +286,20 @@ class JoyDriver:
         async with self._lock:
             self._last_refresh_at = self._clock()
 
+            # Before any trim is worked out: a stop is never delayed or
+            # weakened by the closed loop, and _begin_rest drops the trims.
             if velocity == STOPPED:
                 if not self._driving:
                     return False
                 self._begin_rest()
                 return True
 
-            frame = self._frame_for(velocity)
+            if closed_loop and self._loop is not None:
+                frame = self._closed_loop_frame(velocity)
+            else:
+                # An open-loop setpoint (manual DRIVE) carries no trim forward.
+                self._reset_trim()
+                frame = self._frame_for(velocity)
             if self._driving:
                 changed = frame != self._frame
                 self._frame = frame
@@ -253,6 +338,7 @@ class JoyDriver:
         if self._driving:
             self._begin_rest()
         else:
+            self._reset_trim()
             self._epoch += 1
 
     def stale(self) -> bool:

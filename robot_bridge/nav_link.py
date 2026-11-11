@@ -2,7 +2,7 @@
 
 The child is a ROS 2 subscriber and action client and publishes nothing the
 robot reads. This side keeps the latest of what it reports -- `last_cmd_vel`,
-`last_pose`, `last_scans`, `goal_state` -- and writes goals, cancels and initial poses to it.
+`last_pose`, `last_scans`, `last_odom`, `goal_state` -- and writes goals, cancels and initial poses to it.
 It never drives: NavSupervisor reads `last_cmd_vel` and alone decides whether
 it reaches DriveChannel.
 
@@ -36,6 +36,12 @@ waits forever: `set_initial_pose` gives up after RESULT_TIMEOUT_S and returns
 None -- the pose may well have been published, it just went unconfirmed --
 while `check_localisation` raises, because a check nobody answered is not a
 pass.
+
+The measured speed (2026-11-11, nav_relay_process.py THE MEASURED SPEED) is
+the robot's foot-odometry twist, body frame, about 22 times a second.
+`body_velocity()` hands it to JoyDriver's closed loop with its age by this
+process's clock -- the same receipt-time rule as cmd_vel, so a child that
+stops reporting makes the measurement read stale, and the loop opens.
 
 The scan feed (2026-11-11, nav_relay_process.py THE SCAN FEED) is the lidar
 in the map frame, about twice a second while the robot is placed. Each line
@@ -110,6 +116,27 @@ class CmdVel:
     vy: float
     wz: float
     captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class OdomTwist:
+    """The child's latest `odom` line: the robot's foot-odometry twist in its
+    body frame (vx forward, vy left, wz yaw rate), averaged over a report."""
+
+    vx: float
+    vy: float
+    wz: float
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class BodyVelocity:
+    """The measured body velocity and how old it is now, in seconds."""
+
+    vx: float
+    vy: float
+    wz: float
+    age_s: float
 
 
 @dataclass(frozen=True)
@@ -306,6 +333,8 @@ class NavLink:
         self._skipped_lines = 0
         self.last_cmd_vel: Optional[CmdVel] = None
         self.last_pose: Optional[PoseSample] = None
+        # None until the child's first `odom` line: no measurement, open loop.
+        self.last_odom: Optional[OdomTwist] = None
         # None until the child's first `scans` line: every scan reads unheard.
         self.last_scans: Optional[ScanReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
@@ -357,6 +386,16 @@ class NavLink:
         # A `now` from before the report must not make a scan look fresher
         # than the child said it was.
         return age + max(0.0, elapsed)
+
+    def body_velocity(self, now: Optional[float] = None) -> Optional[BodyVelocity]:
+        """The robot's measured body velocity with its age, or None if the
+        child has never reported one. No I/O: JoyDriver reads it on every
+        closed-loop frame."""
+        sample = self.last_odom
+        if sample is None:
+            return None
+        now = self._clock() if now is None else now
+        return BodyVelocity(sample.vx, sample.vy, sample.wz, age_s=now - sample.captured_at)
 
     async def start(self) -> None:
         """Spawn the child and wait for its `{"ready": true}`. Never raises:
@@ -572,6 +611,13 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_cmd_vel = CmdVel(*values, captured_at=self._clock())
+        elif "odom" in msg:
+            values = _fields(msg["odom"], ("vx", "vy", "wz"))
+            if values is None:
+                # Skipped, not cleared: the last good one ages into stale.
+                self._skip(raw)
+                return
+            self.last_odom = OdomTwist(*values, captured_at=self._clock())
         elif "pose" in msg:
             values = _fields(msg["pose"], ("x", "y", "yaw", "cov_xy", "cov_yaw"))
             if values is None:

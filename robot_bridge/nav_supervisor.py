@@ -33,7 +33,14 @@ stops, or forwards the latest sample.
     keeps walking on its last stick (plan Task 1), so Nav2 going quiet must
     not mean "carry on". The goal stands, and a fresh sample drives again.
   * Otherwise the sample goes out as a walk at speed_ratio=100: Nav2 commands
-    absolute m/s, and the operator's speed setting is not its to scale.
+    absolute m/s, and the operator's speed setting is not its to scale. It goes
+    out closed loop (`closed_loop=True`, 2026-11-11): JoyDriver trims the
+    sticks against the robot's measured speed (joy_trim.py), and only for the
+    setpoints this loop forwards -- manual DRIVE stays open loop. What it
+    trims against is the sample after every clamp, the speed cap below
+    included: what actually goes to the robot. Each goal starts the trim from
+    nothing (`arm()`), and its end -- disarm or refusal -- logs how well it
+    tracked, once.
 
 ARMING
 ------
@@ -187,12 +194,27 @@ class NavSupervisor:
         self._owner = owner
         self._speed_cap = speed_cap
         self.refusal = None
+        self._closed_loop_goal(begin=True)
 
     def disarm(self) -> None:
         """Stop forwarding; the next tick stops any drive in progress."""
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._closed_loop_goal(begin=False)
+
+    def _closed_loop_goal(self, begin: bool) -> None:
+        """A goal's start or end for JoyDriver's closed loop: no trim carries
+        from one goal to the next, and each end logs its tracking once. Only
+        bookkeeping -- no await, nothing the robot sees -- and it never raises:
+        arming and disarming must not fail over a log line."""
+        try:
+            if begin:
+                self._joy.begin_closed_loop_goal()
+            else:
+                self._joy.end_closed_loop_goal()
+        except Exception:
+            logger.exception("joy closed-loop bookkeeping failed")
 
     def may_drive(self, owner: Optional[str] = None) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
@@ -296,6 +318,7 @@ class NavSupervisor:
             await self._drive.set_velocity(
                 (vx, vy, wz), NAV_GAIT,
                 speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
+                closed_loop=True,
             )
         except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
             await self._refuse(f"drive_failed: {exc}")
@@ -319,6 +342,8 @@ class NavSupervisor:
         except Exception:
             logger.exception("nav drive stop failed while refusing (%s)", reason)
         finally:
+            # After the stop: bookkeeping only, and it never raises.
+            self._closed_loop_goal(begin=False)
             try:
                 await self._link.cancel_goal()
             except Exception:

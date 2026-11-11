@@ -865,3 +865,28 @@ def test_idle_ends_a_blocked_run_blocked_and_any_other_pause_powered_down(make_c
     executor = _BlockedExecutor(paused_for)
     make_idle_while_down(executor)()
     assert executor.aborts == [reason]
+
+
+# --- the /joy closed loop's measurement (joy_trim.py, 2026-11-11) ---------------
+
+
+async def test_build_drive_channel_hands_the_measured_speed_to_joy(make_config, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner(spawned))
+
+    def measured():
+        return None
+
+    drive, _link = await main.build_drive_channel(
+        make_config(drive_channel="joy"), object(), lambda: "quad", lambda: False, measured)
+    assert drive.joy._measured is measured and drive.joy._loop is not None
+
+
+async def test_closed_loop_off_or_nav_off_leaves_joy_open_loop(make_config, monkeypatch):
+    monkeypatch.setattr(main, "spawn_joy_publisher", _recording_spawner([]))
+    off, _ = await main.build_drive_channel(
+        make_config(drive_channel="joy", joy_closed_loop="off"), object(), lambda: "quad",
+        lambda: False, lambda: None)
+    no_nav, _ = await main.build_drive_channel(
+        make_config(drive_channel="joy"), object(), lambda: "quad", lambda: False)
+    assert off.joy._loop is None and no_nav.joy._loop is None

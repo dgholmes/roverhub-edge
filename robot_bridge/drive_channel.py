@@ -120,7 +120,10 @@ class DriveChannel:
         *,
         speed_ratio: Optional[int] = None,
         sdk_state: Optional[str] = None,
+        closed_loop: bool = False,
     ) -> bool:
+        """`closed_loop` (NavSupervisor's alone) asks /joy to trim the sticks
+        against the measured speed; gRPC has no sticks, and ignores it."""
         gen = self._stop_gen  # before the lock: a stop while queued counts
         async with self._lock:
             if gen != self._stop_gen:
@@ -147,8 +150,9 @@ class DriveChannel:
             # No await between the check above and the driver taking its own
             # lock, so a later stop() lands after the drive starts and stops it.
             # (A start's own walk switch is covered by JoyDriver's epoch.)
+            extra = {"closed_loop": True} if closed_loop and channel == "joy" else {}
             return await self._driver(channel).set_velocity(
-                velocity, gait, speed_ratio=speed_ratio, sdk_state=sdk_state
+                velocity, gait, speed_ratio=speed_ratio, sdk_state=sdk_state, **extra
             )
 
     async def stop(self) -> None:
