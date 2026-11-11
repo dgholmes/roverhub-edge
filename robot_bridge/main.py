@@ -12,6 +12,7 @@ from audio_clips import fetch_clip_pcm
 from bridge_state import open_bridge_state
 from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
+from cloud_loss import CloudLossPolicy
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
 from config import BridgeConfig
@@ -24,6 +25,7 @@ from idle_monitor import IdleMonitor
 from joy_driver import JoyDriver
 from joy_link import JoyLink, spawn_joy_publisher
 from low_level_reader import LowLevelReader
+from map_integrity import describe as describe_map_hash, device_map_hash
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
@@ -486,6 +488,22 @@ def build_child_supervisors(
     return supervisors
 
 
+def build_cloud_loss_policy(config: BridgeConfig, connection, safety, executor, nav, sender, adapter,
+                            drive) -> CloudLossPolicy:
+    """The cloud-loss policy over the broker link's own drop time, the
+    executor, the nav controller and the sender's one stop-everything path.
+    The handheld remote is read from the /joy driver when there is one; on
+    DRIVE_CHANNEL=grpc there is no /joy to see it on, so it never defers."""
+    joy = getattr(drive, "joy", None)
+    return CloudLossPolicy.from_config(
+        config,
+        disconnected_for=connection.disconnected_for,
+        safety=safety, executor=executor, nav=nav,
+        stop_all_motion=sender.stop_all_motion, adapter=adapter,
+        remote_active=joy.remote_active if joy is not None else (lambda: False),
+    )
+
+
 def describe_safety(safety: SafetyManager) -> str:
     """One line for systemd's STATUS and the start log."""
     latch = "E-Stop LATCHED" if safety.estop_active else "E-Stop clear"
@@ -567,6 +585,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         connect_timeout_s=config.robot_connect_timeout_s,
     )
     connection = ConnectionManager(config, mqtt_client_factory)
+    # The map files nav runs on, hashed once at start (tracker 1-5-01): sent in
+    # the registration, so the backend refuses a route planned on another
+    # version, and checked against every NAV_GOTO / RESET_POSITION / route leg.
+    map_hash = (device_map_hash(config.nav_map_id, config.nav_zones_file, config.nav_env_file)
+                if config.nav_enabled else None)
+    if map_hash is not None:
+        (logger.info if map_hash.hash else logger.warning)(describe_map_hash(map_hash))
+    connection.nav_map_hash = map_hash.hash if map_hash is not None else None
     safety = SafetyManager(config)
     # Before anything can deliver a command (tracker 2-05): the E-Stop latch
     # and the control owner the previous bridge left, and every later change
@@ -773,9 +799,28 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         listener hands it over from paho's thread): the subscription is
         already back (ConnectionManager), so send the retained registration
         and the current state again -- a broker that restarted has neither,
-        and a state change during the outage reached nobody."""
+        and a state change during the outage reached nobody. And a fresh
+        heartbeat: the connection has already replaced the retained last will
+        with the pre-outage readings (ConnectionManager._publish_online); this
+        brings them up to date now rather than at the next tick."""
         publish_registration()
         publish_state()
+        spawn_heartbeat()
+
+    heartbeat_tasks: set = set()
+
+    def spawn_heartbeat() -> None:
+        # `heartbeat` is bound below, before the connect listener that calls
+        # this is added.
+        task = asyncio.ensure_future(heartbeat.send_once())
+        heartbeat_tasks.add(task)
+
+        def done(t: asyncio.Future) -> None:
+            heartbeat_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("heartbeat after reconnect failed: %r", t.exception())
+
+        task.add_done_callback(done)
 
     # Continuous manual control: each drive goes over /joy or gRPC, per
     # DRIVE_CHANNEL (drive_channel.py). The robot type is read per drive start,
@@ -806,6 +851,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_unavailable_reason=nav_off_reason,
         nav_map_id=config.nav_map_id,
         nav_zone_gate=zone_gate,
+        nav_map_hash=map_hash,
         position_provider=position,
         nav_locate_check=config.nav_locate_check,
         nav_speed_ratio=(min(config.nav_speed_ratio, config.safety_max_speed_ratio)
@@ -910,6 +956,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Restarts a dead /joy publisher or nav relay with backoff (child_supervisor).
     child_supervisors = build_child_supervisors(config, joy_link, nav_link, drive, nav)
 
+    # Losing the cloud (tracker 2-01): past CLOUD_LOSS_GRACE_S a mission ends
+    # after its step and a nav goal stops; at CLOUD_LOSS_SAFE_STOP_S the robot
+    # lies down and control is released. CLOUD_LOSS_POLICY=off turns it off.
+    cloud_loss = build_cloud_loss_policy(config, connection, safety, executor, nav, sender, adapter, drive)
+
     # Reconnecting without a restart (tracker 2-02). The robot link: marked
     # down on a run of failed or stuck reads, brought back with a fresh client
     # and backoff (robot_link.py). The broker: paho reconnects by itself, and
@@ -954,6 +1005,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # Tops up the held gRPC sequence before it decays and publishes /joy at
             # 22 Hz; each brakes or rests if the operator's DRIVE refreshes stop.
             drive.run_watchdog(drive_stop),
+            # Watches the broker link and acts on a long outage (cloud_loss.py).
+            cloud_loss.run(drive_stop),
             CLOCK.run(config.cloud_api_url),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
             # Nav: the relay child's start (never ahead of the gather -- it can

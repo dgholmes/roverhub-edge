@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Callable, Optional, Tuple
 
+from clock import utc_now
 from config import BridgeConfig
 from shared.schemas.bridge_status import HeartbeatPayload, StateUpdate
 from shared.schemas.commands import Command
@@ -34,6 +35,30 @@ def real_mqtt_client_factory():
 
 
 ConnectListener = Callable[[], None]
+
+# The extra key that tells a heartbeat the bridge sent ("online") from the one
+# the broker sends on its behalf when the connection dies ("offline", the last
+# will). Not a HeartbeatPayload field -- adding one would be a schema bump for
+# every device -- and HeartbeatPayload ignores unknown keys, so every existing
+# reader still validates both. See ConnectionManager's LAST WILL section.
+HEARTBEAT_STATUS_KEY = "status"
+
+
+def offline_heartbeat(bridge_id: str, robot_id: str, site_id: str, armed_at: str) -> dict:
+    """The last will: a HeartbeatPayload-shaped dict that says the bridge is
+    gone. Nothing in it is a reading -- by the time the broker sends it nobody
+    knows the robot's link, battery or mission -- so every link is False, the
+    battery unknown (None, never 0), and `timestamp` is when the will was
+    armed (the last CONNACK), not when it fires: the broker publishes it with
+    no clock of ours."""
+    return {
+        "bridge_id": bridge_id, "robot_id": robot_id, "site_id": site_id,
+        "timestamp": armed_at,
+        "sdk_connected": False, "dds_connected": False, "cloud_connected": False,
+        "battery_pct": None, "mission_active": False,
+        "available_motions": [], "host_metrics": None,
+        HEARTBEAT_STATUS_KEY: "offline",
+    }
 
 
 class ConnectionManager:
@@ -65,10 +90,36 @@ class ConnectionManager:
     stops carrying anything, when a keepalive ping (MQTT_KEEPALIVE_S) goes
     unanswered -- within about twice the keepalive. `cloud_connected` is the
     honest answer in between: True only from a CONNACK to the next drop.
+
+    LAST WILL (tracker 2-01)
+    ------------------------
+    Topic: the heartbeat topic, roverhub/{site}/{robot}/heartbeat -- the
+    liveness topic docs/02-system-architecture.md already defines, which the
+    backend and the browser both subscribe to. No new topic path. The
+    registration topic was the other candidate and is the wrong one: it is the
+    robot's identity (the registry creates a record from it), and a will is
+    fixed at CONNECT, when the robot type may not even be known yet.
+
+    The will is retained, QoS 1, a HeartbeatPayload with `status: "offline"`
+    (offline_heartbeat). The broker publishes it when the connection ends
+    without a DISCONNECT: the process killed, the edge device's power or
+    network gone, a keepalive missed. Every heartbeat the bridge publishes is
+    retained too, with `status: "online"`, and one is published at once on
+    every CONNACK -- so the retained slot always holds the latest word: the
+    last heartbeat while connected, the will once the broker gave up on us.
+    Retaining every heartbeat, not only the one at connect, is what makes this
+    survive a will that lands late: after a half-open connection the broker
+    may publish the OLD connection's will when the new one takes the client
+    id over, after our "online", and the next heartbeat (heartbeat_interval_s)
+    puts it right. A clean disconnect() sends no will, so it publishes the
+    offline heartbeat itself first.
     """
 
     def __init__(self, config: BridgeConfig, mqtt_client_factory: MqttClientFactory):
         self._config = config
+        # The device's map hash (map_integrity), set by main once at start;
+        # None without nav or when the files could not be hashed.
+        self.nav_map_hash: Optional[str] = None
         self._client = mqtt_client_factory()
         # Set and cleared on paho's thread, read anywhere: a bool is enough.
         self._connected = False
@@ -78,6 +129,10 @@ class ConnectionManager:
         self._connect_listeners: list[ConnectListener] = []
         self._connects = 0
         self._dropped_at: Optional[float] = None
+        # The last heartbeat published, as a dict: what the "online" message on
+        # a reconnect repeats until the bridge's next real one. Written on the
+        # loop thread, read on paho's: one reference swap.
+        self._last_heartbeat: Optional[dict] = None
         # Installed before connect(), so the first CONNACK goes through the
         # same path as every later one.
         self._client.on_connect = self._on_connect
@@ -88,6 +143,30 @@ class ConnectionManager:
         """True between a successful CONNACK and the next drop -- never
         assumed. What the heartbeat reports as cloud_connected."""
         return self._connected
+
+    def disconnected_for(self) -> Optional[float]:
+        """Seconds since the broker connection dropped, or None while it is up.
+
+        None too before the first CONNACK: a bridge that never connected has
+        not lost anything, and connect() fails the start outright when the
+        broker refuses the TCP connection. What cloud_loss.py times its grace
+        and its safe stop from. A refused reconnect (rc != 0) leaves the drop
+        time as it was: the link is still down."""
+        with self._lock:
+            if self._connected or self._dropped_at is None:
+                return None
+            return max(0.0, time.monotonic() - self._dropped_at)
+
+    @property
+    def heartbeat_topic(self) -> str:
+        return f"roverhub/{self._config.site_id}/{self._config.robot_id}/heartbeat"
+
+    def _arm_will(self) -> None:
+        """Set the last will the NEXT CONNECT carries (paho sends what is set
+        when it dials, reconnects included)."""
+        payload = offline_heartbeat(self._config.bridge_id, self._config.robot_id,
+                                    self._config.site_id, utc_now().isoformat())
+        self._client.will_set(self.heartbeat_topic, json.dumps(payload), qos=1, retain=True)
 
     def add_connect_listener(self, listener: ConnectListener) -> None:
         """Called after every successful connect, the first included, once the
@@ -106,6 +185,9 @@ class ConnectionManager:
             min_delay=self._config.reconnect_backoff_min_s,
             max_delay=self._config.reconnect_backoff_max_s,
         )
+        # Before the first CONNECT: a will set later only reaches the broker
+        # with the connect after it.
+        self._arm_will()
         # Synchronous on purpose: a broker that refuses at startup still ends
         # the start (systemd retries it). From here on paho's own thread
         # reconnects.
@@ -113,8 +195,16 @@ class ConnectionManager:
         self._client.loop_start()
 
     def disconnect(self) -> None:
-        self._client.loop_stop()
+        """A clean DISCONNECT, which the broker answers by NOT sending the
+        will -- so the offline heartbeat goes out first, by hand. Then the
+        DISCONNECT, then the loop: paho's thread writes both packets before it
+        stops."""
+        if self._connected:
+            payload = offline_heartbeat(self._config.bridge_id, self._config.robot_id,
+                                        self._config.site_id, utc_now().isoformat())
+            self._client.publish(self.heartbeat_topic, json.dumps(payload), qos=1, retain=True)
         self._client.disconnect()
+        self._client.loop_stop()
 
     def _on_connect(self, client, userdata, flags, rc, *args) -> None:
         """paho's thread, on every CONNACK. Never raises (see
@@ -136,6 +226,11 @@ class ConnectionManager:
             for topic, qos in subscriptions:
                 client.subscribe(topic, qos=qos)
                 logger.info("subscribed to %s", topic)
+            # Overwrite the retained will (ours from the last connection, or a
+            # previous process's) at once, rather than at the next heartbeat
+            # tick; then re-arm the will so its stamp is this connection's.
+            self._publish_online()
+            self._arm_will()
             if first:
                 logger.info("MQTT connected")
             else:
@@ -199,6 +294,9 @@ class ConnectionManager:
             # The map nav is localised on (0.0.16): lets the backend refuse a
             # route on another map before START_MISSION. None without nav.
             "nav_map_id": (self._config.nav_map_id or None) if self._config.nav_enabled else None,
+            # Its content hash (0.0.20): the backend refuses a route planned on
+            # another version of the map before START_MISSION.
+            "nav_map_hash": self.nav_map_hash if self._config.nav_enabled else None,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 
@@ -219,8 +317,27 @@ class ConnectionManager:
         self._client.publish(topic, update.model_dump_json(), qos=1, retain=True)
 
     def publish_heartbeat(self, payload: HeartbeatPayload) -> None:
-        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/heartbeat"
-        self._client.publish(topic, payload.model_dump_json(), qos=0)
+        # Retained, and marked online: it replaces the last will in the
+        # retained slot (see LAST WILL in the class docstring). QoS 0 still --
+        # a lost one is replaced by the next -- and paho drops it while down.
+        data = payload.model_dump(mode="json")
+        self._last_heartbeat = data
+        self._client.publish(self.heartbeat_topic, json.dumps({**data, HEARTBEAT_STATUS_KEY: "online"}),
+                             qos=0, retain=True)
+
+    def _publish_online(self) -> None:
+        """On every CONNACK (paho's thread): the last heartbeat again, stamped
+        now and connected, so the retained will is replaced the moment the
+        link is back. Its other readings are from before the drop; main sends
+        a fresh heartbeat straight after (on_cloud_connected). Before the
+        first heartbeat there are no readings, and nothing claims any: links
+        False, battery unknown. QoS 1: this one must land."""
+        last = self._last_heartbeat
+        if last is None:
+            last = offline_heartbeat(self._config.bridge_id, self._config.robot_id, self._config.site_id, "")
+        data = {**last, "timestamp": utc_now().isoformat(), "cloud_connected": True,
+                HEARTBEAT_STATUS_KEY: "online"}
+        self._client.publish(self.heartbeat_topic, json.dumps(data), qos=1, retain=True)
 
     def publish_lower_state(self, frame: LowerStateFrame) -> None:
         # Only ever published when low_level_enabled is on (DDS wired up on

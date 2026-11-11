@@ -96,6 +96,9 @@ class _Mqtt:
     def reconnect_delay_set(self, min_delay=1, max_delay=120):
         pass
 
+    def will_set(self, topic, payload=None, qos=0, retain=False):
+        pass
+
     def loop_start(self):
         pass
 

@@ -202,6 +202,32 @@ scp build/planning/office/survey2_planning.pgm build/planning/office/survey2_pla
 the stack and the bridge. The robot enforces the zone file it was given, not
 what the console shows.
 
+**5. Check the robot runs the console's map** (schema 0.0.20, 2026-11-11;
+*written from the code, not yet run on the device*). Every floor has a content
+hash: sha256 over its localisation grid's and planning grid's pixels and
+placement and the map's zones (`shared/schemas/map_hash.py`; zone labels are
+left out). The console shows its first 12 digits on **Missions › Maps** under
+the map's name; the full value is `floors[N].content_hash` in
+`GET /maps/<map_id>`. On the Jetson:
+
+```bash
+ssh rover@10.0.12.116 'python3 ~/roverhub/roverhub-edge/scripts/map_hash.py --expect <the console hash>'
+```
+
+It reads `NAV_MAP_ID` and `NAV_ZONES_FILE` from the bridge's `.env` and the
+maps from `~/.config/roverhub/nav.env`, exactly as the bridge does, and says
+`MATCH` (exit 0) or `DIFFERENT` (exit 1). The same script with `--map-id`,
+`--map-yaml`, `--planning-yaml` and `--zones` checks the files in
+`build/planning/...` before the scp.
+
+The bridge hashes the same files at start, logs `map hash: ...`, and
+publishes it as `nav_map_hash` (`GET /robots`). A walk, a Set position or a
+route leg planned on another version is refused
+`REJECTED_NAV_MAP_HASH_MISMATCH`, and the backend refuses such a route before
+sending it. A hash missing on either side (an older console or backend, a
+map stored before 0.0.20, files the bridge could not hash) is accepted with a
+warning in the bridge's log, as before.
+
 ⚠️ **The lidar cannot see a drop** (stairs down, a ledge, a hole) or a low
 object close to the robot. In boundary mode a drop **anywhere inside the
 boundary is free** unless you draw it, and so is glass at floor level, which

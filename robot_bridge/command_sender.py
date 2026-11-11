@@ -9,6 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from clock import utc_now
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
+from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_link import NavLinkError, PlacedPose
 from nav_zones import goal_zone_rejection
@@ -217,7 +218,13 @@ class CommandSender:
         nav_zone_gate=None,
         nav_locate_check: bool = True,
         nav_speed_ratio: Optional[int] = None,
+        nav_map_hash=None,
     ):
+        # The content hash of the map files this device's nav runs on
+        # (map_integrity.DeviceMapHash, computed at start). Every NAV_GOTO,
+        # RESET_POSITION and route leg planned on another version of the map
+        # is refused; a hash missing on either side is accepted with a warning.
+        self._nav_map_hash = nav_map_hash
         # NAV_LOCATE_CHECK: before every walk, the lidar scan is matched
         # against the map where AMCL believes the robot is (_localisation_gate).
         # Off only for a site whose map cannot support it, deliberately.
@@ -937,10 +944,12 @@ class CommandSender:
         raise SdkExecutionError(
             "REJECTED_NAV_DISABLED: tap-to-walk is off on this bridge (NAV_ENABLED is not true)")
 
-    def _check_map(self, map_id: str) -> None:
+    def _check_map(self, map_id: str, map_hash: Optional[str] = None, what: str = "the point") -> None:
         """The plan's map check: a coordinate means something only in the frame
         it was picked in, and the console can hold a stale map after a
-        re-survey."""
+        re-survey. Then the version check (0.0.20): `map_hash` is the content
+        hash the console planned against, refused when this device's map files
+        hash differently (map_integrity)."""
         if self._nav_map_id is None:
             raise SdkExecutionError(
                 "REJECTED_NAV_NO_MAP: this bridge has no NAV_MAP_ID, so it cannot tell which "
@@ -949,6 +958,9 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: the point is on map {map_id!r} but this robot is "
                 f"localised on {self._nav_map_id!r} -- reload the map in the console")
+        refusal = map_hash_refusal(self._nav_map_hash, map_hash, map_id, what)
+        if refusal is not None:
+            raise SdkExecutionError(refusal)
 
     async def _nav_goto(
         self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None,
@@ -960,7 +972,8 @@ class CommandSender:
         once Nav2 accepts the goal; the walk's outcome is StateUpdate.nav_goal."""
         nav = self._require_nav()
         goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
-        self._check_map(goal.map_id)
+        # getattr: a device whose shared/ predates 0.0.20 has no such field.
+        self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal")
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)
@@ -1079,14 +1092,15 @@ class CommandSender:
         map of its own. Ownership is the gate's: an operator holding control
         may place the robot, and anyone may while nobody holds it."""
         place = _validated(ResetPositionParams, params, ("x_m", "y_m", "heading_deg"))
+        place_hash = getattr(place, "map_hash", None)  # None on shared/ before 0.0.20
         if self._nav is not None:
-            self._check_map(place.map_id)
+            self._check_map(place.map_id, place_hash, "the position")
             placed = await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
             return placement_result(place.x_m, place.y_m, place.heading_deg, placed)
         if self._nav_unavailable_reason:
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {self._nav_unavailable_reason}")
         if self._nav_map_id is not None:
-            self._check_map(place.map_id)
+            self._check_map(place.map_id, place_hash, "the position")
         placer = getattr(self._position_provider, "place", None)
         if placer is None:
             raise SdkExecutionError(

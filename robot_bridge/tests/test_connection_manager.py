@@ -18,10 +18,23 @@ class _FakeMqttClient:
         self.on_disconnect = None
         self.keepalive = None
         self.reconnect_delay = None
+        # (topic, payload, qos, retain) the next CONNECT would carry, and the
+        # one each connect() actually carried.
+        self.will = None
+        self.will_at_connect = []
+        # Every call in order, for the will-before-connect and
+        # offline-before-disconnect checks.
+        self.calls = []
 
     def connect(self, host, port, keepalive=60):
         self.connected_to = (host, port)
         self.keepalive = keepalive
+        self.calls.append("connect")
+        self.will_at_connect.append(self.will)
+
+    def will_set(self, topic, payload=None, qos=0, retain=False):
+        self.will = (topic, payload, qos, retain)
+        self.calls.append("will_set")
 
     def reconnect_delay_set(self, min_delay=1, max_delay=120):
         self.reconnect_delay = (min_delay, max_delay)
@@ -38,12 +51,15 @@ class _FakeMqttClient:
 
     def loop_stop(self):
         self.loop_started = False
+        self.calls.append("loop_stop")
 
     def disconnect(self):
         self.connected_to = None
+        self.calls.append("disconnect")
 
     def publish(self, topic, payload, qos=0, retain=False):
         self.published.append((topic, payload, qos, retain))
+        self.calls.append(("publish", topic))
 
     def subscribe(self, topic, qos=0):
         self.subscriptions.append((topic, qos))
@@ -372,6 +388,19 @@ def test_registration_carries_nav_map_id_only_while_nav_runs(make_config, config
     assert BridgeRegistration.model_validate(payload).nav_map_id == expected
 
 
+@pytest.mark.parametrize("nav_enabled, expected", [(True, "ab" * 32), (False, None)])
+def test_registration_carries_the_map_hash_main_set_only_while_nav_runs(make_config, nav_enabled, expected):
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    connection = ConnectionManager(make_config(nav_enabled=nav_enabled, nav_map_id="map-office"), lambda: fake)
+    connection.nav_map_hash = "ab" * 32
+    connection.publish_registration("quad")
+    payload = json.loads(fake.published[0][1])
+    assert payload["nav_map_hash"] == expected
+    assert BridgeRegistration.model_validate(payload).nav_map_hash == expected
+
+
 def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):
     from shared.schemas.scan import ScanFrame, SensorPose
 
@@ -385,3 +414,130 @@ def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):
     assert topic == "roverhub/site-dev/robot-dev-01/scan"
     assert qos == 0 and retain is False
     assert ScanFrame.model_validate_json(payload) == frame
+
+
+
+# --- the last will (tracker 2-01) ----------------------------------------------
+
+
+def _hb(**over):
+    return HeartbeatPayload(**{
+        "bridge_id": "bridge-x", "robot_id": "robot-x", "site_id": "site-x",
+        "timestamp": "2026-11-11T00:00:00+00:00", "sdk_connected": True, "dds_connected": True,
+        "cloud_connected": True, "battery_pct": 71.0, "mission_active": True, **over})
+
+
+def _x_manager(make_config, fake):
+    return ConnectionManager(make_config(bridge_id="bridge-x", site_id="site-x", robot_id="robot-x"),
+                             lambda: fake)
+
+
+def test_the_will_is_set_before_the_first_connect_retained_on_the_heartbeat_topic(make_config):
+    """The broker publishes it when the bridge vanishes without a DISCONNECT.
+    The heartbeat topic is the liveness topic the architecture doc already
+    defines; no new path."""
+    fake = _FakeMqttClient()
+    _x_manager(make_config, fake).connect()
+    assert fake.calls.index("will_set") < fake.calls.index("connect")
+    topic, payload, qos, retain = fake.will_at_connect[0]
+    assert topic == "roverhub/site-x/robot-x/heartbeat"
+    assert qos == 1 and retain is True
+    data = json.loads(payload)
+    assert data["status"] == "offline"
+    # Still a valid heartbeat for every reader that parses one, claiming nothing.
+    hb = HeartbeatPayload.model_validate(data)
+    assert (hb.robot_id, hb.site_id, hb.bridge_id) == ("robot-x", "site-x", "bridge-x")
+    assert hb.cloud_connected is False and hb.sdk_connected is False and hb.dds_connected is False
+    assert hb.battery_pct is None  # unknown, never a flat 0
+    assert hb.mission_active is False
+
+
+def test_every_connect_publishes_online_retained_over_the_will_and_rearms_it(make_config):
+    fake = _FakeMqttClient()
+    manager = _x_manager(make_config, fake)
+    manager.connect()
+    fake.broker_accepts()
+    online = [p for p in fake.published if p[0] == "roverhub/site-x/robot-x/heartbeat"]
+    assert len(online) == 1
+    _, payload, qos, retain = online[0]
+    assert qos == 1 and retain is True
+    data = json.loads(payload)
+    assert data["status"] == "online" and data["cloud_connected"] is True
+    HeartbeatPayload.model_validate(data)
+    # Re-armed after the CONNACK, for the next CONNECT paho dials.
+    assert fake.calls.count("will_set") == 2
+    assert json.loads(fake.will[1])["status"] == "offline"
+
+    fake.published.clear()
+    fake.broker_drops()
+    assert fake.published == []  # nothing while down: the broker sends the will
+    fake.broker_accepts()
+    again = [p for p in fake.published if p[0] == "roverhub/site-x/robot-x/heartbeat"]
+    assert len(again) == 1 and json.loads(again[0][1])["status"] == "online"
+
+
+def test_the_online_message_after_a_reconnect_repeats_the_last_heartbeat(make_config):
+    """Until main's fresh heartbeat lands, the console reads the readings it
+    last had -- stamped now and connected -- rather than a blank."""
+    fake = _FakeMqttClient()
+    manager = _x_manager(make_config, fake)
+    manager.connect()
+    fake.broker_accepts()
+    manager.publish_heartbeat(_hb(cloud_connected=False))
+    fake.broker_drops()
+    fake.published.clear()
+    fake.broker_accepts()
+    data = json.loads(fake.published[0][1])
+    assert data["battery_pct"] == 71.0 and data["mission_active"] is True and data["sdk_connected"] is True
+    assert data["cloud_connected"] is True and data["status"] == "online"
+    assert data["timestamp"] != "2026-11-11T00:00:00+00:00"
+
+
+def test_a_refused_connect_publishes_no_online(make_config):
+    fake = _FakeMqttClient()
+    _x_manager(make_config, fake).connect()
+    fake.broker_accepts(rc=5)
+    assert fake.published == []
+
+
+def test_every_heartbeat_is_retained_and_marked_online(make_config):
+    """So a will that lands late (a half-open connection taken over) is put
+    right by the next tick, and a console subscribing late reads the latest."""
+    fake = _FakeMqttClient()
+    manager = _x_manager(make_config, fake)
+    manager.publish_heartbeat(_hb())
+    topic, payload, qos, retain = fake.published[-1]
+    assert topic == "roverhub/site-x/robot-x/heartbeat"
+    assert qos == 0 and retain is True
+    data = json.loads(payload)
+    assert data["status"] == "online"
+    assert HeartbeatPayload.model_validate(data) == _hb()
+
+
+def test_a_clean_disconnect_publishes_offline_itself_first(make_config):
+    """The broker sends no will after a DISCONNECT."""
+    fake = _FakeMqttClient()
+    manager = _x_manager(make_config, fake)
+    manager.connect()
+    fake.broker_accepts()
+    fake.calls.clear()
+    manager.disconnect()
+    assert fake.calls == [("publish", "roverhub/site-x/robot-x/heartbeat"), "disconnect", "loop_stop"]
+    _, payload, qos, retain = fake.published[-1]
+    assert json.loads(payload)["status"] == "offline" and qos == 1 and retain is True
+
+
+def test_disconnected_for_is_none_while_up_and_counts_from_the_drop(make_config):
+    fake = _FakeMqttClient()
+    manager = _x_manager(make_config, fake)
+    manager.connect()
+    assert manager.disconnected_for() is None  # never connected: nothing lost
+    fake.broker_accepts()
+    assert manager.disconnected_for() is None
+    fake.broker_drops()
+    down = manager.disconnected_for()
+    assert down is not None and 0.0 <= down < 1.0
+    fake.broker_accepts(rc=5)  # a refused reconnect: still down
+    assert manager.disconnected_for() is not None
+    fake.broker_accepts()
+    assert manager.disconnected_for() is None

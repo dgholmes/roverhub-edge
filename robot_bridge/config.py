@@ -199,6 +199,14 @@ class BridgeConfig:
     # measured at (a full turn stick gave 1.16 rad/s at 80 %, the curve says
     # 1.04). Clamped to SAFETY_MAX_SPEED_RATIO in main; 0 leaves it alone.
     nav_speed_ratio: int = 80
+    # --- The map's content hash (tracker 1-5-01/1-5-09, map_integrity.py) ---
+    # The nav stack's env file (scripts/nav_service.sh's NAV_ENV_FILE), read for
+    # NAV_MAP_YAML and NAV_PLANNING_YAML so the bridge hashes exactly the maps
+    # the stack was told to load, with NAV_ZONES_FILE. Empty means the stack's
+    # own default, ~/.config/roverhub/nav.env. A file it cannot read leaves the
+    # device with no hash: walks are then not checked against the console's
+    # map version (logged at start), as before 0.0.20.
+    nav_env_file: str = ""
     # Where the bridge keeps the E-Stop latch and the control owner across a
     # restart (bridge_state.py): a small JSON file, rewritten atomically on
     # every change and read back before any command is accepted. Empty means
@@ -234,6 +242,25 @@ class BridgeConfig:
     # How long one reconnect try may take: building the client asks the robot
     # its state, which blocks with no deadline of its own.
     robot_connect_timeout_s: float = 10.0
+    # --- Losing the cloud (tracker 2-01, cloud_loss.py) ---
+    # "on" or "off". Off leaves a mission, a tap-to-walk goal and an operator's
+    # hold exactly as they were when the broker link drops (logged loudly at
+    # start); only DRIVE's own 2 s keepalive watchdog still brakes.
+    cloud_loss_policy: str = "on"
+    # Seconds the broker link may be down before the bridge acts on it: no new
+    # mission step starts (the one in flight finishes) and the run ends
+    # aborted/cloudLost; a nav goal walking stops (canceled/cloud_lost). 10 s
+    # rides out a broker restart or a Wi-Fi roam -- paho's reconnect backoff is
+    # 1, 2, 4 s ... -- and counts from when the bridge NOTICES the drop, which
+    # for a silent path is up to ~2x MQTT_KEEPALIVE_S after it happened.
+    cloud_loss_grace_s: float = 10.0
+    # Seconds after the drop at which the robot is brought to a safe stop,
+    # whatever it was doing: a mission step still running is cut, the robot
+    # lies down in its safe-stop state (`ready`; never `passive`, and a robot
+    # already down is left alone) and control is released. 30 s leaves the
+    # step in flight 20 s past the grace to finish; a LINE_WALK step's 3 m at
+    # a low speed fits.
+    cloud_loss_safe_stop_s: float = 30.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -252,6 +279,19 @@ class BridgeConfig:
                 f"with 0 < min <= max, got {low!r} / {high!r}"
             )
         self._check_reconnect_limits()
+        self._check_cloud_loss()
+
+    def _check_cloud_loss(self) -> None:
+        """Fail at startup, naming the setting, on a cloud-loss value that
+        would act on every blip (grace 0) or never stop the robot."""
+        if self.cloud_loss_policy not in ("on", "off"):
+            raise ValueError(f"CLOUD_LOSS_POLICY must be on or off, got {self.cloud_loss_policy!r}")
+        grace, stop = self.cloud_loss_grace_s, self.cloud_loss_safe_stop_s
+        if not (math.isfinite(grace) and math.isfinite(stop) and 0 < grace <= stop):
+            raise ValueError(
+                "CLOUD_LOSS_GRACE_S / CLOUD_LOSS_SAFE_STOP_S must be finite, with "
+                f"0 < grace <= safe stop, got {grace!r} / {stop!r}"
+            )
 
     def _check_reconnect_limits(self) -> None:
         """Fail at startup, naming the setting, on a reconnect value that would
@@ -382,6 +422,7 @@ class BridgeConfig:
             nav_walk_check=os.environ.get("NAV_WALK_CHECK", "true").strip().lower() != "false",
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
+            nav_env_file=os.environ.get("NAV_ENV_FILE", "").strip(),
             bridge_state_dir=os.environ.get("BRIDGE_STATE_DIR", "").strip(),
             child_restart_backoff_min_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MIN_S", "1.0")),
             child_restart_backoff_max_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MAX_S", "60.0")),
@@ -391,4 +432,9 @@ class BridgeConfig:
             robot_link_failures=int(os.environ.get("ROBOT_LINK_FAILURES", "3")),
             robot_read_stuck_s=float(os.environ.get("ROBOT_READ_STUCK_S", "6.0")),
             robot_connect_timeout_s=float(os.environ.get("ROBOT_CONNECT_TIMEOUT_S", "10.0")),
+            # A typo fails the start (_check_cloud_loss) rather than silently
+            # turning a safety rule off.
+            cloud_loss_policy=os.environ.get("CLOUD_LOSS_POLICY", "on").strip().lower(),
+            cloud_loss_grace_s=float(os.environ.get("CLOUD_LOSS_GRACE_S", "10.0")),
+            cloud_loss_safe_stop_s=float(os.environ.get("CLOUD_LOSS_SAFE_STOP_S", "30.0")),
         )

@@ -38,7 +38,7 @@ _REMOTE = "joy_unusable: remote active"
 def start_problem(
     steps: List[ProgramStep],
     nav,
-    check_map: Callable[[str], None],
+    check_map: Callable[..., None],
     zone_gate,
     require_nav: Callable[[], object],
 ) -> Optional[str]:
@@ -62,7 +62,9 @@ def start_problem(
     if unavailable is not None:
         return f"REJECTED_NAV_UNAVAILABLE: {unavailable}"
     for leg in legs:
-        check_map(leg.goal.map_id)
+        # The map, then its version (0.0.20; getattr for a shared/ before it):
+        # a leg planned on other map files is refused before anything moves.
+        check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}")
         rejection = goal_zone_rejection(zone_gate, leg.goal.x_m, leg.goal.y_m)
         if rejection is not None:
             return f"{rejection} (waypoint {leg.waypointId})"

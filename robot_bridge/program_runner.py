@@ -221,6 +221,7 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     "REJECTED_NAV_DISABLED": ("abort", "navUnavailable"),
     "REJECTED_NAV_NO_MAP": ("abort", "navUnavailable"),
     "REJECTED_NAV_MAP_MISMATCH": ("abort", "navUnavailable"),
+    "REJECTED_NAV_MAP_HASH_MISMATCH": ("abort", "navUnavailable"),
     "REJECTED_NAV_ZONES_NOT_LOADED": ("abort", "navUnavailable"),
     "REJECTED_NAV_GOAL_IN_NO_GO_ZONE": ("abort", "navGoalForbidden"),
     "REJECTED_NAV_GOAL_OUTSIDE_GEOFENCE": ("abort", "navGoalForbidden"),
