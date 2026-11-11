@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from clock import utc_now
+
 logger = logging.getLogger("robot_bridge.host_info")
 
 # The roverhub-edge checkout this module runs from: the repo `git describe`
@@ -96,7 +98,7 @@ class HostInfoCollector:
         etc_root: str = "/etc",
         repo_dir: str = _REPO_DIR,
         git_runner: GitRunner = _git_describe,
-        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        clock: Callable[[], datetime] = lambda: utc_now(),
         bridge_version_override: Optional[str] = None,
     ):
         self._proc = proc_root

@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
+from clock import utc_now
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.bridge_status import HeartbeatPayload
@@ -106,7 +106,7 @@ class HeartbeatSender:
             bridge_id=self._config.bridge_id,
             robot_id=self._config.robot_id,
             site_id=self._config.site_id,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=utc_now().isoformat(),
             sdk_connected=sdk_connected,
             dds_connected=self._adapter.dds_connected,
             cloud_connected=True,

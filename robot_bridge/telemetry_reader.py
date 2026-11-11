@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Awaitable, Callable, Optional
 
+from clock import utc_now
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
@@ -22,7 +23,7 @@ Clock = Callable[[], datetime]
 
 
 def _default_clock() -> datetime:
-    return datetime.now(timezone.utc)
+    return utc_now()
 
 
 class TelemetryReader:

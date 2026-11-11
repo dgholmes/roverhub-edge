@@ -550,8 +550,8 @@ def test_importing_the_module_does_not_import_ros_or_the_sdk():
     # A fresh interpreter: other tests in the suite install fake SDK modules.
     code = (
         "import sys, nav_relay_process; "
-        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'sensor_msgs', 'tf2_ros', 'dobot_quad', "
-        "'dds_middleware_python') if m in sys.modules]; "
+        "bad = [m for m in ('rclpy', 'geometry_msgs', 'nav2_msgs', 'nav_msgs', 'sensor_msgs', 'tf2_ros', "
+        "'dobot_quad', 'dds_middleware_python', 'numpy', 'scan_locate') if m in sys.modules]; "
         "sys.exit(1 if bad else 0)"
     )
     here = pathlib.Path(nav_relay_process.__file__).parent

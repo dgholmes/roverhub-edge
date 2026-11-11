@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from clock import utc_now
 from config import BridgeConfig
 from shared.schemas.low_level_telemetry import ImuState, MotorState
 from shared.schemas.telemetry import TelemetrySnapshot
@@ -1308,7 +1309,7 @@ class DobotAdapter:
             # gone silent reverts to unknown rather than serving its last
             # reading forever.
             battery_percent=self._battery_percent(),
-            captured_at=datetime.now(timezone.utc).isoformat(),
+            captured_at=utc_now().isoformat(),
         )
 
     def battery_percent(self) -> Optional[float]:

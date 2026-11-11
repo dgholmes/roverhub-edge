@@ -48,6 +48,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from clock import utc_now
 from cloud_auth import auth_headers, describe_refusal
 
 logger = logging.getLogger("robot_bridge.snapshots")
@@ -97,7 +98,7 @@ def capture_snapshot(
     upload: Callable[[bytes, dict], str],
     camera: str,
     position_source: Optional[Callable[[], object]] = None,
-    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    clock: Callable[[], datetime] = lambda: utc_now(),
 ) -> dict:
     """Reads the newest frame for `camera` and uploads it with its metadata.
 

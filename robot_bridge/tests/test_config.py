@@ -114,7 +114,8 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     import sys
 
     for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID",
-                "NAV_SILENT_GOAL_S", "NAV_SCAN_STALE_MS", "NAV_ZONES_FILE", "NAV_ZONE_MARGIN_M"):
+                "NAV_SILENT_GOAL_S", "NAV_SCAN_STALE_MS", "NAV_ZONES_FILE", "NAV_ZONE_MARGIN_M",
+                "NAV_LOCATE_CHECK"):
         monkeypatch.delenv(key, raising=False)
     config = BridgeConfig.from_env()
     assert config.nav_enabled is False
@@ -132,6 +133,17 @@ def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
     assert config.nav_zones_file == ""
     # The body reaches 0.37 m from its centre.
     assert config.nav_zone_margin_m == 0.4
+    # The pre-walk scan check is a safety gate: on unless turned off.
+    assert config.nav_locate_check is True
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("false", False), (" FALSE ", False), ("true", True), ("", True), ("no", True), ("0", True),
+])
+def test_nav_locate_check_is_off_only_when_explicitly_false(monkeypatch, value, expected):
+    """A typo must not turn a safety gate off: only "false" does."""
+    monkeypatch.setenv("NAV_LOCATE_CHECK", value)
+    assert BridgeConfig.from_env().nav_locate_check is expected
 
 
 def test_nav_zone_settings_from_env(monkeypatch):

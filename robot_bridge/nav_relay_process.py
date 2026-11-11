@@ -13,7 +13,9 @@ parent's job; a velocity publisher here would be a second control path.
 stdin  one JSON object per line:
          {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
-         {"initial_pose": {"x": f, "y": f, "yaw": f}}  publish /initialpose
+         {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n}}
+                                                place the robot (see LOCALISING)
+         {"locate_check": {"id": n}}            check AMCL's pose against the scan
        Goals and poses are in the `map` frame. A null goal yaw means "face the
        direction of travel": the yaw of the vector from the latest /amcl_pose
        to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
@@ -31,18 +33,50 @@ stdout one JSON object per line:
           "goal": n}                             `goal` echoes the goal's id
          {"scans": {"lidar": age | null, "front": age | null,
                     "back": age | null, "t"}}    at SCAN_REPORT_HZ
+         {"initial_pose_result": {"id": n | null, "matched": bool,
+                                  "reason": null | "no_scan" | "no_map"
+                                            | "poor_fit" | "ambiguous",
+                                  "x", "y", "yaw", "fit": f | null}}
+                                                 one per initial_pose; x/y/yaw
+                                                 is the pose published
+         {"locate_result": {"id": n, "outcome": "ok" | "reseeded" | "lost"
+                                                | "unavailable",
+                            "reason": str | null, "x", "y", "yaw" (all null
+                            without a pose), "from": {"x","y","yaw"} | null,
+                            "fit": f | null, "settled": bool}}
+                                                 one per locate_check
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
        since that source's last message arrived here, null if none ever has;
        the sources are SCAN_TOPICS.
 
+LOCALISING (2026-11-11). "Set position" is dragged by eye, and one drag left
+AMCL 1.8 m and 75 deg from the truth while it went on reporting itself
+localised. So an initial_pose is now a hint: the newest /scan (no older than
+SCAN_MAX_AGE_S) is matched against the localisation map (/map, map_server's,
+never /planning_map) within 3 m of it at every heading (scan_locate.py). A
+clear match is published instead, with a tight covariance; anything else
+publishes the operator's pose exactly as before. A locate_check takes AMCL's
+current pose from TF and asks the same question before a walk: "ok" leaves it,
+"reseeded" publishes the clear match and waits up to RESEED_SETTLE_S for TF to
+show it, "lost" publishes nothing. A check that would reseed while this child
+holds a goal publishes nothing and reports "unavailable" ("goal_active"):
+moving AMCL's pose under a walk would redirect it silently. The bridge never
+sends one then; this is the backstop at the one place that can publish.
+
+The matching is numpy work of up to a few seconds on the Jetson, so it runs on
+its own worker thread, one request at a time: never on the stdin thread, where
+it would hold up a cancel, nor on the executor's, where it would hold up
+/cmd_vel. The map's distance field is built there too, once per /map.
+
 Why the scan ages. Nav2 Humble's collision monitor ignores a source that has
 timed out and carries on, so if the lidar driver or one of the robot's scans
 dies mid-walk, Nav2 keeps steering blind. The bridge's gate (nav_supervisor)
 refuses instead, and it can only do that if it hears how old each scan is.
 Arrival is all that matters, so the messages are taken raw and never
-deserialised: this box is CPU-tight.
+deserialised: this box is CPU-tight. The newest /scan's bytes are kept, and
+deserialised only when a placement or a check needs the points.
 
 Two sources of `pose` (final review C1). AMCL publishes /amcl_pose only after
 odometry has moved update_min_d / update_min_a, so a robot standing still hears
@@ -110,6 +144,24 @@ STATUS_ABORTED = 6
 # PoseWithCovariance.covariance is a row-major 6x6 over (x, y, z, roll, pitch, yaw).
 COV_X, COV_Y, COV_YAW = 0, 7, 35
 
+# /initialpose variances. The operator's pose, unmatched, gets modest
+# confidence: AMCL spreads its particles around the seed and finds its own way.
+OPERATOR_COV = (0.25, 0.25, 0.0685)
+# A pose the scan matched is good to a few centimetres and half a degree (the
+# recorded office scans refined to within 0.02 m / 0.5 deg of the truth), so
+# AMCL is told to start there, not to search around it.
+MATCHED_COV = (0.02, 0.02, 0.01)
+
+# A scan older than this is not evidence of where the robot stands now. /scan
+# runs at ~5.7 Hz loaded, so 1 s is several missed scans.
+SCAN_MAX_AGE_S = 1.0
+# After a reseed, how long the check waits for map -> base_link to show the
+# new pose before answering. AMCL applies /initialpose on its next scan.
+RESEED_SETTLE_S = 1.0
+RESEED_POLL_S = 0.05
+
+LOCATE_OUTCOMES = ("ok", "reseeded", "lost", "unavailable")
+
 
 def _finite(value) -> bool:
     # bool is an int subclass; a true/false where a number belongs is a bug.
@@ -137,8 +189,8 @@ def _pose_fields(obj, need_yaw: bool) -> "dict | str":
 
 
 def _goal_id(obj: dict) -> "int | None | str":
-    """The goal's optional `id`: a natural number, or None when absent; a
-    string is the reason it is refused."""
+    """The goal's (or request's) optional `id`: a natural number, or None when
+    absent; a string is the reason it is refused."""
     if "id" not in obj:
         return None
     gid = obj["id"]
@@ -147,11 +199,22 @@ def _goal_id(obj: dict) -> "int | None | str":
     return gid
 
 
+def _with_id(value, pose: "dict | str") -> "dict | str":
+    if isinstance(pose, str):
+        return pose
+    gid = _goal_id(value)
+    if isinstance(gid, str):
+        return gid
+    if gid is not None:
+        pose["id"] = gid
+    return pose
+
+
 def parse_command_line(line: str) -> "dict | str":
     """The command on this line, or the reason it is refused. Never raises.
 
     A malformed line from the parent must not kill the child in the middle of a
-    goal. Exactly one of goal / cancel / initial_pose per line.
+    goal. Exactly one of goal / cancel / initial_pose / locate_check per line.
     """
     try:
         obj = json.loads(line)
@@ -160,23 +223,23 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return "exactly one of goal, cancel, initial_pose per line"
+        return "exactly one of goal, cancel, initial_pose, locate_check per line"
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
     if key == "goal":
-        pose = _pose_fields(value, need_yaw=False)
-        if isinstance(pose, str):
-            return pose
-        gid = _goal_id(value)
-        if isinstance(gid, str):
-            return gid
-        if gid is not None:
-            pose["id"] = gid
-        return {"goal": pose}
+        pose = _with_id(value, _pose_fields(value, need_yaw=False))
+        return pose if isinstance(pose, str) else {"goal": pose}
     if key == "initial_pose":
-        pose = _pose_fields(value, need_yaw=True)
+        pose = _with_id(value, _pose_fields(value, need_yaw=True))
         return pose if isinstance(pose, str) else {"initial_pose": pose}
+    if key == "locate_check":
+        if not isinstance(value, dict):
+            return "locate_check must be an object"
+        rid = _goal_id(value)
+        if rid is None:
+            return "locate_check needs an id"
+        return rid if isinstance(rid, str) else {"locate_check": {"id": rid}}
     return f"unknown command {key!r}"
 
 
@@ -411,6 +474,157 @@ def claim_accepted_goal(tracker: GoalTracker, state: dict, lock, token: int, han
     return current
 
 
+# --- localising (LOCALISING in the module doc) ----------------------------------
+
+# How close map -> base_link must come to a reseeded pose for the reseed to
+# count as applied: scan_locate's own "same pose" tolerance.
+SETTLE_DIST_M = 0.15
+SETTLE_YAW_DEG = 5.0
+
+
+def _wrap(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def poses_agree(a, b, dist_m: float = SETTLE_DIST_M, yaw_deg: float = SETTLE_YAW_DEG) -> bool:
+    """Whether two (x, y, yaw) poses are the same pose, within tolerance."""
+    return (math.hypot(a[0] - b[0], a[1] - b[1]) <= dist_m
+            and abs(_wrap(a[2] - b[2])) <= math.radians(yaw_deg))
+
+
+def _xyz(pose) -> dict:
+    return {"x": float(pose[0]), "y": float(pose[1]), "yaw": float(pose[2])}
+
+
+def _fit(fit) -> "float | None":
+    return None if fit is None else float(fit)
+
+
+def initial_pose_result_line(request_id: "int | None", matched: bool, reason: "str | None",
+                             pose, fit) -> dict:
+    """The line answering one initial_pose: the pose that was published."""
+    return {"initial_pose_result": {"id": request_id, "matched": bool(matched), "reason": reason,
+                                    **_xyz(pose), "fit": _fit(fit)}}
+
+
+def locate_result_line(request_id: int, outcome: str, reason: "str | None", pose, previous,
+                       fit, settled: bool = False) -> dict:
+    """The line answering one locate_check. `pose` is where the robot is now
+    believed to be, `previous` where AMCL had it before; either may be None
+    when there was no pose to check."""
+    body = {"id": request_id, "outcome": outcome, "reason": reason}
+    body.update(_xyz(pose) if pose is not None else {"x": None, "y": None, "yaw": None})
+    body["from"] = None if previous is None else _xyz(previous)
+    body["fit"] = _fit(fit)
+    body["settled"] = bool(settled)
+    return {"locate_result": body}
+
+
+class Localiser:
+    """Set position's match and the pre-walk check, without ROS.
+
+    Everything it touches comes in as a callable, so the tests run it over the
+    recorded office scans and fakes, and main() wires the same object to
+    rclpy. `locate` is the scan_locate module, passed in so that importing
+    this file never imports numpy (the bridge imports it for its constants).
+    Its methods run on the worker thread, one at a time.
+
+      scan_points()   -> the newest scan's points, None if none or too old
+      locate_map()    -> scan_locate.LocateMap, None before /map
+      believed()      -> AMCL's (x, y, yaw) now, from TF; None if it has none
+      publish(pose, covariance)   /initialpose
+      goal_active()   -> whether this child holds a Nav2 goal
+      settled(pose)   -> waits (bounded) for TF to show `pose`; True if it did
+      emit(line)
+    """
+
+    def __init__(self, locate, scan_points, locate_map, believed, publish, goal_active, settled, emit):
+        self._locate = locate
+        self._scan_points = scan_points
+        self._locate_map = locate_map
+        self._believed = believed
+        self._publish = publish
+        self._goal_active = goal_active
+        self._settled = settled
+        self._emit = emit
+
+    def place(self, request: dict) -> None:
+        """initial_pose: publish the scan's clear match, or the operator's pose."""
+        operator = (request["x"], request["y"], request["yaw"])
+        try:
+            placement = self._locate.decide_placement(self._locate_map(), self._scan_points(), operator)
+        except Exception as exc:  # noqa: BLE001 -- the operator's pose still goes out
+            self._emit({"error": f"scan match failed: {exc!r}"})
+            placement = None
+        if placement is not None and placement.matched:
+            pose, cov = placement.pose, MATCHED_COV
+        else:
+            pose, cov = operator, OPERATOR_COV
+        self._publish(pose, cov)
+        if placement is None:
+            line = initial_pose_result_line(request.get("id"), False, "unavailable", operator, None)
+        else:
+            line = initial_pose_result_line(request.get("id"), placement.matched, placement.reason,
+                                            pose, placement.fit)
+        self._emit(line)
+
+    def check(self, request: dict) -> None:
+        """locate_check: confirm AMCL's pose, reseed it, or say it is lost."""
+        rid = request["id"]
+        believed = self._believed()
+        if believed is None:
+            self._emit(locate_result_line(rid, "unavailable", "no_pose", None, None, None))
+            return
+        try:
+            check = self._locate.decide_check(self._locate_map(), self._scan_points(), believed)
+        except Exception as exc:  # noqa: BLE001 -- the bridge must hear an answer
+            self._emit({"error": f"scan match failed: {exc!r}"})
+            self._emit(locate_result_line(rid, "unavailable", "error", believed, believed, None))
+            return
+        if check.outcome != "reseeded":
+            self._emit(locate_result_line(rid, check.outcome, check.reason, check.pose, believed, check.fit))
+            return
+        if self._goal_active():
+            # The backstop (module doc): never move AMCL's pose under a walk.
+            self._emit(locate_result_line(rid, "unavailable", "goal_active", believed, believed, None))
+            return
+        self._publish(check.pose, MATCHED_COV)
+        settled = self._settled(check.pose)
+        self._emit(locate_result_line(rid, "reseeded", None, check.pose, believed, check.fit, settled))
+
+
+class JobQueue:
+    """One worker thread running jobs in the order they were submitted. A job
+    that raises is reported on stdout and the worker carries on."""
+
+    def __init__(self, emit) -> None:
+        import queue
+
+        self._jobs = queue.Queue()
+        self._emit = emit
+        self._thread = threading.Thread(target=self._run, name="locate-worker", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def submit(self, name: str, fn, *args) -> None:
+        self._jobs.put((name, fn, args))
+
+    def stop(self) -> None:
+        self._jobs.put(None)
+
+    def _run(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            name, fn, args = job
+            try:
+                fn(*args)
+            except Exception as exc:  # noqa: BLE001 -- one bad job must not end the worker
+                self._emit({"error": f"{name} failed: {exc!r}"})
+
+
 EMIT_LOCK = threading.Lock()
 
 
@@ -444,12 +658,17 @@ def main() -> int:
     from rclpy.action import ActionClient
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
+    from nav_msgs.msg import OccupancyGrid
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import LaserScan
 
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
     from tf2_ros import Buffer, TransformListener
+
+    # numpy, through scan_locate: like rclpy, never at module level.
+    import scan_locate
 
     # No rclpy signal handlers: they would shut the context down on SIGTERM while
     # this thread stays blocked on stdin, so a terminate()d child would linger.
@@ -460,7 +679,12 @@ def main() -> int:
     # "cov": (cov_xy, cov_yaw) of the last /amcl_pose; None until AMCL has
     # published one, and until then the TF pose says nothing.
     # "scans": source name -> time.monotonic() of its last message.
-    state = {"pose": None, "handle": None, "cov": None, "scans": {}}
+    # "lidar_raw": (bytes, time.monotonic()) of the newest /scan, deserialised
+    # only when a placement or a check needs it.
+    # "locate_map": scan_locate.LocateMap of the newest /map, built on the
+    # worker; None until then.
+    state = {"pose": None, "handle": None, "cov": None, "scans": {},
+             "lidar_raw": None, "locate_map": None}
     state_lock = threading.Lock()
     # Subscriptions only (/tf, /tf_static), spun by the executor below. Held by
     # name for the life of main(): Humble's TransformListener unregisters its
@@ -483,6 +707,25 @@ def main() -> int:
             state["cov"] = (report["cov_xy"], report["cov_yaw"])
         _emit({"pose": report})
 
+    def tf_pose() -> "dict | None":
+        """The `pose` report from map -> base_link now, or None (see
+        tf_pose_report). Thread-safe: the TF buffer has its own lock."""
+        with state_lock:
+            cov = state["cov"]
+        if cov is None:
+            return None
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+        except Exception:  # noqa: BLE001 -- no transform yet, or a broken chain: say nothing
+            return None
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        return tf_pose_report(
+            (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w),
+            Time.from_msg(tf.header.stamp).nanoseconds * 1e-9,
+            node.get_clock().now().nanoseconds * 1e-9,
+            cov, time.monotonic(),
+        )
+
     def on_tf_tick() -> None:
         # Final review C1: AMCL publishes /amcl_pose only after the robot has
         # moved update_min_d / update_min_a, so a robot standing still -- just
@@ -491,21 +734,7 @@ def main() -> int:
         # every scan whether or not the filter updated, so a fresh
         # map -> base_link is the honest "AMCL is alive" signal; it carries the
         # covariance of the last /amcl_pose.
-        with state_lock:
-            cov = state["cov"]
-        if cov is None:
-            return
-        try:
-            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
-        except Exception:  # noqa: BLE001 -- no transform yet, or a broken chain: say nothing
-            return
-        tr, rot = tf.transform.translation, tf.transform.rotation
-        report = tf_pose_report(
-            (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w),
-            Time.from_msg(tf.header.stamp).nanoseconds * 1e-9,
-            node.get_clock().now().nanoseconds * 1e-9,
-            cov, time.monotonic(),
-        )
+        report = tf_pose()
         if report is None:
             return
         with state_lock:
@@ -513,10 +742,12 @@ def main() -> int:
         _emit({"pose": report})
 
     def on_scan_from(name: str):
-        def on_scan(_raw) -> None:  # undeserialised bytes: only the arrival matters
+        def on_scan(raw) -> None:  # undeserialised bytes: only the arrival matters
             arrived = time.monotonic()
             with state_lock:
                 state["scans"][name] = arrived
+                if name == "lidar":
+                    state["lidar_raw"] = (raw, arrived)
         return on_scan
 
     def on_scan_tick() -> None:
@@ -613,21 +844,91 @@ def main() -> int:
         if handle is not None:
             handle.cancel_goal_async()
 
-    def publish_initial_pose(p: dict) -> None:
+    def publish_initial_pose(pose, covariance) -> None:
+        """/initialpose at (x, y, yaw) with variances (x, y, yaw):
+        OPERATOR_COV for a hand-placed pose, MATCHED_COV for a scan match."""
         msg = PoseWithCovarianceStamped()
         msg.header.frame_id = MAP_FRAME
         msg.header.stamp = node.get_clock().now().to_msg()
-        msg.pose.pose.position.x, msg.pose.pose.position.y = p["x"], p["y"]
-        _, _, z, w = yaw_to_quaternion(p["yaw"])
+        msg.pose.pose.position.x, msg.pose.pose.position.y = float(pose[0]), float(pose[1])
+        _, _, z, w = yaw_to_quaternion(float(pose[2]))
         msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = z, w
-        # Modest confidence: AMCL widens its particle cloud around the seed.
-        msg.pose.covariance[COV_X] = 0.25
-        msg.pose.covariance[COV_Y] = 0.25
-        msg.pose.covariance[COV_YAW] = 0.0685
+        msg.pose.covariance[COV_X] = covariance[0]
+        msg.pose.covariance[COV_Y] = covariance[1]
+        msg.pose.covariance[COV_YAW] = covariance[2]
         initial_pose_pub.publish(msg)
+
+    # --- localising: everything below runs on the worker thread -------------
+
+    def newest_scan_points():
+        with state_lock:
+            newest = state["lidar_raw"]
+        if newest is None or time.monotonic() - newest[1] > SCAN_MAX_AGE_S:
+            return None
+        scan = deserialize_message(newest[0], LaserScan)
+        return scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
+                                       scan.range_min, scan.range_max)
+
+    def current_locate_map():
+        with state_lock:
+            return state["locate_map"]
+
+    def believed_pose():
+        report = tf_pose()
+        return None if report is None else (report["x"], report["y"], report["yaw"])
+
+    def goal_active() -> bool:
+        return tracker.active() is not None
+
+    def wait_settled(pose) -> bool:
+        deadline = time.monotonic() + RESEED_SETTLE_S
+        while True:
+            now = believed_pose()
+            if now is not None and poses_agree(now, pose):
+                # Report it at once rather than on the next tick, so the
+                # bridge holds the corrected pose before it reads the result.
+                on_tf_tick()
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(RESEED_POLL_S)
+
+    def build_locate_map(msg: "OccupancyGrid") -> None:
+        info = msg.info
+        o = info.origin.orientation
+        if abs(quaternion_to_yaw(o.x, o.y, o.z, o.w)) > 1e-6:
+            # map_server writes the yaml's origin yaw here; ours are always 0.
+            # A rotated grid would need rotating every point, and nothing makes one.
+            with state_lock:
+                state["locate_map"] = None
+            _emit({"error": "/map has a rotated origin; scan matching is off"})
+            return
+        occupied = scan_locate.occupied_from_grid(msg.data, info.width, info.height)
+        built = scan_locate.build_locate_map(
+            occupied, info.resolution, (info.origin.position.x, info.origin.position.y))
+        with state_lock:
+            state["locate_map"] = built
+
+    worker = JobQueue(_emit)
+    localiser = Localiser(scan_locate, newest_scan_points, current_locate_map, believed_pose,
+                          publish_initial_pose, goal_active, wait_settled, _emit)
+
+    def on_map(msg: "OccupancyGrid") -> None:
+        # The distance field takes a moment: built on the worker, not here.
+        worker.submit("map", build_locate_map, msg)
+
+    # map_server's /map is RELIABLE + TRANSIENT_LOCAL, published once: a
+    # Volatile reader started after it would never see it. This is the
+    # localisation map AMCL reads -- never /planning_map, which is free only
+    # along the walked corridor and would match nothing.
+    map_qos = QoSProfile(
+        depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
+    )
+    node.create_subscription(OccupancyGrid, "/map", on_map, map_qos)
 
     executor = MultiThreadedExecutor()
     executor.add_node(node)
+    worker.start()
     threading.Thread(target=executor.spin, daemon=True).start()
 
     _emit({"ready": True})
@@ -645,8 +946,12 @@ def main() -> int:
                     send_goal(command["goal"])
                 elif "cancel" in command:
                     cancel_goal()
+                elif "initial_pose" in command:
+                    # Queued, not run here: a match can take seconds, and a
+                    # cancel behind it on this thread would wait that long.
+                    worker.submit("initial_pose", localiser.place, command["initial_pose"])
                 else:
-                    publish_initial_pose(command["initial_pose"])
+                    worker.submit("locate_check", localiser.check, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child
                 _emit({"error": f"{next(iter(command))} failed: {exc!r}"})
     finally:
@@ -659,6 +964,7 @@ def main() -> int:
             while tracker.active() is not None and time.monotonic() < deadline:
                 time.sleep(0.02)
         finally:
+            worker.stop()
             executor.shutdown()
             tf_listener.unregister()
             node.destroy_node()

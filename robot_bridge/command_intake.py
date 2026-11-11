@@ -31,6 +31,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Callable, NamedTuple, Optional
 
+from clock import utc_now
 from shared.schemas.commands import COMMAND_TTL_EXEMPT, Command, CommandStageEvent
 
 logger = logging.getLogger("robot_bridge.command_intake")
@@ -76,7 +77,10 @@ class CommandIntake:
         self,
         ttl_enforced: bool = False,
         *,
-        wall_clock: Callable[[], float] = time.time,
+        # The backend's time, as clock.py syncs it: a command's age compares
+        # the backend's stamp with this, and the device's own clock was 1.3 s
+        # off it on 2026-11-11.
+        wall_clock: Callable[[], float] = lambda: utc_now().timestamp(),
         monotonic: Callable[[], float] = time.monotonic,
         remember: int = REMEMBER_IDS,
         remember_s: float = REMEMBER_S,
@@ -128,5 +132,5 @@ def refuse(command: Command, reason: str, ack: Callable[[Command], None]) -> Non
     command.failure_reason = reason
     command.current_stage = "execution_failed"
     command.stages.append(CommandStageEvent(
-        stage="execution_failed", at=datetime.now(timezone.utc).isoformat()))
+        stage="execution_failed", at=utc_now().isoformat()))
     ack(command)

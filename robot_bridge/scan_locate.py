@@ -1,0 +1,519 @@
+"""Where the lidar says the robot is: one /scan matched against the localisation map.
+
+WHY THIS EXISTS
+---------------
+"Set position" is dragged by eye on a mostly blank floorplan. On 2026-11-11
+(rover-jetson, PICT office survey 2) one placement left AMCL 1.8 m and 75 deg
+from the truth, and AMCL went on reporting itself localised: its particles
+were all around the wrong pose, so its covariance was small and confident.
+Nothing downstream can tell. No-go zones are enforced in the map frame, so a
+walk that starts from a wrong pose walks through them.
+
+The lidar can tell. A brute-force match of one /scan against the localisation
+map found the true pose decisively in every case recorded that day: 62-89 %
+of scan points within 0.10 m of an occupied cell at the true pose, against
+13-44 % at AMCL's wrong poses, and the best pose scored 1.16-1.42x the best
+rival anywhere else. That match is what this module does, cheaply enough to
+run before every walk.
+
+WHAT IT DOES
+------------
+Pure functions over numpy, no ROS: the relay child (nav_relay_process.py)
+feeds it the newest /scan and /map and acts on the answer, and the tests feed
+it the recorded office scans (tests/fixtures/office_survey2_*).
+
+  * `build_locate_map` turns the occupied cells into a distance field, capped
+    at DIST_CAP_M, once per map.
+  * `score_pose` scores one pose: `fit` is the share of scan points within
+    FIT_TOL_M of an occupied cell, `score` the mean of exp(-d^2 / 2 sigma^2)
+    with sigma = SCORE_SIGMA_M. `fit` is the number a person can reason about
+    ("85 % of what the lidar sees is a wall on the map"); `score` is smooth,
+    so it is what the search climbs and what rivals are compared on.
+  * `locate_wide` searches +-WIDE_RADIUS_M around a hint at every heading,
+    coarse to fine. For "Set position", where the hint is a person's drag.
+  * `locate_near` searches +-NEAR_RADIUS_M and +-NEAR_YAW_DEG around AMCL's
+    own pose. The pre-walk check uses it to judge AMCL's pose, never to move
+    it: its rivals are all local, so it cannot tell a wrong pose from a right
+    one (decide_check says how that was found).
+  * `decide_placement` and `decide_check` turn those into what the relay does.
+
+The scan's points are in the lidar's level frame (livox_level), x forward,
+y left. That frame shares x, y and yaw with base_link: the odometry's step
+direction and the lidar-frame step direction agreed to 1 deg over a 4.5 m
+drive (2026-11-11). So a pose of base_link in the map is a pose of the scan,
+with no correction.
+
+Numpy only, and only what numpy 1.21 has: the relay runs on the Jetson's ROS 2
+Python (Humble, numpy 1.21), and scipy is not there. Nothing in the bridge
+process imports this module.
+"""
+import math
+from dataclasses import dataclass
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+
+Pose = Tuple[float, float, float]  # (x m, y m, yaw rad) in the map frame
+
+# --- scoring ---------------------------------------------------------------------
+
+# A scan point counts as "on the map" within this of an occupied cell. Two
+# cells of the 0.05 m map: the structure slice is drawn from a cloud with a few
+# centimetres of noise, and AMCL's own sigma_hit is 0.1 (nav2_quad.yaml).
+FIT_TOL_M = 0.10
+# The width of the smooth score. Same 0.10 m, for the same reason.
+SCORE_SIGMA_M = 0.10
+# Distances beyond this all score as misses, so the field stops here. At
+# SCORE_SIGMA_M a point 0.5 m off scores exp(-12.5), nothing.
+DIST_CAP_M = 0.5
+# An OccupancyGrid cell at or above this is occupied: map_server's
+# occupied_thresh of 0.65, which writes 100 for occupied, 0 free, -1 unknown.
+OCCUPIED_MIN = 65
+# Fewer points than this is not a scan to judge a pose by. The office scans
+# held 226-272 of 360 bins; a lidar that sees under a sixth of that is
+# blocked, starting up, or looking at open space.
+MIN_SCAN_POINTS = 60
+
+# --- accepting a match -----------------------------------------------------------
+
+# A pose is accepted only if at least half the scan lands on the map. The
+# true poses measured 0.62-0.89; AMCL's wrong ones 0.13-0.44.
+MIN_FIT = 0.50
+# ...and only if it beats every rival by this much. The true pose scored
+# 1.16-1.42x the best rival on 2026-11-11; 1.12 keeps a margin under the
+# weakest of those, and a symmetric corridor (a rival at ~1.0x) is refused.
+MIN_RIVAL_RATIO = 1.12
+# A rival is a pose this far from the best, in position or heading: anything
+# nearer is the same answer, a little off.
+RIVAL_DIST_M = 0.6
+RIVAL_YAW_DEG = 20.0
+
+# --- the searches ----------------------------------------------------------------
+
+# Set position: the drag can be metres and any angle off (1.8 m and 75 deg
+# measured), so every heading within 3 m.
+WIDE_RADIUS_M = 3.0
+WIDE_STEP_M = 0.15
+WIDE_STEP_DEG = 6.0
+# The pre-walk check's look at AMCL's own pose, for the scenes the wide search
+# cannot settle. Odometry creeps ~4 cm/min while the robot lies still, so
+# +-0.6 m covers a quarter of an hour of creep.
+NEAR_RADIUS_M = 0.6
+NEAR_YAW_DEG = 25.0
+NEAR_STEP_M = 0.05
+NEAR_STEP_DEG = 2.0
+# Where the refinement ends: a quarter cell, half a degree.
+FINE_STEP_M = 0.0125
+FINE_STEP_DEG = 0.5
+# The coarse grid scores with a wider sigma, so a true pose that falls between
+# two grid points still stands out: at the wide grid's worst case (half a
+# step, 3 deg, at 5 m range) a wall point is 0.27 m off.
+COARSE_SIGMA_M = 0.25
+# The coarse pass scores at most this many points (evenly spaced along the
+# scan); refinement scores all of them.
+COARSE_MAX_POINTS = 180
+# How many distinct coarse peaks are refined. The best of them is the answer
+# and the rest are its rivals.
+REFINE_CANDIDATES = 8
+
+# --- what the relay does with the answer -----------------------------------------
+
+# The pre-walk check leaves AMCL's pose alone when the scan's clear answer is
+# this close to it: AMCL's own estimate is as fine as this search, and
+# reseeding over a few centimetres would only shake it. The lying creep
+# (0.2 m measured) is outside it, and is corrected.
+OK_DIST_M = 0.15
+OK_YAW_DEG = 5.0
+
+
+@dataclass(frozen=True)
+class LocateMap:
+    """The localisation map, ready to score against. Built once per map."""
+
+    resolution: float
+    origin_x: float
+    origin_y: float
+    width: int   # cells, without the padding
+    height: int
+    # Padded by one cell of "miss" on every side, so an index clipped into
+    # range lands on a miss: points outside the grid count as misses.
+    # Flattened row-major, row 0 = lowest y (as nav_msgs/OccupancyGrid).
+    dist_m: np.ndarray       # float32, capped at DIST_CAP_M
+    fit_table: np.ndarray    # float32, 1.0 within FIT_TOL_M
+    score_table: np.ndarray  # float32, exp(-d^2 / 2 SCORE_SIGMA_M^2)
+    coarse_table: np.ndarray  # float32, the same at COARSE_SIGMA_M
+
+
+@dataclass(frozen=True)
+class LocateResult:
+    """One search's answer. `reason` is None when accepted, else "no_scan",
+    "no_map", "poor_fit" or "ambiguous". The pose is the best found (None
+    when no search ran), with its fit and score; `rival_score` is the best
+    score more than RIVAL_DIST_M or RIVAL_YAW_DEG away (0.0 if none)."""
+
+    accepted: bool
+    reason: Optional[str]
+    pose: Optional[Pose]
+    fit: Optional[float]
+    score: Optional[float]
+    rival_score: float = 0.0
+
+    @property
+    def rival_ratio(self) -> float:
+        if not self.score:
+            return 0.0
+        return math.inf if self.rival_score <= 0.0 else self.score / self.rival_score
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Set position's answer: the pose to publish. `matched` means the scan
+    found it; otherwise it is the operator's, and `reason` says why."""
+
+    matched: bool
+    reason: Optional[str]
+    pose: Pose
+    fit: Optional[float]  # at `pose`; None without a scan or a map
+
+
+@dataclass(frozen=True)
+class Check:
+    """The pre-walk check's answer. `outcome` is "ok" (leave the pose),
+    "reseeded" (publish `pose`), "lost" (nothing fits) or "unavailable" (no
+    map or scan to judge by; `reason` says which)."""
+
+    outcome: str
+    reason: Optional[str]
+    pose: Pose            # the pose the robot should now be believed at
+    fit: Optional[float]  # at `pose`
+
+
+# --- the map ---------------------------------------------------------------------
+
+
+def occupied_from_grid(data, width: int, height: int) -> np.ndarray:
+    """An OccupancyGrid's `data` (row-major, row 0 = lowest y) as a boolean
+    HxW array of occupied cells."""
+    cells = np.asarray(data, dtype=np.int16).reshape(height, width)
+    return cells >= OCCUPIED_MIN
+
+
+def distance_field(occupied: np.ndarray, resolution: float, cap_m: float = DIST_CAP_M) -> np.ndarray:
+    """Metres from each cell's centre to the nearest occupied cell's centre,
+    capped at `cap_m`. Exact within the cap.
+
+    Two passes, as an exact Euclidean distance transform is usually done, but
+    bounded by the cap so each is a few dozen whole-array numpy operations
+    (scipy is not on the device): first each cell's distance along its row to
+    an occupied cell, then the minimum over nearby rows of that plus the row
+    offset, squared. An 880 x 1020 map takes well under a second.
+    """
+    occ = np.asarray(occupied, dtype=bool)
+    h, w = occ.shape
+    r = int(math.ceil(cap_m / resolution))
+    far = np.float32((r + 1) ** 2 * 2)
+    # Pass 1: cells along the row to the nearest occupied cell, r+1 beyond r.
+    g = np.where(occ, 0, r + 1).astype(np.float32)
+    for dx in range(1, r + 1):
+        if dx >= w:
+            break
+        np.minimum(g[:, : w - dx], np.where(occ[:, dx:], dx, r + 1), out=g[:, : w - dx])
+        np.minimum(g[:, dx:], np.where(occ[:, : w - dx], dx, r + 1), out=g[:, dx:])
+    g2 = np.where(g > r, far, g * g).astype(np.float32)
+    # Pass 2: the nearest over rows within r.
+    d2 = g2.copy()
+    for dy in range(1, r + 1):
+        if dy >= h:
+            break
+        off = np.float32(dy * dy)
+        np.minimum(d2[: h - dy], g2[dy:] + off, out=d2[: h - dy])
+        np.minimum(d2[dy:], g2[: h - dy] + off, out=d2[dy:])
+    return np.minimum(np.sqrt(d2) * np.float32(resolution), np.float32(cap_m)).astype(np.float32)
+
+
+def build_locate_map(occupied: np.ndarray, resolution: float, origin_xy: Sequence[float]) -> LocateMap:
+    """The map, ready to score: the distance field and its lookup tables."""
+    dist = distance_field(occupied, resolution)
+    padded = np.pad(dist, 1, mode="constant", constant_values=np.float32(DIST_CAP_M))
+    cap = padded >= np.float32(DIST_CAP_M)
+    d2 = padded.astype(np.float32) ** 2
+
+    def bell(sigma: float) -> np.ndarray:
+        table = np.exp(-d2 / np.float32(2.0 * sigma * sigma)).astype(np.float32)
+        table[cap] = 0.0  # beyond the field, a miss, whatever the sigma
+        return table.ravel()
+
+    h, w = dist.shape
+    return LocateMap(
+        resolution=float(resolution),
+        origin_x=float(origin_xy[0]),
+        origin_y=float(origin_xy[1]),
+        width=w,
+        height=h,
+        dist_m=padded.ravel(),
+        fit_table=(padded <= np.float32(FIT_TOL_M)).astype(np.float32).ravel(),
+        score_table=bell(SCORE_SIGMA_M),
+        coarse_table=bell(COARSE_SIGMA_M),
+    )
+
+
+# --- the scan --------------------------------------------------------------------
+
+
+def scan_points(ranges, angle_min: float, angle_increment: float,
+                range_min: float, range_max: float) -> np.ndarray:
+    """A LaserScan's valid returns as an (N, 2) array of (x, y) in the scan
+    frame. Non-finite ranges and ones outside [range_min, range_max] are
+    dropped: cloud_to_scan writes inf for an empty bin."""
+    r = np.asarray(ranges, dtype=np.float64)
+    angles = angle_min + angle_increment * np.arange(r.size, dtype=np.float64)
+    keep = np.isfinite(r) & (r >= range_min) & (r <= range_max)
+    r, angles = r[keep], angles[keep]
+    return np.stack([r * np.cos(angles), r * np.sin(angles)], axis=1)
+
+
+def _as_points(points) -> Optional[np.ndarray]:
+    if points is None:
+        return None
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    return pts if len(pts) >= MIN_SCAN_POINTS else None
+
+
+def _subsample(points: np.ndarray, most: int) -> np.ndarray:
+    if len(points) <= most:
+        return points
+    return points[np.linspace(0, len(points) - 1, most).astype(np.int64)]
+
+
+# --- scoring poses -----------------------------------------------------------------
+
+
+def _wrap(angle: float) -> float:
+    """An angle in radians, wrapped to (-pi, pi]."""
+    wrapped = math.atan2(math.sin(angle), math.cos(angle))
+    return math.pi if wrapped == -math.pi else wrapped
+
+
+def pose_gap(a: Pose, b: Pose) -> Tuple[float, float]:
+    """(metres, |radians|) between two poses."""
+    return math.hypot(a[0] - b[0], a[1] - b[1]), abs(_wrap(a[2] - b[2]))
+
+
+def _grid_sums(lmap: LocateMap, table: np.ndarray, points: np.ndarray, yaw: float,
+               xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Sum of `table` over the scan placed at every (x, y) of the grid xs x ys,
+    heading `yaw`: an array (len(ys), len(xs)).
+
+    Rotating once per heading and splitting the cell index into a row part
+    and a column part makes the whole position grid one gather.
+    """
+    c, s = math.cos(yaw), math.sin(yaw)
+    px = points[:, 0] * c - points[:, 1] * s
+    py = points[:, 0] * s + points[:, 1] * c
+    inv = 1.0 / lmap.resolution
+    # +1: the padding. floor, not int(): -0.5 must land in the padding.
+    col = np.floor((px[:, None] + xs[None, :] - lmap.origin_x) * inv).astype(np.int64) + 1
+    row = np.floor((py[:, None] + ys[None, :] - lmap.origin_y) * inv).astype(np.int64) + 1
+    np.clip(col, 0, lmap.width + 1, out=col)
+    np.clip(row, 0, lmap.height + 1, out=row)
+    flat = row[:, :, None] * (lmap.width + 2) + col[:, None, :]  # (N, len(ys), len(xs))
+    return table.take(flat).sum(axis=0)
+
+
+def score_pose(lmap: LocateMap, points, pose: Pose) -> Tuple[float, float]:
+    """(fit, score) of one pose. Points outside the map are misses."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(pts) == 0:
+        return 0.0, 0.0
+    xs, ys = np.array([pose[0]]), np.array([pose[1]])
+    n = float(len(pts))
+    fit = float(_grid_sums(lmap, lmap.fit_table, pts, pose[2], xs, ys)[0, 0]) / n
+    score = float(_grid_sums(lmap, lmap.score_table, pts, pose[2], xs, ys)[0, 0]) / n
+    return fit, score
+
+
+def _axis(centre: float, radius: float, step: float) -> np.ndarray:
+    k = int(round(radius / step))
+    return centre + step * np.arange(-k, k + 1, dtype=np.float64)
+
+
+def _search(lmap: LocateMap, table: np.ndarray, points: np.ndarray, centre: Pose,
+            radius_m: float, step_m: float, yaws: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every pose on a grid around `centre`: (scores (yaw, y, x), xs, ys).
+    Scores are means over the points."""
+    xs = _axis(centre[0], radius_m, step_m)
+    ys = _axis(centre[1], radius_m, step_m)
+    sums = np.empty((len(yaws), len(ys), len(xs)), dtype=np.float64)
+    for i, yaw in enumerate(yaws):
+        sums[i] = _grid_sums(lmap, table, points, float(yaw), xs, ys)
+    return sums / float(len(points)), xs, ys
+
+
+def _is_rival(a: Pose, b: Pose) -> bool:
+    dist, dyaw = pose_gap(a, b)
+    return dist > RIVAL_DIST_M or dyaw > math.radians(RIVAL_YAW_DEG)
+
+
+def _peaks(scores: np.ndarray, xs: np.ndarray, ys: np.ndarray, yaws: np.ndarray, most: int) -> list:
+    """Up to `most` distinct coarse peaks, best first: each a rival of every
+    one picked before it, so the refined set holds the best answer AND the
+    answers it has to beat."""
+    flat = scores.ravel()
+    pool = min(flat.size, max(most * 60, 400))
+    top = np.argpartition(-flat, pool - 1)[:pool]
+    top = top[np.argsort(-flat[top], kind="stable")]
+    picked: list = []
+    for index in top:
+        k, j, i = np.unravel_index(index, scores.shape)
+        pose = (float(xs[i]), float(ys[j]), float(yaws[k]))
+        if all(_is_rival(pose, other) for other in picked):
+            picked.append(pose)
+            if len(picked) >= most:
+                break
+    return picked
+
+
+def _refine(lmap: LocateMap, points: np.ndarray, start: Pose, radius_m: float, radius_deg: float) -> Tuple[Pose, float]:
+    """The best pose near `start` and its score, climbing in two grids: one
+    step of the previous search at a third of it, then the last of that at
+    FINE_STEP_M / FINE_STEP_DEG."""
+    pose = start
+    best = 0.0
+    stages = (
+        (radius_m, radius_m / 3.0, radius_deg, radius_deg / 3.0),
+        (radius_m / 3.0, FINE_STEP_M, radius_deg / 3.0, FINE_STEP_DEG),
+    )
+    for r_m, s_m, r_deg, s_deg in stages:
+        k = int(round(r_deg / s_deg))
+        yaws = pose[2] + np.radians(s_deg * np.arange(-k, k + 1, dtype=np.float64))
+        scores, xs, ys = _search(lmap, lmap.score_table, points, pose, r_m, s_m, yaws)
+        k_i, j_i, i_i = np.unravel_index(int(np.argmax(scores)), scores.shape)
+        pose = (float(xs[i_i]), float(ys[j_i]), _wrap(float(yaws[k_i])))
+        best = float(scores[k_i, j_i, i_i])
+    return pose, best
+
+
+def _locate(lmap: Optional[LocateMap], points, hint: Pose, radius_m: float, step_m: float,
+            yaws: np.ndarray, step_deg: float, table_name: str) -> LocateResult:
+    if lmap is None:
+        return LocateResult(False, "no_map", None, None, None)
+    pts = _as_points(points)
+    if pts is None:
+        return LocateResult(False, "no_scan", None, None, None)
+    coarse_pts = _subsample(pts, COARSE_MAX_POINTS)
+    table = getattr(lmap, table_name)
+    scores, xs, ys = _search(lmap, table, coarse_pts, hint, radius_m, step_m, yaws)
+    refined = [_refine(lmap, pts, peak, step_m, step_deg)
+               for peak in _peaks(scores, xs, ys, yaws, REFINE_CANDIDATES)]
+    refined.sort(key=lambda pair: -pair[1])
+    best_pose, best_score = refined[0]
+    rival = max((score for pose, score in refined[1:] if _is_rival(pose, best_pose)), default=0.0)
+    fit, score = score_pose(lmap, pts, best_pose)
+    if fit < MIN_FIT:
+        return LocateResult(False, "poor_fit", best_pose, fit, score, rival)
+    if rival > 0.0 and score < MIN_RIVAL_RATIO * rival:
+        return LocateResult(False, "ambiguous", best_pose, fit, score, rival)
+    return LocateResult(True, None, best_pose, fit, score, rival)
+
+
+def locate_wide(lmap: Optional[LocateMap], points, hint: Pose) -> LocateResult:
+    """The pose the scan fits best within WIDE_RADIUS_M of `hint`, at any
+    heading. Accepted only with fit >= MIN_FIT and a score MIN_RIVAL_RATIO
+    times the best rival's.
+
+    Every heading, because a dragged arrow can be anything off (75 deg
+    measured). The coarse grid scores with COARSE_SIGMA_M so the true pose
+    still stands out between grid points; each distinct peak is then refined
+    with the real score.
+    """
+    yaws = np.radians(np.arange(0.0, 360.0, WIDE_STEP_DEG))
+    return _locate(lmap, points, hint, WIDE_RADIUS_M, WIDE_STEP_M, yaws, WIDE_STEP_DEG, "coarse_table")
+
+
+def locate_near(lmap: Optional[LocateMap], points, believed: Pose) -> LocateResult:
+    """The pose the scan fits best within NEAR_RADIUS_M and NEAR_YAW_DEG of
+    `believed`, judged as locate_wide judges. The pre-walk check: AMCL is
+    either close, or wrong in a way the wide search is for. The grid here is
+    already fine, so it scores with the real sigma throughout."""
+    k = int(round(NEAR_YAW_DEG / NEAR_STEP_DEG))
+    yaws = believed[2] + np.radians(NEAR_STEP_DEG * np.arange(-k, k + 1, dtype=np.float64))
+    return _locate(lmap, points, believed, NEAR_RADIUS_M, NEAR_STEP_M, yaws, NEAR_STEP_DEG, "score_table")
+
+
+# --- what the relay does -------------------------------------------------------------
+
+
+def _missing(lmap: Optional[LocateMap], points) -> Optional[str]:
+    if lmap is None:
+        return "no_map"
+    if _as_points(points) is None:
+        return "no_scan"
+    return None
+
+
+def decide_placement(lmap: Optional[LocateMap], points, operator: Pose) -> Placement:
+    """Set position: search from where the operator put the robot. A clear
+    match is placed instead; anything else places the operator's pose, as
+    before this module existed, with the reason."""
+    missing = _missing(lmap, points)
+    if missing is not None:
+        return Placement(False, missing, operator, None)
+    found = locate_wide(lmap, points, operator)
+    if found.accepted:
+        return Placement(True, None, found.pose, found.fit)
+    fit, _ = score_pose(lmap, _as_points(points), operator)
+    return Placement(False, found.reason, operator, fit)
+
+
+def _close(a: Optional[Pose], b: Pose) -> bool:
+    if a is None:
+        return False
+    dist, dyaw = pose_gap(a, b)
+    return dist <= OK_DIST_M and dyaw <= math.radians(OK_YAW_DEG)
+
+
+def decide_check(lmap: Optional[LocateMap], points, believed: Pose) -> Check:
+    """The pre-walk check of AMCL's pose `believed`.
+
+    The wide search runs every time, not only when nothing nearby fits. A
+    near search cannot tell a wrong pose from a right one: its rivals are all
+    within NEAR_RADIUS_M, and AMCL settles on exactly the kind of local best
+    that wins there. Measured on the recorded scans: from AMCL's pose 1.8 m
+    and 75 deg off, the near search found a pose 1.7 m from the truth with
+    fit 0.53 and accepted it against its local rivals. The wide search
+    compares against everything within WIDE_RADIUS_M at every heading.
+
+      * the wide search is clear (accepted): "ok" if its answer is within
+        OK_DIST_M / OK_YAW_DEG of `believed`, otherwise "reseeded" there --
+        the lying creep's 0.2 m included;
+      * it is not clear, but `believed` fits (fit >= MIN_FIT) and is itself
+        one of the answers it could not choose between -- its score, or the
+        best near it, within MIN_RIVAL_RATIO of the wide search's best: "ok".
+        A corridor or a symmetric room has several equally good answers and
+        the scan cannot say AMCL picked the wrong one; moving it would be a
+        guess. "Set position" reports the same scene as "ambiguous", so the
+        operator has been told;
+      * otherwise "lost": nothing fits clearly, or something fits clearly
+        better than `believed` but not clearly enough to move it there. The
+        robot must not walk.
+    """
+    missing = _missing(lmap, points)
+    if missing is not None:
+        return Check("unavailable", missing, believed, None)
+    pts = _as_points(points)
+    believed_fit, believed_score = score_pose(lmap, pts, believed)
+    wide = locate_wide(lmap, pts, believed)
+    if wide.accepted:
+        if _close(wide.pose, believed):
+            return Check("ok", None, believed, believed_fit)
+        return Check("reseeded", None, wide.pose, wide.fit)
+    # AMCL's pose is a few centimetres off its own local peak at best, so it
+    # is judged by that peak (the near search's, if it is the same answer).
+    near = locate_near(lmap, pts, believed)
+    local = believed_score
+    if near.pose is not None and not _is_rival(near.pose, believed):
+        local = max(local, near.score or 0.0)
+    if believed_fit >= MIN_FIT and local * MIN_RIVAL_RATIO >= (wide.score or 0.0):
+        return Check("ok", None, believed, believed_fit)
+    return Check("lost", wide.reason, believed, believed_fit)

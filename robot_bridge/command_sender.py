@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import math
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
 
+from clock import utc_now
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
+from nav_link import NavLinkError, PlacedPose
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
 from route_checks import start_problem
-from safety_manager import SafetyManager, mission_step_allowed
+from safety_manager import NAV_OWNER_PREFIX, SafetyManager, mission_step_allowed
 from shared.schemas.commands import (
     MISSION_OWNER_PREFIX,
     Command,
@@ -51,6 +53,58 @@ PASSIVE_NEEDS_REMOTE = (
 # measured 2026-10-28); a step it is not going to make never arrives at all
 # (see try_set_state).
 PASSIVE_WAKE_TIMEOUT_S = 10.0
+
+# Set position's match is "confirmed" when it lands this close to where the
+# operator put the robot: a drag by eye is good to a few tens of centimetres
+# and degrees, so a match inside that agrees with the operator. Further away
+# it is "corrected" -- the 2026-11-11 placement that left AMCL 1.8 m and 75 deg
+# off is the case it exists for. Either way the robot is placed at the match.
+CONFIRM_DIST_M = 0.25
+CONFIRM_YAW_DEG = 10.0
+
+
+def _wrap_deg(angle_deg: float) -> float:
+    """Degrees wrapped to (-180, 180]."""
+    wrapped = math.degrees(math.atan2(math.sin(math.radians(angle_deg)), math.cos(math.radians(angle_deg))))
+    return 180.0 if wrapped <= -180.0 else wrapped
+
+
+def placement_result(x_m: float, y_m: float, heading_deg: float, placed: Optional[PlacedPose]) -> dict:
+    """RESET_POSITION's ack `result` with nav on: where the robot was placed,
+    and whether the lidar agreed. The console reads exactly these keys.
+
+      confirmed    the scan's match is within CONFIRM_DIST_M / CONFIRM_YAW_DEG
+                   of the operator's pose; placed at the match
+      corrected    the match is further away; placed at the match
+      unconfirmed  placed where the operator said; `reason` says why
+                   ("no_scan", "no_map", "poor_fit", "ambiguous", or
+                   "unavailable" when the relay gave no answer)
+
+    Positions in cm, angles to a tenth of a degree, wrapped to (-180, 180];
+    `turned_deg` is signed (match minus operator).
+    """
+    if placed is None or not placed.matched:
+        return {"locate": {
+            "outcome": "unconfirmed",
+            "reason": "unavailable" if placed is None else placed.reason,
+            "x_m": round(x_m, 2), "y_m": round(y_m, 2),
+            "heading_deg": round(_wrap_deg(heading_deg), 1),
+            "moved_m": 0.0, "turned_deg": 0.0,
+            "fit": None if placed is None or placed.fit is None else round(placed.fit, 2),
+        }}
+    match_deg = math.degrees(placed.yaw_rad)
+    moved = math.hypot(placed.x_m - x_m, placed.y_m - y_m)
+    turned = _wrap_deg(match_deg - heading_deg)
+    close = moved <= CONFIRM_DIST_M and abs(turned) <= CONFIRM_YAW_DEG
+    return {"locate": {
+        "outcome": "confirmed" if close else "corrected",
+        "reason": None,
+        "x_m": round(placed.x_m, 2), "y_m": round(placed.y_m, 2),
+        "heading_deg": round(_wrap_deg(match_deg), 1),
+        "moved_m": round(moved, 2), "turned_deg": round(turned, 1),
+        "fit": None if placed.fit is None else round(placed.fit, 2),
+    }}
+
 
 # START_MISSION's steps arrive as JSON. Validated here, at the edge's own
 # boundary, so a malformed program fails its start with a reason instead of
@@ -161,7 +215,12 @@ class CommandSender:
         nav_map_id: Optional[str] = None,
         position_provider=None,
         nav_zone_gate=None,
+        nav_locate_check: bool = True,
     ):
+        # NAV_LOCATE_CHECK: before every walk, the lidar scan is matched
+        # against the map where AMCL believes the robot is (_localisation_gate).
+        # Off only for a site whose map cannot support it, deliberately.
+        self._nav_locate_check = nav_locate_check
         # Tap-to-walk (nav_goals.NavGoalController). None while NAV_ENABLED is
         # off -- an un-updated device -- and then NAV_GOTO / NAV_CANCEL are
         # refused with a reason; `nav_unavailable_reason` says why when nav is
@@ -622,7 +681,11 @@ class CommandSender:
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
         elif command.type == "RESET_POSITION":
-            await self._reset_position(params)
+            # With nav, what the lidar made of the placement (placement_result);
+            # without it, no result at all, as before.
+            result = await self._reset_position(params)
+            if result is not None:
+                command.result = result
         elif command.type == "SET_STATE":
             # A held drive is cut first, here and for SET_GAIT / CHANGE_MODE:
             # its channel was picked once, when it started, so a /joy stick
@@ -678,10 +741,11 @@ class CommandSender:
                 raise SdkExecutionError(
                     "DRIVE was cancelled by a stop request before it reached the robot"
                 )
-            # The ratio and state matter only on /joy (drive_channel.py): the
-            # ratio undoes the browser's pre-scaling, and the state decides
-            # whether /joy may drive at all (walk, or balance_stand switched
-            # to walk before the first stick).
+            # The ratio and state matter only on /joy (drive_channel.py). The
+            # ratio is the robot's own speed %, already set above with
+            # set_speed_ratio; /joy no longer scales by it, only refuses a bad
+            # one. The state decides whether /joy may drive at all (walk, or
+            # balance_stand switched to walk before the first stick).
             await self._velocity_driver.set_velocity(
                 velocity, resolved_gait, speed_ratio=clamped_speed_ratio, sdk_state=sdk_state,
             )
@@ -894,6 +958,13 @@ class CommandSender:
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)
+        if self._nav_locate_check:
+            # Before may_start below, never after it: the check awaits the
+            # relay child for up to seconds, and a stop (E-Stop, release, a
+            # take-over) landing meanwhile moves the motion epoch or the
+            # take-over count, which may_start then refuses on. Nothing it
+            # does between here and the hand-over can be skipped by a stop.
+            await self._localisation_gate(nav)
 
         def may_start() -> Optional[str]:
             if self._takeovers:
@@ -909,16 +980,82 @@ class CommandSender:
         await nav.start(goal_id, goal, may_start, owner=mission,
                         speed_cap=float(cap) if cap is not None else None)
 
+    async def _localisation_gate(self, nav) -> None:
+        """NAV_GOTO's pre-walk check (NAV_LOCATE_CHECK): the lidar scan must
+        match the map where AMCL believes the robot is, or the walk is refused.
+
+        A safety gate, not a nicety. No-go zones and the site boundary are
+        enforced in the map frame, against AMCL's pose; a walk that starts
+        from a wrong pose walks through them, and AMCL does not know when it
+        is wrong -- on 2026-11-11 it sat 1.8 m and 75 deg off and reported
+        itself localised. Foot odometry also creeps ~4 cm/min while the robot
+        lies still, and the tight AMCL noise in nav2_quad.yaml (alpha1-4)
+        recovers from that slowly. So the relay matches the newest scan
+        against the map: "ok" walks, "reseeded" (a clear match elsewhere,
+        already published to AMCL) walks from the corrected pose, and "lost"
+        -- or a check that could not run -- is refused.
+
+        Skipped, leaving nav.start to decide as before, when a goal is
+        already walking (a replacement goal; AMCL's pose must never be moved
+        under a walk, and that walk was checked when it started), when the
+        relay child is down (start() refuses REJECTED_NAV_UNAVAILABLE with
+        its reason), when the E-Stop is latched, or when someone other than
+        nav holds or is taking control -- the robot may be moving under them
+        (a reseed computed then would be from a scan and a pose taken at
+        different moments), and start() refuses those anyway.
+        """
+        if nav.active:
+            logger.info("localisation check skipped: a nav goal is walking, and this one replaces it")
+            return
+        owner = self._safety.control_owner
+        # A mission holding control is checked like nobody holding it: a route
+        # leg (0.0.16) is sent as a NAV_GOTO under its run's hold, between
+        # legs the robot stands at its waypoint (programs cannot drive), and an
+        # unattended leg is the walk this check matters for most.
+        if (nav.link_unavailable_reason() is not None or self._safety.estop_active or self._takeovers
+                or (owner is not None and not owner.startswith((NAV_OWNER_PREFIX, MISSION_OWNER_PREFIX)))):
+            return
+        try:
+            check = await nav.check_localisation()
+        except NavLinkError as exc:
+            raise SdkExecutionError(
+                f"REJECTED_NOT_LOCALISED: the robot's position could not be checked against "
+                f"the lidar ({exc}) -- refusing to walk from a position nobody has confirmed"
+            ) from None
+        if check.outcome == "ok":
+            return
+        if check.outcome == "reseeded":
+            moved_m = turned_deg = float("nan")
+            if check.pose is not None and check.previous is not None:
+                moved_m = math.hypot(check.pose[0] - check.previous[0], check.pose[1] - check.previous[1])
+                turned_deg = _wrap_deg(math.degrees(check.pose[2] - check.previous[2]))
+            logger.info(
+                "localisation check: the lidar placed the robot %.2f m and %.1f deg from where "
+                "AMCL had it (fit %s); walking from the corrected pose%s", moved_m, turned_deg,
+                "?" if check.fit is None else f"{check.fit:.2f}",
+                "" if check.settled else " (TF had not shown it yet when the relay answered)")
+            return
+        if check.outcome == "lost":
+            raise SdkExecutionError(
+                "REJECTED_NOT_LOCALISED: the lidar scan does not match the map where the robot "
+                "believes it is -- set its position again before walking")
+        raise SdkExecutionError(
+            f"REJECTED_NOT_LOCALISED: the robot's position could not be checked against the "
+            f"lidar ({check.reason or check.outcome}) -- refusing to walk from a position "
+            f"nobody has confirmed")
+
     async def _nav_cancel(self) -> None:
         """NAV_CANCEL: never needs ownership -- stopping is never harder than
         moving (the gate approves it unconditionally)."""
         await self._require_nav().cancel()
 
-    async def _reset_position(self, params: dict) -> None:
+    async def _reset_position(self, params: dict) -> Optional[dict]:
         """RESET_POSITION: the operator says where the robot stands on the map.
 
         With nav: AMCL is seeded (NavLink.set_initial_pose) after the map
-        check, and refused while a goal walks. Without nav: dead reckoning's
+        check, and refused while a goal walks. The relay matches the lidar
+        scan from the operator's pose and seeds the match when it is clear;
+        the returned ack result (placement_result) says which. Without nav: dead reckoning's
         map<-odom transform is set so the current odom pose reads as the given
         point (DeadReckoningPositionProvider.place) -- checked against
         NAV_MAP_ID only when one is configured, since dead reckoning has no
@@ -927,8 +1064,8 @@ class CommandSender:
         place = _validated(ResetPositionParams, params, ("x_m", "y_m", "heading_deg"))
         if self._nav is not None:
             self._check_map(place.map_id)
-            await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
-            return
+            placed = await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
+            return placement_result(place.x_m, place.y_m, place.heading_deg, placed)
         if self._nav_unavailable_reason:
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {self._nav_unavailable_reason}")
         if self._nav_map_id is not None:
@@ -994,5 +1131,5 @@ class CommandSender:
 
     def _advance(self, command: Command, stage: str, ack: AckHandler) -> None:
         command.current_stage = stage
-        command.stages.append(CommandStageEvent(stage=stage, at=datetime.now(timezone.utc).isoformat()))
+        command.stages.append(CommandStageEvent(stage=stage, at=utc_now().isoformat()))
         ack(command)
