@@ -220,22 +220,26 @@ case "$oc" in
             fi
         fi
         if [ "$NAV2" = true ]; then
-            plugins="$(ros2q 10 param get /local_costmap/local_costmap plugins | param_value)"
-            if grep -q low_obstacle_layer <<<"$plugins"; then
-                say PASS "low_obstacle_layer" "loaded: $plugins"
-            else
-                say FAIL "low_obstacle_layer" "cloud_to_scan publishes it but the local costmap has $plugins"
-            fi
-            # Matched, not just declared: a reader whose QoS does not match
-            # the best-effort publisher is the silent no-match.
-            subs="$(ros2q 10 topic info -v /obstacle_cloud | subscribed_by local_costmap)"
-            if [ "$subs" -gt 0 ]; then
-                say PASS "/obstacle_cloud reader" "local_costmap is subscribed"
-            else
-                say FAIL "/obstacle_cloud reader" "local_costmap is not subscribed"
-            fi
+            # Both costmaps read it since 2026-11-11: the local one to stop,
+            # the global one so the planner routes round what it sees.
+            for cm in local_costmap global_costmap; do
+                plugins="$(ros2q 10 param get /$cm/$cm plugins | param_value)"
+                if grep -q low_obstacle_layer <<<"$plugins"; then
+                    say PASS "$cm low_obstacle_layer" "loaded: $plugins"
+                else
+                    say FAIL "$cm low_obstacle_layer" "cloud_to_scan publishes it but $cm has $plugins"
+                fi
+                # Matched, not just declared: a reader whose QoS does not match
+                # the best-effort publisher is the silent no-match.
+                subs="$(ros2q 10 topic info -v /obstacle_cloud | subscribed_by $cm)"
+                if [ "$subs" -gt 0 ]; then
+                    say PASS "/obstacle_cloud reader" "$cm is subscribed"
+                else
+                    say FAIL "/obstacle_cloud reader" "$cm is not subscribed"
+                fi
+            done
         fi ;;
-    False) say PASS "obstacle cloud" "off (the default)" ;;
+    False) say WARN "obstacle cloud" "off (--no-obstacle-cloud): the planner will not route round anything new" ;;
     *)     say WARN "obstacle cloud" "could not read /cloud_to_scan obstacle_cloud (${oc:-no answer})" ;;
 esac
 
