@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -45,3 +47,97 @@ def test_onnx_model_runs_identity(tmp_path):
     assert m.input_name == "x"
     assert m.provider == "CPUExecutionProvider"
     np.testing.assert_array_equal(out["y"], x)
+
+
+# --- TensorRT engines are built by a one-off command, never by the service ------
+
+from runtime import engines_missing, mark_engine_ready  # noqa: E402
+
+TRT = ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+VERSIONS = {"onnxruntime": "1.20.0", "tensorrt": "10.3.0"}
+PROFILE = ("pixel_values", (1, 3, 256, 192), (2, 3, 256, 192), (4, 3, 256, 192))
+
+
+def _models(tmp_path):
+    det, pose = tmp_path / "det.onnx", tmp_path / "pose.onnx"
+    det.write_bytes(b"detector-v1")
+    pose.write_bytes(b"pose-v1")
+    return [(str(det), None), (str(pose), PROFILE)]
+
+
+def _cache(tmp_path):
+    cache = tmp_path / "trt_cache"
+    cache.mkdir(exist_ok=True)
+    (cache / "TensorrtExecutionProvider_TRTKernel_graph_main_1_0_0_sm87.engine").write_bytes(b"e")
+    return str(cache)
+
+
+def test_no_tensorrt_means_nothing_to_build(tmp_path):
+    assert engines_missing(_models(tmp_path), str(tmp_path / "c"), available=["CPUExecutionProvider"],
+                           versions=VERSIONS) == []
+
+
+def test_unbuilt_engines_are_reported_by_model(tmp_path):
+    models = _models(tmp_path)
+    missing = engines_missing(models, _cache(tmp_path), available=TRT, versions=VERSIONS)
+    assert missing == [models[0][0], models[1][0]]
+
+
+def test_marked_engines_are_ready(tmp_path):
+    models, cache = _models(tmp_path), _cache(tmp_path)
+    for path, profile in models:
+        mark_engine_ready(path, cache, profile, versions=VERSIONS)
+    assert engines_missing(models, cache, available=TRT, versions=VERSIONS) == []
+
+
+def test_a_changed_model_or_runtime_needs_a_rebuild(tmp_path):
+    models, cache = _models(tmp_path), _cache(tmp_path)
+    for path, profile in models:
+        mark_engine_ready(path, cache, profile, versions=VERSIONS)
+    (tmp_path / "det.onnx").write_bytes(b"detector-v2")
+    assert engines_missing(models, cache, available=TRT, versions=VERSIONS) == [models[0][0]]
+    newer = {**VERSIONS, "tensorrt": "10.4.0"}
+    assert len(engines_missing(models, cache, available=TRT, versions=newer)) == 2
+
+
+def test_markers_without_any_engine_file_are_not_trusted(tmp_path):
+    models, cache = _models(tmp_path), _cache(tmp_path)
+    for path, profile in models:
+        mark_engine_ready(path, cache, profile, versions=VERSIONS)
+    for f in Path(cache).glob("*.engine"):
+        f.unlink()
+    assert len(engines_missing(models, cache, available=TRT, versions=VERSIONS)) == 2
+
+
+def test_service_refuses_to_build_and_says_what_to_run(tmp_path, monkeypatch, caplog):
+    import main
+    import runtime
+
+    det, pose = tmp_path / "dfine_s.onnx", tmp_path / "vitpose_plus_s.onnx"
+    det.write_bytes(b"d")
+    pose.write_bytes(b"p")
+    built = []
+    monkeypatch.setattr(runtime, "_available_providers", lambda: TRT)
+    monkeypatch.setattr(runtime, "_versions", lambda: VERSIONS)
+    monkeypatch.setattr(runtime, "OnnxModel", lambda *a, **k: built.append(a))
+    env = {"CLOUD_MQTT_URL": "mqtt://h:1884", "SITE_ID": "s", "ROBOT_ID": "r",
+           "PERCEPTION_MODELS_DIR": str(tmp_path), "PERCEPTION_SPOOL_DIR": str(tmp_path / "spool")}
+    from config import PerceptionConfig
+    with caplog.at_level("ERROR"):
+        code = main.start(PerceptionConfig.from_env(env))
+    assert code == main.ENGINES_NOT_BUILT_EXIT == 78
+    assert built == []                         # no session was created, so nothing was built
+    text = caplog.text
+    assert "dfine_s.onnx" in text and "vitpose_plus_s.onnx" in text
+    assert "main.py --build-engines" in text
+
+
+def test_unit_does_not_restart_a_service_that_refused_to_build():
+    import configparser
+
+    import main
+
+    unit = configparser.ConfigParser(strict=False, interpolation=None)
+    unit.read(Path(__file__).resolve().parents[2] / "deploy" / "roverhub-perception.service",
+              encoding="utf-8")
+    assert str(main.ENGINES_NOT_BUILT_EXIT) in unit["Service"]["RestartPreventExitStatus"].split()

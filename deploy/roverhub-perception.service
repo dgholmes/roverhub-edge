@@ -16,9 +16,18 @@ WorkingDirectory=/home/rover/roverhub/roverhub-edge/perception
 ExecStart=/home/rover/roverhub/roverhub-edge/perception/.venv/bin/python main.py
 Restart=always
 RestartSec=5
+# 78 = TensorRT engines not built: main.py logs the one-off build command and
+# exits; restarting would only log it again every 5 s (guide 14 section 2.2).
+RestartPreventExitStatus=78
 # Perception is the lowest-priority thing on the device: it sheds frames, and
-# the kernel kills it, before the bridge or the patrol stack go short.
-MemoryMax=2.5G
+# the kernel throttles and then kills it, before the bridge or the patrol stack
+# go short. Steady use measured ~2.6 GB on rover-jetson (2026-11-10); 2.5G was
+# below it and swapped. High is the soft line (reclaim and throttle above it),
+# Max the hard one (OOM kill), leaving ~3.9 GiB of the Orin Nano's 7.4 for the
+# bridge, FAST-LIO/Nav2 (2-3 GB) and the OS. An engine build (~4 GB) is NOT
+# meant to fit: the service refuses to build, `main.py --build-engines` does it.
+MemoryHigh=3G
+MemoryMax=3.5G
 Nice=10
 # SIGTERM (the default) is right: perception owns no robot state, and its
 # handler publishes a final "perception stopped" status.

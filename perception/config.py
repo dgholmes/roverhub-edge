@@ -4,15 +4,23 @@ Required: CLOUD_MQTT_URL, SITE_ID, ROBOT_ID -- the same names robot_bridge uses,
 so a device's values can be copied across. Everything perception-specific is
 PERCEPTION_*. A missing required key or an unparseable number raises
 ValueError naming the key, so a bad unit file fails at start, loudly.
+
+Identity: PERCEPTION_DEVICE_KEY is perception's own key, signed in to the
+broker as PERCEPTION_MQTT_USERNAME (default "<robot_id>.perception") and sent
+as the Bearer token on evidence uploads. Unset, perception falls back to the
+bridge's CLOUD_API_KEY and username robot_id -- today's behaviour, which
+lets this process publish as the robot; log_identity() says so once at start.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
 
 _HERE = Path(__file__).resolve().parent
+log = logging.getLogger("perception.config")
 
 
 def _default_cloud_api_url(mqtt_url: str) -> str:
@@ -50,6 +58,12 @@ def _path(env: Mapping[str, str], key: str, default: Path) -> str:
     return str(Path(os.path.expanduser(raw)) if raw else default)
 
 
+def _state_dir(env: Mapping[str, str]) -> Path:
+    """$XDG_STATE_HOME, else ~/.local/state: survives a reboot, unlike /tmp."""
+    raw = (env.get("XDG_STATE_HOME") or "").strip()
+    return Path(raw) if raw else Path(os.path.expanduser("~")) / ".local" / "state"
+
+
 @dataclass(frozen=True)
 class PerceptionConfig:
     cloud_mqtt_url: str
@@ -74,6 +88,13 @@ class PerceptionConfig:
     # This robot's device key (the backend's DEVICE_KEYS), the same value as
     # robot_bridge's CLOUD_API_KEY. Empty = sign-in off, nothing sent.
     cloud_api_key: str = ""
+    # Perception's own key; used instead of cloud_api_key when set.
+    perception_device_key: str = ""
+    perception_mqtt_username: str = ""
+    # Incidents not yet acknowledged by the broker (spool.py).
+    spool_dir: str = ""
+    spool_max_incidents: int = 200
+    spool_max_mb: float = 100.0
     # Evidence kept on the device: incidents older than this, or beyond this
     # total size (oldest first), are deleted. 0 disables that limit.
     evidence_max_days: float = 30.0
@@ -102,4 +123,40 @@ class PerceptionConfig:
             cloud_api_key=(env.get("CLOUD_API_KEY") or "").strip(),
             evidence_max_days=_float(env, "PERCEPTION_EVIDENCE_MAX_DAYS", cls.evidence_max_days),
             evidence_max_mb=_float(env, "PERCEPTION_EVIDENCE_MAX_MB", cls.evidence_max_mb),
+            perception_device_key=(env.get("PERCEPTION_DEVICE_KEY") or "").strip(),
+            perception_mqtt_username=(env.get("PERCEPTION_MQTT_USERNAME") or "").strip(),
+            spool_dir=_path(env, "PERCEPTION_SPOOL_DIR",
+                            _state_dir(env) / "roverhub" / "perception" / "spool"),
+            spool_max_incidents=int(_float(env, "PERCEPTION_SPOOL_MAX_INCIDENTS", cls.spool_max_incidents)),
+            spool_max_mb=_float(env, "PERCEPTION_SPOOL_MAX_MB", cls.spool_max_mb),
         )
+
+    # --- identity ----------------------------------------------------------
+
+    @property
+    def uses_bridge_identity(self) -> bool:
+        return not self.perception_device_key and bool(self.cloud_api_key)
+
+    @property
+    def device_key(self) -> str:
+        """The key sent to the broker (password) and the backend (Bearer)."""
+        return self.perception_device_key or self.cloud_api_key
+
+    @property
+    def mqtt_username(self) -> str:
+        if self.perception_device_key:
+            return self.perception_mqtt_username or f"{self.robot_id}.perception"
+        return self.robot_id
+
+
+def log_identity(config: PerceptionConfig) -> None:
+    """Say once, at start-up, whose identity perception signs in with."""
+    if config.uses_bridge_identity:
+        log.warning("PERCEPTION_DEVICE_KEY is not set: perception is publishing with the bridge's "
+                    "identity (%s, CLOUD_API_KEY), so it can do anything the bridge's key can. "
+                    "Give it its own key when the backend supports one (guide 14 section 3).",
+                    config.robot_id)
+    elif config.perception_device_key:
+        log.info("signing in as %s with PERCEPTION_DEVICE_KEY", config.mqtt_username)
+    else:
+        log.info("no device key set: signing in to nothing (sign-in off)")

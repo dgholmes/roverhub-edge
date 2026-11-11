@@ -14,6 +14,14 @@ completes -- the evidence lands in the snapshot library late.
 Each incident folder holds evidence.jpg plus either `snapshot_id` (uploaded)
 or `pending` (not yet). retry_pending() re-sends the pending ones; prune()
 deletes the oldest folders beyond an age or a total size.
+
+Every upload carries its incident's id as the multipart field `incident_id`,
+so the backend can tie the image to the incident even when the incident went
+out first with `evidence_pending` (a slow or failed upload). The backend of
+2026-11-11 does not read the field yet; FastAPI ignores form fields a route
+does not declare, so sending it is harmless until it does. An incident is
+uploaded at most once: _upload() holds a lock and returns the recorded
+snapshot id when there already is one.
 """
 from __future__ import annotations
 
@@ -22,6 +30,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -33,7 +42,7 @@ from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
-from shared.schemas.detection import Detection
+from shared.schemas.detection import Detection, Incident
 
 log = logging.getLogger(__name__)
 
@@ -64,10 +73,12 @@ def _field(boundary: str, name: str, value: str) -> bytes:
 
 
 def upload_jpeg(cloud_api_url: str, robot_id: str, jpeg: bytes, camera: str, captured_at: str,
-                timeout_s: float = 5.0, api_key: str = "") -> str:
-    """Multipart POST to /robots/{robot_id}/snapshots; returns the snapshot_id."""
+                timeout_s: float = 5.0, api_key: str = "", incident_id: str = "") -> str:
+    """Multipart POST to /robots/{robot_id}/snapshots; returns the snapshot_id.
+    `incident_id`, when given, is sent as its own form field."""
     boundary = uuid.uuid4().hex
     body = (_field(boundary, "camera", camera) + _field(boundary, "captured_at", captured_at)
+            + (_field(boundary, "incident_id", incident_id) if incident_id else b"")
             + (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
                f"filename=\"evidence.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n").encode("utf-8")
             + jpeg + f"\r\n--{boundary}--\r\n".encode("utf-8"))
@@ -80,8 +91,9 @@ def upload_jpeg(cloud_api_url: str, robot_id: str, jpeg: bytes, camera: str, cap
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        hint = {401: " (set CLOUD_API_KEY to this robot's device key)",
-                403: " (CLOUD_API_KEY does not match this robot's DEVICE_KEYS entry)"}.get(exc.code, "")
+        hint = {401: " (set PERCEPTION_DEVICE_KEY, or CLOUD_API_KEY, to this robot's key)",
+                403: " (the key does not belong to this robot, or the backend does not accept it here)"
+                }.get(exc.code, "")
         raise OSError(f"snapshot upload refused: HTTP {exc.code}{hint}") from exc
     snapshot_id = payload.get("snapshot_id")
     if not snapshot_id:
@@ -100,6 +112,7 @@ class EvidenceStore:
         self.api_key = api_key
         self.upload_wait_s = upload_wait_s
         self._uploads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="evidence-upload")
+        self._upload_lock = threading.Lock()
 
     def save(self, incident_id: str, redacted: np.ndarray, camera: str,
              captured_at: str) -> Tuple[Optional[str], str]:
@@ -126,16 +139,50 @@ class EvidenceStore:
 
     def _upload(self, incident_id: str, path: Path, jpeg: bytes, camera: str,
                 captured_at: str) -> Optional[str]:
+        # One at a time, and never twice: the save() worker, retry_pending()
+        # and complete() can all reach the same incident.
+        with self._upload_lock:
+            done = self._recorded(incident_id)
+            if done:
+                return done
+            try:
+                snapshot_id = self.uploader(self.cloud_api_url, self.robot_id, jpeg, camera, captured_at,
+                                            api_key=self.api_key, incident_id=incident_id)
+            except Exception as exc:
+                log.warning("evidence upload for %s failed, kept locally at %s: %s", incident_id, path, exc)
+                return None
+            log.info("evidence for %s uploaded as %s", incident_id, snapshot_id)
+            (path.parent / "snapshot_id").write_text(snapshot_id, encoding="utf-8")
+            (path.parent / "pending").unlink(missing_ok=True)
+            return snapshot_id
+
+    def _recorded(self, incident_id: str) -> Optional[str]:
         try:
-            snapshot_id = self.uploader(self.cloud_api_url, self.robot_id, jpeg, camera, captured_at,
-                                        api_key=self.api_key)
-        except Exception as exc:
-            log.warning("evidence upload for %s failed, kept locally at %s: %s", incident_id, path, exc)
+            return (self.evidence_dir / incident_id / "snapshot_id").read_text(encoding="utf-8").strip() or None
+        except OSError:
             return None
-        log.info("evidence for %s uploaded as %s", incident_id, snapshot_id)
-        (path.parent / "snapshot_id").write_text(snapshot_id, encoding="utf-8")
-        (path.parent / "pending").unlink(missing_ok=True)
-        return snapshot_id
+
+    def complete(self, incident: Incident, spooled_jpeg: Optional[bytes] = None) -> Incident:
+        """The incident with its evidence attached, for re-sending a spooled
+        one (publisher.drain): if its evidence was still pending, use the
+        snapshot id uploaded since, or upload now -- from the evidence folder,
+        or from the spool's copy when the folder was pruned. Synchronous."""
+        if not incident.evidence_pending or not _SAFE_ID.match(incident.incident_id):
+            return incident
+        iid = incident.incident_id
+        snapshot_id = self._recorded(iid)
+        if snapshot_id is None:
+            path = self.evidence_dir / iid / "evidence.jpg"
+            if not path.exists() and spooled_jpeg:
+                os.makedirs(path.parent, exist_ok=True)
+                path.write_bytes(spooled_jpeg)
+                (path.parent / "pending").write_text(f"{incident.opened_at}\n{incident.camera}",
+                                                     encoding="utf-8")
+            if path.exists():
+                snapshot_id = self._upload(iid, path, path.read_bytes(), incident.camera, incident.opened_at)
+        if snapshot_id is None:
+            return incident
+        return incident.model_copy(update={"evidence_snapshot_ids": [snapshot_id], "evidence_pending": False})
 
     def retry_pending(self) -> int:
         """Upload every incident still marked pending; returns how many went up.
