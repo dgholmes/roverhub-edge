@@ -55,6 +55,44 @@ stream however many local readers there are. After pulling that config, restart
 go2rtc once: `sudo systemctl restart roverhub-go2rtc`. Nothing off the device
 can reach `:8554`; the stream there is unblurred.
 
+### 2.1 What the first install on rover-jetson actually needed (2026-11-10)
+
+The installer does not cover three things. In order, as one set of sudo
+commands (Command Prompt on the dev machine; it asks for the rover password):
+
+```bash
+ssh -t rover@10.0.12.116 "sudo apt-get install -y gstreamer1.0-plugins-bad && sudo systemctl restart roverhub-go2rtc && sudo install -m 644 ~/roverhub/roverhub-edge/deploy/roverhub-perception.service /etc/systemd/system/roverhub-perception.service && sudo systemctl daemon-reload && sudo systemctl enable --now roverhub-perception.service"
+```
+
+- **`gstreamer1.0-plugins-bad`.** The decode pipeline uses `h264parse`, which
+  lives in that package, and the Jetson image does not ship it. Without it
+  perception runs, builds its engines, and then reports `unavailable` forever
+  with *"RTSP ... could not open"* — while `gst-discoverer-1.0` on the same
+  stream says *"Missing plugins: H.264 (High Profile) decoder"*. The camera is
+  fine; the parser is missing. `gst-inspect-1.0 h264parse` tells you.
+- **Install the unit from the repo, not from `/tmp`.** The installer stages the
+  unit in `/tmp`, and the Jetson wipes `/tmp` on every boot: a reboot between
+  the installer and these commands leaves `install: cannot stat`. The same file
+  is in the repo at `deploy/roverhub-perception.service`.
+- **The first start needs more memory than the unit allows.** Building the
+  TensorRT engines takes over the unit's `MemoryMax=2.5G`: it hit the cap
+  thousands of times, swapped ~690 MB and saved no engine after six minutes.
+  Raise the cap for that boot only, and the build finishes (7–9 minutes on
+  2026-11-10); the cached engines (`perception/models/trt_cache/`) then start
+  in seconds:
+
+  ```bash
+  ssh -t rover@10.0.12.116 "sudo systemctl set-property --runtime roverhub-perception MemoryMax=4G"
+  ```
+
+  ⚠️ **Open issue:** running steadily it uses ~2.6 GB, already over 2.5 GB, so
+  after the next reboot (when `--runtime` lapses) it swaps. The unit's
+  `MemoryMax` needs raising for good.
+
+Measured once it was up: `source_state: live` at 9.9–10 fps, all three
+detectors `running`; a fall in front of the camera raised `fallen_person`
+(critical) and nothing fired for walking past or a brief crouch.
+
 ## 3. Configure — `perception/.env`
 
 | Key | Default | Notes |
@@ -95,6 +133,8 @@ died; MQTT fixes a will's content at connect time.
 | Symptom | Cause |
 |---|---|
 | Status `unavailable`, "camera stream unavailable" | go2rtc not restreaming: check `ss -ltn \| grep 127.0.0.1:8554` and that go2rtc was restarted after the config change |
+| Status `unavailable`, log says `RTSP ... could not open`, `:8554` is listening | `h264parse` missing: install `gstreamer1.0-plugins-bad` (§2.1) |
+| No status for many minutes after the first start, `perception/models/trt_cache/` empty | The engine build is stuck at `MemoryMax`: raise it for this boot (§2.1). Check with `grep max /sys/fs/cgroup/system.slice/roverhub-perception.service/memory.events` |
 | No status at all, sign-in on | `CLOUD_API_KEY` missing, or the backend predates the broker rule for `incidents` / `perception/status` |
 | `degraded` everywhere | Running on CPU: the venv's onnxruntime lacks `TensorrtExecutionProvider` (re-run the installer) |
 | Restarts every few minutes | Hitting `MemoryMax`: `journalctl -u roverhub-perception \| grep -i oom` |

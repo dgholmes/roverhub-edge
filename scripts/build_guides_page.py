@@ -32,6 +32,7 @@ GROUPS = [
     ("Robot link & SDK", 1, 5),
     ("Run the bridge on a device", 6, 9),
     ("ROS 2, lidar & mapping", 10, 13),
+    ("Perception & navigation", 14, 15),
 ]
 NEWER = "Newer guides"
 CHEATSHEETS = "Cheat sheets"

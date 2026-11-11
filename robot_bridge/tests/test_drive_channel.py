@@ -539,3 +539,11 @@ async def test_auto_drives_joy_from_walk_and_from_balance_stand():
         channel, grpc, joy, link, clock, _ = _channel()
         await channel.set_velocity(FORWARD, "walk", sdk_state=state)
         assert channel.channel == "joy", state
+
+
+def test_the_joy_driver_is_exposed_for_nav_and_absent_in_grpc_mode():
+    """main hands the same JoyDriver to NavSupervisor (Task 8)."""
+    channel, _, joy, _, _, _ = _channel("joy")
+    assert channel.joy is joy
+    grpc_only = DriveChannel(FakeGrpc([]), None, "grpc", lambda: "quad")
+    assert grpc_only.joy is None

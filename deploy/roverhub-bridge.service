@@ -31,6 +31,11 @@ RestartSec=5
 # `systemctl stop` or a reboot would kill the bridge with the robot left standing
 # and its motors energised. Sending SIGINT means stopping the service performs the
 # same safe lie-down that Ctrl+C does.
+#
+# With the default KillMode=control-group the SIGINT reaches every process in
+# the unit, the /joy publisher child included. That child ignores SIGINT on
+# purpose (joy_publisher_process.install_signal_policy): it must outlive the
+# bridge long enough for the bridge's stdin EOF to drive its rest frames.
 KillSignal=SIGINT
 # Give the lie-down time to complete before SIGKILL.
 TimeoutStopSec=30

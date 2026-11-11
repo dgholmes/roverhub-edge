@@ -11,6 +11,10 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/config", ["config/nav2_quad.yaml"]),
         ("share/" + package_name + "/launch", ["launch/nav.launch.py"]),
+        ("share/" + package_name + "/behavior_trees", [
+            "behavior_trees/navigate_to_pose_no_backup.xml",
+            "behavior_trees/navigate_through_poses_no_backup.xml",
+        ]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -22,6 +26,7 @@ setup(
         "console_scripts": [
             "cloud_to_scan = nav_stack.cloud_to_scan:main",
             "odom_tf = nav_stack.odom_tf:main",
+            "scan_restamp = nav_stack.scan_restamp:main",
         ],
     },
 )

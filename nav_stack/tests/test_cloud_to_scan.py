@@ -258,3 +258,26 @@ def test_levelling_keeps_a_wall_the_tilt_would_have_lifted_out_of_the_band():
 def test_no_rotation_is_the_old_behaviour():
     pts = [[2.0, 1.0, 0.5], [-3.0, 0.5, 0.1]]
     assert scan_of(pts).ranges == scan_of(pts, rotation=None).ranges
+
+
+# ---- input watchdog (2026-11-10) --------------------------------------------
+
+from nav_stack.cloud_to_scan import input_is_silent  # noqa: E402
+
+
+def test_input_is_not_silent_while_clouds_arrive():
+    assert not input_is_silent(last_rx=100.0, now=101.5, timeout_s=2.0)
+
+
+def test_input_is_silent_after_the_timeout():
+    """Three times on 2026-11-10 the node's subscription went stale: alive, at
+    1-3% CPU, receiving nothing while the driver published and a fresh
+    subscriber got every cloud. AMCL then never updated and the robot read lost."""
+    assert input_is_silent(last_rx=100.0, now=102.5, timeout_s=2.0)
+
+
+def test_a_node_that_never_received_counts_from_its_start():
+    # last_rx is the start time until the first cloud: a driver that is still
+    # coming up gets the full timeout before the subscription is recreated.
+    assert not input_is_silent(last_rx=50.0, now=51.0, timeout_s=2.0)
+    assert input_is_silent(last_rx=50.0, now=53.0, timeout_s=2.0)

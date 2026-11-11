@@ -142,6 +142,11 @@ class JoyDriver:
         rest or a stop."""
         return self._silenced_by_remote
 
+    def remote_active(self) -> bool:
+        """Whether the handheld remote is publishing on /joy now. A plain read:
+        nav checks it between its own ticks, which a walk switch can block."""
+        return self._link.remote_active()
+
     def usable(self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]) -> bool:
         return self.unusable_reason(gait, robot_type, sdk_state) is None
 

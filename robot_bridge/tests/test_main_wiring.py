@@ -502,3 +502,267 @@ async def test_close_drive_closes_the_link_even_if_stopping_fails():
 
     await main.close_drive(Drive(), Link())
     assert closed == [True]
+
+
+# --- Tap-to-walk (Task 8): nav behind NAV_ENABLED ------------------------------
+
+
+def _nav_spawner(spawned):
+    def spawn_nav_relay(python, domain_id, max_speed_mps):
+        spawned.append((python, domain_id, max_speed_mps))
+
+        async def spawn():
+            raise RuntimeError("no child in tests")
+
+        return spawn
+
+    return spawn_nav_relay
+
+
+def test_nav_disabled_builds_no_nav_link(make_config, monkeypatch):
+    """An un-updated device: nothing spawned, and dead reckoning stays."""
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    assert main.build_nav_link(make_config()) == (None, None)
+    assert spawned == []
+    assert isinstance(main.build_position_provider(None), main.DeadReckoningPositionProvider)
+
+
+def test_nav_enabled_off_joy_spawns_nothing_and_says_why(make_config, monkeypatch):
+    """Under auto an unusable /joy would fall back to gRPC silently: nav fails
+    loudly instead -- every goal refused with this reason, the bridge still up."""
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    link, reason = main.build_nav_link(make_config(nav_enabled=True, drive_channel="auto"))
+    assert link is None and spawned == []
+    assert "DRIVE_CHANNEL=joy" in reason and "'auto'" in reason
+
+
+async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(make_config, monkeypatch):
+    import time
+
+    from drive_channel import DriveChannel
+    from joy_driver import JoyDriver
+    from nav_goals import NavGoalController
+    from position_provider import AmclPositionProvider
+    from test_joy_driver import FakeAdapter, FakeLink
+    from velocity_driver import VelocityDriver
+
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    config = make_config(nav_enabled=True, drive_channel="joy", nav_python="/usr/bin/python3",
+                         dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250,
+                         nav_silent_goal_s=50.0)
+    link, reason = main.build_nav_link(config)
+    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4)]
+    assert link._clock is main.NAV_CLOCK is time.monotonic
+
+    position = main.build_position_provider(link)
+    assert isinstance(position, AmclPositionProvider)
+    assert position._clock is main.NAV_CLOCK  # monotonic, like PoseSample.captured_at
+
+    joy = JoyDriver(FakeLink(), FakeAdapter([]), 2.0)
+    drive = DriveChannel(VelocityDriver(object()), joy, "joy", lambda: "quad")
+    from safety_manager import SafetyManager
+    safety = SafetyManager(config)
+    latest = _LatestState()
+    battery = _LatestBattery()
+    seen = []
+    nav = main.build_nav_controller(config, link, drive, safety, position, latest, battery.read, seen.append)
+
+    assert isinstance(nav, NavGoalController)
+    sup = nav.supervisor
+    assert sup._clock is main.NAV_CLOCK
+    assert sup._joy is joy and sup._drive is drive and sup._state is latest
+    assert sup._battery == battery.read and sup._position is position and sup._safety is safety
+    assert sup._stale_s == 0.25
+    assert nav._clock is main.NAV_CLOCK and nav._silent_goal_s == 50.0
+    await link.close()
+
+
+def test_state_update_carries_the_nav_goal_from_latest_state(make_config):
+    """The backend replaces nav_goal on every /state, so every publish --
+    the heartbeat republish included -- must carry the current one."""
+    from shared.schemas.robot_state import NavGoalStatus
+
+    latest = _state()
+    assert build_state_update(make_config(), latest, "upright", None, None, BRIDGE_BOOT_ID, NOW).nav_goal is None
+    latest.nav_goal = NavGoalStatus(goal_id="g1", x_m=1.0, y_m=2.0, map_id="m", state="aborted",
+                                    reason="nav2_aborted", updated_at=NOW)
+    update = build_state_update(make_config(), latest, "upright", None, None, BRIDGE_BOOT_ID, NOW)
+    assert update.nav_goal == latest.nav_goal
+
+
+def test_nav_status_changes_land_on_latest_state_and_publish():
+    from shared.schemas.robot_state import NavGoalStatus
+
+    latest = _state()
+    published = []
+    on_status = main.make_nav_status_handler(latest, lambda: published.append(latest.nav_goal))
+    status = NavGoalStatus(goal_id="g1", x_m=1.0, y_m=2.0, map_id="m", state="active", updated_at=NOW)
+    on_status(status)
+    assert latest.nav_goal == status and published == [status]
+
+
+async def test_idle_is_suspended_while_a_nav_goal_walks(make_config):
+    """Idle power-down would lie the robot down and release nav's hold mid-walk."""
+
+    class Nav:
+        active = False
+
+    b = Bridge(make_config)
+    nav = Nav()
+    active = make_idle_mission_active(b.safety, b.executor, nav)
+    assert active() is False
+    nav.active = True
+    assert active() is True
+
+
+def test_main_wires_nav_into_the_sender_and_closes_it_first():
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "nav_link, nav_off_reason = build_nav_link(config)" in source
+    assert "position = build_position_provider(nav_link)" in source
+    assert "nav=nav" in source and "nav_unavailable_reason=nav_off_reason" in source
+    assert "position_provider=position" in source
+    assert "make_idle_mission_active(safety, executor, nav)" in source
+    gather_at = source.index("await asyncio.gather(")
+    # The child is started INSIDE the gather (final review M4), which is inside
+    # the try whose finally closes it -- never awaited ahead of the heartbeat.
+    assert "await nav_link.start()" not in source
+    nav_at = source.index("*nav_coroutines(nav, nav_link, drive_stop)")
+    assert source.rfind("try:", 0, gather_at) < gather_at < nav_at
+    # The goal is cancelled before the drive is rested and the /joy child closed.
+    assert source.index("await close_nav(nav, nav_link)") < source.index("await close_drive(drive, joy_link)")
+
+
+async def test_close_nav_ends_the_goal_then_closes_the_child():
+    order = []
+
+    class Nav:
+        async def stop(self, state, reason):
+            order.append(("stop", state, reason))
+
+    class Link:
+        async def close(self):
+            order.append(("close",))
+
+    await main.close_nav(Nav(), Link())
+    assert order == [("stop", "canceled", "bridge_stopping"), ("close",)]
+    await main.close_nav(None, None)  # nav off: nothing to do
+
+
+async def test_close_nav_closes_the_child_even_if_stopping_fails():
+    closed = []
+
+    class Nav:
+        async def stop(self, state, reason):
+            raise RuntimeError("boom")
+
+    class Link:
+        async def close(self):
+            closed.append(True)
+
+    await main.close_nav(Nav(), Link())
+    assert closed == [True]
+
+
+# --- final review M4: the relay child starts inside the gather -----------------
+
+
+async def test_a_slow_nav_child_start_does_not_hold_up_the_bridges_loops():
+    """nav_link.start() can wait READY_TIMEOUT_S (15 s). Until the gather begins
+    there is no heartbeat, no telemetry and no drive watchdog, while commands
+    are already arriving -- so the start is one of the gathered coroutines."""
+    from main import nav_coroutines
+
+    started, release = asyncio.Event(), asyncio.Event()
+    ran = []
+
+    class Link:
+        async def start(self):
+            started.set()
+            await release.wait()
+            ran.append("link ready")
+
+    class Supervisor:
+        async def run(self, stop):
+            ran.append("supervisor")
+            await stop.wait()
+
+    class Nav:
+        supervisor = Supervisor()
+
+        async def run(self, stop):
+            ran.append("nav check")
+            await stop.wait()
+
+    stop = asyncio.Event()
+
+    async def heartbeat():
+        await started.wait()
+        ran.append("heartbeat")
+        release.set()
+        stop.set()
+
+    await asyncio.wait_for(asyncio.gather(heartbeat(), *nav_coroutines(Nav(), Link(), stop)), 1.0)
+    # The heartbeat and both nav loops ran while the child was still coming up.
+    assert ran.index("heartbeat") < ran.index("link ready")
+    assert {"supervisor", "nav check"} <= set(ran[:ran.index("link ready")])
+
+
+def test_nav_coroutines_with_nav_off_is_empty():
+    from main import nav_coroutines
+
+    assert nav_coroutines(None, None, asyncio.Event()) == []
+
+
+# ---- the bridge's position on the wire (2026-11-10) --------------------------
+
+
+def _telemetry_frame():
+    from shared.schemas.telemetry import TelemetryFrame
+
+    zero = (0.0, 0.0, 0.0)
+    return TelemetryFrame(
+        robot_id="rover-jetson", site_id="site-dev", robot_type="quad",
+        pos_body=(-0.95, -3.60, 0.43), vel_body=zero, acc_body=zero, omega_body=zero, ori_body=zero,
+        jpos_leg=[0.0] * 12, jvel_leg=[0.0] * 12, jtau_leg=[0.0] * 12, grf_left=zero, grf_right=zero,
+        speed_ratio=50, battery_percent=80.0, obstacle_avoidance_enabled=True,
+        grpc_freshness="live", captured_at="2026-11-10T08:00:00Z",
+    )
+
+
+class _FixedProvider:
+    def __init__(self, position):
+        self.position = position
+
+    def get_position(self):
+        return self.position
+
+
+def test_with_position_puts_the_providers_answer_on_the_frame():
+    """Until 2026-11-10 AMCL's map pose never left the bridge: the console drew
+    raw pos_body as dead_reckoning and tap-to-walk refused every goal."""
+    from shared.schemas.robot_state import RobotPosition
+
+    pos = RobotPosition(
+        x_m=-0.94, y_m=-3.70, heading_deg=66.3, provider="slam", quality="localized",
+        accuracy_m=0.47, freshness="live", updated_at="2026-11-10T08:00:00Z",
+    )
+    frame = main.with_position(_telemetry_frame(), _FixedProvider(pos))
+    assert frame.position == pos
+    assert frame.pos_body == (-0.95, -3.60, 0.43)  # raw odometry untouched
+
+
+def test_with_position_never_costs_the_frame():
+    """It runs on the unguarded 10 Hz telemetry path: a provider that raises
+    must not stop telemetry, only leave the position off."""
+
+    class Broken:
+        def get_position(self):
+            raise RuntimeError("boom")
+
+    frame = main.with_position(_telemetry_frame(), Broken())
+    assert frame.position is None
+    assert frame.robot_id == "rover-jetson"

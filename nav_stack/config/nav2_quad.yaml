@@ -146,11 +146,14 @@ controller_server:
 
       # ⚠️ The floors come from joy_mapping.py's measured curves: stick_for()
       # jumps ANY smaller non-zero request up to the first point on the curve,
-      # so a controller asking for 0.02 m/s silently gets 0.07. Keep these at
-      # or above the curve floors, and re-check them when Task 3 re-measures.
-      min_linear_velocity: 0.07     # FORWARD_CURVE[0] = (0.3 stick, 0.07 m/s)
-      # 0.18 rad/s is TURN_CURVE[0]; allow_reversing stays false because the
-      # quad's reverse is unmeasured and the costmap behind it is thin.
+      # so a controller asking for 0.02 m/s silently gets 0.07 (and 0.05 rad/s
+      # gets 0.18). RPP has no min-velocity parameter; the lowest speeds it
+      # requests are min_approach_linear_velocity and
+      # regulated_linear_scaling_min_speed above (>= FORWARD_CURVE[0], 0.07 m/s)
+      # and rotate_to_heading_angular_vel (>= TURN_CURVE[0], 0.18 rad/s).
+      # tests/test_nav_limits.py fails if any of them drops below a floor.
+      # allow_reversing stays false because the quad's reverse is unmeasured and
+      # the costmap behind it is thin.
       allow_reversing: false
       max_allowed_time_to_collision_up_to_carrot: 1.5
 
@@ -192,14 +195,14 @@ local_costmap:
         # strength. The lidar scan covers everything they miss.
         observation_sources: front back lidar
         front:
-          topic: /front_scan
+          topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
           data_type: LaserScan
           marking: true
           clearing: true
           obstacle_max_range: 3.0
           raytrace_max_range: 3.5
         back:
-          topic: /back_scan
+          topic: /back_scan_now
           data_type: LaserScan
           marking: true
           clearing: true
@@ -274,19 +277,20 @@ behavior_server:
     local_frame: odom
     global_frame: map
     robot_base_frame: base_link
-    behavior_plugins: [spin, backup, wait]
+    behavior_plugins: [spin, wait]
     spin:
       plugin: nav2_behaviors/Spin
-    backup:
-      plugin: nav2_behaviors/BackUp
     wait:
       plugin: nav2_behaviors/Wait
-    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. They
-    # are left enabled because a stuck robot with no recovery just fails, but
-    # `backup` is the one to watch: the rear costmap is fed only by /back_scan
-    # at 3.5 m, and the robot's stopping distance is most of a metre.
+    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. Spin
+    # and wait are left enabled because a stuck robot with no recovery just
+    # fails. `backup` is NOT loaded (final review M3): reverse has never been
+    # measured on this robot, the rear costmap is fed only by /back_scan at
+    # 3.5 m, and the stopping distance is most of a metre. The stock trees
+    # call BackUp, so bt_navigator is given backup-free ones by nav.launch.py
+    # (behavior_trees/); tests/test_behavior_trees.py pins all of it.
     max_rotational_vel: 0.5
-    min_rotational_vel: 0.18     # TURN_CURVE's floor; below it nothing moves
+    min_rotational_vel: 0.18     # TURN_CURVE[0], the joy floor: stick_for jumps smaller requests up to it
     rotational_acc_lim: 1.0
 
 collision_monitor:
@@ -305,16 +309,20 @@ collision_monitor:
       type: circle
       radius: 0.75          # robot_radius + most of a stopping distance
       action_type: stop
+      # Humble spells the trigger max_points (stop on MORE than 3 points), later
+      # releases min_points (stop on AT LEAST 4). Same threshold, both spellings,
+      # because the installed version could not be read off the device.
+      max_points: 3
       min_points: 4
       visualize: true
       polygon_pub_topic: stop_zone
     observation_sources: [front, back]
     front:
       type: scan
-      topic: /front_scan
+      topic: /front_scan_now   # scan_restamp.py: the robot's stamps are not this host's
     back:
       type: scan
-      topic: /back_scan
+      topic: /back_scan_now
 
 velocity_smoother:
   ros__parameters:
@@ -322,8 +330,12 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
+    # Ceilings stay inside the curves' tops (forward 0.64 m/s, turn 1.04 rad/s);
+    # a faster request would saturate at the stick's end, not go faster.
     max_velocity: [0.5, 0.0, 1.0]     # vy is 0.0: no strafe under Nav2
-    min_velocity: [-0.5, 0.0, -1.0]
+    # vx floor 0.0: no reverse under Nav2 (final review M3) -- unmeasured,
+    # and the rear costmap is thin.
+    min_velocity: [0.0, 0.0, -1.0]
     max_accel: [1.0, 0.0, 2.0]
     max_decel: [-1.0, 0.0, -2.0]
     odom_topic: /foot_odom/data

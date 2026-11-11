@@ -108,3 +108,90 @@ def test_drive_channel_defaults_to_grpc_and_rejects_typos(monkeypatch):
 def test_joy_cyclonedds_home_from_env(monkeypatch):
     monkeypatch.setenv("JOY_CYCLONEDDS_HOME", "/opt/cyclonedds")
     assert BridgeConfig.from_env().joy_cyclonedds_home == "/opt/cyclonedds"
+
+
+def test_nav_is_off_by_default_with_the_planned_limits(monkeypatch):
+    import sys
+
+    for key in ("NAV_ENABLED", "NAV_PYTHON", "NAV_CMD_VEL_STALE_MS", "NAV_MAX_SPEED_MPS", "NAV_MAP_ID",
+                "NAV_SILENT_GOAL_S"):
+        monkeypatch.delenv(key, raising=False)
+    config = BridgeConfig.from_env()
+    assert config.nav_enabled is False
+    # The /joy child runs on the bridge's own interpreter; so does nav's, unless told.
+    assert config.nav_python == sys.executable
+    assert config.nav_cmd_vel_stale_ms == 300
+    assert config.nav_max_speed_mps == 0.5
+    # No map named: nav fails closed rather than guess the frame (Task 8).
+    assert config.nav_map_id == ""
+    # Longer than Nav2's own wait/recovery behaviours (Task 8 fix round 1).
+    assert config.nav_silent_goal_s == 45.0
+
+
+def test_nav_settings_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_ENABLED", "TRUE")
+    monkeypatch.setenv("NAV_PYTHON", " /usr/bin/python3 ")
+    monkeypatch.setenv("NAV_CMD_VEL_STALE_MS", "250")
+    monkeypatch.setenv("NAV_MAX_SPEED_MPS", "0.3")
+    monkeypatch.setenv("NAV_MAP_ID", " map-venue ")
+    monkeypatch.setenv("NAV_SILENT_GOAL_S", "60")
+    config = BridgeConfig.from_env()
+    assert config.nav_silent_goal_s == 60.0
+    assert config.nav_map_id == "map-venue"
+    assert config.nav_enabled is True
+    assert config.nav_python == "/usr/bin/python3"
+    assert config.nav_cmd_vel_stale_ms == 250
+    assert config.nav_max_speed_mps == 0.3
+
+
+# --- final review M1: nav limits are range-checked at startup ------------------
+
+
+def _base(**overrides):
+    base = dict(
+        robot_ip="192.168.5.2:50051", cloud_mqtt_url="mqtt://localhost:1883",
+        bridge_id="bridge-dev-01", site_id="site-dev", robot_id="robot-dev-01",
+        telemetry_poll_hz=10, heartbeat_interval_s=5.0,
+        safety_max_speed_ratio=80, safety_min_battery_pct=15.0,
+        stale_telemetry_threshold_s=3.0, cmd_timeout_s=10.0,
+    )
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("value", [0, -1, 1001, 5000])
+def test_nav_cmd_vel_stale_ms_out_of_range_fails_at_startup(value):
+    with pytest.raises(ValueError, match="nav_cmd_vel_stale_ms"):
+        BridgeConfig(**_base(nav_cmd_vel_stale_ms=value))
+
+
+@pytest.mark.parametrize("value", [1, 300, 1000])
+def test_nav_cmd_vel_stale_ms_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_cmd_vel_stale_ms=value)).nav_cmd_vel_stale_ms == value
+
+
+@pytest.mark.parametrize("value", [0.0, -5.0, float("nan"), float("inf")])
+def test_nav_silent_goal_s_must_be_a_positive_finite_number(value):
+    with pytest.raises(ValueError, match="nav_silent_goal_s"):
+        BridgeConfig(**_base(nav_silent_goal_s=value))
+
+
+def test_nav_max_speed_mps_may_not_exceed_the_top_of_the_forward_curve():
+    from joy_mapping import FORWARD_CURVE
+
+    top = FORWARD_CURVE[-1][1]
+    assert BridgeConfig(**_base(nav_max_speed_mps=top)).nav_max_speed_mps == top
+    with pytest.raises(ValueError, match="nav_max_speed_mps"):
+        BridgeConfig(**_base(nav_max_speed_mps=top + 0.01))
+
+
+@pytest.mark.parametrize("value", [0.0, -0.3, float("nan")])
+def test_nav_max_speed_mps_must_be_positive(value):
+    with pytest.raises(ValueError, match="nav_max_speed_mps"):
+        BridgeConfig(**_base(nav_max_speed_mps=value))
+
+
+def test_a_bad_nav_limit_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_MAX_SPEED_MPS", "2.0")
+    with pytest.raises(ValueError, match="NAV_MAX_SPEED_MPS"):
+        BridgeConfig.from_env()

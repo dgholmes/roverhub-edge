@@ -136,18 +136,62 @@ Revisit MPPI once the stop is characterised well enough to model, or if dynamic
 avoidance in clutter proves weak. `collision_monitor` is the hard stop for a
 person stepping in, either way.
 
+## What `nav.launch.py` brings up
+
+In chain order. The lidar driver and FAST-LIO2 are **not** launched: run the
+driver by hand as in "Running it" above (PointCloud2, `MID360s` config), and
+leave FAST-LIO2 off, since it is the surveying tool (guide 13 is the procedure
+for both). Nothing here starts them for you.
+
+1. `cloud_to_scan` — `/livox/lidar` to `/scan`.
+2. TF: `base_link→livox_level`, `base_link→base_footprint`, and `odom_tf`
+   (`odom→base_link`).
+3. `map_server` and `amcl` under `lifecycle_manager_localization`. With
+   `nav2:=false` the launch stops here.
+4. Under `lifecycle_manager_navigation`: `controller_server`, `smoother_server`,
+   `planner_server`, `behavior_server`, `bt_navigator`, `waypoint_follower`,
+   `velocity_smoother`, and **`collision_monitor` last**.
+
+The velocity chain, topic by topic — the monitor is the only thing that writes
+`/cmd_vel`, which the bridge's nav relay reads:
+
+```
+controller_server ─┐
+                   ├─ cmd_vel_nav ─▶ velocity_smoother ─ cmd_vel_smoothed ─▶ collision_monitor ─ /cmd_vel ─▶ nav relay
+behavior_server ───┘                                                           ▲ /front_scan, /back_scan
+```
+
+⚠️ Nav2's stock `navigation_launch.py` ends at the smoother and leaves
+`behavior_server` (spin / backup) publishing `cmd_vel` straight to the robot, so
+the servers are launched explicitly here instead. `tests/test_launch_chain.py`
+checks the declared chain. The monitor also stops the robot when either robot
+scan goes quiet for `source_timeout`: a dead `/front_scan` means the robot
+stands still, not that it walks on blind.
+
+⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
+the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
+loaded, `bt_navigator` gets the stock trees minus `BackUp`
+(`behavior_trees/`, passed by `nav.launch.py`), the velocity smoother's
+`min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
+`tests/test_behavior_trees.py` pins all four.
+
 ## Velocity floors
 
 ⚠️ `joy_mapping.stick_for()` jumps **any** smaller non-zero request up to the
 first point on its curve, so a controller asking for 0.02 m/s silently gets
-0.07. `nav2_quad.yaml`'s `min_linear_velocity` and the behaviour server's
-`min_rotational_vel` are set to those floors (0.07 m/s, 0.18 rad/s) and must be
-re-checked when Task 3 re-measures the curves.
+0.07, and 0.05 rad/s gets 0.18. RPP has no minimum-velocity parameter, so the
+lowest speeds it requests are `min_approach_linear_velocity` and
+`regulated_linear_scaling_min_speed` (both must be ≥ 0.07 m/s) and
+`rotate_to_heading_angular_vel` (≥ 0.18 rad/s); the behaviour server's
+`min_rotational_vel` is held to the same 0.18. The top of each curve (0.64 m/s,
+1.04 rad/s) bounds `desired_linear_vel` and the smoother's ceilings.
+`tests/test_nav_limits.py` reads the curves from `joy_mapping.py` itself, so
+re-measuring them (Task 3) fails the test if a limit now sits below a floor.
 
 ## Tests
 
 ```bash
-python -m pytest tests/ -q      # 15 tests, no ROS 2 required
+python -m pytest tests/ -q      # 46 tests, no ROS 2 required; needs PyYAML
 ```
 
 They run anywhere: `cloud_to_scan` is a pure function over an `(N, 3)` array and

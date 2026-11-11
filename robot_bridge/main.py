@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 import uuid
 from typing import Callable, Optional
 
@@ -21,7 +22,10 @@ from joy_driver import JoyDriver
 from joy_link import JoyLink, spawn_joy_publisher
 from low_level_reader import LowLevelReader
 from mission_executor import BridgeExecutorHost, MissionExecutor
-from position_provider import DeadReckoningPositionProvider
+from nav_goals import NavGoalController
+from nav_link import NavLink, spawn_nav_relay
+from nav_supervisor import NavSupervisor
+from position_provider import AmclPositionProvider, DeadReckoningPositionProvider
 from leg_config_detector import LegConfigDetector
 from posture_detector import PostureDetector
 from program_runner import RobotView
@@ -29,6 +33,7 @@ from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
 from shared.schemas.bridge_status import ActiveRun, StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
+from shared.schemas.robot_state import NavGoalStatus
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
@@ -48,6 +53,12 @@ BRIDGE_BOOT_ID = uuid.uuid4().hex
 
 # How long shutdown waits for an active run to end before giving up on it.
 SHUTDOWN_RUN_TIMEOUT_S = 5.0
+
+# The one clock tap-to-walk runs on: NavLink stamps every /cmd_vel and pose
+# sample with it, and NavSupervisor's stale rule and AmclPositionProvider's age
+# both read it. Two clocks would make every sample look fresh or every sample
+# look stale (Task 5 review).
+NAV_CLOCK = time.monotonic
 
 
 def _utc_now_iso() -> str:
@@ -92,6 +103,11 @@ class _LatestState:
         # never "fine", so nothing heard yet is never a reachable robot.
         self.obstacle_avoidance: bool | None = None
         self.sdk_connected: bool = False
+        # The current nav goal, or the last one's terminal status (tap-to-walk).
+        # The backend REPLACES nav_goal on every /state, so it rides on every
+        # publish -- the heartbeat republish included -- and changes only when
+        # a goal starts or ends. None until the first goal.
+        self.nav_goal: NavGoalStatus | None = None
 
     def update(self, sdk_state: str, abstract_state: str, gait: str, robot_type: str) -> None:
         self.sdk_state = sdk_state
@@ -126,6 +142,7 @@ def build_state_update(
         control_owner=control_owner,
         active_run=active_run,
         bridge_boot_id=bridge_boot_id,
+        nav_goal=latest_state.nav_goal,
     )
 
 
@@ -172,7 +189,9 @@ def make_executor_change_handler(
     return on_change
 
 
-def make_idle_mission_active(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], bool]:
+def make_idle_mission_active(
+    safety: SafetyManager, executor: MissionExecutor, nav: Optional[NavGoalController] = None,
+) -> Callable[[], bool]:
     """IdleMonitor's mission_active_provider: a program's long `wait` is not
     the robot being idle (spec 6.2). Suspended while the executor drives, and
     also while a mission holds control during a run, so idle can never lower a
@@ -180,9 +199,14 @@ def make_idle_mission_active(safety: SafetyManager, executor: MissionExecutor) -
     and does not count, or it would suspend idle forever. A paused run (an
     operator holds control) does not suspend it: the normal timer applies
     (6.4). IdleMonitor re-arms its timer while this is True, so idle counts
-    from when mission activity ends."""
+    from when mission activity ends.
+
+    A nav goal walking counts too (tap-to-walk): no command arrives during a
+    walk, and an idle power-down mid-walk would lie the robot down and release
+    nav's hold from under it."""
     return lambda: executor.executing or (
-        safety.mission_holds_control and executor.active_run is not None)
+        safety.mission_holds_control and executor.active_run is not None) or (
+        nav is not None and nav.active)
 
 
 def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], None]:
@@ -282,6 +306,112 @@ async def close_drive(drive: DriveChannel, link: Optional[JoyLink]) -> None:
             logger.exception("closing the joy publisher failed")
 
 
+def build_nav_link(config: BridgeConfig, clock: Callable[[], float] = NAV_CLOCK) -> tuple[Optional[NavLink], Optional[str]]:
+    """Tap-to-walk's relay child, unstarted: (link, None) when NAV_ENABLED and
+    it can run; (None, why) when NAV_ENABLED but it cannot; (None, None) when
+    off -- an un-updated device spawns nothing and is unchanged.
+
+    It needs DRIVE_CHANNEL=joy: under auto an unusable /joy falls back to gRPC
+    silently, whose settles make continuous control unusable. That is not
+    fatal to the bridge -- a crash-looping bridge takes E-Stop and manual
+    control down with it -- but every NAV_GOTO is refused naming why.
+    """
+    if not config.nav_enabled:
+        return None, None
+    if config.drive_channel != "joy":
+        reason = (f"nav needs DRIVE_CHANNEL=joy, not {config.drive_channel!r}: under auto an "
+                  "unusable /joy would fall back to gRPC silently")
+        logger.error("NAV_ENABLED but %s; tap-to-walk is off", reason)
+        return None, reason
+    if not config.nav_map_id:
+        logger.error("NAV_ENABLED but NAV_MAP_ID is empty: every nav goal will be refused")
+    spawn = spawn_nav_relay(config.nav_python, config.dds_domain_id, config.nav_max_speed_mps)
+    return NavLink(spawn, clock=clock), None
+
+
+def build_position_provider(nav_link: Optional[NavLink], clock: Callable[[], float] = NAV_CLOCK):
+    """AMCL's pose when nav runs -- the pose Nav2 navigates on, already in the
+    map frame -- else dead reckoning. AMCL's clock is the link's."""
+    if nav_link is None:
+        return DeadReckoningPositionProvider()
+    return AmclPositionProvider(clock, lambda: nav_link.last_pose)
+
+
+def with_position(frame, provider):
+    """The telemetry frame with the position provider's answer on it, so the
+    console draws the pose the bridge -- and Nav2 -- actually use, not raw
+    odometry. Runs on the unguarded 10 Hz telemetry path, so a provider fault
+    leaves the position off rather than costing the frame."""
+    try:
+        return frame.model_copy(update={"position": provider.get_position()})
+    except Exception:  # noqa: BLE001 -- telemetry must keep flowing
+        logger.exception("position provider failed; telemetry sent without a position")
+        return frame
+
+
+def build_nav_controller(
+    config: BridgeConfig, link: NavLink, drive: DriveChannel, safety: SafetyManager,
+    position, latest_state: _LatestState, battery_read: Callable[[], Optional[float]],
+    on_status: Callable[[NavGoalStatus], None], clock: Callable[[], float] = NAV_CLOCK,
+) -> NavGoalController:
+    """The supervisor over the same DriveChannel and JoyDriver DRIVE uses, the
+    robot state the telemetry loop keeps, and the gate's battery reading."""
+    supervisor = NavSupervisor(
+        link, drive, safety, position, drive.joy, latest_state, battery_read,
+        config.nav_cmd_vel_stale_ms, clock=clock,
+    )
+    return NavGoalController(
+        link, supervisor, drive, safety, drive.joy, on_status,
+        clock=clock, silent_goal_s=config.nav_silent_goal_s,
+    )
+
+
+def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None]):
+    """A goal starting or ending: keep it on _LatestState, so every later
+    publish carries it, and publish now."""
+    def on_status(status: NavGoalStatus) -> None:
+        latest_state.nav_goal = status
+        publish_state()
+    return on_status
+
+
+async def close_nav(nav: Optional[NavGoalController], link: Optional[NavLink]) -> None:
+    """End any goal -- drive stopped, Nav2 goal cancelled -- then the relay
+    child. Never raises."""
+    if nav is not None:
+        try:
+            await nav.stop("canceled", "bridge_stopping")
+        except Exception:
+            logger.exception("ending the nav goal failed")
+    if link is not None:
+        try:
+            await link.close()
+        except Exception:
+            logger.exception("closing the nav relay failed")
+
+
+def nav_coroutines(
+    nav: Optional[NavGoalController], link: Optional[NavLink], stop: asyncio.Event,
+) -> list:
+    """Nav's part of run()'s gather: the relay child's start, the supervisor
+    loop and the goal controller's own check.
+
+    The start is one of them rather than awaited before the gather (final
+    review M4): it can wait READY_TIMEOUT_S (15 s) for the child, and until the
+    gather begins nothing publishes the heartbeat or telemetry and the drive
+    watchdog is not running -- while commands are already being received.
+    Until the child says ready the link reads unavailable, and every NAV_GOTO
+    and RESET_POSITION is refused with that reason, so nav needs no start
+    ordering of its own.
+    """
+    coros: list = []
+    if link is not None:
+        coros.append(link.start())
+    if nav is not None:
+        coros += [nav.supervisor.run(stop), nav.run(stop)]
+    return coros
+
+
 async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_client_factory=real_mqtt_client_factory) -> None:
     config = config or BridgeConfig.from_env()
     # Before anything is stamped: one attempt to take the backend's time, so a
@@ -352,10 +482,16 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     connection.connect()
     connection.publish_registration(robot_type, host=host_static)
 
-    # Owns the map<-odom transform. Fed from on_frame rather than polling the
-    # adapter -- see position_provider.py's class docstring for why. Built
-    # before the snapshot capturer, which stamps each capture with it.
-    position = DeadReckoningPositionProvider()
+    # Tap-to-walk, behind NAV_ENABLED (default off: nothing here runs and the
+    # bridge is unchanged). The link is built unstarted; run() starts it
+    # inside the try whose finally closes it.
+    nav_link, nav_off_reason = build_nav_link(config)
+
+    # Owns the map<-odom transform, or AMCL's map pose when nav runs. Fed from
+    # on_frame rather than polling the adapter -- see position_provider.py's
+    # class docstring for why. Built before the snapshot capturer, which
+    # stamps each capture with it.
+    position = build_position_provider(nav_link)
 
     # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- only
     # start when explicitly enabled (LOW_LEVEL_DDS_ENABLED=true), since
@@ -427,10 +563,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         )
 
     async def on_frame(frame):
-        connection.publish_telemetry(frame)
+        # Fed first, so the position published with this frame is current.
+        position.update(frame)
+        connection.publish_telemetry(with_position(frame, position))
         latest_battery.update(frame.battery_percent)
         latest_state.obstacle_avoidance = frame.obstacle_avoidance_enabled
-        position.update(frame)
 
     async def on_state_change(sdk_state, abstract_state, gait, observed_robot_type):
         latest_state.update(sdk_state, abstract_state, gait, observed_robot_type)
@@ -460,6 +597,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # since only the state poll learns it.
     drive, joy_link = await build_drive_channel(config, adapter, lambda: latest_state.robot_type)
 
+    # Nav goals: the supervisor gates Nav2's /cmd_vel onto the same drive
+    # channel, and the controller runs each goal from NAV_GOTO to its end.
+    nav: NavGoalController | None = None
+    if nav_link is not None:
+        nav = build_nav_controller(
+            config, nav_link, drive, safety, position, latest_state, latest_battery.read,
+            make_nav_status_handler(latest_state, publish_state),
+        )
+
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
@@ -467,6 +613,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         cmd_timeout_s=config.cmd_timeout_s,
         velocity_driver=drive,
         snapshot_capturer=snapshot_capturer,
+        nav=nav,
+        nav_unavailable_reason=nav_off_reason,
+        nav_map_id=config.nav_map_id,
+        position_provider=position,
     )
 
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
@@ -499,7 +649,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
-        mission_active_provider=make_idle_mission_active(safety, executor),
+        mission_active_provider=make_idle_mission_active(safety, executor, nav),
         on_release_control=make_idle_release(safety, executor),
         on_idle_while_down=make_idle_while_down(executor),
     )
@@ -569,6 +719,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             drive.run_watchdog(drive_stop),
             CLOCK.run(config.cloud_api_url),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
+            # Nav: the relay child's start (never ahead of the gather -- it can
+            # take 15 s), the supervisor forwarding /cmd_vel while a goal is
+            # armed, and the controller watching for the remote and a dead child.
+            *nav_coroutines(nav, nav_link, drive_stop),
         )
     finally:
         # Best effort: end an active run as failed/bridgeRestarted, bounded,
@@ -576,6 +730,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # SIGTERM kills the process without it. The backend's boot-id
         # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
+        # The goal first -- a sibling task raising leaves the supervisor
+        # running, so it is disarmed here before the drive is rested.
+        await close_nav(nav, nav_link)
         await close_drive(drive, joy_link)
 
 

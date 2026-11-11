@@ -3,3 +3,8 @@ pytest-asyncio>=0.23
 pydantic>=2
 paho-mqtt>=1.6,<2
 python-dotenv>=1.0
+# Test-only: nav_stack/tests, run by CI from this environment. test_nav_limits
+# and test_behavior_trees read nav2_quad.yaml (PyYAML); test_cloud_to_scan
+# exercises the numpy scan slicer. The bridge itself imports neither.
+PyYAML>=6
+numpy>=1.24

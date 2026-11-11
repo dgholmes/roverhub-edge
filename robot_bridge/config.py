@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import math
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from joy_mapping import FORWARD_CURVE
 
 
 # Resolved off __file__, never cwd: the vendor example only worked because it
@@ -107,11 +111,63 @@ class BridgeConfig:
     # The CycloneDDS the /joy publisher child loads -- the robot's own build,
     # not the one setup_dds_env.sh points the bridge at (joy_link.py).
     joy_cyclonedds_home: str = "/dobot_algs/middleware"
+    # Tap-to-walk (nav_link.py, nav_supervisor.py). Off by default: it needs
+    # Nav2 running on this host and DRIVE_CHANNEL=joy.
+    nav_enabled: bool = False
+    # The interpreter for the Nav2 relay child, which imports rclpy. Defaults
+    # to the bridge's own, as the /joy child's does; a bridge in a venv
+    # without rclpy sets NAV_PYTHON to the ROS 2 one (e.g. /usr/bin/python3).
+    # Either way the ROS 2 setup must be sourced in the bridge's environment,
+    # which the child inherits.
+    nav_python: str = sys.executable
+    # A /cmd_vel sample older than this stops the drive: Nav2 going quiet is a
+    # stop, not a hold (nav_supervisor.py).
+    nav_cmd_vel_stale_ms: int = 300
+    # The relay child's linear speed ceiling (--max-speed), applied to every
+    # /cmd_vel before the bridge sees it.
+    nav_max_speed_mps: float = 0.5
+    # The map this host's AMCL is localised on (the SiteMap id the console
+    # shows). NAV_GOTO and RESET_POSITION name the map they were picked on and
+    # are refused when it differs -- the console can hold a stale map after a
+    # re-survey. Empty with nav enabled fails closed: both are refused rather
+    # than walk or place the robot in a frame nobody named (Task 8).
+    nav_map_id: str = ""
+    # A walking goal whose Nav2 has sent no /cmd_vel and no outcome for this
+    # long is ended aborted ("nav2_silent"), releasing control and letting
+    # idle power-down run again. Must exceed Nav2's own wait/recovery.
+    nav_silent_goal_s: float = 45.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
             raise ValueError(
                 f"DRIVE_CHANNEL must be auto, joy or grpc, got {self.drive_channel!r}"
+            )
+        self._check_nav_limits()
+
+    def _check_nav_limits(self) -> None:
+        """Fail at startup, naming the field, on a nav limit that would make
+        the stop rules meaningless (final review M1). Checked whether or not
+        nav is enabled: the defaults always pass."""
+        stale = self.nav_cmd_vel_stale_ms
+        if type(stale) is not int or not 0 < stale <= 1000:
+            raise ValueError(
+                "nav_cmd_vel_stale_ms (NAV_CMD_VEL_STALE_MS) must be an integer in 1..1000 ms "
+                f"-- a /cmd_vel older than this stops the drive -- got {stale!r}"
+            )
+        silent = self.nav_silent_goal_s
+        if not (math.isfinite(silent) and silent > 0):
+            raise ValueError(
+                "nav_silent_goal_s (NAV_SILENT_GOAL_S) must be a positive number of seconds "
+                f"-- a silent Nav2 goal must end -- got {silent!r}"
+            )
+        # The robot cannot go faster than the end of its forward stick curve;
+        # a ceiling above it would only saturate the stick (joy_mapping).
+        top = FORWARD_CURVE[-1][1]
+        speed = self.nav_max_speed_mps
+        if not (math.isfinite(speed) and 0 < speed <= top):
+            raise ValueError(
+                f"nav_max_speed_mps (NAV_MAX_SPEED_MPS) must be > 0 and <= {top} m/s "
+                f"(the top of joy_mapping.FORWARD_CURVE), got {speed!r}"
             )
 
     @staticmethod
@@ -155,4 +211,10 @@ class BridgeConfig:
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
             drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),
+            nav_enabled=os.environ.get("NAV_ENABLED", "false").lower() == "true",
+            nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
+            nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
+            nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
+            nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
+            nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
         )

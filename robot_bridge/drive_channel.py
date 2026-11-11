@@ -76,6 +76,13 @@ class DriveChannel:
         # setpoints until a zero one (see the module docstring).
         self._remote_latched = False
 
+    @property
+    def joy(self):
+        """The /joy driver, or None in grpc mode. NavSupervisor consults the
+        same one DRIVE uses, so nav and manual driving agree on when /joy can
+        drive (Task 8)."""
+        return self._joy
+
     def _driver(self, channel: str):
         return self._joy if channel == "joy" else self._grpc
 

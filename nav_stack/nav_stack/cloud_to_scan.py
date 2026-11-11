@@ -203,6 +203,16 @@ def cloud_to_scan(
     )
 
 
+def input_is_silent(last_rx: float, now: float, timeout_s: float) -> bool:
+    """Whether no cloud has arrived for longer than `timeout_s`.
+
+    `last_rx` is the time of the last cloud, or the node's start before the
+    first one, so a driver still coming up gets the whole timeout. Both on one
+    monotonic clock.
+    """
+    return now - last_rx > timeout_s
+
+
 def main(argv=None) -> None:
     """ROS 2 entry point: /livox/lidar (PointCloud2) -> /scan (LaserScan).
 
@@ -254,7 +264,13 @@ def main(argv=None) -> None:
                      history=HistoryPolicy.KEEP_LAST, depth=1)
     pub = node.create_publisher(LaserScan, cfg["output_topic"], qos)
 
+    import time
+
+    rx = {"last": time.monotonic(), "seen": False}
+
     def on_cloud(msg: PointCloud2) -> None:
+        rx["last"] = time.monotonic()
+        rx["seen"] = True
         pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
                                    msg.width * msg.height, msg.is_bigendian)
         scan = cloud_to_scan(
@@ -263,6 +279,10 @@ def main(argv=None) -> None:
         )
         out = LaserScan()
         out.header = msg.header
+        # Stamped with THIS host's clock, as odom_tf stamps odometry: the
+        # lidar's stamps are not this host's (~7 s ahead on 2026-11-10), and a
+        # scan from the future makes AMCL's transform lookups fail.
+        out.header.stamp = node.get_clock().now().to_msg()
         if cfg["frame_id"]:
             out.header.frame_id = cfg["frame_id"]
         out.angle_min = scan.angle_min
@@ -276,6 +296,27 @@ def main(argv=None) -> None:
         pub.publish(out)
 
     node.create_subscription(PointCloud2, cfg["input_topic"], on_cloud, qos)
+
+    # Input watchdog. Several times on 2026-11-10 this node went deaf: alive at
+    # 1-3% CPU, receiving nothing, while the driver kept publishing and a NEW
+    # PROCESS got every cloud. Recreating the subscription inside this process
+    # did not help (31 attempts, nothing) -- the whole participant goes deaf --
+    # so the node exits and nav.launch.py respawns it. AMCL meanwhile reads
+    # nothing and the robot goes lost, which fails safe. Cause not yet known.
+    timeout_s = 3.0
+    # Until the first cloud, discovery on a busy host can take several seconds;
+    # a 3 s limit there respawned healthy nodes in a loop on 2026-11-10.
+    startup_s = 15.0
+
+    def watchdog() -> None:
+        limit = timeout_s if rx["seen"] else startup_s
+        if input_is_silent(rx["last"], time.monotonic(), limit):
+            node.get_logger().error(
+                f"no {cfg['input_topic']} for {limit:.0f} s -- exiting so the "
+                f"launch file respawns this node")
+            raise SystemExit(1)
+
+    node.create_timer(1.0, watchdog)
     node.get_logger().info(
         f"cloud_to_scan: {cfg['input_topic']} -> {cfg['output_topic']}, "
         f"band {cfg['band_lo']}-{cfg['band_hi']} m, {cfg['bins']} bins, "

@@ -310,44 +310,33 @@ button { font: inherit; color: inherit; }
       <section class="task" aria-labelledby="map-h">
         <div class="task-head">
           <span class="eyebrow">Doing today</span>
-          <h2 id="map-h">Mapping with the lidar on the robot</h2>
-          <p>Follow guide 13 from top to bottom. It is the checklist. Guide 12 explains the same steps in depth, so open it only for the topics listed under "When to open guide 12".</p>
+          <h2 id="map-h">Tap-to-walk: Nav2 on the Jetson</h2>
+          <p>Follow guide 15 from top to bottom. The map comes from a survey (guide 13); perception (guide 14) can run beside it.</p>
         </div>
         <ol class="steps">
-          <li><div><b>Power on and check the lidar link</b><span class="what">Lidar first, then the Jetson. Ping the lidar from the Jetson.</span> <button class="go" data-go="g13" data-sec="1">13 §1–2</button></div></li>
-          <li><div><b>Start the driver, FAST-LIO2 and Foxglove bridge</b><span class="what">Four SSH windows to the Jetson. The FAST-LIO2 command includes the dense-map setting. The robot must be completely still when FAST-LIO2 starts.</span> <button class="go" data-go="g13" data-sec="3">13 §3</button></div></li>
-          <li><div><b>Record a bag in a fifth window</b><span class="what">Optional, and worth it for the first robot runs: a smeared map can be rebuilt offline from it.</span> <button class="go" data-go="g12" data-sec="7">12 §7</button></div></li>
-          <li><div><b>Open Foxglove on the PC</b><span class="what"><code>ws://10.0.12.116:8765</code>, a 3D panel, frame <code>camera_init</code>, <code>/cloud_registered</code> with decay 600. Keep it light: point clouds share the Jetson's WiFi with the bridge.</span> <button class="go" data-go="g13" data-sec="4">13 §4</button></div></li>
-          <li><div><b>Drive the robot slowly from RoverHub LiveOps</b><span class="what">Watch Foxglove, keep walls in view, finish where you started.</span> <button class="go" data-go="g13" data-sec="5">13 §5</button></div></li>
-          <li><div><b>Save the map, then copy it to the PC</b><span class="what">Call <code>/map_save</code> before stopping FAST-LIO2. Ctrl+C saves nothing.</span> <button class="go" data-go="g13" data-sec="6">13 §6</button></div></li>
-          <li><div><b>Shut down in order</b><span class="what">FAST-LIO2, then Foxglove bridge, then the driver.</span> <button class="go" data-go="g13" data-sec="7">13 §7</button></div></li>
+          <li><div><b>One-time install</b><span class="what">Check the Nav2 packages, then build <code>nav_stack</code> as a workspace linked to the repo.</span> <button class="go" data-go="g15" data-sec="2">15 §2</button></div></li>
+          <li><div><b>Put the same map in both places</b><span class="what">The structure-slice grid in <code>~/maps/</code> on the Jetson, and the packed bundle in the console. Freeze it to active on Missions › Maps.</span> <button class="go" data-go="g15" data-sec="3">15 §3</button></div></li>
+          <li><div><b>Start the stack</b><span class="what"><code>scripts/nav_up.sh</code> with the map; add <code>--nav2</code> for planning. Nothing moves yet.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
+          <li><div><b>Turn nav on in the bridge</b><span class="what">Four <code>.env</code> lines, then restart with SIGINT. A standing robot lies down.</span> <button class="go" data-go="g15" data-sec="5">15 §5</button></div></li>
+          <li><div><b>Place the robot</b><span class="what">LiveOps › Set position: press where it stands, drag the way it faces.</span> <button class="go" data-go="g15" data-sec="6">15 §6</button></div></li>
+          <li><div><b>First walk</b><span class="what">Remote off, tether on, E-Stop in hand.</span> <button class="go" data-go="g15" data-sec="7">15 §7</button></div></li>
+          <li><div><b>Stop the stack</b><span class="what"><code>scripts/nav_down.sh</code>. Never <code>pkill -f</code> over ssh.</span> <button class="go" data-go="g15" data-sec="4">15 §4</button></div></li>
         </ol>
         <div class="split">
           <div class="pane">
-            <h3>When to open guide 12</h3>
+            <h3>When something's wrong</h3>
             <ul>
-              <li>What the dense setting does: <button class="go" data-go="g12" data-sec="5">12 §5</button></li>
-              <li>A map with real colours (needs a camera): <button class="go" data-go="g12" data-sec="6.3">12 §6.3</button></li>
-              <li>Recording a bag: <button class="go" data-go="g12" data-sec="7">12 §7</button></li>
-              <li>Viewing the saved map in CloudCompare: <button class="go" data-go="g12" data-sec="6.2">12 §6.2</button></li>
-              <li>Something's wrong with FAST-LIO2: <button class="go" data-go="g12" data-sec="8">12 §8</button></li>
-            </ul>
-            <p>Window numbers differ: guide 12 calls the spare window W3 when Foxglove isn't running. With Foxglove, both guides use W3 for Foxglove and W4 for saving and checks.</p>
-          </div>
-          <div class="pane">
-            <h3>When to open guide 11</h3>
-            <ul>
-              <li>The lidar doesn't answer ping, or the driver never goes quiet: <button class="go" data-go="g11" data-sec="8">11 §8</button></li>
-              <li>The lidar network or driver needs setting up again on a fresh device: <button class="go" data-go="g11">guide 11</button></li>
+              <li>Nav or AMCL problems: <button class="go" data-go="g15" data-sec="8">15 §8</button></li>
+              <li>Perception won't go live: <button class="go" data-go="g14" data-sec="2.1">14 §2.1</button></li>
+              <li>The lidar doesn't answer: <button class="go" data-go="g11" data-sec="8">11 §8</button></li>
             </ul>
           </div>
           <div class="pane new">
             <span class="tag">On the robot</span>
             <ul>
-              <li>"Hold still for 2–3 s" means the whole robot. Start FAST-LIO2 with the robot standing or lying still, not walking.</li>
-              <li>Drive slowly and avoid spinning on the spot. Fast turns are where FAST-LIO2 breaks. <button class="go" data-go="g13" data-sec="5">13 §5</button></li>
-              <li>If the console shows the Jetson's robot frozen while mapping, the WiFi upload is full. Hide <code>/cloud_registered</code> in Foxglove and close camera panels. <button class="go" data-go="g13" data-sec="4.2">13 §4.2</button></li>
-              <li>Drive from the console only. Foxglove can publish to the robot's own topics, which bypasses every safety check.</li>
+              <li>Keep maps and scripts out of <code>/tmp</code>: the Jetson wipes it on every boot, and it has been rebooting on its own.</li>
+              <li>Restarting the bridge lies a standing robot down. That is its safe stop, not a fault.</li>
+              <li>Never source ROS 2 into the bridge itself; <code>NAV_PYTHON</code> loads it for the nav child only.</li>
             </ul>
           </div>
         </div>

@@ -1261,7 +1261,9 @@ async def test_estop_cuts_a_held_drive_before_changing_state(make_config):
     )
 
     await sender.handle_command(_command("ESTOP"))
-    assert driver.stop_calls == 1
+    # Twice since fix round 2 (Task 8): once before the robot is asked
+    # anything, and again with every other motion right before `emergency`.
+    assert driver.stop_calls == 2
     assert adapter.set_state_calls == ["emergency"]
 
 
@@ -1333,7 +1335,7 @@ async def test_estop_still_changes_state_if_cancelling_motions_fails(make_config
 
     await sender.handle_command(_command("ESTOP"))
 
-    assert driver.stop_calls == 1
+    assert driver.stop_calls == 2  # the early stop, and the one with every motion
     assert adapter.set_state_calls == ["emergency"]
     assert acks[-1].current_stage == "execution_completed"
 
@@ -1624,8 +1626,11 @@ async def test_estop_aborts_the_run_before_stopping_motion(make_config):
 
     await sender.handle_command(_command("ESTOP"))
 
+    # The run is ended before the robot is asked anything (fix round 2), and
+    # the branch's own abort is a first-reason-wins no-op.
     assert adapter.call_log == [
-        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+        ("executor", "abort:estop"), ("executor", "abort:estop"),
+        ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
     ]
 
 
@@ -1756,8 +1761,11 @@ def _step(type_, block="s1", **params):
     ([_step("RELEASE_CONTROL", "rc")], "RELEASE_CONTROL", "rc"),
     ([_step("STOP_MISSION", "sm")], "STOP_MISSION", "sm"),
     ([_step("START_MISSION", "st")], "START_MISSION", "st"),
-    # Not in WIRED_COMMAND_TYPES: nothing on the bridge handles it.
+    # Wired since 2026-11-10 (tap-to-walk), and forbidden in a program: a nav
+    # goal outlives its step, and placing the robot moves every later goal.
     ([_step("RESET_POSITION", "rp")], "RESET_POSITION", "rp"),
+    ([_step("NAV_GOTO", "ng")], "NAV_GOTO", "ng"),
+    ([_step("NAV_CANCEL", "nc")], "NAV_CANCEL", "nc"),
 ])
 async def test_start_mission_refuses_a_program_with_a_forbidden_step(make_config, steps, bad_type, bad_block):
     acks = []
@@ -1981,3 +1989,851 @@ async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
     assert driver.stop_calls == 1
     assert adapter.call_log[0] == ("drive stop",)
     assert adapter.call_log[1][0] == "set_state"
+
+
+# =============================================================================
+# Tap-to-walk: NAV_GOTO / NAV_CANCEL / RESET_POSITION (Task 8)
+#
+# Real NavLink over test_nav_link's fake child, real NavSupervisor and
+# NavGoalController, real SafetyManager, real JoyDriver over test_joy_driver's
+# FakeLink. The drive is a recorder sharing one log with the child's stdin and
+# the robot, so the order a stop path does things in is visible.
+# =============================================================================
+
+import math  # noqa: E402
+import time  # noqa: E402
+
+import nav_link  # noqa: E402
+
+from joy_driver import JoyDriver  # noqa: E402
+from main import _LatestState  # noqa: E402
+from nav_goals import NavGoalController  # noqa: E402
+from nav_link import CmdVel, NavLink  # noqa: E402
+from nav_supervisor import NavSupervisor  # noqa: E402
+from position_provider import DeadReckoningPositionProvider  # noqa: E402
+from test_joy_driver import FakeLink as FakeJoyLink  # noqa: E402
+from test_nav_link import FakeProcess  # noqa: E402
+from test_nav_supervisor import FakePosition  # noqa: E402
+
+NAV_MAP = "map-venue"
+CANCEL = ("write", {"cancel": True})
+DRIVE_STOP = ("drive_stop",)
+
+
+async def _nav_settle():
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+class _NavDrive:
+    """The DriveChannel surface, in joy mode."""
+
+    mode = "joy"
+
+    def __init__(self, log):
+        self.log = log
+        self.sets = []
+        self.stops = 0
+
+    async def set_velocity(self, velocity, gait, *, speed_ratio=None, sdk_state=None):
+        self.sets.append(tuple(velocity))
+        self.log.append(("set", tuple(velocity)))
+        return True
+
+    async def stop(self):
+        self.stops += 1
+        self.log.append(DRIVE_STOP)
+
+
+class _NavRig:
+    def __init__(self, make_config, *, map_id=NAV_MAP, sdk_state="balance_stand",
+                 battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0,
+                 clock=None, silent_goal_s=45.0):
+        self.proc = FakeProcess()
+        # One log: what the child is sent, drive stops, and robot calls.
+        self.log = self.proc.log
+        self.adapter = adapter or _StubAdapter(sdk_state=sdk_state)
+        self.adapter.call_log = self.log
+        self.battery = battery
+        self.safety = SafetyManager(make_config(
+            safety_min_battery_pct=15.0, safety_drive_floor_battery_pct=5.0))
+        self.state = _LatestState()
+        self.state.update(sdk_state, "STAND", "walk", "quad")
+        self.joy_link = FakeJoyLink()
+        self.joy = JoyDriver(self.joy_link, self.adapter, 2.0)
+        self.position = FakePosition()
+        self.drive = _NavDrive(self.log)
+
+        async def spawn():
+            return self.proc
+
+        clock = clock or time.monotonic
+        self.link = NavLink(spawn, clock=clock, ready_timeout_s=1.0)
+        self.sup = NavSupervisor(
+            self.link, self.drive, self.safety, self.position, self.joy, self.state,
+            lambda: self.battery, period_s=0.001, clock=clock)
+        self.statuses = []
+        self.nav = NavGoalController(
+            self.link, self.sup, self.drive, self.safety, self.joy, self.statuses.append,
+            accept_timeout_s=accept_timeout_s, clock=clock, silent_goal_s=silent_goal_s)
+        self.acks = []
+        self.sender = CommandSender(
+            self.adapter, self.safety, self.acks.append,
+            battery_percent_provider=lambda: self.battery, velocity_driver=self.drive,
+            nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s)
+
+    async def start(self):
+        self.proc.say({"ready": True})
+        await self.link.start()
+        return self
+
+    def goals(self):
+        return [entry["goal"] for entry in self.proc.sent() if "goal" in entry]
+
+    def initial_poses(self):
+        return [entry["initial_pose"] for entry in self.proc.sent() if "initial_pose" in entry]
+
+    async def answer(self, word, goal=None):
+        self.proc.say({"goal_state": word, "goal": self.link.goal_seq if goal is None else goal})
+        await _nav_settle()
+
+    async def send(self, command_type, who="operator-1", params=None, command_id="cmd-1"):
+        return await self.sender.handle_command(Command(
+            command_id=command_id, robot_id="robot-dev-01", type=command_type,
+            label=command_type, params=params, initiated_by=who))
+
+    def goto_task(self, goal_id="goal-1", who="operator-1", **params):
+        p = {"x_m": 1.5, "y_m": -2.0, "yaw_rad": None, "map_id": NAV_MAP, "floor_id": "f1"}
+        p.update(params)
+        return asyncio.ensure_future(self.send("NAV_GOTO", who, p, goal_id))
+
+    async def until_goal_sent(self, count, task=None):
+        for _ in range(200):
+            if len(self.goals()) >= count or (task is not None and task.done()):
+                return
+            await asyncio.sleep(0)
+        raise AssertionError("the goal never reached the child")
+
+    async def goto(self, goal_id="goal-1", who="operator-1", accept=True, **params):
+        """NAV_GOTO, with Nav2 accepting it unless accept=False."""
+        before = len(self.goals())
+        task = self.goto_task(goal_id, who, **params)
+        if accept:
+            await self.until_goal_sent(before + 1, task)
+            if not task.done():
+                await self.answer("accepted")
+        return await task
+
+
+def _reset_params(**over):
+    p = {"x_m": 3.0, "y_m": 4.0, "heading_deg": 90.0, "map_id": NAV_MAP, "floor_id": "f1"}
+    p.update(over)
+    return p
+
+
+async def nav_rig(make_config, **kwargs):
+    return await _NavRig(make_config, **kwargs).start()
+
+
+# --- starting a goal ------------------------------------------------------------
+
+
+async def test_nav_goto_sends_the_goal_and_acquires_nav_ownership(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(yaw_rad=0.5)
+
+    # The ack completes once Nav2 accepts -- never held open for the walk.
+    assert cmd.current_stage == "execution_completed"
+    assert rig.goals() == [{"x": 1.5, "y": -2.0, "yaw": 0.5, "id": 1}]
+    assert rig.safety.control_owner == "nav:goal-1"
+    assert rig.sup.armed
+    status = rig.nav.status
+    assert (status.goal_id, status.state, status.map_id) == ("goal-1", "active", NAV_MAP)
+    assert (status.x_m, status.y_m, status.yaw_rad, status.reason) == (1.5, -2.0, 0.5, None)
+    assert rig.statuses[-1] == status
+
+
+async def test_nav_goto_arms_the_supervisor_only_once_nav2_has_accepted(make_config):
+    rig = await nav_rig(make_config)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    assert not rig.sup.armed and not task.done()
+    await rig.answer("accepted")
+    assert (await task).current_stage == "execution_completed"
+    assert rig.sup.armed
+
+
+@pytest.mark.parametrize("setup,reason", [
+    (lambda r: setattr(r.position, "quality", "lost"), "localization_lost"),
+    (lambda r: setattr(r.joy_link, "remote", True), "joy_unusable: remote active"),
+    (lambda r: r.state.update("stand_down", "STAND", "walk", "quad"), "joy_unusable: robot in stand_down"),
+    (lambda r: r.safety.acquire_control("operator-1"), "operator_has_control"),
+])
+async def test_nav_goto_is_refused_when_the_supervisor_refuses(make_config, setup, reason):
+    rig = await nav_rig(make_config)
+    setup(rig)
+    owner = rig.safety.control_owner
+    cmd = await rig.goto(accept=False)
+
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason == f"REJECTED_NAV_REFUSED: {reason}"
+    assert rig.goals() == []
+    assert rig.safety.control_owner == owner and not rig.sup.armed
+    assert rig.statuses == []
+
+
+async def test_nav_goto_is_new_work_for_the_battery(make_config):
+    """Above the drive floor the supervisor alone would let it walk; a goal is
+    new work, so the 15 % threshold refuses it first."""
+    rig = await nav_rig(make_config, battery=10.0)
+    cmd = await rig.goto(accept=False)
+    assert cmd.failure_reason == "REJECTED_LOW_BATTERY"
+    assert rig.goals() == []
+
+
+async def test_nav_goto_is_refused_when_the_map_id_does_not_match(make_config):
+    """The console holds a stale map: refuse rather than walk in the wrong frame."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(accept=False, map_id="map-old")
+    assert cmd.failure_reason.startswith("REJECTED_NAV_MAP_MISMATCH: ")
+    assert "map-old" in cmd.failure_reason and NAV_MAP in cmd.failure_reason
+    assert rig.goals() == [] and rig.safety.control_owner is None
+
+
+async def test_nav_without_a_configured_map_fails_closed(make_config):
+    rig = await nav_rig(make_config, map_id="")
+    goto = await rig.goto(accept=False)
+    reset = await rig.send("RESET_POSITION", params=_reset_params())
+    for cmd in (goto, reset):
+        assert cmd.failure_reason.startswith("REJECTED_NAV_NO_MAP: "), cmd.failure_reason
+        assert "NAV_MAP_ID" in cmd.failure_reason
+    assert rig.proc.sent() == []
+
+
+@pytest.mark.parametrize("params", [
+    {"x_m": "NaN"}, {"x_m": True}, {"y_m": None}, {"yaw_rad": float("inf")}, {"map_id": None},
+])
+async def test_nav_goto_revalidates_its_params_on_the_bridge(make_config, params):
+    """The backend publishes the raw dict; the bridge is the boundary."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(accept=False, **params)
+    assert cmd.failure_reason.startswith("REJECTED_INVALID_PARAMS: "), cmd.failure_reason
+    assert rig.goals() == []
+
+
+async def test_nav_goto_sends_numbers_even_when_the_console_sent_strings(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(x_m="1.25", y_m="-0.5")
+    assert cmd.current_stage == "execution_completed"
+    assert rig.goals()[0]["x"] == 1.25 and rig.goals()[0]["y"] == -0.5
+
+
+async def test_nav_goto_is_refused_as_a_mission_step(make_config):
+    """MISSION_FORBIDDEN_STEP_TYPES -- a program may not navigate this week."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto(who="mission:run-1", accept=False)
+    assert cmd.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert rig.goals() == []
+
+
+async def test_nav_goto_while_an_operator_takes_control_is_refused(make_config):
+    """Between the cancel and the claim of TAKE_CONTROL nobody owns the robot;
+    a goal must not slip into that window and walk off under the operator."""
+
+    class GatedStand(_StubAdapter):
+        def __init__(self):
+            super().__init__(sdk_state="balance_stand")
+            self.gate = asyncio.Event()
+            self.entered = asyncio.Event()
+
+        async def set_state(self, target):
+            self.entered.set()
+            await self.gate.wait()
+            await super().set_state(target)
+
+    adapter = GatedStand()
+    rig = await nav_rig(make_config, adapter=adapter)
+    take = asyncio.ensure_future(rig.send("TAKE_CONTROL", "operator-2"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+    cmd = await rig.goto(accept=False)
+    adapter.gate.set()
+    await take
+
+    assert cmd.failure_reason.startswith("REJECTED_NOT_CONTROL_OWNER: ")
+    assert rig.goals() == []
+    assert rig.safety.control_owner == "operator-2"
+
+
+async def test_nav2_rejecting_the_goal_fails_the_command_and_releases_control(make_config):
+    rig = await nav_rig(make_config)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    await rig.answer("rejected")
+    cmd = await task
+
+    assert cmd.failure_reason.startswith("REJECTED_NAV2_REJECTED: ")
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("refused", "nav2_rejected")
+    await _nav_settle()
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_no_answer_from_nav2_fails_closed_and_cancels_the_goal(make_config):
+    rig = await nav_rig(make_config, accept_timeout_s=0.05)
+    cmd = await rig.goto(accept=False)
+
+    assert cmd.failure_reason.startswith("REJECTED_NAV2_NO_RESPONSE: ")
+    assert CANCEL in rig.log
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("refused", "nav2_no_response")
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_a_goal_whose_command_times_out_waiting_for_nav2_lets_go(make_config):
+    """The command budget can end the wait before Nav2 answers: the goal must
+    not be left holding control, or running in Nav2, with nobody waiting."""
+    rig = await nav_rig(make_config, cmd_timeout_s=0.05, accept_timeout_s=5.0)
+    cmd = await rig.goto(accept=False)
+    await _nav_settle()
+
+    assert cmd.current_stage == "timed_out"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("refused", "nav_start_cancelled")
+    assert CANCEL in rig.log
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_a_dead_nav_child_refuses_the_goal_with_its_reason(make_config):
+    rig = await nav_rig(make_config)
+    rig.proc.die(1)
+    await _nav_settle()
+    cmd = await rig.goto(accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_NAV_UNAVAILABLE: nav relay exited")
+    assert rig.safety.control_owner is None
+
+
+# --- how a goal ends ---------------------------------------------------------------
+
+
+async def test_nav_goal_is_published_active_then_succeeded(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    await rig.answer("succeeded")
+    await _nav_settle()
+
+    assert [s.state for s in rig.statuses] == ["active", "succeeded"]
+    assert rig.nav.status.reason is None and rig.nav.status.goal_id == "goal-1"
+    assert DRIVE_STOP in rig.log
+    assert CANCEL not in rig.log  # the goal is over; nothing to cancel
+    assert rig.safety.control_owner is None and not rig.sup.armed and not rig.nav.active
+
+
+async def test_a_nav2_abort_is_published_with_its_reason(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    await rig.answer("aborted")
+    await _nav_settle()
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("aborted", "nav2_aborted")
+    assert rig.safety.control_owner is None
+
+
+async def test_nav_goal_is_published_refused_with_the_supervisors_reason(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.position.quality = "lost"
+    await rig.sup.tick()
+    await _nav_settle()
+
+    assert [s.state for s in rig.statuses] == ["active", "refused"]
+    assert rig.nav.status.reason == "localization_lost"
+    assert DRIVE_STOP in rig.log and CANCEL in rig.log  # the supervisor's own stop
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_a_stale_terminal_word_never_ends_the_next_goal(make_config):
+    """Decision 5: the "succeeded" of goal 1, already in the pipe when goal 2
+    was sent, must not read as goal 2 arriving."""
+    rig = await nav_rig(make_config)
+    await rig.goto("goal-1")
+    task = rig.goto_task("goal-2", x_m=5.0)
+    await rig.until_goal_sent(2, task)
+    await rig.answer("succeeded", goal=1)  # the old goal's word, late
+
+    assert not task.done()
+    assert rig.nav.status.goal_id == "goal-2" and rig.nav.status.state == "active"
+    assert rig.safety.control_owner == "nav:goal-2"
+    await rig.answer("accepted")
+    assert (await task).current_stage == "execution_completed"
+    assert rig.nav.status.state == "active"
+
+
+async def test_a_new_goal_replaces_the_one_walking(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto("goal-1")
+    task = rig.goto_task("goal-2", x_m=5.0)
+    await rig.until_goal_sent(2, task)
+    # Nav2 is still steering the OLD goal until it accepts the new one: nothing
+    # it sends may be forwarded meanwhile.
+    assert not rig.sup.armed
+    await rig.answer("accepted")
+    cmd = await task
+
+    assert cmd.current_stage == "execution_completed"
+    assert rig.safety.control_owner == "nav:goal-2" and rig.sup.armed
+    assert [(s.goal_id, s.state, s.reason) for s in rig.statuses] == [
+        ("goal-1", "active", None), ("goal-1", "canceled", "superseded"), ("goal-2", "active", None)]
+    assert CANCEL not in rig.log  # Nav2 preempts; no cancel may chase the new goal
+
+
+async def test_a_rejected_replacement_leaves_the_robot_undriven(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto("goal-1")
+    task = rig.goto_task("goal-2", x_m=5.0)
+    await rig.until_goal_sent(2, task)
+    await rig.answer("rejected")
+    cmd = await task
+    await _nav_settle()
+
+    assert cmd.failure_reason.startswith("REJECTED_NAV2_REJECTED: ")
+    assert (rig.nav.status.goal_id, rig.nav.status.state) == ("goal-2", "refused")
+    assert rig.statuses[-1] == rig.nav.status  # the console reads the refusal last
+    assert not rig.sup.armed and rig.safety.control_owner is None
+    # Nav2 may still steer the old goal; nothing it sends reaches the robot.
+    rig.link.last_cmd_vel = CmdVel(0.3, 0.0, 0.0, captured_at=rig.link._clock())
+    sets = list(rig.drive.sets)
+    await rig.sup.tick()
+    assert rig.drive.sets == sets
+
+
+async def test_a_terminal_word_before_accepted_is_never_read_as_arrival(make_config):
+    rig = await nav_rig(make_config)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    await rig.answer("succeeded")
+    cmd = await task
+    assert cmd.current_stage == "execution_failed"
+    assert rig.nav.status.state == "aborted"
+    assert rig.nav.status.reason == "nav2_unexpected_succeeded"
+    assert CANCEL in rig.log
+
+
+# --- stopping: each stop path cancels the goal and stops the drive itself ----------
+
+
+async def test_estop_cancels_an_active_goal_and_stops_the_drive(make_config):
+    """Review Focus #3: the stop cuts the drive and cancels the Nav2 goal inside
+    the E-Stop handler -- not on the next supervisor tick, which a walk switch
+    can block for seconds."""
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.log.clear()
+    cmd = await rig.send("ESTOP", "operator-9")
+
+    assert cmd.current_stage == "execution_completed"
+    # Already done when the handler returns, in this order: the drive, the
+    # robot, then the Nav2 goal -- emergency never waits on the relay child.
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_estop_disarms_nav_and_latches_before_it_awaits_anything(make_config):
+    """Nothing may be forwarded while the E-Stop is on its way to the robot:
+    at E-Stop's first await (the early drive stop) nav is already disarmed
+    and the latch set, and the robot has not yet been asked anything."""
+    seen_at_first_await = []
+
+    class ProbedDrive(_NavDrive):
+        async def stop(self):
+            if not seen_at_first_await:
+                seen_at_first_await.append(
+                    (rig.sup.armed, rig.safety.estop_active, ("get_sdk_state",) in rig.log))
+            await super().stop()
+
+    class LoggedState(_StubAdapter):
+        async def get_sdk_state(self):
+            self.call_log.append(("get_sdk_state",))
+            return await super().get_sdk_state()
+
+    rig = await nav_rig(make_config, adapter=LoggedState(sdk_state="balance_stand"))
+    rig.drive.__class__ = ProbedDrive
+    await rig.goto()
+    assert rig.sup.armed
+    rig.log.clear()
+    await rig.send("ESTOP", "operator-9")
+    assert seen_at_first_await == [(False, True, False)]
+
+
+async def test_estop_ends_a_mission_run_before_it_asks_the_robot_anything(make_config):
+    """The latch is set before get_sdk_state now, so a step dispatched while
+    the robot is slow to answer is refused REJECTED_ESTOP. The run is ended
+    `estop` first, so that refusal is never read as a failed step."""
+
+    class LoggedState(_StubAdapter):
+        async def get_sdk_state(self):
+            self.call_log.append(("get_sdk_state",))
+            return await super().get_sdk_state()
+
+    adapter = LoggedState(sdk_state="walk")
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda _a: None,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor(adapter)
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_command("ESTOP"))
+    assert adapter.call_log[0] == ("executor", "abort:estop")
+    assert adapter.call_log[1] == ("get_sdk_state",)
+
+
+async def test_estop_stops_nav_while_the_robot_is_slow_to_answer(make_config):
+    """Review Focus #3. handle_command asks the robot its state before the
+    E-Stop branch -- a gRPC round trip measured at 3 s when the robot does not
+    answer. /joy is DDS, independent of gRPC, so a still-armed supervisor
+    would keep driving the whole time. It must not."""
+
+    class SlowState(_StubAdapter):
+        def __init__(self):
+            super().__init__(sdk_state="balance_stand")
+            self.gate = asyncio.Event()
+            self.gate.set()
+            self.entered = asyncio.Event()
+
+        async def get_sdk_state(self):
+            self.entered.set()
+            await self.gate.wait()
+            return await super().get_sdk_state()
+
+    adapter = SlowState()
+    rig = await nav_rig(make_config, adapter=adapter)
+    await rig.goto()
+    assert rig.sup.armed
+    adapter.gate.clear()
+    adapter.entered.clear()
+    rig.log.clear()
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    await asyncio.wait_for(adapter.entered.wait(), 1.0)
+
+    # The robot has not answered, and yet:
+    assert not rig.sup.armed
+    assert rig.safety.estop_active
+    assert DRIVE_STOP in rig.log
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+    rig.link.last_cmd_vel = CmdVel(0.3, 0.0, 0.0, captured_at=rig.link._clock())
+    sets = list(rig.drive.sets)
+    await rig.sup.tick()
+    assert rig.drive.sets == sets  # not one more sample goes out
+    assert ("set_state", "emergency") not in rig.log
+
+    adapter.gate.set()
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None
+
+
+async def test_estop_reaches_the_robot_promptly_when_the_nav_child_is_wedged(make_config, monkeypatch):
+    """A relay child that stops reading must not hold back `emergency`."""
+    monkeypatch.setattr(nav_link, "WRITE_TIMEOUT_S", 0.3)
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.proc.stdin.stall = True  # every drain now hangs until the link gives up
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    while ("set_state", "emergency") not in rig.log:
+        assert loop.time() - started < 0.5, "emergency waited on the nav cancel"
+        await asyncio.sleep(0.005)
+    assert not estop.done()  # still waiting on the wedged child -- after emergency
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert not rig.link.available  # the link gave up on the child and killed it
+
+
+async def test_estop_with_no_goal_still_sends_a_defensive_nav2_cancel_after_emergency(make_config):
+    """Final review M2: the child can hold a Nav2 goal this side has let go of
+    (a replacement that was refused or never sent). E-Stop cancels it anyway,
+    as NAV_CANCEL does -- after `emergency`, never before it."""
+    rig = await nav_rig(make_config)
+    cmd = await rig.send("ESTOP", "operator-9")
+    assert cmd.current_stage == "execution_completed"
+    assert CANCEL in rig.log
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+
+
+async def test_estop_with_the_nav_child_down_still_reaches_the_robot(make_config):
+    rig = await nav_rig(make_config)
+    rig.proc.die(1)
+    await _nav_settle()
+    cmd = await rig.send("ESTOP", "operator-9")
+    assert cmd.current_stage == "execution_completed"
+    assert ("set_state", "emergency") in rig.log
+    assert CANCEL not in rig.log
+
+
+async def test_estop_is_accepted_while_nav_owns_control(make_config):
+    """E-Stop is never gated by ownership."""
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    assert rig.safety.control_owner == "nav:goal-1"
+    cmd = await rig.send("ESTOP", "someone-else")
+    assert cmd.current_stage == "execution_completed"
+    assert rig.adapter.set_state_calls[-1] == "emergency"
+
+
+async def test_estop_while_nav2_has_not_answered_ends_the_goal(make_config):
+    rig = await nav_rig(make_config)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    await rig.send("ESTOP", "operator-9")
+    cmd = await task
+    assert cmd.current_stage == "execution_failed"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+    assert CANCEL in rig.log and not rig.sup.armed
+
+
+async def test_take_control_cancels_an_active_goal(make_config):
+    """Review Focus #4: the operator wins -- goal cancelled, nav ownership
+    dropped, and DRIVE takes the channel."""
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.log.clear()
+    cmd = await rig.send("TAKE_CONTROL", "operator-2")
+
+    assert cmd.current_stage == "execution_completed"
+    assert rig.safety.control_owner == "operator-2"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "operator_took_control")
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL) < rig.log.index(("set_state", "balance_stand"))
+    assert not rig.sup.armed
+    # The operator now drives: DRIVE is theirs.
+    drive = await rig.send("DRIVE", "operator-2", {"vx": 0.3})
+    assert drive.current_stage == "execution_completed"
+    assert rig.drive.sets[-1] == (0.3, 0.0, 0.0)
+
+
+async def test_release_control_ends_an_active_goal(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    cmd = await rig.send("RELEASE_CONTROL", "operator-2")
+    assert cmd.current_stage == "execution_completed"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "release_control")
+    assert DRIVE_STOP in rig.log and CANCEL in rig.log
+    assert rig.safety.control_owner is None
+
+
+async def test_nav_cancel_ends_the_goal_for_anyone(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    cmd = await rig.send("NAV_CANCEL", "operator-9")
+    assert cmd.current_stage == "execution_completed"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "operator")
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_nav_cancel_is_accepted_while_an_operator_holds_control(make_config):
+    """Stopping must never need ownership -- and with no goal walking it must
+    not stop the operator's own drive either."""
+    rig = await nav_rig(make_config)
+    rig.safety.acquire_control("operator-1")
+    cmd = await rig.send("NAV_CANCEL", "operator-2")
+    assert cmd.current_stage == "execution_completed"
+    assert rig.safety.control_owner == "operator-1"
+    assert rig.drive.stops == 0
+
+
+async def test_nav_cancel_is_accepted_under_the_estop_latch(make_config):
+    rig = await nav_rig(make_config)
+    await rig.send("ESTOP")
+    cmd = await rig.send("NAV_CANCEL", "operator-2")
+    assert cmd.current_stage == "execution_completed"
+
+
+async def test_stop_all_motion_cancels_the_nav_goal(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    await rig.sender.stop_all_motion("mission pause")
+    assert rig.nav.status.state == "canceled"
+    assert DRIVE_STOP in rig.log and CANCEL in rig.log
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_the_handheld_remote_mid_goal_ends_it_without_waiting_for_a_tick(make_config):
+    """The remote wins: the goal is cancelled, not paused, by the controller's
+    own check -- which runs even while a supervisor tick is stuck in a walk switch."""
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.joy_link.remote = True
+    await rig.nav.check_once()
+
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("refused", "joy_unusable: remote active")
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None and not rig.sup.armed
+
+
+async def test_losing_the_nav_child_mid_goal_ends_the_goal(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    rig.proc.die(1)
+    await _nav_settle()
+    await rig.nav.check_once()
+    assert rig.nav.status.state == "refused"
+    assert rig.nav.status.reason.startswith("nav_link: nav relay exited")
+    assert DRIVE_STOP in rig.log
+    assert rig.safety.control_owner is None
+
+
+class _Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+async def test_a_goal_nav2_has_gone_silent_on_ends_and_lets_go(make_config):
+    """No /cmd_vel and no terminal word for NAV_SILENT_GOAL_S: the goal ends
+    aborted, control is released and idle power-down can run again."""
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    await rig.goto()
+    clock.t += 44.0
+    await rig.nav.check_once()
+    assert rig.nav.active
+    clock.t += 2.0
+    await rig.nav.check_once()
+
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("aborted", "nav2_silent")
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL)
+    assert rig.safety.control_owner is None and not rig.sup.armed and not rig.nav.active
+
+
+async def test_fresh_cmd_vel_keeps_a_long_goal_alive(make_config):
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    await rig.goto()
+    clock.t += 40.0
+    rig.proc.say({"cmd_vel": {"vx": 0.2, "vy": 0.0, "wz": 0.0, "t": 1.0}})
+    await _nav_settle()
+    clock.t += 40.0  # 80 s into the walk, 40 s since Nav2 last spoke
+    await rig.nav.check_once()
+    assert rig.nav.active
+    clock.t += 6.0
+    await rig.nav.check_once()
+    assert rig.nav.status.reason == "nav2_silent"
+
+
+async def test_the_silence_limit_does_not_apply_before_nav2_accepts(make_config):
+    """Before acceptance the accept timeout governs; the silence limit is for
+    a goal that is walking."""
+    clock = _Clock()
+    rig = await nav_rig(make_config, clock=clock, silent_goal_s=45.0)
+    task = rig.goto_task()
+    await rig.until_goal_sent(1, task)
+    clock.t += 100.0
+    await rig.nav.check_once()
+    assert rig.nav.active and not task.done()
+    await rig.answer("accepted")
+    assert (await task).current_stage == "execution_completed"
+    await rig.nav.check_once()
+    assert rig.nav.active  # the walk's silence counts from acceptance
+
+
+async def test_while_a_goal_walks_only_its_stoppers_may_move_the_robot(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    drive = await rig.send("DRIVE", "operator-1", {"vx": 0.3})
+    lights = await rig.send("LED_SIGNAL", "operator-1", {"pattern": "blink"})
+    assert drive.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
+    assert lights.current_stage == "execution_completed"
+    assert rig.nav.active
+
+
+# --- RESET_POSITION: the operator places the robot ---------------------------------
+
+
+async def test_reset_position_seeds_amcl_on_the_nav_map(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=90.0))
+    assert cmd.current_stage == "execution_completed"
+    pose, = rig.initial_poses()
+    assert (pose["x"], pose["y"]) == (3.0, 4.0)
+    assert pose["yaw"] == pytest.approx(math.pi / 2)
+
+
+async def test_reset_position_on_a_stale_map_is_refused(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(map_id="map-old"))
+    assert cmd.failure_reason.startswith("REJECTED_NAV_MAP_MISMATCH: ")
+    assert rig.initial_poses() == []
+
+
+async def test_reset_position_while_a_goal_walks_is_refused(make_config):
+    """Moving the believed position mid-walk would redirect the walk silently;
+    the operator cancels first."""
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    cmd = await rig.send("RESET_POSITION", "operator-9", _reset_params())
+    assert cmd.failure_reason.startswith("REJECTED_NAV_GOAL_ACTIVE: ")
+    assert rig.initial_poses() == [] and rig.nav.active
+
+
+async def test_reset_position_needs_control_when_an_operator_holds_it(make_config):
+    rig = await nav_rig(make_config)
+    rig.safety.acquire_control("operator-1")
+    other = await rig.send("RESET_POSITION", "operator-2", _reset_params())
+    mine = await rig.send("RESET_POSITION", "operator-1", _reset_params())
+    assert other.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
+    assert mine.current_stage == "execution_completed"
+
+
+# --- nav disabled: an un-updated device -------------------------------------------
+
+
+def _plain_sender(make_config, position=None, **kwargs):
+    acks = []
+    sender = CommandSender(
+        _StubAdapter(sdk_state="balance_stand"), SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=_StubVelocityDriver(),
+        position_provider=position, **kwargs)
+    return sender, acks
+
+
+@pytest.mark.parametrize("command_type,params", [
+    ("NAV_GOTO", {"x_m": 1.0, "y_m": 2.0, "map_id": NAV_MAP, "floor_id": "f1"}),
+    ("NAV_CANCEL", None),
+])
+async def test_nav_commands_are_refused_with_a_reason_when_nav_is_off(make_config, command_type, params):
+    sender, acks = _plain_sender(make_config)
+    await sender.handle_command(_command(command_type, params))
+    assert acks[-1].current_stage == "execution_failed"
+    assert acks[-1].failure_reason.startswith("REJECTED_NAV_DISABLED: ")
+    assert "NAV_ENABLED" in acks[-1].failure_reason
+
+
+async def test_nav_commands_say_why_when_nav_is_on_but_cannot_run(make_config):
+    sender, acks = _plain_sender(
+        make_config, nav_unavailable_reason="nav needs DRIVE_CHANNEL=joy, not 'auto'")
+    await sender.handle_command(_command(
+        "NAV_GOTO", {"x_m": 1.0, "y_m": 2.0, "map_id": NAV_MAP, "floor_id": "f1"}))
+    assert acks[-1].failure_reason == "REJECTED_NAV_UNAVAILABLE: nav needs DRIVE_CHANNEL=joy, not 'auto'"
+
+
+async def test_reset_position_without_nav_places_the_dead_reckoning_estimate(make_config):
+    from test_position_provider import _frame
+    position = DeadReckoningPositionProvider()
+    position.update(_frame(x=1.0, y=1.0, yaw_rad=0.0))
+    sender, acks = _plain_sender(make_config, position=position)
+    await sender.handle_command(_command("RESET_POSITION", _reset_params(heading_deg=180.0)))
+
+    assert acks[-1].current_stage == "execution_completed"
+    pos = position.get_position()
+    assert (round(pos.x_m, 6), round(pos.y_m, 6), round(pos.heading_deg, 6)) == (3.0, 4.0, 180.0)
+
+
+async def test_reset_position_without_nav_before_any_odometry_is_refused(make_config):
+    sender, acks = _plain_sender(make_config, position=DeadReckoningPositionProvider())
+    await sender.handle_command(_command("RESET_POSITION", _reset_params()))
+    assert acks[-1].failure_reason.startswith("REJECTED_NO_ODOMETRY: ")
+
+
+async def test_reset_position_without_nav_or_a_position_provider_is_refused(make_config):
+    sender, acks = _plain_sender(make_config)
+    await sender.handle_command(_command("RESET_POSITION", _reset_params()))
+    assert acks[-1].failure_reason.startswith("REJECTED_POSITION_UNAVAILABLE: ")

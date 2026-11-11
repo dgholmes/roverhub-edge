@@ -70,6 +70,13 @@ jobs:
       - name: Test robot_bridge
         working-directory: roverhub-edge/robot_bridge
         run: pytest -q
+      # nav_stack's pure parts, no ROS: Nav2's limits against the /joy curves
+      # (the only guard on the floor constraint), the backup-free behaviour
+      # trees, the declared launch chain (read as a syntax tree) and the scan
+      # slicer. PyYAML and numpy come from robot_bridge/requirements.txt.
+      - name: Test nav_stack
+        working-directory: roverhub-edge
+        run: pytest -q nav_stack/tests
       - name: Test sdk_playground
         working-directory: roverhub-edge/sdk_playground
         run: pytest -q

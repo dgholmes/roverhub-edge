@@ -1,0 +1,225 @@
+"""Whether Nav2 may drive the robot, and the loop that lets it.
+
+WHY
+---
+Nav2's /cmd_vel reaches the bridge through the relay child (nav_link.py) and
+goes to the robot only through `DriveChannel.set_velocity()`, the path every
+manual DRIVE takes. This module is the gate between the two. It is
+deliberately small: each tick at JOY_HZ it asks `may_drive()`, then either
+stops, or forwards the latest sample.
+
+  * A refusal -- E-Stop, someone else holding control, a battery under the
+    drive floor or unknown, localisation lost, /joy unusable -- stops the
+    drive *before anything else is awaited*, so no queued setpoint can follow
+    the stop; then cancels the Nav2 goal; then disarms. A tick that raises
+    is a refusal too (`supervisor_error: ...`): the gate fails closed.
+  * A sample older than `cmd_vel_stale_ms` is a stop, not a hold: the robot
+    keeps walking on its last stick (plan Task 1), so Nav2 going quiet must
+    not mean "carry on". The goal stands, and a fresh sample drives again.
+  * Otherwise the sample goes out as a walk at speed_ratio=100: Nav2 commands
+    absolute m/s, and the operator's speed setting is not its to scale.
+
+ARMING
+------
+A refusal disarms the supervisor, and it stays disarmed after the condition
+clears: a robot that stopped because it lost itself does not start again
+without a person. `arm()` is the only way back, and Task 8 calls it when a
+NAV_GOTO is accepted (after its own start checks, which include the new-work
+battery threshold). `disarm()` is for the caller ending a goal itself --
+succeeded, cancelled by the operator -- and the next tick stops any drive in
+progress. Neither touches the Nav2 goal; the caller owns that.
+
+There is no permit and no TTL: the relay child publishes nothing to the robot,
+so `JoyDriver.stale()` resting a robot whose setpoints stop, and the joy
+child's EOF rest for a killed parent, are the deadman.
+
+WHAT IT NEVER DOES
+------------------
+It never touches the adapter. Robot state comes from main's `_LatestState`,
+which the telemetry loop refreshes at 10 Hz: a gRPC round trip per tick
+blocks 3 s on a robot that does not answer, with the robot still walking.
+And it only runs over DRIVE_CHANNEL=joy -- under `auto` an unusable /joy falls
+back to gRPC silently, whose RPC settles make continuous control unusable --
+so construction refuses any other mode.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import TYPE_CHECKING, Callable, Optional
+
+from joy_mapping import JOY_HZ
+from safety_manager import NAV_OWNER_PREFIX
+
+if TYPE_CHECKING:  # main imports this module; only the type is wanted here
+    from drive_channel import DriveChannel
+    from joy_driver import JoyDriver
+    from main import _LatestState
+    from nav_link import NavLink
+    from position_provider import PositionProvider
+    from safety_manager import SafetyManager
+
+logger = logging.getLogger("robot_bridge.nav_supervisor")
+
+# Control held by a nav goal: "nav:<goal_id>" (NAV_OWNER_PREFIX, defined with
+# the gate that honours it). Any other owner is a rival.
+NAV_GAIT = "walk"
+NAV_SPEED_RATIO = 100
+
+_BATTERY_REASONS = {
+    "REJECTED_BATTERY_CRITICAL": "battery_critical",
+    "REJECTED_BATTERY_UNKNOWN": "battery_unknown",
+}
+
+
+class NavSupervisor:
+    def __init__(
+        self,
+        link: "NavLink",
+        drive: "DriveChannel",
+        safety: "SafetyManager",
+        position: "PositionProvider",
+        joy: "JoyDriver",
+        latest_state: "_LatestState",
+        battery_percent_provider: Callable[[], Optional[float]],
+        cmd_vel_stale_ms: int = 300,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        period_s: float = 1.0 / JOY_HZ,
+    ) -> None:
+        if drive.mode != "joy":
+            raise ValueError(
+                f"nav needs DRIVE_CHANNEL=joy, not {drive.mode!r}: under auto an "
+                "unusable /joy would fall back to gRPC silently"
+            )
+        self._link = link
+        self._drive = drive
+        self._safety = safety
+        self._position = position
+        self._joy = joy
+        self._state = latest_state
+        self._battery = battery_percent_provider
+        self._stale_s = cmd_vel_stale_ms / 1000.0
+        self._clock = clock
+        self._period_s = period_s
+        self._armed = False
+        # True from a set_velocity until the stop that ends it, so a stop goes
+        # out once per drive: repeated stops keep /joy's rest from finishing.
+        self._driving = False
+        # Why the last goal was stopped, until the next arm().
+        self.refusal: Optional[str] = None
+        # Called with the reason after a refusal has stopped the drive and
+        # cancelled the goal, so the operator can be told. Never affects the stop.
+        self.on_refusal: Optional[Callable[[str], None]] = None
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def arm(self) -> None:
+        """A person sent a goal: nav may drive again, while may_drive() allows."""
+        self._armed = True
+        self.refusal = None
+
+    def disarm(self) -> None:
+        """Stop forwarding; the next tick stops any drive in progress."""
+        self._armed = False
+
+    def may_drive(self) -> Optional[str]:
+        """None if nav may drive now, else the first reason it may not, in
+        this order: E-Stop, control, battery, localisation, /joy. No I/O."""
+        if self._safety.estop_active:
+            return "estop"
+        owner = self._safety.control_owner
+        if owner is not None and not owner.startswith(NAV_OWNER_PREFIX):
+            return "operator_has_control"
+        # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
+        # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
+        rejection = self._safety.battery_rejection("drive_home", self._battery())
+        if rejection is not None:
+            return _BATTERY_REASONS.get(rejection, rejection)
+        if self._position.get_position().quality == "lost":
+            return "localization_lost"
+        state = self._state
+        reason = self._joy.unusable_reason(state.gait, state.robot_type, state.sdk_state)
+        if reason is not None:
+            return f"joy_unusable: {reason}"
+        return None
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Tick every `period_s` until `stop_event`; a drive still going when
+        it ends is stopped."""
+        try:
+            while not stop_event.is_set():
+                try:
+                    await self.tick()
+                except Exception as exc:
+                    # Fail closed: a fault in the gate -- get_position, the
+                    # battery, the joy check -- is a refusal, never a pass.
+                    # Looping on would leave the robot on Nav2's last setpoint
+                    # until JoyDriver's watchdog, with the goal still running
+                    # and nobody told. Nor may it kill the bridge's task group.
+                    logger.exception("nav supervisor tick failed")
+                    try:
+                        await self._refuse(f"supervisor_error: {exc!r}")
+                    except Exception:
+                        logger.exception("nav supervisor could not refuse after a fault")
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self._period_s)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if self._driving:
+                self._driving = False
+                await self._drive.stop()
+
+    async def tick(self) -> None:
+        if not self._armed:
+            await self._stop_if_driving()
+            return
+        reason = self.may_drive()
+        if reason is not None:
+            await self._refuse(reason)
+            return
+        sample = self._link.last_cmd_vel
+        if sample is None or self._clock() - sample.captured_at > self._stale_s:
+            await self._stop_if_driving()
+            return
+        self._driving = True
+        try:
+            await self._drive.set_velocity(
+                (sample.vx, sample.vy, sample.wz), NAV_GAIT,
+                speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
+            )
+        except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
+            await self._refuse(f"drive_failed: {exc}")
+
+    async def _stop_if_driving(self) -> None:
+        if self._driving:
+            self._driving = False
+            await self._drive.stop()
+
+    async def _refuse(self, reason: str) -> None:
+        """Stop, cancel the goal, tell the operator -- each step attempted
+        whatever the one before it did. Never raises an Exception."""
+        # Flags first and the stop the first await: nothing may slip in ahead.
+        self._armed = False
+        self._driving = False
+        self.refusal = reason
+        try:
+            await self._drive.stop()
+        except Exception:
+            logger.exception("nav drive stop failed while refusing (%s)", reason)
+        finally:
+            try:
+                await self._link.cancel_goal()
+            except Exception:
+                logger.exception("nav goal cancel failed while refusing (%s)", reason)
+            logger.warning("nav stopped: %s", reason)
+            listener = self.on_refusal
+            if listener is not None:
+                try:
+                    listener(reason)
+                except Exception:
+                    logger.exception("nav refusal listener failed")

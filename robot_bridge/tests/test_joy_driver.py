@@ -596,3 +596,12 @@ async def test_an_invalid_setpoint_mid_drive_rests_before_raising(velocity, rati
     assert len(link.frames) == 2 + REST_FRAMES
     assert all(_is_rest(f) for f in link.frames[2:])
     assert not driver.active
+
+
+def test_remote_active_is_the_links_word_and_never_publishes():
+    """Nav watches the remote between its own ticks (Task 8): a plain read."""
+    driver, link, _, _, log = _driver()
+    assert driver.remote_active() is False
+    link.remote = True
+    assert driver.remote_active() is True
+    assert log == []
