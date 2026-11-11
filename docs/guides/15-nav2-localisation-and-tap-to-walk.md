@@ -222,6 +222,37 @@ drag the way it faces, release. That sends `RESET_POSITION`; the bridge turns it
 into AMCL's `/initialpose`. The robot's marker then reads its position from
 AMCL (provider `slam`).
 
+### 6.1 The lidar checks the placement (2026-11-11)
+
+A drag by eye on a blank floorplan can be well off: one left AMCL 1.8 m and
+75° from the truth, and AMCL went on saying it was localised. So your pose is
+now a hint. The relay matches the newest `/scan` against the localisation map
+(`/map`) within 3 m of it, at every heading, and places the robot where the
+scan fits, if it fits clearly. The console shows one of three outcomes:
+
+| Outcome | What happened |
+|---|---|
+| **confirmed** | The scan agrees: its match is within 0.25 m and 10° of where you put the robot. It is placed at the match. |
+| **corrected** | The scan clearly puts the robot somewhere else. It is placed there; check the marker. |
+| **unconfirmed** | Placed exactly where you said. The reason: `no_scan` (no `/scan` in the last second), `no_map`, `poor_fit` (under half the scan lands on the map anywhere nearby), `ambiguous` (two places fit about equally — a corridor, a symmetric room) or `unavailable` (the relay did not answer). Look at the marker before walking. |
+
+It takes well under a second. The robot should be standing still.
+
+### 6.2 The check before every walk
+
+Before each walk-to-point, the bridge asks the same question of AMCL's current
+pose. If the scan agrees, the walk goes. If the scan clearly puts the robot
+elsewhere, AMCL is corrected first and the walk goes from there — this is what
+catches the ~4 cm/min the foot odometry creeps while the robot lies still. If
+nothing fits, or the check cannot run, the walk is refused
+`REJECTED_NOT_LOCALISED`: set the position again (§6). A goal that replaces one
+already walking is not checked again: AMCL's pose is never moved under a walk.
+
+No-go zones are enforced against AMCL's pose, so leave the check on.
+`NAV_LOCATE_CHECK=false` in `robot_bridge/.env` turns it off — only for a site
+whose map the scan cannot match, and then walks trust AMCL alone. Set
+position's own check (§6.1) is not affected.
+
 <!-- First-walk results go in §7 once they are measured. -->
 
 ## 7. First walk
@@ -274,6 +305,7 @@ robot's foot odometry carries no usable speed; the transform still goes out.
 | `nav_up: --nav2 needs --planning-map` | No planning grid given, or the path is wrong. Make one (§3.1). The localisation map is never planned on. |
 | A goal is refused or aborts at once though the floor is clear | The goal, or the robot, is outside the walked corridor of the planning grid, so it is in unknown space. Tap on the path the robot walked during the survey, or re-survey to widen it. |
 | Walk refused or stopped "it can no longer see obstacles" (`scan_stale: lidar`, `front` or `back`) | That scan stopped arriving at the relay child for longer than `NAV_SCAN_STALE_MS`. `lidar` is `/scan` (the driver or `cloud_to_scan`); `front` and `back` are the robot's own scans through `scan_restamp`. Check `ros2 topic hz` on each. If `/scan` is only slow under load, raise the limit, up to 2000. |
+| Walk refused `REJECTED_NOT_LOCALISED` | The pre-walk check (§6.2): the scan does not match the map where AMCL has the robot, or no recent `/scan` / no `/map` reached the relay. Set the position again; if it comes back `unconfirmed`, its reason says which. |
 | Walk refused `zones_not_loaded` | `NAV_ZONES_FILE` is unset, unreadable, malformed, or made for a different map than `NAV_MAP_ID`. The bridge log says which at start-up. |
 | Walk refused or stopped "in or too close to a no-go zone" or "outside the site boundary" | The robot's own position is within `NAV_ZONE_MARGIN_M` of a zone. Drive it clear by hand; nav will not. |
 | Robot stops facing a wall and will not turn | The collision monitor's stop zone reaches 0.95 m ahead of the robot's centre, and a stop also zeroes turning. Take control and turn it away. |

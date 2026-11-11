@@ -27,6 +27,15 @@ old each scan was when it wrote the line, and this side adds the time since it
 read it. So a child that stops reporting -- hung, dead, or its stdout stuck --
 makes every scan read older by the second, and the supervisor's scan rule
 refuses as if the scans themselves had stopped. Nothing here has to notice.
+
+Placing the robot and checking its pose (2026-11-11) are requests with an
+answer: the child matches the newest /scan against the map and says what it
+did (nav_relay_process.py, LOCALISING). Each request carries a number the
+child echoes, and an answer for no request still waiting is dropped. Neither
+waits forever: `set_initial_pose` gives up after RESULT_TIMEOUT_S and returns
+None -- the pose may well have been published, it just went unconfirmed --
+while `check_localisation` raises, because a check nobody answered is not a
+pass.
 """
 from __future__ import annotations
 
@@ -39,7 +48,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from nav_relay_process import CANCEL_WAIT_S, SCAN_TOPICS
+from nav_relay_process import CANCEL_WAIT_S, LOCATE_OUTCOMES, SCAN_TOPICS
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -56,7 +65,15 @@ WRITE_TIMEOUT_S = 1.0
 CLOSE_WAIT_S = CANCEL_WAIT_S + 1.0
 TERMINATE_WAIT_S = 1.0
 
+# How long a placement or a check may take to be answered. The child's
+# worst case on the Jetson: building the map's distance field if /map has
+# only just arrived (~1 s), a near and a wide search (~0.5 s and up to 3 s,
+# the budget scan_locate is written to), then RESEED_SETTLE_S for TF.
+RESULT_TIMEOUT_S = 8.0
+
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
+# Why a placement was not matched (nav_relay_process.Localiser.place).
+PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable"})
 
 # The scan sources the child reports, in the order the supervisor checks them.
 SCAN_SOURCES: tuple[str, ...] = tuple(SCAN_TOPICS)
@@ -98,6 +115,36 @@ class ScanReport:
     captured_at: float  # monotonic, this process's clock
 
 
+@dataclass(frozen=True)
+class PlacedPose:
+    """The child's answer to an initial pose: what it published. `matched`
+    means the scan found the pose; otherwise it is the operator's, and
+    `reason` (PLACE_REASONS) says why. `fit` is the share of scan points on
+    the map at that pose, None without a scan or a map."""
+
+    matched: bool
+    reason: Optional[str]
+    x_m: float
+    y_m: float
+    yaw_rad: float
+    fit: Optional[float]
+
+
+@dataclass(frozen=True)
+class LocalisationCheck:
+    """The child's answer to a localisation check (LOCATE_OUTCOMES). `pose`
+    is where the robot is now believed to be and `previous` where AMCL had it
+    before, each (x_m, y_m, yaw_rad) or None when there was no pose. `settled`
+    is whether TF showed a reseed before the child answered."""
+
+    outcome: str
+    reason: Optional[str]
+    pose: Optional[tuple[float, float, float]]
+    previous: Optional[tuple[float, float, float]]
+    fit: Optional[float]
+    settled: bool
+
+
 def _finite(value) -> bool:
     if type(value) not in (int, float):
         return False
@@ -105,6 +152,62 @@ def _finite(value) -> bool:
         return math.isfinite(value)
     except OverflowError:  # an integer too large for a float: malformed, not fatal
         return False
+
+
+def _share(value) -> Optional[float] | bool:
+    """A fit: None, or a finite number in [0, 1]. False when malformed."""
+    if value is None:
+        return None
+    if _finite(value) and 0.0 <= value <= 1.0:
+        return float(value)
+    return False
+
+
+def _reason(value) -> Optional[str] | bool:
+    if value is None or (isinstance(value, str) and len(value) <= 64):
+        return value
+    return False
+
+
+def _placed_pose(obj) -> Optional[PlacedPose]:
+    """An initial_pose_result body, or None if it is malformed."""
+    if not isinstance(obj, dict) or type(obj.get("matched")) is not bool:
+        return None
+    xyz = _fields(obj, ("x", "y", "yaw"))
+    fit, reason = _share(obj.get("fit")), obj.get("reason")
+    if xyz is None or fit is False:
+        return None
+    if obj["matched"] and reason is not None:
+        return None
+    if not obj["matched"] and reason not in PLACE_REASONS:
+        return None
+    return PlacedPose(obj["matched"], reason, *xyz, fit=fit)
+
+
+def _optional_pose(obj) -> Optional[tuple[float, float, float]] | bool:
+    if obj is None:
+        return None
+    xyz = _fields(obj, ("x", "y", "yaw"))
+    return False if xyz is None else xyz
+
+
+def _localisation_check(obj) -> Optional[LocalisationCheck]:
+    """A locate_result body, or None if it is malformed."""
+    if not isinstance(obj, dict) or obj.get("outcome") not in LOCATE_OUTCOMES:
+        return None
+    if all(obj.get(name) is None for name in ("x", "y", "yaw")):
+        pose = None
+    else:
+        pose = _optional_pose({name: obj.get(name) for name in ("x", "y", "yaw")})
+    previous = _optional_pose(obj.get("from"))
+    fit, reason = _share(obj.get("fit")), _reason(obj.get("reason"))
+    if pose is False or previous is False or fit is False or reason is False:
+        return None
+    if type(obj.get("settled")) is not bool:
+        return None
+    if obj["outcome"] in ("ok", "reseeded") and pose is None:
+        return None  # a check that passed must say where the robot is
+    return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
 
 
 def _scan_ages(obj) -> Optional[dict[str, Optional[float]]]:
@@ -143,10 +246,16 @@ class NavLink:
         spawn: Callable[[], Awaitable[ProcessLike]],
         clock: Callable[[], float] = time.monotonic,
         ready_timeout_s: float = READY_TIMEOUT_S,
+        result_timeout_s: float = RESULT_TIMEOUT_S,
     ) -> None:
         self._spawn = spawn
         self._clock = clock
         self._ready_timeout_s = ready_timeout_s
+        self._result_timeout_s = result_timeout_s
+        # Placements and checks waiting for the child's answer, by (the
+        # answer's line key, the request's number).
+        self._request_seq = 0
+        self._pending: dict[tuple[str, int], asyncio.Future] = {}
         self._proc: Optional[ProcessLike] = None
         self._task: Optional[asyncio.Task] = None
         self._ready = asyncio.Event()
@@ -247,9 +356,57 @@ class NavLink:
         await self._send({"goal": {"x": x, "y": y, "yaw": yaw, "id": seq}})
         return seq
 
-    async def set_initial_pose(self, x: float, y: float, yaw: float) -> None:
-        """Seed AMCL. Raises NavLinkError if it cannot be handed over."""
-        await self._send({"initial_pose": {"x": x, "y": y, "yaw": yaw}})
+    async def set_initial_pose(self, x: float, y: float, yaw: float) -> Optional[PlacedPose]:
+        """Place the robot at (x, y, yaw) in the map frame: the child matches
+        the scan from there and seeds AMCL with the match, or with this pose.
+        Returns what it published, or None when no answer came within the
+        result timeout (an older child, or one that died after reading it):
+        the pose was handed over, it just went unconfirmed. Raises
+        NavLinkError only if it cannot be handed over."""
+        answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw},
+                                     "initial_pose_result")
+        if isinstance(answer, NavLinkError):
+            logger.warning("initial pose sent, but %s", answer)
+            return None
+        return answer
+
+    async def check_localisation(self) -> LocalisationCheck:
+        """Ask the child whether the scan agrees with AMCL's pose, letting it
+        reseed AMCL when the scan clearly says otherwise. Raises NavLinkError
+        when the check cannot be sent or is not answered in time: a check
+        nobody answered must never read as a pass."""
+        answer = await self._request("locate_check", {}, "locate_result")
+        if isinstance(answer, NavLinkError):
+            raise answer
+        return answer
+
+    async def _request(self, key: str, body: dict, answer_key: str):
+        """Send one numbered request and wait for its answer. Returns the
+        parsed answer, or a NavLinkError (returned, not raised) when none came;
+        raises NavLinkError if the request could not be sent."""
+        self._request_seq += 1
+        seq = self._request_seq
+        # Registered before the write, so an answer read straight after it
+        # always finds its waiter.
+        future = asyncio.get_running_loop().create_future()
+        self._pending[(answer_key, seq)] = future
+        try:
+            await self._send({key: {**body, "id": seq}})
+            try:
+                return await asyncio.wait_for(future, timeout=self._result_timeout_s)
+            except asyncio.TimeoutError:
+                return NavLinkError(f"no {key} answer from the nav relay within {self._result_timeout_s:g}s")
+            except NavLinkError as exc:  # the child went away while we waited
+                return exc
+        finally:
+            self._pending.pop((answer_key, seq), None)
+            if not future.done():
+                future.cancel()
+
+    def _fail_pending(self, reason: str) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(NavLinkError(reason))
 
     async def cancel_goal(self) -> bool:
         """Ask the child to cancel the active goal. Never raises: it is called
@@ -311,6 +468,7 @@ class NavLink:
         keep a goal running behind our back."""
         self._failure = reason
         logger.warning(reason)
+        self._fail_pending(reason)
         if self._proc is not None and self._proc.returncode is None:
             self._signal(self._proc, "kill")
         return reason
@@ -337,6 +495,8 @@ class NavLink:
                 if not raw:
                     self._stdout_closed = True
                     logger.warning("nav relay stdout closed (exit code %s)", self._proc.returncode)
+                    # Nothing more will be answered: say so now, not at the timeout.
+                    self._fail_pending("nav relay stdout closed")
                     return
                 self._handle(raw)
         except asyncio.CancelledError:
@@ -401,6 +561,22 @@ class NavLink:
                     listener(seq, word)
                 except Exception:
                     logger.exception("nav goal_state listener failed")
+        elif "initial_pose_result" in msg or "locate_result" in msg:
+            key = "initial_pose_result" if "initial_pose_result" in msg else "locate_result"
+            body = msg[key]
+            parse = _placed_pose if key == "initial_pose_result" else _localisation_check
+            answer = parse(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                # Skipped: the waiter times out, and for a check that is a
+                # refusal -- never a pass read from a line we cannot parse.
+                self._skip(raw)
+                return
+            future = self._pending.get((key, seq))
+            if future is None or future.done():
+                logger.info("nav relay %s for request %d ignored: nothing is waiting for it", key, seq)
+                return
+            future.set_result(answer)
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:

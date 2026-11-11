@@ -622,6 +622,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_map_id=config.nav_map_id,
         nav_zone_gate=zone_gate,
         position_provider=position,
+        nav_locate_check=config.nav_locate_check,
     )
 
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).

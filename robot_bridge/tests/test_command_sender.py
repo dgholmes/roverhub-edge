@@ -2061,14 +2061,33 @@ class _NavDrive:
         self.log.append(DRIVE_STOP)
 
 
+def _ok_check(request):
+    """A modern relay's answer to a localisation check: AMCL's pose agrees."""
+    return {"outcome": "ok", "reason": None, "x": 0.0, "y": 0.0, "yaw": 0.0,
+            "from": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "fit": 0.8, "settled": False}
+
+
+def _unmatched_placement(request):
+    """A relay with no scan yet: the operator's pose, published as given."""
+    return {"matched": False, "reason": "no_scan", "x": request["x"], "y": request["y"],
+            "yaw": request["yaw"], "fit": None}
+
+
 class _NavRig:
     def __init__(self, make_config, *, map_id=NAV_MAP, sdk_state="balance_stand",
                  battery=80.0, accept_timeout_s=1.0, adapter=None, cmd_timeout_s=10.0,
-                 clock=None, silent_goal_s=45.0, zone_gate=None):
+                 clock=None, silent_goal_s=45.0, zone_gate=None, locate_check=True,
+                 result_timeout_s=1.0):
         # One zone gate for the supervisor and the sender, as main builds it.
         # Default: loaded with no zones. _NO_GATE: the sender is given none.
         self.zone_gate = _zone_gate() if zone_gate is None else zone_gate
         self.proc = FakeProcess()
+        # The fake child answers placements and checks the moment it reads
+        # them, as the real one does once its worker is done. Replace either
+        # to answer differently; one returning None never answers.
+        self.check_answer = _ok_check
+        self.place_answer = _unmatched_placement
+        self._answer_requests()
         # One log: what the child is sent, drive stops, and robot calls.
         self.log = self.proc.log
         self.adapter = adapter or _StubAdapter(sdk_state=sdk_state)
@@ -2087,7 +2106,7 @@ class _NavRig:
             return self.proc
 
         clock = clock or time.monotonic
-        self.link = NavLink(spawn, clock=clock, ready_timeout_s=1.0)
+        self.link = NavLink(spawn, clock=clock, ready_timeout_s=1.0, result_timeout_s=result_timeout_s)
         self.sup = NavSupervisor(
             self.link, self.drive, self.safety, self.position, self.joy, self.state,
             lambda: self.battery, period_s=0.001, clock=clock,
@@ -2100,8 +2119,30 @@ class _NavRig:
         self.sender = CommandSender(
             self.adapter, self.safety, self.acks.append,
             battery_percent_provider=lambda: self.battery, velocity_driver=self.drive,
-            nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s,
+            nav=self.nav, nav_map_id=map_id, cmd_timeout_s=cmd_timeout_s, nav_locate_check=locate_check,
             **({} if self.zone_gate is _NO_GATE else {"nav_zone_gate": self.zone_gate}))
+
+    def _answer_requests(self):
+        import json
+
+        write = self.proc.stdin.write
+
+        def answering_write(data):
+            write(data)
+            sent = json.loads(data)
+            if "locate_check" in sent:
+                answer = self.check_answer(sent["locate_check"])
+                if answer is not None:
+                    self.proc.say({"locate_result": {"id": sent["locate_check"]["id"], **answer}})
+            elif "initial_pose" in sent:
+                answer = self.place_answer(sent["initial_pose"])
+                if answer is not None:
+                    self.proc.say({"initial_pose_result": {"id": sent["initial_pose"]["id"], **answer}})
+
+        self.proc.stdin.write = answering_write
+
+    def checks(self):
+        return [entry["locate_check"] for entry in self.proc.sent() if "locate_check" in entry]
 
     async def start(self):
         # The real child reports scan ages from the start; without one every
@@ -2957,3 +2998,198 @@ async def test_reset_position_without_nav_or_a_position_provider_is_refused(make
     sender, acks = _plain_sender(make_config)
     await sender.handle_command(_command("RESET_POSITION", _reset_params()))
     assert acks[-1].failure_reason.startswith("REJECTED_POSITION_UNAVAILABLE: ")
+
+
+# =============================================================================
+# Scan-match localisation (2026-11-11): what Set position reports, and the
+# pre-walk check NAV_GOTO must pass. The relay child's matching itself is in
+# test_scan_locate.py; here its answers are scripted.
+# =============================================================================
+
+import logging  # noqa: E402
+
+from command_sender import placement_result  # noqa: E402
+from nav_link import PlacedPose  # noqa: E402
+
+# The console is written against exactly this (brief, 2026-11-11). The
+# operator dragged the robot to (-0.37, -0.79) facing 23.1 deg; the scan
+# found it at (1.43, -0.79) facing -52.5 deg -- the 1.8 m / 75 deg case.
+CONSOLE_EXAMPLE = {"locate": {"outcome": "corrected", "reason": None, "x_m": 1.43, "y_m": -0.79,
+                              "heading_deg": -52.5, "moved_m": 1.8, "turned_deg": -75.6, "fit": 0.85}}
+
+
+def _matched(x, y, heading_deg, fit):
+    return lambda request: {"matched": True, "reason": None, "x": x, "y": y,
+                            "yaw": math.radians(heading_deg), "fit": fit}
+
+
+def test_the_placement_result_is_exactly_what_the_console_reads():
+    placed = PlacedPose(True, None, 1.4312, -0.7896, math.radians(-52.47), 0.8512)
+    result = placement_result(-0.37, -0.79, 23.1, placed)
+    assert result == CONSOLE_EXAMPLE
+    assert list(result) == ["locate"]
+    assert list(result["locate"]) == list(CONSOLE_EXAMPLE["locate"])
+
+
+async def test_reset_position_reports_a_correction_in_the_ack(make_config):
+    rig = await nav_rig(make_config)
+    rig.place_answer = _matched(1.4312, -0.7896, -52.47, 0.8512)
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(x_m=-0.37, y_m=-0.79, heading_deg=23.1))
+    assert cmd.current_stage == "execution_completed"
+    assert cmd.result == CONSOLE_EXAMPLE
+    # The operator's pose is what was sent; the relay placed the match.
+    pose, = rig.initial_poses()
+    assert (pose["x"], pose["y"]) == (-0.37, -0.79)
+
+
+async def test_a_match_close_to_the_operators_pose_is_confirmed_and_snapped(make_config):
+    rig = await nav_rig(make_config)
+    rig.place_answer = _matched(3.1, 3.95, 95.0, 0.9)        # 0.11 m and 5 deg off
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=90.0))
+    assert cmd.result == {"locate": {"outcome": "confirmed", "reason": None, "x_m": 3.1, "y_m": 3.95,
+                                     "heading_deg": 95.0, "moved_m": 0.11, "turned_deg": 5.0, "fit": 0.9}}
+
+
+@pytest.mark.parametrize("reason", ["no_scan", "no_map", "poor_fit", "ambiguous"])
+async def test_an_unmatched_placement_is_unconfirmed_with_its_reason(make_config, reason):
+    rig = await nav_rig(make_config)
+    fit = None if reason in ("no_scan", "no_map") else 0.31
+    rig.place_answer = lambda r: {"matched": False, "reason": reason, "x": r["x"], "y": r["y"],
+                                  "yaw": r["yaw"], "fit": fit}
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=270.0))
+    assert cmd.current_stage == "execution_completed"
+    assert cmd.result == {"locate": {"outcome": "unconfirmed", "reason": reason, "x_m": 3.0, "y_m": 4.0,
+                                     "heading_deg": -90.0, "moved_m": 0.0, "turned_deg": 0.0, "fit": fit}}
+
+
+async def test_a_placement_the_relay_never_answers_is_unconfirmed_not_failed(make_config):
+    rig = await nav_rig(make_config, result_timeout_s=0.05)
+    rig.place_answer = lambda request: None
+    cmd = await rig.send("RESET_POSITION", params=_reset_params())
+    assert cmd.current_stage == "execution_completed"
+    assert cmd.result["locate"]["outcome"] == "unconfirmed"
+    assert cmd.result["locate"]["reason"] == "unavailable"
+    assert cmd.result["locate"]["fit"] is None
+
+
+async def test_reset_position_without_nav_has_no_locate_result(make_config):
+    from test_position_provider import _frame
+    position = DeadReckoningPositionProvider()
+    position.update(_frame(x=1.0, y=1.0, yaw_rad=0.0))
+    sender, acks = _plain_sender(make_config, position=position)
+    await sender.handle_command(_command("RESET_POSITION", _reset_params()))
+    assert acks[-1].current_stage == "execution_completed"
+    assert acks[-1].result is None
+
+
+@pytest.mark.parametrize("operator,match,turned", [
+    (170.0, -170.0, 20.0),      # across +-180: the short way round
+    (-170.0, 170.0, -20.0),
+    (0.0, 180.0, 180.0),        # (-180, 180]: never -180
+])
+def test_turned_deg_is_signed_and_wrapped(operator, match, turned):
+    result = placement_result(0.0, 0.0, operator, PlacedPose(True, None, 0.0, 0.0, math.radians(match), 0.9))
+    assert result["locate"]["turned_deg"] == turned
+    assert -180.0 < result["locate"]["heading_deg"] <= 180.0
+
+
+# --- the pre-walk check ---------------------------------------------------------------
+
+
+async def test_nav_goto_checks_localisation_before_the_goal_reaches_nav2(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await rig.goto()
+    assert cmd.current_stage == "execution_completed"
+    sent = rig.proc.sent()
+    check = next(i for i, entry in enumerate(sent) if "locate_check" in entry)
+    goal = next(i for i, entry in enumerate(sent) if "goal" in entry)
+    assert check < goal
+
+
+async def test_a_lost_robot_is_refused_and_nothing_starts(make_config):
+    rig = await nav_rig(make_config)
+    rig.check_answer = lambda r: {"outcome": "lost", "reason": "poor_fit", "x": 0.0, "y": 0.0, "yaw": 0.0,
+                                  "from": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "fit": 0.21, "settled": False}
+    cmd = await rig.goto(accept=False)
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason.startswith("REJECTED_NOT_LOCALISED: the lidar scan does not match the map")
+    assert "set its position again" in cmd.failure_reason
+    _assert_nothing_started(rig)
+
+
+@pytest.mark.parametrize("answer", [
+    {"outcome": "unavailable", "reason": "no_scan", "x": 0.0, "y": 0.0, "yaw": 0.0,
+     "from": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "fit": None, "settled": False},
+    {"outcome": "unavailable", "reason": "no_pose", "x": None, "y": None, "yaw": None,
+     "from": None, "fit": None, "settled": False},
+    None,   # never answered
+])
+async def test_a_check_that_could_not_run_refuses_the_walk(make_config, answer):
+    rig = await nav_rig(make_config, result_timeout_s=0.05)
+    rig.check_answer = lambda r: answer
+    cmd = await rig.goto(accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_NOT_LOCALISED: the robot's position could not be checked")
+    _assert_nothing_started(rig)
+
+
+async def test_a_reseeded_robot_walks_from_the_corrected_pose(make_config, caplog):
+    rig = await nav_rig(make_config)
+    rig.check_answer = lambda r: {"outcome": "reseeded", "reason": None, "x": 4.05, "y": -4.74,
+                                  "yaw": math.radians(-107.5), "from": {"x": 3.844, "y": -4.698,
+                                  "yaw": math.radians(-107.2)}, "fit": 0.68, "settled": True}
+    with caplog.at_level(logging.INFO, logger="robot_bridge.command_sender"):
+        cmd = await rig.goto()
+    assert cmd.current_stage == "execution_completed"
+    assert rig.nav.active and len(rig.goals()) == 1
+    assert any("0.21 m" in r.getMessage() and "corrected pose" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_replacement_goal_never_checks_while_the_first_walks(make_config):
+    """A check could reseed AMCL, and moving AMCL's pose under a walk
+    redirects it. The walk was checked when it started."""
+    rig = await nav_rig(make_config)
+    await rig.goto("goal-1")
+    assert len(rig.checks()) == 1
+    rig.check_answer = lambda r: pytest.fail("checked while a goal walked")
+    await rig.goto("goal-2")
+    assert len(rig.checks()) == 1 and len(rig.goals()) == 2
+
+
+async def test_a_stop_landing_during_the_check_is_honoured(make_config):
+    """The check awaits the child. A stop that lands meanwhile moves the
+    motion epoch, and the goal must not go out after it."""
+    rig = await nav_rig(make_config)
+    rig.check_answer = lambda r: None   # answered by hand below
+    task = rig.goto_task()
+    for _ in range(50):
+        if rig.checks():
+            break
+        await asyncio.sleep(0)
+    request, = rig.checks()
+    await rig.sender.stop_all_motion("test stop")
+    rig.proc.say({"locate_result": {"id": request["id"], **_ok_check(request)}})
+    cmd = await task
+    assert cmd.failure_reason.startswith("REJECTED_NAV_CANCELLED: ")
+    _assert_nothing_started(rig)
+
+
+@pytest.mark.parametrize("setup", [
+    lambda r: r.safety.acquire_control("operator-1"),
+    lambda r: r.safety.trigger_estop(),
+])
+async def test_no_check_runs_while_someone_else_has_the_robot(make_config, setup):
+    """The robot may be moving under an operator, and the walk is refused
+    anyway: a reseed then would be from a scan and a pose of different moments."""
+    rig = await nav_rig(make_config)
+    setup(rig)
+    cmd = await rig.goto(accept=False)
+    assert cmd.current_stage == "execution_failed"
+    assert rig.checks() == [] and rig.goals() == []
+
+
+async def test_nav_locate_check_off_walks_without_asking(make_config):
+    rig = await nav_rig(make_config, locate_check=False)
+    rig.check_answer = lambda r: pytest.fail("checked with NAV_LOCATE_CHECK off")
+    cmd = await rig.goto()
+    assert cmd.current_stage == "execution_completed"
+    assert rig.checks() == [] and rig.nav.active

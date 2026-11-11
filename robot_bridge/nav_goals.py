@@ -90,7 +90,7 @@ from shared.schemas.robot_state import NavGoalState, NavGoalStatus
 if TYPE_CHECKING:
     from drive_channel import DriveChannel
     from joy_driver import JoyDriver
-    from nav_link import NavLink
+    from nav_link import LocalisationCheck, NavLink, PlacedPose
     from nav_supervisor import NavSupervisor
     from safety_manager import SafetyManager
 
@@ -259,19 +259,30 @@ class NavGoalController:
 
     # -- placing the robot -------------------------------------------------
 
-    async def set_initial_pose(self, x_m: float, y_m: float, heading_deg: float) -> None:
-        """RESET_POSITION: seed AMCL. Refused while a goal walks -- moving the
-        robot's believed position mid-walk would redirect the walk silently;
-        the operator cancels first (ruling 2026-11-10)."""
+    async def set_initial_pose(self, x_m: float, y_m: float, heading_deg: float) -> Optional["PlacedPose"]:
+        """RESET_POSITION: seed AMCL, from the scan's match where it finds a
+        clear one (NavLink.set_initial_pose). Returns what was published, or
+        None when the child did not say. Refused while a goal walks -- moving
+        the robot's believed position mid-walk would redirect the walk
+        silently; the operator cancels first (ruling 2026-11-10)."""
         if self.active:
             raise SdkExecutionError(
                 "REJECTED_NAV_GOAL_ACTIVE: a nav goal is walking -- cancel it before "
                 "placing the robot, or the walk would be silently redirected"
             )
         try:
-            await self._link.set_initial_pose(x_m, y_m, math.radians(heading_deg))
+            return await self._link.set_initial_pose(x_m, y_m, math.radians(heading_deg))
         except NavLinkError as exc:
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {exc}") from None
+
+    def link_unavailable_reason(self) -> Optional[str]:
+        """Why the relay child cannot be used, or None. No I/O."""
+        return self._link.unavailable_reason()
+
+    async def check_localisation(self) -> "LocalisationCheck":
+        """The pre-walk check (NavLink.check_localisation). Raises NavLinkError
+        when it cannot run. The caller never asks while a goal walks."""
+        return await self._link.check_localisation()
 
     # -- ending -------------------------------------------------------------
 

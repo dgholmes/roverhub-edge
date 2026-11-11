@@ -118,3 +118,11 @@ def test_amcl_uses_the_likelihood_field_model(params):
     # unknown space; the likelihood field only asks "is this endpoint near a
     # wall", which is what the structure map can answer.
     assert params["amcl"]["ros__parameters"]["laser_model_type"] == "likelihood_field"
+
+
+def test_amcl_motion_noise_is_the_measured_one_not_nav2s_default(params):
+    # Nav2's 0.2s lost the robot at every on-the-spot turn; replaying the
+    # recorded drive, these held it to 0.11 m / 1.1 deg (2026-11-11). Back at
+    # 0.2 the filter smears every turn into a ring again.
+    amcl = params["amcl"]["ros__parameters"]
+    assert (amcl["alpha1"], amcl["alpha2"], amcl["alpha3"], amcl["alpha4"]) == (0.005, 0.005, 0.02, 0.005)

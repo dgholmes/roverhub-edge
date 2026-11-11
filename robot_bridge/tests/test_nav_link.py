@@ -12,8 +12,8 @@ import math
 import pytest
 
 import nav_link
-from nav_link import CmdVel, NavLink, NavLinkError, PoseSample, ScanReport
-from nav_relay_process import parse_command_line, scan_report
+from nav_link import CmdVel, LocalisationCheck, NavLink, NavLinkError, PlacedPose, PoseSample, ScanReport
+from nav_relay_process import initial_pose_result_line, locate_result_line, parse_command_line, scan_report
 
 
 class FakeStdin:
@@ -458,14 +458,20 @@ async def test_commands_are_one_line_each_and_the_child_accepts_them():
     link, proc = await make()
     first = await link.send_goal(1.0, 2.0, None)
     second = await link.send_goal(1.0, 2.0, math.pi / 2)
-    await link.set_initial_pose(0.5, -0.5, 0.1)
+    placing = asyncio.ensure_future(link.set_initial_pose(0.5, -0.5, 0.1))
+    checking = asyncio.ensure_future(link.check_localisation())
+    await settle()
     assert await link.cancel_goal() is True
     assert proc.sent() == [
         {"goal": {"x": 1.0, "y": 2.0, "yaw": None, "id": first}},
         {"goal": {"x": 1.0, "y": 2.0, "yaw": math.pi / 2, "id": second}},
-        {"initial_pose": {"x": 0.5, "y": -0.5, "yaw": 0.1}},
+        {"initial_pose": {"x": 0.5, "y": -0.5, "yaw": 0.1, "id": 1}},
+        {"locate_check": {"id": 2}},
         {"cancel": True},
     ]
+    proc.say(initial_pose_result_line(1, False, "no_scan", (0.5, -0.5, 0.1), None))
+    proc.say(locate_result_line(2, "ok", None, (0.5, -0.5, 0.1), (0.5, -0.5, 0.1), 0.8))
+    await asyncio.gather(placing, checking)
     for raw in proc.stdin.written:
         assert raw.endswith(b"\n") and raw.count(b"\n") == 1
         assert isinstance(parse_command_line(raw.decode()), dict), raw
@@ -548,6 +554,185 @@ async def test_close_is_safe_twice_and_on_a_dead_child():
     await link.close()
     assert proc.log == []
     assert not link.available
+
+
+# --- placing the robot and checking its pose (2026-11-11) ---------------------------
+#
+# The answers are built with the child's own line builders, so the two halves
+# of this part of the protocol cannot drift apart either.
+
+
+async def _requested(proc, key, count=1):
+    for _ in range(50):
+        sent = [entry[key] for entry in proc.sent() if key in entry]
+        if len(sent) >= count:
+            return sent[count - 1]
+        await asyncio.sleep(0)
+    raise AssertionError(f"no {key} reached the child")
+
+
+async def test_set_initial_pose_returns_what_the_child_published():
+    link, proc = await make()
+    task = asyncio.ensure_future(link.set_initial_pose(-0.37, -0.79, 0.4))
+    request = await _requested(proc, "initial_pose")
+    proc.say(initial_pose_result_line(request["id"], True, None, (1.43, -0.79, -0.916), 0.85))
+    assert await task == PlacedPose(True, None, 1.43, -0.79, -0.916, 0.85)
+    await link.close()
+
+
+async def test_an_unmatched_placement_carries_its_reason_and_the_operators_pose():
+    link, proc = await make()
+    task = asyncio.ensure_future(link.set_initial_pose(1.0, 2.0, 0.5))
+    request = await _requested(proc, "initial_pose")
+    proc.say(initial_pose_result_line(request["id"], False, "ambiguous", (1.0, 2.0, 0.5), 0.41))
+    assert await task == PlacedPose(False, "ambiguous", 1.0, 2.0, 0.5, 0.41)
+    await link.close()
+
+
+async def test_set_initial_pose_with_no_answer_returns_none_rather_than_failing(caplog):
+    """An older child sends no answer; the pose was handed over all the same."""
+    proc = FakeProcess()
+    proc.say({"ready": True})
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, clock=Clock(), ready_timeout_s=1.0, result_timeout_s=0.02)
+    await link.start()
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.nav_link"):
+        assert await link.set_initial_pose(1.0, 2.0, 0.0) is None
+    assert [entry for entry in proc.sent() if "initial_pose" in entry]
+    assert any("initial pose sent" in r.getMessage() for r in caplog.records)
+    await link.close()
+
+
+async def test_check_localisation_returns_the_childs_answer():
+    link, proc = await make()
+    task = asyncio.ensure_future(link.check_localisation())
+    request = await _requested(proc, "locate_check")
+    proc.say(locate_result_line(request["id"], "reseeded", None, (4.05, -4.74, -1.876),
+                                (3.844, -4.698, -1.871), 0.68, settled=True))
+    assert await task == LocalisationCheck(
+        "reseeded", None, (4.05, -4.74, -1.876), (3.844, -4.698, -1.871), 0.68, True)
+    await link.close()
+
+
+async def test_a_check_without_a_pose_reads_as_such():
+    link, proc = await make()
+    task = asyncio.ensure_future(link.check_localisation())
+    request = await _requested(proc, "locate_check")
+    proc.say(locate_result_line(request["id"], "unavailable", "no_pose", None, None, None))
+    assert await task == LocalisationCheck("unavailable", "no_pose", None, None, None, False)
+    await link.close()
+
+
+async def test_an_unanswered_check_raises_rather_than_passing():
+    proc = FakeProcess()
+    proc.say({"ready": True})
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, clock=Clock(), ready_timeout_s=1.0, result_timeout_s=0.02)
+    await link.start()
+    with pytest.raises(NavLinkError, match="no locate_check answer"):
+        await link.check_localisation()
+    await link.close()
+
+
+async def test_a_child_that_dies_mid_check_fails_it_at_once_not_at_the_timeout():
+    link, proc = await make()  # the default 8 s timeout: this must not wait for it
+    task = asyncio.ensure_future(link.check_localisation())
+    await _requested(proc, "locate_check")
+    proc.die(1)
+    with pytest.raises(NavLinkError, match="stdout closed"):
+        await asyncio.wait_for(task, timeout=1.0)
+    await link.close()
+
+
+async def test_a_placement_whose_child_dies_returns_none_at_once():
+    link, proc = await make()
+    task = asyncio.ensure_future(link.set_initial_pose(1.0, 2.0, 0.0))
+    await _requested(proc, "initial_pose")
+    proc.die(1)
+    assert await asyncio.wait_for(task, timeout=1.0) is None
+    await link.close()
+
+
+async def test_a_check_cannot_be_sent_to_an_unavailable_child():
+    link, proc = await make()
+    proc.die(1)
+    await settle()
+    with pytest.raises(NavLinkError, match="exited"):
+        await link.check_localisation()
+    assert proc.sent() == []
+    await link.close()
+
+
+async def test_answers_are_matched_by_number_and_strays_are_ignored():
+    link, proc = await make()
+    first = asyncio.ensure_future(link.check_localisation())
+    second = asyncio.ensure_future(link.check_localisation())
+    await _requested(proc, "locate_check", count=2)
+    proc.say(locate_result_line(99, "lost", "poor_fit", (0, 0, 0), (0, 0, 0), 0.1))   # nobody asked
+    proc.say(locate_result_line(2, "lost", "poor_fit", (1, 1, 1), (1, 1, 1), 0.2))
+    proc.say(locate_result_line(1, "ok", None, (0, 0, 0), (0, 0, 0), 0.9))
+    assert (await first).outcome == "ok"
+    assert (await second).outcome == "lost"
+    assert link.available
+    await link.close()
+
+
+@pytest.mark.parametrize("body", [
+    {"outcome": "fine", "reason": None, "x": 0, "y": 0, "yaw": 0, "from": None, "fit": 0.9, "settled": False},
+    {"outcome": "ok", "reason": None, "x": None, "y": None, "yaw": None, "from": None, "fit": 0.9,
+     "settled": False},                                                 # a pass must say where
+    {"outcome": "ok", "reason": None, "x": 0, "y": "0", "yaw": 0, "from": None, "fit": 0.9, "settled": False},
+    {"outcome": "ok", "reason": None, "x": 0, "y": 0, "yaw": 0, "from": None, "fit": 1.5, "settled": False},
+    {"outcome": "ok", "reason": None, "x": 0, "y": 0, "yaw": 0, "from": None, "fit": 0.9},
+    "ok",
+])
+async def test_a_malformed_check_answer_is_never_read_as_a_pass(body):
+    proc = FakeProcess()
+    proc.say({"ready": True})
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, clock=Clock(), ready_timeout_s=1.0, result_timeout_s=0.05)
+    await link.start()
+    task = asyncio.ensure_future(link.check_localisation())
+    request = await _requested(proc, "locate_check")
+    if isinstance(body, dict):
+        body = {"id": request["id"], **body}
+    proc.say({"locate_result": body})
+    with pytest.raises(NavLinkError):
+        await task
+    assert link.available
+    await link.close()
+
+
+@pytest.mark.parametrize("body", [
+    {"matched": True, "reason": "poor_fit", "x": 0, "y": 0, "yaw": 0, "fit": 0.9},   # matched, with a reason
+    {"matched": False, "reason": None, "x": 0, "y": 0, "yaw": 0, "fit": None},       # unmatched, no reason
+    {"matched": False, "reason": "because", "x": 0, "y": 0, "yaw": 0, "fit": None},
+    {"matched": 1, "reason": None, "x": 0, "y": 0, "yaw": 0, "fit": 0.9},
+    {"matched": True, "reason": None, "x": math.inf, "y": 0, "yaw": 0, "fit": 0.9},
+])
+async def test_a_malformed_placement_answer_reads_as_unconfirmed(body):
+    proc = FakeProcess()
+    proc.say({"ready": True})
+
+    async def spawn():
+        return proc
+
+    link = NavLink(spawn, clock=Clock(), ready_timeout_s=1.0, result_timeout_s=0.05)
+    await link.start()
+    task = asyncio.ensure_future(link.set_initial_pose(0.0, 0.0, 0.0))
+    request = await _requested(proc, "initial_pose")
+    proc.raw((json.dumps({"initial_pose_result": {"id": request["id"], **body}}) + "\n").encode())
+    assert await task is None
+    await link.close()
 
 
 # --- spawn -------------------------------------------------------------------------

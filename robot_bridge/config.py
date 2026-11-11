@@ -148,6 +148,16 @@ class BridgeConfig:
     # How far from a zone's edge the robot's centre must stay: the body reaches
     # 0.37 m from it.
     nav_zone_margin_m: float = 0.4
+    # Before every walk, match the lidar scan against the map where AMCL
+    # believes the robot is, correct AMCL if the scan clearly says it is
+    # elsewhere, and refuse the walk if nothing fits (command_sender's
+    # _localisation_gate). On by default: zones are enforced against AMCL's
+    # pose, and AMCL was measured 1.8 m off while reporting itself localised
+    # (2026-11-11). Turn it off only for a site whose map the scan cannot
+    # match -- open floor, glass, a map surveyed before a refit -- and only
+    # deliberately: walks then trust AMCL alone. Set position's own match is
+    # not affected.
+    nav_locate_check: bool = True
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -246,4 +256,7 @@ class BridgeConfig:
             nav_scan_stale_ms=int(os.environ.get("NAV_SCAN_STALE_MS", "500")),
             nav_zones_file=os.environ.get("NAV_ZONES_FILE", "").strip(),
             nav_zone_margin_m=float(os.environ.get("NAV_ZONE_MARGIN_M", "0.4")),
+            # Anything but an explicit "false" keeps the check on: a typo must
+            # not turn off a safety gate.
+            nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
         )

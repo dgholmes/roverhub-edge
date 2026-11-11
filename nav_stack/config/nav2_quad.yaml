@@ -70,10 +70,23 @@ amcl:
     # model uses it, and OmniMotionModel would have AMCL expect lateral drift
     # the planner never commands.
     robot_model_type: nav2_amcl::DifferentialMotionModel
-    alpha1: 0.2   # rotation noise from rotation
-    alpha2: 0.2   # rotation noise from translation
-    alpha3: 0.2   # translation noise from translation
-    alpha4: 0.2   # translation noise from rotation
+    # ⚠️ Far tighter than Nav2's 0.2s, measured 2026-11-11 (rover-jetson, PICT
+    # office survey 2). At 0.2 AMCL lost the robot at every on-the-spot turn:
+    # 0.2 lets each motion be up to ~45 % wrong, so a turn smears the particles
+    # into a ring and the scan picks the wrong part of it. The foot odometry is
+    # much better than that while walking -- a turn read -42 deg against -43
+    # true, a distance 0.88x. Replaying the recorded drive through a copy of
+    # AMCL's filter: 0.39 m / 28 deg off at 0.2; 0.11 m / 1.1 deg at these
+    # values, which also recovered from a 0.3 m / 10 deg wrong start.
+    # COST: AMCL now trusts odometry, so it recovers slowly from odometry that
+    # is wrong -- above all the ~4 cm/min it creeps while the robot LIES still,
+    # which AMCL follows. That is what the bridge's pre-walk scan check
+    # (NAV_LOCATE_CHECK, robot_bridge/scan_locate.py) is for: it re-places the
+    # robot from the lidar before a walk starts on a crept pose.
+    alpha1: 0.005   # rotation noise from rotation
+    alpha2: 0.005   # rotation noise from translation
+    alpha3: 0.02    # translation noise from translation
+    alpha4: 0.005   # translation noise from rotation
 
     min_particles: 500
     max_particles: 2000
