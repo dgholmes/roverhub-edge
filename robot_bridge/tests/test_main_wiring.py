@@ -510,8 +510,8 @@ async def test_close_drive_closes_the_link_even_if_stopping_fails():
 
 
 def _nav_spawner(spawned):
-    def spawn_nav_relay(python, domain_id, max_speed_mps, scan_hz):
-        spawned.append((python, domain_id, max_speed_mps, scan_hz))
+    def spawn_nav_relay(python, domain_id, max_speed_mps, scan_hz, idle_relocalise):
+        spawned.append((python, domain_id, max_speed_mps, scan_hz, idle_relocalise))
 
         async def spawn():
             raise RuntimeError("no child in tests")
@@ -556,8 +556,9 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
                          dds_domain_id=3, nav_max_speed_mps=0.4, nav_cmd_vel_stale_ms=250,
                          nav_silent_goal_s=50.0, nav_scan_stale_ms=750, nav_scan_hz=1.5)
     link, reason = main.build_nav_link(config)
-    # NAV_SCAN_HZ reaches the child, which alone decides whether to send scans.
-    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4, 1.5)]
+    # NAV_SCAN_HZ reaches the child, which alone decides whether to send scans;
+    # idle re-localising is on unless NAV_IDLE_RELOCALISE turns it off.
+    assert reason is None and spawned == [("/usr/bin/python3", 3, 0.4, 1.5, True)]
     assert link._clock is main.NAV_CLOCK is time.monotonic
 
     position = main.build_position_provider(link)
@@ -584,6 +585,15 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     assert sup._stale_s == 0.25
     assert sup._scan_stale_s == 0.75  # NAV_SCAN_STALE_MS reaches the gate
     assert nav._clock is main.NAV_CLOCK and nav._silent_goal_s == 50.0
+    await link.close()
+
+
+async def test_nav_idle_relocalise_off_reaches_the_child(make_config, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(main, "spawn_nav_relay", _nav_spawner(spawned))
+    config = make_config(nav_enabled=True, drive_channel="joy", nav_idle_relocalise=False)
+    link, reason = main.build_nav_link(config)
+    assert reason is None and spawned[0][-1] is False
     await link.close()
 
 

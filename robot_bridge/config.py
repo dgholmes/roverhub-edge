@@ -167,6 +167,14 @@ class BridgeConfig:
     # deliberately: walks then trust AMCL alone. Set position's own match is
     # not affected.
     nav_locate_check: bool = True
+    # Between walks, the relay child re-checks AMCL's pose against the scan by
+    # itself whenever the robot has stood still for a second and no goal is
+    # walking, and corrects AMCL when a clear better fit is nearby -- the
+    # pre-walk check's rules (nav_relay_process.py IDLE RE-LOCALISING). On by
+    # default: after manual drives AMCL was measured 1.7 m and 6 deg off with
+    # no walk to correct it (2026-11-11), and the console drew the robot and
+    # its lidar there. Only "false" turns it off. Walks are checked either way.
+    nav_idle_relocalise: bool = True
     # The lidar scan feed (scan_feed.py): how often the relay child sends the
     # newest /scan in the map frame, for the console to draw on the map --
     # points on the walls mean the position is right. 0 turns it off. Only
@@ -295,6 +303,7 @@ class BridgeConfig:
             # Anything but an explicit "false" keeps the check on: a typo must
             # not turn off a safety gate.
             nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
+            nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
         )

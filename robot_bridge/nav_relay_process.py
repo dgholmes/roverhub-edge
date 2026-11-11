@@ -48,6 +48,17 @@ stdout one JSON object per line:
                             without a pose), "from": {"x","y","yaw"} | null,
                             "fit": f | null, "settled": bool}}
                                                  one per locate_check
+         {"idle_relocalise": {"outcome": "reseeded" | "lost" | "unavailable"
+                                         | "dropped",
+                              "reason": str | null, "moved_m": f | null,
+                              "turned_deg": f | null, "fit": f | null,
+                              "fit_before": f | null, "oks": n,
+                              "x", "y", "yaw" (null unless reseeded)}}
+                                                 one per idle check that did
+                                                 something or found a problem
+                                                 (see IDLE RE-LOCALISING); `oks`
+                                                 counts the quiet "ok" checks
+                                                 since the previous such line
          {"scan": {"t": unix s, "pose": [x, y, yaw],
                    "points": [[x, y], ...]}}     at --scan-hz while localised
                                                  (see THE SCAN FEED)
@@ -75,6 +86,27 @@ The matching is numpy work of up to a few seconds on the Jetson, so it runs on
 its own worker thread, one request at a time: never on the stdin thread, where
 it would hold up a cancel, nor on the executor's, where it would hold up
 /cmd_vel. The map's distance field is built there too, once per /map.
+
+IDLE RE-LOCALISING (2026-11-11). The pre-walk check protects walks, but not
+the console between them. AMCL's motion noise is tight (alpha 0.005 / 0.005 /
+0.02 / 0.005 in nav2_quad.yaml), so it follows odometry closely, and odometry
+slips during manual driving -- faster moves, sideways steps. Measured on
+rover-jetson: the pre-walk check corrected 0.56 m and 0.18 m before two walks,
+and after two manual drives with no walk between them the believed pose was
+1.7 m and 6 deg off -- 42 % of the scan on walls as placed against 85 % at the
+best fit -- so the console's arrow and lidar dots were both wrong. So the
+child asks the pre-walk check's question by itself whenever the robot has
+stood still, with the same rules (scan_locate.decide_check) and the same
+tight covariance on a reseed (IdleRelocaliser). It runs only when no goal is
+held, the robot has been still (by /odom) for IDLE_STILL_S, AMCL has a pose,
+a scan newer than SCAN_MAX_AGE_S arrived inside that still spell, IDLE_RECHECK_S
+have passed since the last idle check, and the worker has nothing else queued
+or running: a placement or a pre-walk check is never made to wait behind it,
+and the tick is skipped instead. Just before publishing it confirms, under the
+lock a goal takes to begin, that no goal has begun, the same still spell is
+still going, and no other job has been queued; otherwise the result is
+dropped. "lost" publishes nothing, exactly as the pre-walk check. Turned off
+by --no-idle-relocalise (the bridge's NAV_IDLE_RELOCALISE=false).
 
 THE SCAN FEED (2026-11-11). The same wrong position took a scan matched by
 hand to find. Drawn on the console's map, the lidar's points either land on
@@ -137,6 +169,7 @@ the parent counts a word only for the goal it last sent.
 `--domain N` joins ROS domain N (the bridge's ROS_DOMAIN_ID; default 0).
 `--max-speed M` is the linear speed ceiling in m/s applied to every cmd_vel.
 `--scan-hz H` is how often the scan feed is sent (default 2.0; 0 turns it off).
+`--no-idle-relocalise` turns off IDLE RE-LOCALISING (default on).
 
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
@@ -204,6 +237,40 @@ RESEED_SETTLE_S = 1.0
 RESEED_POLL_S = 0.05
 
 LOCATE_OUTCOMES = ("ok", "reseeded", "lost", "unavailable")
+
+# Idle re-localising (IDLE RE-LOCALISING in the module doc).
+# How long the robot must have stood still before its scan is matched. A scan
+# taken while it was still stopping is smeared and its pose is a moment old;
+# a second is several scans (/scan ~5.7 Hz) and ~22 odom reports of stillness.
+IDLE_STILL_S = 1.0
+# "Still" is every odom report in that second under these. The slowest walk
+# tier is ~0.1 m/s, so 0.03 m/s is well inside a stop. NOT yet measured on a
+# robot standing in walk mode: if the standing gait's sway reads above them,
+# the check simply never runs -- it fails towards doing nothing.
+IDLE_STILL_V_MPS = 0.03
+IDLE_STILL_W_RADPS = 0.05
+# Odom reports arrive at ODOM_REPORT_HZ (~45 ms apart). A gap longer than this
+# -- five reports missed -- is not evidence of stillness: the spell restarts,
+# and with no fresh report at all the robot is not known to be still.
+IDLE_ODOM_MAX_GAP_S = 0.25
+# The least time between two idle checks. One costs ~0.1 s of one core on a
+# desktop (the wide search over the office scans), several times that on the
+# Jetson, and AMCL cannot drift while the robot stands still.
+IDLE_RECHECK_S = 5.0
+# ...and within one unbroken still spell, after the first check has been
+# answered, the next waits this long: nothing that moves the pose happens
+# while the robot stands, except odometry creep (~4 cm/min lying down), which
+# takes minutes to reach scan_locate.OK_DIST_M. It keeps an idle robot's cost
+# to a check every 30 s rather than every 5 s.
+IDLE_SAME_STILL_RECHECK_S = 30.0
+# How often eligibility is looked at: a check starts at most half a second
+# after the robot has been still for IDLE_STILL_S.
+IDLE_TICK_HZ = 2.0
+# The outcomes an idle_relocalise line can carry. "ok" is never sent, only
+# counted; "dropped" is a reseed found but not published (see the module doc).
+IDLE_OUTCOMES = ("reseeded", "lost", "unavailable", "dropped")
+# A failing idle tick says so at most this often.
+IDLE_ERROR_EVERY_S = 30.0
 
 # The scan feed (THE SCAN FEED in the module doc). Twice a second is enough to
 # see whether the points sit on the walls; 180 points (a 360-bin scan, every
@@ -733,9 +800,199 @@ class Localiser:
         self._emit(locate_result_line(rid, "reseeded", None, check.pose, believed, check.fit, settled))
 
 
+# --- idle re-localising (IDLE RE-LOCALISING in the module doc) -------------------
+
+
+class StillWindow:
+    """Whether the robot is standing still, and since when, from the odom
+    reports (OdomAverager's lines). Fed by the /odom callback, read by the
+    idle tick and the worker: thread-safe."""
+
+    def __init__(self, max_v: float = IDLE_STILL_V_MPS, max_w: float = IDLE_STILL_W_RADPS,
+                 max_gap_s: float = IDLE_ODOM_MAX_GAP_S) -> None:
+        self._lock = threading.Lock()
+        self._max_v, self._max_w, self._max_gap_s = max_v, max_w, max_gap_s
+        self._since: "float | None" = None  # the first report of the current still spell
+        self._last: "float | None" = None   # the latest report, still or not
+
+    def add(self, vx: float, vy: float, wz: float, now: float) -> None:
+        """One odom report at `now` (time.monotonic()). A moving or non-finite
+        report ends the spell; a still one after a gap starts a new one."""
+        values = (vx, vy, wz)
+        still = (all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+                 and math.hypot(vx, vy) < self._max_v and abs(wz) < self._max_w)
+        with self._lock:
+            gap = self._last is None or now - self._last > self._max_gap_s
+            self._last = now
+            if not still:
+                self._since = None
+            elif self._since is None or gap:
+                self._since = now
+
+    def since(self, now: float) -> "float | None":
+        """When the current still spell began, or None when the robot is not
+        known to be still: moving, or no report within max_gap_s of `now`."""
+        with self._lock:
+            if self._since is None or self._last is None or now - self._last > self._max_gap_s:
+                return None
+            return self._since
+
+
+def idle_relocalise_line(outcome: str, reason: "str | None", believed, pose, fit, fit_before,
+                         oks: int) -> dict:
+    """The line for one idle check that did something or found a problem.
+    `pose` is the reseed's (None otherwise); moved_m / turned_deg are its
+    distance and signed turn from `believed`, AMCL's pose when it was found."""
+    moved_m = turned_deg = None
+    if pose is not None and believed is not None:
+        moved_m = math.hypot(pose[0] - believed[0], pose[1] - believed[1])
+        turned_deg = math.degrees(_wrap(pose[2] - believed[2]))
+    body = {"outcome": outcome, "reason": reason, "moved_m": moved_m, "turned_deg": turned_deg,
+            "fit": _fit(fit), "fit_before": _fit(fit_before), "oks": int(oks)}
+    body.update(_xyz(pose) if pose is not None else {"x": None, "y": None, "yaw": None})
+    return {"idle_relocalise": body}
+
+
+class IdleRelocaliser:
+    """The pre-walk check, asked by the child itself while the robot stands
+    still (IDLE RE-LOCALISING in the module doc). Without ROS, like Localiser:
+
+      scan()          -> (points, arrived) of the newest scan, None if none
+                         or older than SCAN_MAX_AGE_S
+      scan_arrived()  -> time.monotonic() the newest scan arrived, None if none
+                         (no deserialising: the tick reads it twice a second)
+      locate_map(), believed(), publish(pose, covariance), goal_active(), emit
+                      as Localiser's
+      still_since(now) -> StillWindow.since
+      others_waiting() -> jobs queued on the worker and not yet started
+      commit_lock     the lock a goal's token is taken under
+                      (supersede_previous_goal's), held while the last
+                      confirmation and the publish happen, so a goal cannot
+                      begin between them
+
+    `tick` runs on a timer and only ever submits; `check` runs on the worker.
+    Each touches only its own bookkeeping, so they share no state but the
+    callables' own.
+    """
+
+    def __init__(self, locate, scan, scan_arrived, locate_map, believed, publish, goal_active,
+                 still_since, others_waiting, commit_lock, emit, clock=time.monotonic) -> None:
+        self._locate = locate
+        self._scan = scan
+        self._scan_arrived = scan_arrived
+        self._locate_map = locate_map
+        self._believed = believed
+        self._publish = publish
+        self._goal_active = goal_active
+        self._still_since = still_since
+        self._others_waiting = others_waiting
+        self._commit_lock = commit_lock
+        self._emit = emit
+        self._clock = clock
+        # The tick's: when it last submitted a check, and in which still spell.
+        self._last_at: "float | None" = None
+        self._last_spell: "float | None" = None
+        # The worker's: quiet "ok" checks since the last line sent.
+        self._oks = 0
+
+    def blocked(self, now: "float | None" = None) -> "str | None":
+        """Why no idle check may start now, or None when one may (bar the
+        worker being busy, which only submitting can tell atomically)."""
+        return self._eligibility(self._clock() if now is None else now)[0]
+
+    def _eligibility(self, now: float) -> "tuple[str | None, float | None]":
+        # Cheapest first; the TF lookup last.
+        if self._goal_active():
+            return "goal_active", None
+        since = self._still_since(now)
+        if since is None:
+            return "not_still", None
+        if now - since < IDLE_STILL_S:
+            return "settling", since
+        if self._last_at is not None:
+            if now - self._last_at < IDLE_RECHECK_S:
+                return "too_soon", since
+            if since == self._last_spell and now - self._last_at < IDLE_SAME_STILL_RECHECK_S:
+                return "checked", since
+        if self._locate_map() is None:
+            return "no_map", since
+        arrived = self._scan_arrived()
+        # The scan must be fresh AND from inside the still spell: one in
+        # flight as the robot stopped was taken somewhere else.
+        if arrived is None or now - arrived > SCAN_MAX_AGE_S or arrived < since:
+            return "no_scan", since
+        if self._believed() is None:
+            return "no_pose", since
+        return None, since
+
+    def tick(self, submit_if_idle, now: "float | None" = None) -> "str | None":
+        """Submit a check if one is due and the worker is idle. Returns why
+        not, or None when one was submitted. A busy worker skips the tick
+        rather than queue: a placement or a pre-walk check must never wait
+        behind this, nor this run between the bridge's check and its goal."""
+        now = self._clock() if now is None else now
+        why, since = self._eligibility(now)
+        if why is not None:
+            return why
+        if not submit_if_idle("idle_relocalise", self.check, since):
+            return "busy"
+        self._last_at, self._last_spell = now, since
+        return None
+
+    def _interrupted(self, since: float) -> "str | None":
+        """Why a result found in still spell `since` may no longer be used."""
+        if self._goal_active():
+            return "goal_active"
+        if self._still_since(self._clock()) != since:
+            return "moved"
+        if self._others_waiting():
+            return "superseded"
+        return None
+
+    def check(self, since: float) -> None:
+        """Match the scan against AMCL's pose; publish a clear correction."""
+        # Something changed between the tick and the worker starting: nothing
+        # was done, so nothing is said; the next tick decides afresh.
+        if self._interrupted(since) is not None:
+            return
+        lmap, believed, scan = self._locate_map(), self._believed(), self._scan()
+        if lmap is None or believed is None or scan is None or scan[1] < since:
+            return
+        points = scan[0]
+        check = self._locate.decide_check(lmap, points, believed)
+        if check.outcome == "ok":
+            self._oks += 1
+            return
+        if check.outcome == "reseeded":
+            fit_before = self._locate.score_pose(lmap, points, believed)[0]
+            with self._commit_lock:
+                why = self._interrupted(since)
+                if why is None:
+                    self._publish(check.pose, MATCHED_COV)
+            if why is not None:
+                # The robot moved, a goal began or a placement / pre-walk
+                # check is waiting: the match describes a moment that is over.
+                self._say("dropped", why, believed, check.pose, check.fit, fit_before)
+                return
+            self._say("reseeded", None, believed, check.pose, check.fit, fit_before)
+            return
+        # "lost" (nothing fits clearly: the pre-walk check would refuse a
+        # walk) or "unavailable" (too few scan points): never published.
+        fit_before = check.fit if check.outcome == "lost" else None
+        self._say(check.outcome, check.reason, believed, None, check.fit, fit_before)
+
+    def _say(self, outcome, reason, believed, pose, fit, fit_before) -> None:
+        self._emit(idle_relocalise_line(outcome, reason, believed, pose, fit, fit_before, self._oks))
+        self._oks = 0
+
+
 class JobQueue:
     """One worker thread running jobs in the order they were submitted. A job
-    that raises is reported on stdout and the worker carries on."""
+    that raises is reported on stdout and the worker carries on.
+
+    It counts what is queued and whether a job is running, so the idle check
+    can be submitted only into an empty worker (`submit_if_idle`) and can see
+    a job queued behind it (`waiting`)."""
 
     def __init__(self, emit) -> None:
         import queue
@@ -743,12 +1000,35 @@ class JobQueue:
         self._jobs = queue.Queue()
         self._emit = emit
         self._thread = threading.Thread(target=self._run, name="locate-worker", daemon=True)
+        self._lock = threading.Lock()
+        self._queued = 0
+        self._running = False
 
     def start(self) -> None:
         self._thread.start()
 
     def submit(self, name: str, fn, *args) -> None:
-        self._jobs.put((name, fn, args))
+        with self._lock:
+            self._queued += 1
+            self._jobs.put((name, fn, args))
+
+    def submit_if_idle(self, name: str, fn, *args) -> bool:
+        """Submit only when nothing is queued or running; False otherwise."""
+        with self._lock:
+            if self._queued or self._running:
+                return False
+            self._queued += 1
+            self._jobs.put((name, fn, args))
+            return True
+
+    def waiting(self) -> int:
+        """Jobs submitted and not yet started."""
+        with self._lock:
+            return self._queued
+
+    def idle(self) -> bool:
+        with self._lock:
+            return not self._queued and not self._running
 
     def stop(self) -> None:
         self._jobs.put(None)
@@ -759,10 +1039,16 @@ class JobQueue:
             if job is None:
                 return
             name, fn, args = job
+            with self._lock:
+                self._queued -= 1
+                self._running = True
             try:
                 fn(*args)
             except Exception as exc:  # noqa: BLE001 -- one bad job must not end the worker
                 self._emit({"error": f"{name} failed: {exc!r}"})
+            finally:
+                with self._lock:
+                    self._running = False
 
 
 EMIT_LOCK = threading.Lock()
@@ -776,24 +1062,27 @@ def _emit(obj: dict) -> None:
         sys.stdout.flush()
 
 
-def parse_args(argv: "list[str]") -> "tuple[int, float, float]":
-    """(domain_id, max_speed, scan_hz) from the command line. A scan_hz that
-    is not a finite number above zero turns the scan feed off."""
+def parse_args(argv: "list[str]") -> "tuple[int, float, float, bool]":
+    """(domain_id, max_speed, scan_hz, idle_relocalise) from the command line.
+    A scan_hz that is not a finite number above zero turns the scan feed off.
+    Idle re-localising is on unless --no-idle-relocalise is given, so a child
+    started by a bridge that predates the flag runs it too."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="nav_relay_process")
     parser.add_argument("--domain", type=int, default=0)
     parser.add_argument("--max-speed", type=float, required=True)
     parser.add_argument("--scan-hz", type=float, default=SCAN_FEED_HZ)
+    parser.add_argument("--no-idle-relocalise", action="store_true")
     args = parser.parse_args(argv)
     scan_hz = args.scan_hz if math.isfinite(args.scan_hz) and args.scan_hz > 0 else 0.0
-    return args.domain, args.max_speed, scan_hz
+    return args.domain, args.max_speed, scan_hz, not args.no_idle_relocalise
 
 
 def main() -> int:
     # Imported here, never at module level: the bridge and the tests import this
     # module's helpers and must stay free of rclpy.
-    domain, max_speed, scan_hz = parse_args(sys.argv[1:])
+    domain, max_speed, scan_hz, idle_relocalise = parse_args(sys.argv[1:])
 
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -842,6 +1131,8 @@ def main() -> int:
 
     odom_average = OdomAverager()
     odom_failed = {"said": False}
+    # Fed every odom report, read by the idle re-check (IDLE RE-LOCALISING).
+    still = StillWindow()
 
     def on_odom(msg: "Odometry") -> None:
         # Never let an exception out: like a timer's, it would end the
@@ -852,6 +1143,8 @@ def main() -> int:
             line = odom_average.add(tw.linear.x, tw.linear.y, tw.angular.z, time.monotonic())
             if line is not None:
                 _emit(line)
+                report = line["odom"]
+                still.add(report["vx"], report["vy"], report["wz"], report["t"])
         except Exception as exc:  # noqa: BLE001
             if not odom_failed["said"]:
                 odom_failed["said"] = True
@@ -1084,14 +1377,24 @@ def main() -> int:
 
     # --- localising: everything below runs on the worker thread -------------
 
-    def newest_scan_points():
+    def newest_scan():
+        """(points, arrived) of the newest /scan, None if none or too old."""
         with state_lock:
             newest = state["lidar_raw"]
         if newest is None or time.monotonic() - newest[1] > SCAN_MAX_AGE_S:
             return None
         scan = deserialize_message(newest[0], LaserScan)
         return scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
-                                       scan.range_min, scan.range_max)
+                                       scan.range_min, scan.range_max), newest[1]
+
+    def newest_scan_points():
+        scan = newest_scan()
+        return None if scan is None else scan[0]
+
+    def newest_scan_arrived():
+        with state_lock:
+            newest = state["lidar_raw"]
+        return None if newest is None else newest[1]
 
     def current_locate_map():
         with state_lock:
@@ -1136,6 +1439,30 @@ def main() -> int:
     worker = JobQueue(_emit)
     localiser = Localiser(scan_locate, newest_scan_points, current_locate_map, believed_pose,
                           publish_initial_pose, goal_active, wait_settled, _emit)
+    # IDLE RE-LOCALISING. Its last confirmation and publish hold state_lock,
+    # the lock supersede_previous_goal begins a goal's token under, so a goal
+    # line cannot slip between "no goal" and /initialpose.
+    idle_relocaliser = IdleRelocaliser(
+        scan_locate, newest_scan, newest_scan_arrived, current_locate_map, believed_pose,
+        publish_initial_pose, goal_active, still.since, worker.waiting, state_lock, _emit)
+    idle_failed = {"at": None}
+
+    def on_idle_tick() -> None:
+        # Never let an exception out of a timer: it would end the spin.
+        try:
+            idle_relocaliser.tick(worker.submit_if_idle)
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            if idle_failed["at"] is None or now - idle_failed["at"] >= IDLE_ERROR_EVERY_S:
+                idle_failed["at"] = now
+                _emit({"error": f"idle re-localise tick failed: {exc!r}"})
+
+    if idle_relocalise:
+        # Its own callback group, like the scan feed: the tick looks up TF
+        # and must never make /cmd_vel wait. It only ever submits; the match
+        # runs on the worker.
+        node.create_timer(1.0 / IDLE_TICK_HZ, on_idle_tick,
+                          callback_group=MutuallyExclusiveCallbackGroup())
 
     def on_map(msg: "OccupancyGrid") -> None:
         # The distance field takes a moment: built on the worker, not here.

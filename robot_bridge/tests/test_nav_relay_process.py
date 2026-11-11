@@ -692,8 +692,13 @@ def test_an_unnormalised_rotation_is_normalised():
 
 
 def test_the_scan_feed_rate_comes_from_the_command_line():
-    assert parse_args(["--max-speed", "0.5"]) == (0, 0.5, SCAN_FEED_HZ)
-    assert parse_args(["--domain", "3", "--max-speed", "0.4", "--scan-hz", "1.5"]) == (3, 0.4, 1.5)
+    assert parse_args(["--max-speed", "0.5"]) == (0, 0.5, SCAN_FEED_HZ, True)
+    assert parse_args(["--domain", "3", "--max-speed", "0.4", "--scan-hz", "1.5"]) == (3, 0.4, 1.5, True)
+
+
+def test_idle_relocalising_is_turned_off_only_by_its_flag():
+    assert parse_args(["--max-speed", "0.5", "--no-idle-relocalise"])[3] is False
+    assert parse_args(["--max-speed", "0.5", "--scan-hz", "0"])[3] is True
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])

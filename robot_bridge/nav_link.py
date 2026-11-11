@@ -48,6 +48,14 @@ in the map frame, about twice a second while the robot is placed. Each line
 becomes a ScanSample handed to `on_scan` and nothing is kept: it is for the
 console to draw, and no rule here reads it. A malformed one is skipped like
 any other bad line, warned about once.
+
+Idle re-localising (2026-11-11, nav_relay_process.py IDLE RE-LOCALISING) is
+the child's own: while the robot stands still and no goal walks, it matches
+the scan against AMCL's pose and corrects AMCL when a clear better fit is
+nearby. Nothing here asks for it or waits on it. Each `idle_relocalise` line
+is kept as `last_idle_relocalise` and logged -- a correction at INFO, a scan
+that matches nothing at WARNING at most once every IDLE_LOST_LOG_EVERY_S --
+and the quiet "ok" checks it counts add up in `idle_relocalise_oks`.
 """
 from __future__ import annotations
 
@@ -60,7 +68,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-from nav_relay_process import CANCEL_WAIT_S, LOCATE_OUTCOMES, SCAN_FEED_HZ, SCAN_TOPICS
+from nav_relay_process import CANCEL_WAIT_S, IDLE_OUTCOMES, LOCATE_OUTCOMES, SCAN_FEED_HZ, SCAN_TOPICS
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -89,6 +97,10 @@ PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavai
 
 # The scan sources the child reports, in the order the supervisor checks them.
 SCAN_SOURCES: tuple[str, ...] = tuple(SCAN_TOPICS)
+
+# A robot whose scan matches nothing keeps matching nothing: the child says so
+# on every idle check (every 30 s while it stands), and the journal is shared.
+IDLE_LOST_LOG_EVERY_S = 60.0
 
 
 class NavLinkError(RuntimeError):
@@ -192,6 +204,25 @@ class LocalisationCheck:
     settled: bool
 
 
+@dataclass(frozen=True)
+class IdleRelocalisation:
+    """One `idle_relocalise` line (IDLE_OUTCOMES). `pose` is the reseed's
+    (x_m, y_m, yaw_rad), None otherwise; moved_m / turned_deg its distance
+    and turn from where AMCL had the robot. `fit` / `fit_before` are the
+    share of scan points on the map at the new pose and the old. `oks` is
+    the quiet "ok" checks since the child's previous line."""
+
+    outcome: str
+    reason: Optional[str]
+    moved_m: Optional[float]
+    turned_deg: Optional[float]
+    fit: Optional[float]
+    fit_before: Optional[float]
+    oks: int
+    pose: Optional[tuple[float, float, float]]
+    captured_at: float  # monotonic, this process's clock
+
+
 def _finite(value) -> bool:
     if type(value) not in (int, float):
         return False
@@ -255,6 +286,37 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     if obj["outcome"] in ("ok", "reseeded") and pose is None:
         return None  # a check that passed must say where the robot is
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
+
+
+def _optional_number(value) -> Optional[float] | bool:
+    if value is None:
+        return None
+    return float(value) if _finite(value) else False
+
+
+def _idle_relocalisation(obj, captured_at: float) -> Optional[IdleRelocalisation]:
+    """An idle_relocalise body, or None if it is malformed."""
+    if not isinstance(obj, dict) or obj.get("outcome") not in IDLE_OUTCOMES:
+        return None
+    oks = obj.get("oks")
+    if type(oks) is not int or oks < 0:
+        return None
+    moved, turned = _optional_number(obj.get("moved_m")), _optional_number(obj.get("turned_deg"))
+    fit, fit_before = _share(obj.get("fit")), _share(obj.get("fit_before"))
+    reason = _reason(obj.get("reason"))
+    # `is`, never `in`: 0.0 == False, and a fit of 0.0 is a real answer.
+    if any(value is False for value in (moved, turned, fit, fit_before, reason)):
+        return None
+    if all(obj.get(name) is None for name in ("x", "y", "yaw")):
+        pose = None
+    else:
+        pose = _fields(obj, ("x", "y", "yaw"))
+        if pose is None:
+            return None
+    if obj["outcome"] == "reseeded" and (pose is None or moved is None or turned is None):
+        return None  # a correction must say where it put the robot
+    return IdleRelocalisation(obj["outcome"], reason, moved, turned, fit, fit_before, oks, pose,
+                              captured_at)
 
 
 def _scan_sample(obj) -> Optional[ScanSample]:
@@ -350,6 +412,13 @@ class NavLink:
         # never affects the link.
         self.on_scan: Optional[Callable[[ScanSample], None]] = None
         self._scan_listener_failures = 0
+        # The child's idle re-localising: its latest line, and the quiet "ok"
+        # checks it has counted in all.
+        self.last_idle_relocalise: Optional[IdleRelocalisation] = None
+        self.idle_relocalise_oks = 0
+        # When a "lost" was last logged, and how many have gone unlogged since.
+        self._idle_lost_logged_at: Optional[float] = None
+        self._idle_lost_unlogged = 0
 
     @property
     def available(self) -> bool:
@@ -588,6 +657,35 @@ class NavLink:
             # not keep a goal running behind our back.
             self._fail(f"nav relay stdout failed: {exc!r}")
 
+    def _log_idle_relocalisation(self, sample: IdleRelocalisation) -> None:
+        def share(value: Optional[float]) -> str:
+            return "?" if value is None else f"{value:.2f}"
+
+        if sample.outcome == "reseeded":
+            logger.info(
+                "idle re-localisation: the lidar moved the robot's pose %.2f m and %.1f deg "
+                "(fit %s -> %s; %d idle check(s) had agreed before it)",
+                sample.moved_m, sample.turned_deg, share(sample.fit_before), share(sample.fit),
+                sample.oks)
+        elif sample.outcome == "lost":
+            now = sample.captured_at
+            last = self._idle_lost_logged_at
+            if last is not None and now - last < IDLE_LOST_LOG_EVERY_S:
+                self._idle_lost_unlogged += 1
+                logger.debug("idle re-localisation: still lost (%s)", sample.reason)
+                return
+            unlogged, self._idle_lost_unlogged = self._idle_lost_unlogged, 0
+            self._idle_lost_logged_at = now
+            logger.warning(
+                "idle re-localisation: the lidar scan does not clearly match the map where AMCL "
+                "has the robot (%s, fit %s) -- its position on the console may be wrong, and the "
+                "pre-walk check would refuse a walk from here; set its position again%s", sample.reason,
+                share(sample.fit), f" ({unlogged} more since the last warning)" if unlogged else "")
+        else:
+            # "dropped" (the robot moved or a goal began while matching) and
+            # "unavailable" (too few scan points) are routine.
+            logger.debug("idle re-localisation %s (%s)", sample.outcome, sample.reason)
+
     def _skip(self, raw) -> None:
         self._skipped_lines += 1
         # Warn once, then quietly count: a child gone wrong at 20 Hz must not
@@ -680,6 +778,14 @@ class NavLink:
                 logger.info("nav relay %s for request %d ignored: nothing is waiting for it", key, seq)
                 return
             future.set_result(answer)
+        elif "idle_relocalise" in msg:
+            sample = _idle_relocalisation(msg["idle_relocalise"], self._clock())
+            if sample is None:
+                self._skip(raw)
+                return
+            self.last_idle_relocalise = sample
+            self.idle_relocalise_oks += sample.oks
+            self._log_idle_relocalisation(sample)
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:
@@ -688,12 +794,16 @@ class NavLink:
 
 def spawn_nav_relay(
     python: str, domain_id: int, max_speed_mps: float, scan_hz: float = SCAN_FEED_HZ,
+    idle_relocalise: bool = True,
 ) -> Callable[[], Awaitable[ProcessLike]]:
     """The real spawner. The child inherits the bridge's environment, and
     `python` (NAV_PYTHON) must be one that can import rclpy: on a device,
     scripts/ros2_python.sh, which loads ROS 2 for the child alone. `scan_hz`
-    (NAV_SCAN_HZ) is the scan feed's rate; 0 turns it off in the child."""
+    (NAV_SCAN_HZ) is the scan feed's rate; 0 turns it off in the child.
+    `idle_relocalise` False (NAV_IDLE_RELOCALISE=false) passes
+    --no-idle-relocalise, and the child then never re-checks on its own."""
     bridge_dir = os.path.dirname(os.path.abspath(__file__))
+    extra = () if idle_relocalise else ("--no-idle-relocalise",)
 
     async def spawn() -> ProcessLike:
         return await asyncio.create_subprocess_exec(
@@ -705,6 +815,7 @@ def spawn_nav_relay(
             str(float(max_speed_mps)),
             "--scan-hz",
             str(float(scan_hz)),
+            *extra,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             cwd=bridge_dir,

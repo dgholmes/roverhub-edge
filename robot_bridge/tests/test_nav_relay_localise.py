@@ -263,6 +263,9 @@ def test_matching_runs_on_the_worker_never_on_stdin_or_the_executor():
 def test_the_scan_is_still_taken_raw_and_only_deserialised_on_demand():
     body = _main_body()
     assert "raw=True" in body
-    newest = body[body.index("def newest_scan_points"):body.index("def current_locate_map")]
+    newest = body[body.index("def newest_scan()"):body.index("def current_locate_map")]
     assert "deserialize_message(newest[0], LaserScan)" in newest
     assert "SCAN_MAX_AGE_S" in newest
+    # The idle tick reads only the arrival time, twice a second: no deserialising.
+    arrived = newest[newest.index("def newest_scan_arrived"):]
+    assert "deserialize_message" not in arrived

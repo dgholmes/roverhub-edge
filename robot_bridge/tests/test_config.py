@@ -146,6 +146,21 @@ def test_nav_locate_check_is_off_only_when_explicitly_false(monkeypatch, value, 
     assert BridgeConfig.from_env().nav_locate_check is expected
 
 
+def test_nav_idle_relocalise_is_on_by_default(monkeypatch):
+    monkeypatch.delenv("NAV_IDLE_RELOCALISE", raising=False)
+    assert BridgeConfig.from_env().nav_idle_relocalise is True
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("false", False), (" FALSE ", False), ("true", True), ("", True), ("no", True), ("0", True),
+    ("off", True),
+])
+def test_nav_idle_relocalise_is_off_only_when_explicitly_false(monkeypatch, value, expected):
+    """Like NAV_LOCATE_CHECK: only the exact word "false" turns it off."""
+    monkeypatch.setenv("NAV_IDLE_RELOCALISE", value)
+    assert BridgeConfig.from_env().nav_idle_relocalise is expected
+
+
 def test_nav_zone_settings_from_env(monkeypatch):
     monkeypatch.setenv("NAV_ZONES_FILE", " /home/rover/maps/venue/zones.json ")
     monkeypatch.setenv("NAV_ZONE_MARGIN_M", "0.6")

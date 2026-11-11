@@ -894,3 +894,131 @@ async def test_a_malformed_odom_line_is_skipped_and_the_last_good_one_ages(bad):
     assert link.last_odom.captured_at == 1.0
     assert link.body_velocity().age_s == pytest.approx(1.0)
     await link.close()
+
+
+# --- idle re-localising (nav_relay_process.py IDLE RE-LOCALISING, 2026-11-11) ------
+
+from nav_link import IDLE_LOST_LOG_EVERY_S, IdleRelocalisation  # noqa: E402
+from nav_relay_process import idle_relocalise_line  # noqa: E402
+
+BEFORE = (0.517, -1.223, math.radians(-56.9))
+AFTER = (1.75, -0.82, math.radians(-61.0))
+
+
+def _idle(outcome, reason=None, pose=None, fit=0.85, fit_before=0.42, oks=0):
+    return idle_relocalise_line(outcome, reason, BEFORE, pose, fit, fit_before, oks)
+
+
+async def test_an_idle_reseed_is_kept_counted_and_logged_at_info(caplog):
+    clock = Clock(7.0)
+    link, proc = await make(clock=clock)
+    with caplog.at_level(logging.INFO, logger="robot_bridge.nav_link"):
+        proc.say(_idle("reseeded", pose=AFTER, oks=4))
+        await settle()
+    sample = link.last_idle_relocalise
+    assert isinstance(sample, IdleRelocalisation)
+    assert (sample.outcome, sample.reason, sample.oks, sample.captured_at) == ("reseeded", None, 4, 7.0)
+    assert sample.pose == pytest.approx(AFTER)
+    assert sample.moved_m == pytest.approx(math.hypot(AFTER[0] - BEFORE[0], AFTER[1] - BEFORE[1]))
+    assert sample.turned_deg == pytest.approx(-4.1)
+    assert (sample.fit, sample.fit_before) == (0.85, 0.42)
+    assert link.idle_relocalise_oks == 4
+    record, = [r for r in caplog.records if "idle re-localisation" in r.getMessage()]
+    assert record.levelno == logging.INFO
+    assert "1.30 m and -4.1 deg" in record.getMessage() and "0.42 -> 0.85" in record.getMessage()
+    await link.close()
+
+
+async def test_idle_oks_add_up_across_lines():
+    link, proc = await make()
+    proc.say(_idle("lost", "poor_fit", fit=0.3, fit_before=0.3, oks=5))
+    proc.say(_idle("dropped", "moved", pose=AFTER, oks=2))
+    await settle()
+    assert link.idle_relocalise_oks == 7
+    assert link.last_idle_relocalise.outcome == "dropped"
+    await link.close()
+
+
+async def test_a_lost_robot_is_warned_about_at_most_once_a_minute(caplog):
+    clock = Clock(100.0)
+    link, proc = await make(clock=clock)
+
+    async def lost_at(t):
+        clock.t = t
+        proc.say(_idle("lost", "ambiguous", fit=0.38, fit_before=0.38))
+        await settle()
+
+    def warnings():
+        return [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING and "idle re-localisation" in r.getMessage()]
+
+    with caplog.at_level(logging.DEBUG, logger="robot_bridge.nav_link"):
+        await lost_at(100.0)
+        assert len(warnings()) == 1 and "ambiguous" in warnings()[0] and "0.38" in warnings()[0]
+        await lost_at(130.0)
+        await lost_at(100.0 + IDLE_LOST_LOG_EVERY_S - 0.1)
+        assert len(warnings()) == 1
+        await lost_at(100.0 + IDLE_LOST_LOG_EVERY_S)
+        assert len(warnings()) == 2 and "2 more since the last warning" in warnings()[1]
+    await link.close()
+
+
+@pytest.mark.parametrize("outcome,reason", [("dropped", "goal_active"), ("unavailable", "no_scan")])
+async def test_routine_idle_outcomes_are_not_logged_above_debug(caplog, outcome, reason):
+    link, proc = await make()
+    with caplog.at_level(logging.INFO, logger="robot_bridge.nav_link"):
+        proc.say(_idle(outcome, reason, pose=AFTER if outcome == "dropped" else None))
+        await settle()
+    assert not [r for r in caplog.records if "idle" in r.getMessage()]
+    assert link.last_idle_relocalise.outcome == outcome
+    await link.close()
+
+
+async def test_a_fit_of_zero_is_an_answer_not_a_malformed_line():
+    link, proc = await make()
+    proc.say(_idle("lost", "poor_fit", fit=0.0, fit_before=0.0))
+    await settle()
+    assert link.last_idle_relocalise.fit == 0.0 and link._skipped_lines == 0
+    await link.close()
+
+
+@pytest.mark.parametrize("change", [
+    {"outcome": "ok"},                                 # never sent, so never believed
+    {"outcome": "reseeded", "x": None, "y": None, "yaw": None},  # a correction with no pose
+    {"outcome": "reseeded", "moved_m": None},
+    {"fit": 1.5},
+    {"fit_before": "high"},
+    {"moved_m": float("inf")},
+    {"oks": -1},
+    {"oks": True},
+    {"oks": 1.0},
+    {"x": 1.0, "y": None},
+    {"reason": 5},
+])
+async def test_a_malformed_idle_line_is_skipped(change):
+    link, proc = await make()
+    body = _idle("reseeded", pose=AFTER, oks=3)["idle_relocalise"]
+    body.update(change)
+    proc.raw((json.dumps({"idle_relocalise": body}) + "\n").encode())
+    await settle()
+    assert link.last_idle_relocalise is None and link.idle_relocalise_oks == 0
+    assert link._skipped_lines == 1
+    await link.close()
+
+
+async def test_spawn_turns_idle_relocalising_off_only_when_asked(monkeypatch):
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(nav_link.asyncio, "create_subprocess_exec", fake_exec)
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5)()
+    await nav_link.spawn_nav_relay("/usr/bin/python3", 0, 0.5, idle_relocalise=False)()
+    on, off = calls
+    assert "--no-idle-relocalise" not in on
+    assert list(off[-1:]) == ["--no-idle-relocalise"]
+    # The child's own parser reads what the bridge passes.
+    from nav_relay_process import parse_args
+    assert parse_args(list(off[2:]))[3] is False and parse_args(list(on[2:]))[3] is True

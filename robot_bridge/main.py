@@ -353,7 +353,7 @@ def build_nav_link(config: BridgeConfig, clock: Callable[[], float] = NAV_CLOCK)
     if not config.nav_map_id:
         logger.error("NAV_ENABLED but NAV_MAP_ID is empty: every nav goal will be refused")
     spawn = spawn_nav_relay(config.nav_python, config.dds_domain_id, config.nav_max_speed_mps,
-                            scan_hz=config.nav_scan_hz)
+                            scan_hz=config.nav_scan_hz, idle_relocalise=config.nav_idle_relocalise)
     return NavLink(spawn, clock=clock), None
 
 
