@@ -832,3 +832,35 @@ async def test_build_drive_channel_hands_the_fall_check_to_the_channel(make_conf
     drive, _link = await main.build_drive_channel(
         make_config(drive_channel="grpc"), object(), lambda: "quad", lambda: True)
     assert drive._fallen() is True
+
+
+import pytest  # noqa: E402
+
+
+# --- route missions (0.0.16): a blocked run, ended by idle ---------------------
+
+
+class _BlockedExecutor:
+    """The executor surface idle reads: a run paused as blocked, or not."""
+
+    def __init__(self, paused_for):
+        from shared.schemas.bridge_status import ActiveRun
+        self.active_run = ActiveRun(run_id="r1", status="paused", started_at="t", paused_for=paused_for)
+        self.aborts = []
+
+    def abort(self, reason):
+        self.aborts.append(reason)
+
+
+@pytest.mark.parametrize("paused_for, reason", [
+    ("blocked", "blocked"), ("operator", "poweredDown"), (None, "poweredDown"),
+])
+def test_idle_ends_a_blocked_run_blocked_and_any_other_pause_powered_down(make_config, paused_for, reason):
+    from safety_manager import SafetyManager
+    safety = SafetyManager(make_config())
+    executor = _BlockedExecutor(paused_for)
+    make_idle_release(safety, executor)()
+    assert executor.aborts == [reason]
+    executor = _BlockedExecutor(paused_for)
+    make_idle_while_down(executor)()
+    assert executor.aborts == [reason]

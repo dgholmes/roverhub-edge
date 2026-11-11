@@ -37,7 +37,8 @@ GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 # work in `passive` and stay allowed; RESET_ESTOP and RELEASE_CONTROL handle
 # `passive` themselves in command_sender.
 PASSIVE_LOCKED_COMMAND_TYPES = {
-    "TAKE_CONTROL", "START_MISSION", "NAV_GOTO",
+    # RESUME (0.0.16) restarts a blocked run, which stands the robot up first.
+    "TAKE_CONTROL", "START_MISSION", "NAV_GOTO", "RESUME",
     "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
@@ -60,11 +61,21 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
 # after it returns, so a program could neither wait for the walk nor stop it.
 # Placing the robot moves where every later goal lands. Until the executor
 # learns about runs that outlive a step, all three belong to people.
+#
+# RESUME joined 2026-11-11 (0.0.16): it restarts a blocked run, which belongs
+# to a person. And since then a route's walk is a NavStep, which the executor
+# sends as the mission's own NAV_GOTO: a program still may not carry a
+# CommandStep(NAV_GOTO) (it would not wait for the walk), but the gate lets the
+# mission's own NAV_GOTO through -- MISSION_FORBIDDEN_COMMAND_TYPES below.
 MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
     "START_MISSION", "STOP_MISSION", "DRIVE",
-    "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION",
+    "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION", "RESUME",
 })
+
+# What the gate refuses from a mission: everything a program may not carry,
+# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16).
+MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO"}
 
 # A nav goal holds control as f"nav:{goal_id}" while it walks (nav_goals.py).
 # Never sent on the wire: it is the bridge's own label for its own hold.
@@ -150,6 +161,8 @@ BatteryTier = Literal["always", "drive_home", "new_work"]
 FALLEN_LOCKED_COMMAND_TYPES = frozenset({
     "DRIVE", "VELOCITY_SEQUENCE", "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
+    # Switches the leg configuration (parallel <-> X): it moves the legs.
+    "CHANGE_MODE",
 })
 
 
@@ -170,6 +183,29 @@ def velocity_sequence_is_stop(params: Optional[dict]) -> bool:
         )
     except (TypeError, ValueError):
         return False
+
+
+def blind_motion(command_type: str, params: Optional[dict]) -> bool:
+    """Whether a program step walks the robot somewhere without looking
+    (route missions, 0.0.16; route_checks refuses it on a nav bridge):
+    LINE_WALK, CIRCLE, and a VELOCITY_SEQUENCE with any step's vx or vy not
+    zero. Unreadable steps count as walking (fail closed). ROTATE, and a
+    sequence that only turns, stay on the spot."""
+    if command_type in ("LINE_WALK", "CIRCLE"):
+        return True
+    if command_type != "VELOCITY_SEQUENCE":
+        return False
+    steps = (params or {}).get("steps")
+    if not isinstance(steps, (list, tuple)):
+        return True
+    try:
+        return not all(
+            isinstance(step, (list, tuple)) and len(step) >= 2
+            and float(step[0]) == 0.0 and float(step[1]) == 0.0
+            for step in steps
+        )
+    except (TypeError, ValueError):
+        return True
 
 
 def _fall_exempt(command_type: str, params: Optional[dict]) -> bool:
@@ -216,9 +252,15 @@ def battery_tier(
 
 
 def mission_step_allowed(command_type: str) -> bool:
-    """Whether a mission program may send this command type: wired (the
-    bridge handles it) and not part of the control plane."""
+    """Whether a mission program may carry this command type as a step: wired
+    (the bridge handles it) and not part of the control plane."""
     return command_type in WIRED_COMMAND_TYPES and command_type not in MISSION_FORBIDDEN_STEP_TYPES
+
+
+def mission_command_allowed(command_type: str) -> bool:
+    """Whether the gate accepts this command type from a mission: a program
+    step, or the NAV_GOTO a route's NavStep is sent as."""
+    return command_type in WIRED_COMMAND_TYPES and command_type not in MISSION_FORBIDDEN_COMMAND_TYPES
 
 
 @dataclass
@@ -398,7 +440,7 @@ class SafetyManager:
             command_type != "ESTOP"
             and initiated_by is not None
             and initiated_by.startswith(MISSION_OWNER_PREFIX)
-            and not mission_step_allowed(command_type)
+            and not mission_command_allowed(command_type)
         ):
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NOT_ALLOWED_IN_MISSION")
 

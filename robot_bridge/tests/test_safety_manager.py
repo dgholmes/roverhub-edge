@@ -503,7 +503,7 @@ def test_stop_mission_approved_in_passive(make_config):
 
 @pytest.mark.parametrize("t", ["RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
                                "START_MISSION", "STOP_MISSION", "DRIVE", "RESET_POSITION",
-                               "NAV_GOTO", "NAV_CANCEL"])
+                               "NAV_CANCEL", "RESUME"])
 def test_control_plane_commands_from_a_mission_are_refused(make_config, t):
     s = _mission_safety(make_config, "mission:r1")
     r = s.check(t, True, None, "quad", initiated_by="mission:r1", sdk_state="walk")
@@ -989,6 +989,8 @@ MOVING = {
     "ROTATE": {"direction": "left", "angle": 30.0},
     "CIRCLE": {"direction": "left", "turns": 1},
     "VELOCITY_SEQUENCE": {"steps": [[0.0, 0.0, 0.0, 0.5], [0.2, 0.0, 0.0, 1.0]]},
+    # Switches the leg configuration (parallel <-> X): it moves the legs.
+    "CHANGE_MODE": {},
     # Every balance and pose wrapper in the vendored SDK leads its sequence
     # with a `balance_stand` motion and then moves the body on the legs.
     "BALANCE_AXIS": {"axis": "pitch", "value": 5.0, "duration": 2.0, "mode": "dynamic"},
@@ -1035,3 +1037,46 @@ def test_an_unreadable_velocity_sequence_is_not_a_stop(make_config, params):
     result = _fallen(make_config).check(
         "VELOCITY_SEQUENCE", sdk_connected=True, battery_percent=80.0, params=params)
     assert result.rejection_code == "REJECTED_ROBOT_FALLEN"
+
+
+
+# --- route missions on the nav path (0.0.16) ------------------------------------
+
+
+def test_a_mission_may_send_nav_goto_at_the_gate_but_not_carry_one_as_a_program_step(make_config):
+    """A NavStep goes to the robot as the mission's own NAV_GOTO, so the gate
+    lets it through; a program CommandStep(NAV_GOTO) is still refused at
+    START_MISSION (mission_step_allowed)."""
+    from safety_manager import (
+        MISSION_FORBIDDEN_COMMAND_TYPES, mission_command_allowed, mission_step_allowed,
+    )
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("NAV_GOTO", True, 80.0, "quad", initiated_by="mission:r1", sdk_state="walk")
+    assert r.approved, r.rejection_code
+    assert mission_command_allowed("NAV_GOTO") is True
+    assert mission_step_allowed("NAV_GOTO") is False
+    assert MISSION_FORBIDDEN_COMMAND_TYPES == MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO"}
+
+
+def test_another_missions_nav_goto_is_still_not_the_owner(make_config):
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("NAV_GOTO", True, 80.0, "quad", initiated_by="mission:r2", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+def test_resume_is_a_forbidden_program_step():
+    from safety_manager import mission_step_allowed
+    assert "RESUME" in MISSION_FORBIDDEN_STEP_TYPES
+    assert mission_step_allowed("RESUME") is False
+
+
+def test_resume_is_locked_while_the_robot_is_in_passive(make_config):
+    from safety_manager import PASSIVE_LOCKED_COMMAND_TYPES
+    assert "RESUME" in PASSIVE_LOCKED_COMMAND_TYPES
+    r = SafetyManager(make_config()).check("RESUME", True, 80.0, "quad", sdk_state="passive")
+    assert r.rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+
+
+def test_resume_is_new_work_for_the_battery(make_config):
+    r = SafetyManager(make_config()).check("RESUME", True, 10.0, "quad", sdk_state="balance_stand")
+    assert r.rejection_code == "REJECTED_LOW_BATTERY"

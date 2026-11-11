@@ -79,6 +79,9 @@ class ConnectionManager:
             "robot_type": robot_type,
             "schema_version": SCHEMA_VERSION,
             "host": host,
+            # The map nav is localised on (0.0.16): lets the backend refuse a
+            # route on another map before START_MISSION. None without nav.
+            "nav_map_id": (self._config.nav_map_id or None) if self._config.nav_enabled else None,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 

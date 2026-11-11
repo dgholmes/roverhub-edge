@@ -2353,11 +2353,13 @@ async def test_nav_goto_sends_numbers_even_when_the_console_sent_strings(make_co
     assert rig.goals()[0]["x"] == 1.25 and rig.goals()[0]["y"] == -0.5
 
 
-async def test_nav_goto_is_refused_as_a_mission_step(make_config):
-    """MISSION_FORBIDDEN_STEP_TYPES -- a program may not navigate this week."""
+async def test_a_mission_nav_goto_with_no_run_behind_it_is_refused(make_config):
+    """Since 0.0.16 the gate lets a mission's NAV_GOTO through (a route's
+    NavStep is sent as one), but only its active, unpaused run may dispatch it.
+    A program CommandStep(NAV_GOTO) is still refused at START_MISSION."""
     rig = await nav_rig(make_config)
     cmd = await rig.goto(who="mission:run-1", accept=False)
-    assert cmd.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert cmd.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
     assert rig.goals() == []
 
 
@@ -3034,3 +3036,62 @@ async def test_a_fallen_robot_can_still_be_taken_over_and_stood_up(make_config):
     await sender.handle_command(_command("SET_STATE", params={"state": "recovery"}))
     assert acks[-1].current_stage == "execution_completed"
     assert adapter.set_state_calls[-1] == "recovery"
+
+
+# --- route missions (0.0.16): what START_MISSION refuses, and RESUME -----------
+
+
+def _start(steps):
+    return _command("START_MISSION", params={"run_id": "r1", "steps": steps})
+
+
+LINE_WALK_STEP = {"kind": "command", "blockId": "w", "label": "w", "type": "LINE_WALK",
+                  "params": {"direction": "forward", "distance": 1.0}}
+
+
+@pytest.mark.asyncio
+async def test_blind_motion_is_allowed_on_a_bridge_without_nav(make_config):
+    """REJECTED_BLIND_MOTION is a nav bridge's rule only (Decision 8)."""
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_start([LINE_WALK_STEP]))
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_step_kind_is_refused_before_anything_moves(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_start([{"kind": "teleport", "blockId": "t", "label": "t"}]))
+    assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: ")
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_route_on_a_bridge_without_nav_is_refused(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    leg = {"kind": "navigate", "blockId": "wp:a:go", "label": "a", "waypointId": "a",
+           "goal": {"x_m": 1.0, "y_m": 0.0, "yaw_rad": None, "map_id": "m", "floor_id": "0"}}
+    await sender.handle_command(_start([leg]))
+    assert acks[-1].failure_reason.startswith("REJECTED_NAV_DISABLED: ")
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_resume_without_a_mission_executor_fails_with_a_reason(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    await sender.handle_command(_command("RESUME", params={"run_id": "r1"}))
+    assert acks[-1].current_stage == "execution_failed"
+    assert "mission runs are not available" in acks[-1].failure_reason

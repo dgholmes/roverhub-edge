@@ -41,6 +41,17 @@ halt; this module owns everything around it:
   a paused run's robot is the operator's, and only the run ends. "unknown"
   is not fallen.
 
+- Route legs (0.0.16): a NavStep is walked through `ExecutorHost.navigate`
+  (the bridge's one nav path, under the mission's own hold). A leg that stays
+  blocked pauses the run as blocked (`_Effects.block`): the gate pauses at
+  once, a `paused` event names the reason and waypoint, and
+  `ExecutorHost.hand_back` stands the robot down to its release posture and
+  hands control back. It continues on RESUME (`resume_blocked`, from anyone,
+  while nobody holds the robot), or on Take control then Release & resume
+  (`pause_for_operator` turns the blocked pause into that operator's pause).
+  Idle power-down ends it `blocked`; low battery lies the robot down if nobody
+  holds it.
+
 What it never does: send `passive`, or take control from a person. A resume
 that finds the robot in `passive` ends the run instead (§6.4), and a resume that
 finds someone else holding control stays paused.
@@ -51,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -61,6 +73,8 @@ from typing import (
 
 from nav_supervisor import STATE_STALE_S
 from program_runner import (
+    LEAF_STEP_KINDS,
+    LegResult,
     RobotView,
     RunGate,
     RunLogEntry,
@@ -72,8 +86,9 @@ from program_runner import (
 from run_reporter import RunReporter
 from shared.schemas.bridge_status import ActiveRun
 from shared.schemas.commands import MISSION_OWNER_PREFIX, Command
-from shared.schemas.missions import CommandStep, ProgramStep, WaitStep, WaitUntilStep
+from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
 from shared.schemas.robot_capabilities import capabilities_for
+from state_machine import PASSIVE_SDK_STATES
 
 if TYPE_CHECKING:
     # Type-only: command_sender imports this module to hand START_MISSION to the
@@ -111,6 +126,9 @@ _LOG_TO_EVENT = {
     # A step interrupted by a pause (to be redone), or cut short as the run
     # halted. It did not fail; it did not finish.
     "cancelled": "step_skipped",
+    # A route leg failed and will be tried again. No new event kind: an older
+    # backend answers one with 422 and the reporter then abandons the run.
+    "retry": "alert",
 }
 
 
@@ -119,7 +137,9 @@ class MissionRejected(Exception):
     REJECTED_RUN_ACTIVE, REJECTED_CONTROL_HELD, REJECTED_ROBOT_FALLEN,
     REJECTED_ROBOT_FAULT, REJECTED_ROBOT_STATE_STALE, REJECTED_ESTOP,
     REJECTED_NO_STEPS, and
-    REJECTED_STOPPED (a Stop or abort arrived while the start was warming up)."""
+    REJECTED_STOPPED (a Stop or abort arrived while the start was warming up).
+    resume_blocked raises it too: REJECTED_NOT_BLOCKED, REJECTED_CONTROL_HELD,
+    REJECTED_ESTOP."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
@@ -154,6 +174,15 @@ class ExecutorHost(Protocol):
     def robot(self) -> RobotView: ...
 
     def estop_active(self) -> bool: ...
+
+    async def navigate(self, step: NavStep, owner: str) -> LegResult:
+        """Walk one route leg as `owner` and wait for its end (0.0.16)."""
+        ...
+
+    async def hand_back(self, reason: str, owner: str) -> None:
+        """A blocked run lets go: cut the mission's motion, bring the robot to
+        its release posture, then release `owner`'s hold (0.0.16)."""
+        ...
 
 
 def _utc_now_iso() -> str:
@@ -197,6 +226,12 @@ class _Run:
     # The operator whose take-over paused the run: the only one whose release
     # may resume it (final review C2).
     paused_by: Optional[str] = None
+    # Why it is paused (ActiveRun.paused_for): "operator" or "blocked" (0.0.16).
+    paused_for: Optional[str] = None
+    # A blocked pause's hand-back (ExecutorHost.hand_back), while it runs.
+    hand_back: Optional[asyncio.Task] = None
+    # The waypoint the run walked to last: its actions report it too.
+    current_waypoint: Optional[str] = None
     background: Set[asyncio.Task] = field(default_factory=set)
 
 
@@ -241,30 +276,66 @@ class _Effects:
     def estop_active(self) -> bool:
         return self._ex._host.estop_active()
 
+    async def navigate(self, step: NavStep) -> LegResult:
+        ex, run = self._ex, self._run
+        problem = ex._watch_problem()
+        if problem is not None:
+            # As send(): the watch's check runs before every leg too.
+            await ex._end_for(run, problem)
+            return LegResult("failed", problem)
+        return LegResult(*await ex._host.navigate(step, run.owner))
+
+    def block(self, step: NavStep, reason: str) -> None:
+        """Pause the run as blocked at `step` -- synchronously, so the runner's
+        wait_resumed() that follows waits -- then hand control back."""
+        ex, run = self._ex, self._run
+        run.gate.pause()
+        run.paused_by = None
+        run.paused_for = "blocked"
+        run.reporter.emit("paused", block_id=step.blockId, message=step.label,
+                          reason=reason, waypoint_id=step.waypointId)
+        ex._update(run, status="paused", paused_for="blocked", pause_reason=reason,
+                   redo_step_label=step.label)
+        run.hand_back = asyncio.ensure_future(ex._hand_back(run))
+
+    async def warm_up(self) -> None:
+        await self._ex._host.warm_up()
+
     def log(self, entry: RunLogEntry) -> None:
         run = self._run
         # Track the step in flight before reporting, so whatever reacts to the
         # event already sees the step as started, or as finished.
         if entry.result == "started":
             run.in_flight = (entry.block_id, entry.label)
+            if entry.waypoint_id is not None:
+                run.current_waypoint = entry.waypoint_id
         elif run.in_flight is not None and run.in_flight[0] == entry.block_id:
             run.in_flight = None
+        waypoint_id = entry.waypoint_id or run.current_waypoint
         run.reporter.emit(
             _LOG_TO_EVENT[entry.result],
             block_id=entry.block_id,
             message=entry.label,
             reason=entry.reason,
             snapshot_id=entry.snapshot_id,
+            waypoint_id=waypoint_id,
         )
+        if entry.result == "done" and entry.step_kind == "navigate":
+            run.reporter.emit("arrived", block_id=entry.block_id, message=entry.label,
+                              waypoint_id=entry.waypoint_id, position=entry.position)
         if entry.result == "started":
             # A (re)started step is no longer the one waiting to be redone.
-            self._ex._update(run, step_label=entry.label, block_id=entry.block_id, redo_step_label=None)
+            fields = dict(step_label=entry.label, block_id=entry.block_id, redo_step_label=None,
+                          waypoint_id=waypoint_id)
+            if entry.step_kind in LEAF_STEP_KINDS:
+                fields["step_kind"] = entry.step_kind
+            self._ex._update(run, **fields)
 
     def highlight(self, block_id: Optional[str]) -> None:
         if block_id is not None:
             self._ex._update(self._run, block_id=block_id)
 
-    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep]) -> None:
+    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep, NavStep]) -> None:
         self._ex._update(self._run, redo_step_label=step.label)
 
 
@@ -558,7 +629,12 @@ class MissionExecutor:
         # runner wakes on the stop and its task then waits for run.lie_down.
         run.gate.stop(reason, "aborted")
         if not (resuming or not paused):
-            return
+            # Paused: the robot is the operator's -- unless the robot paused
+            # it as blocked and nobody holds it, when nobody would lie it down.
+            if not (run.paused_for == "blocked" and self._host.control_owner() is None):
+                return
+            if run.hand_back is not None and not run.hand_back.done():
+                await asyncio.shield(run.hand_back)
         if self._host.estop_active():
             return  # E-Stop wins; it has already cut and stopped everything
         why = "low battery" if reason == "lowBattery" else "battery unknown"
@@ -653,11 +729,21 @@ class MissionExecutor:
             run.resume_task.cancel()
             return
         if run.gate.paused:
+            if run.paused_for == "blocked":
+                # The robot paused it and is handing control back: let that
+                # finish (it releases the mission's hold), then the run is this
+                # operator's pause, resumed by their Release & resume. Nothing
+                # is moving, so nothing is cut again.
+                await self._await_hand_back(run)
+                run.paused_by = operator
+                run.paused_for = "operator"
+                self._update(run, paused_for="operator", pause_reason=None)
             return
         # Pause BEFORE cancelling the motion: the runner then sees the cancelled
         # send as a pause and redoes the step, rather than failing the run.
         run.gate.pause()
         run.paused_by = operator
+        run.paused_for = "operator"
         # Name the step the pause interrupted (it will be redone), as it stood
         # when the pause landed. Between steps the next one is not known yet,
         # so block and message are left out.
@@ -667,8 +753,50 @@ class MissionExecutor:
             "paused",
             block_id=current[0] if current else None,
             message=current[1] if current else None,
+            waypoint_id=run.current_waypoint,
         )
-        self._update(run, status="paused")
+        self._update(run, status="paused", paused_for="operator", pause_reason=None)
+
+    async def _hand_back(self, run: _Run) -> None:
+        """The blocked pause's hand-back. Never raises: a failure is an alert,
+        and the run stays paused for a person either way."""
+        try:
+            await self._host.hand_back("blocked", run.owner)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("hand-back of blocked run %s failed", run.run_id)
+            run.reporter.emit("alert", message=f"handing control back failed: {exc}")
+
+    async def _await_hand_back(self, run: _Run) -> None:
+        task = run.hand_back
+        if task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass  # _hand_back logs its own
+
+    async def resume_blocked(self, run_id: str, by: Optional[str]) -> None:
+        """RESUME {run_id} (0.0.16): retry a run the robot paused as blocked.
+
+        Only while it is paused as blocked (REJECTED_NOT_BLOCKED otherwise --
+        an operator's pause resumes only through that operator's Release &
+        resume), nobody holds the robot (REJECTED_CONTROL_HELD; the hand-back
+        still running counts) and no E-Stop is latched (REJECTED_ESTOP). Then
+        the ordinary resume: warm-up, the mission's hold, the leg redone from
+        wherever the robot stands. Returns once the resume has started."""
+        run = self._run
+        if (run is None or run.run_id != run_id or not run.gate.paused
+                or run.gate.stopped is not None or run.paused_for != "blocked"):
+            raise MissionRejected("REJECTED_NOT_BLOCKED", f"run {run_id} is not paused as blocked")
+        if self._host.estop_active():
+            raise MissionRejected("REJECTED_ESTOP", "the robot is in E-Stop")
+        holder = self._host.control_owner()
+        if holder is not None:
+            raise MissionRejected("REJECTED_CONTROL_HELD", f"control is held by {holder}")
+        if run.resume_task is not None and not run.resume_task.done():
+            return
+        run.resume_task = asyncio.create_task(self._resume(run, actor=by))
 
     def resume_after_release(self, released_by: Optional[str]) -> None:
         """Resume a paused run after its operator released control with
@@ -692,7 +820,7 @@ class MissionExecutor:
             return
         run.resume_task = asyncio.create_task(self._resume(run))
 
-    async def _resume(self, run: _Run) -> None:
+    async def _resume(self, run: _Run, actor: Optional[str] = None) -> None:
         # §6.4 step 1: ownership is not required here; the operator just released.
         robot = self._host.robot()
         # guard_failure reads `passive` as poweredDown: idle power-down, a
@@ -723,9 +851,11 @@ class MissionExecutor:
         # Reclaim control BEFORE resuming the gate: the runner re-checks
         # owns_control() as soon as it wakes, and would end the run controlLost.
         self._host.acquire_control(run.owner)
-        run.reporter.emit("resumed", block_id=run.active.block_id, message=run.active.redo_step_label)
+        run.reporter.emit("resumed", block_id=run.active.block_id, message=run.active.redo_step_label,
+                          waypoint_id=run.current_waypoint, actor=actor)
+        run.paused_by = run.paused_for = None
         run.gate.resume()
-        self._update(run, status="running")
+        self._update(run, status="running", paused_for=None, pause_reason=None)
 
     async def _background_step(self, run: _Run, step: CommandStep) -> None:
         """A SPEAK that does not wait: a failure is an alert, not the run's end."""
@@ -817,11 +947,18 @@ class BridgeExecutorHost(ExecutorHost):
         robot_view: Callable[[], RobotView],
         adapter,
         robot_id: str = "",
+        nav=None,
+        position=None,
     ) -> None:
         self._sender = sender
         self._safety = safety
         self._robot_view = robot_view
         self._adapter = adapter
+        # Route legs (0.0.16): the NavGoalController the leg's NAV_GOTO starts
+        # a goal on, and the position provider arrival is judged against.
+        # None on a bridge without nav, which START_MISSION refuses routes on.
+        self._nav = nav
+        self._position = position
         # Stamped on each step's Command (a required field). The steps never
         # leave the bridge, so this is for logs and parity only.
         self._robot_id = robot_id
@@ -901,3 +1038,100 @@ class BridgeExecutorHost(ExecutorHost):
 
     def estop_active(self) -> bool:
         return self._safety.estop_active
+
+    async def navigate(self, step: NavStep, owner: str) -> LegResult:
+        """One attempt at a route leg: the leg's NAV_GOTO through the sender's
+        own handler (so it meets the gate, the map and zone checks and the
+        supervisor exactly as a tapped goal does), then wait for the goal's
+        end. `maxSeconds` bounds the attempt, from the send: past it the goal
+        is cancelled ("leg_timeout"). Nav2's success counts only within
+        `toleranceM` of the goal, by the position the bridge itself reads
+        ("off_target" otherwise)."""
+        if self._nav is None:
+            return LegResult("failed", "REJECTED_NAV_DISABLED: this bridge does not run nav")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + step.maxSeconds
+        params = step.goal.model_dump()
+        if step.maxSpeedMps is not None:
+            params["max_speed_mps"] = step.maxSpeedMps
+        command = Command(
+            command_id=f"{owner}-leg-{uuid.uuid4().hex[:8]}",
+            robot_id=self._robot_id,
+            type="NAV_GOTO",
+            label=step.label,
+            params=params,
+            initiated_by=owner,
+        )
+        await self._sender.handle_command(command, on_ack=_ignore_ack)
+        if command.current_stage != "execution_completed":
+            reason = command.failure_reason or command.current_stage
+            # The supervisor's own words, as a goal it ends mid-walk reports them,
+            # so pause_reason reads "localization_lost" either way.
+            if reason.startswith("REJECTED_NAV_REFUSED: "):
+                reason = reason[len("REJECTED_NAV_REFUSED: "):]
+            return LegResult("failed", reason)
+        try:
+            status = await asyncio.wait_for(
+                self._nav.wait_for_end(command.command_id), max(0.0, deadline - loop.time()))
+        except asyncio.TimeoutError:
+            await self._nav.stop("canceled", "leg_timeout")
+            return LegResult("failed", "leg_timeout", self._where())
+        except LookupError:
+            return LegResult("failed", "nav_goal_unknown")
+        position = self._where()
+        if status.state != "succeeded":
+            return LegResult("failed", status.reason or status.state, position)
+        if not _within(position, step.goal.x_m, step.goal.y_m, step.toleranceM):
+            return LegResult("failed", "off_target", position)
+        return LegResult("arrived", None, position)
+
+    def _where(self):
+        try:
+            return self._position.get_position() if self._position is not None else None
+        except Exception:  # noqa: BLE001 -- a position fault is "not known", never an arrival
+            logger.exception("position provider failed")
+            return None
+
+    async def hand_back(self, reason: str, owner: str) -> None:
+        """A blocked run lets the robot go: cut the mission's motion, bring the
+        robot to RELEASE_CONTROL's posture -- standing (`balance_stand`), or
+        lying in its safe-stop state if the battery is under the drive floor
+        or unknown; a robot in `passive` is left there -- then release the
+        mission's hold, whatever came before. The release body is repeated
+        here rather than shared with command_sender's RELEASE_CONTROL, which
+        also resumes runs and serves operators; the decision is the same
+        two calls (release_lies_down, the capability table)."""
+        try:
+            await self._sender.stop_all_motion(reason)
+            try:
+                sdk_state = await self._adapter.get_sdk_state()
+            except Exception:
+                sdk_state = None
+            try:
+                robot_type = await self._adapter.get_robot_config()
+            except Exception:
+                robot_type = None
+            caps = capabilities_for(robot_type)
+            if sdk_state not in PASSIVE_SDK_STATES and not self._safety.estop_active:
+                robot = self._robot_view()
+                battery = robot.battery_percent if robot is not None else None
+                if self._safety.release_lies_down(battery):
+                    await self._adapter.set_state(caps.safe_stop_state)
+                else:
+                    await self._adapter.set_state(self._sender._recovery_state(caps, robot_type))
+        finally:
+            if self._safety.control_owner == owner:
+                self._safety.release_control()
+
+
+def _within(position, x: float, y: float, tolerance_m: float) -> bool:
+    """Whether `position` (a RobotPosition) is a real fix within `tolerance_m`
+    of (x, y). Lost, missing or non-finite is never within."""
+    if position is None or getattr(position, "quality", "lost") == "lost":
+        return False
+    px, py = getattr(position, "x_m", None), getattr(position, "y_m", None)
+    if type(px) not in (int, float) or type(py) not in (int, float):
+        return False
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return False
+    return math.hypot(px - x, py - y) <= tolerance_m

@@ -132,6 +132,11 @@ class BridgeConfig:
     # re-survey. Empty with nav enabled fails closed: both are refused rather
     # than walk or place the robot in a frame nobody named (Task 8).
     nav_map_id: str = ""
+    # Command expiry (command_intake.py, 0.0.16). Off: an expired command is
+    # only logged ("would expire") and still runs, until the clock offset
+    # between this device and the backend has been measured. On: dropped and
+    # acked REJECTED_EXPIRED. Repeated command ids are dropped either way.
+    command_ttl_enforced: bool = False
     # A walking goal whose Nav2 has sent no /cmd_vel and no outcome for this
     # long is ended aborted ("nav2_silent"), releasing control and letting
     # idle power-down run again. Must exceed Nav2's own wait/recovery.
@@ -242,6 +247,7 @@ class BridgeConfig:
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
             nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
+            command_ttl_enforced=os.environ.get("COMMAND_TTL_ENFORCED", "false").lower() == "true",
             nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
             nav_scan_stale_ms=int(os.environ.get("NAV_SCAN_STALE_MS", "500")),
             nav_zones_file=os.environ.get("NAV_ZONES_FILE", "").strip(),

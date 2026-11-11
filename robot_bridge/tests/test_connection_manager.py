@@ -259,3 +259,24 @@ def test_publish_run_event_uses_run_topic_qos1_not_retained(make_config):
     assert qos == 1
     assert retain is False
     assert json.loads(payload)["run_id"] == "r1"
+
+
+import pytest  # noqa: E402
+
+
+# --- route missions (0.0.16): the map nav is localised on -----------------------
+
+
+@pytest.mark.parametrize("config, expected", [
+    (dict(nav_enabled=True, nav_map_id="map-office"), "map-office"),
+    (dict(nav_enabled=False, nav_map_id="map-office"), None),
+    (dict(nav_enabled=True, nav_map_id=""), None),
+])
+def test_registration_carries_nav_map_id_only_while_nav_runs(make_config, config, expected):
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    ConnectionManager(make_config(**config), lambda: fake).publish_registration("quad")
+    payload = json.loads(fake.published[0][1])
+    assert payload["nav_map_id"] == expected
+    assert BridgeRegistration.model_validate(payload).nav_map_id == expected

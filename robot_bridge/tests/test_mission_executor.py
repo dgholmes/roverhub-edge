@@ -98,6 +98,32 @@ class FakeHost:
         self.blocking = set()  # labels whose run_step waits for finish() or stop_motion()
         self.outcomes = {}  # label -> outcome for non-blocking steps
         self._pending = []  # (label, future)
+        # Route legs (0.0.16): `legs` answers navigate() in order, then every
+        # leg arrives; a waypoint in `blocking` waits like a blocking step
+        # (finish("leg:<wp>", answer) or stop_motion()).
+        self.legs = []
+        self.navigations = []  # (waypoint_id, owner)
+        self.hand_backs = []
+
+    async def navigate(self, step, owner):
+        self.navigations.append((step.waypointId, owner))
+        self.calls.append(f"navigate:{step.waypointId}")
+        if step.waypointId in self.blocking:
+            fut = asyncio.get_running_loop().create_future()
+            self._pending.append((f"leg:{step.waypointId}", fut))
+            answer = await fut
+        elif self.legs:
+            answer = self.legs.pop(0)
+        else:
+            answer = ("arrived", None, None)
+        # stop_motion() answers a cut leg with a bare word, as for a command.
+        return answer if isinstance(answer, tuple) else ("failed", answer, None)
+
+    async def hand_back(self, reason, owner):
+        self.hand_backs.append(reason)
+        self.calls.append(f"hand_back:{reason}")
+        if self.owner == owner:
+            self.release_control()
 
     async def run_step(self, type, params, label, initiated_by):
         self.steps.append((type, label, initiated_by))
@@ -1315,3 +1341,226 @@ async def test_unreachable_is_also_checked_before_a_step_is_sent():
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
     assert h.ended() == ("aborted", "unreachable")
     assert [s[1] for s in h.host.steps] == ["a"]
+
+
+# --- Route legs: walk, retry, pause as blocked, resume (0.0.16) ---------------
+from shared.schemas.commands import NavGotoParams  # noqa: E402
+from shared.schemas.missions import NavStep  # noqa: E402
+
+
+def leg(waypoint: str, **kw) -> NavStep:
+    return NavStep(
+        kind="navigate", blockId=f"wp:{waypoint}:go", label=waypoint, waypointId=waypoint,
+        goal=NavGotoParams(x_m=1.0, y_m=2.0, yaw_rad=None, map_id="map-1", floor_id="0"), **kw,
+    )
+
+
+def events(h, *kinds):
+    return [(e.kind, e.waypoint_id, e.reason) for e in h.events if not kinds or e.kind in kinds]
+
+
+async def test_a_leg_runs_under_the_missions_owner_and_reports_its_arrival():
+    h = Harness()
+    h.host.blocking.add("wp-1")
+    await h.ex.start(RUN, [leg("wp-1"), cmd("photo", "SNAPSHOT")], None)
+    await settle()
+    run = h.ex.active_run
+    assert (run.waypoint_id, run.step_kind, run.block_id) == ("wp-1", "navigate", "wp:wp-1:go")
+    assert h.host.navigations == [("wp-1", OWNER)]
+
+    from shared.schemas.robot_state import RobotPosition
+    here = RobotPosition(x_m=1.0, y_m=2.0, heading_deg=0.0, provider="slam", quality="localized",
+                         freshness="live", updated_at="2026-11-11T00:00:00+00:00")
+    h.host.finish("leg:wp-1", ("arrived", None, here))
+    await settle()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    arrived = [e for e in h.events if e.kind == "arrived"]
+    assert len(arrived) == 1 and arrived[0].waypoint_id == "wp-1" and arrived[0].position == here
+    assert events(h, "step_started", "step_done", "arrived")[:3] == [
+        ("step_started", "wp-1", None), ("step_done", "wp-1", None), ("arrived", "wp-1", None)]
+    # The waypoint's actions report it too.
+    assert ("step_done", "wp-1", None) in events(h, "step_done")[1:]
+
+
+async def test_a_retry_is_an_alert_naming_the_leg_and_its_reason():
+    h = Harness()
+    h.host.legs = [("failed", "scan_stale: lidar", None)]
+    await h.ex.start(RUN, [leg("wp-1", retryWaitS=1.0)], None)
+    await settle()
+    await h.clock.advance(2.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert ("alert", "wp-1", "scan_stale: lidar") in events(h, "alert")
+
+
+async def _blocked(h, reason="nav2_aborted", retries=0):
+    h.host.legs = [("failed", reason, None)] * (retries + 1)
+    await h.ex.start(RUN, [leg("wp-1", retries=retries), cmd("photo", "SNAPSHOT")], None)
+    await settle()
+    await h.clock.advance(1.0)
+
+
+async def test_a_blocked_leg_pauses_the_run_and_hands_control_back():
+    h = Harness()
+    await _blocked(h, "localization_lost")
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("paused", "blocked", "localization_lost")
+    assert (run.waypoint_id, run.redo_step_label) == ("wp-1", "wp-1")
+    assert h.host.hand_backs == ["blocked"] and h.host.owner is None
+    paused = [e for e in h.events if e.kind == "paused"]
+    assert [(e.waypoint_id, e.reason, e.block_id) for e in paused] == [
+        ("wp-1", "localization_lost", "wp:wp-1:go")]
+    assert h.ex.executing is False  # idle may now count
+
+
+async def test_retry_resumes_a_blocked_run_and_redoes_the_leg():
+    h = Harness()
+    await _blocked(h)
+    await h.ex.resume_blocked(RUN, "operator-9")
+    await settle()
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("completed", None)
+    assert [w for w, _ in h.host.navigations] == ["wp-1", "wp-1"]
+    resumed = [e for e in h.events if e.kind == "resumed"]
+    assert [e.actor for e in resumed] == ["operator-9"]
+    assert h.host.calls.index("warm_up", 1) < h.host.calls.index(f"acquire:{OWNER}", 2)
+
+
+async def test_retry_clears_the_blocked_fields():
+    h = Harness()
+    await _blocked(h)
+    h.host.blocking.add("wp-1")  # the redo walks until the test stops it
+    await h.ex.resume_blocked(RUN, "operator-9")
+    await settle()
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("running", None, None)
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+@pytest.mark.parametrize("setup, run_id, code", [
+    (lambda h: None, "other-run", "REJECTED_NOT_BLOCKED"),
+    (lambda h: setattr(h.host, "owner", "operator-1"), RUN, "REJECTED_CONTROL_HELD"),
+    (lambda h: setattr(h.host, "estop", True), RUN, "REJECTED_ESTOP"),
+])
+async def test_retry_is_refused_unless_the_run_is_blocked_and_nobody_holds_the_robot(setup, run_id, code):
+    h = Harness()
+    await _blocked(h)
+    setup(h)
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.resume_blocked(run_id, "operator-9")
+    assert e.value.code == code
+    assert h.ex.active_run.paused_for == "blocked"
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_retry_is_refused_for_an_operator_pause_and_a_running_run():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.resume_blocked(RUN, "operator-9")
+    assert e.value.code == "REJECTED_NOT_BLOCKED"
+    await h.take_control("operator-1")
+    assert h.ex.active_run.paused_for == "operator"
+    h.host.owner = None  # even with the robot let go: only Release & resume resumes it
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.resume_blocked(RUN, "operator-9")
+    assert e.value.code == "REJECTED_NOT_BLOCKED"
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_take_control_turns_a_blocked_pause_into_an_operator_pause():
+    h = Harness()
+    await _blocked(h)
+    stops = list(h.host.stops)
+    await h.take_control("operator-2")
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("paused", "operator", None)
+    assert h.host.stops == stops  # nothing is cut twice
+    await h.release("operator-2")
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert [w for w, _ in h.host.navigations] == ["wp-1", "wp-1"]
+
+
+async def test_take_control_waits_for_the_hand_back_to_finish():
+    h = Harness()
+    gate = asyncio.Event()
+    real = h.host.hand_back
+
+    async def slow_hand_back(reason, owner):
+        await gate.wait()
+        await real(reason, owner)
+
+    h.host.hand_back = slow_hand_back
+    await _blocked(h)
+    taking = asyncio.ensure_future(h.ex.pause_for_operator("operator-2"))
+    await settle()
+    assert not taking.done()
+    gate.set()
+    await asyncio.wait_for(taking, 1.0)
+    assert h.ex.active_run.paused_for == "operator"
+    assert h.host.owner is None  # the mission's hold was handed back first
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_low_battery_lies_a_blocked_robot_down_when_nobody_holds_it():
+    h = battery_harness()
+    await _blocked(h)
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == ["low battery"]
+
+
+async def test_low_battery_never_moves_a_blocked_robot_an_operator_holds():
+    h = battery_harness()
+    await _blocked(h)
+    h.host.owner = "operator-1"
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []
+
+
+@pytest.mark.parametrize("change, reason", [
+    (dict(state_age_s=9.0), "unreachable"),
+    (dict(posture="fallen"), "fallen"),
+])
+async def test_the_watch_cuts_a_leg_in_progress_when_it_ends_the_run(change, reason):
+    h = Harness()
+    h.host.blocking.add("wp-1")
+    await h.ex.start(RUN, [leg("wp-1")], None)
+    await settle()
+    h.host.view = view(**change)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", reason)
+    assert h.host.stops == [reason]  # stop_motion: the nav goal is halted too
+    assert len(h.host.navigations) == 1  # never retried
+
+
+async def test_an_estop_during_a_leg_ends_the_run_and_nothing_retries():
+    h = Harness()
+    h.host.blocking.add("wp-1")
+    await h.ex.start(RUN, [leg("wp-1", retries=5)], None)
+    await settle()
+    h.host.estop = True
+    h.ex.abort("estop")
+    h.host.finish("leg:wp-1", ("failed", "estop", None))
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "estop")
+    assert len(h.host.navigations) == 1 and h.host.hand_backs == []

@@ -10,6 +10,8 @@ from pydantic import TypeAdapter, ValidationError
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from mission_executor import MissionRejected
 from nav_zones import goal_zone_rejection
+from program_runner import UnknownStepKind, iter_steps
+from route_checks import start_problem
 from safety_manager import SafetyManager, mission_step_allowed
 from shared.schemas.commands import (
     MISSION_OWNER_PREFIX,
@@ -17,8 +19,9 @@ from shared.schemas.commands import (
     CommandStageEvent,
     NavGotoParams,
     ResetPositionParams,
+    ResumeParams,
 )
-from shared.schemas.missions import CommandStep, IfStep, ProgramStep, RepeatStep, RepeatUntilStep
+from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
 
@@ -75,20 +78,10 @@ def _validated(model, params: Optional[dict], numeric: tuple):
 
 def _forbidden_step(steps: List[ProgramStep]) -> Optional[CommandStep]:
     """The first command step, at any depth, that a mission may not send
-    (safety_manager.MISSION_FORBIDDEN_STEP_TYPES, or not wired), or None."""
-    for step in steps:
-        if isinstance(step, CommandStep):
-            if not mission_step_allowed(step.type):
-                return step
-        elif isinstance(step, (RepeatStep, RepeatUntilStep)):
-            found = _forbidden_step(step.body)
-            if found is not None:
-                return found
-        elif isinstance(step, IfStep):
-            found = _forbidden_step(step.then) or _forbidden_step(step.else_)
-            if found is not None:
-                return found
-    return None
+    (safety_manager.MISSION_FORBIDDEN_STEP_TYPES, or not wired), or None.
+    Looks inside every step kind (iter_steps raises on one it does not know)."""
+    return next((step for step in iter_steps(steps)
+                 if isinstance(step, CommandStep) and not mission_step_allowed(step.type)), None)
 
 # Index of the duration element in each command type's step tuples.
 # VELOCITY_SEQUENCE steps are (vx, vy, vyaw, duration); BALANCE_SEQUENCE steps
@@ -616,8 +609,16 @@ class CommandSender:
             if not run_id:
                 raise SdkExecutionError("STOP_MISSION carries no run_id")
             await self._require_mission_executor().stop(str(run_id))
+        elif command.type == "RESUME":
+            # Retry a run the robot paused as blocked (0.0.16); refused
+            # unless it is, and nobody holds the robot.
+            resume = _validated(ResumeParams, params, ())
+            try:
+                await self._require_mission_executor().resume_blocked(resume.run_id, command.initiated_by)
+            except MissionRejected as rejected:
+                raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
         elif command.type == "NAV_GOTO":
-            await self._nav_goto(params, command.command_id, dispatch_epoch)
+            await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by)
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
         elif command.type == "RESET_POSITION":
@@ -830,12 +831,19 @@ class CommandSender:
         # Refused whole, before anything moves, rather than failing at the step:
         # a program that carries the control plane is not one to half-run.
         # safety_manager refuses the same steps again at the gate.
-        forbidden = _forbidden_step(steps)
+        try:
+            forbidden = _forbidden_step(steps)
+            # Route legs and blind walking (route_checks, 0.0.16).
+            problem = start_problem(steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav)
+        except UnknownStepKind as exc:
+            raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
         if forbidden is not None:
             raise SdkExecutionError(
                 f"REJECTED_INVALID_PROGRAM: a mission may not send {forbidden.type} "
                 f"(block {forbidden.blockId})"
             )
+        if problem is not None:
+            raise SdkExecutionError(problem)
         max_duration_s = params.get("max_duration_s")
         if max_duration_s is not None:
             try:
@@ -872,7 +880,10 @@ class CommandSender:
                 f"REJECTED_NAV_MAP_MISMATCH: the point is on map {map_id!r} but this robot is "
                 f"localised on {self._nav_map_id!r} -- reload the map in the console")
 
-    async def _nav_goto(self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None) -> None:
+    async def _nav_goto(
+        self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None,
+        initiated_by: Optional[str] = None,
+    ) -> None:
         """NAV_GOTO: walk to a map point. New work (battery tier 3, checked by
         the gate); refused if the supervisor would refuse it, so the remote,
         an operator holding control, localisation and /joy all count. Returns
@@ -892,7 +903,11 @@ class CommandSender:
                 return "REJECTED_NAV_CANCELLED: a stop request landed before the goal was sent"
             return None
 
-        await nav.start(goal_id, goal, may_start)
+        # A route leg (0.0.16) runs under its mission's hold, at its speed cap.
+        mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
+        cap = params.get("max_speed_mps") if mission else None
+        await nav.start(goal_id, goal, may_start, owner=mission,
+                        speed_cap=float(cap) if cap is not None else None)
 
     async def _nav_cancel(self) -> None:
         """NAV_CANCEL: never needs ownership -- stopping is never harder than

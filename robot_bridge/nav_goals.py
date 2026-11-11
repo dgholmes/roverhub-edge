@@ -62,6 +62,18 @@ between.
 The last terminal status stays on the wire until the next goal starts, so an
 operator can read why the robot stopped after the fact.
 
+MISSION LEGS (route missions, 0.0.16)
+-------------------------------------
+A route's NavStep runs as a goal under the mission's own hold:
+`start(..., owner="mission:<run_id>")` requires that hold to be the current
+one, never takes or releases a hold itself, and arms the supervisor for that
+owner (and the leg's speed cap). Handing control to `nav:<goal_id>` per leg
+would leave nobody owning the robot between legs, and let anyone's tap replace
+the leg. `_tail` releases only a hold the goal itself acquired, so a leg cut by
+a take-over never releases the mission's (or the operator's) hold.
+`wait_for_end(goal_id)` is how a leg learns its outcome: resolved by `_end()`
+and on supersede, with the goal's terminal status.
+
 WHICH WORDS COUNT
 -----------------
 NavLink numbers goals and drops any goal_state word that names an earlier one,
@@ -77,6 +89,7 @@ import asyncio
 import logging
 import math
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -104,6 +117,10 @@ ACCEPT_TIMEOUT_S = 5.0
 # aborted ("nav2_silent"). Longer than Nav2's own wait and recovery behaviours,
 # which can legitimately go quiet for tens of seconds. NAV_SILENT_GOAL_S.
 SILENT_GOAL_S = 45.0
+
+# Ended goals whose wait_for_end() futures are kept for a late waiter. A tap
+# goal's is never awaited, so the oldest are dropped past this.
+_KEPT_END_FUTURES = 16
 
 StatusListener = Callable[[NavGoalStatus], None]
 StartCheck = Callable[[], Optional[str]]
@@ -152,6 +169,13 @@ class NavGoalController:
         self._settled: Optional[asyncio.Event] = None
         # The async half of each end in flight (drive stop, cancel, release).
         self._tails: set[asyncio.Task] = set()
+        # The hold the current goal runs under (mission leg: the mission's; tap
+        # goal: nav:<goal_id>), and the one it acquired itself -- None for a
+        # mission leg, which never takes or releases a hold.
+        self._owner: Optional[str] = None
+        self._acquired: Optional[str] = None
+        # goal_id -> future resolved with the goal's terminal status.
+        self._end_futures: "OrderedDict[str, asyncio.Future]" = OrderedDict()
         supervisor.on_refusal = self._on_refusal
         link.on_goal_state = self._on_goal_state
 
@@ -172,15 +196,28 @@ class NavGoalController:
 
     @property
     def owner(self) -> Optional[str]:
-        return None if self._status is None else NAV_OWNER_PREFIX + self._status.goal_id
+        """The hold the current (or last) goal runs under."""
+        return self._owner
+
+    def unavailable_reason(self) -> Optional[str]:
+        """Why no goal can start now (the relay child), or None."""
+        return self._link.unavailable_reason()
 
     # -- starting ----------------------------------------------------------
 
-    async def start(self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None) -> None:
+    async def start(
+        self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
+        owner: Optional[str] = None, speed_cap: Optional[float] = None,
+    ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
         `goal` has been validated (and its map checked) by the caller;
-        `may_start` is the caller's own last-moment check, run with the rest."""
+        `may_start` is the caller's own last-moment check, run with the rest.
+
+        `owner` (a mission leg): the goal runs under that hold, which must be
+        the current one, and no hold is taken or released. `speed_cap` caps
+        the linear speed forwarded, in m/s (the supervisor scales the turn
+        rate with it)."""
         # An earlier goal's end must finish first: its cancel has to reach the
         # child BEFORE this goal does, or it would cancel this one.
         await self._drain_tails()
@@ -192,7 +229,11 @@ class NavGoalController:
         blocked = may_start()
         if blocked is not None:
             raise SdkExecutionError(blocked)
-        refusal = self._supervisor.may_drive()
+        if owner is not None and self._safety.control_owner != owner:
+            raise SdkExecutionError(
+                f"REJECTED_NOT_CONTROL_OWNER: the leg runs under {owner}, but control is held by "
+                f"{self._safety.control_owner or 'nobody'}")
+        refusal = self._supervisor.may_drive(owner)
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
@@ -205,6 +246,7 @@ class NavGoalController:
             self._status = self._status.model_copy(update={
                 "state": "canceled", "reason": "superseded", "updated_at": self._wall_clock()})
             self._publish()
+            self._resolve_end()
         self._gen += 1
         gen = self._gen
         if self._settled is not None:
@@ -215,7 +257,14 @@ class NavGoalController:
             goal_id=goal_id, x_m=goal.x_m, y_m=goal.y_m, yaw_rad=goal.yaw_rad,
             map_id=goal.map_id, state="active", updated_at=self._wall_clock(),
         )
-        self._safety.acquire_control(NAV_OWNER_PREFIX + goal_id)
+        self._end_futures[goal_id] = asyncio.get_running_loop().create_future()
+        while len(self._end_futures) > _KEPT_END_FUTURES:
+            self._end_futures.popitem(last=False)
+        if owner is None:
+            self._owner = self._acquired = NAV_OWNER_PREFIX + goal_id
+            self._safety.acquire_control(self._acquired)
+        else:
+            self._owner, self._acquired = owner, None
         self._publish()
         try:
             await self._hand_over(gen, goal, settled)
@@ -228,7 +277,7 @@ class NavGoalController:
         # No await between this check and arming: a stop cannot slip in.
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm()
+        self._supervisor.arm(owner, speed_cap)
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event) -> None:
         """Send the goal and wait for Nav2 to accept it, or for it to end."""
@@ -283,6 +332,24 @@ class NavGoalController:
         own first step. With `cancel=False` the caller sends the cancel itself
         with cancel_nav2_goal() -- E-Stop does, after `emergency`."""
         return self._end(self._gen, state, reason, stop=True, cancel=cancel)
+
+    async def wait_for_end(self, goal_id: str) -> NavGoalStatus:
+        """The terminal status of goal `goal_id`, once it has one. Raises
+        LookupError for a goal this controller never registered (or forgot)."""
+        future = self._end_futures.get(goal_id)
+        if future is None:
+            raise LookupError(f"no nav goal {goal_id!r}")
+        # Shielded: a waiter's own timeout must not cancel the future others
+        # (and the end itself) rely on.
+        return await asyncio.shield(future)
+
+    def _resolve_end(self) -> None:
+        status = self._status
+        if status is None:
+            return
+        future = self._end_futures.get(status.goal_id)
+        if future is not None and not future.done():
+            future.set_result(status)
 
     async def cancel_nav2_goal(self) -> None:
         """Tell the relay child to cancel its goal. Never raises."""
@@ -390,13 +457,14 @@ class NavGoalController:
         self._gen += 1
         # First, before anything can be awaited: the supervisor forwards nothing more.
         self._supervisor.disarm()
-        owner = self.owner
+        owner = self._acquired  # only a hold this goal took itself is released
         self._status = self._status.model_copy(
             update={"state": state, "reason": reason, "updated_at": self._wall_clock()})
         if self._settled is not None:
             self._settled.set()
         logger.info("nav goal %s %s%s", self._status.goal_id, state, f" ({reason})" if reason else "")
         self._publish()
+        self._resolve_end()
         task = asyncio.ensure_future(self._tail(owner, stop, cancel))
         self._tails.add(task)
         task.add_done_callback(self._tails.discard)
@@ -426,5 +494,14 @@ class NavGoalController:
             await tail
 
     async def _drain_tails(self) -> None:
-        while self._tails:
-            await asyncio.gather(*list(self._tails), return_exceptions=True)
+        # Only the tails still running. A finished tail stays in the set until
+        # its done-callback runs on the next loop pass, and awaiting gather()
+        # over finished tasks does not yield (CPython 3.13): looping on the set
+        # itself spun the event loop forever in that window -- the whole
+        # bridge, E-Stop included. Found 2026-11-11 by a leg started right
+        # after a halt.
+        while True:
+            running = [tail for tail in self._tails if not tail.done()]
+            if not running:
+                return
+            await asyncio.gather(*running, return_exceptions=True)

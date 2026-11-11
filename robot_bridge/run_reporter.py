@@ -108,10 +108,16 @@ class RunReporter:
         result=None,
         reason: Optional[str] = None,
         snapshot_id: Optional[str] = None,
+        waypoint_id: Optional[str] = None,
+        position=None,
+        actor: Optional[str] = None,
     ) -> RunEvent:
+        # waypoint_id / position (route legs) and actor (who resumed a blocked
+        # run) since 0.0.16; RunEvent has carried all three since it existed.
         event = self._make(
             kind, block_id=block_id, message=message, result=result,
             reason=reason, snapshot_id=snapshot_id,
+            waypoint_id=waypoint_id, position=position, actor=actor,
         )
         self._deliver(event)
         self._enqueue(event)

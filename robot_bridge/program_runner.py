@@ -34,6 +34,17 @@ Where it differs from run.ts, on purpose:
 - Pause and redo-on-resume (spec §6.3-6.4) have no run.ts counterpart: the
   browser runner could only stop. A step interrupted by a pause is redone in
   full after resume; a step that completed as the pause landed is not.
+- `navigate` (route missions, 0.0.16) has no run.ts counterpart either: the
+  backend compiles routes, never the browser. A leg is walked through
+  `RunnerEffects.navigate`, which answers `LegResult(outcome, reason,
+  position)`. What a failed leg does next is `leg_disposition(reason)`, a pure
+  table (`LEG_DISPOSITION`): retry it (waiting `retryWaitS` x attempt), pause
+  the run as blocked (`RunnerEffects.block`) and redo the leg once someone
+  resumes it, or end the run. Unknown reasons pause -- never retry forever,
+  never read as arrived.
+- An unknown step kind is never guessed at: `run_step` raises
+  `UnknownStepKind`, and START_MISSION refuses a program whose kinds are not
+  all in `STEP_KINDS` before anything moves.
 
 `CommandStep.quadOnly` is deliberately ignored here, as it is in run.ts: the
 compiler already picked the quad or wheel step list for the robot's type.
@@ -45,17 +56,31 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import (
+    Any,
     Awaitable,
     Callable,
+    Dict,
+    Iterator,
     List,
     Literal,
+    NamedTuple,
     Optional,
     Protocol,
     Tuple,
     Union,
 )
 
-from shared.schemas.missions import CommandStep, Condition, ProgramStep, WaitStep, WaitUntilStep
+from shared.schemas.missions import (
+    CommandStep,
+    Condition,
+    IfStep,
+    NavStep,
+    ProgramStep,
+    RepeatStep,
+    RepeatUntilStep,
+    WaitStep,
+    WaitUntilStep,
+)
 from state_machine import PASSIVE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.program_runner")
@@ -76,7 +101,157 @@ LIMITS = _Limits()
 
 StepOutcome = Literal["completed", "failed", "cancelled", "unknown"]
 RunResult = Literal["completed", "failed", "aborted"]
-LogResult = Literal["started", "done", "failed", "cancelled", "unknown", "skipped"]
+# "retry": a route leg failed and is about to be tried again (an `alert` event).
+LogResult = Literal["started", "done", "failed", "cancelled", "unknown", "skipped", "retry"]
+
+# Every step kind this runner executes. START_MISSION refuses any other
+# (command_sender), and run_step raises on one (UnknownStepKind), so a newer
+# shared/ with a kind this runner predates can never be half-run. A test pins
+# it to missions.ProgramStep's union.
+STEP_KINDS = frozenset({"command", "wait", "waitUntil", "repeat", "repeatUntil", "if", "navigate"})
+# The ones that are "executing" themselves (bridge_status.ActiveStepKind); a
+# repeat or an if is never executing, its body is.
+LEAF_STEP_KINDS = frozenset({"command", "wait", "waitUntil", "navigate"})
+
+
+class UnknownStepKind(RuntimeError):
+    """A step whose kind this runner does not know. Never guessed at."""
+
+
+def iter_steps(steps: List[ProgramStep]) -> Iterator[ProgramStep]:
+    """Every step, depth first, nested bodies included. Raises UnknownStepKind
+    on a kind it cannot look inside, so a check written over it fails closed."""
+    for step in steps:
+        kind = getattr(step, "kind", None)
+        if kind not in STEP_KINDS:
+            raise UnknownStepKind(f"this bridge cannot run a {kind!r} step (block {getattr(step, 'blockId', '?')})")
+        yield step
+        if isinstance(step, (RepeatStep, RepeatUntilStep)):
+            yield from iter_steps(step.body)
+        elif isinstance(step, IfStep):
+            yield from iter_steps(step.then)
+            yield from iter_steps(step.else_)
+
+
+# --- route legs (0.0.16) ------------------------------------------------------
+
+
+class LegResult(NamedTuple):
+    """What one attempt at a leg came to. A tuple, so effects may answer
+    `(outcome, reason, position)`."""
+
+    outcome: Literal["arrived", "failed"]
+    # The leg reason as the bridge words it: a NavGoalStatus.reason
+    # ("scan_stale: lidar"), the host's own ("leg_timeout", "off_target"), or
+    # the NAV_GOTO's rejection ("REJECTED_NAV_MAP_MISMATCH: ...",
+    # "REJECTED_NAV_REFUSED: localization_lost"). None when it arrived.
+    reason: Optional[str] = None
+    # Where the robot was when the attempt ended (a RobotPosition), if known.
+    position: Any = None
+
+
+LegAction = Literal["retry", "warm_retry", "block", "abort"]
+
+# What a failed leg does next, by leg_reason_key(reason). "retry": try again,
+# up to the step's `retries`, then pause as blocked. "warm_retry": the same,
+# with the walk warm-up first (the robot is not in a state /joy can drive).
+# "block": pause as blocked at once -- only a person can fix it. "abort": end
+# the run aborted with the second value as its reason. A reason with no row
+# blocks: never retried forever, never read as arrived. Every reason the nav
+# supervisor, the goal controller, the zone gate and Nav2 can produce has a
+# row; test_program_runner pins that by reading those modules.
+LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
+    # Nav2 itself: no path, an abort, silence, an end before accepting.
+    "nav2_aborted": ("retry", None),
+    "nav2_rejected": ("retry", None),
+    "nav2_canceled": ("retry", None),
+    "nav2_silent": ("retry", None),
+    "nav2_no_response": ("retry", None),
+    "nav2_unexpected_": ("retry", None),
+    "REJECTED_NAV2_REJECTED": ("retry", None),
+    "REJECTED_NAV2_NO_RESPONSE": ("retry", None),
+    "REJECTED_NAV_ENDED": ("retry", None),
+    "REJECTED_NAV_SUPERSEDED": ("retry", None),
+    "superseded": ("retry", None),
+    "nav_start_cancelled": ("retry", None),
+    # A stop that landed while the goal was being sent: the runner reads the
+    # stop itself first; on its own it is worth one more try.
+    "REJECTED_NAV_CANCELLED": ("retry", None),
+    # The leg's own judgement (BridgeExecutorHost.navigate).
+    "leg_timeout": ("retry", None),
+    "off_target": ("retry", None),
+    "nav_goal_unknown": ("retry", None),
+    # The supervisor and the link: often transient.
+    "robot_state_stale": ("retry", None),
+    "scan_stale": ("retry", None),
+    "localization_lost": ("retry", None),
+    "position_not_finite": ("retry", None),
+    "supervisor_error": ("retry", None),
+    "drive_failed": ("retry", None),
+    "nav_link": ("retry", None),
+    "REJECTED_NAV_UNAVAILABLE": ("retry", None),
+    "REJECTED_NO_CONNECTION": ("retry", None),
+    "timed_out": ("retry", None),
+    "joy_unusable": ("warm_retry", None),
+    # Only a person can fix these.
+    "joy_unusable: remote active": ("block", None),
+    "in_no_go_zone": ("block", None),
+    "outside_geofence": ("block", None),
+    "operator": ("block", None),
+    "operator_took_control": ("block", None),
+    "release_control": ("block", None),
+    # Never a leg's own: RESET_POSITION's refusal, and a refusal that names
+    # no supervisor reason. Listed so the table covers every code there is.
+    "REJECTED_NAV_GOAL_ACTIVE": ("block", None),
+    "REJECTED_NAV_REFUSED": ("block", None),
+    # The run is over.
+    "estop": ("abort", "estop"),
+    "REJECTED_ESTOP": ("abort", "estop"),
+    "robot_fallen": ("abort", "fallen"),
+    "REJECTED_ROBOT_FALLEN": ("abort", "fallen"),
+    "battery_critical": ("abort", "lowBattery"),
+    "battery_unknown": ("abort", "batteryUnknown"),
+    "REJECTED_BATTERY_CRITICAL": ("abort", "lowBattery"),
+    "REJECTED_LOW_BATTERY": ("abort", "lowBattery"),
+    "REJECTED_BATTERY_UNKNOWN": ("abort", "batteryUnknown"),
+    "REJECTED_ROBOT_IN_PASSIVE": ("abort", "poweredDown"),
+    "operator_has_control": ("abort", "controlLost"),
+    "REJECTED_NOT_CONTROL_OWNER": ("abort", "controlLost"),
+    "zones_not_loaded": ("abort", "navUnavailable"),
+    "REJECTED_NAV_DISABLED": ("abort", "navUnavailable"),
+    "REJECTED_NAV_NO_MAP": ("abort", "navUnavailable"),
+    "REJECTED_NAV_MAP_MISMATCH": ("abort", "navUnavailable"),
+    "REJECTED_NAV_ZONES_NOT_LOADED": ("abort", "navUnavailable"),
+    "REJECTED_NAV_GOAL_IN_NO_GO_ZONE": ("abort", "navGoalForbidden"),
+    "REJECTED_NAV_GOAL_OUTSIDE_GEOFENCE": ("abort", "navGoalForbidden"),
+    "REJECTED_NAV_GOAL_ZONE": ("abort", "navGoalForbidden"),
+    "REJECTED_INVALID_PARAMS": ("abort", "navGoalForbidden"),
+    "REJECTED_NOT_ALLOWED_IN_MISSION": ("abort", "commandFailed"),
+}
+
+_DEFAULT_LEG_ACTION: Tuple[LegAction, Optional[str]] = ("block", None)
+_NAV_REFUSED = "REJECTED_NAV_REFUSED: "
+
+
+def leg_reason_key(reason: Optional[str]) -> str:
+    """The LEG_DISPOSITION row a leg reason falls under: the text before its
+    first ":" ("scan_stale: lidar" -> "scan_stale", "REJECTED_NAV_MAP_MISMATCH:
+    ..." -> its code), after unwrapping NAV_GOTO's "REJECTED_NAV_REFUSED: <the
+    supervisor's reason>". Two exceptions: the remote taking over has its own
+    row, and nav2_unexpected_<word> is one family."""
+    text = (reason or "").strip()
+    if text.startswith(_NAV_REFUSED):
+        text = text[len(_NAV_REFUSED):].strip()
+    if text == "joy_unusable: remote active":
+        return text
+    if text.startswith("nav2_unexpected_"):
+        return "nav2_unexpected_"
+    return text.split(":", 1)[0].strip()
+
+
+def leg_disposition(reason: Optional[str]) -> Tuple[LegAction, Optional[str]]:
+    """(action, run-end reason) for a failed leg. Pure; unknown -> block."""
+    return LEG_DISPOSITION.get(leg_reason_key(reason), _DEFAULT_LEG_ACTION)
 
 # run.ts:64
 STANDING_STATES = frozenset({"STAND", "MANUAL", "ASSISTED", "AUTO_MISSION", "RETURNING"})
@@ -107,6 +282,11 @@ class RunLogEntry:
     result: LogResult
     reason: Optional[str] = None
     snapshot_id: Optional[str] = None
+    # The step's kind (ActiveRun.step_kind), and for a route leg its waypoint
+    # and, once it arrived, where the robot stood (0.0.16).
+    step_kind: Optional[str] = None
+    waypoint_id: Optional[str] = None
+    position: Any = None
 
 
 @dataclass
@@ -135,12 +315,25 @@ class RunnerEffects(Protocol):
 
     def highlight(self, block_id: Optional[str]) -> None: ...
 
-    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep]) -> None:
+    def on_redo(self, step: Union[CommandStep, WaitStep, WaitUntilStep, NavStep]) -> None:
         """The step was interrupted by a pause and will be redone on resume.
 
         Called once per interruption, so the executor can publish the step it
         will redo (`redo_step_label`).
         """
+        ...
+
+    async def navigate(self, step: NavStep) -> LegResult:
+        """Walk one leg through the bridge's nav path and wait for its end."""
+        ...
+
+    def block(self, step: NavStep, reason: str) -> None:
+        """Pause the run as blocked at `step`, synchronously (the gate is
+        paused before this returns), and hand control back."""
+        ...
+
+    async def warm_up(self) -> None:
+        """Stand the robot up and into walk before a leg is retried."""
         ...
 
 
@@ -350,8 +543,12 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
     commands_sent = 0
     steps_run = 0
 
-    def note(s, result: LogResult, reason: Optional[str] = None) -> None:
-        fx.log(RunLogEntry(block_id=s.blockId, label=s.label, result=result, reason=reason))
+    def note(s, result: LogResult, reason: Optional[str] = None, position: Any = None) -> None:
+        fx.log(RunLogEntry(
+            block_id=s.blockId, label=s.label, result=result, reason=reason,
+            step_kind=s.kind if s.kind in LEAF_STEP_KINDS else None,
+            waypoint_id=getattr(s, "waypointId", None), position=position,
+        ))
 
     def halt(s, result, reason: str, log_as: LogResult) -> _Halt:
         note(s, log_as, reason)
@@ -386,6 +583,92 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                 return slept, None
             if passive_seen(fx.robot()):
                 return "guard", "poweredDown"
+
+    async def redo_after_pause(step: NavStep) -> Optional[_Halt]:
+        """Wait out a pause (an operator's, or a blocked one), then check the
+        guards again before the leg is redone. A halt, or None to redo."""
+        fx.on_redo(step)
+        if not await gate.wait_resumed():
+            return stop_halt(step)
+        guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+        if guard:
+            return halt(step, "aborted", guard, "skipped")
+        note(step, "started")
+        return None
+
+    async def run_leg(step: NavStep) -> Optional[_Halt]:
+        """One route leg: walk, then retry, pause as blocked, or end the run
+        as leg_disposition() says. A leg is one command against the budget,
+        however often it is retried or redone."""
+        nonlocal commands_sent
+        guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+        if guard:
+            return halt(step, "aborted", guard, "skipped")
+        if commands_sent >= LIMITS.max_commands_per_run:
+            return halt(step, "failed", "commandLimit", "skipped")
+        commands_sent += 1
+        note(step, "started")
+        attempt = 0  # failed attempts since the leg was last (re)started
+        while True:
+            epoch = gate.pause_epoch
+            try:
+                leg = LegResult(*await fx.navigate(step))
+            except Exception as exc:
+                # An executor fault is never an arrival; an unknown reason blocks.
+                logger.exception("navigate for step %s raised", step.blockId)
+                leg = LegResult("failed", f"leg_error: {exc!r}")
+            if leg.outcome == "arrived":
+                note(step, "done", position=leg.position)
+                return None
+            if _estop_seen(fx):
+                # An E-Stop is never retried, whatever the leg reported.
+                return halt(step, "aborted", "estop", "cancelled")
+            if gate.stopped is not None:
+                reason, result = gate.stopped
+                return halt(step, result, reason, "cancelled")
+            if gate.pause_epoch != epoch:
+                # A take-over cut the leg: redo it in full, attempts reset.
+                note(step, "cancelled", leg.reason)
+                h = await redo_after_pause(step)
+                if h:
+                    return h
+                attempt = 0
+                continue
+            action, run_reason = leg_disposition(leg.reason)
+            if action == "abort":
+                return halt(step, "aborted", run_reason or "commandFailed", "failed")
+            if action in ("retry", "warm_retry") and attempt < step.retries:
+                attempt += 1
+                note(step, "retry", leg.reason)
+                slept, guard = await guarded_sleep(step.retryWaitS * attempt)
+                if slept == "stopped":
+                    return stop_halt(step)
+                if slept == "guard":
+                    return halt(step, "aborted", guard, "cancelled")
+                if slept == "paused":
+                    h = await redo_after_pause(step)
+                    if h:
+                        return h
+                    attempt = 0
+                    continue
+                guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+                if guard:
+                    return halt(step, "aborted", guard, "skipped")
+                if action == "warm_retry":
+                    try:
+                        await fx.warm_up()
+                    except Exception:
+                        # The next attempt says why, and counts against the budget.
+                        logger.exception("warm-up before retrying %s failed", step.blockId)
+                continue
+            # Retries spent, or only a person can fix it: pause as blocked and
+            # redo the leg from wherever the robot stands once resumed.
+            note(step, "cancelled", leg.reason)
+            fx.block(step, leg.reason or "unknown")
+            h = await redo_after_pause(step)
+            if h:
+                return h
+            attempt = 0
 
     async def run_list(lst: List[ProgramStep]) -> Optional[_Halt]:
         for step in lst:
@@ -527,7 +810,13 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             note(step, "done")
             return None
 
-        # repeatUntil
+        if step.kind == "navigate":
+            return await run_leg(step)
+
+        if step.kind != "repeatUntil":
+            # Never fall through to a branch for another kind (it crashed on an
+            # attribute it did not have). START_MISSION refuses these first.
+            raise UnknownStepKind(f"this bridge cannot run a {step.kind!r} step (block {step.blockId})")
         if step.condition.kind == "missing":
             return halt(step, "failed", "conditionMissing", "failed")
         note(step, "started")

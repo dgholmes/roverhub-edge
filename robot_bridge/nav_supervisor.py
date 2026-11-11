@@ -151,6 +151,12 @@ class NavSupervisor:
         self._clock = clock
         self._period_s = period_s
         self._armed = False
+        # Route missions (0.0.16): the hold the armed goal runs under when it is
+        # not `nav:<goal_id>` -- a mission leg keeps `mission:<run_id>` -- and
+        # the leg's linear speed cap (m/s). Both set by arm(), cleared by every
+        # disarm and refusal.
+        self._owner: Optional[str] = None
+        self._speed_cap: Optional[float] = None
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
@@ -164,23 +170,43 @@ class NavSupervisor:
     def armed(self) -> bool:
         return self._armed
 
-    def arm(self) -> None:
-        """A person sent a goal: nav may drive again, while may_drive() allows."""
+    @property
+    def owner(self) -> Optional[str]:
+        return self._owner
+
+    @property
+    def speed_cap(self) -> Optional[float]:
+        return self._speed_cap
+
+    def arm(self, owner: Optional[str] = None, speed_cap: Optional[float] = None) -> None:
+        """A person sent a goal, or a mission leg started: nav may drive again,
+        while may_drive() allows. `owner` is the hold the goal runs under when
+        it is not `nav:<goal_id>` (a mission leg's `mission:<run_id>`);
+        `speed_cap` caps the linear speed forwarded, in m/s."""
         self._armed = True
+        self._owner = owner
+        self._speed_cap = speed_cap
         self.refusal = None
 
     def disarm(self) -> None:
         """Stop forwarding; the next tick stops any drive in progress."""
         self._armed = False
+        self._owner = None
+        self._speed_cap = None
 
-    def may_drive(self) -> Optional[str]:
+    def may_drive(self, owner: Optional[str] = None) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
         this order: E-Stop, control, battery, robot state (stale, then
-        fallen), localisation, zones, scans (lidar, front, back), /joy. No I/O."""
+        fallen), localisation, zones, scans (lidar, front, back), /joy. No I/O.
+
+        Control: nobody, a `nav:` goal, or the goal's own owner -- `owner`
+        when given (NavGoalController.start checks before it arms), else the
+        owner it was armed with. Anyone else is a rival."""
         if self._safety.estop_active:
             return "estop"
-        owner = self._safety.control_owner
-        if owner is not None and not owner.startswith(NAV_OWNER_PREFIX):
+        holder = self._safety.control_owner
+        own = owner or self._owner
+        if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
             return "operator_has_control"
         # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
         # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
@@ -257,9 +283,18 @@ class NavSupervisor:
             await self._stop_if_driving()
             return
         self._driving = True
+        vx, vy, wz = sample.vx, sample.vy, sample.wz
+        cap = self._speed_cap
+        linear = math.hypot(vx, vy)
+        if cap is not None and linear > cap:
+            # One factor for all three (orchestrator's ruling 2, 2026-11-11):
+            # the same curve, slower. Scaling the linear part alone would
+            # tighten every turn.
+            factor = cap / linear
+            vx, vy, wz = vx * factor, vy * factor, wz * factor
         try:
             await self._drive.set_velocity(
-                (sample.vx, sample.vy, sample.wz), NAV_GAIT,
+                (vx, vy, wz), NAV_GAIT,
                 speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
             )
         except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
@@ -275,6 +310,8 @@ class NavSupervisor:
         whatever the one before it did. Never raises an Exception."""
         # Flags first and the stop the first await: nothing may slip in ahead.
         self._armed = False
+        self._owner = None
+        self._speed_cap = None
         self._driving = False
         self.refusal = reason
         try:

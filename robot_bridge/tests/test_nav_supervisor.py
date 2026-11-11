@@ -1006,3 +1006,77 @@ async def test_a_fall_mid_drive_stops_cancels_and_says_so(rig):
     assert reasons == ["robot_fallen"]
     assert r.log.index(("stop",)) < r.log.index(("cancel",))
     assert not r.sup.armed
+
+
+# --- route missions: the mission's own hold, and the leg's speed cap (0.0.16) --
+
+
+def test_an_armed_mission_owner_may_drive(rig):
+    r = rig()
+    r.safety.acquire_control("mission:run-1")
+    assert r.sup.may_drive() == "operator_has_control"  # not armed for it
+    r.sup.arm(owner="mission:run-1")
+    assert r.sup.may_drive() is None
+    assert r.sup.may_drive("mission:run-1") is None
+
+
+def test_the_owner_can_be_named_without_arming(rig):
+    # NavGoalController.start checks may_drive(owner) before it arms.
+    r = rig()
+    r.safety.acquire_control("mission:run-1")
+    assert r.sup.may_drive("mission:run-1") is None
+
+
+def test_another_mission_or_an_operator_is_still_a_rival(rig):
+    r = rig()
+    r.sup.arm(owner="mission:run-1")
+    r.safety.acquire_control("mission:run-2")
+    assert r.sup.may_drive() == "operator_has_control"
+    r.safety.acquire_control("operator-1")
+    assert r.sup.may_drive() == "operator_has_control"
+
+
+def test_disarm_forgets_the_owner_and_the_cap(rig):
+    r = rig()
+    r.safety.acquire_control("mission:run-1")
+    r.sup.arm(owner="mission:run-1", speed_cap=0.2)
+    r.sup.disarm()
+    assert r.sup.may_drive() == "operator_has_control"
+    r.safety.release_control()
+    r.sup.arm()
+    assert r.sup.speed_cap is None and r.sup.owner is None
+
+
+async def test_the_speed_cap_scales_the_whole_command_by_one_factor(rig):
+    # Orchestrator's ruling 2: vx, vy AND wz by the same factor -- the same
+    # curve, slower. Linear speed here is hypot(0.3, 0.4) = 0.5 m/s.
+    r = rig()
+    r.sup.arm(speed_cap=0.25)
+    r.link.last_cmd_vel = CmdVel(0.3, 0.4, 0.6, captured_at=r.clock())
+    await r.sup.tick()
+    (vx, vy, wz), _gait, _ratio, _state = r.drive.sets[-1]
+    assert (vx, vy, wz) == pytest.approx((0.15, 0.2, 0.3))
+
+
+async def test_a_command_under_the_cap_is_left_alone(rig):
+    r = rig()
+    r.sup.arm(speed_cap=0.6)
+    r.link.last_cmd_vel = CmdVel(0.3, 0.4, 0.6, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == (0.3, 0.4, 0.6)
+
+
+async def test_a_turn_in_place_is_not_scaled_by_a_linear_cap(rig):
+    r = rig()
+    r.sup.arm(speed_cap=0.1)
+    r.link.last_cmd_vel = CmdVel(0.0, 0.0, 0.8, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == (0.0, 0.0, 0.8)
+
+
+async def test_no_cap_forwards_nav2_as_is(rig):
+    r = rig()
+    r.sup.arm()
+    r.link.last_cmd_vel = CmdVel(0.9, 0.0, 0.2, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == (0.9, 0.0, 0.2)

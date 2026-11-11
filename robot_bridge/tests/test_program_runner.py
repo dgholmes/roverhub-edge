@@ -936,3 +936,316 @@ def test_standing_is_false_while_lying_down_even_when_a_run_reads_auto_mission()
             cond("standing"), view(abstract_state="AUTO_MISSION", sdk_state=sdk_state)) is False
     assert evaluate(
         cond("standing"), view(abstract_state="AUTO_MISSION", sdk_state="balance_stand")) is True
+
+
+# --- route legs (0.0.16) ------------------------------------------------------
+import ast  # noqa: E402
+import typing  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from shared.schemas.commands import NavGotoParams  # noqa: E402
+from shared.schemas.missions import NavStep, ProgramStep  # noqa: E402
+
+
+def leg(waypoint: str = "wp-1", **kw) -> NavStep:
+    return NavStep(
+        kind="navigate", blockId=f"wp:{waypoint}:go", label=waypoint, waypointId=waypoint,
+        goal=NavGotoParams(x_m=1.0, y_m=2.0, yaw_rad=None, map_id="map-1", floor_id="0"), **kw,
+    )
+
+
+class LegEffects(FakeEffects):
+    """FakeEffects plus the route-leg effects. `legs` answers navigate() in
+    order (a tuple, or a callable taking the step); past its end every leg
+    arrives. block() pauses the gate, as the executor's does."""
+
+    def __init__(self, gate, legs=(), on_block=None, **kw):
+        super().__init__(**kw)
+        self.gate = gate
+        self._legs = list(legs)
+        self._on_block = on_block
+        self.navigated = []
+        self.blocked = []
+        self.warm_ups = 0
+
+    async def navigate(self, step):
+        self.navigated.append(step.waypointId)
+        await asyncio.sleep(0)
+        if self._legs:
+            answer = self._legs.pop(0)
+            return answer(step) if callable(answer) else answer
+        return ("arrived", None, {"x": 1.0})
+
+    def block(self, step, reason):
+        self.blocked.append((step.waypointId, reason))
+        self.gate.pause()
+        if self._on_block is not None:
+            self._on_block()
+
+    async def warm_up(self):
+        self.warm_ups += 1
+
+
+def results(fx):
+    return [(e.block_id, e.result, e.reason) for e in fx.log_entries]
+
+
+async def test_a_leg_that_arrives_is_done_with_its_waypoint_and_position():
+    gate, _ = make_gate()
+    fx = LegEffects(gate)
+    out = await run_program([leg("wp-1"), cmd("snap", "SNAPSHOT")], fx, gate)
+    assert out == RunOutcome("completed", None, 2)
+    done = [e for e in fx.log_entries if e.result == "done"][0]
+    assert (done.block_id, done.step_kind, done.waypoint_id, done.position) == (
+        "wp:wp-1:go", "navigate", "wp-1", {"x": 1.0})
+
+
+async def test_a_failed_leg_is_retried_with_a_growing_wait_then_arrives():
+    gate, clock = make_gate()
+    fx = LegEffects(gate, legs=[("failed", "nav2_aborted", None), ("failed", "scan_stale: lidar", None)])
+    out = await run_program([leg(retryWaitS=5.0)], fx, gate)
+    assert out.result == "completed"
+    assert fx.navigated == ["wp-1"] * 3
+    assert clock.t == pytest.approx(5.0 + 10.0)
+    assert [r for r in results(fx) if r[1] == "retry"] == [
+        ("wp:wp-1:go", "retry", "nav2_aborted"), ("wp:wp-1:go", "retry", "scan_stale: lidar")]
+    assert fx.blocked == []
+
+
+async def test_a_leg_that_stays_blocked_pauses_the_run_then_is_redone_on_resume():
+    gate, _ = make_gate()
+
+    def resume_soon():
+        asyncio.get_running_loop().call_soon(gate.resume)
+
+    fx = LegEffects(gate, legs=[("failed", "nav2_aborted", None)] * 3, on_block=resume_soon)
+    out = await run_program([leg(retries=2)], fx, gate)
+    assert out.result == "completed"
+    assert fx.blocked == [("wp-1", "nav2_aborted")]
+    assert fx.navigated == ["wp-1"] * 4  # three tries, then the redo after resume
+    assert fx.redos == ["wp:wp-1:go"]
+
+
+@pytest.mark.parametrize("reason", [
+    "in_no_go_zone: Stairs", "outside_geofence", "joy_unusable: remote active", "operator",
+    "REJECTED_NAV_REFUSED: in_no_go_zone: Stairs", "something nobody has heard of", None,
+])
+async def test_what_only_a_person_can_fix_blocks_at_once(reason):
+    gate, _ = make_gate()
+    fx = LegEffects(gate, legs=[("failed", reason, None)], on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=5)], fx, gate)
+    assert fx.navigated == ["wp-1"] and len(fx.blocked) == 1
+    assert out == RunOutcome("aborted", "blocked", 1)
+
+
+@pytest.mark.parametrize("reason, run_reason", [
+    ("REJECTED_NAV_MAP_MISMATCH: the point is on map 'a'", "navUnavailable"),
+    ("REJECTED_NAV_REFUSED: zones_not_loaded: no file", "navUnavailable"),
+    ("zones_not_loaded: no file", "navUnavailable"),
+    ("REJECTED_NAV_GOAL_IN_NO_GO_ZONE: Stairs", "navGoalForbidden"),
+    ("REJECTED_NAV_REFUSED: robot_fallen", "fallen"),
+    ("robot_fallen", "fallen"),
+    ("REJECTED_BATTERY_UNKNOWN", "batteryUnknown"),
+    ("REJECTED_NAV_REFUSED: battery_critical", "lowBattery"),
+    ("REJECTED_ROBOT_IN_PASSIVE", "poweredDown"),
+    ("REJECTED_NAV_REFUSED: operator_has_control", "controlLost"),
+])
+async def test_what_cannot_be_retried_ends_the_run_after_one_try(reason, run_reason):
+    gate, _ = make_gate()
+    fx = LegEffects(gate, legs=[("failed", reason, None)])
+    out = await run_program([leg(retries=5), cmd("after")], fx, gate)
+    assert out == RunOutcome("aborted", run_reason, 1)
+    assert fx.navigated == ["wp-1"] and fx.blocked == [] and fx.sent == []
+
+
+async def test_a_stale_robot_state_is_retried_then_pauses():
+    gate, _ = make_gate()
+    fx = LegEffects(gate, legs=[("failed", "REJECTED_NAV_REFUSED: robot_state_stale", None)] * 2,
+                    on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=1)], fx, gate)
+    assert fx.navigated == ["wp-1"] * 2 and len(fx.blocked) == 1
+    assert out.reason == "blocked"
+
+
+async def test_a_joy_unusable_leg_warms_the_robot_up_before_its_retry():
+    gate, _ = make_gate()
+    fx = LegEffects(gate, legs=[("failed", "REJECTED_NAV_REFUSED: joy_unusable: robot in ready", None)])
+    out = await run_program([leg()], fx, gate)
+    assert out.result == "completed" and fx.warm_ups == 1
+
+
+async def test_an_estop_mid_leg_ends_the_run_and_is_never_retried():
+    gate, _ = make_gate()
+    latch = {"on": False}
+
+    def estopped(step):
+        latch["on"] = True
+        gate.stop("estop")
+        return ("failed", "estop", None)
+
+    fx = LegEffects(gate, legs=[estopped], estop=lambda: latch["on"])
+    out = await run_program([leg(retries=5)], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.navigated == ["wp-1"] and fx.blocked == []
+
+
+async def test_a_stop_during_the_retry_wait_ends_the_run_at_once():
+    gate = RunGate()  # a real 30 s wait: only the stop can end it in time
+    fx = LegEffects(gate, legs=[("failed", "nav2_aborted", None)])
+    task = asyncio.ensure_future(run_program([leg(retryWaitS=30.0)], fx, gate))
+    while not any(e.result == "retry" for e in fx.log_entries):
+        await asyncio.sleep(0)
+    gate.stop("stopped")
+    out = await asyncio.wait_for(task, 1.0)
+    assert out == RunOutcome("aborted", "stopped", 1)
+    assert fx.navigated == ["wp-1"]
+
+
+async def test_a_take_over_mid_leg_redoes_it_with_its_attempts_reset():
+    gate, _ = make_gate()
+
+    def cut_by_take_over(step):
+        gate.pause()
+        asyncio.get_running_loop().call_soon(gate.resume)
+        return ("failed", "operator took control", None)
+
+    # One failure first, so the retry count would be spent without the reset.
+    fx = LegEffects(gate, legs=[("failed", "nav2_aborted", None), cut_by_take_over,
+                                ("failed", "nav2_aborted", None)])
+    out = await run_program([leg(retries=1)], fx, gate)
+    assert out.result == "completed"
+    assert fx.navigated == ["wp-1"] * 4 and fx.blocked == []
+    assert fx.redos == ["wp:wp-1:go"]
+
+
+async def test_a_navigate_that_raises_is_never_an_arrival():
+    gate, _ = make_gate()
+
+    def boom(step):
+        raise RuntimeError("executor bug")
+
+    fx = LegEffects(gate, legs=[boom], on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg()], fx, gate)
+    assert out.reason == "blocked" and len(fx.blocked) == 1
+
+
+async def test_a_leg_never_starts_on_a_fallen_robot():
+    gate, _ = make_gate()
+    fx = LegEffects(gate, robot=lambda: view(posture="fallen"))
+    out = await run_program([leg()], fx, gate)
+    assert out == RunOutcome("aborted", "fallen", 0) and fx.navigated == []
+
+
+# --- the disposition table ------------------------------------------------------
+
+from program_runner import (  # noqa: E402
+    LEG_DISPOSITION, STEP_KINDS, UnknownStepKind, iter_steps, leg_disposition, leg_reason_key,
+)
+
+
+def _reason_literals(path: Path):
+    """The leg reasons a module can produce, read from its source: string
+    arguments to the calls that end a goal or refuse, string returns, and
+    every REJECTED_* code in a string. A JoinedStr counts by its leading text."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = set()
+
+    def leading(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[0], ast.Constant):
+            return node.values[0].value
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in (
+                "_end", "_end_and_wait", "stop", "_refuse", "halt"):
+            for arg in node.args:
+                text = leading(arg)
+                if text and text not in ("refused", "aborted", "canceled", "succeeded"):
+                    found.add(text)
+        elif isinstance(node, ast.Return):
+            text = leading(node.value) if node.value is not None else None
+            if text and text[:1].isalpha() and " " not in text.split(":", 1)[0]:
+                found.add(text)
+        if isinstance(node, (ast.Constant, ast.JoinedStr)):
+            text = leading(node)
+            if text:
+                for word in text.replace(":", " ").split():
+                    if word.startswith("REJECTED_"):
+                        found.add(word)
+    return found
+
+
+BRIDGE = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("module", ["nav_supervisor.py", "nav_goals.py", "nav_zones.py"])
+def test_every_reason_the_nav_modules_produce_has_a_row(module):
+    import nav_supervisor
+    found = _reason_literals(BRIDGE / module)
+    if module == "nav_supervisor.py":
+        found |= set(nav_supervisor._BATTERY_REASONS.values())
+    assert found, "the reader found nothing: it is broken, not the table"
+    missing = sorted(r for r in found if leg_reason_key(r) not in LEG_DISPOSITION)
+    # zone labels inside reasons ("zone %r (#n)") are names, not reasons
+    missing = [r for r in missing if not r.startswith("zone ")]
+    assert missing == []
+
+
+def test_the_reader_sees_the_reasons_it_must():
+    found = _reason_literals(BRIDGE / "nav_supervisor.py") | _reason_literals(BRIDGE / "nav_goals.py")
+    for reason in ("robot_state_stale", "robot_fallen", "scan_stale: ", "nav2_silent",
+                   "REJECTED_NAV2_NO_RESPONSE", "joy_unusable: remote active"):
+        assert reason in found
+
+
+@pytest.mark.parametrize("reason, row", [
+    ("robot_state_stale", ("retry", None)),
+    ("robot_fallen", ("abort", "fallen")),
+    ("zones_not_loaded: missing", ("abort", "navUnavailable")),
+    ("nav2_unexpected_succeeded", ("retry", None)),
+    ("joy_unusable: robot in ready", ("warm_retry", None)),
+    ("joy_unusable: remote active", ("block", None)),
+    ("REJECTED_NAV_REFUSED: scan_stale: back", ("retry", None)),
+    ("leg_timeout", ("retry", None)),
+    ("off_target", ("retry", None)),
+    ("", ("block", None)),
+    (None, ("block", None)),
+    ("brand_new_reason: x", ("block", None)),
+])
+def test_leg_disposition_rows(reason, row):
+    assert leg_disposition(reason) == row
+
+
+def test_no_row_ever_reads_as_arrival_and_every_abort_names_a_run_reason():
+    for key, (action, run_reason) in LEG_DISPOSITION.items():
+        assert action in ("retry", "warm_retry", "block", "abort"), key
+        assert (run_reason is not None) == (action == "abort"), key
+
+
+# --- step kinds: an unknown one is never guessed at ------------------------------
+
+
+def test_the_runner_knows_every_kind_in_the_program_step_union():
+    union = typing.get_args(typing.get_args(ProgramStep)[0])
+    kinds = {typing.get_args(model.model_fields["kind"].annotation)[0] for model in union}
+    assert kinds == STEP_KINDS
+
+
+async def test_an_unknown_step_kind_raises_rather_than_falling_through():
+    gate, _ = make_gate()
+    stranger = dataclasses.make_dataclass("Stranger", [("kind", str), ("blockId", str), ("label", str)])
+    with pytest.raises(UnknownStepKind, match="'teleport'"):
+        await run_program([stranger("teleport", "b1", "b1")], FakeEffects(), gate)
+
+
+def test_iter_steps_looks_inside_every_kind_and_refuses_an_unknown_one():
+    from shared.schemas.missions import IfStep
+    program = [repeat("r", 2, [leg("wp-1"), IfStep(kind="if", blockId="i", label="i",
+                                                    condition=cond("fallen"), then=[cmd("t")],
+                                                    **{"else": [leg("wp-2")]})])]
+    assert [s.blockId for s in iter_steps(program)] == ["r", "wp:wp-1:go", "i", "t", "wp:wp-2:go"]
+    stranger = dataclasses.make_dataclass("Stranger", [("kind", str), ("blockId", str)])
+    with pytest.raises(UnknownStepKind):
+        list(iter_steps([stranger("teleport", "x")]))

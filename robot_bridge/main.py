@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
+from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
@@ -237,9 +238,15 @@ def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Calla
         safety.release_control()
         active = executor.active_run
         if active is not None and active.status == "paused":
-            executor.abort("poweredDown")
+            executor.abort(_idle_end_reason(active))
 
     return on_idle_release
+
+
+def _idle_end_reason(active: ActiveRun) -> str:
+    """A run the robot paused as blocked, that nobody resumed, ends `blocked`;
+    any other paused run `poweredDown` (route missions, 0.0.16)."""
+    return "blocked" if active.paused_for == "blocked" else "poweredDown"
 
 
 def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
@@ -252,7 +259,7 @@ def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
     def on_idle_while_down() -> None:
         active = executor.active_run
         if active is not None and active.status == "paused":
-            executor.abort("poweredDown")
+            executor.abort(_idle_end_reason(active))
 
     return on_idle_while_down
 
@@ -640,7 +647,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         BridgeExecutorHost(
             sender, safety,
             lambda: build_robot_view(latest_state, latest_battery, posture_detector.posture),
-            adapter, robot_id=config.robot_id,
+            adapter, robot_id=config.robot_id, nav=nav, position=position,
         ),
         make_reporter_factory(config, connection),
         on_change=make_executor_change_handler(
@@ -668,6 +675,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     )
 
     loop = asyncio.get_running_loop()
+    intake = CommandIntake(config.command_ttl_enforced)
 
     def _log_command_failure(future: "asyncio.Future") -> None:
         exc = future.exception()
@@ -687,6 +695,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             )
         except Exception:
             logger.warning("dropping unparseable command payload: %r", payload)
+            return
+        admission = intake.admit(data)  # repeats dropped; expiry logged (command_intake)
+        if not admission.run:
+            if admission.rejection is not None:
+                refuse(command, admission.rejection, connection.publish_ack)
             return
         # Logged on receipt, not just on failure. There was previously no trace
         # of a command reaching the bridge at all, which is what made a stuck
