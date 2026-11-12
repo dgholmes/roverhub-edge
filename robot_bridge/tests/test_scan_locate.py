@@ -525,3 +525,53 @@ def test_a_combined_wide_search_costs_at_most_about_twice_one_scans(office):
     capped_s = _best_of(3, lambda: sl.locate_wide(office, capped, believed))
     assert ten_s < 2.0 * single_s, (len(ten), ten_s, single_s)
     assert capped_s < 3.0 * single_s, (capped_s, single_s)
+
+
+# --- climbing to AMCL's own peak (2026-11-12, an ambiguous check left it 0.27 m off) ---
+
+
+def test_the_climb_does_not_slide_along_a_corridor():
+    lmap, points = _corridor()
+    peak, _ = sl.climb(lmap, points, (0.3, 0.06, math.radians(7.0)))
+    assert abs(peak[0] - 0.3) <= 0.05            # no slide along the walls
+    assert abs(peak[1] - 0.025) <= 0.02          # back on the corridor's line
+    assert abs(math.degrees(peak[2])) <= 1.0     # and square to it
+
+
+def _two_corners():
+    """Two identical wall corners 2 m apart, the robot at (0, 0) facing +x
+    beside the first: clear up close, ambiguous from far (the other corner is
+    a rival), like two desks of the same row."""
+    res = 0.05
+    occ = np.zeros((80, 160), dtype=bool)        # x -2 .. 6, y -2 .. 2
+    origin = (-2.0, -2.0)
+    for cx in (-0.5, 1.5):
+        i0 = int(round((cx - origin[0]) / res))
+        j0 = int(round((-0.5 - origin[1]) / res))
+        occ[j0, i0:i0 + 21] = True               # along +x, 1 m
+        occ[j0:j0 + 21, i0] = True               # along +y, 1 m
+    lmap = sl.build_locate_map(occ, res, origin)
+    t = np.arange(0.0, 1.0, 0.025)
+    points = np.concatenate([np.stack([-0.5 + t, np.full_like(t, -0.5)], axis=1),
+                             np.stack([np.full_like(t, -0.5), -0.5 + t], axis=1)])
+    return lmap, points
+
+
+def test_an_ambiguous_check_moves_a_fitting_pose_onto_its_own_peak():
+    """AMCL 9 degrees and 8 cm off beside the first corner: it still fits, the wide
+    search cannot choose between the corners, and the old check said "ok".
+    It is past OK_YAW_DEG, so it is climbed back to its own corner -- never
+    moved to the other one."""
+    lmap, points = _two_corners()
+    believed = (0.08, 0.0, math.radians(9.0))
+    assert sl.score_pose(lmap, points, believed)[0] >= sl.MIN_FIT
+    assert sl.locate_wide(lmap, points, believed).reason == "ambiguous"
+    check = sl.decide_check(lmap, points, believed)
+    assert check.outcome == "reseeded"
+    assert math.hypot(check.pose[0], check.pose[1]) <= 0.06 and abs(math.degrees(check.pose[2])) <= 3.0
+
+
+def test_an_ambiguous_check_leaves_a_pose_already_on_its_peak():
+    lmap, points = _corridor()
+    check = sl.decide_check(lmap, points, (0.3, 0.025, 0.0))
+    assert (check.outcome, check.pose) == ("ok", (0.3, 0.025, 0.0))

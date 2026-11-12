@@ -175,6 +175,21 @@ REFINE_CANDIDATES = 8
 OK_DIST_M = 0.15
 OK_YAW_DEG = 5.0
 
+# When the wide search is ambiguous but AMCL's pose fits, the check still
+# climbs from that pose to the nearest local peak and moves AMCL there if the
+# peak is beyond OK_DIST_M / OK_YAW_DEG and scores at least this much better.
+# On 2026-11-12 an ambiguous check between desks left AMCL 0.27 m off its own
+# peak; in an aisle barely wider than the robot plus its margin, the planner
+# then saw the robot inside an obstacle and refused every path. Climbing, not
+# jumping to the near search's best, keeps a corridor from sliding the robot
+# along it: no step along the corridor improves the fit, so none is taken.
+CLIMB_MIN_GAIN = 1.05
+CLIMB_START_M = 0.10
+CLIMB_START_DEG = 2.0
+CLIMB_END_M = 0.0125
+CLIMB_END_DEG = 0.5
+CLIMB_MAX_STEPS = 400
+
 # --- combining scans (COMBINING SCANS in the module doc) ---------------------------
 
 # Two scans are combined only if the scan frame stood within this of the
@@ -613,6 +628,30 @@ def _close(a: Optional[Pose], b: Pose) -> bool:
     return dist <= OK_DIST_M and dyaw <= math.radians(OK_YAW_DEG)
 
 
+def climb(lmap: LocateMap, points, start: Pose) -> Tuple[Pose, float]:
+    """The nearest local peak of the score from `start`, and its score: move
+    by one step in x, y or heading while that improves the score, halving the
+    steps when none does, from CLIMB_START_* down to CLIMB_END_*."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pose = (float(start[0]), float(start[1]), float(start[2]))
+    best = score_pose(lmap, pts, pose)[1]
+    step_m, step_rad = CLIMB_START_M, math.radians(CLIMB_START_DEG)
+    for _ in range(CLIMB_MAX_STEPS):
+        moved = False
+        for dx, dy, dyaw in ((step_m, 0, 0), (-step_m, 0, 0), (0, step_m, 0), (0, -step_m, 0),
+                             (0, 0, step_rad), (0, 0, -step_rad)):
+            cand = (pose[0] + dx, pose[1] + dy, pose[2] + dyaw)
+            score = score_pose(lmap, pts, cand)[1]
+            if score > best * (1.0 + 1e-6):
+                pose, best, moved = cand, score, True
+        if not moved:
+            if step_m <= CLIMB_END_M and step_rad <= math.radians(CLIMB_END_DEG) + 1e-12:
+                break
+            step_m = max(step_m / 2.0, CLIMB_END_M)
+            step_rad = max(step_rad / 2.0, math.radians(CLIMB_END_DEG))
+    return (pose[0], pose[1], _wrap(pose[2])), best
+
+
 def decide_check(lmap: Optional[LocateMap], points, believed: Pose) -> Check:
     """The pre-walk check of AMCL's pose `believed`.
 
@@ -633,7 +672,9 @@ def decide_check(lmap: Optional[LocateMap], points, believed: Pose) -> Check:
         A corridor or a symmetric room has several equally good answers and
         the scan cannot say AMCL picked the wrong one; moving it would be a
         guess. "Set position" reports the same scene as "ambiguous", so the
-        operator has been told;
+        operator has been told. Unless AMCL's pose is off its own local peak
+        (CLIMB_MIN_GAIN): then "reseeded" onto that peak, which is the same
+        answer refined, not a pick between rivals;
       * otherwise "lost": nothing fits clearly, or something fits clearly
         better than `believed` but not clearly enough to move it there. The
         robot must not walk.
@@ -655,6 +696,9 @@ def decide_check(lmap: Optional[LocateMap], points, believed: Pose) -> Check:
     if near.pose is not None and not _is_rival(near.pose, believed):
         local = max(local, near.score or 0.0)
     if believed_fit >= MIN_FIT and local * MIN_RIVAL_RATIO >= (wide.score or 0.0):
+        peak, peak_score = climb(lmap, pts, believed)
+        if not _close(peak, believed) and peak_score >= CLIMB_MIN_GAIN * believed_score:
+            return Check("reseeded", None, peak, score_pose(lmap, pts, peak)[0])
         return Check("ok", None, believed, believed_fit)
     return Check("lost", wide.reason, believed, believed_fit)
 
