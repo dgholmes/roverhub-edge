@@ -310,7 +310,7 @@ def generate_launch_description() -> LaunchDescription:
                      name="smoother_server", output="screen", parameters=[params]),
                 # Hosts the global costmap, so it gets obstacle_params too:
                 # with the obstacle cloud on the costmap gains
-                # scan_obstacle_layer and low_obstacle_layer, and navfn's 1 Hz
+                # scan_obstacle_layer and low_obstacle_layer, and the planner's 1 Hz
                 # replan routes round what they mark.
                 Node(package="nav2_planner", executable="planner_server",
                      name="planner_server", output="screen",
@@ -330,9 +330,11 @@ def generate_launch_description() -> LaunchDescription:
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 # The LAST node before /cmd_vel: reads /cmd_vel_smoothed and
                 # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the
-                # yaml). A person inside its stop zone zeroes the velocity no
-                # matter what the planner wants; inside its slow zone it scales
-                # it down. ⚠️ It does NOT stop the robot when /front_scan_now or
+                # yaml). Motion that would carry the robot's body into a person
+                # within 1.2 s is slowed, no matter what the planner wants
+                # (footprint_approach); something within 0.12 m dead ahead of
+                # the nose stops it (touch_zone); inside its slow zone it
+                # scales it down. ⚠️ It does NOT stop the robot when /front_scan_now or
                 # /back_scan_now stop arriving: in Humble a source older than
                 # source_timeout is ignored, and the monitor goes on passing
                 # velocity through, blind on that side. The stop for a dead

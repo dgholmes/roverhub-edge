@@ -81,7 +81,7 @@ cloud_to_scan:
     # 0.75 m. The ONE height to change; the costmaps' are rendered from it.
     base_link_height: 0.20
     # Horizontal, from the lidar. range_min keeps the robot's own body and
-    # legs out (the footprint's circumscribed radius is 0.37 m from base_link);
+    # legs out (the footprint's circumscribed radius is 0.42 m from base_link);
     # the lidar cannot see low that close anyway (its lowest beam is 7 deg
     # down). range_max is held inside the distance at which the lowest beam
     # reaches the FLOOR at the configured height and the walking tilt:
@@ -167,7 +167,7 @@ local_costmap:
 # the planner then knows only the planning grid, so a box or a chair in an
 # aisle is found by the local costmap, RPP and the collision monitor, which
 # STOP for it, and the goal fails for lack of progress. Here two live layers
-# go between the grid and inflation, so navfn's 1 Hz replan (the BT's
+# go between the grid and inflation, so the planner's 1 Hz replan (the BT's
 # RateController) bends the path round it and FollowPath takes the new path.
 #
 # ⚠️ THE UNKNOWN-CELL HOLE, and why it is closed. Layers combine by maximum,

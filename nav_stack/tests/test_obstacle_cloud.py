@@ -74,8 +74,9 @@ BAND_ABOVE_FLOOR = (0.05, 0.9)
 # floor inside the band.
 LIDAR_HEIGHT_STANDING = 0.445
 LIDAR_HEIGHT_TOLERANCE = 0.05
-# The footprint's circumscribed radius from base_link (0.65 x 0.35 m body).
-CIRCUMSCRIBED = math.hypot(0.325, 0.175)
+# The footprint's circumscribed radius from base_link: the 0.76 x 0.372 m body
+# (Dobot's spec; nav2_quad.yaml's footprint since 2026-11-12, was 0.65 x 0.35).
+CIRCUMSCRIBED = math.hypot(0.38, 0.186)
 # How far inside the floor-visible distance (configured height, walking tilt)
 # the band's range must stop. Only the FALLBACK -- a cloud with no fitted
 # floor -- relies on it; 0.25 m is ~1.5 deg of extra nose-down pitch at a

@@ -225,33 +225,64 @@ source older than `source_timeout` is ignored and velocity keeps passing
 through, blind on that side. The stop for a dead scan is `robot_bridge`'s drive
 gate (`nav_supervisor.py`), not this package.
 
-## Stop and slow-down zones, footprint, unknown space
+## Collision monitor, footprint, inflation, unknown space
 
-All in `config/nav2_quad.yaml`, derived from the body (0.65 × 0.35 m, `base_link`
-at its centre) and the measured stop (worst 891 ms after the last command: 0.45 m
-of coast at 0.5 m/s, 0.18 m at 0.2 m/s). `tests/test_footprint_and_zones.py`
-recomputes every relationship from the yaml.
+All in `config/nav2_quad.yaml`, derived from the body (0.76 × 0.372 m, Dobot's
+spec for the standing point-leg robot, `base_link` at its centre) and the
+measured stop (worst 891 ms after the last command: 0.45 m of coast at 0.5 m/s,
+0.18 m at 0.2 m/s). `tests/test_footprint_and_zones.py` recomputes every
+relationship from the yaml.
 
-| | x (m) | y (m) | why |
-|---|---|---|---|
-| `stop_zone` (stop) | −0.45 … +0.95 | ±0.30 | front ≥ nose 0.325 + coast 0.45 + margin; rear = tail + margin (a turn in place sweeps it); narrower than a 0.9 m doorway |
-| `slow_zone` (×0.4) | −0.45 … +1.50 | ±0.45 | front ≥ stop front 0.95 + 0.4455 covered while slowing = 1.3955, plus 0.10 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
+| | shape | why |
+|---|---|---|
+| `touch_zone` (stop) | x +0.38 … +0.50, y ±0.15 | stops once something is within 0.12 m dead ahead of the nose, so the approach cannot creep into it; narrower than the body so a turn in place does not catch a desk corner beside the nose |
+| `footprint_approach` (approach) | the body, from `/local_costmap/published_footprint`, projected along the commanded motion (turn included) for 1.2 s in 0.05 s steps | 1.2 s ≥ worst stop 0.891 s + 0.25 s; at 0.5 m/s it looks 0.6 m past the nose. Scales the velocity by time-to-collision / 1.2 |
+| `slow_zone` (×0.4) | x −0.45 … +1.50, y ±0.45 | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
 
-⚠️ **Known cost:** an obstacle within 0.95 m straight ahead of the centre stops
-the robot, and because `stop` zeroes rotation too it cannot turn away by
-itself — the operator takes control. The flanks beside the body are outside both
-73.8° scan cones, so the zones are blind there.
+Until 2026-11-12 a `stop_zone` rectangle (−0.45 … +0.95, ±0.24) stood where
+`footprint_approach` is. A stop zeroes rotation too, so a desk corner inside it
+froze the robot where it could have steered away; the spin recovery was blocked
+as well and Nav2 aborted "failed to make progress". The approach acts only on
+motion that would reach an obstacle, so turning away from a corner is not
+slowed.
 
-- **Footprint.** Both costmaps use the 0.65 × 0.35 m polygon (what RPP and the
-  spin recovery check); the global one pads it 2.5 cm. Until 2026-11-11 the
-  global costmap used a 0.37 m circle, which left 1.9 m² of the office's
-  135.6 m² plannable; a path no longer promises room to turn on it.
-- **Inflation** 0.8 m, `cost_scaling_factor` 2.5, in both. The graded band runs
-  from the inscribed radius to 0.8 m from an obstacle: 0.625 m beyond the
-  flanks and 0.475 m beyond the nose locally, from 0.20 m (the padded
-  half-width) globally. (It was 0.20 m before 2026-11-10, while the comment
-  said 0.55.) RPP's `inflation_cost_scaling_factor` must equal the local
-  factor and is pinned.
+⚠️ **Known costs.**
+
+- On its own, the approach slows the robot in proportion to the gap, so it
+  creeps up to whatever is straight ahead. `joy_mapping` lifts any request
+  under 0.07 m/s to 0.07, so the nose could end at or into it. `touch_zone` is
+  there for that. An offline model puts the nose about 0.09–0.10 m short with
+  the measured stop ramp, and up to 0.03 m past in the pure-delay worst case.
+- Something within 0.12 m dead ahead of the nose still freezes the robot,
+  turning included. The operator takes control.
+- Something reached by a corner of the body, outside the touch box, is only
+  slowed.
+- If `/local_costmap/published_footprint` never reaches the monitor, the
+  approach polygon stays empty and acts on nothing; `scripts/nav_check.sh`
+  checks that the monitor reads it.
+- The flanks beside the body are outside both 73.8° scan cones, so the monitor
+  is blind there.
+
+- **Footprint.** Both costmaps use the 0.76 × 0.372 m polygon (what RPP, the
+  spin recovery and `footprint_approach` check); the global one pads it 2.5 cm.
+  It was 0.65 × 0.35 m until 2026-11-12. Until 2026-11-11 the global costmap
+  used a 0.37 m circle, which left 1.9 m² of the office's 135.6 m² plannable;
+  a path no longer promises room to turn on it.
+- **Inflation** 1.0 m, `cost_scaling_factor` 6.0, in both (0.8 / 2.5 until
+  2026-11-12). The steep slope matters in the office's 0.6–0.8 m aisles, where
+  no cell is more than about 0.35 m from a desk. Stepping 0.1 m off the edge
+  saves more than a cell of NavFn travel, so routes take the middle.
+  - Offline on that day's costmaps, goal 4 went from 35 % to 30 % of its length
+    within 0.3 m of a desk, against a 29 % floor that the aisles allow.
+  - The cost is ~2 at the 1.0 m edge. The band starts at 0.196 m locally
+    (half-width plus Humble's default 0.01 m padding) and at 0.211 m globally
+    (the padded half-width).
+  - RPP's `inflation_cost_scaling_factor` must equal the local factor and is
+    pinned.
+- **Planner: NavFn.** Smac 2D was tried offline on 2026-11-12 and rejected. It
+  centred routes no better than NavFn with this inflation. It also refuses a
+  start inside the inscribed radius, which is where this robot stands after a
+  stop in a narrow aisle; NavFn clears the robot's own cell.
 - **Unknown space is not planned through** (`allow_unknown: false`, with
   `track_unknown_space: true`), and the planner plans on the planning grid, not
   the survey map. Its free cells are only the corridor the robot walked, so

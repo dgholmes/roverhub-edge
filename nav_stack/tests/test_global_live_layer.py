@@ -4,7 +4,7 @@ nav2_quad.yaml alone gives the global costmap only the planning grid, so a box
 in an aisle is found by the local costmap, RPP and the collision monitor, which
 stop for it, and the goal fails for lack of progress. With the obstacle cloud
 on (the default under Nav2) config/obstacle_cloud.yaml adds two live layers
-between the grid and inflation, and navfn's 1 Hz replan bends the path round.
+between the grid and inflation, and the planner's 1 Hz replan bends the path round.
 
 What these pin, none of which needs ROS 2:
 

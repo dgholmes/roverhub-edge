@@ -108,11 +108,17 @@ def test_monitor_sources_and_frames_match_the_robots_scans(params):
     assert cm["front"]["topic"] == "/front_scan_now"  # re-stamped: scan_restamp.py
     assert cm["back"]["topic"] == "/back_scan_now"
     assert cm["base_frame_id"] == "base_link"      # base_footprint is a static child of it
-    assert cm["stop_zone"]["action_type"] == "stop"
-    # Humble spells the trigger `max_points` (stop when MORE than this many
+    # The body, projected along the commanded motion: the local costmap
+    # publishes it, and the monitor (lifecycle-managed in this same launch)
+    # reads it. No stop rectangle since 2026-11-12.
+    assert cm["footprint_approach"]["action_type"] == "approach"
+    assert cm["footprint_approach"]["footprint_topic"] == "/local_costmap/published_footprint"
+    assert "stop_zone" not in cm
+    # Humble spells the trigger `max_points` (act when MORE than this many
     # points are inside); later releases spell it `min_points` (AT LEAST this
     # many). Both are set, and must describe the same threshold.
-    assert cm["stop_zone"]["max_points"] + 1 == cm["stop_zone"]["min_points"]
+    for zone in cm["polygons"]:
+        assert cm[zone]["max_points"] + 1 == cm[zone]["min_points"], zone
 
 
 def test_the_scan_converter_is_respawned():

@@ -265,16 +265,30 @@ if [ "$NAV2" = true ]; then
         say PASS "/planning_map" "$pubs publisher(s), read by global_costmap"
     fi
     topics="$(ros2q 10 topic list)"
-    for z in /stop_zone /slow_zone; do
+    for z in /touch_zone /footprint_approach /slow_zone; do
         if grep -qx -- "$z" <<<"$topics"; then
             say PASS "$z" "listed"
         else
             say FAIL "$z" "not listed: is collision_monitor up, and did it accept its polygons?"
         fi
     done
+    # footprint_approach takes its shape from the local costmap's published
+    # footprint. In Humble the polygon stays EMPTY until one arrives, and an
+    # empty polygon acts on nothing: listed is not enough, it must be read.
+    fp=/local_costmap/published_footprint
+    info="$(ros2q 10 topic info -v $fp)"
+    pubs="$(printf '%s\n' "$info" | publisher_count)"
+    subs="$(printf '%s\n' "$info" | subscribed_by collision_monitor)"
+    if [ -z "$pubs" ] || [ "$pubs" -eq 0 ]; then
+        say FAIL "$fp" "no publisher (local_costmap): footprint_approach acts on nothing"
+    elif [ "$subs" -eq 0 ]; then
+        say FAIL "$fp" "published, but collision_monitor is not subscribed: footprint_approach acts on nothing"
+    else
+        say PASS "$fp" "$pubs publisher(s), read by collision_monitor"
+    fi
 else
     say SKIP "/planning_map" "Nav2 not running, skipped"
-    say SKIP "/stop_zone /slow_zone" "Nav2 not running, skipped"
+    say SKIP "/touch_zone /footprint_approach /slow_zone" "Nav2 not running, skipped"
 fi
 
 # ---- lifecycle ----------------------------------------------------------------------------

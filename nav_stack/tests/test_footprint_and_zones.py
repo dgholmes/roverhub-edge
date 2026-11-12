@@ -11,6 +11,15 @@ Three defects these pin (2026-11-10, before the first supervised walk):
     shorter than nose + worst coast at cruise (0.325 + 0.45 = 0.78 m), and as a
     circle it also stopped the robot in every 0.9 m doorway.
 
+And two from 2026-11-12, in the office: the footprint was smaller than the
+robot (0.65 x 0.35 against Dobot's 761 x 372 mm), and the stop rectangle that
+replaced the circle froze the robot beside desk corners it would have passed --
+a stop zeroes rotation too, so it could not steer away. The monitor now
+projects the body along the commanded motion (`approach`) instead, with a
+small stop box just ahead of the nose so the approach cannot creep into what is
+dead ahead; and steep inflation keeps NavFn's routes in the middle of the
+office's narrow aisles.
+
 Every number is read from nav2_quad.yaml and from the measurement constants
 below, never written twice, so a retune that breaks a relationship fails here.
 """
@@ -26,15 +35,21 @@ NAV_STACK = Path(__file__).resolve().parents[1]
 PARAMS = NAV_STACK / "config" / "nav2_quad.yaml"
 JOY_MAPPING = NAV_STACK.parent / "robot_bridge" / "joy_mapping.py"
 
-# The body (0.65 x 0.35 m, base_link at its centre) and the worst measured stop
-# after the last command (2026-11-09: mean 738 ms, worst 891 ms).
-BODY_LENGTH = 0.65
-BODY_WIDTH = 0.35
+# The body -- Dobot's spec for the point-leg robot standing, 761 x 372 mm,
+# base_link at its centre -- and the worst measured stop after the last command
+# (2026-11-09: mean 738 ms, worst 891 ms).
+BODY_LENGTH = 0.76
+BODY_WIDTH = 0.372
 NOSE = BODY_LENGTH / 2
 HALF_WIDTH = BODY_WIDTH / 2
 CIRCUMSCRIBED = math.hypot(NOSE, HALF_WIDTH)
 WORST_STOP_S = 0.891
 DOORWAY_HALF_WIDTH = 0.45   # a 0.9 m doorway
+# The approach must look further ahead in time than the worst stop by at least
+# this much: the monitor's own latency and the scans' rate, both unmeasured.
+APPROACH_TIME_MARGIN_S = 0.25
+# Where the local costmap publishes its (padded) footprint in Humble.
+PUBLISHED_FOOTPRINT = "/local_costmap/published_footprint"
 # Each zone's front must clear its requirement by at least this much: the
 # monitor's own latency and the scans' rate are unmeasured, and a zone that
 # meets its bound to the millimetre has no room for either.
@@ -153,9 +168,42 @@ def test_the_planner_plans_for_the_body_not_the_circle_it_turns_in(params):
 
 @pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])
 def test_inflation_reaches_well_past_the_body(params, name):
+    # Past the circumscribed radius by more than the worst coast at cruise, so
+    # a route keeps the graded cost between itself and a desk all the way to
+    # where the robot could still stop.
     inflation = costmap(params, name)["inflation_layer"]["inflation_radius"]
-    assert 0.6 <= inflation <= 0.9
-    assert inflation > CIRCUMSCRIBED
+    assert 0.6 <= inflation <= 1.2
+    assert inflation > CIRCUMSCRIBED + cruise(params) * WORST_STOP_S
+
+
+def _inscribed(params, name):
+    # The padded half-width; Humble's default footprint_padding is 0.01.
+    return HALF_WIDTH + costmap(params, name).get("footprint_padding", 0.01)
+
+
+def _inflated_cost(params, name, d):
+    layer = costmap(params, name)["inflation_layer"]
+    return 252 * math.exp(-layer["cost_scaling_factor"] * (d - _inscribed(params, name)))
+
+
+@pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])
+def test_inflation_is_steep_enough_to_centre_a_route_in_a_narrow_aisle(params, name):
+    """In the office's 0.6-0.8 m aisles no cell is more than ~0.35 m from a
+    desk, so only the slope near the inscribed radius can push a route to the
+    middle (2026-11-12: 35 % of goal 4 within 0.3 m of a desk at 0.8 / 2.5).
+    NavFn charges COST_NEUTRAL 50 + 0.8 * cost per cell: stepping 0.1 m further
+    from a desk must save more than one whole cell of travel."""
+    ins = _inscribed(params, name)
+    saving = 0.8 * (_inflated_cost(params, name, ins + 0.05) - _inflated_cost(params, name, ins + 0.15))
+    assert saving > 50
+
+
+@pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])
+def test_inflation_radius_is_not_past_where_the_cost_is_already_zero(params, name):
+    # Beyond the radius at which 252 * exp(...) rounds below 1, the layer only
+    # spends CPU writing zeros.
+    radius = costmap(params, name)["inflation_layer"]["inflation_radius"]
+    assert _inflated_cost(params, name, radius) >= 1.0
 
 
 def test_both_costmaps_inflate_alike(params):
@@ -173,42 +221,130 @@ def test_rpp_reads_obstacle_distance_with_the_local_costmaps_decay(params):
     assert rpp(params)["inflation_cost_scaling_factor"] == local["cost_scaling_factor"]
 
 
-# ---- the collision monitor's stop and slow-down zones ------------------------
+# ---- the planner ----------------------------------------------------------------
 
-def test_the_monitor_has_a_stop_zone_and_a_slow_zone(params):
+def planner(params):
+    return params["planner_server"]["ros__parameters"]["GridBased"]
+
+
+def test_the_planner_is_navfn_under_the_id_the_trees_ask_for(params):
+    """Not Smac 2D (2026-11-12): offline it centred routes no better than NavFn
+    with steep inflation, and it refuses a start inside the inscribed radius --
+    where this robot stands after a stop in a narrow aisle. NavFn clears the
+    robot's own cell. The behaviour trees ask for planner_id GridBased."""
+    assert params["planner_server"]["ros__parameters"]["planner_plugins"] == ["GridBased"]
+    assert planner(params)["plugin"] == "nav2_navfn_planner/NavfnPlanner"
+    assert planner(params)["allow_unknown"] is False
+
+
+def test_a_moved_goal_stays_inside_what_the_goal_checker_accepts(params):
+    # The planner may end the path up to `tolerance` from a blocked goal; the
+    # goal checker must then still call that arrival a success.
+    checker = params["controller_server"]["ros__parameters"]["general_goal_checker"]
+    assert 0.0 < planner(params)["tolerance"] <= checker["xy_goal_tolerance"]
+
+
+# ---- the collision monitor: touch stop, the body's approach, the slow-down zone ---
+
+def approach(params):
+    return monitor(params)["footprint_approach"]
+
+
+def test_the_monitor_approaches_with_the_body_and_stops_only_at_the_nose(params):
+    # No big stop rectangle any more: a stop zeroes rotation too, so a desk
+    # corner inside it froze the robot where it could have steered away
+    # (2026-11-12). The only stop left is the touch box at the nose.
     cm = monitor(params)
-    assert cm["polygons"] == ["stop_zone", "slow_zone"]
-    assert cm["stop_zone"]["action_type"] == "stop"
+    assert cm["polygons"] == ["touch_zone", "footprint_approach", "slow_zone"]
+    assert cm["touch_zone"]["action_type"] == "stop"
+    assert cm["footprint_approach"]["action_type"] == "approach"
     assert cm["slow_zone"]["action_type"] == "slowdown"
+    assert "stop_zone" not in cm
+    stops = [k for k, v in cm.items() if isinstance(v, dict) and v.get("action_type") == "stop"]
+    assert stops == ["touch_zone"]
 
 
-def test_the_stop_zone_reaches_past_the_worst_coast_at_cruise(params):
-    _, front, _, _ = polygon(params, "stop_zone")
-    assert front >= NOSE + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
+def test_the_touch_zone_is_wholly_ahead_of_the_nose(params):
+    # It stops for what the approach would creep into, dead ahead; nothing
+    # beside or behind the nose may freeze a turn.
+    x0, x1, _, _ = polygon(params, "touch_zone")
+    assert NOSE <= x0 < x1
 
 
-def test_the_slow_zone_leaves_a_whole_stopping_distance_before_the_stop_zone(params):
-    _, stop_front, _, _ = polygon(params, "stop_zone")
-    _, slow_front, _, _ = polygon(params, "slow_zone")
-    assert slow_front >= stop_front + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
+def test_the_touch_zone_is_short(params):
+    # The approach does the rest; a deep box would bring back the stop zone
+    # that froze the robot. It reaches no further than the worst coast at the
+    # joy floor's 0.07 m/s (the speed the approach creeps at), plus 0.1 m.
+    x0, x1, _, _ = polygon(params, "touch_zone")
+    assert x1 - x0 <= FORWARD_FLOOR * WORST_STOP_S + 0.1
 
 
-def test_the_stop_zone_covers_the_tail(params):
-    # Nav2 never reverses here, but a turn in place sweeps the tail.
-    rear, _, _, _ = polygon(params, "stop_zone")
-    assert rear <= -NOSE
-
-
-def test_the_slow_zone_contains_the_stop_zone(params):
-    sx0, sx1, sy0, sy1 = polygon(params, "stop_zone")
-    wx0, wx1, wy0, wy1 = polygon(params, "slow_zone")
-    assert wx0 <= sx0 and wx1 >= sx1 and wy0 <= sy0 and wy1 >= sy1
-
-
-def test_the_stop_zone_is_wider_than_the_body_and_fits_a_doorway(params):
-    _, _, y0, y1 = polygon(params, "stop_zone")
+def test_the_touch_zone_is_narrower_than_the_body(params):
+    # A turn in place swings the nose's corners sideways: a box as wide as the
+    # body would catch a desk corner beside the nose and freeze the turn.
+    _, _, y0, y1 = polygon(params, "touch_zone")
     for half in (-y0, y1):
-        assert HALF_WIDTH <= half < DOORWAY_HALF_WIDTH
+        assert 0.0 < half < HALF_WIDTH
+
+
+def test_the_touch_zone_is_inside_the_slow_zone(params):
+    tx0, tx1, ty0, ty1 = polygon(params, "touch_zone")
+    sx0, sx1, sy0, sy1 = polygon(params, "slow_zone")
+    assert sx0 <= tx0 and tx1 <= sx1 and sy0 <= ty0 and ty1 <= sy1
+
+
+def test_the_approach_shape_is_the_local_costmaps_published_footprint(params):
+    zone = approach(params)
+    assert zone["type"] == "polygon"
+    assert zone["footprint_topic"] == PUBLISHED_FOOTPRINT
+    # Humble takes the footprint topic only when `points` is NOT set; with
+    # points it would project that fixed shape instead of the body.
+    assert "points" not in zone
+
+
+def test_the_approach_looks_further_ahead_than_the_worst_stop(params):
+    assert approach(params)["time_before_collision"] >= WORST_STOP_S + APPROACH_TIME_MARGIN_S
+
+
+def test_the_approach_at_cruise_reaches_past_the_worst_coast(params):
+    # Ahead of the nose, the projection at cruise must cover at least the coast
+    # after the last command, with the same margin the stop zone had to keep.
+    reach = cruise(params) * approach(params)["time_before_collision"]
+    assert reach >= cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
+
+
+def test_the_approach_projection_never_steps_over_a_costmap_cell(params):
+    # Each simulation step at cruise moves the body less than one cell, so a
+    # thin obstacle (a chair leg) cannot fall between two projected poses.
+    step = approach(params)["simulation_time_step"]
+    assert 0.0 < step <= 0.1
+    assert cruise(params) * step <= costmap(params, "local_costmap")["resolution"]
+
+
+def test_the_slow_zone_contains_the_body(params):
+    x0, x1, y0, y1 = polygon(params, "slow_zone")
+    assert x0 <= -NOSE and x1 >= NOSE
+    assert y0 <= -HALF_WIDTH and y1 >= HALF_WIDTH
+
+
+def test_the_slow_zone_covers_the_tail_with_a_margin(params):
+    # Nav2 never reverses here, but a turn in place sweeps the tail.
+    rear, _, _, _ = polygon(params, "slow_zone")
+    assert rear <= -NOSE - MIN_FRONT_MARGIN
+
+
+def test_the_slow_zone_leaves_a_whole_stopping_distance_before_the_approach_acts(params):
+    # The robot is already slowed by the time the approach's reach at cruise
+    # (nose + cruise * time_before_collision) meets an obstacle.
+    _, slow_front, _, _ = polygon(params, "slow_zone")
+    approach_reach = NOSE + cruise(params) * approach(params)["time_before_collision"]
+    assert slow_front >= approach_reach + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
+
+
+def test_the_slow_zone_slows_in_a_doorway_without_spanning_the_room(params):
+    _, _, y0, y1 = polygon(params, "slow_zone")
+    for half in (-y0, y1):
+        assert HALF_WIDTH < half <= DOORWAY_HALF_WIDTH
 
 
 def test_slowing_down_never_asks_below_the_forward_floor(params):
@@ -228,7 +364,7 @@ def test_slowing_down_a_turn_to_heading_stays_above_the_turn_floor(params):
     assert ratio * rpp(params)["rotate_to_heading_angular_vel"] >= TURN_FLOOR
 
 
-@pytest.mark.parametrize("name", ["stop_zone", "slow_zone"])
+@pytest.mark.parametrize("name", ["touch_zone", "footprint_approach", "slow_zone"])
 def test_every_zone_spells_its_trigger_for_humble_and_later(params, name):
     # Humble: max_points (act on MORE than this many); later: min_points (AT
     # LEAST this many). Same threshold, both spellings.
@@ -236,7 +372,7 @@ def test_every_zone_spells_its_trigger_for_humble_and_later(params, name):
     assert zone["max_points"] + 1 == zone["min_points"]
 
 
-@pytest.mark.parametrize("name", ["stop_zone", "slow_zone"])
+@pytest.mark.parametrize("name", ["touch_zone", "footprint_approach", "slow_zone"])
 def test_every_zone_is_drawn(params, name):
     zone = monitor(params)[name]
     assert zone["visualize"] is True
@@ -250,13 +386,12 @@ def test_the_zones_are_fed_by_the_restamped_robot_scans(params):
 
 
 # Dobot's spec for the point-leg robot: 761 x 372 mm standing.
-SPEC_HALF_WIDTH = 0.372 / 2
+SPEC_LENGTH = 0.761
+SPEC_WIDTH = 0.372
 
 
-def test_the_stop_zone_sides_are_close_to_the_real_body(params):
-    """+-0.30 froze every walk between the office desks (2026-11-12): a desk
-    corner 0.25-0.30 m off the centre line stopped a robot that would have
-    passed it. The sides sit just outside the real half-width."""
-    _, _, y0, y1 = polygon(params, "stop_zone")
-    for half in (-y0, y1):
-        assert SPEC_HALF_WIDTH + 0.04 <= half <= SPEC_HALF_WIDTH + 0.07
+def test_the_footprint_is_dobots_spec_for_the_standing_robot():
+    """0.65 x 0.35 left 5.5 cm of nose and tail outside the footprint
+    (2026-11-12). The constants above are the spec to the centimetre."""
+    assert BODY_LENGTH == pytest.approx(SPEC_LENGTH, abs=0.005)
+    assert BODY_WIDTH == pytest.approx(SPEC_WIDTH, abs=0.005)
