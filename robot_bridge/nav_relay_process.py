@@ -1525,7 +1525,12 @@ def main() -> int:
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None}
-    state_lock = threading.Lock()
+    # Re-entrant: the idle re-check publishes /initialpose while holding it
+    # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
+    # to stamp initial_pose_at. With a plain Lock that second take hung the
+    # worker for good on the first idle correction (rover-jetson, 2026-11-12):
+    # no Set position was answered and no scan reached the console after it.
+    state_lock = threading.RLock()
     # Subscriptions only (/tf, /tf_static), spun by the executor below. Held by
     # name for the life of main(): Humble's TransformListener unregisters its
     # subscriptions in __del__, and a dropped one would stop the TF pose.

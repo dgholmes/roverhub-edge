@@ -539,3 +539,37 @@ def test_the_idle_check_confirms_under_the_goal_lock_and_reads_stillness_from_od
     assert "supersede_previous_goal(tracker, state, state_lock)" in body
     on_odom = body[body.index("def on_odom("):body.index("def on_amcl_pose(")]
     assert 'still.add(report["vx"], report["vy"], report["wz"], report["t"])' in on_odom
+
+
+def test_state_lock_is_reentrant_because_the_idle_publish_takes_it_twice():
+    # rover-jetson, 2026-11-12: IdleRelocaliser publishes under state_lock and
+    # publish_initial_pose stamps initial_pose_at under it too. A plain Lock
+    # hung the worker on the first idle correction, silencing Set position and
+    # the console's scan feed until the child was restarted.
+    body = _main_body()
+    assert "state_lock = threading.RLock()" in body
+    publish = body[body.index("def publish_initial_pose("):body.index("def scan_pose_in_odom(")]
+    assert "with state_lock:" in publish
+
+
+def test_an_idle_correction_completes_when_the_publish_retakes_the_lock():
+    """The wiring as it really is: the publish takes the commit lock again."""
+    rig = _Rig(locate=_ScriptedLocate(RESEED))
+    rig.lock = threading.RLock()
+    rig.relocaliser._commit_lock = rig.lock
+    taken = []
+
+    def publish(pose, cov):
+        with rig.lock:          # publish_initial_pose stamping initial_pose_at
+            taken.append((tuple(pose), cov))
+
+    rig.relocaliser._publish = publish
+    done = threading.Event()
+
+    def run():
+        rig.relocaliser.check(100.0)
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(5.0), "the idle correction hung re-taking the lock"
+    assert taken
