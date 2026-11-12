@@ -247,3 +247,16 @@ def test_the_zones_are_fed_by_the_restamped_robot_scans(params):
     cm = monitor(params)
     assert cm["observation_sources"] == ["front", "back"]
     assert {cm["front"]["topic"], cm["back"]["topic"]} == {"/front_scan_now", "/back_scan_now"}
+
+
+# Dobot's spec for the point-leg robot: 761 x 372 mm standing.
+SPEC_HALF_WIDTH = 0.372 / 2
+
+
+def test_the_stop_zone_sides_are_close_to_the_real_body(params):
+    """+-0.30 froze every walk between the office desks (2026-11-12): a desk
+    corner 0.25-0.30 m off the centre line stopped a robot that would have
+    passed it. The sides sit just outside the real half-width."""
+    _, _, y0, y1 = polygon(params, "stop_zone")
+    for half in (-y0, y1):
+        assert SPEC_HALF_WIDTH + 0.04 <= half <= SPEC_HALF_WIDTH + 0.07

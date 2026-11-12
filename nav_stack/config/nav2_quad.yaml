@@ -476,8 +476,14 @@ collision_monitor:
     #                  margin; 1.40 cleared it by 4.5 mm)
     #   rear         = tail 0.325 + 0.125 margin -> -0.45. Nav2 never reverses
     #                  here, but a turn in place sweeps the tail.
-    #   stop width   = half-width 0.175 + 0.125 -> +-0.30, under a 0.9 m
-    #                  doorway's 0.45 half-width so a doorway does not stop it
+    #   stop width   = +-0.24: the point-leg robot's real half-width 0.186
+    #                  (Dobot's spec, 761 x 372 mm) + 0.054. It was +-0.30
+    #                  until 2026-11-12, when a desk corner 0.25-0.30 m beside
+    #                  the centre line, 0.85 m ahead, froze every walk between
+    #                  the office desks: the robot would have passed it with
+    #                  6 cm to spare, but `stop` cannot steer round it
+    #                  (operator's decision; the front stays at 0.95, which the
+    #                  measured coast needs)
     #   slow width   = +-0.45: slows (does not stop) for a doorframe
     # tests/test_footprint_and_zones.py recomputes every one of these
     # relationships from this file and the RPP cruise speed.
@@ -488,14 +494,14 @@ collision_monitor:
     # ⚠️ The flanks beside the body are outside both scans' 73.8 deg cones
     # (sensor positions unmeasured), so the zones' sides near the body are
     # blind; and a turn in place sweeps the corners out to 0.37 m, past the
-    # stop zone's 0.30. There the only cover is RPP's footprint check on the
+    # stop zone's 0.24. There the only cover is RPP's footprint check on the
     # local costmap, which knows only what /scan (torso height) and the two
     # cones have marked -- a low object beside the body is in neither.
     polygons: [stop_zone, slow_zone]
     stop_zone:
       type: polygon
       # Humble: a flat [x1, y1, x2, y2, ...] list.
-      points: [0.95, 0.30, 0.95, -0.30, -0.45, -0.30, -0.45, 0.30]
+      points: [0.95, 0.24, 0.95, -0.24, -0.45, -0.24, -0.45, 0.24]
       action_type: stop
       # Humble spells the trigger max_points (act on MORE than 3 points), later
       # releases min_points (act on AT LEAST 4). Same threshold, both spellings,
