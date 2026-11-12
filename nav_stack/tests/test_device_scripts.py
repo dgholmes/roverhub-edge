@@ -276,3 +276,17 @@ def test_the_tracked_names_are_kernel_names():
     assert names and all(len(n) <= 15 for n in names)
     for must in ("livox_ros_drive", "cloud_to_scan", "amcl", "controller_serv", "collision_monit"):
         assert must in names
+
+
+@pytest.mark.parametrize("rate,flooding", [("10.02", False), ("49.9", False), ("1866.23", True)])
+def test_lidar_flooding(rate, flooding):
+    # 2026-11-12: a driver started before the clock was set sent every packet
+    # as a cloud, ~1,870 Hz, and AMCL dropped every scan.
+    r = check(f"lidar_flooding {rate} && echo yes || echo no")
+    assert r.stdout.strip() == ("yes" if flooding else "no")
+
+
+def test_a_flooding_lidar_fails_with_the_fix():
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "check_rate /livox/lidar 5 15" in text
+    assert re.search(r'lidar_flooding "\$rate".*?say FAIL.*?restart roverhub-nav', text, re.S)

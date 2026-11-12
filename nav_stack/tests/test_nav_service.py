@@ -377,3 +377,67 @@ def test_nav_down_stops_nothing_while_the_service_runs(tmp_path):
     assert "MainPID" in r.stdout
     assert not any(c.startswith(("pkill", "pgrep")) for c in calls), calls
     assert (logs / "pids").exists()   # left for when the service is not running
+
+
+# ---- the clock (2026-11-12: a driver started before NTP set the clock flooded
+# the stack at ~1,870 Hz and AMCL dropped every scan) -----------------------------
+
+def _lib(tmp_path, snippet, synced=None):
+    """Run `snippet` with nav_service.sh's functions loaded. `synced` stubs
+    timedatectl's NTPSynchronized answer ("yes"/"no"); None leaves it out."""
+    d = tmp_path / "clockstubs"
+    d.mkdir(exist_ok=True)
+    if synced is not None:
+        p = d / "timedatectl"
+        p.write_bytes(f'#!/usr/bin/env bash\necho {synced}\n'.encode())
+        p.chmod(0o755)
+    cmd = (f'export PATH="{_bash_path(d)}:$PATH"; NAV_SERVICE_LIB=1 source "{SERVICE.as_posix()}"\n'
+           f'{snippet}')
+    return subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=60)
+
+
+@needs_bash
+def test_clock_offset_is_whole_seconds_and_steady(tmp_path):
+    r = _lib(tmp_path, "a=$(clock_offset); b=$(clock_offset); echo $a $b")
+    a, b = (int(v) for v in r.stdout.split())
+    assert abs(a - b) <= 1
+
+
+@needs_bash
+def test_wait_for_clock_returns_at_once_when_synchronised(tmp_path):
+    r = _lib(tmp_path, "wait_for_clock 30; echo rc=$?", synced="yes")
+    assert "rc=0" in r.stdout
+    assert "waiting" not in r.stdout
+
+
+@needs_bash
+def test_wait_for_clock_gives_up_and_says_so(tmp_path):
+    # An offline site never syncs: start anyway, loudly, after the limit.
+    r = _lib(tmp_path, "wait_for_clock 2; echo rc=$?", synced="no")
+    assert "rc=0" in r.stdout
+    assert "waiting up to 2 s" in r.stdout
+    assert "still not synchronised" in r.stderr
+
+
+def test_the_driver_starts_only_after_the_clock_wait_and_the_watch_follows():
+    code = _code(SERVICE)
+    wait_at = code.index('wait_for_clock "$CLOCK_WAIT"')
+    assert wait_at < code.index("start_logged driver.log")
+    assert code.index("start_logged nav.log") < code.index("watch_clock &")
+    # a stop takes the watcher down too, and a jump exits 1 for Restart=always
+    assert 'kill -TERM -- "-$WATCH_PID"' in code
+    assert re.search(r'kill -0 "\$WATCH_PID".*?exit 1', code, re.S)
+
+
+@needs_bash
+def test_dry_run_names_the_clock_wait(tmp_path, stubs, maps):
+    r = _service(tmp_path, stubs, _env(maps, NAV_CLOCK_WAIT_S="45"), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "up to 45 s for a synchronised clock" in r.stdout
+
+
+@needs_bash
+def test_a_bad_clock_wait_is_refused(tmp_path, stubs, maps):
+    r = _service(tmp_path, stubs, _env(maps, NAV_CLOCK_WAIT_S="two minutes"), "--dry-run")
+    assert r.returncode == 78
+    assert "NAV_CLOCK_WAIT_S" in r.stderr

@@ -71,6 +71,11 @@ fcmp() { awk -v a="$1" -v b="$3" -v op="$2" 'BEGIN {
     if (op == ">=") exit !(a + 0 >= b + 0)
     exit 2 }'; }
 
+# The lidar driver publishes publish_freq (10) clouds a second. Far above that
+# it is sending every packet as a cloud -- it was started before the clock was
+# set (2026-11-12: ~1,870 Hz) -- and AMCL then drops every scan. Exit 0 if so.
+lidar_flooding() { fcmp "$1" ">" 50; }
+
 # Verdict for a measured rate: rate_verdict RATE [MIN [MAX]] -> PASS or WARN.
 rate_verdict() {
     local rate="$1" lo="${2:-}" hi="${3:-}"
@@ -181,12 +186,16 @@ check_rate() {
         say FAIL "$topic" "$pubs publisher(s), but no message in ${WINDOW} s"
         return
     fi
+    if [ "$topic" = /livox/lidar ] && lidar_flooding "$rate"; then
+        say FAIL "$topic" "$(printf '%.0f Hz' "$rate"), expected 10: the driver is sending every packet, and AMCL drops every scan. Was it started before the clock was set? sudo systemctl restart roverhub-nav"
+        return
+    fi
     verdict="$(rate_verdict "$rate" "$lo" "$hi")"
     [ -n "$lo" ] && bounds=" (expect >= $lo${hi:+ and <= $hi})"
     say "$verdict" "$topic" "$(printf '%.2f Hz' "$rate")$([ "$verdict" = WARN ] && echo "$bounds")"
 }
 
-check_rate /livox/lidar
+check_rate /livox/lidar 5 15
 check_rate /scan 5
 check_rate /front_scan_now
 check_rate /back_scan_now

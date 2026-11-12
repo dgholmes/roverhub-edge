@@ -17,6 +17,18 @@
 # `--dry-run` by hand reads it exactly the way the service does. A key it does
 # not know is refused: a typo must not silently change what the robot plans on.
 #
+# The clock. A Jetson without a working RTC battery boots at a wrong date and
+# is set by NTP a minute or so later. The Mid-360S driver started before that
+# jump batches packets by the old time: on 2026-11-12 it published ~1,870
+# messages a second instead of 10, AMCL dropped every scan, and the robot
+# could not be placed (docs/research-notes/_inbox/2026-11-12-lidar-flood-*.log).
+# So nothing starts until timedatectl reports the clock synchronised, for up
+# to NAV_CLOCK_WAIT_S (default 120); after that it starts anyway, because an
+# offline site never syncs. And while the stack runs, a watcher compares the
+# wall clock with the time since boot: if the clock is set by more than
+# CLOCK_JUMP_S, the whole stack is stopped and the script exits 1, so
+# Restart=always brings it back on the corrected time.
+#
 # Exit status: 78 (EX_CONFIG) for a problem only an edit can fix -- no env
 # file, a missing map, a bad value, ROS 2 or a workspace not installed. The
 # unit's RestartPreventExitStatus=78 stops it retrying every 10 s on those.
@@ -47,9 +59,11 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 # Every key the env file may set. deploy/nav.env.example names exactly these
 # (tests/test_nav_service.py).
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD NAV_LIDAR_Z
-              NAV_DRIVER_SETTLE_S ROS_DOMAIN_ID)
+              NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
 
 EX_CONFIG=78
+# A clock set by more than this, while the stack runs, restarts it.
+CLOCK_JUMP_S=10
 
 say() { echo "nav_service: $*"; }
 refuse() { echo "nav_service: $*" >&2; exit "$EX_CONFIG"; }
@@ -132,6 +146,8 @@ build_commands() {
 
     SETTLE="${NAV_DRIVER_SETTLE_S:-6}"
     [[ "$SETTLE" =~ ^[0-9]+$ ]] || refuse "NAV_DRIVER_SETTLE_S must be whole seconds, not '$SETTLE'"
+    CLOCK_WAIT="${NAV_CLOCK_WAIT_S:-120}"
+    [[ "$CLOCK_WAIT" =~ ^[0-9]+$ ]] || refuse "NAV_CLOCK_WAIT_S must be whole seconds, not '$CLOCK_WAIT'"
 
     # xfer_format 0 = PointCloud2, which cloud_to_scan reads (nav_up.sh).
     DRIVER_ARGS=(livox_ros_driver2 livox_ros_driver2_node --ros-args
@@ -148,6 +164,52 @@ hand_started_stack() {
     pgrep -x livox_ros_drive >/dev/null 2>&1 || pgrep -x amcl >/dev/null 2>&1
 }
 
+# ---- the clock (header: "The clock") -------------------------------------------
+
+# Wall clock minus the time since boot, in whole seconds. It stays put while
+# the clock only ticks, and moves by the size of the jump when the clock is
+# set. ±1 s of rounding, well inside CLOCK_JUMP_S.
+clock_offset() {
+    awk -v now="$(date +%s)" '{ printf "%d\n", now - $1 }' /proc/uptime
+}
+
+clock_synced() {
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]
+}
+
+# Up to $1 seconds for NTP. Returns either way: an offline site never syncs,
+# and the watcher below covers a clock that is set after all.
+wait_for_clock() {
+    local limit="$1" waited=0
+    clock_synced && return 0
+    say "the clock is not synchronised yet; waiting up to ${limit} s before starting the lidar driver"
+    while [ "$waited" -lt "$limit" ]; do
+        sleep 2
+        waited=$((waited + 2))
+        if clock_synced; then
+            say "clock synchronised after ${waited} s"
+            return 0
+        fi
+    done
+    echo "nav_service: the clock is still not synchronised after ${limit} s; starting anyway. If it is set later, the stack restarts itself." >&2
+}
+
+# Run in the background beside the children: exits 75 when the clock moves by
+# more than CLOCK_JUMP_S against the time since boot.
+watch_clock() {
+    local base now moved
+    base="$(clock_offset)"
+    while :; do
+        sleep 5
+        now="$(clock_offset)"
+        moved=$((now - base))
+        if [ "${moved#-}" -gt "$CLOCK_JUMP_S" ]; then
+            echo "nav_service: the system clock was set by ${moved} s while the stack ran" >&2
+            exit 75
+        fi
+    done
+}
+
 # Children run under job control (set -m) so each is a process group of its
 # own that the stop path can signal as a whole -- and because without it bash
 # starts every `&` job with SIGINT IGNORED (POSIX, job control off), which
@@ -155,6 +217,7 @@ hand_started_stack() {
 # ubuntu:22.04 container, 2026-11-11: SigIgn 0x6 without -m, 0x0 with it.
 DRIVER_PID=""
 STACK_PID=""
+WATCH_PID=""
 STOPPING=false
 
 on_stop() {
@@ -163,6 +226,7 @@ on_stop() {
     for p in $DRIVER_PID $STACK_PID; do
         kill -INT -- "-$p" 2>/dev/null
     done
+    [ -n "$WATCH_PID" ] && kill -TERM -- "-$WATCH_PID" 2>/dev/null
 }
 
 # Output goes to the journal (stdout) and to ~/nav_logs/{driver,nav}.log, the
@@ -190,6 +254,7 @@ main() {
         say "env file $NAV_ENV_FILE"
         say "would run: ros2 run ${DRIVER_ARGS[*]}"
         say "then after ${SETTLE} s: ros2 launch nav_stack nav.launch.py ${LAUNCH_ARGS[*]}"
+        say "first waiting up to ${CLOCK_WAIT} s for a synchronised clock; restarting if it is set by more than ${CLOCK_JUMP_S} s"
         exit 0
     fi
 
@@ -220,6 +285,8 @@ main() {
         export CYCLONEDDS_URI="file://$DDS_XML"
     fi
 
+    wait_for_clock "$CLOCK_WAIT"
+
     mkdir -p "$LOGS"
     set -m
     trap on_stop INT TERM
@@ -246,6 +313,8 @@ main() {
     start_logged nav.log ros2 launch nav_stack nav.launch.py "${LAUNCH_ARGS[@]}"
     STACK_PID=$!
     say "up (driver $DRIVER_PID, stack $STACK_PID). AMCL waits for an initial pose: LiveOps > Set position."
+    watch_clock &
+    WATCH_PID=$!
 
     local rc
     while :; do
@@ -258,6 +327,14 @@ main() {
             done
             say "stopped"
             exit 0
+        fi
+        if ! kill -0 "$WATCH_PID" 2>/dev/null; then
+            echo "nav_service: stopping the stack so the lidar driver starts again on the corrected clock; systemd restarts the unit" >&2
+            on_stop
+            while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
+                wait
+            done
+            exit 1
         fi
         if ! kill -0 "$DRIVER_PID" 2>/dev/null; then
             echo "nav_service: the lidar driver exited (status $rc); systemd stops the rest and restarts the unit" >&2
