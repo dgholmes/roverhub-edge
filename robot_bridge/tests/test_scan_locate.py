@@ -575,3 +575,17 @@ def test_an_ambiguous_check_leaves_a_pose_already_on_its_peak():
     lmap, points = _corridor()
     check = sl.decide_check(lmap, points, (0.3, 0.025, 0.0))
     assert (check.outcome, check.pose) == ("ok", (0.3, 0.025, 0.0))
+
+
+def test_the_climb_stays_near_where_it_started():
+    """On rover-jetson an unbounded climb walked 2.96 m up a slowly rising
+    score. It refines AMCL's answer; it never travels."""
+    res = 0.05
+    occ = np.zeros((80, 200), dtype=bool)        # x -2 .. 8, y -2 .. 2
+    occ[20, :] = True                            # one long wall at y = -0.975
+    lmap = sl.build_locate_map(occ, res, (-2.0, -2.0))
+    xs = np.arange(0.0, 1.0, 0.05)
+    points = np.stack([xs, np.full_like(xs, -1.6)], axis=1)   # seen 0.6 m too far
+    peak, _ = sl.climb(lmap, points, (0.0, 0.0, 0.0))
+    dist, dyaw = sl.pose_gap(peak, (0.0, 0.0, 0.0))
+    assert dist <= sl.CLIMB_MAX_M + 1e-9 and math.degrees(dyaw) <= sl.CLIMB_MAX_DEG + 1e-9

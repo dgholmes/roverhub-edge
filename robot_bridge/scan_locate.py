@@ -189,6 +189,12 @@ CLIMB_START_DEG = 2.0
 CLIMB_END_M = 0.0125
 CLIMB_END_DEG = 0.5
 CLIMB_MAX_STEPS = 400
+# The climb never leaves this neighbourhood of where it started. It refines
+# AMCL's own answer; it is not a search. Unbounded, it walked 2.96 m along a
+# slowly rising score on rover-jetson (2026-11-12) and put the robot in the
+# wrong place. The creep it is for is a few tenths of a metre (0.27 m).
+CLIMB_MAX_M = 0.4
+CLIMB_MAX_DEG = 12.0
 
 # --- combining scans (COMBINING SCANS in the module doc) ---------------------------
 
@@ -631,16 +637,25 @@ def _close(a: Optional[Pose], b: Pose) -> bool:
 def climb(lmap: LocateMap, points, start: Pose) -> Tuple[Pose, float]:
     """The nearest local peak of the score from `start`, and its score: move
     by one step in x, y or heading while that improves the score, halving the
-    steps when none does, from CLIMB_START_* down to CLIMB_END_*."""
+    steps when none does, from CLIMB_START_* down to CLIMB_END_*. Never more
+    than CLIMB_MAX_M / CLIMB_MAX_DEG from `start`."""
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
     pose = (float(start[0]), float(start[1]), float(start[2]))
     best = score_pose(lmap, pts, pose)[1]
+    max_rad = math.radians(CLIMB_MAX_DEG)
+
+    def inside(cand: Pose) -> bool:
+        dist, dyaw = pose_gap(cand, start)
+        return dist <= CLIMB_MAX_M and dyaw <= max_rad
+
     step_m, step_rad = CLIMB_START_M, math.radians(CLIMB_START_DEG)
     for _ in range(CLIMB_MAX_STEPS):
         moved = False
         for dx, dy, dyaw in ((step_m, 0, 0), (-step_m, 0, 0), (0, step_m, 0), (0, -step_m, 0),
                              (0, 0, step_rad), (0, 0, -step_rad)):
             cand = (pose[0] + dx, pose[1] + dy, pose[2] + dyaw)
+            if not inside(cand):
+                continue
             score = score_pose(lmap, pts, cand)[1]
             if score > best * (1.0 + 1e-6):
                 pose, best, moved = cand, score, True
