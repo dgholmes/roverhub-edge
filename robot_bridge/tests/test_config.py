@@ -284,6 +284,32 @@ def test_nav_silent_goal_s_must_be_a_positive_finite_number(value):
         BridgeConfig(**_base(nav_silent_goal_s=value))
 
 
+def test_nav_resume_wait_s_defaults_to_15_and_reads_the_environment(monkeypatch):
+    monkeypatch.delenv("NAV_RESUME_WAIT_S", raising=False)
+    assert BridgeConfig.from_env().nav_resume_wait_s == 15.0
+    monkeypatch.setenv("NAV_RESUME_WAIT_S", "20")
+    assert BridgeConfig.from_env().nav_resume_wait_s == 20.0
+    monkeypatch.setenv("NAV_RESUME_WAIT_S", "0")   # off
+    assert BridgeConfig.from_env().nav_resume_wait_s == 0.0
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 15.0, 60.0])
+def test_nav_resume_wait_s_in_range_is_accepted(value):
+    assert BridgeConfig(**_base(nav_resume_wait_s=value)).nav_resume_wait_s == value
+
+
+@pytest.mark.parametrize("value", [-1.0, 60.5, float("nan"), float("inf"), True, "15"])
+def test_nav_resume_wait_s_out_of_range_is_refused(value):
+    with pytest.raises(ValueError, match="nav_resume_wait_s"):
+        BridgeConfig(**_base(nav_resume_wait_s=value))
+
+
+def test_a_bad_nav_resume_wait_s_from_the_environment_fails_from_env(monkeypatch):
+    monkeypatch.setenv("NAV_RESUME_WAIT_S", "120")
+    with pytest.raises(ValueError, match="NAV_RESUME_WAIT_S"):
+        BridgeConfig.from_env()
+
+
 def test_nav_max_speed_mps_may_not_exceed_the_top_of_the_forward_curve():
     from joy_mapping import FORWARD_CURVE
 

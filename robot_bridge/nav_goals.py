@@ -45,6 +45,8 @@ holds it. The ends:
                                                 -> refused, with its reason --
     among them the walk check's `localization_lost: ...`, when the lidar
     stops agreeing with AMCL mid-walk (nav_supervisor.WalkLocalisationGate).
+    A tap goal stopped that way first waits for its position, and may be
+    resumed once (RE-CHECKING THE POSITION below).
   * E-Stop, RELEASE_CONTROL, an operator's TAKE_CONTROL, NAV_CANCEL -- each
     handler calls `stop()`/`halt()` itself and awaits the drive stop and the
     cancel, rather than waiting for the supervisor's next tick, which a
@@ -63,6 +65,61 @@ between.
 
 The last terminal status stays on the wire until the next goal starts, so an
 operator can read why the robot stopped after the fact.
+
+RE-CHECKING THE POSITION AFTER A WALK-CHECK STOP (2026-11-13)
+-------------------------------------------------------------
+On 2026-11-12 (rover-jetson, the office) two tap goals into a desk cluster
+were stopped by the walk check -- `localization_lost: the scan fits 0.36 m /
+3 deg from where AMCL has the robot`, `... (fit 0.38 for 4 s)` -- and seconds
+later the relay's idle re-localisation corrected the pose by 0.26 m and
+0.15 m. The goals were already over. The operator's ruling: after such a stop
+the robot re-checks its position and resumes the same goal ONCE by itself.
+
+Only a TAP goal (it holds `nav:<goal_id>`; a mission leg has program_runner's
+own retries), only after Nav2 accepted it, only for a supervisor refusal under
+`localization_lost: ` -- the walk check's family; AMCL's own bare
+`localization_lost` and every other end are not resumed -- and only when the
+goal has not been resumed before and `on_resume` is wired (main does) with
+`resume_wait_s` > 0 (NAV_RESUME_WAIT_S).
+
+Instead of ending, the goal waits (`rechecking`). The supervisor has already
+stopped the drive and cancelled the Nav2 goal and stays disarmed, so nothing
+moves; the goal keeps its `nav:` hold, so nobody but a person taking over,
+releasing, cancelling or E-Stopping can act on the robot meanwhile. On the
+wire the goal stays `active`, its reason `rechecking_position: <the stop's
+reason>`: the console keeps showing it walking -- it ignores `reason` while a
+goal is active -- and never sees it end and come back. Nav2's own word on the
+cancelled goal is ignored.
+
+The position counts as good again, within `resume_wait_s` of the stop, on:
+  * an `idle_relocalise` line READ AFTER THE STOP saying "reseeded" (the
+    relay's own idle check moved AMCL onto the scan), or
+  * this side's own check (NavLink.check_localisation -- the pre-walk check's
+    question, same matcher, same rules), asked once the robot's odometry has
+    been still for RESUME_STILL_S and again RESUME_CHECK_GAP_S after each
+    answer that was not good, answering "ok" or "reseeded". This exists
+    because the relay never SENDS an idle "ok" -- it only counts them
+    (nav_relay_process IDLE_OUTCOMES) -- so "the pose already fits" would
+    otherwise be invisible until the window closed.
+"lost", "unavailable", "dropped", no answer, or nothing at all: keep waiting.
+
+Good again: the same goal (same id, point, map id and hash, speed) is sent
+once more through `on_resume` -- CommandSender.resend_nav_goal, which runs it
+through handle_command like any NAV_GOTO, so the safety gate, the map and hash
+check, the zones, the pre-walk check and start()'s own checks all apply again.
+A resend refused before start() takes the goal ends it refused with the
+original reason. A goal that was resumed is never resumed again.
+
+The wait ends with nothing resent on: the window passing (refused, with the
+stop's own reason, exactly as without this, plus a warning that the re-check
+did not confirm the position); NAV_CANCEL, a new NAV_GOTO, START_MISSION,
+TAKE_CONTROL or RELEASE_CONTROL arriving (CommandSender ends it the moment the
+command is received, before any await) and ESTOP (its existing synchronous
+halt); the cloud-loss policy, the relay child going down and the handheld
+remote going live (their existing stop paths, which see the goal active); and,
+checked here on every tick, the relay child having been restarted, the E-Stop
+latched, control held by anyone but this goal, or the robot's state gone stale
+(the robot link down).
 
 MISSION LEGS (route missions, 0.0.16)
 -------------------------------------
@@ -92,12 +149,14 @@ import logging
 import math
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Callable, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from clock import utc_now
 from dobot_adapter import SdkExecutionError
 from joy_mapping import JOY_HZ
 from nav_link import NavLinkError
+from nav_relay_process import IDLE_STILL_V_MPS, IDLE_STILL_W_RADPS
 from safety_manager import NAV_OWNER_PREFIX
 from shared.schemas.commands import NavGotoParams
 from shared.schemas.robot_state import NavGoalState, NavGoalStatus
@@ -124,8 +183,54 @@ SILENT_GOAL_S = 45.0
 # goal's is never awaited, so the oldest are dropped past this.
 _KEPT_END_FUTURES = 16
 
+# Re-checking after a walk-check stop (RE-CHECKING THE POSITION in the module
+# doc). How long a stopped tap goal waits for the lidar to confirm or correct
+# its position before it ends as it would have. NAV_RESUME_WAIT_S; 0 turns the
+# wait off. On 2026-11-12 the idle correction came 2-15 s after the stops.
+RESUME_WAIT_S = 15.0
+# The refusals that may be re-checked: the walk check's
+# (nav_supervisor.WalkLocalisationGate). AMCL's own bare "localization_lost"
+# (the pose stale) has no colon and is not one of them.
+WALK_CHECK_REASON_PREFIX = "localization_lost: "
+# The reason an active goal carries while it waits, before the stop's own.
+RECHECK_REASON_PREFIX = "rechecking_position: "
+# How long the robot's odometry must have read still before this side asks
+# the relay to check the position itself: the relay's idle check needs 1 s
+# (nav_relay_process.IDLE_STILL_S) and ticks at 2 Hz, so it gets the first go.
+# Still is the idle check's own rule (IDLE_STILL_V_MPS / IDLE_STILL_W_RADPS).
+RESUME_STILL_S = 1.5
+# An odom report older than this says nothing about stillness now (the relay
+# sends ~22 a second).
+RESUME_ODOM_MAX_AGE_S = 0.5
+# After an answer that is not good ("lost", "unavailable", none), the next
+# own check waits this long: a check costs the Jetson up to a few seconds.
+RESUME_CHECK_GAP_S = 2.0
+
 StatusListener = Callable[[NavGoalStatus], None]
 StartCheck = Callable[[], Optional[str]]
+# on_resume: (goal_id, goal, initiated_by) -> None once the goal walks again,
+# else why it did not (CommandSender.resend_nav_goal).
+ResendGoal = Callable[[str, NavGotoParams, Optional[str]], Awaitable[Optional[str]]]
+
+
+@dataclass
+class _Recheck:
+    """A tap goal stopped by the walk check, waiting for its position."""
+
+    goal_id: str
+    goal: NavGotoParams
+    initiated_by: Optional[str]
+    reason: str  # the walk check's refusal: the goal's end reason if it does not resume
+    hold: str  # nav:<goal_id>, which the goal keeps while it waits
+    stopped_at: float  # self._clock()
+    deadline: float
+    restarts: int  # NavLink.restarts at the stop
+    resending: bool = False
+    still_since: Optional[float] = None
+    check_task: Optional[asyncio.Task] = None
+    last_check_at: Optional[float] = None
+    # A good answer to this side's own check: (moved_m, turned_deg).
+    confirmed: Optional[tuple] = None
 
 
 def _utc_now_iso() -> str:
@@ -147,9 +252,25 @@ class NavGoalController:
         wall_clock: Callable[[], str] = _utc_now_iso,
         clock: Callable[[], float] = time.monotonic,
         silent_goal_s: float = SILENT_GOAL_S,
+        resume_wait_s: float = RESUME_WAIT_S,
     ) -> None:
         self._clock = clock
         self._silent_goal_s = silent_goal_s
+        self._resume_wait_s = resume_wait_s
+        # Sends a stopped goal again (CommandSender.resend_nav_goal, wired by
+        # main). None: no goal is ever re-checked or resumed.
+        self.on_resume: Optional[ResendGoal] = None
+        # The goal waiting for its position, or None.
+        self._recheck: Optional[_Recheck] = None
+        # The current tap goal's own NAV_GOTO, for a resend: (goal,
+        # initiated_by); None for a mission leg.
+        self._tap: Optional[tuple] = None
+        # Whether the current goal has been resumed once already.
+        self._resumed = False
+        # The goal id a resend is in flight for, until it returns: a start()
+        # for it once its wait has ended (a stop landed) is refused.
+        self._resend_goal_id: Optional[str] = None
+        self._resends: set[asyncio.Task] = set()
         self._link = link
         self._supervisor = supervisor
         self._drive = drive
@@ -197,6 +318,28 @@ class NavGoalController:
         return self._status is not None and self._status.state == "active"
 
     @property
+    def rechecking(self) -> bool:
+        """A goal stopped by the walk check is waiting for its position, or
+        being sent again (it still reads `active`)."""
+        return self._recheck is not None
+
+    def is_resend(self, goal_id: str) -> bool:
+        """Whether a NAV_GOTO for `goal_id` is this controller's own resend of
+        the goal waiting now."""
+        recheck = self._recheck
+        return recheck is not None and recheck.resending and recheck.goal_id == goal_id
+
+    def end_recheck(self, reason: str) -> Optional[asyncio.Task]:
+        """End a goal waiting for its position now, `canceled` with `reason`,
+        and resend nothing: a command that overrides it has arrived. No-op
+        (None) when no goal waits. Synchronous like halt()."""
+        if self._recheck is None:
+            return None
+        logger.info("nav goal %s: position re-check ended (%s); it will not resume",
+                    self._recheck.goal_id, reason)
+        return self.halt("canceled", reason)
+
+    @property
     def owner(self) -> Optional[str]:
         """The hold the current (or last) goal runs under."""
         return self._owner
@@ -210,6 +353,7 @@ class NavGoalController:
     async def start(
         self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
         owner: Optional[str] = None, speed_cap: Optional[float] = None,
+        initiated_by: Optional[str] = None,
     ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
@@ -219,12 +363,21 @@ class NavGoalController:
         `owner` (a mission leg): the goal runs under that hold, which must be
         the current one, and no hold is taken or released. `speed_cap` caps
         the linear speed forwarded, in m/s (the supervisor scales the turn
-        rate with it)."""
+        rate with it). `initiated_by`: who sent a tap goal, kept so the goal
+        can be sent again as them after a position re-check.
+
+        The resend of a goal waiting for its position (is_resend) takes the
+        goal back up under the same id and hold, with no `superseded` in
+        between; one whose wait has ended meanwhile is refused."""
         # An earlier goal's end must finish first: its cancel has to reach the
         # child BEFORE this goal does, or it would cancel this one.
         await self._drain_tails()
 
         # --- synchronous from here until the goal is handed over ---
+        resuming = self.is_resend(goal_id)
+        if not resuming and goal_id == self._resend_goal_id:
+            raise SdkExecutionError(
+                "REJECTED_NAV_CANCELLED: the goal's position re-check ended before it could resume")
         unavailable = self._link.unavailable_reason()
         if unavailable is not None:
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {unavailable}")
@@ -239,16 +392,25 @@ class NavGoalController:
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
-        if self.active:
+        if resuming:
+            # The same goal walks again: its wait is over, and it was never
+            # reported ended. Resumed once, never again.
+            self._clear_recheck()
+            self._resumed = True
+        elif self.active:
             # Replacing a goal. Until Nav2 accepts the new one, its /cmd_vel
             # still steers toward the old goal: stop forwarding it now. The
             # old goal is told it was superseded; the new one's `active`,
             # published below, is what stays on the wire.
+            self._clear_recheck()
             self._supervisor.disarm()
             self._status = self._status.model_copy(update={
                 "state": "canceled", "reason": "superseded", "updated_at": self._wall_clock()})
             self._publish()
             self._resolve_end()
+            self._resumed = False
+        else:
+            self._resumed = False
         self._gen += 1
         gen = self._gen
         if self._settled is not None:
@@ -259,14 +421,18 @@ class NavGoalController:
             goal_id=goal_id, x_m=goal.x_m, y_m=goal.y_m, yaw_rad=goal.yaw_rad,
             map_id=goal.map_id, state="active", updated_at=self._wall_clock(),
         )
-        self._end_futures[goal_id] = asyncio.get_running_loop().create_future()
+        kept = self._end_futures.get(goal_id)
+        if kept is None or kept.done():
+            self._end_futures[goal_id] = asyncio.get_running_loop().create_future()
         while len(self._end_futures) > _KEPT_END_FUTURES:
             self._end_futures.popitem(last=False)
         if owner is None:
             self._owner = self._acquired = NAV_OWNER_PREFIX + goal_id
             self._safety.acquire_control(self._acquired)
+            self._tap = (goal, initiated_by)
         else:
             self._owner, self._acquired = owner, None
+            self._tap = None
         self._publish()
         try:
             await self._hand_over(gen, goal, settled)
@@ -387,7 +553,8 @@ class NavGoalController:
 
     async def check_once(self) -> None:
         """What a supervisor tick may be too blocked to see: the handheld
-        remote going live, or the relay child gone. Either ends the goal."""
+        remote going live, or the relay child gone. Either ends the goal.
+        A goal waiting for its position is looked after here too."""
         if not self.active:
             return
         unavailable = self._link.unavailable_reason()
@@ -395,10 +562,176 @@ class NavGoalController:
             await self.stop("refused", f"nav_link: {unavailable}")
         elif self._joy.remote_active():
             # Cancelled, not paused: the person holding the remote wins, and
-            # nav does not resume behind them.
+            # nav does not resume behind them -- nor after a re-check.
             await self.stop("refused", "joy_unusable: remote active")
+        elif self._recheck is not None:
+            await self._check_recheck(self._recheck)
         elif self._silent_for() > self._silent_goal_s:
             await self.stop("aborted", "nav2_silent")
+
+    # -- re-checking the position (RE-CHECKING THE POSITION in the module doc) --
+
+    def _may_recheck(self, reason: str) -> bool:
+        """Whether the supervisor's refusal `reason` sends the current goal to
+        wait for its position rather than end."""
+        return (
+            self.active
+            and self._recheck is None
+            and self.on_resume is not None
+            and self._resume_wait_s > 0
+            and self._tap is not None            # a tap goal, never a mission leg
+            and self._acquired is not None
+            and self._accepted                   # it was walking
+            and not self._resumed                # once
+            and reason.startswith(WALK_CHECK_REASON_PREFIX)
+        )
+
+    def _begin_recheck(self, reason: str) -> None:
+        """The supervisor has stopped the drive and cancelled the Nav2 goal;
+        keep the goal (and its hold), report it still active, and wait."""
+        goal, initiated_by = self._tap
+        now = self._clock()
+        self._recheck = _Recheck(
+            goal_id=self._status.goal_id, goal=goal, initiated_by=initiated_by, reason=reason,
+            hold=self._acquired, stopped_at=now, deadline=now + self._resume_wait_s,
+            restarts=self._link.restarts,
+        )
+        self._status = self._status.model_copy(update={
+            "reason": RECHECK_REASON_PREFIX + reason, "updated_at": self._wall_clock()})
+        logger.warning(
+            "nav goal %s stopped (%s); re-checking its position against the lidar for up to "
+            "%.0f s, then resuming it once", self._status.goal_id, reason, self._resume_wait_s)
+        self._publish()
+
+    def _clear_recheck(self) -> None:
+        recheck, self._recheck = self._recheck, None
+        if recheck is not None and recheck.check_task is not None and not recheck.check_task.done():
+            recheck.check_task.cancel()
+
+    def _recheck_abandoned(self, recheck: _Recheck) -> Optional[str]:
+        """Why a waiting goal must end now with nothing resent, or None."""
+        if self._link.restarts != recheck.restarts:
+            return "the nav relay restarted"
+        if self._safety.estop_active:
+            return "the E-Stop is latched"
+        holder = self._safety.control_owner
+        if holder != recheck.hold:
+            return f"control is now held by {holder or 'nobody'}"
+        if self._supervisor.state_stale():
+            return "the robot's state is stale (robot link down?)"
+        return None
+
+    async def _check_recheck(self, recheck: _Recheck) -> None:
+        """One look at a goal waiting for its position: end it, resume it, or
+        (when the robot is still) ask the relay to check the position."""
+        why = self._recheck_abandoned(recheck)
+        if why is not None:
+            logger.warning("nav goal %s: position re-check abandoned (%s); not resuming it",
+                           recheck.goal_id, why)
+            await self._end_and_wait(self._gen, "refused", recheck.reason, stop=True, cancel=False)
+            return
+        if recheck.resending:
+            return  # the resend decides; a stop path still ends it
+        now = self._clock()
+        good = self._position_good(recheck)
+        if good is not None:
+            self._resume(recheck, *good)
+            return
+        if not now < recheck.deadline:
+            logger.warning(
+                "nav goal %s: the position re-check did not confirm the robot's position within "
+                "%.0f s of the stop; ending it (%s)", recheck.goal_id, self._resume_wait_s, recheck.reason)
+            await self._end_and_wait(self._gen, "refused", recheck.reason, stop=True, cancel=False)
+            return
+        self._maybe_check_position(recheck, now)
+
+    def _position_good(self, recheck: _Recheck) -> Optional[tuple]:
+        """(moved_m, turned_deg, source) when the position counts as good
+        again since the stop, else None."""
+        idle = self._link.last_idle_relocalise
+        if idle is not None and idle.captured_at > recheck.stopped_at and idle.outcome == "reseeded":
+            return idle.moved_m or 0.0, idle.turned_deg or 0.0, "idle re-localisation"
+        if recheck.confirmed is not None:
+            return (*recheck.confirmed, "position check")
+        return None
+
+    def _still(self, now: float) -> bool:
+        """The robot's odometry says it stands still now (the idle check's rule)."""
+        velocity = self._link.body_velocity(now)
+        if velocity is None or not (0.0 <= velocity.age_s <= RESUME_ODOM_MAX_AGE_S):
+            return False
+        return (math.hypot(velocity.vx, velocity.vy) <= IDLE_STILL_V_MPS
+                and abs(velocity.wz) <= IDLE_STILL_W_RADPS)
+
+    def _maybe_check_position(self, recheck: _Recheck, now: float) -> None:
+        if recheck.check_task is not None and not recheck.check_task.done():
+            return
+        if not self._still(now):
+            recheck.still_since = None
+            return
+        if recheck.still_since is None:
+            recheck.still_since = now
+        if now - recheck.still_since < RESUME_STILL_S:
+            return
+        if recheck.last_check_at is not None and now - recheck.last_check_at < RESUME_CHECK_GAP_S:
+            return
+        recheck.last_check_at = now
+        recheck.check_task = asyncio.ensure_future(self._check_position(recheck))
+
+    async def _check_position(self, recheck: _Recheck) -> None:
+        """Ask the relay whether the scan fits AMCL's pose (reseeding it when
+        it clearly fits elsewhere). A good answer is kept for the next tick."""
+        try:
+            check = await self._link.check_localisation()
+        except NavLinkError as exc:
+            logger.info("nav goal %s: position re-check could not run (%s); still waiting",
+                        recheck.goal_id, exc)
+            return
+        finally:
+            recheck.last_check_at = self._clock()
+        if self._recheck is not recheck:
+            return
+        if check.outcome in ("ok", "reseeded"):
+            moved_m = turned_deg = 0.0
+            if check.pose is not None and check.previous is not None:
+                moved_m = math.hypot(check.pose[0] - check.previous[0], check.pose[1] - check.previous[1])
+                turned_deg = math.degrees(math.remainder(check.pose[2] - check.previous[2], math.tau))
+            recheck.confirmed = (moved_m, turned_deg)
+        else:
+            logger.info("nav goal %s: position re-check says %s (%s); still waiting",
+                        recheck.goal_id, check.outcome, check.reason)
+
+    def _resume(self, recheck: _Recheck, moved_m: float, turned_deg: float, source: str) -> None:
+        """Send the waiting goal again, once, through on_resume."""
+        recheck.resending = True
+        self._resend_goal_id = recheck.goal_id
+        if recheck.check_task is not None and not recheck.check_task.done():
+            recheck.check_task.cancel()
+        logger.info(
+            "resuming nav goal %s after the lidar corrected the position by %.2f m / %.1f deg (%s, "
+            "%.1f s after it stopped: %s)", recheck.goal_id, moved_m, turned_deg, source,
+            self._clock() - recheck.stopped_at, recheck.reason)
+        task = asyncio.ensure_future(self._resend(recheck))
+        self._resends.add(task)
+        task.add_done_callback(self._resends.discard)
+
+    async def _resend(self, recheck: _Recheck) -> None:
+        failure: Optional[str]
+        try:
+            failure = await self.on_resume(recheck.goal_id, recheck.goal, recheck.initiated_by)
+        except Exception as exc:  # noqa: BLE001 -- a failed resend ends the goal, never the loop
+            logger.exception("resending nav goal %s failed", recheck.goal_id)
+            failure = f"resend failed: {exc!r}"
+        finally:
+            if self._resend_goal_id == recheck.goal_id:
+                self._resend_goal_id = None
+        if self._recheck is recheck:
+            # Refused before start() took it back up: it ends as it would have.
+            logger.warning("nav goal %s not resumed: %s; ending it (%s)", recheck.goal_id,
+                           failure or "the resend did not start it", recheck.reason)
+            self._end(self._gen, "refused", recheck.reason, stop=True, cancel=False)
+        elif failure is not None:
+            logger.warning("nav goal %s resumed but did not walk again: %s", recheck.goal_id, failure)
 
     def _silent_for(self) -> float:
         """Seconds since Nav2 last showed this accepted goal is alive: its
@@ -437,6 +770,11 @@ class NavGoalController:
         """NavLink's listener: only words about the latest goal sent reach here."""
         if not self.active:
             return
+        if self._recheck is not None:
+            # The goal Nav2 was walking was cancelled at the stop; its word on
+            # that (normally "canceled") is not this goal's end while it waits.
+            logger.debug("nav goal %d said %s while its position is re-checked; ignored", seq, word)
+            return
         gen = self._gen
         if word == "accepted":
             self._accepted = True
@@ -459,7 +797,11 @@ class NavGoalController:
 
     def _on_refusal(self, reason: str) -> None:
         """NavSupervisor's listener: it has already stopped the drive and
-        cancelled the goal, so only the status and control are left."""
+        cancelled the goal, so only the status and control are left -- unless
+        it is a walk-check stop of a tap goal, which waits for its position."""
+        if self._may_recheck(reason):
+            self._begin_recheck(reason)
+            return
         self._end(self._gen, "refused", reason, stop=False, cancel=False)
 
     def _end(
@@ -470,6 +812,8 @@ class NavGoalController:
         self._gen += 1
         # First, before anything can be awaited: the supervisor forwards nothing more.
         self._supervisor.disarm()
+        # A goal waiting for its position ends here too, and is never resent.
+        self._clear_recheck()
         owner = self._acquired  # only a hold this goal took itself is released
         self._status = self._status.model_copy(
             update={"state": state, "reason": reason, "updated_at": self._wall_clock()})

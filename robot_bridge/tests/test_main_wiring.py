@@ -586,7 +586,28 @@ async def test_nav_enabled_wires_one_clock_through_link_supervisor_and_position(
     assert sup._stale_s == 0.25
     assert sup._scan_stale_s == 0.75  # NAV_SCAN_STALE_MS reaches the gate
     assert nav._clock is main.NAV_CLOCK and nav._silent_goal_s == 50.0
+    assert nav._resume_wait_s == 15.0  # NAV_RESUME_WAIT_S's default
     await link.close()
+
+
+def test_a_walk_check_stop_is_resent_through_the_senders_nav_goto_path():
+    """run() wires the resend after the sender exists (nav_goals RE-CHECKING
+    THE POSITION); without nav there is nothing to wire."""
+    class _Nav:
+        on_resume = None
+
+    class _Sender:
+        async def resend_nav_goal(self, goal_id, goal, initiated_by, *, robot_id=""):
+            return robot_id
+
+    nav, sender = _Nav(), _Sender()
+    main.attach_nav_resume(nav, sender, "robot-7")
+    assert nav.on_resume.func == sender.resend_nav_goal
+    assert nav.on_resume.keywords == {"robot_id": "robot-7"}
+    main.attach_nav_resume(None, sender, "robot-7")  # nav off: a no-op
+    import inspect
+    source = inspect.getsource(main.run)
+    assert "attach_nav_resume(nav, sender, config.robot_id)" in source
 
 
 async def test_nav_idle_relocalise_off_reaches_the_child(make_config, monkeypatch):

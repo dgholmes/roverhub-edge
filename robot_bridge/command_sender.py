@@ -63,6 +63,24 @@ PASSIVE_WAKE_TIMEOUT_S = 10.0
 CONFIRM_DIST_M = 0.25
 CONFIRM_YAW_DEG = 10.0
 
+# A nav goal waiting for its position after a walk-check stop
+# (nav_goals RE-CHECKING THE POSITION) ends, canceled with this reason, the
+# moment one of these commands is received -- before any await, so its resend
+# cannot slip in while the command asks the robot anything. ESTOP ends it with
+# its own synchronous halt. The reasons are the ones each command already
+# ends a walking goal with.
+RECHECK_ENDED_BY = {
+    "NAV_CANCEL": "operator",
+    "NAV_GOTO": "superseded",
+    "START_MISSION": "superseded",
+    "TAKE_CONTROL": "operator_took_control",
+    "RELEASE_CONTROL": "release_control",
+}
+
+
+def _no_ack(_command: Command) -> None:
+    """The ack handler of a resent nav goal: its NAV_GOTO was acked once."""
+
 
 def _wrap_deg(angle_deg: float) -> float:
     """Degrees wrapped to (-180, 180]."""
@@ -308,6 +326,13 @@ class CommandSender:
         steps pass a no-op, so the run's internal commands never reach the ack
         topic; they read their outcome off the returned command instead."""
         ack = on_ack if on_ack is not None else self._on_ack
+        # A nav goal waiting for its position is ended by any command that
+        # overrides it, here, synchronously (RECHECK_ENDED_BY) -- except the
+        # resend of that goal itself.
+        ended_by = RECHECK_ENDED_BY.get(command.type)
+        if (ended_by is not None and self._nav is not None and self._nav.rechecking
+                and not self._nav.is_resend(command.command_id)):
+            self._nav.end_recheck(ended_by)
         # E-Stop acts before it asks the robot anything (Review Focus #3, fix
         # round 2). get_sdk_state below is a gRPC round trip that blocks ~3 s
         # when the robot does not answer, and /joy is DDS, independent of
@@ -1013,7 +1038,29 @@ class CommandSender:
         # already clamped Nav2's linear speed to NAV_MAX_SPEED_MPS before the
         # supervisor applies this cap, so the smaller of the two always wins.
         mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
-        await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps)
+        await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
+                        initiated_by=initiated_by)
+
+    async def resend_nav_goal(
+        self, goal_id: str, goal: NavGotoParams, initiated_by: Optional[str], *, robot_id: str = "",
+    ) -> Optional[str]:
+        """NavGoalController.on_resume: send a tap goal stopped by the walk
+        check once more, after the lidar confirmed or corrected the position
+        (nav_goals RE-CHECKING THE POSITION). The same goal -- same id, point,
+        map id and hash, speed -- as the same sender, through handle_command
+        like any NAV_GOTO, so the safety gate, the map and hash check, the
+        zones, the pre-walk check and start()'s own checks all apply again.
+        Nothing reaches the ack topic: the console acked this goal once, and
+        reads the walk off StateUpdate.nav_goal. Returns None once the goal
+        walks again, else why not."""
+        command = Command(
+            command_id=goal_id, robot_id=robot_id, type="NAV_GOTO", label="NAV_GOTO (resumed)",
+            params=goal.model_dump(mode="json"), initiated_by=initiated_by or "unknown",
+        )
+        result = await self.handle_command(command, on_ack=_no_ack)
+        if result.current_stage == "execution_completed":
+            return None
+        return result.failure_reason or result.current_stage
 
     async def _localisation_gate(self, nav) -> None:
         """NAV_GOTO's pre-walk check (NAV_LOCATE_CHECK): the lidar scan must
@@ -1038,8 +1085,11 @@ class CommandSender:
         nav holds or is taking control -- the robot may be moving under them
         (a reseed computed then would be from a scan and a pose taken at
         different moments), and start() refuses those anyway.
+
+        A goal stopped by the walk check and waiting for its position reads
+        active but is standing still: its resend is checked like a new goal.
         """
-        if nav.active:
+        if nav.active and not nav.rechecking:
             logger.info("localisation check skipped: a nav goal is walking, and this one replaces it")
             return
         owner = self._safety.control_owner

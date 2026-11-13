@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import sys
@@ -404,7 +405,16 @@ def build_nav_controller(
     return NavGoalController(
         link, supervisor, drive, safety, drive.joy, on_status,
         clock=clock, silent_goal_s=config.nav_silent_goal_s,
+        resume_wait_s=config.nav_resume_wait_s,
     )
+
+
+def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, robot_id: str) -> None:
+    """A tap goal the walk check stopped is resent, once its position is
+    confirmed, through the sender's NAV_GOTO path (nav_goals RE-CHECKING THE
+    POSITION). Wired after construction: the sender is built over `nav`."""
+    if nav is not None:
+        nav.on_resume = functools.partial(sender.resend_nav_goal, robot_id=robot_id)
 
 
 def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None]):
@@ -901,6 +911,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_speed_ratio=(min(config.nav_speed_ratio, config.safety_max_speed_ratio)
                          if config.nav_speed_ratio > 0 else None),
     )
+    attach_nav_resume(nav, sender, config.robot_id)
 
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
     # Every step goes back through `sender`, so it meets the console's safety

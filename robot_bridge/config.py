@@ -186,6 +186,13 @@ class BridgeConfig:
     # itself mid-walk, or is carried, walks on until Nav2 gives up. Only
     # "false" turns it off -- the child's check and the bridge's rule together.
     nav_walk_check: bool = True
+    # A tap goal the walk check stopped waits up to this long, standing still,
+    # for the lidar to confirm or correct the robot's position, and is then
+    # sent again ONCE through the NAV_GOTO path (nav_goals.py RE-CHECKING THE
+    # POSITION; operator's ruling 2026-11-12, when the idle correction came
+    # 2-15 s after two such stops). Past it the goal ends as before. 0..60 s;
+    # 0 turns the wait off and every such stop ends the goal at once.
+    nav_resume_wait_s: float = 15.0
     # The lidar scan feed (scan_feed.py): how often the relay child sends the
     # newest /scan in the map frame, for the console to draw on the map --
     # points on the walls mean the position is right. 0 turns it off. Only
@@ -360,6 +367,14 @@ class BridgeConfig:
                 "nav_scan_hz (NAV_SCAN_HZ) must be a finite number in 0..10 Hz "
                 f"-- 0 turns the lidar scan feed off -- got {hz!r}"
             )
+        # A minute is four times the longest wait measured; past that the
+        # operator has long since read the goal as stuck.
+        wait = self.nav_resume_wait_s
+        if type(wait) not in (int, float) or not (math.isfinite(wait) and 0 <= wait <= 60.0):
+            raise ValueError(
+                "nav_resume_wait_s (NAV_RESUME_WAIT_S) must be a finite number in 0..60 s "
+                f"-- 0 turns the position re-check after a walk-check stop off -- got {wait!r}"
+            )
 
     @staticmethod
     def from_env() -> "BridgeConfig":
@@ -420,6 +435,7 @@ class BridgeConfig:
             nav_locate_check=os.environ.get("NAV_LOCATE_CHECK", "true").strip().lower() != "false",
             nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
             nav_walk_check=os.environ.get("NAV_WALK_CHECK", "true").strip().lower() != "false",
+            nav_resume_wait_s=float(os.environ.get("NAV_RESUME_WAIT_S", "15.0")),
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
             nav_env_file=os.environ.get("NAV_ENV_FILE", "").strip(),

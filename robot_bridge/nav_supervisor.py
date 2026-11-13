@@ -415,6 +415,13 @@ class NavSupervisor:
     def speed_cap(self) -> Optional[float]:
         return self._speed_cap
 
+    def state_stale(self) -> bool:
+        """Whether the picture of the robot is too old to drive on now
+        (STATE_STALE_S): the robot link is down, or the telemetry loop has
+        stopped getting answers. No I/O. NavGoalController ends a goal waiting
+        for its position on it, since nothing ticks the gate meanwhile."""
+        return robot_state_stale(self._state.refreshed_at, self._clock())
+
     def arm(self, owner: Optional[str] = None, speed_cap: Optional[float] = None) -> None:
         """A person sent a goal, or a mission leg started: nav may drive again,
         while may_drive() allows. `owner` is the hold the goal runs under when
