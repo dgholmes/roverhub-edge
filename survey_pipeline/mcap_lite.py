@@ -1,0 +1,267 @@
+"""A small, dependency-free reader for the MCAP files `ros2 bag record -s mcap` writes.
+
+Why not the `mcap` package: the bridge's venv on the Jetson does not have it
+(checked 2026-11-16: numpy 2.2.6, pydantic, paho -- no mcap, no zstandard),
+and nothing is pip-installed on the device by hand. What a survey needs from a
+bag is small: the raw bytes of every message on two topics, in the order they
+were recorded. MCAP (https://mcap.dev/spec) is a flat sequence of
+`opcode u8, length u64, content` records, with messages either at the top
+level or inside Chunk records. This reads them front to back.
+
+`make_reader(handle).iter_messages(topics=[...])` matches the subset of
+`mcap.reader.make_reader` that `map_prep/survey_bag.py` uses, so the vendored
+reader runs unchanged on top of it (see map_prep/__init__.py).
+
+What it handles:
+  - chunks with no compression (what rosbag2 Humble wrote on rover-jetson:
+    the 2026-11-09 bags' metadata says compression_format "" and no chunk
+    names a compressor), and lz4 / zstd chunks when the `lz4` / `zstandard`
+    module happens to be importable -- otherwise a clear error naming it;
+  - a file cut short (a recorder killed without SIGINT never writes the
+    summary or footer): reading stops at the last whole record, and
+    `truncated` says so. A record cut in half is never parsed.
+
+What it does not do: CRC checks, the summary index, or time-ordering across
+chunks. rosbag2 writes messages in arrival order, which is the order a survey
+needs (survey_bag.Trajectory sorts its poses by stamp anyway).
+"""
+from __future__ import annotations
+
+import os
+import re
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple
+
+MAGIC = b"\x89MCAP0\r\n"
+
+OP_HEADER = 0x01
+OP_FOOTER = 0x02
+OP_SCHEMA = 0x03
+OP_CHANNEL = 0x04
+OP_MESSAGE = 0x05
+OP_CHUNK = 0x06
+OP_STATISTICS = 0x0B
+OP_DATA_END = 0x0F
+
+# A record longer than this is a corrupt length field, not a record: rosbag2
+# chunks are ~1 MB, and the largest single message in a survey (a 1080p JPEG
+# from the optional camera bag) is well under 1 MB.
+MAX_RECORD_BYTES = 1 << 30
+
+
+class McapError(ValueError):
+    """The file is not an MCAP this reader can read."""
+
+
+@dataclass(frozen=True)
+class Schema:
+    id: int
+    name: str
+    encoding: str
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Channel:
+    id: int
+    schema_id: int
+    topic: str
+    message_encoding: str
+
+
+@dataclass(frozen=True)
+class Message:
+    channel_id: int
+    sequence: int
+    log_time: int
+    publish_time: int
+    data: bytes
+
+
+def _string(buf: memoryview, off: int) -> Tuple[str, int]:
+    (n,) = struct.unpack_from("<I", buf, off)
+    off += 4
+    return bytes(buf[off:off + n]).decode("utf-8"), off + n
+
+
+def _decompress(compression: str, data: bytes, size: int) -> bytes:
+    if compression == "":
+        return data
+    if compression == "lz4":
+        try:
+            import lz4.frame  # type: ignore[import-not-found]
+        except ImportError:
+            raise McapError("this bag's chunks are lz4-compressed and the lz4 module is not "
+                            "installed; record without compression (the rosbag2 default) or "
+                            "install lz4") from None
+        return lz4.frame.decompress(data)
+    if compression == "zstd":
+        try:
+            import zstandard  # type: ignore[import-not-found]
+        except ImportError:
+            raise McapError("this bag's chunks are zstd-compressed and the zstandard module is "
+                            "not installed; record without compression (the rosbag2 default) "
+                            "or install zstandard") from None
+        return zstandard.ZstdDecompressor().decompress(data, max_output_size=size)
+    raise McapError("unknown chunk compression {!r}".format(compression))
+
+
+class Reader:
+    """Front-to-back reader over an open binary file."""
+
+    def __init__(self, handle: BinaryIO):
+        self.handle = handle
+        self.schemas: Dict[int, Schema] = {}
+        self.channels: Dict[int, Channel] = {}
+        self.truncated = False
+        self.bytes_read = 0
+
+    def _records(self) -> Iterator[Tuple[int, memoryview]]:
+        """(opcode, content) of each top-level record."""
+        handle = self.handle
+        magic = handle.read(len(MAGIC))
+        if magic != MAGIC:
+            raise McapError("not an MCAP file (starts {!r})".format(magic[:8]))
+        self.bytes_read = len(MAGIC)
+        while True:
+            head = handle.read(9)
+            if len(head) == 0:
+                self.truncated = True          # no footer: the recorder was killed
+                return
+            if len(head) < 9:
+                if head[:len(MAGIC)] != MAGIC[:len(head)]:
+                    self.truncated = True
+                return                          # the trailing magic, or a cut record
+            opcode, length = struct.unpack("<BQ", head)
+            if opcode == MAGIC[0] and head[:8] == MAGIC[:8]:
+                return                          # trailing magic
+            if length > MAX_RECORD_BYTES:
+                raise McapError("record of {} bytes at offset {}: corrupt file".format(
+                    length, self.bytes_read))
+            content = handle.read(length)
+            if len(content) < length:
+                self.truncated = True           # cut mid-record: never parse half of one
+                return
+            self.bytes_read += 9 + length
+            yield opcode, memoryview(content)
+            if opcode == OP_FOOTER:
+                return
+
+    def _inner(self, chunk: memoryview) -> Iterator[Tuple[int, memoryview]]:
+        off = 8 + 8                                         # message start / end time
+        (size,) = struct.unpack_from("<Q", chunk, off)
+        off += 8 + 4                                        # uncompressed size, crc
+        compression, off = _string(chunk, off)
+        (n,) = struct.unpack_from("<Q", chunk, off)
+        off += 8
+        records = _decompress(compression, bytes(chunk[off:off + n]), size)
+        view = memoryview(records)
+        pos = 0
+        while pos + 9 <= len(view):
+            opcode, length = struct.unpack_from("<BQ", view, pos)
+            pos += 9
+            if pos + length > len(view):
+                raise McapError("a record overruns its chunk: corrupt file")
+            yield opcode, view[pos:pos + length]
+            pos += length
+
+    def _note(self, opcode: int, content: memoryview) -> None:
+        if opcode == OP_SCHEMA:
+            (sid,) = struct.unpack_from("<H", content, 0)
+            name, off = _string(content, 2)
+            encoding, off = _string(content, off)
+            (n,) = struct.unpack_from("<I", content, off)
+            self.schemas[sid] = Schema(sid, name, encoding, bytes(content[off + 4:off + 4 + n]))
+        elif opcode == OP_CHANNEL:
+            cid, sid = struct.unpack_from("<HH", content, 0)
+            topic, off = _string(content, 4)
+            encoding, off = _string(content, off)
+            self.channels[cid] = Channel(cid, sid, topic, encoding)
+
+    def iter_messages(self, topics: Optional[Iterable[str]] = None
+                      ) -> Iterator[Tuple[Optional[Schema], Channel, Message]]:
+        """(schema, channel, message) for every message on `topics` (all when
+        None), in file order."""
+        wanted = None if topics is None else set(topics)
+
+        def flat() -> Iterator[Tuple[int, memoryview]]:
+            for opcode, content in self._records():
+                if opcode == OP_CHUNK:
+                    yield from self._inner(content)
+                elif opcode == OP_DATA_END:
+                    return
+                else:
+                    yield opcode, content
+
+        for opcode, content in flat():
+            if opcode in (OP_SCHEMA, OP_CHANNEL):
+                self._note(opcode, content)
+            elif opcode == OP_MESSAGE:
+                cid, seq, log_time, publish_time = struct.unpack_from("<HIQQ", content, 0)
+                channel = self.channels.get(cid)
+                if channel is None:
+                    raise McapError("a message on channel {} before that channel was "
+                                    "declared".format(cid))
+                if wanted is not None and channel.topic not in wanted:
+                    continue
+                yield (self.schemas.get(channel.schema_id), channel,
+                       Message(cid, seq, log_time, publish_time, bytes(content[22:])))
+
+
+def make_reader(handle: BinaryIO) -> Reader:
+    """The `mcap.reader.make_reader` entry point survey_bag.py calls."""
+    return Reader(handle)
+
+
+# --------------------------------------------------------------------------
+# finding a bag, and how many messages it holds
+# --------------------------------------------------------------------------
+
+def bag_files(bag: Path) -> List[Path]:
+    """The .mcap file(s) of a rosbag2 bag: the file itself, or the *.mcap files
+    in a bag directory in split order (name_0.mcap, name_1.mcap, ...)."""
+    bag = Path(bag)
+    if bag.is_file():
+        return [bag]
+    if not bag.is_dir():
+        raise McapError("{} is neither a bag directory nor an .mcap file".format(bag))
+
+    def order(path: Path):
+        found = re.search(r"_(\d+)\.mcap$", path.name)
+        return (int(found.group(1)) if found else 0, path.name)
+
+    files = sorted(bag.glob("*.mcap"), key=order)
+    if not files:
+        raise McapError("{} holds no .mcap file".format(bag))
+    return files
+
+
+def metadata_counts(bag: Path) -> Dict[str, int]:
+    """{topic: message_count} from a bag directory's metadata.yaml, which
+    rosbag2 writes when it stops cleanly; {} when there is none.
+
+    Hand-parsed (PyYAML is not in the bridge venv's requirements for the
+    bridge itself): every `name:` line under topics_with_message_count is
+    followed, a few lines later, by its own `message_count:`."""
+    meta = Path(bag) / "metadata.yaml" if Path(bag).is_dir() else Path(bag).parent / "metadata.yaml"
+    if not meta.is_file():
+        return {}
+    counts: Dict[str, int] = {}
+    topic = None
+    for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("name:"):
+            topic = stripped[5:].strip().strip("\"'")
+        elif stripped.startswith("message_count:") and topic is not None:
+            try:
+                counts[topic] = int(stripped.split(":", 1)[1])
+            except ValueError:
+                pass
+            topic = None
+    return counts
+
+
+def total_bytes(bag: Path) -> int:
+    return sum(os.path.getsize(p) for p in bag_files(bag))

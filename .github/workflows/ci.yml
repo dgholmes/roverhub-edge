@@ -77,6 +77,13 @@ jobs:
       - name: Test nav_stack
         working-directory: roverhub-edge
         run: pytest -q nav_stack/tests
+      # The post-survey pipeline (survey_pipeline/), against synthetic bags and
+      # a stand-in backend: numpy only, from the same environment. Its drift
+      # test against the root repo's tools/map_prep originals skips here (no
+      # root checkout); it runs on a dev machine.
+      - name: Test survey_pipeline
+        working-directory: roverhub-edge/survey_pipeline
+        run: pytest -q
       - name: Test sdk_playground
         working-directory: roverhub-edge/sdk_playground
         run: pytest -q

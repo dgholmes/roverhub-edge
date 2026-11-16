@@ -1,0 +1,31 @@
+"""What the robot does with a survey recording after Stop & save.
+
+The bridge's survey controller (robot_bridge/survey_controller.py) calls:
+
+    from survey_pipeline import (PipelineConfig, find_moving, process_survey,
+                                 save_fastlio_map, state_for_stage)
+
+    await save_fastlio_map(survey_dir / "map.pcd")   # while FAST-LIO2 still runs
+    ... stop the recorders and FAST-LIO2 ...
+    result = await process_survey(survey_dir, start_params, report, config=cfg)
+    # result.map_id, result.moved_spots, result.error, result.warnings
+
+    result = await find_moving(find_moving_params, report, config=cfg)   # FIND_MOVING
+
+`report(stage, progress)`: `stage` in plain words, `progress` the whole run's
+0..1; `state_for_stage(stage)` is "processing" or "uploading".
+
+The heavy work runs in a child process (runner.py says why). Guide 17,
+"After the survey", is the operator's side of it; pipeline.py has the steps.
+
+Importing this package imports neither numpy nor the vendored map tools: the
+bridge only pays for them in the child.
+"""
+from .common import (PipelineError, PipelineResult, state_for_stage)
+from .config import PipelineConfig, PlanningOptions, survey_dir_for
+from .fastlio import save_fastlio_map
+from .runner import find_moving, process_survey
+
+__all__ = ["PipelineConfig", "PipelineError", "PipelineResult", "PlanningOptions",
+           "find_moving", "process_survey", "save_fastlio_map", "state_for_stage",
+           "survey_dir_for"]

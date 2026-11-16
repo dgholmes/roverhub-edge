@@ -1,0 +1,111 @@
+"""The pipeline's result, its error, and its stages in plain words.
+
+`report(stage, progress)` is called with one of the STAGE_* strings below
+(they are what the console shows under the survey's state) and the WHOLE
+run's progress, 0..1 -- not the stage's own. `state_for_stage()` says which
+SurveyState ("processing" or "uploading") a stage belongs to, so the survey
+controller can publish the right one.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Dict, List, Optional
+
+Report = Callable[[str, float], None]
+
+# process_survey, in order, with where each starts in the whole run's 0..1.
+STAGE_CHECKING = "checking the recording"
+STAGE_TRACK = "reading the path the robot walked"
+STAGE_CLOUD = "reading the map"
+STAGE_MOVING = "finding things that moved"
+STAGE_UPLOAD = "uploading the map"
+STAGE_SERVER = "levelling and checking the map in the cloud"
+STAGE_PLANNING = "building where the robot can walk"
+STAGE_UPLOAD_PLANNING = "uploading where the robot can walk"
+STAGE_TIDY = "tidying old recordings"
+# find_moving
+STAGE_REJUDGE = "looking again for things that moved"
+STAGE_UPLOAD_MOVED = "uploading the moved list"
+
+PROCESS_PLAN = (
+    (STAGE_CHECKING, 0.00), (STAGE_TRACK, 0.02), (STAGE_CLOUD, 0.05), (STAGE_MOVING, 0.08),
+    (STAGE_UPLOAD, 0.70), (STAGE_SERVER, 0.80), (STAGE_PLANNING, 0.88),
+    (STAGE_UPLOAD_PLANNING, 0.96), (STAGE_TIDY, 0.99),
+)
+FIND_MOVING_PLAN = (
+    (STAGE_CHECKING, 0.00), (STAGE_CLOUD, 0.05), (STAGE_REJUDGE, 0.15),
+    (STAGE_UPLOAD_MOVED, 0.85),
+)
+
+_STATES: Dict[str, str] = {
+    STAGE_UPLOAD: "uploading", STAGE_SERVER: "uploading", STAGE_UPLOAD_PLANNING: "uploading",
+    STAGE_UPLOAD_MOVED: "uploading",
+}
+
+
+def state_for_stage(stage: str) -> str:
+    """The SurveyState a stage belongs to: "uploading" while the cloud is
+    involved, else "processing"."""
+    return _STATES.get(stage, "processing")
+
+
+class Progress:
+    """Maps (stage, fraction of that stage) onto the whole run's 0..1, never
+    going backwards, and forwards it to `report` -- on every new stage, and
+    within a stage only when it has moved by STEP (an upload ticks every
+    256 kB; the console needs a few hundred updates a run, not thousands)."""
+
+    STEP = 0.005
+
+    def __init__(self, plan, report: Optional[Report]):
+        self.starts = {stage: start for stage, start in plan}
+        ends = [start for _, start in plan[1:]] + [1.0]
+        self.ends = {stage: end for (stage, _), end in zip(plan, ends, strict=True)}
+        self.report = report
+        self.last = 0.0
+        self._sent: Optional[tuple] = None
+
+    def __call__(self, stage: str, fraction: float = 0.0) -> None:
+        start, end = self.starts[stage], self.ends[stage]
+        value = start + (end - start) * min(max(float(fraction), 0.0), 1.0)
+        self.last = max(self.last, value)
+        if self.report is None:
+            return
+        if (self._sent is not None and self._sent[0] == stage and self.last < 1.0
+                and self.last - self._sent[1] < self.STEP):
+            return
+        self._sent = (stage, self.last)
+        self.report(stage, round(self.last, 4))
+
+
+class PipelineError(RuntimeError):
+    """A step failed in a way the operator should be told about, in plain words."""
+
+
+@dataclass
+class PipelineResult:
+    """What a run made. `error` is None on success; then `map_id` is the draft
+    map (process_survey) or the map whose moved list was replaced
+    (find_moving), and `moved_spots` how many moved spots its list holds
+    (None when the search could not run). `warnings` are things worth telling
+    the operator that did not stop the run (no planning grid, no moved list)."""
+
+    map_id: Optional[str] = None
+    moved_spots: Optional[int] = None
+    error: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
+    survey_id: Optional[str] = None
+    planning: Optional[bool] = None
+    details: dict = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    def to_json(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, data: dict) -> "PipelineResult":
+        known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
+        return cls(**known)

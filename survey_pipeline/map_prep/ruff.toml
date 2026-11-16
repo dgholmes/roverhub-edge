@@ -1,0 +1,7 @@
+# The vendored map tools (see __init__.py) are byte-for-byte copies of the root
+# repo's tools/map_prep/ and are never edited here. They trip two bugbear rules
+# the edge config selects; waive exactly those, for this directory only.
+extend = "../../ruff.toml"
+
+[lint]
+extend-ignore = ["B904", "B905"]

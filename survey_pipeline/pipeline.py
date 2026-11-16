@@ -1,0 +1,591 @@
+"""The post-survey pipeline's steps. Synchronous: this runs in its own process
+(runner.py starts it), or in the hand-run CLI.
+
+process (after Stop & save; the map was saved with /map_save and the recorders
+stopped by then -- see fastlio.py):
+
+  1. check the recording: the bag (with /livox/lidar and /Odometry) and
+     FAST-LIO2's map.pcd are there;
+  2. the path the robot walked, from the bag's /Odometry (survey_bag.py, no
+     ROS), thinned as scripts/survey/export_track.py thins it -> track.csv;
+  3. the map, re-written as plain x,y,z float32 (a third of FAST-LIO2's file,
+     which carries normals) -> cloud.pcd;
+  4. what moved (moving.py over the vendored transient_filter.py) ->
+     moved.json + moved.pcd, and counts.npz so FIND_MOVING can re-judge later
+     without the bag. A failure here costs the moved list, not the map;
+  5. upload: POST /map-surveys with the cloud, the track and the moved layer,
+     all in the survey's RAW frame (track_frame=raw). THE SERVER LEVELS IT
+     (maps/survey.py), rotating the track and the moved layer with the cloud;
+     then poll the job;
+  6. the planning grid, in the map's levelled frame, built EXACTLY on the grid
+     the server stored: its survey.json gives the rotation it applied, and the
+     same rotation is applied here to the full cloud; the stored grid, floor
+     and track are fetched. planning_grid.py (vendored) builds it from the FULL
+     cloud -- moved things stay obstacles until someone removes them in the map
+     editor, whose cloud edits re-rasterise the grid under them. Then PUT
+     .../planning. A refused grid (the path is split, say) is a warning: the
+     draft map exists, and the editor's brush can make one;
+  7. tidy old recordings (retention.py).
+
+Why the server levels, not the device: the backend already levels every survey
+upload and records the rotation it applied; levelling here too would make the
+server's fit run again on a nearly-level cloud, and any residual over 0.1 deg
+would rotate it a second time -- by an amount the device would not know. One
+levelling, done once, and read back, keeps every layer in the same frame by
+construction.
+
+Steps 2-4 are cached in pipeline/ against the inputs' size and mtime, so a
+re-run after a failed upload (`python -m survey_pipeline process DIR`) goes
+straight to the upload.
+
+find-moving (FIND_MOVING): re-judge the kept counts (or the bag, if the counts
+are gone) at another sensitivity and PUT the list and its points to
+.../moved?frame=survey, in the raw frame: the server levels them exactly as it
+levelled the survey, and the points replace the floor's moved.pcd. Only a floor
+made from THIS survey is touched (its survey.json names the survey's cloud).
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from . import mcap_lite
+from .backend import BackendClient, BackendError
+from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, STAGE_CHECKING, STAGE_CLOUD, STAGE_MOVING,
+                     STAGE_PLANNING, STAGE_REJUDGE, STAGE_SERVER, STAGE_TIDY, STAGE_TRACK,
+                     STAGE_UPLOAD, STAGE_UPLOAD_MOVED, STAGE_UPLOAD_PLANNING, PipelineError,
+                     PipelineResult, Progress, Report)
+from .config import PipelineConfig
+from .map_prep import load
+from . import moving
+from . import retention
+
+EDGE_ROOT = Path(__file__).resolve().parent.parent
+EXPORT_TRACK = EDGE_ROOT / "scripts" / "survey" / "export_track.py"
+WORK = "pipeline"
+TRACK_EVERY_M = 0.05
+# The backend's limits on what rides with a survey (roverhub-backend maps/store.py,
+# maps/cloud_edit.py). Over them the moved layer is left out rather than the
+# whole upload refused.
+MAX_MOVED_BYTES = 4 * 1024 * 1024
+MAX_MOVED_CLOUD_BYTES = 8 * 1024 * 1024
+MAX_MOVED_BLOBS = 10_000
+LIDAR_TOPIC = "/livox/lidar"
+ODOM_TOPIC = "/Odometry"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _log(text: str) -> None:
+    print(text, file=sys.stderr, flush=True)
+
+
+def _slug(text: str) -> str:
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-") or "map"
+
+
+def new_map_id(name: str, survey_id: str) -> str:
+    """A map id for a NEW map: the name, and the survey, so two surveys of
+    "Office" never replace each other (the backend's own default, map-<name>,
+    would)."""
+    return "map-{}-{}".format(_slug(name)[:40].strip("-"), _slug(survey_id)[:40].strip("-"))[:128]
+
+
+def _tool(step: str, call):
+    """Run a vendored tool's function; its SystemExit(message) becomes a
+    PipelineError naming the step."""
+    try:
+        return call()
+    except SystemExit as stop:
+        if stop.code in (None, 0):
+            return 0
+        if isinstance(stop.code, int):
+            return stop.code
+        raise PipelineError("{}: {}".format(step, stop.code)) from None
+
+
+def export_track_module():
+    """roverhub-edge/scripts/survey/export_track.py, the one definition of how
+    a survey path is thinned and written. It imports ROS only inside
+    read_odometry(), which is not used here."""
+    spec = importlib.util.spec_from_file_location("survey_export_track", EXPORT_TRACK)
+    if spec is None or spec.loader is None:
+        raise PipelineError("scripts/survey/export_track.py is missing from this checkout")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# --------------------------------------------------------------------------
+# the survey directory
+# --------------------------------------------------------------------------
+
+class Inputs:
+    def __init__(self, survey_dir: Path):
+        self.dir = Path(survey_dir)
+        if not self.dir.is_dir():
+            raise PipelineError("there is no survey recording at {}".format(self.dir))
+        self.bag_file = self._find_bag()
+        self.map_file = self._find_map()
+        self.work = self.dir / WORK
+
+    def _find_bag(self) -> Path:
+        candidates: List[Path] = []
+        if (self.dir / "bag").exists():
+            candidates = [self.dir / "bag"]
+        else:
+            for path in sorted(self.dir.rglob("*.mcap")):
+                rel = path.relative_to(self.dir).parts
+                if rel[0] in (WORK, "cameras") or "cameras" in path.parent.name:
+                    continue
+                candidates.append(path.parent if path.parent != self.dir else path)
+            candidates = sorted(set(candidates))
+        if not candidates:
+            raise PipelineError("the survey's lidar recording (bag/) is missing from {}"
+                                .format(self.dir))
+        if len(candidates) > 1:
+            raise PipelineError("more than one lidar recording in {}: {}".format(
+                self.dir, ", ".join(str(c.relative_to(self.dir)) for c in candidates)))
+        try:
+            files = mcap_lite.bag_files(candidates[0])
+        except mcap_lite.McapError as error:
+            raise PipelineError(str(error)) from None
+        if len(files) != 1:
+            raise PipelineError("the lidar recording is split into {} files; record it as one "
+                                "(no --max-bag-size)".format(len(files)))
+        self.bag_dir = candidates[0]
+        return files[0]
+
+    def _find_map(self) -> Path:
+        named = self.dir / "map.pcd"
+        if named.is_file():
+            found = [named]
+        else:
+            found = sorted(p for p in self.dir.glob("*.pcd") if p.is_file())
+        if not found:
+            raise PipelineError("FAST-LIO2's map is missing from {}. It is written only by "
+                                "/map_save while FAST-LIO2 is still running -- stopping it saves "
+                                "nothing (guide 12 sec. 5)".format(self.dir))
+        if len(found) > 1:
+            raise PipelineError("more than one map in {}: {}".format(
+                self.dir, ", ".join(p.name for p in found)))
+        if found[0].stat().st_size == 0:
+            raise PipelineError("FAST-LIO2's map {} is empty: publish.map_en must stay true "
+                                "while surveying (guide 12 sec. 5)".format(found[0].name))
+        return found[0]
+
+    def fingerprint(self) -> Dict[str, object]:
+        out = {}
+        for key, path in (("bag", self.bag_file), ("map", self.map_file)):
+            st = path.stat()
+            out[key] = [path.name, st.st_size, int(st.st_mtime)]
+        return out
+
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=float) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# process
+# --------------------------------------------------------------------------
+
+def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
+                report: Optional[Report] = None, fresh: bool = False,
+                client: Optional[BackendClient] = None) -> PipelineResult:
+    """The whole post-survey run. Never raises for an expected failure: the
+    result's `error` says what went wrong, and the recording is kept."""
+    progress = Progress(PROCESS_PLAN, report)
+    survey_id = params.get("survey_id") or Path(survey_dir).name
+    result = PipelineResult(survey_id=survey_id)
+    started = time.time()
+    work = Path(survey_dir) / WORK
+    try:
+        if not Path(survey_dir).is_dir():
+            raise PipelineError("there is no survey recording at {}".format(survey_dir))
+        if fresh and work.exists():
+            shutil.rmtree(work)
+        with retention.Running(survey_dir):
+            _process(Path(survey_dir), params, config, progress, result, client)
+    except PipelineError as error:
+        result.error = str(error)
+    except BackendError as error:
+        result.error = "{}. The recording is kept on the robot; run `python -m survey_pipeline " \
+                       "process {}` to try again".format(error, survey_dir)
+    except MemoryError:
+        result.error = "the robot ran out of memory processing the survey; the recording is kept"
+    result.details["seconds"] = round(time.time() - started, 1)
+    if work.is_dir():
+        _write_json(work / "result.json", {**result.to_json(), "finished_at": _now()})
+    return result
+
+
+def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: Progress,
+             result: PipelineResult, client: Optional[BackendClient]) -> None:
+    mods = load()
+    progress(STAGE_CHECKING)
+    inputs = Inputs(survey_dir)
+    work = inputs.work
+    work.mkdir(parents=True, exist_ok=True)
+    state = _read_json(work / "state.json") or {}
+    fingerprint = inputs.fingerprint()
+    if state.get("inputs") != fingerprint:
+        state = {"inputs": fingerprint}
+    survey_id = result.survey_id
+    _log("survey {}: bag {} ({:.0f} MB), map {} ({:.0f} MB)".format(
+        survey_id, inputs.bag_file, inputs.bag_file.stat().st_size / 1e6, inputs.map_file,
+        inputs.map_file.stat().st_size / 1e6))
+
+    # 2. the path walked
+    progress(STAGE_TRACK)
+    sb = mods["sb"]
+    traj = _tool("reading the recording's path",
+                 lambda: sb.read_trajectory(inputs.bag_file))
+    if isinstance(traj, int):
+        raise PipelineError("the recording has no path from FAST-LIO2 (fewer than two "
+                            "/Odometry messages): was FAST-LIO2 running during the survey?")
+    track_path = work / "track.csv"
+    if not (state.get("track") and track_path.is_file()):
+        export = export_track_module()
+        samples = np.column_stack([(traj.stamps - traj.stamps[0]) / 1e9, traj.positions])
+        kept = export.thin(samples, TRACK_EVERY_M)
+        export.write_csv(track_path, kept)
+        steps = np.hypot(*np.diff(kept[:, 1:3], axis=0).T) if len(kept) > 1 else np.zeros(0)
+        state["track"] = {"poses": int(len(samples)), "kept": int(len(kept)),
+                          "walked_m": round(float(steps[steps <= 1.0].sum()), 2),
+                          "seconds": round(float(samples[-1, 0]), 1),
+                          "jumps": int((steps > 1.0).sum())}
+        _write_json(work / "state.json", state)
+    result.details["track"] = state["track"]
+
+    # 3. the map as x,y,z
+    progress(STAGE_CLOUD)
+    cloud_path = work / "cloud.pcd"
+    raw = _tool("reading FAST-LIO2's map", lambda: mods["pf"].read_xyz(inputs.map_file))
+    if isinstance(raw, int) or len(raw) == 0:
+        raise PipelineError("FAST-LIO2's map {} holds no points".format(inputs.map_file.name))
+    if not (state.get("cloud") and cloud_path.is_file()):
+        mods["tf"].write_pcd(cloud_path, raw)
+        state["cloud"] = {"points": int(len(raw))}
+        _write_json(work / "state.json", state)
+    result.details["cloud_points"] = int(len(raw))
+
+    # 4. what moved
+    progress(STAGE_MOVING)
+    moved_ok = _find_moving_first_time(inputs, raw, traj, state, progress, result)
+
+    # 5. upload, and the server's job
+    map_id = params.get("map_id") or state.get("map_id") or new_map_id(params["name"], survey_id)
+    state["map_id"] = map_id
+    _write_json(work / "state.json", state)
+    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                     config.http_timeout_s, config.upload_timeout_s)
+    floor = int(params.get("floor_index", 0))
+    job = state.get("job")
+    if job and job.get("map_id") == map_id:
+        try:
+            job = client.get_job(job["job_id"])
+        except BackendError:
+            job = None
+        if job and job.get("status") == "failed":
+            job = None
+    else:
+        job = None
+    if job is None:
+        progress(STAGE_UPLOAD)
+        # A cheap call first: a wrong key or an unregistered robot is refused
+        # here with the server's reason, not as a connection reset halfway
+        # through tens of MB (a server may answer 401 before reading the body).
+        client.get_map(map_id)
+        # survey_id: the backend keeps it in the job's detail, so the console can
+        # offer "Find moving things again" for the map this survey made.
+        fields = {"site_id": config.site_id, "name": params["name"], "map_id": map_id,
+                  "floor": str(floor), "track_frame": "raw", "survey_id": survey_id}
+        files = [("cloud", cloud_path, "{}.pcd".format(survey_id), "application/octet-stream"),
+                 ("track", track_path, "{}-track.csv".format(survey_id), "text/csv")]
+        if moved_ok:
+            files += [("moved", work / "moved.json", "moved.json", "application/json"),
+                      ("moved_cloud", work / "moved.pcd", "moved.pcd", "application/octet-stream")]
+
+        def post(form_fields):
+            return client.post_survey(form_fields, files, sent=lambda done, total: progress(
+                STAGE_UPLOAD, done / max(total, 1)))
+        try:
+            job = post(fields)
+        except BackendError as error:
+            # A backend from before survey_id was a survey field refuses any
+            # field it does not know (400). Send the survey without it then:
+            # the map is made the same, only the job does not name its survey.
+            if error.status != 400 or "survey_id" not in str(error):
+                raise
+            result.warnings.append("the cloud does not record which survey made this map yet "
+                                   "(an older backend); Find moving things again may not be "
+                                   "offered for it")
+            job = post({k: v for k, v in fields.items() if k != "survey_id"})
+        state["job"] = {"job_id": job["job_id"], "map_id": map_id, "posted_at": _now()}
+        _write_json(work / "state.json", state)
+    progress(STAGE_SERVER)
+    waited = time.monotonic()
+    job = client.wait_job(
+        job["job_id"], config.job_timeout_s, config.job_poll_s,
+        on_update=lambda j: progress(STAGE_SERVER, min((time.monotonic() - waited) / 120.0, 0.95)))
+    made = (job.get("result") or {})
+    result.map_id = made.get("map_id") or map_id
+    result.details["server"] = {k: made.get(k) for k in (
+        "version", "levelled", "levelled_deg", "track_frame", "tilt_after_deg", "size_cells",
+        "moved_blobs")}
+    quality = made.get("quality")
+    if isinstance(quality, dict):
+        result.details["quality"] = {k: quality.get(k) for k in ("passed", "failed") if k in quality}
+    if moved_ok:
+        result.moved_spots = made.get("moved_blobs")
+        if result.moved_spots is None:
+            result.moved_spots = state.get("moved", {}).get("spots")
+
+    # 6. the planning grid
+    progress(STAGE_PLANNING)
+    try:
+        result.planning = _planning(client, result.map_id, floor, raw, work, config, progress)
+    except (PipelineError, BackendError) as error:
+        result.planning = False
+        result.warnings.append("no planning grid was made ({}); the draft map is there, and "
+                               "the map editor can draw one".format(error))
+    del raw
+
+    # 7. tidy
+    progress(STAGE_TIDY)
+    try:
+        pruned = retention.apply(config.survey_root, config, protect={survey_dir.resolve()})
+        if pruned:
+            result.details["retention"] = pruned
+    except OSError as error:
+        result.warnings.append("could not tidy old recordings: {}".format(error))
+    progress(STAGE_TIDY, 1.0)
+
+
+def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: Progress,
+                            result: PipelineResult) -> bool:
+    work = inputs.work
+    if (state.get("moved") and (work / "moved.json").is_file() and (work / "moved.pcd").is_file()):
+        return bool(state["moved"].get("uploadable"))
+    try:
+        expected = mcap_lite.metadata_counts(inputs.bag_dir).get(LIDAR_TOPIC)
+        counts, tally = moving.count(inputs.bag_file, cloud,
+                                     lambda f: progress(STAGE_MOVING, f),
+                                     expected_scans=expected, traj=traj)
+        moving.save_counts(counts, work / "counts.npz", tally, inputs.bag_file.name)
+        found = moving.judge(counts, cloud, moving.DEFAULT_SENSITIVITY, {"scans": tally})
+        moving.write_outputs(found, work, cloud)
+        try:
+            moving.write_preview(found, cloud, work / "moved.png")
+        except Exception as error:  # a preview is never worth the run
+            _log("preview not written: {}".format(error))
+    except SystemExit as stop:
+        result.warnings.append("the search for things that moved stopped: {}".format(stop.code))
+        return False
+    except Exception as error:  # noqa: BLE001 -- it costs the moved list, never the map
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        result.warnings.append("the search for things that moved could not run ({}); the map "
+                               "goes without a moved list".format(error))
+        return False
+    if not found.accepted:
+        result.warnings.append(found.reason)
+        state["moved"] = {"spots": None, "uploadable": False, "reason": found.reason}
+        _write_json(work / "state.json", state)
+        return False
+    uploadable = True
+    if (found.spots > MAX_MOVED_BLOBS or (work / "moved.json").stat().st_size > MAX_MOVED_BYTES
+            or (work / "moved.pcd").stat().st_size > MAX_MOVED_CLOUD_BYTES):
+        uploadable = False
+        result.warnings.append("the moved list is too large to send ({} spots, {:,} points): "
+                               "the map goes without it; look at the survey for a crowd or a "
+                               "mis-registered pass".format(found.spots, len(found.moved_points)))
+    state["moved"] = {"spots": found.spots, "points": int(len(found.moved_points)),
+                      "uploadable": uploadable, "scans": tally}
+    _write_json(work / "state.json", state)
+    result.moved_spots = found.spots if uploadable else None
+    return uploadable
+
+
+def _write_like(work: Path, floor: dict, grid: bytes) -> Path:
+    (work / "grid.pgm").write_bytes(grid)
+    yaml = work / "like.yaml"
+    yaml.write_text(
+        "image: grid.pgm\n"
+        "resolution: {}\n".format(float(floor["resolution_m"]))
+        + "origin: [{}, {}, 0.0]\n".format(float(floor["origin_xy_m"][0]), float(floor["origin_xy_m"][1]))
+        + "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n", encoding="utf-8")
+    return yaml
+
+
+def _planning(client: BackendClient, map_id: str, floor_index: int, raw: "np.ndarray",
+              work: Path, config: PipelineConfig, progress: Progress) -> bool:
+    """The planning grid on the stored grid's cells; True when it was stored."""
+    mods = load()
+    site_map = client.get_map(map_id)
+    if site_map is None:
+        raise PipelineError("the cloud has no map {}".format(map_id))
+    floor = next((f for f in site_map.get("floors", []) if f.get("index") == floor_index), None)
+    if floor is None:
+        raise PipelineError("map {} has no floor {}".format(map_id, floor_index))
+    survey_doc = json.loads(client.get_artifact(map_id, floor_index, "survey").decode("utf-8"))
+    rotation, angle = moving.levelling_of(survey_doc)
+    progress(STAGE_PLANNING, 0.15)
+    out = work / "planning"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    like = _write_like(out, floor, client.get_artifact(map_id, floor_index, "grid"))
+    (out / "track.csv").write_bytes(client.get_artifact(map_id, floor_index, "track"))
+    # Only this floor (planning_grid.py reads floors[0] as the --like grid's), and
+    # the map's zones.
+    _write_json(out / "map.json", {"map_id": map_id, "floors": [floor],
+                                   "zones": site_map.get("zones", [])})
+    levelled = raw @ np.asarray(rotation, dtype=np.float64).T if rotation is not None else raw
+    mods["tf"].write_pcd(out / "levelled.pcd", levelled)
+    del levelled
+    progress(STAGE_PLANNING, 0.35)
+    options = config.planning
+    argv = [str(out / "levelled.pcd"), str(out / "track.csv"), "--like", str(like),
+            "--map-json", str(out / "map.json"), "--out", str(out), "--name", "floor{}".format(floor_index),
+            "--free", "walked", "--corridor", str(options.corridor_m), "--swept", str(options.swept_m),
+            "--min-hits", str(options.min_hits),
+            "--min-obstacle-area", str(options.min_obstacle_area_m2),
+            "--min-path-coverage", str(options.min_path_coverage)]
+    _log("planning_grid.py " + " ".join(argv))
+    code = _tool("building the planning grid", lambda: mods["pg"].main(argv))
+    (out / "levelled.pcd").unlink(missing_ok=True)
+    stats = _read_json(out / "floor{}_planning.json".format(floor_index)) or {}
+    pgm = out / "floor{}_planning.pgm".format(floor_index)
+    if code != 0 or not pgm.is_file():
+        because = ", ".join(stats.get("rejected_because") or []) or "exit {}".format(code)
+        raise PipelineError("planning_grid.py refused it: {}".format({
+            "path_coverage": "the walked path is not one connected free area "
+                             "(coverage {:.0%})".format(stats.get("path_coverage") or 0),
+            "cloud_not_level": "the map is still tilted after levelling",
+        }.get(because, because)))
+    progress(STAGE_UPLOAD_PLANNING)
+    client.put_planning(map_id, floor_index, pgm.read_bytes())
+    progress(STAGE_UPLOAD_PLANNING, 1.0)
+    _log("planning grid stored for {} floor {} (levelled {:.2f} deg on the server)".format(
+        map_id, floor_index, angle))
+    return True
+
+
+# --------------------------------------------------------------------------
+# find-moving
+# --------------------------------------------------------------------------
+
+def run_find_moving(params: dict, config: PipelineConfig, report: Optional[Report] = None,
+                    client: Optional[BackendClient] = None) -> PipelineResult:
+    progress = Progress(FIND_MOVING_PLAN, report)
+    result = PipelineResult(survey_id=params.get("survey_id"), map_id=params.get("map_id"))
+    started = time.time()
+    try:
+        _find_moving(params, config, progress, result, client)
+    except ValueError as error:   # a survey id that is not a plain name
+        result.error = str(error)
+    except PipelineError as error:
+        result.error = str(error)
+    except BackendError as error:
+        result.error = str(error)
+    except MemoryError:
+        result.error = "the robot ran out of memory looking for things that moved"
+    result.details["seconds"] = round(time.time() - started, 1)
+    return result
+
+
+def _find_moving(params: dict, config: PipelineConfig, progress: Progress,
+                 result: PipelineResult, client: Optional[BackendClient]) -> None:
+    mods = load()
+    progress(STAGE_CHECKING)
+    survey_id = params["survey_id"]
+    map_id = params["map_id"]
+    floor = int(params.get("floor_index", 0))
+    sensitivity = float(params.get("sensitivity", moving.DEFAULT_SENSITIVITY))
+    survey_dir = config.survey_dir_for(survey_id)
+    work = survey_dir / WORK
+    cloud_path = work / "cloud.pcd"
+    if not cloud_path.is_file():
+        raise PipelineError("survey {} is no longer kept on this robot (or was never processed "
+                            "here), so it cannot be searched again".format(survey_id))
+    with retention.Running(survey_dir):
+        _find_moving_in(survey_id, map_id, floor, sensitivity, survey_dir, work, cloud_path,
+                        config, progress, result, client, mods)
+
+
+def _find_moving_in(survey_id, map_id, floor, sensitivity, survey_dir, work, cloud_path, config,
+                    progress, result, client, mods) -> None:
+    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                     config.http_timeout_s, config.upload_timeout_s)
+    # The map floor must still be the one this survey made: a re-survey of the
+    # floor replaces its cloud, and this layer would land on someone else's map.
+    survey_doc = json.loads(client.get_artifact(map_id, floor, "survey").decode("utf-8"))
+    source = (survey_doc.get("source") or {}).get("cloud")
+    if source != "{}.pcd".format(survey_id):
+        raise PipelineError("floor {} of map {} was not made from survey {} (it was made from "
+                            "{}), so its moved list cannot be redone from this recording".format(
+                                floor, map_id, survey_id, source or "an upload"))
+    progress(STAGE_CLOUD)
+    cloud = _tool("reading the survey's map", lambda: mods["pf"].read_xyz(cloud_path))
+    progress(STAGE_REJUDGE)
+    counts_path = work / "counts.npz"
+    if counts_path.is_file():
+        counts, meta = moving.load_counts(counts_path)
+        progress(STAGE_REJUDGE, 0.3)
+    else:
+        try:
+            inputs = Inputs(survey_dir)
+        except PipelineError:
+            raise PipelineError("survey {}'s recording and its saved counts are both gone; it "
+                                "cannot be searched again".format(survey_id)) from None
+        expected = mcap_lite.metadata_counts(inputs.bag_dir).get(LIDAR_TOPIC)
+        counts, tally = moving.count(inputs.bag_file, cloud,
+                                     lambda f: progress(STAGE_REJUDGE, 0.9 * f),
+                                     expected_scans=expected)
+        moving.save_counts(counts, counts_path, tally, inputs.bag_file.name)
+        meta = {"scans": tally}
+    found = moving.judge(counts, cloud, sensitivity, meta)
+    if not found.accepted:
+        raise PipelineError(found.reason)
+    out = work / "find_moving" / "s{:.2f}".format(sensitivity)
+    moving.write_outputs(found, out, cloud)
+    if (found.spots > MAX_MOVED_BLOBS or (out / "moved.json").stat().st_size > MAX_MOVED_BYTES
+            or (out / "moved.pcd").stat().st_size > MAX_MOVED_CLOUD_BYTES):
+        raise PipelineError("at sensitivity {:.2f} the moved list is too large to send ({} spots, "
+                            "{:,} points); try a lower sensitivity".format(
+                                sensitivity, found.spots, len(found.moved_points)))
+    progress(STAGE_UPLOAD_MOVED)
+    # Raw frame, like the survey upload: the server levels both as it levelled
+    # that survey. The points replace the floor's moved.pcd, so the map
+    # editor's Remove works on every new spot.
+    answer = client.put_moved(map_id, floor, out / "moved.json", out / "moved.pcd", frame="survey")
+    result.moved_spots = found.spots
+    result.details.update({"sensitivity": sensitivity, "version": answer.get("version"),
+                           "dropped": len(answer.get("dropped") or []),
+                           "added": len(answer.get("added") or []),
+                           "moved_cloud_replaced": answer.get("moved_cloud_replaced")})
+    progress(STAGE_UPLOAD_MOVED, 1.0)

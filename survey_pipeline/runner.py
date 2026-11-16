@@ -1,0 +1,177 @@
+"""The bridge's entry points: run the pipeline in its own process, await the result.
+
+    result = await process_survey(survey_dir, params, report, config=cfg)
+    result = await find_moving(params, report, config=cfg)
+
+Why a separate process, not a thread: the moving-object search is minutes of
+numpy in Python loops (see guide 17 for the Jetson's numbers). In a thread it
+would hold the GIL between numpy calls and starve the bridge's event loop --
+the loop that carries E-Stop, drive and telemetry. In its own process, at a
+lower priority (`nice`), the bridge keeps its cores; and a numpy MemoryError or
+a crash costs the survey run, never the bridge. Cancelling the awaiting task
+stops the process.
+
+The child (`python -m survey_pipeline _child`) reads its job -- command,
+directory, params, config including the device key -- as one JSON line on
+stdin, so the key never appears in `ps`. It writes one JSON event per line on
+stdout:
+
+    {"type": "progress", "stage": "finding things that moved", "progress": 0.31}
+    {"type": "result", "result": {...PipelineResult...}}
+
+and its log (everything the vendored tools print) to
+`<survey_dir>/pipeline/pipeline.log` (`find_moving.log` for FIND_MOVING).
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+from .common import PipelineResult, Report
+from .config import PipelineConfig
+
+logger = logging.getLogger("survey_pipeline")
+
+EDGE_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TIMEOUT_S = 3 * 3600.0
+STOP_GRACE_S = 5.0
+
+
+def _plain(params: Any) -> dict:
+    if hasattr(params, "model_dump"):
+        return params.model_dump(mode="json")
+    return dict(params)
+
+
+async def _call_report(report: Optional[Report], stage: str, progress: float) -> None:
+    if report is None:
+        return
+    try:
+        outcome = report(stage, progress)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception:  # a broken progress callback must not end the run
+        logger.exception("survey pipeline: the progress callback failed")
+
+
+async def _run(job: dict, config: PipelineConfig, report: Optional[Report], log_path: Optional[Path],
+               timeout_s: float) -> PipelineResult:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(EDGE_ROOT), env.get("PYTHONPATH", "")) if p)
+    # Leave cores for the bridge and Nav2: numpy's own thread pools stay small.
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env.setdefault(name, "2")
+    log = None
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log = open(log_path, "ab")
+        except OSError:
+            log = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            config.python, "-m", "survey_pipeline", "_child",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=log if log is not None else asyncio.subprocess.DEVNULL,
+            cwd=str(EDGE_ROOT), env=env)
+    except OSError as error:
+        if log is not None:
+            log.close()
+        return PipelineResult(survey_id=job["params"].get("survey_id"),
+                              error="could not start the survey pipeline ({})".format(error))
+    result: Optional[PipelineResult] = None
+
+    async def pump() -> None:
+        nonlocal result
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            process.stdin.write((json.dumps({**job, "config": config.to_json()}) + "\n").encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass    # it died at start-up; its exit code and log say why
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                break
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if event.get("type") == "progress":
+                await _call_report(report, str(event.get("stage")), float(event.get("progress", 0.0)))
+            elif event.get("type") == "result":
+                result = PipelineResult.from_json(event.get("result") or {})
+        await process.wait()
+
+    try:
+        await asyncio.wait_for(pump(), timeout_s)
+    except asyncio.TimeoutError:
+        await _stop(process)
+        return PipelineResult(survey_id=job["params"].get("survey_id"),
+                              error="the survey pipeline did not finish in {:.0f} min and was "
+                                    "stopped; the recording is kept".format(timeout_s / 60))
+    except asyncio.CancelledError:
+        await _stop(process)
+        raise
+    finally:
+        if log is not None:
+            log.close()
+    if result is None:
+        where = " (see {})".format(log_path) if log_path is not None else ""
+        return PipelineResult(survey_id=job["params"].get("survey_id"),
+                              error="the survey pipeline stopped unexpectedly, exit {}{}".format(
+                                  process.returncode, where))
+    return result
+
+
+async def _stop(process) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+        await asyncio.wait_for(process.wait(), STOP_GRACE_S)
+    except ProcessLookupError:
+        return
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+
+
+async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
+                         config: Optional[PipelineConfig] = None, fresh: bool = False,
+                         timeout_s: float = DEFAULT_TIMEOUT_S) -> PipelineResult:
+    """After Stop & save (the map already saved with fastlio.save_fastlio_map
+    and the recorders stopped): make the draft map from `survey_dir` and upload
+    it. `params` is the survey's StartSurveyParams (name, floor_index, map_id,
+    survey_id). `report(stage, progress)` gets plain-words stages and the whole
+    run's 0..1. Never raises for a failed run: see PipelineResult.error."""
+    config = config or PipelineConfig.from_env()
+    survey_dir = Path(survey_dir)
+    job = {"command": "process", "survey_dir": str(survey_dir), "params": _plain(params),
+           "fresh": bool(fresh)}
+    log_path = survey_dir / "pipeline" / "pipeline.log" if survey_dir.is_dir() else None
+    return await _run(job, config, report, log_path, timeout_s)
+
+
+async def find_moving(params, report: Optional[Report] = None, *,
+                      config: Optional[PipelineConfig] = None,
+                      timeout_s: float = DEFAULT_TIMEOUT_S) -> PipelineResult:
+    """FIND_MOVING: re-judge a kept survey at `params.sensitivity` and replace
+    the map floor's moved list. Seconds when the survey's counts are kept,
+    minutes when only the bag is."""
+    config = config or PipelineConfig.from_env()
+    plain = _plain(params)
+    try:
+        survey_dir = config.survey_dir_for(plain.get("survey_id", ""))
+    except ValueError as error:
+        return PipelineResult(survey_id=plain.get("survey_id"), map_id=plain.get("map_id"),
+                              error=str(error))
+    log_path = survey_dir / "pipeline" / "find_moving.log" if survey_dir.is_dir() else None
+    return await _run({"command": "find-moving", "params": plain}, config, report, log_path,
+                      timeout_s)
