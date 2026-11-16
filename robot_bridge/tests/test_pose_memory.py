@@ -834,3 +834,54 @@ def test_env_example_documents_both_settings():
     text = (pathlib.Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
     assert "#NAV_RESTORE_POSE=true" in text and "#NAV_RESTORE_POSE_MAX_AGE_H=72" in text
 
+
+
+# -- a survey clears it (2026-11-16)
+
+
+def test_a_survey_clears_the_saved_pose_so_nothing_is_restored_when_nav_returns(tmp_path, caplog):
+    memory, link, wall = _memory(tmp_path, saved=_record())
+    assert memory.saved is not None
+    with caplog.at_level(logging.INFO, logger="robot_bridge.pose_memory"):
+        memory.invalidate("survey sv-1")
+    record, = memory._writer.submitted
+    assert record["invalidated"] == "survey sv-1" and "x" not in record
+    assert "cleared the robot's saved position (survey sv-1)" in caplog.text
+    # Nav comes back after the survey: AMCL has no pose, the scan is steady.
+    pose, _ = _tick_until(memory, 0.0, 60.0)
+    assert pose is None and link.restored == []
+
+
+def test_a_cleared_file_restores_nothing_after_a_bridge_restart_either(tmp_path, caplog):
+    path = tmp_path / "last-pose.json"
+    writer = StateWriter(path)
+    memory, _, _ = _memory(tmp_path, saved=_record(), writer=writer)
+    memory.invalidate("survey sv-1")
+    assert writer.close()
+    with caplog.at_level(logging.INFO, logger="robot_bridge.pose_memory"):
+        assert pose_memory.load_saved(path) is None
+    assert "it was cleared at" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    again = PoseMemory(FakeLink(), path, robot_id=ROBOT, map_id=MAP, map_hash=HASH, clock=lambda: 0.0,
+                       wall=Wall(), synced=lambda: True, writer=FakeWriter())
+    assert _tick_until(again, 0.0, 60.0) == (None, None)
+
+
+def test_after_a_survey_only_a_new_placement_lets_saves_resume(tmp_path):
+    memory, link, _ = _memory(tmp_path)
+    link.placements = 3
+    memory.invalidate("survey sv-1")
+    memory._writer.submitted.clear()
+    # AMCL's pre-survey pose, still fresh while Nav2 is being stopped, and vouched for.
+    link.pose(1.0, 2.0, 0.5, at=100.0)
+    link.last_localisation = LocalisationVerdict(True, "an idle correction", 99.0)
+    assert not memory.save_tick(100.0)
+    assert not memory.save_tick(200.0, force=True)          # not even on shutdown
+    # After the survey the operator sets the position; the lidar confirms it.
+    link.placements = 4
+    link.pose(7.0, -1.0, 1.2, at=300.0)
+    link.last_localisation = LocalisationVerdict(True, "a matched placement", 299.0)
+    assert memory.save_tick(300.0)
+    data, = memory._writer.submitted
+    assert (data["x"], data["y"]) == (7.0, -1.0)
+    assert memory.saved is not None and memory.saved.x_m == 7.0

@@ -429,6 +429,30 @@ class ConnectionManager:
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/logs"
         self._client.publish(topic, batch.model_dump_json(), qos=0, retain=False)
 
+    # The three 0.0.23 topics (docs/02-system-architecture.md). Typed loosely,
+    # like publish_logs: survey.py and sensors.py are imported lazily, so this
+    # module still imports on a device whose shared/ is older.
+
+    def publish_survey_status(self, status) -> None:
+        # A shared.schemas.survey.SurveyStatus (survey_controller.py). Retained,
+        # QoS 1: a console that opens mid-survey -- or after one -- reads where
+        # it stands without waiting for the next tick.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/survey/status"
+        self._client.publish(topic, status.model_dump_json(), qos=1, retain=True)
+
+    def publish_survey_map(self, frame) -> None:
+        # A shared.schemas.survey.SurveyMapFrame, about every 2 s while a survey
+        # records. QoS 0 and never retained, like the scan: the next one
+        # replaces it, and a late viewer waits two seconds for it.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/survey/map"
+        self._client.publish(topic, frame.model_dump_json(), qos=0, retain=False)
+
+    def publish_lidar_mount(self, status) -> None:
+        # A shared.schemas.sensors.LidarMountStatus (lidar_calibration.py).
+        # Retained, QoS 1: it changes rarely, and the Sensors panel and the
+        # bell read it whenever they open.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/sensors/lidar_mount"
+        self._client.publish(topic, status.model_dump_json(), qos=1, retain=True)
 
     @staticmethod
     def _parse_broker_url(url: str) -> Tuple[str, int]:

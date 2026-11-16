@@ -1,0 +1,1105 @@
+"""Surveying a site from the console (schema 0.0.23): START_SURVEY, STOP_SURVEY, FIND_MOVING.
+
+Until 2026-11-16 a survey meant SSH to the device and scripts/survey/start.sh
+by hand. This runs the same scripts for the console, with the map growing live
+while the operator drives, and hands the result to the post-survey pipeline.
+
+WHAT HAPPENS
+------------
+START_SURVEY (ack once the start is under way; the rest is on survey/status):
+  starting   the pause file is written, so the nav stack (nav_service.sh) lets
+             go of the lidar; once no lidar driver or FAST-LIO2 runs,
+             scripts/survey/start.sh starts the driver, the bag and FAST-LIO2
+             (cameras only if StartSurveyParams.cameras asks: off by default)
+             and the live map child (survey_map.py) starts
+  recording  the operator drives with the ordinary controls; survey/map every
+             ~2 s, survey/status every second
+STOP_SURVEY save (ack once the stop is under way):
+  saving     /map_save, then the recorders stop (stop.sh); the pause file is
+             removed, so nav comes back by itself
+  processing the post-survey pipeline (survey_pipeline.process_survey):
+  uploading  find what moved, build the planning grid, upload a draft map
+  done       with the draft's map_id and how many moved spots it found
+STOP_SURVEY discard: the recorders stop without saving, the survey's folder
+  is deleted, the pause file removed: `discarded`.
+Anything that goes wrong: `failed` with the reason in plain words, the
+  recorders stopped, the pause file removed. A recording that exists is kept.
+FIND_MOVING: the pipeline's find_moving on a kept survey, reported the same
+  way (processing -> done | failed), for that survey's id. Unlike the others
+  its ack waits for the end, and carries {"map_id", "moved_spots"} or
+  {"error"} (command_sender).
+
+WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
+  * a second survey, or FIND_MOVING, while one is starting, recording or being
+    processed (REJECTED_SURVEY_BUSY);
+  * a survey id already used on this device (REJECTED_SURVEY_EXISTS), or one
+    that is not a plain name (REJECTED_INVALID_PARAMS: letters, digits, _ . -,
+    starting with a letter or digit -- it names a folder);
+  * a disk with less than SURVEY_MIN_FREE_GB free (REJECTED_DISK_FULL).
+While the lidar is the survey's (`lidar_held`: starting, recording, saving),
+safety_manager refuses NAV_GOTO, START_MISSION, RESET_POSITION and RESUME
+with REJECTED_SURVEY_ACTIVE. DRIVE and the manual controls work as always.
+E-Stop does not touch the survey: the operator decides to save or discard.
+
+GUARDS while recording: past SURVEY_MAX_DURATION_S, or with the disk below
+half of SURVEY_MIN_FREE_GB, the survey is stopped and saved by itself.
+
+A BRIDGE RESTART MID-SURVEY never leaves the lidar held. The survey in
+progress is kept in BRIDGE_STATE_DIR/survey-active.json; a bridge that starts
+and finds it stops whatever is left of the recorders (stop.sh --no-save; the
+bridge's own unit usually took them down already: KillMode=control-group),
+keeps the recording, removes the pause file and publishes `failed` saying so.
+The same happens on a clean shutdown (close()).
+
+WHERE THINGS ARE: one folder per survey, <SURVEY_ROOT>/<survey id>/ (default
+~/surveys), in the layout the post-survey pipeline reads (survey_pipeline/
+config.py) -- start.sh records there when SURVEY_OUT is set:
+  bag/          the lidar bag (/livox/lidar /livox/imu /foot_odom/data /Odometry /path)
+  cameras/      the optional camera bag (only with cameras on)
+  map.pcd       FAST-LIO2's map, from /map_save at Stop & save
+  survey.json   what was asked: survey_id, name, floor_index, map_id, cameras,
+                robot_id, site_id, stamp, started_at, stopped_at, elapsed_s
+  logs/         the run's driver / FAST-LIO2 / bag logs
+  pipeline/     the pipeline's own work (survey_pipeline)
+
+The schema (shared/schemas/survey.py, 0.0.23) is loaded lazily, as log_feed
+does: a device whose shared/ is older runs without surveys (one warning).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from clock import utc_now
+
+logger = logging.getLogger("robot_bridge.survey_controller")
+
+LIDAR_HELD_STATES = frozenset({"starting", "recording", "saving"})
+BUSY_STATES = frozenset({"starting", "recording", "saving", "processing", "uploading"})
+
+SURVEY_SCRIPTS = ("env.sh", "start.sh", "stop.sh", "status.sh", "camera_bag.sh")
+STATUS_EVERY_S = 1.0
+# start.sh waits up to 20 s for /livox/lidar, plus the camera recorder's settle.
+START_TIMEOUT_S = 60.0
+# stop.sh: /map_save (timeout 60) plus ~15 s of stopping.
+STOP_TIMEOUT_S = 120.0
+MAP_CHILD_CLOSE_S = 3.0
+LIDAR_PROCESSES = ("livox_ros_drive", "fastlio_mapping")
+
+
+class SurveyRejected(Exception):
+    """Refused before anything started: '<CODE>: <plain words>'."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
+class SurveyFailed(Exception):
+    """A step failed after the start; the message is for the operator."""
+
+
+def load_survey_schema():
+    """shared.schemas.survey, or None on a device whose shared/ predates 0.0.23."""
+    try:
+        from shared.schemas import survey
+    except ImportError:
+        return None
+    return survey
+
+
+def load_survey_pipeline():
+    """Edge C's survey_pipeline package (roverhub-edge/survey_pipeline), or None
+    when it is not on this device. Appended to sys.path, so nothing in it can
+    shadow a bridge module."""
+    edge_root = str(Path(__file__).resolve().parent.parent)
+    if edge_root not in sys.path:
+        sys.path.append(edge_root)
+    try:
+        import survey_pipeline  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    if not hasattr(survey_pipeline, "process_survey"):
+        return None
+    return survey_pipeline
+
+
+class PipelineAdapter:
+    """survey_pipeline with this bridge's PipelineConfig (cloud, device key,
+    site, robot, SURVEY_ROOT) handed to every call."""
+
+    def __init__(self, module, config) -> None:
+        self._module = module
+        self._config = config
+
+    async def process_survey(self, survey_dir, params, report):
+        return await self._module.process_survey(survey_dir, params, report, config=self._config)
+
+    async def find_moving(self, params, report):
+        return await self._module.find_moving(params, report, config=self._config)
+
+    def state_for_stage(self, stage: str) -> str:
+        return self._module.state_for_stage(stage)
+
+
+def build_pipeline(config, survey_root: Path):
+    """The post-survey pipeline for this bridge, or None when survey_pipeline
+    is not on this device (or will not configure)."""
+    module = load_survey_pipeline()
+    if module is None:
+        return None
+    try:
+        pipeline_config = module.PipelineConfig.from_env(
+            cloud_api_url=config.cloud_api_url, cloud_api_key=config.cloud_api_key,
+            site_id=config.site_id, robot_id=config.robot_id, survey_root=Path(survey_root))
+    except Exception:  # noqa: BLE001 -- the bridge runs without it
+        logger.exception("survey_pipeline could not be configured; saved surveys will not be made into maps")
+        return None
+    return PipelineAdapter(module, pipeline_config)
+
+
+def safe_name(survey_id: str) -> str:
+    """The survey id with only letters, digits, _ and - (the scripts' stamp)."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", survey_id)[:64] or "survey"
+
+
+# A survey id names its folder: survey_pipeline.config.SURVEY_ID_RE's rule.
+SURVEY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def plain_survey_id(survey_id: str) -> bool:
+    return bool(SURVEY_ID_RE.fullmatch(survey_id)) and ".." not in survey_id
+
+
+def read_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def running_process_names() -> List[str]:
+    """Every process name (comm) on this host; empty where there is no /proc."""
+    names = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return names
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/comm", encoding="utf-8", errors="replace") as f:
+                names.append(f.read().strip())
+        except OSError:
+            continue
+    return names
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---- the nav stack's pause file -----------------------------------------------------
+
+class NavPause:
+    """The pause file nav_service.sh watches (its header, "Lending the lidar to
+    a survey"): present, the nav stack stops its driver and waits; gone, it
+    takes the lidar back. Carries this boot's id, so a reboot mid-survey never
+    keeps nav off."""
+
+    def __init__(self, path: Path, boot_id: Callable[[], str] = read_boot_id) -> None:
+        self.path = Path(path)
+        self._boot_id = boot_id
+
+    @property
+    def engaged(self) -> bool:
+        return self.path.exists()
+
+    def engage(self, survey_id: str) -> None:
+        _atomic_write(self.path, f"boot_id={self._boot_id()}\nsurvey_id={survey_id}\nat={utc_now().isoformat()}\n")
+
+    def release(self) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+# ---- the scripts --------------------------------------------------------------------
+
+@dataclass
+class SurveyOutputs:
+    lidar_bag: Path
+    camera_bag: Path
+    map_pcd: Path
+
+
+def outputs_in(survey_dir: Path) -> SurveyOutputs:
+    """Where start.sh records with SURVEY_OUT set (survey_pipeline's layout)."""
+    survey_dir = Path(survey_dir)
+    return SurveyOutputs(lidar_bag=survey_dir / "bag", camera_bag=survey_dir / "cameras",
+                         map_pcd=survey_dir / "map.pcd")
+
+
+class ScriptRunner:
+    """scripts/survey/{start,stop}.sh, run the way the README says: copied into
+    a run folder (SURVEY_RUN_DIR) that holds their pid files and logs, with
+    SURVEY_STAMP naming the run and SURVEY_OUT the survey's folder."""
+
+    def __init__(self, scripts_dir: Path, run_dir: Path) -> None:
+        self.scripts_dir = Path(scripts_dir)
+        self.run_dir = Path(run_dir)
+
+    def _env(self, stamp: str, out: Optional[Path] = None) -> Dict[str, str]:
+        env = dict(os.environ)
+        env["SURVEY_RUN_DIR"] = str(self.run_dir)
+        env["SURVEY_STAMP"] = stamp
+        if out is not None:
+            env["SURVEY_OUT"] = str(out)
+        for name in ("D", "CAM_BAG_OUT"):
+            env.pop(name, None)
+        return env
+
+    def _prepare(self) -> None:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        for name in SURVEY_SCRIPTS:
+            src = self.scripts_dir / name
+            if not src.exists():
+                raise SurveyFailed(f"the survey scripts are missing on this device ({src})")
+            shutil.copyfile(src, self.run_dir / name)
+
+    async def _run(self, args: List[str], stamp: str, timeout_s: float, out_dir: Optional[Path] = None) -> tuple:
+        """(exit status, output) of one script. Its output goes to a file, not
+        a pipe: start.sh leaves the recorders running in the background, and
+        anything among them (the ros2 daemon) holding a pipe open would make
+        "the script ended" wait for them. Its own session, so a start that is
+        cancelled or hangs is killed with everything it started."""
+        name = Path(args[0]).name
+        log = self.run_dir / f"{name}.out"
+        with open(log, "wb") as out:
+            proc = await asyncio.create_subprocess_exec(
+                "bash", *args, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out,
+                env=self._env(stamp, out_dir), cwd=str(self.run_dir), start_new_session=True,
+            )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout_s)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            _kill_group(proc)
+            raise
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        for line in text.splitlines():
+            logger.info("survey %s: %s", name, line)
+        return proc.returncode, text
+
+    async def start(self, stamp: str, cameras: str, survey_dir: Path) -> None:
+        self._prepare()
+        try:
+            rc, out = await self._run([str(self.run_dir / "start.sh"), "--cameras", cameras], stamp,
+                                      START_TIMEOUT_S, survey_dir)
+        except asyncio.TimeoutError:
+            raise SurveyFailed(f"the lidar driver and FAST-LIO2 did not start within {START_TIMEOUT_S:g} s") from None
+        if rc != 0:
+            last = next((ln for ln in reversed(out.splitlines()) if ln.strip()), f"exit status {rc}")
+            raise SurveyFailed(f"the survey could not start: {last.strip()}")
+
+    async def stop(self, stamp: str, save: bool) -> Optional[str]:
+        """Stop the recorders; with save, /map_save first. Returns None, or why
+        the map was not saved (the recorders are then stopped anyway)."""
+        if not (self.run_dir / "stop.sh").exists():
+            self._prepare()
+        args = [str(self.run_dir / "stop.sh")] + ([] if save else ["--no-save"])
+        try:
+            rc, out = await self._run(args, stamp, STOP_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            rc, out = -1, f"stop.sh did not finish within {STOP_TIMEOUT_S:g} s"
+        if save and rc == 3:
+            await self.stop(stamp, save=False)
+            return "FAST-LIO2 did not save the map (no map file after /map_save)"
+        if rc != 0:
+            if save:
+                await self.stop(stamp, save=False)
+            return f"stopping the recorders failed: {out.strip().splitlines()[-1] if out.strip() else rc}"
+        return None
+
+    def logs_into(self, dest: Path) -> None:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("driver.log", "bag.log", "fastlio.log", "cam_bag.log"):
+            src = self.run_dir / name
+            if src.exists():
+                try:
+                    shutil.copyfile(src, dest / name)
+                except OSError:
+                    pass
+
+
+def _kill_group(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, AttributeError, OSError):
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+
+
+def dir_size_mb(*paths: Path) -> Optional[float]:
+    total, found = 0, False
+    for path in paths:
+        if not path.exists():
+            continue
+        found = True
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    return round(total / 1e6, 1) if found else None
+
+
+# ---- the live map child ---------------------------------------------------------------
+
+class MapChild:
+    """survey_map.py as a child process: its `map` and `stats` lines go to the
+    callbacks; anything wrong with it only costs the live map, never the
+    recording."""
+
+    def __init__(self, spawn: Callable[[], Awaitable[Any]], on_map: Callable[[dict], None],
+                 on_stats: Callable[[dict], None]) -> None:
+        self._spawn = spawn
+        self._on_map = on_map
+        self._on_stats = on_stats
+        self._proc = None
+        self._reader: Optional[asyncio.Task] = None
+
+    async def start(self) -> None:
+        try:
+            self._proc = await self._spawn()
+        except Exception as exc:  # noqa: BLE001 -- the survey records without it
+            logger.warning("survey: the live map could not start (%s); recording without it", exc)
+            return
+        self._reader = asyncio.ensure_future(self._read())
+
+    async def _read(self) -> None:
+        proc = self._proc
+        warned = 0
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            try:
+                if "map" in obj:
+                    self._on_map(obj["map"])
+                elif "stats" in obj:
+                    self._on_stats(obj["stats"])
+                elif "error" in obj and warned < 10:
+                    warned += 1
+                    logger.warning("survey map: %s", obj["error"])
+            except Exception:  # noqa: BLE001 -- one bad line must not end the reader
+                logger.exception("survey map: a line could not be used")
+        if proc.returncode not in (None, 0):
+            logger.warning("survey map child exited with %s", proc.returncode)
+
+    async def close(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), MAP_CHILD_CLOSE_S)
+            except asyncio.TimeoutError:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), MAP_CHILD_CLOSE_S)
+                except asyncio.TimeoutError:
+                    proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
+        if self._reader is not None:
+            self._reader.cancel()
+            self._reader = None
+
+
+def spawn_map_child(python: str) -> Callable[[], Awaitable[Any]]:
+    """survey_map.py under `python` (SURVEY_PYTHON: one that can import rclpy
+    and numpy, scripts/ros2_python.sh on a device). The child runs on the
+    survey's own DDS settings: start.sh's env.sh unsets CYCLONEDDS_URI, so the
+    bridge's robot-link config is dropped here too, or the two would not see
+    each other."""
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    async def spawn():
+        env = dict(os.environ)
+        env.pop("CYCLONEDDS_URI", None)
+        return await asyncio.create_subprocess_exec(
+            python, os.path.join(here, "survey_map.py"),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=here, env=env,
+        )
+
+    return spawn
+
+
+# ---- the controller -------------------------------------------------------------------
+
+class SurveyController:
+    def __init__(
+        self,
+        schema,
+        robot_id: str,
+        site_id: str,
+        runner,
+        nav_pause: NavPause,
+        survey_root: Path,
+        state_file: Path,
+        publish_status: Callable[[Any], None],
+        publish_map: Callable[[Any], None],
+        map_spawner: Optional[Callable[[], Awaitable[Any]]] = None,
+        pipeline=None,
+        lidar_processes: Callable[[], List[str]] = running_process_names,
+        disk_free_gb: Optional[Callable[[Path], float]] = None,
+        max_duration_s: float = 3600.0,
+        min_free_gb: float = 2.0,
+        yield_timeout_s: float = 45.0,
+        poll_s: float = 0.5,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._schema = schema
+        self.robot_id = robot_id
+        self.site_id = site_id
+        self._runner = runner
+        self._pause = nav_pause
+        self._root = Path(survey_root)
+        self._state_file = Path(state_file)
+        self._publish_status = publish_status
+        self._publish_map = publish_map
+        self._map_spawner = map_spawner
+        self._pipeline = pipeline
+        self._lidar_processes = lidar_processes
+        self._disk_free_gb = disk_free_gb or _disk_free_gb
+        self._max_duration_s = max_duration_s
+        self._min_free_gb = min_free_gb
+        self._yield_timeout_s = yield_timeout_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._status = schema.SurveyStatus(robot_id=robot_id, site_id=site_id, state="idle",
+                                           updated_at=utc_now().isoformat())
+        self._params = None
+        self._stamp: Optional[str] = None
+        self._started_mono: Optional[float] = None
+        self._task: Optional[asyncio.Task] = None
+        self._map_child: Optional[MapChild] = None
+        self._map_seq = 0
+        self._stop_requested: Optional[bool] = None  # None, or save?
+        # Called with the survey id once a survey is recording: the robot is
+        # about to be driven with nothing localising it, so main clears the
+        # saved position (pose_memory.invalidate). Never allowed to fail it.
+        self.on_recording: Optional[Callable[[str], None]] = None
+        self._lock = asyncio.Lock()
+
+    # -- what others read --
+    @property
+    def status(self):
+        return self._status
+
+    @property
+    def state(self) -> str:
+        return self._status.state
+
+    @property
+    def lidar_held(self) -> bool:
+        """The survey has the lidar: NAV_GOTO, START_MISSION, RESET_POSITION
+        and RESUME are refused (safety_manager)."""
+        return self._status.state in LIDAR_HELD_STATES
+
+    @property
+    def busy(self) -> bool:
+        return self._status.state in BUSY_STATES
+
+    def survey_dir(self, survey_id: str) -> Path:
+        """<SURVEY_ROOT>/<survey id> -- survey_pipeline.config.survey_dir_for's rule."""
+        if not plain_survey_id(survey_id):
+            raise SurveyRejected("REJECTED_INVALID_PARAMS",
+                                 f"survey_id {survey_id!r} is not a plain name (letters, digits, '_', '.', '-')")
+        return self._root / survey_id
+
+    # -- status --
+    def _set(self, **changes) -> None:
+        if self._started_mono is not None and self._status.state in ("starting", "recording"):
+            changes.setdefault("elapsed_s", max(0.0, self._clock() - self._started_mono))
+        changes["updated_at"] = utc_now().isoformat()
+        self._status = self._status.model_copy(update=changes)
+        self._publish()
+
+    def _publish(self) -> None:
+        try:
+            status = self._schema.SurveyStatus.model_validate(self._status.model_dump())
+            self._publish_status(status)
+        except Exception:  # noqa: BLE001 -- a status must never break the survey
+            logger.exception("survey: publishing the status failed")
+
+    def publish_current(self) -> None:
+        """survey/status as it stands (at start, and on every broker connect)."""
+        self._publish()
+
+    # -- the active-survey record (restart cleanup) --
+    def _remember(self) -> None:
+        params = self._params
+        record = {
+            "survey_id": params.survey_id, "name": params.name, "stamp": self._stamp,
+            "survey_dir": str(self._root / params.survey_id),
+            "state": self._status.state, "cameras": params.cameras,
+            "started_at": self._status.started_at,
+        }
+        try:
+            _atomic_write(self._state_file, json.dumps(record))
+        except OSError:
+            logger.exception("survey: could not write %s", self._state_file)
+
+    def _forget(self) -> None:
+        try:
+            self._state_file.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.exception("survey: could not remove %s", self._state_file)
+
+    async def recover(self) -> None:
+        """At bridge start, before any command: a survey the previous bridge
+        left is ended -- recorders stopped, recording kept, pause removed,
+        `failed` published. With none, the idle status is published once."""
+        try:
+            record = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            record = None
+        except (OSError, ValueError):
+            logger.exception("survey: %s is unreadable; treating it as an interrupted survey", self._state_file)
+            record = {}
+        if record is None:
+            if self._pause.engaged:
+                logger.warning("survey: removing a pause file no survey owns (%s)", self._pause.path)
+            self._pause.release()
+            self._publish()
+            return
+        stamp = record.get("stamp")
+        kept = record.get("survey_dir")
+        was = record.get("state", "recording")
+        logger.error("survey %s was %s when the bridge stopped; ending it", record.get("survey_id"), was)
+        if stamp and was in LIDAR_HELD_STATES:
+            try:
+                await self._runner.stop(stamp, save=False)
+            except Exception:  # noqa: BLE001 -- the pause must still go
+                logger.exception("survey: stopping the previous recorders failed")
+        self._pause.release()
+        self._forget()
+        where = f" -- the recording is kept ({kept})" if kept else ""
+        reason = ("the bridge restarted while the map was being processed" if was in ("processing", "uploading")
+                  else "the bridge restarted during the survey")
+        self._status = self._schema.SurveyStatus(
+            robot_id=self.robot_id, site_id=self.site_id, state="failed",
+            survey_id=record.get("survey_id"), name=record.get("name"),
+            started_at=record.get("started_at"), cameras=record.get("cameras") or "off",
+            error=reason + where, updated_at=utc_now().isoformat())
+        self._publish()
+
+    # -- START_SURVEY --
+    async def start(self, params, by: Optional[str] = None) -> None:
+        """Checks, then the start runs in the background; returns at once."""
+        async with self._lock:
+            if self.busy:
+                if params.survey_id == self._status.survey_id and self.state in ("starting", "recording"):
+                    return  # the same start again: it is already under way
+                raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                     f"survey {self._status.survey_id!r} is {self.state} -- stop it first")
+            sdir = self.survey_dir(params.survey_id)
+            if sdir.exists():
+                raise SurveyRejected("REJECTED_SURVEY_EXISTS",
+                                     f"survey {params.survey_id!r} was already recorded on this robot")
+            try:
+                free = self._disk_free_gb(self._root)
+            except OSError:
+                free = None
+            if free is not None and free < self._min_free_gb:
+                raise SurveyRejected("REJECTED_DISK_FULL",
+                                     f"only {free:.1f} GB free on the robot's computer; a survey needs "
+                                     f"{self._min_free_gb:g} GB")
+            self._params = params
+            self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
+            self._stop_requested = None
+            self._started_mono = None
+            self._map_seq = 0
+            self._status = self._schema.SurveyStatus(
+                robot_id=self.robot_id, site_id=self.site_id, state="starting",
+                survey_id=params.survey_id, name=params.name, cameras=params.cameras,
+                stage="Taking the lidar from navigation", updated_at=utc_now().isoformat())
+            self._remember()
+            self._publish()
+            logger.info("survey %s (%s) starting for %s, cameras %s", params.survey_id, params.name,
+                        by or "unknown", params.cameras)
+            self._task = asyncio.ensure_future(self._start_flow())
+
+    async def _start_flow(self) -> None:
+        params, stamp = self._params, self._stamp
+        try:
+            self._pause.engage(params.survey_id)
+            await self._wait_for_lidar()
+            if self._stop_requested is not None:
+                raise asyncio.CancelledError
+            self._set(stage="Starting the lidar and FAST-LIO2")
+            sdir = self.survey_dir(params.survey_id)
+            sdir.mkdir(parents=True, exist_ok=True)
+            await self._runner.start(stamp, params.cameras, sdir)
+            self._started_mono = self._clock()
+            self._set(state="recording", started_at=utc_now().isoformat(), stage=None, elapsed_s=0.0)
+            self._remember()
+            self._write_metadata()
+            if self.on_recording is not None:
+                try:
+                    self.on_recording(params.survey_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("survey: the on-recording hook failed")
+            if self._map_spawner is not None:
+                self._map_child = MapChild(self._map_spawner, self._on_map, self._on_stats)
+                await self._map_child.start()
+            logger.info("survey %s recording (%s)", params.survey_id, stamp)
+        except asyncio.CancelledError:
+            await self._end_start("stopped before recording began")
+            return
+        except SurveyFailed as exc:
+            await self._end_start(str(exc), failed=True)
+            return
+        except Exception as exc:  # noqa: BLE001 -- reported, never left holding the lidar
+            logger.exception("survey start failed")
+            await self._end_start(f"the survey could not start: {exc}", failed=True)
+            return
+        if self._stop_requested is not None:
+            self._task = asyncio.ensure_future(self._stop_flow(self._stop_requested))
+
+    async def _wait_for_lidar(self) -> None:
+        deadline = self._clock() + self._yield_timeout_s
+        while True:
+            holders = sorted({n for n in self._lidar_processes() if n in LIDAR_PROCESSES})
+            if not holders:
+                return
+            if self._stop_requested is not None:
+                return
+            if self._clock() >= deadline:
+                raise SurveyFailed(
+                    f"the lidar is still in use ({', '.join(holders)}) after {self._yield_timeout_s:g} s: "
+                    "the nav stack did not let go of it. If it was started by hand (nav_up.sh), stop it "
+                    "with scripts/nav_down.sh; if a survey was started over SSH, stop it with its stop.sh")
+            await asyncio.sleep(self._poll_s)
+
+    async def _end_start(self, reason: str, failed: bool = False) -> None:
+        """A start that did not reach recording: stop what it started, give
+        the lidar back, and say why."""
+        stamp = self._stamp
+        child, self._map_child = self._map_child, None
+        if child is not None:
+            await child.close()
+        try:
+            await self._runner.stop(stamp, save=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("survey: cleaning up after the start failed")
+        self._pause.release()
+        self._delete_survey()
+        self._forget()
+        if failed:
+            logger.error("survey %s failed to start: %s", self._params.survey_id, reason)
+            self._set(state="failed", stage=None, error=reason)
+        else:
+            self._set(state="discarded", stage=None)
+
+    # -- STOP_SURVEY --
+    async def stop(self, params, by: Optional[str] = None) -> None:
+        """Save or discard; returns once the stop is under way. A stop for a
+        survey that is not active is a no-op (a late repeat); for another
+        survey than the active one it is refused."""
+        async with self._lock:
+            active = self._status.survey_id
+            if not self.busy:
+                return
+            if self.state in ("processing", "uploading") and active == params.survey_id:
+                return
+            if active != params.survey_id:
+                raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                     f"survey {params.survey_id!r} is not the one recording ({active!r})")
+            if self.state == "saving" or self._stop_requested is not None:
+                return
+            logger.info("survey %s: %s requested by %s", active, "save" if params.save else "discard",
+                        by or "unknown")
+            self._stop_requested = bool(params.save)
+            if self.state == "starting":
+                # The start flow sees it and ends without recording.
+                if self._task is not None and not self._task.done():
+                    self._task.cancel()
+                return
+            self._task = asyncio.ensure_future(self._stop_flow(bool(params.save)))
+
+    async def _stop_flow(self, save: bool) -> None:
+        params, stamp = self._params, self._stamp
+        recorded = self._clock() - self._started_mono if self._started_mono is not None else 0.0
+        self._set(state="saving", stage="Saving the map" if save else "Stopping the recording",
+                  elapsed_s=max(0.0, recorded))
+        self._remember()
+        child, self._map_child = self._map_child, None
+        if child is not None:
+            await child.close()
+        try:
+            problem = await self._runner.stop(stamp, save)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("survey: stopping the recorders failed")
+            problem = f"stopping the recorders failed: {exc}"
+        self._pause.release()
+        sdir = self.survey_dir(params.survey_id)
+        try:
+            self._runner.logs_into(sdir / "logs")
+        except Exception:  # noqa: BLE001
+            logger.exception("survey: copying the logs failed")
+        if not save:
+            self._delete_survey()
+            self._forget()
+            self._set(state="discarded", stage=None)
+            logger.info("survey %s discarded", params.survey_id)
+            return
+        self._write_metadata(stopped=True)
+        if problem is not None:
+            self._forget()
+            self._set(state="failed", stage=None,
+                      error=f"{problem} -- the recording is kept ({sdir})")
+            return
+        await self._process(sdir, params)
+
+    async def _process(self, sdir: Path, params) -> None:
+        pipeline = self._pipeline
+        if pipeline is None:
+            self._forget()
+            self._set(state="failed", stage=None,
+                      error=f"the map was saved but the post-survey pipeline is not installed on this robot "
+                            f"-- the recording and the map are kept ({sdir})")
+            return
+        self._set(state="processing", stage="Preparing the map", progress=0.0)
+        self._remember()
+        try:
+            result = await pipeline.process_survey(sdir, params, self._reporter())
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("survey: the post-survey pipeline failed")
+            result = None
+            error = f"the post-survey pipeline failed: {exc}"
+        else:
+            error = getattr(result, "error", None)
+        self._forget()
+        if error or result is None or not getattr(result, "map_id", None):
+            self._set(state="failed", stage=None, progress=None,
+                      error=error or "the post-survey pipeline made no map")
+            return
+        self._set(state="done", stage=None, progress=1.0, map_id=result.map_id,
+                  moved_spots=getattr(result, "moved_spots", None))
+        logger.info("survey %s done: draft map %s", params.survey_id, result.map_id)
+
+    def _reporter(self) -> Callable[[str, float], None]:
+        """The pipeline's report(stage, progress): safe from any thread."""
+        loop = asyncio.get_running_loop()
+
+        def apply(stage: str, progress: float) -> None:
+            if self.state not in ("processing", "uploading"):
+                return
+            try:
+                p = min(1.0, max(0.0, float(progress)))
+            except (TypeError, ValueError):
+                p = None
+            state = _state_for_stage(self._pipeline, str(stage))
+            self._set(state=state, stage=str(stage)[:200], progress=p)
+
+        def report(stage: str, progress: float) -> None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                apply(stage, progress)
+            else:
+                loop.call_soon_threadsafe(apply, stage, progress)
+
+        return report
+
+    # -- FIND_MOVING --
+    async def find_moving(self, params, by: Optional[str] = None) -> dict:
+        """Refused at once (SurveyRejected) or run to its end; returns the
+        ack's result: {"survey_id", "map_id", "moved_spots"} or {"survey_id", "error"}.
+        survey/status follows it as it goes. The search is a task of its own:
+        a command that stops waiting does not stop it."""
+        await self._begin_find_moving(params, by)
+        task = self._task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return {"survey_id": params.survey_id, "error": "the search was stopped"}
+            raise
+        status = self._status
+        if status.state == "done":
+            return {"survey_id": params.survey_id, "map_id": status.map_id, "moved_spots": status.moved_spots}
+        return {"survey_id": params.survey_id, "error": status.error or "finding what moved failed"}
+
+    async def _begin_find_moving(self, params, by: Optional[str]) -> None:
+        async with self._lock:
+            if self.busy:
+                raise SurveyRejected("REJECTED_SURVEY_BUSY",
+                                     f"survey {self._status.survey_id!r} is {self.state} -- try again when it is done")
+            pipeline = self._pipeline
+            if pipeline is None or not hasattr(pipeline, "find_moving"):
+                raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
+                                     "the post-survey pipeline is not installed on this robot")
+            sdir = self.survey_dir(params.survey_id)
+            if not (sdir / "survey.json").exists():
+                raise SurveyRejected("REJECTED_SURVEY_NOT_FOUND",
+                                     f"this robot has no recording of survey {params.survey_id!r} any more")
+            name = None
+            try:
+                name = json.loads((sdir / "survey.json").read_text(encoding="utf-8")).get("name")
+            except (OSError, ValueError):
+                pass
+            self._params = None
+            self._started_mono = None
+            self._status = self._schema.SurveyStatus(
+                robot_id=self.robot_id, site_id=self.site_id, state="processing",
+                survey_id=params.survey_id, name=name, map_id=params.map_id,
+                stage="Finding what moved", progress=0.0, updated_at=utc_now().isoformat())
+            self._publish()
+            logger.info("survey %s: finding what moved again (sensitivity %.2f) for %s",
+                        params.survey_id, params.sensitivity, by or "unknown")
+            self._task = asyncio.ensure_future(self._find_moving_flow(params))
+
+    async def _find_moving_flow(self, params) -> None:
+        try:
+            result = await self._pipeline.find_moving(params, self._reporter())
+            error = getattr(result, "error", None)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("survey: finding what moved failed")
+            result, error = None, f"finding what moved failed: {exc}"
+        if error or result is None:
+            self._set(state="failed", stage=None, progress=None, error=error or "finding what moved gave nothing")
+            return
+        self._set(state="done", stage=None, progress=1.0,
+                  map_id=getattr(result, "map_id", None) or params.map_id,
+                  moved_spots=getattr(result, "moved_spots", None))
+
+    # -- the live map --
+    def _on_map(self, body: dict) -> None:
+        if self.state != "recording":
+            return
+        frame = self._schema.SurveyMapFrame(
+            robot_id=self.robot_id, site_id=self.site_id, survey_id=self._status.survey_id,
+            seq=self._map_seq, captured_at=utc_now().isoformat(), **body)
+        self._map_seq += 1
+        self._publish_map(frame)
+
+    def _on_stats(self, stats: dict) -> None:
+        if self.state != "recording":
+            return
+        drift = stats.get("drift")
+        update = {
+            "lidar_hz": _non_negative(stats.get("lidar_hz")),
+            "odometry_hz": _non_negative(stats.get("odometry_hz")),
+            "covered_m2": _non_negative(stats.get("covered_m2")) or 0.0,
+            "path_length_m": _non_negative(stats.get("path_length_m")) or 0.0,
+            "drift": drift if drift in ("good", "watch", "bad", "unknown") else "unknown",
+        }
+        # Not published here: the 1 Hz tick carries it.
+        self._status = self._status.model_copy(update=update)
+
+    # -- the 1 Hz tick and the guards --
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), STATUS_EVERY_S)
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                self._tick()
+            except Exception:  # noqa: BLE001 -- the tick must keep going
+                logger.exception("survey tick failed")
+
+    def _tick(self) -> None:
+        if self.state in ("starting", "saving", "processing", "uploading"):
+            self._set()
+            return
+        if self.state != "recording":
+            return
+        outputs = outputs_in(self.survey_dir(self._status.survey_id))
+        self._set(bag_mb=dir_size_mb(outputs.lidar_bag, outputs.camera_bag))
+        if self._stop_requested is not None:
+            return
+        elapsed = self._status.elapsed_s
+        reason = None
+        if elapsed >= self._max_duration_s:
+            reason = f"the survey reached its time limit ({self._max_duration_s / 60:g} min)"
+        else:
+            try:
+                free = self._disk_free_gb(self._root)
+            except OSError:
+                free = None
+            if free is not None and free < self._min_free_gb / 2:
+                reason = f"the robot's disk is nearly full ({free:.1f} GB free)"
+        if reason is not None:
+            logger.warning("survey %s: %s; stopping and saving", self._status.survey_id, reason)
+            self._stop_requested = True
+            self._task = asyncio.ensure_future(self._stop_flow(True))
+
+    # -- shutdown --
+    async def close(self) -> None:
+        """The bridge is stopping: never leave the lidar held. A survey still
+        recording is ended `failed` (its recording kept), a pipeline run is
+        abandoned (`failed`); never raises."""
+        try:
+            task = self._task
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=STOP_TIMEOUT_S)
+            if self.lidar_held:
+                child, self._map_child = self._map_child, None
+                if child is not None:
+                    await child.close()
+                if self._stamp:
+                    try:
+                        await self._runner.stop(self._stamp, save=False)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("survey: stopping the recorders at shutdown failed")
+                self._pause.release()
+                self._forget()
+                self._set(state="failed", stage=None,
+                          error="the bridge stopped during the survey -- the recording is kept"
+                                + (f" ({self._root / self._params.survey_id})" if self._params else ""))
+            elif self.busy:
+                self._forget()
+                self._set(state="failed", stage=None, progress=None,
+                          error="the bridge stopped while the map was being processed")
+        except Exception:  # noqa: BLE001
+            logger.exception("survey: shutdown cleanup failed")
+            self._pause.release()
+
+    # -- files --
+    def _write_metadata(self, stopped: bool = False) -> None:
+        params = self._params
+        if params is None or self._stamp is None:
+            return
+        sdir = self.survey_dir(params.survey_id)
+        path = sdir / "survey.json"
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            existing = {}
+        record = {
+            **existing,
+            "survey_id": params.survey_id, "name": params.name, "floor_index": params.floor_index,
+            "map_id": params.map_id, "cameras": params.cameras,
+            "robot_id": self.robot_id, "site_id": self.site_id,
+            "stamp": self._stamp, "started_at": self._status.started_at,
+        }
+        if stopped:
+            record["stopped_at"] = utc_now().isoformat()
+            record["elapsed_s"] = round(self._status.elapsed_s, 1)
+        try:
+            _atomic_write(path, json.dumps(record, indent=2))
+        except OSError:
+            logger.exception("survey: could not write %s", path)
+
+    def _delete_survey(self) -> None:
+        """A discarded survey's folder -- this survey's, and only under the root."""
+        params = self._params
+        if params is None or not plain_survey_id(params.survey_id):
+            return
+        shutil.rmtree(self._root / params.survey_id, ignore_errors=True)
+
+
+def _state_for_stage(pipeline, stage: str) -> str:
+    judge = getattr(pipeline, "state_for_stage", None)
+    if judge is not None:
+        try:
+            state = judge(stage)
+        except Exception:  # noqa: BLE001
+            state = None
+        if state in ("processing", "uploading"):
+            return state
+    return "uploading" if "upload" in stage.lower() else "processing"
+
+
+def _non_negative(value) -> Optional[float]:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 and v == v and v != float("inf") else None
+
+
+def _disk_free_gb(path: Path) -> float:
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free / 1e9
+
+
+def build_survey_controller(config, publish_status, publish_map, **overrides) -> Optional[SurveyController]:
+    """The bridge's controller, or None (one warning) when shared/ predates
+    0.0.23. Paths and limits from BridgeConfig."""
+    schema = load_survey_schema()
+    if schema is None:
+        logger.warning("shared/schemas has no survey.py (older than schema 0.0.23): surveys from the console are off")
+        return None
+    from bridge_state import default_state_dir
+
+    state_dir = Path(config.bridge_state_dir) if config.bridge_state_dir else default_state_dir()
+    edge_root = Path(__file__).resolve().parent.parent
+    root = Path(config.survey_root) if config.survey_root else Path.home() / "surveys"
+    pipeline = overrides.pop("pipeline", None) if "pipeline" in overrides else build_pipeline(config, root)
+    if pipeline is None:
+        logger.warning("survey_pipeline is not on this device: a saved survey is kept but not made into a map")
+    kwargs = dict(
+        schema=schema, robot_id=config.robot_id, site_id=config.site_id,
+        runner=ScriptRunner(Path(config.survey_scripts_dir or edge_root / "scripts" / "survey"),
+                            state_dir / "survey-run"),
+        nav_pause=NavPause(Path(config.nav_pause_file) if config.nav_pause_file
+                           else Path.home() / ".local" / "state" / "roverhub" / "nav.pause"),
+        survey_root=root,
+        state_file=state_dir / "survey-active.json",
+        publish_status=publish_status, publish_map=publish_map,
+        map_spawner=spawn_map_child(config.survey_python),
+        pipeline=pipeline,
+        max_duration_s=config.survey_max_duration_s, min_free_gb=config.survey_min_free_gb,
+        yield_timeout_s=config.survey_nav_yield_timeout_s,
+    )
+    kwargs.update(overrides)
+    return SurveyController(**kwargs)
+
+
+__all__ = [
+    "BUSY_STATES", "LIDAR_HELD_STATES", "MapChild", "NavPause", "PipelineAdapter", "ScriptRunner",
+    "SurveyController", "SurveyFailed", "SurveyRejected", "build_pipeline", "build_survey_controller",
+    "load_survey_pipeline", "load_survey_schema", "outputs_in", "plain_survey_id", "safe_name",
+    "spawn_map_child",
+]

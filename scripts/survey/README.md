@@ -10,7 +10,7 @@ console site-setup flow — this is what that flow automates.
 | `start.sh [--cameras off\|front\|front+depth]` | Driver (MID360**s**, CustomMsg) + raw bag + FAST-LIO2. **Robot must be still**. Cameras are **off** by default (lidar only, as before); `--cameras front` also records camera0 into a separate bag `~/bags/room_<stamp>_cameras` (guide 12 §7.1) |
 | `camera_bag.sh` | The optional camera bag `start.sh`/`stop.sh`/`status.sh` call. Never fails the survey: a missing camera topic or a crashed recorder only warns |
 | `status.sh` | Process counts, bag size, `/Odometry` rate and pose |
-| `stop.sh` | **`/map_save` first** (Ctrl+C saves nothing), then stops bag/FAST-LIO2/driver |
+| `stop.sh [--no-save]` | **`/map_save` first** (Ctrl+C saves nothing), then stops bag/FAST-LIO2/driver. `--no-save` stops without saving (keeps the bags) |
 | `track.py` | Live pose every 2 s; flags jumps |
 | `bag_tracks.py BAG` | FAST-LIO2 vs leg odometry from a bag |
 | `replay.sh RATE OFF WALL TAG SAVE [EXTRA]` | Re-run FAST-LIO2 on a bag, no robot |
@@ -21,6 +21,12 @@ console site-setup flow — this is what that flow automates.
 | `export_track.py BAG OUT.csv --level A B [--every 0.05]` | `/Odometry` → `t,x,y,z` CSV for `tools/map_prep/planning_grid.py`; same `A B` as `level_pcd.py`. Untested on a bag |
 | `grab_scans.py LO HI` | Live scans, IMU-levelled, sliced LO..HI m above the lidar |
 | `match.py SCRATCH GRID` | Brute-force a scan against a map, no prior pose |
+
+**From the console (2026-11-16):** the bridge runs `start.sh`/`stop.sh` itself
+(robot_bridge/survey_controller.py, guide 17): it copies them into its own run
+folder and sets `SURVEY_RUN_DIR` (instead of `/tmp/survey`), `SURVEY_STAMP` and
+`SURVEY_OUT`, so the survey lands in `~/surveys/<id>/` as `bag/`, `cameras/`
+and `map.pcd`. Run by hand, nothing changes.
 
 Findings these encode: `docs/research-notes/_inbox/2026-11-09-*` — the 5° mount
 pitch, the stairs/carry failure, and localising on a slice above the furniture.

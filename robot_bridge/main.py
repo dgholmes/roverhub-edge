@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import logging
+import math
 import sys
 import time
 import uuid
@@ -49,6 +51,7 @@ from shared.schemas.robot_state import NavGoalStatus
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
+from survey_controller import build_survey_controller
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
 from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
@@ -579,6 +582,70 @@ def make_robot_link_listener(
 
 
 
+def build_lidar_calibration(config: BridgeConfig, publish_status: Callable[[object], None], **available):
+    """The lidar's own calibration (lidar_calibration.LidarCalibration, schema
+    0.0.23), or None -- SET_LIDAR_MOUNT / SET_CALIBRATION_MODE then refused
+    REJECTED_CALIBRATION_UNAVAILABLE -- when the module is not on this bridge or
+    could not be built. Imported here, never at module level: an older device
+    runs without it. A module-level `build_lidar_calibration(config,
+    publish_status, **available)` in it wins; otherwise the class is given
+    whichever of `config`, `publish_status` and `available` its constructor
+    names. Never raises: the bridge runs without it."""
+    try:
+        import lidar_calibration  # type: ignore[import-not-found]
+    except ImportError as exc:
+        logger.info("lidar calibration is off on this bridge (%s)", exc)
+        return None
+    offered = dict(config=config, publish_status=publish_status, **available)
+    try:
+        builder = getattr(lidar_calibration, "build_lidar_calibration", None)
+        if builder is not None:
+            return builder(config, publish_status, **available)
+        cls = lidar_calibration.LidarCalibration
+        params = inspect.signature(cls).parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return cls(**offered)
+        return cls(**{name: value for name, value in offered.items() if name in params})
+    except Exception:  # noqa: BLE001 -- the bridge must start without it
+        logger.exception("the lidar calibration could not be built; SET_LIDAR_MOUNT / SET_CALIBRATION_MODE are refused")
+        return None
+
+
+# Measured body motion below these is standing still (lidar_calibration's
+# STILL_V_MPS / STILL_W_RADPS, nav_relay_process's IDLE_STILL_*), and a
+# measurement older than this says nothing.
+MOVING_V_MPS = 0.03
+MOVING_W_RADPS = 0.05
+MOVING_MAX_AGE_S = 1.0
+
+
+def make_robot_moving(drive, body_velocity: Optional[Callable[[], object]] = None) -> Callable[[], Optional[str]]:
+    """SafetyManager.moving_source: why the robot is moving now, or None -- a
+    drive in progress on either channel, or the nav relay's measured body
+    velocity (when nav runs) above standing still."""
+    def moving() -> Optional[str]:
+        if getattr(drive, "channel", None) is not None:
+            return "a drive is in progress"
+        if body_velocity is not None:
+            v = body_velocity()
+            if v is not None and v.age_s <= MOVING_MAX_AGE_S and (
+                    math.hypot(v.vx, v.vy) >= MOVING_V_MPS or abs(v.wz) >= MOVING_W_RADPS):
+                return "the robot is moving"
+        return None
+    return moving
+
+
+def publish_calibration_status(calibration, publish: Callable[[object], None]) -> None:
+    """The calibration's current LidarMountStatus, again (every broker connect:
+    the retained copy does not survive a broker restart). Never raises."""
+    if calibration is None:
+        return
+    try:
+        publish(calibration.status())
+    except Exception:  # noqa: BLE001
+        logger.exception("republishing the lidar mount status failed")
+
+
 async def retry_until_started(start, what: str, first_delay_s: float = 5.0, max_delay_s: float = 30.0,
                               sleep=asyncio.sleep) -> None:
     """Call `start` until it succeeds, 5 s apart doubling to 30 s; returns then.
@@ -707,6 +774,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             connection.publish_registration(adapter.robot_type, host=host_static)
 
     publish_registration()
+
+    # Surveying from the console (survey_controller.py, 0.0.23): the lidar
+    # lent by the nav stack, the recording, the live map and the post-survey
+    # pipeline. None on a device whose shared/ predates 0.0.23. Nothing runs
+    # until START_SURVEY: idle, it only publishes its status once.
+    survey = build_survey_controller(config, connection.publish_survey_status, connection.publish_survey_map)
+    safety.survey_source = lambda: survey is not None and survey.lidar_held
 
     # Tap-to-walk, behind NAV_ENABLED (default off: nothing here runs and the
     # bridge is unchanged). The link is built unstarted; run() starts it
@@ -862,6 +936,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         publish_registration()
         publish_state()
         spawn_heartbeat()
+        # The retained survey and lidar-mount statuses, which a restarted
+        # broker no longer holds.
+        if survey is not None:
+            survey.publish_current()
+        publish_calibration_status(calibration, connection.publish_lidar_mount)
 
     heartbeat_tasks: set = set()
 
@@ -885,6 +964,18 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         config, adapter, lambda: latest_state.robot_type, lambda: safety.robot_fallen,
         nav_link.body_velocity if nav_link is not None else None)
 
+    # Where the lidar sits, measured by the robot itself (lidar_calibration.py,
+    # 0.0.23): SET_LIDAR_MOUNT / SET_CALIBRATION_MODE, and sensors/lidar_mount.
+    # None when the module is not on this bridge.
+    calibration = build_lidar_calibration(
+        config, connection.publish_lidar_mount, nav_link=nav_link, safety=safety,
+        robot_id=config.robot_id, site_id=config.site_id,
+        survey_active=lambda: survey is not None and survey.lidar_held,
+    )
+
+    # A new lidar mount waits for the robot to stand still (safety_manager).
+    safety.moving_source = make_robot_moving(drive, nav_link.body_velocity if nav_link is not None else None)
+
     # Nav goals: the supervisor gates Nav2's /cmd_vel onto the same drive
     # channel, and the controller runs each goal from NAV_GOTO to its end.
     nav: NavGoalController | None = None
@@ -899,6 +990,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,
                                     goal_active=lambda: nav is not None and nav.active)
+    # A survey drives the robot with nothing localising it: once one is
+    # recording, the saved pose is cleared and not restored when nav returns.
+    if survey is not None and pose_memory is not None:
+        survey.on_recording = lambda survey_id: pose_memory.invalidate(f"survey {survey_id}")
 
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
@@ -916,6 +1011,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_locate_check=config.nav_locate_check,
         nav_speed_ratio=(min(config.nav_speed_ratio, config.safety_max_speed_ratio)
                          if config.nav_speed_ratio > 0 else None),
+        survey=survey,
+        survey_unavailable_reason=(None if survey is not None else
+                                   "this robot's shared/ schemas are older than 0.0.23 -- update the device"),
+        calibration=calibration,
     )
     attach_nav_resume(nav, sender, config.robot_id)
 
@@ -1002,6 +1101,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         loop.call_soon_threadsafe(state_persister.note_command)
         future = asyncio.run_coroutine_threadsafe(sender.handle_command(command), loop)
         future.add_done_callback(_log_command_failure)
+
+    # Before any command can arrive: a survey the previous bridge left is
+    # ended -- recorders stopped, recording kept, nav given its lidar back --
+    # and published `failed`; with none, `idle` once (survey_controller).
+    if survey is not None:
+        await survey.recover()
+    publish_calibration_status(calibration, connection.publish_lidar_mount)
 
     connection.subscribe_commands(on_command_bytes)
 
@@ -1093,6 +1199,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *[supervisor.run(drive_stop) for supervisor in child_supervisors],
             # The journal follower and its ~1 s publisher (log_feed.py).
             *([log_feed.run(drive_stop)] if log_feed is not None else []),
+            # A survey's 1 Hz status and its time and disk guards.
+            *([survey.run(drive_stop)] if survey is not None else []),
+            # The lidar's own calibration (lidar_calibration.py).
+            *([calibration.run(drive_stop)] if calibration is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
             # systemd restarts the bridge (WatchdogSec in the unit).
             notifier.run_watchdog(drive_stop),
@@ -1104,6 +1214,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # SIGTERM kills the process without it. The backend's boot-id
         # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
+        # Never leave the lidar held: a survey in progress is ended, its
+        # recording kept, and nav given the lidar back.
+        if survey is not None:
+            await survey.close()
         # The robot's pose once more, while the relay's last one is fresh.
         if pose_memory is not None:
             await asyncio.to_thread(pose_memory.close)

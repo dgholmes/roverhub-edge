@@ -383,6 +383,18 @@ Don't use `nav_down.sh` or `pkill` on it: systemd would start it again within
 10 s. `nav_up.sh` refuses while the service runs, because it finds the
 service's driver.
 
+**Lending the lidar to a survey, without sudo (2026-11-16).** A survey started
+from the console (guide 17) does not stop this unit. The bridge writes
+`~/.local/state/roverhub/nav.pause` (`NAV_PAUSE_FILE`); within a second the
+wrapper stops its driver and Nav2 and waits, the unit staying `active`
+(journal: *a survey has the lidar*). When the file is gone and no survey
+driver or FAST-LIO2 is left, it starts both again (*taking the lidar back*);
+AMCL then waits for Set position, as after any restart. A pause file written
+before the current boot (its `boot_id` line) is ignored. A hand-run survey
+(guide 12) still needs the unit stopped as above, or the same file written by
+hand: `printf 'boot_id=%s
+' "$(cat /proc/sys/kernel/random/boot_id)" > ~/.local/state/roverhub/nav.pause`.
+
 **After a power loss.** The bridge and this unit both start once the network
 is up. The stack is back in roughly 20–30 s: the driver, a 6 s settle, then
 Nav2's lifecycle managers. AMCL has **no pose**: it logs *"Please set the

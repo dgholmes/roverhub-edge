@@ -17,6 +17,10 @@ _DEFAULT_DDS_CONFIG_PATH = (
     / "vendor/dobot_quad_sdk/low_level/python/config/dds_config.yaml"
 )
 
+# The ROS 2 Python wrapper the survey's live-map child runs under unless
+# SURVEY_PYTHON or NAV_PYTHON names another (survey_controller.spawn_map_child).
+_DEFAULT_SURVEY_PYTHON = str(Path(__file__).resolve().parent.parent / "scripts" / "ros2_python.sh")
+
 
 def _default_cloud_api_url(mqtt_url: str) -> str:
     """http://<mqtt host>:8000 -- the broker and the backend are co-located in
@@ -288,6 +292,27 @@ class BridgeConfig:
     # history request is answered saying the feed is off. Only an explicit
     # false/0/no/off turns it off.
     log_feed_enabled: bool = True
+    # --- Surveying from the console (survey_controller.py, schema 0.0.23) ---
+    # Where scripts/survey lives (start.sh, stop.sh ...). Empty: this repo's own.
+    survey_scripts_dir: str = ""
+    # Where each survey is recorded: <root>/<survey id>/ holds its bag, map,
+    # record and the pipeline's work (survey_pipeline reads the same
+    # SURVEY_ROOT). Empty: ~/surveys.
+    survey_root: str = ""
+    # The interpreter for the live-map child (survey_map.py): it needs rclpy and
+    # numpy -- scripts/ros2_python.sh on a device.
+    survey_python: str = _DEFAULT_SURVEY_PYTHON
+    # The pause file nav_service.sh watches: while it exists, the nav stack
+    # lends the lidar to the survey. Must match the nav unit's NAV_PAUSE_FILE.
+    # Empty: ~/.local/state/roverhub/nav.pause (nav_service.sh's default too).
+    nav_pause_file: str = ""
+    # A survey still recording after this long is stopped and saved by itself.
+    survey_max_duration_s: float = 3600.0
+    # A survey is refused with less than this free on the data disk, and one
+    # recording is stopped and saved when it falls below half of it.
+    survey_min_free_gb: float = 2.0
+    # How long a start waits for the nav stack to let go of the lidar.
+    survey_nav_yield_timeout_s: float = 45.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -309,6 +334,18 @@ class BridgeConfig:
         self._check_cloud_loss()
         if type(self.log_feed_enabled) is not bool:
             raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
+        self._check_survey()
+
+    def _check_survey(self) -> None:
+        """Fail at startup, naming the setting, on a survey limit that would
+        stop every survey at once or never."""
+        for name, value, lo, hi in (
+            ("SURVEY_MAX_DURATION_S", self.survey_max_duration_s, 60.0, 4 * 3600.0),
+            ("SURVEY_MIN_FREE_GB", self.survey_min_free_gb, 0.0, 1000.0),
+            ("SURVEY_NAV_YIELD_TIMEOUT_S", self.survey_nav_yield_timeout_s, 5.0, 300.0),
+        ):
+            if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
+                raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
 
     def _check_cloud_loss(self) -> None:
         """Fail at startup, naming the setting, on a cloud-loss value that
@@ -486,4 +523,12 @@ class BridgeConfig:
             cloud_loss_safe_stop_s=float(os.environ.get("CLOUD_LOSS_SAFE_STOP_S", "30.0")),
             log_feed_enabled=os.environ.get("LOG_FEED_ENABLED", "true").strip().lower()
             not in ("false", "0", "no", "off"),
+            survey_scripts_dir=os.environ.get("SURVEY_SCRIPTS_DIR", "").strip(),
+            survey_root=os.path.expanduser(os.environ.get("SURVEY_ROOT", "").strip()),
+            survey_python=(os.environ.get("SURVEY_PYTHON", "").strip()
+                           or os.environ.get("NAV_PYTHON", "").strip() or _DEFAULT_SURVEY_PYTHON),
+            nav_pause_file=os.environ.get("NAV_PAUSE_FILE", "").strip(),
+            survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
+            survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
+            survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
         )

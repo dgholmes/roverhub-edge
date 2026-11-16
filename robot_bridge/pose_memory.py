@@ -68,6 +68,20 @@ reason), at INFO -- "restored the robot's position from <time>: ..." -- or at
 WARNING when the lidar could not confirm it; the log reaches Systems > Logs.
 Nothing new goes on the wire: the robot's marker simply appears.
 
+A SURVEY CLEARS IT (2026-11-16)
+-------------------------------
+A survey from the console (survey_controller.py) takes the lidar from Nav2
+and the robot is then driven around with nothing localising it, so the saved
+pose says nothing about where it stands afterwards. When a survey starts
+recording, `invalidate("survey <id>")` replaces the file -- through the same
+writer, so a save queued before it cannot land after it -- with a record that
+holds no pose, and forgets the pose in memory: nothing is restored when Nav2
+comes back, and the operator sets the position as after any first start. No
+pose is saved again until an operator placement newer than the invalidation
+(Set position, counted by NavLink.placements) has been made and the lidar
+vouches for AMCL's pose as usual; until then AMCL's last pre-survey pose,
+still fresh while Nav2 is being stopped, cannot be written back.
+
 AN UNCONFIRMED RESTORE
 ----------------------
 is placed (the brief: keep the saved pose with modest variance), but nothing
@@ -180,10 +194,15 @@ def parse_saved(data: dict) -> SavedPose:
 
 
 def load_saved(path: Path) -> Optional[SavedPose]:
-    """The saved pose, or None: no file, or one that cannot be used -- which
-    is said once, at WARNING, and then ignored. Never raises."""
+    """The saved pose, or None: no file, a file a survey cleared (said at
+    INFO), or one that cannot be used -- which is said once, at WARNING, and
+    then ignored. Never raises."""
     try:
         data = read_state_file(path)
+        if data is not None and data.get("invalidated"):
+            logger.info("no saved robot position to restore: it was cleared at %s (%s) -- set its "
+                        "position by hand", data.get("invalidated_at_text", "?"), data["invalidated"])
+            return None
         return None if data is None else parse_saved(data)
     except StateFileError as exc:
         logger.warning("ignoring the saved robot position in %s: %s -- the robot will need its "
@@ -273,6 +292,9 @@ class PoseMemory:
         self._last_written: Optional[SavedPose] = self.saved if on_this_map else None
         self._last_write_at: Optional[float] = None
         self.writes = 0
+        # A SURVEY CLEARS IT: while set, no save until an operator placement
+        # beyond this count. None: saving as usual.
+        self._placements_at_invalidate: Optional[int] = None
         # Restoring: the current episode (module doc).
         self._no_pose_since: Optional[float] = None
         self._scan_since: Optional[float] = None
@@ -292,6 +314,11 @@ class PoseMemory:
         """The pose sample worth saving now, or None."""
         if self._map_hash is None or not self._map_id:
             return None
+        if self._placements_at_invalidate is not None:
+            if self._link.placements <= self._placements_at_invalidate:
+                return None
+            self._placements_at_invalidate = None
+            logger.info("the robot's position was set after it was cleared; saving it again")
         sample = self._link.last_pose
         if sample is None or now - sample.captured_at > SAVE_FRESH_S or sample.cov_xy > SAVE_COV_XY_LIMIT:
             return None
@@ -341,6 +368,25 @@ class PoseMemory:
         self._last_written, self._last_write_at, self.saved = saved, now, saved
         self.writes += 1
         return True
+
+    def invalidate(self, reason: str) -> None:
+        """Forget the saved pose, on disk and here (A SURVEY CLEARS IT). Never
+        raises: it is called from the survey's start."""
+        try:
+            wall_now = self._wall()
+            self._writer.submit({
+                "version": POSE_VERSION, "robot_id": self._robot_id, "map_id": self._map_id,
+                "invalidated": reason, "invalidated_at": wall_now,
+                "invalidated_at_text": describe_time(wall_now),
+            })
+            self.saved = None
+            self._last_written = None
+            self._last_write_at = None
+            self._placements_at_invalidate = self._link.placements
+            logger.info("cleared the robot's saved position (%s): it will not be restored; set its "
+                        "position once nav is back", reason)
+        except Exception:  # noqa: BLE001
+            logger.exception("clearing the robot's saved position failed")
 
     def close(self) -> None:
         """A last save on the way out, then wait (bounded) for the disk.

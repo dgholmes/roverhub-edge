@@ -5,6 +5,16 @@
 #
 #   start.sh [--cameras off|front|front+depth]
 #
+# Output: ~/bags/room_<stamp> (lidar), ~/bags/room_<stamp>_cameras (optional),
+# and the map /map_save writes, ~/maps/map_<stamp>.pcd. <stamp> is the minute
+# it started, or SURVEY_STAMP when set (letters, digits, _ and - only).
+#
+# A survey from the console (robot_bridge/survey_controller.py) sets
+# SURVEY_OUT to the survey's own folder instead, and everything goes there, in
+# the layout the post-survey pipeline reads (survey_pipeline/config.py):
+# $SURVEY_OUT/bag, $SURVEY_OUT/cameras, $SURVEY_OUT/map.pcd. The paths chosen
+# are written to $D/{bag,map,cam_bag}_path for stop.sh and status.sh.
+#
 # Cameras are OFF by default and the survey is lidar-only, exactly as before.
 # --cameras (or NAV_CAMERA_SOURCES=robot in the environment, which means
 # `front`) ALSO records the robot's cameras into a second bag,
@@ -12,7 +22,7 @@
 # camera_bag.sh for the sets and what they cost. The camera recorder starts last
 # and nothing here waits on it or fails because of it.
 # no set -u: ROS setup.bash reads unset variables and aborts under it
-. /tmp/survey/env.sh
+. "${SURVEY_RUN_DIR:-/tmp/survey}/env.sh"
 CAMERAS=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,7 +43,19 @@ fi
 if [ "$(pgrep -xc livox_ros_drive)" != "0" ] || [ "$(pgrep -xc fastlio_mapping)" != "0" ]; then
   echo "REFUSING: a driver or FAST-LIO2 is already running"; exit 1; fi
 rm -f $D/cam_bag.pid
-STAMP=$(date +%Y%m%d_%H%M); echo "$STAMP" > $D/stamp; mkdir -p ~/maps ~/bags
+STAMP=${SURVEY_STAMP:-$(date +%Y%m%d_%H%M)}
+case "$STAMP" in
+  *[!A-Za-z0-9_-]*|"") echo "REFUSING: SURVEY_STAMP may hold only letters, digits, _ and - (got '$STAMP')"; exit 1 ;; esac
+if [ -n "${SURVEY_OUT:-}" ]; then
+  BAG="$SURVEY_OUT/bag"; MAP="$SURVEY_OUT/map.pcd"; CAM_BAG_OUT="$SURVEY_OUT/cameras"
+  mkdir -p "$SURVEY_OUT"
+else
+  BAG="$HOME/bags/room_$STAMP"; MAP="$HOME/maps/map_$STAMP.pcd"; CAM_BAG_OUT="$HOME/bags/room_${STAMP}_cameras"
+fi
+export CAM_BAG_OUT
+if [ -e "$BAG" ]; then echo "REFUSING: $BAG already exists"; exit 1; fi
+echo "$STAMP" > $D/stamp; mkdir -p ~/maps ~/bags
+echo "$BAG" > $D/bag_path; echo "$MAP" > $D/map_path; echo "$CAM_BAG_OUT" > $D/cam_bag_path
 nohup ros2 launch livox_ros_driver2 msg_MID360s_launch.py > $D/driver.log 2>&1 &
 echo $! > $D/driver.pid
 for i in $(seq 1 20); do ros2 topic list 2>/dev/null | grep -qx /livox/lidar && break; sleep 1; done
@@ -42,11 +64,11 @@ ros2 topic list 2>/dev/null | grep -qx /livox/lidar || { echo "FAILED: no /livox
 # rebuilt offline without walking again. /Odometry and /path are FAST-LIO2's
 # trajectory -- the input ray-casting needs -- and cost almost nothing.
 nohup ros2 bag record -s mcap /livox/lidar /livox/imu /foot_odom/data /Odometry /path \
-  -o ~/bags/room_$STAMP > $D/bag.log 2>&1 &
+  -o "$BAG" > $D/bag.log 2>&1 &
 echo $! > $D/bag.pid
 nohup ros2 run fast_lio fastlio_mapping --ros-args \
   --params-file ~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.yaml \
-  -p map_file_path:=$HOME/maps/map_$STAMP.pcd -p publish.dense_publish_en:=true \
+  -p map_file_path:="$MAP" -p publish.dense_publish_en:=true \
   > $D/fastlio.log 2>&1 &
 echo $! > $D/fastlio.pid
 echo "started survey $STAMP"

@@ -29,6 +29,18 @@
 # CLOCK_JUMP_S, the whole stack is stopped and the script exits 1, so
 # Restart=always brings it back on the corrected time.
 #
+# Lending the lidar to a survey (2026-11-16). A survey from the console
+# (robot_bridge/survey_controller.py) needs the lidar for its own driver and
+# FAST-LIO2, and neither the bridge nor the operator has sudo to stop this
+# unit. So while the pause file exists (NAV_PAUSE_FILE, default
+# ~/.local/state/roverhub/nav.pause; the bridge creates and removes it), this
+# script stops the driver and the stack and waits -- the unit stays active --
+# and once the file is gone and no survey driver or FAST-LIO2 is left, it
+# starts both again. A pause file written before this boot (its boot_id is not
+# this boot's) is ignored: a reboot mid-survey must not keep nav off. A pause
+# file present when the unit starts means a survey holds the lidar, so the
+# "already running" refusal below does not apply then.
+#
 # Exit status: 78 (EX_CONFIG) for a problem only an edit can fix -- no env
 # file, a missing map, a bad value, ROS 2 or a workspace not installed. The
 # unit's RestartPreventExitStatus=78 stops it retrying every 10 s on those.
@@ -70,6 +82,12 @@ ODOM_SCALE_MAX=1.25
 EX_CONFIG=78
 # A clock set by more than this, while the stack runs, restarts it.
 CLOCK_JUMP_S=10
+
+# The lidar hand-over (header: "Lending the lidar to a survey"). Read from the
+# process environment, not the env file: the bridge must agree on the path.
+NAV_PAUSE_FILE="${NAV_PAUSE_FILE:-$HOME/.local/state/roverhub/nav.pause}"
+BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+PAUSE_POLL_S="${PAUSE_POLL_S:-1}"
 
 say() { echo "nav_service: $*"; }
 refuse() { echo "nav_service: $*" >&2; exit "$EX_CONFIG"; }
@@ -195,6 +213,59 @@ hand_started_stack() {
     pgrep -x livox_ros_drive >/dev/null 2>&1 || pgrep -x amcl >/dev/null 2>&1
 }
 
+# ---- lending the lidar to a survey (header) ------------------------------------
+
+# exit 0 while a survey holds the lidar: the pause file exists and was written
+# during this boot (a file without a boot_id line counts as this boot's).
+pause_requested() {
+    [ -f "$NAV_PAUSE_FILE" ] || return 1
+    local written now
+    written="$(sed -n 's/^boot_id=//p' "$NAV_PAUSE_FILE" 2>/dev/null | head -n 1 | tr -d '\r')"
+    now="$(cat "$BOOT_ID_FILE" 2>/dev/null)"
+    if [ -n "$written" ] && [ -n "$now" ] && [ "$written" != "$now" ]; then
+        if [ "${PAUSE_STALE_SAID:-}" != "$written" ]; then
+            say "ignoring $NAV_PAUSE_FILE: it was written before this boot (a survey a reboot ended)" >&2
+            PAUSE_STALE_SAID="$written"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# exit 0 while a survey's driver or FAST-LIO2 still runs. Taking the lidar
+# back before they are gone would put two drivers on its ports.
+survey_holds_lidar() {
+    pgrep -x livox_ros_drive >/dev/null 2>&1 || pgrep -x fastlio_mapping >/dev/null 2>&1
+}
+
+# Run in the background beside the children: exits 76 once a pause is asked for.
+watch_pause() {
+    while :; do
+        sleep "$PAUSE_POLL_S"
+        if pause_requested; then
+            exit 76
+        fi
+    done
+}
+
+# Nothing of ours runs here. Wait, the unit staying active, until the pause
+# file is gone and nothing else holds the lidar. Returns 1 if stopped meanwhile.
+yield_lidar() {
+    local waited=0
+    say "a survey has the lidar ($NAV_PAUSE_FILE): the driver and the stack stay stopped until it is done"
+    while pause_requested || survey_holds_lidar; do
+        sleep "$PAUSE_POLL_S" &
+        wait $! 2>/dev/null
+        [ "$STOPPING" = true ] && return 1
+        waited=$((waited + PAUSE_POLL_S))
+        if ! pause_requested && [ $((waited % 30)) -eq 0 ]; then
+            say "the pause file is gone but a lidar driver or FAST-LIO2 still runs; waiting for it to exit"
+        fi
+    done
+    say "the survey is done: taking the lidar back"
+    return 0
+}
+
 # ---- the clock (header: "The clock") -------------------------------------------
 
 # Wall clock minus the time since boot, in whole seconds. It stays put while
@@ -249,6 +320,7 @@ watch_clock() {
 DRIVER_PID=""
 STACK_PID=""
 WATCH_PID=""
+PAUSE_PID=""
 STOPPING=false
 
 on_stop() {
@@ -258,6 +330,28 @@ on_stop() {
         kill -INT -- "-$p" 2>/dev/null
     done
     [ -n "$WATCH_PID" ] && kill -TERM -- "-$WATCH_PID" 2>/dev/null
+    [ -n "$PAUSE_PID" ] && kill -TERM -- "-$PAUSE_PID" 2>/dev/null
+}
+
+# A survey asked for the lidar: SIGINT to the driver and the stack, as a stop
+# does, the watchers down, and wait until both children are gone. The unit
+# stays up; main() waits in yield_lidar and starts both again afterwards.
+stop_for_survey() {
+    local p
+    for p in $DRIVER_PID $STACK_PID; do
+        kill -INT -- "-$p" 2>/dev/null
+    done
+    for p in $WATCH_PID $PAUSE_PID; do
+        kill -TERM -- "-$p" 2>/dev/null
+    done
+    while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
+        wait
+    done
+    DRIVER_PID=""
+    STACK_PID=""
+    WATCH_PID=""
+    PAUSE_PID=""
+    say "driver and stack stopped; the lidar is free for the survey"
 }
 
 # Output goes to the journal (stdout) and to ~/nav_logs/{driver,nav}.log, the
@@ -286,10 +380,13 @@ main() {
         say "would run: ros2 run ${DRIVER_ARGS[*]}"
         say "then after ${SETTLE} s: ros2 launch nav_stack nav.launch.py ${LAUNCH_ARGS[*]}"
         say "first waiting up to ${CLOCK_WAIT} s for a synchronised clock; restarting if it is set by more than ${CLOCK_JUMP_S} s"
+        say "lending the lidar to a survey while $NAV_PAUSE_FILE exists"
         exit 0
     fi
 
-    if hand_started_stack; then
+    if pause_requested; then
+        say "a survey holds the lidar ($NAV_PAUSE_FILE); starting once it is done"
+    elif hand_started_stack; then
         echo "nav_service: a lidar driver or AMCL is already running (started by hand with nav_up.sh?)." >&2
         echo "             Stop it with scripts/nav_down.sh; this unit retries every 10 s and then takes over." >&2
         exit 1
@@ -322,9 +419,30 @@ main() {
     set -m
     trap on_stop INT TERM
 
+    # run_stack returns only when a survey asked for the lidar; everything
+    # else -- a stop, a dead child, a clock jump -- exits from inside it.
+    local yielded=false
+    while :; do
+        if [ "$yielded" = true ] || pause_requested; then
+            if ! yield_lidar; then
+                wait 2>/dev/null
+                say "stopped"
+                exit 0
+            fi
+        fi
+        run_stack
+        yielded=true
+    done
+}
+
+# The driver, then the stack, held until one of them exits, a stop, a clock
+# jump, or a survey asking for the lidar (the one case that returns).
+run_stack() {
     say "starting the lidar driver"
     start_logged driver.log ros2 run "${DRIVER_ARGS[@]}"
     DRIVER_PID=$!
+    watch_pause &
+    PAUSE_PID=$!
 
     # As nav_up.sh: give the driver a few seconds before the stack subscribes.
     # Backgrounded so a stop during the wait is handled at once.
@@ -333,6 +451,11 @@ main() {
     if [ "$STOPPING" = true ]; then
         wait
         exit 0
+    fi
+    if ! kill -0 "$PAUSE_PID" 2>/dev/null; then
+        say "a survey asked for the lidar during start-up"
+        stop_for_survey
+        return 0
     fi
     if ! kill -0 "$DRIVER_PID" 2>/dev/null; then
         wait "$DRIVER_PID"
@@ -343,9 +466,9 @@ main() {
     say "starting the stack: ros2 launch nav_stack nav.launch.py ${LAUNCH_ARGS[*]}"
     start_logged nav.log ros2 launch nav_stack nav.launch.py "${LAUNCH_ARGS[@]}"
     STACK_PID=$!
-    say "up (driver $DRIVER_PID, stack $STACK_PID). AMCL waits for an initial pose: LiveOps > Set position."
     watch_clock &
     WATCH_PID=$!
+    say "up (driver $DRIVER_PID, stack $STACK_PID). AMCL waits for an initial pose: LiveOps > Set position."
 
     local rc
     while :; do
@@ -353,11 +476,19 @@ main() {
         rc=$?
         if [ "$STOPPING" = true ]; then
             # Both children have the SIGINT; wait for them to finish in order.
+            # Once more first: a stop that landed while a watcher was being
+            # started missed it, and `wait` would then wait on it for ever.
+            on_stop
             while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
                 wait
             done
             say "stopped"
             exit 0
+        fi
+        if ! kill -0 "$PAUSE_PID" 2>/dev/null; then
+            say "a survey asked for the lidar: stopping the driver and the stack"
+            stop_for_survey
+            return 0
         fi
         if ! kill -0 "$WATCH_PID" 2>/dev/null; then
             echo "nav_service: stopping the stack so the lidar driver starts again on the corrected clock; systemd restarts the unit" >&2

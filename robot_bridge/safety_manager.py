@@ -67,10 +67,15 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
 # sends as the mission's own NAV_GOTO: a program still may not carry a
 # CommandStep(NAV_GOTO) (it would not wait for the walk), but the gate lets the
 # mission's own NAV_GOTO through -- MISSION_FORBIDDEN_COMMAND_TYPES below.
+#
+# The survey and calibration commands joined 2026-11-16 (0.0.23): a survey
+# takes the lidar from the nav stack and is driven by a person, and the lidar's
+# mount and the map's moved layer are a person's settings.
 MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
     "START_MISSION", "STOP_MISSION", "DRIVE",
     "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION", "RESUME",
+    "START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -89,6 +94,27 @@ NAV_OWNER_PREFIX = "nav:"
 # before any of this. An operator's TAKE_CONTROL is handled separately: the
 # person wins (Review Focus #4).
 NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CONTROL"})
+
+# While a survey has the lidar (survey_controller.lidar_held: starting,
+# recording, saving) the nav stack has none: it has yielded the lidar
+# (nav_service.sh), so AMCL is not running and nothing can walk or be placed on
+# a map. Refused REJECTED_SURVEY_ACTIVE, ahead of every check but the E-Stop
+# latch, so the operator reads why. DRIVE and the manual controls are not here:
+# a survey is driven by hand.
+SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME"})
+
+# Settings that move nothing and need neither the robot nor its battery:
+# finding what moved in a survey (the device's CPU, not the robot), and the
+# lidar's mount and calibration mode. Not owner-gated -- a person driving does
+# not hold the map's settings -- but refused under the E-Stop latch like
+# everything else. A new mount is refused REJECTED_ROBOT_MOVING unless the
+# robot stands still with nothing running: no nav goal, no mission, no survey
+# holding the lidar, no drive in progress and no measured motion
+# (`moving_source`). Moving the lidar's transform moves AMCL's pose under a
+# walk, and the scan under a survey. Idle is enough: nobody need hold control.
+# SET_CALIBRATION_MODE stays allowed throughout -- the calibration gates "auto"
+# itself (lidar_calibration.auto_blocked).
+SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -129,10 +155,13 @@ NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CON
 # NAV_CANCEL ends a walk and RESET_POSITION moves nothing (it seeds the
 # localiser), so both are tier 1. NAV_GOTO is new work and falls through to
 # tier 3 like every type not listed here.
+# STOP_SURVEY ends a recording and the settings move nothing (0.0.23):
+# tier 1. START_SURVEY is new work (tier 3).
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
+    "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
@@ -299,6 +328,34 @@ class SafetyManager:
         # (bridge_state.py, tracker 2-05). It only queues a write, and a
         # failure in it never affects the latch or the hold.
         self.on_persist: Optional[Callable[[], None]] = None
+        # Whether a survey has the lidar (survey_controller.lidar_held). main
+        # wires it; until then -- and on a bridge without surveys -- False.
+        self.survey_source: Callable[[], bool] = lambda: False
+        # Why the robot is moving now (a drive in progress, measured motion),
+        # or None. main wires it (make_robot_moving); until then None.
+        self.moving_source: Callable[[], Optional[str]] = lambda: None
+
+    def _survey_active(self) -> bool:
+        try:
+            return bool(self.survey_source())
+        except Exception:  # noqa: BLE001 -- fail closed: a survey may hold the lidar
+            logger.exception("survey source failed; treating a survey as active")
+            return True
+
+    def _mount_change_blocked(self) -> Optional[str]:
+        """Why the lidar's mount may not change now (SETTING_COMMAND_TYPES),
+        or None. A source that fails counts as moving."""
+        if self.nav_holds_control:
+            return "a nav goal is walking"
+        if self.mission_holds_control:
+            return "a mission is running"
+        if self._survey_active():
+            return "a survey is recording"
+        try:
+            return self.moving_source()
+        except Exception:  # noqa: BLE001 -- fail closed
+            logger.exception("moving source failed; treating the robot as moving")
+            return "unknown"
 
     @property
     def robot_fallen(self) -> bool:
@@ -482,11 +539,25 @@ class SafetyManager:
         # stopping a walk must never be harder than starting one -- no owner,
         # no battery, not even the latch (E-Stop has already cancelled the
         # goal; a cancel then is a harmless no-op).
-        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL"):
+        # STOP_SURVEY too (0.0.23): ending a recording -- saving it or not --
+        # must work from anyone, under the latch (E-Stop does not stop a
+        # survey; the operator decides what becomes of it) and at any battery.
+        if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL",
+                            "STOP_SURVEY"):
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
+
+        # See SURVEY_LOCKED_COMMAND_TYPES.
+        if command_type in SURVEY_LOCKED_COMMAND_TYPES and self._survey_active():
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_SURVEY_ACTIVE")
+
+        # See SETTING_COMMAND_TYPES.
+        if command_type in SETTING_COMMAND_TYPES:
+            if command_type == "SET_LIDAR_MOUNT" and self._mount_change_blocked() is not None:
+                return SafetyCheckResult(approved=False, rejection_code="REJECTED_ROBOT_MOVING")
+            return SafetyCheckResult(approved=True)
 
         # Enforced only once someone has actually claimed control, so a bridge
         # nobody is teleoperating stays commandable -- posture buttons, idle
@@ -590,7 +661,9 @@ class SafetyManager:
             if resolved_gait not in caps.velocity_gaits:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_GAIT_UNSUPPORTED")
 
-        if not sdk_connected:
+        # A survey is the lidar's, not the robot's: it starts with the robot's
+        # link down (and is then driven once it is back).
+        if not sdk_connected and command_type != "START_SURVEY":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).

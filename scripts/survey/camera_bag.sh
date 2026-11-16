@@ -12,6 +12,8 @@
 #     waits for a named topic that is not there yet, it does not fail.
 #
 #   camera_bag.sh start STAMP SET   SET = off | front | front+depth
+#                                    (into CAM_BAG_OUT when set, as start.sh
+#                                    does for a survey from the console)
 #   camera_bag.sh stop               (stop.sh calls this)
 #   camera_bag.sh status
 #
@@ -31,7 +33,7 @@
 #
 # Sourced with CAMERA_BAG_LIB=1 it defines its functions and returns (the tests).
 
-D=${D:-/tmp/survey}
+D=${D:-${SURVEY_RUN_DIR:-/tmp/survey}}
 
 camera_topics() {   # camera_topics SET -> one topic per line; status 2 on an unknown SET
     case "$1" in
@@ -83,8 +85,13 @@ camera_dds_uri() {   # the robot-link CycloneDDS config, if setup_dds_env.sh wro
 
 [ "${CAMERA_BAG_LIB:-0}" = "1" ] && return 0
 
+cam_bag_dir() {   # where this survey's camera bag is (start.sh wrote it), or the stamp's name
+    cat "$D/cam_bag_path" 2>/dev/null || echo "$HOME/bags/room_$(cat "$D/stamp")_cameras"
+}
+
 cam_start() {
     local stamp="$1" set="$2" topics t uri missing=0
+    local out="${CAM_BAG_OUT:-$HOME/bags/room_${stamp}_cameras}"
     topics=$(camera_topics "$set") || { echo "cameras: unknown set '$set' (off | front | front+depth); not recording cameras"; return 0; }
     if [ -z "$topics" ]; then echo "cameras: off (lidar only)"; return 0; fi
     local present
@@ -104,11 +111,11 @@ cam_start() {
     fi
     # shellcheck disable=SC2086
     nohup ros2 bag record -s mcap --qos-profile-overrides-path "$D/camera_qos.yaml" \
-        $topics -o "$HOME/bags/room_${stamp}_cameras" > "$D/cam_bag.log" 2>&1 &
+        $topics -o "$out" > "$D/cam_bag.log" 2>&1 &
     echo $! > "$D/cam_bag.pid"
     sleep "${CAMERA_BAG_SETTLE_S:-3}"
     if kill -0 "$(cat "$D/cam_bag.pid")" 2>/dev/null; then
-        echo "cameras: recording $set ($(echo $topics | wc -w) topics, $missing missing now) to ~/bags/room_${stamp}_cameras"
+        echo "cameras: recording $set ($(echo $topics | wc -w) topics, $missing missing now) to $out"
     else
         echo "cameras: WARNING: the camera recorder exited (see $D/cam_bag.log); the lidar survey carries on"
         rm -f "$D/cam_bag.pid"
@@ -126,13 +133,13 @@ cam_stop() {
     kill -0 "$pid" 2>/dev/null && echo "cameras: WARNING: the camera recorder is still running (pid $pid)"
     rm -f "$D/cam_bag.pid"
     echo "=== camera bag ==="
-    timeout 30 ros2 bag info "$HOME/bags/room_$(cat "$D/stamp")_cameras" 2>&1 | grep -E "Duration|Messages|Topic" | head -8
+    timeout 30 ros2 bag info "$(cam_bag_dir)" 2>&1 | grep -E "Duration|Messages|Topic" | head -8
     return 0
 }
 
 cam_status() {
     [ -f "$D/cam_bag.pid" ] || { echo "cameras: not recording"; return 0; }
-    echo "cameras: $(du -sh "$HOME/bags/room_$(cat "$D/stamp")_cameras" 2>/dev/null | cut -f1)"
+    echo "cameras: $(du -sh "$(cam_bag_dir)" 2>/dev/null | cut -f1)"
 }
 
 case "${1:-}" in

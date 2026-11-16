@@ -82,6 +82,12 @@ MAKEFLAGS=-j1 colcon build --packages-select fast_lio --parallel-workers 1 \
 
 ## 4. Run
 
+> **From the console instead (2026-11-16):** Missions › Maps › Survey runs
+> these same steps -- the nav stack lends the lidar, then `scripts/survey/start.sh`,
+> a live map, and `/map_save` + the post-survey pipeline at Stop & save. Guide 17.
+> The steps below are the hand-run way, and what the console runs underneath.
+
+
 **W1 — the driver** (guide 11 §7), left running:
 
 ```bash

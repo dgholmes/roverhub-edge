@@ -171,6 +171,13 @@ CANCELLABLE_MOTION_TYPES = frozenset({
 })
 
 
+# FIND_MOVING's ack completes when the search ends, carrying its result
+# (moved_spots, or the error): the console follows the stages on survey/status
+# meanwhile. Seconds when the survey's counts are kept, minutes when only the
+# bag is; this bounds the WAIT, never the search (survey/status still ends it).
+FIND_MOVING_BUDGET_S = 3600.0
+
+
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
 
@@ -187,6 +194,8 @@ def expected_duration_s(command: Command) -> float:
     get the bare grace margin. That is why the margin's default is generous.
     """
     params = command.params or {}
+    if command.type == "FIND_MOVING":
+        return FIND_MOVING_BUDGET_S
     if command.type == "SET_STATE":
         # A gesture runs during the adapter's post-transition wait, which can
         # far outlast the grace margin (dance0: 126.5 s).
@@ -237,7 +246,20 @@ class CommandSender:
         nav_locate_check: bool = True,
         nav_speed_ratio: Optional[int] = None,
         nav_map_hash=None,
+        survey=None,
+        survey_unavailable_reason: Optional[str] = None,
+        calibration=None,
     ):
+        # Surveying from the console (survey_controller.SurveyController,
+        # 0.0.23): START_SURVEY / STOP_SURVEY / FIND_MOVING go to it. None on a
+        # device whose shared/ predates 0.0.23, and those are refused
+        # REJECTED_SURVEY_UNAVAILABLE naming `survey_unavailable_reason`.
+        self._survey = survey
+        self._survey_unavailable_reason = survey_unavailable_reason
+        # The lidar's mount and calibration mode (lidar_calibration.
+        # LidarCalibration, 0.0.23): SET_LIDAR_MOUNT / SET_CALIBRATION_MODE.
+        # None refuses both REJECTED_CALIBRATION_UNAVAILABLE.
+        self._calibration = calibration
         # The content hash of the map files this device's nav runs on
         # (map_integrity.DeviceMapHash, computed at start). Every NAV_GOTO,
         # RESET_POSITION and route leg planned on another version of the map
@@ -854,8 +876,79 @@ class CommandSender:
             # the robot quieter than the clip, and turning a blaring announcement
             # down must work whatever state the robot is in.
             self._adapter.set_speak_volume(_volume_fraction(params))
+        elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING"):
+            # Nothing here moves the robot: the survey is the lidar's, driven by
+            # hand with the ordinary controls. Each acks once its work is under
+            # way; how it goes is on survey/status (survey_controller.py).
+            await self._survey_command(command, params)
+        elif command.type in ("SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"):
+            result = await self._calibration_command(command.type, params, command.initiated_by)
+            if result is not None:
+                command.result = result
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
+
+    # -- surveying and the lidar's calibration (0.0.23) ----------------------
+
+    async def _survey_command(self, command: Command, params: dict) -> None:
+        kind, by = command.type, command.initiated_by
+        if self._survey is None:
+            raise SdkExecutionError(
+                "REJECTED_SURVEY_UNAVAILABLE: "
+                + (self._survey_unavailable_reason or "surveys from the console are not available on this bridge"))
+        from shared.schemas import survey as schema  # present: the controller was built on it
+        from survey_controller import SurveyRejected
+
+        try:
+            if kind == "START_SURVEY":
+                start = _validated(schema.StartSurveyParams, params, ("floor_index",))
+                # The survey takes the lidar from the nav stack, so nothing that
+                # walks on the map may be running (safety_manager then refuses
+                # them for as long as the survey has the lidar).
+                executor = self._mission_executor
+                if executor is not None and executor.active_run is not None:
+                    raise SdkExecutionError(
+                        "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before starting a survey")
+                if self._nav is not None and (self._nav.active or self._takeovers):
+                    raise SdkExecutionError(
+                        "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before "
+                        "starting a survey")
+                await self._survey.start(start, by)
+            elif kind == "STOP_SURVEY":
+                await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
+            else:
+                # Returns once the search has ended: {"map_id", "moved_spots"}
+                # or {"error"} -- the ack's result either way.
+                result = await self._survey.find_moving(
+                    _validated(schema.FindMovingParams, params, ("floor_index", "sensitivity")), by)
+                if isinstance(result, dict):
+                    command.result = result
+                    if result.get("error"):
+                        raise SdkExecutionError(f"finding what moved failed: {result['error']}")
+        except SurveyRejected as rejected:
+            raise SdkExecutionError(str(rejected)) from rejected
+
+    async def _calibration_command(self, kind: str, params: dict, by: Optional[str]) -> Optional[dict]:
+        """SET_LIDAR_MOUNT / SET_CALIBRATION_MODE: handed to the calibration,
+        whose new LidarMountStatus is the ack's result (it is also published,
+        retained, on sensors/lidar_mount)."""
+        if self._calibration is None:
+            raise SdkExecutionError(
+                "REJECTED_CALIBRATION_UNAVAILABLE: the lidar calibration is not running on this bridge")
+        from shared.schemas import sensors
+
+        if kind == "SET_LIDAR_MOUNT":
+            mount = (params or {}).get("mount")
+            if isinstance(mount, dict):
+                for name, value in mount.items():
+                    if isinstance(value, bool):
+                        raise SdkExecutionError(
+                            f"REJECTED_INVALID_PARAMS: mount.{name} must be a number, not {value!r}")
+            status = await self._calibration.set_mount(_validated(sensors.SetLidarMountParams, params, ()), by)
+        else:
+            status = await self._calibration.set_mode(_validated(sensors.SetCalibrationModeParams, params, ()), by)
+        dump = getattr(status, "model_dump", None)
+        return dump(mode="json") if dump is not None else None
 
     async def warm_up(self, robot_type: Optional[str]) -> None:
         """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with
