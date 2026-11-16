@@ -78,6 +78,10 @@ amcl:
     # true, a distance 0.88x. Replaying the recorded drive through a copy of
     # AMCL's filter: 0.39 m / 28 deg off at 0.2; 0.11 m / 1.1 deg at these
     # values, which also recovered from a 0.3 m / 10 deg wrong start.
+    # Those were set against the RAW odometry. Since 2026-11-16 odom_tf
+    # scales its distance by nav.launch.py's odom_distance_scale (1.10, a
+    # hand-eye fit against FAST-LIO2), so the distance error alpha3 has to
+    # cover is smaller than when they were tuned; headings are unchanged.
     # COST: AMCL now trusts odometry, so it recovers slowly from odometry that
     # is wrong -- above all the ~4 cm/min it creeps while the robot LIES still,
     # which AMCL follows. That is what the bridge's pre-walk scan check

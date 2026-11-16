@@ -11,9 +11,18 @@ Two defects these pin (2026-11-10, before the first supervised walk):
     moves base_link up or down against the costmaps' height band and silently
     drops obstacle observations out of it. TF now carries x, y and yaw only.
 
+And one correction (2026-11-16): the foot odometry under-counts distance by
+~9-10 % against FAST-LIO2 (1.104 and 1.091 on the 2026-11-09 survey bags)
+while its turns are right, so odom_tf scales every translation step and the
+linear twist by distance_scale (nav.launch.py odom_distance_scale, 1.10), never
+the heading, and 1.0 is the old behaviour exactly.
+
 The pose arithmetic is pure Python (no rclpy), so it is checked here off-robot.
 """
+import ast
 import math
+import random
+import re
 import sys
 from pathlib import Path
 
@@ -23,11 +32,17 @@ import yaml
 NAV_STACK = Path(__file__).resolve().parents[1]
 PARAMS = NAV_STACK / "config" / "nav2_quad.yaml"
 ODOM_TF = NAV_STACK / "nav_stack" / "odom_tf.py"
+LAUNCH = NAV_STACK / "launch" / "nav.launch.py"
+SCRIPTS = NAV_STACK.parent / "scripts"
 
 sys.path.insert(0, str(NAV_STACK))
 
 from nav_stack.odom_tf import (  # noqa: E402
     DEFAULTS,
+    DISTANCE_SCALE_MAX,
+    DISTANCE_SCALE_MIN,
+    ScaledOdometry,
+    distance_scale_problem,
     outputs_for,
     planar_pose,
     planar_twist,
@@ -193,3 +208,138 @@ def test_the_robots_odometry_is_read_only_by_odom_tf(params):
     # speed forever) and on the robot's clock (not this host's).
     hits = [path for path, value in _walk(params) if value == ROBOT_ODOM]
     assert hits == [("odom_tf", "ros__parameters", "odom_in_topic")]
+
+
+# ---- the distance scale -------------------------------------------------------
+
+def _walk_path(n=400, seed=3):
+    """A planar path: forward steps in the body frame with turns, as foot
+    odometry reports it (pose after each step)."""
+    rng = random.Random(seed)
+    x, y, yaw = 3.0, -1.5, 0.4          # not at the origin: odometry rarely is
+    out = [(x, y, yaw)]
+    for _ in range(n):
+        yaw += rng.uniform(-0.2, 0.2)
+        yaw = math.atan2(math.sin(yaw), math.cos(yaw))
+        d, side = rng.uniform(0.0, 0.03), rng.uniform(-0.005, 0.005)
+        x += d * math.cos(yaw) - side * math.sin(yaw)
+        y += d * math.sin(yaw) + side * math.cos(yaw)
+        out.append((x, y, yaw))
+    return out
+
+
+def test_the_node_alone_changes_nothing_and_the_launch_passes_the_measured_scale():
+    assert DEFAULTS["distance_scale"] == 1.0
+    assert _launch_default("odom_distance_scale") == "1.10"
+
+
+def test_scale_one_is_the_old_behaviour_exactly():
+    s = ScaledOdometry(1.0)
+    for pose in _walk_path():
+        assert s.pose(*pose) == pose          # bit for bit
+    assert s.twist(0.3127, -0.011, 0.42) == (0.3127, -0.011, 0.42)
+
+
+def test_the_first_pose_goes_out_unchanged():
+    s = ScaledOdometry(1.10)
+    assert s.pose(3.0, -1.5, 0.4) == (3.0, -1.5, 0.4)
+
+
+def test_every_step_is_the_raw_step_scaled_and_heading_is_untouched():
+    path = _walk_path()
+    s = ScaledOdometry(1.10)
+    out = [s.pose(*p) for p in path]
+    for (a, b), (oa, ob) in zip(zip(path, path[1:], strict=False),
+                                zip(out, out[1:], strict=False), strict=True):
+        assert ob[0] - oa[0] == pytest.approx(1.10 * (b[0] - a[0]), abs=1e-12)
+        assert ob[1] - oa[1] == pytest.approx(1.10 * (b[1] - a[1]), abs=1e-12)
+        assert ob[2] == b[2]                  # heading: passed through, not computed
+
+
+def test_it_is_the_sum_of_scaled_steps_whatever_samples_were_skipped():
+    """Integrating scaled odom-frame steps sample by sample gives the same pose
+    as the node, which may see only every fourth sample (decimation) or lose
+    some (refused poses)."""
+    path = _walk_path()
+    x, y = path[0][0], path[0][1]
+    for a, b in zip(path, path[1:], strict=False):
+        x += 1.10 * (b[0] - a[0])
+        y += 1.10 * (b[1] - a[1])
+    s = ScaledOdometry(1.10)
+    s.pose(*path[0])
+    for p in path[1::4]:
+        s.pose(*p)
+    assert s.pose(*path[-1])[:2] == pytest.approx((x, y), abs=1e-9)
+
+
+def test_a_straight_walk_is_ten_percent_longer_and_a_turn_on_the_spot_is_not_changed():
+    s = ScaledOdometry(1.10)
+    s.pose(1.0, 1.0, 0.5)
+    x, y, yaw = s.pose(1.0 + 3.0 * math.cos(0.5), 1.0 + 3.0 * math.sin(0.5), 0.5)
+    assert math.hypot(x - 1.0, y - 1.0) == pytest.approx(3.3)
+    x2, y2, yaw2 = s.pose(1.0 + 3.0 * math.cos(0.5), 1.0 + 3.0 * math.sin(0.5), 2.0)
+    assert (x2, y2) == (x, y) and yaw2 == 2.0
+
+
+def test_the_twist_scales_linear_speed_only():
+    assert ScaledOdometry(1.10).twist(0.3, -0.02, 0.5) == pytest.approx((0.33, -0.022, 0.5))
+    assert ScaledOdometry(1.10).twist(0.3, -0.02, 0.5)[2] == 0.5
+
+
+@pytest.mark.parametrize("ok", [0.8, 1.0, 1.10, "1.10", 1.25])
+def test_a_scale_in_range_is_accepted(ok):
+    assert distance_scale_problem(ok) is None
+    ScaledOdometry(float(ok))
+
+
+@pytest.mark.parametrize("bad", [0.79, 1.26, 110, 0.0, -1.1, math.nan, math.inf, "1,10", None])
+def test_a_scale_out_of_range_is_refused_never_clamped(bad):
+    assert distance_scale_problem(bad)
+    with pytest.raises((ValueError, TypeError)):
+        ScaledOdometry(bad)
+
+
+# ---- where the scale comes from -----------------------------------------------
+
+def _launch_tree():
+    return ast.parse(LAUNCH.read_text(encoding="utf-8"))
+
+
+def _launch_default(name):
+    for call in ast.walk(_launch_tree()):
+        if (isinstance(call, ast.Call) and getattr(call.func, "id", None) == "DeclareLaunchArgument"
+                and ast.literal_eval(call.args[0]) == name):
+            return ast.literal_eval(next(k.value for k in call.keywords if k.arg == "default_value"))
+    raise AssertionError(name)
+
+
+def test_the_launch_default_is_in_range_and_the_one_measured():
+    assert distance_scale_problem(_launch_default("odom_distance_scale")) is None
+    # the fit: x1.104 and x1.091 (2026-11-13)
+    assert 1.09 <= float(_launch_default("odom_distance_scale")) <= 1.105
+
+
+def test_odom_tf_gets_its_scale_from_the_launch_argument():
+    (node,) = [c for c in ast.walk(_launch_tree())
+               if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "Node"
+               and any(k.arg == "executable" and isinstance(k.value, ast.Constant)
+                       and k.value.value == "odom_tf" for k in c.keywords)]
+    params = next(k.value for k in node.keywords if k.arg == "parameters")
+    (d,) = [e for e in params.elts if isinstance(e, ast.Dict)]
+    assert [ast.literal_eval(k) for k in d.keys] == ["distance_scale"]
+    configs = {ast.literal_eval(c.args[0]) for c in ast.walk(d.values[0])
+               if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "LaunchConfiguration"}
+    assert configs == {"odom_distance_scale"}
+
+
+def test_the_yaml_does_not_set_the_scale_a_second_time(params):
+    assert "distance_scale" not in params["odom_tf"]["ros__parameters"]
+
+
+@pytest.mark.parametrize("script", ["nav_service.sh", "nav_up.sh"])
+def test_the_device_scripts_check_the_same_range(script):
+    text = (SCRIPTS / script).read_text(encoding="utf-8")
+    lo = re.search(r"^ODOM_SCALE_MIN=([0-9.]+)$", text, re.M)
+    hi = re.search(r"^ODOM_SCALE_MAX=([0-9.]+)$", text, re.M)
+    assert lo and hi, script
+    assert (float(lo.group(1)), float(hi.group(1))) == (DISTANCE_SCALE_MIN, DISTANCE_SCALE_MAX)

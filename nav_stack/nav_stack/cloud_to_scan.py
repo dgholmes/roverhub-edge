@@ -281,16 +281,47 @@ def floor_visible_from(lidar_height: float, floor_slope_x: float,
     return lidar_height / math.tan(angle)
 
 
+def body_box_in_level_frame(cfg: dict) -> tuple[float, float, float, float]:
+    """The robot's body, padded, as (x_lo, x_hi, y_lo, y_hi) in the LEVEL frame
+    at the lidar (livox_level), for the obstacle cloud's self-filter.
+
+    ⚠️ WHY A BOX IN base_link AND NOT A CIRCLE ROUND THE LIDAR: since the
+    lidar's mount was measured (2026-11-13, x 0.234, y 0.015 m) the lidar sits
+    well forward of the body centre: the nose is 0.15 m ahead of it, the tail
+    corners 0.65 m behind. A circle round the lidar that covered the tail
+    (0.66 m) would blind ~0.5 m ahead of the nose; one that does not (the old
+    0.45 m) let the tail through, marked INSIDE the footprint. So the body is
+    cropped where it is: the footprint's bounding box in base_link
+    (cfg body_x_min/_max, body_y_min/_max, rendered by obstacle_overlay.py
+    from the local costmap's footprint -- never written by hand), grown by
+    body_padding, then moved into livox_level by the mount (lidar_x, lidar_y:
+    the launch arguments the static base_link -> livox_level transform is
+    built from, so the crop and the TF tree cannot disagree).
+
+    livox_level has no rotation relative to base_link (nav.launch.py: the
+    levelling removes the mount's tilt, its yaw is 0), so moving the box is a
+    translation. Heights are not limited: nothing inside the body's outline
+    is an obstacle at any height, and the band already bounds z.
+    """
+    pad = float(cfg["body_padding"])
+    lx, ly = float(cfg["lidar_x"]), float(cfg["lidar_y"])
+    return (float(cfg["body_x_min"]) - pad - lx, float(cfg["body_x_max"]) + pad - lx,
+            float(cfg["body_y_min"]) - pad - ly, float(cfg["body_y_max"]) + pad - ly)
+
+
 def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
                     range_min: float, range_max: float, cell: float,
-                    max_points: int) -> np.ndarray:
+                    max_points: int,
+                    body: tuple[float, float, float, float] | None = None) -> np.ndarray:
     """The obstacle cloud: levelled points in the band, thinned and capped.
 
     `levelled` is `level_points(...)`'s output (finite, level frame). Kept:
-    z_lo <= z <= z_hi and range_min <= horizontal range <= range_max. Then
-    one point per `cell`-sized voxel (the costmap cannot resolve two in one
-    cell, and each costs a raytrace), then at most `max_points`, evenly
-    strided. Returns float32 (M, 3), M <= max_points.
+    z_lo <= z <= z_hi and range_min <= horizontal range <= range_max, and --
+    when `body` (x_lo, x_hi, y_lo, y_hi in the same frame,
+    `body_box_in_level_frame`) is given -- outside that box: the robot's own
+    body. Then one point per `cell`-sized voxel (the costmap cannot resolve
+    two in one cell, and each costs a raytrace), then at most `max_points`,
+    evenly strided. Returns float32 (M, 3), M <= max_points.
 
     The cost is bounded by the input: one mask over N points, then a sort of
     the in-band survivors only.
@@ -311,6 +342,11 @@ def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
     if pts.size:
         r = np.hypot(pts[:, 0], pts[:, 1])
         pts = pts[(r >= range_min) & (r <= range_max)]
+    if pts.size and body is not None:
+        x_lo, x_hi, y_lo, y_hi = body
+        inside = ((pts[:, 0] >= x_lo) & (pts[:, 0] <= x_hi)
+                  & (pts[:, 1] >= y_lo) & (pts[:, 1] <= y_hi))
+        pts = pts[~inside]
     if pts.size:
         # One per voxel. Coordinates are bounded (|x|, |y| <= range_max, z in
         # the band), so 21 bits per axis is ample at any sane cell size.
@@ -562,22 +598,35 @@ def floor_from_cloud(levelled: np.ndarray, floor_z: float, cfg: dict) -> FloorPl
         min_cells=int(cfg["floor_min_cells"]), max_slope=float(cfg["floor_max_slope"]))
 
 
+# The robot's body for the obstacle cloud's self-filter (body_box_in_level_frame):
+# its outline in base_link, RENDERED from the local costmap's footprint by
+# obstacle_overlay.py and never written by hand. NaN here, so a node started
+# without the rendered overlay refuses rather than cropping nothing.
+BODY_KEYS = ("body_x_min", "body_x_max", "body_y_min", "body_y_max")
+
 # The node's obstacle-cloud parameters and their defaults. `obstacle_cloud` is
 # False: with it False the node does exactly what it did before the obstacle
-# cloud existed. The two heights default to NaN, so turning it on without the
-# overlay (config/obstacle_cloud.yaml) and the launch's lidar_z refuses rather
-# than slicing at a height nobody chose.
+# cloud existed. The heights, the mount and the body default to NaN, so turning
+# it on without the overlay (config/obstacle_cloud.yaml, rendered) and the
+# launch's lidar_x/_y/_z refuses rather than slicing at a height nobody chose
+# or cropping a body nobody placed.
 OBSTACLE_PARAMS: dict[str, object] = {
     "obstacle_cloud": False,
     "obstacle_topic": "/obstacle_cloud",
     "obstacle_lo": 0.05,               # m above the floor
     "obstacle_hi": 0.9,                # m above the floor
     "base_link_height": math.nan,      # m, base_link above the floor (overlay)
+    "lidar_x": math.nan,               # m, base_link -> livox_level x (launch)
+    "lidar_y": math.nan,               # m, base_link -> livox_level y (launch)
     "lidar_z": math.nan,               # m, base_link -> livox_level z (launch)
-    "obstacle_range_min": 0.45,        # m, horizontal from the lidar
+    # Horizontal, from the lidar: the lidar's own housing. The body is cut by
+    # the box below, not by this circle (body_box_in_level_frame says why).
+    "obstacle_range_min": 0.15,
     "obstacle_range_max": 1.7,         # m, horizontal from the lidar
     "obstacle_cell": 0.05,             # m, one point per voxel this size
     "obstacle_max_points": 3000,
+    **{k: math.nan for k in BODY_KEYS},  # m, in base_link (rendered)
+    "body_padding": 0.05,              # m, added to the body box on every side
     **FLOOR_PARAMS,
 }
 
@@ -585,12 +634,13 @@ OBSTACLE_PARAMS: dict[str, object] = {
 def obstacle_cloud_from(levelled: np.ndarray, cfg: dict,
                         recent: FloorPlane | None = None) -> tuple[np.ndarray, FloorPlane | None]:
     """The whole obstacle-cloud step for one levelled cloud, as the node runs
-    it: find the floor, re-express heights against it, cut the band, thin and
-    cap. `cfg` is the node's parameters plus lidar_z (obstacle_config_problem
-    must have accepted it). `recent` is the last floor fitted within
-    floor_hold_s, used when this cloud's floor cannot be fitted; only without
-    either does the configured floor stand in. Returns (float32 points to
-    publish, the floor fitted in THIS cloud or None)."""
+    it: find the floor, re-express heights against it, cut the band, drop the
+    robot's own body, thin and cap. `cfg` is the node's parameters plus
+    lidar_x/_y/_z (obstacle_config_problem must have accepted it). `recent` is
+    the last floor fitted within floor_hold_s, used when this cloud's floor
+    cannot be fitted; only without either does the configured floor stand in.
+    Returns (float32 points to publish, the floor fitted in THIS cloud or
+    None)."""
     h_link, lidar_z = float(cfg["base_link_height"]), float(cfg["lidar_z"])
     floor_z = -lidar_height_above_floor(h_link, lidar_z)
     z_lo, z_hi = band_in_level_frame(float(cfg["obstacle_lo"]), float(cfg["obstacle_hi"]),
@@ -599,7 +649,8 @@ def obstacle_cloud_from(levelled: np.ndarray, cfg: dict,
     pts = normalise_to_floor(levelled, plane if plane is not None else recent, floor_z)
     low = obstacle_points(pts, z_lo, z_hi, float(cfg["obstacle_range_min"]),
                           float(cfg["obstacle_range_max"]), float(cfg["obstacle_cell"]),
-                          int(cfg["obstacle_max_points"]))
+                          int(cfg["obstacle_max_points"]),
+                          body=body_box_in_level_frame(cfg))
     return low, plane
 
 
@@ -611,10 +662,20 @@ def obstacle_config_problem(cfg: dict) -> str | None:
     if not cfg.get("frame_id"):
         return ("frame_id is empty: the obstacle band is cut in the level frame and "
                 "must be stamped with it (livox_level)")
-    for name in ("base_link_height", "lidar_z"):
+    for name in ("base_link_height", "lidar_x", "lidar_y", "lidar_z"):
         v = float(cfg[name])
         if not math.isfinite(v):
             return f"{name} is not set (it comes from config/obstacle_cloud.yaml / nav.launch.py)"
+    for name in BODY_KEYS:
+        if not math.isfinite(float(cfg[name])):
+            return (f"{name} is not set: the body box is rendered from the local costmap's "
+                    "footprint by nav.launch.py (obstacle_overlay.py)")
+    if not (float(cfg["body_x_min"]) < 0.0 < float(cfg["body_x_max"])
+            and float(cfg["body_y_min"]) < 0.0 < float(cfg["body_y_max"])):
+        return ("the body box must contain base_link (body_x_min < 0 < body_x_max, "
+                "body_y_min < 0 < body_y_max)")
+    if not 0.0 <= float(cfg["body_padding"]) < 0.5:
+        return f"body_padding must be 0 to 0.5 m, not {cfg['body_padding']}"
     if float(cfg["obstacle_hi"]) <= float(cfg["obstacle_lo"]):
         return f"obstacle_hi {cfg['obstacle_hi']} is not above obstacle_lo {cfg['obstacle_lo']}"
     if lidar_height_above_floor(float(cfg["base_link_height"]), float(cfg["lidar_z"])) <= 0.0:
@@ -730,11 +791,17 @@ def main(argv=None) -> None:
                     f"obstacle_range_max {cfg['obstacle_range_max']} m reaches the floor, "
                     f"which this mount sees from {floor_at:.2f} m: floor returns in the "
                     f"band will be marked as obstacles")
+            bx_lo, bx_hi, by_lo, by_hi = body_box_in_level_frame(cfg)
             node.get_logger().info(
                 f"obstacle cloud ON: {cfg['obstacle_topic']}, "
                 f"{cfg['obstacle_lo']}-{cfg['obstacle_hi']} m above the floor = "
                 f"z {z_lo:.3f}..{z_hi:.3f} in {cfg['frame_id']}, {o_lo:.3f}..{o_hi:.3f} in odom; "
-                f"range {cfg['obstacle_range_min']}-{cfg['obstacle_range_max']} m, "
+                f"range {cfg['obstacle_range_min']}-{cfg['obstacle_range_max']} m; "
+                f"body cropped: x {cfg['body_x_min']}..{cfg['body_x_max']}, "
+                f"y {cfg['body_y_min']}..{cfg['body_y_max']} in base_link + "
+                f"{cfg['body_padding']} m = x {bx_lo:.3f}..{bx_hi:.3f}, "
+                f"y {by_lo:.3f}..{by_hi:.3f} in {cfg['frame_id']} "
+                f"(lidar at {cfg['lidar_x']}, {cfg['lidar_y']}); "
                 f"cell {cfg['obstacle_cell']} m, cap {cfg['obstacle_max_points']} points; "
                 f"floor visible from {floor_at:.2f} m at the configured height; "
                 f"floor fitted per cloud: "

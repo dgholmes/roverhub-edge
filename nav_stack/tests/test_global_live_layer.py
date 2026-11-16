@@ -82,7 +82,8 @@ def lidar_z():
 @pytest.fixture(scope="module")
 def effective(lidar_z):
     base = _yaml(BASE)
-    return _merge(base, render_overlay(base, _yaml(OVERLAY), lidar_z))
+    lidar_xy = (float(_launch_default("lidar_x")), float(_launch_default("lidar_y")))
+    return _merge(base, render_overlay(base, _yaml(OVERLAY), lidar_z, lidar_xy=lidar_xy))
 
 
 def _costmap(params, name):

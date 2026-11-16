@@ -23,7 +23,9 @@ lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
 relative to base_link. x and y are MEASURED (0.234, 0.015 m, 2026-11-13: a
 hand-eye fit of foot odometry against FAST-LIO2, localiser/fit_lidar_offset.py);
 z is still a placeholder, and the obstacle band's height arithmetic uses it.
-The lidar's TILT is not here: it is cloud_to_scan's floor_slope_x/_y in
+x and y also place the obstacle cloud's body crop: cloud_to_scan drops every
+point inside the local costmap's footprint (padded), in base_link, and these
+are what move that box into the lidar's frame. The lidar's TILT is not here: it is cloud_to_scan's floor_slope_x/_y in
 nav2_quad.yaml, measured from a survey (tilt.py), and changes with the mount.
 Every one of these is a property of the backpack mount, not of the robot:
 re-measure them when the mount moves.
@@ -106,7 +108,8 @@ def _obstacle_cloud_params(context, base, overlay):
     """Resolve obstacle_cloud into the parameter file cloud_to_scan,
     controller_server (local costmap) and planner_server (global costmap) load
     after nav2_quad.yaml: on, the overlay RENDERED with every height derived
-    from base_link_height and lidar_z (obstacle_overlay.py); off, the base
+    from base_link_height and lidar_z, and the body box from the local
+    costmap's footprint, checked against the mount (obstacle_overlay.py); off, the base
     file again (same values, so nothing changes). A value that is not
     auto/true/false, or a height pair no costmap could use, refuses the launch
     before any node starts. Pure logic in launch_checks.obstacle_cloud_enabled
@@ -119,8 +122,10 @@ def _obstacle_cloud_params(context, base, overlay):
             return [SetLaunchConfiguration("obstacle_cloud_params", base),
                     LogInfo(msg="nav.launch.py: obstacle cloud OFF -- nav2_quad.yaml alone; "
                                 "the planner sees only the planning grid")]
-        lidar_z = float(LaunchConfiguration("lidar_z").perform(context))
-        chosen = write_rendered_overlay(base, overlay, lidar_z, _cache_dir())
+        lidar_x, lidar_y, lidar_z = (float(LaunchConfiguration(n).perform(context))
+                                     for n in ("lidar_x", "lidar_y", "lidar_z"))
+        chosen = write_rendered_overlay(base, overlay, lidar_z, _cache_dir(),
+                                        lidar_xy=(lidar_x, lidar_y))
     except (ValueError, OSError) as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
     return [SetLaunchConfiguration("obstacle_cloud_params", chosen),
@@ -211,8 +216,8 @@ def generate_launch_description() -> LaunchDescription:
         # ("the scan fits 0.47 m / 3 deg from where AMCL has the robot").
         # Yaw is left at 0: the fit gave -1.3 and -1.0 deg, within its noise,
         # and that small a yaw changes nothing that matters here. The fit also
-        # gave foot odometry's distance a scale of 1.09-1.10; that is a
-        # separate change, not made here.
+        # gave foot odometry's distance a scale of 1.09-1.10: that is
+        # odom_distance_scale below.
         #
         # A property of the BACKPACK MOUNT: re-measure x and y (run the fit
         # on a fresh survey bag) whenever the mount moves. The final case
@@ -232,6 +237,26 @@ def generate_launch_description() -> LaunchDescription:
                               description="base_link -> livox_level y, m (measured 2026-11-13)"),
         DeclareLaunchArgument("lidar_z", default_value="0.25",
                               description="base_link -> livox_level z, m (placeholder)"),
+        # The foot odometry's DISTANCE scale (odom_tf.py, "ONE CORRECTION").
+        # The robot's /foot_odom/data under-counts how far it walks and gets
+        # its turns right. MEASURED 2026-11-13 with the same hand-eye fit as
+        # lidar_x/_y above (localiser/fit_lidar_offset.py), foot odometry
+        # against FAST-LIO2 on both 2026-11-09 office-survey bags:
+        #   room_20261109_1810: distance x1.104
+        #   room_20261109_1739: distance x1.091
+        # turn angle right to 0.5 % in both. An earlier, independent replay
+        # (2026-11-11, nav2_quad.yaml's AMCL comment) read "a distance 0.88x",
+        # i.e. x1.14 if that is odometry over truth: the same direction, a
+        # shorter drive. odom_tf multiplies every planar translation step and the
+        # linear twist by this; heading is untouched. 1.0 = the raw odometry.
+        # ⚠️ /odom's twist is also the bridge's measured speed (joy_trim.py):
+        # at 1.10 the robot walks ~9 % slower over the ground for the same
+        # asked speed than with 1.0 -- i.e. at the asked speed, by FAST-LIO2.
+        # Re-measure on a new floor surface or after a firmware update; walk a
+        # taped line to check (guide 15 §4.3).
+        DeclareLaunchArgument("odom_distance_scale", default_value="1.10",
+                              description="foot odometry distance scale (measured 1.09-1.10, "
+                                          "2026-11-13); 1.0 = raw"),
         # Before ANY node: a refused launch starts nothing.
         OpaqueFunction(function=_refuse_deadlocking_tf2),
         OpaqueFunction(function=_require_planning_map),
@@ -244,11 +269,17 @@ def generate_launch_description() -> LaunchDescription:
         # 2026-11-10 its whole DDS participant went deaf and only a new process
         # received the lidar again (cloud_to_scan.py's watchdog).
         # With the obstacle cloud on it also publishes /obstacle_cloud, from
-        # the same levelled points (obstacle_params); lidar_z is the static
-        # transform's below, so the band and the TF tree agree.
+        # the same levelled points (obstacle_params). lidar_x/_y/_z are the
+        # static transform's below, so the band's heights and the body crop
+        # (the footprint's box in base_link, moved into livox_level by the
+        # mount) agree with the TF tree.
         Node(package="nav_stack", executable="cloud_to_scan", name="cloud_to_scan",
              parameters=[params, obstacle_params,
-                         {"lidar_z": ParameterValue(LaunchConfiguration("lidar_z"),
+                         {"lidar_x": ParameterValue(LaunchConfiguration("lidar_x"),
+                                                    value_type=float),
+                          "lidar_y": ParameterValue(LaunchConfiguration("lidar_y"),
+                                                    value_type=float),
+                          "lidar_z": ParameterValue(LaunchConfiguration("lidar_z"),
                                                     value_type=float)}],
              output="screen", respawn=True, respawn_delay=1.0),
         # The robot's /front_scan and /back_scan carry the robot's clock, not this
@@ -285,9 +316,13 @@ def generate_launch_description() -> LaunchDescription:
         # at exactly the joint AMCL corrects, and nothing localises. It also
         # republishes /odom (RELIABLE, this host's clock, planar), the only
         # odometry the Nav2 servers read: they cannot match the robot's
-        # BEST_EFFORT topic.
+        # BEST_EFFORT topic. Its distance is scaled by odom_distance_scale
+        # (above); a value outside 0.8-1.25 stops the node, and with it the TF.
         Node(package="nav_stack", executable="odom_tf", name="odom_tf",
-             parameters=[params], output="screen"),
+             parameters=[params,
+                         {"distance_scale": ParameterValue(
+                             LaunchConfiguration("odom_distance_scale"), value_type=float)}],
+             output="screen"),
 
         # ---- map + localisation ------------------------------------------
         Node(package="nav2_map_server", executable="map_server", name="map_server",

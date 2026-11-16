@@ -46,6 +46,7 @@ from nav_stack.obstacle_overlay import cloud_settings, render_overlay  # noqa: E
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
 OVERLAY = NAV_STACK / "config" / "obstacle_cloud.yaml"
 LIDAR_Z = 0.25                      # nav.launch.py's default
+LIDAR_XY = (0.234, 0.015)           # nav.launch.py's defaults, measured 2026-11-13
 MOUNT_TILT_DEG = 5.0                # "~5 deg nose-down" (4.2 lying .. 5.9 walking)
 BOX = 0.3                           # m, a cube
 BOX_AT = 1.5                        # m, its front face ahead of the lidar
@@ -59,8 +60,9 @@ def _yaml(p):
 def cfg():
     """The node's parameters as it runs with the shipped files."""
     base = _yaml(BASE)
-    rendered = render_overlay(base, _yaml(OVERLAY), LIDAR_Z)
+    rendered = render_overlay(base, _yaml(OVERLAY), LIDAR_Z, lidar_xy=LIDAR_XY)
     c = cloud_settings(base, rendered)
+    c["lidar_x"], c["lidar_y"] = LIDAR_XY
     c["lidar_z"] = LIDAR_Z
     return c
 

@@ -174,6 +174,26 @@ def test_lidar_z_works_without_nav2(tmp_path, maps):
     assert "lidar_z:=-0.05" in r.stdout
 
 
+def test_odom_distance_scale_is_passed_and_works_without_nav2(tmp_path, maps):
+    # it scales the odometry AMCL localises through, so not a Nav2-only flag
+    r = _up(tmp_path, maps[0], "--odom-distance-scale", "1.07", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "odom_distance_scale:=1.07" in r.stdout
+
+
+def test_without_the_flag_the_launchs_measured_scale_stands(tmp_path, maps):
+    r = _up(tmp_path, maps[0], "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "odom_distance_scale" not in r.stdout
+
+
+@pytest.mark.parametrize("bad", [[], ["abc"], ["1.1.0"], ["0.79"], ["1.26"], ["110"], ["-1.1"], [""]])
+def test_odom_distance_scale_needs_a_number_in_range(tmp_path, maps, bad):
+    r = _up(tmp_path, maps[0], "--dry-run", "--odom-distance-scale", *bad)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "--odom-distance-scale" in r.stderr
+
+
 def test_existing_refusals_still_hold(tmp_path, maps):
     assert _up(tmp_path, "--nav2", maps[0], "--dry-run").returncode == 2
     assert _up(tmp_path, "--bogus", maps[0]).returncode == 2

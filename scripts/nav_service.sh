@@ -59,8 +59,13 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 # Every key the env file may set. deploy/nav.env.example names exactly these
 # (tests/test_nav_service.py).
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
-              NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z
+              NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z NAV_ODOM_DISTANCE_SCALE
               NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
+
+# The range odom_tf accepts for its distance scale (odom_tf.DISTANCE_SCALE_MIN
+# / _MAX; tests/test_odom_tf.py keeps the three equal).
+ODOM_SCALE_MIN=0.8
+ODOM_SCALE_MAX=1.25
 
 EX_CONFIG=78
 # A clock set by more than this, while the stack runs, restarts it.
@@ -68,6 +73,13 @@ CLOCK_JUMP_S=10
 
 say() { echo "nav_service: $*"; }
 refuse() { echo "nav_service: $*" >&2; exit "$EX_CONFIG"; }
+
+# exit 0 if $1 is a plain decimal within ODOM_SCALE_MIN..ODOM_SCALE_MAX.
+scale_ok() {
+    [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] \
+        && awk -v s="$1" -v lo="$ODOM_SCALE_MIN" -v hi="$ODOM_SCALE_MAX" \
+               'BEGIN { exit !(s + 0 >= lo + 0 && s + 0 <= hi + 0) }'
+}
 
 # KEY=value lines -> variables. Comments and blank lines skipped; one pair of
 # surrounding quotes and a trailing CR (a file saved on Windows) stripped; a
@@ -155,6 +167,12 @@ build_commands() {
         [[ "$NAV_LIDAR_Z" =~ ^-?[0-9]*\.?[0-9]+$ ]] \
             || refuse "NAV_LIDAR_Z must be a height in metres, e.g. 0.31, not '$NAV_LIDAR_Z'"
         LAUNCH_ARGS+=(lidar_z:="$NAV_LIDAR_Z")
+    fi
+    # Foot odometry's distance scale (nav.launch.py odom_distance_scale, guide
+    # 15 §4.3). Empty = the launch file's measured default.
+    if [ -n "${NAV_ODOM_DISTANCE_SCALE:-}" ]; then
+        scale_ok "$NAV_ODOM_DISTANCE_SCALE"             || refuse "NAV_ODOM_DISTANCE_SCALE must be a number from $ODOM_SCALE_MIN to $ODOM_SCALE_MAX, e.g. 1.10, not '$NAV_ODOM_DISTANCE_SCALE'"
+        LAUNCH_ARGS+=(odom_distance_scale:="$NAV_ODOM_DISTANCE_SCALE")
     fi
 
     SETTLE="${NAV_DRIVER_SETTLE_S:-6}"

@@ -49,6 +49,16 @@ Both outputs carry **x, y and heading only**. The foot odometry's height, roll
 and pitch are dropped: a drifting height moves `base_link` against the
 costmaps' height band and silently drops obstacles out of it.
 
+**Distance is scaled, heading is not (2026-11-16).** The foot odometry counts
+distance ~10 % short and turns right (×1.104 and ×1.091 against FAST-LIO2 on
+both 2026-11-09 survey bags, `localiser/fit_lidar_offset.py`). `odom_tf`
+multiplies every translation step, and the linear twist, by `distance_scale`;
+`nav.launch.py` passes `odom_distance_scale`, default 1.10 (guide 15 §4.3).
+The first pose goes out unchanged, and 1.0 is the old output bit for bit.
+⚠️ `/odom`'s twist is also the bridge's measured speed (`joy_trim.py`), so
+under Nav2 the robot now walks ~9 % slower over the ground for the same asked
+speed — at the asked speed, by FAST-LIO2's measure.
+
 **The TF depends on the pose only.** A bad pose (non-finite, or an all-zero
 quaternion) publishes nothing. A bad twist (non-finite) skips `/odom` only —
 Nav2's speed is unknown for that sample — and the transform still goes out.
@@ -424,6 +434,20 @@ stopping locally and towards a detour globally; when a stale mark blocks the
 only way through, planning fails and the tree's recovery clears the global
 costmap (`ClearEntireCostmap`), which drops every live mark and re-applies the
 grid.
+
+**The robot's own body is cropped as a box in `base_link` (2026-11-16).** Since
+the lidar's mount was measured (0.234 m ahead of `base_link`) a circle round the
+lidar cannot keep the body out without blinding the nose: the tail corners are
+0.65 m behind the lidar, the nose 0.15 m ahead. So `cloud_to_scan` drops every
+point inside the local costmap's footprint grown by `body_padding` (0.05 m),
+moved into `livox_level` by the launch's `lidar_x` / `lidar_y` — the same
+arguments as the static transform, so the crop follows the mount.
+`obstacle_overlay.py` renders the box (`body_x_min` … `body_y_max`) from the
+footprint at launch; the overlay may not write it. `obstacle_range_min` is now
+0.15 m, the lidar's housing only (was 0.45, which stood in for the body).
+`tests/test_obstacle_cloud.py` fills the padded outline with points at every
+band height and requires none to be published, for the measured mount and for
+three others.
 
 **⚠️ The lidar is lower than first assumed, so the band is cut against a floor
 fitted in every cloud (2026-11-11).** The office survey's FAST-LIO2 track,

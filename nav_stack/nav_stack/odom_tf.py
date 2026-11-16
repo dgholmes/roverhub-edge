@@ -24,6 +24,35 @@ twist must cost /odom (the measured speed) and never the transform -- otherwise
 localisation would read as lost over a field the TF does not use. See
 outputs_for().
 
+ONE CORRECTION: DISTANCE (distance_scale, 2026-11-16). The foot odometry
+under-counts how far the robot walks while getting its turns right. A planar
+hand-eye fit against FAST-LIO2 on both 2026-11-09 office-survey bags
+(nav_stack/localiser/fit_lidar_offset.py, 2026-11-13) gave a distance scale of
+1.104 and 1.091, with the turn angle right to 0.5 %; an earlier, independent
+replay had measured "a distance 0.88x" (nav2_quad.yaml, AMCL). So every
+planar translation is multiplied by `distance_scale` (nav.launch.py passes
+odom_distance_scale, default 1.10; the code's default 1.0 changes nothing):
+
+  * The pose: each step's movement in the odom frame is scaled and added up,
+    starting from the first pose received, which goes out unchanged -- nothing
+    jumps when the node starts. Heading is never touched. Summed, the scaled
+    steps telescope to  first + scale * (now - first),  which is what
+    ScaledOdometry computes: exact, no drift from adding up rounding, and
+    independent of which samples were decimated or refused in between. (A
+    body-frame step scaled is the same as its odom-frame image scaled: the
+    heading rotation is linear.) The origin is the first pose THIS PROCESS
+    saw, so a restart of odom_tf alone re-anchors -- it is never restarted on
+    its own (nav.launch.py: no respawn; the whole stack restarts together and
+    the robot is placed again).
+  * The twist: linear x and y scaled, the yaw rate not.
+
+⚠️ /odom's twist is ALSO the bridge's measured speed: robot_bridge's nav relay
+forwards it to joy_trim.py, which trims Nav2's sticks until the measured speed
+matches the asked one. Scaled, the robot reaches the asked speed by the
+corrected measure -- about 9 % slower over the ground than before at the same
+asked speed. That is the point (the asked speed was being overshot by the
+under-count), but it is a change the bridge sees.
+
 Otherwise deliberately dumb: it republishes the pose it is given and nothing
 else. Any smoothing or filtering here would fight AMCL, which is already
 estimating the error in this transform.
@@ -41,7 +70,54 @@ DEFAULTS = {
     "odom_frame": "odom",
     "base_frame": "base_link",
     "publish_hz": 50.0,   # 200 Hz of TF is more than any consumer needs
+    # Multiplies every planar translation and the linear twist (module doc).
+    # 1.0 here: the node alone changes nothing; nav.launch.py passes the
+    # measured value (odom_distance_scale).
+    "distance_scale": 1.0,
 }
+
+# The range distance_scale may take. The measurements so far are 1.09-1.14;
+# outside this a value is a typo (110 for 1.10) or a different robot, and is
+# refused rather than walked on. scripts/nav_service.sh and nav_up.sh check the
+# same range (tests/test_odom_tf.py keeps them equal).
+DISTANCE_SCALE_MIN = 0.8
+DISTANCE_SCALE_MAX = 1.25
+
+
+def distance_scale_problem(scale) -> str | None:
+    """Why `scale` cannot be used as distance_scale, or None."""
+    try:
+        s = float(scale)
+    except (TypeError, ValueError):
+        return f"distance_scale must be a number, not {scale!r}"
+    if not (math.isfinite(s) and DISTANCE_SCALE_MIN <= s <= DISTANCE_SCALE_MAX):
+        return (f"distance_scale must be {DISTANCE_SCALE_MIN} to {DISTANCE_SCALE_MAX}, "
+                f"not {scale!r}")
+    return None
+
+
+class ScaledOdometry:
+    """Planar poses with every translation step scaled by `scale` (module doc,
+    ONE CORRECTION). Feed it planar_pose results in order; it returns the
+    pose to publish. Scale 1.0 returns its input unchanged, bit for bit."""
+
+    def __init__(self, scale: float = 1.0) -> None:
+        problem = distance_scale_problem(scale)
+        if problem:
+            raise ValueError(problem)
+        self.scale = float(scale)
+        self._first: tuple[float, float] | None = None
+
+    def pose(self, x: float, y: float, yaw: float) -> tuple[float, float, float]:
+        if self.scale == 1.0:
+            return x, y, yaw
+        if self._first is None:
+            self._first = (x, y)
+        x0, y0 = self._first
+        return x0 + self.scale * (x - x0), y0 + self.scale * (y - y0), yaw
+
+    def twist(self, vx: float, vy: float, wz: float) -> tuple[float, float, float]:
+        return self.scale * vx, self.scale * vy, wz
 
 # A refused sample is logged at most this often. At 200 Hz input, logging every
 # one would bury the launch log; once is too easy to miss.
@@ -111,6 +187,14 @@ def main(argv=None) -> None:
     node = Node("odom_tf")
     p = node.declare_parameters("", list(DEFAULTS.items()))
     cfg = {x.name: x.value for x in p}
+    problem = distance_scale_problem(cfg["distance_scale"])
+    if problem:
+        # Refused, never clamped: a scale nobody chose moves every pose.
+        node.get_logger().fatal(f"odom_tf: {problem} (nav.launch.py odom_distance_scale)")
+        node.destroy_node()
+        rclpy.shutdown()
+        raise SystemExit(1)
+    scaled = ScaledOdometry(float(cfg["distance_scale"]))
     bc = TransformBroadcaster(node)
     last = {"t": 0.0}
     period = 1.0 / float(cfg["publish_hz"])
@@ -164,7 +248,7 @@ def main(argv=None) -> None:
         # A good pose always sends the TF and consumes the slot, whatever the
         # twist (outputs_for: the TF never depended on the twist).
         last["t"] = now
-        x, y, yaw = pose
+        x, y, yaw = scaled.pose(*pose)
         qx, qy, qz, qw = yaw_quaternion(yaw)
 
         t = TransformStamped()
@@ -201,14 +285,16 @@ def main(argv=None) -> None:
         # ⚠️ Assumes the robot reports twist in its body frame, as nav_msgs
         # specifies (child_frame_id). Unverified: if it is in the odom frame,
         # linear.x is wrong whenever the robot is not heading along odom's x.
-        o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.angular.z = twist
+        vx, vy, wz = scaled.twist(*twist)     # linear scaled, yaw rate not
+        o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.angular.z = vx, vy, wz
         # Covariances stay zero: no Nav2 server in this stack reads them.
         odom_pub.publish(o)
 
     node.create_subscription(Odometry, cfg["odom_in_topic"], on_odom, in_qos)
     node.get_logger().info(
         f"odom_tf: {cfg['odom_in_topic']} -> TF {cfg['odom_frame']}->{cfg['base_frame']} "
-        f"and {cfg['odom_out_topic']}, planar (x, y, yaw), at {cfg['publish_hz']} Hz")
+        f"and {cfg['odom_out_topic']}, planar (x, y, yaw), at {cfg['publish_hz']} Hz, "
+        f"distance x{scaled.scale} (heading unscaled)")
     from rclpy.executors import ExternalShutdownException
     try:
         rclpy.spin(node)

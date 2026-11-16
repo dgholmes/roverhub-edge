@@ -9,6 +9,7 @@
 #       --no-obstacle-cloud                                                      # the same WITHOUT the live band
 #   scripts/nav_up.sh ... --lidar-z 0.31                                         # base_link -> lidar height, metres
 #   scripts/nav_up.sh ... --lidar-x 0.234 --lidar-y 0.015                        # base_link -> lidar, forward / left, metres
+#   scripts/nav_up.sh ... --odom-distance-scale 1.10                             # foot odometry's distance scale
 #   scripts/nav_up.sh ... --dry-run                                              # print the launch line; start nothing
 #
 # The obstacle cloud -- the live low band in both costmaps, so the planner
@@ -24,7 +25,10 @@
 # AMCL localises through as well as the obstacle band, so it is valid without
 # --nav2. --lidar-x / --lidar-y (lidar_x:= / lidar_y:=) replace the measured
 # forward / left offset (0.234 / 0.015 m, guide 15 §4.2) -- only with a new
-# measurement, after the backpack mount has moved.
+# measurement, after the backpack mount has moved. --odom-distance-scale
+# (odom_distance_scale:=) replaces the measured 1.10 by which odom_tf scales
+# the foot odometry's distances, 0.8 to 1.25 (guide 15 §4.3); 1.0 is the raw
+# odometry.
 #
 # Two maps: the first localises (AMCL, /map); --planning-map is the PLANNING
 # GRID the planner plans on (/planning_map), made by tools/map_prep/planning_grid.py
@@ -40,7 +44,7 @@
 # bridge, and only once NAV_ENABLED=true and a goal is sent from the console.
 set -o pipefail
 
-USAGE="usage: nav_up.sh [--nav2 --planning-map <planning.yaml> [--no-obstacle-cloud]] [--lidar-x <m>] [--lidar-y <m>] [--lidar-z <m>] [--dry-run] <map.yaml>"
+USAGE="usage: nav_up.sh [--nav2 --planning-map <planning.yaml> [--no-obstacle-cloud]] [--lidar-x <m>] [--lidar-y <m>] [--lidar-z <m>] [--odom-distance-scale <s>] [--dry-run] <map.yaml>"
 NAV2=false
 MAP_YAML=""
 PLANNING_YAML=""
@@ -48,6 +52,11 @@ OBSTACLE_CLOUD=""     # empty: the launch's default (auto: on with --nav2)
 LIDAR_X=""
 LIDAR_Y=""
 LIDAR_Z=""
+ODOM_SCALE=""
+# The range odom_tf accepts (odom_tf.DISTANCE_SCALE_MIN / _MAX; nav_service.sh
+# checks the same, tests/test_odom_tf.py keeps the three equal).
+ODOM_SCALE_MIN=0.8
+ODOM_SCALE_MAX=1.25
 DRY_RUN=false
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -74,6 +83,14 @@ while [ $# -gt 0 ]; do
                 echo "$USAGE   (--lidar-z needs a height in metres, e.g. 0.31)" >&2; exit 2
             fi
             LIDAR_Z="$2"; shift ;;
+        --odom-distance-scale)
+            # A plain decimal within odom_tf's range; nav.launch.py hands it to odom_tf.
+            if [ $# -lt 2 ] || ! [[ "$2" =~ ^[0-9]*\.?[0-9]+$ ]] \
+                || ! awk -v s="$2" -v lo="$ODOM_SCALE_MIN" -v hi="$ODOM_SCALE_MAX" \
+                         'BEGIN { exit !(s + 0 >= lo + 0 && s + 0 <= hi + 0) }'; then
+                echo "$USAGE   (--odom-distance-scale needs a number from $ODOM_SCALE_MIN to $ODOM_SCALE_MAX, e.g. 1.10)" >&2; exit 2
+            fi
+            ODOM_SCALE="$2"; shift ;;
         --dry-run) DRY_RUN=true ;;
         -*) echo "$USAGE   (unknown option '$1')" >&2; exit 2 ;;
         *)
@@ -117,6 +134,7 @@ OC_EFFECTIVE="${OBSTACLE_CLOUD:-$NAV2}"
 [ -n "$LIDAR_X" ] && LAUNCH_ARGS+=(lidar_x:="$LIDAR_X")
 [ -n "$LIDAR_Y" ] && LAUNCH_ARGS+=(lidar_y:="$LIDAR_Y")
 [ -n "$LIDAR_Z" ] && LAUNCH_ARGS+=(lidar_z:="$LIDAR_Z")
+[ -n "$ODOM_SCALE" ] && LAUNCH_ARGS+=(odom_distance_scale:="$ODOM_SCALE")
 
 if [ "$DRY_RUN" = true ]; then
     echo "nav_up: would run: ros2 launch nav_stack nav.launch.py ${LAUNCH_ARGS[*]}"
@@ -179,7 +197,7 @@ echo $! >>"$PIDS"
 sleep 12
 
 if grep -q "Managed nodes are active" "$LOGS/nav.log"; then
-    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML${PLANNING_YAML:+, planning map $PLANNING_YAML}, obstacle cloud $OC_EFFECTIVE${LIDAR_X:+, lidar_x $LIDAR_X}${LIDAR_Y:+, lidar_y $LIDAR_Y}${LIDAR_Z:+, lidar_z $LIDAR_Z})."
+    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML${PLANNING_YAML:+, planning map $PLANNING_YAML}, obstacle cloud $OC_EFFECTIVE${LIDAR_X:+, lidar_x $LIDAR_X}${LIDAR_Y:+, lidar_y $LIDAR_Y}${LIDAR_Z:+, lidar_z $LIDAR_Z}${ODOM_SCALE:+, odom distance x$ODOM_SCALE})."
     echo "        AMCL waits for an initial pose:"
     echo "        set it from the console (LiveOps > Set position)."
 else

@@ -443,8 +443,61 @@ behaves exactly as before. But an **old** bridge on a **new** stack treats the
 scan's pose as base_link's: every reseed it publishes lands ~0.23 m ahead of
 the robot.
 
-The fit also found foot odometry measuring distance ~10 % short (scale
-1.09–1.10). That is not corrected anywhere yet; it is a separate change.
+**x and y also place the obstacle cloud's body crop** (2026-11-16, §7.1). The
+low obstacle band drops every point inside the robot's footprint, padded
+0.05 m, in base_link, and `lidar_x` / `lidar_y` are what move that box into
+the lidar's frame. A wrong x or y therefore also lets part of the body through
+as an obstacle on one side, and crops real ground on the other.
+
+### 4.3 Foot odometry's distance scale (`odom_distance_scale`)
+
+The same fit (§4.2) found that the robot's foot odometry counts distance
+**short** and gets turns **right**: distance ×1.104 (`room_20261109_1810`) and
+×1.091 (`room_20261109_1739`) against FAST-LIO2, with the turn angle right to
+0.5 %. An earlier, independent replay (2026-11-11) had read "a distance
+0.88×", the same direction.
+
+Since 2026-11-16 `odom_tf` corrects it (edge working tree, **not yet run on
+the robot**). Every step the odometry reports is scaled by
+`odom_distance_scale` (launch default **1.10**) before it goes into
+`odom → base_link` and `/odom`; the linear speed in `/odom` is scaled the
+same way. Heading is never touched, and the first pose after a start goes out
+unchanged, so nothing jumps.
+
+| Where | How |
+|---|---|
+| Service | `NAV_ODOM_DISTANCE_SCALE=` in `nav.env` (§4.1); empty = 1.10 |
+| By hand | `nav_up.sh ... --odom-distance-scale 1.10` |
+| Off (raw odometry) | `1.0` in either |
+
+Both accept 0.8 to 1.25 and refuse anything else (`110` for `1.10` is a
+typo, not a robot). `nav_check.sh` prints the scale the running `odom_tf`
+uses, and warns at 1.0.
+
+⚠️ **This also changes how fast the robot walks under Nav2.** The bridge
+trims Nav2's sticks until the speed in `/odom` matches the speed asked for
+(`robot_bridge/joy_trim.py`). With the scale on, the robot reaches the asked
+speed by the corrected measure, so it walks **about 9 % slower over the
+ground** than before for the same asked speed. Before, it overshot by the
+same amount. Nothing in the bridge changed.
+
+**Check it on the robot** (the lidar is not needed). Tape a straight 3 m line
+on the floor. With the stack running and Nav2 not driving:
+
+```bash
+ssh rover@10.0.12.116
+source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ros2 run tf2_ros tf2_echo odom base_link      # Ctrl-C after a reading: x, y at the start mark
+# walk the robot along the tape with the remote, stop on the end mark
+ros2 run tf2_ros tf2_echo odom base_link      # x, y at the end mark
+```
+
+The straight-line distance between the two readings should be 3.0 m ± 0.1.
+Do it three times. Then once with `NAV_ODOM_DISTANCE_SCALE=1.0` (restart the
+service): that should read about 2.7 m. If the scaled reading is off by more
+than 5 % every time, the scale for this floor is 3.0 divided by the raw
+reading: set it in `nav.env` and write the measurement down here.
+Re-measure after a firmware update or on a very different floor.
 
 ## 5. Turn nav on in the bridge
 
@@ -591,6 +644,75 @@ No-go zones are enforced against AMCL's pose, so leave the check on.
 whose map the scan cannot match, and then walks trust AMCL alone. Set
 position's own check (§6.1) is not affected.
 
+### 6.3 After a restart, the robot places itself (2026-11-16)
+
+AMCL starts with no position, so after a bridge or nav restart, or a Jetson
+reboot, someone used to have to Set position. Now the bridge does it itself
+(`robot_bridge/pose_memory.py`, edge working tree, **not yet run on the
+robot**):
+
+* **Saving.** While AMCL's position is good (fresh, under 0.5 m of
+  uncertainty) and the lidar's latest word on it is not against it, the bridge
+  writes it to `~/.local/state/roverhub/last-pose.json` (beside
+  `bridge-state.json`; `BRIDGE_STATE_DIR` moves both): when it has moved
+  10 cm or turned 5°, at most every 5 s, every 10 min while it stands still,
+  and once more when the bridge stops cleanly. Each write is atomic, so a
+  power cut leaves the old file or the new one. A placement or restore the
+  lidar could not confirm, or a check that found the robot lost, stops saving
+  until the lidar agrees again.
+* **Restoring.** When nav is up, AMCL has had no position for 5 s and the
+  lidar has been sending scans for 3 s, the saved position goes back in
+  **through Set position's own path**: the scan is matched from it, and the
+  robot is placed where the scan fits; if nothing fits clearly, it is placed
+  at the saved position with the same modest confidence as a hand placement.
+  Only when the file was written for this robot, on the same map id **and the
+  same map files** (the map hash, §3.1), less than `NAV_RESTORE_POSE_MAX_AGE_H`
+  hours ago (72), and nobody has set the position meanwhile.
+* **What is not restored.** No lidar scan: nothing is placed, the log says
+  why, and the bridge waits for one. No `/map` yet, or no `base_link →
+  livox_level` transform (§4.2): nothing is placed, tried again every 10 s.
+  Different map files, an old file, an unreadable file (a warning) or no file:
+  Set position by hand, as before. A clock that has not synced yet after a
+  reboot (the saved time looks like the future) is waited out.
+* **It is never trusted blindly.** A restore the lidar could not confirm is
+  logged as a WARNING, and the check before every walk (§6.2) matches the scan
+  against it: if nothing fits, the walk is refused `REJECTED_NOT_LOCALISED`.
+
+The outcome is in the bridge's log (Systems › Logs, or `journalctl -u
+roverhub-bridge`), in Set position's words:
+
+```
+restored the robot's position from 2026-11-16 09:12:03 UTC: confirmed by the lidar at (1.43, -0.79) facing -52.5 deg (fit 0.85)
+restored the robot's position from ...: corrected by the lidar, 0.42 m and 3.1 deg from the saved one, to ...
+restored the robot's position from ...: NOT confirmed by the lidar (poor_fit, fit 0.21) -- placed at the saved position ...
+not restoring the robot's saved position yet: no lidar scan (never heard) -- waiting for one; ...
+not restoring the robot's saved position: the map files changed since it was saved (...) -- set its position by hand
+```
+
+The console shows no Set-position card for it (nothing new on the wire): the
+robot's marker simply appears. `NAV_RESTORE_POSE=false` in `robot_bridge/.env`
+turns restoring off; saving carries on, harmlessly.
+
+**Test it on the robot** (lidar plugged in, robot tethered, remote off):
+
+1. Set position (§6) and check the marker; wait 10 s. On the Jetson,
+   `cat ~/.local/state/roverhub/last-pose.json` shows the position and
+   `saved_at_text`.
+2. With the robot where it is, `sudo systemctl restart roverhub-nav
+   roverhub-bridge` (or reboot the Jetson). Nobody touches Set position.
+   Within ~30 s of the stack coming up the log says `restored the robot's
+   position from …: confirmed by the lidar`, and the marker and the lidar dots
+   on the console sit on the walls.
+3. Tap a short walk: it goes (the check before it passes).
+4. Stop the bridge and nav, carry the robot more than 3 m (the match searches
+   3 m round the saved position) to a spot that does not look like the old one,
+   start them again. Expect `NOT confirmed by the lidar`; tap a walk: refused
+   `REJECTED_NOT_LOCALISED`. Then Set position by hand and walk normally. (A
+   move of 2 m usually ends `corrected by the lidar … 2.0 m`, which is right
+   too: the scan found it.)
+5. Unplug the lidar's power, restart nav and the bridge: the log says `no lidar
+   scan`, nothing is placed. Plug it back: the position is restored.
+
 <!-- First-walk results go in §7 once they are measured. -->
 
 ## 7. First walk
@@ -714,6 +836,19 @@ reaches the floor at 1.96 m. Stopping at 1.7 m means a cloud with no fitted
 floor still sees no floor, unless the body pitches about 1.5° more than the
 mount.
 
+**The robot's own body is cut out as a box, not a circle** (2026-11-16, edge
+working tree, **not yet run on the robot**). Every point inside the footprint
+(0.76 × 0.372 m, from `nav2_quad.yaml`) grown by 0.05 m on each side is
+dropped, at any height. The box is taken from the local costmap's footprint at
+launch, and moved into the lidar's frame by `lidar_x` / `lidar_y` (§4.2), so
+it follows the mount when the backpack moves. Before, a 0.45 m circle round
+the lidar stood in for the body; with the lidar 0.234 m ahead of the body
+centre that circle missed the tail (0.65 m behind the lidar) and hid 0.3 m of
+floor ahead of the nose. A 0.15 m circle stays, for the lidar's housing. To
+change the body, change the footprint; to change the margin, `body_padding`
+in `nav_stack/config/obstacle_cloud.yaml`. `cloud_to_scan` logs the box it
+uses at start (`body cropped: …`).
+
 **What it sees**, with the lidar 0.45 m up:
 
 | direction | lowest thing seen at 1 / 1.5 / 1.7 m | floor first seen |
@@ -763,6 +898,8 @@ mount.
    - the band reads 0.05–0.9 m above the floor;
    - "floor visible from" is at least 1.95 m (0.25 m beyond 1.7 m);
    - "floor fitted per cloud: ON";
+   - `body cropped: x -0.38..0.38, y -0.186..0.186 in base_link + 0.05 m`,
+     and the lidar at the `lidar_x`, `lidar_y` you expect (§4.2);
    - `planning grid served with unknown as occupied (N of M cells)`;
    - no `NOT published` error, no "reaches the floor" warning, and no plugin
      or parameter error from `global_costmap`.
@@ -786,6 +923,40 @@ mount.
    (`/global_costmap/costmap`) must show nothing new around the robot or
    ahead on open floor. Marks there are floor or body returns (§8). In the
    global costmap the edges of the free area should be inflated like walls.
+   **Check the body crop directly**, robot standing, nobody within 0.5 m of
+   it. Points in `/obstacle_cloud` are in `livox_level`, so add the mount
+   before comparing with the footprint:
+
+   ```bash
+   source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+   python3 - <<'EOF'
+   import rclpy, numpy as np
+   from rclpy.qos import qos_profile_sensor_data
+   from sensor_msgs.msg import PointCloud2
+   LX, LY, PAD = 0.234, 0.015, 0.05          # lidar_x, lidar_y, body_padding
+   rclpy.init(); n = rclpy.create_node("body_crop_check"); worst = []
+   def cb(m):
+       p = np.frombuffer(bytes(m.data), "<f4").reshape(-1, 3)
+       x, y = p[:, 0] + LX, p[:, 1] + LY      # into base_link
+       inside = (abs(x) <= 0.38 + PAD) & (abs(y) <= 0.186 + PAD)
+       worst.append(int(inside.sum()))
+   n.create_subscription(PointCloud2, "/obstacle_cloud", cb, qos_profile_sensor_data)
+   end = n.get_clock().now().nanoseconds + 10e9
+   while n.get_clock().now().nanoseconds < end: rclpy.spin_once(n, timeout_sec=0.5)
+   print(f"{len(worst)} clouds, points inside the padded footprint: max {max(worst or [0])}")
+   EOF
+   ```
+
+   It must print `max 0`. Anything else is the crop not running (an old
+   stack: check the `body cropped` line), a wrong `lidar_x` / `lidar_y`, or
+   something of the robot's (a leg, a cable, the backpack) sticking out past
+   the padding — then say which side, and widen `body_padding` only if it
+   is the robot. Use the `lidar_x` / `lidar_y` the stack runs with
+   (`nav_check.sh` prints them), not these defaults, after a remount.
+   Then put something about 0.6 m tall (a bin, a chair, a person's legs;
+   the lidar cannot see lower than ~0.4 m that close) 0.25 m ahead of the
+   nose, then 0.15 m off a flank: each must now appear in the local costmap.
+   The old 0.45 m circle hid both.
    **Then walk it by hand** with the remote, Nav2 not driving, for a minute
    through open floor and down an aisle. Read the line `cloud_to_scan` logs
    every 30 s, `obstacle cloud: floor fitted in N of M clouds, …`:

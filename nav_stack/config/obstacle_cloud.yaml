@@ -80,10 +80,28 @@ cloud_to_scan:
     # TAPE-MEASURED) - lidar_z 0.25 (placeholder). Was 0.50, i.e. a lidar at
     # 0.75 m. The ONE height to change; the costmaps' are rendered from it.
     base_link_height: 0.20
-    # Horizontal, from the lidar. range_min keeps the robot's own body and
-    # legs out (the footprint's circumscribed radius is 0.42 m from base_link);
-    # the lidar cannot see low that close anyway (its lowest beam is 7 deg
-    # down). range_max is held inside the distance at which the lowest beam
+    # THE ROBOT'S OWN BODY is cropped as a BOX in base_link, not a circle
+    # round the lidar (2026-11-16). Since the mount was measured (lidar 0.234 m
+    # ahead of base_link, 2026-11-13) the nose is 0.15 m ahead of the lidar and
+    # the tail corners 0.65 m behind it: the old 0.45 m circle let the tail
+    # through, marked INSIDE the footprint, and a circle big enough for the
+    # tail would blind ~0.5 m ahead of the nose. cloud_to_scan drops every
+    # point inside the local costmap's footprint (nav2_quad.yaml) grown by
+    # body_padding on every side, moved into livox_level by the launch's
+    # lidar_x/_y (the same arguments as the static transform). The box itself
+    # (body_x_min/_max, body_y_min/_max) is RENDERED from that footprint at
+    # launch -- never write it here; change the footprint. 0.05 m is one
+    # costmap cell: a body return a few cm outside the outline could
+    # otherwise mark the cell the footprint's edge lies in, which RPP's
+    # collision check can read as a collision with the robot itself.
+    # ⚠️ The legs' swing beyond the outline is unmeasured (nav2_quad.yaml).
+    body_padding: 0.05
+    # Horizontal, from the lidar: only the lidar's own housing and anything
+    # bolted round it (was 0.45, which also stood in for the body). With the
+    # measured mount it lies wholly inside the padded body box; it matters
+    # only if a new mount puts the lidar at the body's edge or beyond it. The
+    # lidar cannot see low that close anyway (its lowest beam is 7 deg down).
+    # range_max is held inside the distance at which the lowest beam
     # reaches the FLOOR at the configured height and the walking tilt:
     # 0.45 / tan(7 + 5.9 deg) = 1.96 m (it was 2.5 m against a 0.75 m lidar,
     # whose floor appeared at ~3.3 m). 1.7 leaves 0.26 m, ~1.5 deg of extra
@@ -92,7 +110,7 @@ cloud_to_scan:
     # at start if range_max reaches the floor; a steeper final mount, or a
     # lower lidar, brings it closer. What 1.7 m still sees: a box 0.3 m tall
     # from 1.5 m ahead, anything over ~0.1 m at the range limit.
-    obstacle_range_min: 0.45
+    obstacle_range_min: 0.15
     obstacle_range_max: 1.7
     obstacle_cell: 0.05            # one point per 5 cm voxel: the costmap's resolution
     obstacle_max_points: 3000      # hard cap per cloud; logged (every 10 s) when hit

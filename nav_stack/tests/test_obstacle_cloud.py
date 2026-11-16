@@ -16,7 +16,11 @@ What these pin, none of which needs ROS 2:
     base_link_height is the ONLY place to change: the costmaps' derived
     heights are rendered from it at launch (obstacle_overlay.py), never
     written in the overlay.
-  * The slicer itself: band, range, one point per voxel, a hard cap.
+  * The slicer itself: band, range, the robot's body, one point per voxel, a
+    hard cap.
+  * The body crop (2026-11-16): a box in base_link -- the local costmap's
+    footprint, rendered, never written twice -- padded and moved into the
+    lidar's frame by the launch's lidar_x/_y, so it follows the mount.
 
 Every number is read from config/obstacle_cloud.yaml (as the launch renders
 it), nav2_quad.yaml and the launch file's syntax tree, never written twice
@@ -37,16 +41,19 @@ NAV_STACK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(NAV_STACK))
 
 from nav_stack.cloud_to_scan import (  # noqa: E402
+    BODY_KEYS,
     FLOAT32,
     OBSTACLE_PARAMS,
     XYZ_POINT_STEP,
     band_in_level_frame,
     band_in_odom,
     cloud_to_scan,
+    body_box_in_level_frame,
     floor_visible_from,
     level_points,
     level_rotation,
     lidar_height_above_floor,
+    obstacle_cloud_from,
     obstacle_config_problem,
     obstacle_points,
     xyz_from_pointcloud2,
@@ -57,6 +64,7 @@ from nav_stack.obstacle_overlay import (  # noqa: E402
     DERIVED_LAYER_KEYS,
     DERIVED_SOURCE_KEYS,
     cloud_layers,
+    cloud_settings,
     render_overlay,
     write_rendered_overlay,
 )
@@ -112,11 +120,18 @@ def _effective(*files):
     return merged
 
 
-def _rendered(lidar_z=None):
+def _mount():
+    """(lidar_x, lidar_y) as the launch passes them by default."""
+    d = _launch_defaults()
+    return float(d["lidar_x"]), float(d["lidar_y"])
+
+
+def _rendered(lidar_z=None, overlay=None, lidar_xy=None):
     """The overlay as nav.launch.py renders it before any node starts."""
     if lidar_z is None:
         lidar_z = float(_launch_defaults()["lidar_z"])
-    return render_overlay(_yaml(BASE), _yaml(OVERLAY), lidar_z)
+    return render_overlay(_yaml(BASE), overlay if overlay is not None else _yaml(OVERLAY),
+                          lidar_z, lidar_xy=lidar_xy or _mount())
 
 
 def _section(flat, prefix):
@@ -223,7 +238,7 @@ def test_anything_else_refuses_the_launch(value):
 
 
 def test_on_loads_the_rendered_overlay_written_to_disk(tmp_path):
-    path = write_rendered_overlay(BASE, OVERLAY, 0.25, tmp_path)
+    path = write_rendered_overlay(BASE, OVERLAY, 0.25, tmp_path, lidar_xy=_mount())
     assert Path(path).parent == tmp_path.resolve()
     assert _yaml(Path(path)) == _rendered(0.25)
 
@@ -304,7 +319,7 @@ def test_a_derived_height_written_in_the_overlay_refuses_the_launch():
     overlay["global_costmap"]["global_costmap"]["ros__parameters"][
         "low_obstacle_layer"]["origin_z"] = -0.5
     with pytest.raises(ValueError, match="base_link_height"):
-        render_overlay(_yaml(BASE), overlay, 0.25)
+        _rendered(0.25, overlay)
 
 
 @pytest.mark.parametrize("h", [0.15, 0.20, 0.30])
@@ -312,7 +327,7 @@ def test_changing_base_link_height_alone_moves_every_costmap_band(h):
     overlay = _yaml(OVERLAY)
     overlay["cloud_to_scan"]["ros__parameters"]["base_link_height"] = h
     lidar_z = LIDAR_HEIGHT_STANDING - h          # what the launch would be given
-    rendered = render_overlay(_yaml(BASE), overlay, lidar_z)
+    rendered = _rendered(lidar_z, overlay)
     for _c, _n, layer, src in cloud_layers(rendered, "/obstacle_cloud"):
         assert layer["origin_z"] == pytest.approx(-h)
         for d in (layer, layer[src]):
@@ -327,7 +342,7 @@ def test_a_height_pair_no_costmap_could_use_refuses_the_launch(h, lidar_z):
     overlay = _yaml(OVERLAY)
     overlay["cloud_to_scan"]["ros__parameters"]["base_link_height"] = h
     with pytest.raises(ValueError):
-        render_overlay(_yaml(BASE), overlay, lidar_z)
+        _rendered(lidar_z, overlay)
 
 
 def test_a_source_short_of_the_farthest_point_refuses_the_launch():
@@ -335,7 +350,7 @@ def test_a_source_short_of_the_farthest_point_refuses_the_launch():
     overlay["local_costmap"]["local_costmap"]["ros__parameters"][
         "low_obstacle_layer"]["low"]["raytrace_max_range"] = 1.5
     with pytest.raises(ValueError, match="farthest"):
-        render_overlay(_yaml(BASE), overlay, 0.25)
+        _rendered(0.25, overlay)
 
 
 # ---- the height arithmetic ---------------------------------------------------
@@ -402,19 +417,138 @@ def test_the_band_stops_well_short_of_the_floor(on, heights):
     assert on[C2S + "obstacle_range_max"] <= floor_at - FLOOR_MARGIN
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Since the lidar's MEASURED mount (2026-11-13: 0.234 m ahead of base_link) a circle "
-    "round the lidar cannot keep the whole body out: the tail corners are 0.65 m from the "
-    "lidar, beyond obstacle_range_min 0.45, while the nose is only 0.15 m ahead of it. "
-    "Raising range_min to 0.66 would blind ~0.5 m ahead of the nose. The fix is a body crop "
-    "in base_link, a change of its own. Until then, whatever the lidar sees of the body "
-    "behind it (unmeasured: behind, its lowest beam is ~2 deg down, about the lidar's own "
-    "height) is marked inside the footprint -- with the placeholder 0, 0 it was marked just "
-    "behind the tail instead."))
-def test_the_band_starts_outside_the_robot(on):
-    defaults = _launch_defaults()
-    offset = math.hypot(float(defaults["lidar_x"]), float(defaults["lidar_y"]))
-    assert on[C2S + "obstacle_range_min"] >= CIRCUMSCRIBED + offset
+# ---- the robot's own body ----------------------------------------------------
+# A circle round the lidar cannot keep the body out since the mount was
+# measured (2026-11-13: the lidar 0.234 m ahead of base_link). The body is
+# cropped as a box in base_link instead: the local costmap's footprint, padded.
+
+def _footprint_box():
+    """The local footprint's bounding box, read here independently of the code
+    under test (Nav2 takes the footprint as a string of [x, y] pairs)."""
+    params = _yaml(BASE)["local_costmap"]["local_costmap"]["ros__parameters"]
+    fp = ast.literal_eval(params["footprint"])
+    xs, ys = [p[0] for p in fp], [p[1] for p in fp]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def _node_cfg(lidar_xy=None, **over):
+    """cloud_to_scan's parameters as it runs with the shipped files: the
+    rendered overlay over nav2_quad.yaml, plus the launch's lidar_x/_y/_z."""
+    lidar_xy = lidar_xy or _mount()
+    cfg = cloud_settings(_yaml(BASE), _rendered(lidar_xy=lidar_xy))
+    cfg["lidar_x"], cfg["lidar_y"] = lidar_xy
+    cfg["lidar_z"] = float(_launch_defaults()["lidar_z"])
+    cfg.update(over)
+    return cfg
+
+
+def _base_link_to_level(points, cfg):
+    """Points given as (x, y) in base_link and height above the floor, in
+    livox_level: minus the mount, with the floor at -(lidar height)."""
+    pts = np.asarray(points, dtype=float)
+    lidar_h = lidar_height_above_floor(float(cfg["base_link_height"]), float(cfg["lidar_z"]))
+    return np.column_stack([pts[:, 0] - float(cfg["lidar_x"]),
+                            pts[:, 1] - float(cfg["lidar_y"]),
+                            pts[:, 2] - lidar_h])
+
+
+def _body_grid(x_lo, x_hi, y_lo, y_hi, step=0.02):
+    """Points filling a base_link box, edges included, at heights through the band."""
+    xs = np.append(np.arange(x_lo, x_hi, step), x_hi)
+    ys = np.append(np.arange(y_lo, y_hi, step), y_hi)
+    hs = np.array([0.06, 0.2, 0.45, 0.7, 0.88])
+    return np.array(np.meshgrid(xs, ys, hs)).reshape(3, -1).T
+
+
+def test_the_body_box_is_the_local_footprint(on):
+    assert tuple(on[C2S + k] for k in BODY_KEYS) == pytest.approx(_footprint_box())
+    # the global costmap's footprint is the same body (test_footprint_and_zones)
+    base = _yaml(BASE)
+    assert ast.literal_eval(base["global_costmap"]["global_costmap"]["ros__parameters"]["footprint"]) \
+        == ast.literal_eval(base["local_costmap"]["local_costmap"]["ros__parameters"]["footprint"])
+
+
+def test_the_overlay_never_writes_the_body_box():
+    assert not set(BODY_KEYS) & set(_yaml(OVERLAY)["cloud_to_scan"]["ros__parameters"])
+
+
+def test_a_body_key_written_in_the_overlay_refuses_the_launch():
+    overlay = _yaml(OVERLAY)
+    overlay["cloud_to_scan"]["ros__parameters"]["body_x_min"] = -0.5
+    with pytest.raises(ValueError, match="footprint"):
+        _rendered(0.25, overlay)
+
+
+def test_a_changed_footprint_moves_the_crop_with_no_other_edit():
+    base = _yaml(BASE)
+    base["local_costmap"]["local_costmap"]["ros__parameters"]["footprint"] = \
+        "[[0.5, 0.25], [0.5, -0.2], [-0.45, -0.2], [-0.45, 0.25]]"
+    rendered = render_overlay(base, _yaml(OVERLAY), 0.25, lidar_xy=_mount())
+    c2s = rendered["cloud_to_scan"]["ros__parameters"]
+    assert tuple(c2s[k] for k in BODY_KEYS) == (-0.45, 0.5, -0.2, 0.25)
+
+
+def test_no_point_of_the_body_reaches_the_costmaps():
+    """The robot's whole outline, padded, at every height in the band: nothing
+    published. With the old 0.45 m circle round the measured mount the tail
+    was published, inside the footprint (this replaces that xfail)."""
+    cfg = _node_cfg(floor_estimate=False)
+    pad = float(cfg["body_padding"])
+    x0, x1, y0, y1 = _footprint_box()
+    body = _body_grid(x0 - pad, x1 + pad, y0 - pad, y1 + pad)
+    low, _ = obstacle_cloud_from(_base_link_to_level(body, cfg), cfg)
+    assert len(low) == 0
+    # the tail really is beyond any circle that leaves the nose's view open
+    tail = math.hypot(x0 - float(cfg["lidar_x"]), y1 - float(cfg["lidar_y"]))
+    assert tail > 0.6 > float(cfg["obstacle_range_min"])
+
+
+@pytest.mark.parametrize("side", ["ahead", "behind", "left", "right"])
+def test_just_outside_the_padded_body_is_seen(side):
+    cfg = _node_cfg(floor_estimate=False)
+    pad = float(cfg["body_padding"]) + 0.02
+    x0, x1, y0, y1 = _footprint_box()
+    xy = {"ahead": (x1 + pad, 0.0), "behind": (x0 - pad, 0.0),
+          "left": (0.0, y1 + pad), "right": (0.0, y0 - pad)}[side]
+    low, _ = obstacle_cloud_from(_base_link_to_level([[*xy, 0.3]], cfg), cfg)
+    assert len(low) == 1
+
+
+def test_the_nose_sees_closer_than_the_old_circle_allowed():
+    # 0.25 m ahead of the nose is 0.40 m from the measured lidar: dropped by
+    # the old 0.45 m circle, an obstacle now.
+    cfg = _node_cfg(floor_estimate=False)
+    pt = _base_link_to_level([[_footprint_box()[1] + 0.25, 0.0, 0.3]], cfg)
+    assert math.hypot(*pt[0, :2]) < 0.45
+    assert len(obstacle_cloud_from(pt, cfg)[0]) == 1
+
+
+@pytest.mark.parametrize("lidar_xy", [(0.0, 0.0), (-0.12, 0.05), (0.40, -0.03)])
+def test_the_crop_follows_the_configured_mount(lidar_xy):
+    """A remounted lidar (the backpack): the same body, wherever the lidar is."""
+    cfg = _node_cfg(lidar_xy=lidar_xy, floor_estimate=False)
+    pad = float(cfg["body_padding"])
+    x0, x1, y0, y1 = _footprint_box()
+    body = _body_grid(x0 - pad, x1 + pad, y0 - pad, y1 + pad, step=0.04)
+    assert len(obstacle_cloud_from(_base_link_to_level(body, cfg), cfg)[0]) == 0
+    # 0.2 m out: beyond the 0.15 m housing circle even with the lidar at the nose
+    outside = [[x1 + pad + 0.2, 0.0, 0.3], [x0 - pad - 0.2, 0.0, 0.3]]
+    assert len(obstacle_cloud_from(_base_link_to_level(outside, cfg), cfg)[0]) == 2
+
+
+def test_the_box_in_the_level_frame_is_the_padded_footprint_minus_the_mount():
+    cfg = _node_cfg(lidar_xy=(0.234, 0.015))
+    pad = float(cfg["body_padding"])
+    x0, x1, y0, y1 = _footprint_box()
+    assert body_box_in_level_frame(cfg) == pytest.approx(
+        (x0 - pad - 0.234, x1 + pad - 0.234, y0 - pad - 0.015, y1 + pad - 0.015))
+
+
+def test_the_housing_circle_is_small_and_inside_the_padded_body(on):
+    r = on[C2S + "obstacle_range_min"]
+    assert 0.0 < r <= 0.2
+    x_lo, x_hi, y_lo, y_hi = body_box_in_level_frame(_node_cfg())
+    assert x_lo <= -r and r <= x_hi and y_lo <= -r and r <= y_hi
 
 
 def test_one_point_per_costmap_cell(on):
@@ -423,6 +557,7 @@ def test_one_point_per_costmap_cell(on):
 
 def test_the_shipped_configuration_is_accepted(on):
     cfg = {k[len(C2S):]: v for k, v in on.items() if k.startswith(C2S)}
+    cfg["lidar_x"], cfg["lidar_y"] = _mount()
     cfg["lidar_z"] = float(_launch_defaults()["lidar_z"])
     assert obstacle_config_problem(cfg) is None
 
@@ -457,13 +592,24 @@ def test_only_the_scan_node_and_the_two_costmap_hosts_load_the_overlay():
     assert loaders == {"cloud_to_scan", "controller_server", "planner_server"}
 
 
-def test_the_scan_node_gets_lidar_z_from_the_launch():
+def test_the_scan_node_gets_the_mount_from_the_launch():
+    """lidar_x/_y/_z reach cloud_to_scan from the same launch arguments the
+    static base_link -> livox_level transform is built from: the band's
+    heights and the body crop cannot disagree with the TF tree."""
     params = _kw(_node("cloud_to_scan"), "parameters")
     dicts = [d for d in params.elts if isinstance(d, ast.Dict)]
     (d,) = dicts
     keys = [ast.literal_eval(k) for k in d.keys]
-    assert keys == ["lidar_z"]
-    assert _launch_configs_in(d.values[0]) == {"lidar_z"}
+    assert keys == ["lidar_x", "lidar_y", "lidar_z"]
+    for key, value in zip(keys, d.values, strict=True):
+        assert _launch_configs_in(value) == {key}
+
+
+def test_the_overlay_is_rendered_with_the_launchs_mount():
+    src = LAUNCH.read_text(encoding="utf-8")
+    fn = src[src.index("def _obstacle_cloud_params"):src.index("def _serve_planning_map")]
+    assert '"lidar_x", "lidar_y", "lidar_z"' in fn
+    assert "lidar_xy=(lidar_x, lidar_y)" in fn
 
 
 def test_the_overlay_is_chosen_before_any_node_starts():
@@ -484,7 +630,9 @@ def test_setup_installs_the_overlay():
 # ---- the node's configuration check -----------------------------------------
 
 def _cfg(**over):
-    cfg = dict(OBSTACLE_PARAMS, frame_id="livox_level", base_link_height=0.5, lidar_z=0.25)
+    cfg = dict(OBSTACLE_PARAMS, frame_id="livox_level", base_link_height=0.5,
+               lidar_x=0.234, lidar_y=0.015, lidar_z=0.25,
+               body_x_min=-0.38, body_x_max=0.38, body_y_min=-0.186, body_y_max=0.186)
     cfg.update(over)
     return cfg
 
@@ -493,9 +641,16 @@ def test_config_needs_a_level_frame():
     assert "frame_id" in obstacle_config_problem(_cfg(frame_id=""))
 
 
-@pytest.mark.parametrize("name", ["base_link_height", "lidar_z"])
-def test_config_needs_both_heights(name):
+@pytest.mark.parametrize("name", ["base_link_height", "lidar_x", "lidar_y", "lidar_z", *BODY_KEYS])
+def test_config_needs_the_heights_the_mount_and_the_body(name):
     assert name in obstacle_config_problem(_cfg(**{name: math.nan}))
+
+
+@pytest.mark.parametrize("over", [dict(body_x_min=0.1), dict(body_x_max=-0.1),
+                                  dict(body_y_min=0.0), dict(body_x_min=0.38, body_x_max=-0.38),
+                                  dict(body_padding=-0.01), dict(body_padding=0.6)])
+def test_config_refuses_a_body_box_that_is_not_one(over):
+    assert obstacle_config_problem(_cfg(**over))
 
 
 def test_the_node_defaults_refuse_until_heights_are_given():
@@ -540,8 +695,20 @@ def test_points_above_or_below_the_band_are_dropped(z):
 
 
 def test_points_inside_range_min_are_dropped():
-    # the robot's own body and legs
+    # the lidar's housing (the body is the box, below)
     assert len(_slice([[0.3, 0.2, -0.3]])) == 0          # 0.36 m out
+
+
+def test_points_inside_the_body_box_are_dropped_and_its_edges_too():
+    box = (-0.6, 0.2, -0.25, 0.2)
+    inside = [[-0.55, 0.0, -0.3], [-0.6, 0.2, -0.3], [0.2, -0.25, -0.3]]
+    outside = [[0.7, 0.0, -0.3], [-0.65, 0.0, -0.3], [0.0, 0.3, -0.3]]
+    out = _slice(inside + outside, range_min=0.0, body=box)
+    assert sorted(map(tuple, out.astype(float).round(3).tolist())) == sorted(map(tuple, outside))
+
+
+def test_no_body_box_crops_nothing():
+    assert len(_slice([[-0.55, 0.0, -0.3]], range_min=0.0)) == 1
 
 
 def test_points_beyond_range_max_are_dropped():

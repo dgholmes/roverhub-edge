@@ -191,6 +191,12 @@ def test_tf_translation():
     assert check("tf_translation", "Waiting for transform\n").stdout.strip() == ""
 
 
+def test_nav_check_reads_the_odometry_distance_scale():
+    """1.0 is the raw foot odometry, ~10 % short (2026-11-13): it must show."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "param get /odom_tf distance_scale" in text
+
+
 def test_nav_check_reads_where_the_lidar_sits():
     """The bridge refuses every lidar match without base_link -> livox_level,
     and x/y at 0 are the old placeholders: both must show here."""

@@ -216,7 +216,8 @@ def test_dry_run_prints_both_commands_and_starts_nothing(tmp_path, stubs, maps):
     assert "nav2:=true" in args
     assert any(a.startswith("planning_map:=") for a in args)
     # The lidar's pose is the launch file's (x/y measured, z placeholder) unless set.
-    assert not any(a.startswith(("obstacle_cloud", "lidar_x", "lidar_y", "lidar_z")) for a in args)
+    assert not any(a.startswith(("obstacle_cloud", "lidar_x", "lidar_y", "lidar_z",
+                                 "odom_distance_scale")) for a in args)
 
 
 @needs_bash
@@ -226,6 +227,15 @@ def test_the_lidars_measured_offset_can_be_overridden_from_the_env_file(tmp_path
     assert r.returncode == 0, r.stderr
     args = _launch_args(r.stdout, "then after")
     assert [a for a in args if a.startswith("lidar_")] == ["lidar_x:=0.25", "lidar_y:=-0.01", "lidar_z:=0.31"]
+
+
+@needs_bash
+@pytest.mark.parametrize("scale", ["1.10", "0.8", "1.25", "1"])
+def test_the_odometry_distance_scale_can_be_set_from_the_env_file(tmp_path, stubs, maps, scale):
+    r = _service(tmp_path, stubs, _env(maps, NAV_ODOM_DISTANCE_SCALE=scale), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    args = _launch_args(r.stdout, "then after")
+    assert f"odom_distance_scale:={scale}" in args
 
 
 @needs_bash
@@ -261,6 +271,11 @@ def test_env_refusals_exit_78(tmp_path, stubs, maps, text, words):
     ({"NAV_LIDAR_Z": "0.3.1"}, "NAV_LIDAR_Z"),
     ({"NAV_LIDAR_X": "23cm"}, "NAV_LIDAR_X"),
     ({"NAV_LIDAR_Y": "0.0.15"}, "NAV_LIDAR_Y"),
+    ({"NAV_ODOM_DISTANCE_SCALE": "1.26"}, "NAV_ODOM_DISTANCE_SCALE"),
+    ({"NAV_ODOM_DISTANCE_SCALE": "0.79"}, "NAV_ODOM_DISTANCE_SCALE"),
+    ({"NAV_ODOM_DISTANCE_SCALE": "110"}, "NAV_ODOM_DISTANCE_SCALE"),
+    ({"NAV_ODOM_DISTANCE_SCALE": "1,10"}, "NAV_ODOM_DISTANCE_SCALE"),
+    ({"NAV_ODOM_DISTANCE_SCALE": "-1.1"}, "NAV_ODOM_DISTANCE_SCALE"),
     ({"NAV_OBSTACLE_CLOUD": "on"}, "NAV_OBSTACLE_CLOUD"),
     ({"NAV_NAV2": "false", "NAV_OBSTACLE_CLOUD": "true"}, "needs NAV_NAV2=true"),
     ({"NAV_DRIVER_SETTLE_S": "six"}, "NAV_DRIVER_SETTLE_S"),
@@ -302,7 +317,7 @@ def _nav_up_dry_run(tmp_path, stubs, args):
 
 
 @needs_bash
-@pytest.mark.parametrize("case", ["localisation", "nav2", "nav2+cloud+z", "nav2+xyz"])
+@pytest.mark.parametrize("case", ["localisation", "nav2", "nav2+cloud+z", "nav2+xyz", "scale"])
 def test_launch_line_matches_nav_up(tmp_path, stubs, maps, case):
     m, p = _bash_path(maps / "map.yaml"), _bash_path(maps / "planning.yaml")
     if case == "localisation":
@@ -312,9 +327,12 @@ def test_launch_line_matches_nav_up(tmp_path, stubs, maps, case):
     elif case == "nav2+cloud+z":
         up = ["--nav2", m, "--planning-map", p, "--obstacle-cloud", "--lidar-z", "0.31"]
         env = _env(maps, NAV_OBSTACLE_CLOUD="true", NAV_LIDAR_Z="0.31")
-    else:
+    elif case == "nav2+xyz":
         up = ["--nav2", m, "--planning-map", p, "--lidar-y", "0.02", "--lidar-z", "0.31", "--lidar-x", "0.24"]
         env = _env(maps, NAV_LIDAR_X="0.24", NAV_LIDAR_Y="0.02", NAV_LIDAR_Z="0.31")
+    else:
+        up = ["--nav2", m, "--planning-map", p, "--odom-distance-scale", "1.07", "--lidar-z", "0.31"]
+        env = _env(maps, NAV_ODOM_DISTANCE_SCALE="1.07", NAV_LIDAR_Z="0.31")
     want = _nav_up_dry_run(tmp_path, stubs, up)
     r = _service(tmp_path, stubs, env, "--dry-run")
     assert r.returncode == 0, r.stderr

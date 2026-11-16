@@ -321,6 +321,17 @@ if tf_resolved <<<"$out"; then
 else
     say FAIL "TF odom -> base_link" "does not resolve: odom_tf, or /foot_odom/data"
 fi
+# odom_tf's distance scale (nav.launch.py odom_distance_scale, guide 15 §4.3):
+# the foot odometry counts distance ~10 % short, measured 2026-11-13. 1.0 is
+# the raw odometry -- a stack older than the correction, or it was set so.
+ds="$(ros2q 10 param get /odom_tf distance_scale | param_value)"
+if [ -z "$ds" ]; then
+    say WARN "odom_tf distance scale" "not readable: odom_tf not running, or a stack older than 2026-11-16 (raw odometry)"
+elif fcmp "$ds" ">=" 0.9999 && fcmp "$ds" "<=" 1.0001; then
+    say WARN "odom_tf distance scale" "1.0: raw foot odometry, which counts distance ~10 % short (measured x1.09-1.10)"
+else
+    say PASS "odom_tf distance scale" "x$ds (heading unscaled)"
+fi
 # base_link -> livox_level: where the lidar sits on the robot (nav.launch.py's
 # lidar_x/_y/_z, guide 15 §4.2). AMCL localises through it, and the bridge's
 # scan matcher reads it to turn a pose of the scan into a pose of base_link:
