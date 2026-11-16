@@ -297,12 +297,24 @@ def generate_launch_description() -> LaunchDescription:
         # already been removed.
         # x/y are measured, z is a placeholder: see the launch arguments
         # lidar_x/y/z above. Yaw is 0 (measured -1 deg, within the fit's noise).
-        Node(package="tf2_ros", executable="static_transform_publisher",
+        #
+        # LIVE since 2026-11-16 (guide 16 §7): not a static_transform_publisher
+        # any more but lidar_mount_tf, which publishes exactly these launch
+        # arguments on /tf_static until the bridge writes
+        # ~/.config/roverhub/lidar_mount.json, and from then on that file's
+        # mount, within a second of each change -- no restart. cloud_to_scan
+        # watches the same file for its levelling, body crop and band
+        # (nav_stack/live_mount.py). No file: the stack as it was.
+        Node(package="nav_stack", executable="lidar_mount_tf",
              name="base_to_livox_level", output="screen",
-             arguments=["--x", LaunchConfiguration("lidar_x"),
-                        "--y", LaunchConfiguration("lidar_y"),
-                        "--z", LaunchConfiguration("lidar_z"),
-                        "--frame-id", "base_link", "--child-frame-id", "livox_level"]),
+             parameters=[{"lidar_x": ParameterValue(LaunchConfiguration("lidar_x"),
+                                                    value_type=float),
+                          "lidar_y": ParameterValue(LaunchConfiguration("lidar_y"),
+                                                    value_type=float),
+                          "lidar_z": ParameterValue(LaunchConfiguration("lidar_z"),
+                                                    value_type=float),
+                          "base_frame": "base_link", "level_frame": "livox_level"}],
+             respawn=True, respawn_delay=1.0),
         # base_link -> base_footprint: the robot's own scans are published in
         # base_footprint, so the costmaps need the link.
         Node(package="tf2_ros", executable="static_transform_publisher",

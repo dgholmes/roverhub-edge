@@ -571,6 +571,12 @@ class NavLink:
         self.restart_note: Optional[str] = None
         # Fresh children started by restart().
         self.restarts = 0
+        # The child's lidar-mount measurements (calib_relay.py): called on the
+        # loop thread with ("calib_turn" | "calib_tilt", the line's body) --
+        # lidar_calibration.LidarCalibration.attach sets it. A failure in it
+        # never affects the link.
+        self.on_calibration: Optional[Callable[[str, dict], None]] = None
+        self._calibration_failures = 0
 
     @property
     def available(self) -> bool:
@@ -1068,6 +1074,20 @@ class NavLink:
                     listener(sample)
                 except Exception:
                     logger.exception("nav walk check listener failed")
+        elif "calib_turn" in msg or "calib_tilt" in msg:
+            key = "calib_turn" if "calib_turn" in msg else "calib_tilt"
+            body = msg[key]
+            if not isinstance(body, dict):
+                self._skip(raw)
+                return
+            listener = self.on_calibration
+            if listener is not None:
+                try:
+                    listener(key, body)
+                except Exception:
+                    self._calibration_failures += 1
+                    if self._calibration_failures == 1:
+                        logger.exception("nav calibration listener failed")
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:

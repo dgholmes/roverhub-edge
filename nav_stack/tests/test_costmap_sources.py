@@ -67,9 +67,23 @@ def _value(tree, node):
     raise AssertionError(f"cannot read a static transform argument: {ast.dump(node)}")
 
 
+def _mount_tf_height(tree, kw):
+    """lidar_mount_tf's base_link -> livox_level z: its lidar_z parameter (a
+    launch argument's default). That is what it publishes without a mount
+    file; with one, the file's z (nav_stack/live_mount.py)."""
+    for d in kw["parameters"].elts:
+        if isinstance(d, ast.Dict):
+            for k, v in zip(d.keys, d.values, strict=True):
+                if ast.literal_eval(k) == "lidar_z":
+                    call = v.args[0] if getattr(v.func, "id", None) == "ParameterValue" else v
+                    return _value(tree, call)
+    raise AssertionError("lidar_mount_tf has no lidar_z parameter")
+
+
 def frame_heights():
     """{child frame: z above base_link} from every base_link static transform
-    in the launch file, in either argument style (--z flags or positional)."""
+    in the launch file, in either argument style (--z flags or positional),
+    and from lidar_mount_tf, which publishes base_link -> livox_level."""
     tree = ast.parse(LAUNCH.read_text(encoding="utf-8"))
     out = {"base_link": 0.0}
     for call in ast.walk(tree):
@@ -77,6 +91,9 @@ def frame_heights():
             continue
         kw = {k.arg: k.value for k in call.keywords}
         exe = kw.get("executable")
+        if isinstance(exe, ast.Constant) and exe.value == "lidar_mount_tf":
+            out["livox_level"] = _mount_tf_height(tree, kw)
+            continue
         if not (isinstance(exe, ast.Constant) and exe.value == "static_transform_publisher"):
             continue
         args = kw["arguments"].elts

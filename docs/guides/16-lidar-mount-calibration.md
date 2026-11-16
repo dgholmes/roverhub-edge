@@ -14,6 +14,13 @@ to the **backpack**, not to the robot:
 | How the lidar is tilted | `floor_slope_x`, `floor_slope_y` under `cloud_to_scan` in `nav_stack/config/nav2_quad.yaml` | the lidar's own accelerometer, robot standing still |
 | How high it is | `NAV_LIDAR_Z` (still a placeholder) | not measured by this guide |
 
+**Since 2026-11-16 the robot also measures the first two by itself during
+normal work**, and the console can apply them without restarting anything:
+Systems › Sensors, Off / Suggest / Auto. That is §7; this script (§3) stays
+the way to get a first, careful number after a remount. Once anything has
+been applied from the console, `~/.config/roverhub/lidar_mount.json` holds
+the mount and **overrides** `NAV_LIDAR_*` and `floor_slope_*` (§8).
+
 **Why it matters.** Until 2026-11-13 x and y were 0, 0. The real lidar sat
 0.234 m ahead of `base_link`, and after every turn the scan and the robot's
 odometry disagreed by up to 0.4 m: walks stopped with *"localization_lost"*,
@@ -215,3 +222,161 @@ residual, (d, s, θ) and (−d, −s, θ+180°), and which one the old script pr
 was decided by rounding. On synthetic data its all-windows line came out as
 x −0.234 with scale −1.10. The script now always returns the one with a
 positive scale. The 2026-11-13 turning-window numbers were the right one.
+
+## 7. Automatic calibration: the robot measures while it works
+
+*Added 2026-11-16, tested offline only (synthetic turns ray-cast in the
+recorded office map, `robot_bridge/tests/test_calib_relay.py`,
+`test_mount_estimator.py`, `test_lidar_calibration.py`; the live mount in
+`nav_stack/tests/test_live_mount.py`). Correct this section from the first
+run on the robot.*
+
+The bridge keeps the same two measurements as §3 going during normal work,
+from what the nav stack already has — no bag, no FAST-LIO2:
+
+- **The offset, from turns on the spot.** Every time the robot stands still,
+  turns at least 30° while its body stays within 0.3 m, and stands still
+  again (Nav2 turning to face a goal and then pausing, or an operator turning
+  it round), the nav relay matches the scan from before the turn against the
+  scan from after it. The lidar's motion between them comes from the scans
+  alone; the body's from odometry. The same equation as the fit (§6) then
+  gives the lidar's x and y from that one turn. Each turn is one measurement;
+  the estimate is their robust average over the newest 40, with a ± that
+  shrinks as turns add up.
+- **The tilt, from the lidar's accelerometer standing still** — every 2 s in
+  which odometry says the robot is still and the IMU's gyro stays under
+  0.1 rad/s, the same rule as §3.
+
+The robot must **stop** before and after a turn: a turn that flows straight
+into a walk gives nothing. Turns of 60–180°, slowly, are the most useful.
+
+**When the estimate counts ("confident"):** at least **8 turns** kept, at
+least **3 each way** (left and right), and the ± under 1.5 cm on x and y. The
+tilt needs **5 still stretches** (10 s standing still) and a ± under 0.3°.
+Until then the console shows the numbers but never says they differ, and
+auto never applies them. In practice: about ten turns on the spot, both ways,
+with a pause after each.
+
+**The modes** (Systems › Sensors):
+
+| Mode | What happens |
+|---|---|
+| Off | Nothing measured; the estimate is cleared. |
+| Suggest (default) | Measured and shown beside the mount in use, with ± and the number of turns. When a confident estimate is more than 3 cm or 1° from the mount in use, the bell says so and the panel offers *Apply measured*. Nothing changes until someone applies it. |
+| Auto | As Suggest, and the bridge applies a clear difference itself — only while nothing is running (no mission, nav goal, survey or driver) and the robot is not walking, at most once a minute and by at most 10 cm / 5° per change, so a wrong estimate creeps rather than jumps. Height and yaw are never changed by auto. |
+
+*Edit values* types x, y, height and tilt; it is applied at once in any mode.
+Every change goes into *History* (newest first, 20 kept), and *Revert* puts an
+older entry back. The first change also records the mount it replaced, so the
+launch defaults are always one Revert away.
+
+⚠️ The tilt measured standing still is not the tilt walking: on 2026-11-09 the
+mount read 5.3° standing and 5.9° walking, and the shipped levelling is the
+walking value. The difference is under the 1° that counts as "differs", so
+Suggest stays quiet on that mount; a remount that changes the tilt is still
+measured standing.
+
+What the bridge logs (`journalctl -u roverhub-bridge`): `lidar calibration:
+turn of 90 deg kept (7 so far)` or `turn not used (<why>)`, and `lidar mount
+now x … (manual by …)`. The reasons a turn is not used:
+
+| Reason | Means |
+|---|---|
+| `small_turn` | Under 30°. |
+| `turn_disagrees` | The scans and odometry disagree by more than 3° on how far it turned: a slip, or a bad match. |
+| `poor_match`, `match_poor_fit` | The two scans do not fit each other well (people moving, glass, too little in view). |
+| `match_ambiguous` | The view slides along itself — a long featureless corridor. Turn somewhere with corners. |
+| `match_few_points` | Too little in range. |
+| `out_of_range` | The answer is over 1 m: something went badly wrong in that turn. |
+
+The estimate (the newest 40 turns and 60 still stretches), the mode and the
+history are kept across restarts in
+`~/.local/state/roverhub/lidar_calibration.json`. `NAV_CALIBRATION=false` in
+the bridge's environment stops the nav relay measuring at all (it costs a
+/livox/imu subscription and one scan match per turn).
+
+## 8. The live mount file — no restart
+
+Applying a mount from the console writes `~/.config/roverhub/lidar_mount.json`
+(atomically; never edit it by hand — use the console, or delete it):
+
+```json
+{"x_m": 0.234, "y_m": 0.015, "z_m": 0.25, "roll_deg": 0.0,
+ "pitch_deg": 5.91, "yaw_deg": 0.0, "source": "manual", "by": "...", "at": "..."}
+```
+
+Two nav nodes re-read it within a second, so it takes effect **without
+restarting nav or the bridge** (§4.3 is for `nav.env` / `nav2_quad.yaml`
+changes only):
+
+- `lidar_mount_tf` (it replaced the launch file's static transform) publishes
+  `base_link -> livox_level` from it: x, y, z and yaw.
+- `cloud_to_scan` levels the cloud by its pitch and roll (instead of
+  `floor_slope_x/_y`), crops the robot's body with its x, y and yaw, and
+  cuts the obstacle band with its z.
+- AMCL takes the new pose too: while the file is in use the scan is stamped
+  `livox_level_<8 hex>` (one name per mount), because AMCL reads a scan
+  frame's pose only the first time it sees that frame name. Expect `/scan`'s
+  `frame_id` to change when the mount does; a second of TF warnings at the
+  switch is normal.
+
+**No file = exactly the stack as before**: the launch arguments
+(`NAV_LIDAR_X/_Y/_Z`), `floor_slope_x/_y`, and plain `livox_level`. To go
+back to that, delete the file (`rm ~/.config/roverhub/lidar_mount.json`).
+While the file exists, editing `NAV_LIDAR_*` or `floor_slope_*` changes
+nothing — the file wins.
+
+Check what is in use:
+
+```bash
+cat ~/.config/roverhub/lidar_mount.json
+ros2 run tf2_ros tf2_echo base_link livox_level        # the file's x y z
+ros2 topic echo --once /scan --field header.frame_id   # livox_level_<hex> while the file is in use
+journalctl -u roverhub-nav --since -10min | grep -i mount   # "from the mount file" / "mount file NOT used: <why>"
+```
+
+A file that cannot be read or holds a value out of range is ignored whole
+(both nodes log `mount file NOT used: <why>`) and the launch arguments are
+used.
+
+**Deploying this the first time needs one rebuild** — `setup.py` gained the
+`lidar_mount_tf` node: `cd ~/roverhub/nav_ws && colcon build --symlink-install
+--packages-select nav_stack` (guide 15 §2), then restart the nav service.
+
+## 9. Testing automatic calibration on the robot
+
+With the lidar back in the backpack, nav running (guide 15), and the console
+on a bridge at schema 0.0.23:
+
+1. **Nothing changed by default.** Before touching Sensors: no
+   `~/.config/roverhub/lidar_mount.json`; `tf2_echo base_link livox_level`
+   shows the `NAV_LIDAR_*` values; `/scan`'s frame is `livox_level`. Systems
+   › Sensors shows mode Suggest and *in use* equal to those values, pitch
+   ≈ 5.9°.
+2. **The tilt.** Stand the robot still for 15 s. Sensors shows a measured
+   pitch and roll with a ± and the still count rising. Compare with §3's
+   "standing still" line if you have one; they should agree within ~0.3°.
+3. **The offset.** Place the robot (Set position) where walls and corners are
+   in view, then turn it on the spot with a pause after each turn: 90° left,
+   pause, 90° right, pause, 180° left, pause, 180° right … ten turns. The
+   journal shows `turn … kept (n so far)`. After 8+ turns, both ways, the
+   measured x/y should be within ~2 cm of §3's fit (0.234, 0.015 on the old
+   mount) with a ± of 1 cm or less.
+4. **Suggest.** If the mount really moved (the tilted case), the bell should
+   say the lidar's position differs; if not, it stays quiet. To force it,
+   *Edit values* with x 0.10 and watch the bell (the estimate is already
+   confident, so it shows at once).
+5. **Apply without a restart.** *Apply measured* (or Edit values). Within a
+   second: the file exists, `tf2_echo` shows the new x/y, `/scan`'s frame is
+   `livox_level_<hex>`, the nav journal says "from the mount file". Do a
+   tap-to-walk with a 90–180° turn in it: AMCL's pose should not jump after
+   the turn (guide 15 §4.2's symptom).
+6. **Revert.** History › the `default` entry › Revert: back to step 1's
+   values (`/scan` is then `livox_level_<another hex>`, since a file now
+   holds the defaults). Deleting the file returns to plain `livox_level`.
+7. **Auto, bounded.** Edit x to 0.10, set mode Auto, leave the robot idle and
+   still: within a minute x moves to 0.20 (one 10 cm step), a minute later to
+   the measured value; History shows `auto` entries. Start a walk or take
+   control: nothing is applied while it runs.
+8. **A restart keeps it.** Restart the bridge: the mode, history and turn
+   count come back. Restart nav: the file's mount is used from the start.

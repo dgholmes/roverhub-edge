@@ -45,7 +45,7 @@ UNIT="roverhub-nav.service"
 # executable nav.launch.py starts, plus the driver; tests/test_nav_up_down.py
 # fails if the launch file gains one that is missing here. planning_map_server
 # runs the map_server executable, so `map_server` covers both map servers.
-NAMES=(livox_ros_drive amcl map_server lifecycle_manag cloud_to_scan scan_restamp odom_tf
+NAMES=(livox_ros_drive amcl map_server lifecycle_manag cloud_to_scan scan_restamp odom_tf lidar_mount_tf
        static_transfor controller_serv planner_server behavior_server bt_navigator
        smoother_server velocity_smooth collision_monit waypoint_follow)
 PATTERN="$(IFS='|'; echo "${NAMES[*]}")"
@@ -148,7 +148,7 @@ if [ "$killed" = true ]; then
     done
 fi
 
-left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow' || true)
+left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|lidar_mount_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow' || true)
 if [ "${left:-0}" != 0 ]; then
     survivors="$(live_nav_pids)"
     if [ -n "$survivors" ]; then

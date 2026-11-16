@@ -83,6 +83,10 @@ stdout one JSON object per line:
                                                  at WALK_CHECK_HZ while a goal
                                                  is held (see WALK CHECK);
                                                  `goal` echoes the goal's id
+         {"calib_turn": {...}}, {"calib_tilt": {...}}
+                                                 the lidar-mount measurements
+                                                 (see LIDAR CALIBRATION;
+                                                 calib_relay.py has the fields)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -296,6 +300,19 @@ the parent counts a word only for the goal it last sent.
 `--no-idle-relocalise` turns off IDLE RE-LOCALISING (default on).
 `--no-walk-check` turns off the WALK CHECK (default on).
 
+LIDAR CALIBRATION (2026-11-16). The bridge keeps measuring where the lidar
+sits (lidar_calibration.py, guide 16 §7), from two things only this child
+sees. Every new /scan, at CALIB_TICK_HZ, goes to calib_relay.TurnDetector
+with base_link's pose in odom and whether the robot is quiet (StillWindow,
+for QUIET_MIN_S); a turn on the spot it finds -- quiet, turned 30 deg or more
+within 0.3 m, quiet again -- is matched scan to scan on its own worker
+(submit_if_idle: a window that finds the worker busy is dropped, never
+queued behind a placement, which has the other worker) and sent up as a
+`calib_turn` line. /livox/imu, one message in IMU_DECIMATE, goes to
+calib_relay.TiltAccumulator with the same stillness, and each 2 s still
+block is a `calib_tilt` line. The child only measures; the bridge decides
+everything. NAV_CALIBRATION=false in the environment turns both off.
+
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
 the text and the newline separately.
@@ -305,6 +322,7 @@ Nav2 and the robot.
 """
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -2188,6 +2206,86 @@ def main() -> int:
     )
     node.create_subscription(OccupancyGrid, "/map", on_map, map_qos)
 
+    # --- LIDAR CALIBRATION: turns on the spot and standing still -------------
+    calib_worker = None
+    if os.environ.get("NAV_CALIBRATION", "true").strip().lower() not in ("0", "false", "no", "off"):
+        import calib_relay
+        from sensor_msgs.msg import Imu
+
+        calib_worker = JobQueue(_emit)
+        turns = calib_relay.TurnDetector()
+        tilt = calib_relay.TiltAccumulator()
+        calib = {"seen": None, "imu_n": 0, "error_at": None}
+
+        def calib_error(what: str, exc: Exception) -> None:
+            now = time.monotonic()
+            if calib["error_at"] is None or now - calib["error_at"] >= SCAN_FEED_ERROR_EVERY_S:
+                calib["error_at"] = now
+                _emit({"error": f"{what} failed: {exc!r}"})
+
+        def odom_pose(stamp: "Time | None"):
+            """base_link in odom at `stamp`, else (stamp None) the latest."""
+            try:
+                tf = tf_buffer.lookup_transform(ODOM_FRAME, BASE_FRAME, stamp or Time())
+            except Exception:  # noqa: BLE001 -- not in the buffer: no pose
+                return None
+            tr, rot = tf.transform.translation, tf.transform.rotation
+            return pose_from_transform((tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w))
+
+        def match_turn(window) -> None:
+            match = calib_relay.match_scans(window.start.payload, window.end.payload,
+                                            calib_relay._wrap(window.turned))
+            body = calib_relay.turn_line(window, match)
+            body["t"] = time.monotonic()
+            _emit({"calib_turn": body})
+
+        def on_calib_tick() -> None:
+            try:
+                with state_lock:
+                    newest = state["lidar_raw"]
+                if newest is None or newest is calib["seen"]:
+                    return
+                calib["seen"] = newest
+                raw, arrived = newest
+                since = still.since(time.monotonic())
+                quiet = since is not None and arrived - since >= calib_relay.QUIET_MIN_S
+                points = None
+                if quiet:
+                    # quiet: the scan's own moment, and its points to match
+                    scan = deserialize_message(raw, LaserScan)
+                    stamp = Time.from_msg(scan.header.stamp)
+                    pose = odom_pose(stamp if stamp.nanoseconds else None) or odom_pose(None)
+                    points = scan_locate.scan_points(scan.ranges, scan.angle_min,
+                                                     scan.angle_increment, scan.range_min,
+                                                     scan.range_max)
+                else:
+                    pose = odom_pose(None)   # moving: only the turn and the stray matter
+                window = turns.add(arrived, pose, quiet, points)
+                if window is not None:
+                    calib_worker.submit_if_idle("calib_turn", match_turn, window)
+            except Exception as exc:  # noqa: BLE001 -- a timer must never raise
+                calib_error("calibration tick", exc)
+
+        def on_imu(raw) -> None:
+            try:
+                calib["imu_n"] += 1
+                if calib["imu_n"] % calib_relay.IMU_DECIMATE:
+                    return
+                msg = deserialize_message(raw, Imu)
+                now = time.monotonic()
+                a, g = msg.linear_acceleration, msg.angular_velocity
+                block = tilt.add(now, (a.x, a.y, a.z), (g.x, g.y, g.z), still.since(now) is not None)
+                if block is not None:
+                    _emit({"calib_tilt": block})
+            except Exception as exc:  # noqa: BLE001
+                calib_error("calibration imu", exc)
+
+        node.create_timer(1.0 / calib_relay.CALIB_TICK_HZ, on_calib_tick,
+                          callback_group=MutuallyExclusiveCallbackGroup())
+        node.create_subscription(Imu, calib_relay.IMU_TOPIC, on_imu, qos_profile_sensor_data,
+                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        calib_worker.start()
+
     executor = MultiThreadedExecutor()
     executor.add_node(node)
     worker.start()
@@ -2227,6 +2325,8 @@ def main() -> int:
                 time.sleep(0.02)
         finally:
             worker.stop()
+            if calib_worker is not None:
+                calib_worker.stop()
             executor.shutdown()
             tf_listener.unregister()
             node.destroy_node()

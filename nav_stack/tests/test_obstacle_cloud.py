@@ -573,7 +573,10 @@ def test_the_lidar_pose_is_launch_arguments_with_todays_defaults():
            if isinstance(_kw(c, "name"), ast.Constant)
            and _kw(c, "name").value == "base_to_livox_level"]
     (tf,) = tfs
-    assert _launch_configs_in(_kw(tf, "arguments")) == {"lidar_x", "lidar_y", "lidar_z"}
+    # lidar_mount_tf since 2026-11-16: these are its fallback without a mount
+    # file (nav_stack/live_mount.py), exactly what the static publisher had.
+    assert _kw(tf, "executable").value == "lidar_mount_tf"
+    assert _launch_configs_in(_kw(tf, "parameters")) == {"lidar_x", "lidar_y", "lidar_z"}
 
 
 def test_only_the_scan_node_and_the_two_costmap_hosts_load_the_overlay():

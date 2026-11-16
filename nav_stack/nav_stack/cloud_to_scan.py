@@ -312,14 +312,17 @@ def body_box_in_level_frame(cfg: dict) -> tuple[float, float, float, float]:
 def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
                     range_min: float, range_max: float, cell: float,
                     max_points: int,
-                    body: tuple[float, float, float, float] | None = None) -> np.ndarray:
+                    body: tuple[float, float, float, float] | None = None,
+                    body_yaw: float = 0.0) -> np.ndarray:
     """The obstacle cloud: levelled points in the band, thinned and capped.
 
     `levelled` is `level_points(...)`'s output (finite, level frame). Kept:
     z_lo <= z <= z_hi and range_min <= horizontal range <= range_max, and --
-    when `body` (x_lo, x_hi, y_lo, y_hi in the same frame,
-    `body_box_in_level_frame`) is given -- outside that box: the robot's own
-    body. Then one point per `cell`-sized voxel (the costmap cannot resolve
+    when `body` (x_lo, x_hi, y_lo, y_hi, `body_box_in_level_frame`) is given --
+    outside that box: the robot's own body. The box is in a frame at the
+    lidar ALIGNED WITH base_link; `body_yaw` (rad) is the level frame's yaw in
+    base_link (the mount's yaw, 0 at launch), so each point is turned by it
+    before the test. Then one point per `cell`-sized voxel (the costmap cannot resolve
     two in one cell, and each costs a raytrace), then at most `max_points`,
     evenly strided. Returns float32 (M, 3), M <= max_points.
 
@@ -344,8 +347,11 @@ def obstacle_points(levelled: np.ndarray, z_lo: float, z_hi: float,
         pts = pts[(r >= range_min) & (r <= range_max)]
     if pts.size and body is not None:
         x_lo, x_hi, y_lo, y_hi = body
-        inside = ((pts[:, 0] >= x_lo) & (pts[:, 0] <= x_hi)
-                  & (pts[:, 1] >= y_lo) & (pts[:, 1] <= y_hi))
+        bx, by = pts[:, 0], pts[:, 1]
+        if body_yaw:
+            c, s = math.cos(body_yaw), math.sin(body_yaw)
+            bx, by = c * pts[:, 0] - s * pts[:, 1], s * pts[:, 0] + c * pts[:, 1]
+        inside = (bx >= x_lo) & (bx <= x_hi) & (by >= y_lo) & (by <= y_hi)
         pts = pts[~inside]
     if pts.size:
         # One per voxel. Coordinates are bounded (|x|, |y| <= range_max, z in
@@ -650,8 +656,40 @@ def obstacle_cloud_from(levelled: np.ndarray, cfg: dict,
     low = obstacle_points(pts, z_lo, z_hi, float(cfg["obstacle_range_min"]),
                           float(cfg["obstacle_range_max"]), float(cfg["obstacle_cell"]),
                           int(cfg["obstacle_max_points"]),
-                          body=body_box_in_level_frame(cfg))
+                          body=body_box_in_level_frame(cfg),
+                          body_yaw=float(cfg.get("lidar_yaw", 0.0)))
     return low, plane
+
+
+def live_settings(cfg: dict, mount) -> dict:
+    """What the node levels, crops, cuts and stamps by, for the live mount
+    (nav_stack/live_mount.py): `mount` is the file's Mount, or None when there
+    is no usable file -- and then every value is the node's own parameter,
+    exactly as before the file existed:
+
+      rotation   level_rotation(floor_slope_x, floor_slope_y), None when both 0
+      slopes     (floor_slope_x, floor_slope_y)
+      frame_id   cfg frame_id
+      lidar_x/_y/_z, lidar_yaw (rad, 0)
+
+    With a mount: the slopes from its pitch and roll (live_mount.
+    slopes_from_tilt), x/y/z and yaw from it, and the scan frame versioned
+    (live_mount.scan_frame_for: AMCL caches a frame's pose)."""
+    from nav_stack.live_mount import scan_frame_for, slopes_from_tilt
+
+    if mount is None:
+        slopes = (float(cfg["floor_slope_x"]), float(cfg["floor_slope_y"]))
+        return {"slopes": slopes,
+                "rotation": None if slopes == (0.0, 0.0) else level_rotation(*slopes),
+                "frame_id": cfg["frame_id"],
+                "lidar_x": cfg.get("lidar_x", math.nan), "lidar_y": cfg.get("lidar_y", math.nan),
+                "lidar_z": cfg.get("lidar_z", math.nan), "lidar_yaw": 0.0}
+    slopes = slopes_from_tilt(mount.pitch_deg, mount.roll_deg)
+    return {"slopes": slopes,
+            "rotation": None if slopes == (0.0, 0.0) else level_rotation(*slopes),
+            "frame_id": scan_frame_for(cfg["frame_id"], mount),
+            "lidar_x": mount.x_m, "lidar_y": mount.y_m, "lidar_z": mount.z_m,
+            "lidar_yaw": mount.yaw_rad}
 
 
 def obstacle_config_problem(cfg: dict) -> str | None:
@@ -759,9 +797,17 @@ def main(argv=None) -> None:
         *OBSTACLE_PARAMS.items(),
     ])
     cfg = {x.name: x.value for x in p}
-    slopes = (float(cfg["floor_slope_x"]), float(cfg["floor_slope_y"]))
-    rotation = None if slopes == (0.0, 0.0) else level_rotation(*slopes)
-    if rotation is not None and not cfg["frame_id"]:
+    # The mount, live (nav_stack/live_mount.py): the bridge's
+    # ~/.config/roverhub/lidar_mount.json when it exists, these parameters
+    # when it does not. `live` is replaced whole on a change, so a cloud
+    # being processed sees one mount or the other, never a mix.
+    from nav_stack.live_mount import POLL_S, MountWatcher
+    watcher = MountWatcher()
+    mount, _ = watcher.poll()
+    live = {"s": live_settings(cfg, mount)}
+    if watcher.problem:
+        node.get_logger().error(f"mount file NOT used: {watcher.problem}; using parameters")
+    if live["s"]["rotation"] is not None and not cfg["frame_id"]:
         node.get_logger().warn(
             "levelling is on but frame_id is empty, so the level scan will be "
             "stamped with the PITCHED lidar frame -- set frame_id to a level frame")
@@ -772,40 +818,77 @@ def main(argv=None) -> None:
     # an error and leaves the node as it was without the obstacle cloud: /scan,
     # and so localisation, never depends on it.
     obstacle = None
-    if cfg["obstacle_cloud"]:
-        problem = obstacle_config_problem(cfg)
+
+    def obstacle_settings(s: dict) -> "dict | None":
+        """The band, floor and crop for live settings `s`, logged; None with
+        an error logged when they cannot work."""
+        ocfg = {**cfg, "lidar_x": s["lidar_x"], "lidar_y": s["lidar_y"],
+                "lidar_z": s["lidar_z"], "lidar_yaw": s["lidar_yaw"], "frame_id": s["frame_id"]}
+        problem = obstacle_config_problem(ocfg)
         if problem:
             node.get_logger().error(f"obstacle cloud NOT published: {problem}")
-        else:
-            h_link, lidar_z = float(cfg["base_link_height"]), float(cfg["lidar_z"])
-            z_lo, z_hi = band_in_level_frame(cfg["obstacle_lo"], cfg["obstacle_hi"],
-                                             h_link, lidar_z)
-            o_lo, o_hi = band_in_odom(cfg["obstacle_lo"], cfg["obstacle_hi"], h_link)
-            obstacle = {"z_lo": z_lo, "z_hi": z_hi, "capped": 0, "warned": 0.0,
-                        "floor_z": -lidar_height_above_floor(h_link, lidar_z),
-                        "clouds": 0, "floors": 0, "held": 0, "last_floor": None,
-                        "last_floor_at": -math.inf, "reported": 0.0}
-            floor_at = floor_visible_from(lidar_height_above_floor(h_link, lidar_z), *slopes)
-            if cfg["obstacle_range_max"] >= floor_at:
-                node.get_logger().warn(
-                    f"obstacle_range_max {cfg['obstacle_range_max']} m reaches the floor, "
-                    f"which this mount sees from {floor_at:.2f} m: floor returns in the "
-                    f"band will be marked as obstacles")
-            bx_lo, bx_hi, by_lo, by_hi = body_box_in_level_frame(cfg)
+            return None
+        h_link, lidar_z = float(ocfg["base_link_height"]), float(ocfg["lidar_z"])
+        z_lo, z_hi = band_in_level_frame(ocfg["obstacle_lo"], ocfg["obstacle_hi"], h_link, lidar_z)
+        o_lo, o_hi = band_in_odom(ocfg["obstacle_lo"], ocfg["obstacle_hi"], h_link)
+        floor_at = floor_visible_from(lidar_height_above_floor(h_link, lidar_z), *s["slopes"])
+        if ocfg["obstacle_range_max"] >= floor_at:
+            node.get_logger().warn(
+                f"obstacle_range_max {ocfg['obstacle_range_max']} m reaches the floor, "
+                f"which this mount sees from {floor_at:.2f} m: floor returns in the "
+                f"band will be marked as obstacles")
+        bx_lo, bx_hi, by_lo, by_hi = body_box_in_level_frame(ocfg)
+        node.get_logger().info(
+            f"obstacle cloud ON: {ocfg['obstacle_topic']}, "
+            f"{ocfg['obstacle_lo']}-{ocfg['obstacle_hi']} m above the floor = "
+            f"z {z_lo:.3f}..{z_hi:.3f} in {ocfg['frame_id']}, {o_lo:.3f}..{o_hi:.3f} in odom; "
+            f"range {ocfg['obstacle_range_min']}-{ocfg['obstacle_range_max']} m; "
+            f"body cropped: x {ocfg['body_x_min']}..{ocfg['body_x_max']}, "
+            f"y {ocfg['body_y_min']}..{ocfg['body_y_max']} in base_link + "
+            f"{ocfg['body_padding']} m = x {bx_lo:.3f}..{bx_hi:.3f}, "
+            f"y {by_lo:.3f}..{by_hi:.3f} at the lidar, turned by yaw "
+            f"{math.degrees(ocfg['lidar_yaw']):.2f} deg "
+            f"(lidar at {ocfg['lidar_x']}, {ocfg['lidar_y']}); "
+            f"cell {ocfg['obstacle_cell']} m, cap {ocfg['obstacle_max_points']} points; "
+            f"floor visible from {floor_at:.2f} m at the configured height; "
+            f"floor fitted per cloud: "
+            f"{'ON' if ocfg['floor_estimate'] else 'OFF (configured height only)'}")
+        return {"cfg": ocfg, "z_lo": z_lo, "z_hi": z_hi,
+                "floor_z": -lidar_height_above_floor(h_link, lidar_z)}
+
+    if cfg["obstacle_cloud"]:
+        settings = obstacle_settings(live["s"])
+        if settings is not None:
+            obstacle = {"capped": 0, "warned": 0.0, "clouds": 0, "floors": 0, "held": 0,
+                        "last_floor": None, "last_floor_at": -math.inf, "reported": 0.0,
+                        "settings": settings}
+
+    def on_mount_tick() -> None:
+        """Re-read the mount file; on a change, swap in the new settings. The
+        obstacle cloud keeps its last good settings if the new ones cannot
+        work (the error says why). Never raises: an exception out of a timer
+        would end the node's spin."""
+        try:
+            new_mount, changed = watcher.poll()
+            if not changed:
+                return
+            if watcher.problem:
+                node.get_logger().error(f"mount file NOT used: {watcher.problem}; using parameters")
+            s = live_settings(cfg, new_mount)
+            if obstacle is not None:
+                settings = obstacle_settings(s)
+                if settings is not None:
+                    obstacle["settings"] = settings
+                    obstacle["last_floor"] = None   # fitted under the old levelling
+            live["s"] = s
             node.get_logger().info(
-                f"obstacle cloud ON: {cfg['obstacle_topic']}, "
-                f"{cfg['obstacle_lo']}-{cfg['obstacle_hi']} m above the floor = "
-                f"z {z_lo:.3f}..{z_hi:.3f} in {cfg['frame_id']}, {o_lo:.3f}..{o_hi:.3f} in odom; "
-                f"range {cfg['obstacle_range_min']}-{cfg['obstacle_range_max']} m; "
-                f"body cropped: x {cfg['body_x_min']}..{cfg['body_x_max']}, "
-                f"y {cfg['body_y_min']}..{cfg['body_y_max']} in base_link + "
-                f"{cfg['body_padding']} m = x {bx_lo:.3f}..{bx_hi:.3f}, "
-                f"y {by_lo:.3f}..{by_hi:.3f} in {cfg['frame_id']} "
-                f"(lidar at {cfg['lidar_x']}, {cfg['lidar_y']}); "
-                f"cell {cfg['obstacle_cell']} m, cap {cfg['obstacle_max_points']} points; "
-                f"floor visible from {floor_at:.2f} m at the configured height; "
-                f"floor fitted per cloud: "
-                f"{'ON' if cfg['floor_estimate'] else 'OFF (configured height only)'}")
+                f"mount {'from ' + str(watcher.path) if new_mount else 'from parameters'}: "
+                f"floor_slope {s['slopes'][0]:.4f}, {s['slopes'][1]:.4f}; "
+                f"frame {s['frame_id']}; lidar at {s['lidar_x']}, {s['lidar_y']}, {s['lidar_z']}")
+        except Exception as exc:  # noqa: BLE001
+            node.get_logger().error(f"mount re-read failed: {exc!r}")
+
+    node.create_timer(POLL_S, on_mount_tick)
 
     # A scan is a sensor stream: best effort, keep the newest. A reliable
     # reader here would also fail to match a best-effort driver, which is the
@@ -829,6 +912,8 @@ def main(argv=None) -> None:
         rx["seen"] = True
         pts = xyz_from_pointcloud2(msg.fields, msg.data, msg.point_step,
                                    msg.width * msg.height, msg.is_bigendian)
+        s = live["s"]   # one mount for this whole cloud
+        rotation = s["rotation"]
         if obstacle is None:
             scan = cloud_to_scan(
                 pts, band_lo=cfg["band_lo"], band_hi=cfg["band_hi"], bins=int(cfg["bins"]),
@@ -847,8 +932,8 @@ def main(argv=None) -> None:
         # lidar's stamps are not this host's (~7 s ahead on 2026-11-10), and a
         # scan from the future makes AMCL's transform lookups fail.
         out.header.stamp = node.get_clock().now().to_msg()
-        if cfg["frame_id"]:
-            out.header.frame_id = cfg["frame_id"]
+        if s["frame_id"]:
+            out.header.frame_id = s["frame_id"]
         out.angle_min = scan.angle_min
         out.angle_max = scan.angle_max
         out.angle_increment = scan.angle_increment
@@ -859,16 +944,17 @@ def main(argv=None) -> None:
         out.ranges = [float(r) for r in scan.ranges]
         pub.publish(out)
         if obstacle is not None:
-            publish_obstacles(pts, out.header.stamp)
+            publish_obstacles(pts, out.header.stamp, s["frame_id"])
 
-    def publish_obstacles(levelled, stamp) -> None:
+    def publish_obstacles(levelled, stamp, frame_id) -> None:
         """After /scan, so AMCL's input is never delayed by this. Same stamp
         (this host's clock, on receipt) and the level frame, so the costmap's
         TF lookup resolves exactly as it does for /scan."""
         now = time.monotonic()
         recent = obstacle["last_floor"] \
             if now - obstacle["last_floor_at"] <= float(cfg["floor_hold_s"]) else None
-        low, plane = obstacle_cloud_from(levelled, cfg, recent)
+        settings = obstacle["settings"]
+        low, plane = obstacle_cloud_from(levelled, settings["cfg"], recent)
         # How often the floor was found, and where, every 30 s: the first
         # thing to read when the band misbehaves (README, "Before trusting it").
         obstacle["clouds"] += 1
@@ -886,7 +972,7 @@ def main(argv=None) -> None:
             node.get_logger().info(
                 f"obstacle cloud: floor fitted in {obstacle['floors']} of "
                 f"{obstacle['clouds']} clouds, the last one held in {obstacle['held']}, "
-                f"the rest at the configured {-obstacle['floor_z']:.3f} m; {seen}")
+                f"the rest at the configured {-settings['floor_z']:.3f} m; {seen}")
         if len(low) >= int(cfg["obstacle_max_points"]):
             obstacle["capped"] += 1
             now = time.monotonic()
@@ -898,7 +984,7 @@ def main(argv=None) -> None:
                     f"evenly, so small things may be missed")
         cloud = PointCloud2()
         cloud.header.stamp = stamp
-        cloud.header.frame_id = cfg["frame_id"]
+        cloud.header.frame_id = frame_id
         cloud.height = 1
         cloud.width = len(low)
         cloud.fields = obstacle["fields"]
