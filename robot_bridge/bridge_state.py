@@ -233,9 +233,13 @@ class StateWriter:
     loop ever waits on the disk. Failures are logged, never raised: the state
     in memory is the authority, the file only its memory across a restart."""
 
-    def __init__(self, path: Path, write: Callable[[Path, dict], None] = write_state_file) -> None:
+    def __init__(self, path: Path, write: Callable[[Path, dict], None] = write_state_file, *,
+                 forgets: str = "the E-Stop latch or the control owner") -> None:
+        # `forgets`: what a restart loses when writing fails, for the log
+        # (pose_memory.py reuses this writer for the robot's saved pose).
         self.path = path
         self._write = write
+        self._forgets = forgets
         self._cond = threading.Condition()
         self._pending: Optional[dict] = None
         self._busy = False
@@ -290,7 +294,7 @@ class StateWriter:
                 # Once, then quietly: a full or read-only disk fails every write.
                 if self._failures == 1:
                     logger.exception("could not write the bridge state to %s -- a restart will not "
-                                     "remember the E-Stop latch or the control owner", self.path)
+                                     "remember %s", self.path, self._forgets)
             finally:
                 with self._cond:
                     self._busy = False

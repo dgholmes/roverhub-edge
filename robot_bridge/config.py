@@ -206,6 +206,18 @@ class BridgeConfig:
     # measured at (a full turn stick gave 1.16 rad/s at 80 %, the curve says
     # 1.04). Clamped to SAFETY_MAX_SPEED_RATIO in main; 0 leaves it alone.
     nav_speed_ratio: int = 80
+    # Start without anyone placing the robot (pose_memory.py). While the lidar
+    # vouches for AMCL's pose, the bridge saves it (BRIDGE_STATE_DIR/
+    # last-pose.json); when nav comes up and AMCL has none, it puts the saved
+    # one back through Set position's own path: the scan is matched from it,
+    # a clear match is placed, otherwise the saved pose is placed unconfirmed
+    # and the pre-walk check judges it before any walk. Only with the same map
+    # files (the content hash), a fresh lidar scan, and nobody having placed
+    # the robot meanwhile. Only "false" turns it off.
+    nav_restore_pose: bool = True
+    # A saved pose older than this many hours is not put back: a robot left
+    # that long may well have been carried. 0 < h <= 720 (30 days).
+    nav_restore_pose_max_age_h: float = 72.0
     # --- The map's content hash (tracker 1-5-01/1-5-09, map_integrity.py) ---
     # The nav stack's env file (scripts/nav_service.sh's NAV_ENV_FILE), read for
     # NAV_MAP_YAML and NAV_PLANNING_YAML so the bridge hashes exactly the maps
@@ -385,6 +397,13 @@ class BridgeConfig:
                 "nav_resume_wait_s (NAV_RESUME_WAIT_S) must be a finite number in 0..60 s "
                 f"-- 0 turns the position re-check after a walk-check stop off -- got {wait!r}"
             )
+        # NAV_RESTORE_POSE=false is the way to turn restoring off, not 0 h.
+        age = self.nav_restore_pose_max_age_h
+        if type(age) not in (int, float) or not (math.isfinite(age) and 0 < age <= 720.0):
+            raise ValueError(
+                "nav_restore_pose_max_age_h (NAV_RESTORE_POSE_MAX_AGE_H) must be a finite number "
+                f"of hours in (0, 720] -- a saved pose older than this is not put back -- got {age!r}"
+            )
 
     @staticmethod
     def from_env() -> "BridgeConfig":
@@ -448,6 +467,8 @@ class BridgeConfig:
             nav_resume_wait_s=float(os.environ.get("NAV_RESUME_WAIT_S", "15.0")),
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
+            nav_restore_pose=os.environ.get("NAV_RESTORE_POSE", "true").strip().lower() != "false",
+            nav_restore_pose_max_age_h=float(os.environ.get("NAV_RESTORE_POSE_MAX_AGE_H", "72")),
             nav_env_file=os.environ.get("NAV_ENV_FILE", "").strip(),
             bridge_state_dir=os.environ.get("BRIDGE_STATE_DIR", "").strip(),
             child_restart_backoff_min_s=float(os.environ.get("CHILD_RESTART_BACKOFF_MIN_S", "1.0")),

@@ -33,6 +33,7 @@ from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
 from nav_supervisor import NavSupervisor
 from nav_zones import NavZoneGate, build_zone_gate
+from pose_memory import build_pose_memory
 from position_provider import AmclPositionProvider, DeadReckoningPositionProvider
 from leg_config_detector import LegConfigDetector
 from posture_detector import PostureDetector
@@ -894,6 +895,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             config, nav_link, drive, safety, position, latest_state, latest_battery.read,
             make_nav_status_handler(latest_state, publish_state), zone_gate=zone_gate,
         )
+    # The last pose the lidar vouched for, saved and put back when AMCL comes
+    # up with none (pose_memory.py). None with nav off.
+    pose_memory = build_pose_memory(config, nav_link, map_hash,
+                                    goal_active=lambda: nav is not None and nav.active)
 
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
@@ -1083,6 +1088,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # take 15 s), the supervisor forwarding /cmd_vel while a goal is
             # armed, and the controller watching for the remote and a dead child.
             *nav_coroutines(nav, nav_link, drive_stop),
+            # Saves the localised pose; restores it when AMCL has none.
+            *([pose_memory.run(drive_stop)] if pose_memory is not None else []),
             *[supervisor.run(drive_stop) for supervisor in child_supervisors],
             # The journal follower and its ~1 s publisher (log_feed.py).
             *([log_feed.run(drive_stop)] if log_feed is not None else []),
@@ -1097,6 +1104,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # SIGTERM kills the process without it. The backend's boot-id
         # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
+        # The robot's pose once more, while the relay's last one is fresh.
+        if pose_memory is not None:
+            await asyncio.to_thread(pose_memory.close)
         # The goal first -- a sibling task raising leaves the supervisor
         # running, so it is disarmed here before the drive is rested.
         await close_nav(nav, nav_link)

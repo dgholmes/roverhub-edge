@@ -13,8 +13,11 @@ parent's job; a velocity publisher here would be a second control path.
 stdin  one JSON object per line:
          {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
-         {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n}}
-                                                place the robot (see LOCALISING)
+         {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n, "restore": true}}
+                                                place the robot (see LOCALISING);
+                                                `restore` (optional) marks the
+                                                bridge's saved pose put back at
+                                                start (RESTORING A SAVED POSE)
          {"locate_check": {"id": n}}            check AMCL's pose against the scan
        Goals and poses are in the `map` frame. A null goal yaw means "face the
        direction of travel": the yaw of the vector from the latest /amcl_pose
@@ -40,9 +43,11 @@ stdout one JSON object per line:
                                   "reason": null | "no_scan" | "no_map"
                                             | "poor_fit" | "ambiguous",
                                   "x", "y", "yaw", "fit": f | null,
-                                  "scans": n}}
+                                  "scans": n, "published": false}}
                                                  one per initial_pose; x/y/yaw
-                                                 is the pose published
+                                                 is the pose published.
+                                                 `published` appears only on a
+                                                 restore that published nothing
          {"locate_result": {"id": n, "outcome": "ok" | "reseeded" | "lost"
                                                 | "unavailable",
                             "reason": str | null, "x", "y", "yaw" (all null
@@ -166,6 +171,17 @@ sweeps round base_link -- the walk check's stops, and the idle re-check
 moving the pose ~0.4 m. Lookups of map <- scan frame (the walk check's pose,
 the scan feed, combining scans in odom) go through TF, which applies the
 mount already; they are the scan frame's pose and are used as such.
+
+RESTORING A SAVED POSE (2026-11-16). After a bridge or nav restart, or a
+Jetson reboot, AMCL starts with no pose and somebody had to Set position. The
+bridge now keeps the last pose the lidar vouched for (pose_memory.py) and, when
+AMCL comes up with none, sends it as an initial_pose marked `restore`. It is
+placed exactly as an operator's (the same match from it, the same tight
+covariance on a clear match, OPERATOR_COV on the saved pose otherwise) with one
+difference: with no evidence to match against -- no fresh scan, no map, too
+few points, no base_link -> scan frame transform, or a matcher fault --
+nothing is published, and the answer says `"published": false` with the
+reason. An operator who places by hand vouches for the pose; a file does not.
 
 The matching is numpy work of up to a few seconds on the Jetson, so it runs on
 its own worker thread, one request at a time: never on the stdin thread, where
@@ -351,6 +367,11 @@ RESEED_POLL_S = 0.05
 
 LOCATE_OUTCOMES = ("ok", "reseeded", "lost", "unavailable")
 
+# A restore (RESTORING A SAVED POSE in the module doc) whose placement found
+# one of these had nothing to match against, and publishes nothing.
+# scan_locate answers "no_scan" for too few points as well as for none.
+RESTORE_NO_EVIDENCE = ("no_scan", "no_map")
+
 # Combining scans (COMBINING SCANS in the module doc). How far back raw /scan
 # messages are kept: ~11 scans at the ~5.7 Hz measured loaded, 20 at the
 # lidar's 10 Hz. Odometry creeps ~4 cm/min lying still, so 2 s is ~1 mm.
@@ -520,7 +541,14 @@ def parse_command_line(line: str) -> "dict | str":
         return pose if isinstance(pose, str) else {"goal": pose}
     if key == "initial_pose":
         pose = _with_id(value, _pose_fields(value, need_yaw=True))
-        return pose if isinstance(pose, str) else {"initial_pose": pose}
+        if isinstance(pose, str):
+            return pose
+        restore = value.get("restore", False)
+        if type(restore) is not bool:
+            return "restore must be true or false"
+        if restore:
+            pose["restore"] = True
+        return {"initial_pose": pose}
     if key == "locate_check":
         if not isinstance(value, dict):
             return "locate_check must be an object"
@@ -876,11 +904,17 @@ def _fit(fit) -> "float | None":
 
 
 def initial_pose_result_line(request_id: "int | None", matched: bool, reason: "str | None",
-                             pose, fit, scans: int = 0) -> dict:
+                             pose, fit, scans: int = 0, published: bool = True) -> dict:
     """The line answering one initial_pose: the pose that was published.
-    `scans` is how many were combined into the points matched."""
-    return {"initial_pose_result": {"id": request_id, "matched": bool(matched), "reason": reason,
-                                    **_xyz(pose), "fit": _fit(fit), "scans": int(scans)}}
+    `scans` is how many were combined into the points matched. A restore
+    that published nothing says `"published": false` (and `pose` is the
+    saved pose it did not publish); every other line leaves the key out,
+    exactly as before restores existed."""
+    body = {"id": request_id, "matched": bool(matched), "reason": reason,
+            **_xyz(pose), "fit": _fit(fit), "scans": int(scans)}
+    if not published:
+        body["published"] = False
+    return {"initial_pose_result": body}
 
 
 def locate_result_line(request_id: int, outcome: str, reason: "str | None", pose, previous,
@@ -1000,17 +1034,24 @@ class Localiser:
 
         Both are base_link poses: the operator's is moved into the scan frame
         to search from, and a match -- the scan frame's -- back into base_link
-        before it is published (THE LIDAR'S MOUNT)."""
+        before it is published (THE LIDAR'S MOUNT).
+
+        A `restore` request (RESTORING A SAVED POSE) is placed the same way,
+        except that without evidence to match against nothing is published
+        at all, and the answer says `"published": false`."""
         operator = (request["x"], request["y"], request["yaw"])
+        restore = request.get("restore") is True
         used = 0
         placement = None  # (matched, reason, pose, fit), None: unavailable
         try:
             scan, lmap, refused = self._evidence()
             used = 0 if scan is None else scan.used
             if refused:
+                outcome = ("restoring nothing" if restore
+                           else "placing the operator's pose unmatched")
                 self._emit({"error": f"scan match refused ({MOUNT_MISSING}): TF has no base_link -> "
                                      f"scan frame transform, so a match could not be placed as base_link; "
-                                     f"placing the operator's pose unmatched"})
+                                     f"{outcome}"})
             elif scan is None or lmap is None:
                 found = self._locate.decide_placement(lmap, None if scan is None else scan.points, operator)
                 placement = (False, found.reason, operator, found.fit)
@@ -1023,6 +1064,13 @@ class Localiser:
         except Exception as exc:  # noqa: BLE001 -- the operator's pose still goes out
             self._emit({"error": f"scan match failed: {exc!r}"})
             placement = None
+        if restore and (placement is None or (not placement[0] and placement[1] in RESTORE_NO_EVIDENCE)):
+            # A saved pose nothing could check: AMCL is left without one.
+            reason = "unavailable" if placement is None else placement[1]
+            fit = None if placement is None else placement[3]
+            self._emit(initial_pose_result_line(request.get("id"), False, reason, operator, fit, used,
+                                                published=False))
+            return
         if placement is not None and placement[0]:
             pose, cov = placement[2], MATCHED_COV
         else:

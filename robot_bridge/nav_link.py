@@ -70,6 +70,14 @@ pose about once a second. Each `walk_check` line about the latest goal sent
 becomes a WalkCheckSample, kept as `last_walk_check` and handed to
 `on_walk_check` -- NavSupervisor's WalkLocalisationGate, which alone judges
 it. A line naming an earlier goal is dropped, like a goal_state word.
+
+Restoring a saved pose (2026-11-16, pose_memory.py): `restore_pose` sends the
+pose the bridge saved as an initial_pose marked `restore`, placed like an
+operator's but never published without a scan to match it against. Every
+placement, restore, pre-walk check and idle check that judged AMCL's pose
+leaves its verdict in `last_localisation`, which pose_memory reads to decide
+whether the pose is worth saving; `placements` counts operator placements, so
+a restore stands down for one.
 """
 from __future__ import annotations
 
@@ -212,6 +220,25 @@ class PlacedPose:
     y_m: float
     yaw_rad: float
     fit: Optional[float]
+    # False only for a restore the child published nothing for (no scan, no
+    # map, no lidar transform): AMCL was left without a pose. The pose is
+    # then the saved one it did not publish.
+    published: bool = True
+
+
+@dataclass(frozen=True)
+class LocalisationVerdict:
+    """The latest thing the lidar said about AMCL's pose (pose_memory.py
+    saves a pose only while this is not against it). `good` is True for a
+    matched placement or restore, a pre-walk check that passed or reseeded,
+    and an idle correction; False for an unmatched placement or restore that
+    was published, a pre-walk check or an idle check that found the robot
+    lost. `what` says which, for the log. Answers that published nothing and
+    checks that could not run say nothing about the pose and are not kept."""
+
+    good: bool
+    what: str
+    captured_at: float  # monotonic, this process's clock
 
 
 @dataclass(frozen=True)
@@ -313,7 +340,12 @@ def _placed_pose(obj) -> Optional[PlacedPose]:
         return None
     if not obj["matched"] and reason not in PLACE_REASONS:
         return None
-    return PlacedPose(obj["matched"], reason, *xyz, fit=fit)
+    # Absent on every line but a restore that published nothing (and on
+    # every line from a child that predates restores).
+    published = obj.get("published", True)
+    if type(published) is not bool or (obj["matched"] and not published):
+        return None
+    return PlacedPose(obj["matched"], reason, *xyz, fit=fit, published=published)
 
 
 def _optional_pose(obj) -> Optional[tuple[float, float, float]] | bool:
@@ -522,6 +554,17 @@ class NavLink:
         # When a "lost" was last logged, and how many have gone unlogged since.
         self._idle_lost_logged_at: Optional[float] = None
         self._idle_lost_unlogged = 0
+        # The lidar's latest word on AMCL's pose (LocalisationVerdict), from
+        # any placement, restore, pre-walk check or idle check -- answered in
+        # time or not. None until the first. Kept across a restart: AMCL runs
+        # on while only the relay is replaced.
+        self.last_localisation: Optional[LocalisationVerdict] = None
+        # Operator placements handed to the child (set_initial_pose), so the
+        # pose restore can tell that somebody placed the robot meanwhile.
+        self.placements = 0
+        # Request numbers of restores still waiting, so their answers are
+        # named as restores in the verdict.
+        self._restores: set[int] = set()
         # Set by ChildSupervisor while a dead child waits for its restart, and
         # appended to every unavailable reason, so a refused NAV_GOTO says when
         # nav is coming back. None otherwise.
@@ -689,10 +732,28 @@ class NavLink:
         result timeout (an older child, or one that died after reading it):
         the pose was handed over, it just went unconfirmed. Raises
         NavLinkError only if it cannot be handed over."""
+        # Counted before the send: the restore must stand down for a
+        # placement in flight, not only for one that has been answered.
+        self.placements += 1
         answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw},
                                      "initial_pose_result")
         if isinstance(answer, NavLinkError):
             logger.warning("initial pose sent, but %s", answer)
+            return None
+        return answer
+
+    async def restore_pose(self, x: float, y: float, yaw: float) -> Optional[PlacedPose]:
+        """Put back a saved pose (pose_memory.py): placed like
+        set_initial_pose -- the scan matched from it, the match seeded when
+        clear, the saved pose otherwise -- except that with no scan, map or
+        lidar transform to match against the child publishes nothing and
+        answers `published` False. Returns its answer, or None when none came
+        in time (the pose may have been published). Raises NavLinkError if it
+        cannot be handed over. Not counted in `placements`."""
+        answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw, "restore": True},
+                                     "initial_pose_result", restore=True)
+        if isinstance(answer, NavLinkError):
+            logger.warning("saved pose sent for restoring, but %s", answer)
             return None
         return answer
 
@@ -706,7 +767,7 @@ class NavLink:
             raise answer
         return answer
 
-    async def _request(self, key: str, body: dict, answer_key: str):
+    async def _request(self, key: str, body: dict, answer_key: str, restore: bool = False):
         """Send one numbered request and wait for its answer. Returns the
         parsed answer, or a NavLinkError (returned, not raised) when none came;
         raises NavLinkError if the request could not be sent."""
@@ -716,6 +777,8 @@ class NavLink:
         # always finds its waiter.
         future = asyncio.get_running_loop().create_future()
         self._pending[(answer_key, seq)] = future
+        if restore:
+            self._restores.add(seq)
         try:
             await self._send({key: {**body, "id": seq}})
             try:
@@ -726,6 +789,7 @@ class NavLink:
                 return exc
         finally:
             self._pending.pop((answer_key, seq), None)
+            self._restores.discard(seq)
             if not future.done():
                 future.cancel()
 
@@ -862,6 +926,25 @@ class NavLink:
             # "unavailable" (too few scan points) are routine.
             logger.debug("idle re-localisation %s (%s)", sample.outcome, sample.reason)
 
+    def _verdict(self, good: bool, what: str) -> None:
+        self.last_localisation = LocalisationVerdict(good, what, self._clock())
+
+    def _note_verdict(self, answer, restore: bool) -> None:
+        """Keep what a placement, restore or pre-walk check said about the
+        pose AMCL now has (LocalisationVerdict)."""
+        if isinstance(answer, PlacedPose):
+            name = "the restored pose" if restore else "a placement"
+            if not answer.published:
+                return  # AMCL was given nothing: nothing was judged
+            if answer.matched:
+                self._verdict(True, f"the lidar matched {name}")
+            else:
+                self._verdict(False, f"the lidar could not confirm {name} ({answer.reason})")
+        elif answer.outcome in ("ok", "reseeded"):
+            self._verdict(True, f"the pre-walk check {'passed' if answer.outcome == 'ok' else 'corrected it'}")
+        elif answer.outcome == "lost":
+            self._verdict(False, f"the pre-walk check found it lost ({answer.reason})")
+
     def _skip(self, raw) -> None:
         self._skipped_lines += 1
         # Warn once, then quietly count: a child gone wrong at 20 Hz must not
@@ -949,6 +1032,9 @@ class NavLink:
                 # refusal -- never a pass read from a line we cannot parse.
                 self._skip(raw)
                 return
+            # Kept whether or not anyone still waits: a late answer is still
+            # the lidar's word on the pose AMCL now has.
+            self._note_verdict(answer, key == "initial_pose_result" and seq in self._restores)
             future = self._pending.get((key, seq))
             if future is None or future.done():
                 logger.info("nav relay %s for request %d ignored: nothing is waiting for it", key, seq)
@@ -962,6 +1048,10 @@ class NavLink:
             self.last_idle_relocalise = sample
             self.idle_relocalise_oks += sample.oks
             self._log_idle_relocalisation(sample)
+            if sample.outcome == "reseeded":
+                self._verdict(True, "an idle check corrected it")
+            elif sample.outcome == "lost":
+                self._verdict(False, f"an idle check found it lost ({sample.reason})")
         elif "walk_check" in msg:
             sample = _walk_check(msg["walk_check"], self._clock())
             if sample is None:
