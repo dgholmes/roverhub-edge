@@ -16,6 +16,7 @@ at what cost on the Orin Nano.
 | `evaluate.py` | Offline evaluation: `extract` a bag to a cache, `run` the replay, `places` the scan_locate fixture comparison |
 | `bag_io.py` | Reads rosbag2 `.mcap` with the pure-Python `rosbags` package; decodes `livox_ros_driver2/CustomMsg` with numpy; also reads a truncated `.mcap` with the `mcap` package |
 | `align_session.py` | Puts a second recording's FAST-LIO2 trajectory into the survey map's frame (one rigid transform, GICP over the whole recording), so it can be scored |
+| `fit_lidar_offset.py` | Measures where the lidar sits relative to base_link (nav.launch.py's `lidar_x` / `lidar_y`): a hand-eye fit of foot odometry against FAST-LIO2's `/Odometry` from a survey bag. Runs on the Jetson with ROS 2 Humble's Python (guide 15 §4.2) |
 
 ## Method
 

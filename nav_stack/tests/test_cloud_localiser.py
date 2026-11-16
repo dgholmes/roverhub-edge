@@ -127,6 +127,32 @@ def test_compose_and_relative_are_inverses():
     assert np.allclose(cl.compose(a, step), b)
 
 
+@pytest.mark.parametrize("turn_deg", [0.0, 30.0, 90.0, 180.0])
+def test_a_body_step_moves_a_sensor_ahead_of_base_link_along_the_chord(turn_deg):
+    """foot odometry is base_link's: composed with the lidar's pose as it is,
+    a turn in place leaves the lidar where it was, while it really swept the
+    chord 2 d sin(theta/2) round base_link. step_in_sensor_frame moves the
+    step into the lidar's frame, so the lidar's prediction is where the lidar
+    went."""
+    mount = (0.234, 0.015, 0.0)
+    m4 = (mount[0], mount[1], 0.0, mount[2])
+    base = (2.0, -1.0, 0.3, 0.4)
+    turn = math.radians(turn_deg)
+    body_step = (0.1, 0.0, 0.0, turn)
+    lidar_before = cl.compose(base, m4)
+    lidar_after = cl.compose(cl.compose(base, body_step), m4)
+    predicted = cl.compose(lidar_before, cl.step_in_sensor_frame(body_step, mount))
+    assert np.allclose(predicted[:3], lidar_after[:3])
+    assert math.cos(predicted[3] - lidar_after[3]) == pytest.approx(1.0)
+    # The old prediction (base_link's step applied to the lidar) is off by
+    # the chord when the step is a pure turn.
+    in_place = (0.0, 0.0, 0.0, turn)
+    old = cl.compose(lidar_before, in_place)
+    true = cl.compose(cl.compose(base, in_place), m4)
+    chord = 2 * math.hypot(*mount[:2]) * math.sin(turn / 2)
+    assert math.hypot(old[0] - true[0], old[1] - true[1]) == pytest.approx(chord, abs=1e-9)
+
+
 def test_estimate_floor_finds_the_floor_under_clutter(room):
     surfaces, cmap = room
     assert abs(cmap.floor_z - 0.0) < 0.03

@@ -13,6 +13,7 @@ import threading
 import numpy as np
 import pytest
 
+import lidar_mount
 import nav_relay_process
 import scan_locate
 from nav_relay_process import (
@@ -98,15 +99,24 @@ def _near(pose, truth, metres=0.10, degrees=3.0):
     return dist <= metres and dyaw <= math.radians(degrees)
 
 
+# The lidar at base_link: the frame the recorded scans' poses were found in,
+# so the cases' "truth" is base_link's too and every older test reads as it did.
+IDENTITY = (0.0, 0.0, 0.0)
+# nav.launch.py's base_link -> livox_level, measured 2026-11-13.
+MOUNT = (0.234, 0.015, 0.0)
+
+
 class _Rig:
     """The Localiser over fakes: what it publishes, what it says. `used` is
-    how many scans the fake ScanSet says its points came from."""
+    how many scans the fake ScanSet says its points came from; `mount` where
+    TF says the scan's frame sits in base_link (None: TF cannot say)."""
 
-    def __init__(self, lmap, points, believed=None, goal_active=False, settles=True, used=1):
+    def __init__(self, lmap, points, believed=None, goal_active=False, settles=True, used=1,
+                 mount=IDENTITY):
         self.published = []
         self.lines = []
         self.settle_asked = []
-        scan = None if points is None else ScanSet(points, 0.0, used)
+        scan = None if points is None else ScanSet(points, 0.0, used, mount)
         self.localiser = Localiser(
             scan_locate, lambda: scan, lambda: lmap, lambda: believed,
             lambda pose, cov: self.published.append((tuple(pose), cov)),
@@ -360,3 +370,143 @@ def test_a_placement_and_a_check_say_how_many_scans_they_matched(office):
     lonely = _Rig(lmap, None)
     lonely.localiser.place({"x": 1.0, "y": 2.0, "yaw": 0.5, "id": 9})
     assert lonely.lines[-1]["initial_pose_result"]["scans"] == 0
+
+
+# ---- the lidar's mount (THE LIDAR'S MOUNT, 2026-11-13) ------------------------------
+#
+# The recorded scans' "truth" is the pose of the SCAN frame that fits the map.
+# With the lidar 0.234 m ahead of base_link, the base_link pose to publish is
+# that composed with the mount's inverse, and AMCL's believed pose (base_link)
+# must be moved into the scan frame before it is judged.
+
+
+def _base(scan_pose, mount=MOUNT):
+    return lidar_mount.base_from_scan(scan_pose, mount)
+
+
+def test_set_position_publishes_base_link_where_the_scan_frame_matched(office):
+    lmap, cases = office
+    case = cases[0]
+    rig = _Rig(lmap, case["points"], mount=MOUNT)
+    operator = _pose(case["believed"])
+    rig.localiser.place({"x": operator[0], "y": operator[1], "yaw": operator[2], "id": 7})
+    (pose, cov), = rig.published
+    truth_scan = _pose(case["truth"])
+    assert cov == MATCHED_COV
+    assert _near(pose, _base(truth_scan), metres=0.10)
+    # ...and not the scan frame's own pose, which is the mount's length away.
+    assert scan_locate.pose_gap(pose, truth_scan)[0] > 0.2
+    body = rig.lines[-1]["initial_pose_result"]
+    assert body["matched"] is True and (body["x"], body["y"], body["yaw"]) == pose
+
+
+def test_set_position_searches_from_the_scan_frame_the_operators_pose_implies(office):
+    """The operator drags base_link: the search's hint is where that puts the
+    lidar, and an unmatched placement publishes the operator's own pose."""
+    lmap, cases = office
+    asked = []
+
+    class Recording:
+        @staticmethod
+        def decide_placement(lmap_, points, hint):
+            asked.append(hint)
+            return scan_locate.Placement(False, "ambiguous", hint, 0.4)
+
+    published = []
+    scan = ScanSet(cases[0]["points"], 0.0, 1, MOUNT)
+    localiser = Localiser(Recording, lambda: scan, lambda: lmap, lambda: None,
+                          lambda pose, cov: published.append((tuple(pose), cov)),
+                          lambda: False, lambda pose: True, [].append)
+    localiser.place({"x": 1.0, "y": 2.0, "yaw": math.pi / 2, "id": 1})
+    assert asked == [pytest.approx((1.0 - 0.015, 2.0 + 0.234, math.pi / 2))]
+    assert published == [((1.0, 2.0, math.pi / 2), OPERATOR_COV)]
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_the_check_reseeds_base_link_where_the_scan_frame_fits(office, index):
+    lmap, cases = office
+    case = cases[index]
+    believed = _base(_pose(case["believed"]))
+    truth = _base(_pose(case["truth"]))
+    rig = _Rig(lmap, case["points"], believed=believed, mount=MOUNT)
+    rig.localiser.check({"id": 5})
+    (pose, cov), = rig.published
+    assert cov == MATCHED_COV and _near(pose, truth)
+    assert rig.settle_asked == [pose]   # TF is waited on for base_link's pose
+    body = rig.lines[-1]["locate_result"]
+    assert body["outcome"] == "reseeded" and (body["x"], body["y"], body["yaw"]) == pose
+    assert body["from"] == {"x": believed[0], "y": believed[1], "yaw": believed[2]}
+
+
+def test_amcls_right_base_link_pose_is_ok_and_not_moved_by_the_mount(office):
+    """The bug this fixes: AMCL right about base_link, its pose read as the
+    scan's, is 0.23 m off the scan's fit -- past OK_DIST_M -- and was
+    'corrected' by that much. Converted, it is left alone."""
+    lmap, cases = office
+    for case in cases:
+        truth = _base(_pose(case["truth"]))
+        rig = _Rig(lmap, case["points"], believed=truth, mount=MOUNT)
+        rig.localiser.check({"id": 1})
+        assert rig.published == [], case["name"]
+        body = rig.lines[-1]["locate_result"]
+        assert body["outcome"] == "ok" and (body["x"], body["y"], body["yaw"]) == truth
+
+
+def test_the_old_way_would_have_moved_a_right_pose_by_the_mount(office):
+    """The same right base_link pose handed to the matcher as the scan's (the
+    identity mount, what the relay did before) is 'corrected' by ~0.23 m."""
+    lmap, cases = office
+    case = cases[1]
+    truth = _base(_pose(case["truth"]))
+    rig = _Rig(lmap, case["points"], believed=truth, mount=IDENTITY)
+    rig.localiser.check({"id": 1})
+    (pose, _), = rig.published
+    assert scan_locate.pose_gap(pose, truth)[0] == pytest.approx(math.hypot(*MOUNT[:2]), abs=0.05)
+
+
+def test_after_a_turn_on_the_spot_the_lidar_is_the_chord_away_and_the_check_still_agrees(office):
+    """Turned 180 deg in place, the lidar has moved 2 d sin(90 deg) = 0.47 m:
+    a scan pose read as base_link's would be that far off. Through the mount
+    the check of the robot's own (turned) pose is ok."""
+    lmap, cases = office
+    case = cases[1]
+    truth_scan = _pose(case["truth"])
+    truth_base = _base(truth_scan)
+    # The same spot, the robot facing the other way: the lidar is the chord
+    # from where it was, and the scan seen there is the recorded one turned.
+    turned_base = (truth_base[0], truth_base[1], truth_base[2] + math.pi)
+    turned_lidar = lidar_mount.scan_from_base(turned_base, MOUNT)
+    chord = scan_locate.pose_gap(truth_scan, turned_lidar)[0]
+    assert chord == pytest.approx(2 * math.hypot(*MOUNT[:2]), abs=1e-9)
+    # The scan from the turned lidar, made from the recorded one: the same
+    # points in the map, seen from turned_lidar's frame.
+    points = scan_locate.to_frame(case["points"], truth_scan, turned_lidar)
+    rig = _Rig(lmap, points, believed=turned_base, mount=MOUNT)
+    rig.localiser.check({"id": 2})
+    assert rig.published == [] and rig.lines[-1]["locate_result"]["outcome"] == "ok"
+
+
+def test_without_the_lidars_transform_nothing_is_matched_or_published(office):
+    lmap, cases = office
+    case = cases[0]
+    rig = _Rig(lmap, case["points"], believed=_pose(case["believed"]), mount=None)
+    rig.localiser.check({"id": 3})
+    assert rig.published == [] and rig.settle_asked == []
+    body = rig.lines[-1]["locate_result"]
+    assert (body["outcome"], body["reason"]) == ("unavailable", lidar_mount.MOUNT_MISSING)
+
+    rig = _Rig(lmap, case["points"], mount=None)
+    rig.localiser.place({"x": 1.0, "y": 2.0, "yaw": 0.5, "id": 4})
+    # Set position still places the robot -- where the operator said, unmatched.
+    assert rig.published == [((1.0, 2.0, 0.5), OPERATOR_COV)]
+    assert lidar_mount.MOUNT_MISSING in rig.lines[0]["error"]
+    assert rig.lines[1] == initial_pose_result_line(4, False, "unavailable", (1.0, 2.0, 0.5), None, 1)
+
+
+def test_the_mount_is_read_from_tf_for_the_newest_scans_frame():
+    body = _main_body()
+    mount = body[body.index("def mount_of("):body.index("def scan_pose_in_odom(")]
+    assert "lookup_transform(BASE_FRAME, frame_id, Time())" in mount
+    assert "return None" in mount   # never a default
+    combine = body[body.index("def scan_set("):body.index("def scan_since_stopped")]
+    assert "ScanSet(combined.points, entries[-1][1], combined.used, mount_of(frame))" in combine

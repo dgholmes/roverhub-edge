@@ -8,6 +8,7 @@
 #   scripts/nav_up.sh --nav2 <map.yaml> --planning-map <planning.yaml> \
 #       --no-obstacle-cloud                                                      # the same WITHOUT the live band
 #   scripts/nav_up.sh ... --lidar-z 0.31                                         # base_link -> lidar height, metres
+#   scripts/nav_up.sh ... --lidar-x 0.234 --lidar-y 0.015                        # base_link -> lidar, forward / left, metres
 #   scripts/nav_up.sh ... --dry-run                                              # print the launch line; start nothing
 #
 # The obstacle cloud -- the live low band in both costmaps, so the planner
@@ -21,7 +22,9 @@
 # still needs --nav2. --lidar-z (launch lidar_z:=) replaces the 0.25 m
 # placeholder for the lidar's height above base_link; it moves the transform
 # AMCL localises through as well as the obstacle band, so it is valid without
-# --nav2.
+# --nav2. --lidar-x / --lidar-y (lidar_x:= / lidar_y:=) replace the measured
+# forward / left offset (0.234 / 0.015 m, guide 15 §4.2) -- only with a new
+# measurement, after the backpack mount has moved.
 #
 # Two maps: the first localises (AMCL, /map); --planning-map is the PLANNING
 # GRID the planner plans on (/planning_map), made by tools/map_prep/planning_grid.py
@@ -37,11 +40,13 @@
 # bridge, and only once NAV_ENABLED=true and a goal is sent from the console.
 set -o pipefail
 
-USAGE="usage: nav_up.sh [--nav2 --planning-map <planning.yaml> [--no-obstacle-cloud]] [--lidar-z <m>] [--dry-run] <map.yaml>"
+USAGE="usage: nav_up.sh [--nav2 --planning-map <planning.yaml> [--no-obstacle-cloud]] [--lidar-x <m>] [--lidar-y <m>] [--lidar-z <m>] [--dry-run] <map.yaml>"
 NAV2=false
 MAP_YAML=""
 PLANNING_YAML=""
 OBSTACLE_CLOUD=""     # empty: the launch's default (auto: on with --nav2)
+LIDAR_X=""
+LIDAR_Y=""
 LIDAR_Z=""
 DRY_RUN=false
 while [ $# -gt 0 ]; do
@@ -56,6 +61,13 @@ while [ $# -gt 0 ]; do
                 echo "$USAGE   (--obstacle-cloud and --no-obstacle-cloud together)" >&2; exit 2
             fi
             OBSTACLE_CLOUD="$want" ;;
+        --lidar-x|--lidar-y)
+            # A plain decimal in metres; nav.launch.py hands it to the static transform.
+            if [ $# -lt 2 ] || ! [[ "$2" =~ ^-?[0-9]*\.?[0-9]+$ ]]; then
+                echo "$USAGE   ($1 needs an offset in metres, e.g. 0.234)" >&2; exit 2
+            fi
+            if [ "$1" = --lidar-x ]; then LIDAR_X="$2"; else LIDAR_Y="$2"; fi
+            shift ;;
         --lidar-z)
             # A plain decimal in metres; nav.launch.py casts it to a float.
             if [ $# -lt 2 ] || ! [[ "$2" =~ ^-?[0-9]*\.?[0-9]+$ ]]; then
@@ -102,6 +114,8 @@ fi
 [ -n "$OBSTACLE_CLOUD" ] && LAUNCH_ARGS+=(obstacle_cloud:="$OBSTACLE_CLOUD")
 # What the launch will do with it, for the summary line (launch_checks.obstacle_cloud_enabled).
 OC_EFFECTIVE="${OBSTACLE_CLOUD:-$NAV2}"
+[ -n "$LIDAR_X" ] && LAUNCH_ARGS+=(lidar_x:="$LIDAR_X")
+[ -n "$LIDAR_Y" ] && LAUNCH_ARGS+=(lidar_y:="$LIDAR_Y")
 [ -n "$LIDAR_Z" ] && LAUNCH_ARGS+=(lidar_z:="$LIDAR_Z")
 
 if [ "$DRY_RUN" = true ]; then
@@ -165,7 +179,7 @@ echo $! >>"$PIDS"
 sleep 12
 
 if grep -q "Managed nodes are active" "$LOGS/nav.log"; then
-    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML${PLANNING_YAML:+, planning map $PLANNING_YAML}, obstacle cloud $OC_EFFECTIVE${LIDAR_Z:+, lidar_z $LIDAR_Z})."
+    echo "nav_up: driver and stack up (nav2=$NAV2, map $MAP_YAML${PLANNING_YAML:+, planning map $PLANNING_YAML}, obstacle cloud $OC_EFFECTIVE${LIDAR_X:+, lidar_x $LIDAR_X}${LIDAR_Y:+, lidar_y $LIDAR_Y}${LIDAR_Z:+, lidar_z $LIDAR_Z})."
     echo "        AMCL waits for an initial pose:"
     echo "        set it from the console (LiveOps > Set position)."
 else

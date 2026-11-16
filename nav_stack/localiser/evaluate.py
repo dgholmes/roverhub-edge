@@ -14,8 +14,11 @@
     frames, so this measures agreement with the survey, not absolute truth.
   * TRACKING. From the reference pose at the first frame, every frame is
     predicted by composing the previous estimate with the /foot_odom/data
-    step (what odom_tf feeds Nav2), then matched (`track`). Per-frame error
-    against the reference; the same for odometry alone (no matching).
+    step (what odom_tf feeds Nav2), moved into the lidar's frame with
+    --lidar-mount (base_link -> lidar; default the measured 0.234 0.015 m),
+    then matched (`track`). Per-frame error against the reference; the same
+    for odometry alone (no matching). Results before 2026-11-13 (README)
+    composed base_link's step with the lidar's pose directly.
   * GLOBAL INIT. --global-n frames at random: with a hint (the reference plus
     a random offset of up to --hint-offset m, searched within 3 m at every
     heading, as Set position does) and with no hint (the whole walkable map).
@@ -51,6 +54,9 @@ from nav_stack.cloud_to_scan import cloud_to_scan, level_rotation  # noqa: E402
 
 # FAST-LIO2's mid360.yaml extrinsic_T: the lidar's origin in the IMU (body) frame.
 LIDAR_IN_IMU = np.array([-0.011, -0.02329, 0.04412])
+# nav.launch.py's base_link -> livox_level x, y (yaw 0), measured 2026-11-13
+# with fit_lidar_offset.py: foot odometry is base_link's, the poses here the lidar's.
+LIDAR_MOUNT_XY = (0.234, 0.015)
 # nav2_quad.yaml cloud_to_scan, the fixed tilt AMCL's scan is levelled by.
 FIXED_SLOPE_X, FIXED_SLOPE_Y = 0.1035, 0.0
 OK_M, OK_DEG = 0.3, 5.0
@@ -253,7 +259,7 @@ def run(args) -> int:
         if est is None:
             est = gicp_est = odo_est = gt
         else:
-            step = cl.relative(prev_foot, f)
+            step = cl.step_in_sensor_frame(cl.relative(prev_foot, f), (*args.lidar_mount, 0.0))
             pred = cl.compose(est, step)
             odo_est = cl.compose(odo_est, step)
             tr = cl.track(cmap, scan, pred)
@@ -456,6 +462,9 @@ def main(argv=None) -> int:
     r.add_argument("--no-whole-map", action="store_true")
     r.add_argument("--gicp", action="store_true", help="also track with small_gicp")
     r.add_argument("--no-tracking", action="store_true")
+    r.add_argument("--lidar-mount", type=float, nargs=2, metavar=("X", "Y"), default=LIDAR_MOUNT_XY,
+                   help="base_link -> lidar, m: moves each foot-odometry step into the lidar's frame "
+                        "(0 0 reproduces results from before 2026-11-13)")
     r.add_argument("--occlude-deg", type=float, default=0.0,
                    help="global test only: remove a wedge this wide at a random bearing (2-D and 3-D alike)")
     r.add_argument("--drop", type=float, default=0.0, help="global test only: drop this share of points")

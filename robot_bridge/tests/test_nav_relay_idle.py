@@ -15,6 +15,7 @@ import threading
 import numpy as np
 import pytest
 
+import lidar_mount
 import nav_relay_process
 import scan_locate
 from nav_relay_process import (
@@ -146,6 +147,9 @@ class _Rig:
         self.lines = []
         self.submitted = []
         self.used = 1
+        # Where TF says the scan's frame sits in base_link. The identity reads
+        # every older test as before; THE LIDAR'S MOUNT tests set the real one.
+        self.mount = (0.0, 0.0, 0.0)
         self.scan_asked = []  # the `since` each scan() was asked for
         self.relocaliser = IdleRelocaliser(
             locate, self._scan,
@@ -156,7 +160,7 @@ class _Rig:
 
     def _scan(self, since):
         self.scan_asked.append(since)
-        return None if self.arrived is None else ScanSet(self.points, self.arrived, self.used)
+        return None if self.arrived is None else ScanSet(self.points, self.arrived, self.used, self.mount)
 
     def _publish(self, pose, cov):
         # The last confirmation and the publish happen under the goal lock.
@@ -573,3 +577,80 @@ def test_an_idle_correction_completes_when_the_publish_retakes_the_lock():
     threading.Thread(target=run, daemon=True).start()
     assert done.wait(5.0), "the idle correction hung re-taking the lock"
     assert taken
+
+
+# ---- the lidar's mount (THE LIDAR'S MOUNT, 2026-11-13) ------------------------------
+
+MOUNT = (0.234, 0.015, 0.0)  # nav.launch.py's base_link -> livox_level, measured
+
+
+def _base(scan_pose):
+    return lidar_mount.base_from_scan(scan_pose, MOUNT)
+
+
+@pytest.mark.parametrize("name", [
+    "hand_placed_1p8m_75deg_off", "lost_after_drive_1p3m_off", "lying_odometry_creep_0p2m_off",
+])
+def test_a_correction_is_published_as_base_link_not_as_the_scan_frame(office, name):
+    lmap, cases = office
+    case = cases[name]
+    rig = _Rig(lmap=lmap, points=np.asarray(case["points"], dtype=float), believed=_base(_pose(case["believed"])))
+    rig.mount = MOUNT
+    rig.relocaliser.check(100.0)
+    (pose, _), = rig.published
+    truth = _base(_pose(case["truth"]))
+    dist, dyaw = scan_locate.pose_gap(pose, truth)
+    assert dist <= 0.10 and dyaw <= math.radians(3.0)
+    assert scan_locate.pose_gap(pose, _pose(case["truth"]))[0] > 0.2   # not the lidar's pose
+    body = rig.lines[-1]["idle_relocalise"]
+    # moved_m is base_link's move: from AMCL's base_link pose to the published one.
+    assert body["moved_m"] == pytest.approx(math.hypot(pose[0] - rig.believed[0], pose[1] - rig.believed[1]))
+    assert (body["x"], body["y"], body["yaw"]) == pose
+
+
+@pytest.mark.parametrize("name", [
+    "hand_placed_1p8m_75deg_off", "lost_after_drive_1p3m_off", "lying_odometry_creep_0p2m_off",
+])
+def test_a_right_base_link_pose_is_left_alone(office, name):
+    """Read as the scan's pose (the identity), AMCL's right base_link pose is
+    the mount's 0.23 m off the fit and would be moved by that much every
+    30 s -- the ~0.4 m idle moves seen after turns. Converted, it is ok."""
+    lmap, cases = office
+    case = cases[name]
+    rig = _Rig(lmap=lmap, points=np.asarray(case["points"], dtype=float), believed=_base(_pose(case["truth"])))
+    rig.mount = MOUNT
+    rig.relocaliser.check(100.0)
+    assert rig.published == [] and rig.lines == []
+
+
+def test_the_matcher_is_handed_the_scan_frames_pose_and_its_answer_is_moved_back():
+    asked = []
+
+    class Locate(_ScriptedLocate):
+        def decide_check(self, lmap, points, believed):
+            asked.append(believed)
+            return self.check
+
+        @staticmethod
+        def score_pose(lmap, points, pose):
+            asked.append(("scored", pose))
+            return 0.42, 0.3
+
+    rig = _Rig(locate=Locate(RESEED), believed=(1.0, 2.0, math.pi / 2))
+    rig.mount = MOUNT
+    rig.relocaliser.check(100.0)
+    lidar = (1.0 - 0.015, 2.0 + 0.234, math.pi / 2)
+    assert asked == [pytest.approx(lidar), ("scored", pytest.approx(lidar))]
+    (pose, _), = rig.published
+    assert pose == pytest.approx(_base(RESEED.pose))
+
+
+def test_without_the_lidars_transform_nothing_is_matched_and_it_says_so():
+    locate = _ScriptedLocate(RESEED)
+    rig = _Rig(locate=locate)
+    rig.mount = None
+    rig.relocaliser.check(100.0)
+    assert rig.published == [] and locate.calls == 0
+    body = rig.lines[-1]["idle_relocalise"]
+    assert (body["outcome"], body["reason"]) == ("unavailable", lidar_mount.MOUNT_MISSING)
+    assert body["x"] is None and body["moved_m"] is None

@@ -183,6 +183,22 @@ def test_tf_resolved():
     assert check("tf_resolved && echo yes || echo no", bad).stdout.strip() == "no"
 
 
+def test_tf_translation():
+    out = ("At time 1762900000.123\n- Translation: [0.234, 0.015, 0.250]\n"
+           "- Rotation: in Quaternion [0.000, 0.000, 0.000, 1.000]\n"
+           "At time 1762900001.123\n- Translation: [9.0, 9.0, 9.0]\n")
+    assert check("tf_translation", out).stdout.strip() == "0.234 0.015 0.250"
+    assert check("tf_translation", "Waiting for transform\n").stdout.strip() == ""
+
+
+def test_nav_check_reads_where_the_lidar_sits():
+    """The bridge refuses every lidar match without base_link -> livox_level,
+    and x/y at 0 are the old placeholders: both must show here."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "tf2_echo base_link livox_level" in text
+    assert "0.234 0.015" in text
+
+
 LOG = """\
 [INFO] [launch]: All log files can be found below /home/rover/.ros/log/x
 [controller_server-5] [INFO] [controller_server]: Created controller : FollowPath

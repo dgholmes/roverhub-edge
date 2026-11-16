@@ -15,6 +15,7 @@ import pathlib
 import numpy as np
 import pytest
 
+import lidar_mount
 import nav_relay_process
 import scan_locate
 from nav_link import _walk_check
@@ -35,6 +36,10 @@ from nav_relay_process import (
 )
 
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
+# Where TF says the scan's frame sits in base_link. The identity reads every
+# older test as before; THE LIDAR'S MOUNT tests below set the measured one.
+IDENTITY = (0.0, 0.0, 0.0)
+MOUNT = (0.234, 0.015, 0.0)
 
 
 class Clock:
@@ -64,7 +69,7 @@ class Rig:
         self.clock = Clock()
         self.locate = locate or FakeLocate()
         self.goal = (1, 7)  # (token, goal id)
-        self.scan = WalkScan(np.zeros((100, 2)), self.clock.t - 0.1, (1.0, 2.0, 0.3))
+        self.scan = WalkScan(np.zeros((100, 2)), self.clock.t - 0.1, (1.0, 2.0, 0.3), mount=IDENTITY)
         self.map = object()
         self.map_odom = (0.0, 0.0, 0.0)
         self.base = (2.0, 0.0, 0.0)
@@ -149,7 +154,8 @@ def test_a_checked_line_round_trips_through_the_bridges_parser():
 
 
 @pytest.mark.parametrize("outcome,reason", [("skipped", r) for r in ("turning", "reseeded")]
-                         + [("unavailable", r) for r in ("no_map", "no_scan", "no_pose", "few_points")])
+                         + [("unavailable", r) for r in ("no_map", "no_scan", "no_pose", "few_points",
+                                                          "no_lidar_tf")])
 def test_every_other_line_round_trips_without_match_numbers(outcome, reason):
     body = json.loads(json.dumps(walk_check_line(2, outcome, reason)))["walk_check"]
     assert all(body[name] is None for name in ("fit", "best_fit", "score", "best_score", "offset_m",
@@ -160,7 +166,8 @@ def test_every_other_line_round_trips_without_match_numbers(outcome, reason):
 
 def test_the_outcomes_and_reasons_are_the_protocols():
     assert WALK_OUTCOMES == ("checked", "skipped", "unavailable")
-    assert set(WALK_REASONS) == {"turning", "reseeded", "no_map", "no_scan", "no_pose", "few_points"}
+    assert set(WALK_REASONS) == {"turning", "reseeded", "no_map", "no_scan", "no_pose", "few_points",
+                                 "no_lidar_tf"}
 
 
 # ---- when it runs ---------------------------------------------------------------------
@@ -328,10 +335,10 @@ def test_a_real_scan_at_its_true_pose_and_half_a_metre_off(office):
     lmap, points, truth = office
     rig = Rig(locate=scan_locate)
     rig.map = lmap
-    rig.scan = WalkScan(points, rig.clock.t - 0.1, truth)
+    rig.scan = WalkScan(points, rig.clock.t - 0.1, truth, mount=IDENTITY)
     rig.run()
     good = rig.body()
-    rig.scan = WalkScan(points, rig.clock.t - 0.1, (truth[0] + 0.5, truth[1], truth[2]))
+    rig.scan = WalkScan(points, rig.clock.t - 0.1, (truth[0] + 0.5, truth[1], truth[2]), mount=IDENTITY)
     rig.run()
     bad = rig.body()
     assert good["fit"] >= 0.85 and good["offset_m"] <= 0.05
@@ -370,7 +377,7 @@ def test_the_scan_is_placed_at_its_stamp_and_the_goal_is_recorded_with_its_id():
     assert "lookup_transform(MAP_FRAME, frame, Time())" in scan
     # The latest only through pose_at_scan, which bounds its skew.
     assert "pose, source = pose_at_scan(at_stamp, latest, stamp.nanoseconds * 1e-9)" in scan
-    assert "WalkScan(points, newest[1], pose, source)" in scan
+    assert "WalkScan(points, newest[1], pose, source, mount_of(frame))" in scan
     assert "combine_scans([(points, None)])" in scan
     send = body[body.index("def send_goal"):body.index("def cancel_goal")]
     assert send.index("supersede_previous_goal") < send.index('state["walk_goal"] = (token, gid)')
@@ -438,7 +445,7 @@ def test_the_skew_costs_well_under_the_bridges_offset_limits():
 
 
 def test_a_check_at_the_latest_transform_is_made_and_says_so(rig):
-    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, LATEST, "latest")
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, LATEST, "latest", IDENTITY)
     rig.run()
     body = rig.body()
     assert (body["outcome"], body["pose_from"]) == ("checked", "latest")
@@ -447,3 +454,69 @@ def test_a_check_at_the_latest_transform_is_made_and_says_so(rig):
 
 def test_a_scan_with_no_pose_has_no_source():
     assert WalkScan(np.zeros((1, 2)), 0.0, None, "latest").source is None
+
+
+# ---- the lidar's mount (THE LIDAR'S MOUNT, 2026-11-13) ------------------------------
+
+
+def test_without_the_lidars_transform_the_offset_is_not_measured(rig):
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, (1.0, 2.0, 0.3), mount=None)
+    rig.run()
+    body = rig.body()
+    assert (body["outcome"], body["reason"]) == ("unavailable", lidar_mount.MOUNT_MISSING)
+    assert rig.locate.calls == []
+    assert _walk_check(body, 0.0).reason == lidar_mount.MOUNT_MISSING  # the bridge reads it
+
+
+def test_the_scan_is_still_matched_at_the_scan_frames_own_pose(rig):
+    """map <- scan frame comes from TF, which applies the mount already: it
+    is matched as it is, never converted again."""
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, (1.0, 2.0, 0.3), mount=MOUNT)
+    rig.run()
+    assert rig.locate.calls[-1][2] == (1.0, 2.0, 0.3)
+
+
+@pytest.mark.parametrize("turn_deg", [8.0, 16.0])
+def test_the_offset_is_base_links_a_turn_about_the_lidar_moves_it_by_the_chord(turn_deg):
+    """The best fit is the scan frame turned in place: the lidar has not
+    moved, base_link has, by 2 d sin(theta/2). That is the offset reported."""
+    scan_pose = (1.0, 2.0, 0.3)
+    turn = math.radians(turn_deg)
+    best = (1.0, 2.0, 0.3 + turn)
+    locate = FakeLocate(scan_locate.WalkCheck(0.5, 0.4, best, 0.9, 0.8, 0.0, turn_deg))
+    rig = Rig(locate=locate)
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, scan_pose, mount=MOUNT)
+    rig.run()
+    body = rig.body()
+    chord = 2 * math.hypot(*MOUNT[:2]) * math.sin(turn / 2)
+    assert body["outcome"] == "checked"
+    assert body["offset_m"] == pytest.approx(chord, abs=1e-3)
+    assert body["offset_deg"] == pytest.approx(turn_deg, abs=1e-2)
+    assert body["fit"] == 0.5 and body["best_fit"] == 0.9
+
+
+def test_a_shift_without_a_turn_is_the_same_offset_in_either_frame():
+    scan_pose = (1.0, 2.0, 0.3)
+    best = (1.3, 2.4, 0.3)
+    locate = FakeLocate(scan_locate.WalkCheck(0.5, 0.4, best, 0.9, 0.8, 0.5, 0.0))
+    rig = Rig(locate=locate)
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, scan_pose, mount=MOUNT)
+    rig.run()
+    assert rig.body()["offset_m"] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_nothing_better_nearby_is_no_offset_whatever_the_mount():
+    rig = Rig()
+    rig.scan = WalkScan(np.zeros((100, 2)), rig.clock.t - 0.1, (1.0, 2.0, 0.3), mount=MOUNT)
+    rig.run()
+    assert rig.body()["offset_m"] == 0.0
+
+
+def test_a_real_scan_at_base_links_true_pose_through_the_measured_mount(office):
+    lmap, points, truth = office
+    rig = Rig(locate=scan_locate)
+    rig.map = lmap
+    rig.scan = WalkScan(points, rig.clock.t - 0.1, truth, mount=MOUNT)
+    rig.run()
+    good = rig.body()
+    assert good["fit"] >= 0.85 and good["offset_m"] <= 0.05

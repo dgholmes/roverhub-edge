@@ -392,6 +392,60 @@ Nav2's `/cmd_vel` goes quiet for 300 ms, and goals are sent only from the
 console. Send it again after placing the robot. The same holds when only the
 stack crashes and systemd restarts it.
 
+### 4.2 Where the lidar sits on the robot (`base_link → livox_level`)
+
+`nav.launch.py` publishes one static transform for the lidar:
+`base_link → livox_level`, launch arguments `lidar_x`, `lidar_y`, `lidar_z`.
+AMCL localises through it, the costmaps place every lidar point with it, and
+the bridge's scan matcher (§6.1, §6.2, the walk check) reads it from TF to
+turn the pose it finds for the **scan** into a pose of **base_link**. Without
+it the bridge refuses every lidar match (`no_lidar_tf`).
+
+| | Value | Status |
+|---|---|---|
+| `lidar_x` | 0.234 m (lidar ahead of base_link) | **Measured** 2026-11-13 |
+| `lidar_y` | 0.015 m (to the left) | **Measured** 2026-11-13 |
+| yaw | 0 | Measured −1.0 to −1.3°, within the fit's noise; left at 0 |
+| `lidar_z` | 0.25 m | **Placeholder** — §7.1 step 1 |
+
+**How x and y were measured.** A planar hand-eye fit of the robot's foot
+odometry (`/foot_odom/data`, which is base_link) against FAST-LIO2's lidar
+odometry (`/Odometry`) over 3 s windows, on both office-survey bags of
+2026-11-09: `room_20261109_1810` gave +0.236 / +0.014 m (residual 0.022 m),
+`room_20261109_1739` +0.232 / +0.023 m (0.017 m). The script is
+`nav_stack/localiser/fit_lidar_offset.py`; its header says what it measures
+and its caveats. Run it on the Jetson:
+
+```bash
+source /opt/ros/humble/setup.bash; python3 ~/roverhub/roverhub-edge/nav_stack/localiser/fit_lidar_offset.py ~/bags/<bag> 3.0
+```
+
+**Why it matters.** Until 2026-11-13 x and y were 0. A forward offset does
+not show on a straight walk, only in rotation: turning on the spot, the lidar
+sweeps a chord of 2·d·sin(θ/2) round base_link. With the lidar placed at 0, 0,
+odometry and the scan disagreed after a turn by a median 0.11 m for 15–45°
+turns, 0.24 m for 45–90° and 0.38 m (max 0.42) for 90–180°. That stopped
+walks (*"localization_lost: the scan fits 0.47 m / 3 deg from where AMCL has
+the robot"*), almost always during or right after a turn, and the idle
+re-check then moved the pose ~0.4 m.
+
+**Re-measure it whenever the backpack mount moves.** It is a property of the
+mount, not of the robot, and the final case tilts the lidar. Record a survey
+bag with plenty of on-the-spot turns both ways (guide 13), run the fit, and
+pass the answer as `NAV_LIDAR_X` / `NAV_LIDAR_Y` in `nav.env` (§4.1) or
+`nav_up.sh --lidar-x / --lidar-y`, or change the launch defaults in the repo.
+`nav_check.sh` prints the transform the running stack publishes and warns if
+x and y are both 0.
+
+**Deploy the bridge and the nav stack together, and restart both.** The bridge
+converts with whatever TF says, so a new bridge on an old stack (x, y = 0)
+behaves exactly as before. But an **old** bridge on a **new** stack treats the
+scan's pose as base_link's: every reseed it publishes lands ~0.23 m ahead of
+the robot.
+
+The fit also found foot odometry measuring distance ~10 % short (scale
+1.09–1.10). That is not corrected anywhere yet; it is a separate change.
+
 ## 5. Turn nav on in the bridge
 
 Five lines in `robot_bridge/.env` on the Jetson (keep a backup first):
@@ -518,7 +572,7 @@ The console shows one of three outcomes:
 |---|---|
 | **confirmed** | The scan agrees: its match is within 0.25 m and 10° of where you put the robot. It is placed at the match. |
 | **corrected** | The scan clearly puts the robot somewhere else. It is placed there; check the marker. |
-| **unconfirmed** | Placed exactly where you said. The reason: `no_scan` (no `/scan` in the last second), `no_map`, `poor_fit` (under half the scan lands on the map anywhere nearby), `ambiguous` (two places fit about equally — a corridor, a symmetric room) or `unavailable` (the relay did not answer). Look at the marker before walking. |
+| **unconfirmed** | Placed exactly where you said. The reason: `no_scan` (no `/scan` in the last second), `no_map`, `poor_fit` (under half the scan lands on the map anywhere nearby), `ambiguous` (two places fit about equally — a corridor, a symmetric room) or `unavailable` (the relay did not answer, or TF has no `base_link → livox_level` transform to place a match by, §4.2 — the relay's log then says `no_lidar_tf`). Look at the marker before walking. |
 
 It takes well under a second. The robot should be standing still.
 

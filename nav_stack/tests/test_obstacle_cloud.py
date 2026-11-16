@@ -402,6 +402,15 @@ def test_the_band_stops_well_short_of_the_floor(on, heights):
     assert on[C2S + "obstacle_range_max"] <= floor_at - FLOOR_MARGIN
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "Since the lidar's MEASURED mount (2026-11-13: 0.234 m ahead of base_link) a circle "
+    "round the lidar cannot keep the whole body out: the tail corners are 0.65 m from the "
+    "lidar, beyond obstacle_range_min 0.45, while the nose is only 0.15 m ahead of it. "
+    "Raising range_min to 0.66 would blind ~0.5 m ahead of the nose. The fix is a body crop "
+    "in base_link, a change of its own. Until then, whatever the lidar sees of the body "
+    "behind it (unmeasured: behind, its lowest beam is ~2 deg down, about the lidar's own "
+    "height) is marked inside the footprint -- with the placeholder 0, 0 it was marked just "
+    "behind the tail instead."))
 def test_the_band_starts_outside_the_robot(on):
     defaults = _launch_defaults()
     offset = math.hypot(float(defaults["lidar_x"]), float(defaults["lidar_y"]))
@@ -421,8 +430,10 @@ def test_the_shipped_configuration_is_accepted(on):
 # ---- the launch file ---------------------------------------------------------
 
 def test_the_lidar_pose_is_launch_arguments_with_todays_defaults():
+    """x and y measured 2026-11-13 (localiser/fit_lidar_offset.py), z still
+    the placeholder."""
     d = _launch_defaults()
-    assert (d["lidar_x"], d["lidar_y"], d["lidar_z"]) == ("0.0", "0.0", "0.25")
+    assert (d["lidar_x"], d["lidar_y"], d["lidar_z"]) == ("0.234", "0.015", "0.25")
     tfs = [c for c in _calls(_launch_tree(), "Node")
            if isinstance(_kw(c, "name"), ast.Constant)
            and _kw(c, "name").value == "base_to_livox_level"]

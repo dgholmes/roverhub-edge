@@ -41,7 +41,12 @@ Pure numpy (numpy 1.21 is all the Jetson's ROS 2 Python has; no scipy):
 Frames: the map frame is the levelled survey cloud's (the same x, y, yaw as
 the structure map's /map). The scan is in a level frame at the lidar
 (livox_level): x forward, y left, z up, origin at the lidar. A pose
-(x, y, z, yaw) is the lidar's in the map frame.
+(x, y, z, yaw) is the lidar's in the map frame -- NOT base_link's: the lidar
+sits 0.234 m ahead of base_link (nav.launch.py, measured 2026-11-13). A body
+step such as foot odometry's must be moved into the lidar's frame before it
+is composed with one (`step_in_sensor_frame`), and a pose handed to anything
+that speaks base_link (AMCL, /initialpose) converted first, as the bridge's
+relay does (robot_bridge/lidar_mount.py).
 """
 from __future__ import annotations
 
@@ -643,6 +648,16 @@ def relative(a: Sequence[float], b: Sequence[float]) -> tuple:
     c, s = math.cos(a[3]), math.sin(a[3])
     dx, dy = b[0] - a[0], b[1] - a[1]
     return (c * dx + s * dy, -s * dx + c * dy, b[2] - a[2], _wrap(b[3] - a[3]))
+
+
+def step_in_sensor_frame(step: Sequence[float], mount: Sequence[float]) -> tuple:
+    """A body step (dx, dy, dz, dyaw) -- base_link's, e.g. foot odometry's
+    between two frames -- as the step of a sensor mounted at `mount` (x, y,
+    yaw in base_link): mount^-1 . step . mount. A turn in place moves a
+    sensor ahead of base_link along a chord; composing the body step with the
+    sensor's pose as it is would put it that far off."""
+    m = (float(mount[0]), float(mount[1]), 0.0, float(mount[2]))
+    return relative(m, compose(step, m))
 
 
 @dataclass

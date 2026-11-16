@@ -34,8 +34,9 @@ echo "IMU slope now: $SX $SY"
 python3 /tmp/nav_stack/nav_stack/cloud_to_scan.py --ros-args -p band_lo:=0.6 -p band_hi:=1.4 \
   -p floor_slope_x:=$SX -p floor_slope_y:=$SY -p frame_id:=livox_level > $L/c2s.log 2>&1 &
 PIDS+=($!)
-# base_link -> livox_level: lidar position on the robot. x/y still a placeholder.
-ros2 run tf2_ros static_transform_publisher --x 0 --y 0 --z 0.25 \
+# base_link -> livox_level: lidar position on the robot, as nav.launch.py has it.
+# x/y measured 2026-11-13 (nav_stack/localiser/fit_lidar_offset.py); z a placeholder.
+ros2 run tf2_ros static_transform_publisher --x 0.234 --y 0.015 --z 0.25 \
   --frame-id base_link --child-frame-id livox_level > $L/tf.log 2>&1 &
 PIDS+=($!)
 python3 /tmp/nav_stack/nav_stack/odom_tf.py > $L/odomtf.log 2>&1 &

@@ -20,10 +20,13 @@ nav_stack/README.md "The obstacle cloud" for what it sees, what it cannot,
 and what to check on the device.
 
 lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
-relative to base_link. All three are placeholders until measured on the
-backpack; the obstacle band's height arithmetic uses lidar_z. The lidar's TILT
-is not here: it is cloud_to_scan's floor_slope_x/_y in nav2_quad.yaml, measured
-from a survey (tilt.py), and changes with the mount.
+relative to base_link. x and y are MEASURED (0.234, 0.015 m, 2026-11-13: a
+hand-eye fit of foot odometry against FAST-LIO2, localiser/fit_lidar_offset.py);
+z is still a placeholder, and the obstacle band's height arithmetic uses it.
+The lidar's TILT is not here: it is cloud_to_scan's floor_slope_x/_y in
+nav2_quad.yaml, measured from a survey (tilt.py), and changes with the mount.
+Every one of these is a property of the backpack mount, not of the robot:
+re-measure them when the mount moves.
 
 Two maps, two jobs. `map` is the survey's high slice: AMCL localises on it
 (map_server, /map). `planning_map` is the PLANNING GRID: free only where the
@@ -191,15 +194,42 @@ def generate_launch_description() -> LaunchDescription:
                                           "(config/obstacle_cloud.yaml). false = "
                                           "nav2_quad.yaml alone. Its CPU on the device "
                                           "is unmeasured"),
-        # ⚠️ PLACEHOLDERS, all three: base_link -> livox_level, the lidar's
-        # optical centre relative to the body centre. Measure them on the
-        # backpack. An error is a constant offset AMCL absorbs into a wrong
-        # pose rather than reports, and lidar_z also sets where the obstacle
-        # band sits above the floor (config/obstacle_cloud.yaml).
-        DeclareLaunchArgument("lidar_x", default_value="0.0",
-                              description="base_link -> livox_level x, m (placeholder)"),
-        DeclareLaunchArgument("lidar_y", default_value="0.0",
-                              description="base_link -> livox_level y, m (placeholder)"),
+        # base_link -> livox_level: where the lidar's optical centre sits
+        # relative to base_link, the foot odometry's origin (the body centre).
+        #
+        # x 0.234, y 0.015: MEASURED 2026-11-13, not taped. A planar hand-eye
+        # fit (A X = X B) of the robot's foot odometry (/foot_odom/data, which
+        # is base_link) against FAST-LIO2's lidar odometry (/Odometry) over
+        # 3 s windows, on both 2026-11-09 office-survey bags on rover-jetson:
+        #   room_20261109_1810, 352 windows: x +0.236, y +0.014, residual 0.022 m
+        #   room_20261109_1739, 537 windows: x +0.232, y +0.023, residual 0.017 m
+        # (nav_stack/localiser/fit_lidar_offset.py; guide 15 §4.2). A forward
+        # offset is invisible on a straight walk and shows only in rotation:
+        # with these left at 0, odometry and the scan disagreed after an
+        # on-the-spot turn by the chord 2 d sin(theta/2) -- 0.38 m (0.42 max)
+        # for 90-180 deg turns -- which is what stopped tap-to-walk goals
+        # ("the scan fits 0.47 m / 3 deg from where AMCL has the robot").
+        # Yaw is left at 0: the fit gave -1.3 and -1.0 deg, within its noise,
+        # and that small a yaw changes nothing that matters here. The fit also
+        # gave foot odometry's distance a scale of 1.09-1.10; that is a
+        # separate change, not made here.
+        #
+        # A property of the BACKPACK MOUNT: re-measure x and y (run the fit
+        # on a fresh survey bag) whenever the mount moves. The final case
+        # tilts the lidar, so its pose stays a measured value passed in here,
+        # never one derived from CAD.
+        #
+        # ⚠️ lidar_z 0.25 is still a PLACEHOLDER, not measured. An error in it
+        # is a constant offset in height, and it sets where the obstacle band
+        # sits above the floor (config/obstacle_cloud.yaml).
+        #
+        # The bridge's scan matcher reads this transform from TF, so its
+        # reseeds follow whatever is published here; with no transform it
+        # refuses to match (robot_bridge/lidar_mount.py).
+        DeclareLaunchArgument("lidar_x", default_value="0.234",
+                              description="base_link -> livox_level x, m (measured 2026-11-13)"),
+        DeclareLaunchArgument("lidar_y", default_value="0.015",
+                              description="base_link -> livox_level y, m (measured 2026-11-13)"),
         DeclareLaunchArgument("lidar_z", default_value="0.25",
                               description="base_link -> livox_level z, m (placeholder)"),
         # Before ANY node: a refused launch starts nothing.
@@ -234,12 +264,8 @@ def generate_launch_description() -> LaunchDescription:
         # the lidar's position, hence no rotation here. Stamping the level scan
         # with livox_frame would make every consumer re-apply a pitch that has
         # already been removed.
-        # ⚠️ The x/y/z is still a PLACEHOLDER (launch arguments lidar_x/y/z,
-        # defaults 0, 0, 0.25 -- what was hardcoded here before). An error in it
-        # is a constant offset AMCL absorbs into a wrong pose rather than
-        # reports; measure base_link to the lidar's optical centre on the real
-        # backpack, and the yaw of its forward axis (assumed 0 -- consistent
-        # with 2026-11-09's localisation, not proven by it).
+        # x/y are measured, z is a placeholder: see the launch arguments
+        # lidar_x/y/z above. Yaw is 0 (measured -1 deg, within the fit's noise).
         Node(package="tf2_ros", executable="static_transform_publisher",
              name="base_to_livox_level", output="screen",
              arguments=["--x", LaunchConfiguration("lidar_x"),

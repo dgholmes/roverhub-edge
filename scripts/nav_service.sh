@@ -58,7 +58,8 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 
 # Every key the env file may set. deploy/nav.env.example names exactly these
 # (tests/test_nav_service.py).
-ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD NAV_LIDAR_Z
+ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
+              NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z
               NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
 
 EX_CONFIG=78
@@ -137,6 +138,18 @@ build_commands() {
             refuse "NAV_OBSTACLE_CLOUD=true needs NAV_NAV2=true: only Nav2's costmaps read it."
         fi
         LAUNCH_ARGS+=(obstacle_cloud:="$oc")
+    fi
+    # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
+    # Empty = the launch file's default: x and y measured, z a placeholder.
+    if [ -n "${NAV_LIDAR_X:-}" ]; then
+        [[ "$NAV_LIDAR_X" =~ ^-?[0-9]*\.?[0-9]+$ ]] \
+            || refuse "NAV_LIDAR_X must be an offset in metres, e.g. 0.234, not '$NAV_LIDAR_X'"
+        LAUNCH_ARGS+=(lidar_x:="$NAV_LIDAR_X")
+    fi
+    if [ -n "${NAV_LIDAR_Y:-}" ]; then
+        [[ "$NAV_LIDAR_Y" =~ ^-?[0-9]*\.?[0-9]+$ ]] \
+            || refuse "NAV_LIDAR_Y must be an offset in metres, e.g. 0.015, not '$NAV_LIDAR_Y'"
+        LAUNCH_ARGS+=(lidar_y:="$NAV_LIDAR_Y")
     fi
     if [ -n "${NAV_LIDAR_Z:-}" ]; then
         [[ "$NAV_LIDAR_Z" =~ ^-?[0-9]*\.?[0-9]+$ ]] \

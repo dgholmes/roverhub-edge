@@ -59,6 +59,11 @@ param_value() { sed -n 's/^.*[Vv]alue is:[[:space:]]*//p' | head -n 1; }
 # `ros2 run tf2_ros tf2_echo a b` -> exit 0 if it printed a transform.
 tf_resolved() { grep -q 'Translation:'; }
 
+# `ros2 run tf2_ros tf2_echo a b` -> "x y z" of the first translation, or nothing.
+tf_translation() {
+    sed -n 's/^.*Translation:[[:space:]]*\[\([^]]*\)\].*/\1/p' | head -n 1 | tr -d ' ' | tr ',' ' '
+}
+
 # Lines in a launch log that are parameter or plugin load errors.
 LOAD_ERROR_RE='PluginlibException|Failed to (load|create)|could not (load|find|create).*(plugin|class|library)|Parameter(Type|Value|NotDeclared|Uninitialized|AlreadyDeclared)?Exception|InvalidParameter|parameter.*(wrong type|invalid|not declared|must be)|\[ERROR\].*(param|plugin|yaml)|Error loading|terminate called|what\(\):'
 load_errors() { grep -iE "$LOAD_ERROR_RE"; }
@@ -315,6 +320,24 @@ if tf_resolved <<<"$out"; then
     say PASS "TF odom -> base_link" resolves
 else
     say FAIL "TF odom -> base_link" "does not resolve: odom_tf, or /foot_odom/data"
+fi
+# base_link -> livox_level: where the lidar sits on the robot (nav.launch.py's
+# lidar_x/_y/_z, guide 15 §4.2). AMCL localises through it, and the bridge's
+# scan matcher reads it to turn a pose of the scan into a pose of base_link:
+# without it every lidar match is refused. x and y at 0 are the old
+# placeholders -- after an on-the-spot turn odometry and the scan then disagree
+# by up to ~0.4 m, which stops walks.
+out="$(ros2_for 4 run tf2_ros tf2_echo base_link livox_level)"
+if tf_resolved <<<"$out"; then
+    xyz="$(tf_translation <<<"$out")"
+    read -r lx ly lz <<<"$xyz"
+    if [ -n "$lx" ] && [ -n "$ly" ] && fcmp "${lx#-}" "<" 0.001 && fcmp "${ly#-}" "<" 0.001; then
+        say WARN "TF base_link -> livox_level" "x y z = $xyz: x and y are 0, the old placeholders (measured: 0.234 0.015) -- is the nav stack older than the measurement, or NAV_LIDAR_X/_Y set to 0?"
+    else
+        say PASS "TF base_link -> livox_level" "x y z = ${xyz:-?}"
+    fi
+else
+    say FAIL "TF base_link -> livox_level" "does not resolve: nav.launch.py's base_to_livox_level; the bridge refuses every lidar match without it"
 fi
 out="$(ros2_for 4 run tf2_ros tf2_echo map odom)"
 if tf_resolved <<<"$out"; then

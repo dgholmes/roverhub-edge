@@ -67,7 +67,8 @@ stdout one JSON object per line:
          {"walk_check": {"goal": n | null, "outcome": "checked" | "skipped"
                                                       | "unavailable",
                          "reason": null | "turning" | "reseeded" | "no_map"
-                                   | "no_scan" | "no_pose" | "few_points",
+                                   | "no_scan" | "no_pose" | "few_points"
+                                   | "no_lidar_tf",
                          "fit", "best_fit", "score", "best_score",
                          "offset_m", "offset_deg": f | null (all six null
                                                  unless checked),
@@ -112,6 +113,10 @@ puts it?
     fit), and for WALK_RESEED_GRACE_S after an /initialpose (AMCL applying the
     pre-walk check's reseed would read as a jump and an offset).
 
+  * The best fit's offset is base_link's, not the scan frame's (THE LIDAR'S
+    MOUNT below): both poses are moved back to base_link before the gap
+    between them is measured, so the bridge's 0.3 m limit is the robot's.
+
 The child reports; the bridge judges (nav_supervisor.WalkLocalisationGate)
 and, when it stops the walk, ends the goal the way every other refusal does.
 Each check is submitted only into an idle worker (submit_if_idle), as the idle
@@ -141,6 +146,26 @@ show it, "lost" publishes nothing. A check that would reseed while this child
 holds a goal publishes nothing and reports "unavailable" ("goal_active"):
 moving AMCL's pose under a walk would redirect it silently. The bridge never
 sends one then; this is the backstop at the one place that can publish.
+
+THE LIDAR'S MOUNT (2026-11-13). Everything the relay is given or publishes --
+the operator's pose, AMCL's map -> base_link, /initialpose, the poses in its
+result lines -- is base_link's. Everything scan_locate finds is the pose of
+the scan's frame (livox_level), which nav.launch.py puts 0.234 m ahead of
+base_link. So every flow converts at its edge, with lidar_mount.py and the
+transform base_link -> the scan's frame read from TF (ScanSet.mount,
+WalkScan.mount): a base_link pose is turned into the scan frame's before it
+is matched or scored, and a match is turned back into base_link's before it
+is published, compared with AMCL's pose or reported. Set position, the
+pre-walk check (its climb included), the idle re-check and the walk check
+all do. Without that transform nothing is matched: Set position places the
+operator's pose unmatched ("unavailable", with an `error` line saying why),
+and the checks answer "unavailable", reason "no_lidar_tf". Until 2026-11-13
+the two poses were used as one; that cost nothing on a straight walk and up
+to ~0.4 m after an on-the-spot turn, the chord 2 d sin(theta/2) the lidar
+sweeps round base_link -- the walk check's stops, and the idle re-check
+moving the pose ~0.4 m. Lookups of map <- scan frame (the walk check's pose,
+the scan feed, combining scans in odom) go through TF, which applies the
+mount already; they are the scan frame's pose and are used as such.
 
 The matching is numpy work of up to a few seconds on the Jetson, so it runs on
 its own worker thread, one request at a time: never on the stdin thread, where
@@ -267,6 +292,9 @@ import math
 import sys
 import threading
 import time
+
+# Pure math, no numpy: the bridge imports this module for its constants.
+from lidar_mount import MOUNT_MISSING, base_from_scan, compose, mount_or_none, scan_from_base
 
 MAP_FRAME = "map"
 BASE_FRAME = "base_link"  # AMCL's base_frame_id in nav2_quad.yaml
@@ -406,7 +434,7 @@ WALK_ODOM_MAX_AGE_S = 0.5
 WALK_RESEED_GRACE_S = 3.0
 # The reasons a walk_check line can carry.
 WALK_OUTCOMES = ("checked", "skipped", "unavailable")
-WALK_REASONS = ("turning", "reseeded", "no_map", "no_scan", "no_pose", "few_points")
+WALK_REASONS = ("turning", "reseeded", "no_map", "no_scan", "no_pose", "few_points", MOUNT_MISSING)
 # A failing walk-check tick says so at most this often.
 WALK_ERROR_EVERY_S = 30.0
 # When TF cannot give map <- scan frame at the scan's own stamp (the scan feed
@@ -872,12 +900,16 @@ def locate_result_line(request_id: int, outcome: str, reason: "str | None", pose
 class ScanSet:
     """The points a check matches (scan_locate.combine_scans's, in the newest
     scan's frame), when the newest of the scans in them arrived
-    (time.monotonic()), and how many scans they came from."""
+    (time.monotonic()), how many scans they came from, and `mount`: that
+    frame's (x, y, yaw) in base_link from TF (THE LIDAR'S MOUNT), None when
+    TF could not say -- and then nothing is matched. Never defaulted to the
+    identity: the caller must say where the lidar is."""
 
-    __slots__ = ("points", "arrived", "used")
+    __slots__ = ("points", "arrived", "used", "mount")
 
-    def __init__(self, points, arrived: float, used: int) -> None:
+    def __init__(self, points, arrived: float, used: int, mount=None) -> None:
         self.points, self.arrived, self.used = points, arrived, used
+        self.mount = mount_or_none(mount)
 
 
 class ScanRing:
@@ -931,11 +963,16 @@ class Localiser:
       scan()          -> ScanSet of the scans since the robot last stopped
                          (COMBINING SCANS), None if none or too old
       locate_map()    -> scan_locate.LocateMap, None before /map
-      believed()      -> AMCL's (x, y, yaw) now, from TF; None if it has none
-      publish(pose, covariance)   /initialpose
+      believed()      -> AMCL's (x, y, yaw) of base_link now, from TF; None
+                         if it has none
+      publish(pose, covariance)   /initialpose, a base_link pose
       goal_active()   -> whether this child holds a Nav2 goal
-      settled(pose)   -> waits (bounded) for TF to show `pose`; True if it did
+      settled(pose)   -> waits (bounded) for TF to show base_link at `pose`;
+                         True if it did
       emit(line)
+
+    Every pose in and out is base_link's; scan_locate is handed and answers
+    the scan frame's, through the ScanSet's mount (THE LIDAR'S MOUNT).
     """
 
     def __init__(self, locate, scan, locate_map, believed, publish, goal_active, settled, emit):
@@ -948,35 +985,61 @@ class Localiser:
         self._settled = settled
         self._emit = emit
 
-    def _points(self) -> "tuple[object, int]":
-        """(points, how many scans) to match; (None, 0) without a scan."""
-        scan = self._scan()
-        return (None, 0) if scan is None else (scan.points, scan.used)
+    def _evidence(self):
+        """(scan, locate map, refused): what a match would be made from, and
+        whether it must be refused because TF cannot say where the lidar is
+        -- only when there is a scan AND a map, i.e. when a match would
+        otherwise be made. Without either, scan_locate answers "no_scan" /
+        "no_map" without matching, exactly as before the mount existed."""
+        scan, lmap = self._scan(), self._locate_map()
+        refused = scan is not None and lmap is not None and scan.mount is None
+        return scan, lmap, refused
 
     def place(self, request: dict) -> None:
-        """initial_pose: publish the scan's clear match, or the operator's pose."""
+        """initial_pose: publish the scan's clear match, or the operator's pose.
+
+        Both are base_link poses: the operator's is moved into the scan frame
+        to search from, and a match -- the scan frame's -- back into base_link
+        before it is published (THE LIDAR'S MOUNT)."""
         operator = (request["x"], request["y"], request["yaw"])
         used = 0
+        placement = None  # (matched, reason, pose, fit), None: unavailable
         try:
-            points, used = self._points()
-            placement = self._locate.decide_placement(self._locate_map(), points, operator)
+            scan, lmap, refused = self._evidence()
+            used = 0 if scan is None else scan.used
+            if refused:
+                self._emit({"error": f"scan match refused ({MOUNT_MISSING}): TF has no base_link -> "
+                                     f"scan frame transform, so a match could not be placed as base_link; "
+                                     f"placing the operator's pose unmatched"})
+            elif scan is None or lmap is None:
+                found = self._locate.decide_placement(lmap, None if scan is None else scan.points, operator)
+                placement = (False, found.reason, operator, found.fit)
+            else:
+                found = self._locate.decide_placement(lmap, scan.points, scan_from_base(operator, scan.mount))
+                if found.matched:
+                    placement = (True, None, base_from_scan(found.pose, scan.mount), found.fit)
+                else:
+                    placement = (False, found.reason, operator, found.fit)
         except Exception as exc:  # noqa: BLE001 -- the operator's pose still goes out
             self._emit({"error": f"scan match failed: {exc!r}"})
             placement = None
-        if placement is not None and placement.matched:
-            pose, cov = placement.pose, MATCHED_COV
+        if placement is not None and placement[0]:
+            pose, cov = placement[2], MATCHED_COV
         else:
             pose, cov = operator, OPERATOR_COV
         self._publish(pose, cov)
         if placement is None:
             line = initial_pose_result_line(request.get("id"), False, "unavailable", operator, None, used)
         else:
-            line = initial_pose_result_line(request.get("id"), placement.matched, placement.reason,
-                                            pose, placement.fit, used)
+            matched, reason, _, fit = placement
+            line = initial_pose_result_line(request.get("id"), matched, reason, pose, fit, used)
         self._emit(line)
 
     def check(self, request: dict) -> None:
-        """locate_check: confirm AMCL's pose, reseed it, or say it is lost."""
+        """locate_check: confirm AMCL's pose, reseed it, or say it is lost.
+        AMCL's base_link pose is judged as the scan frame's it implies, and a
+        reseed is moved back into base_link before it is published or
+        reported (THE LIDAR'S MOUNT)."""
         rid = request["id"]
         believed = self._believed()
         if believed is None:
@@ -984,14 +1047,26 @@ class Localiser:
             return
         used = 0
         try:
-            points, used = self._points()
-            check = self._locate.decide_check(self._locate_map(), points, believed)
+            scan, lmap, refused = self._evidence()
+            used = 0 if scan is None else scan.used
+            if refused:
+                self._emit(locate_result_line(rid, "unavailable", MOUNT_MISSING, believed, believed, None,
+                                              scans=used))
+                return
+            if scan is None or lmap is None:
+                check = self._locate.decide_check(lmap, None if scan is None else scan.points, believed)
+                pose = check.pose  # "unavailable": nothing was matched, `believed` itself
+            else:
+                check = self._locate.decide_check(lmap, scan.points, scan_from_base(believed, scan.mount))
+                pose = base_from_scan(check.pose, scan.mount)
         except Exception as exc:  # noqa: BLE001 -- the bridge must hear an answer
             self._emit({"error": f"scan match failed: {exc!r}"})
             self._emit(locate_result_line(rid, "unavailable", "error", believed, believed, None, scans=used))
             return
         if check.outcome != "reseeded":
-            self._emit(locate_result_line(rid, check.outcome, check.reason, check.pose, believed, check.fit,
+            # Not moved: report AMCL's own pose, not its round trip through
+            # the scan frame.
+            self._emit(locate_result_line(rid, check.outcome, check.reason, believed, believed, check.fit,
                                           scans=used))
             return
         if self._goal_active():
@@ -999,9 +1074,9 @@ class Localiser:
             self._emit(locate_result_line(rid, "unavailable", "goal_active", believed, believed, None,
                                           scans=used))
             return
-        self._publish(check.pose, MATCHED_COV)
-        settled = self._settled(check.pose)
-        self._emit(locate_result_line(rid, "reseeded", None, check.pose, believed, check.fit, settled,
+        self._publish(pose, MATCHED_COV)
+        settled = self._settled(pose)
+        self._emit(locate_result_line(rid, "reseeded", None, pose, believed, check.fit, settled,
                                       scans=used))
 
 
@@ -1071,7 +1146,8 @@ class IdleRelocaliser:
       scan_arrived()  -> time.monotonic() the newest scan arrived, None if none
                          (no deserialising: the tick reads it twice a second)
       locate_map(), believed(), publish(pose, covariance), goal_active(), emit
-                      as Localiser's
+                      as Localiser's: base_link poses in and out, the scan
+                      frame's only inside scan_locate (THE LIDAR'S MOUNT)
       still_since(now) -> StillWindow.since
       others_waiting() -> jobs queued on the worker and not yet started
       commit_lock     the lock a goal's token is taken under
@@ -1173,22 +1249,31 @@ class IdleRelocaliser:
         if lmap is None or believed is None or scan is None or scan.arrived < since:
             return
         points, self._used = scan.points, scan.used
-        check = self._locate.decide_check(lmap, points, believed)
+        if scan.mount is None:
+            # TF cannot say where the lidar is on the robot: a match could not
+            # be turned into a base_link pose, so none is made (THE LIDAR'S MOUNT).
+            self._say("unavailable", MOUNT_MISSING, believed, None, None, None)
+            return
+        # AMCL's base_link pose, as the scan frame's it implies: what the
+        # scan is matched and scored at.
+        believed_scan = scan_from_base(believed, scan.mount)
+        check = self._locate.decide_check(lmap, points, believed_scan)
         if check.outcome == "ok":
             self._oks += 1
             return
         if check.outcome == "reseeded":
-            fit_before = self._locate.score_pose(lmap, points, believed)[0]
+            fit_before = self._locate.score_pose(lmap, points, believed_scan)[0]
+            pose = base_from_scan(check.pose, scan.mount)
             with self._commit_lock:
                 why = self._interrupted(since)
                 if why is None:
-                    self._publish(check.pose, MATCHED_COV)
+                    self._publish(pose, MATCHED_COV)
             if why is not None:
                 # The robot moved, a goal began or a placement / pre-walk
                 # check is waiting: the match describes a moment that is over.
-                self._say("dropped", why, believed, check.pose, check.fit, fit_before)
+                self._say("dropped", why, believed, pose, check.fit, fit_before)
                 return
-            self._say("reseeded", None, believed, check.pose, check.fit, fit_before)
+            self._say("reseeded", None, believed, pose, check.fit, fit_before)
             return
         # "lost" (nothing fits clearly: the pre-walk check would refuse a
         # walk) or "unavailable" (too few scan points): never published.
@@ -1202,12 +1287,6 @@ class IdleRelocaliser:
 
 
 # --- the walk check (WALK CHECK in the module doc) --------------------------------
-
-
-def compose(a, b) -> "tuple[float, float, float]":
-    """Pose `b`, given in frame `a`, in `a`'s parent: a * b for planar poses."""
-    c, s = math.cos(a[2]), math.sin(a[2])
-    return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], _wrap(a[2] + b[2]))
 
 
 def map_odom_jump(before, after, base_in_odom) -> "tuple[float, float]":
@@ -1281,13 +1360,34 @@ class WalkScan:
     and AMCL's pose of its frame in the map (pose_at_scan): at its stamp
     (`source` "stamped"), or the latest transform within
     WALK_LATEST_MAX_SKEW_S of it ("latest"); None (and source None) when
-    neither -- walking at 0.5 m/s, a transform 0.2 s off is 0.1 m off."""
+    neither -- walking at 0.5 m/s, a transform 0.2 s off is 0.1 m off.
+    `pose` is the SCAN frame's, through TF. `mount` is that frame's
+    (x, y, yaw) in base_link from TF, None when TF could not say (THE
+    LIDAR'S MOUNT): the offset is then not measured."""
 
-    __slots__ = ("points", "arrived", "pose", "source")
+    __slots__ = ("points", "arrived", "pose", "source", "mount")
 
-    def __init__(self, points, arrived: float, pose, source: "str | None" = "stamped") -> None:
+    def __init__(self, points, arrived: float, pose, source: "str | None" = "stamped",
+                 mount=None) -> None:
         self.points, self.arrived, self.pose = points, arrived, pose
         self.source = source if pose is not None else None
+        self.mount = mount_or_none(mount)
+
+
+def walk_check_in_base(result, scan_pose, mount):
+    """scan_locate.WalkCheck `result`, found for the scan frame at
+    `scan_pose`, with its best pose and offset moved to base_link (THE
+    LIDAR'S MOUNT). The fits and scores are the scan's and do not change;
+    the heading offset is the same in either frame. The distance is not: a
+    best fit turned by d_theta about the lidar is base_link displaced by the
+    chord 2 |mount| sin(d_theta / 2), and the reverse -- so the bridge's
+    limit is measured where the robot is."""
+    import dataclasses
+
+    believed = base_from_scan(scan_pose, mount)
+    best = base_from_scan(result.best_pose, mount)
+    offset_m = math.hypot(best[0] - believed[0], best[1] - believed[1])
+    return dataclasses.replace(result, best_pose=best, offset_m=offset_m)
 
 
 class WalkMonitor:
@@ -1379,11 +1479,14 @@ class WalkMonitor:
         if scan.pose is None:
             say("unavailable", "no_pose", age=age)
             return
+        if scan.mount is None:
+            say("unavailable", MOUNT_MISSING, age=age, source=scan.source)
+            return
         result = self._locate.walk_check(lmap, scan.points, scan.pose)
         if result is None:
             say("unavailable", "few_points", age=age, source=scan.source)
             return
-        say("checked", None, result, age, scan.source)
+        say("checked", None, walk_check_in_base(result, scan.pose, scan.mount), age, scan.source)
 
 
 class JobQueue:
@@ -1801,6 +1904,21 @@ def main() -> int:
 
     # --- localising: everything below runs on the worker thread -------------
 
+    def mount_of(frame_id: str):
+        """(x, y, yaw) of the scan frame in base_link -- nav.launch.py's
+        static base_link -> livox_level -- or None when TF has no such
+        transform, and then nothing is matched (THE LIDAR'S MOUNT). Read
+        from TF every time, never assumed: whatever AMCL localises through
+        is what the matches are converted with."""
+        if not frame_id:
+            return None
+        try:
+            tf = tf_buffer.lookup_transform(BASE_FRAME, frame_id, Time())
+        except Exception:  # noqa: BLE001 -- no transform: the caller refuses
+            return None
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        return mount_or_none(pose_from_transform((tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w)))
+
     def scan_pose_in_odom(frame_id: str, stamp: "Time", wait_s: float = 0.0):
         """(x, y, yaw) of the scan frame in odom at the scan's stamp, None if
         TF cannot say. At the stamp only, never the latest: the latest would
@@ -1821,13 +1939,16 @@ def main() -> int:
     def scan_set(since):
         """ScanSet of the scans ScanRing.pick chooses for a still spell that
         began at `since` (None: not known to be still), combined in the
-        newest's frame; None if there is no fresh scan."""
+        newest's frame, with that frame's mount; None if there is no fresh
+        scan."""
         entries = scan_ring.pick(since, time.monotonic())
         if not entries:
             return None
         scans = []
+        frame = ""
         for index, (raw, _) in enumerate(entries):
             scan = deserialize_message(raw, LaserScan)
+            frame = scan.header.frame_id  # the newest's, after the loop
             points = scan_locate.scan_points(scan.ranges, scan.angle_min, scan.angle_increment,
                                              scan.range_min, scan.range_max)
             if len(entries) == 1:
@@ -1838,7 +1959,7 @@ def main() -> int:
                                          COMBINE_TF_WAIT_S if newest else 0.0)
             scans.append((points, pose))
         combined = scan_locate.combine_scans(scans)
-        return ScanSet(combined.points, entries[-1][1], combined.used)
+        return ScanSet(combined.points, entries[-1][1], combined.used, mount_of(frame))
 
     def scan_since_stopped():
         """For a placement or a pre-walk check: the scans since the robot
@@ -1965,7 +2086,7 @@ def main() -> int:
             return as_pose(tf), Time.from_msg(tf.header.stamp).nanoseconds * 1e-9
 
         pose, source = pose_at_scan(at_stamp, latest, stamp.nanoseconds * 1e-9)
-        return WalkScan(points, newest[1], pose, source)
+        return WalkScan(points, newest[1], pose, source, mount_of(frame))
 
     def latest_pose(parent: str, child: str):
         try:

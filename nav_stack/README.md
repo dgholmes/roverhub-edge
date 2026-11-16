@@ -125,14 +125,19 @@ will work until that is fixed.
 
 ## What will bite first
 
-1. ⚠️ **`base_link → livox_level` is a placeholder.** `nav.launch.py` guesses
-   the lidar 0.25 m above `base_link` with no rotation (launch arguments
-   `lidar_x`, `lidar_y`, `lidar_z`, defaults 0, 0, 0.25). Measure it on the real
-   backpack. An error here is a constant offset between what the robot sees and
-   where it thinks it is — and AMCL absorbs it into a wrong pose rather than
-   reporting a failure. The lidar's tilt is `cloud_to_scan`'s
-   `floor_slope_x`/`_y` in `nav2_quad.yaml`, re-measured whenever the mount
-   changes.
+1. ⚠️ **`base_link → livox_level` is half measured.** `nav.launch.py`
+   puts the lidar 0.234 m ahead of and 0.015 m left of `base_link`, no
+   rotation (launch arguments `lidar_x`, `lidar_y`, `lidar_z`, defaults 0.234,
+   0.015, 0.25). x and y were **measured** on 2026-11-13 with
+   `localiser/fit_lidar_offset.py` (guide 15 §4.2); they were 0, 0 before, and
+   that cost up to ~0.4 m between odometry and the scan after an on-the-spot
+   turn. z (0.25) is still a **placeholder**: tape it. Re-measure all of it
+   whenever the backpack mount moves. An error here is an offset between what
+   the robot sees and where it thinks it is that AMCL absorbs into a wrong
+   pose rather than reports. The bridge's scan matcher reads this transform
+   from TF to turn a match for the scan into a pose of `base_link`. The
+   lidar's tilt is `cloud_to_scan`'s `floor_slope_x`/`_y` in `nav2_quad.yaml`,
+   re-measured whenever the mount changes.
 2. ⚠️ **The lidar driver's `xfer_format`.** Surveying runs it as CustomMsg for
    FAST-LIO2; this package needs PointCloud2. If `cloud_to_scan` logs no input,
    check that first.

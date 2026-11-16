@@ -85,11 +85,26 @@ one). The rules here are unchanged, and that is the decision, measured:
     the coarse pass already scores at most COARSE_MAX_POINTS; refinement
     scores all of them.
 
+EVERY POSE HERE IS THE SCAN FRAME'S, NOT BASE_LINK'S (2026-11-13)
+-----------------------------------------------------------------
 The scan's points are in the lidar's level frame (livox_level), x forward,
-y left. That frame shares x, y and yaw with base_link: the odometry's step
-direction and the lidar-frame step direction agreed to 1 deg over a 4.5 m
-drive (2026-11-11). So a pose of base_link in the map is a pose of the scan,
-with no correction.
+y left, origin at the lidar. So every pose this module is handed or answers
+-- a hint, a believed pose, a match, a climb's peak, a walk check's best fit
+-- is the pose of THAT frame in the map, and the thresholds (OK_DIST_M,
+CLIMB_MAX_M, ...) are measured there. It is not base_link's: livox_level
+shares base_link's yaw, but sits 0.234 m ahead of and 0.015 m left of it
+(nav.launch.py's base_link -> livox_level, measured 2026-11-13). The caller
+converts at its edge with lidar_mount.py: scan pose = base pose . mount,
+base pose = scan pose . mount^-1, the mount read from TF. The relay does
+(nav_relay_process.py, THE LIDAR'S MOUNT).
+
+This module said the opposite until 2026-11-13: "a pose of base_link in the
+map is a pose of the scan, with no correction", on the evidence that
+odometry's step direction and the lidar frame's agreed to 1 deg over a
+straight 4.5 m drive. A straight drive cannot see a forward offset; it shows
+only in rotation, as the chord 2 d sin(theta/2) the lidar sweeps round
+base_link in an on-the-spot turn -- up to ~0.4 m, which is what stopped
+walks after turns.
 
 Numpy only, and only what numpy 1.21 has: the relay runs on the Jetson's ROS 2
 Python (Humble, numpy 1.21), and scipy is not there. Nothing in the bridge
