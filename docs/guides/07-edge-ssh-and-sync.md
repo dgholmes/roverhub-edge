@@ -321,6 +321,45 @@ The bridge is not the only thing that has to survive a reboot on a nav
 device. The lidar driver and Nav2 have their own unit, `roverhub-nav.service`,
 installed with `scripts/install_nav_service.sh`: see guide 15 §4.1.
 
+### 2.5a The robot's log in the console (Systems › Logs)
+
+Once both units log to the journal, the console can show their logs without
+SSH. The bridge does this itself (`robot_bridge/log_feed.py`, schema 0.0.22):
+
+- **Where it reads from.** This device's journal, through `journalctl -o json`,
+  for `roverhub-bridge.service` and `roverhub-nav.service`, including systemd's
+  own lines about them ("Started", "Main process exited", "Failed with result",
+  a core dump). The `rover` user must be in group `adm` (or `systemd-journal`)
+  to read them without sudo. It already is on the Jetson. A unit that does not
+  exist on a device (no nav on the Pi) adds nothing.
+- **What it sends.** Bridge lines at info and above. Nav warnings and errors
+  only, because nav's info lines are ~150 a minute of costmap chatter.
+  systemd's lines about either unit are always sent. Debug lines are never sent.
+  Identical lines that follow each other are folded into one with a count, so
+  nav's "AMCL cannot publish a pose" (thousands an hour before the robot is
+  placed) is one row.
+- **Live:** one `journalctl -f` runs alongside the bridge. Its lines go to
+  `roverhub/{site}/{robot}/logs` about once a second, QoS 0, not retained. If it
+  dies it is restarted with backoff, from the last line it read.
+- **History:** when the console's Logs page opens, the backend publishes a
+  request on `roverhub/{site}/{robot}/logs/request`. The bridge runs one
+  `journalctl --since … --until now` and answers on the same `logs` topic.
+  It reaches back at most 24 h and sends at most 5,000 lines, dropping the
+  oldest first. Nothing is stored in the cloud, so a robot that is off has no
+  history to show.
+- **Switch:** `LOG_FEED_ENABLED` in `robot_bridge/.env`, on by default. With
+  `false` nothing is read. A request is then answered with "this robot's log
+  feed is turned off".
+- **Where it is unavailable.** On a host without `journalctl` (a dev machine),
+  the live feed is off and the start logs one warning. Requests are answered
+  with an error saying the journal is not available. On a device whose
+  `shared/` is older than 0.0.22, the bridge runs without the feed and logs one
+  warning at start.
+
+The feed reads the bridge's own journal, so it never logs at info for a batch
+or a request: a line about sending a line would be sent too, forever. Use
+debug for anything per batch or per request if you change it.
+
 ### 2.6 Deploy checklist, and the surprises it avoids
 
 Run this whole list every time. Each step exists because skipping it once cost a

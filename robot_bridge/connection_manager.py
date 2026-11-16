@@ -133,6 +133,10 @@ class ConnectionManager:
         # a reconnect repeats until the bridge's next real one. Written on the
         # loop thread, read on paho's: one reference swap.
         self._last_heartbeat: Optional[dict] = None
+        # topic -> handler for every subscription but the command topic, which
+        # is the fallback (see _on_message).
+        self._handlers: dict[str, Callable[[bytes], None]] = {}
+        self._command_handler: Optional[Callable[[bytes], None]] = None
         # Installed before connect(), so the first CONNACK goes through the
         # same path as every later one.
         self._client.on_connect = self._on_connect
@@ -363,19 +367,40 @@ class ConnectionManager:
         "Sending..." forever.
         """
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/commands"
-
-        def _on_message(client, userdata, message) -> None:
-            # Never raises: an exception here would end paho's loop thread.
-            try:
-                on_command(message.payload)
-            except Exception:
-                logger.exception("command handler failed for a message on %s", topic)
-
-        self._client.on_message = _on_message
+        self._command_handler = on_command
+        self._client.on_message = self._on_message
         with self._lock:
             self._subscriptions[topic] = 1
         # Now as well as on every connect: the first CONNACK may already have
         # come and gone. A second SUBSCRIBE to the same topic is harmless.
+        self._client.subscribe(topic, qos=1)
+
+    def _on_message(self, client, userdata, message) -> None:
+        """paho's thread, for every message on any subscription. A topic with
+        its own handler (subscribe_log_requests) goes there; everything else
+        is a command, as it was when commands were the only subscription.
+        Never raises: an exception here would end paho's loop thread."""
+        topic = getattr(message, "topic", None)
+        handler = self._handlers.get(topic) if topic is not None else None
+        if handler is None:
+            handler = self._command_handler
+        if handler is None:
+            return
+        try:
+            handler(message.payload)
+        except Exception:
+            logger.exception("message handler failed for a message on %s", topic)
+
+    def subscribe_log_requests(self, on_request: Callable[[bytes], None]) -> None:
+        """roverhub/{site}/{robot}/logs/request (log_feed.py): the backend
+        asking for the robot's journal since a time. QoS 1, re-subscribed on
+        every reconnect like the command topic. `on_request` runs on paho's
+        thread and must hand real work to the event loop."""
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/logs/request"
+        self._handlers[topic] = on_request
+        self._client.on_message = self._on_message
+        with self._lock:
+            self._subscriptions[topic] = 1
         self._client.subscribe(topic, qos=1)
 
     def publish_ack(self, command: Command) -> None:
@@ -394,6 +419,15 @@ class ConnectionManager:
         # half a second later, and a viewer arriving late wants the next one.
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/scan"
         self._client.publish(topic, frame.model_dump_json(), qos=0, retain=False)
+
+    def publish_logs(self, batch) -> None:
+        # A shared.schemas.logs.LogBatch (log_feed.py): the live stream and the
+        # answers to log requests. Typed loosely so this module imports nothing
+        # newer than it needs (logs.py is 0.0.22). qos 0 and never retained:
+        # a late viewer asks for history instead. Nothing logged here at info
+        # or above -- the feed reads this process's own journal.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/logs"
+        self._client.publish(topic, batch.model_dump_json(), qos=0, retain=False)
 
 
     @staticmethod

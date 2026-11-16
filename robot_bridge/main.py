@@ -25,6 +25,7 @@ from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
 from joy_driver import JoyDriver
 from joy_link import JoyLink, spawn_joy_publisher
+from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
 from mission_executor import BridgeExecutorHost, MissionExecutor
@@ -999,6 +1000,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     connection.subscribe_commands(on_command_bytes)
 
+    # The robot's log in the console (log_feed.py): this device's journal for
+    # the bridge and nav units, live and on request. None -- and one warning --
+    # on a device whose shared/ predates 0.0.22, which then runs without it.
+    # Without journalctl it only answers requests, with an error saying so.
+    log_feed = build_log_feed(config, connection.publish_logs)
+    if log_feed is not None:
+        log_feed.bind_loop(loop)
+        connection.subscribe_log_requests(log_feed.on_request_bytes)
+
     reader = TelemetryReader(
         adapter, config, on_frame, on_state_change=on_state_change,
         estop_active_provider=lambda: safety.estop_active,
@@ -1074,6 +1084,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # armed, and the controller watching for the remote and a dead child.
             *nav_coroutines(nav, nav_link, drive_stop),
             *[supervisor.run(drive_stop) for supervisor in child_supervisors],
+            # The journal follower and its ~1 s publisher (log_feed.py).
+            *([log_feed.run(drive_stop)] if log_feed is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
             # systemd restarts the bridge (WatchdogSec in the unit).
             notifier.run_watchdog(drive_stop),
@@ -1089,6 +1101,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # running, so it is disarmed here before the drive is rested.
         await close_nav(nav, nav_link)
         await close_drive(drive, joy_link)
+        # The journal follower, so no journalctl outlives the bridge.
+        if log_feed is not None:
+            await log_feed.close()
         # The last latch / owner change on disk before the process goes.
         await asyncio.to_thread(state_persister.close)
 

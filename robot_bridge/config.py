@@ -268,6 +268,14 @@ class BridgeConfig:
     # step in flight 20 s past the grace to finish; a LINE_WALK step's 3 m at
     # a low speed fits.
     cloud_loss_safe_stop_s: float = 30.0
+    # --- The robot's log in the console (log_feed.py, schema 0.0.22) ---
+    # On: the bridge follows this device's journal for roverhub-bridge and
+    # roverhub-nav and publishes it to roverhub/{site}/{robot}/logs (bridge
+    # info and above, nav warnings and errors), and answers the console's
+    # history requests from the journal. Off: nothing is read or sent, and a
+    # history request is answered saying the feed is off. Only an explicit
+    # false/0/no/off turns it off.
+    log_feed_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -287,6 +295,8 @@ class BridgeConfig:
             )
         self._check_reconnect_limits()
         self._check_cloud_loss()
+        if type(self.log_feed_enabled) is not bool:
+            raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
 
     def _check_cloud_loss(self) -> None:
         """Fail at startup, naming the setting, on a cloud-loss value that
@@ -453,4 +463,6 @@ class BridgeConfig:
             cloud_loss_policy=os.environ.get("CLOUD_LOSS_POLICY", "on").strip().lower(),
             cloud_loss_grace_s=float(os.environ.get("CLOUD_LOSS_GRACE_S", "10.0")),
             cloud_loss_safe_stop_s=float(os.environ.get("CLOUD_LOSS_SAFE_STOP_S", "30.0")),
+            log_feed_enabled=os.environ.get("LOG_FEED_ENABLED", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
         )

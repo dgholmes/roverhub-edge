@@ -541,3 +541,61 @@ def test_disconnected_for_is_none_while_up_and_counts_from_the_drop(make_config)
     assert manager.disconnected_for() is not None
     fake.broker_accepts()
     assert manager.disconnected_for() is None
+
+
+# --- the robot's log (log_feed.py, 0.0.22) ----------------------------------------
+
+
+class _TopicMessage:
+    def __init__(self, topic, payload):
+        self.topic = topic
+        self.payload = payload
+
+
+def test_log_requests_are_subscribed_qos1_and_resubscribed_on_reconnect(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    manager.subscribe_commands(lambda payload: None)
+    manager.subscribe_log_requests(lambda payload: None)
+    assert ("roverhub/site-x/robot-x/logs/request", 1) in fake.subscriptions
+    fake.subscriptions.clear()
+    fake.broker_accepts()
+    assert sorted(fake.subscriptions) == [("roverhub/site-x/robot-x/commands", 1),
+                                          ("roverhub/site-x/robot-x/logs/request", 1)]
+
+
+def test_messages_are_routed_by_topic_and_commands_stay_the_default(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    commands, requests = [], []
+    manager.subscribe_commands(commands.append)
+    manager.subscribe_log_requests(requests.append)
+    fake.on_message(fake, None, _TopicMessage("roverhub/site-x/robot-x/logs/request", b"req"))
+    fake.on_message(fake, None, _TopicMessage("roverhub/site-x/robot-x/commands", b"cmd"))
+    assert requests == [b"req"] and commands == [b"cmd"]
+
+
+def test_a_log_request_handler_that_raises_never_reaches_paho(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    commands = []
+    manager.subscribe_log_requests(lambda payload: 1 / 0)
+    manager.subscribe_commands(commands.append)
+    fake.on_message(fake, None, _TopicMessage("roverhub/site-x/robot-x/logs/request", b"x"))  # no raise
+    fake.on_message(fake, None, _TopicMessage("roverhub/site-x/robot-x/commands", b"cmd"))
+    assert commands == [b"cmd"]
+
+
+def test_publish_logs_is_qos0_and_not_retained_on_the_logs_topic(make_config):
+    from shared.schemas.logs import LogBatch, LogLine
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(site_id="site-x", robot_id="robot-x"), lambda: fake)
+    batch = LogBatch(robot_id="robot-x", site_id="site-x", request_id="r1", done=True,
+                     lines=[LogLine(at="2026-11-13T09:00:00.000+09:00", source="bridge", level="warn",
+                                    logger="robot_bridge.x", message="hello")])
+    manager.publish_logs(batch)
+    topic, payload, qos, retain = fake.published[-1]
+    assert topic == "roverhub/site-x/robot-x/logs"
+    assert qos == 0 and retain is False
+    assert LogBatch.model_validate_json(payload) == batch
