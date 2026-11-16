@@ -329,6 +329,59 @@ That's about 3 MB/s, roughly 10 GB per hour, and the Jetson has about 200 GB
 free. To replay through FAST-LIO2 later, stop the driver and run
 `ros2 bag play <dir>` in its place.
 
+`scripts/survey/start.sh` records this bag for you, plus `/foot_odom/data`,
+`/Odometry` and `/path`.
+
+### 7.1 Cameras with the survey (optional, off by default)
+
+The map can later be coloured offline from the robot's front camera
+(camera-sources design §4.2, in the root repo's `docs/superpowers/specs/`).
+That needs the camera recorded during the survey. It is **off by default**:
+the survey is lidar-only and behaves exactly as before unless you ask.
+
+```bash
+/tmp/survey/start.sh                        # lidar only (default)
+/tmp/survey/start.sh --cameras front        # + camera0 (front, 1920x1080 JPEG)
+/tmp/survey/start.sh --cameras front+depth  # + camera2 colour, depth, camera_info
+NAV_CAMERA_SOURCES=robot /tmp/survey/start.sh   # the one camera switch: = front
+```
+
+How it stays out of the lidar survey's way:
+
+- The cameras go into a **second bag**, `~/bags/room_<stamp>_cameras`, written
+  by its own `ros2 bag record`. The lidar bag `~/bags/room_<stamp>` is the
+  same as before, topics and all.
+- It starts **after** the driver, the lidar bag and FAST-LIO2, and its result
+  is ignored. A camera topic that is not on the graph only warns
+  (`ros2 bag record` waits for it); a recorder that dies only warns.
+- `stop.sh` stops it with SIGINT next to the lidar bag and prints its
+  `ros2 bag info`; `status.sh` shows its size.
+- It reads with the QoS the robot offers: images best-effort (a reliable
+  reader records nothing), `camera_info` reliable + transient-local (the robot
+  latches it and sends it once). The override file is written to
+  `/tmp/survey/camera_qos.yaml` at start.
+- It uses the robot-link DDS config that `scripts/setup_dds_env.sh` writes
+  (8 MiB receive buffer); without it, it warns and runs on default discovery.
+
+What it costs (measured on rover-jetson 2026-11-16; full numbers in the design
+doc §1):
+
+| `--cameras` | Topics | On the wire | Camera bag | Recorder CPU | Frames kept |
+|---|---|---|---|---|---|
+| `off` (default) | none | — | none | — | — |
+| `front` | camera0 1920×1080 JPEG, 57 Hz | ~62 Mbit/s | **~7.6 MB/s ≈ 455 MB per minute** | ~3 % of one core | all (56.8 of 57 Hz) |
+| `front+depth` | + camera2 640×480 JPEG and 16UC1 depth at 20.7 Hz, camera_info once | ~170 Mbit/s | **~20 MB/s ≈ 1.2 GB per minute** | ~10 % of one core | camera0 99 %, depth ~93 % |
+
+For scale, the lidar bag is about 3 MB/s. A 10-minute survey with `front`
+adds ~4.5 GB; with `front+depth` ~12 GB. `front+depth` stays opt-in because it
+nearly triples the bag, loses ~7 % of depth frames whole, and puts the
+network interrupt load on CPU 0 at ~45 % average (it does not slow
+`rt/lower/state`, measured at 991–994 Hz throughout).
+
+⚠️ Do not add more camera topics to this. Subscribing all six image topics at
+once (both primary cameras and both depth modules, ~390 Mbit/s) lost over
+90 % of every stream, with 6-second gaps, on 2026-11-16.
+
 ## 8. Troubleshooting
 
 | Symptom | Likely cause |

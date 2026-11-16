@@ -7,7 +7,8 @@ console site-setup flow — this is what that flow automates.
 
 | Script | Does |
 |---|---|
-| `start.sh` | Driver (MID360**s**, CustomMsg) + raw bag + FAST-LIO2. **Robot must be still** |
+| `start.sh [--cameras off\|front\|front+depth]` | Driver (MID360**s**, CustomMsg) + raw bag + FAST-LIO2. **Robot must be still**. Cameras are **off** by default (lidar only, as before); `--cameras front` also records camera0 into a separate bag `~/bags/room_<stamp>_cameras` (guide 12 §7.1) |
+| `camera_bag.sh` | The optional camera bag `start.sh`/`stop.sh`/`status.sh` call. Never fails the survey: a missing camera topic or a crashed recorder only warns |
 | `status.sh` | Process counts, bag size, `/Odometry` rate and pose |
 | `stop.sh` | **`/map_save` first** (Ctrl+C saves nothing), then stops bag/FAST-LIO2/driver |
 | `track.py` | Live pose every 2 s; flags jumps |
