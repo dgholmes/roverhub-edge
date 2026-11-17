@@ -56,6 +56,13 @@ becomes a ScanSample handed to `on_scan` and nothing is kept: it is for the
 console to draw, and no rule here reads it. A malformed one is skipped like
 any other bad line, warned about once.
 
+The planned path (2026-11-17, nav_relay_process.py THE PLANNED PATH) is Nav2's
+global plan, thinned, at most twice a second while a goal walks. Each line
+about the latest goal sent becomes a NavPathSample handed to `on_nav_path`
+(nav_path_feed.py) and nothing is kept: like the scan feed it is for the
+console to draw, and no rule here reads it. A line naming an earlier goal is
+dropped, like a goal_state word.
+
 Idle re-localising (2026-11-11, nav_relay_process.py IDLE RE-LOCALISING) is
 the child's own: while the robot stands still and no goal walks, it matches
 the scan against AMCL's pose and corrects AMCL when a clear better fit is
@@ -205,6 +212,23 @@ class ScanSample:
     t: float
     pose: tuple[float, float, float]
     points: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class NavPathSample:
+    """One `nav_path` line from the child: Nav2's plan for goal `goal` (the
+    link's goal number), thinned, in the map frame. `t` is the plan's stamp in
+    Unix seconds on this host's system clock (ROS time), like ScanSample's.
+    `planning_failed`: the planner's latest attempt failed and `points` are
+    the last plan that succeeded, or none. How many points a frame may carry
+    is the wire schema's rule (shared.schemas.nav_path), applied where the
+    frame is built."""
+
+    goal: int
+    t: float
+    points: tuple[tuple[float, float], ...]
+    length_m: Optional[float]
+    planning_failed: bool
 
 
 @dataclass(frozen=True)
@@ -468,6 +492,27 @@ def _scan_sample(obj) -> Optional[ScanSample]:
     return ScanSample(float(t), (float(pose[0]), float(pose[1]), float(pose[2])), tuple(parsed))
 
 
+def _nav_path_sample(obj) -> Optional[NavPathSample]:
+    """A `nav_path` body, or None if it is malformed."""
+    if not isinstance(obj, dict):
+        return None
+    goal, t, points = obj.get("goal"), obj.get("t"), obj.get("points")
+    length, failed = obj.get("length_m"), obj.get("failed", False)
+    if type(goal) is not int or not _finite(t) or t <= 0 or not isinstance(failed, bool):
+        return None
+    if length is not None and (not _finite(length) or length < 0):
+        return None
+    if not isinstance(points, list):
+        return None
+    parsed = []
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2 or not all(_finite(v) for v in point):
+            return None
+        parsed.append((float(point[0]), float(point[1])))
+    return NavPathSample(goal, float(t), tuple(parsed),
+                         None if length is None else float(length), failed)
+
+
 def _scan_ages(obj) -> Optional[dict[str, Optional[float]]]:
     """The known sources' ages, or None if the line is malformed.
 
@@ -542,6 +587,10 @@ class NavLink:
         # never affects the link.
         self.on_scan: Optional[Callable[[ScanSample], None]] = None
         self._scan_listener_failures = 0
+        # Called on the loop thread with each planned-path line about the
+        # latest goal (nav_path_feed.py). A failure in it never affects the link.
+        self.on_nav_path: Optional[Callable[[NavPathSample], None]] = None
+        self._nav_path_listener_failures = 0
         # The child's idle re-localising: its latest line, and the quiet "ok"
         # checks it has counted in all.
         self.last_idle_relocalise: Optional[IdleRelocalisation] = None
@@ -1001,6 +1050,24 @@ class NavLink:
                     self._scan_listener_failures += 1
                     if self._scan_listener_failures == 1:
                         logger.exception("nav scan listener failed")
+        elif "nav_path" in msg:
+            path = _nav_path_sample(msg["nav_path"])
+            if path is None:
+                self._skip(raw)
+                return
+            if path.goal != self.goal_seq:
+                logger.debug("nav path for goal %d ignored: the latest goal is %d",
+                             path.goal, self.goal_seq)
+                return
+            listener = self.on_nav_path
+            if listener is not None:
+                try:
+                    listener(path)
+                except Exception:
+                    # Twice a second: say it once, then count quietly.
+                    self._nav_path_listener_failures += 1
+                    if self._nav_path_listener_failures == 1:
+                        logger.exception("nav path listener failed")
         elif "scans" in msg:
             ages = _scan_ages(msg["scans"])
             if ages is None:

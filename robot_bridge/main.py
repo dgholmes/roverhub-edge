@@ -33,6 +33,7 @@ from map_integrity import describe as describe_map_hash, device_map_hash
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
+from nav_path_feed import attach_nav_path_feed
 from nav_supervisor import NavSupervisor
 from nav_zones import NavZoneGate, build_zone_gate
 from pose_memory import build_pose_memory
@@ -422,12 +423,20 @@ def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, r
         nav.on_resume = functools.partial(sender.resend_nav_goal, robot_id=robot_id)
 
 
-def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None]):
+def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None],
+                            also: Optional[Callable[[NavGoalStatus], None]] = None):
     """A goal starting or ending: keep it on _LatestState, so every later
-    publish carries it, and publish now."""
+    publish carries it, and publish now. `also` (the planned-path feed's
+    on_goal_status) hears it after; a failure in it is logged and costs
+    nothing else."""
     def on_status(status: NavGoalStatus) -> None:
         latest_state.nav_goal = status
         publish_state()
+        if also is not None:
+            try:
+                also(status)
+            except Exception:
+                logger.exception("nav goal status listener (planned path) failed")
     return on_status
 
 
@@ -790,6 +799,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # sends goes straight out as a ScanFrame. Nothing when nav is off,
     # NAV_SCAN_HZ is 0 or no map is named.
     attach_scan_feed(nav_link, config, connection.publish_scan)
+    # The route Nav2 is planning (nav_path_feed.py), for the same map. None
+    # when nav is off or this device's shared/ predates 0.0.24; it hears each
+    # goal's status through the nav status handler below.
+    nav_path = attach_nav_path_feed(nav_link, config, connection.publish_nav_path)
 
     # Owns the map<-odom transform, or AMCL's map pose when nav runs. Fed from
     # on_frame rather than polling the adapter -- see position_provider.py's
@@ -984,7 +997,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         zone_gate = build_zone_gate(config.nav_zones_file, config.nav_map_id, config.nav_zone_margin_m)
         nav = build_nav_controller(
             config, nav_link, drive, safety, position, latest_state, latest_battery.read,
-            make_nav_status_handler(latest_state, publish_state), zone_gate=zone_gate,
+            make_nav_status_handler(latest_state, publish_state,
+                                    also=nav_path.on_goal_status if nav_path is not None else None),
+            zone_gate=zone_gate,
         )
     # The last pose the lidar vouched for, saved and put back when AMCL comes
     # up with none (pose_memory.py). None with nav off.

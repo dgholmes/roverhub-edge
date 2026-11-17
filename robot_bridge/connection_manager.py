@@ -454,6 +454,16 @@ class ConnectionManager:
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/sensors/lidar_mount"
         self._client.publish(topic, status.model_dump_json(), qos=1, retain=True)
 
+    def publish_nav_path(self, frame) -> None:
+        # A shared.schemas.nav_path.NavPathFrame (nav_path_feed.py): the route
+        # Nav2 is planning, at most twice a second while a goal walks, and one
+        # empty frame when it ends. Typed loosely like the 0.0.23 topics, so
+        # this module imports on a device whose shared/ predates 0.0.24. QoS 0
+        # and never retained, like the scan: Nav2 replans about once a second,
+        # and a late viewer wants the next plan, not one the broker kept.
+        topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/nav/path"
+        self._client.publish(topic, frame.model_dump_json(), qos=0, retain=False)
+
     @staticmethod
     def _parse_broker_url(url: str) -> Tuple[str, int]:
         without_scheme = url.split("://", 1)[-1]

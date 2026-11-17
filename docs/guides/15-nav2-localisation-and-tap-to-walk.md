@@ -1033,6 +1033,40 @@ and turn it away (§8).
 
 Afterwards, remove the boxes and clear the global costmap (§7.1, step 9).
 
+### 7.3 The planned route on the console (2026-11-17)
+
+*Written from the code on 2026-11-17, not yet run on the device.* On
+2026-11-17 a 5.7 m walk turned on the spot for a minute — Nav2 replanned 49
+times and failed 12 — and the console showed only a dashed straight line to
+the goal, so nothing said why. The console now draws the route Nav2 is
+planning, from `roverhub/{site}/{robot}/nav/path` (schema 0.0.24):
+
+- The relay child reads Nav2's global plan, `/plan` (from `planner_server`,
+  about once a second while a goal walks, in the `map` frame), thins it to
+  3 cm, and the bridge publishes it at most twice a second, stamped with the
+  goal's id — a tapped goal's or a route-mission leg's. When the goal ends
+  the bridge sends one empty frame, and the console drops the line.
+- When the planner's newest attempt fails (`planner_server` aborts it on
+  `/compute_path_to_pose/_action/status`) the frame says `planning_failed`,
+  and the line shown is the last plan that succeeded, or none. Nav2 keeps
+  following that plan meanwhile.
+- **Display only.** Nothing on the bridge or in the relay reads it; it never
+  starts, stops or changes a walk.
+
+Check it on the device while a goal walks (the stack and the robot running,
+§4 and §5):
+
+```bash
+ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml; timeout 10 ros2 topic echo /plan --once | head -20'
+```
+
+`header.frame_id` should be `map`. Nothing within 10 s while a goal walks
+means the planner is not publishing (check `planner_server` is `active`,
+§7), and the console has no route to draw either. A plan in another frame is
+moved into the map with TF, or dropped with `nav relay: nav path dropped: …`
+in the bridge's journal. A bridge whose `shared/` predates 0.0.24 runs as
+before and logs once that it will not send the route.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

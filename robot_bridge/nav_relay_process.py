@@ -87,6 +87,11 @@ stdout one JSON object per line:
                                                  the lidar-mount measurements
                                                  (see LIDAR CALIBRATION;
                                                  calib_relay.py has the fields)
+         {"nav_path": {"goal": n, "t": unix s, "points": [[x, y], ...],
+                       "length_m": f | null, "failed": bool}}
+                                                 at most NAV_PATH_HZ while a
+                                                 goal is held (see THE PLANNED
+                                                 PATH); `goal` echoes its id
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -288,6 +293,33 @@ LAST /amcl_pose. Before any /amcl_pose has arrived, nothing is reported from
 TF at all: a pose AMCL has never vouched for must not read as localised.
 /amcl_pose itself is still reported the moment it arrives.
 
+THE PLANNED PATH (2026-11-17). On 2026-11-17 a 5.7 m walk turned on the spot
+for a minute -- Nav2 replanned 49 times and failed 12 -- and the console's map
+showed only a straight line to the goal, so nothing said why. The child now
+sends the planner's own route: Nav2's global plan, /plan (nav_msgs/Path, from
+planner_server about once a second while a goal walks; in the global costmap's
+frame, `map` in nav2_quad.yaml). Each /plan is kept raw, newest only, and a
+timer at twice NAV_PATH_HZ deserialises the newest one not yet sent -- never
+more than one line per 1 / NAV_PATH_HZ (PathFeed). A plan in another frame is
+moved into the map with TF's latest map <- frame, or dropped with an error
+line when there is none; a plan stamped before its goal was sent is the
+previous goal's and is not sent under this one. The points are thinned
+(Douglas-Peucker, NAV_PATH_TOLERANCE_M, raised by half until at most
+NAV_PATH_MAX_POINTS remain) and rounded to the centimetre; `length_m` is the
+unthinned plan's length. With no new plan the last line is sent again every
+NAV_PATH_KEEPALIVE_S, so a console that joins mid-walk -- or one whose copy
+went stale -- has a path.
+
+`failed` says the planner's latest attempt for this goal failed. Its signal is
+the planner's action status, /compute_path_to_pose/_action/status: when the
+newest attempt there (by its stamp, and stamped after this goal was sent) is
+ABORTED -- planner_server aborts an attempt it could not plan -- `failed` is
+true until the next /plan arrives; Nav2 keeps following the previous plan, so
+the points stay the last that succeeded (or none). Taking the NEWEST attempt
+matters: an attempt preempted by a newer one is aborted too, and must not
+read as a failure. Every part of this is display: nothing here sends, cancels
+or changes a goal because of it.
+
 Why the id (Task 8): GoalTracker silences a superseded goal's callbacks once
 the new goal's line has been read, but a terminal word written just BEFORE that
 is already in the pipe, and the parent would read it as the new goal's
@@ -447,6 +479,20 @@ SCAN_FEED_MAX_POINTS = 180
 # A failing feed says so at most this often: it runs twice a second, and the
 # bridge's journal is shared with everything else.
 SCAN_FEED_ERROR_EVERY_S = 30.0
+
+# The planned path (THE PLANNED PATH in the module doc). The rate and the bound
+# are shared.schemas.nav_path's NAV_PATH_MAX_HZ and MAX_NAV_PATH_POINTS (this
+# module may not import shared/; a test pins them equal). 3 cm is under the
+# planning grid's 5 cm cell, so a thinned route still follows every bend the
+# planner made.
+NAV_PATH_TOPIC = "/plan"
+NAV_PATH_STATUS_TOPIC = "/compute_path_to_pose/_action/status"
+NAV_PATH_HZ = 2.0
+NAV_PATH_MAX_POINTS = 400
+NAV_PATH_TOLERANCE_M = 0.03
+# The last line again after this long with nothing new: under the console's
+# NAV_PATH_STALE_S (5 s), so a route Nav2 stopped replanning stays drawn.
+NAV_PATH_KEEPALIVE_S = 2.0
 
 # The walk check (WALK CHECK in the module doc).
 # Once a second. One check is ~0.012 s of one core on a desktop over the
@@ -767,6 +813,202 @@ def scan_feed_line(ranges, angle_min: float, angle_increment: float, range_min: 
     yaw = quaternion_to_yaw(qx, qy, qz, qw)
     return {"scan": {"t": float(t), "pose": [round(tx, 3), round(ty, 3), round(yaw, 4)],
                      "points": points.tolist()}}
+
+
+# --- the planned path (THE PLANNED PATH in the module doc) ---------------------
+
+
+def transform_planar(points, translation, rotation) -> "list | None":
+    """(x, y) points moved by the transform (translation x, y, z; rotation
+    x, y, z, w) -- the full rotation's top two rows, as scan_feed_line does,
+    z dropped. None for a transform that is not finite or a rotation of zero
+    length."""
+    values = (*translation[:2], *rotation)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        return None
+    qx, qy, qz, qw = (float(v) for v in rotation)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm == 0.0:
+        return None
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    r00, r01 = 1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw)
+    r10, r11 = 2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz)
+    tx, ty = float(translation[0]), float(translation[1])
+    return [(r00 * x + r01 * y + tx, r10 * x + r11 * y + ty) for x, y in points]
+
+
+def _finite_points(points) -> list:
+    return [(float(x), float(y)) for x, y in points if math.isfinite(x) and math.isfinite(y)]
+
+
+def path_length(points) -> float:
+    """The length of the polyline through `points` (non-finite ones skipped)."""
+    pts = _finite_points(points)
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:], strict=False))
+
+
+def _segment_distance_sq(p, a, b) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    seg = dx * dx + dy * dy
+    if seg == 0.0:
+        u = 0.0
+    else:
+        u = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / seg))
+    ex, ey = a[0] + u * dx - p[0], a[1] + u * dy - p[1]
+    return ex * ex + ey * ey
+
+
+def douglas_peucker(points, tolerance_m: float) -> list:
+    """The points Douglas-Peucker keeps at `tolerance_m`, ends always kept.
+    Iterative, so a long plan cannot hit the recursion limit; distance is to
+    the segment, not its line, so a route that doubles back keeps its turn."""
+    n = len(points)
+    if n <= 2:
+        return list(points)
+    keep = [False] * n
+    keep[0] = keep[-1] = True
+    tol_sq = tolerance_m * tolerance_m
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        worst, at = -1.0, -1
+        for k in range(i + 1, j):
+            d = _segment_distance_sq(points[k], points[i], points[j])
+            if d > worst:
+                worst, at = d, k
+        if at >= 0 and worst > tol_sq:
+            keep[at] = True
+            stack.append((i, at))
+            stack.append((at, j))
+    return [p for p, kept in zip(points, keep, strict=True) if kept]
+
+
+def thin_path(points, tolerance_m: float = NAV_PATH_TOLERANCE_M,
+              max_points: int = NAV_PATH_MAX_POINTS) -> list:
+    """The plan as the console draws it: non-finite points dropped, thinned by
+    Douglas-Peucker at `tolerance_m` -- raised by half until at most
+    `max_points` remain -- rounded to the centimetre, with a point the
+    rounding made equal to the one before it dropped. A route is thinned
+    harder rather than cut."""
+    pts = _finite_points(points)
+    tolerance = max(tolerance_m, 1e-6)
+    while True:
+        rounded: list = []
+        for x, y in douglas_peucker(pts, tolerance):
+            point = (round(x, 2), round(y, 2))
+            if not rounded or rounded[-1] != point:
+                rounded.append(point)
+        if len(rounded) <= max_points:
+            return rounded
+        if tolerance > 1e6:  # only a max_points under 2 can get here
+            return rounded[:max(max_points, 0)]
+        tolerance *= 1.5
+
+
+def nav_path_line(goal_id: "int | None", t: float, points, length_m: "float | None",
+                  failed: bool) -> dict:
+    """The `nav_path` line: `points` already thinned (thin_path)."""
+    body = {"t": float(t), "points": [[x, y] for x, y in points],
+            "length_m": None if length_m is None else round(float(length_m), 2),
+            "failed": bool(failed)}
+    if goal_id is not None:
+        body["goal"] = goal_id
+    return {"nav_path": body}
+
+
+class PathFeed:
+    """THE PLANNED PATH's bookkeeping, apart from ROS so it can be tested.
+
+    `begin` when a goal is sent; /plan's raw bytes go to `on_plan` and the
+    planner's status array to `on_status`; the timer asks `due(now)` and,
+    with whatever it made of the raw plan, `line(...)`. Latest wins: a plan
+    replaced before the timer took it is never deserialised. Thread-safe:
+    the stdin thread begins goals, executor threads do the rest."""
+
+    def __init__(self, hz: float = NAV_PATH_HZ, keepalive_s: float = NAV_PATH_KEEPALIVE_S) -> None:
+        self._lock = threading.Lock()
+        self._min_interval = 1.0 / hz
+        self._keepalive_s = keepalive_s
+        self._gen = 0
+        self._live = False
+        self._reset(None, 0.0)
+
+    def _reset(self, goal_id: "int | None", since_s: float) -> None:
+        self._goal = goal_id
+        self._since = since_s      # ROS time, s: when the goal was sent
+        self._raw = None           # the newest /plan not yet taken
+        self._failed = False
+        self._aborted = None       # the attempt that last set `failed`
+        self._points: list = []    # the last plan sent, thinned
+        self._length: "float | None" = None
+        self._dirty = False
+        self._sent_at: "float | None" = None
+
+    def begin(self, goal_id: "int | None", since_s: float) -> None:
+        """A goal was sent at ROS time `since_s`: everything before is the
+        previous goal's."""
+        with self._lock:
+            self._gen += 1
+            self._live = True
+            self._reset(goal_id, since_s)
+
+    def on_plan(self, raw) -> None:
+        with self._lock:
+            if not self._live:
+                return
+            self._raw = raw
+            self._failed = False
+            self._dirty = True
+
+    def on_status(self, attempts) -> None:
+        """The planner's status array, as (uuid key, stamp s, status) per
+        attempt. The newest attempt ABORTED, and stamped after the goal was
+        sent, sets `failed` -- once per attempt, so a re-sent array cannot set
+        it again after a /plan cleared it."""
+        newest = None
+        for key, stamp_s, status in attempts:
+            if isinstance(stamp_s, (int, float)) and math.isfinite(stamp_s) and (
+                    newest is None or stamp_s > newest[1]):
+                newest = (key, stamp_s, status)
+        with self._lock:
+            if not self._live or newest is None or newest[1] < self._since:
+                return
+            if newest[2] == STATUS_ABORTED and newest[0] != self._aborted:
+                self._aborted = newest[0]
+                if not self._failed:
+                    self._failed = True
+                    self._dirty = True
+
+    def due(self, now: float) -> "tuple | None":
+        """(generation, raw plan or None, since_s) when a line may go out at
+        `now` (monotonic): something new, or the keepalive -- and never
+        within 1 / hz of the last line."""
+        with self._lock:
+            if not self._live:
+                return None
+            if self._sent_at is not None and now - self._sent_at < self._min_interval:
+                return None
+            if self._dirty:
+                raw, self._raw, self._dirty = self._raw, None, False
+                return self._gen, raw, self._since
+            if self._sent_at is not None and now - self._sent_at >= self._keepalive_s:
+                return self._gen, None, self._since
+            return None
+
+    def line(self, gen: int, plan: "tuple | None", t: float, now: float) -> "dict | None":
+        """The line to send for `due`'s generation: `plan` is (thinned
+        points, length) of a new plan, or None to send the last one again.
+        None when the goal was replaced meanwhile, or there is nothing to say
+        yet (no plan and no failure)."""
+        with self._lock:
+            if not self._live or gen != self._gen:
+                return None
+            if plan is not None:
+                self._points, self._length = list(plan[0]), plan[1]
+            if not self._points and not self._failed:
+                return None
+            self._sent_at = now
+            return nav_path_line(self._goal, t, self._points, self._length, self._failed)
 
 
 def goal_yaw(yaw: "float | None", goal_x: float, goal_y: float, pose: "tuple[float, float] | None") -> float:
@@ -1663,7 +1905,9 @@ def main() -> int:
     from rclpy.duration import Duration
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
+    from action_msgs.msg import GoalStatusArray
     from nav_msgs.msg import OccupancyGrid, Odometry
+    from nav_msgs.msg import Path as NavPath
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import LaserScan
@@ -1870,6 +2114,94 @@ def main() -> int:
         # MultiThreadedExecutor runs it on another thread, beside them.
         node.create_timer(1.0 / scan_hz, on_scan_feed_tick,
                           callback_group=MutuallyExclusiveCallbackGroup())
+    # --- THE PLANNED PATH: /plan and the planner's status, for the console --
+    path_feed = PathFeed()
+    path_errors = {"at": None}
+
+    def path_error(what: str) -> None:
+        now = time.monotonic()
+        if path_errors["at"] is None or now - path_errors["at"] >= SCAN_FEED_ERROR_EVERY_S:
+            path_errors["at"] = now
+            _emit({"error": f"nav path {what}"})
+
+    def on_plan(raw) -> None:  # undeserialised: the tick takes only the newest
+        path_feed.on_plan(raw)
+
+    def on_planner_status(msg) -> None:
+        try:
+            path_feed.on_status(
+                (bytes(bytearray(s.goal_info.goal_id.uuid)),
+                 Time.from_msg(s.goal_info.stamp).nanoseconds * 1e-9, s.status)
+                for s in msg.status_list)
+        except Exception as exc:  # noqa: BLE001 -- display only: never let it out
+            path_error(f"status failed: {exc!r}")
+
+    def plan_in_map(path) -> "list | None":
+        """The plan's (x, y) in the map frame, or None when its frame has no
+        map transform (an error line says so)."""
+        points = [(p.pose.position.x, p.pose.position.y) for p in path.poses]
+        frame = path.header.frame_id.lstrip("/")
+        if frame == MAP_FRAME:
+            return points
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, frame, Time()) if frame else None
+        except Exception:  # noqa: BLE001 -- no transform: dropped below
+            tf = None
+        if tf is None:
+            path_error(f"dropped: /plan is in frame {frame!r}, with no map transform")
+            return None
+        tr, rot = tf.transform.translation, tf.transform.rotation
+        return transform_planar(points, (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w))
+
+    def send_nav_path() -> None:
+        if tracker.active() is None:
+            return
+        due = path_feed.due(time.monotonic())
+        if due is None:
+            return
+        gen, raw, since = due
+        plan, t = None, None
+        if raw is not None:
+            path = deserialize_message(raw, NavPath)
+            stamp_s = Time.from_msg(path.header.stamp).nanoseconds * 1e-9
+            # Stamped before this goal was sent: the previous goal's plan.
+            if not stamp_s or stamp_s >= since:
+                points = plan_in_map(path)
+                if points is not None:
+                    plan, t = (thin_path(points), path_length(points)), stamp_s or None
+        if t is None:
+            t = node.get_clock().now().nanoseconds * 1e-9
+        line = path_feed.line(gen, plan, t, time.monotonic())
+        if line is not None:
+            _emit(line)
+
+    def on_nav_path_tick() -> None:
+        # Like the scan feed's: an exception out of a timer would end the spin.
+        try:
+            send_nav_path()
+        except Exception as exc:  # noqa: BLE001
+            path_error(f"feed failed: {exc!r}")
+
+    try:
+        # Its own callback groups, like the scan feed: a deserialise and a
+        # thinning must never make /cmd_vel wait. planner_server publishes
+        # /plan RELIABLE + VOLATILE, depth 1; a reliable reader matches it,
+        # and a path is one large message a best-effort reader could lose
+        # whole to one dropped fragment. The status topic is an action's:
+        # RELIABLE + TRANSIENT_LOCAL, depth 1, the latest array kept.
+        node.create_subscription(
+            NavPath, NAV_PATH_TOPIC, on_plan, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE),
+            callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        node.create_subscription(
+            GoalStatusArray, NAV_PATH_STATUS_TOPIC, on_planner_status,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            callback_group=MutuallyExclusiveCallbackGroup())
+        node.create_timer(1.0 / (2.0 * NAV_PATH_HZ), on_nav_path_tick,
+                          callback_group=MutuallyExclusiveCallbackGroup())
+    except Exception as exc:  # noqa: BLE001 -- a picture must never cost the relay
+        _emit({"error": f"nav path feed off: {exc!r}"})
+
     # AMCL publishes /amcl_pose RELIABLE + TRANSIENT_LOCAL; a Volatile reader
     # would miss the last pose published before this child started.
     amcl_qos = QoSProfile(
@@ -1931,6 +2263,8 @@ def main() -> int:
         token = supersede_previous_goal(tracker, state, state_lock)
         with state_lock:
             state["walk_goal"] = (token, gid)
+        # The planned path starts afresh: nothing older is this goal's.
+        path_feed.begin(gid, node.get_clock().now().nanoseconds * 1e-9)
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": "navigate_to_pose action server is not available"})
             _emit(goal_state_line("rejected", gid))
