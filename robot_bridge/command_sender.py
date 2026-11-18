@@ -24,6 +24,7 @@ from shared.schemas.commands import (
     ResetPositionParams,
     ResumeParams,
 )
+from shared.schemas import commands as _commands_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
@@ -177,6 +178,14 @@ CANCELLABLE_MOTION_TYPES = frozenset({
 # bag is; this bounds the WAIT, never the search (survey/status still ends it).
 FIND_MOVING_BUDGET_S = 3600.0
 
+# SYNC_MAP's wait beyond the cmd_timeout_s grace: the schema's
+# SYNC_MAP_BUDGET_S (240 s), which map_sync keeps every sync inside (its
+# downloads and its map reloads are each bounded), so the ack is never
+# `timed_out` while the robot is still finishing. The sync is also shielded
+# from the command's timeout: one that somehow outlives the wait still
+# finishes, or restores the old files, by itself.
+MAP_SYNC_BUDGET_S = float(getattr(_commands_schema, "SYNC_MAP_BUDGET_S", 240.0))
+
 
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
@@ -196,6 +205,8 @@ def expected_duration_s(command: Command) -> float:
     params = command.params or {}
     if command.type == "FIND_MOVING":
         return FIND_MOVING_BUDGET_S
+    if command.type == "SYNC_MAP":
+        return MAP_SYNC_BUDGET_S
     if command.type == "SET_STATE":
         # A gesture runs during the adapter's post-transition wait, which can
         # far outlast the grace margin (dance0: 126.5 s).
@@ -249,7 +260,11 @@ class CommandSender:
         survey=None,
         survey_unavailable_reason: Optional[str] = None,
         calibration=None,
+        map_sync=None,
     ):
+        # "Send to robot" (map_sync.MapSync, 0.0.26): SYNC_MAP. None with nav
+        # off, and SYNC_MAP is then refused REJECTED_NAV_DISABLED.
+        self._map_sync = map_sync
         # Surveying from the console (survey_controller.SurveyController,
         # 0.0.23): START_SURVEY / STOP_SURVEY / FIND_MOVING go to it. None on a
         # device whose shared/ predates 0.0.23, and those are refused
@@ -321,6 +336,12 @@ class CommandSender:
 
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
+
+    def set_nav_map_hash(self, nav_map_hash) -> None:
+        """The device's map hash after "Send to robot" replaced its files
+        (map_integrity.DeviceMapHash): every later NAV_GOTO, RESET_POSITION and
+        route leg is checked against it."""
+        self._nav_map_hash = nav_map_hash
 
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
@@ -885,6 +906,8 @@ class CommandSender:
             result = await self._calibration_command(command.type, params, command.initiated_by)
             if result is not None:
                 command.result = result
+        elif command.type == "SYNC_MAP":
+            command.result = await self._sync_map(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -949,6 +972,57 @@ class CommandSender:
             status = await self._calibration.set_mode(_validated(sensors.SetCalibrationModeParams, params, ()), by)
         dump = getattr(status, "model_dump", None)
         return dump(mode="json") if dump is not None else None
+
+    # -- "Send to robot" (0.0.26) --------------------------------------------
+
+    async def _sync_map(self, params: dict) -> dict:
+        """SYNC_MAP: replace this device's map files with the console's floor
+        (map_sync.py). Refused, with nothing touched, when nav is off, when the
+        map is not the one this robot is set up for, while a nav goal or a
+        mission run is active, and under E-Stop (the safety gate refuses that
+        first; checked again here, after its awaits). Returns the ack's result:
+        {"map_hash", "changed", "relocalise"}."""
+        if self._map_sync is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_DISABLED: nav is not on on this robot (NAV_ENABLED is not true), so it has no "
+                "map to replace")
+        from shared.schemas import commands as schema
+
+        model = getattr(schema, "SyncMapParams", None)
+        if model is None:  # map_sync is built only on 0.0.26, but never trust that here
+            raise SdkExecutionError("REJECTED_MAP_SYNC_UNAVAILABLE: this robot's shared/ is older than 0.0.26")
+        request = _validated(model, params, ("floor_index",))
+        if self._nav_map_id is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_NO_MAP: this robot has no NAV_MAP_ID, so it is not set up for any map")
+        if request.map_id != self._nav_map_id:
+            raise SdkExecutionError(
+                f"REJECTED_NAV_MAP_MISMATCH: this robot is set up for map {self._nav_map_id!r}, not "
+                f"{request.map_id!r} -- its NAV_MAP_ID names the map it runs")
+        if self._safety.estop_active:
+            raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before sending a map")
+        executor = self._mission_executor
+        if executor is not None and executor.active_run is not None:
+            raise SdkExecutionError(
+                "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before sending a map")
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            raise SdkExecutionError(
+                "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before sending a map")
+        from map_sync import MapSyncError
+
+        try:
+            # Synchronous up to here: from begin() on, the gate refuses every
+            # walk (MAP_SYNC_LOCKED_COMMAND_TYPES) until the sync ends.
+            task = self._map_sync.begin(request.map_hash, request.floor_index)
+        except MapSyncError as exc:
+            raise SdkExecutionError(str(exc)) from None
+        try:
+            # Shielded: the command's own timeout stops the wait, never the
+            # sync -- a sync cut half-way would leave half-replaced files.
+            return await asyncio.shield(task)
+        except MapSyncError as exc:
+            raise SdkExecutionError(f"sending the map failed: {exc}") from None
 
     async def warm_up(self, robot_type: Optional[str]) -> None:
         """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with

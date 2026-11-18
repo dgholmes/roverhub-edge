@@ -20,7 +20,9 @@ none -- the warning says why.
 The files are hashed once, at start, which is when the bridge loads the zones
 and close to when the nav stack loads its maps. After copying new files,
 restart both (guide 15 §3.1 step 4 says so already); a hash taken before the
-copy would otherwise vouch for files no longer on disk.
+copy would otherwise vouch for files no longer on disk. "Send to robot"
+(map_sync.py, SYNC_MAP, 0.0.26) replaces the files from the console instead,
+reloads them in place and hashes them again, so it needs no restart.
 
 Never raises, and imports map_hash lazily: a device whose shared/ predates
 0.0.20 reports "no hash" instead of failing at import.

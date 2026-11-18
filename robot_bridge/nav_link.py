@@ -2,7 +2,8 @@
 
 The child is a ROS 2 subscriber and action client and publishes nothing the
 robot reads. This side keeps the latest of what it reports -- `last_cmd_vel`,
-`last_pose`, `last_scans`, `last_odom`, `goal_state` -- and writes goals, cancels and initial poses to it.
+`last_pose`, `last_scans`, `last_odom`, `goal_state` -- and writes goals, cancels and initial poses to it,
+and map reloads (`load_map`, "Send to robot").
 It never drives: NavSupervisor reads `last_cmd_vel` and alone decides whether
 it reaches DriveChannel.
 
@@ -130,6 +131,11 @@ REAP_TIMEOUT_S = 2.0
 # only just arrived (~1 s), a near and a wide search (~0.5 s and up to 3 s,
 # the budget scan_locate is written to), then RESEED_SETTLE_S for TF.
 RESULT_TIMEOUT_S = 8.0
+# How long a map reload (load_map, "Send to robot") may take to be answered:
+# the child's own bounds on the map server (LOAD_MAP_WAIT_S + LOAD_MAP_CALL_S,
+# 20 s), plus serving the planning grid with unknown as occupied, plus a margin.
+LOAD_MAP_TIMEOUT_S = 30.0
+MAP_KINDS = frozenset({"planning", "localisation"})
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
 # Why a placement was not matched (nav_relay_process.Localiser.place).
@@ -248,6 +254,20 @@ class PlacedPose:
     # map, no lidar transform): AMCL was left without a pose. The pose is
     # then the saved one it did not publish.
     published: bool = True
+
+
+@dataclass(frozen=True)
+class MapLoad:
+    """The child's answer to a load_map: whether the map server took the map,
+    the yaml it was given (`url`: for the planning grid, the served copy with
+    unknown as occupied when the obstacle cloud is on), and why not."""
+
+    kind: str
+    ok: bool
+    url: Optional[str]
+    result: Optional[int]
+    reason: Optional[str]
+    converted: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -396,6 +416,25 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     if obj["outcome"] in ("ok", "reseeded") and pose is None:
         return None  # a check that passed must say where the robot is
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
+
+
+def _map_load(obj) -> Optional[MapLoad]:
+    """A load_map_result body, or None if it is malformed. An answer that says
+    ok must say the map server's own success (result 0)."""
+    if not isinstance(obj, dict) or obj.get("map") not in MAP_KINDS or type(obj.get("ok")) is not bool:
+        return None
+    url, result, reason, converted = obj.get("url"), obj.get("result"), obj.get("reason"), obj.get("converted")
+    if url is not None and not isinstance(url, str):
+        return None
+    if result is not None and type(result) is not int:
+        return None
+    if reason is not None and not isinstance(reason, str):
+        return None
+    if converted is not None and type(converted) is not int:
+        return None
+    if obj["ok"] and (result != 0 or url is None):
+        return None
+    return MapLoad(obj["map"], obj["ok"], url, result, reason, converted)
 
 
 def _optional_number(value) -> Optional[float] | bool:
@@ -822,10 +861,29 @@ class NavLink:
             raise answer
         return answer
 
-    async def _request(self, key: str, body: dict, answer_key: str, restore: bool = False):
+    async def load_map(self, kind: str, yaml_path: str, nav2: str = "", obstacle_cloud: str = "",
+                       timeout_s: float = LOAD_MAP_TIMEOUT_S) -> MapLoad:
+        """Have a map server reload its map from `yaml_path` (nav_relay_process
+        LOADING A MAP): "localisation" (/map_server, AMCL's /map) or "planning"
+        (/planning_map_server, served the way the nav stack's launch serves it,
+        by its `nav2` / `obstacle_cloud` settings). Returns the child's answer,
+        ok or not. Raises NavLinkError when it cannot be sent or is not
+        answered in time: a reload nobody confirmed never reads as done."""
+        if kind not in MAP_KINDS:
+            raise ValueError(f"no such map: {kind!r}")
+        answer = await self._request(
+            "load_map", {"map": kind, "yaml": yaml_path, "nav2": nav2, "obstacle_cloud": obstacle_cloud},
+            "load_map_result", timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            raise answer
+        return answer
+
+    async def _request(self, key: str, body: dict, answer_key: str, restore: bool = False,
+                       timeout_s: Optional[float] = None):
         """Send one numbered request and wait for its answer. Returns the
         parsed answer, or a NavLinkError (returned, not raised) when none came;
         raises NavLinkError if the request could not be sent."""
+        timeout_s = self._result_timeout_s if timeout_s is None else timeout_s
         self._request_seq += 1
         seq = self._request_seq
         # Registered before the write, so an answer read straight after it
@@ -837,9 +895,9 @@ class NavLink:
         try:
             await self._send({key: {**body, "id": seq}})
             try:
-                return await asyncio.wait_for(future, timeout=self._result_timeout_s)
+                return await asyncio.wait_for(future, timeout=timeout_s)
             except asyncio.TimeoutError:
-                return NavLinkError(f"no {key} answer from the nav relay within {self._result_timeout_s:g}s")
+                return NavLinkError(f"no {key} answer from the nav relay within {timeout_s:g}s")
             except NavLinkError as exc:  # the child went away while we waited
                 return exc
         finally:
@@ -1111,6 +1169,22 @@ class NavLink:
             future = self._pending.get((key, seq))
             if future is None or future.done():
                 logger.info("nav relay %s for request %d ignored: nothing is waiting for it", key, seq)
+                return
+            future.set_result(answer)
+        elif "load_map_result" in msg:
+            body = msg["load_map_result"]
+            answer = _map_load(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                # Skipped: the waiter times out, which fails the reload.
+                self._skip(raw)
+                return
+            (logger.info if answer.ok else logger.warning)(
+                "nav relay load_map %d (%s): %s", seq, answer.kind,
+                f"loaded {answer.url}" if answer.ok else answer.reason)
+            future = self._pending.get(("load_map_result", seq))
+            if future is None or future.done():
+                logger.info("nav relay load_map_result for request %d ignored: nothing is waiting for it", seq)
                 return
             future.set_result(answer)
         elif "idle_relocalise" in msg:

@@ -367,6 +367,31 @@ class NavZoneGate:
     def loaded(self) -> bool:
         return self.problem is None
 
+    def reload(self, path: str, expected_map_id: str) -> Optional[str]:
+        """Read the zones file again, in place ("Send to robot", map_sync.py):
+        everything holding this gate -- the supervisor's zone_check, NAV_GOTO,
+        route checks, a Stairs step -- reads the new zones from its next check.
+        Never raises. Returns the problem, or None once loaded. A file that
+        fails leaves every point refused, the same fail-closed shape as at
+        start. Synchronous: on the loop thread nothing checks a point between
+        the two assignments."""
+        zones, problem = _load_for_map(path, expected_map_id)
+        if problem is None and not (_finite(self.margin_m) and 0 <= self.margin_m):
+            problem = f"zone margin must be a finite number >= 0, got {self.margin_m!r}"
+        if problem is None:
+            self.zones, self.problem = zones, None
+            logger.info("nav zones reloaded: %s", self.summary)
+        else:
+            self.problem, self.zones = problem, None
+            logger.warning("nav zones reload failed, every nav goal will be refused: %s", problem)
+        return problem
+
+    def refuse_all(self, problem: str) -> None:
+        """Refuse every point from now on, with `problem` as the reason, until
+        a reload succeeds: what a failed restore of the map files leaves."""
+        self.problem, self.zones = problem, None
+        logger.error("nav zones: every nav goal is refused: %s", problem)
+
     def check(self, x, y) -> Optional[str]:
         """None if the robot may be at (x, y), else the reason. No I/O."""
         if self.problem is not None:

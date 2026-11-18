@@ -19,6 +19,13 @@ stdin  one JSON object per line:
                                                 bridge's saved pose put back at
                                                 start (RESTORING A SAVED POSE)
          {"locate_check": {"id": n}}            check AMCL's pose against the scan
+         {"load_map": {"id": n, "map": "planning" | "localisation",
+                       "yaml": "/abs/path.yaml", "nav2": s, "obstacle_cloud": s}}
+                                                have a map server reload its map
+                                                from `yaml` (see LOADING A MAP);
+                                                `nav2` / `obstacle_cloud` are the
+                                                nav stack's own settings (its
+                                                env file), read for planning only
        Goals and poses are in the `map` frame. A null goal yaw means "face the
        direction of travel": the yaw of the vector from the latest /amcl_pose
        to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
@@ -92,6 +99,15 @@ stdout one JSON object per line:
                                                  at most NAV_PATH_HZ while a
                                                  goal is held (see THE PLANNED
                                                  PATH); `goal` echoes its id
+         {"load_map_result": {"id": n, "map": "planning" | "localisation",
+                              "ok": bool, "url": str | null, "result": n | null,
+                              "converted": n | null, "reason": str | null}}
+                                                 one per load_map: `url` is what
+                                                 the map server was given, `result`
+                                                 its LoadMap code (0 = success),
+                                                 `converted` the unknown cells
+                                                 served as occupied (planning,
+                                                 obstacle cloud on)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -345,6 +361,20 @@ calib_relay.TiltAccumulator with the same stillness, and each 2 s still
 block is a `calib_tilt` line. The child only measures; the bridge decides
 everything. NAV_CALIBRATION=false in the environment turns both off.
 
+LOADING A MAP (2026-11-18, schema 0.0.26). "Send to robot" replaces the map
+files the nav stack loaded (robot_bridge/map_sync.py) and must make Nav2 use
+them without restarting anything. A load_map line asks one map server to
+reload through nav2_msgs/srv/LoadMap: "localisation" is /map_server/load_map
+(AMCL's /map), "planning" /planning_map_server/load_map (the global costmap's
+/planning_map). The planning grid is served exactly as nav.launch.py serves it
+at start (launch_checks.planning_map_to_serve): with the obstacle cloud on
+under Nav2, as a copy with every unknown cell turned occupied, regenerated
+here by nav_stack's own unknown_as_occupied.py into the same cache file the
+launch wrote; otherwise as it is. Each load runs on its own short thread, so a
+slow map server never holds up a cancel. The child reports; the bridge
+decides, and restores the old files on any failure. A reload moves nothing,
+but a new /map makes AMCL start over: the robot then needs placing again.
+
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
 the text and the newline separately.
@@ -583,11 +613,50 @@ def _with_id(value, pose: "dict | str") -> "dict | str":
     return pose
 
 
+# LOADING A MAP: which map server each load_map line names, and how long the
+# child waits for it -- to appear, then to answer. A map server loads a grid of
+# a few MB in well under a second; these bound a stack that is down or wedged.
+LOAD_MAP_SERVICES = {
+    "localisation": "/map_server/load_map",
+    "planning": "/planning_map_server/load_map",
+}
+LOAD_MAP_WAIT_S = 5.0
+LOAD_MAP_CALL_S = 15.0
+# nav2_msgs/srv/LoadMap's result codes, for the reason.
+LOAD_MAP_RESULTS = {0: "success", 1: "the map does not exist", 2: "invalid map data",
+                    3: "invalid map metadata", 255: "undefined failure"}
+
+
+def _parse_load_map(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "load_map must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "load_map needs an id"
+    kind = value.get("map")
+    if kind not in LOAD_MAP_SERVICES:
+        return "load_map map must be one of " + ", ".join(sorted(LOAD_MAP_SERVICES))
+    yaml_path = value.get("yaml")
+    # Absolute, in the device's (POSIX) sense: the parent always sends one.
+    if not isinstance(yaml_path, str) or not yaml_path.startswith("/"):
+        return "load_map yaml must be an absolute path"
+    out = {"id": rid, "map": kind, "yaml": yaml_path}
+    for key in ("nav2", "obstacle_cloud"):
+        setting = value.get(key, "")
+        if not isinstance(setting, str):
+            return f"load_map {key} must be a string"
+        out[key] = setting
+    return {"load_map": out}
+
+
 def parse_command_line(line: str) -> "dict | str":
     """The command on this line, or the reason it is refused. Never raises.
 
     A malformed line from the parent must not kill the child in the middle of a
-    goal. Exactly one of goal / cancel / initial_pose / locate_check per line.
+    goal. Exactly one of goal / cancel / initial_pose / locate_check /
+    load_map per line.
     """
     try:
         obj = json.loads(line)
@@ -596,7 +665,7 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return "exactly one of goal, cancel, initial_pose, locate_check per line"
+        return "exactly one of goal, cancel, initial_pose, locate_check, load_map per line"
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -620,7 +689,82 @@ def parse_command_line(line: str) -> "dict | str":
         if rid is None:
             return "locate_check needs an id"
         return rid if isinstance(rid, str) else {"locate_check": {"id": rid}}
+    if key == "load_map":
+        return _parse_load_map(value)
     return f"unknown command {key!r}"
+
+
+def load_map_result_line(request_id: int, kind: str, ok: bool, url: "str | None",
+                         result: "int | None", reason: "str | None",
+                         converted: "int | None" = None) -> dict:
+    """The line answering one load_map (LOADING A MAP)."""
+    return {"load_map_result": {"id": request_id, "map": kind, "ok": bool(ok), "url": url,
+                                "result": result, "converted": converted, "reason": reason}}
+
+
+def _nav_stack_modules():
+    """nav_stack's launch_checks and unknown_as_occupied: the installed package
+    when nav_ws is sourced, else the repo's own copy beside robot_bridge/ (the
+    relay child runs under ros2_python.sh, which sources ROS 2 but not nav_ws).
+    Both are pure Python + numpy + PyYAML, which ROS 2's Python has."""
+    try:
+        from nav_stack import launch_checks, unknown_as_occupied
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nav_stack"))
+        from nav_stack import launch_checks, unknown_as_occupied
+    return launch_checks, unknown_as_occupied
+
+
+def nav_cache_dir() -> str:
+    """nav.launch.py's _cache_dir(): where it writes the served planning grid."""
+    return os.environ.get("ROVERHUB_NAV_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "roverhub", "nav_stack")
+
+
+def serve_planning_map(yaml_path: str, nav2: str, obstacle_cloud: str,
+                       cache_dir: "str | None" = None) -> "tuple[str, int | None]":
+    """(the yaml planning_map_server is to load, unknown cells converted or
+    None) -- nav.launch.py's _serve_planning_map, by the same functions into
+    the same cache directory. Empty settings are the launch file's defaults
+    (nav2 true, obstacle_cloud auto). Raises ValueError / OSError when the grid
+    cannot be served faithfully, as the launch refuses to start then."""
+    launch_checks, unknown_as_occupied = _nav_stack_modules()
+    out_dir = os.path.join(cache_dir or nav_cache_dir(), "planning_map")
+    converted = {"n": None}
+
+    def convert(path: str) -> str:
+        served = unknown_as_occupied.serve_unknown_as_occupied(path, out_dir)
+        converted["n"] = served.converted
+        return served.yaml_path
+
+    url = launch_checks.planning_map_to_serve(nav2 or "true", obstacle_cloud or "auto", yaml_path, convert)
+    return url, converted["n"]
+
+
+def load_map_job(request: dict, call, serve=serve_planning_map) -> dict:
+    """Run one load_map (LOADING A MAP) and return its answer line. `call(
+    service, url)` asks the map server and returns (LoadMap result code or
+    None, reason or None); `serve` makes the planning grid's served yaml.
+    Never raises: every failure is an answer with ok false and the reason."""
+    rid, kind = request["id"], request["map"]
+    service = LOAD_MAP_SERVICES[kind]
+    url, converted = request["yaml"], None
+    if kind == "planning":
+        try:
+            url, converted = serve(request["yaml"], request.get("nav2", ""), request.get("obstacle_cloud", ""))
+        except Exception as exc:  # noqa: BLE001 -- answered, never fatal
+            return load_map_result_line(rid, kind, False, None, None,
+                                        f"cannot serve the planning grid {request['yaml']}: {exc}")
+    try:
+        code, reason = call(service, url)
+    except Exception as exc:  # noqa: BLE001
+        code, reason = None, f"{service} failed: {exc!r}"
+    if code is None:
+        return load_map_result_line(rid, kind, False, url, None, reason or f"{service} gave no answer", converted)
+    if code != 0:
+        words = LOAD_MAP_RESULTS.get(code, f"result {code}")
+        return load_map_result_line(rid, kind, False, url, code, f"{service} refused {url}: {words}", converted)
+    return load_map_result_line(rid, kind, True, url, 0, None, converted)
 
 
 def clamp_cmd_vel(vx: float, vy: float, wz: float, max_speed: float) -> "tuple[float, float, float]":
@@ -1900,6 +2044,7 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.srv import LoadMap
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.duration import Duration
@@ -2620,6 +2765,31 @@ def main() -> int:
                                  callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
         calib_worker.start()
 
+    # LOADING A MAP: one client per map server, answered on their own group.
+    load_map_group = MutuallyExclusiveCallbackGroup()
+    load_map_clients = {service: node.create_client(LoadMap, service, callback_group=load_map_group)
+                        for service in LOAD_MAP_SERVICES.values()}
+
+    def call_load_map(service: str, url: str):
+        client = load_map_clients[service]
+        if not client.wait_for_service(timeout_sec=LOAD_MAP_WAIT_S):
+            return None, f"{service} is not available within {LOAD_MAP_WAIT_S:g}s (is the nav stack running?)"
+        request = LoadMap.Request()
+        request.map_url = url
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _future: answered.set())
+        if not answered.wait(LOAD_MAP_CALL_S):
+            future.cancel()
+            return None, f"{service} did not answer within {LOAD_MAP_CALL_S:g}s"
+        response = future.result()
+        if response is None:
+            return None, f"{service} gave no response"
+        return int(response.result), None
+
+    def run_load_map(request: dict) -> None:
+        _emit(load_map_job(request, call_load_map))
+
     executor = MultiThreadedExecutor()
     executor.add_node(node)
     worker.start()
@@ -2640,6 +2810,11 @@ def main() -> int:
                     send_goal(command["goal"])
                 elif "cancel" in command:
                     cancel_goal()
+                elif "load_map" in command:
+                    # Its own thread: a map server slow to answer must not hold
+                    # up a cancel read after it (LOADING A MAP).
+                    threading.Thread(target=run_load_map, args=(command["load_map"],),
+                                     name="load-map", daemon=True).start()
                 elif "initial_pose" in command:
                     # Queued, not run here: a match can take seconds, and a
                     # cancel behind it on this thread would wait that long.

@@ -885,3 +885,32 @@ def test_after_a_survey_only_a_new_placement_lets_saves_resume(tmp_path):
     data, = memory._writer.submitted
     assert (data["x"], data["y"]) == (7.0, -1.0)
     assert memory.saved is not None and memory.saved.x_m == 7.0
+
+
+# -- Send to robot replaces the map (0.0.26)
+
+
+def test_a_new_localisation_grid_clears_the_saved_pose_and_saves_under_the_new_hash(tmp_path):
+    new_hash = "cd" * 32
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.map_changed(new_hash, None, relocalise=True)
+    record, = memory._writer.submitted
+    assert record["invalidated"] == "the robot's map was replaced"
+    assert memory.saved is None
+    memory._writer.submitted.clear()
+    link.placements += 1                     # the operator sets the position again
+    link.pose(3.0, 4.0, 0.1, at=100.0)
+    assert memory.save_tick(100.0)
+    assert memory._writer.submitted[0]["map_hash"] == new_hash
+
+
+def test_a_new_planning_grid_keeps_the_pose_and_saves_it_again_at_once_under_the_new_hash(tmp_path):
+    new_hash = "cd" * 32
+    memory, link, _ = _memory(tmp_path)
+    link.pose(1.0, 2.0, 0.5, at=100.0)
+    assert memory.save_tick(100.0)
+    memory.map_changed(new_hash, None, relocalise=False)
+    # same pose, moments later: saved again because the hash moved on
+    assert memory.save_tick(100.1)
+    assert memory._writer.submitted[-1]["map_hash"] == new_hash
+    assert not any("invalidated" in r for r in memory._writer.submitted)

@@ -30,6 +30,7 @@ from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
+from map_sync import build_map_sync
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
@@ -1010,6 +1011,21 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     if survey is not None and pose_memory is not None:
         survey.on_recording = lambda survey_id: pose_memory.invalidate(f"survey {survey_id}")
 
+    # "Send to robot" (map_sync.py, SYNC_MAP, 0.0.26): replaces the map files
+    # the nav stack and the zone gate run on, reloads them in place, and hands
+    # the device's new map hash to everything that checks or publishes it.
+    def on_map_hash(device, relocalise: bool) -> None:
+        sender.set_nav_map_hash(device)
+        connection.nav_map_hash = device.hash
+        (logger.info if device.hash else logger.warning)(describe_map_hash(device))
+        if pose_memory is not None:
+            pose_memory.map_changed(device.hash, device.problem, relocalise)
+        publish_registration()
+
+    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash)
+    if map_sync is not None:
+        safety.map_sync_source = lambda: map_sync.active
+
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
@@ -1030,6 +1046,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         survey_unavailable_reason=(None if survey is not None else
                                    "this robot's shared/ schemas are older than 0.0.23 -- update the device"),
         calibration=calibration,
+        map_sync=map_sync,
     )
     attach_nav_resume(nav, sender, config.robot_id)
 

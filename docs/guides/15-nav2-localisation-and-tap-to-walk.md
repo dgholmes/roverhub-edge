@@ -198,9 +198,11 @@ to step 3. Neither colour changes a cell by itself.
 scp build/planning/office/survey2_planning.pgm build/planning/office/survey2_planning.yaml build/planning/office/zones.json rover@10.0.12.116:maps/office-survey2/
 ```
 
-**Redo steps 3 and 4 whenever a zone changes in the console**, then restart
-the stack and the bridge. The robot enforces the zone file it was given, not
-what the console shows.
+**Steps 3 and 4 are the first install, and the fallback.** Once the device has
+these files and its nav stack runs, send later changes from the console
+instead (§3.2). By hand, redo steps 3 and 4 whenever a zone changes, then
+restart the stack and the bridge: the robot enforces the zone file it was
+given, not what the console shows.
 
 **5. Check the robot runs the console's map** (schema 0.0.20, 2026-11-11;
 *written from the code, not yet run on the device*). Every floor has a content
@@ -241,6 +243,79 @@ path, or within 0.75 m of it with a clear line back to it; everything else is
 unknown, and the planner refuses unknown. It needs no geofence, and a drop
 matters only next to the walked path. The preview is the grid in grey; the
 free strip must lie along the corridors the robot walked.
+
+### 3.2 Send to robot: console edits reach a provisioned device (2026-11-18)
+
+*Written from the code, at the desk; not yet run on the device.* Schema
+0.0.26 on the bridge, the backend and the console.
+
+This replaces steps 3–4 of §3.1 for a device that already runs this map:
+the nav stack is up (§4.1), `NAV_ENABLED=true`, and `NAV_MAP_ID` names the
+map. The first files still go on by hand (§3, §3.1); so do a new map id, a
+device without `NAV_PLANNING_YAML`, and anything below when it refuses.
+
+**In the console:** Missions › Maps, the map, the **로봇 지도** block. A robot
+whose `nav_map_hash` differs from the floor's hash reads **다름**; **로봇에
+보내기** (engineers only, `configure`) sends `SYNC_MAP` with the floor's
+`content_hash`. LiveOps shows an amber line while they differ.
+
+**What the bridge does** (`robot_bridge/map_sync.py`, every step in the
+journal as `map sync: ...`):
+
+1. Downloads `GET /maps/<id>` and the floor's `planning` and `grid` with its
+   device key (`CLOUD_API_KEY`).
+2. Builds the files beside the ones it replaces: each grid as a plain 8-bit
+   PGM; each yaml a copy of the device's own, every line kept and only
+   `resolution:` / `origin:` rewritten when they differ (the `image:` line is
+   never changed, so the PGM keeps its name); `zones.json` as
+   `planning_grid.py` writes it.
+3. Hashes them. Not the console's version: it fails and touches nothing.
+4. Replaces only the parts whose hash changed (planning grid, localisation
+   grid, zones), and in each only the files whose bytes differ. Each file
+   first goes to `<name>.bak-<UTC time>` beside it (the newest 3 are kept);
+   the new one is renamed over it. Symlinks are followed. `nav.env` and the
+   bridge's `.env` are never changed.
+5. Makes them live without a restart: the zones reload into the bridge's zone
+   gate; the planning grid reloads through Nav2's `load_map` service on
+   `/planning_map_server` — with the obstacle cloud on, as the copy with
+   unknown served as occupied, rewritten in `~/.cache/roverhub/nav_stack/
+   planning_map/` exactly as the launch writes it; and, only if the
+   localisation grid changed, `/map_server/load_map` for AMCL.
+6. Hashes the real files again; the new `nav_map_hash` goes out with the next
+   registration.
+
+While it runs the bridge refuses walks, Set position, missions, Resume and a
+survey (`REJECTED_MAP_SYNCING`); driving by hand and every stop still work.
+
+**Refused, nothing touched:** nav off (`REJECTED_NAV_DISABLED`), another map
+(`REJECTED_NAV_MAP_MISMATCH`: "this robot is set up for map …"), a walk or
+its re-check running (`REJECTED_NAV_GOAL_ACTIVE`), a mission run active
+(`REJECTED_RUN_ACTIVE`), E-Stop (`REJECTED_ESTOP`), a survey holding the
+lidar (`REJECTED_SURVEY_ACTIVE`), another send in progress
+(`REJECTED_MAP_SYNC_BUSY`). The backend refuses first, in its own words, a
+bridge older than 0.0.26, a robot registered for another map, and a floor
+whose version moved on since the console loaded it.
+
+**Afterwards:**
+
+- *Planning grid or zones only:* nothing else to do. AMCL keeps its pose.
+- *Localisation grid changed:* the result says so and the console asks for
+  it: AMCL starts over on the new map, so **set the robot's position** (§6).
+  The saved pose is cleared too (§6.3).
+- *It failed after replacing files:* every file is put back from its
+  backup, the old maps are reloaded the same way, and the reason ends "the
+  previous map was restored". If the restore itself failed, the reason says
+  so and every nav goal is refused until the nav stack and the bridge are
+  restarted; the `.bak-` files beside each map file are the old versions.
+
+**Check it on the device** as in §3.1 step 5: `scripts/map_hash.py --expect
+<the console hash>` says `MATCH`.
+
+**What could not be checked at the desk:** the `load_map` calls against a
+running Nav2 (AMCL's and the global costmap's reaction to a new map), and how
+long a reload takes on the Jetson. The first run should watch
+`journalctl -u roverhub-bridge -f | grep 'map sync'` and the nav stack's own
+log, then place the robot and walk a short goal.
 
 ## 4. Start the stack
 

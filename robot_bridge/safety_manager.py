@@ -76,6 +76,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "START_MISSION", "STOP_MISSION", "DRIVE",
     "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION", "RESUME",
     "START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
+    # Replacing the robot's map (0.0.26) is a person's decision, and is refused
+    # while a run is active anyway.
+    "SYNC_MAP",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -101,7 +104,17 @@ NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CON
 # a map. Refused REJECTED_SURVEY_ACTIVE, ahead of every check but the E-Stop
 # latch, so the operator reads why. DRIVE and the manual controls are not here:
 # a survey is driven by hand.
-SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME"})
+SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME",
+                                         # No map server runs to reload (0.0.26).
+                                         "SYNC_MAP"})
+
+# While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
+# map files are being replaced and reloaded, so nothing may start that walks
+# on the map, places the robot on it, or takes the lidar from the nav stack.
+# Refused REJECTED_MAP_SYNCING, right after the E-Stop latch. The manual
+# controls stay: driving by hand does not use the map.
+MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME",
+                                           "START_SURVEY"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -114,7 +127,10 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POS
 # walk, and the scan under a survey. Idle is enough: nobody need hold control.
 # SET_CALIBRATION_MODE stays allowed throughout -- the calibration gates "auto"
 # itself (lidar_calibration.auto_blocked).
-SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"})
+# SYNC_MAP (0.0.26) is one too: it replaces files on the device and moves
+# nothing. Its own refusals -- a walk or a run active, another map -- are
+# command_sender's, which names them.
+SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -162,6 +178,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
+    "SYNC_MAP",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
@@ -334,6 +351,16 @@ class SafetyManager:
         # Why the robot is moving now (a drive in progress, measured motion),
         # or None. main wires it (make_robot_moving); until then None.
         self.moving_source: Callable[[], Optional[str]] = lambda: None
+        # Whether a map is being sent to the robot (map_sync.MapSync.active,
+        # 0.0.26). main wires it; until then -- and with nav off -- False.
+        self.map_sync_source: Callable[[], bool] = lambda: False
+
+    def _map_sync_active(self) -> bool:
+        try:
+            return bool(self.map_sync_source())
+        except Exception:  # noqa: BLE001 -- fail closed: the map may be half-replaced
+            logger.exception("map sync source failed; treating a map sync as active")
+            return True
 
     def _survey_active(self) -> bool:
         try:
@@ -548,6 +575,10 @@ class SafetyManager:
 
         if self._estop_active and command_type != "RESET_ESTOP":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
+
+        # See MAP_SYNC_LOCKED_COMMAND_TYPES.
+        if command_type in MAP_SYNC_LOCKED_COMMAND_TYPES and self._map_sync_active():
+            return SafetyCheckResult(approved=False, rejection_code="REJECTED_MAP_SYNCING")
 
         # See SURVEY_LOCKED_COMMAND_TYPES.
         if command_type in SURVEY_LOCKED_COMMAND_TYPES and self._survey_active():

@@ -388,6 +388,23 @@ class PoseMemory:
         except Exception:  # noqa: BLE001
             logger.exception("clearing the robot's saved position failed")
 
+    def map_changed(self, map_hash: Optional[str], problem: Optional[str], relocalise: bool) -> None:
+        """The map files were replaced while the bridge runs ("Send to robot",
+        map_sync.py): poses are saved under the new hash from now on. A new
+        localisation grid (`relocalise`) makes the saved pose meaningless --
+        AMCL starts over on it -- so it is cleared like a survey clears it.
+        Otherwise the pose still stands and is saved again at the next tick,
+        under the new hash. Never raises."""
+        try:
+            self._map_hash, self._map_problem = map_hash, problem
+            if relocalise:
+                self.invalidate("the robot's map was replaced")
+            else:
+                self._last_written = None
+                self._last_write_at = None
+        except Exception:  # noqa: BLE001
+            logger.exception("updating the saved position for a new map failed")
+
     def close(self) -> None:
         """A last save on the way out, then wait (bounded) for the disk.
         Never raises: it runs in run()'s finally."""
