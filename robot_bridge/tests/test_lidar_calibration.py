@@ -157,14 +157,90 @@ async def test_the_estimate_alone_republishes_at_most_every_10_s(make):
     cal = make()
     await cal.tick()
     n = len(cal.published)
-    cal.on_relay_line("calib_turn", turn_line(1.2))
+    cal.on_relay_line("calib_tilt", tilt_line(5.0))   # a still block: the estimate alone
     await cal.tick()
     assert len(cal.published) == n
     cal.clock.t += lc.PUBLISH_MIN_S
     await cal.tick()
-    assert len(cal.published) == n + 1 and cal.published[-1].measured.turns == 1
+    assert len(cal.published) == n + 1 and cal.published[-1].measured.still_samples == 40
     await cal.tick()
     assert len(cal.published) == n + 1          # nothing new
+
+
+# ---- the steps the console shows (schema 0.0.25) ------------------------------------------
+
+def refused_line(reason="ambiguous", theta=math.pi):
+    return {"a": [0.0, 0.0, theta], "b": None, "reason": reason}
+
+
+async def test_a_new_turn_publishes_at_once_kept_or_refused_even_the_same_reason(make):
+    cal = make()
+    await cal.tick()
+    n = len(cal.published)
+    cal.on_relay_line("calib_turn", turn_line(1.2))
+    await cal.tick()
+    assert len(cal.published) == n + 1
+    t = cal.published[-1].measured.last_turn
+    assert t.kept and t.reason is None and t.turned_deg == pytest.approx(math.degrees(1.2), abs=0.1)
+    for i in range(2):                           # the same refusal twice: both published
+        cal.on_relay_line("calib_turn", refused_line())
+        await cal.tick()
+        assert len(cal.published) == n + 2 + i
+        t = cal.published[-1].measured.last_turn
+        assert (t.kept, t.reason, t.turned_deg) == (False, "match_ambiguous", pytest.approx(180.0))
+    await cal.tick()
+    assert len(cal.published) == n + 3           # nothing new
+
+
+async def test_a_refused_turn_alone_is_published(make):
+    cal = make()
+    cal.on_relay_line("calib_turn", refused_line("no_scan"))
+    m = cal.status().measured
+    assert m is not None and m.x_m is None and m.pitch_deg is None and m.turns == 0
+    assert (m.turns_left, m.turns_right, m.offset_confident, m.tilt_confident) == (0, 0, False, False)
+    assert m.last_turn.reason == "match_no_scan" and not m.last_turn.kept
+
+
+async def test_counts_each_way_and_confidence_reach_the_status(make):
+    cal = make()
+    feed_turns(cal, n_each=2)
+    m = cal.status().measured
+    assert (m.turns, m.turns_left, m.turns_right) == (4, 2, 2)
+    assert m.offset_confident is False and m.tilt_confident is False
+    feed_turns(cal, n_each=3)
+    feed_tilt(cal, 5.0)
+    m = cal.status().measured
+    assert (m.turns, m.turns_left, m.turns_right) == (10, 5, 5)
+    assert m.offset_confident is True and m.tilt_confident is True
+    # the last turn fed was the 5th right one (feed_turns ends on -theta)
+    assert m.last_turn.kept and m.last_turn.turned_deg < 0
+
+
+def test_a_turn_without_a_usable_odometry_turn_has_no_angle(make):
+    cal = make()
+    cal.on_relay_line("calib_turn", {"a": "x"})
+    t = cal.status().measured.last_turn
+    assert (t.kept, t.reason, t.turned_deg) == (False, "malformed", None)
+    cal.on_relay_line("calib_turn", {"a": [0, 0, float("nan")], "b": [0, 0, 0]})
+    assert cal.status().measured.last_turn.turned_deg is None
+
+
+async def test_the_last_turn_is_neither_persisted_nor_kept_by_off(make):
+    cal = make()
+    cal.on_relay_line("calib_turn", refused_line())
+    stop = asyncio.Event()
+    stop.set()
+    await cal.run(stop)
+    assert make().status().measured is None      # a restart starts with none
+    await cal.set_mode(SetCalibrationModeParams(mode="off"), "op")
+    await cal.set_mode(SetCalibrationModeParams(mode="suggest"), "op")
+    assert cal.last_turn is None and cal.status().measured is None
+
+
+def test_an_unknown_reason_is_left_out_not_fatal(make):
+    cal = make()
+    cal.last_turn = {"at": "t", "kept": False, "reason": "dizzy", "turned_deg": 10.0}
+    assert cal.status().measured is None
 
 
 # ---- auto --------------------------------------------------------------------------------

@@ -179,3 +179,59 @@ def test_only_the_newest_windows_count():
         a, b = window(sign * math.radians(90), d=D)
         est.add_turn(turn_body(a, b), "new")
     assert est.estimate().x_m == pytest.approx(D[0], abs=1e-6)
+
+
+# ---- what the console is told (schema 0.0.25) ------------------------------------------
+
+def _add_turn_reasons_in_source() -> set:
+    """Every reason add_turn's source can return: the string constants it
+    passes to _reject, and match_<x> for each x in its `known` tuple plus
+    match_failed."""
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(me.MountEstimator.add_turn)))
+    found = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_reject" and node.args
+                and isinstance(node.args[0], ast.Constant)):
+            found.add(node.args[0].value)
+        if (isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "known" for t in node.targets)
+                and isinstance(node.value, ast.Tuple)):
+            found |= {f"match_{c.value}" for c in node.value.elts}
+    return found | {"match_failed"}
+
+
+def test_every_reason_add_turn_returns_is_on_the_wire():
+    import typing
+
+    from shared.schemas.sensors import TurnRefusal
+    wire = set(typing.get_args(TurnRefusal))
+    in_source = _add_turn_reasons_in_source()
+    assert len(in_source) >= 11
+    assert in_source <= wire, f"add_turn returns reasons the schema lacks: {in_source - wire}"
+    # and each one is really reachable
+    a, b = window(math.radians(90))
+    far_a, far_b = window(math.radians(90), d=(1.5, 0.0))
+    bodies = [{"a": [0, 0, 1.5], "b": None, "reason": r}
+              for r in ("few_points", "poor_fit", "ambiguous", "no_map", "no_scan", "boom")]
+    bodies += [{"a": "x"}, turn_body([0.0, 0.0, math.radians(20)], b),
+               turn_body(a, (b[0], b[1], b[2] + math.radians(5))), turn_body(a, b, fit_=0.3),
+               turn_body(far_a, far_b)]
+    got = {me.MountEstimator().add_turn(body, "t") for body in bodies}
+    assert got == wire
+
+
+def test_the_confidence_targets_match_the_schemas():
+    from shared.schemas.sensors import MOUNT_CONFIDENT_EACH_WAY, MOUNT_CONFIDENT_TURNS
+    assert me.CONFIDENT_TURNS == MOUNT_CONFIDENT_TURNS
+    assert me.CONFIDENT_EACH_WAY == MOUNT_CONFIDENT_EACH_WAY
+
+
+def test_left_is_counter_clockwise():
+    est = me.MountEstimator()
+    for theta in (90, 120, -100):
+        est.add_turn(turn_body(*window(math.radians(theta))), "t")
+    e = est.estimate()
+    assert (e.left, e.right, e.turns) == (2, 1, 3)

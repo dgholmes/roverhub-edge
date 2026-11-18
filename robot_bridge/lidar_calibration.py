@@ -55,6 +55,17 @@ before, and `in_use` is what it runs with: NAV_LIDAR_X/_Y/_Z from nav.env
 and the tilt from cloud_to_scan's floor_slope_x/_y in nav2_quad.yaml
 (`default_mount`).
 
+WHAT THE CONSOLE SEES OF THE TURNS (schema 0.0.25)
+--------------------------------------------------
+Besides the estimate itself, the status says how many turns were kept each
+way and whether the offset and the tilt are confident, and carries the
+newest turn the relay reported -- kept, or refused and why (mount_estimator's
+add_turn reason) -- so the console can show its steps and say why a turn did
+not count. A new turn, kept or refused, publishes at once (it is part of
+`_key`), not on the estimate's 10 s cadence. The last turn is not persisted:
+a restart starts with none. On a device whose shared/ predates 0.0.25 there
+is no LidarMountTurn and the status simply goes without it.
+
 PERSISTENCE
 -----------
 $XDG_STATE_HOME/roverhub/lidar_calibration.json (BRIDGE_STATE_DIR, as
@@ -87,6 +98,11 @@ from shared.schemas.sensors import (
     SetCalibrationModeParams,
     SetLidarMountParams,
 )
+
+try:   # schema 0.0.25; an older shared/ still calibrates, without the last turn
+    from shared.schemas.sensors import LidarMountTurn
+except ImportError:  # pragma: no cover - exercised only on an old device
+    LidarMountTurn = None
 
 import bridge_state
 from clock import utc_now
@@ -250,8 +266,31 @@ def auto_step(in_use: LidarMount, e: Estimate) -> Optional[LidarMount]:
     return None if new == _rounded(in_use) else new
 
 
-def estimate_model(e: Estimate) -> Optional[LidarMountEstimate]:
-    if e.x_m is None and e.pitch_deg is None:
+def turn_record(at: str, body, why: Optional[str]) -> dict:
+    """The last turn as the status carries it: when, kept or not and why not,
+    and the odometry's turn in degrees (body["a"][2], radians) when the line
+    has a finite one."""
+    turned = None
+    try:
+        v = float(body["a"][2])
+        if math.isfinite(v):
+            turned = round(math.degrees(v), 1)
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
+    return {"at": at, "kept": why is None, "reason": why, "turned_deg": turned}
+
+
+def estimate_model(e: Estimate, last_turn: Optional[dict] = None) -> Optional[LidarMountEstimate]:
+    """The estimate as published, or None when there is nothing to say: no
+    offset, no tilt and no turn seen yet. A refused turn alone is enough, so
+    the console can say why before any turn is kept."""
+    turn = None
+    if last_turn is not None and LidarMountTurn is not None:
+        try:
+            turn = LidarMountTurn.model_validate(last_turn)
+        except ValueError as exc:   # a reason this schema does not know
+            logger.warning("lidar calibration: last turn not published (%s)", exc)
+    if e.x_m is None and e.pitch_deg is None and turn is None:
         return None
 
     def r(v, n):
@@ -260,7 +299,9 @@ def estimate_model(e: Estimate) -> Optional[LidarMountEstimate]:
     return LidarMountEstimate(
         x_m=r(e.x_m, 4), y_m=r(e.y_m, 4), sd_x_m=r(e.sd_x_m, 4), sd_y_m=r(e.sd_y_m, 4),
         roll_deg=r(e.roll_deg, 3), pitch_deg=r(e.pitch_deg, 3), sd_tilt_deg=r(e.sd_tilt_deg, 3),
-        turns=e.turns, still_samples=e.still_samples, since=e.since, updated_at=e.updated_at)
+        turns=e.turns, still_samples=e.still_samples, since=e.since, updated_at=e.updated_at,
+        turns_left=e.left, turns_right=e.right, offset_confident=e.offset_confident,
+        tilt_confident=e.tilt_confident, last_turn=turn)
 
 
 # ---- the calibration ---------------------------------------------------------------
@@ -293,6 +334,8 @@ class LidarCalibration:
         self._last_persist = clock()
         self._last_auto: Optional[float] = None
         self._published_key = None
+        self.last_turn: Optional[dict] = None   # turn_record's; not persisted
+        self._turns_seen = 0                    # every calib_turn, kept or not
 
     # ---- loading and saving ----------------------------------------------------
     def _load_state(self) -> None:
@@ -360,6 +403,8 @@ class LidarCalibration:
                             math.degrees(float(body["a"][2])), len(self.estimator.turns))
             else:
                 logger.info("lidar calibration: turn not used (%s)", why)
+            self.last_turn = turn_record(at, body, why)
+            self._turns_seen += 1
         elif key == "calib_tilt":
             why = self.estimator.add_tilt(body, at)
             if why is not None:
@@ -378,13 +423,16 @@ class LidarCalibration:
         e = self._estimate()
         return LidarMountStatus(
             robot_id=self.robot_id, site_id=self.site_id, mode=self.mode, in_use=self.in_use,
-            measured=estimate_model(e) if e is not None else None, differs=differs(self.in_use, e),
+            measured=estimate_model(e, self.last_turn) if e is not None else None,
+            differs=differs(self.in_use, e),
             history=list(self.history[:MAX_MOUNT_HISTORY]), updated_at=_iso())
 
     def _key(self, status: LidarMountStatus):
-        """What makes a publish immediate: anything but the estimate itself."""
+        """What makes a publish immediate: anything but the estimate itself --
+        and a new turn, kept or refused (counted, so the same reason twice is
+        still new), so the console hears about it within a tick."""
         return (status.mode, status.in_use, status.differs, len(status.history),
-                status.history[0].at if status.history else None)
+                status.history[0].at if status.history else None, self._turns_seen)
 
     async def _publish(self, status: Optional[LidarMountStatus] = None) -> LidarMountStatus:
         status = status or self.status()
@@ -431,6 +479,7 @@ class LidarCalibration:
             self.mode = params.mode
             if self.mode == "off":
                 self.estimator.clear()
+                self.last_turn = None
             await self._persist()
         return await self._publish()
 

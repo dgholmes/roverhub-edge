@@ -288,6 +288,25 @@ now x … (manual by …)`. The reasons a turn is not used:
 | `match_ambiguous` | The view slides along itself — a long featureless corridor. Turn somewhere with corners. |
 | `match_few_points` | Too little in range. |
 | `out_of_range` | The answer is over 1 m: something went badly wrong in that turn. |
+| `match_no_map`, `match_no_scan` | The relay had no scan (or no map) to match against: are the lidar and nav running? |
+| `match_failed`, `malformed` | The match failed for another reason, or the relay's line made no sense. |
+
+**What the console shows of this (schema 0.0.25, 2026-11-18).** Systems ›
+Sensors lays the mount out as three steps — tilt, forward/sideways position,
+height and direction — instead of two columns of numbers. The status the
+bridge publishes now says how many turns were kept **each way**
+(`turns_left` / `turns_right`; left = counter-clockwise), whether the offset
+and the tilt are **confident** (`offset_confident` / `tilt_confident`), and
+the **newest turn** it saw, kept or refused with one of the reasons above
+(`last_turn`). So the position step shows "turn n/8" with a bar for each
+direction against the 3-each-way target, and a refused turn says why within
+a second — a new turn, kept or not, publishes at once rather than on the
+estimate's 10 s cadence, and the status is published even when the only
+thing to say is a refusal. Each step has its own Apply (the tilt step applies
+pitch and roll only; the position step x and y only). The last turn is not
+persisted: after a bridge restart the console shows none until the next turn.
+A bridge older than 0.0.25 leaves those fields empty and the console shows
+the total only.
 
 The estimate (the newest 40 turns and 60 still stretches), the mode and the
 history are kept across restarts in
