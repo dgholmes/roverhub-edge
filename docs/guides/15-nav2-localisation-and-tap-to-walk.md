@@ -1142,6 +1142,89 @@ moved into the map with TF, or dropped with `nav relay: nav path dropped: …`
 in the bridge's journal. A bridge whose `shared/` predates 0.0.24 runs as
 before and logs once that it will not send the route.
 
+### 7.4 When a walk gets stuck (2026-11-18, schema 0.0.27)
+
+*Written from the code on 2026-11-18, not yet run on the device.* On
+2026-11-17 a 5.7 m walk turned on the spot for a minute and the operator had
+no way to steer it. Now the bridge holds a walk that is really stuck, works
+out other ways to the goal, and draws them on the console's map.
+
+**What counts as stuck** (`nav_stuck.py`), only while a goal is accepted and
+walking:
+
+| Reason | Rule | Setting |
+|---|---|---|
+| `no_route` | No successful plan for 10 s in a row (every `nav/path` line says `planning_failed`). One failed replan does not count. | `NAV_STUCK_NO_ROUTE_S` (0 = off) |
+| `no_progress` | Less than 0.3 m closer to the goal, along the path, in 30 s. Not judged within 0.5 m of the goal. | `NAV_STUCK_MIN_PROGRESS_M`, `NAV_STUCK_PROGRESS_WINDOW_S` (0 = off) |
+| `nav2_aborted` | Nav2 gave up on the goal. Before 0.0.27 this ended the walk. | — |
+
+E-Stop, a lost position, a low battery, someone taking control, the remote, a
+stale scan and the zones are **not** stuck. They stop the walk as before.
+
+**What happens:**
+
+1. The robot stops and stands where it is. The Nav2 goal is cancelled and the
+   bridge still holds control as `nav:<goal>`.
+2. The relay child works out the other ways (`route_options.py`, about 1.5 s
+   at most). It uses the planning grid as Nav2 serves it on `/planning_map`,
+   with unknown counted as occupied. The robot's centre is kept 0.21 m from
+   walls (the padded half-width, §8). A disc of 0.6 m round the stuck spot is
+   blocked. The stuck spot is 0.7 m ahead of the robot on the route that
+   failed.
+   - A and B: up to two routes. B must pass something on the other side
+     from A, share less than half its length with A, and be under 2.5 times
+     as long.
+   - Nearest: only when there is no route. It is the reachable point nearest
+     the goal, if that is within 3 m of the goal.
+   - Back: the way to where this walk started.
+
+   An option that crosses a no-go zone, a stairs zone or the boundary is
+   dropped. The check uses the zone gate's own margin.
+3. `/state`'s `nav_goal` goes `stuck`, carrying all of this. What happens next
+   depends on the robot's setting, `nav_stuck_policy`. It is stored in
+   `bridge-state.json` and set from the console with `SET_NAV_STUCK_POLICY`:
+   - **ask** (default): wait for the console's `NAV_RESOLVE`, then stop after
+     `NAV_STUCK_DECIDE_S` (60 s) as `aborted / stuck_timeout`.
+   - **auto**: take the shortest route, else the nearest point. This happens
+     once per walk. If the walk gets stuck again, or there is nothing to take,
+     it stops with the stuck reason. Mission legs always use auto.
+   - **stop**: stop with the stuck reason.
+
+   The final status keeps the options.
+
+**Answering it.** `NAV_RESOLVE {goal_id, choice, option_id}` goes through every
+gate that `NAV_GOTO` goes through. It is refused if the goal is not stuck or the
+option was not offered. A refusal leaves the walk stuck.
+- `route` walks the chosen points with Nav2's **FollowPath** (`follow_path` on
+  `controller_server`). It does not use NavigateThroughPoses, because that
+  replans between poses with the same planner that just failed. FollowPath
+  follows the line drawn, with RPP's collision check, the progress checker and
+  the collision monitor as usual. It does not replan around something new: if
+  the route is blocked too, it is stuck again.
+  - A or B ends `succeeded`.
+  - Nearest ends `aborted / reached_nearest`.
+  - Back ends `canceled / returned_to_start`.
+- `retry` clears both costmaps (`clear_entirely_*_costmap`) and sends the
+  original goal again.
+- `cancel` ends the walk as `canceled`. The robot stays standing.
+
+Check on the device (the stack running, §4):
+
+```bash
+ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml; ros2 action list | grep -E "follow_path|navigate_to_pose"; ros2 service list | grep clear_entirely; ros2 topic info /planning_map'
+```
+
+You should see `/follow_path`, `/navigate_to_pose`, both `clear_entirely_*`
+services, and one publisher on `/planning_map`. The bridge journal logs each
+stuck walk as follows:
+
+- `is stuck (<reason>)`
+- `held stuck (...): A 10.4 m, B 17.0 m, back 4.8 m`
+- the relay's `route options N in M ms` line
+
+**Test on the robot, with someone watching:** put a box in a doorway that has
+another way round, tap a goal through the doorway, and choose A.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

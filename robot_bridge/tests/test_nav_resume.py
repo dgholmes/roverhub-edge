@@ -509,9 +509,13 @@ async def test_other_supervisor_refusals_end_the_goal_at_once(make_config, setup
 
 
 async def test_a_nav2_abort_is_not_re_checked(make_config):
+    # It is held stuck instead (0.0.27, nav_stuck.py); with the "stop" policy
+    # it then ends as it always did.
     rig = await _rig(make_config)
+    rig.nav.stuck_policy = lambda: "stop"
     await rig.goto()
     await rig.answer("aborted")
+    await rig.nav._drain_tails()
     assert (rig.nav.status.state, rig.nav.status.reason) == ("aborted", "nav2_aborted")
     assert not rig.nav.rechecking
 

@@ -79,6 +79,16 @@ becomes a WalkCheckSample, kept as `last_walk_check` and handed to
 `on_walk_check` -- NavSupervisor's WalkLocalisationGate, which alone judges
 it. A line naming an earlier goal is dropped, like a goal_state word.
 
+When a walk gets stuck (2026-11-18, schema 0.0.27, nav_relay_process.py WHEN
+A WALK GETS STUCK): `route_options` asks the child for other ways to the goal
+(an answer, or NavLinkError -- an unanswered search offers nothing),
+`send_route` walks a chosen one with FollowPath -- a goal like send_goal's,
+numbered the same way and answered by the same goal_state words -- and
+`clear_costmaps` clears both costmaps before a retry. The latest planned-path
+line about the latest goal is also kept, as `last_nav_path` (with
+`last_nav_path_at`), because the stuck detector (nav_stuck.py) reads whether
+the planner keeps failing and how far the plan says the goal still is.
+
 Restoring a saved pose (2026-11-16, pose_memory.py): `restore_pose` sends the
 pose the bridge saved as an initial_pose marked `restore`, placed like an
 operator's but never published without a scan to match it against. Every
@@ -140,6 +150,15 @@ MAP_KINDS = frozenset({"planning", "localisation"})
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
 # Why a placement was not matched (nav_relay_process.Localiser.place).
 PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable"})
+
+# A stuck walk's other ways: the child's own budget (at most
+# nav_relay_process.ROUTE_OPTIONS_MAX_BUDGET_S) plus building the grid from a
+# fresh /planning_map, plus a margin. A clear: the child waits up to 2 + 5 s
+# on each of the two costmaps.
+ROUTE_OPTIONS_TIMEOUT_S = 10.0
+CLEAR_COSTMAPS_TIMEOUT_S = 16.0
+# Most points a route option may carry (shared.schemas.nav_path's bound).
+MAX_OPTION_POINTS = 400
 
 # The scan sources the child reports, in the order the supervisor checks them.
 SCAN_SOURCES: tuple[str, ...] = tuple(SCAN_TOPICS)
@@ -235,6 +254,29 @@ class NavPathSample:
     points: tuple[tuple[float, float], ...]
     length_m: Optional[float]
     planning_failed: bool
+
+
+@dataclass(frozen=True)
+class RouteOptionLine:
+    """One option in a `route_options_result`: map-frame points from the
+    robot to `end`."""
+
+    option_id: str
+    points: tuple[tuple[float, float], ...]
+    length_m: float
+    end: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class RouteOptions:
+    """The child's answer to route_options (nav_relay_process OTHER WAYS)."""
+
+    routes: tuple[RouteOptionLine, ...]
+    nearest: Optional[RouteOptionLine]
+    back: Optional[RouteOptionLine]
+    reason: Optional[str]
+    notes: tuple[str, ...]
+    ms: int
 
 
 @dataclass(frozen=True)
@@ -437,6 +479,47 @@ def _map_load(obj) -> Optional[MapLoad]:
     return MapLoad(obj["map"], obj["ok"], url, result, reason, converted)
 
 
+def _pair(value) -> Optional[tuple[float, float]]:
+    if isinstance(value, list) and len(value) == 2 and all(_finite(v) for v in value):
+        return float(value[0]), float(value[1])
+    return None
+
+
+def _route_option(obj) -> Optional[RouteOptionLine] | bool:
+    """One option, None for null, False if it is malformed."""
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        return False
+    oid, points, length, end = obj.get("id"), obj.get("points"), obj.get("length_m"), _pair(obj.get("end"))
+    if not isinstance(oid, str) or not oid or not _finite(length) or length < 0 or end is None:
+        return False
+    if not isinstance(points, list) or not 2 <= len(points) <= MAX_OPTION_POINTS:
+        return False
+    parsed = [_pair(p) for p in points]
+    if any(p is None for p in parsed):
+        return False
+    return RouteOptionLine(oid, tuple(parsed), float(length), end)
+
+
+def _route_options(obj) -> Optional[RouteOptions]:
+    """A route_options_result body, or None if it is malformed."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("routes"), list):
+        return None
+    routes = [_route_option(r) for r in obj["routes"]]
+    if any(r is None or r is False for r in routes) or len(routes) > 2:
+        return None
+    nearest, back = _route_option(obj.get("nearest")), _route_option(obj.get("back"))
+    if nearest is False or back is False:
+        return None
+    reason, notes, ms = obj.get("reason"), obj.get("notes", []), obj.get("ms", 0)
+    if reason is not None and not isinstance(reason, str):
+        return None
+    if not isinstance(notes, list) or not all(isinstance(n, str) for n in notes) or type(ms) is not int:
+        return None
+    return RouteOptions(tuple(routes), nearest, back, reason, tuple(notes), ms)
+
+
 def _optional_number(value) -> Optional[float] | bool:
     if value is None:
         return None
@@ -630,6 +713,11 @@ class NavLink:
         # latest goal (nav_path_feed.py). A failure in it never affects the link.
         self.on_nav_path: Optional[Callable[[NavPathSample], None]] = None
         self._nav_path_listener_failures = 0
+        # The latest planned-path line about the latest goal, and when it was
+        # read (this process's clock); None from each send until one arrives.
+        # The stuck detector reads it (nav_stuck.py).
+        self.last_nav_path: Optional[NavPathSample] = None
+        self.last_nav_path_at: Optional[float] = None
         # The child's idle re-localising: its latest line, and the quiet "ok"
         # checks it has counted in all.
         self.last_idle_relocalise: Optional[IdleRelocalisation] = None
@@ -811,13 +899,59 @@ class NavLink:
         Everything before the write is synchronous, so from the moment this is
         called no word about an earlier goal counts, and no /cmd_vel sample
         that steered toward it can be forwarded under this one."""
+        seq = self._next_goal()
+        await self._send({"goal": {"x": x, "y": y, "yaw": yaw, "id": seq}})
+        return seq
+
+    async def send_route(self, points, yaw: Optional[float]) -> int:
+        """Walk exactly these map-frame points with Nav2's FollowPath
+        (nav_relay_process WALKING A CHOSEN ROUTE); a None yaw ends facing
+        along the last segment. A goal like send_goal's: numbered, and
+        answered by goal_state words. Raises NavLinkError if it cannot be
+        handed over."""
+        seq = self._next_goal()
+        await self._send({"follow": {"points": [[float(x), float(y)] for x, y in points], "yaw": yaw,
+                                     "id": seq}})
+        return seq
+
+    def _next_goal(self) -> int:
+        """Synchronous, before any write: from here no word, sample or path
+        about an earlier goal counts."""
         self.goal_seq += 1
-        seq = self.goal_seq
         self.goal_state = None
         self.last_cmd_vel = None
         self.last_walk_check = None
-        await self._send({"goal": {"x": x, "y": y, "yaw": yaw, "id": seq}})
-        return seq
+        self.last_nav_path = None
+        self.last_nav_path_at = None
+        return self.goal_seq
+
+    async def route_options(
+        self, robot, goal, *, start=None, stuck_at=None, block_m: float, inflate_m: float,
+        budget_s: float, timeout_s: float = ROUTE_OPTIONS_TIMEOUT_S,
+    ) -> RouteOptions:
+        """Other ways to `goal` from `robot` on the planning grid (nav_relay_
+        process OTHER WAYS). Raises NavLinkError when it cannot be sent or is
+        not answered in time."""
+        def xy(p):
+            return None if p is None else [float(p[0]), float(p[1])]
+
+        answer = await self._request(
+            "route_options",
+            {"robot": xy(robot), "goal": xy(goal), "start": xy(start), "stuck_at": xy(stuck_at),
+             "block_m": block_m, "inflate_m": inflate_m, "budget_s": budget_s},
+            "route_options_result", timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            raise answer
+        return answer
+
+    async def clear_costmaps(self, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
+        """Clear both costmaps. None when both cleared, else why not --
+        including no answer in time. Raises NavLinkError only if it cannot be
+        sent."""
+        answer = await self._request("clear_costmaps", {}, "clear_costmaps_result", timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            return str(answer)
+        return answer
 
     async def set_initial_pose(self, x: float, y: float, yaw: float) -> Optional[PlacedPose]:
         """Place the robot at (x, y, yaw) in the map frame: the child matches
@@ -1117,6 +1251,8 @@ class NavLink:
                 logger.debug("nav path for goal %d ignored: the latest goal is %d",
                              path.goal, self.goal_seq)
                 return
+            self.last_nav_path = path
+            self.last_nav_path_at = self._clock()
             listener = self.on_nav_path
             if listener is not None:
                 try:
@@ -1187,6 +1323,36 @@ class NavLink:
                 logger.info("nav relay load_map_result for request %d ignored: nothing is waiting for it", seq)
                 return
             future.set_result(answer)
+        elif "clear_costmaps_result" in msg:
+            body = msg["clear_costmaps_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            ok = body.get("ok") if isinstance(body, dict) else None
+            reason = body.get("reason") if isinstance(body, dict) else None
+            if type(seq) is not int or type(ok) is not bool or (reason is not None and not isinstance(reason, str)):
+                self._skip(raw)
+                return
+            answer = None if ok else (reason or "the costmaps were not cleared")
+            (logger.info if ok else logger.warning)(
+                "nav relay clear_costmaps %d: %s", seq, "cleared" if ok else answer)
+            future = self._pending.get(("clear_costmaps_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
+        elif "route_options_result" in msg:
+            body = msg["route_options_result"]
+            answer = _route_options(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                # Skipped: the waiter times out, and no option is offered.
+                self._skip(raw)
+                return
+            logger.info(
+                "nav relay route options %d in %d ms: %d route(s)%s%s%s%s", seq, answer.ms, len(answer.routes),
+                ", nearest" if answer.nearest else "", ", back" if answer.back else "",
+                f" ({answer.reason})" if answer.reason else "",
+                ("; " + "; ".join(answer.notes)) if answer.notes else "")
+            future = self._pending.get(("route_options_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
         elif "idle_relocalise" in msg:
             sample = _idle_relocalisation(msg["idle_relocalise"], self._clock())
             if sample is None:

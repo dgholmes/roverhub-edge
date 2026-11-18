@@ -197,6 +197,14 @@ class BridgeConfig:
     # 2-15 s after two such stops). Past it the goal ends as before. 0..60 s;
     # 0 turns the wait off and every such stop ends the goal at once.
     nav_resume_wait_s: float = 15.0
+    # When a walk gets stuck (nav_stuck.py, schema 0.0.27): no successful plan
+    # for NAV_STUCK_NO_ROUTE_S in a row, or less than NAV_STUCK_MIN_PROGRESS_M
+    # closer to the goal in NAV_STUCK_PROGRESS_WINDOW_S; 0 turns that rule
+    # off. NAV_STUCK_DECIDE_S is how long "ask" waits for an answer.
+    nav_stuck_no_route_s: float = 10.0
+    nav_stuck_progress_window_s: float = 30.0
+    nav_stuck_min_progress_m: float = 0.3
+    nav_stuck_decide_s: float = 60.0
     # The lidar scan feed (scan_feed.py): how often the relay child sends the
     # newest /scan in the map frame, for the console to draw on the map --
     # points on the walls mean the position is right. 0 turns it off. Only
@@ -434,6 +442,14 @@ class BridgeConfig:
                 "nav_resume_wait_s (NAV_RESUME_WAIT_S) must be a finite number in 0..60 s "
                 f"-- 0 turns the position re-check after a walk-check stop off -- got {wait!r}"
             )
+        for name, env, low, high in (
+                ("nav_stuck_no_route_s", "NAV_STUCK_NO_ROUTE_S", 0.0, 120.0),
+                ("nav_stuck_progress_window_s", "NAV_STUCK_PROGRESS_WINDOW_S", 0.0, 300.0),
+                ("nav_stuck_min_progress_m", "NAV_STUCK_MIN_PROGRESS_M", 0.0, 5.0),
+                ("nav_stuck_decide_s", "NAV_STUCK_DECIDE_S", 5.0, 600.0)):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not (math.isfinite(value) and low <= value <= high):
+                raise ValueError(f"{name} ({env}) must be a finite number in {low:g}..{high:g}, got {value!r}")
         # NAV_RESTORE_POSE=false is the way to turn restoring off, not 0 h.
         age = self.nav_restore_pose_max_age_h
         if type(age) not in (int, float) or not (math.isfinite(age) and 0 < age <= 720.0):
@@ -502,6 +518,10 @@ class BridgeConfig:
             nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
             nav_walk_check=os.environ.get("NAV_WALK_CHECK", "true").strip().lower() != "false",
             nav_resume_wait_s=float(os.environ.get("NAV_RESUME_WAIT_S", "15.0")),
+            nav_stuck_no_route_s=float(os.environ.get("NAV_STUCK_NO_ROUTE_S", "10")),
+            nav_stuck_progress_window_s=float(os.environ.get("NAV_STUCK_PROGRESS_WINDOW_S", "30")),
+            nav_stuck_min_progress_m=float(os.environ.get("NAV_STUCK_MIN_PROGRESS_M", "0.3")),
+            nav_stuck_decide_s=float(os.environ.get("NAV_STUCK_DECIDE_S", "60")),
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
             nav_restore_pose=os.environ.get("NAV_RESTORE_POSE", "true").strip().lower() != "false",

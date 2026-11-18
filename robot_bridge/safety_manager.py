@@ -39,6 +39,8 @@ GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
 PASSIVE_LOCKED_COMMAND_TYPES = {
     # RESUME (0.0.16) restarts a blocked run, which stands the robot up first.
     "TAKE_CONTROL", "START_MISSION", "NAV_GOTO", "RESUME",
+    # Answering a stuck walk with a route or a retry walks it (0.0.27).
+    "NAV_RESOLVE",
     "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
@@ -79,11 +81,16 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Replacing the robot's map (0.0.26) is a person's decision, and is refused
     # while a run is active anyway.
     "SYNC_MAP",
+    # A stuck walk's answer and the robot's stuck setting (0.0.27) are a
+    # person's -- except the NAV_RESOLVE the bridge sends for a stuck leg itself
+    # ("auto"), let through by MISSION_FORBIDDEN_COMMAND_TYPES below.
+    "NAV_RESOLVE", "SET_NAV_STUCK_POLICY",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
-# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16).
-MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO"}
+# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16) and the
+# NAV_RESOLVE a stuck leg takes its other way with (0.0.27, always "auto").
+MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE"}
 
 # A nav goal holds control as f"nav:{goal_id}" while it walks (nav_goals.py).
 # Never sent on the wire: it is the bridge's own label for its own hold.
@@ -95,8 +102,10 @@ NAV_OWNER_PREFIX = "nav:"
 # goal runs (moving the robot's believed position would silently redirect the
 # walk); RELEASE_CONTROL ends the goal. NAV_CANCEL and ESTOP are approved
 # before any of this. An operator's TAKE_CONTROL is handled separately: the
-# person wins (Review Focus #4).
-NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CONTROL"})
+# person wins (Review Focus #4). NAV_RESOLVE (0.0.27) answers a stuck walk,
+# and like NAV_GOTO anyone may send it -- the gates that follow, and the
+# supervisor's, still apply to a route or a retry.
+NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "RESET_POSITION", "RELEASE_CONTROL"})
 
 # While a survey has the lidar (survey_controller.lidar_held: starting,
 # recording, saving) the nav stack has none: it has yielded the lidar
@@ -104,7 +113,7 @@ NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "RESET_POSITION", "RELEASE_CON
 # a map. Refused REJECTED_SURVEY_ACTIVE, ahead of every check but the E-Stop
 # latch, so the operator reads why. DRIVE and the manual controls are not here:
 # a survey is driven by hand.
-SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME",
+SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
                                          # No map server runs to reload (0.0.26).
                                          "SYNC_MAP"})
 
@@ -113,7 +122,7 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POS
 # on the map, places the robot on it, or takes the lidar from the nav stack.
 # Refused REJECTED_MAP_SYNCING, right after the E-Stop latch. The manual
 # controls stay: driving by hand does not use the map.
-MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_POSITION", "RESUME",
+MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
                                            "START_SURVEY"})
 
 # Settings that move nothing and need neither the robot nor its battery:
@@ -130,7 +139,10 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "START_MISSION", "RESET_P
 # SYNC_MAP (0.0.26) is one too: it replaces files on the device and moves
 # nothing. Its own refusals -- a walk or a run active, another map -- are
 # command_sender's, which names them.
-SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP"})
+# SET_NAV_STUCK_POLICY (0.0.27): what the robot does when a walk gets stuck,
+# stored on the bridge; it moves nothing.
+SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
+                                   "SET_NAV_STUCK_POLICY"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -178,7 +190,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
-    "SYNC_MAP",
+    "SYNC_MAP", "SET_NAV_STUCK_POLICY",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
@@ -571,6 +583,11 @@ class SafetyManager:
         # survey; the operator decides what becomes of it) and at any battery.
         if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL",
                             "STOP_SURVEY"):
+            return SafetyCheckResult(approved=True)
+        # Answering a stuck walk with "cancel" (0.0.27) is NAV_CANCEL by
+        # another name: it only ends the walk. A route or a retry walks, and
+        # meets every gate below like NAV_GOTO.
+        if command_type == "NAV_RESOLVE" and isinstance(params, dict) and params.get("choice") == "cancel":
             return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":

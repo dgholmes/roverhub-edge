@@ -1055,7 +1055,8 @@ def test_a_mission_may_send_nav_goto_at_the_gate_but_not_carry_one_as_a_program_
     assert r.approved, r.rejection_code
     assert mission_command_allowed("NAV_GOTO") is True
     assert mission_step_allowed("NAV_GOTO") is False
-    assert MISSION_FORBIDDEN_COMMAND_TYPES == MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO"}
+    # and NAV_RESOLVE (0.0.27): a stuck leg's own "auto" answer
+    assert MISSION_FORBIDDEN_COMMAND_TYPES == MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE"}
 
 
 def test_another_missions_nav_goto_is_still_not_the_owner(make_config):

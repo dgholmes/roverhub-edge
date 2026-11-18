@@ -595,15 +595,22 @@ def test_a_walk_check_stop_is_resent_through_the_senders_nav_goto_path():
     THE POSITION); without nav there is nothing to wire."""
     class _Nav:
         on_resume = None
+        on_auto_resolve = None
 
     class _Sender:
         async def resend_nav_goal(self, goal_id, goal, initiated_by, *, robot_id=""):
+            return robot_id
+
+        async def auto_resolve_nav(self, goal_id, option_id, initiated_by, *, robot_id=""):
             return robot_id
 
     nav, sender = _Nav(), _Sender()
     main.attach_nav_resume(nav, sender, "robot-7")
     assert nav.on_resume.func == sender.resend_nav_goal
     assert nav.on_resume.keywords == {"robot_id": "robot-7"}
+    # a stuck walk's "auto" answer goes the same way (0.0.27)
+    assert nav.on_auto_resolve.func == sender.auto_resolve_nav
+    assert nav.on_auto_resolve.keywords == {"robot_id": "robot-7"}
     main.attach_nav_resume(None, sender, "robot-7")  # nav off: a no-op
     import inspect
     source = inspect.getsource(main.run)

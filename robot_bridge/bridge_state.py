@@ -1,5 +1,6 @@
 """What the bridge must not forget across a restart: the E-Stop latch and who
-holds control (tracker 2-05).
+holds control (tracker 2-05) -- and, since 2026-11-18 (schema 0.0.27), what the
+robot does when a walk gets stuck (`nav_stuck_policy`).
 
 WHY
 ---
@@ -51,6 +52,15 @@ and the write follows on a writer thread, a few milliseconds later; a crash
 inside that window restores the state before it. Snapshots coalesce: the
 thread always writes the newest.
 
+THE STUCK POLICY (0.0.27)
+-------------------------
+"ask" | "auto" | "stop" (nav_goals WHEN A WALK GETS STUCK), set by
+SET_NAV_STUCK_POLICY and reported on /state. Stored in the same file, an extra
+key a bridge older than 0.0.27 ignores (STATE_VERSION is unchanged). Missing
+-- first boot, an older file -- is "ask"; a value that is not one of the three
+is "ask" too, with a warning: unlike the latch, no value of it is unsafe, so it
+never makes the file unusable.
+
 Command activity (each well-formed command, the same events IdleMonitor counts)
 moves `last_command_at`, but is written at most every ACTIVITY_PERSIST_S while
 someone holds control, and never while nobody does: a restored hold may then be
@@ -90,6 +100,19 @@ ACTIVITY_PERSIST_S = 30.0
 
 # How long shutdown waits for the last write.
 FLUSH_TIMEOUT_S = 2.0
+
+NAV_STUCK_POLICIES = ("ask", "auto", "stop")
+DEFAULT_NAV_STUCK_POLICY = "ask"
+
+
+def restore_nav_stuck_policy(data: Optional[dict]) -> tuple[str, Optional[str]]:
+    """(the policy to start with, a problem to warn about or None)."""
+    if not isinstance(data, dict) or data.get("nav_stuck_policy") is None:
+        return DEFAULT_NAV_STUCK_POLICY, None
+    value = data["nav_stuck_policy"]
+    if value in NAV_STUCK_POLICIES:
+        return value, None
+    return DEFAULT_NAV_STUCK_POLICY, f"nav_stuck_policy is {value!r}, not one of {', '.join(NAV_STUCK_POLICIES)}"
 
 
 class StateFileError(Exception):
@@ -308,8 +331,11 @@ class BridgeStatePersister:
     def __init__(
         self, safety: "SafetyManager", writer: StateWriter, robot_id: str, boot_id: str, *,
         last_command_at: Optional[float] = None, clock: Callable[[], float] = time.time,
-        activity_persist_s: float = ACTIVITY_PERSIST_S,
+        activity_persist_s: float = ACTIVITY_PERSIST_S, nav_stuck_policy: str = DEFAULT_NAV_STUCK_POLICY,
     ) -> None:
+        self._nav_stuck_policy = nav_stuck_policy
+        # Called after SET_NAV_STUCK_POLICY changed it (main: publish /state).
+        self.on_policy_change: Optional[Callable[[], None]] = None
         self._safety = safety
         self._writer = writer
         self._robot_id = robot_id
@@ -329,7 +355,30 @@ class BridgeStatePersister:
             "last_command_at": self._last_command_at,
             "written_at": now,
             "bridge_boot_id": self._boot_id,
+            "nav_stuck_policy": self._nav_stuck_policy,
         }
+
+    @property
+    def policy(self) -> str:
+        """What the robot does when a walk gets stuck (THE STUCK POLICY)."""
+        return self._nav_stuck_policy
+
+    def set_policy(self, policy: str) -> None:
+        """SET_NAV_STUCK_POLICY. Raises ValueError for anything but the three."""
+        if policy not in NAV_STUCK_POLICIES:
+            raise ValueError(f"no such stuck policy: {policy!r}")
+        changed = policy != self._nav_stuck_policy
+        self._nav_stuck_policy = policy
+        self.save()
+        if changed:
+            logger.info("when a walk gets stuck the robot will now %s", {
+                "ask": "ask", "auto": "decide by itself", "stop": "stop"}[policy])
+        listener = self.on_policy_change
+        if listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.exception("stuck policy listener failed")
 
     def save(self) -> None:
         """Never raises: SafetyManager calls it on the E-Stop path."""
@@ -386,9 +435,13 @@ def open_bridge_state(
     else:
         logger.info("bridge state restored from %s: %s", path, restored.summary)
     safety.restore(restored.estop_latched, restored.control_owner)
+    policy, problem = restore_nav_stuck_policy(data)
+    if problem is not None:
+        logger.warning("bridge state: %s -- asking when a walk gets stuck", problem)
     persister = BridgeStatePersister(
-        safety, writer, config.robot_id, boot_id, last_command_at=restored.last_command_at, clock=clock)
+        safety, writer, config.robot_id, boot_id, last_command_at=restored.last_command_at, clock=clock,
+        nav_stuck_policy=policy)
     safety.on_persist = persister.on_safety_change
-    if restored.rewrite:
+    if restored.rewrite or problem is not None:
         persister.save()
     return restored, persister

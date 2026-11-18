@@ -133,6 +133,59 @@ a take-over never releases the mission's (or the operator's) hold.
 `wait_for_end(goal_id)` is how a leg learns its outcome: resolved by `_end()`
 and on supersede, with the goal's terminal status.
 
+WHEN A WALK GETS STUCK (2026-11-18, schema 0.0.27)
+--------------------------------------------------
+On 2026-11-17 a 5.7 m tap-to-walk turned on the spot for a minute and the
+operator had no way to steer it. Now an accepted, armed goal that nav_stuck.py
+judges stuck -- no_route, no_progress, or Nav2's own abort (nav2_aborted) --
+is HELD instead of ended (or left to spin):
+
+  1. At once, synchronously: the supervisor is disarmed, and the goal stays
+     `active` with reason `stuck_checking: <reason>` while the next steps run.
+  2. The drive is stopped and the Nav2 goal cancelled (not for nav2_aborted:
+     Nav2 is done with it), so the robot stands where it is.
+  3. The relay works out the other ways (NavLink.route_options: up to two
+     routes to the goal, the nearest reachable point, the way back to where
+     this walk started), with the stuck spot (nav_stuck.stuck_spot) blocked.
+  4. The goal goes `stuck`, its status carrying NavStuck, and is published.
+     Then, by the robot's stuck policy (`stuck_policy`, stored on the bridge,
+     bridge_state.py; a mission leg always "auto"):
+       ask   wait for NAV_RESOLVE until `decide_by` (NAV_STUCK_DECIDE_S, 60 s),
+             then end aborted / "stuck_timeout";
+       auto  take the shortest route, else the nearest point, through
+             `on_auto_resolve` -- CommandSender's NAV_RESOLVE path, so every
+             gate applies -- once per goal: a second stuck, or nothing to
+             take, ends it aborted with the stuck reason;
+       stop  end it aborted with the stuck reason.
+     A terminal status after a stuck keeps `stuck`, so the console can still
+     draw what was considered.
+
+While stuck the goal keeps its hold and counts as active (`active`), so every
+stop that ends a walk ends it too: E-Stop, NAV_CANCEL, a new NAV_GOTO
+(superseded), TAKE_CONTROL, RELEASE_CONTROL, the remote, the relay going down,
+the cloud-loss policy, idle power-down's suspension. Nothing moves while it is
+stuck: the supervisor is disarmed and nothing is sent to Nav2.
+
+`resolve()` is NAV_RESOLVE's body. It refuses a goal that is not stuck
+(REJECTED_NAV_NOT_STUCK) and an option that was not offered
+(REJECTED_NAV_UNKNOWN_OPTION), and then makes start()'s checks -- the caller's
+own, the relay, the hold for a leg, and the supervisor's may_drive (E-Stop,
+control, battery, state, localisation, zones, scans, /joy) -- synchronously
+before it takes the goal back up. A refusal leaves the goal stuck, so the
+operator may choose again before the deadline. Then:
+  route   the goal goes `active` again under the same goal_id (stuck cleared),
+          and the option's points are walked with Nav2's FollowPath
+          (NavLink.send_route): the line chosen, not a new plan that could go
+          back to the blocked spot. Its end: Nav2 succeeded -> succeeded for
+          "A"/"B"; aborted / "reached_nearest" for "nearest" (it is not the
+          goal); canceled / "returned_to_start" for "back". A FollowPath that
+          fails is stuck again (nav2_aborted).
+  retry   both costmaps are cleared first (NavLink.clear_costmaps, while the
+          goal is still stuck), then the original goal is sent again with
+          NavigateToPose from where the robot stands.
+  cancel  ends it canceled ("operator"); the robot stays standing.
+Nothing starts motion without a NAV_RESOLVE or the "auto" policy.
+
 WHICH WORDS COUNT
 -----------------
 NavLink numbers goals and drops any goal_state word that names an earlier one,
@@ -150,11 +203,13 @@ import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from clock import utc_now
 from dobot_adapter import SdkExecutionError
 from joy_mapping import JOY_HZ
+import nav_stuck
 from nav_link import NavLinkError
 from nav_relay_process import IDLE_STILL_V_MPS, IDLE_STILL_W_RADPS
 from safety_manager import NAV_OWNER_PREFIX
@@ -206,11 +261,41 @@ RESUME_ODOM_MAX_AGE_S = 0.5
 # own check waits this long: a check costs the Jetson up to a few seconds.
 RESUME_CHECK_GAP_S = 2.0
 
+# A walk the supervisor drove is "stuck" while held (WHEN A WALK GETS STUCK).
+LIVE_STATES = ("active", "stuck")
+# The reason an active goal carries while its options are worked out.
+STUCK_CHECKING_PREFIX = "stuck_checking: "
+# How far back a pose may be and still say where the robot stands.
+POSE_MAX_AGE_S = 2.0
+
 StatusListener = Callable[[NavGoalStatus], None]
 StartCheck = Callable[[], Optional[str]]
 # on_resume: (goal_id, goal, initiated_by) -> None once the goal walks again,
 # else why it did not (CommandSender.resend_nav_goal).
 ResendGoal = Callable[[str, NavGotoParams, Optional[str]], Awaitable[Optional[str]]]
+# on_auto_resolve: (goal_id, option_id, initiated_by) -> None once the goal
+# walks the option, else why not (CommandSender.auto_resolve_nav).
+AutoResolve = Callable[[str, str, Optional[str]], Awaitable[Optional[str]]]
+
+
+@dataclass
+class _Stuck:
+    """A goal held stuck (WHEN A WALK GETS STUCK)."""
+
+    goal_id: str
+    reason: str
+    since: float           # self._clock()
+    since_iso: str
+    gen: int
+    policy: str
+    initiated_by: Optional[str]
+    robot: Optional[tuple]
+    failed_route: list
+    # "computing" (options being worked out), "waiting" (published, waiting
+    # for an answer), "resolving" (auto's answer in flight).
+    phase: str = "computing"
+    deadline: Optional[float] = None
+    task: Optional[asyncio.Task] = None
 
 
 @dataclass
@@ -237,6 +322,11 @@ def _utc_now_iso() -> str:
     return utc_now().isoformat()
 
 
+def nav_stuck_now():
+    """utc_now, by a name tests can replace for decide_by."""
+    return utc_now()
+
+
 class NavGoalController:
     def __init__(
         self,
@@ -253,8 +343,44 @@ class NavGoalController:
         clock: Callable[[], float] = time.monotonic,
         silent_goal_s: float = SILENT_GOAL_S,
         resume_wait_s: float = RESUME_WAIT_S,
+        stuck_no_route_s: float = nav_stuck.NO_ROUTE_S,
+        stuck_progress_window_s: float = nav_stuck.PROGRESS_WINDOW_S,
+        stuck_min_progress_m: float = nav_stuck.MIN_PROGRESS_M,
+        stuck_decide_s: float = nav_stuck.DECIDE_S,
+        cruise_mps: float = 0.5,
+        zone_check: Optional[Callable[[float, float], Optional[str]]] = None,
+        stuck_schema=None,
     ) -> None:
         self._clock = clock
+        # WHEN A WALK GETS STUCK. The schema (shared.schemas.robot_state with
+        # NavStuck, 0.0.27): None turns stuck handling off -- a device whose
+        # shared/ is older ends walks as before.
+        self._stuck_schema = stuck_schema if stuck_schema is not None else nav_stuck.load_stuck_schema()
+        self._detector = nav_stuck.StuckDetector(stuck_no_route_s, stuck_progress_window_s, stuck_min_progress_m)
+        self._decide_s = stuck_decide_s
+        self._cruise_mps = cruise_mps
+        self._zone_check = zone_check
+        # "ask" | "auto" | "stop", read when a goal gets stuck (main: the
+        # bridge state's stored setting). A mission leg is always "auto".
+        self.stuck_policy: Callable[[], str] = lambda: nav_stuck.DEFAULT_POLICY
+        # Walks the option "auto" chose (CommandSender.auto_resolve_nav, wired
+        # by main). None: "auto" ends the goal instead.
+        self.on_auto_resolve: Optional[AutoResolve] = None
+        self._stuck: Optional[_Stuck] = None
+        self._stuck_tasks: set[asyncio.Task] = set()
+        # The goal as sent, who sent it, where its walk started, and the
+        # hold / speed cap it is armed with -- for a retry, the options and
+        # taking it back up. Kept across a resolve, reset by a new goal.
+        self._goal: Optional[NavGotoParams] = None
+        self._initiated_by: Optional[str] = None
+        self._origin: Optional[tuple] = None
+        self._arm_owner: Optional[str] = None
+        self._speed_cap: Optional[float] = None
+        # The option being walked (NavRouteOption), None for the goal itself;
+        # how many options this goal has taken.
+        self._route = None
+        self._alternatives = 0
+        self._route_sampled_at: Optional[float] = None
         self._silent_goal_s = silent_goal_s
         self._resume_wait_s = resume_wait_s
         # Sends a stopped goal again (CommandSender.resend_nav_goal, wired by
@@ -314,8 +440,26 @@ class NavGoalController:
 
     @property
     def active(self) -> bool:
-        """A goal is walking (or waiting for Nav2 to accept it)."""
-        return self._status is not None and self._status.state == "active"
+        """A goal is walking (or waiting for Nav2 to accept it), or held
+        stuck: everything that ends a walk ends either."""
+        return self._status is not None and self._status.state in LIVE_STATES
+
+    @property
+    def stuck(self) -> bool:
+        """A goal is held stuck, or its options are being worked out."""
+        return self._stuck is not None
+
+    def stuck_option(self, goal_id: str, option_id: Optional[str]):
+        """Why NAV_RESOLVE for (goal_id, option_id) is refused now, or None.
+        option_id None asks about the goal only."""
+        status = self._status
+        if status is None or status.goal_id != goal_id or status.state != "stuck" or self._stuck is None:
+            return (f"REJECTED_NAV_NOT_STUCK: goal {goal_id!r} is not waiting for a decision"
+                    + ("" if status is None else f" (the robot's goal is {status.goal_id!r}, {status.state})"))
+        if option_id is not None and (status.stuck is None or status.stuck.option(option_id) is None):
+            offered = ", ".join(o.option_id for o in status.stuck.options()) if status.stuck else ""
+            return f"REJECTED_NAV_UNKNOWN_OPTION: {option_id!r} was not offered (offered: {offered or 'none'})"
+        return None
 
     @property
     def rechecking(self) -> bool:
@@ -397,12 +541,14 @@ class NavGoalController:
             # reported ended. Resumed once, never again.
             self._clear_recheck()
             self._resumed = True
+            self._route = None
         elif self.active:
             # Replacing a goal. Until Nav2 accepts the new one, its /cmd_vel
             # still steers toward the old goal: stop forwarding it now. The
             # old goal is told it was superseded; the new one's `active`,
             # published below, is what stays on the wire.
             self._clear_recheck()
+            self._clear_stuck()
             self._supervisor.disarm()
             self._status = self._status.model_copy(update={
                 "state": "canceled", "reason": "superseded", "updated_at": self._wall_clock()})
@@ -433,6 +579,13 @@ class NavGoalController:
         else:
             self._owner, self._acquired = owner, None
             self._tap = None
+        if not resuming:
+            # A new walk: its own start point, its own one alternative.
+            self._origin = self._robot_xy()
+            self._alternatives = 0
+            self._route = None
+        self._goal, self._initiated_by = goal, initiated_by
+        self._arm_owner, self._speed_cap = owner, speed_cap
         self._publish()
         try:
             await self._hand_over(gen, goal, settled)
@@ -447,10 +600,16 @@ class NavGoalController:
             raise SdkExecutionError(self._why_not_started(goal_id))
         self._supervisor.arm(owner, speed_cap)
 
-    async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event) -> None:
-        """Send the goal and wait for Nav2 to accept it, or for it to end."""
+    async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
+        """Send the goal -- or the chosen `route` (a NavRouteOption), walked
+        with FollowPath -- and wait for Nav2 to accept it, or for it to end."""
         try:
-            await self._link.send_goal(goal.x_m, goal.y_m, goal.yaw_rad)
+            if route is None:
+                await self._link.send_goal(goal.x_m, goal.y_m, goal.yaw_rad)
+            else:
+                # The goal's own heading at the goal; anywhere else, along the line.
+                yaw = goal.yaw_rad if route.option_id in ("A", "B") else None
+                await self._link.send_route(route.points, yaw)
         except NavLinkError as exc:
             await self._end_and_wait(gen, "refused", f"nav_link: {exc}", stop=True, cancel=False)
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {exc}") from None
@@ -473,6 +632,238 @@ class NavGoalController:
             return ("REJECTED_NAV2_REJECTED: Nav2 refused the goal (no path to it, or it is "
                     "inside an obstacle)")
         return f"REJECTED_NAV_ENDED: the goal ended before Nav2 accepted it ({status.state}: {status.reason})"
+
+    # -- a stuck walk (WHEN A WALK GETS STUCK in the module doc) -----------------
+
+    async def resolve(self, goal_id: str, choice: str, option_id: Optional[str] = None,
+                      may_start: StartCheck = lambda: None) -> None:
+        """NAV_RESOLVE: answer a stuck goal. Returns once Nav2 has accepted
+        the route or the retried goal (or at once for cancel). Raises
+        SdkExecutionError("<CODE>: <why>") when refused -- the goal then
+        stays stuck -- or when it ends before Nav2 accepts it."""
+        refused = self.stuck_option(goal_id, option_id if choice == "route" else None)
+        if refused is not None:
+            raise SdkExecutionError(refused)
+        if choice == "cancel":
+            await self.stop("canceled", "operator")
+            return
+        if choice not in ("route", "retry"):
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: no such choice {choice!r}")
+        await self._drain_tails()
+        if choice == "retry":
+            # While still stuck: nothing is walking, and a clear that fails
+            # still lets the retry go (Nav2 may plan anyway).
+            why = await self._link.clear_costmaps()
+            if why is not None:
+                logger.warning("nav goal %s: the costmaps were not cleared before the retry (%s); "
+                               "retrying anyway", goal_id, why)
+
+        # --- synchronous from here until the goal is handed over ---
+        refused = self.stuck_option(goal_id, option_id if choice == "route" else None)
+        if refused is not None:
+            raise SdkExecutionError(refused)
+        unavailable = self._link.unavailable_reason()
+        if unavailable is not None:
+            raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {unavailable}")
+        blocked = may_start()
+        if blocked is not None:
+            raise SdkExecutionError(blocked)
+        owner = self._arm_owner
+        holder = self._safety.control_owner
+        expected = owner if owner is not None else self._acquired
+        if holder != expected:
+            raise SdkExecutionError(
+                f"REJECTED_NOT_CONTROL_OWNER: the walk runs under {expected}, but control is held by "
+                f"{holder or 'nobody'}")
+        refusal = self._supervisor.may_drive(owner)
+        if refusal is not None:
+            raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
+
+        option = self._status.stuck.option(option_id) if choice == "route" else None
+        self._clear_stuck()
+        if option is not None:
+            self._alternatives += 1
+        self._route = option
+        self._gen += 1
+        gen = self._gen
+        if self._settled is not None:
+            self._settled.set()
+        settled = self._settled = asyncio.Event()
+        self._accepted = False
+        self._status = self._status.model_copy(update={
+            "state": "active", "reason": None, "stuck": None, "updated_at": self._wall_clock()})
+        logger.info("nav goal %s: %s", goal_id,
+                    f"walking option {option.option_id} ({option.length_m:.1f} m)" if option is not None
+                    else "retrying the goal after clearing the costmaps")
+        self._publish()
+        try:
+            await self._hand_over(gen, self._goal, settled, route=option)
+        except asyncio.CancelledError:
+            self._end(gen, "refused", "nav_start_cancelled", stop=True, cancel=True)
+            raise
+        if gen != self._gen or not self._accepted:
+            raise SdkExecutionError(self._why_not_started(goal_id))
+        self._supervisor.arm(owner, self._speed_cap)
+
+    def _robot_xy(self) -> Optional[tuple]:
+        """Where AMCL has the robot now, from the relay's pose report; None
+        when there is none fresh."""
+        pose = self._link.last_pose
+        if pose is None or self._clock() - pose.captured_at > POSE_MAX_AGE_S:
+            return None
+        if not (math.isfinite(pose.x_m) and math.isfinite(pose.y_m)):
+            return None
+        return (pose.x_m, pose.y_m)
+
+    def _policy(self) -> str:
+        if self._acquired is None:
+            return nav_stuck.LEG_POLICY  # a mission leg: nobody is there to ask
+        try:
+            policy = self.stuck_policy()
+        except Exception:
+            logger.exception("reading the stuck policy failed; asking")
+            return nav_stuck.DEFAULT_POLICY
+        return policy if policy in nav_stuck.POLICIES else nav_stuck.DEFAULT_POLICY
+
+    def _detect_stuck(self) -> Optional[str]:
+        """no_route / no_progress for the armed, accepted goal, or None."""
+        if self._stuck_schema is None or not self._accepted or not self._supervisor.armed:
+            return None
+        now = self._clock()
+        route = self._route
+        if route is None:
+            self._detector.on_path(self._link.last_nav_path, now)
+        elif self._route_sampled_at is None or now - self._route_sampled_at >= nav_stuck.ROUTE_SAMPLE_S:
+            self._route_sampled_at = now
+            self._detector.distance(now, nav_stuck.remaining_length(route.points, self._robot_xy()))
+        return self._detector.reason(now)
+
+    def _begin_stuck(self, reason: str) -> None:
+        """Hold the goal: disarm now, then stop, cancel, work out the options
+        and publish them (_enter_stuck)."""
+        self._supervisor.disarm()
+        if self._route is not None:
+            failed = list(self._route.points)
+        else:
+            sample = self._link.last_nav_path
+            failed = list(sample.points) if sample is not None else []
+        stuck = _Stuck(
+            goal_id=self._status.goal_id, reason=reason, since=self._clock(), since_iso=self._wall_clock(),
+            # A leg answers as its mission, whatever sent the leg.
+            gen=self._gen, policy=self._policy(), initiated_by=self._arm_owner or self._initiated_by,
+            robot=self._robot_xy(), failed_route=failed,
+        )
+        self._stuck = stuck
+        self._status = self._status.model_copy(update={
+            "reason": STUCK_CHECKING_PREFIX + reason, "updated_at": self._wall_clock()})
+        logger.warning("nav goal %s is stuck (%s); stopping and working out other ways (policy %s)",
+                       stuck.goal_id, reason, stuck.policy)
+        self._publish()
+        task = asyncio.ensure_future(self._enter_stuck(stuck))
+        stuck.task = task
+        self._stuck_tasks.add(task)
+        task.add_done_callback(self._stuck_tasks.discard)
+
+    async def _enter_stuck(self, stuck: _Stuck) -> None:
+        try:
+            try:
+                await self._drive.stop()
+            except Exception:
+                logger.exception("nav drive stop failed while holding a stuck goal")
+            if stuck.reason != "nav2_aborted":
+                await self._link.cancel_goal()  # never raises
+            if self._stuck is not stuck:
+                return
+            built = await self._stuck_options(stuck)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("working out a stuck goal's options failed")
+            built = None
+        if self._stuck is not stuck:
+            return
+        if built is None:
+            self._end(stuck.gen, "aborted", stuck.reason, stop=False, cancel=False)
+            return
+        model, notes = built
+        deadline = None
+        if stuck.policy == "ask":
+            deadline = self._clock() + self._decide_s
+            decide_by = (nav_stuck_now() + timedelta(seconds=self._decide_s)).isoformat()
+            model = model.model_copy(update={"decide_by": decide_by})
+        stuck.phase, stuck.deadline = "waiting", deadline
+        self._status = self._status.model_copy(update={
+            "state": "stuck", "reason": stuck.reason, "stuck": model, "updated_at": self._wall_clock()})
+        logger.warning("nav goal %s held stuck (%s): %s%s", stuck.goal_id, stuck.reason, nav_stuck.describe(model),
+                       ("; " + "; ".join(notes)) if notes else "")
+        self._publish()
+        if stuck.policy == "stop":
+            self._end(stuck.gen, "aborted", stuck.reason, stop=False, cancel=False)
+        elif stuck.policy == "auto":
+            await self._auto(stuck, model)
+
+    async def _stuck_options(self, stuck: _Stuck):
+        """(NavStuck, notes), or None without the schema."""
+        schema = self._stuck_schema
+        if schema is None:
+            return None
+        goal = self._goal
+        stuck_at = nav_stuck.stuck_spot(stuck.failed_route, stuck.robot)
+        answer = None
+        if stuck.robot is None:
+            logger.warning("nav goal %s: no fresh position, so no other ways are offered", stuck.goal_id)
+        else:
+            try:
+                answer = await self._link.route_options(
+                    stuck.robot, (goal.x_m, goal.y_m), start=self._origin, stuck_at=stuck_at,
+                    block_m=nav_stuck.BLOCK_M if stuck_at is not None else 0.0,
+                    inflate_m=nav_stuck.INFLATE_M, budget_s=nav_stuck.OPTIONS_BUDGET_S)
+            except NavLinkError as exc:
+                logger.warning("nav goal %s: the other ways could not be worked out (%s)", stuck.goal_id, exc)
+        speed = goal.max_speed_mps or self._cruise_mps
+        return nav_stuck.build_stuck(
+            schema, stuck.reason, stuck.since_iso, stuck.failed_route,
+            stuck_at if stuck_at is not None else stuck.robot, answer, speed, self._zone_check)
+
+    async def _auto(self, stuck: _Stuck, model) -> None:
+        """"auto": walk the shortest other way, once per goal."""
+        option_id = nav_stuck.auto_choice(model)
+        if self._alternatives >= 1:
+            logger.warning("nav goal %s stuck again after taking an alternative; ending it", stuck.goal_id)
+            self._end(stuck.gen, "aborted", stuck.reason, stop=False, cancel=False)
+            return
+        if option_id is None or self.on_auto_resolve is None:
+            logger.warning("nav goal %s: nothing to take on its own; ending it", stuck.goal_id)
+            self._end(stuck.gen, "aborted", stuck.reason, stop=False, cancel=False)
+            return
+        stuck.phase = "resolving"
+        logger.info("nav goal %s: taking option %s by itself (auto)", stuck.goal_id, option_id)
+        try:
+            failure = await self.on_auto_resolve(stuck.goal_id, option_id, stuck.initiated_by)
+        except Exception as exc:  # noqa: BLE001 -- a failed resolve ends the goal, never the loop
+            logger.exception("auto-resolving nav goal %s failed", stuck.goal_id)
+            failure = repr(exc)
+        if self._stuck is stuck:
+            logger.warning("nav goal %s: option %s did not start (%s); ending it", stuck.goal_id, option_id,
+                           failure or "refused")
+            self._end(stuck.gen, "aborted", stuck.reason, stop=False, cancel=False)
+
+    async def _check_stuck(self, stuck: _Stuck) -> None:
+        if stuck.phase == "waiting" and stuck.deadline is not None and not self._clock() < stuck.deadline:
+            logger.warning("nav goal %s: nobody chose within %.0f s; ending it", stuck.goal_id, self._decide_s)
+            await self._end_and_wait(stuck.gen, "aborted", "stuck_timeout", stop=True, cancel=False)
+
+    def _clear_stuck(self) -> None:
+        """Forget the stuck goal. Its task is cancelled only while it is
+        still working out the options. In "resolving" it is the auto path,
+        awaiting the very NAV_RESOLVE that clears it: cancelling it would
+        cancel that resolve's hand-over (asyncio.wait_for runs it in a task
+        of its own on Python 3.10, the device's), and it looks for itself
+        once that returns."""
+        stuck, self._stuck = self._stuck, None
+        if (stuck is not None and stuck.phase == "computing" and stuck.task is not None
+                and not stuck.task.done() and stuck.task is not asyncio.current_task()):
+            stuck.task.cancel()
 
     # -- placing the robot -------------------------------------------------
 
@@ -566,8 +957,14 @@ class NavGoalController:
             await self.stop("refused", "joy_unusable: remote active")
         elif self._recheck is not None:
             await self._check_recheck(self._recheck)
-        elif self._silent_for() > self._silent_goal_s:
-            await self.stop("aborted", "nav2_silent")
+        elif self._stuck is not None:
+            await self._check_stuck(self._stuck)
+        else:
+            reason = self._detect_stuck()
+            if reason is not None:
+                self._begin_stuck(reason)
+            elif self._silent_for() > self._silent_goal_s:
+                await self.stop("aborted", "nav2_silent")
 
     # -- re-checking the position (RE-CHECKING THE POSITION in the module doc) --
 
@@ -775,10 +1172,16 @@ class NavGoalController:
             # that (normally "canceled") is not this goal's end while it waits.
             logger.debug("nav goal %d said %s while its position is re-checked; ignored", seq, word)
             return
+        if self._stuck is not None:
+            # The goal Nav2 was walking was cancelled when it got stuck.
+            logger.debug("nav goal %d said %s while it is held stuck; ignored", seq, word)
+            return
         gen = self._gen
         if word == "accepted":
             self._accepted = True
             self._accepted_at = self._clock()
+            self._detector.reset(self._accepted_at)
+            self._route_sampled_at = None
             if self._settled is not None:
                 self._settled.set()
         elif word == "rejected":
@@ -789,9 +1192,19 @@ class NavGoalController:
             logger.warning("nav goal %d said %s before accepted; ending it", seq, word)
             self._end(gen, "aborted", f"nav2_unexpected_{word}", stop=True, cancel=True)
         elif word == "succeeded":
-            self._end(gen, "succeeded", None, stop=True, cancel=False)
+            option_id = self._route.option_id if self._route is not None else None
+            if option_id == "nearest":
+                # As near as it could get: not the goal.
+                self._end(gen, "aborted", "reached_nearest", stop=True, cancel=False)
+            elif option_id == "back":
+                self._end(gen, "canceled", "returned_to_start", stop=True, cancel=False)
+            else:
+                self._end(gen, "succeeded", None, stop=True, cancel=False)
         elif word == "aborted":
-            self._end(gen, "aborted", "nav2_aborted", stop=True, cancel=False)
+            if self._stuck_schema is not None and self._supervisor.armed:
+                self._begin_stuck("nav2_aborted")
+            else:
+                self._end(gen, "aborted", "nav2_aborted", stop=True, cancel=False)
         elif word == "canceled":
             self._end(gen, "canceled", "nav2_canceled", stop=True, cancel=False)
 
@@ -812,8 +1225,10 @@ class NavGoalController:
         self._gen += 1
         # First, before anything can be awaited: the supervisor forwards nothing more.
         self._supervisor.disarm()
-        # A goal waiting for its position ends here too, and is never resent.
+        # A goal waiting for its position ends here too, and is never resent;
+        # a stuck one ends here too, keeping `stuck` on its terminal status.
         self._clear_recheck()
+        self._clear_stuck()
         owner = self._acquired  # only a hold this goal took itself is released
         self._status = self._status.model_copy(
             update={"state": state, "reason": reason, "updated_at": self._wall_clock()})

@@ -11,7 +11,7 @@ from clock import utc_now
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
-from nav_link import NavLinkError, PlacedPose
+from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
 from route_checks import start_problem
@@ -207,6 +207,9 @@ def expected_duration_s(command: Command) -> float:
         return FIND_MOVING_BUDGET_S
     if command.type == "SYNC_MAP":
         return MAP_SYNC_BUDGET_S
+    if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
+        # The costmaps are cleared before the goal is sent again.
+        return CLEAR_COSTMAPS_TIMEOUT_S
     if command.type == "SET_STATE":
         # A gesture runs during the adapter's post-transition wait, which can
         # far outlast the grace margin (dance0: 126.5 s).
@@ -261,7 +264,13 @@ class CommandSender:
         survey_unavailable_reason: Optional[str] = None,
         calibration=None,
         map_sync=None,
+        nav_stuck_policy=None,
     ):
+        # What the robot does when a walk gets stuck (0.0.27): an object with
+        # `policy` and `set_policy(policy)` (main: the bridge state, which
+        # stores it). None with nav off, and SET_NAV_STUCK_POLICY is then
+        # refused REJECTED_NAV_DISABLED.
+        self._nav_stuck_policy = nav_stuck_policy
         # "Send to robot" (map_sync.MapSync, 0.0.26): SYNC_MAP. None with nav
         # off, and SYNC_MAP is then refused REJECTED_NAV_DISABLED.
         self._map_sync = map_sync
@@ -761,6 +770,10 @@ class CommandSender:
             await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by)
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
+        elif command.type == "NAV_RESOLVE":
+            await self._nav_resolve(params, dispatch_epoch)
+        elif command.type == "SET_NAV_STUCK_POLICY":
+            command.result = self._set_nav_stuck_policy(params)
         elif command.type == "RESET_POSITION":
             # With nav, what the lidar made of the placement (placement_result);
             # without it, no result at all, as before.
@@ -1255,8 +1268,10 @@ class CommandSender:
 
         A goal stopped by the walk check and waiting for its position reads
         active but is standing still: its resend is checked like a new goal.
+        So is a goal held stuck (0.0.27): a route or a retry walks from where
+        it stands, and is checked first.
         """
-        if nav.active and not nav.rechecking:
+        if nav.active and not nav.rechecking and not nav.stuck:
             logger.info("localisation check skipped: a nav goal is walking, and this one replaces it")
             return
         owner = self._safety.control_owner
@@ -1295,6 +1310,81 @@ class CommandSender:
             f"REJECTED_NOT_LOCALISED: the robot's position could not be checked against the "
             f"lidar ({check.reason or check.outcome}) -- refusing to walk from a position "
             f"nobody has confirmed")
+
+    # -- a stuck walk (0.0.27, nav_goals WHEN A WALK GETS STUCK) ---------------
+
+    async def _nav_resolve(self, params: dict, dispatch_epoch: Optional[int] = None) -> None:
+        """NAV_RESOLVE: answer a stuck walk. "cancel" ends it (the gate
+        approves that like NAV_CANCEL). "route" and "retry" walk, so they meet
+        what NAV_GOTO meets: the gate (owner, E-Stop, battery as new work,
+        passive, survey, map sync), the map check, the zones (the option's
+        end; every offered option was checked along its length when it was
+        offered), the pre-walk localisation check, the walk's speed %, and the
+        controller's own checks -- the supervisor's may_drive among them --
+        with nothing awaited between those and the hand-over. A refusal leaves
+        the walk stuck, so the operator can choose again."""
+        nav = self._require_nav()
+        model = getattr(_commands_schema, "NavResolveParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_NAV_RESOLVE_UNAVAILABLE: this robot's shared/ is older than 0.0.27")
+        answer = _validated(model, params, ())
+        option_id = answer.option_id if answer.choice == "route" else None
+        refused = nav.stuck_option(answer.goal_id, option_id)
+        if refused is not None:
+            raise SdkExecutionError(refused)
+        if answer.choice == "cancel":
+            await nav.resolve(answer.goal_id, "cancel")
+            return
+        status = nav.status
+        self._check_map(status.map_id, None, "the walk")
+        if option_id is not None:
+            option = status.stuck.option(option_id)
+            zone_rejection = goal_zone_rejection(self._nav_zone_gate, option.end[0], option.end[1])
+            if zone_rejection is not None:
+                raise SdkExecutionError(zone_rejection)
+        if self._nav_locate_check:
+            await self._localisation_gate(nav)
+        if self._nav_speed_ratio is not None:
+            await self._adapter.set_speed_ratio(self._nav_speed_ratio)
+
+        def may_start() -> Optional[str]:
+            if self._takeovers:
+                return "REJECTED_NOT_CONTROL_OWNER: an operator is taking control"
+            if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+                return "REJECTED_NAV_CANCELLED: a stop request landed before the walk was sent"
+            return None
+
+        await nav.resolve(answer.goal_id, answer.choice, option_id, may_start)
+
+    async def auto_resolve_nav(
+        self, goal_id: str, option_id: str, initiated_by: Optional[str], *, robot_id: str = "",
+    ) -> Optional[str]:
+        """NavGoalController.on_auto_resolve: the "auto" policy's choice, sent
+        as a NAV_RESOLVE from whoever started the walk (a leg: its mission),
+        through handle_command, so every gate applies. Nothing reaches the ack
+        topic: the walk is on StateUpdate.nav_goal. Returns None once it walks,
+        else why not."""
+        command = Command(
+            command_id=f"{goal_id}-auto-{option_id}", robot_id=robot_id, type="NAV_RESOLVE",
+            label="NAV_RESOLVE (auto)", params={"goal_id": goal_id, "choice": "route", "option_id": option_id},
+            initiated_by=initiated_by or "unknown",
+        )
+        result = await self.handle_command(command, on_ack=_no_ack)
+        if result.current_stage == "execution_completed":
+            return None
+        return result.failure_reason or result.current_stage
+
+    def _set_nav_stuck_policy(self, params: dict) -> dict:
+        """SET_NAV_STUCK_POLICY: stored on the bridge, reported on /state."""
+        if self._nav_stuck_policy is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_DISABLED: tap-to-walk is off on this bridge (NAV_ENABLED is not true)")
+        model = getattr(_commands_schema, "SetNavStuckPolicyParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_NAV_RESOLVE_UNAVAILABLE: this robot's shared/ is older than 0.0.27")
+        policy = _validated(model, params, ()).policy
+        self._nav_stuck_policy.set_policy(policy)
+        return {"policy": policy}
 
     async def _nav_cancel(self) -> None:
         """NAV_CANCEL: never needs ownership -- stopping is never harder than

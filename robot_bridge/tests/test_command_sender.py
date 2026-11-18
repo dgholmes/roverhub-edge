@@ -2496,7 +2496,9 @@ async def test_nav_goal_is_published_active_then_succeeded(make_config):
 
 
 async def test_a_nav2_abort_is_published_with_its_reason(make_config):
+    # Held stuck first (0.0.27); the "stop" policy then ends it as before.
     rig = await nav_rig(make_config)
+    rig.nav.stuck_policy = lambda: "stop"
     await rig.goto()
     await rig.answer("aborted")
     await _nav_settle()

@@ -26,6 +26,20 @@ stdin  one JSON object per line:
                                                 `nav2` / `obstacle_cloud` are the
                                                 nav stack's own settings (its
                                                 env file), read for planning only
+         {"follow": {"id": n, "points": [[x, y], ...], "yaw": f | null}}
+                                                walk exactly these map-frame
+                                                points with Nav2's FollowPath
+                                                (see WALKING A CHOSEN ROUTE);
+                                                a goal like any other: it
+                                                supersedes the previous one and
+                                                is answered by goal_state lines
+         {"clear_costmaps": {"id": n}}         clear both costmaps (a stuck
+                                                walk's "retry")
+         {"route_options": {"id": n, "robot": [x, y], "goal": [x, y],
+                            "start": [x, y] | null, "stuck_at": [x, y] | null,
+                            "block_m": f, "inflate_m": f, "budget_s": f}}
+                                                other ways to the goal on the
+                                                planning grid (see OTHER WAYS)
        Goals and poses are in the `map` frame. A null goal yaw means "face the
        direction of travel": the yaw of the vector from the latest /amcl_pose
        to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
@@ -108,6 +122,17 @@ stdout one JSON object per line:
                                                  `converted` the unknown cells
                                                  served as occupied (planning,
                                                  obstacle cloud on)
+         {"clear_costmaps_result": {"id": n, "ok": bool, "reason": str | null}}
+                                                 one per clear_costmaps
+         {"route_options_result": {"id": n, "routes": [option, ...],
+                                   "nearest": option | null,
+                                   "back": option | null,
+                                   "reason": str | null, "notes": [str],
+                                   "ms": n}}
+                                                 one per route_options; an
+                                                 option is {"id", "points":
+                                                 [[x, y], ...], "length_m",
+                                                 "end": [x, y]}
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -375,6 +400,37 @@ slow map server never holds up a cancel. The child reports; the bridge
 decides, and restores the old files on any failure. A reload moves nothing,
 but a new /map makes AMCL start over: the robot then needs placing again.
 
+WHEN A WALK GETS STUCK (2026-11-18, schema 0.0.27). The bridge decides a walk
+is stuck (nav_stuck.py) and asks this child three things.
+
+  OTHER WAYS. A route_options line runs route_options.compute_options on its
+  own short thread, against the newest /planning_map -- the grid as
+  planning_map_server serves it, unknown cells occupied when the obstacle
+  cloud is on, exactly what Nav2's global costmap plans on -- with a disc
+  round `stuck_at` blocked and the robot's inflation, and answers with up to
+  two routes, the nearest reachable point, and the way back. Bounded by
+  `budget_s`; no /planning_map yet answers reason "no_map".
+
+  WALKING A CHOSEN ROUTE. A follow line walks those points with Nav2's
+  FollowPath action -- controller_server's own (follow_path), the action the
+  navigator's tree calls with each plan -- not NavigateThroughPoses: that
+  replans between its poses with the same planner and the same costmap that
+  had just found no way through, and could lead straight back to the blocked
+  spot. FollowPath follows the given points: the regulated pure pursuit
+  controller with its collision check on the local costmap, the goal checker
+  and the progress checker, through the same smoother and collision monitor
+  as every walk. It does not replan round something new: a route that is
+  blocked again fails (aborted), and the bridge treats that as stuck again.
+  The points are densified to FOLLOW_STEP_M (Humble's controller does not
+  interpolate its lookahead), each pose facing along its segment and the
+  last facing `yaw` (or along the last segment). The planned-path feed sends
+  the route itself as the goal's path. Same tracker, same goal_state words,
+  same walk check as a NavigateToPose goal.
+
+  CLEARING THE COSTMAPS. A clear_costmaps line calls both
+  ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
+  a stuck walk's "retry", for when the box has just been moved.
+
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
 the text and the newline separately.
@@ -627,6 +683,159 @@ LOAD_MAP_RESULTS = {0: "success", 1: "the map does not exist", 2: "invalid map d
                     3: "invalid map metadata", 255: "undefined failure"}
 
 
+# WHEN A WALK GETS STUCK (the module doc).
+CLEAR_COSTMAP_SERVICES = (
+    "/global_costmap/clear_entirely_global_costmap",
+    "/local_costmap/clear_entirely_local_costmap",
+)
+CLEAR_COSTMAP_WAIT_S = 2.0
+CLEAR_COSTMAP_CALL_S = 5.0
+FOLLOW_ACTION = "follow_path"
+# nav2_quad.yaml's controller_server: controller_plugins [FollowPath],
+# goal_checker_plugins [general_goal_checker].
+FOLLOW_CONTROLLER_ID = "FollowPath"
+FOLLOW_GOAL_CHECKER_ID = "general_goal_checker"
+FOLLOW_STEP_M = 0.05
+FOLLOW_MAX_POINTS = 2000
+PLANNING_MAP_TOPIC = "/planning_map"
+ROUTE_OPTIONS_MAX_BUDGET_S = 5.0
+
+
+def _xy(value) -> "tuple | None":
+    if isinstance(value, list) and len(value) == 2 and all(_finite(v) for v in value):
+        return float(value[0]), float(value[1])
+    return None
+
+
+def _parse_follow(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "follow must be an object"
+    gid = _goal_id(value)
+    if isinstance(gid, str):
+        return gid
+    points = value.get("points")
+    if not isinstance(points, list) or not 2 <= len(points) <= FOLLOW_MAX_POINTS:
+        return f"follow points must be a list of 2..{FOLLOW_MAX_POINTS} points"
+    parsed = []
+    for point in points:
+        xy = _xy(point)
+        if xy is None:
+            return "follow points must be [x, y] pairs of finite numbers"
+        parsed.append(xy)
+    yaw = value.get("yaw")
+    if yaw is not None and not _finite(yaw):
+        return "follow yaw must be a finite number or null"
+    out = {"points": parsed, "yaw": None if yaw is None else float(yaw)}
+    if gid is not None:
+        out["id"] = gid
+    return {"follow": out}
+
+
+def _parse_clear_costmaps(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "clear_costmaps must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "clear_costmaps needs an id"
+    return {"clear_costmaps": {"id": rid}}
+
+
+def _parse_route_options(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "route_options must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "route_options needs an id"
+    out = {"id": rid}
+    for key, required in (("robot", True), ("goal", True), ("start", False), ("stuck_at", False)):
+        raw = value.get(key)
+        if raw is None and not required:
+            out[key] = None
+            continue
+        xy = _xy(raw)
+        if xy is None:
+            return f"route_options {key} must be [x, y]" + ("" if required else " or null")
+        out[key] = xy
+    for key, low, high in (("block_m", 0.0, 3.0), ("inflate_m", 0.0, 1.0),
+                           ("budget_s", 0.05, ROUTE_OPTIONS_MAX_BUDGET_S)):
+        number = value.get(key)
+        if not _finite(number) or not low <= number <= high:
+            return f"route_options {key} must be a number in {low:g}..{high:g}"
+        out[key] = float(number)
+    return {"route_options": out}
+
+
+def route_poses(points, final_yaw: "float | None", step_m: float = FOLLOW_STEP_M) -> list:
+    """(x, y, yaw) every `step_m` along the polyline through `points`, each
+    facing along its segment, the corners and the end kept exactly; the last
+    faces `final_yaw`, or along the last segment. Zero-length segments are
+    skipped. Humble's regulated pure pursuit finds its lookahead point among
+    the path's poses without interpolating, so a sparse path would make it
+    cut corners."""
+    pts = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
+    if len(pts) == 1:
+        return [(pts[0][0], pts[0][1], 0.0 if final_yaw is None else final_yaw)]
+    out = []
+    heading = 0.0
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:], strict=False):
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        heading = math.atan2(dy, dx)
+        n = max(1, int(math.ceil(length / step_m)))
+        out.extend((x1 + dx * k / n, y1 + dy * k / n, heading) for k in range(n))
+    out.append((pts[-1][0], pts[-1][1], heading if final_yaw is None else final_yaw))
+    return out
+
+
+def clear_costmaps_result_line(request_id: int, ok: bool, reason: "str | None") -> dict:
+    return {"clear_costmaps_result": {"id": request_id, "ok": bool(ok), "reason": reason}}
+
+
+def clear_costmaps_job(request: dict, call) -> dict:
+    """Clear every costmap in CLEAR_COSTMAP_SERVICES; `call(service)` returns
+    None on success or why not. All are tried; the answer is ok only if all
+    cleared."""
+    failures = []
+    for service in CLEAR_COSTMAP_SERVICES:
+        try:
+            why = call(service)
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear about it
+            why = repr(exc)
+        if why is not None:
+            failures.append(f"{service}: {why}")
+    return clear_costmaps_result_line(request["id"], not failures, "; ".join(failures) or None)
+
+
+def route_options_result_line(request_id: int, result) -> dict:
+    """The answer to one route_options: a route_options.OptionsResult."""
+    import route_options  # numpy: never at module level (the bridge imports this file)
+
+    return {"route_options_result": {
+        "id": request_id,
+        "routes": [route_options.option_body(r) for r in result.routes],
+        "nearest": route_options.option_body(result.nearest),
+        "back": route_options.option_body(result.back),
+        "reason": result.reason,
+        "notes": list(result.notes),
+        "ms": int(round(result.elapsed_s * 1000)),
+    }}
+
+
+def route_options_job(request: dict, grid) -> dict:
+    """Work out the other ways (OTHER WAYS) for one route_options line, on
+    `grid` (a route_options.PlanGrid, or None before any /planning_map)."""
+    import route_options
+
+    result = route_options.compute_options(
+        grid, request["robot"], request["goal"], start=request["start"], stuck_at=request["stuck_at"],
+        block_m=request["block_m"], inflate_m=request["inflate_m"], budget_s=request["budget_s"])
+    return route_options_result_line(request["id"], result)
+
+
 def _parse_load_map(value) -> "dict | str":
     if not isinstance(value, dict):
         return "load_map must be an object"
@@ -656,7 +865,7 @@ def parse_command_line(line: str) -> "dict | str":
 
     A malformed line from the parent must not kill the child in the middle of a
     goal. Exactly one of goal / cancel / initial_pose / locate_check /
-    load_map per line.
+    load_map / follow / clear_costmaps / route_options per line.
     """
     try:
         obj = json.loads(line)
@@ -665,7 +874,8 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return "exactly one of goal, cancel, initial_pose, locate_check, load_map per line"
+        return ("exactly one of goal, cancel, initial_pose, locate_check, load_map, follow, "
+                "clear_costmaps, route_options per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -691,6 +901,12 @@ def parse_command_line(line: str) -> "dict | str":
         return rid if isinstance(rid, str) else {"locate_check": {"id": rid}}
     if key == "load_map":
         return _parse_load_map(value)
+    if key == "follow":
+        return _parse_follow(value)
+    if key == "clear_costmaps":
+        return _parse_clear_costmaps(value)
+    if key == "route_options":
+        return _parse_route_options(value)
     return f"unknown command {key!r}"
 
 
@@ -1095,6 +1311,18 @@ class PathFeed:
             self._gen += 1
             self._live = True
             self._reset(goal_id, since_s)
+
+    def set_route(self, points, length_m: "float | None") -> None:
+        """A chosen route is walked (WALKING A CHOSEN ROUTE): it is the goal's
+        path, sent as soon as the rate allows and then kept alive like a plan.
+        Call right after begin()."""
+        with self._lock:
+            if not self._live:
+                return
+            self._points, self._length = list(points), length_m
+            self._failed = False
+            self._dirty = True
+            self._raw = None
 
     def on_plan(self, raw) -> None:
         with self._lock:
@@ -2043,8 +2271,8 @@ def main() -> int:
 
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
-    from nav2_msgs.action import NavigateToPose
-    from nav2_msgs.srv import LoadMap
+    from nav2_msgs.action import FollowPath, NavigateToPose
+    from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.duration import Duration
@@ -2080,9 +2308,12 @@ def main() -> int:
     # "walk_goal": (token, goal id) of the goal last begun, for the walk check.
     # "odom_wz": (wz, time.monotonic()) of the latest odom report.
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
+    # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
+    # its route_options.PlanGrid), built on first use (OTHER WAYS).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
-             "odom_wz": None, "initial_pose_at": None}
+             "odom_wz": None, "initial_pose_at": None,
+             "planning_map": None, "plan_grid": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -2421,6 +2652,34 @@ def main() -> int:
         request = NavigateToPose.Goal()
         request.pose = stamped(goal["x"], goal["y"], yaw)
         client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
+
+    follow_client = ActionClient(node, FollowPath, FOLLOW_ACTION)
+
+    def follow_route(goal: dict) -> None:
+        """WALKING A CHOSEN ROUTE: a FollowPath goal through the points."""
+        gid = goal.get("id")
+        token = supersede_previous_goal(tracker, state, state_lock)
+        with state_lock:
+            state["walk_goal"] = (token, gid)
+        points = goal["points"]
+        path_feed.begin(gid, node.get_clock().now().nanoseconds * 1e-9)
+        path_feed.set_route(thin_path(points), path_length(points))
+        if not follow_client.wait_for_server(timeout_sec=SERVER_WAIT_S):
+            _emit({"error": f"{FOLLOW_ACTION} action server (controller_server) is not available"})
+            _emit(goal_state_line("rejected", gid))
+            tracker.end(token)
+            return
+        path = NavPath()
+        path.header.frame_id = MAP_FRAME
+        path.header.stamp = node.get_clock().now().to_msg()
+        for x, y, yaw in route_poses(points, goal["yaw"]):
+            path.poses.append(stamped(x, y, yaw))
+        request = FollowPath.Goal()
+        request.path = path
+        request.controller_id = FOLLOW_CONTROLLER_ID
+        if hasattr(request, "goal_checker_id"):
+            request.goal_checker_id = FOLLOW_GOAL_CHECKER_ID
+        follow_client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
 
     def cancel_goal() -> None:
         if tracker.active() is None:
@@ -2765,6 +3024,67 @@ def main() -> int:
                                  callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
         calib_worker.start()
 
+    # WHEN A WALK GETS STUCK: the planning grid for OTHER WAYS (transient
+    # local, like /map: published once by planning_map_server, and again on
+    # every load_map), and the costmap clear services.
+    def on_planning_map(msg: "OccupancyGrid") -> None:
+        with state_lock:
+            state["planning_map"] = msg
+
+    node.create_subscription(OccupancyGrid, PLANNING_MAP_TOPIC, on_planning_map, map_qos,
+                             callback_group=MutuallyExclusiveCallbackGroup())
+
+    def plan_grid():
+        """The newest /planning_map as a route_options.PlanGrid, built once
+        per map; None before any arrives or for a rotated one."""
+        import route_options
+
+        with state_lock:
+            msg, cached = state["planning_map"], state["plan_grid"]
+        if msg is None:
+            return None
+        if cached is not None and cached[0] is msg:
+            return cached[1]
+        info = msg.info
+        o = info.origin.orientation
+        if abs(quaternion_to_yaw(o.x, o.y, o.z, o.w)) > 1e-3:
+            _emit({"error": "route options: /planning_map has a rotated origin; not supported"})
+            return None
+        grid = route_options.PlanGrid.from_occupancy(
+            msg.data, info.width, info.height, info.resolution,
+            (info.origin.position.x, info.origin.position.y))
+        with state_lock:
+            state["plan_grid"] = (msg, grid)
+        return grid
+
+    def run_route_options(request: dict) -> None:
+        try:
+            _emit(route_options_job(request, plan_grid()))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"route options failed: {exc!r}"})
+            _emit({"route_options_result": {"id": request["id"], "routes": [], "nearest": None,
+                                            "back": None, "reason": "failed", "notes": [repr(exc)],
+                                            "ms": 0}})
+
+    clear_group = MutuallyExclusiveCallbackGroup()
+    clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)
+                     for service in CLEAR_COSTMAP_SERVICES}
+
+    def call_clear(service: str) -> "str | None":
+        client = clear_clients[service]
+        if not client.wait_for_service(timeout_sec=CLEAR_COSTMAP_WAIT_S):
+            return f"not available within {CLEAR_COSTMAP_WAIT_S:g}s"
+        answered = threading.Event()
+        future = client.call_async(ClearEntireCostmap.Request())
+        future.add_done_callback(lambda _future: answered.set())
+        if not answered.wait(CLEAR_COSTMAP_CALL_S):
+            future.cancel()
+            return f"no answer within {CLEAR_COSTMAP_CALL_S:g}s"
+        return None
+
+    def run_clear_costmaps(request: dict) -> None:
+        _emit(clear_costmaps_job(request, call_clear))
+
     # LOADING A MAP: one client per map server, answered on their own group.
     load_map_group = MutuallyExclusiveCallbackGroup()
     load_map_clients = {service: node.create_client(LoadMap, service, callback_group=load_map_group)
@@ -2808,6 +3128,16 @@ def main() -> int:
             try:
                 if "goal" in command:
                     send_goal(command["goal"])
+                elif "follow" in command:
+                    follow_route(command["follow"])
+                elif "clear_costmaps" in command:
+                    threading.Thread(target=run_clear_costmaps, args=(command["clear_costmaps"],),
+                                     name="clear-costmaps", daemon=True).start()
+                elif "route_options" in command:
+                    # Its own thread: up to budget_s of search must not hold up
+                    # a cancel read after it (OTHER WAYS).
+                    threading.Thread(target=run_route_options, args=(command["route_options"],),
+                                     name="route-options", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
                 elif "load_map" in command:

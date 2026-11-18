@@ -129,6 +129,10 @@ class _LatestState:
         # publish -- the heartbeat republish included -- and changes only when
         # a goal starts or ends. None until the first goal.
         self.nav_goal: NavGoalStatus | None = None
+        # What the robot does when a walk gets stuck (0.0.27): "ask" | "auto"
+        # | "stop" with nav on, None with it off (the console hides the
+        # setting). Rides on every publish like nav_goal.
+        self.nav_stuck_policy: str | None = None
         # NAV_CLOCK time of the last poll the robot answered; None before the
         # first. A failed poll keeps everything above, so only this says it
         # is current (nav_supervisor.STATE_STALE_S).
@@ -171,6 +175,9 @@ def build_state_update(
         active_run=active_run,
         bridge_boot_id=bridge_boot_id,
         nav_goal=latest_state.nav_goal,
+        # A keyword: a shared/ older than 0.0.27 has no such field, and
+        # pydantic then drops it rather than refusing the update.
+        nav_stuck_policy=latest_state.nav_stuck_policy,
     )
 
 
@@ -413,6 +420,14 @@ def build_nav_controller(
         link, supervisor, drive, safety, drive.joy, on_status,
         clock=clock, silent_goal_s=config.nav_silent_goal_s,
         resume_wait_s=config.nav_resume_wait_s,
+        # When a walk gets stuck (nav_stuck.py, 0.0.27). The options are
+        # checked against the same zones the supervisor enforces.
+        stuck_no_route_s=config.nav_stuck_no_route_s,
+        stuck_progress_window_s=config.nav_stuck_progress_window_s,
+        stuck_min_progress_m=config.nav_stuck_min_progress_m,
+        stuck_decide_s=config.nav_stuck_decide_s,
+        cruise_mps=config.nav_max_speed_mps,
+        zone_check=zone_gate.check,
     )
 
 
@@ -422,6 +437,27 @@ def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, r
     POSITION). Wired after construction: the sender is built over `nav`."""
     if nav is not None:
         nav.on_resume = functools.partial(sender.resend_nav_goal, robot_id=robot_id)
+        # A stuck walk's "auto" choice goes through the sender's NAV_RESOLVE
+        # path, so every gate applies (nav_goals WHEN A WALK GETS STUCK).
+        nav.on_auto_resolve = functools.partial(sender.auto_resolve_nav, robot_id=robot_id)
+
+
+def attach_nav_stuck_policy(nav: Optional[NavGoalController], latest_state: _LatestState, persister,
+                            publish_state: Callable[[], None]) -> None:
+    """The stuck policy is the bridge state's (bridge_state.py THE STUCK
+    POLICY): the controller reads it when a walk gets stuck, every /state
+    carries it, and a change is published at once. Nav off: nothing, and
+    /state says None (the console hides the setting)."""
+    if nav is None:
+        return
+    nav.stuck_policy = lambda: persister.policy
+    latest_state.nav_stuck_policy = persister.policy
+
+    def on_change() -> None:
+        latest_state.nav_stuck_policy = persister.policy
+        publish_state()
+
+    persister.on_policy_change = on_change
 
 
 def make_nav_status_handler(latest_state: _LatestState, publish_state: Callable[[], None],
@@ -1047,8 +1083,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                                    "this robot's shared/ schemas are older than 0.0.23 -- update the device"),
         calibration=calibration,
         map_sync=map_sync,
+        nav_stuck_policy=state_persister if nav is not None else None,
     )
     attach_nav_resume(nav, sender, config.robot_id)
+    attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
 
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
     # Every step goes back through `sender`, so it meets the console's safety

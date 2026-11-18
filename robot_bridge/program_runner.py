@@ -183,6 +183,18 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     # A stop that landed while the goal was being sent: the runner reads the
     # stop itself first; on its own it is worth one more try.
     "REJECTED_NAV_CANCELLED": ("retry", None),
+    # A stuck walk (0.0.27, nav_stuck.py). A leg is always "auto": it took
+    # its one other way, or there was none, and ended with the stuck reason.
+    # Worth another try from where it stands; then blocked.
+    "no_route": ("retry", None),
+    "no_progress": ("retry", None),
+    "reached_nearest": ("retry", None),
+    "stuck_checking": ("retry", None),
+    # Never a leg's ("ask" and "back" are a person's), listed for the table.
+    "stuck_timeout": ("block", None),
+    "returned_to_start": ("block", None),
+    "REJECTED_NAV_NOT_STUCK": ("block", None),
+    "REJECTED_NAV_UNKNOWN_OPTION": ("block", None),
     # The leg's own judgement (BridgeExecutorHost.navigate).
     "leg_timeout": ("retry", None),
     "off_target": ("retry", None),
