@@ -127,6 +127,29 @@ Other real causes, in rough order of likelihood:
 - **Hidden SSID** — needs extra `network-config` options; simplest to test against a non-hidden network first.
 - **Under-powered supply** — can cause the WiFi radio to fail to initialise while the board otherwise appears to boot.
 
+### 4.2a Once the Pi is on WiFi: keep it awake
+
+On 2026-11-18 the Jetson's WiFi stalled for up to 17 s at a time while staying
+connected, because its radio's power saving was on — enough to drop the bridge's
+MQTT and fire the cloud-loss policy (root repo
+`docs/audit/2026-11-18-jetson-wifi-stalls.md`). **The Pi has not been checked
+for this.** Its radio is Broadcom (`brcmfmac`), not the Jetson's Realtek, so the
+Jetson's `deploy/rtl8822ce.conf` does not apply; only the ordinary power-save
+layer does, and Broadcom radios often ship with it **on**.
+
+After §5 (the check needs passwordless SSH), run from your dev machine:
+
+```bash
+EDGE_HOST=<pi-ip> roverhub-edge/scripts/check_wifi_power.sh
+```
+
+It must end `VERDICT: the WiFi is kept awake ...`. If it reports
+`power save (iw/NM) ON`, turn it off and make that survive a reboot — how depends
+on what manages the Pi's WiFi (NetworkManager on some images, netplan with
+systemd-networkd on Ubuntu Server), and **this procedure has not yet been worked
+out on the Pi**: write it into this section when it is. `preflight.sh` runs the
+same check on both devices, so a Pi left dozing shows up there.
+
 ### 4.3 Wired fallback — bypasses WiFi entirely
 
 The most dependable way in, and it needs no router, no WiFi, and no monitor. Connect the Pi directly to your dev PC by Ethernet, then give both ends a static address on an isolated subnet:
