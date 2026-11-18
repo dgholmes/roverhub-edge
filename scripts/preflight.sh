@@ -15,9 +15,14 @@
 # devices' dds_middleware_python wheel no longer matched its message
 # definitions. CycloneDDS refuses that match WITHOUT LOGGING ANYTHING, the
 # cameras kept working, and check_edge_sync.sh reported both devices perfectly
-# in sync the whole time. Nothing we had could see it. These four checks are
+# in sync the whole time. Nothing we had could see it. Checks 1-4 are
 # that day turned into a command; see
 # docs/audit/2026-10-16-dds-type-mismatch-and-firmware-skew.md.
+#
+# Check 5 is 2026-11-18: rover-jetson's WiFi stalled for seconds at a time while
+# `iw` said power save was off, because the Realtek driver dozes behind a switch
+# of its own. It dropped MQTT and fired the cloud-loss policy. See
+# docs/audit/2026-11-18-jetson-wifi-stalls.md.
 
 set -uo pipefail
 
@@ -50,7 +55,7 @@ _banner() {
 }
 
 # --- 1: is there a newer SDK, and did its bundled wheel move? ---------------
-_banner "1/4  Upstream SDK and bundled DDS middleware"
+_banner "1/5  Upstream SDK and bundled DDS middleware"
 if bash "$SCRIPT_DIR/check_sdk_update.sh"; then
     :
 else
@@ -64,7 +69,7 @@ fi
 for pair in "Jetson:$JETSON_HOST" "Pi:$PI_HOST"; do
     label="${pair%%:*}"
     host="${pair##*:}"
-    _banner "$([ "$label" = "Jetson" ] && echo 2 || echo 3)/4  $label ($host) SDK runtime"
+    _banner "$([ "$label" = "Jetson" ] && echo 2 || echo 3)/5  $label ($host) SDK runtime"
     if EDGE_HOST="$host" bash "$SCRIPT_DIR/check_device_sdk_runtime.sh"; then
         :
     else
@@ -73,7 +78,7 @@ for pair in "Jetson:$JETSON_HOST" "Pi:$PI_HOST"; do
 done
 
 # --- 4: has either robot's firmware moved under us? -------------------------
-_banner "4/4  Robot firmware fingerprints"
+_banner "4/5  Robot firmware fingerprints"
 if [ -z "$PY" ]; then
     echo "  SKIPPED: no interpreter with paho-mqtt found."
     echo "           Set PAHO_PYTHON=/path/to/python, or create roverhub-backend/.venv."
@@ -83,6 +88,19 @@ elif "$PY" "$SCRIPT_DIR/check_robot_firmware.py"; then
 else
     FAILED+=("firmware: fingerprint drift -- the robots changed under us")
 fi
+
+# --- 5: will each device's WiFi stay awake, now and after a reboot? ---------
+for pair in "Jetson:$JETSON_HOST" "Pi:$PI_HOST"; do
+    label="${pair%%:*}"
+    host="${pair##*:}"
+    _banner "5/5  $label ($host) WiFi power saving"
+    EDGE_HOST="$host" bash "$SCRIPT_DIR/check_wifi_power.sh"
+    case $? in
+        0) ;;
+        2) FAILED+=("$label: WiFi check could not run -- device unreachable") ;;
+        *) FAILED+=("$label: WiFi power saving is on, or will be after a reboot -- expect stalls and dropped MQTT") ;;
+    esac
+done
 
 # --- summary ----------------------------------------------------------------
 _banner "Summary"

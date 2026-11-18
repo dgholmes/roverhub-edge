@@ -566,7 +566,9 @@ interpreter that has it (`roverhub-backend/.venv`).
 roverhub-edge/scripts/preflight.sh
 ```
 
-Runs §3.1, §3.1a for both devices, and §3.1b, then summarises. Read-only; exit 0
+Runs §3.1, §3.1a for both devices, and §3.1b, then `scripts/check_wifi_power.sh`
+for both devices (is the WiFi's power saving off at both layers, and will it stay
+off after a reboot — guide 06 §4 step 4), then summarises. Read-only; exit 0
 only if everything agrees. **Run it before a hardware session and after any
 firmware or SDK change** — it answers in one pass what took a day on 2026-10-16.
 

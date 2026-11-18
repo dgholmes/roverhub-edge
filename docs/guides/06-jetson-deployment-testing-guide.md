@@ -143,15 +143,34 @@ Summary:
 
    # Layer 2: the Realtek driver's own power saving, plus the country code
    # (unset, it falls back to the restrictive WORLD regulatory domain).
-   echo "options rtl8822ce rtw_power_mgnt=0 rtw_ips_mode=0 rtw_smart_ps=0 rtw_wmm_smart_ps=0 rtw_country_code=KR" \
-     | sudo tee /etc/modprobe.d/rtl8822ce.conf
+   # The file is in the repo, so it arrives with the code -- copy, don't type.
+   sudo cp ~/roverhub/roverhub-edge/deploy/rtl8822ce.conf /etc/modprobe.d/
    sudo reboot
    ```
+
+   (Before the code is on the device, the same line by hand:
+   `echo "options rtl8822ce rtw_power_mgnt=0 rtw_ips_mode=0 rtw_smart_ps=0 rtw_wmm_smart_ps=0 rtw_country_code=KR" | sudo tee /etc/modprobe.d/rtl8822ce.conf`.)
+
+   **This is permanent:** `/etc/modprobe.d` survives reboots and the driver
+   re-reads it every time it loads. What loses it is a reflash, a new
+   device, or a different WiFi card — which is what the check below is for.
 
    The options apply only when the module loads, hence the reboot. Lie the
    robot down first: the reboot cuts the bridge, and on 2026-11-18 the
    Jetson took 4–5 minutes to come back (bridge silent 15:42:04, kernel
-   up 15:46:45). Then verify — each must hold:
+   up 15:46:45). Then verify **from your dev machine** — it must end
+   `VERDICT: the WiFi is kept awake, and stays that way after a reboot.`:
+
+   ```bash
+   roverhub-edge/scripts/check_wifi_power.sh                       # the Jetson
+   EDGE_HOST=<device-ip> roverhub-edge/scripts/check_wifi_power.sh # any other
+   ```
+
+   It checks both layers and that the setting is in `/etc/modprobe.d`, not
+   just set for the running boot, and prints the fix if anything is off.
+   `preflight.sh` runs it on both devices, so a device that loses the
+   setting shows up before the next hardware session. By hand, on the
+   device, the same four facts:
 
    ```bash
    iw dev <wifi-interface> get power_save                  # Power save: off
@@ -160,9 +179,11 @@ Summary:
    cat /sys/module/rtl8822ce/parameters/rtw_country_code   # KR
    ```
 
-   Use your own country's code if the device is deployed elsewhere. A
-   different WiFi card has a different module and needs its own check;
-   an `options` line for a module that never loads does nothing.
+   Use your own country's code if the device is deployed elsewhere (the
+   check warns, but passes, when the device's line differs from the
+   repo's). A different WiFi card has a different module: the check then
+   verifies only the `iw` layer, and an `options` line for a module that
+   never loads does nothing.
 
 ## 5. Device readiness check
 

@@ -18,3 +18,6 @@ deploy/*.yaml   text eol=lf
 # Copied to the device as ~/.config/roverhub/nav.env (nav_service.sh strips a
 # CR anyway, but the copy should not need it to).
 deploy/*.example text eol=lf
+# Copied into /etc/modprobe.d. A CR would ride along into the last option's
+# value (rtw_country_code=KR\r).
+deploy/*.conf    text eol=lf
