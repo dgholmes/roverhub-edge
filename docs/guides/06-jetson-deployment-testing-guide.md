@@ -120,6 +120,49 @@ Summary:
    network (`ip addr show <wifi-interface>`, or check your router's client
    list) — you'll need it for SSH and for pointing the frontend at the
    video relay later.
+4. **Turn off WiFi power saving — at both layers.** Skip this and the
+   WiFi will stall for seconds at a time while still connected, the bridge
+   loses MQTT, and the cloud-loss policy lies the robot down after 30 s.
+   Measured on rover-jetson 2026-11-18: 21.7 % of pings lost in 160
+   outages over 25 min, the longest 17 s. Full diagnosis:
+   `docs/audit/2026-11-18-jetson-wifi-stalls.md` in the root repo.
+
+   The Orin Nano dev kit's WiFi is a **Realtek RTL8822CE** on an
+   out-of-tree driver (`rtl8822ce`), and it has a power-saving switch of
+   its own that `iw` and NetworkManager **do not control**. Turning off
+   the usual one is not enough — `iw` will report `Power save: off` while
+   the driver keeps dozing.
+
+   ```bash
+   # Which module drives the WiFi? These options are for rtl8822ce only.
+   basename "$(readlink -f /sys/class/net/<wifi-interface>/device/driver/module)"
+
+   # Layer 1: NetworkManager's power saving (2 = disable). Use the profile
+   # name from `nmcli -t -f NAME,DEVICE con show --active`.
+   sudo nmcli connection modify "<wifi-profile>" 802-11-wireless.powersave 2
+
+   # Layer 2: the Realtek driver's own power saving, plus the country code
+   # (unset, it falls back to the restrictive WORLD regulatory domain).
+   echo "options rtl8822ce rtw_power_mgnt=0 rtw_ips_mode=0 rtw_smart_ps=0 rtw_wmm_smart_ps=0 rtw_country_code=KR" \
+     | sudo tee /etc/modprobe.d/rtl8822ce.conf
+   sudo reboot
+   ```
+
+   The options apply only when the module loads, hence the reboot. Lie the
+   robot down first: the reboot cuts the bridge, and on 2026-11-18 the
+   Jetson took 4–5 minutes to come back (bridge silent 15:42:04, kernel
+   up 15:46:45). Then verify — each must hold:
+
+   ```bash
+   iw dev <wifi-interface> get power_save                  # Power save: off
+   cat /sys/module/rtl8822ce/parameters/rtw_power_mgnt     # 0  (was 2)
+   cat /sys/module/rtl8822ce/parameters/rtw_ips_mode       # 0  (was 1)
+   cat /sys/module/rtl8822ce/parameters/rtw_country_code   # KR
+   ```
+
+   Use your own country's code if the device is deployed elsewhere. A
+   different WiFi card has a different module and needs its own check;
+   an `options` line for a module that never loads does nothing.
 
 ## 5. Device readiness check
 
@@ -699,6 +742,7 @@ once at startup and does not hot-reload it.
 | A DDS subscriber runs cleanly, prints nothing, and exits only on Ctrl-C | Zero messages arrived — the reader never matched a writer. In order of likelihood: (1) `CYCLONEDDS_URI` unset in this shell; (2) DDS bound to the wrong NIC — re-run the §9 script and check the interface it reports; (3) a firewall on the robot's wired interface dropping inbound traffic, which is what blocked this until 2026-08-04 — see `docs/audit/2026-07-31-real-hardware-network-blocker-report.md` for how to confirm that specific case rather than guessing. |
 | DDS wheel fails to install (`ERROR: ... not a supported wheel on this platform`) | Python version mismatch — the wheel is `cp310`-specific. Confirm `python3 --version` is exactly 3.10.x (§7). |
 | `low_level_enabled is off` even after setting `LOW_LEVEL_DDS_ENABLED=true` in `.env` | Must be the literal string `true` (case-insensitive) — `config.py` checks `.lower() == "true"`. Also check no real shell env var of the same name is set, since real env vars take precedence over `.env`. |
+| The connection to the Jetson keeps dropping and coming back: SSH times out, the console goes stale, the robot lies down on its own, and the bridge logs `MQTT connection lost (rc=16)` then `CLOUD LOST` | WiFi power saving still on in the Realtek driver, even when `iw` says it is off. Check `cat /sys/module/rtl8822ce/parameters/rtw_power_mgnt` — anything but `0` means §4 step 4 was skipped. The tell-tale is that NetworkManager logs **no** disconnect during a drop: the link stays associated and traffic simply stops. See `docs/audit/2026-11-18-jetson-wifi-stalls.md`. |
 | Can reach the Jetson over WiFi but `ping 192.168.5.2` fails | The wired interface isn't actually wired to the robot, has the wrong static IP/subnet, or the robot itself isn't powered/booted. See §4 / `01-jetson-wired-network-setup.md`. |
 | gRPC connection to `192.168.5.2:50051` times out/resets (`Failed to connect to remote host`), even though `ping 192.168.5.2` works fine | **Not expected** — despite an earlier (now-corrected) note in this guide, this has been root-caused to a robot-side firewall on the specific unit affected, not a general SDK/wired limitation. Work through `02-vendor-high-level-examples-testing-guide.md` §4 (nmap filtered-vs-closed, cross-host verification, UDP fingerprint test) before falling back to the robot's WiFi address as a workaround — see §1. |
 | Moves, missions and take-control fail `REJECTED_BATTERY_UNKNOWN`, while E-Stop, sit and lights still work | No battery reading: gRPC has no battery field, and battery comes only from DDS BMS. Either DDS is off or `lower_state` is silent (see guide 09 §3.1). Set `SAFETY_MIN_BATTERY_PCT=0` in `.env` while DDS is off. |
