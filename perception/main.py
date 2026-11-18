@@ -8,6 +8,7 @@ the modules import each other by plain name.
 
     python main.py                   # the service (roverhub-perception.service)
     python main.py --build-engines   # one-off, by hand, OUTSIDE the unit
+    python main.py --check-engines   # would the service start? read-only
 
 The service never builds a TensorRT engine: a build needs more memory than the
 unit allows (guide 14 §2.2). If an engine is missing or was built for another
@@ -191,10 +192,30 @@ def build_engines(config) -> int:
     return 0
 
 
+def check_engines(config) -> int:
+    """Would the service start? The same marker check start() makes, and
+    nothing else: builds nothing, opens no session, needs no sudo. Prints one
+    line and returns 0, or ENGINES_NOT_BUILT_EXIT naming the models.
+
+    update_edge.sh runs it after every deploy. On 2026-11-11 a deploy added the
+    markers to a device that had none, nothing said so, and the next restart
+    left perception down for a week (guide 14 section 2.2)."""
+    import runtime
+
+    missing = runtime.engines_missing(_engine_models(config), config.trt_cache_dir)
+    if missing:
+        print("engines not ready: " + ", ".join(Path(m).name for m in missing))
+        return ENGINES_NOT_BUILT_EXIT
+    print("engines ready")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="RoverHub perception (guide 14)")
     parser.add_argument("--build-engines", action="store_true",
                         help="build the TensorRT engines once, outside the systemd unit, then exit")
+    parser.add_argument("--check-engines", action="store_true",
+                        help="report whether the service would start (its engine markers), then exit; read-only")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     sys.path.insert(0, str(HERE))
@@ -206,6 +227,8 @@ def main(argv=None) -> int:
     config = PerceptionConfig.from_env()
     if args.build_engines:
         return build_engines(config)
+    if args.check_engines:
+        return check_engines(config)
     log.info("perception for %s/%s: camera %s from %s at %g fps, detector %s",
              config.site_id, config.robot_id, config.camera, config.frame_source,
              config.target_fps, config.detector_model)

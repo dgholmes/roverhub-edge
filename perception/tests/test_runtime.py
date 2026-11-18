@@ -132,6 +132,58 @@ def test_service_refuses_to_build_and_says_what_to_run(tmp_path, monkeypatch, ca
     assert "main.py --build-engines" in text
 
 
+def _check_env(tmp_path, cache):
+    return {"CLOUD_MQTT_URL": "mqtt://h:1884", "SITE_ID": "s", "ROBOT_ID": "r",
+            "PERCEPTION_MODELS_DIR": str(tmp_path), "PERCEPTION_TRT_CACHE_DIR": cache,
+            "PERCEPTION_SPOOL_DIR": str(tmp_path / "spool")}
+
+
+def test_check_engines_names_what_the_service_would_refuse(tmp_path, monkeypatch, capsys):
+    # rover-jetson 2026-11-18: engines cached since 11-10, no markers.
+    import main
+    import runtime
+    from config import PerceptionConfig
+
+    (tmp_path / "dfine_s.onnx").write_bytes(b"d")
+    (tmp_path / "vitpose_plus_s.onnx").write_bytes(b"p")
+    monkeypatch.setattr(runtime, "_available_providers", lambda: TRT)
+    monkeypatch.setattr(runtime, "_versions", lambda: VERSIONS)
+    built = []
+    monkeypatch.setattr(runtime, "OnnxModel", lambda *a, **k: built.append(a))
+    config = PerceptionConfig.from_env(_check_env(tmp_path, _cache(tmp_path)))
+    assert main.check_engines(config) == main.ENGINES_NOT_BUILT_EXIT
+    assert capsys.readouterr().out.strip() == "engines not ready: dfine_s.onnx, vitpose_plus_s.onnx"
+    assert built == []                         # read-only: no session, so nothing built
+
+
+def test_check_engines_passes_once_the_markers_match(tmp_path, monkeypatch, capsys):
+    import main
+    import runtime
+    from config import PerceptionConfig
+
+    (tmp_path / "dfine_s.onnx").write_bytes(b"d")
+    (tmp_path / "vitpose_plus_s.onnx").write_bytes(b"p")
+    monkeypatch.setattr(runtime, "_available_providers", lambda: TRT)
+    monkeypatch.setattr(runtime, "_versions", lambda: VERSIONS)
+    cache = _cache(tmp_path)
+    config = PerceptionConfig.from_env(_check_env(tmp_path, cache))
+    for path, profile in main._engine_models(config):
+        mark_engine_ready(path, cache, profile, versions=VERSIONS)
+    assert main.check_engines(config) == 0
+    assert capsys.readouterr().out.strip() == "engines ready"
+
+
+def test_check_engines_is_a_command_line_flag(capsys):
+    # update_edge.sh calls `main.py --check-engines`; a rename here would turn
+    # its check into "could not check" on every deploy.
+    import main
+
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--help"])
+    assert exc.value.code == 0
+    assert "--check-engines" in capsys.readouterr().out
+
+
 def test_unit_does_not_restart_a_service_that_refused_to_build():
     import configparser
 

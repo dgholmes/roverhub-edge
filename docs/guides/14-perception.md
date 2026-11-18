@@ -158,6 +158,36 @@ minutes. Then install the new unit file (its limits changed):
 ssh -t rover@10.0.12.116 "sudo install -m 644 ~/roverhub/roverhub-edge/deploy/roverhub-perception.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl restart roverhub-perception"
 ```
 
+⚠️ **rover-jetson got only the second half of this for a week.** The new unit
+was installed on 2026-11-11 17:42, but the markers were not written, and
+nothing said so until a restart. The process already running kept the old code
+in memory and reported until 2026-11-12 11:13; the first restart on the new
+code exited 78, and it stayed down — found on 2026-11-18 after a reboot. The
+engines were never lost: both were still in `models/trt_cache/` from
+2026-11-10, and the cache folder had not changed since. Running the
+`--build-engines` command above fixed it in about five seconds (markers
+written 18:02:23/18:02:28, engines reused, nothing rebuilt; both models on
+TensorRT and the camera live by 18:02:37). Because it reused the engines, that
+run's memory peak is **not** the build figure this section asks for — that
+still needs a real build. If perception is `failed` with `status=78` after a
+reboot, check for `models/trt_cache/*.engine-ready.json` before assuming the
+engines are gone:
+
+```bash
+ssh rover@10.0.12.116 "ls -la ~/roverhub/roverhub-edge/perception/models/trt_cache/"
+```
+
+So this is caught at deploy time from now on, `main.py --check-engines` runs
+the service's own marker check without starting it (read-only; exit 0, or 78
+naming the models), and `scripts/update_edge.sh` runs it after every deploy,
+together with the unit's state. A device whose perception would refuse to
+start, or has already failed, now ends the update with `FAIL` and the command
+to run, instead of a generic "restart it". By hand:
+
+```bash
+ssh rover@10.0.12.116 "cd ~/roverhub/roverhub-edge/perception && .venv/bin/python main.py --check-engines"
+```
+
 Check the cap is not being hit with
 `cat /sys/fs/cgroup/system.slice/roverhub-perception.service/memory.events`
 (`high` counts throttling, `max`/`oom_kill` the hard line) and

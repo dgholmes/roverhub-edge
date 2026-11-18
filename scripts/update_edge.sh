@@ -278,9 +278,38 @@ fi
 # Restarting perception is harmless (it owns no robot state), but systemctl
 # needs sudo, which wants a password on the Jetson -- so print, don't run.
 # Never installs it: that is scripts/install_perception.sh.
+#
+# Before the restart hint, two checks that would have caught 2026-11-11..18,
+# when a deploy added engine markers to a device that had none, nothing said
+# so, and perception stayed down a week after its next restart:
+#   * would it start? `main.py --check-engines` runs the service's own marker
+#     check with the device's own venv. Read-only: builds nothing.
+#   * is it running? A failed unit is named, with its last error line.
 if _ssh "systemctl list-unit-files roverhub-perception.service 2>/dev/null | grep -q roverhub-perception"; then
     echo
-    if [ -z "$DRY_RUN" ] && [ "$DID_CHANGE" != "0" ]; then
+    p_check="$(_ssh "cd $EDGE_PATH/perception && .venv/bin/python main.py --check-engines 2>/dev/null; echo \"exit=\$?\"" | tr -d '\r')"
+    p_code="$(printf '%s\n' "$p_check" | sed -n 's/^exit=//p' | tail -1)"
+    p_line="$(printf '%s\n' "$p_check" | grep -v '^exit=' | tail -1)"
+    case "$p_code" in
+        0)  _say OK "perception engines" "${p_line:-ready}" ;;
+        78) _say FAIL "perception engines" "${p_line} -- it will refuse to start (exit 78)"
+            FAILED=1 ;;
+        *)  _say WARN "perception engines" "could not check (exit ${p_code:-?}${p_line:+: $p_line})" ;;
+    esac
+    p_state="$(_ssh 'systemctl is-active roverhub-perception 2>/dev/null' | tr -d ' \r')"
+    case "$p_state" in
+        active) _say OK "perception service" "running" ;;
+        failed) _say FAIL "perception service" "FAILED -- $(_ssh 'journalctl -u roverhub-perception -n 200 --no-pager -o cat 2>/dev/null | grep -E "ERROR|Error" | tail -1' | tr -d '\r' | cut -c1-140)"
+                FAILED=1 ;;
+        *)      _say WARN "perception service" "${p_state:-unknown} (stopped by hand?)" ;;
+    esac
+    if [ "$p_code" = 78 ]; then
+        echo "     Write the markers once, robot parked (guide 14 section 2.2; seconds when the"
+        echo "     engines are already cached, 7-9 minutes when they must be built):"
+        echo "     ssh -t ${EDGE_USER}@${EDGE_HOST} \"sudo systemctl stop roverhub-perception; cd ~/roverhub/roverhub-edge/perception && .venv/bin/python main.py --build-engines && sudo systemctl restart roverhub-perception\""
+    elif [ "$p_state" = failed ]; then
+        echo "     Read why: ssh ${EDGE_USER}@${EDGE_HOST} journalctl -u roverhub-perception -n 50"
+    elif [ -z "$DRY_RUN" ] && [ "$DID_CHANGE" != "0" ]; then
         echo "Perception is installed and the code changed; restart it to pick that up:"
         echo "     ssh ${EDGE_USER}@${EDGE_HOST} sudo systemctl restart roverhub-perception"
     else
