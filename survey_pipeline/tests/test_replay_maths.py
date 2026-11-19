@@ -287,3 +287,24 @@ def test_lateness_works_for_a_replay_at_any_rate():
     stamp = T0 + np.arange(500) * 100_000_000          # bag time
     recv = T0 + 7 * 10**9 + np.arange(500) * 125_000_000   # played at 0.8x
     assert lateness_s(stamp, recv).max() < 1e-6
+
+
+def test_an_unlevelled_take_skips_only_the_z_range_check():   # final review item 6
+    # Unlevelled, a flat walk climbs in FAST-LIO2's tilted frame: z range alone
+    # must not make it bad, but the step, ratio and heading checks still apply.
+    take = straight(600, 0.5)
+    climbed = Track(take.stamp_ns, take.pos.copy(), take.yaw, take.recv_ns)
+    climbed.pos[:, 2] = np.linspace(0, 1.8, 600)       # 0.6 m of z per segment
+    segs = judge_segments(climbed, take, None, check_z=False)
+    assert {s["verdict"] for s in segs} == {"good"}
+    assert segs[0]["z_range_m"] > THRESHOLDS.z_range_bad_m   # still reported
+    still = straight(600, 0.0)
+    risen = Track(still.stamp_ns, still.pos.copy(), still.yaw, still.recv_ns)
+    risen.pos[:, 2] = np.linspace(0, 1.8, 600)
+    assert {s["verdict"] for s in judge_segments(risen, still, None, check_z=False)} == {"standing"}
+    jumped = Track(climbed.stamp_ns, climbed.pos.copy(), climbed.yaw, climbed.recv_ns)
+    jumped.pos[450:, 1] += 1.5
+    assert [s["verdict"] for s in judge_segments(jumped, take, None, check_z=False)] == [
+        "good", "good", "bad"]
+    assert judge_segments(scaled(climbed, 1.0), scaled(take, 1 / 2.5), None,
+                          check_z=False)[0]["verdict"] == "bad"

@@ -311,3 +311,38 @@ def test_lidar_stamps_are_cached(tmp_path):
     os.utime(bag, ns=(later, later))                             # ...until the bag is newer
     assert len(lidar_stamps(bag, cache)) == 60
     assert len(lidar_stamps(bag, None)) == 60
+
+
+# --------------------------------------------------------------------------
+# final review fixes
+# --------------------------------------------------------------------------
+
+def test_legs_that_never_overlap_the_take_are_not_legs(tmp_path):        # final review item 1
+    # A runaway, with the legs logged an hour late: nothing can be judged, so
+    # the take must not read as "no drift found" with legs present.
+    d, _ = make_survey(tmp_path, n=400, people=False, rays=500, runaway_from=250,
+                       leg_log_shift_ns=3600 * 10**9)
+    t = original_take(d, "srv-test", now=now)
+    assert {s["verdict"] for s in t.segments} == {"no_data"}
+    assert t.take["first_bad_s"] is None
+    assert t.take["has_legs"] is False
+    assert any("does not overlap" in w for w in t.take["warnings"])
+
+
+def test_an_import_whose_legs_never_overlap_has_no_legs(tmp_path):       # final review item 1
+    d, survey = make_survey(tmp_path, n=400, people=False, rays=500,
+                            leg_log_shift_ns=3600 * 10**9)
+    rep = write_replay_bag(tmp_path / "rp_A", survey, first=100, last=300)
+    t = import_take(d, "srv-test", rep, label="A", preset=None, window_start_s=10.0,
+                    window_duration_s=None, rate=None, now=now)
+    assert {s["verdict"] for s in t.segments} == {"no_data"}
+    assert t.take["has_legs"] is False
+
+
+def test_an_unlevelled_take_is_not_judged_on_its_tilt(tmp_path):         # final review item 6
+    d, _ = make_survey(tmp_path, n=200, people=False, rays=500, pitch_deg=5.0, imu=False)
+    t = original_take(d, "srv-test", now=now)
+    assert any("not levelled" in w for w in t.take["warnings"])
+    assert max(s["z_range_m"] for s in t.segments) > 0.5      # tilted, as the test above shows
+    assert "bad" not in {s["verdict"] for s in t.segments}
+    assert t.take["first_bad_s"] is None

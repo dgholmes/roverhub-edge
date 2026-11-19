@@ -279,7 +279,8 @@ class Survey:
     def __init__(self, boxes: List[Box], path_xy: np.ndarray, pitch_deg: float = 4.0,
                  seed: int = 0, rays: int = RAYS, legs: bool = True, leg_scale: float = 0.88,
                  leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
-                 runaway_from: Optional[int] = None, imu: bool = True):
+                 runaway_from: Optional[int] = None, imu: bool = True,
+                 leg_log_shift_ns: int = 0):
         self.P = pitch(pitch_deg)
         self.pitch_deg = pitch_deg
         rng = np.random.default_rng(seed)
@@ -306,6 +307,7 @@ class Survey:
         self.leg_clock_offset_ns = leg_clock_offset_ns
         self.runaway_from = runaway_from
         self.imu = imu
+        self.leg_log_shift_ns = leg_log_shift_ns
 
     def _side_times(self) -> range:
         """20 Hz over the scans' time span, as offsets in ns from T0_NS."""
@@ -325,7 +327,7 @@ class Survey:
             xy = np.array([np.interp(at, index, self.path_xy[:, 0]),
                            np.interp(at, index, self.path_xy[:, 1])])
             rel = self.leg_scale * (R[:2, :2] @ (xy - self.path_xy[0]))
-            log_time = T0_NS + t_ns + 2_000_000
+            log_time = T0_NS + t_ns + 2_000_000 + self.leg_log_shift_ns
             out.append(("/foot_odom/data", "nav_msgs/msg/Odometry", log_time,
                         odometry_cdr(log_time + self.leg_clock_offset_ns,
                                      (rel[0], rel[1], LEG_Z), quat)))
@@ -381,16 +383,17 @@ def make_survey(root: Path, survey_id: str = "srv-test", people: bool = True,
                 extra: Optional[Iterable[Box]] = None, legs: bool = True,
                 leg_scale: float = 0.88, leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
                 runaway_from: Optional[int] = None, imu: bool = True,
-                **kwargs) -> Tuple[Path, Survey]:
-    """The default room walked there and back over n scans. kwargs go to
-    Survey.write (map_every, metadata, footer)."""
+                leg_log_shift_ns: int = 0, **kwargs) -> Tuple[Path, Survey]:
+    """The default room walked there and back over n scans. leg_log_shift_ns
+    moves the legs' receive times (a leg clock that never overlaps the take).
+    kwargs go to Survey.write (map_every, metadata, footer)."""
     boxes = room_walls() + [Box((4.0, 4.0, 0.0), (5.6, 4.8, 0.75), name="desk")]
     if people:
         boxes += crossing_people()
     boxes += list(extra or [])
     survey = Survey(boxes, there_and_back(n), pitch_deg=pitch_deg, rays=rays, legs=legs,
                     leg_scale=leg_scale, leg_clock_offset_ns=leg_clock_offset_ns,
-                    runaway_from=runaway_from, imu=imu)
+                    runaway_from=runaway_from, imu=imu, leg_log_shift_ns=leg_log_shift_ns)
     directory = root / survey_id
     survey.write(directory, **kwargs)
     return directory, survey

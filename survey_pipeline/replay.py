@@ -324,7 +324,8 @@ def _heading_verdict(diff_deg: float, th: Thresholds) -> str:
 
 
 def judge_segments(take: Track, legs: Optional[Track], late: Optional[np.ndarray],
-                   seg_s: float = SEGMENT_S, th: Thresholds = THRESHOLDS) -> List[dict]:
+                   seg_s: float = SEGMENT_S, th: Thresholds = THRESHOLDS,
+                   check_z: bool = True) -> List[dict]:
     """The take cut into seg_s slices from its first stamp (the last may be
     partial), each a dict with exactly TakeSegment's fields.
 
@@ -344,7 +345,11 @@ def judge_segments(take: Track, legs: Optional[Track], late: Optional[np.ndarray
         good < watch < bad.
     late is per take sample (seconds, from lateness_s) or None; its p50/p95
     are reported, and p95 > late_p95_s sets `late`, which leaves the verdict
-    alone -- a late take is untrustworthy, not drifting."""
+    alone -- a late take is untrustworthy, not drifting.
+    check_z=False drops the z range rule (z_range_m is still reported): for a
+    take that could not be levelled, whose z climbs with any tilt of
+    FAST-LIO2's frame, so a pitched flat walk would read bad from 0:00. The
+    step, ratio and heading checks stay."""
     n = len(take)
     if n == 0:
         return []
@@ -359,7 +364,7 @@ def judge_segments(take: Track, legs: Optional[Track], late: Optional[np.ndarray
     start = first
     while True:
         end = min(start + seg_ns, last)
-        segments.append(_judge_one(take, legs, late, start, end, first, th))
+        segments.append(_judge_one(take, legs, late, start, end, first, th, check_z))
         start += seg_ns
         if start >= last:
             break
@@ -367,7 +372,7 @@ def judge_segments(take: Track, legs: Optional[Track], late: Optional[np.ndarray
 
 
 def _judge_one(take: Track, legs: Optional[Track], late: Optional[np.ndarray],
-               start: int, end: int, first: int, th: Thresholds) -> dict:
+               start: int, end: int, first: int, th: Thresholds, check_z: bool = True) -> dict:
     mask = (take.stamp_ns >= start) & (take.stamp_ns <= end)
     seg = take._take(mask)
     pos = seg.pos
@@ -400,20 +405,20 @@ def _judge_one(take: Track, legs: Optional[Track], late: Optional[np.ndarray],
     take_m = _xy_length(both.pos)
     heading = math.degrees(_yaw_change(both) - _yaw_change(leg))
     out.update(legs_m=legs_m, take_m=take_m, heading_diff_deg=heading)
+    climbed = check_z and z_range > th.z_range_bad_m
     if legs_m < th.standing_m:
         # Standing replaces the ratio and heading checks, not the take's own
         # shape: FAST-LIO2 sliding or jumping while the robot stands still is
         # exactly the failure to show (ruling R5). The ratio stays None.
         moved = _xy_excursion(both.pos)
-        if (moved > th.standing_take_bad_m or z_range > th.z_range_bad_m
-                or max_step > th.step_bad_m):
+        if moved > th.standing_take_bad_m or climbed or max_step > th.step_bad_m:
             out["verdict"] = "bad"
         else:
             out["verdict"] = "standing"
         return out
     ratio = take_m / legs_m
     checks = [_ratio_verdict(ratio, th), _heading_verdict(heading, th)]
-    if z_range > th.z_range_bad_m or max_step > th.step_bad_m:
+    if climbed or max_step > th.step_bad_m:
         checks.append("bad")
     out.update(ratio=ratio, verdict=max(checks, key=_RANK.__getitem__))
     return out
@@ -757,15 +762,18 @@ def _level(contents: _Contents, start_ns: Optional[int], warnings: List[str],
     gravity = contents.imu.gravity(start_ns, GRAVITY_S) if contents.imu is not None else None
     if gravity is None:
         warnings.append("{} is not levelled: the recording has no {} readings in the {:.0f} s "
-                        "it is levelled from, so its heights and z checks are in FAST-LIO2's "
-                        "own frame, which may be tilted".format(what, IMU_TOPIC, GRAVITY_S))
+                        "it is levelled from, so its heights are in FAST-LIO2's own frame, "
+                        "which may be tilted, and its segments are not judged on their z "
+                        "range".format(what, IMU_TOPIC, GRAVITY_S))
         return None
     return level_matrix(gravity)
 
 
-def _original(contents: _Contents, warnings: List[str]) -> Tuple[Track, Optional[Track]]:
-    """The live take, levelled by the IMU from the survey's first seconds, and
-    the legs (thinned to PATH_HZ, placed by receive time), or None."""
+def _original(contents: _Contents, warnings: List[str]
+              ) -> Tuple[Track, Optional[Track], bool]:
+    """The live take, levelled by the IMU from the survey's first seconds, the
+    legs (thinned to PATH_HZ, placed by receive time) or None, and whether the
+    take could be levelled."""
     _need_poses(contents.odom, "the survey's recording")
     _dropped(contents.odom, ODOM_TOPIC, warnings)
     level = _level(contents, None, warnings, "the take")
@@ -778,7 +786,7 @@ def _original(contents: _Contents, warnings: List[str]) -> Tuple[Track, Optional
         else:
             warnings.append("the recording's leg odometry ({}) has fewer than 2 readable "
                             "messages, so the take is not judged against it".format(LEGS_TOPIC))
-    return take, legs
+    return take, legs, level is not None
 
 
 def _fit_legs(take: Track, legs: Optional[Track], warnings: List[str]) -> Optional[Track]:
@@ -816,9 +824,19 @@ def _round_segment(segment: dict, offset_s: float) -> dict:
     return out
 
 
-def _segments(take: Track, legs: Optional[Track], offset_s: float) -> List[dict]:
+def _segments(take: Track, legs: Optional[Track], offset_s: float,
+              levelled: bool = True) -> List[dict]:
     late = lateness_s(take.stamp_ns, take.recv_ns)
-    return [_round_segment(s, offset_s) for s in judge_segments(take, legs, late)]
+    return [_round_segment(s, offset_s)
+            for s in judge_segments(take, legs, late, check_z=levelled)]
+
+
+def _judged(legs: Optional[Track], segments: List[dict]) -> bool:
+    """has_legs: the legs were fitted to the take AND at least one segment was
+    judged against them. Legs read from the bag that never overlap the take,
+    or could not be fitted, judge nothing, and a take with every segment
+    no_data must not read as "no drift found" with legs present."""
+    return legs is not None and any(s["verdict"] != "no_data" for s in segments)
 
 
 def _rows(track: Optional[Track], origin_ns: int) -> List[List[float]]:
@@ -889,9 +907,9 @@ def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str]) -> T
     root = survey_dir / REPLAY_DIR
     contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
     warnings: List[str] = []
-    take, legs = _original(contents, warnings)
+    take, legs, levelled = _original(contents, warnings)
     fitted = _fit_legs(take, legs, warnings)
-    segments = _segments(take, fitted, 0.0)
+    segments = _segments(take, fitted, 0.0, levelled)
     scans = len(contents.lidar_stamps)
     if scans == 0:
         warnings.append("the recording has no lidar scans ({}), so whether FAST-LIO2 kept up "
@@ -901,7 +919,7 @@ def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str]) -> T
                 scans_in_window=scans, kept_up=_kept_up(len(take), scans), fit="none",
                 fit_residual_m=None, created_at=now())
     return _take_files(root / ORIGINAL, meta, take, fitted, segments, int(take.stamp_ns[0]),
-                       legs is not None, warnings)
+                       _judged(fitted, segments), warnings)
 
 
 def _check_import(label: str, window_start_s: float, window_duration_s: Optional[float],
@@ -989,9 +1007,9 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     root = survey_dir / REPLAY_DIR
     contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
     original_warnings: List[str] = []                  # the original take's, not this one's
-    original, legs = _original(contents, original_warnings)
+    original, legs, original_levelled = _original(contents, original_warnings)
     original_legs = _fit_legs(original, legs, original_warnings)
-    original_segments = _segments(original, original_legs, 0.0)
+    original_segments = _segments(original, original_legs, 0.0, original_levelled)
     origin = int(original.stamp_ns[0])
 
     replay = _read_bag(mcap_lite.bag_files(Path(odometry_bag)), odom=ODOM_TOPIC)
@@ -1008,7 +1026,7 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     if abs(offset_s - window_start_s) > WINDOW_SLACK_S:
         warnings.append("this take's first pose is {:.1f} s into the survey, not at the window "
                         "start given for it ({:.1f} s)".format(offset_s, window_start_s))
-    segments = _segments(take, fitted, offset_s)
+    segments = _segments(take, fitted, offset_s, level is not None)
     stamps = contents.lidar_stamps
     lead = int(round(SCAN_LEAD_S * _NS))
     scans = int(np.count_nonzero((stamps >= int(take.stamp_ns[0]) - lead)
@@ -1019,8 +1037,8 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
                 rate=None if rate is None else float(rate), scans_in_window=scans,
                 kept_up=_kept_up(len(take), scans), fit=fit, fit_residual_m=residual,
                 created_at=now())
-    return _take_files(root / take_id, meta, take, fitted, segments, origin, legs is not None,
-                       warnings)
+    return _take_files(root / take_id, meta, take, fitted, segments, origin,
+                       _judged(fitted, segments), warnings)
 
 
 # --------------------------------------------------------------------------
