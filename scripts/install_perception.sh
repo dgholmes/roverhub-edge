@@ -42,6 +42,7 @@ GST_ELEMENTS=(
     rtph264depay:gstreamer1.0-plugins-good
     h264parse:gstreamer1.0-plugins-bad
     nvv4l2decoder:nvidia-l4t-gstreamer
+    videorate:gstreamer1.0-plugins-base
     nvvidconv:nvidia-l4t-gstreamer
     videoconvert:gstreamer1.0-plugins-base
     appsink:gstreamer1.0-plugins-base
