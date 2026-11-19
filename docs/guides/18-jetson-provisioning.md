@@ -59,7 +59,7 @@ of this. `provision_jetson_device.sh --check` piped to rover-jetson reports
 | How it was flashed | 2026-07-24, with SDK Manager on this Windows PC (WSL distro `Nvidia_SDKM_Ubuntu_22.04_JetPack_6.2.2`): QSPI, then NVMe, in one initrd flash |
 | Drive | NVMe `TEAM TM8FP6256G` 256 GB; root `nvme0n1p1` is 233 GB |
 | JetPack components | CUDA 12.6, cuDNN 9.3, TensorRT 10.3.0.30, VPI 3.2.4, NVIDIA OpenCV 4.8.0, container toolkit, Nsight. Installed one by one by SDK Manager. **The `nvidia-jetpack` meta-package is not installed** |
-| Power mode | **25W, `nvpmodel` mode 1** |
+| Power mode | **`MAXN_SUPER`, `nvpmodel` mode 2** (since 14:38; 25W for a few hours before that, see below the table) |
 | ROS 2 | Humble from `ros2-apt-source` 1.3.0: `desktop`, `navigation2`, `nav2-bringup`, `rmw-cyclonedds-cpp`, `rtabmap-ros`, `pcl-ros`, `foxglove-bridge`, `rosbag2-storage-mcap`, `camera-calibration`, `image-transport-plugins`, `tf2-tools`, `tf-transformations`; rosdep initialised |
 | Dobot DDS middleware | `dds-middleware-with-thirdparty` **0.25.11** (owns `/dobot_algs/middleware`); bridge wheel `dds_middleware_python` 0.25.11; SDK submodule `v1.3.0` |
 | Lidar software | Livox-SDK2 `c0796f0` (v1.3.1-3) in `/usr/local`; `livox_ros_driver2` `2144554` (1.2.6-2); FAST_LIO `a4743b0` (branch ROS2), ikd-Tree `e2e3f4e` |
@@ -84,12 +84,14 @@ same day:
 | Guide 06 §9: add a `setup_dds_env.sh` line to `~/.bashrc` | No such line. `start_bridge.sh` exports the DDS variables itself; the line is optional |
 | Guide 06 §8: `CLOUD_MQTT_URL ...:1883` | `:1884`, as the root `CLAUDE.md` says |
 
-**Power mode: 25W (mode 1), decided 2026-11-19.** This is what rover-jetson
-runs and what the installer sets (`NVP_MODE` overrides it). Guides 06 §5 and
-10 §4 said `MAXN_SUPER` until then. The reason, from root
-`docs/10-backpack-power-and-networking.md` §2.3: `MAXN_SUPER` plus the lidar's
-18 W startup surge needs about 55 W from the robot's 24 V port, against a limit
-of under 50 W.
+**Power mode: `MAXN_SUPER`.** This is what rover-jetson runs and what the
+installer sets (`NVP_MODE_NAME` overrides it). On 2026-11-19 rover-jetson was
+capped at 25W for a few hours, on suspicion of a slow boot. The slow boot was
+the boot order (§8). At 25W the WiFi stalled under the full load (11 % ping
+loss, 9 broker drops in 30 minutes); back on `MAXN_SUPER` it was clean. The
+numbers are in guide 06 §5, with the caveat that `MAXN_SUPER` plus the lidar's
+startup surge can exceed the robot's accessory power budget (root
+`docs/10-backpack-power-and-networking.md` §2.3).
 
 **Also on rover-jetson, and not copied on purpose:**
 
@@ -259,7 +261,7 @@ what it does in each:
    | Step | Does | From |
    |---|---|---|
    | 1 | Checks the device, user `rover`, repo at `/home/rover/roverhub/roverhub-edge` | the units hardcode it |
-   | 2 | Power mode 25W (`nvpmodel -m 1`) | §2 |
+   | 2 | Power mode `MAXN_SUPER` (`nvpmodel -m 2` on JetPack 6.2.2; the id is read from `/etc/nvpmodel.conf`) | §2, guide 06 §5 |
    | 3 | WiFi power saving off, at both layers: `deploy/rtl8822ce.conf` into `/etc/modprobe.d`, and NetworkManager `powersave 2` | guide 06 §4.4 |
    | 4 | `nvidia-jetpack`, but only if SDK Manager's components are missing; then the apt packages rover-jetson has. **It stops if apt would remove anything**, which is how ROS can take JetPack's OpenCV | guide 10 §3.1 |
    | 5 | The ROS 2 apt source, Humble and its extras, rosdep | guide 10 |
@@ -466,7 +468,7 @@ EDGE_HOST=<new-ip> roverhub-edge/scripts/update_edge.sh
 **Not verified until it runs on a new Jetson:**
 
 - The install path of every step: apt on a clean image, the ROS source
-  bootstrap, the builds, `nmcli con add`, `nvpmodel -m 1` (does it ask to
+  bootstrap, the builds, `nmcli con add`, `nvpmodel -m 2` (does it ask to
   reboot? The script answers no and asks at the end), the efivar write, and
   `--units`.
 - That SDK Manager for Windows offers exactly the dialog in §3 (wording differs

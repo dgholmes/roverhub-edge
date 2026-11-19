@@ -213,7 +213,7 @@ sudo nvpmodel -q
 | `rsync`, `git`, `pip3` | all present | `sudo apt install -y rsync git python3-pip` |
 | `df -h ~` | several GB free | Free up space, or use a bigger drive |
 | `free -h` | ~8GB total | Fixed hardware — nothing to fix |
-| `sudo nvpmodel -q` | `25W` (mode 1) | Switch power mode (below) |
+| `sudo nvpmodel -q` | `MAXN_SUPER` | Switch power mode (below) |
 
 Root filesystem may show as an NVMe device (`nvme0n1p1`) rather than the
 microSD (`mmcblk0p1`) the base flashing docs assume — either is fine, no
@@ -227,21 +227,32 @@ sudo apt install -y python3.10-venv python3-pip
 python3 -m venv /tmp/venv-check && echo "venv OK now" && rm -rf /tmp/venv-check
 ```
 
-**Fix: power mode — 25W, not `MAXN_SUPER`** (decided 2026-11-19; what
-rover-jetson runs). Powered from the robot, `MAXN_SUPER` plus the lidar's 18 W
+**Fix: power mode — `MAXN_SUPER`.** Measured on rover-jetson, 2026-11-19.
+It was capped at 25W that morning, as a suspected cause of a slow boot. The slow
+boot turned out to be the firmware boot order (guide 11 §3.1), not power. At
+25W the CPU ran at 1.344 GHz, with a load around 10 on 6 cores: the nav relay
+72 %, perception 46 %, the bridge 45 %, `odom_tf` 34 %, the lidar driver 28 %,
+plus Nav2. The WiFi then stalled over and over, with power saving off and a
+−58 dBm signal: 11 % ping loss, round trips up to 777 ms, and the broker cut
+the bridge 9 times in 30 minutes. Back on `MAXN_SUPER` (1.728 GHz): 0 % loss,
+1 ms average, no broker drops.
+
+⚠️ **Power caveat.** Powered from the robot, `MAXN_SUPER` plus the lidar's 18 W
 startup surge needs about 55 W from the 24 V accessory port, against a limit of
-under 50 W (root `docs/10-backpack-power-and-networking.md` §2.3). List the
-modes first; the IDs can differ between images (on JetPack 6.2.2: 0 = 15W,
-1 = 25W, 2 = `MAXN_SUPER`):
+under 50 W (root `docs/10-backpack-power-and-networking.md` §2.3). That is a
+peak at start-up, not the steady load.
+
+List the modes first; the IDs can differ between images (on JetPack 6.2.2:
+0 = 15W, 1 = 25W, 2 = `MAXN_SUPER`):
 
 ```bash
 cat /etc/nvpmodel.conf | grep -i "POWER_MODEL"
-sudo nvpmodel -m <id-for-25W>
-sudo reboot   # power-mode changes need a reboot to fully apply
+sudo nvpmodel -m <id-for-MAXN_SUPER>
+sudo reboot   # power-mode changes need a reboot to fully apply (all cores online, max clocks)
 ```
 
-After rebooting, `sudo nvpmodel -q` should report `25W`. Guide 18's installer
-sets this for you.
+After rebooting, `sudo nvpmodel -q` should report `MAXN_SUPER`. Guide 18's
+installer sets this for you.
 
 ## 6. Transfer the code
 
