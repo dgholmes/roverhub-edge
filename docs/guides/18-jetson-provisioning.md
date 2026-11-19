@@ -1,0 +1,502 @@
+# 18 — Provision a new Jetson: from the box to a running edge device
+
+**Goal:** bring a new Jetson Orin Nano Super dev kit to the state of the working
+`rover-jetson` (`rover@10.0.12.116`): the same JetPack and firmware, the same
+packages, the same builds, the same services. This guide covers the flash and
+the first boot. One script does everything after that, and you can run it again
+at any point.
+
+**Where things run:**
+
+| Step | Where |
+|---|---|
+| Flash (§3) | The Windows dev machine: SDK Manager, with its own WSL distro |
+| First boot (§4) | The Jetson, with a monitor and keyboard, or nothing at all if you pre-configure |
+| Everything else (§5–§10) | **Git Bash** on the dev machine, from the root of the repo. The scripts SSH to the Jetson |
+
+Before this guide existed, the setup was spread over guides 01, 06, 07 and
+10–17. Those guides still explain *why* each step exists. This one is the order
+to do them in, on a new device.
+
+---
+
+## 1. What you end with, and what needs a person
+
+At the end, the new Jetson runs four services: `roverhub-bridge`, `roverhub-nav`,
+`roverhub-go2rtc` and `roverhub-perception`. They come back after a power loss.
+The device has ROS 2 Humble, Livox-SDK2, `livox_ros_driver2`, FAST-LIO2 and
+`nav_ws`, built at the same commits as rover-jetson. The bridge venv holds the
+pinned SDK wheel.
+
+**The script cannot do these. A person has to:**
+
+| # | Step | Why a person | Section |
+|---|---|---|---|
+| 1 | Flash JetPack 6.2.2 | Recovery-mode jumper, USB cable, SDK Manager clicks | §3 |
+| 2 | Choose rover's password; give the device a hostname | Your choice; never stored anywhere | §3, §4 |
+| 3 | Join the WiFi, and put this PC's SSH key on the device | Needs the WiFi password and rover's password, once | §4, §5 |
+| 4 | Add the device's GitHub key at github.com/settings/keys | Your GitHub account | §5 |
+| 5 | Type rover's sudo password when the script asks (twice) | sudo on the Jetson wants it, by design | §6 |
+| 6 | Fill in `robot_bridge/.env`: `ROBOT_ID`, `BRIDGE_ID`, `CLOUD_MQTT_URL`, the device key `CLOUD_API_KEY` | Per robot; the key is a secret | §6 |
+| 7 | Give the robot a map, for the nav service | It comes from a survey of the site | §7 |
+| 8 | Plug in the lidar, and give its IP if the sweep cannot find it | Hardware | §9 |
+| 9 | Calibrate the lidar mount | Per robot, on the robot | §9 |
+| 10 | Reboot when the script asks | The WiFi driver and power mode only apply at boot | §6 |
+
+---
+
+## 2. What rover-jetson actually runs (read 2026-11-19)
+
+Read off the device with read-only commands: `/etc/nv_tegra_release`,
+`dpkg-query`, `apt-mark showmanual`, `pip list`, `nmcli`, `nvpmodel -q`,
+`efibootmgr`, and `git rev-parse` in each source checkout. The script pins all
+of this. `provision_jetson_device.sh --check` piped to rover-jetson reports
+**nothing to do** in all 13 steps, so the script and the device agree.
+
+| Item | rover-jetson |
+|---|---|
+| JetPack / L4T | **JetPack 6.2.2 = L4T R36.5.0** (`GCID 43688277`, 2026-01-16), kernel `5.15.185-tegra` |
+| How it was flashed | 2026-07-24, with SDK Manager on this Windows PC (WSL distro `Nvidia_SDKM_Ubuntu_22.04_JetPack_6.2.2`): QSPI, then NVMe, in one initrd flash |
+| Drive | NVMe `TEAM TM8FP6256G` 256 GB; root `nvme0n1p1` is 233 GB |
+| JetPack components | CUDA 12.6, cuDNN 9.3, TensorRT 10.3.0.30, VPI 3.2.4, NVIDIA OpenCV 4.8.0, container toolkit, Nsight. Installed one by one by SDK Manager. **The `nvidia-jetpack` meta-package is not installed** |
+| Power mode | **25W, `nvpmodel` mode 1** |
+| ROS 2 | Humble from `ros2-apt-source` 1.3.0: `desktop`, `navigation2`, `nav2-bringup`, `rmw-cyclonedds-cpp`, `rtabmap-ros`, `pcl-ros`, `foxglove-bridge`, `rosbag2-storage-mcap`, `camera-calibration`, `image-transport-plugins`, `tf2-tools`, `tf-transformations`; rosdep initialised |
+| Dobot DDS middleware | `dds-middleware-with-thirdparty` **0.25.11** (owns `/dobot_algs/middleware`); bridge wheel `dds_middleware_python` 0.25.11; SDK submodule `v1.3.0` |
+| Lidar software | Livox-SDK2 `c0796f0` (v1.3.1-3) in `/usr/local`; `livox_ros_driver2` `2144554` (1.2.6-2); FAST_LIO `a4743b0` (branch ROS2), ikd-Tree `e2e3f4e` |
+| Bridge venv | `requirements.txt` + `dobot-quad-highlevel` 2.0.0 (editable, vendored) + `roverhub-shared` (editable) + `cyclonedds` 0.10.5 (for `/joy`) |
+| Perception venv | `--system-site-packages`, `onnxruntime-gpu` 1.24.0 (Jetson AI Lab JP6/cu126), three ONNX models, TensorRT engines built |
+| Services | `roverhub-bridge`, `-nav`, `-go2rtc`, `-perception`: all enabled and active |
+| Network | `roverhub-robot-link` `enP8p1s0` 192.168.5.10/24; `roverhub-lidar-link` `enx00e04c680ac7` 192.168.1.5/24, `never-default`, IPv6 off; WiFi `wlP1p1s0` |
+| WiFi | `/etc/modprobe.d/rtl8822ce.conf` = `deploy/rtl8822ce.conf`; NetworkManager powersave off |
+| Kernel | `/etc/sysctl.d/60-roverhub-dds.conf`: `net.core.rmem_max = 16777216` |
+| Firmware | `NewDeviceHierarchy` = 00; `BootOrder` starts with the NVMe (`0001`) |
+| Code | `roverhub-edge` and `roverhub-shared` on `feat/after-first-walk` |
+
+**Where the older guides disagreed with rover-jetson** (found 2026-11-19). The
+newer information wins, and guides 03, 04, 06, 08, 09 and 11 were corrected the
+same day:
+
+| Guide said | rover-jetson has |
+|---|---|
+| Guides 03, 06, 08: `dds-middleware-with-thirdparty_0.23.3` | 0.25.11, the current SDK pin. The commands now take whatever the pin ships |
+| Guide 11 header: `livox_ros_driver2` 1.2.8 | `2144554` (`git describe` 1.2.6-2 on master). It runs the Mid-360S |
+| Guides 06 §6, 09: the Jetson's `shared/` is an `scp`'d copy, and it has no GitHub key | A real clone with a working key since 2026-09-22 |
+| Guide 06 §9: add a `setup_dds_env.sh` line to `~/.bashrc` | No such line. `start_bridge.sh` exports the DDS variables itself; the line is optional |
+| Guide 06 §8: `CLOUD_MQTT_URL ...:1883` | `:1884`, as the root `CLAUDE.md` says |
+
+**Power mode: 25W (mode 1), decided 2026-11-19.** This is what rover-jetson
+runs and what the installer sets (`NVP_MODE` overrides it). Guides 06 §5 and
+10 §4 said `MAXN_SUPER` until then. The reason, from root
+`docs/10-backpack-power-and-networking.md` §2.3: `MAXN_SUPER` plus the lidar's
+18 W startup surge needs about 55 W from the robot's 24 V port, against a limit
+of under 50 W.
+
+**Also on rover-jetson, and not copied on purpose:**
+
+- **`IDLE_PASSIVE_TIMEOUT_S=0`** in its `.env`. This turns off the bridge's
+  "lower the robot and switch its motors off after 300 s without a command".
+  The new devices keep the 300 s default unless you decide otherwise. The line
+  is in `deploy/bridge.env.jetson.example`, commented out.
+- **Docker** (`docker-ce`, enabled) and the NVIDIA container toolkit. Nothing in
+  RoverHub uses them. SDK Manager can install the container toolkit, and that
+  is harmless.
+- **The hostname `ubuntu`.** Give each new device its own (§4).
+- Its maps, `~/.config/roverhub/lidar_mount.json`, its bags and surveys. All of
+  these belong to its robot.
+
+---
+
+## 3. Flash JetPack 6.2.2 onto the NVMe, from Windows
+
+**No Linux PC is needed.** SDK Manager for Windows flashes through its own WSL 2
+distro, and `usbipd-win` hands the Jetson's USB connection to that distro. Both
+are already installed on this PC: `NvSDKManager.exe`, and the WSL distro
+`Nvidia_SDKM_Ubuntu_22.04_JetPack_6.2.2`. That distro holds the JetPack 6.2.2
+download that flashed rover-jetson, so nothing needs downloading again.
+
+**Stay on JetPack 6.2.2 (L4T R36.5.0).** Do not use 7.x. The vendored SDK
+needs Ubuntu 22.04 and Python 3.10, which is what 6.x ships.
+
+1. **Fit the NVMe drive** in the M.2 Key-M slot under the module.
+2. **Put the Jetson in Force Recovery mode.** With the power off, put a jumper
+   across the **FC REC** and **GND** pins of the button header. The pins are
+   labelled on the carrier board, under the module's edge. Connect the dev
+   kit's **USB-C** port to the PC, then plug in the power. Nothing appears on a
+   monitor in recovery mode; that is normal.
+3. **Start SDK Manager** and sign in with the NVIDIA developer account.
+   - **Step 01:** Product *Jetson*. Target hardware *Jetson Orin Nano 8GB
+     developer kit version* (SDK Manager detects the board in recovery mode).
+     SDK version **JetPack 6.2.2**. Untick *Host components*.
+   - **Step 02:** tick *Jetson Linux*, *Jetson Runtime Components* **and**
+     *Jetson SDK Components*. That last one brings CUDA, cuDNN, TensorRT,
+     OpenCV 4.8 and VPI, as on rover-jetson (§2). Accept the licences.
+   - If Windows asks to attach the USB device to WSL (`usbipd`), allow it.
+4. **The flash dialog:**
+   - *Storage device*: **NVMe**.
+   - *OEM configuration*: **Pre-config**, username **`rover`**, and a password
+     you choose. Pre-config means the first boot needs no monitor. *Runtime*
+     works too, but then the first boot asks for the user at a monitor and
+     keyboard (§4).
+   - Flash. SDK Manager writes the **QSPI firmware first, then the NVMe**, in
+     one run. rover-jetson's log of that run is in the WSL distro under
+     `~/nvidia/nvidia_sdk/JetPack_6.2.2_Linux_JETSON_ORIN_NANO_TARGETS/Linux_for_Tegra/initrdlog/`.
+     It ends `Successfully flashed the QSPI.` and `Flash is successful`. A warning
+     that the NVMe has unused space is normal: the root partition grows to fill
+     the drive on the first boot.
+5. **Take the jumper off.** The Jetson reboots into the new system.
+   SDK Manager then installs the SDK components over the network. Give it the
+   address it asks for: `192.168.55.1` over the same USB cable works. Wait until
+   SDK Manager reports *Installation completed*.
+
+**The firmware needs no separate update.** Dev kits ship with QSPI firmware
+older than JetPack 6. The SD-card route in root `docs/08-low-level-sdk.md` §4.1
+needs an extra firmware step for that reason. The flash above writes the R36.5
+firmware into QSPI itself. Check it after the first boot:
+`head -1 /etc/nv_tegra_release` must print `R36 (release), REVISION: 5.0`.
+The installer checks this too.
+
+<details>
+<summary>The same flash from a command line (Linux host or the SDK Manager WSL distro). Not tried here.</summary>
+
+This is NVIDIA's command for an Orin Nano Super dev kit with NVMe, from the
+`Linux_for_Tegra` directory, with the board in recovery mode. It writes QSPI and
+NVMe in one run, as SDK Manager does:
+
+```bash
+cd ~/nvidia/nvidia_sdk/JetPack_6.2.2_Linux_JETSON_ORIN_NANO_TARGETS/Linux_for_Tegra
+sudo ./tools/kernel_flash/l4t_initrd_flash.sh --external-device nvme0n1p1 \
+  -c tools/kernel_flash/flash_l4t_t234_nvme.xml \
+  -p "-c bootloader/generic/cfg/flash_t234_qspi.xml" \
+  --showlogs --network usb0 jetson-orin-nano-devkit-super internal
+```
+
+It installs only Jetson Linux. Afterwards the installer (§6) finds CUDA and
+TensorRT missing and installs them with `apt install nvidia-jetpack`. That
+gives the same component versions from NVIDIA's `r36.5` apt repository, plus
+the meta-package rover-jetson does not have.
+</details>
+
+---
+
+## 4. First boot
+
+1. **If you chose Runtime** OEM configuration, work through Ubuntu's setup at
+   the monitor: user `rover`, your password, timezone *Asia/Seoul*, English.
+   With **Pre-config**, the device boots straight to a login.
+2. **Give it a name of its own.** rover-jetson is still called `ubuntu`, and two
+   devices with the same name are easy to mix up in logs and prompts:
+
+   ```bash
+   sudo hostnamectl set-hostname rover-jetson-02
+   ```
+3. **Join the WiFi** (at the device, or over the USB link:
+   `ssh rover@192.168.55.1` from the PC):
+
+   ```bash
+   sudo nmcli dev wifi connect "<SSID>" password "<WiFi password>"
+   ip -4 -br addr show wlP1p1s0          # the address for EDGE_HOST below
+   ```
+
+   Ask the router for a fixed lease on that address. Everything below names
+   the device by IP, as with rover-jetson's `10.0.12.116`.
+
+The WiFi will stall now and then until the installer turns off the driver's
+power saving and the device reboots (§6). Expect the odd SSH hang until then;
+re-running is safe.
+
+---
+
+## 5. Access: this PC to the Jetson, and the Jetson to GitHub
+
+**This PC to the Jetson** (once; it asks rover's password once). In
+PowerShell:
+
+```powershell
+type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh rover@<new-ip> "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+ssh -o BatchMode=yes rover@<new-ip> hostname     # prints the name, no password
+```
+
+This is guide 07 §1.2.
+
+**The Jetson to GitHub.** All the repos are private, and the device clones over
+SSH with a key of its own (guide 07 §1.5). You don't need to make the key by
+hand. The first run of the installer finds that GitHub doesn't know the device,
+makes a key, prints it and stops:
+
+```bash
+EDGE_HOST=<new-ip> roverhub-edge/scripts/provision_jetson.sh
+```
+
+Add the printed key at **github.com/settings/keys** as an account-wide key.
+One key then covers both `roverhub-edge` and `roverhub-shared`. A deploy key
+would be per repository, so you would need two. Then run the same command again.
+
+---
+
+## 6. Run the installer
+
+**Before the first run:** the device clones from GitHub, not from this PC.
+Push `roverhub-edge` and `roverhub-shared`. The device gets the **branches
+checked out here**, so check out the branches rover-jetson runs
+(`feat/after-first-walk` on 2026-11-19). The script warns about unpushed
+commits.
+
+```bash
+EDGE_HOST=<new-ip> roverhub-edge/scripts/provision_jetson.sh
+```
+
+Run it from Git Bash in the repo root. It works in eight phases and prints
+what it does in each:
+
+1. Checks the device: SSH, aarch64, L4T R36.5.
+2. Checks GitHub access from the device (§5).
+3. Clones `roverhub-edge` (with the SDK submodule) and `roverhub-shared` into
+   `~/roverhub/`.
+4. Runs **`scripts/provision_jetson_device.sh` on the device**, over `ssh -t`.
+   It asks for **rover's sudo password once** and keeps sudo alive while it
+   works. It runs 13 steps:
+
+   | Step | Does | From |
+   |---|---|---|
+   | 1 | Checks the device, user `rover`, repo at `/home/rover/roverhub/roverhub-edge` | the units hardcode it |
+   | 2 | Power mode 25W (`nvpmodel -m 1`) | §2 |
+   | 3 | WiFi power saving off, at both layers: `deploy/rtl8822ce.conf` into `/etc/modprobe.d`, and NetworkManager `powersave 2` | guide 06 §4.4 |
+   | 4 | `nvidia-jetpack`, but only if SDK Manager's components are missing; then the apt packages rover-jetson has. **It stops if apt would remove anything**, which is how ROS can take JetPack's OpenCV | guide 10 §3.1 |
+   | 5 | The ROS 2 apt source, Humble and its extras, rosdep | guide 10 |
+   | 6 | GitHub, the SDK submodule, the `shared/` clone | guides 06, 07 |
+   | 7 | The DDS middleware `.deb` at the SDK pin; `rmem_max` | guide 06 §9 |
+   | 8 | `roverhub-robot-link` and `roverhub-lidar-link`; the CycloneDDS config (`setup_dds_env.sh --write-only`) | guides 01, 11 §3 |
+   | 9 | Bridge venv: `requirements.txt`, the SDK, `shared/`, the pinned `dds_middleware_python` wheel, `install_joy_publisher.sh` | guide 06 §7, §9 |
+   | 10 | Livox-SDK2, `livox_ros_driver2` (lidar IP set in `MID360s_config.json`), FAST-LIO2 built with `-j1` | guides 11, 12 |
+   | 11 | `nav_ws` | guide 15 §2 |
+   | 12 | `robot_bridge/.env` from `deploy/bridge.env.jetson.example`, only if the file is missing | §6 below |
+   | 13 | Firmware: new boot devices go to the bottom, and the drive comes first | §8 |
+
+   A fresh device takes roughly an hour, most of it apt and the builds. If the
+   SSH session drops, run the command again. Every step skips what is already
+   done. Build logs go to `~/.local/state/roverhub/provision/` on the device.
+5. **Stops if `robot_bridge/.env` still has `CHANGE_ME` values** (below).
+6. Runs the **existing installers**, with `EDGE_HOST` set to the new device:
+   `install_go2rtc.sh`, `install_perception.sh`, `install_nav_service.sh` and
+   `install_service.sh`. They do what they do for rover-jetson. Each stops at
+   sudo and prints the commands it can't run. Those commands are run for you in
+   the next phase, so you don't need to type them.
+   - **Perception models:** `install_perception.sh` copies them from this PC's
+     `perception/models/`. This PC has none (the folder is gitignored), so the
+     script first copies them here from rover-jetson
+     (`MODELS_FROM=rover@10.0.12.116`; read-only there). The TensorRT engines
+     are then built on the new device: 7–9 minutes, about 4 GB, robot parked.
+7. Installs and enables the prepared units from `deploy/` over one more
+   `ssh -t` (sudo password again). It **asks before rebooting**. Lie the robot
+   down first. The reboot applies the WiFi driver setting and the power mode.
+8. Verifies the result: `update_edge.sh` (gRPC stubs, the bridge's tests run
+   on the device, `check_edge_sync.sh`), `check_wifi_power.sh`,
+   `install_nav_service.sh --verify`, and `preflight.sh` with this device as
+   the Jetson (`EDGE_HOST_01`). If the device is still rebooting, it says so.
+   Run it again once the device is back.
+
+It ends with a list of what is **left for a person**. Exit codes: 0 = nothing
+left, 2 = done with steps left for a person, 1 = failed.
+
+**Report only, changing nothing:**
+
+```bash
+EDGE_HOST=<new-ip> DRY_RUN=1 roverhub-edge/scripts/provision_jetson.sh
+ssh rover@<new-ip> '~/roverhub/roverhub-edge/scripts/provision_jetson_device.sh --check'
+```
+
+### Fill in `robot_bridge/.env`
+
+Step 12 writes `.env` from `deploy/bridge.env.jetson.example`, with mode 600.
+That template holds rover-jetson's settings (DDS on, `VIDEO_SOURCE=rtsp`,
+`DRIVE_CHANNEL=joy`, `NAV_ENABLED=true`, battery gate 15 %) and `CHANGE_ME` for
+everything per robot. An existing `.env` is never touched.
+
+```bash
+ssh -t rover@<new-ip> nano ~/roverhub/roverhub-edge/robot_bridge/.env
+```
+
+| Key | Value |
+|---|---|
+| `ROBOT_ID` | Unique per robot. The cloud and the broker know the robot by it |
+| `BRIDGE_ID` | Unique per device (rover-jetson is `bridge-jetson-01`) |
+| `CLOUD_MQTT_URL` | `mqtt://<dev machine LAN address>:1884`, as rover-jetson |
+| `CLOUD_API_KEY` | This robot's device key, equal to its entry in the backend's `DEVICE_KEYS` (`robot_id:key`). Add that entry on the backend too. Empty only while sign-in is off |
+| `NAV_MAP_ID`, `NAV_ZONES_FILE` | Once the robot has a map (§7). Empty until then, so the bridge refuses walks |
+
+Then run `provision_jetson.sh` again. It stops at phase 5 until no `CHANGE_ME`
+is left. The reason: perception copies `ROBOT_ID`, `SITE_ID`, the broker and
+the key from this file when it is installed, and a bridge with the wrong
+`ROBOT_ID` would talk to the cloud as another robot.
+
+---
+
+## 7. A map for the nav service
+
+`install_nav_service.sh` writes `~/.config/roverhub/nav.env` from
+`deploy/nav.env.example`. Those are **rover-jetson's office maps**. Then it
+checks them with `nav_service.sh --dry-run`. On a new device the maps aren't
+there yet, so the check refuses, the nav unit is not installed, and the run
+ends with that step left for a person. That is intended: Nav2 must not start
+without a map it can trust.
+
+Pick one of these:
+
+- **A new site:** survey it (guide 17, or guide 12 by hand), put the map in both
+  places (guide 15 §3–§3.1), and set `nav.env` and the bridge's `NAV_MAP_ID` /
+  `NAV_ZONES_FILE` (guide 15 §4.1, §5).
+- **The same office as rover-jetson, for a first test:** copy its map. This is
+  read-only on rover-jetson; `scp -3` copies through this PC:
+
+  ```bash
+  ssh rover@<new-ip> 'mkdir -p ~/maps'
+  scp -3 -r rover@10.0.12.116:maps/office-survey2 rover@<new-ip>:maps/
+  ```
+
+  Then set `NAV_MAP_ID=map-office-survey2` and
+  `NAV_ZONES_FILE=/home/rover/maps/office-survey2/zones.json` in `.env`. The
+  robot must be placed on this map before a walk (guide 15 §6).
+
+Then run `provision_jetson.sh` again. It installs the nav unit and checks it
+with `install_nav_service.sh --verify`.
+
+---
+
+## 8. Firmware boot order: keep the lidar's USB adapter behind the drive
+
+This is guide 11 §3.1, done for you by step 13. From the factory, the Jetson's
+UEFI puts every **new** network adapter's PXE/HTTP boot entries **in front of
+the NVMe drive**. With the lidar plugged in, each start then waits minutes on
+network boots that never answer. rover-jetson took about 4.5 minutes to reach
+Linux. Re-ordering alone did not hold: the firmware deleted the entries and
+re-created them at the front.
+
+Step 13 makes the two firmware settings that fixed it on rover-jetson
+(verified 2026-11-19):
+
+1. `NewDeviceHierarchy` = `00`: new devices are added to the **bottom** of the
+   boot order. It sets this on every new Jetson, **before** the lidar adapter
+   has ever been plugged in, so the adapter's entries land behind the drive
+   from the start.
+2. The booted drive first in `BootOrder`. Every entry stays listed and switched
+   on. It never uses `efibootmgr -A` or `-B`, because switched-off or deleted
+   entries come back at the front.
+
+Check it after the lidar is plugged in and the Jetson has restarted:
+
+```bash
+ssh rover@<new-ip> 'efibootmgr | head -3; od -An -tx1 /sys/firmware/efi/efivars/NewDeviceHierarchy-781e084c-a330-417c-b678-38e696380cb9'
+# BootOrder starts with the NVMe entry;  07 00 00 00 00
+```
+
+If the variable can't be written (the script then leaves a step for a person),
+use the UEFI menu. This needs a monitor on the DisplayPort and a USB keyboard.
+Press **Esc** during the 5 s countdown, then **Device Manager → NVIDIA
+Configuration → Boot Configuration →** *Add new devices to top or bottom of boot
+order* → **Bottom**, then **Boot Maintenance Manager → Boot Options → Change
+Boot Order**, NVMe first, **F10**. The setting lives in the module's firmware,
+not on the drive, so do it on each Jetson.
+
+---
+
+## 9. The lidar
+
+Each new robot has its own Mid-360S, with its own factory IP, `192.168.1.1XX`
+(XX = the last two digits of its serial number).
+
+1. **Plug in the USB adapter and the lidar**, then run `provision_jetson.sh`
+   again. Step 8 creates `roverhub-lidar-link` on the adapter (`192.168.1.5/24`:
+   the lidar ARPs for that address, guide 11 §3). Step 10 sweeps
+   `192.168.1.100–199` for the lidar and writes its IP into
+   `MID360s_config.json`, then rebuilds the driver. If several devices answer,
+   or none does, give the IP yourself:
+
+   ```bash
+   LIDAR_IP=192.168.1.1XX EDGE_HOST=<new-ip> roverhub-edge/scripts/provision_jetson.sh
+   ```
+2. **Check the data** (guide 11 §7): `/livox/lidar` at 10 Hz, `/livox/imu` at
+   200 Hz.
+3. **Calibrate the mount on this robot** (guide 16). rover-jetson's
+   `~/.config/roverhub/lidar_mount.json` and the offsets in its `nav.env`
+   describe *its* backpack, not this one.
+
+---
+
+## 10. Verify
+
+`provision_jetson.sh` runs all of these at its end. Run them again by hand once
+the robot is cabled and on:
+
+```bash
+EDGE_HOST=<new-ip> roverhub-edge/scripts/check_edge_sync.sh          # same code as this PC
+EDGE_HOST=<new-ip> roverhub-edge/scripts/check_wifi_power.sh         # after the reboot: kept awake
+EDGE_HOST=<new-ip> roverhub-edge/scripts/check_device_sdk_runtime.sh # wheel = pin, DDS samples arrive
+EDGE_HOST=<new-ip> roverhub-edge/scripts/install_nav_service.sh --verify
+EDGE_HOST_01=<new-ip> roverhub-edge/scripts/preflight.sh             # the whole pre-session check
+ssh rover@<new-ip> '~/roverhub/roverhub-edge/scripts/provision_jetson_device.sh --check'
+```
+
+`provision_jetson_device.sh --check` must end with *Done this run: nothing* and
+no *Would do* lines. Then check the cloud side: the robot appears in the
+console, its video plays, and `perception/status` is `live` (guide 14 §4).
+
+From here on, deploy code with `update_edge.sh` (guide 07 §2.4), as for
+rover-jetson:
+
+```bash
+EDGE_HOST=<new-ip> roverhub-edge/scripts/update_edge.sh
+```
+
+---
+
+## 11. What has been verified, and what has not
+
+**Verified 2026-11-19, against rover-jetson, read-only:**
+
+- Every version, commit, package, profile and setting in §2.
+- `provision_jetson_device.sh --check`, piped to rover-jetson
+  (`bash -s -- --check`, nothing written), passes all 13 steps with **nothing to
+  do**. Its detection matches the working device.
+- `provision_jetson.sh` with `DRY_RUN=1` against rover-jetson (with
+  `ALLOW_EXISTING=1`): reachability, L4T, GitHub from the device, the push
+  check and the clone detection all work.
+- The flash route: rover-jetson's own SDK Manager log on this PC (§3).
+- Both scripts pass `bash -n`.
+
+**Not verified until it runs on a new Jetson:**
+
+- The install path of every step: apt on a clean image, the ROS source
+  bootstrap, the builds, `nmcli con add`, `nvpmodel -m 1` (does it ask to
+  reboot? The script answers no and asks at the end), the efivar write, and
+  `--units`.
+- That SDK Manager for Windows offers exactly the dialog in §3 (wording differs
+  between versions).
+- That `nvidia-jetpack` from the `r36.5` repository gives the same versions as
+  SDK Manager's components. This is only the fallback path.
+- The `l4t_initrd_flash.sh` command line in §3.
+- Recovery-mode details for these exact kits (jumper position, USB ID).
+- `ssh -t` password prompts from Git Bash's terminal (expected to work; Git
+  Bash's own `ssh` is used).
+
+Correct this section with what the first run shows.
+
+---
+
+## 12. Troubleshooting
+
+| Symptom | Cause, and what to do |
+|---|---|
+| `no passwordless SSH` at phase 1 | §5: this PC's key isn't on the device yet |
+| Stops at phase 2 with a key printed | Add it at github.com/settings/keys, then run again (§5) |
+| `branch ... is not on GitHub` | Push this PC's branch. The device clones from GitHub |
+| `apt would REMOVE: ...` | apt wanted to remove a package to install another, most often JetPack's OpenCV when ROS goes on first (guide 10 §3.1). Nothing was changed. Check that the JetPack components are installed (§3 step 3), then run again |
+| Stops at phase 5, `fill in ROBOT_ID ...` | §6: edit `.env`, then run again |
+| `nav service not installed: it needs this robot's map` | §7 |
+| `lidar IP unknown` | §9: plug the lidar in, or give `LIDAR_IP=` |
+| `robot link: no cable` | Expected at a desk. The profile comes up by itself when the robot is cabled. Then run `setup_dds_env.sh --write-only` on the device and restart the bridge, or run the installer again |
+| `install_joy_publisher.sh`: `no /joy reader yet` | The robot is off or not cabled. Run `scripts/install_joy_publisher.sh` on the device with the robot on |
+| `check_wifi_power.sh` not clean | Not rebooted since step 3. Reboot (robot lying down), then check again |
+| The bridge restarts every few seconds in the journal | No robot or no broker yet. It retries by design (guide 06 §9) |
+| Perception `exit 78` | Its TensorRT engines weren't built. `install_perception.sh` builds them; run it again with the service stopped (guide 14 §2.2) |
+| Starts slowly with the lidar plugged in | §8: the boot order |
+| SSH hangs during the run | WiFi power saving is still on until the reboot (§4). Run again; it picks up where it stopped |
