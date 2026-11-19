@@ -115,6 +115,25 @@ def test_missing_bag(survey_root, config_for):
     assert "lidar recording" in result.error
 
 
+def test_no_cloud_address_still_caches_the_map_steps(survey_root, config_for):
+    """The survey replay stage (which needs the cloud too) must not move the
+    failure earlier: the map and moved steps run and are cached, and the error
+    is step 5's own, word for word as before the replay stage existed."""
+    survey_dir = survey_root / "srv-test"
+    result, _ = _run(survey_root, config_for(""))
+    assert result.error == ("no cloud address: set CLOUD_API_URL (or CLOUD_MQTT_URL). The "
+                            "recording is kept on the robot; run `python -m survey_pipeline "
+                            "process {}` to try again".format(survey_dir))
+    state = json.loads((survey_dir / "pipeline" / "state.json").read_text())
+    assert state.get("cloud") and state.get("moved") and state.get("map_id")
+    for name in ("cloud.pcd", "counts.npz", "moved.json"):
+        assert (survey_dir / "pipeline" / name).is_file(), name
+    # The replay's own failure is a warning, and its take is kept for a backfill.
+    assert any("survey replay could not be prepared: no cloud address" in w
+               for w in result.warnings)
+    assert (survey_dir / "pipeline" / "replay" / "original" / "take.json").is_file()
+
+
 def test_a_wrong_device_key_says_so(survey_root, config_for):
     with FakeBackend(api_key="right") as backend:
         result, _ = _run(survey_root, config_for(backend.url, cloud_api_key="wrong"))

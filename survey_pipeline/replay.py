@@ -72,6 +72,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import mcap_lite
+from .backend import BackendError
 from .map_prep import load
 
 # One judged slice of a take, in seconds (shared.schemas.survey_replay.SEGMENT_S).
@@ -1211,15 +1212,30 @@ def survey_record(survey_dir: Path, params: dict, config, warnings: Optional[Lis
     }
 
 
-def upload(client, record: dict, files: TakeFiles) -> None:
+def upload(client, record: dict, files: TakeFiles, replace_record: bool = True) -> None:
     """The record, then the take, then paths.json, then segments.json: the
     backend refuses a take before its survey's record and a file before its
-    take (404). All PUTs, so a repeat replaces rather than duplicates."""
+    take (404). All PUTs, so a repeat replaces rather than duplicates.
+
+    replace_record=False (an import): the backend's record, if it has one, is
+    kept -- the take goes first, and the record is PUT only when the backend
+    answers that the survey is not found. A device key cannot GET a survey to
+    ask beforehand (auth/policy.py), and an import must not overwrite the
+    record the pipeline or a backfill made with a hand-run directory's guesses."""
     survey_id = record["survey_id"]
     if files.take.get("survey_id") != survey_id:
         raise ValueError("take {} belongs to survey {}, not {}".format(
             files.take.get("take_id"), files.take.get("survey_id"), survey_id))
-    client.put_survey(record)
-    client.put_take(survey_id, files.take)
+    if replace_record:
+        client.put_survey(record)
+        client.put_take(survey_id, files.take)
+    else:
+        try:
+            client.put_take(survey_id, files.take)
+        except BackendError as error:
+            if error.status != 404:
+                raise
+            client.put_survey(record)
+            client.put_take(survey_id, files.take)
     for name in TAKE_FILES:
         client.put_take_file(survey_id, files.take["take_id"], name, files.directory / name)

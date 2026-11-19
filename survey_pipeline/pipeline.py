@@ -287,17 +287,7 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     # 2b. the survey replay: the live take judged against the legs, uploaded
     # now so the console has it even when the map fails. Never fails the run.
     progress(STAGE_REPLAY)
-    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
-                                     config.http_timeout_s, config.upload_timeout_s)
-    try:
-        take = replay.original_take(survey_dir, survey_id, _now)
-        notes: List[str] = []
-        record = replay.survey_record(survey_dir, params, config, warnings=notes, take=take)
-        for note in notes:
-            _log("survey replay: " + note)
-        replay.upload(client, record, take)
-    except (ValueError, OSError, BackendError, MemoryError) as error:
-        result.warnings.append("the survey replay could not be prepared: {}".format(error))
+    _replay_stage(survey_dir, params, config, client, result)
 
     # 3. the map as x,y,z
     progress(STAGE_CLOUD)
@@ -319,6 +309,8 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     map_id = params.get("map_id") or state.get("map_id") or new_map_id(params["name"], survey_id)
     state["map_id"] = map_id
     _write_json(work / "state.json", state)
+    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                     config.http_timeout_s, config.upload_timeout_s)
     floor = int(params.get("floor_index", 0))
     job = state.get("job")
     if job and job.get("map_id") == map_id:
@@ -400,6 +392,33 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     except OSError as error:
         result.warnings.append("could not tidy old recordings: {}".format(error))
     progress(STAGE_TIDY, 1.0)
+
+
+def _replay_stage(survey_dir: Path, params: dict, config: PipelineConfig,
+                  client: Optional[BackendClient], result: PipelineResult) -> None:
+    """The original take, built and written to pipeline/replay/original/
+    (kept for a `replay-files` backfill whatever happens next), then the
+    survey's record, the take and its files PUT to the backend. It NEVER
+    raises: whatever goes wrong -- no cloud address, a refusal, a malformed
+    bag the readers trip over -- becomes one warning, and the run goes on
+    exactly as it would without this stage. Its own client, so the map's is
+    still made where step 5 has always made it."""
+    try:
+        take = replay.original_take(survey_dir, result.survey_id, _now)
+        notes: List[str] = []
+        record = replay.survey_record(survey_dir, params, config, warnings=notes, take=take)
+        for note in notes:
+            _log("survey replay: " + note)
+        replay.upload(client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                              config.http_timeout_s, config.upload_timeout_s),
+                      record, take)
+    except (ValueError, OSError, BackendError, MemoryError) as error:
+        result.warnings.append("the survey replay could not be prepared: {}".format(error))
+    except (Exception, SystemExit) as error:  # noqa: BLE001 -- the replay never costs the map
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        result.warnings.append("the survey replay could not be prepared: {}: {}".format(
+            type(error).__name__, error))
 
 
 def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: Progress,

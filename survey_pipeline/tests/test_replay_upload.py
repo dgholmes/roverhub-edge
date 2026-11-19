@@ -3,6 +3,7 @@ every survey (pipeline.py's STAGE_REPLAY) and by hand (`replay-files`)."""
 from __future__ import annotations
 
 import json
+import struct
 
 import pytest
 from bagkit import make_survey, write_replay_bag
@@ -69,6 +70,30 @@ def test_replay_failure_is_only_a_warning(tmp_path, monkeypatch):
     assert result.ok and any("survey replay could not be prepared: no poses" in w
                              for w in result.warnings)
     assert result.map_id and fb.surveys["takes"] == {}
+
+
+def _raising_reader(error):
+    def read(*args, **kwargs):
+        raise error
+    return read
+
+
+READER_ERRORS = [struct.error("unpack requires a buffer of 8 bytes"), KeyError("pose"),
+                 IndexError("list index out of range"), ZeroDivisionError("division by zero"),
+                 SystemExit("survey_bag: odometry truncated")]
+
+
+@pytest.mark.parametrize("error", READER_ERRORS, ids=lambda e: type(e).__name__)
+def test_a_reader_that_trips_over_the_bag_is_only_a_warning(tmp_path, monkeypatch, error):
+    d, _ = make_survey(tmp_path, n=200, people=False, rays=500)
+    monkeypatch.setattr(replay, "_read_bag", _raising_reader(error))
+    with FakeBackend() as fb:
+        result = run_process(d, {"survey_id": "srv-test", "name": "x"}, config(fb), client=client(fb))
+    assert result.ok, result.error
+    assert result.map_id and result.planning is True
+    (warning,) = [w for w in result.warnings if "survey replay" in w]
+    assert warning.startswith("the survey replay could not be prepared: ")
+    assert fb.surveys["records"] == {}
 
 
 def test_a_refused_upload_is_only_a_warning(tmp_path):
@@ -251,6 +276,60 @@ def test_cli_import_uploads_a_manual_take(tmp_path, cloud_env):
     assert code == 0
     assert ("srv-test", "manual-a") in fb.surveys["takes"]
     assert set(fb.surveys["files"][("srv-test", "manual-a")]) == {"paths.json", "segments.json"}
+
+
+GOOD_RECORD = {"survey_id": "srv-test", "name": "Office", "site_id": "site-test",
+               "robot_id": "rover-test", "started_at": "2026-11-19T01:02:03+00:00",
+               "stopped_at": "2026-11-19T01:08:03+00:00", "duration_s": 360.0, "floor_index": 1,
+               "map_id": "map-office", "cameras": "front", "recording_kept": True}
+
+
+def test_cli_import_keeps_the_backends_record(tmp_path, cloud_env):
+    """No survey.json here, so this directory's record would be guesses: the
+    import must not replace the good record the pipeline already sent."""
+    d, survey = make_survey(tmp_path, n=300, people=False, rays=500)
+    rep = write_replay_bag(tmp_path / "rp_K", survey, first=0, last=299)
+    with FakeBackend() as fb:
+        fb.surveys["records"]["srv-test"] = dict(GOOD_RECORD)
+        cloud_env(fb)
+        code = main(["--env-file", str(tmp_path / "none.env"), "replay-files", str(d),
+                     "--import", str(rep), "--label", "K"])
+    assert code == 0
+    assert fb.surveys["records"]["srv-test"] == GOOD_RECORD
+    assert ("PUT", "/surveys/srv-test") not in fb.requests
+    assert set(fb.surveys["files"][("srv-test", "manual-k")]) == {"paths.json", "segments.json"}
+
+
+def test_cli_import_makes_the_record_when_there_is_none(tmp_path, cloud_env):
+    d, survey = make_survey(tmp_path, n=300, people=False, rays=500)
+    _survey_json(d)
+    rep = write_replay_bag(tmp_path / "rp_N", survey, first=0, last=299)
+    with FakeBackend() as fb:
+        cloud_env(fb)
+        code = main(["--env-file", str(tmp_path / "none.env"), "replay-files", str(d),
+                     "--import", str(rep), "--label", "N"])
+    assert code == 0
+    # Built from survey.json, as a backfill builds it.
+    assert fb.surveys["records"]["srv-test"] == GOOD_RECORD
+    puts = [p for m, p in fb.requests if m == "PUT"]
+    assert puts[:3] == ["/surveys/srv-test/takes/manual-n", "/surveys/srv-test",
+                        "/surveys/srv-test/takes/manual-n"]
+
+
+@pytest.mark.parametrize("error", READER_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("imported", [False, True], ids=["backfill", "import"])
+def test_cli_on_a_reader_that_raises_says_failed(tmp_path, monkeypatch, capsys, error, imported):
+    d, survey = make_survey(tmp_path, n=60, people=False, rays=200)
+    extra = []
+    if imported:
+        rep = write_replay_bag(tmp_path / "rp_R", survey, first=0, last=59)
+        extra = ["--import", str(rep), "--label", "R"]
+    monkeypatch.setattr(replay, "_read_bag", _raising_reader(error))
+    code = main(["--env-file", str(tmp_path / "none.env"), "replay-files", str(d), "--no-upload"]
+                + extra)
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("FAILED: ") and "Traceback" not in err
 
 
 def test_cli_failure_says_failed(tmp_path, capsys):

@@ -126,42 +126,18 @@ def _window(text: Optional[str]) -> Tuple[float, Optional[float]]:
 
 
 def _replay_files(args, config: PipelineConfig) -> int:
-    from datetime import datetime, timezone
+    """`replay-files`: 0 on success; 1 with "FAILED: ..." on stderr for any
+    failure at all, never a traceback (an unanticipated one names its type)."""
+    from .backend import BackendError
 
-    from . import replay
-    from .backend import BackendClient, BackendError
-
-    def now() -> str:
-        return datetime.now(timezone.utc).isoformat()
-
-    survey_dir = args.survey_dir.expanduser()
-    survey_id = args.survey_id or _params_from_dir(survey_dir).get("survey_id") or survey_dir.name
     notes: List[str] = []
     try:
-        if not survey_dir.is_dir():
-            raise ValueError("there is no survey recording at {}".format(survey_dir))
-        if args.import_bag is None:
-            extra = [flag for flag, value in (("--label", args.label), ("--preset", args.preset),
-                                              ("--window", args.window), ("--rate", args.rate))
-                     if value is not None]
-            if extra:
-                raise ValueError("{} only go with --import".format(", ".join(extra)))
-            files = replay.original_take(survey_dir, survey_id, now)
-        else:
-            if not args.label:
-                raise ValueError("--import needs a --label to name the take")
-            start, duration = _window(args.window)
-            files = replay.import_take(survey_dir, survey_id, args.import_bag.expanduser(),
-                                       args.label, args.preset, start, duration, args.rate, now)
-        if not args.no_upload:
-            original = files if files.take["take_id"] == replay.ORIGINAL else None
-            record = replay.survey_record(survey_dir, {"survey_id": survey_id}, config,
-                                          warnings=notes, take=original)
-            client = BackendClient(config.cloud_api_url, config.cloud_api_key,
-                                   config.http_timeout_s, config.upload_timeout_s)
-            replay.upload(client, record, files)
+        survey_id, files = _replay_files_in(args, config, notes)
     except (ValueError, OSError, BackendError, MemoryError) as error:
         print("FAILED: {}".format(error), file=sys.stderr)
+        return 1
+    except (Exception, SystemExit) as error:  # noqa: BLE001 -- the brief's contract: FAILED, exit 1
+        print("FAILED: {}: {}".format(type(error).__name__, error), file=sys.stderr)
         return 1
     take = files.take
     print(json.dumps({"survey_id": survey_id, "take_id": take["take_id"],
@@ -172,6 +148,47 @@ def _replay_files(args, config: PipelineConfig) -> int:
     for warning in list(take.get("warnings") or []) + notes:
         print("WARNING: " + warning, file=sys.stderr)
     return 0
+
+
+def _replay_files_in(args, config: PipelineConfig, notes: List[str]):
+    from datetime import datetime, timezone
+
+    from . import replay
+    from .backend import BackendClient
+
+    def now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    survey_dir = args.survey_dir.expanduser()
+    if not survey_dir.is_dir():
+        raise ValueError("there is no survey recording at {}".format(survey_dir))
+    # The record's params, exactly as `process` reads them: survey.json first.
+    params = _params_from_dir(survey_dir)
+    survey_id = args.survey_id or params.get("survey_id") or survey_dir.name
+    params["survey_id"] = survey_id
+    if args.import_bag is None:
+        extra = [flag for flag, value in (("--label", args.label), ("--preset", args.preset),
+                                          ("--window", args.window), ("--rate", args.rate))
+                 if value is not None]
+        if extra:
+            raise ValueError("{} only go with --import".format(", ".join(extra)))
+        files = replay.original_take(survey_dir, survey_id, now)
+    else:
+        if not args.label:
+            raise ValueError("--import needs a --label to name the take")
+        start, duration = _window(args.window)
+        files = replay.import_take(survey_dir, survey_id, args.import_bag.expanduser(),
+                                   args.label, args.preset, start, duration, args.rate, now)
+    if not args.no_upload:
+        original = files.take["take_id"] == replay.ORIGINAL
+        record = replay.survey_record(survey_dir, params, config, warnings=notes,
+                                      take=files if original else None)
+        client = BackendClient(config.cloud_api_url, config.cloud_api_key,
+                               config.http_timeout_s, config.upload_timeout_s)
+        # A backfill (re)writes the record; an import keeps the backend's own,
+        # and makes one only when there is none (replay.upload).
+        replay.upload(client, record, files, replace_record=original)
+    return survey_id, files
 
 
 def main(argv: Optional[list] = None) -> int:
