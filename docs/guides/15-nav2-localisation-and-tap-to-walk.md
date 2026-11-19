@@ -1350,6 +1350,78 @@ not by a local swerve (the plan's step 3, MPPI). Small turn corrections still
 jump to the 0.18 rad/s floor of the `/joy` turn curve (step 4). Both need
 their own change, and the turn curve needs robot time.
 
+### 7.6 MPPI, and backing out of tight spots (2026-11-19)
+
+*Written from the code and the 2026-11-19 walks; MPPI has not been run on the
+robot yet, and reverse is off until measured.*
+
+**Why.** With one plan per goal (§7.5), the robot followed its route, but
+Regulated Pure Pursuit (RPP) can only follow a path and stop: it never steers
+round anything, and when the path points more than 34° away it stops and
+turns on the spot. At about (4.46, −5.18) the robot walked nose-first into a
+pocket. Turning round there would have swept its back corner within one 5 cm
+costmap cell of a desk 0.46 m away, so RPP refused ("collision ahead") on
+every try, and the goal never started.
+
+**What changed:**
+
+| Change | Where | Default |
+|---|---|---|
+| The controller is **MPPI**. It samples ~1000 short futures per cycle, keeps to the route, scores the whole body (not a circle) against obstacles, and can swing out in an arc or turn while walking | `config/controller_mppi.yaml`, loaded by `nav.launch.py` `controller:=mppi`; `NAV_CONTROLLER` in `nav.env` | mppi |
+| RPP stays as the way back | `controller:=rpp` / `NAV_CONTROLLER=rpp`, then restart the nav stack | — |
+| The **last metre is slowed by the bridge**: 0.5 → 0.2 m/s over the last 1 m to the goal, as RPP did itself, under either controller | `robot_bridge/nav_supervisor.py` (`approach_cap`) | on |
+| **Reverse**, up to 0.12 m/s, so MPPI can back out of a spot it cannot turn in | `config/reverse.yaml`, `reverse:=true` / `NAV_REVERSE=true` | **off** |
+| `nav_check.sh` says which controller runs and whether reverse is on | `scripts/nav_check.sh` | — |
+
+MPPI runs at 20 Hz with 1000 samples over a 2 s look-ahead, about a quarter of
+Nav2's default load; check it with `scripts/measure_nav_load.sh 60` (§7).
+
+**Once, after the deploy:** the new config files must be installed into the
+workspace, then restart the nav stack:
+
+```bash
+ssh rover@10.0.12.116 "cd ~/roverhub/nav_ws && source /opt/ros/humble/setup.bash && colcon build --symlink-install --packages-select nav_stack"
+ssh -t rover@10.0.12.116 "sudo systemctl restart roverhub-nav.service"
+```
+
+`nav.log` then reads `controller MPPI` and `reverse OFF`, and `nav_check.sh`
+shows `PASS controller  MPPI (...)` and `PASS reverse  off`. Restart the bridge
+too, for the approach cap: `sudo systemctl restart roverhub-bridge`.
+
+**Turning reverse on: the measurement first.** A backward stick has never
+been measured on this robot, and behind it only the robot's back scan (74°,
+3.5 m) sees anything low; the lidar, pitched 19.4° down, does not. Before
+`NAV_REVERSE=true`, supervised, with 2 m clear behind the robot, tether on,
+E-Stop in hand:
+
+1. In LiveOps, take control and hold the backward drive key for 3 s at
+   the slowest speed tier, then let go. Do it three times.
+2. From the bridge's journal and `/odom`, measure: the backward speed reached,
+   and the time and distance from letting go to standing still. Compare with
+   forwards: 0.74 s mean, 0.89 s worst, 2026-11-09.
+3. Write the numbers here. If the stop takes longer than 1.2 s, or the speed
+   at the slowest backward stick is above 0.15 m/s, keep reverse off.
+4. Otherwise set `NAV_REVERSE=true` in `~/.config/roverhub/nav.env` and
+   restart the nav stack. `nav_check.sh` then shows `PASS reverse  ON`.
+
+What guards the rear with it on: the collision monitor's body projection
+(`footprint_approach`) along the backward command, the slow zone 0.45 m
+behind the centre, and MPPI's own check of the body. What does not: anything
+low behind and to the side, outside the back scan's cone.
+
+**The walks to repeat** (tether on, E-Stop in hand), and what should differ
+from §7.5's:
+
+1. (1.6, −1.0) to (3.0, −2.4), then on to the pocket at (4.4, −5.4). Expect
+   smoother walking with fewer stops to turn, and a slow last metre.
+2. Back out of the pocket to (1.5, −0.5). **With reverse off** MPPI may still
+   not get out if no forward arc fits; take control and turn it by hand, as
+   before. **With reverse on** it should back out a short way, turn, and walk.
+3. A box in an aisle with room beside it (§7.2, test 1): MPPI should walk
+   round it without stopping and without a new route.
+
+After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

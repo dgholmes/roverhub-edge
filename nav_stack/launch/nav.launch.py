@@ -59,9 +59,9 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import (STVL_PACKAGE, obstacle_cloud_enabled, obstacle_memory_mode,
-                                     planning_map_problem, planning_map_to_serve,
-                                     tf2_deadlock_problem)
+from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, obstacle_cloud_enabled,
+                                     obstacle_memory_mode, planning_map_problem,
+                                     planning_map_to_serve, reverse_enabled, tf2_deadlock_problem)
 from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
 from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
 
@@ -143,6 +143,28 @@ def _obstacle_cloud_params(context, base, overlay):
     return actions
 
 
+def _controller_params(context, base, mppi, reverse):
+    """Set controller_params and reverse_params: the files controller_server
+    (and, for reverse, velocity_smoother) load after nav2_quad.yaml and the
+    obstacle overlay. controller:=mppi -> config/controller_mppi.yaml;
+    controller:=rpp -> nav2_quad.yaml again (no change: RPP as before).
+    reverse:=true -> config/reverse.yaml; false -> nav2_quad.yaml again.
+    A bad value refuses the launch before any node starts (launch_checks)."""
+    try:
+        ctrl = controller_choice(LaunchConfiguration("controller").perform(context))
+        rev = reverse_enabled(LaunchConfiguration("reverse").perform(context))
+    except ValueError as e:
+        raise RuntimeError(f"nav.launch.py: {e}") from None
+    return [SetLaunchConfiguration("controller_params", mppi if ctrl == "mppi" else base),
+            SetLaunchConfiguration("reverse_params", reverse if rev else base),
+            LogInfo(msg=f"nav.launch.py: controller {ctrl.upper()}"
+                        + (" -- MPPI, config/controller_mppi.yaml" if ctrl == "mppi"
+                           else " -- Regulated Pure Pursuit, nav2_quad.yaml")),
+            LogInfo(msg="nav.launch.py: reverse "
+                        + ("ON -- up to 0.12 m/s backwards (config/reverse.yaml)" if rev
+                           else "OFF -- Nav2 never walks the robot backwards"))]
+
+
 def _stvl_installed() -> bool:
     try:
         get_package_share_directory(STVL_PACKAGE)
@@ -186,6 +208,10 @@ def generate_launch_description() -> LaunchDescription:
     params = os.path.join(share, "config", "nav2_quad.yaml")
     # Rendered and loaded on top of params only with the obstacle cloud on.
     obstacle_overlay = os.path.join(share, "config", "obstacle_cloud.yaml")
+    # Loaded after both of those by controller_server: MPPI unless controller:=rpp.
+    controller_mppi = os.path.join(share, "config", "controller_mppi.yaml")
+    # Loaded last by controller_server and velocity_smoother with reverse:=true.
+    reverse_overlay = os.path.join(share, "config", "reverse.yaml")
     # Nav2's stock trees end their recoveries with BackUp; these are the same
     # trees without it (final review M3 -- reverse is unmeasured and the rear
     # costmap is thin). Both navigators load their tree at activation.
@@ -198,6 +224,10 @@ def generate_launch_description() -> LaunchDescription:
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
     # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
     planning_map_served = LaunchConfiguration("planning_map_served")
+    # Set by _controller_params: the MPPI overlay or nav2_quad.yaml again, and
+    # the reverse overlay or nav2_quad.yaml again.
+    controller_params = LaunchConfiguration("controller_params")
+    reverse_params = LaunchConfiguration("reverse_params")
 
     return LaunchDescription([
         DeclareLaunchArgument("map", description="Path to the map .yaml from tools/map_prep"),
@@ -225,6 +255,17 @@ def generate_launch_description() -> LaunchDescription:
         # of the free floor round the robot marked solid). auto: decay when
         # ros-humble-spatio-temporal-voxel-layer is installed, else voxel with
         # a WARNING in nav.log. launch_checks.obstacle_memory_mode.
+        # The controller (2026-11-19). mppi steers round things and turns
+        # while walking; rpp is Regulated Pure Pursuit as before, kept as the
+        # way back. launch_checks.controller_choice.
+        DeclareLaunchArgument("controller", default_value="mppi",
+                              description="mppi (default) or rpp: the controller that "
+                                          "follows the planned route"),
+        # Backing out of a spot the robot cannot turn in (2026-11-19). OFF until
+        # the supervised reverse measurement (guide 15 §7.6).
+        DeclareLaunchArgument("reverse", default_value="false",
+                              description="true lets Nav2 walk the robot backwards, slowly "
+                                          "(config/reverse.yaml); measure reverse first"),
         DeclareLaunchArgument("obstacle_memory", default_value="auto",
                               description="auto / decay / voxel: whether obstacle marks "
                                           "expire (decay, needs ros-humble-spatio-temporal-"
@@ -293,6 +334,9 @@ def generate_launch_description() -> LaunchDescription:
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
         OpaqueFunction(function=_serve_planning_map),
+        OpaqueFunction(function=_controller_params,
+                       kwargs={"base": params, "mppi": controller_mppi,
+                               "reverse": reverse_overlay}),
 
         # ---- the scan AMCL localises from -------------------------------
         # Respawned: the node exits when its input goes silent, because on
@@ -407,7 +451,7 @@ def generate_launch_description() -> LaunchDescription:
                 # the obstacle cloud on the costmap gains low_obstacle_layer.
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen",
-                     parameters=[params, obstacle_params],
+                     parameters=[params, obstacle_params, controller_params, reverse_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 Node(package="nav2_smoother", executable="smoother_server",
                      name="smoother_server", output="screen", parameters=[params]),
@@ -429,7 +473,8 @@ def generate_launch_description() -> LaunchDescription:
                      name="waypoint_follower", output="screen", parameters=[params]),
                 # Reads cmd_vel_nav, publishes cmd_vel_smoothed (its default).
                 Node(package="nav2_velocity_smoother", executable="velocity_smoother",
-                     name="velocity_smoother", output="screen", parameters=[params],
+                     name="velocity_smoother", output="screen",
+                     parameters=[params, reverse_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 # The LAST node before /cmd_vel: reads /cmd_vel_smoothed and
                 # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the

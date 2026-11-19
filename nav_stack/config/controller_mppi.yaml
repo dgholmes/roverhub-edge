@@ -1,0 +1,125 @@
+# The CONTROLLER: MPPI (2026-11-19), loaded on top of nav2_quad.yaml by
+# nav.launch.py whenever controller:=mppi (the default). controller:=rpp
+# leaves nav2_quad.yaml's Regulated Pure Pursuit, exactly as before.
+#
+# WHY. RPP follows the path and can only slow or stop: it never steers round
+# anything, and when the path points more than 34 deg away it stops and turns
+# on the spot. On 2026-11-19 that made the robot turn in place for 15-41 % of
+# each walk, and it could not leave a pocket it had walked into: a 180 deg turn
+# on the spot would have swept its back corner within one 5 cm cell of a desk,
+# RPP's collision check refused every time, and the goal never started
+# (guide 15 §7.5). MPPI samples ~1000 short futures per cycle, scores them for
+# following the path, keeping off obstacles and moving smoothly, and blends the
+# best. So it can swing out in an arc, rejoin the route past a box, and turn
+# while walking instead of stopping to turn. It is the controller Nav2's
+# maintainers recommend for new robots.
+#
+# WHAT RPP DID THAT MPPI DOES NOT. RPP slowed to 0.2 m/s in the last metre,
+# because the robot needs 0.74-0.89 s to stop (2026-11-09). MPPI has no such
+# cap, so the bridge applies it: NavSupervisor caps the speed it forwards to
+# APPROACH_SPEED_MPS within APPROACH_DIST_M of the goal
+# (robot_bridge/nav_supervisor.py). It works the same under either controller.
+#
+# Every number below that touches the robot comes from the same measurements
+# as RPP's (tests/test_nav_limits.py and tests/test_controller_overlays.py):
+#   vx_max 0.5   = RPP's desired_linear_vel, the cruise the collision monitor's
+#                  zones were sized for (tests/test_footprint_and_zones.py)
+#   wz_max 1.0   <= the turn curve's top, 1.04 rad/s (joy_mapping.TURN_CURVE)
+#   vx_min 0.0   no reverse; config/reverse.yaml lowers it when reverse:=true
+# ⚠️ MPPI is free to ask for any speed in between, and the bridge's stick
+# mapping lifts a request under 0.07 m/s to 0.07 and under 0.18 rad/s to 0.18
+# (joy_mapping.stick_for). Nav2's VelocityDeadbandCritic would steer MPPI away
+# from that band, but it also penalises zero -- it would push the robot to turn
+# constantly on a straight line -- so it is NOT used.
+#
+# CPU (Orin Nano, MAXN_SUPER): batch_size x time_steps x controller_frequency
+# = 1000 x 40 x 20 = 0.8 M rollout steps a second, about a quarter of Nav2's
+# default (2000 x 56 x 30); Nav2's maintainers report the default at about
+# half a Jetson Orin core. Check with scripts/measure_nav_load.sh.
+controller_server:
+  ros__parameters:
+    # MPPI's model step is its control period: model_dt = 1 / frequency.
+    controller_frequency: 20.0
+    FollowPath:
+      plugin: nav2_mppi_controller::MPPIController
+      time_steps: 40               # x 0.05 s = a 2.0 s look-ahead: 1.0 m at cruise
+      model_dt: 0.05
+      batch_size: 1000
+      iteration_count: 1
+      vx_std: 0.2
+      vy_std: 0.2
+      wz_std: 0.4
+      vx_max: 0.5
+      vx_min: 0.0
+      vy_max: 0.0                  # DiffDrive: no strafe under Nav2
+      wz_max: 1.0
+      temperature: 0.3
+      gamma: 0.015
+      motion_model: DiffDrive      # turns in place and walks forward, like AMCL's model
+      visualize: false
+      reset_period: 1.0
+      regenerate_noises: false
+      retry_attempt_limit: 1
+      prune_distance: 1.7
+      transform_tolerance: 0.2
+      enforce_path_inversion: false
+      critics: [ConstraintCritic, CostCritic, GoalCritic, GoalAngleCritic, PathAlignCritic,
+                PathFollowCritic, PathAngleCritic, PreferForwardCritic]
+      ConstraintCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 4.0
+      # Obstacles, from the local costmap. consider_footprint: score the BODY
+      # (0.76 x 0.372 m), not a circle round it -- a circle that holds the body
+      # is 0.85 m across and would refuse every aisle the body fits.
+      CostCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.81
+        critical_cost: 300.0
+        consider_footprint: true
+        collision_cost: 1000000.0
+        near_goal_distance: 1.0
+        trajectory_point_step: 2
+      GoalCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 1.4
+      GoalAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 3.0
+        threshold_to_consider: 0.5
+      # Stay on the planner's route; the weight decides how far MPPI strays to
+      # pass something. Nav2's defaults.
+      PathAlignCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 14.0
+        max_path_occupancy_ratio: 0.05
+        trajectory_point_step: 4
+        threshold_to_consider: 0.5
+        offset_from_furthest: 20
+        use_path_orientations: false
+      PathFollowCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        offset_from_furthest: 5
+        threshold_to_consider: 1.4
+      PathAngleCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 2.0
+        offset_from_furthest: 4
+        threshold_to_consider: 0.5
+        max_angle_to_furthest: 1.0
+        mode: 0
+      # Walk forwards. With reverse off (vx_min 0) it never has to choose;
+      # with reverse on it makes backing out the exception, not a habit.
+      PreferForwardCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 5.0
+        threshold_to_consider: 0.5
