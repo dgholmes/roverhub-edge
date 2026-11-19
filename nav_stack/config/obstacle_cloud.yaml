@@ -185,8 +185,10 @@ local_costmap:
 # the planner then knows only the planning grid, so a box or a chair in an
 # aisle is found by the local costmap, RPP and the collision monitor, which
 # STOP for it, and the goal fails for lack of progress. Here two live layers
-# go between the grid and inflation, so the planner's 1 Hz replan (the BT's
-# RateController) bends the path round it and FollowPath takes the new path.
+# go between the grid and inflation, so when one blocks the current path the
+# planner replans round it (the BT checks IsPathValid once a second; since
+# 2026-11-19 it no longer replans while the path is clear) and FollowPath
+# takes the new path.
 #
 # ⚠️ THE UNKNOWN-CELL HOLE, and why it is closed. Layers combine by maximum,
 # but a master cell holding NO_INFORMATION is overwritten by whatever a layer

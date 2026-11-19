@@ -197,6 +197,19 @@ def test_nav_check_reads_the_odometry_distance_scale():
     assert "param get /odom_tf distance_scale" in text
 
 
+def test_nav_check_runs_the_ghost_check_bounded_and_by_path():
+    """2026-11-19: ghost marks drove every walk off its route. nav_check runs
+    the read-only ghost check from this checkout (no rebuild needed), under a
+    timeout, and turns its first word into the verdict."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "nav_stack/nav_stack/ghost_check.py" in text
+    (call,) = [line for line in text.splitlines() if "python3 \"$GHOST_CHECK\"" in line]
+    assert "timeout" in call
+    assert (NAV_CHECK.parents[1] / "nav_stack" / "nav_stack" / "ghost_check.py").is_file()
+    # And it says whether the running costmap's marks expire.
+    assert "param get /local_costmap/local_costmap low_obstacle_layer.voxel_decay" in text
+
+
 def test_nav_check_reads_where_the_lidar_sits():
     """The bridge refuses every lidar match without base_link -> livox_level,
     and x/y at 0 are the old placeholders: both must show here."""

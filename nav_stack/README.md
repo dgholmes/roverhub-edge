@@ -345,7 +345,13 @@ costmaps, and the global costmap also takes the robot's two near-field scans
 
 **The planner now routes round what it sees (2026-11-11).** The global costmap
 is `static_layer` → `scan_obstacle_layer` → `low_obstacle_layer` →
-`inflation_layer`. The tree replans at 1 Hz *while* it follows
+`inflation_layer`. **Since 2026-11-19 the tree keeps the route**: it
+checks `IsPathValid` once a second and replans only when the path crosses
+something lethal or the goal changed, smooths each new path, and no longer
+spins in recovery. Since the same day the obstacle cloud's marks **expire**
+(`obstacle_memory`, the spatio-temporal voxel layer: 5 s local, 10 s global),
+because the voxel layer's marks never cleared over open floor (guide 15 §7.5).
+The paragraph below describes the tree before that change. It replanned at 1 Hz *while* it followed
 (`PipelineSequence` re-ticks the `RateController`-wrapped `ComputePathToPose`
 while `FollowPath` runs), both share `{path}`, and Humble's `FollowPath` sends
 the controller a new goal whenever `{path}` changes — so a path bent round a new

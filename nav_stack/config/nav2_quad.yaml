@@ -390,8 +390,9 @@ global_costmap:
       # config/obstacle_cloud.yaml, which nav.launch.py loads on top of this
       # file whenever Nav2 runs (obstacle_cloud defaults to auto): the 3-D low
       # band (/obstacle_cloud, a VoxelLayer) and the robot's two near-field
-      # scans, between static_layer and inflation_layer, so the planner's 1 Hz
-      # replan routes round a box or a chair the grid does not hold. Both
+      # scans, between static_layer and inflation_layer, so the planner routes
+      # round a box or a chair the grid does not hold (it replans when one
+      # blocks the current path: behavior_trees/, IsPathValid, 2026-11-19). Both
       # faults are fixed there: the grid is served with unknown turned
       # occupied, so the layers can only add cost, and the sources are the
       # band a dog walks into. This list -- the grid alone -- is what
@@ -434,6 +435,33 @@ planning_map_server:
     topic_name: planning_map
     frame_id: map
 
+smoother_server:
+  ros__parameters:
+    use_sim_time: false
+    # Smooths every new path before the controller gets it (2026-11-19):
+    # behavior_trees/navigate_to_pose_no_backup.xml calls SmoothPath with
+    # smoother_id simple_smoother after each ComputePathToPose. NavFn's path
+    # follows the grid, and on the planning grid's ragged edges it stair-steps
+    # (docs/research-notes/_inbox/2026-11-12-planner-route-hugs-channel-edges.png
+    # in the root repo); RPP then turns at every step.
+    # The smoother reads the GLOBAL costmap -- the one the path was planned on
+    # -- and never moves a point into inscribed or lethal cost (it returns the
+    # last iteration that stayed clear), so a smoothed path still passes the
+    # tree's IsPathValid check. These are Humble's defaults, named so a
+    # different default in another release cannot change them unseen.
+    costmap_topic: global_costmap/costmap_raw
+    footprint_topic: global_costmap/published_footprint
+    robot_base_frame: base_link
+    transform_tolerance: 0.3
+    smoother_plugins: [simple_smoother]
+    simple_smoother:
+      plugin: nav2_smoother::SimpleSmoother
+      tolerance: 1.0e-10
+      max_its: 1000
+      w_data: 0.2
+      w_smooth: 0.3
+      do_refinement: true
+
 bt_navigator:
   ros__parameters:
     use_sim_time: false
@@ -460,18 +488,22 @@ behavior_server:
     local_frame: odom
     global_frame: odom
     robot_base_frame: base_link
-    behavior_plugins: [spin, wait]
-    spin:
-      plugin: nav2_behaviors/Spin
+    behavior_plugins: [wait]
     wait:
       plugin: nav2_behaviors/Wait
-    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. Spin
-    # and wait are left enabled because a stuck robot with no recovery just
-    # fails. `backup` is NOT loaded (final review M3): reverse has never been
+    # ⚠️ Recovery behaviours MOVE THE ROBOT without an operator asking. Only
+    # `wait` is loaded, which does not move it.
+    # `backup` is NOT loaded (final review M3): reverse has never been
     # measured on this robot, the rear costmap is fed only by /back_scan at
-    # 3.5 m, and the stopping distance is most of a metre. The stock trees
-    # call BackUp, so bt_navigator is given backup-free ones by nav.launch.py
-    # (behavior_trees/); tests/test_behavior_trees.py pins all of it.
+    # 3.5 m, and the stopping distance is most of a metre.
+    # `spin` is NOT loaded since 2026-11-19: turning in place sweeps a circle
+    # 0.85 m across (the footprint's corners), the office aisles are
+    # 0.6-0.8 m, and on that day's six walks it ran 9 times and failed all 9
+    # ("Collision Ahead - Exiting Spin") after turning the robot part way.
+    # The stock trees call both, so bt_navigator is given trees without them
+    # by nav.launch.py (behavior_trees/); tests/test_behavior_trees.py pins
+    # all of it. The rotational limits below are kept for a Spin that may come
+    # back: they are what the joy curves allow (tests/test_nav_limits.py).
     max_rotational_vel: 0.5
     min_rotational_vel: 0.18     # TURN_CURVE[0], the joy floor: stick_for jumps smaller requests up to it
     rotational_acc_lim: 1.0

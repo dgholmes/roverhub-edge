@@ -63,6 +63,38 @@ VOXEL_LAYER = "nav2_costmap_2d::VoxelLayer"
 VOXEL_LAYER_MAX_Z_VOXELS = 16    # VoxelLayer packs a column into one uint32
 RENDERED_NAME = "obstacle_cloud.rendered.yaml"
 
+# ---- obstacle memory: marks that expire (2026-11-19) -------------------------------------------
+#
+# The overlay writes each /obstacle_cloud layer as a VoxelLayer. A VoxelLayer
+# clears a mark only when a ray passes THROUGH it to a point beyond, and the
+# cloud carries only the 0.05-0.9 m band -- never the floor -- so over open
+# floor nothing ever clears. On 2026-11-19, standing still, 55 % of the
+# survey-free cells within 2 m of the robot were lethal in the global costmap
+# (ghost_check.py); every walk detoured round, stopped for and spun at them.
+#
+# memory="decay" renders the same layer as the spatio-temporal voxel layer
+# instead: every mark carries the time it was last seen, and expires
+# MARK_LIFETIME_S later unless the lidar sees it again (decay_model 0,
+# linear). It does NOT clear by raytracing (clearing: false, no frustum): the
+# lidar cannot see a low box once the nose is close (its lowest beam), and a
+# frustum would erase exactly that box. Time alone forgets it.
+#
+#   local   5 s: a low box lost from view near the nose stays marked while the
+#           robot covers ~1 m at the 0.2 m/s it slows to near obstacles; the
+#           front scan and the collision monitor see it after that.
+#   global 10 s: long enough to plan round something just seen, short enough
+#           that a person who walked past, or a smear from a turn, is out of
+#           every plan within a few strides.
+#
+# clear_after_reading: true is load-bearing. With it off, the last cloud is
+# re-applied on every costmap update, so if /obstacle_cloud stops the marks it
+# holds are refreshed for ever -- and never expire.
+STVL_PLUGIN = "spatio_temporal_voxel_layer/SpatioTemporalVoxelLayer"
+MARK_LIFETIME_S = {"local_costmap": 5.0, "global_costmap": 10.0}
+# Cubic voxels: the costmaps' resolution, and cloud_to_scan's obstacle_cell.
+STVL_VOXEL_SIZE = 0.05
+MEMORY_MODES = ("voxel", "decay")
+
 
 def _r(x: float) -> float:
     return round(float(x), 6)
@@ -119,14 +151,56 @@ def cloud_layers(tree: dict, topic: str) -> Iterator[tuple[str, str, dict, str]]
                     yield costmap, layer_name, layer, src
 
 
+def decaying_layer(layer: dict, src: str, costmap: str) -> dict:
+    """The rendered VoxelLayer `layer` (its heights already filled in) as a
+    spatio-temporal voxel layer reading the same source: same band, same
+    range, same footprint clearing, and marks that expire after
+    MARK_LIFETIME_S[costmap]. See "obstacle memory" above."""
+    if costmap not in MARK_LIFETIME_S:
+        raise ValueError(f"{costmap}: no mark lifetime for this costmap")
+    s = layer[src]
+    return {
+        "plugin": STVL_PLUGIN,
+        "enabled": bool(layer.get("enabled", True)),
+        "voxel_decay": MARK_LIFETIME_S[costmap],
+        "decay_model": 0,
+        "voxel_size": STVL_VOXEL_SIZE,
+        "mark_threshold": int(layer.get("mark_threshold", 0)),
+        "combination_method": int(layer.get("combination_method", 1)),
+        "update_footprint_enabled": bool(layer.get("footprint_clearing_enabled", True)),
+        "publish_voxel_map": bool(layer.get("publish_voxel_map", False)),
+        "transform_tolerance": 0.2,
+        "mapping_mode": False,
+        "observation_sources": src,
+        src: {
+            "topic": s["topic"],
+            "data_type": s.get("data_type", "PointCloud2"),
+            "marking": True,
+            "clearing": False,
+            "obstacle_range": float(s["obstacle_max_range"]),
+            "min_obstacle_height": s["min_obstacle_height"],
+            "max_obstacle_height": s["max_obstacle_height"],
+            "expected_update_rate": float(s.get("expected_update_rate", 0.0)),
+            "observation_persistence": float(s.get("observation_persistence", 0.0)),
+            "inf_is_valid": bool(s.get("inf_is_valid", False)),
+            "filter": "passthrough",
+            "voxel_min_points": 0,
+            "clear_after_reading": True,
+        },
+    }
+
+
 def render_overlay(base: dict, overlay: dict, lidar_z: float, *,
-                   lidar_xy: tuple[float, float]) -> dict:
+                   lidar_xy: tuple[float, float], memory: str = "voxel") -> dict:
     """The overlay with every derived height, and the body box, filled in.
     `lidar_z` and `lidar_xy` are the launch's lidar_z and (lidar_x, lidar_y):
     the mount the static base_link -> livox_level transform is built from.
     They are checked here and handed to cloud_to_scan by the launch, never
-    written into the file. Raises ValueError on a configuration no costmap
-    could use correctly."""
+    written into the file. `memory` is "voxel" (the layers as written) or
+    "decay" (each /obstacle_cloud layer turned into decaying_layer()). Raises
+    ValueError on a configuration no costmap could use correctly."""
+    if memory not in MEMORY_MODES:
+        raise ValueError(f"memory must be one of {MEMORY_MODES}, not {memory!r}")
     stray = [k for k in DERIVED_CLOUD_KEYS
              if k in ((overlay.get("cloud_to_scan") or {}).get("ros__parameters") or {})]
     if stray:
@@ -149,6 +223,7 @@ def render_overlay(base: dict, overlay: dict, lidar_z: float, *,
     out = copy.deepcopy(overlay)
     out.setdefault("cloud_to_scan", {}).setdefault("ros__parameters", {}).update(body)
     found = 0
+    rendered_layers = []
     for costmap, name, layer, src in cloud_layers(out, cfg["obstacle_topic"]):
         where = f"{costmap}.{name}"
         stray = [k for k in DERIVED_LAYER_KEYS if k in layer] + \
@@ -175,25 +250,32 @@ def render_overlay(base: dict, overlay: dict, lidar_z: float, *,
         layer["max_obstacle_height"] = _r(z_hi)
         layer[src]["min_obstacle_height"] = _r(z_lo)
         layer[src]["max_obstacle_height"] = _r(z_hi)
+        rendered_layers.append((costmap, name, src))
         found += 1
     if not found:
         raise ValueError(f"no VoxelLayer reads {cfg['obstacle_topic']}: nothing to render")
+    if memory == "decay":
+        # After the loop: cloud_layers() walks the tree being rewritten.
+        for costmap, name, src in rendered_layers:
+            params = out[costmap][costmap]["ros__parameters"]
+            params[name] = decaying_layer(params[name], src, costmap)
     return out
 
 
 def write_rendered_overlay(base_path: str | os.PathLike, overlay_path: str | os.PathLike,
                            lidar_z: float, out_dir: str | os.PathLike, *,
-                           lidar_xy: tuple[float, float]) -> str:
+                           lidar_xy: tuple[float, float], memory: str = "voxel") -> str:
     """Render the overlay and write it; returns the path for the nodes to load."""
     base = yaml.safe_load(Path(base_path).read_text(encoding="utf-8"))
     overlay = yaml.safe_load(Path(overlay_path).read_text(encoding="utf-8"))
-    rendered = render_overlay(base, overlay, lidar_z, lidar_xy=lidar_xy)
+    rendered = render_overlay(base, overlay, lidar_z, lidar_xy=lidar_xy, memory=memory)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     path = (out / RENDERED_NAME).resolve()
     text = (f"# {Path(overlay_path).resolve()} rendered by nav_stack obstacle_overlay.py\n"
             f"# with lidar_x/_y/_z {float(lidar_xy[0])}, {float(lidar_xy[1])}, {float(lidar_z)} "
             f"and the body box from {FOOTPRINT_COSTMAP}.footprint.\n"
+            f"# obstacle memory: {memory}\n"
             f"# Regenerated at every launch; edit the source.\n"
             + yaml.safe_dump(rendered, sort_keys=False))
     tmp = path.with_name(path.name + ".tmp")

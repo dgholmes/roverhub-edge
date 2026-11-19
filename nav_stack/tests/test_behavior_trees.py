@@ -111,3 +111,101 @@ def test_the_trees_are_installed():
     assert '"/behavior_trees"' in source
     for filename in TREES.values():
         assert f"behavior_trees/{filename}" in source
+
+
+# ---- 2026-11-19: keep the route, smooth it, no spin ---------------------------------------
+#
+# The six walks of 2026-11-19 (nav.log on rover-jetson): up to 38 new paths in
+# a walk from the stock 1 Hz replan, route swaps between aisles round obstacle
+# marks, and 9 of 9 spin recoveries failed "Collision Ahead". The navigate-to-
+# pose tree now replans only when IsPathValid fails or the goal changes,
+# smooths each new path, and recovers without turning.
+
+TO_POSE = BT_DIR / TREES["default_nav_to_pose_bt_xml"]
+
+# Every tag the trees may use, as BehaviorTree.CPP v3 and Nav2 Humble 1.1.20
+# (rover-jetson's bt_navigator default plugin list, read 2026-11-19) know them.
+# A misspelt node fails bt_navigator at activation and Nav2 never comes up.
+KNOWN_TAGS = {
+    "root", "BehaviorTree", "RecoveryNode", "PipelineSequence", "RateController", "Fallback",
+    "ReactiveSequence", "ReactiveFallback", "Sequence", "Inverter", "ForceSuccess", "RoundRobin",
+    "GlobalUpdatedGoal", "GoalUpdated", "IsPathValid", "ComputePathToPose",
+    "ComputePathThroughPoses", "RemovePassedGoals", "SmoothPath", "FollowPath",
+    "ClearEntireCostmap", "Wait",
+}
+
+
+def _parents(root):
+    return {child: parent for parent in root.iter() for child in parent}
+
+
+@pytest.mark.parametrize("name", sorted(TREES.values()))
+def test_the_trees_use_only_known_nodes_and_never_spin(name):
+    tags = _tags(BT_DIR / name)
+    assert tags <= KNOWN_TAGS, tags - KNOWN_TAGS
+    assert "Spin" not in tags
+
+
+def test_spin_is_not_loaded(params):
+    b = params["behavior_server"]["ros__parameters"]
+    assert b["behavior_plugins"] == ["wait"]
+    assert "spin" not in b
+
+
+def test_the_route_is_replanned_only_when_blocked_or_the_goal_changes():
+    root = ET.parse(TO_POSE).getroot()
+    parent = _parents(root)
+    (compute,) = root.iter("ComputePathToPose")
+    # ComputePathToPose sits in a Sequence that is the Fallback's second
+    # child: it runs only when the first child -- the "path still good"
+    # check -- fails.
+    seq = parent[compute]
+    fallback = parent[seq]
+    assert seq.tag == "Sequence" and fallback.tag == "Fallback"
+    check, second = list(fallback)
+    assert second is seq
+    assert check.tag == "ReactiveSequence"
+    kids = list(check)
+    assert [k.tag for k in kids] == ["Inverter", "IsPathValid"]
+    assert [g.tag for g in kids[0]] == ["GlobalUpdatedGoal"]
+    assert kids[1].attrib["path"] == compute.attrib["path"] == "{path}"
+    # No PathExpiringTimer: a valid route is never swapped on a timer.
+    assert "PathExpiringTimer" not in _tags(TO_POSE)
+    # The check runs once a second.
+    rate = [a for a in _ancestors(compute, parent) if a.tag == "RateController"]
+    assert rate and float(rate[0].attrib["hz"]) == 1.0
+
+
+def _ancestors(el, parent):
+    while el in parent:
+        el = parent[el]
+        yield el
+
+
+def test_every_new_path_is_smoothed_and_a_smoother_failure_is_not_a_plan_failure(params):
+    root = ET.parse(TO_POSE).getroot()
+    parent = _parents(root)
+    (smooth,) = root.iter("SmoothPath")
+    assert parent[smooth].tag == "ForceSuccess"
+    seq = parent[parent[smooth]]
+    assert [c.tag for c in seq] == ["ComputePathToPose", "ForceSuccess"]
+    assert smooth.attrib["unsmoothed_path"] == smooth.attrib["smoothed_path"] == "{path}"
+    sm = params["smoother_server"]["ros__parameters"]
+    assert smooth.attrib["smoother_id"] in sm["smoother_plugins"]
+    assert sm[smooth.attrib["smoother_id"]]["plugin"] == "nav2_smoother::SimpleSmoother"
+    # It smooths on the costmap the path was planned on.
+    assert sm["costmap_topic"] == "global_costmap/costmap_raw"
+    assert float(smooth.attrib["max_smoothing_duration"]) <= 1.0
+
+
+def test_the_smoother_server_is_launched_and_managed():
+    source = LAUNCH.read_text(encoding="utf-8")
+    assert 'executable="smoother_server"' in source
+    assert '"smoother_server",' in source   # in the lifecycle manager's node_names
+
+
+def test_recovery_is_clear_then_wait():
+    root = ET.parse(TO_POSE).getroot()
+    (rr,) = root.iter("RoundRobin")
+    assert [c.tag for c in rr] == ["Sequence", "Wait"]
+    assert {c.tag for c in rr[0]} == {"ClearEntireCostmap"}

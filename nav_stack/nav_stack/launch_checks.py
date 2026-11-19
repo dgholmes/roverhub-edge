@@ -82,6 +82,42 @@ def obstacle_cloud_enabled(obstacle_cloud: str, nav2: str) -> bool:
     raise ValueError(f"obstacle_cloud:={obstacle_cloud!r} -- use auto, true or false")
 
 
+STVL_PACKAGE = "spatio_temporal_voxel_layer"
+STVL_APT = "ros-humble-spatio-temporal-voxel-layer"
+OBSTACLE_MEMORY_MODES = ("auto", "decay", "voxel")
+
+
+def obstacle_memory_mode(value: str, stvl_installed: bool) -> tuple[str, str | None]:
+    """(mode, warning) for obstacle_memory:=<value>: how the costmaps REMEMBER
+    what the obstacle cloud marked.
+
+      decay  the spatio-temporal voxel layer: a mark expires a few seconds
+             after the lidar last saw it (obstacle_overlay.MARK_LIFETIME_S).
+      voxel  Nav2's VoxelLayer, as before 2026-11-19: a mark stays until a ray
+             passes through it, and over open floor none ever does -- on
+             2026-11-19 that left 55 % of the free floor within 2 m of the
+             robot marked solid (ghost_check.py), and every walk detoured,
+             stopped and spun round it.
+      auto   decay when the package is installed, else voxel WITH a warning.
+
+    `decay` asked for and not installed refuses the launch: someone chose it
+    on purpose. Anything else not in OBSTACLE_MEMORY_MODES is refused too.
+    """
+    v = value.strip().lower()
+    if v not in OBSTACLE_MEMORY_MODES:
+        raise ValueError(f"obstacle_memory:={value!r} -- use auto, decay or voxel")
+    if v == "decay" and not stvl_installed:
+        raise ValueError(f"obstacle_memory:=decay needs {STVL_PACKAGE}: "
+                         f"sudo apt install {STVL_APT}")
+    if v == "auto":
+        if stvl_installed:
+            return "decay", None
+        return "voxel", (f"obstacle marks NEVER EXPIRE: {STVL_PACKAGE} is not installed, so the "
+                         f"costmaps use VoxelLayer, which keeps ghost obstacles until the costmap "
+                         f"is cleared. Install it: sudo apt install {STVL_APT}")
+    return v, None
+
+
 def planning_map_to_serve(nav2: str, obstacle_cloud: str, planning_map: str,
                           convert: Callable[[str], str]) -> str:
     """The yaml planning_map_server is given.

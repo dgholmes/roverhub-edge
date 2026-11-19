@@ -93,6 +93,7 @@ from joy_mapping import JOY_HZ
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
+from walk_score import WalkScorer
 
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
     from drive_channel import DriveChannel
@@ -393,6 +394,13 @@ class NavSupervisor:
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
+        # The walk scorecard (walk_score.py): one log line per goal saying how
+        # natural the walk was. Fed on each tick from what the tick already
+        # holds -- the pose may_drive judged, the velocity sent, the relay's
+        # latest plan -- and never consulted for any decision.
+        self._score = WalkScorer()
+        self._judged_position = None
+        self._scored_path = None
         # Why the last goal was stopped, until the next arm().
         self.refusal: Optional[str] = None
         # Called with the reason after a refusal has stopped the drive and
@@ -433,6 +441,7 @@ class NavSupervisor:
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
+        self._walk_score(begin=True)
 
     def disarm(self) -> None:
         """Stop forwarding; the next tick stops any drive in progress."""
@@ -441,6 +450,39 @@ class NavSupervisor:
         self._speed_cap = None
         self._end_walk_gate()
         self._closed_loop_goal(begin=False)
+        self._walk_score(begin=False)
+
+    def _walk_score(self, begin: bool) -> None:
+        """A goal's start or end for the walk scorecard; the end logs it once.
+        Bookkeeping only, and it never raises."""
+        try:
+            if begin:
+                self._score.begin(self._clock())
+                # A plan already held belongs to the goal before this one.
+                self._scored_path = getattr(self._link, "last_nav_path", None)
+                return
+            score = self._score.end()
+            if score is not None:
+                logger.info("walk score, last nav goal: %s", score.line())
+        except Exception:
+            logger.exception("walk score bookkeeping failed")
+
+    def _score_tick(self, vx: float, wz: float) -> None:
+        """Feed this tick's pose, sent velocity and any new plan to the
+        scorecard. Never raises, never affects the drive."""
+        try:
+            now = self._clock()
+            position = self._judged_position
+            if position is not None:
+                self._score.add_pose(position.x_m, position.y_m, position.heading_deg, now)
+            path = getattr(self._link, "last_nav_path", None)
+            if path is not None and path is not self._scored_path:
+                self._scored_path = path
+                if not path.planning_failed:
+                    self._score.add_plan(path.points, now)
+            self._score.add_command(vx, wz, now)
+        except Exception:
+            logger.exception("walk score tick failed")
 
     def _end_walk_gate(self) -> None:
         """The goal's walk checks are over. Bookkeeping only; never raises."""
@@ -492,6 +534,7 @@ class NavSupervisor:
         if self._safety.robot_fallen:
             return "robot_fallen"
         position = self._position.get_position()  # once: both rules judge the same pose
+        self._judged_position = position  # and the walk scorecard reads it, no second call
         if position.quality == "lost":
             return "localization_lost"
         x, y = position.x_m, position.y_m
@@ -549,6 +592,7 @@ class NavSupervisor:
             return
         sample = self._link.last_cmd_vel
         if sample is None or self._clock() - sample.captured_at > self._stale_s:
+            self._score_tick(0.0, 0.0)
             await self._stop_if_driving()
             return
         self._driving = True
@@ -561,6 +605,7 @@ class NavSupervisor:
             # tighten every turn.
             factor = cap / linear
             vx, vy, wz = vx * factor, vy * factor, wz * factor
+        self._score_tick(vx, wz)
         try:
             await self._drive.set_velocity(
                 (vx, vy, wz), NAV_GAIT,
@@ -592,6 +637,7 @@ class NavSupervisor:
             # After the stop: bookkeeping only, and it never raises.
             self._end_walk_gate()
             self._closed_loop_goal(begin=False)
+            self._walk_score(begin=False)
             try:
                 await self._link.cancel_goal()
             except Exception:
