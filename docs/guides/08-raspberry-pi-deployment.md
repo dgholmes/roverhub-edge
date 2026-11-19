@@ -587,7 +587,7 @@ Only once Phase 1 is clean. Ctrl+C the bridge first.
 
 ```bash
 cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist
-sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
+sudo dpkg -i dds-middleware-with-thirdparty_*_arm64.deb   # 0.25.11 at the current SDK pin
 export CYCLONEDDS_HOME="/usr/local/"
 
 cd ~/roverhub/roverhub-edge/robot_bridge && source .venv/bin/activate

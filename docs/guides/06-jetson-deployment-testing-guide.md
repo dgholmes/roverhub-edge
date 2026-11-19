@@ -213,7 +213,7 @@ sudo nvpmodel -q
 | `rsync`, `git`, `pip3` | all present | `sudo apt install -y rsync git python3-pip` |
 | `df -h ~` | several GB free | Free up space, or use a bigger drive |
 | `free -h` | ~8GB total | Fixed hardware — nothing to fix |
-| `sudo nvpmodel -q` | `MAXN_SUPER` | Switch power mode (below) |
+| `sudo nvpmodel -q` | `25W` (mode 1) | Switch power mode (below) |
 
 Root filesystem may show as an NVMe device (`nvme0n1p1`) rather than the
 microSD (`mmcblk0p1`) the base flashing docs assume — either is fine, no
@@ -227,16 +227,21 @@ sudo apt install -y python3.10-venv python3-pip
 python3 -m venv /tmp/venv-check && echo "venv OK now" && rm -rf /tmp/venv-check
 ```
 
-**Fix: power mode** — list the available modes first, the ID for
-`MAXN_SUPER` varies by device/image, don't assume it:
+**Fix: power mode — 25W, not `MAXN_SUPER`** (decided 2026-11-19; what
+rover-jetson runs). Powered from the robot, `MAXN_SUPER` plus the lidar's 18 W
+startup surge needs about 55 W from the 24 V accessory port, against a limit of
+under 50 W (root `docs/10-backpack-power-and-networking.md` §2.3). List the
+modes first; the IDs can differ between images (on JetPack 6.2.2: 0 = 15W,
+1 = 25W, 2 = `MAXN_SUPER`):
 
 ```bash
 cat /etc/nvpmodel.conf | grep -i "POWER_MODEL"
-sudo nvpmodel -m <id-for-MAXN_SUPER>
-sudo reboot   # power-mode changes need a reboot to fully apply (all cores online, max clocks)
+sudo nvpmodel -m <id-for-25W>
+sudo reboot   # power-mode changes need a reboot to fully apply
 ```
 
-After rebooting, `sudo nvpmodel -q` should report `MAXN_SUPER`.
+After rebooting, `sudo nvpmodel -q` should report `25W`. Guide 18's installer
+sets this for you.
 
 ## 6. Transfer the code
 
@@ -298,9 +303,8 @@ then clone the real repo into its place:
 ```bash
 cd ~/roverhub && git pull && git clone git@github.com:dgholmes/roverhub-shared.git shared
 ```
-The Jetson as originally provisioned has `~/roverhub` as a plain directory with an
-`scp`'d `shared/`, so it isn't affected — but that copy is unmanaged and stale;
-replacing it with the clone above is worth doing.
+rover-jetson's `~/roverhub` was always a plain directory, so it was never
+affected; its `scp`'d `shared/` was replaced with the clone on 2026-09-22.
 
 Confirm it landed:
 
@@ -327,15 +331,19 @@ update — which is precisely the drift `check_edge_sync.sh`'s schema-hash check
 exists to catch.
 </details>
 
-⚠️ **The Jetson was provisioned the old way** — its `~/roverhub/shared` is an
-`scp`'d copy, not a clone, so `git pull` will never update it and it is currently
-stale (`check_edge_sync.sh` reports the drift).
+**rover-jetson is a clone too, since 2026-09-22.** It was first provisioned the
+old way, with an `scp`'d `shared/`; that copy was replaced by a clone of
+`roverhub-shared` and kept as `~/roverhub/shared.scp-backup-20260922`. Both
+repos on it have SSH remotes and a GitHub key that works (checked 2026-11-19:
+`ssh -T git@github.com` answers `Hi dgholmes!`). A new Jetson gets all of this
+from guide 18. What follows is how rover-jetson was converted, kept for any
+other device still in the old state.
 
-**Give it a GitHub SSH key first** — full background, both failure modes and the
+**Give the device a GitHub SSH key first** — full background, both failure modes and the
 deploy-key caveat: [`07-edge-ssh-and-sync.md`](07-edge-ssh-and-sync.md) §1.5.
 Note that is a *different* key from the dev-machine→device one in §1 of that
-guide. As of 2026-08-12 the Jetson has a key but it is not authorised, and every
-repo is private, so both the clone below *and* `git pull` in `roverhub-edge` fail
+guide. Without an authorised key, every repo being private, both the clone below
+*and* `git pull` in `roverhub-edge` fail
 with `fatal: could not read Username for 'https://github.com'` — which reads like
 a network fault but is purely auth:
 
@@ -502,9 +510,13 @@ doesn't repeat them.
 
 ```bash
 cd ~/roverhub/roverhub-edge/vendor/dobot_quad_sdk/dist
-sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
+sudo dpkg -i dds-middleware-with-thirdparty_*_arm64.deb
 export CYCLONEDDS_HOME="/usr/local/"
 ```
+
+The glob picks up whatever version the SDK pin ships: **0.25.11** since the
+v1.3.0 bump, which is what rover-jetson has (2026-11-19). It was 0.23.3 before.
+The `.deb` and the wheel below must be the same version.
 
 **Also install the native libraries the compiled `dds_middleware_python`
 wheel links against at runtime.** Neither the `.deb` nor `pip` pulls these
@@ -578,7 +590,10 @@ minute ago can't find its config, check this before anything else:
 echo $CYCLONEDDS_URI    # empty? re-source the script IN THIS SHELL
 ```
 
-**Interactive shells** — add to `~/.bashrc`:
+**Interactive shells — optional.** Only for running DDS tools by hand. The
+bridge doesn't need it (see *Production* below), and **rover-jetson has no
+such line** (2026-11-19); it sources the script by hand when needed. If you
+want it, add to `~/.bashrc`:
 
 ```bash
 source ~/roverhub/roverhub-edge/scripts/setup_dds_env.sh >/dev/null 2>&1 || true
@@ -809,13 +824,11 @@ prints the restart commands instead, including `source scripts/setup_dds_env.sh`
 `CYCLONEDDS_URI` is not read from `.env`, and a bridge started without it runs
 cleanly while receiving no DDS data at all.
 
-Two Jetson-specific caveats:
-
-- **It will fail on `git pull` until this device has a GitHub SSH key** (see §8's
-  warning). Until then, fall back to `scp` for the changed files.
-- Its `shared/` is a pre-extraction `scp`'d copy, so `update_edge.sh` copies
-  `*.py` + `schemas/*.py` rather than pulling. It says so, and suggests converting
-  to a clone.
+It needs the device to have a GitHub SSH key (§6), or `git pull` fails on auth.
+rover-jetson has one, and its `shared/` is a clone, so `update_edge.sh` pulls
+both repos. A device that still has an `scp`'d `shared/` gets `*.py` +
+`schemas/*.py` copied instead; the script says so and suggests converting to a
+clone (§6).
 
 ---
 

@@ -139,7 +139,7 @@ curl -sI https://packages.ros.org | head -1
 | Python | `3.10.x` | Not fixable by config — matches both Humble and the `cp310` DDS wheel |
 | `df -h /` | ≥ 15 GB free | `ros-humble-desktop` plus SLAM/Nav2 packages is ~4–6 GB installed |
 | `free -h` | ~8 GB total | Fixed hardware. See §10 for running within it |
-| `nvpmodel -q` | `MAXN_SUPER` | `cat /etc/nvpmodel.conf \| grep POWER_MODEL`, then `sudo nvpmodel -m <id>` and reboot |
+| `nvpmodel -q` | `25W` (mode 1), not `MAXN_SUPER`: the robot's accessory power budget, guide 06 §5 | `cat /etc/nvpmodel.conf \| grep POWER_MODEL`, then `sudo nvpmodel -m <id>` and reboot |
 | locale | UTF-8 | ROS 2 requires it — fix below |
 | `packages.ros.org` | `HTTP/2 200` or `301` | No internet on the WiFi interface; fix before continuing |
 

@@ -16,7 +16,7 @@ real hardware — not a hypothetical checklist.
 
 ```bash
 cd vendor/dobot_quad_sdk/dist
-sudo dpkg -i dds-middleware-with-thirdparty_0.23.3_arm64.deb
+sudo dpkg -i dds-middleware-with-thirdparty_*_arm64.deb   # 0.25.11 at the current SDK pin
 export CYCLONEDDS_HOME="/usr/local/"
 ```
 

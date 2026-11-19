@@ -253,7 +253,8 @@ means running the vendored example scripts directly.
 
 **Platform caveat:** the prebuilt `dds_middleware_python` wheels in
 `vendor/dobot_quad_sdk/dist/` are Linux-only —
-`dds_middleware_python-0.23.3-cp310-cp310-linux_x86_64.whl` and
+`dds_middleware_python-<version>-cp310-cp310-linux_x86_64.whl` (0.25.11 at the
+current pin) and
 `...-linux_aarch64.whl` (Python 3.10, no Windows wheel exists). These
 examples **cannot run on a Windows dev machine**; use WSL2, a Linux VM, or
 the Jetson Orin Nano target itself (`docs/04-edge-bridge.md`).

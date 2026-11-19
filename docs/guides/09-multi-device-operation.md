@@ -195,14 +195,11 @@ point of a two-device setup is that they diverge silently. It refuses to proceed
 on unpushed local commits, since the device pulls from GitHub rather than from
 your disk; see guide 07 §2.4 for what every guard is protecting against.
 
-It handles the two devices' differing provisioning automatically by asking each
-one, rather than assuming: the Pi's `shared/` is a clone of `roverhub-shared`,
-the Jetson's is a pre-extraction `scp`'d copy with no git.
-
-⚠️ **The Jetson currently cannot be updated by script** — no SSH key, HTTPS
-remotes, and every repo is private, so its `git pull` fails on auth. Give it a key
-(guide 08 §8) or fall back to `scp`. Until then `update_edge.sh` will stop on that
-host with the exact remedy printed.
+It asks each device how its `shared/` was provisioned, rather than assuming. Both
+devices' `shared/` are now clones of `roverhub-shared` (the Jetson's since
+2026-09-22; before that it was an `scp`'d copy with no git), and both have a
+working GitHub key and SSH remotes. A device still in the old state gets the
+schema files copied instead, and the script says so.
 
 Note it compares **HEAD commits**, so a device only reports in-sync while it's on the same branch as your working copy. Deliberately deploying a feature branch to one device for testing will show as `DRIFT` — correct, but worth knowing so the warning doesn't become noise.
 
