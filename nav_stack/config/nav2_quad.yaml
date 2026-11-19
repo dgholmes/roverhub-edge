@@ -391,8 +391,8 @@ global_costmap:
       # file whenever Nav2 runs (obstacle_cloud defaults to auto): the 3-D low
       # band (/obstacle_cloud, a VoxelLayer) and the robot's two near-field
       # scans, between static_layer and inflation_layer, so the planner routes
-      # round a box or a chair the grid does not hold (it replans when one
-      # blocks the current path: behavior_trees/, IsPathValid, 2026-11-19). Both
+      # round a box or a chair the grid does not hold (since 2026-11-19 it
+      # plans once per goal and again when following fails: behavior_trees/). Both
       # faults are fixed there: the grid is served with unknown turned
       # occupied, so the layers can only add cost, and the sources are the
       # band a dog walks into. This list -- the grid alone -- is what
@@ -446,8 +446,8 @@ smoother_server:
     # in the root repo); RPP then turns at every step.
     # The smoother reads the GLOBAL costmap -- the one the path was planned on
     # -- and never moves a point into inscribed or lethal cost (it returns the
-    # last iteration that stayed clear), so a smoothed path still passes the
-    # tree's IsPathValid check. These are Humble's defaults, named so a
+    # last iteration that stayed clear), so it never smooths a path into an
+    # obstacle. These are Humble's defaults, named so a
     # different default in another release cannot change them unseen.
     costmap_topic: global_costmap/costmap_raw
     footprint_topic: global_costmap/published_footprint

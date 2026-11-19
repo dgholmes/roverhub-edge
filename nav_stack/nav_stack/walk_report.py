@@ -9,8 +9,11 @@ says how the walk LOOKED: distance against the plan, heading change per metre,
 time turning on the spot, route changes. This says WHY, from Nav2's own log --
 one row per "Begin navigating":
 
-    controller aborts   FollowPath aborted ("detected collision ahead" and the
-                        like): each one is a stop, a costmap clear and a retry.
+    controller aborts   FollowPath really failed ("detected collision ahead" and
+                        the like). Humble also logs "Aborting handle" when a new
+                        path replaces the one being followed; those are counted
+                        as new paths, not aborts (an abort line followed by
+                        "Passing new path to controller").
     plan failures       the planner found no path.
     new paths           "Passing new path to controller": every replan handed
                         on, same route or not.
@@ -58,6 +61,8 @@ class Walk:
     waits: int = 0
     tick_overruns: int = 0
     last_t: float = field(default=0.0)
+    _abort_pending: bool = field(default=False, repr=False)
+    _controller_error: bool = field(default=False, repr=False)
 
     @property
     def duration_s(self) -> float:
@@ -106,7 +111,23 @@ def parse_walks(lines: Iterable[str]) -> list[Walk]:
         if t is not None:
             walk.last_t = t
         if "controller_server" in line and "[follow_path]" in line and "Aborting handle" in line:
-            walk.controller_aborts += 1
+            if walk._abort_pending:
+                walk.controller_aborts += 1
+                walk._abort_pending = False
+            if walk._controller_error:
+                walk.controller_aborts += 1    # straight after an ERROR: a real failure
+            else:
+                walk._abort_pending = True
+            walk._controller_error = False
+            continue
+        if "controller_server" in line:
+            walk._controller_error = "[ERROR]" in line
+        if walk._abort_pending and "controller_server" in line:
+            # The next controller line says which it was: a hand-over to a
+            # new path, or a real failure.
+            if "Passing new path to controller" not in line:
+                walk.controller_aborts += 1
+            walk._abort_pending = False
         if "detected collision ahead" in line:
             walk.collision_ahead += 1
         if "failed to create plan" in line:
@@ -125,6 +146,9 @@ def parse_walks(lines: Iterable[str]) -> list[Walk]:
             walk.tick_overruns += 1
         out = _outcome(line)
         if out is not None:
+            if walk._abort_pending:
+                walk.controller_aborts += 1
+                walk._abort_pending = False
             walk.outcome = out
             walk.end_t = t if t is not None else walk.last_t
     return walks

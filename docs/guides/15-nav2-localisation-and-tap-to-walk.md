@@ -1252,9 +1252,9 @@ on 2026-11-19).
 | Change | Where | What it fixes |
 |---|---|---|
 | Obstacle-cloud marks **expire**: 5 s in the local costmap, 10 s in the global one, unless the lidar sees them again | `nav.launch.py` `obstacle_memory` (auto / decay / voxel); `obstacle_overlay.py` renders the layers as the spatio-temporal voxel layer | ghost obstacles |
-| The route is **kept** and replanned only when it is blocked (`IsPathValid`) or the goal changes, instead of every second | `behavior_trees/navigate_to_pose_no_backup.xml` | route swaps, stop-and-turn on every new path |
+| The route is **planned once per goal** and planned again only when following it fails (RPP stops for something on the path), instead of every second | `behavior_trees/navigate_to_pose_no_backup.xml` | route swaps, stop-and-turn on every new path |
 | Every new path is **smoothed** | the same tree, `SmoothPath`; `smoother_server` in `nav2_quad.yaml` | stair-step paths |
-| **No spin recovery**. Recovery is now: clear the costmaps, wait 5 s, retry; after six rounds the bridge's stuck handling (§7.4) takes over | the trees, and `behavior_server` loads only `wait` | 9 of 9 failed spins |
+| **No spin recovery**. Recovery is now: stand, wait 5 s (one mark lifetime), plan again from where it stands; after six rounds the bridge's stuck handling (§7.4) takes over. The costmaps are cleared only when a plan fails | the trees, and `behavior_server` loads only `wait` | 9 of 9 failed spins |
 | A **ghost check** line in `nav_check.sh` | `nav_stack/nav_stack/ghost_check.py` | finds the ghosts before a walk |
 | A **walk score** line in the bridge's journal after every goal, and a per-walk **report** from `nav.log` | `robot_bridge/walk_score.py`; `nav_stack/nav_stack/walk_report.py` | measures each change |
 
@@ -1328,6 +1328,21 @@ an open route:
 the same goals as on 2026-11-19, (4.17, −5.03) and (4.59, −6.00) from near
 (1.4, −0.1), then §7.2's box in an aisle. Write each walk's score line and
 report row here.
+
+**First walks with it (2026-11-19, 14:47-14:50, MAXN_SUPER).** Ghosts gone
+(`ghost obstacles` 3 % at 2 m, from 55 %), no spins. But the route still
+changed about once a second (27 and 39 plans in 36 s and 49 s walks, 3 and 5
+route changes over 0.5 m, 15 % and 41 % of the walk turning in place). The
+first version of the tree replanned when `IsPathValid` failed, and this Humble
+build's check counts the 0.21 m inscribed band as blocked, along the whole
+remaining path; in the 0.6-0.8 m aisles the lidar's live marks of the desk
+edges sit inside that band somewhere on a 5 m route nearly every second. Each
+new path began with a hook behind the robot, and RPP turned to face it. The
+tree was then changed to plan once per goal and again only after following
+fails (table above). One walk also could not start: standing at the goal
+facing the way it came, the robot could not turn round without sweeping a
+desk (14 "collision ahead"), and the only other route was a 12.7 m loop.
+That needs reversing or a controller that manoeuvres (the plan's step 3).
 
 **What it does not fix yet.** RPP still cannot steer round anything: it
 follows the path and stops. A box on the path is passed by a replan round it,

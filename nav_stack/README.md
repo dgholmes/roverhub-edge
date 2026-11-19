@@ -346,9 +346,12 @@ costmaps, and the global costmap also takes the robot's two near-field scans
 **The planner now routes round what it sees (2026-11-11).** The global costmap
 is `static_layer` → `scan_obstacle_layer` → `low_obstacle_layer` →
 `inflation_layer`. **Since 2026-11-19 the tree keeps the route**: it
-checks `IsPathValid` once a second and replans only when the path crosses
-something lethal or the goal changed, smooths each new path, and no longer
-spins in recovery. Since the same day the obstacle cloud's marks **expire**
+plans once per goal (`GoalUpdatedController`), and again only after
+following fails, when RPP stops for something on the path; it then waits 5 s
+and plans from where it stands. It smooths each new path and no longer spins
+in recovery. (`IsPathValid` was tried first and replanned about once a
+second: this Humble build's check counts the 0.21 m inscribed band as
+blocked, and the office aisles keep live marks inside it.) Since the same day the obstacle cloud's marks **expire**
 (`obstacle_memory`, the spatio-temporal voxel layer: 5 s local, 10 s global),
 because the voxel layer's marks never cleared over open floor (guide 15 §7.5).
 The paragraph below describes the tree before that change. It replanned at 1 Hz *while* it followed

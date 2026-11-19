@@ -198,10 +198,14 @@ def test_the_scan_sources_windows_hold_their_frame(glob):
         assert 0.0 <= s["max_obstacle_height"] <= layer["max_obstacle_height"]
 
 
-def test_a_new_obstacle_reaches_the_plan_within_one_replan(glob):
-    # the costmap must update at least as often as the tree replans
-    replan_hz = float(ET.parse(BT_TO_POSE).find(".//RateController").attrib["hz"])
-    assert glob["update_frequency"] >= replan_hz
+def test_the_plan_after_a_stop_sees_what_stopped_the_robot(glob):
+    # Since 2026-11-19 the tree plans again only after following fails, and
+    # first waits (RecoveryFallback's Wait). The global costmap must update
+    # at least twice in that wait, so the new plan goes round the thing RPP
+    # stopped for instead of straight through it again.
+    wait = float(ET.parse(BT_TO_POSE).find(".//ReactiveFallback[@name='RecoveryFallback']/Wait")
+                 .attrib["wait_duration"])
+    assert glob["update_frequency"] * wait >= 2
     assert glob["update_frequency"] <= 5.0         # CPU: a planning-grid-sized map
 
 
@@ -255,27 +259,29 @@ def _children(el):
     return list(el)
 
 
-def test_the_tree_replans_while_it_follows():
-    """PipelineSequence ticks its children in order and RE-TICKS the earlier
-    ones while a later one is RUNNING: the planner (behind a RateController)
-    runs again every 1/hz s while FollowPath drives. Both share {path}, and
-    Humble's FollowPath sends the controller a new goal whenever {path}
-    changes, so a replanned path round a new obstacle replaces the old one
-    mid-walk instead of the goal ending."""
+def test_a_new_plan_after_a_stop_replaces_the_old_one():
+    """The planner sits behind a GoalUpdatedController in the PipelineSequence
+    (2026-11-19): it plans for a new goal, and again whenever the pipeline
+    restarts after FollowPath failed -- never while the route is being
+    followed (the 1 Hz replan this test used to pin swapped routes and made
+    RPP turn on the spot). Both share {path}, so the new plan is what
+    FollowPath follows next."""
     root = ET.parse(BT_TO_POSE).getroot()
     (pipeline,) = root.iter("PipelineSequence")
     first, second = _children(pipeline)
-    assert first.tag == "RateController" and float(first.attrib["hz"]) >= 1.0
+    assert first.tag == "GoalUpdatedController"
     (plan,) = first.iter("ComputePathToPose")
-    (follow,) = second.iter("FollowPath")
-    assert plan.attrib["path"] == follow.attrib["path"] == "{path}"
+    assert second.tag == "FollowPath"
+    assert plan.attrib["path"] == second.attrib["path"] == "{path}"
 
 
 def test_a_failed_plan_or_follow_is_retried_not_the_end_of_the_goal():
     root = ET.parse(BT_TO_POSE).getroot()
     retries = {el.attrib["name"]: int(el.attrib["number_of_retries"])
                for el in root.iter("RecoveryNode")}
-    assert retries["ComputePathToPose"] >= 1 and retries["FollowPath"] >= 1
+    # A failed follow fails the pipeline: NavigateRecovery waits and restarts
+    # it, which plans again from where the robot stands.
+    assert retries["ComputePathToPose"] >= 1
     assert retries["NavigateRecovery"] >= 1
     # A plan that fails because a stale live mark blocks the only way through
     # clears the global costmap -- every live mark goes, the grid is re-applied.

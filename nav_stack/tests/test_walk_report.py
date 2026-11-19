@@ -63,3 +63,26 @@ def test_the_script_runs_by_path(tmp_path):
     assert r.returncode == 0, r.stderr
     rows = r.stdout.strip().splitlines()
     assert len(rows) == 2 and "canceled" in rows[-1]
+
+
+def test_a_new_path_replacing_the_old_one_is_not_an_abort():
+    # 2026-11-19 afternoon: Humble logs "Aborting handle" on every hand-over to
+    # a new path; counted as aborts they read 23 and 34 where the robot really
+    # stopped 4 and 7 times.
+    log = """\
+[bt_navigator-14] [INFO] [1795067269.98] [bt_navigator]: Begin navigating from current location (1.31, -0.45) to (4.29, -5.26)
+[controller_server-10] [WARN] [1795067271.09] [controller_server]: [follow_path] [ActionServer] Aborting handle.
+[controller_server-10] [INFO] [1795067271.14] [controller_server]: Passing new path to controller.
+[controller_server-10] [WARN] [1795067272.14] [controller_server]: [follow_path] [ActionServer] Aborting handle.
+[controller_server-10] [INFO] [1795067272.14] [controller_server]: Passing new path to controller.
+[controller_server-10] [ERROR] [1795067278.64] [controller_server]: RegulatedPurePursuitController detected collision ahead!
+[controller_server-10] [WARN] [1795067278.64] [controller_server]: [follow_path] [ActionServer] Aborting handle.
+[controller_server-10] [INFO] [1795067278.66] [local_costmap.local_costmap]: Received request to clear entirely the local_costmap
+[controller_server-10] [WARN] [1795067280.00] [controller_server]: [follow_path] [ActionServer] Aborting handle.
+[controller_server-10] [WARN] [1795067280.10] [controller_server]: Control loop missed its desired rate of 10.0000Hz
+[bt_navigator-14] [INFO] [1795067306.0] [bt_navigator]: Goal succeeded
+"""
+    (walk,) = parse_walks(log.splitlines())
+    assert walk.new_paths == 2
+    assert walk.collision_ahead == 1
+    assert walk.controller_aborts == 2    # the collision, and the abort not followed by a new path

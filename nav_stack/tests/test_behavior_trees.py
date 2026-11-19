@@ -113,13 +113,14 @@ def test_the_trees_are_installed():
         assert f"behavior_trees/{filename}" in source
 
 
-# ---- 2026-11-19: keep the route, smooth it, no spin ---------------------------------------
+# ---- 2026-11-19: plan once, keep the route, smooth it, no spin -----------------------------
 #
-# The six walks of 2026-11-19 (nav.log on rover-jetson): up to 38 new paths in
-# a walk from the stock 1 Hz replan, route swaps between aisles round obstacle
-# marks, and 9 of 9 spin recoveries failed "Collision Ahead". The navigate-to-
-# pose tree now replans only when IsPathValid fails or the goal changes,
-# smooths each new path, and recovers without turning.
+# Morning: the stock 1 Hz replan handed one walk 38 new paths, and 9 of 9 spin
+# recoveries failed. Afternoon: replanning only when IsPathValid failed still
+# replanned about once a second (27 and 39 plans in 36 s and 49 s walks) --
+# this Humble build's check counts inscribed cost as blocked along the whole
+# path, and the office aisles keep live marks within 0.21 m of it. Now the
+# tree plans once per goal and again only after following fails.
 
 TO_POSE = BT_DIR / TREES["default_nav_to_pose_bt_xml"]
 
@@ -129,7 +130,7 @@ TO_POSE = BT_DIR / TREES["default_nav_to_pose_bt_xml"]
 KNOWN_TAGS = {
     "root", "BehaviorTree", "RecoveryNode", "PipelineSequence", "RateController", "Fallback",
     "ReactiveSequence", "ReactiveFallback", "Sequence", "Inverter", "ForceSuccess", "RoundRobin",
-    "GlobalUpdatedGoal", "GoalUpdated", "IsPathValid", "ComputePathToPose",
+    "GoalUpdatedController", "GlobalUpdatedGoal", "GoalUpdated", "ComputePathToPose",
     "ComputePathThroughPoses", "RemovePassedGoals", "SmoothPath", "FollowPath",
     "ClearEntireCostmap", "Wait",
 }
@@ -137,6 +138,12 @@ KNOWN_TAGS = {
 
 def _parents(root):
     return {child: parent for parent in root.iter() for child in parent}
+
+
+def _ancestors(el, parent):
+    while el in parent:
+        el = parent[el]
+        yield el
 
 
 @pytest.mark.parametrize("name", sorted(TREES.values()))
@@ -152,34 +159,25 @@ def test_spin_is_not_loaded(params):
     assert "spin" not in b
 
 
-def test_the_route_is_replanned_only_when_blocked_or_the_goal_changes():
+def test_the_route_is_planned_once_per_goal_and_after_a_failure_only():
     root = ET.parse(TO_POSE).getroot()
     parent = _parents(root)
     (compute,) = root.iter("ComputePathToPose")
-    # ComputePathToPose sits in a Sequence that is the Fallback's second
-    # child: it runs only when the first child -- the "path still good"
-    # check -- fails.
-    seq = parent[compute]
-    fallback = parent[seq]
-    assert seq.tag == "Sequence" and fallback.tag == "Fallback"
-    check, second = list(fallback)
-    assert second is seq
-    assert check.tag == "ReactiveSequence"
-    kids = list(check)
-    assert [k.tag for k in kids] == ["Inverter", "IsPathValid"]
-    assert [g.tag for g in kids[0]] == ["GlobalUpdatedGoal"]
-    assert kids[1].attrib["path"] == compute.attrib["path"] == "{path}"
-    # No PathExpiringTimer: a valid route is never swapped on a timer.
-    assert "PathExpiringTimer" not in _tags(TO_POSE)
-    # The check runs once a second.
-    rate = [a for a in _ancestors(compute, parent) if a.tag == "RateController"]
-    assert rate and float(rate[0].attrib["hz"]) == 1.0
-
-
-def _ancestors(el, parent):
-    while el in parent:
-        el = parent[el]
-        yield el
+    above = [a.tag for a in _ancestors(compute, parent)]
+    # GoalUpdatedController ticks its child for a new goal, and again when
+    # the pipeline restarts after a failure; never on a timer.
+    assert "GoalUpdatedController" in above
+    assert "RateController" not in above
+    assert above.index("GoalUpdatedController") < above.index("PipelineSequence")
+    tags = _tags(TO_POSE)
+    # Neither of the checks that replanned every second.
+    assert "IsPathValid" not in tags
+    assert "PathExpiringTimer" not in tags
+    # FollowPath follows the pipeline's {path}, with no retry of its own: a
+    # failure goes straight to recovery and a new plan.
+    (follow,) = root.iter("FollowPath")
+    assert parent[follow].tag == "PipelineSequence"
+    assert follow.attrib["path"] == compute.attrib["path"] == "{path}"
 
 
 def test_every_new_path_is_smoothed_and_a_smoother_failure_is_not_a_plan_failure(params):
@@ -193,7 +191,6 @@ def test_every_new_path_is_smoothed_and_a_smoother_failure_is_not_a_plan_failure
     sm = params["smoother_server"]["ros__parameters"]
     assert smooth.attrib["smoother_id"] in sm["smoother_plugins"]
     assert sm[smooth.attrib["smoother_id"]]["plugin"] == "nav2_smoother::SimpleSmoother"
-    # It smooths on the costmap the path was planned on.
     assert sm["costmap_topic"] == "global_costmap/costmap_raw"
     assert float(smooth.attrib["max_smoothing_duration"]) <= 1.0
 
@@ -204,8 +201,17 @@ def test_the_smoother_server_is_launched_and_managed():
     assert '"smoother_server",' in source   # in the lifecycle manager's node_names
 
 
-def test_recovery_is_clear_then_wait():
+def test_recovery_waits_for_marks_to_expire_and_clears_nothing():
+    from nav_stack.obstacle_overlay import MARK_LIFETIME_S
+
     root = ET.parse(TO_POSE).getroot()
-    (rr,) = root.iter("RoundRobin")
-    assert [c.tag for c in rr] == ["Sequence", "Wait"]
-    assert {c.tag for c in rr[0]} == {"ClearEntireCostmap"}
+    recovery = root.find(".//ReactiveFallback[@name='RecoveryFallback']")
+    assert [c.tag for c in recovery] == ["GoalUpdated", "Wait"]
+    assert float(recovery[1].attrib["wait_duration"]) == MARK_LIFETIME_S["local_costmap"]
+    # Only a failed PLAN clears (the global costmap, once); a clear in the
+    # follow path would erase the obstacle the robot just stopped for.
+    clears = list(root.iter("ClearEntireCostmap"))
+    assert [c.attrib["service_name"] for c in clears] == \
+        ["global_costmap/clear_entirely_global_costmap"]
+    parent = _parents(root)
+    assert parent[clears[0]].attrib.get("name") == "ComputePathToPose"
