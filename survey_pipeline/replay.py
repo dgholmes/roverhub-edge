@@ -29,17 +29,42 @@ fit that is a little off cannot make a good segment bad. The leg odometry is
 not ground truth; it is a second opinion that does not drift the way a lidar
 odometry does.
 
+On top of the maths, reading a bag into takes (5.2, 5.6 "Frames", 7a):
+
+  read_track     /Odometry or /foot_odom/data as a Track (non-finite poses
+                 dropped, sorted by the clock it is placed on);
+  read_gravity   the mean /livox/imu acceleration over a couple of seconds;
+  lidar_stamps   every /livox/lidar header stamp, cached as .npy;
+  original_take  the live take, levelled by the IMU, with the legs fitted to
+                 it -> pipeline/replay/original/{take,paths,segments}.json;
+  import_take    a hand-run replay's /Odometry, levelled at its own first pose
+                 and placed in the original take's frame (fitted to the
+                 original over its first 30 s, or to the legs where the
+                 original drifted) -> pipeline/replay/manual-<slug>/...
+
+Every take's `t` (paths) and segment start_s/end_s count from the ORIGINAL
+take's first pose, so all takes of a survey share one time axis.
+
 stdlib + numpy only: survey_pipeline never imports `shared` or ROS. The
 segment dicts carry exactly shared.schemas.survey_replay.TakeSegment's fields,
-with every float finite.
+take.json exactly ReplayTake's, with every float finite.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
+import re
+import struct
+from array import array
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from . import mcap_lite
+from .map_prep import load
 
 # One judged slice of a take, in seconds (shared.schemas.survey_replay.SEGMENT_S).
 SEGMENT_S = 20.0
@@ -65,8 +90,12 @@ class Thresholds:
     # Bad outright: the take's z range in a segment, or one step between poses.
     z_range_bad_m: float = 0.5
     step_bad_m: float = 1.0
-    # The legs moved less than this: the segment is "standing", not judged.
+    # The legs moved less than this: the segment is "standing", and its ratio
+    # and heading are not judged...
     standing_m: float = 0.3
+    # ...but it is still bad when the take moved more than this from where the
+    # segment started (xy), or broke the z range or step rule (ruling R5).
+    standing_take_bad_m: float = 1.0
     # p95 lateness above this flags the segment "late" (the verdict is unchanged).
     late_p95_s: float = 0.2
 
@@ -253,6 +282,14 @@ def _xy_length(pos: np.ndarray) -> float:
     return float(_xy_steps(pos).sum()) if len(pos) >= 2 else 0.0
 
 
+def _xy_excursion(pos: np.ndarray) -> float:
+    """The farthest the path got (xy) from its first sample. Unlike a path
+    length, millimetres of jitter do not add up to metres over a long stand."""
+    if len(pos) < 2:
+        return 0.0
+    return float(np.linalg.norm(pos[:, :2] - pos[0, :2], axis=1).max())
+
+
 def _yaw_change(track: Track) -> float:
     """First-to-last change in heading, radians, counting full turns."""
     if len(track) < 2:
@@ -290,7 +327,10 @@ def judge_segments(take: Track, legs: Optional[Track], late: Optional[np.ndarray
     The legs are compared over the part of the segment they cover (the take is
     cut to the same span), so legs that end mid-segment do not read as drift:
       - fewer than 2 leg samples in the segment (or no legs) -> no_data;
-      - the legs moved < standing_m -> standing;
+      - the legs moved < standing_m -> standing, unless the take itself moved
+        > standing_take_bad_m from the segment's start or broke the z range or
+        step rule, which is bad (ruling R5: FAST-LIO2 jumping while the robot
+        stands must not hide as "standing");
       - otherwise the worst of ratio, heading, z range and largest step,
         good < watch < bad.
     late is per take sample (seconds, from lateness_s) or None; its p50/p95
@@ -352,7 +392,15 @@ def _judge_one(take: Track, legs: Optional[Track], late: Optional[np.ndarray],
     heading = math.degrees(_yaw_change(both) - _yaw_change(leg))
     out.update(legs_m=legs_m, take_m=take_m, heading_diff_deg=heading)
     if legs_m < th.standing_m:
-        out["verdict"] = "standing"
+        # Standing replaces the ratio and heading checks, not the take's own
+        # shape: FAST-LIO2 sliding or jumping while the robot stands still is
+        # exactly the failure to show (ruling R5). The ratio stays None.
+        moved = _xy_excursion(both.pos)
+        if (moved > th.standing_take_bad_m or z_range > th.z_range_bad_m
+                or max_step > th.step_bad_m):
+            out["verdict"] = "bad"
+        else:
+            out["verdict"] = "standing"
         return out
     ratio = take_m / legs_m
     checks = [_ratio_verdict(ratio, th), _heading_verdict(heading, th)]
@@ -368,3 +416,586 @@ def first_bad_s(segments: List[dict]) -> Optional[float]:
         if s["verdict"] == "bad":
             return s["start_s"]
     return None
+
+
+# --------------------------------------------------------------------------
+# reading a survey bag
+# --------------------------------------------------------------------------
+
+ODOM_TOPIC = "/Odometry"
+LEGS_TOPIC = "/foot_odom/data"
+IMU_TOPIC = "/livox/imu"
+LIDAR_TOPIC = "/livox/lidar"
+
+# paths.json, and the 200 Hz legs before anything else, are thinned to this.
+PATH_HZ = 10.0
+# Seconds of IMU averaged for gravity.
+GRAVITY_S = 2.0
+# An imported take is fitted to the original over its own first TAKE_FIT_S.
+TAKE_FIT_S = 30.0
+# A take's first pose comes up to this long after the first scan it used.
+SCAN_LEAD_S = 0.15
+# Poses / scans at or above this: FAST-LIO2 kept up.
+KEPT_UP = 0.99
+# An import whose first pose is further than this from window_start_s is warned about.
+WINDOW_SLACK_S = 5.0
+# A manual take id is "manual-" + a slug of at most this many characters (TAKE_ID_RE).
+SLUG_MAX = 40
+LABEL_MAX = 80
+
+REPLAY_DIR = Path("pipeline") / "replay"
+ORIGINAL = "original"
+LIDAR_CACHE = "lidar_stamps.npy"
+
+
+def _align(off: int, n: int) -> int:
+    return (off + n - 1) // n * n
+
+
+def parse_imu(data: bytes) -> Tuple[int, np.ndarray]:
+    """(header stamp ns, linear_acceleration (3,)) from sensor_msgs/Imu CDR.
+    After the header: orientation (4 doubles) and its covariance (9), angular
+    velocity (3) and its covariance (9), then linear acceleration (3)."""
+    if len(data) < 4 or data[1] != 0x01:
+        raise ValueError("not little-endian CDR")
+    body = memoryview(data)[4:]
+    sec, nsec = struct.unpack_from("<iI", body, 0)
+    (strlen,) = struct.unpack_from("<I", body, 8)                 # header.frame_id
+    off = _align(12 + strlen, 8) + 25 * 8
+    return sec * _NS + nsec, np.array(struct.unpack_from("<3d", body, off))
+
+
+class _Poses:
+    """Odometry as read: header stamps, receive times, position + quaternion.
+    Unreadable and non-finite messages are counted in `bad` and left out."""
+
+    def __init__(self) -> None:
+        self.stamp = array("q")
+        self.recv = array("q")
+        self.values = array("d")
+        self.seen = 0
+        self.bad = 0
+
+    def __len__(self) -> int:
+        return len(self.stamp)
+
+    def add(self, parse: Callable, message) -> None:
+        self.seen += 1
+        try:
+            stamp, pos, quat = parse(message.data)
+            values = [float(v) for v in pos] + [float(v) for v in quat]
+        except (struct.error, ValueError, IndexError, TypeError):
+            self.bad += 1
+            return
+        if (len(values) != 7 or not all(math.isfinite(v) for v in values)
+                or sum(v * v for v in values[3:]) < 1e-12):
+            self.bad += 1
+            return
+        self.stamp.append(int(stamp))
+        self.recv.append(int(message.log_time))
+        self.values.extend(values)
+
+    def track(self, by_receive: bool, level: Optional[np.ndarray] = None) -> Track:
+        """A Track placed by receive time (the legs) or by header stamp
+        (FAST-LIO2), sorted on that clock; positions and heading rotated by
+        `level` when given. Yaw is the heading of the body's x axis."""
+        stamp = np.array(self.stamp, dtype=np.int64)
+        recv = np.array(self.recv, dtype=np.int64)
+        values = np.array(self.values, dtype=np.float64).reshape(-1, 7)
+        placed = recv if by_receive else stamp
+        order = np.argsort(placed, kind="stable")
+        rot = np.eye(3) if level is None else np.asarray(level, dtype=np.float64)
+        pos = values[order, :3] @ rot.T
+        heading = _x_axis(values[order, 3:]) @ rot.T
+        yaw = np.arctan2(heading[:, 1], heading[:, 0])
+        return Track(placed[order], pos, yaw, recv[order])
+
+
+def _x_axis(quat: np.ndarray) -> np.ndarray:
+    """The first column of each quaternion's (x y z w) rotation matrix."""
+    q = quat / np.linalg.norm(quat, axis=1, keepdims=True)
+    x, y, z, w = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    return np.stack([1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)], axis=1)
+
+
+class _Imu:
+    def __init__(self) -> None:
+        self.stamp = array("q")
+        self.accel = array("d")
+        self.seen = 0
+
+    def add(self, message) -> None:
+        self.seen += 1
+        try:
+            stamp, accel = parse_imu(message.data)
+        except (struct.error, ValueError):
+            return
+        if np.isfinite(accel).all():
+            self.stamp.append(int(stamp))
+            self.accel.extend(float(a) for a in accel)
+
+    def gravity(self, start_ns: Optional[int], seconds: float) -> Optional[np.ndarray]:
+        """Mean acceleration over [start, start + seconds] by header stamp
+        (from the first reading when start is None); None when there is none."""
+        if not len(self.stamp):
+            return None
+        stamp = np.array(self.stamp, dtype=np.int64)
+        accel = np.array(self.accel, dtype=np.float64).reshape(-1, 3)
+        start = int(stamp.min()) if start_ns is None else int(start_ns)
+        mask = (stamp >= start) & (stamp <= start + int(round(seconds * _NS)))
+        if not mask.any():
+            return None
+        mean = accel[mask].mean(axis=0)
+        return mean if np.linalg.norm(mean) > 0 else None
+
+
+class _Contents:
+    """What one pass over a bag collected (None: that topic was not asked for)."""
+
+    def __init__(self) -> None:
+        self.odom: Optional[_Poses] = None
+        self.legs: Optional[_Poses] = None
+        self.imu: Optional[_Imu] = None
+        self.lidar: Optional[array] = None
+        self.lidar_stamps: Optional[np.ndarray] = None
+
+
+def _lidar_stamp(into: array, message) -> None:
+    data = message.data
+    if len(data) >= 12 and data[1] == 0x01:
+        sec, nsec = struct.unpack_from("<iI", data, 4)
+        into.append(sec * _NS + nsec)
+
+
+def _read_bag(files: Sequence[Path], odom: Optional[str] = None, legs: Optional[str] = None,
+              imu: Optional[str] = None, lidar: Optional[str] = None) -> _Contents:
+    """One pass over the bag's files, collecting the topics asked for. A
+    survey bag is gigabytes of lidar, so every topic is read in the same pass."""
+    out = _Contents()
+    handlers = {}
+    parse = load()["sb"].parse_odometry if (odom or legs) else None
+    if odom:
+        out.odom = _Poses()
+        handlers[odom] = lambda m: out.odom.add(parse, m)
+    if legs:
+        out.legs = _Poses()
+        handlers[legs] = lambda m: out.legs.add(parse, m)
+    if imu:
+        out.imu = _Imu()
+        handlers[imu] = out.imu.add
+    if lidar:
+        out.lidar = array("q")
+        handlers[lidar] = lambda m: _lidar_stamp(out.lidar, m)
+    for path in files:
+        with open(path, "rb") as handle:
+            for _schema, channel, message in mcap_lite.make_reader(handle).iter_messages(
+                    topics=list(handlers)):
+                handlers[channel.topic](message)
+    return out
+
+
+def read_track(bag_file: Path, topic: str, by_receive: Optional[bool] = None,
+               level: Optional[np.ndarray] = None) -> Optional[Track]:
+    """The odometry on `topic` as a Track; None when the bag has no message
+    on it. Placed by receive time for the legs (LEGS_TOPIC) and by header
+    stamp otherwise, unless by_receive says. Non-finite poses are dropped."""
+    contents = _read_bag([Path(bag_file)], odom=topic)
+    if contents.odom.seen == 0:
+        return None
+    return contents.odom.track(topic == LEGS_TOPIC if by_receive is None else by_receive, level)
+
+
+def read_gravity(bag_file: Path, start_ns: Optional[int] = None, seconds: float = GRAVITY_S,
+                 topic: str = IMU_TOPIC) -> Optional[np.ndarray]:
+    """The mean linear_acceleration on `topic` over [start, start + seconds]
+    (header stamps; from the first reading when start_ns is None). A still
+    IMU reads +g "up", so level_matrix() of this levels its frame. None when
+    there is no reading in that window."""
+    return _read_bag([Path(bag_file)], imu=topic).imu.gravity(start_ns, seconds)
+
+
+def _cached_stamps(bag_file: Path, cache: Optional[Path]) -> Optional[np.ndarray]:
+    if cache is None:
+        return None
+    try:
+        if Path(cache).stat().st_mtime_ns < Path(bag_file).stat().st_mtime_ns:
+            return None
+        stamps = np.load(cache, allow_pickle=False)
+    except (OSError, ValueError):
+        return None
+    if stamps.ndim != 1 or stamps.dtype != np.int64:
+        return None
+    return stamps
+
+
+def _store_stamps(stamps: array, cache: Optional[Path]) -> np.ndarray:
+    out = np.sort(np.array(stamps, dtype=np.int64))
+    if cache is not None:
+        cache = Path(cache)
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + ".tmp.npy")
+            np.save(tmp, out)
+            os.replace(tmp, cache)
+        except OSError:
+            pass                    # no cache costs a re-read next time, nothing more
+    return out
+
+
+def lidar_stamps(bag_file: Path, cache: Optional[Path]) -> np.ndarray:
+    """Every LIDAR_TOPIC header stamp (ns, sorted). Only the first 8 bytes
+    after the CDR header are read, not the points. Cached as .npy at `cache`,
+    which is used while it is no older than the bag."""
+    stamps = _cached_stamps(bag_file, cache)
+    if stamps is not None:
+        return stamps
+    return _store_stamps(_read_bag([Path(bag_file)], lidar=LIDAR_TOPIC).lidar, cache)
+
+
+def _read_survey(bag_file: Path, cache: Optional[Path]) -> _Contents:
+    stamps = _cached_stamps(bag_file, cache)
+    contents = _read_bag([bag_file], odom=ODOM_TOPIC, legs=LEGS_TOPIC, imu=IMU_TOPIC,
+                         lidar=None if stamps is not None else LIDAR_TOPIC)
+    contents.lidar_stamps = stamps if stamps is not None else _store_stamps(contents.lidar, cache)
+    return contents
+
+
+def survey_bag_file(survey_dir: Path) -> Path:
+    """The survey's lidar recording, found as pipeline.Inputs finds it (but
+    without needing a map: a failed survey may have none)."""
+    survey_dir = Path(survey_dir)
+    if (survey_dir / "bag").exists():
+        candidates = [survey_dir / "bag"]
+    else:
+        found = set()
+        for path in sorted(survey_dir.rglob("*.mcap")):
+            rel = path.relative_to(survey_dir).parts
+            if rel[0] in ("pipeline", "cameras") or "cameras" in path.parent.name:
+                continue
+            found.add(path.parent if path.parent != survey_dir else path)
+        candidates = sorted(found)
+    if not candidates:
+        raise ValueError("the survey's recording (bag/) is missing from {}".format(survey_dir))
+    if len(candidates) > 1:
+        raise ValueError("more than one recording in {}: {}".format(
+            survey_dir, ", ".join(str(c.relative_to(survey_dir)) for c in candidates)))
+    files = mcap_lite.bag_files(candidates[0])
+    if len(files) != 1:
+        raise ValueError("the survey's recording is split into {} files; the replay reads "
+                         "one".format(len(files)))
+    return files[0]
+
+
+# --------------------------------------------------------------------------
+# takes
+# --------------------------------------------------------------------------
+
+@dataclass
+class TakeFiles:
+    """One take's three files: take.json (ReplayTake's fields), paths.json
+    ({take_id, take, legs}, rows of t x y z yaw) and segments.json (a list of
+    TakeSegment). write() puts them in `directory`."""
+
+    directory: Path
+    take: dict
+    paths: dict
+    segments: List[dict]
+
+    def write(self) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _write_json(self.directory / "paths.json", self.paths)
+        _write_json(self.directory / "segments.json", self.segments)
+        _write_json(self.directory / "take.json", self.take, indent=2)
+
+
+def _write_json(path: Path, data, indent: Optional[int] = None) -> None:
+    # allow_nan=False: a NaN or inf anywhere fails here, not at the backend.
+    text = json.dumps(data, allow_nan=False, indent=indent,
+                      separators=None if indent else (",", ":"))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def take_slug(label: str) -> str:
+    """The label as a take-id slug: lowercase a-z 0-9 runs joined by single
+    dashes, at most SLUG_MAX characters, no dash at either end. ValueError
+    when nothing of the label survives."""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(label).lower()).strip("-")
+    slug = slug[:SLUG_MAX].rstrip("-")
+    if not slug:
+        raise ValueError("the label {!r} needs a letter or a digit (a-z, 0-9) to name the "
+                         "take".format(label))
+    return slug
+
+
+def _dropped(poses: _Poses, topic: str, warnings: List[str]) -> None:
+    if poses.bad:
+        warnings.append("{} of the {} {} messages were unreadable or not finite and were left "
+                        "out".format(poses.bad, poses.seen, topic))
+
+
+def _need_poses(poses: _Poses, what: str) -> None:
+    if len(poses) < 2:
+        raise ValueError("{} has fewer than 2 FAST-LIO2 poses on {} ({} readable): was "
+                         "FAST-LIO2 running?".format(what, ODOM_TOPIC, len(poses)))
+
+
+def _level(contents: _Contents, start_ns: Optional[int], warnings: List[str],
+           what: str) -> Optional[np.ndarray]:
+    gravity = contents.imu.gravity(start_ns, GRAVITY_S) if contents.imu is not None else None
+    if gravity is None:
+        warnings.append("{} is not levelled: the recording has no {} readings in the {:.0f} s "
+                        "it is levelled from, so its heights and z checks are in FAST-LIO2's "
+                        "own frame, which may be tilted".format(what, IMU_TOPIC, GRAVITY_S))
+        return None
+    return level_matrix(gravity)
+
+
+def _original(contents: _Contents, warnings: List[str]) -> Tuple[Track, Optional[Track]]:
+    """The live take, levelled by the IMU from the survey's first seconds, and
+    the legs (thinned to PATH_HZ, placed by receive time), or None."""
+    _need_poses(contents.odom, "the survey's recording")
+    _dropped(contents.odom, ODOM_TOPIC, warnings)
+    level = _level(contents, None, warnings, "the take")
+    take = contents.odom.track(by_receive=False, level=level)
+    legs = None
+    if contents.legs is not None and contents.legs.seen:
+        _dropped(contents.legs, LEGS_TOPIC, warnings)
+        if len(contents.legs) >= 2:
+            legs = thin(contents.legs.track(by_receive=True), PATH_HZ)
+        else:
+            warnings.append("the recording's leg odometry ({}) has fewer than 2 readable "
+                            "messages, so the take is not judged against it".format(LEGS_TOPIC))
+    return take, legs
+
+
+def _fit_legs(take: Track, legs: Optional[Track], warnings: List[str]) -> Optional[Track]:
+    """The legs fitted to the take (2-D rigid, no scale) over fit_window()
+    from where both start; None when there are no legs or no overlap."""
+    if legs is None:
+        return None
+    lo = max(int(take.stamp_ns[0]), int(legs.stamp_ns[0]))
+    hi = min(int(take.stamp_ns[-1]), int(legs.stamp_ns[-1]))
+    if hi <= lo:
+        warnings.append("the leg odometry ({}, placed by receive time) does not overlap this "
+                        "take in time, so the take is not judged against it".format(LEGS_TOPIC))
+        return None
+    end = fit_window(legs, lo)
+    if _xy_length(legs.slice(lo, end).pos) < THRESHOLDS.standing_m:
+        warnings.append("the legs walked less than {:.1f} m while they were fitted to this take, "
+                        "so the legs' heading against the take is a guess (the segment "
+                        "verdicts do not depend on it)".format(THRESHOLDS.standing_m))
+    try:
+        rigid = fit_rigid_2d(legs, take, lo, end)
+    except ValueError as error:
+        warnings.append("the legs could not be fitted to this take: {}".format(error))
+        return None
+    return rigid.apply(legs)
+
+
+def _round_segment(segment: dict, offset_s: float) -> dict:
+    out = {}
+    for key, value in segment.items():
+        if key in ("start_s", "end_s"):
+            value = value + offset_s
+        if isinstance(value, float):
+            value = round(value, 3)
+        out[key] = value
+    return out
+
+
+def _segments(take: Track, legs: Optional[Track], offset_s: float) -> List[dict]:
+    late = lateness_s(take.stamp_ns, take.recv_ns)
+    return [_round_segment(s, offset_s) for s in judge_segments(take, legs, late)]
+
+
+def _rows(track: Optional[Track], origin_ns: int) -> List[List[float]]:
+    """[t, x, y, z, yaw] at PATH_HZ, t in s from origin_ns, yaw wrapped to
+    [-pi, pi], all rounded to 3 decimals."""
+    if track is None or len(track) == 0:
+        return []
+    thinned = thin(track, PATH_HZ)
+    t = (thinned.stamp_ns - origin_ns) / _NS
+    yaw = np.arctan2(np.sin(thinned.yaw), np.cos(thinned.yaw))
+    table = np.column_stack([t, thinned.pos, yaw])
+    return [[round(float(v), 3) for v in row] for row in table]
+
+
+def _span(legs: Optional[Track], take: Track) -> Optional[Track]:
+    return None if legs is None else legs.slice(int(take.stamp_ns[0]), int(take.stamp_ns[-1]))
+
+
+def _kept_up(poses: int, scans: int) -> Optional[bool]:
+    return None if scans <= 0 else poses >= KEPT_UP * scans
+
+
+def _take_files(directory: Path, meta: dict, take: Track, legs: Optional[Track],
+                segments: List[dict], origin_ns: int, has_legs: bool, warnings: List[str]
+                ) -> TakeFiles:
+    """take.json's fields (meta supplies the rest), paths.json and the
+    segments, written to directory. legs are the fitted legs, or None; the
+    legs written are those inside the take's time span."""
+    shown = _span(legs, take)
+    record = {
+        "take_id": meta["take_id"],
+        "survey_id": meta["survey_id"],
+        "source": meta["source"],
+        "label": meta["label"],
+        "preset": meta["preset"],
+        "window_start_s": float(meta["window_start_s"]),
+        "window_duration_s": meta["window_duration_s"],
+        "rate": meta["rate"],
+        "status": "done",
+        "progress": None,
+        "error": None,
+        "poses": len(take),
+        "scans_in_window": meta["scans_in_window"],
+        "kept_up": meta["kept_up"],
+        "first_bad_s": first_bad_s(segments),
+        "late_segments": sum(1 for s in segments if s["late"]),
+        "take_m": round(_xy_length(take.pos), 3),
+        "legs_m": round(_xy_length(shown.pos), 3) if shown is not None else 0.0,
+        "has_legs": has_legs,
+        "fit": meta["fit"],
+        "fit_residual_m": meta["fit_residual_m"],
+        "created_at": meta["created_at"],
+        "warnings": list(warnings),
+    }
+    paths = {"take_id": meta["take_id"], "take": _rows(take, origin_ns),
+             "legs": _rows(shown, origin_ns)}
+    files = TakeFiles(Path(directory), record, paths, segments)
+    files.write()
+    return files
+
+
+def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str]) -> TakeFiles:
+    """The take FAST-LIO2 recorded live, from the survey's bag: levelled with
+    the IMU's gravity over the survey's first GRAVITY_S, the legs fitted to
+    it, judged per segment. Written to survey_dir/pipeline/replay/original/.
+    ValueError (plain words) when the bag has fewer than 2 poses."""
+    survey_dir = Path(survey_dir)
+    root = survey_dir / REPLAY_DIR
+    contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
+    warnings: List[str] = []
+    take, legs = _original(contents, warnings)
+    fitted = _fit_legs(take, legs, warnings)
+    segments = _segments(take, fitted, 0.0)
+    scans = len(contents.lidar_stamps)
+    if scans == 0:
+        warnings.append("the recording has no lidar scans ({}), so whether FAST-LIO2 kept up "
+                        "cannot be told".format(LIDAR_TOPIC))
+    meta = dict(take_id=ORIGINAL, survey_id=survey_id, source="live", label="Original",
+                preset=None, window_start_s=0.0, window_duration_s=None, rate=None,
+                scans_in_window=scans, kept_up=_kept_up(len(take), scans), fit="none",
+                fit_residual_m=None, created_at=now())
+    return _take_files(root / ORIGINAL, meta, take, fitted, segments, int(take.stamp_ns[0]),
+                       legs is not None, warnings)
+
+
+def _check_import(label: str, window_start_s: float, window_duration_s: Optional[float],
+                  rate: Optional[float]) -> str:
+    label = str(label).strip()
+    if not label:
+        raise ValueError("a take needs a label")
+    if len(label) > LABEL_MAX:
+        raise ValueError("the label is longer than {} characters".format(LABEL_MAX))
+    if not (math.isfinite(window_start_s) and window_start_s >= 0):
+        raise ValueError("the window start must be 0 s or later, got {}".format(window_start_s))
+    if window_duration_s is not None and not (math.isfinite(window_duration_s)
+                                              and window_duration_s > 0):
+        raise ValueError("the window duration must be more than 0 s, got {}".format(
+            window_duration_s))
+    if rate is not None and not (math.isfinite(rate) and 0.1 <= rate <= 2.0):
+        raise ValueError("the playback rate must be between 0.1 and 2.0, got {}".format(rate))
+    return label
+
+
+def _place(take: Track, original: Track, original_legs: Optional[Track],
+           original_segments: List[dict], origin_ns: int, warnings: List[str]
+           ) -> Tuple[Track, str, Optional[float]]:
+    """The take moved into the original take's frame: fitted (2-D rigid + z
+    offset) over its first TAKE_FIT_S to the original, or to the legs (as
+    fitted to the original) where the original was judged bad in that span.
+    Returns (take, fit, residual)."""
+    t0 = int(take.stamp_ns[0])
+    t1 = t0 + int(round(TAKE_FIT_S * _NS))
+    w0, w1 = (t0 - origin_ns) / _NS, (t1 - origin_ns) / _NS
+    drifted = any(s["verdict"] == "bad" and s["start_s"] < w1 and s["end_s"] > w0
+                  for s in original_segments)
+    order = [("original", original), ("legs", original_legs)]
+    if drifted:
+        if original_legs is not None:
+            order.reverse()
+        else:
+            warnings.append("the original take drifted in this take's first {:.0f} s and there "
+                            "are no legs to fit to instead, so this take is fitted to the "
+                            "drifted original".format(TAKE_FIT_S))
+    errors: List[str] = []
+    for name, target in order:
+        if target is None:
+            continue
+        try:
+            rigid = fit_rigid_2d(take, target, t0, t1)
+        except ValueError as error:
+            errors.append("to the {}: {}".format(name, error))
+            continue
+        if errors:
+            warnings.append("this take could not be fitted {}; it was fitted to the {} "
+                            "instead".format("; ".join(errors), name))
+        return rigid.apply(take), name, round(rigid.residual_m, 4)
+    warnings.append("this take could not be placed in the original take's frame ({}): is the "
+                    "replay from this survey's recording? It is drawn in its own frame".format(
+                        "; ".join(errors) or "nothing to fit to"))
+    return take, "none", None
+
+
+def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str,
+                preset: Optional[str], window_start_s: float, window_duration_s: Optional[float],
+                rate: Optional[float], now: Callable[[], str]) -> TakeFiles:
+    """A replay run by hand (its recorded /Odometry, a bag dir or .mcap) as
+    take "manual-<slug(label)>": levelled with the IMU's gravity at its own
+    first pose (from the survey's bag: the replay records /Odometry only),
+    placed in the original take's frame (see _place), judged against the same
+    legs. Lateness is from the replay bag's own receive vs header times;
+    scans_in_window counts the survey's scans in [first pose - SCAN_LEAD_S,
+    last pose]. Written to survey_dir/pipeline/replay/manual-<slug>/.
+    ValueError (plain words) when either bag has fewer than 2 poses."""
+    label = _check_import(label, window_start_s, window_duration_s, rate)
+    take_id = "manual-" + take_slug(label)
+    survey_dir = Path(survey_dir)
+    root = survey_dir / REPLAY_DIR
+    contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
+    original_warnings: List[str] = []                  # the original take's, not this one's
+    original, legs = _original(contents, original_warnings)
+    original_legs = _fit_legs(original, legs, original_warnings)
+    original_segments = _segments(original, original_legs, 0.0)
+    origin = int(original.stamp_ns[0])
+
+    replay = _read_bag(mcap_lite.bag_files(Path(odometry_bag)), odom=ODOM_TOPIC)
+    warnings: List[str] = []
+    _need_poses(replay.odom, "the replay's recording {}".format(Path(odometry_bag).name))
+    _dropped(replay.odom, ODOM_TOPIC, warnings)
+    first = int(min(replay.odom.stamp))
+    level = _level(contents, first, warnings, "this take")
+    take = replay.odom.track(by_receive=False, level=level)
+    take, fit, residual = _place(take, original, original_legs, original_segments, origin,
+                                 warnings)
+    fitted = _fit_legs(take, legs, warnings)
+    offset_s = (int(take.stamp_ns[0]) - origin) / _NS
+    if abs(offset_s - window_start_s) > WINDOW_SLACK_S:
+        warnings.append("this take's first pose is {:.1f} s into the survey, not at the window "
+                        "start given for it ({:.1f} s)".format(offset_s, window_start_s))
+    segments = _segments(take, fitted, offset_s)
+    stamps = contents.lidar_stamps
+    lead = int(round(SCAN_LEAD_S * _NS))
+    scans = int(np.count_nonzero((stamps >= int(take.stamp_ns[0]) - lead)
+                                 & (stamps <= int(take.stamp_ns[-1]))))
+    meta = dict(take_id=take_id, survey_id=survey_id, source="manual", label=label,
+                preset=preset, window_start_s=window_start_s,
+                window_duration_s=None if window_duration_s is None else float(window_duration_s),
+                rate=None if rate is None else float(rate), scans_in_window=scans,
+                kept_up=_kept_up(len(take), scans), fit=fit, fit_residual_m=residual,
+                created_at=now())
+    return _take_files(root / take_id, meta, take, fitted, segments, origin, legs is not None,
+                       warnings)

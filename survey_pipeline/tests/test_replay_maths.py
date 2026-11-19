@@ -86,6 +86,25 @@ def test_standing_and_no_data():
     assert {s["verdict"] for s in judge_segments(straight(300, 0.5), None, None)} == {"no_data"}
 
 
+def test_a_take_that_moves_while_the_legs_stand_is_bad_not_standing():   # ruling R5
+    still = straight(600, 0.0)
+    # FAST-LIO2 slides at 0.3 m/s in 3 cm steps while the robot stands: no step
+    # rule fires, the ratio is not judged, and it must still not read "standing".
+    slid = runaway(still, from_s=25.0, metres_per_s=0.3)
+    assert [s["verdict"] for s in judge_segments(slid, still, None)] == ["standing", "bad", "bad"]
+    climbed = Track(still.stamp_ns, still.pos.copy(), still.yaw, still.recv_ns)
+    climbed.pos[200:, 2] = np.linspace(0.0, 1.2, 400)  # 0.6 m of z per segment
+    assert [s["verdict"] for s in judge_segments(climbed, still, None)] == ["standing", "bad", "bad"]
+    jumped = Track(still.stamp_ns, still.pos.copy(), still.yaw, still.recv_ns)
+    jumped.pos[450, 1] += 1.2                          # one 1.2 m spike and straight back
+    assert [s["verdict"] for s in judge_segments(jumped, still, None)] == ["standing", "standing", "bad"]
+    # Small jitter while standing is still standing.
+    rng = np.random.default_rng(0)
+    jitter = Track(still.stamp_ns, still.pos + rng.normal(0, 0.01, still.pos.shape), still.yaw, still.recv_ns)
+    assert {s["verdict"] for s in judge_segments(jitter, still, None)} == {"standing"}
+    assert all(s["ratio"] is None for s in judge_segments(slid, still, None))
+
+
 def test_heading_difference_flags_a_turn_legs_did_not_make():
     take = turning(straight(200, 0.5), deg_per_s=1.0)
     segs = judge_segments(take, straight(200, 0.5), None)

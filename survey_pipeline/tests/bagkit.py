@@ -11,6 +11,18 @@ FAST-LIO2 bakes the lidar's mount pitch into its map (4.84 deg on the
 2026-11-09 office survey). The robot's body is level in the true world, so
 in the raw frame its orientation is that pitch; a lidar return's local
 coordinates are then simply (true end - true lidar origin).
+
+Beside the lidar and FAST-LIO2, a survey records (both on by default):
+  - /livox/imu at 20 Hz, reading +g "up" in the raw frame, i.e. P @ (0, 0, g),
+    so levelling the take from it has the mount pitch to undo;
+  - /foot_odom/data at 20 Hz, the robot's leg odometry: the true walk scaled by
+    `leg_scale` (the legs read ~0.88x short, 2026-11-11) in a frame of its own
+    (yawed LEG_FRAME_YAW_DEG, starting at the origin). Its log_time is on the
+    Jetson clock and its header stamps on the robot's own clock, offset by
+    `leg_clock_offset_ns` -- as on the real robot, where they read like uptime.
+`runaway_from` (a scan index) makes the recorded /Odometry run away from that
+scan on, at RUNAWAY_M_PER_S along RUNAWAY_DIR, the way FAST-LIO2 did on 11-18.
+The lidar scans and the map are unchanged by it.
 """
 from __future__ import annotations
 
@@ -26,6 +38,15 @@ RAYS = 12000
 LIDAR_IN_BODY = (-0.011, -0.02329, 0.04412)
 SCAN_NS = 100_000_000
 T0_NS = 1_794_215_441_000_000_000
+# The legs and the IMU publish every SIDE_NS (20 Hz).
+SIDE_NS = 50_000_000
+GRAVITY = 9.81
+LEG_FRAME_YAW_DEG = 25.0
+LEG_Z = 0.3
+RUNAWAY_M_PER_S = 3.0
+RUNAWAY_DIR = (0.6, 0.0, -0.8)
+# A replay bag's receive clock: an hour after the survey.
+REPLAY_CLOCK_NS = T0_NS + 3600 * 1_000_000_000
 
 
 class Box:
@@ -96,6 +117,12 @@ def pitch(deg: float) -> np.ndarray:
                      [-math.sin(a), 0.0, math.cos(a)]])
 
 
+def yaw_matrix(deg: float) -> np.ndarray:
+    a = math.radians(deg)
+    return np.array([[math.cos(a), -math.sin(a), 0.0], [math.sin(a), math.cos(a), 0.0],
+                     [0.0, 0.0, 1.0]])
+
+
 def quat_from_matrix(R: np.ndarray) -> Tuple[float, float, float, float]:
     w = math.sqrt(max(0.0, 1.0 + R[0, 0] + R[1, 1] + R[2, 2])) / 2.0
     x = (R[2, 1] - R[1, 2]) / (4 * w)
@@ -144,6 +171,19 @@ def odometry_cdr(stamp: int, position, quat) -> bytes:
         body.append(0)
     body += struct.pack("<7d", *position, *quat)
     body += bytes(36 * 8)                       # pose covariance (not read)
+    return b"\x00\x01\x00\x00" + bytes(body)
+
+
+def imu_cdr(stamp: int, accel, gyro=(0.0, 0.0, 0.0), frame_id: str = "livox_frame") -> bytes:
+    """sensor_msgs/Imu: header, orientation (4d) + covariance (9d), angular
+    velocity (3d) + covariance (9d), linear acceleration (3d) + covariance (9d)."""
+    body = bytearray(struct.pack("<iI", stamp // 10**9, stamp % 10**9))
+    body += _cdr_string(frame_id)
+    while len(body) % 8:
+        body.append(0)
+    body += struct.pack("<4d", 0.0, 0.0, 0.0, 1.0) + bytes(9 * 8)
+    body += struct.pack("<3d", *gyro) + bytes(9 * 8)
+    body += struct.pack("<3d", *accel) + bytes(9 * 8)
     return b"\x00\x01\x00\x00" + bytes(body)
 
 
@@ -237,23 +277,67 @@ class Survey:
     """A recorded synthetic survey: what the bag and the map hold."""
 
     def __init__(self, boxes: List[Box], path_xy: np.ndarray, pitch_deg: float = 4.0,
-                 seed: int = 0, rays: int = RAYS):
+                 seed: int = 0, rays: int = RAYS, legs: bool = True, leg_scale: float = 0.88,
+                 leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
+                 runaway_from: Optional[int] = None, imu: bool = True):
         self.P = pitch(pitch_deg)
         self.pitch_deg = pitch_deg
         rng = np.random.default_rng(seed)
         L = np.asarray(LIDAR_IN_BODY)
         self.scans = []          # (timebase, local (N, 3), raw ends (N, 3))
-        self.poses = []          # (stamp, raw position, quat)
+        self.poses = []          # (stamp, raw position, quat), as recorded (runaway and all)
+        self.clean_poses = []    # the same without the runaway: what a good re-run finds
         quat = quat_from_matrix(self.P)
+        away = np.asarray(RUNAWAY_DIR) * RUNAWAY_M_PER_S
         for i, (x, y) in enumerate(path_xy):
             origin = np.array([x, y, SENSOR_Z])
             ends = trace(origin, directions(rng, rays), [b for b in boxes if b.present(i)])
             local = ends - origin
             stamp = T0_NS + i * SCAN_NS
             self.scans.append((stamp, local, ends @ self.P.T))
-            self.poses.append((stamp, self.P @ (origin - L), quat))
+            clean = self.P @ (origin - L)
+            self.clean_poses.append((stamp, clean, quat))
+            drift_s = 0.0 if runaway_from is None else max(0, i - runaway_from) * SCAN_NS / 1e9
+            self.poses.append((stamp, clean + away * drift_s, quat))
         self.boxes = boxes
-        self.path_xy = np.asarray(path_xy)
+        self.path_xy = np.asarray(path_xy, dtype=float).reshape(-1, 2)
+        self.legs = legs
+        self.leg_scale = leg_scale
+        self.leg_clock_offset_ns = leg_clock_offset_ns
+        self.runaway_from = runaway_from
+        self.imu = imu
+
+    def _side_times(self) -> range:
+        """20 Hz over the scans' time span, as offsets in ns from T0_NS."""
+        return range(0, (len(self.path_xy) - 1) * SCAN_NS + 1, SIDE_NS)
+
+    def leg_messages(self) -> List[Tuple[str, str, int, bytes]]:
+        """/foot_odom/data at 20 Hz: log_time on the Jetson clock (2 ms after
+        the moment it describes), header stamps on the robot's own clock."""
+        if not self.legs or len(self.path_xy) == 0:
+            return []
+        R = yaw_matrix(LEG_FRAME_YAW_DEG)
+        quat = quat_from_matrix(R)
+        index = np.arange(len(self.path_xy))
+        out = []
+        for t_ns in self._side_times():
+            at = t_ns / SCAN_NS
+            xy = np.array([np.interp(at, index, self.path_xy[:, 0]),
+                           np.interp(at, index, self.path_xy[:, 1])])
+            rel = self.leg_scale * (R[:2, :2] @ (xy - self.path_xy[0]))
+            log_time = T0_NS + t_ns + 2_000_000
+            out.append(("/foot_odom/data", "nav_msgs/msg/Odometry", log_time,
+                        odometry_cdr(log_time + self.leg_clock_offset_ns,
+                                     (rel[0], rel[1], LEG_Z), quat)))
+        return out
+
+    def imu_messages(self) -> List[Tuple[str, str, int, bytes]]:
+        """/livox/imu at 20 Hz: still, reading +g up in the raw (pitched) frame."""
+        if not self.imu or len(self.path_xy) == 0:
+            return []
+        accel = self.P @ np.array([0.0, 0.0, GRAVITY])
+        return [("/livox/imu", "sensor_msgs/msg/Imu", T0_NS + t_ns + 1_000_000,
+                 imu_cdr(T0_NS + t_ns, accel)) for t_ns in self._side_times()]
 
     def messages(self) -> List[Tuple[str, str, int, bytes]]:
         out = []
@@ -262,7 +346,9 @@ class Survey:
                         custom_msg_cdr(stamp, local)))
             out.append(("/Odometry", "nav_msgs/msg/Odometry", pstamp + 1,
                         odometry_cdr(pstamp, pos, quat)))
-        return out
+        out += self.leg_messages() + self.imu_messages()
+        # In receive order, as rosbag2 writes them (stable: a scan stays before its pose).
+        return sorted(out, key=lambda m: m[2])
 
     def map_cloud(self, every: int = 1) -> np.ndarray:
         """FAST-LIO2's map: the raw-frame returns of every `every`th scan,
@@ -279,21 +365,58 @@ class Survey:
               footer: bool = True) -> Path:
         bag = survey_dir / "bag"
         bag.mkdir(parents=True)
-        write_mcap(bag / "bag_0.mcap", self.messages(), footer=footer)
+        messages = self.messages()
+        write_mcap(bag / "bag_0.mcap", messages, footer=footer)
         if metadata:
-            write_metadata(bag, {"/livox/lidar": len(self.scans), "/Odometry": len(self.poses)})
+            counts: dict = {}
+            for topic, _, _, _ in messages:
+                counts[topic] = counts.get(topic, 0) + 1
+            write_metadata(bag, counts)
         write_pcd(survey_dir / "map.pcd", self.map_cloud(map_every))
         return survey_dir
 
 
 def make_survey(root: Path, survey_id: str = "srv-test", people: bool = True,
                 pitch_deg: float = 4.0, n: int = 120, rays: int = RAYS,
-                extra: Optional[Iterable[Box]] = None, **kwargs) -> Tuple[Path, Survey]:
+                extra: Optional[Iterable[Box]] = None, legs: bool = True,
+                leg_scale: float = 0.88, leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
+                runaway_from: Optional[int] = None, imu: bool = True,
+                **kwargs) -> Tuple[Path, Survey]:
+    """The default room walked there and back over n scans. kwargs go to
+    Survey.write (map_every, metadata, footer)."""
     boxes = room_walls() + [Box((4.0, 4.0, 0.0), (5.6, 4.8, 0.75), name="desk")]
     if people:
         boxes += crossing_people()
     boxes += list(extra or [])
-    survey = Survey(boxes, there_and_back(n), pitch_deg=pitch_deg, rays=rays)
+    survey = Survey(boxes, there_and_back(n), pitch_deg=pitch_deg, rays=rays, legs=legs,
+                    leg_scale=leg_scale, leg_clock_offset_ns=leg_clock_offset_ns,
+                    runaway_from=runaway_from, imu=imu)
     directory = root / survey_id
     survey.write(directory, **kwargs)
     return directory, survey
+
+
+def write_replay_bag(bag_dir: Path, survey: Survey, first: int, last: int,
+                     frame_yaw_deg: float = 0.0, rate: float = 1.0) -> Path:
+    """A hand-run replay's recording: /Odometry only, for scans first..last
+    (inclusive), as a FAST-LIO2 started at scan `first` would publish it -- in
+    a frame of its own that starts at the origin, yawed frame_yaw_deg about
+    the raw frame's vertical (P @ z, so gravity in it still reads P @ g, as the
+    original bag's IMU says). Header stamps stay on the survey's Jetson clock
+    (a bag replay keeps the scans' stamps); log_time is on a later clock, the
+    poses spread by 1/rate. It uses the CLEAN poses: a re-run that does not
+    run away. Returns the bag directory."""
+    bag_dir = Path(bag_dir)
+    bag_dir.mkdir(parents=True)
+    Q = survey.P @ yaw_matrix(frame_yaw_deg) @ survey.P.T
+    poses = survey.clean_poses[first:last + 1]
+    stamp0, p0, _ = poses[0]
+    quat = quat_from_matrix(Q @ survey.P)
+    out = []
+    for stamp, pos, _ in poses:
+        log_time = REPLAY_CLOCK_NS + int(round((stamp - stamp0) / rate)) + 1_000_000
+        out.append(("/Odometry", "nav_msgs/msg/Odometry", log_time,
+                    odometry_cdr(stamp, Q @ (pos - p0), quat)))
+    write_mcap(bag_dir / "{}_0.mcap".format(bag_dir.name), out)
+    write_metadata(bag_dir, {"/Odometry": len(out)})
+    return bag_dir
