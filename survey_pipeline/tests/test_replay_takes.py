@@ -133,6 +133,39 @@ def test_import_falls_back_to_the_legs_where_the_original_drifted(tmp_path):
     assert t.take["first_bad_s"] is None
 
 
+def _stand_then_walk(tmp_path, stand_scans=350, walk_m=5.0, walk_scans=100):
+    """A survey whose robot stands for stand_scans, then walks walk_m along x."""
+    still = np.tile([[3.0, 3.0]], (stand_scans, 1))
+    walk = np.column_stack([np.linspace(3.0, 3.0 + walk_m, walk_scans), np.full(walk_scans, 3.0)])
+    survey = Survey(room_walls(), np.vstack([still, walk]), rays=200)
+    return survey.write(tmp_path / "srv-still-start"), survey
+
+
+def test_import_that_starts_standing_still_gets_its_heading(tmp_path):   # ruling R10
+    # The robot stands 35 s, then walks: a 30 s placement window would see no
+    # movement, leave the yaw undetermined and still report a perfect residual.
+    d, survey = _stand_then_walk(tmp_path)
+    original = original_take(d, "srv-still-start", now=now)
+    rep = write_replay_bag(tmp_path / "rp", survey, first=0, last=449, frame_yaw_deg=40)
+    t = import_take(d, "srv-still-start", rep, label="still", preset=None, window_start_s=0.0,
+                    window_duration_s=None, rate=None, now=now)
+    assert t.take["fit"] == "original" and t.take["fit_residual_m"] < 0.05
+    by_t = {round(row[0], 1): row for row in original.paths["take"]}
+    for row in t.paths["take"]:
+        ref = by_t[round(row[0], 1)]
+        assert math.hypot(row[1] - ref[1], row[2] - ref[2]) < 0.1
+        assert abs(math.remainder(row[4] - ref[4], math.tau)) < 0.02
+    assert not any("could not be determined" in w for w in t.take["warnings"])
+
+
+def test_import_that_never_moves_warns_its_heading_is_unknown(tmp_path):  # ruling R10
+    d, survey = _stand_then_walk(tmp_path, stand_scans=150, walk_m=0.2, walk_scans=10)
+    rep = write_replay_bag(tmp_path / "rp", survey, first=0, last=159, frame_yaw_deg=40)
+    t = import_take(d, "srv-still-start", rep, label="still", preset=None, window_start_s=0.0,
+                    window_duration_s=None, rate=None, now=now)
+    assert any("heading could not be determined" in w for w in t.take["warnings"])
+
+
 def test_original_take_without_an_imu_is_unlevelled_with_a_warning(tmp_path):
     d, _ = make_survey(tmp_path, n=200, people=False, rays=500, pitch_deg=5.0, imu=False)
     t = original_take(d, "srv-test", now=now)

@@ -431,8 +431,10 @@ LIDAR_TOPIC = "/livox/lidar"
 PATH_HZ = 10.0
 # Seconds of IMU averaged for gravity.
 GRAVITY_S = 2.0
-# An imported take is fitted to the original over its own first TAKE_FIT_S.
+# An imported take is placed by a fit over its own first TAKE_FIT_S, or its first
+# TAKE_FIT_M walked if that comes later (fit_window over the take itself).
 TAKE_FIT_S = 30.0
+TAKE_FIT_M = 3.0
 # A take's first pose comes up to this long after the first scan it used.
 SCAN_LEAD_S = 0.15
 # Poses / scans at or above this: FAST-LIO2 kept up.
@@ -915,11 +917,21 @@ def _place(take: Track, original: Track, original_legs: Optional[Track],
            original_segments: List[dict], origin_ns: int, warnings: List[str]
            ) -> Tuple[Track, str, Optional[float]]:
     """The take moved into the original take's frame: fitted (2-D rigid + z
-    offset) over its first TAKE_FIT_S to the original, or to the legs (as
-    fitted to the original) where the original was judged bad in that span.
-    Returns (take, fit, residual)."""
+    offset) to the original, or to the legs (as fitted to the original) where
+    the original was judged bad in that span. Returns (take, fit, residual).
+
+    The window is the TAKE's own, as fit_window() makes it for the legs: its
+    first TAKE_FIT_S or until it has moved TAKE_FIT_M (xy path), whichever is
+    later (ruling R10). The fit's yaw comes from how the positions spread, so
+    a take standing still through a fixed 30 s would get an arbitrary heading
+    with a perfect residual -- and a recording usually starts standing."""
     t0 = int(take.stamp_ns[0])
-    t1 = t0 + int(round(TAKE_FIT_S * _NS))
+    t1 = fit_window(take, t0, fit_s=TAKE_FIT_S, fit_m=TAKE_FIT_M)
+    if _xy_length(take.slice(t0, t1).pos) < THRESHOLDS.standing_m:
+        warnings.append("this take moved less than {:.1f} m in its first {:.0f} s, so its "
+                        "heading could not be determined from the fit window: it may be drawn "
+                        "turned against the original".format(THRESHOLDS.standing_m,
+                                                             (t1 - t0) / _NS))
     w0, w1 = (t0 - origin_ns) / _NS, (t1 - origin_ns) / _NS
     drifted = any(s["verdict"] == "bad" and s["start_s"] < w1 and s["end_s"] > w0
                   for s in original_segments)
@@ -930,7 +942,7 @@ def _place(take: Track, original: Track, original_legs: Optional[Track],
         else:
             warnings.append("the original take drifted in this take's first {:.0f} s and there "
                             "are no legs to fit to instead, so this take is fitted to the "
-                            "drifted original".format(TAKE_FIT_S))
+                            "drifted original".format((t1 - t0) / _NS))
     errors: List[str] = []
     for name, target in order:
         if target is None:
@@ -956,7 +968,8 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     """A replay run by hand (its recorded /Odometry, a bag dir or .mcap) as
     take "manual-<slug(label)>": levelled with the IMU's gravity at its own
     first pose (from the survey's bag: the replay records /Odometry only),
-    placed in the original take's frame (see _place), judged against the same
+    placed in the original take's frame (see _place: over its first 30 s or 3 m
+    walked, whichever is later), judged against the same
     legs. Lateness is from the replay bag's own receive vs header times;
     scans_in_window counts the survey's scans in [first pose - SCAN_LEAD_S,
     last pose]. Written to survey_dir/pipeline/replay/manual-<slug>/.
