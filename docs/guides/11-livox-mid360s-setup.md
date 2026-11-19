@@ -83,6 +83,53 @@ sudo nmcli con up roverhub-lidar-link
 office WiFi (`10.0.12.0/24`). If you deploy somewhere whose WiFi *is*
 `192.168.1.0/24`, change the lidar's IP (§4.3) before doing anything else.
 
+### 3.1 Keep the lidar adapter out of the firmware boot order (one time)
+
+⚠️ **Do this as soon as the USB adapter has been plugged in once, or the Jetson
+takes minutes to start whenever the lidar is connected.**
+
+When the Jetson's firmware (UEFI) first sees a new network adapter, it creates
+four network-boot entries for it (HTTPv6, HTTPv4, PXEv6, PXEv4) and puts them
+**ahead of the NVMe drive**. On every start after that, it tries to network-boot
+through the lidar's cable before it boots Linux:
+
+- **Lidar unplugged:** the adapter has no link, each try fails at once, and the
+  Jetson starts normally.
+- **Lidar plugged in:** each try waits for a network-boot server that never
+  answers. The power LED is on, but nothing reaches the network for minutes.
+
+Found 2026-11-19 on rover-jetson. With the lidar connected, Linux started minutes
+after the robot was switched on. With it unplugged, it started 18 s after the
+Pi's. The lidar's power draw was suspected first (docs/10 §2.3) and was not the
+cause.
+
+Check the order. No sudo is needed to read it:
+
+```bash
+efibootmgr
+```
+
+The adapter's entries carry its MAC (`00E04C680AC7` on rover-jetson). If any of
+them comes before the NVMe entry in `BootOrder`, fix it in one go. Put the drive
+first, then switch the adapter's four entries off with `-A`:
+
+```bash
+# rover-jetson's numbers; read yours from efibootmgr first
+sudo efibootmgr -o 0001,0000,0006,0007,0002,0003,0004,0005,0008,0009,000A,000B && \
+  for b in 0008 0009 000A 000B; do sudo efibootmgr -b $b -A; done
+```
+
+- `0001` is the NVMe drive (`UEFI TEAM TM8FP6256G …` on rover-jetson). The
+  `-o` list must still name **every** entry. Only the order changes.
+- Switch the entries off rather than deleting them (`-B`). A deleted entry is
+  recreated the next time the firmware sees the adapter, and may go back to the
+  front.
+- `efibootmgr` should now show `BootOrder: 0001,…` and no `*` on the adapter's
+  four entries. The robot-link NIC's entries (`3C6D66BF4D90`) can stay as they
+  are, because they come after the drive.
+- A different USB adapter, or the same one in a different port, may get new
+  entries. Check again after any hardware change.
+
 ## 4. Discovery — finding the lidar's IP
 
 ### 4.1 Is anything there at all?
@@ -242,6 +289,7 @@ FAST-LIO2's Livox path expects this. Any other consumer needs to multiply by 9.8
 
 | Symptom | Likely cause |
 |---|---|
+| Jetson takes minutes to start with the lidar plugged in, and starts quickly without it | The firmware tries to network-boot through the lidar adapter before the drive. Fix the boot order (§3.1) |
 | `carrier` = 0 | Cable, power or adapter. Not software |
 | Sweep finds nothing, but rx counter climbs | Non-default IP. Use tcpdump (§4.2) |
 | `Package 'livox_ros_driver2' not found … searching: ['/opt/ros/humble']` | Workspace not sourced in this shell. `source ~/livox_ws/install/setup.bash` (after the ROS one). Needed in **every** new shell, and deliberately not in `~/.bashrc` |
