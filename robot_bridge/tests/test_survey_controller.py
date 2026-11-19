@@ -598,3 +598,20 @@ def test_survey_ids_follow_the_pipelines_rule():
     pipeline_config = pytest.importorskip("survey_pipeline.config", reason="survey_pipeline not on path")
     for sid in ("sv-1", "A.b_c-9", "x" * 64, "../x", ".a", "a/b", "", "x" * 65):
         assert sc.plain_survey_id(sid) == (bool(pipeline_config.SURVEY_ID_RE.fullmatch(sid)) and ".." not in sid)
+
+
+# ---- the live-map child's DDS settings (2026-11-19) -----------------------------------------
+
+def test_the_map_child_gets_the_robot_link_dds_config_like_env_sh(tmp_path):
+    from survey_controller import SURVEY_DDS_FILES, survey_dds_uri
+
+    # The same two places, in the same order, as scripts/survey/env.sh.
+    env_sh = (Path(__file__).resolve().parents[2] / "scripts" / "survey" / "env.sh").read_text(
+        encoding="utf-8")
+    assert env_sh.index('"$HOME/.config/roverhub/cyclonedds.xml"') < env_sh.index("/etc/roverhub/cyclonedds.xml")
+    assert SURVEY_DDS_FILES == ("~/.config/roverhub/cyclonedds.xml", "/etc/roverhub/cyclonedds.xml")
+
+    missing, present = tmp_path / "missing.xml", tmp_path / "cyclonedds.xml"
+    present.write_text("<CycloneDDS/>", encoding="utf-8")
+    assert survey_dds_uri((str(missing), str(present))) == f"file://{present}"
+    assert survey_dds_uri((str(missing),)) is None
