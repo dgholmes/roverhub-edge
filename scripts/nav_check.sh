@@ -53,8 +53,9 @@ subscribed_by() {
 # `ros2 lifecycle get /x` -> the state ("active", "inactive", ...), or nothing.
 lifecycle_state() { sed -n 's/^\([a-z_]*\) \[[0-9]*\].*/\1/p' | head -n 1; }
 
-# `ros2 param get` -> the value after "... value is: ", or nothing.
-param_value() { sed -n 's/^.*[Vv]alue is:[[:space:]]*//p' | head -n 1; }
+# `ros2 param get` -> the value after "... value is: " (a single value) or
+# "... values are: " (an array, e.g. "String values are: ['a', 'b']"), or nothing.
+param_value() { sed -n -e 's/^.*[Vv]alue is:[[:space:]]*//p' -e 's/^.*[Vv]alues are:[[:space:]]*//p' | head -n 1; }
 
 # `ros2 run tf2_ros tf2_echo a b` -> exit 0 if it printed a transform.
 tf_resolved() { grep -q 'Translation:'; }

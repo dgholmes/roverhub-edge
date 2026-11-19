@@ -166,6 +166,12 @@ def test_lifecycle_state():
     ("Double value is: 0.0", "0.0"),
     ("String array value is: ['obstacle_layer', 'low_obstacle_layer', 'inflation_layer']",
      "['obstacle_layer', 'low_obstacle_layer', 'inflation_layer']"),
+    # What Humble's `ros2 param get` really prints for a string array (rover-jetson,
+    # 2026-11-19). Unparsed, the costmap plugin check read an empty list and
+    # FAILed both costmaps while low_obstacle_layer was loaded.
+    ("String values are: ['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']",
+     "['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']"),
+    ("Double values are: [0.5, 0.0, 1.0]", "[0.5, 0.0, 1.0]"),
 ])
 def test_param_value(line, value):
     assert check("param_value", line + "\n").stdout.strip() == value
