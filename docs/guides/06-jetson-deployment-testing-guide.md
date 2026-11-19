@@ -233,9 +233,16 @@ boot turned out to be the firmware boot order (guide 11 §3.1), not power. At
 25W the CPU ran at 1.344 GHz, with a load around 10 on 6 cores: the nav relay
 72 %, perception 46 %, the bridge 45 %, `odom_tf` 34 %, the lidar driver 28 %,
 plus Nav2. The WiFi then stalled over and over, with power saving off and a
-−58 dBm signal: 11 % ping loss, round trips up to 777 ms, and the broker cut
-the bridge 9 times in 30 minutes. Back on `MAXN_SUPER` (1.728 GHz): 0 % loss,
-1 ms average, no broker drops.
+−58 dBm signal. Back on `MAXN_SUPER` (1.728 GHz), with the same nav,
+perception and bridge stack running:
+
+| | 25W | `MAXN_SUPER` (15 min, 14:45–15:00) |
+|---|---|---|
+| Ping loss | 11 % | 0.4 % (4 of 900) |
+| Round trip, average | 80 ms | 3 ms |
+| Round trip, worst | 777 ms | 175 ms |
+| Broker cut the bridge | 9 times in 30 min | 0 times in 16 min |
+| Load average, 6 cores | about 10 | 7.2 |
 
 ⚠️ **Power caveat.** Powered from the robot, `MAXN_SUPER` plus the lidar's 18 W
 startup surge needs about 55 W from the 24 V accessory port, against a limit of
