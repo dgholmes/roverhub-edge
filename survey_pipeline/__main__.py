@@ -5,6 +5,18 @@
     python -m survey_pipeline find-moving <id> --map-id MAP [--floor 0] [--sensitivity 0.5]
     python -m survey_pipeline retention [--dry-run]
     python -m survey_pipeline save-map ~/surveys/<id>/map.pcd
+    python -m survey_pipeline replay-files ~/surveys/<id> [--no-upload]
+    python -m survey_pipeline replay-files ~/surveys/<id> --import /tmp/rp_A --label "A stock 1x"
+                                           [--preset stock] [--window START,DURATION] [--rate 1]
+                                           [--no-upload]
+
+`replay-files` builds a survey's replay take and uploads it (the survey's
+record, then the take, then its files): without --import, the original take
+(the backfill for surveys from before the pipeline did it); with --import, a
+replay run by hand, from the bag it recorded /Odometry into. --window is where
+that replay started in the survey and how long it ran, in seconds (leave the
+duration out for "to the end"). --no-upload writes the files only, to
+<survey>/pipeline/replay/<take_id>/.
 
 From roverhub-edge/ (or with it on PYTHONPATH), with the bridge's venv python.
 The cloud address, device key, site and robot come from the environment, and
@@ -23,7 +35,7 @@ import os
 import sys
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from .common import PipelineResult
 from .config import PipelineConfig
@@ -96,6 +108,72 @@ def _params_from_dir(survey_dir: Path) -> dict:
     return {k: params[k] for k in ("survey_id", "name", "floor_index", "map_id") if k in params}
 
 
+def _window(text: Optional[str]) -> Tuple[float, Optional[float]]:
+    """--window START,DURATION as (start, duration or None for "to the end").
+    The ranges are import_take's to check."""
+    if text is None:
+        return 0.0, None
+    parts = text.split(",")
+    try:
+        if len(parts) > 2:
+            raise ValueError
+        start = float(parts[0])
+        duration = float(parts[1]) if len(parts) == 2 and parts[1].strip() else None
+    except ValueError:
+        raise ValueError("--window is START,DURATION in seconds (the duration may be left out: "
+                         "to the end), got {!r}".format(text)) from None
+    return start, duration
+
+
+def _replay_files(args, config: PipelineConfig) -> int:
+    from datetime import datetime, timezone
+
+    from . import replay
+    from .backend import BackendClient, BackendError
+
+    def now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    survey_dir = args.survey_dir.expanduser()
+    survey_id = args.survey_id or _params_from_dir(survey_dir).get("survey_id") or survey_dir.name
+    notes: List[str] = []
+    try:
+        if not survey_dir.is_dir():
+            raise ValueError("there is no survey recording at {}".format(survey_dir))
+        if args.import_bag is None:
+            extra = [flag for flag, value in (("--label", args.label), ("--preset", args.preset),
+                                              ("--window", args.window), ("--rate", args.rate))
+                     if value is not None]
+            if extra:
+                raise ValueError("{} only go with --import".format(", ".join(extra)))
+            files = replay.original_take(survey_dir, survey_id, now)
+        else:
+            if not args.label:
+                raise ValueError("--import needs a --label to name the take")
+            start, duration = _window(args.window)
+            files = replay.import_take(survey_dir, survey_id, args.import_bag.expanduser(),
+                                       args.label, args.preset, start, duration, args.rate, now)
+        if not args.no_upload:
+            original = files if files.take["take_id"] == replay.ORIGINAL else None
+            record = replay.survey_record(survey_dir, {"survey_id": survey_id}, config,
+                                          warnings=notes, take=original)
+            client = BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                   config.http_timeout_s, config.upload_timeout_s)
+            replay.upload(client, record, files)
+    except (ValueError, OSError, BackendError, MemoryError) as error:
+        print("FAILED: {}".format(error), file=sys.stderr)
+        return 1
+    take = files.take
+    print(json.dumps({"survey_id": survey_id, "take_id": take["take_id"],
+                      "directory": str(files.directory), "uploaded": not args.no_upload,
+                      **{k: take.get(k) for k in ("poses", "kept_up", "first_bad_s",
+                                                  "late_segments", "has_legs", "fit")}},
+                     indent=2))
+    for warning in list(take.get("warnings") or []) + notes:
+        print("WARNING: " + warning, file=sys.stderr)
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["_child"]:
@@ -125,9 +203,23 @@ def main(argv: Optional[list] = None) -> int:
     s = sub.add_parser("save-map", help="call FAST-LIO2's /map_save and wait for the file")
     s.add_argument("pcd", type=Path, help="FAST-LIO2's map_file_path")
     s.add_argument("--timeout", type=float, default=60.0)
+    x = sub.add_parser("replay-files", help="build a survey's replay take and upload it")
+    x.add_argument("survey_dir", type=Path)
+    x.add_argument("--survey-id", help="default: survey.json's, else the directory's name")
+    x.add_argument("--import", dest="import_bag", type=Path, metavar="ODOMETRY_BAG",
+                   help="a hand-run replay's recording (/Odometry): its bag directory or .mcap")
+    x.add_argument("--label", help="the imported take's name (it makes the take id manual-<label>)")
+    x.add_argument("--preset", help="the FAST-LIO2 preset the replay ran with")
+    x.add_argument("--window", metavar="START,DURATION",
+                   help="where in the survey the replay started, and for how long (s)")
+    x.add_argument("--rate", type=float, help="the replay's playback rate (0.1-2.0)")
+    x.add_argument("--no-upload", action="store_true", help="write the files only")
     args = parser.parse_args(argv)
     load_env_file(args.env_file)
     config = PipelineConfig.from_env()
+
+    if args.command == "replay-files":
+        return _replay_files(args, config)
 
     if args.command == "process":
         from .pipeline import run_process

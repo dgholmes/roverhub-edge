@@ -16,6 +16,7 @@ Report = Callable[[str, float], None]
 # process_survey, in order, with where each starts in the whole run's 0..1.
 STAGE_CHECKING = "checking the recording"
 STAGE_TRACK = "reading the path the robot walked"
+STAGE_REPLAY = "preparing the survey replay"
 STAGE_CLOUD = "reading the map"
 STAGE_MOVING = "finding things that moved"
 STAGE_UPLOAD = "uploading the map"
@@ -28,7 +29,8 @@ STAGE_REJUDGE = "looking again for things that moved"
 STAGE_UPLOAD_MOVED = "uploading the moved list"
 
 PROCESS_PLAN = (
-    (STAGE_CHECKING, 0.00), (STAGE_TRACK, 0.02), (STAGE_CLOUD, 0.05), (STAGE_MOVING, 0.08),
+    (STAGE_CHECKING, 0.00), (STAGE_TRACK, 0.02), (STAGE_REPLAY, 0.03), (STAGE_CLOUD, 0.05),
+    (STAGE_MOVING, 0.08),
     (STAGE_UPLOAD, 0.70), (STAGE_SERVER, 0.80), (STAGE_PLANNING, 0.88),
     (STAGE_UPLOAD_PLANNING, 0.96), (STAGE_TIDY, 0.99),
 )

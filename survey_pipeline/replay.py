@@ -42,6 +42,13 @@ On top of the maths, reading a bag into takes (5.2, 5.6 "Frames", 7a):
                  original over its first 30 s, or to the legs where the
                  original drifted) -> pipeline/replay/manual-<slug>/...
 
+And handing a take to the backend (5.5):
+
+  survey_record  the survey's SurveyRecord, from params and survey.json (this
+                 device's robot and site, always);
+  upload         PUT the record, then the take, then paths.json and
+                 segments.json -- the backend's order.
+
 Every take's `t` (paths) and segment start_s/end_s count from the ORIGINAL
 take's first pose, so all takes of a survey share one time axis.
 
@@ -58,6 +65,7 @@ import re
 import struct
 from array import array
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -1012,3 +1020,206 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
                 created_at=now())
     return _take_files(root / take_id, meta, take, fitted, segments, origin, legs is not None,
                        warnings)
+
+
+# --------------------------------------------------------------------------
+# the survey's record, and the upload
+# --------------------------------------------------------------------------
+
+SURVEY_JSON = "survey.json"
+CAMERA_SETS = ("off", "front", "front+depth")
+TAKE_FILES = ("paths.json", "segments.json")
+
+
+def _survey_json(survey_dir: Path) -> dict:
+    """The survey controller's survey.json (robot_bridge/survey_controller.py),
+    or {} when a hand-run survey has none (or it cannot be read)."""
+    try:
+        doc = json.loads((Path(survey_dir) / SURVEY_JSON).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    return doc["params"] if isinstance(doc.get("params"), dict) else doc
+
+
+def _recording(survey_dir: Path) -> Optional[Path]:
+    """The survey's bag file, or None when retention has deleted it (or there
+    never was one)."""
+    try:
+        return survey_bag_file(survey_dir)
+    except (ValueError, OSError):
+        return None
+
+
+def _metadata_times(bag_file: Path) -> Tuple[Optional[int], Optional[int]]:
+    """(starting_time ns since the epoch, duration ns) from the bag's
+    metadata.yaml, which rosbag2 writes when it stops cleanly; None for either
+    it does not hold. Hand-parsed like mcap_lite.metadata_counts: the first
+    `nanoseconds_since_epoch:` under `starting_time:` and the first
+    `nanoseconds:` under `duration:` -- the bag's own, which rosbag2 writes
+    above the per-file ones."""
+    meta = Path(bag_file).parent / "metadata.yaml"
+    try:
+        lines = meta.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None, None
+    start = duration = None
+    under = None
+    for line in lines:
+        key, _, value = line.strip().partition(":")
+        value = value.strip()
+        if not value:
+            under = key
+            continue
+        try:
+            if under == "starting_time" and key == "nanoseconds_since_epoch" and start is None:
+                start = int(value)
+            elif under == "duration" and key == "nanoseconds" and duration is None:
+                duration = int(value)
+        except ValueError:
+            pass
+        under = None
+    return start, duration
+
+
+def _iso(ns: int) -> str:
+    sec, rem = divmod(int(ns), _NS)
+    return (datetime.fromtimestamp(sec, timezone.utc)
+            + timedelta(microseconds=rem // 1000)).isoformat()
+
+
+def _take_span_s(take: Optional[TakeFiles], survey_dir: Path) -> Optional[float]:
+    """How long the original take ran, from its paths (given, or as written to
+    pipeline/replay/original/paths.json); None when there is none."""
+    if take is not None:
+        rows = take.paths.get("take")
+    else:
+        try:
+            rows = json.loads((Path(survey_dir) / REPLAY_DIR / ORIGINAL / "paths.json")
+                              .read_text(encoding="utf-8")).get("take")
+        except (OSError, ValueError, AttributeError):
+            rows = None
+    if not rows or len(rows) < 2:
+        return None
+    span = float(rows[-1][0]) - float(rows[0][0])
+    return span if math.isfinite(span) and span >= 0 else None
+
+
+def _given(*values):
+    """The first value that is not None, or None."""
+    return next((v for v in values if v is not None), None)
+
+
+def _duration_s(doc: dict, meta_duration: Optional[int], take: Optional[TakeFiles],
+                survey_dir: Path, guessed: List[str]) -> float:
+    elapsed = doc.get("elapsed_s")
+    if (isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+            and math.isfinite(elapsed) and elapsed >= 0):
+        return float(elapsed)
+    if meta_duration is not None and meta_duration >= 0:
+        guessed.append("duration_s from the recording's metadata")
+        return meta_duration / _NS
+    span = _take_span_s(take, survey_dir)
+    if span is not None:
+        guessed.append("duration_s = the original take's span")
+        return span
+    guessed.append("duration_s = 0 (nothing says how long it ran)")
+    return 0.0
+
+
+def survey_record(survey_dir: Path, params: dict, config, warnings: Optional[List[str]] = None,
+                  take: Optional[TakeFiles] = None) -> dict:
+    """The survey's SurveyRecord (shared.schemas.survey_replay's fields,
+    copied), from params (the controller's StartSurveyParams, or the CLI's)
+    and the survey's survey.json, params first. robot_id and site_id are
+    always THIS device's (config.robot_id, config.site_id): the backend lets a
+    device key write only its own robot's surveys, at its own site.
+    recording_kept: the bag is still on disk.
+
+    A hand-run survey may have no survey.json. Then the name is the
+    directory's, the floor 0, the cameras "off" (or "front" when a camera
+    recording is there); the duration comes from the bag's metadata.yaml,
+    else the original take's span (`take`, or the one written to
+    pipeline/replay/original/); the start from the metadata, else the bag
+    file's mtime less the duration. Every guess is said, in one line appended
+    to `warnings`."""
+    survey_dir = Path(survey_dir)
+    notes = warnings if warnings is not None else []
+    params = {k: v for k, v in (params or {}).items() if v is not None}
+    doc = _survey_json(survey_dir)
+    guessed: List[str] = []
+
+    for key, mine in (("robot_id", config.robot_id), ("site_id", config.site_id)):
+        if doc.get(key) not in (None, mine):
+            notes.append("survey.json names {} {}, but this device is {}: the survey's record "
+                         "names {} (a device key may only write its own robot's surveys)".format(
+                             key, doc.get(key), mine, mine))
+
+    survey_id = _given(params.get("survey_id"), doc.get("survey_id"))
+    if survey_id is None:
+        survey_id = survey_dir.name
+        guessed.append("survey_id = the directory's name")
+    name = _given(params.get("name"), doc.get("name"))
+    if name is None:
+        name = survey_dir.name
+        guessed.append("name = the directory's name")
+    floor = _given(params.get("floor_index"), doc.get("floor_index"))
+    if floor is None:
+        floor = 0
+        guessed.append("floor_index = 0")
+    cameras = _given(params.get("cameras"), doc.get("cameras"))
+    if cameras not in CAMERA_SETS:
+        filmed = (survey_dir / "cameras").exists() or any(survey_dir.glob("*_cameras"))
+        guessed.append("cameras = {}{}".format("front" if filmed else "off", "" if cameras is None
+                                               else " ({!r} is not a camera set)".format(cameras)))
+        cameras = "front" if filmed else "off"
+
+    bag = _recording(survey_dir)
+    meta_start, meta_duration = _metadata_times(bag) if bag is not None else (None, None)
+    duration = _duration_s(doc, meta_duration, take, survey_dir, guessed)
+    started_at = doc.get("started_at") if isinstance(doc.get("started_at"), str) else None
+    stopped_at = doc.get("stopped_at") if isinstance(doc.get("stopped_at"), str) else None
+    if started_at is None:
+        if meta_start is not None:
+            start_ns = meta_start
+            guessed.append("started_at from the recording's metadata")
+        else:
+            source = bag if bag is not None else survey_dir
+            start_ns = source.stat().st_mtime_ns - int(round(duration * _NS))
+            guessed.append("started_at = the {}'s modification time less the duration".format(
+                "recording" if bag is not None else "directory"))
+        started_at = _iso(start_ns)
+        if stopped_at is None:
+            stopped_at = _iso(start_ns + int(round(duration * _NS)))
+            guessed.append("stopped_at = started_at plus the duration")
+    if guessed:
+        notes.append("the survey's record is partly guessed ({}): {}".format(
+            "no survey.json" if not doc else "survey.json does not say", "; ".join(guessed)))
+    return {
+        "survey_id": str(survey_id),
+        "name": str(name),
+        "site_id": config.site_id,
+        "robot_id": config.robot_id,
+        "started_at": started_at,
+        "stopped_at": stopped_at,
+        "duration_s": round(float(duration), 3),
+        "floor_index": int(floor),
+        "map_id": _given(params.get("map_id"), doc.get("map_id")),
+        "cameras": cameras,
+        "recording_kept": (survey_dir / "bag").exists() or bag is not None,
+    }
+
+
+def upload(client, record: dict, files: TakeFiles) -> None:
+    """The record, then the take, then paths.json, then segments.json: the
+    backend refuses a take before its survey's record and a file before its
+    take (404). All PUTs, so a repeat replaces rather than duplicates."""
+    survey_id = record["survey_id"]
+    if files.take.get("survey_id") != survey_id:
+        raise ValueError("take {} belongs to survey {}, not {}".format(
+            files.take.get("take_id"), files.take.get("survey_id"), survey_id))
+    client.put_survey(record)
+    client.put_take(survey_id, files.take)
+    for name in TAKE_FILES:
+        client.put_take_file(survey_id, files.take["take_id"], name, files.directory / name)

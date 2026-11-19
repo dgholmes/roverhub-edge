@@ -1,4 +1,5 @@
-"""A stand-in for roverhub-backend's map endpoints, on a real HTTP port.
+"""A stand-in for roverhub-backend's map endpoints (and the survey replay's
+PUTs), on a real HTTP port.
 
 It does what the real survey job does to the frames, and no more: fits the
 uploaded cloud's floor plane, LEVELS it with the same rotation (recorded in
@@ -52,6 +53,12 @@ class FakeBackend:
         self.fail_survey_job = None
         self.refuse_fields = set()     # an older backend's 400 for a field it does not know
         self.polls_before_done = 1
+        # The survey replay (roverhub-backend surveys/router.py): records by
+        # survey id, takes and their files by (survey id, take id), and each
+        # file PUT's declared Content-Length. The order rule is the real one's:
+        # a take before its record, or a file before its take, is 404.
+        self.surveys = {"records": {}, "takes": {}, "files": {}, "lengths": {}}
+        self.survey_robot = None       # a device key's robot: a record naming another is 403
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -193,6 +200,8 @@ class FakeBackend:
                 backend.requests.append(("PUT", url.path))
                 if not self._authorised():
                     return
+                if url.path.startswith("/surveys/"):
+                    return self._put_survey(url.path)
                 m = re.fullmatch(r"/maps/([^/]+)/floors/(\d+)/(planning|moved)", url.path)
                 entry = m and backend.maps.get(m.group(1))
                 if not entry:
@@ -218,5 +227,42 @@ class FakeBackend:
                 self._send(200, {"version": 2, "blobs": len(doc["blobs"]),
                                  "dropped": sorted(old_ids - new_ids), "added": sorted(new_ids - old_ids),
                                  "moved_cloud_replaced": "moved_cloud" in parts})
+
+            def _put_survey(self, path):
+                surveys = backend.surveys
+                body = self._body()
+                m = re.fullmatch(r"/surveys/([^/]+)", path)
+                if m:
+                    record = json.loads(body)
+                    if record.get("survey_id") != m.group(1):
+                        return self._send(400, {"detail": "body survey_id does not match the path"})
+                    if backend.survey_robot and record.get("robot_id") != backend.survey_robot:
+                        return self._send(403, {"detail": "this device key belongs to "
+                                                          + backend.survey_robot})
+                    surveys["records"][m.group(1)] = record
+                    return self._send(200, record)
+                m = re.fullmatch(r"/surveys/([^/]+)/takes/([^/]+)", path)
+                if m:
+                    take = json.loads(body)
+                    if (take.get("survey_id"), take.get("take_id")) != m.groups():
+                        return self._send(400, {"detail": "body survey_id or take_id does not "
+                                                          "match the path"})
+                    if m.group(1) not in surveys["records"]:
+                        return self._send(404, {"detail": "survey not found"})
+                    surveys["takes"][m.groups()] = take
+                    return self._send(200, take)
+                m = re.fullmatch(r"/surveys/([^/]+)/takes/([^/]+)/files/([^/]+)", path)
+                if m:
+                    key = (m.group(1), m.group(2))
+                    if m.group(3) not in ("paths.json", "segments.json", "cloud.bin"):
+                        return self._send(400, {"detail": "not a take file"})
+                    if m.group(1) not in surveys["records"]:
+                        return self._send(404, {"detail": "survey not found"})
+                    if key not in surveys["takes"]:
+                        return self._send(404, {"detail": "take not found"})
+                    surveys["files"].setdefault(key, {})[m.group(3)] = body
+                    surveys["lengths"][key + (m.group(3),)] = self.headers.get("Content-Length")
+                    return self._send(200, {"name": m.group(3), "size_bytes": len(body)})
+                self._send(404, {"detail": "not found"})
 
         return Handler

@@ -249,3 +249,50 @@ class BackendClient:
             headers={"Content-Type": form.content_type, "Content-Length": str(len(form))},
             query={"frame": frame})
         return json.loads(body.decode("utf-8"))
+
+    # --- the survey replay endpoints ----------------------------------------
+    #
+    # roverhub-backend/surveys/router.py. Order matters there: the record
+    # first, then a take, then the take's files -- a take for a survey with no
+    # record, or a file for a take nobody declared, is 404.
+
+    def _put_json(self, path: str, doc: dict) -> dict:
+        data = json.dumps(doc, allow_nan=False).encode("utf-8")
+        _, body = self.request("PUT", path, body=data,
+                               headers={"Content-Type": "application/json"})
+        return json.loads(body.decode("utf-8"))
+
+    def put_survey(self, record: dict) -> dict:
+        """PUT /surveys/{survey_id}: the SurveyRecord. The backend holds a
+        device key to its own robot and site: record's robot_id and site_id
+        must be this device's ROBOT_ID and SITE_ID."""
+        return self._put_json("/surveys/" + urllib.parse.quote(record["survey_id"], safe=""),
+                              record)
+
+    def put_take(self, survey_id: str, take: dict) -> dict:
+        """PUT /surveys/{survey_id}/takes/{take_id}: the ReplayTake (take.json)."""
+        return self._put_json("/surveys/{}/takes/{}".format(
+            urllib.parse.quote(survey_id, safe=""), urllib.parse.quote(take["take_id"], safe="")),
+            take)
+
+    def put_take_file(self, survey_id: str, take_id: str, name: str, path: Path) -> dict:
+        """PUT .../takes/{take_id}/files/{name}: the file's raw bytes, streamed
+        from disk with its length declared up front (paths.json runs to MB)."""
+        path = Path(path)
+
+        def chunks() -> Iterator[bytes]:
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(_CHUNK)
+                    if not chunk:
+                        return
+                    yield chunk
+
+        _, body = self.request("PUT", "/surveys/{}/takes/{}/files/{}".format(
+            urllib.parse.quote(survey_id, safe=""), urllib.parse.quote(take_id, safe=""),
+            urllib.parse.quote(name, safe="")), body=chunks,
+            headers={"Content-Type": "application/json" if name.endswith(".json")
+                     else "application/octet-stream",
+                     "Content-Length": str(os.path.getsize(path))},
+            timeout=self.upload_timeout_s)
+        return json.loads(body.decode("utf-8"))

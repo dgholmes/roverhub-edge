@@ -8,6 +8,9 @@ stopped by then -- see fastlio.py):
      FAST-LIO2's map.pcd are there;
   2. the path the robot walked, from the bag's /Odometry (survey_bag.py, no
      ROS), thinned as scripts/survey/export_track.py thins it -> track.csv;
+     then the survey replay (replay.py): the live take judged against the
+     robot's leg odometry -> pipeline/replay/original/, PUT to the backend's
+     /surveys (record, take, files). Its failure is only ever a warning;
   3. the map, re-written as plain x,y,z float32 (a third of FAST-LIO2's file,
      which carries normals) -> cloud.pcd;
   4. what moved (moving.py over the vendored transient_filter.py) ->
@@ -61,12 +64,13 @@ import numpy as np
 from . import mcap_lite
 from .backend import BackendClient, BackendError
 from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, STAGE_CHECKING, STAGE_CLOUD, STAGE_MOVING,
-                     STAGE_PLANNING, STAGE_REJUDGE, STAGE_SERVER, STAGE_TIDY, STAGE_TRACK,
-                     STAGE_UPLOAD, STAGE_UPLOAD_MOVED, STAGE_UPLOAD_PLANNING, PipelineError,
-                     PipelineResult, Progress, Report)
+                     STAGE_PLANNING, STAGE_REJUDGE, STAGE_REPLAY, STAGE_SERVER, STAGE_TIDY,
+                     STAGE_TRACK, STAGE_UPLOAD, STAGE_UPLOAD_MOVED, STAGE_UPLOAD_PLANNING,
+                     PipelineError, PipelineResult, Progress, Report)
 from .config import PipelineConfig
 from .map_prep import load
 from . import moving
+from . import replay
 from . import retention
 
 EDGE_ROOT = Path(__file__).resolve().parent.parent
@@ -280,6 +284,21 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         _write_json(work / "state.json", state)
     result.details["track"] = state["track"]
 
+    # 2b. the survey replay: the live take judged against the legs, uploaded
+    # now so the console has it even when the map fails. Never fails the run.
+    progress(STAGE_REPLAY)
+    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                     config.http_timeout_s, config.upload_timeout_s)
+    try:
+        take = replay.original_take(survey_dir, survey_id, _now)
+        notes: List[str] = []
+        record = replay.survey_record(survey_dir, params, config, warnings=notes, take=take)
+        for note in notes:
+            _log("survey replay: " + note)
+        replay.upload(client, record, take)
+    except (ValueError, OSError, BackendError, MemoryError) as error:
+        result.warnings.append("the survey replay could not be prepared: {}".format(error))
+
     # 3. the map as x,y,z
     progress(STAGE_CLOUD)
     cloud_path = work / "cloud.pcd"
@@ -300,8 +319,6 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     map_id = params.get("map_id") or state.get("map_id") or new_map_id(params["name"], survey_id)
     state["map_id"] = map_id
     _write_json(work / "state.json", state)
-    client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
-                                     config.http_timeout_s, config.upload_timeout_s)
     floor = int(params.get("floor_index", 0))
     job = state.get("job")
     if job and job.get("map_id") == map_id:
