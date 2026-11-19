@@ -81,6 +81,17 @@ class OnnxModel:
         outs = self._session.run(self._output_names, feeds)
         return dict(zip(self._output_names, outs, strict=True))
 
+    def run_device(self, value) -> Dict[str, np.ndarray]:
+        """run() with the input already on the GPU (an OrtValue, from
+        gpu_preprocess): no copy back to the host and up again. Outputs come
+        back to the CPU as numpy, exactly as run() returns them."""
+        binding = self._session.io_binding()
+        binding.bind_ortvalue_input(self.input_name, value)
+        for name in self._output_names:
+            binding.bind_output(name, "cpu")
+        self._session.run_with_iobinding(binding)
+        return dict(zip(self._output_names, binding.copy_outputs_to_cpu(), strict=True))
+
     def warm_up(self, trt_profile: Optional[TrtProfile] = None) -> None:
         """Run zeros through every shape the service will use, so whatever
         TensorRT builds lazily is built now: each of the profile's shapes, or

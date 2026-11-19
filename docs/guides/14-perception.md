@@ -31,8 +31,17 @@ go2rtc :8554 (loopback)                                    cloud
   once by `main.py --build-engines`, **outside** the service (the installer
   runs it), and cached in `perception/models/trt_cache/`. The service never
   builds one: it refuses to start and names that command (§2.2).
-- **Rate**: 10 fps target. Frames are skipped, never queued, and frames older
-  than 1 s are dropped.
+- **Preprocessing on the GPU** (2026-11-19): the detector's resize and
+  normalise run as a small ONNX graph on the CUDA provider
+  (`perception/gpu_preprocess.py`) and hand the tensor to TensorRT without
+  leaving the GPU. It needs no engine build. Measured on rover-jetson: 16.6 ms
+  -> 5.5 ms of CPU per detector call, with detections inside the detector's own
+  noise. The log says `detector preprocessing on the GPU`; if the GPU path
+  cannot start, or fails mid-run, perception logs why and goes on preprocessing
+  on the CPU. `PERCEPTION_GPU_PREPROCESS=false` forces the CPU path.
+- **Rate**: 10 fps target. GStreamer drops frames above it before colour
+  conversion (`videorate` on the decoder's output: the camera sends 15 fps).
+  Frames are skipped, never queued, and frames older than 1 s are dropped.
 - **Limits**: `MemoryHigh=3G`, `MemoryMax=3.5G`, `Nice=10`. Perception is
   throttled, then killed, before anything else is starved (§2.2).
 - **Incidents survive a restart**: each one is written to a spool on disk
