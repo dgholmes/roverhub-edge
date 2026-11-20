@@ -102,7 +102,7 @@ def build(config):
     publisher = PerceptionPublisher(config, spool=spool, refresh=evidence.complete)
     alert = BuiltinFallAlert(config.site_id, config.robot_id, config.camera, evidence,
                              publisher.publish_incident, spool=spool)
-    source = open_frame_source(config.frame_source, config.camera, max_fps=config.target_fps)
+    source = open_frame_source(config.frame_source, config.camera)
     pipeline = Pipeline(config, source, detector, pose, IouTracker(), FallClassifier(), alert,
                         blurrer, publisher)
     return pipeline, publisher, source, evidence

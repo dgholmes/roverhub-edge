@@ -39,9 +39,10 @@ go2rtc :8554 (loopback)                                    cloud
   noise. The log says `detector preprocessing on the GPU`; if the GPU path
   cannot start, or fails mid-run, perception logs why and goes on preprocessing
   on the CPU. `PERCEPTION_GPU_PREPROCESS=false` forces the CPU path.
-- **Rate**: 10 fps target. GStreamer drops frames above it before colour
-  conversion (`videorate` on the decoder's output: the camera sends 15 fps).
-  Frames are skipped, never queued, and frames older than 1 s are dropped.
+- **Rate**: 10 fps target. Frames are skipped, never queued, and frames older
+  than 1 s are dropped. Don't cap the rate in GStreamer with `videorate`: the
+  camera's RTSP timestamps arrive bunched, and it delivered ~8.9 fps at any
+  `max-rate`, even 15 (measured 2026-11-20).
 - **Limits**: `MemoryHigh=3G`, `MemoryMax=3.5G`, `Nice=10`. Perception is
   throttled, then killed, before anything else is starved (§2.2).
 - **Incidents survive a restart**: each one is written to a spool on disk

@@ -32,12 +32,6 @@ STALE_FRAME_S = 1.0
 UNAVAILABLE_AFTER_S = 4.0
 DEGRADED_BELOW = 0.8          # of target_fps
 WINDOW = 100                  # frames in the rolling fps / latency window
-# A frame up to this fraction of a period early still counts as on time. The
-# source now arrives at about target_fps (frames.build_gst_pipeline drops the
-# rest), so a frame landing a few ms before _next_due must not be skipped --
-# that would halve the rate. The rate still never exceeds target_fps on
-# average: _next_due advances a whole period per frame processed.
-PACE_SLACK = 0.25
 
 
 class Pipeline:
@@ -84,7 +78,7 @@ class Pipeline:
             self._next_due = now
             self._set_source("live", now)
 
-        if now - frame.ts > STALE_FRAME_S or now < self._next_due - PACE_SLACK * self.period:
+        if now - frame.ts > STALE_FRAME_S or now < self._next_due:
             self._maybe_status(now)
             return
         # Hold the rate without bursting to catch up after a slow frame.

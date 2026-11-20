@@ -1,69 +1,16 @@
-"""The 2026-11-19 CPU savings: frames dropped in GStreamer before conversion,
-pacing that tolerates a source already at target_fps, and the detector's
-preprocessing on the GPU (gpu_preprocess.py)."""
+"""The 2026-11-19 CPU saving: the detector's preprocessing on the GPU
+(gpu_preprocess.py).
+
+Not here on purpose: a videorate cap in the GStreamer pipeline. Measured on
+rover-jetson 2026-11-20, videorate delivers ~8.9 fps at ANY max-rate (10, 12,
+even the camera's own 15), because the RTSP timestamps arrive bunched; the
+service fell from 9.97 to ~8.7 fps for ~3% of a core. Pacing alone gives 10."""
 import numpy as np
 import pytest
 
 from detectors.person import PersonDetector, preprocess_detr
-from frames import Frame, build_gst_pipeline
-from test_pipeline import Clock, FakeDetector, build, cfg, run_for
-
-URL = "rtsp://127.0.0.1:8554/front"
-
-
-# --- frames dropped before conversion ------------------------------------------
-
-def test_gst_rate_limit_sits_on_the_decoder_output_before_nvvidconv():
-    p = build_gst_pipeline(URL, hw_decode=True, max_fps=10)
-    assert "nvv4l2decoder ! videorate drop-only=true max-rate=10 ! nvvidconv" in p
-
-
-def test_gst_rate_limit_on_the_software_path():
-    p = build_gst_pipeline(URL, hw_decode=False, max_fps=10)
-    assert "avdec_h264 ! videorate drop-only=true max-rate=10 ! video/x-raw,format=BGRx" in p
-
-
-def test_gst_rate_limit_rounds_up_and_is_optional():
-    assert "max-rate=8 " in build_gst_pipeline(URL, hw_decode=True, max_fps=7.5)
-    assert "videorate" not in build_gst_pipeline(URL, hw_decode=True)
-    assert "nvv4l2decoder ! nvvidconv" in build_gst_pipeline(URL, hw_decode=True)
-
-
-# --- pacing ------------------------------------------------------------------
-
-class JitterSource:
-    """target_fps frames whose arrival alternates `jitter_s` early and late --
-    what a videorate-limited RTSP stream looks like."""
-
-    def __init__(self, clock, fps=10.0, jitter_s=0.008):
-        self.clock, self.dt, self.jitter, self.n = clock, 1.0 / fps, jitter_s, 0
-
-    def read(self, timeout_s):
-        self.n += 1
-        self.clock.t += self.dt + (-self.jitter if self.n % 2 else self.jitter)
-        return Frame(np.zeros((36, 64, 3), np.uint8), "front", self.clock.t)
-
-    def close(self):
-        pass
-
-
-def test_source_at_target_fps_with_jitter_is_not_halved():
-    clock = Clock()
-    det = FakeDetector(clock)
-    p, _ = build(clock, source=JitterSource(clock), detector=det)
-    run_for(p, clock, 3.0)
-    assert 29 <= det.calls <= 31
-
-
-def test_faster_source_is_still_paced_down_to_target():
-    from test_pipeline import FakeSource
-
-    for fps in (15.0, 30.0):
-        clock = Clock()
-        det = FakeDetector(clock)
-        p, _ = build(clock, source=FakeSource(clock, fps=fps), detector=det)
-        run_for(p, clock, 3.0)
-        assert 29 <= det.calls <= 31, (fps, det.calls)
+from frames import Frame
+from test_pipeline import cfg
 
 
 # --- config ------------------------------------------------------------------
