@@ -186,6 +186,12 @@ FIND_MOVING_BUDGET_S = 3600.0
 # finishes, or restores the old files, by itself.
 MAP_SYNC_BUDGET_S = float(getattr(_commands_schema, "SYNC_MAP_BUDGET_S", 240.0))
 
+# REPROCESS_SURVEY's ack completes when the processing ends, like
+# FIND_MOVING's: the schema's REPROCESS_SURVEY_BUDGET_S (3600 s, 0.0.29). It
+# bounds the WAIT, never the run -- the processing is shielded from the
+# command's timeout and ends on survey/status by itself.
+REPROCESS_SURVEY_BUDGET_S = float(getattr(_commands_schema, "REPROCESS_SURVEY_BUDGET_S", 3600.0))
+
 
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
@@ -205,6 +211,8 @@ def expected_duration_s(command: Command) -> float:
     params = command.params or {}
     if command.type == "FIND_MOVING":
         return FIND_MOVING_BUDGET_S
+    if command.type == "REPROCESS_SURVEY":
+        return REPROCESS_SURVEY_BUDGET_S
     if command.type == "SYNC_MAP":
         return MAP_SYNC_BUDGET_S
     if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
@@ -910,10 +918,11 @@ class CommandSender:
             # the robot quieter than the clip, and turning a blaring announcement
             # down must work whatever state the robot is in.
             self._adapter.set_speak_volume(_volume_fraction(params))
-        elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING"):
+        elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
-            # hand with the ordinary controls. Each acks once its work is under
-            # way; how it goes is on survey/status (survey_controller.py).
+            # hand with the ordinary controls. START/STOP ack once their work is
+            # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
+            # goes is on survey/status (survey_controller.py).
             await self._survey_command(command, params)
         elif command.type in ("SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"):
             result = await self._calibration_command(command.type, params, command.initiated_by)
@@ -952,6 +961,19 @@ class CommandSender:
                 await self._survey.start(start, by)
             elif kind == "STOP_SURVEY":
                 await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
+            elif kind == "REPROCESS_SURVEY":
+                # "Process again" / "Rebuild from recording" (0.0.29): returns
+                # once the processing has ended, {"map_id", "moved_spots"} or
+                # {"error"} -- the ack's result either way.
+                model = getattr(schema, "ReprocessSurveyParams", None)
+                if model is None or not hasattr(self._survey, "reprocess"):
+                    raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                            "than processing a survey again (schema 0.0.29)")
+                result = await self._survey.reprocess(_validated(model, params, ("floor_index",)), by)
+                if isinstance(result, dict):
+                    command.result = result
+                    if result.get("error"):
+                        raise SdkExecutionError(f"processing the survey again failed: {result['error']}")
             else:
                 # Returns once the search has ended: {"map_id", "moved_spots"}
                 # or {"error"} -- the ack's result either way.

@@ -33,6 +33,7 @@ use, and the result a warning (written by the child from rebuild.json).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -40,7 +41,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from . import rebuild
+from . import rebuild as rebuild_module
 from .common import REBUILD_SHARE, PipelineResult, Report
 from .config import PipelineConfig
 
@@ -155,18 +156,30 @@ async def _stop(process) -> None:
 async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          config: Optional[PipelineConfig] = None, fresh: bool = False,
                          timeout_s: float = DEFAULT_TIMEOUT_S,
-                         rebuilder=None) -> PipelineResult:
+                         rebuilder=None, rebuild: Optional[bool] = None,
+                         reprocess: bool = False) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
     and the recorders stopped): rebuild the map from the recording (unless
     SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
     it. `params` is the survey's StartSurveyParams (name, floor_index, map_id,
-    survey_id). `report(stage, progress)` gets plain-words stages and the whole
-    run's 0..1. Never raises for a failed run: see PipelineResult.error.
-    Cancelling it stops the rebuild's processes or the child, whichever runs.
-    `rebuilder` replaces rebuild.rebuild_survey (tests)."""
+    survey_id, floor_label). `report(stage, progress)` gets plain-words
+    stages and the whole run's 0..1. Never raises for a failed run: see
+    PipelineResult.error. Cancelling it stops the rebuild's processes or the
+    child, whichever runs. `rebuilder` replaces rebuild.rebuild_survey (tests).
+
+    REPROCESS_SURVEY (0.0.29) runs it again with `reprocess=True`: the run
+    uploads again, to `params`' map and floor -- a None map_id is a new map,
+    never the one the last run cached. `rebuild=True` ("Rebuild from
+    recording") runs the rebuild fresh first, even on a device with
+    SURVEY_REBUILD=0: someone asked for it. `rebuild` False or None is the
+    rebuild as after Stop & save (a finished one is reused)."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
     plain = _plain(params)
+    if reprocess:
+        plain["reprocess"] = True
+    if rebuild:
+        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, enabled=True))
     share, note = 0.0, None
     if config.rebuild.enabled and survey_dir.is_dir():
         share = REBUILD_SHARE
@@ -175,8 +188,8 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
             await _call_report(report, stage, round(share * float(fraction), 4))
 
         try:
-            outcome = await (rebuilder or rebuild.rebuild_survey)(
-                survey_dir, plain, config, rebuild_report, fresh=fresh)
+            outcome = await (rebuilder or rebuild_module.rebuild_survey)(
+                survey_dir, plain, config, rebuild_report, fresh=bool(fresh or rebuild))
             note = outcome.note
         except asyncio.CancelledError:
             raise
@@ -200,7 +213,7 @@ async def stop_rebuild(survey_dir, *, config: Optional[PipelineConfig] = None) -
     mid-rebuild): by its own pids and its own node name only. The pids
     signalled; never raises."""
     try:
-        return await rebuild.stop_leftovers(Path(survey_dir))
+        return await rebuild_module.stop_leftovers(Path(survey_dir))
     except Exception:  # noqa: BLE001 -- cleanup must never stop a bridge starting
         logger.exception("survey pipeline: stopping a previous rebuild failed")
         return []

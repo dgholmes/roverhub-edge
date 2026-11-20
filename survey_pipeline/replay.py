@@ -41,6 +41,8 @@ On top of the maths, reading a bag into takes (5.2, 5.6 "Frames", 7a):
                  and placed in the original take's frame (fitted to the
                  original over its first 30 s, or to the legs where the
                  original drifted) -> pipeline/replay/manual-<slug>/...
+  rebuild_take   the same for the rebuild's /Odometry (rebuild.py), when the
+                 map was made from it -> pipeline/replay/rerun-<stamp>/...
 
 And handing a take to the backend (5.5):
 
@@ -898,14 +900,25 @@ def _take_files(directory: Path, meta: dict, take: Track, legs: Optional[Track],
     return files
 
 
-def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str]) -> TakeFiles:
+def survey_contents(survey_dir: Path) -> _Contents:
+    """One pass over the survey's bag: /Odometry, the legs, the IMU and the
+    lidar stamps (cached), for original_take and rebuild_take to share -- a
+    survey bag is gigabytes, read once."""
+    survey_dir = Path(survey_dir)
+    return _read_survey(survey_bag_file(survey_dir), survey_dir / REPLAY_DIR / LIDAR_CACHE)
+
+
+def original_take(survey_dir: Path, survey_id: str, now: Callable[[], str],
+                  contents: Optional[_Contents] = None) -> TakeFiles:
     """The take FAST-LIO2 recorded live, from the survey's bag: levelled with
     the IMU's gravity over the survey's first GRAVITY_S, the legs fitted to
     it, judged per segment. Written to survey_dir/pipeline/replay/original/.
-    ValueError (plain words) when the bag has fewer than 2 poses."""
+    ValueError (plain words) when the bag has fewer than 2 poses. `contents`:
+    the bag as survey_contents read it, or None to read it here."""
     survey_dir = Path(survey_dir)
     root = survey_dir / REPLAY_DIR
-    contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
+    if contents is None:
+        contents = survey_contents(survey_dir)
     warnings: List[str] = []
     take, legs, levelled = _original(contents, warnings)
     fitted = _fit_legs(take, legs, warnings)
@@ -1002,10 +1015,67 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     last pose]. Written to survey_dir/pipeline/replay/manual-<slug>/.
     ValueError (plain words) when either bag has fewer than 2 poses."""
     label = _check_import(label, window_start_s, window_duration_s, rate)
-    take_id = "manual-" + take_slug(label)
+    return _placed_take(survey_dir, survey_id, odometry_bag, "manual-" + take_slug(label), "manual",
+                        label, preset, window_start_s, window_duration_s, rate, now, None, [])
+
+
+# The rebuild's take (rebuild.py re-runs FAST-LIO2 on the whole bag after Stop
+# & save): its label in the console.
+REBUILD_LABEL = "Rebuilt from the recording"
+
+
+def rerun_take_id(started_at: Optional[str], now: Callable[[], str]) -> str:
+    """"rerun-YYYYMMDDTHHMMSSZ" from the rebuild's start (rebuild.json's
+    started_at, any ISO offset), so processing the same rebuild again names
+    the same take and a fresh rebuild a new one; from now() when the start is
+    missing or unreadable. Always matches the schema's TAKE_ID_RE."""
+    for text in (started_at, now()):
+        try:
+            when = datetime.fromisoformat(str(text))
+        except (TypeError, ValueError):
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return "rerun-" + when.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return "rerun-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def rebuild_take(survey_dir: Path, survey_id: str, odometry_bag: Path, take_id: str,
+                 rate: Optional[float], now: Callable[[], str],
+                 contents: Optional[_Contents] = None) -> TakeFiles:
+    """The rebuild's path (its recorded /Odometry: pipeline/rebuild/odometry/)
+    as take `take_id` ("rerun-<stamp>", rerun_take_id), source "replay", over
+    the whole recording, at the rebuild's `rate` -- placed and judged exactly
+    as import_take places and judges a hand-run replay. A rate outside the
+    take's 0.1..2.0 is left out, with a warning. Written to
+    survey_dir/pipeline/replay/<take_id>/. ValueError (plain words) when
+    either bag has fewer than 2 poses, or the id is not a re-run's."""
+    if not re.fullmatch(r"rerun-[0-9]{8}T[0-9]{6}Z", str(take_id)):
+        raise ValueError("{!r} is not a re-run's take id (rerun-YYYYMMDDTHHMMSSZ)".format(take_id))
+    warnings: List[str] = []
+    try:
+        rate = float(rate) if rate is not None else None
+    except (TypeError, ValueError):
+        rate = float("nan")
+    if rate is not None and not (math.isfinite(rate) and 0.1 <= rate <= 2.0):
+        warnings.append("the rebuild's playback rate ({}) is outside 0.1-2.0, so it is not "
+                        "recorded with the take".format(rate))
+        rate = None
+    return _placed_take(survey_dir, survey_id, odometry_bag, take_id, "replay", REBUILD_LABEL, None,
+                        0.0, None, rate, now, contents, warnings)
+
+
+def _placed_take(survey_dir: Path, survey_id: str, odometry_bag: Path, take_id: str, source: str,
+                 label: str, preset: Optional[str], window_start_s: float,
+                 window_duration_s: Optional[float], rate: Optional[float],
+                 now: Callable[[], str], contents: Optional[_Contents],
+                 warnings: List[str]) -> TakeFiles:
+    """A replay's /Odometry as a take placed in the original take's frame
+    (import_take, rebuild_take). `warnings` start the take's own."""
     survey_dir = Path(survey_dir)
     root = survey_dir / REPLAY_DIR
-    contents = _read_survey(survey_bag_file(survey_dir), root / LIDAR_CACHE)
+    if contents is None:
+        contents = survey_contents(survey_dir)
     original_warnings: List[str] = []                  # the original take's, not this one's
     original, legs, original_levelled = _original(contents, original_warnings)
     original_legs = _fit_legs(original, legs, original_warnings)
@@ -1013,7 +1083,7 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     origin = int(original.stamp_ns[0])
 
     replay = _read_bag(mcap_lite.bag_files(Path(odometry_bag)), odom=ODOM_TOPIC)
-    warnings: List[str] = []
+    warnings = list(warnings)
     _need_poses(replay.odom, "the replay's recording {}".format(Path(odometry_bag).name))
     _dropped(replay.odom, ODOM_TOPIC, warnings)
     first = int(min(replay.odom.stamp))
@@ -1031,7 +1101,7 @@ def import_take(survey_dir: Path, survey_id: str, odometry_bag: Path, label: str
     lead = int(round(SCAN_LEAD_S * _NS))
     scans = int(np.count_nonzero((stamps >= int(take.stamp_ns[0]) - lead)
                                  & (stamps <= int(take.stamp_ns[-1]))))
-    meta = dict(take_id=take_id, survey_id=survey_id, source="manual", label=label,
+    meta = dict(take_id=take_id, survey_id=survey_id, source=source, label=label,
                 preset=preset, window_start_s=window_start_s,
                 window_duration_s=None if window_duration_s is None else float(window_duration_s),
                 rate=None if rate is None else float(rate), scans_in_window=scans,
@@ -1165,6 +1235,10 @@ def survey_record(survey_dir: Path, params: dict, config, warnings: Optional[Lis
     to `warnings`."""
     survey_dir = Path(survey_dir)
     notes = warnings if warnings is not None else []
+    # A run again from the console (REPROCESS_SURVEY) says its map outright:
+    # None there is a new map, not "not said".
+    again = bool((params or {}).get("reprocess"))
+    asked_map = (params or {}).get("map_id")
     params = {k: v for k, v in (params or {}).items() if v is not None}
     doc = _survey_json(survey_dir)
     guessed: List[str] = []
@@ -1224,7 +1298,7 @@ def survey_record(survey_dir: Path, params: dict, config, warnings: Optional[Lis
         "stopped_at": stopped_at,
         "duration_s": round(float(duration), 3),
         "floor_index": int(floor),
-        "map_id": _given(params.get("map_id"), doc.get("map_id")),
+        "map_id": asked_map if again else _given(params.get("map_id"), doc.get("map_id")),
         "cameras": cameras,
         "recording_kept": (survey_dir / "bag").exists() or bag is not None,
     }

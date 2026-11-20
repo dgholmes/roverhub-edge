@@ -21,16 +21,20 @@ stopped by then -- see fastlio.py):
      and frame), so the operator knows which part of the map to check;
      then the survey replay (replay.py): the live take judged against the
      robot's leg odometry -> pipeline/replay/original/, PUT to the backend's
-     /surveys (record, take, files). Its failure is only ever a warning;
+     /surveys (record, take, files); when the map is the rebuild's, the
+     rebuilt path too, as take rerun-<stamp>, which the record names the
+     map's take (map_take_id). Its failure is only ever a warning;
   3. the map, re-written as plain x,y,z float32 (a third of FAST-LIO2's file,
      which carries normals) -> cloud.pcd;
   4. what moved (moving.py over the vendored transient_filter.py) ->
      moved.json + moved.pcd, and counts.npz so FIND_MOVING can re-judge later
      without the bag. A failure here costs the moved list, not the map;
   5. upload: POST /map-surveys with the cloud, the track and the moved layer,
-     all in the survey's RAW frame (track_frame=raw). THE SERVER LEVELS IT
-     (maps/survey.py), rotating the track and the moved layer with the cloud;
-     then poll the job;
+     all in the survey's RAW frame (track_frame=raw), and the floor's name
+     (floor_label) when there is one. THE SERVER LEVELS IT (maps/survey.py),
+     rotating the track and the moved layer with the cloud; then poll the job.
+     A run again from the console (REPROCESS_SURVEY, params["reprocess"])
+     always uploads again, to the map and floor it is given;
   6. the planning grid, in the map's levelled frame, built EXACTLY on the grid
      the server stored: its survey.json gives the rotation it applied, and the
      same rotation is applied here to the full cloud; the stored grid, floor
@@ -339,9 +343,11 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     _check_legs(inputs, record, state, result)
 
     # 2b. the survey replay: the live take judged against the legs, uploaded
-    # now so the console has it even when the map fails. Never fails the run.
+    # now so the console has it even when the map fails -- and, when the map is
+    # the rebuild's, the rebuilt path beside it as the map's take. Never fails
+    # the run.
     progress(STAGE_REPLAY)
-    _replay_stage(survey_dir, params, config, client, result)
+    _replay_stage(survey_dir, params, config, client, result, inputs, record)
 
     # 3. the map as x,y,z
     progress(STAGE_CLOUD)
@@ -359,14 +365,19 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     progress(STAGE_MOVING)
     moved_ok = _find_moving_first_time(inputs, raw, traj, state, progress, result)
 
-    # 5. upload, and the server's job
-    map_id = params.get("map_id") or state.get("map_id") or new_map_id(params["name"], survey_id)
+    # 5. upload, and the server's job. A run again from the console
+    # (REPROCESS_SURVEY: params["reprocess"]) uploads to the map and floor it
+    # is given -- None is a new map, not the one the last run cached -- and
+    # always sends the survey again, never the last run's job.
+    again = bool(params.get("reprocess"))
+    map_id = (params.get("map_id") or (None if again else state.get("map_id"))
+              or new_map_id(params["name"], survey_id))
     state["map_id"] = map_id
     _write_json(work / "state.json", state)
     client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
                                      config.http_timeout_s, config.upload_timeout_s)
     floor = int(params.get("floor_index", 0))
-    job = state.get("job")
+    job = None if again else state.get("job")
     if job and job.get("map_id") == map_id:
         try:
             job = client.get_job(job["job_id"])
@@ -386,6 +397,11 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         # offer "Find moving things again" for the map this survey made.
         fields = {"site_id": config.site_id, "name": params["name"], "map_id": map_id,
                   "floor": str(floor), "track_frame": "raw", "survey_id": survey_id}
+        # The floor's name, e.g. "2F" (0.0.29): the backend stores it as the
+        # floor's label. Only when there is one, as an older backend refuses it.
+        label = params.get("floor_label")
+        if isinstance(label, str) and label.strip():
+            fields["floor_label"] = label.strip()[:40]
         files = [("cloud", cloud_path, "{}.pcd".format(survey_id), "application/octet-stream"),
                  ("track", track_path, "{}-track.csv".format(survey_id), "text/csv")]
         if moved_ok:
@@ -395,18 +411,7 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         def post(form_fields):
             return client.post_survey(form_fields, files, sent=lambda done, total: progress(
                 STAGE_UPLOAD, done / max(total, 1)))
-        try:
-            job = post(fields)
-        except BackendError as error:
-            # A backend from before survey_id was a survey field refuses any
-            # field it does not know (400). Send the survey without it then:
-            # the map is made the same, only the job does not name its survey.
-            if error.status != 400 or "survey_id" not in str(error):
-                raise
-            result.warnings.append("the cloud does not record which survey made this map yet "
-                                   "(an older backend); Find moving things again may not be "
-                                   "offered for it")
-            job = post({k: v for k, v in fields.items() if k != "survey_id"})
+        job = _post_dropping_unknown(post, fields, result)
         state["job"] = {"job_id": job["job_id"], "map_id": map_id, "posted_at": _now()}
         _write_json(work / "state.json", state)
     progress(STAGE_SERVER)
@@ -448,31 +453,88 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     progress(STAGE_TIDY, 1.0)
 
 
+# Fields a survey upload may carry that an older backend refuses (400 naming
+# the field), with what the run says when it sends the survey without one.
+OPTIONAL_UPLOAD_FIELDS = {
+    "survey_id": "the cloud does not record which survey made this map yet (an older "
+                 "backend); Find moving things again may not be offered for it",
+    "floor_label": "the cloud does not take a floor's name with a survey yet (an older "
+                   "backend), so the floor's name was not set: rename the floor in the map",
+}
+
+
+def _post_dropping_unknown(post, fields: Dict[str, str], result: PipelineResult) -> dict:
+    """POST the survey. A backend from before a field was a survey field
+    refuses any field it does not know (400 naming it). Send the survey again
+    without that field then, if it is one of OPTIONAL_UPLOAD_FIELDS: the map
+    is made the same, without what the field adds, and the result says so."""
+    fields = dict(fields)
+    while True:
+        try:
+            return post(fields)
+        except BackendError as error:
+            dropped = next((name for name in OPTIONAL_UPLOAD_FIELDS
+                            if name in fields and name in str(error)), None)
+            if error.status != 400 or dropped is None:
+                raise
+            result.warnings.append(OPTIONAL_UPLOAD_FIELDS[dropped])
+            del fields[dropped]
+
+
 def _replay_stage(survey_dir: Path, params: dict, config: PipelineConfig,
-                  client: Optional[BackendClient], result: PipelineResult) -> None:
+                  client: Optional[BackendClient], result: PipelineResult,
+                  inputs: Optional[Inputs] = None, rebuild_record: Optional[dict] = None) -> None:
     """The original take, built and written to pipeline/replay/original/
     (kept for a `replay-files` backfill whatever happens next), then the
     survey's record, the take and its files PUT to the backend. It NEVER
     raises: whatever goes wrong -- no cloud address, a refusal, a malformed
     bag the readers trip over -- becomes one warning, and the run goes on
     exactly as it would without this stage. Its own client, so the map's is
-    still made where step 5 has always made it."""
+    still made where step 5 has always made it.
+
+    When the map is the rebuild's (`inputs.source` "rebuild"), the rebuilt
+    path goes up too, as take "rerun-<the rebuild's start>" (source "replay",
+    at the rebuild's rate), placed in the original's frame like an import --
+    and the record is PUT again naming it the map's take (map_take_id,
+    0.0.29), so the console judges the path the map was made from. If that
+    take cannot be made, the record names none (so the original) and the run
+    says so in a warning of its own."""
     try:
-        take = replay.original_take(survey_dir, result.survey_id, _now)
+        contents = replay.survey_contents(survey_dir)
+        take = replay.original_take(survey_dir, result.survey_id, _now, contents=contents)
         notes: List[str] = []
         record = replay.survey_record(survey_dir, params, config, warnings=notes, take=take)
         for note in notes:
             _log("survey replay: " + note)
-        replay.upload(client or BackendClient(config.cloud_api_url, config.cloud_api_key,
-                                              config.http_timeout_s, config.upload_timeout_s),
-                      record, take)
+        client = client or BackendClient(config.cloud_api_url, config.cloud_api_key,
+                                         config.http_timeout_s, config.upload_timeout_s)
+        replay.upload(client, record, take)
     except (ValueError, OSError, BackendError, MemoryError) as error:
         result.warnings.append("the survey replay could not be prepared: {}".format(error))
+        return
     except (Exception, SystemExit) as error:  # noqa: BLE001 -- the replay never costs the map
         import traceback
         traceback.print_exc(file=sys.stderr)
         result.warnings.append("the survey replay could not be prepared: {}: {}".format(
             type(error).__name__, error))
+        return
+    if inputs is None or inputs.source != sources.REBUILT:
+        return
+    what = "the rebuilt path could not be added to the survey replay (its verdict is the live take's)"
+    rebuild_record = rebuild_record or {}
+    try:
+        take_id = replay.rerun_take_id(rebuild_record.get("started_at"), _now)
+        rerun = replay.rebuild_take(survey_dir, result.survey_id, inputs.odometry_file, take_id,
+                                    rebuild_record.get("rate"), _now, contents=contents)
+        replay.upload(client, record, rerun, replace_record=False)
+        client.put_survey({**record, "map_take_id": take_id})
+        _log("survey replay: the rebuilt path is take {}, the map's take".format(take_id))
+    except (ValueError, OSError, BackendError, MemoryError) as error:
+        result.warnings.append("{}: {}".format(what, error))
+    except (Exception, SystemExit) as error:  # noqa: BLE001 -- the replay never costs the map
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        result.warnings.append("{}: {}: {}".format(what, type(error).__name__, error))
 
 
 def path_stats(traj) -> Dict[str, object]:

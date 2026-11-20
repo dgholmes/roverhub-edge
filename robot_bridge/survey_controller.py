@@ -1,4 +1,5 @@
-"""Surveying a site from the console (schema 0.0.23): START_SURVEY, STOP_SURVEY, FIND_MOVING.
+"""Surveying a site from the console (schema 0.0.23): START_SURVEY, STOP_SURVEY, FIND_MOVING,
+and REPROCESS_SURVEY (0.0.29).
 
 Until 2026-11-16 a survey meant SSH to the device and scripts/survey/start.sh
 by hand. This runs the same scripts for the console, with the map growing live
@@ -37,10 +38,21 @@ FIND_MOVING: the pipeline's find_moving on a kept survey, reported the same
   way (processing -> done | failed), for that survey's id. Unlike the others
   its ack waits for the end, and carries {"map_id", "moved_spots"} or
   {"error"} (command_sender).
+REPROCESS_SURVEY ("Process again"; with `rebuild`, "Rebuild from recording"):
+  the processing after Stop & save, run again on a recording still on the
+  robot, with the command's floor, floor name and map for this run only
+  (survey.json is left as the survey asked; pipeline/params.json records
+  what the run used). `rebuild` re-runs the rebuild from the bag, fresh;
+  without it a finished rebuild is reused, as after Stop & save. Reported
+  processing -> uploading -> done | failed; its ack waits for the end, like
+  FIND_MOVING's, within commands.REPROCESS_SURVEY_BUDGET_S.
 
 WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a second survey, or FIND_MOVING, while one is starting, recording or being
-    processed (REJECTED_SURVEY_BUSY);
+    processed (REJECTED_SURVEY_BUSY); REPROCESS_SURVEY then is
+    REJECTED_SURVEY_ACTIVE, and for a survey this robot never had
+    REJECTED_SURVEY_UNKNOWN, or whose bag retention deleted
+    REJECTED_SURVEY_NO_RECORDING;
   * a survey id already used on this device (REJECTED_SURVEY_EXISTS), or one
     that is not a plain name (REJECTED_INVALID_PARAMS: letters, digits, _ . -,
     starting with a letter or digit -- it names a folder);
@@ -70,7 +82,8 @@ config.py) -- start.sh records there when SURVEY_OUT is set:
   cameras/      the optional camera bag (only with cameras on)
   map.pcd       FAST-LIO2's map, from /map_save at Stop & save
   survey.json   what was asked: survey_id, name, floor_index, map_id, cameras,
-                robot_id, site_id, stamp, started_at, stopped_at, elapsed_s
+                floor_label, robot_id, site_id, stamp, started_at, stopped_at,
+                elapsed_s
   logs/         the run's driver / FAST-LIO2 / bag logs
   pipeline/     the pipeline's own work (survey_pipeline)
 
@@ -154,8 +167,10 @@ class PipelineAdapter:
         self._module = module
         self._config = config
 
-    async def process_survey(self, survey_dir, params, report):
-        return await self._module.process_survey(survey_dir, params, report, config=self._config)
+    async def process_survey(self, survey_dir, params, report, **again):
+        """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords
+        (survey_pipeline.runner.process_survey)."""
+        return await self._module.process_survey(survey_dir, params, report, config=self._config, **again)
 
     async def find_moving(self, params, report):
         return await self._module.find_moving(params, report, config=self._config)
@@ -197,6 +212,33 @@ SURVEY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 def plain_survey_id(survey_id: str) -> bool:
     return bool(SURVEY_ID_RE.fullmatch(survey_id)) and ".." not in survey_id
+
+
+def has_recording(survey_dir: Path) -> bool:
+    """The survey's lidar bag is still here (retention deletes bag/ first):
+    bag/ holding an .mcap, or, for a survey recorded by hand, an .mcap
+    anywhere in it but pipeline/ and the camera recordings -- where
+    survey_pipeline.sources.find_lidar_bag looks."""
+    survey_dir = Path(survey_dir)
+    bag = survey_dir / "bag"
+    if bag.exists():
+        return bag.is_file() or any(bag.glob("*.mcap"))
+    for path in survey_dir.rglob("*.mcap"):
+        rel = path.relative_to(survey_dir).parts
+        if rel[0] in ("pipeline", "cameras") or "cameras" in path.parent.name:
+            continue
+        return True
+    return False
+
+
+def _read_survey_json(survey_dir: Path) -> Dict[str, Any]:
+    """survey.json as a dict; {} when there is none (a survey recorded by
+    hand) or it cannot be read."""
+    try:
+        doc = json.loads((Path(survey_dir) / "survey.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
 
 
 def read_boot_id() -> str:
@@ -820,7 +862,9 @@ class SurveyController:
             return
         await self._process(sdir, params)
 
-    async def _process(self, sdir: Path, params) -> None:
+    async def _process(self, sdir: Path, params, rebuild: bool = False, reprocess: bool = False) -> None:
+        """The post-survey pipeline on `sdir`, after Stop & save -- or again
+        (REPROCESS_SURVEY: `reprocess`, and `rebuild` for a fresh rebuild)."""
         pipeline = self._pipeline
         if pipeline is None:
             self._forget()
@@ -831,7 +875,11 @@ class SurveyController:
         self._set(state="processing", stage="Preparing the map", progress=0.0)
         self._remember()
         try:
-            result = await pipeline.process_survey(sdir, params, self._reporter())
+            if reprocess:
+                result = await pipeline.process_survey(sdir, params, self._reporter(),
+                                                       rebuild=rebuild, reprocess=True)
+            else:
+                result = await pipeline.process_survey(sdir, params, self._reporter())
         except Exception as exc:  # noqa: BLE001
             logger.exception("survey: the post-survey pipeline failed")
             result = None
@@ -936,6 +984,93 @@ class SurveyController:
         self._set(state="done", stage=None, progress=1.0,
                   map_id=getattr(result, "map_id", None) or params.map_id,
                   moved_spots=getattr(result, "moved_spots", None))
+
+    # -- REPROCESS_SURVEY --
+    async def reprocess(self, params, by: Optional[str] = None) -> dict:
+        """"Process again" (and, with params.rebuild, "Rebuild from
+        recording"): the processing that follows Stop & save, run again on a
+        recording still on this robot, with params' floor, floor name and map
+        for this run only (survey.json is left as the survey asked;
+        pipeline/params.json says what this run used). Refused at once
+        (SurveyRejected) or run to its end, like FIND_MOVING; returns the
+        ack's result: {"survey_id", "map_id", "moved_spots"} or
+        {"survey_id", "error"}. survey/status follows it as after Stop & save.
+        The run is a task of its own: a command that stops waiting does not
+        stop it."""
+        await self._begin_reprocess(params, by)
+        task = self._task
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return {"survey_id": params.survey_id, "error": "the processing was stopped"}
+            raise
+        status = self._status
+        if status.state == "done":
+            return {"survey_id": params.survey_id, "map_id": status.map_id,
+                    "moved_spots": status.moved_spots}
+        return {"survey_id": params.survey_id, "error": status.error or "the processing failed"}
+
+    async def _begin_reprocess(self, params, by: Optional[str]) -> None:
+        async with self._lock:
+            if self.busy:
+                raise SurveyRejected("REJECTED_SURVEY_ACTIVE",
+                                     f"survey {self._status.survey_id!r} is {self.state} -- try again "
+                                     "when it is done")
+            pipeline = self._pipeline
+            if pipeline is None:
+                raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
+                                     "the post-survey pipeline is not installed on this robot")
+            sdir = self.survey_dir(params.survey_id)
+            if not sdir.is_dir():
+                raise SurveyRejected("REJECTED_SURVEY_UNKNOWN",
+                                     f"this robot has no survey {params.survey_id!r}")
+            if not has_recording(sdir):
+                raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                     f"the recording of survey {params.survey_id!r} is no longer on the "
+                                     "robot (old recordings are deleted to free the disk), so it cannot "
+                                     "be processed again")
+            doc = _read_survey_json(sdir)
+            run = self._reprocess_params(params, doc, sdir)
+            try:
+                _atomic_write(sdir / "pipeline" / "params.json", json.dumps({
+                    **run.model_dump(mode="json"), "rebuild": bool(params.rebuild),
+                    "requested_by": by, "requested_at": utc_now().isoformat()}, indent=2))
+            except OSError:
+                logger.exception("survey: could not write %s", sdir / "pipeline" / "params.json")
+            self._params = run
+            self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
+            self._stop_requested = None
+            self._started_mono = None
+            started_at = doc.get("started_at") if isinstance(doc.get("started_at"), str) else None
+            self._status = self._schema.SurveyStatus(
+                robot_id=self.robot_id, site_id=self.site_id, state="processing",
+                survey_id=run.survey_id, name=run.name, cameras=run.cameras, started_at=started_at,
+                stage="Preparing the map", progress=0.0, updated_at=utc_now().isoformat())
+            self._remember()
+            self._publish()
+            logger.info("survey %s: processing again for %s (floor %d%s, %s%s)", run.survey_id,
+                        by or "unknown", run.floor_index,
+                        f" {run.floor_label!r}" if run.floor_label else "",
+                        f"map {run.map_id}" if run.map_id else "a new map",
+                        ", rebuilt from the recording first" if params.rebuild else "")
+            self._task = asyncio.ensure_future(
+                self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True))
+
+    def _reprocess_params(self, params, doc: dict, sdir: Path):
+        """The StartSurveyParams this run hands the pipeline: the survey's own
+        name and cameras, the command's floor, floor name and map. A floor name
+        the command leaves out is the survey's, when it is the same floor of
+        the same map; a name for another floor would be wrong."""
+        name = doc.get("name") if isinstance(doc.get("name"), str) and doc.get("name").strip() else sdir.name
+        cameras = doc.get("cameras") if doc.get("cameras") in ("off", "front", "front+depth") else "off"
+        label = params.floor_label
+        if label is None and doc.get("floor_index") == params.floor_index and doc.get("map_id") == params.map_id:
+            kept = doc.get("floor_label")
+            label = kept if isinstance(kept, str) and 0 < len(kept) <= 40 else None
+        return self._schema.StartSurveyParams(
+            survey_id=params.survey_id, name=name[:80], floor_index=params.floor_index,
+            map_id=params.map_id, cameras=cameras, floor_label=label)
 
     # -- the live map --
     def _on_map(self, body: dict) -> None:
@@ -1048,6 +1183,8 @@ class SurveyController:
             **existing,
             "survey_id": params.survey_id, "name": params.name, "floor_index": params.floor_index,
             "map_id": params.map_id, "cameras": params.cameras,
+            # 0.0.29: the floor's name, so "Process again" can keep it.
+            "floor_label": getattr(params, "floor_label", None),
             "robot_id": self.robot_id, "site_id": self.site_id,
             "stamp": self._stamp, "started_at": self._status.started_at,
         }
@@ -1130,6 +1267,6 @@ def build_survey_controller(config, publish_status, publish_map, **overrides) ->
 __all__ = [
     "BUSY_STATES", "LIDAR_HELD_STATES", "MapChild", "NavPause", "PipelineAdapter", "ScriptRunner",
     "SurveyController", "SurveyFailed", "SurveyRejected", "build_pipeline", "build_survey_controller",
-    "load_survey_pipeline", "load_survey_schema", "outputs_in", "plain_survey_id", "safe_name",
+    "has_recording", "load_survey_pipeline", "load_survey_schema", "outputs_in", "plain_survey_id", "safe_name",
     "spawn_map_child",
 ]
