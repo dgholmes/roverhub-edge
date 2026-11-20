@@ -120,6 +120,11 @@ class ConnectionManager:
         # The device's map hash (map_integrity), set by main once at start;
         # None without nav or when the files could not be hashed.
         self.nav_map_hash: Optional[str] = None
+        # Survey recordings on this device and its free disk (0.0.29), set by
+        # main's RecordingsWatcher (recordings.py): KeptRecording dicts, newest
+        # first, and GB. [] and None until the first scan ("not reported").
+        self.recordings: list = []
+        self.disk_free_gb: Optional[float] = None
         self._client = mqtt_client_factory()
         # Set and cleared on paho's thread, read anywhere: a bool is enough.
         self._connected = False
@@ -301,6 +306,11 @@ class ConnectionManager:
             # Its content hash (0.0.20): the backend refuses a route planned on
             # another version of the map before START_MISSION.
             "nav_map_hash": self.nav_map_hash if self._config.nav_enabled else None,
+            # Survey recordings kept on the device and its free disk (0.0.29):
+            # Data > Surveys' Keep and Delete recording. An older backend
+            # ignores both.
+            "recordings": list(self.recordings),
+            "disk_free_gb": self.disk_free_gb,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 

@@ -273,7 +273,13 @@ class CommandSender:
         calibration=None,
         map_sync=None,
         nav_stuck_policy=None,
+        recordings_changed: Optional[Callable[[], None]] = None,
     ):
+        # Called (on the loop) once a survey or recording command has finished,
+        # refused or not: main's RecordingsWatcher looks at the disk again, so
+        # the registration's `recordings` follows a Keep or a Delete at once
+        # (0.0.29). None: nothing to tell.
+        self._recordings_changed = recordings_changed
         # What the robot does when a walk gets stuck (0.0.27): an object with
         # `policy` and `set_policy(policy)` (main: the bridge state, which
         # stores it). None with nav off, and SET_NAV_STUCK_POLICY is then
@@ -918,12 +924,17 @@ class CommandSender:
             # the robot quieter than the clip, and turning a blaring announcement
             # down must work whatever state the robot is in.
             self._adapter.set_speak_volume(_volume_fraction(params))
-        elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY"):
+        elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY",
+                              "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
             # hand with the ordinary controls. START/STOP ack once their work is
             # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
-            # goes is on survey/status (survey_controller.py).
-            await self._survey_command(command, params)
+            # goes is on survey/status (survey_controller.py). Keep and Delete
+            # recording (0.0.29) change the survey's files (recordings.py).
+            try:
+                await self._survey_command(command, params)
+            finally:
+                self._tell_recordings_changed()
         elif command.type in ("SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE"):
             result = await self._calibration_command(command.type, params, command.initiated_by)
             if result is not None:
@@ -961,6 +972,17 @@ class CommandSender:
                 await self._survey.start(start, by)
             elif kind == "STOP_SURVEY":
                 await self._survey.stop(_validated(schema.StopSurveyParams, params, ()), by)
+            elif kind in ("SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
+                # A recording kept on the robot (0.0.29): its KEEP file, or the
+                # recording itself gone with its results kept. The ack's result
+                # is {"survey_id", "keep"} or {"survey_id", "bytes_freed"}.
+                keep = kind == "SET_SURVEY_KEEP"
+                model = getattr(schema, "SetSurveyKeepParams" if keep else "SurveyIdParams", None)
+                handler = getattr(self._survey, "set_survey_keep" if keep else "delete_recording", None)
+                if model is None or handler is None:
+                    raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                            "than keeping or deleting a recording (schema 0.0.29)")
+                command.result = await handler(_validated(model, params, ()), by)
             elif kind == "REPROCESS_SURVEY":
                 # "Process again" / "Rebuild from recording" (0.0.29): returns
                 # once the processing has ended, {"map_id", "moved_spots"} or
@@ -985,6 +1007,14 @@ class CommandSender:
                         raise SdkExecutionError(f"finding what moved failed: {result['error']}")
         except SurveyRejected as rejected:
             raise SdkExecutionError(str(rejected)) from rejected
+
+    def _tell_recordings_changed(self) -> None:
+        if self._recordings_changed is None:
+            return
+        try:
+            self._recordings_changed()
+        except Exception:  # noqa: BLE001 -- never fail the command over it
+            logger.exception("telling the recordings watcher failed")
 
     async def _calibration_command(self, kind: str, params: dict, by: Optional[str]) -> Optional[dict]:
         """SET_LIDAR_MOUNT / SET_CALIBRATION_MODE: handed to the calibration,

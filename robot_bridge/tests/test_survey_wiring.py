@@ -462,7 +462,10 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     as test_main_wiring does for the drive channel."""
     import inspect
     src = inspect.getsource(main.run)
-    assert "build_survey_controller(config, connection.publish_survey_status, connection.publish_survey_map)" in src
+    # survey/status goes out through a wrapper that also tells the recordings
+    # watcher when the state changes (recordings.py, 0.0.29)
+    assert "build_survey_controller(config, publish_survey_status, connection.publish_survey_map)" in src
+    assert "connection.publish_survey_status(status)" in src
     assert "safety.survey_source = lambda: survey is not None and survey.lidar_held" in src
     assert "survey=survey," in src and "calibration=calibration," in src
     # restart cleanup before any command can arrive, and never leave the lidar held on the way out

@@ -85,8 +85,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # person's -- except the NAV_RESOLVE the bridge sends for a stuck leg itself
     # ("auto"), let through by MISSION_FORBIDDEN_COMMAND_TYPES below.
     "NAV_RESOLVE", "SET_NAV_STUCK_POLICY",
-    # Processing a survey again (0.0.29) is a person's decision about a map.
-    "REPROCESS_SURVEY",
+    # Processing a survey again (0.0.29) is a person's decision about a map,
+    # and keeping or deleting a recording one about the robot's disk.
+    "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -147,8 +148,12 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # on the device's CPU -- the rebuild in its own ROS domain, never the robot's
 # lidar or legs. Its refusals (a survey active, the recording gone) are the
 # survey controller's.
+# SET_SURVEY_KEEP and DELETE_SURVEY_RECORDING (0.0.29) too: a file in the
+# survey's folder, or its recording gone from the device's disk. Delete's
+# refusals (the survey active, an unknown id) are recordings.py's.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
-                                   "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY"})
+                                   "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
+                                   "DELETE_SURVEY_RECORDING"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -196,7 +201,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
-    "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY",
+    "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

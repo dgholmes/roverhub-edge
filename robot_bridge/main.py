@@ -53,6 +53,7 @@ from shared.schemas.robot_state import NavGoalStatus
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
+from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
@@ -825,8 +826,29 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # lent by the nav stack, the recording, the live map and the post-survey
     # pipeline. None on a device whose shared/ predates 0.0.23. Nothing runs
     # until START_SURVEY: idle, it only publishes its status once.
-    survey = build_survey_controller(config, connection.publish_survey_status, connection.publish_survey_map)
+    # The survey recordings kept on this device and its free disk ride in the
+    # registration (recordings.py, 0.0.29): scanned off the loop every 30 s,
+    # and at once when a survey or recording command finishes or the survey's
+    # state changes; the registration goes out again only when they change.
+    recordings_watcher: RecordingsWatcher | None = None
+    survey_state_seen: list = [None]
+
+    def publish_survey_status(status) -> None:
+        connection.publish_survey_status(status)
+        if recordings_watcher is not None and status.state != survey_state_seen[0]:
+            survey_state_seen[0] = status.state
+            recordings_watcher.poke()
+
+    survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map)
     safety.survey_source = lambda: survey is not None and survey.lidar_held
+
+    def on_recordings(kept: list, disk_free_gb) -> None:
+        connection.recordings = kept
+        connection.disk_free_gb = disk_free_gb
+        publish_registration()
+
+    if survey is not None:
+        recordings_watcher = RecordingsWatcher(survey.survey_root, survey.active_survey_id, on_recordings)
 
     # Tap-to-walk, behind NAV_ENABLED (default off: nothing here runs and the
     # bridge is unchanged). The link is built unstarted; run() starts it
@@ -1084,6 +1106,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         calibration=calibration,
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
+        recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1271,6 +1294,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([log_feed.run(drive_stop)] if log_feed is not None else []),
             # A survey's 1 Hz status and its time and disk guards.
             *([survey.run(drive_stop)] if survey is not None else []),
+            # The recordings in the registration (recordings.py).
+            *([recordings_watcher.run(drive_stop)] if recordings_watcher is not None else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and

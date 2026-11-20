@@ -598,6 +598,17 @@ class SurveyController:
     def busy(self) -> bool:
         return self._status.state in BUSY_STATES
 
+    @property
+    def survey_root(self) -> Path:
+        """<SURVEY_ROOT>: where every survey's folder is (recordings.py scans it)."""
+        return self._root
+
+    def active_survey_id(self) -> Optional[str]:
+        """The survey being started, recorded, saved or processed (FIND_MOVING
+        and REPROCESS_SURVEY included), else None: its recording may not be
+        deleted, and the registration lists it as `processing`."""
+        return self._status.survey_id if self.busy else None
+
     def survey_dir(self, survey_id: str) -> Path:
         """<SURVEY_ROOT>/<survey id> -- survey_pipeline.config.survey_dir_for's rule."""
         if not plain_survey_id(survey_id):
@@ -1071,6 +1082,32 @@ class SurveyController:
         return self._schema.StartSurveyParams(
             survey_id=params.survey_id, name=name[:80], floor_index=params.floor_index,
             map_id=params.map_id, cameras=cameras, floor_label=label)
+
+    # -- SET_SURVEY_KEEP and DELETE_SURVEY_RECORDING (0.0.29, recordings.py) --
+    async def set_survey_keep(self, params, by: Optional[str] = None) -> dict:
+        """Write or remove the survey's KEEP file (retention leaves a kept
+        survey alone). Allowed for the active survey too: it moves nothing.
+        Returns the ack's result {"survey_id", "keep"}."""
+        import recordings  # imports this module: not at the top
+
+        await asyncio.to_thread(recordings.set_keep, self._root, params.survey_id, bool(params.keep))
+        logger.info("survey %s: %s by %s", params.survey_id, "kept for good" if params.keep else "no longer kept",
+                    by or "unknown")
+        return {"survey_id": params.survey_id, "keep": bool(params.keep)}
+
+    async def delete_recording(self, params, by: Optional[str] = None) -> dict:
+        """Delete the survey's recording, keeping its results and survey.json.
+        Under the controller's lock, so no start or reprocess begins on a
+        recording half deleted; refused REJECTED_SURVEY_ACTIVE for the active
+        survey. Returns the ack's result {"survey_id", "bytes_freed"}."""
+        import recordings  # imports this module: not at the top
+
+        async with self._lock:
+            freed = await asyncio.to_thread(recordings.delete_recording, self._root, params.survey_id,
+                                            self.active_survey_id())
+        logger.info("survey %s: recording deleted by %s (%.1f MB freed)", params.survey_id, by or "unknown",
+                    freed / 1e6)
+        return {"survey_id": params.survey_id, "bytes_freed": freed}
 
     # -- the live map --
     def _on_map(self, body: dict) -> None:
