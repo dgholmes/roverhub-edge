@@ -484,6 +484,86 @@ async def test_a_restart_while_processing_does_not_touch_the_recorders(rig):
     assert "being processed" in r.published[-1].error
 
 
+async def test_a_restart_while_processing_stops_what_the_rebuild_left_running(rig):
+    """The map was being rebuilt from the recording when the bridge died: its
+    processes are stopped through the pipeline (by their own pids and node
+    name), never the recorders' stop.sh."""
+    stopped = []
+
+    class Pipeline(FakePipeline):
+        async def stop_rebuild(self, survey_dir):
+            stopped.append(Path(survey_dir))
+            return [4242]
+
+    r = rig(pipeline=Pipeline())
+    r.state_file.parent.mkdir(parents=True)
+    r.state_file.write_text(json.dumps({"survey_id": "sv-9", "stamp": "x_sv-9", "state": "processing",
+                                        "survey_dir": str(r.root / "sv-9")}))
+    await r.c.recover()
+    assert stopped == [r.root / "sv-9"] and r.runner.stops == []
+    assert r.published[-1].state == "failed" and "being processed" in r.published[-1].error
+
+
+async def test_a_rebuild_that_cannot_be_stopped_never_stops_the_bridge_starting(rig):
+    class Pipeline(FakePipeline):
+        async def stop_rebuild(self, survey_dir):
+            raise OSError("no /proc")
+
+    r = rig(pipeline=Pipeline())
+    r.state_file.parent.mkdir(parents=True)
+    r.state_file.write_text(json.dumps({"survey_id": "sv-9", "state": "uploading",
+                                        "survey_dir": str(r.root / "sv-9")}))
+    await r.c.recover()
+    assert r.published[-1].state == "failed" and not r.state_file.exists()
+
+
+async def test_a_restart_mid_survey_does_not_look_for_a_rebuild(rig):
+    stopped = []
+
+    class Pipeline(FakePipeline):
+        async def stop_rebuild(self, survey_dir):
+            stopped.append(survey_dir)
+
+    r = rig(pipeline=Pipeline())
+    r.state_file.parent.mkdir(parents=True)
+    r.state_file.write_text(json.dumps({"survey_id": "sv-9", "stamp": "x_sv-9", "state": "recording",
+                                        "survey_dir": str(r.root / "sv-9")}))
+    await r.c.recover()
+    assert stopped == [] and r.runner.stops == [("x_sv-9", False)]
+
+
+async def test_the_rebuild_stage_and_a_live_map_note_reach_the_status(rig, caplog):
+    """The pipeline's own stage words, with the real state_for_stage: the
+    rebuild is `processing`; an upload stage carrying the live-map note is
+    still `uploading`; the fallback warning is logged."""
+    sc.load_survey_pipeline()
+    common = pytest.importorskip("survey_pipeline.common", reason="survey_pipeline not on path")
+    seen = []
+
+    class Pipeline(FakePipeline):
+        async def process_survey(self, survey_dir, params, report):
+            report(common.STAGE_REBUILD + " (3 of 22 min)", 0.07)
+            seen.append((self_c.state, self_c.status.stage, self_c.status.progress))
+            report(common.STAGE_UPLOAD + " (with the live map: the rebuild could not keep up)", 0.8)
+            seen.append((self_c.state, self_c.status.stage, self_c.status.progress))
+            return SimpleNamespace(map_id="map-draft-1", moved_spots=2, error=None,
+                                   warnings=["the map was not rebuilt from the recording (...)"])
+
+        def state_for_stage(self, stage):
+            return common.state_for_stage(stage)
+
+    r = rig(pipeline=Pipeline())
+    self_c = r.c
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
+    await settle(r.c, "done")
+    assert seen == [("processing", "rebuilding the map from the recording (3 of 22 min)", 0.07),
+                    ("uploading", "uploading the map (with the live map: the rebuild could not keep up)",
+                     0.8)]
+    assert "not rebuilt from the recording" in caplog.text
+
+
 async def test_a_clean_start_publishes_idle_once_and_removes_a_stray_pause(rig):
     r = rig()
     r.pause.parent.mkdir(parents=True)

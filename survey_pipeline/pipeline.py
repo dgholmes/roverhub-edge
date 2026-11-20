@@ -4,10 +4,21 @@
 process (after Stop & save; the map was saved with /map_save and the recorders
 stopped by then -- see fastlio.py):
 
-  1. check the recording: the bag (with /livox/lidar and /Odometry) and
-     FAST-LIO2's map.pcd are there;
-  2. the path the robot walked, from the bag's /Odometry (survey_bag.py, no
+  0. (before this process starts, in the bridge: rebuild.py) FAST-LIO2 is run
+     again on the survey's own bag, in its own ROS domain at normal priority,
+     and pipeline/rebuild/rebuild.json says whether it kept up. Steps 2-4 then
+     read ONE source (sources.py): the rebuild's map.pcd and /Odometry when it
+     kept up, else the live map.pcd and the bag's live /Odometry exactly as
+     before, with a warning in the result. The live map is never changed;
+  1. check the recording: the bag (with /livox/lidar and /Odometry) and the
+     chosen map are there; when both a rebuild and the live run exist, how
+     their paths compare goes into rebuild.json (diagnostic only);
+  2. the path the robot walked, from the chosen /Odometry (survey_bag.py, no
      ROS), thinned as scripts/survey/export_track.py thins it -> track.csv;
+     and that path against the robot's legs (legs_check.py) -> legs_check.json,
+     the rebuild's own comparison when it made one, else made here. Where they
+     disagree goes into the warnings, with when and where (track.csv's time
+     and frame), so the operator knows which part of the map to check;
   3. the map, re-written as plain x,y,z float32 (a third of FAST-LIO2's file,
      which carries normals) -> cloud.pcd;
   4. what moved (moving.py over the vendored transient_filter.py) ->
@@ -34,9 +45,10 @@ would rotate it a second time -- by an amount the device would not know. One
 levelling, done once, and read back, keeps every layer in the same frame by
 construction.
 
-Steps 2-4 are cached in pipeline/ against the inputs' size and mtime, so a
-re-run after a failed upload (`python -m survey_pipeline process DIR`) goes
-straight to the upload.
+Steps 2-4 are cached in pipeline/ against the inputs' size and mtime -- and
+which source they came from, so a rebuild that appears (or a --no-rebuild
+re-run) redoes them -- so a re-run after a failed upload (`python -m
+survey_pipeline process DIR`) goes straight to the upload.
 
 find-moving (FIND_MOVING): re-judge the kept counts (or the bag, if the counts
 are gone) at another sensitivity and PUT the list and its points to
@@ -54,11 +66,11 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 import numpy as np
 
-from . import mcap_lite
+from . import legs_check, mcap_lite, sources
 from .backend import BackendClient, BackendError
 from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, STAGE_CHECKING, STAGE_CLOUD, STAGE_MOVING,
                      STAGE_PLANNING, STAGE_REJUDGE, STAGE_SERVER, STAGE_TIDY, STAGE_TRACK,
@@ -133,65 +145,82 @@ def export_track_module():
 # --------------------------------------------------------------------------
 
 class Inputs:
-    def __init__(self, survey_dir: Path):
+    """The survey's bag, and the map and /Odometry steps 2-4 read: the
+    rebuild's when it kept up, else the live ones (sources.choose).
+    `prefer="live"` forces the live ones."""
+
+    def __init__(self, survey_dir: Path, prefer: Optional[str] = None):
         self.dir = Path(survey_dir)
         if not self.dir.is_dir():
             raise PipelineError("there is no survey recording at {}".format(self.dir))
-        self.bag_file = self._find_bag()
-        self.map_file = self._find_map()
+        self.bag_dir, self.bag_file = sources.find_lidar_bag(self.dir)
+        chosen = sources.choose(self.dir, self.bag_file, prefer)
+        self.source = chosen.source
+        self.source_why = chosen.why
+        self.map_file = chosen.map_file
+        self.odometry_file = chosen.odometry_file
         self.work = self.dir / WORK
 
-    def _find_bag(self) -> Path:
-        candidates: List[Path] = []
-        if (self.dir / "bag").exists():
-            candidates = [self.dir / "bag"]
-        else:
-            for path in sorted(self.dir.rglob("*.mcap")):
-                rel = path.relative_to(self.dir).parts
-                if rel[0] in (WORK, "cameras") or "cameras" in path.parent.name:
-                    continue
-                candidates.append(path.parent if path.parent != self.dir else path)
-            candidates = sorted(set(candidates))
-        if not candidates:
-            raise PipelineError("the survey's lidar recording (bag/) is missing from {}"
-                                .format(self.dir))
-        if len(candidates) > 1:
-            raise PipelineError("more than one lidar recording in {}: {}".format(
-                self.dir, ", ".join(str(c.relative_to(self.dir)) for c in candidates)))
-        try:
-            files = mcap_lite.bag_files(candidates[0])
-        except mcap_lite.McapError as error:
-            raise PipelineError(str(error)) from None
-        if len(files) != 1:
-            raise PipelineError("the lidar recording is split into {} files; record it as one "
-                                "(no --max-bag-size)".format(len(files)))
-        self.bag_dir = candidates[0]
-        return files[0]
-
-    def _find_map(self) -> Path:
-        named = self.dir / "map.pcd"
-        if named.is_file():
-            found = [named]
-        else:
-            found = sorted(p for p in self.dir.glob("*.pcd") if p.is_file())
-        if not found:
-            raise PipelineError("FAST-LIO2's map is missing from {}. It is written only by "
-                                "/map_save while FAST-LIO2 is still running -- stopping it saves "
-                                "nothing (guide 12 sec. 5)".format(self.dir))
-        if len(found) > 1:
-            raise PipelineError("more than one map in {}: {}".format(
-                self.dir, ", ".join(p.name for p in found)))
-        if found[0].stat().st_size == 0:
-            raise PipelineError("FAST-LIO2's map {} is empty: publish.map_en must stay true "
-                                "while surveying (guide 12 sec. 5)".format(found[0].name))
-        return found[0]
-
     def fingerprint(self) -> Dict[str, object]:
-        out = {}
+        """What steps 2-4's cache is good for. The live source keeps the
+        fingerprint it always had (a retry after a failed upload still skips
+        the search); the rebuild adds its source and its /Odometry, so a
+        change of source redoes the steps."""
+        out: Dict[str, object] = {}
         for key, path in (("bag", self.bag_file), ("map", self.map_file)):
             st = path.stat()
             out[key] = [path.name, st.st_size, int(st.st_mtime)]
+        if self.source != sources.LIVE:
+            st = self.odometry_file.stat()
+            out["source"] = self.source
+            out["odometry"] = [self.odometry_file.name, st.st_size, int(st.st_mtime)]
         return out
+
+
+def _check_legs(inputs: "Inputs", record: Optional[dict], state: dict,
+                result: PipelineResult) -> None:
+    """pipeline/legs_check.json for the path steps 2-4 use, its summary in the
+    result, and a warning where the path and the legs disagree."""
+    out = inputs.work / "legs_check.json"
+    data = None
+    legs = (record or {}).get("legs") or {}
+    if legs:
+        if inputs.source == sources.REBUILT:
+            name = legs.get("file") if record.get("used") == sources.REBUILT else None
+        else:
+            name = "legs-live.json" if legs.get("live") else None
+        if name:
+            data = legs_check.load(sources.rebuild_dir(inputs.dir) / name)
+    if data is None and state.get("legs") and out.is_file():
+        data = legs_check.load(out)
+    if data is None:
+        try:
+            check = legs_check.check_files(
+                inputs.bag_file, None if inputs.source == sources.LIVE else inputs.odometry_file,
+                inputs.source)
+        except (OSError, mcap_lite.McapError, ValueError) as error:
+            check = legs_check.unavailable("the check could not run: {}".format(error),
+                                           inputs.source)
+        data = check.to_json()
+    data["source"] = inputs.source
+    _write_json(out, data)
+    check = legs_check.from_json(data)
+    state["legs"] = {"available": check.available, "agrees": check.agrees,
+                     "flagged_s": check.flagged_s}
+    _write_json(inputs.work / "state.json", state)
+    result.details["legs_check"] = check.summary()
+    # A live fallback's warning (rebuild.json) already carries the legs' part.
+    already = (inputs.source == sources.LIVE and (record or {}).get("used") == sources.LIVE
+               and (record or {}).get("legs_warning"))
+    if not already:
+        what = "the rebuilt map's path" if inputs.source == sources.REBUILT else "the map's path"
+        warning = legs_check.describe(check, what)
+        if warning:
+            result.warnings.append(warning)
+    if check.available:
+        _log("survey {}: path vs legs: {}".format(
+            result.survey_id, "agrees (median {:.2f} m per 2 s)".format(check.median_m)
+            if check.agrees else "DISAGREES for {:.0f} s".format(check.flagged_s)))
 
 
 def _read_json(path: Path) -> Optional[dict]:
@@ -214,9 +243,13 @@ def _write_json(path: Path, data) -> None:
 
 def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
                 report: Optional[Report] = None, fresh: bool = False,
-                client: Optional[BackendClient] = None) -> PipelineResult:
+                client: Optional[BackendClient] = None,
+                source: Optional[str] = None) -> PipelineResult:
     """The whole post-survey run. Never raises for an expected failure: the
-    result's `error` says what went wrong, and the recording is kept."""
+    result's `error` says what went wrong, and the recording is kept.
+    `fresh` redoes every step but keeps pipeline/rebuild/ (the rebuild is the
+    bridge's, rebuild.py) and the log; `source="live"` uses the live map and
+    path even where a rebuild kept up."""
     progress = Progress(PROCESS_PLAN, report)
     survey_id = params.get("survey_id") or Path(survey_dir).name
     result = PipelineResult(survey_id=survey_id)
@@ -226,9 +259,15 @@ def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
         if not Path(survey_dir).is_dir():
             raise PipelineError("there is no survey recording at {}".format(survey_dir))
         if fresh and work.exists():
-            shutil.rmtree(work)
+            for item in work.iterdir():
+                if item.name in (sources.REBUILD, "pipeline.log"):
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
         with retention.Running(survey_dir):
-            _process(Path(survey_dir), params, config, progress, result, client)
+            _process(Path(survey_dir), params, config, progress, result, client, source)
     except PipelineError as error:
         result.error = str(error)
     except BackendError as error:
@@ -243,10 +282,11 @@ def run_process(survey_dir: Path, params: dict, config: PipelineConfig,
 
 
 def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: Progress,
-             result: PipelineResult, client: Optional[BackendClient]) -> None:
+             result: PipelineResult, client: Optional[BackendClient],
+             source: Optional[str] = None) -> None:
     mods = load()
     progress(STAGE_CHECKING)
-    inputs = Inputs(survey_dir)
+    inputs = Inputs(survey_dir, prefer=source)
     work = inputs.work
     work.mkdir(parents=True, exist_ok=True)
     state = _read_json(work / "state.json") or {}
@@ -254,18 +294,31 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     if state.get("inputs") != fingerprint:
         state = {"inputs": fingerprint}
     survey_id = result.survey_id
-    _log("survey {}: bag {} ({:.0f} MB), map {} ({:.0f} MB)".format(
+    _log("survey {}: bag {} ({:.0f} MB), map {} ({:.0f} MB), path {} -- the {} source: {}".format(
         survey_id, inputs.bag_file, inputs.bag_file.stat().st_size / 1e6, inputs.map_file,
-        inputs.map_file.stat().st_size / 1e6))
+        inputs.map_file.stat().st_size / 1e6, inputs.odometry_file, inputs.source,
+        inputs.source_why))
+    result.details["map_source"] = {"source": inputs.source, "why": inputs.source_why}
+    record = sources.read_record(survey_dir)
+    if record is not None:
+        result.details["rebuild"] = {k: record.get(k) for k in (
+            "used", "kept_up", "rate", "poses", "scans", "wall_s") if k in record}
+        if record.get("warning") and inputs.source == sources.LIVE and source != sources.LIVE:
+            result.warnings.append(str(record["warning"]))
 
     # 2. the path walked
     progress(STAGE_TRACK)
     sb = mods["sb"]
     traj = _tool("reading the recording's path",
-                 lambda: sb.read_trajectory(inputs.bag_file))
+                 lambda: sb.read_trajectory(inputs.odometry_file))
     if isinstance(traj, int):
-        raise PipelineError("the recording has no path from FAST-LIO2 (fewer than two "
-                            "/Odometry messages): was FAST-LIO2 running during the survey?")
+        if inputs.source == sources.LIVE:
+            raise PipelineError("the recording has no path from FAST-LIO2 (fewer than two "
+                                "/Odometry messages): was FAST-LIO2 running during the survey?")
+        raise PipelineError("the rebuilt path has fewer than two poses ({}); run `python -m "
+                            "survey_pipeline process {} --no-rebuild` to use the live one".format(
+                                inputs.odometry_file, survey_dir))
+    _compare_paths(inputs, traj, sb)
     track_path = work / "track.csv"
     if not (state.get("track") and track_path.is_file()):
         export = export_track_module()
@@ -279,6 +332,7 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
                           "jumps": int((steps > 1.0).sum())}
         _write_json(work / "state.json", state)
     result.details["track"] = state["track"]
+    _check_legs(inputs, record, state, result)
 
     # 3. the map as x,y,z
     progress(STAGE_CLOUD)
@@ -383,6 +437,53 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     except OSError as error:
         result.warnings.append("could not tidy old recordings: {}".format(error))
     progress(STAGE_TIDY, 1.0)
+
+
+def path_stats(traj) -> Dict[str, object]:
+    """Path length, largest step and height range of a FAST-LIO2 path: the
+    three numbers that showed the 2026-11-18 live run going wrong (5.7 km,
+    64 m steps, 1.9 km of height) and its replay not (largest step 7 cm)."""
+    positions = np.asarray(traj.positions, dtype=np.float64)
+    steps = (np.linalg.norm(np.diff(positions, axis=0), axis=1) if len(positions) > 1
+             else np.zeros(0))
+    return {"poses": int(len(positions)),
+            "seconds": round(float((traj.stamps[-1] - traj.stamps[0]) / 1e9), 1),
+            "path_m": round(float(steps.sum()), 2),
+            "largest_step_m": round(float(steps.max()) if len(steps) else 0.0, 3),
+            "z_range_m": round(float(np.ptp(positions[:, 2])) if len(positions) else 0.0, 3)}
+
+
+def _compare_paths(inputs: Inputs, traj, sb) -> None:
+    """Diagnostic only: the rebuild's path beside the live run's, written
+    into rebuild.json once. Never fails the run."""
+    record = sources.read_record(inputs.dir)
+    if record is None or "comparison" in record:
+        return
+    rebuilt_file = sources.rebuilt_odometry_file(inputs.dir)
+    if rebuilt_file is None:
+        return
+    comparison: Dict[str, object] = {}
+    for name, path in (("rebuild", rebuilt_file), ("live", inputs.bag_file)):
+        try:
+            other = traj if path == inputs.odometry_file else sb.read_trajectory(path)
+            comparison[name] = path_stats(other)
+        except SystemExit as stop:
+            comparison[name] = {"error": str(stop.code)}
+        except Exception as error:  # noqa: BLE001 -- diagnostic only
+            comparison[name] = {"error": str(error)}
+    record["comparison"] = comparison
+    try:
+        sources.write_record(inputs.dir, record)
+    except OSError as error:
+        _log("rebuild.json not updated: {}".format(error))
+    for name in ("rebuild", "live"):
+        stats = comparison.get(name) or {}
+        if "error" in stats:
+            _log("path, {}: {}".format(name, stats["error"]))
+        else:
+            _log("path, {}: {} poses, {} m long, largest step {} m, height range {} m".format(
+                name, stats["poses"], stats["path_m"], stats["largest_step_m"],
+                stats["z_range_m"]))
 
 
 def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: Progress,
@@ -563,9 +664,15 @@ def _find_moving_in(survey_id, map_id, floor, sensitivity, survey_dir, work, clo
             raise PipelineError("survey {}'s recording and its saved counts are both gone; it "
                                 "cannot be searched again".format(survey_id)) from None
         expected = mcap_lite.metadata_counts(inputs.bag_dir).get(LIDAR_TOPIC)
+        # The same path the map was made with: the rebuild's when it was used.
+        traj = _tool("reading the recording's path",
+                     lambda: mods["sb"].read_trajectory(inputs.odometry_file))
+        if isinstance(traj, int):
+            raise PipelineError("survey {}'s path is gone; it cannot be searched again"
+                                .format(survey_id))
         counts, tally = moving.count(inputs.bag_file, cloud,
                                      lambda f: progress(STAGE_REJUDGE, 0.9 * f),
-                                     expected_scans=expected)
+                                     expected_scans=expected, traj=traj)
         moving.save_counts(counts, counts_path, tally, inputs.bag_file.name)
         meta = {"scans": tally}
     found = moving.judge(counts, cloud, sensitivity, meta)

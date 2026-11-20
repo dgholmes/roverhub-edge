@@ -21,6 +21,14 @@ stdout:
 
 and its log (everything the vendored tools print) to
 `<survey_dir>/pipeline/pipeline.log` (`find_moving.log` for FIND_MOVING).
+
+Before the child, process_survey rebuilds the map from the recording
+(rebuild.py: FAST-LIO2 re-run on the survey's bag), HERE, in the bridge's
+process and at its priority -- never inside the child, whose `nice` its
+children would inherit. The rebuild takes the first REBUILD_SHARE of the
+run's 0..1; the child's own 0..1 is scaled into the rest. When the rebuild
+did not keep up, the child's stages carry a note saying the live map is in
+use, and the result a warning (written by the child from rebuild.json).
 """
 from __future__ import annotations
 
@@ -32,7 +40,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from .common import PipelineResult, Report
+from . import rebuild
+from .common import REBUILD_SHARE, PipelineResult, Report
 from .config import PipelineConfig
 
 logger = logging.getLogger("survey_pipeline")
@@ -145,18 +154,56 @@ async def _stop(process) -> None:
 
 async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          config: Optional[PipelineConfig] = None, fresh: bool = False,
-                         timeout_s: float = DEFAULT_TIMEOUT_S) -> PipelineResult:
+                         timeout_s: float = DEFAULT_TIMEOUT_S,
+                         rebuilder=None) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
-    and the recorders stopped): make the draft map from `survey_dir` and upload
+    and the recorders stopped): rebuild the map from the recording (unless
+    SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
     it. `params` is the survey's StartSurveyParams (name, floor_index, map_id,
     survey_id). `report(stage, progress)` gets plain-words stages and the whole
-    run's 0..1. Never raises for a failed run: see PipelineResult.error."""
+    run's 0..1. Never raises for a failed run: see PipelineResult.error.
+    Cancelling it stops the rebuild's processes or the child, whichever runs.
+    `rebuilder` replaces rebuild.rebuild_survey (tests)."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
-    job = {"command": "process", "survey_dir": str(survey_dir), "params": _plain(params),
+    plain = _plain(params)
+    share, note = 0.0, None
+    if config.rebuild.enabled and survey_dir.is_dir():
+        share = REBUILD_SHARE
+
+        async def rebuild_report(stage: str, fraction: float) -> None:
+            await _call_report(report, stage, round(share * float(fraction), 4))
+
+        try:
+            outcome = await (rebuilder or rebuild.rebuild_survey)(
+                survey_dir, plain, config, rebuild_report, fresh=fresh)
+            note = outcome.note
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- the live map is the fallback; never the run
+            logger.exception("survey pipeline: the rebuild failed; the live map is used")
+            note = "with the live map: the rebuild failed"
+
+    async def child_report(stage: str, progress: float) -> None:
+        text = "{} ({})".format(stage, note) if note else stage
+        await _call_report(report, text, round(share + (1.0 - share) * float(progress), 4))
+
+    job = {"command": "process", "survey_dir": str(survey_dir), "params": plain,
            "fresh": bool(fresh)}
     log_path = survey_dir / "pipeline" / "pipeline.log" if survey_dir.is_dir() else None
-    return await _run(job, config, report, log_path, timeout_s)
+    return await _run(job, config, child_report if report is not None else None, log_path,
+                      timeout_s)
+
+
+async def stop_rebuild(survey_dir, *, config: Optional[PipelineConfig] = None) -> list:
+    """Stop what a rebuild of `survey_dir` left running (a bridge restarted
+    mid-rebuild): by its own pids and its own node name only. The pids
+    signalled; never raises."""
+    try:
+        return await rebuild.stop_leftovers(Path(survey_dir))
+    except Exception:  # noqa: BLE001 -- cleanup must never stop a bridge starting
+        logger.exception("survey pipeline: stopping a previous rebuild failed")
+        return []
 
 
 async def find_moving(params, report: Optional[Report] = None, *,

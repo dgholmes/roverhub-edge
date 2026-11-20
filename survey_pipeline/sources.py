@@ -1,0 +1,160 @@
+"""Which recording the pipeline's steps read: the map and path made live, or rebuilt.
+
+A survey folder holds two candidate sources for steps 2-4 (track, cloud,
+moved) of pipeline.py:
+
+  live      <survey>/map.pcd, the live FAST-LIO2's /map_save at Stop & save,
+            and the /Odometry it published, recorded in <survey>/bag/;
+  rebuild   <survey>/pipeline/rebuild/map.pcd and the /Odometry bag in
+            <survey>/pipeline/rebuild/odometry/, from FAST-LIO2 re-run on
+            the same bag after the recorders stopped (rebuild.py).
+
+`rebuild.json` beside them says which one to use: `"used": "rebuild"` only
+when the rebuild kept up with the bag. Anything else -- no record, the
+rebuild turned off, fell behind, failed, or its files gone -- is the live
+map and path, exactly as before the rebuild existed. The live files are never
+changed by the rebuild, so they stay the fallback and the reference.
+
+Numpy-free, like everything the bridge imports (rebuild.py runs in the
+bridge; pipeline.py, which uses this too, runs in the child).
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from . import mcap_lite
+from .common import PipelineError
+
+WORK = "pipeline"
+REBUILD = "rebuild"
+RECORD = "rebuild.json"
+REBUILD_MAP = "map.pcd"
+REBUILD_ODOMETRY = "odometry"
+LIVE = "live"
+REBUILT = "rebuild"
+
+
+def work_dir(survey_dir: Path) -> Path:
+    return Path(survey_dir) / WORK
+
+
+def rebuild_dir(survey_dir: Path) -> Path:
+    return work_dir(survey_dir) / REBUILD
+
+
+def record_path(survey_dir: Path) -> Path:
+    return rebuild_dir(survey_dir) / RECORD
+
+
+def read_record(survey_dir: Path) -> Optional[dict]:
+    """pipeline/rebuild/rebuild.json, or None (none, or unreadable)."""
+    try:
+        data = json.loads(record_path(survey_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_record(survey_dir: Path, record: dict) -> None:
+    path = record_path(survey_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2, default=str) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def find_lidar_bag(survey_dir: Path) -> Tuple[Path, Path]:
+    """(bag directory, its one .mcap file): the survey's lidar recording."""
+    survey_dir = Path(survey_dir)
+    candidates: List[Path] = []
+    if (survey_dir / "bag").exists():
+        candidates = [survey_dir / "bag"]
+    else:
+        for path in sorted(survey_dir.rglob("*.mcap")):
+            rel = path.relative_to(survey_dir).parts
+            if rel[0] in (WORK, "cameras") or "cameras" in path.parent.name:
+                continue
+            candidates.append(path.parent if path.parent != survey_dir else path)
+        candidates = sorted(set(candidates))
+    if not candidates:
+        raise PipelineError("the survey's lidar recording (bag/) is missing from {}"
+                            .format(survey_dir))
+    if len(candidates) > 1:
+        raise PipelineError("more than one lidar recording in {}: {}".format(
+            survey_dir, ", ".join(str(c.relative_to(survey_dir)) for c in candidates)))
+    try:
+        files = mcap_lite.bag_files(candidates[0])
+    except mcap_lite.McapError as error:
+        raise PipelineError(str(error)) from None
+    if len(files) != 1:
+        raise PipelineError("the lidar recording is split into {} files; record it as one "
+                            "(no --max-bag-size)".format(len(files)))
+    return candidates[0], files[0]
+
+
+def find_live_map(survey_dir: Path) -> Path:
+    """FAST-LIO2's map from the survey itself (/map_save at Stop & save)."""
+    survey_dir = Path(survey_dir)
+    named = survey_dir / "map.pcd"
+    if named.is_file():
+        found = [named]
+    else:
+        found = sorted(p for p in survey_dir.glob("*.pcd") if p.is_file())
+    if not found:
+        raise PipelineError("FAST-LIO2's map is missing from {}. It is written only by "
+                            "/map_save while FAST-LIO2 is still running -- stopping it saves "
+                            "nothing (guide 12 sec. 5)".format(survey_dir))
+    if len(found) > 1:
+        raise PipelineError("more than one map in {}: {}".format(
+            survey_dir, ", ".join(p.name for p in found)))
+    if found[0].stat().st_size == 0:
+        raise PipelineError("FAST-LIO2's map {} is empty: publish.map_en must stay true "
+                            "while surveying (guide 12 sec. 5)".format(found[0].name))
+    return found[0]
+
+
+def rebuilt_odometry_file(survey_dir: Path) -> Optional[Path]:
+    """The rebuild's /Odometry .mcap, when there is exactly one."""
+    folder = rebuild_dir(survey_dir) / REBUILD_ODOMETRY
+    try:
+        files = mcap_lite.bag_files(folder)
+    except mcap_lite.McapError:
+        return None
+    return files[0] if len(files) == 1 else None
+
+
+@dataclass(frozen=True)
+class Sources:
+    """What steps 2-4 read. `source` is "rebuild" or "live"; `why` in plain words."""
+    source: str
+    map_file: Path
+    odometry_file: Path
+    why: str
+
+
+def choose(survey_dir: Path, bag_file: Path, prefer: Optional[str] = None) -> Sources:
+    """The rebuild's map and path when rebuild.json says the rebuild kept up
+    and both files are there; else the live ones. `prefer="live"` forces the
+    live ones (the CLI's --no-rebuild)."""
+    survey_dir = Path(survey_dir)
+    record = read_record(survey_dir)
+    if prefer == LIVE:
+        why = "the live map was asked for"
+    elif record is None:
+        why = "no rebuild was made"
+    elif record.get("used") != REBUILT:
+        why = str(record.get("why") or "the rebuild was not used")
+    else:
+        rmap = rebuild_dir(survey_dir) / str(record.get("map") or REBUILD_MAP)
+        odom = rebuilt_odometry_file(survey_dir)
+        if not rmap.is_file() or rmap.stat().st_size == 0:
+            why = "the rebuilt map is missing"
+        elif odom is None:
+            why = "the rebuilt path is missing"
+        else:
+            return Sources(REBUILT, rmap, odom, str(record.get("why") or "the rebuild kept up"))
+    return Sources(LIVE, find_live_map(survey_dir), Path(bag_file), why)

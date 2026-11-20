@@ -36,7 +36,8 @@
 # ~/.local/state/roverhub/nav.pause; the bridge creates and removes it), this
 # script stops the driver and the stack and waits -- the unit stays active --
 # and once the file is gone and no survey driver or FAST-LIO2 is left, it
-# starts both again. A pause file written before this boot (its boot_id is not
+# starts both again (a FAST-LIO2 rebuilding a saved survey's map from its bag
+# does not count: survey_holds_lidar). A pause file written before this boot (its boot_id is not
 # this boot's) is ignored: a reboot mid-survey must not keep nav off. A pause
 # file present when the unit starts means a survey holds the lidar, so the
 # "already running" refusal below does not apply then.
@@ -234,8 +235,27 @@ pause_requested() {
 
 # exit 0 while a survey's driver or FAST-LIO2 still runs. Taking the lidar
 # back before they are gone would put two drivers on its ports.
+#
+# Not counted: the FAST-LIO2 that rebuilds a saved survey's map from its bag
+# after Stop & save (survey_pipeline/rebuild.py). It replays a file in its own
+# ROS domain and never touches the lidar, and it runs for about as long as the
+# survey did: nav must not wait for it. It is told apart by its node name,
+# `-r __node:=rebuild_lio_<survey>`, in /proc/<pid>/cmdline. A FAST-LIO2 whose
+# pid cannot be listed or read counts, the safe side.
 survey_holds_lidar() {
-    pgrep -x livox_ros_drive >/dev/null 2>&1 || pgrep -x fastlio_mapping >/dev/null 2>&1
+    pgrep -x livox_ros_drive >/dev/null 2>&1 && return 0
+    local pids pid
+    pids="$(pgrep -x fastlio_mapping 2>/dev/null)" || return 1
+    [ -n "$pids" ] || return 0
+    for pid in $pids; do
+        is_survey_rebuild "$pid" || return 0
+    done
+    return 1
+}
+
+# exit 0 when process $1 is a survey map rebuild's FAST-LIO2 (above).
+is_survey_rebuild() {
+    tr '\0' '\n' 2>/dev/null < "${PROC_DIR:-/proc}/$1/cmdline" | grep -q '^__node:=rebuild_lio_'
 }
 
 # Run in the background beside the children: exits 76 once a pause is asked for.

@@ -17,7 +17,16 @@ START_SURVEY (ack once the start is under way; the rest is on survey/status):
 STOP_SURVEY save (ack once the stop is under way):
   saving     /map_save, then the recorders stop (stop.sh); the pause file is
              removed, so nav comes back by itself
-  processing the post-survey pipeline (survey_pipeline.process_survey):
+  processing the post-survey pipeline (survey_pipeline.process_survey). First
+             "rebuilding the map from the recording (n of m min)": FAST-LIO2
+             re-run on the survey's own bag (survey_pipeline/rebuild.py), in
+             ROS domain SURVEY_REBUILD_DOMAIN_ID (78) on this host only, at
+             the bridge's own priority, about the survey's length at
+             SURVEY_REBUILD_RATE 1.0 -- with nav already back. If it kept up
+             (poses >= 99 % of scans, one retry at half the rate) its map and
+             path are the ones used; if not, the live map and path, as
+             before, and the later stages say "(with the live map: ...)"
+             and the result carries the warning. SURVEY_REBUILD=0 skips it.
   uploading  find what moved, build the planning grid, upload a draft map
   done       with the draft's map_id and how many moved spots it found
 STOP_SURVEY discard: the recorders stop without saving, the survey's folder
@@ -49,7 +58,10 @@ progress is kept in BRIDGE_STATE_DIR/survey-active.json; a bridge that starts
 and finds it stops whatever is left of the recorders (stop.sh --no-save; the
 bridge's own unit usually took them down already: KillMode=control-group),
 keeps the recording, removes the pause file and publishes `failed` saying so.
-The same happens on a clean shutdown (close()).
+The same happens on a clean shutdown (close()). A bridge that stopped while
+the map was being processed also stops what the rebuild left running
+(survey_pipeline.stop_rebuild: its own pids and its own node name, never
+`pkill`); a cancelled run stops them on its way out.
 
 WHERE THINGS ARE: one folder per survey, <SURVEY_ROOT>/<survey id>/ (default
 ~/surveys), in the layout the post-survey pipeline reads (survey_pipeline/
@@ -147,6 +159,12 @@ class PipelineAdapter:
 
     async def find_moving(self, params, report):
         return await self._module.find_moving(params, report, config=self._config)
+
+    async def stop_rebuild(self, survey_dir) -> list:
+        stop = getattr(self._module, "stop_rebuild", None)
+        if stop is None:
+            return []
+        return await stop(survey_dir, config=self._config)
 
     def state_for_stage(self, stage: str) -> str:
         return self._module.state_for_stage(stage)
@@ -612,6 +630,16 @@ class SurveyController:
                 await self._runner.stop(stamp, save=False)
             except Exception:  # noqa: BLE001 -- the pause must still go
                 logger.exception("survey: stopping the previous recorders failed")
+        if kept and was in ("processing", "uploading"):
+            # The map was being rebuilt from the recording, perhaps: its
+            # FAST-LIO2, recorder and player are stopped by their own pids and
+            # node name (the unit's cgroup usually took them down already).
+            stop = getattr(self._pipeline, "stop_rebuild", None)
+            if stop is not None:
+                try:
+                    await stop(Path(kept))
+                except Exception:  # noqa: BLE001 -- never stop the bridge starting
+                    logger.exception("survey: stopping the previous rebuild failed")
         self._pause.release()
         self._forget()
         where = f" -- the recording is kept ({kept})" if kept else ""
@@ -811,6 +839,8 @@ class SurveyController:
         else:
             error = getattr(result, "error", None)
         self._forget()
+        for warning in (getattr(result, "warnings", None) or []):
+            logger.warning("survey %s: %s", params.survey_id, warning)
         if error or result is None or not getattr(result, "map_id", None):
             self._set(state="failed", stage=None, progress=None,
                       error=error or "the post-survey pipeline made no map")

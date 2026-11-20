@@ -1,10 +1,17 @@
 """Run the post-survey pipeline by hand, on the robot (guide 17).
 
     python -m survey_pipeline process ~/surveys/<id> [--name "Office"] [--floor 0]
-                                                     [--map-id MAP] [--fresh]
+                                                     [--map-id MAP] [--fresh] [--no-rebuild]
+    python -m survey_pipeline rebuild ~/surveys/<id> [--rate 1.0] [--fresh] [--stop]
     python -m survey_pipeline find-moving <id> --map-id MAP [--floor 0] [--sensitivity 0.5]
     python -m survey_pipeline retention [--dry-run]
     python -m survey_pipeline save-map ~/surveys/<id>/map.pcd
+
+`process` first rebuilds the map from the recording (rebuild.py), as the
+console's Stop & save does, unless that was already done for this bag
+(pipeline/rebuild/rebuild.json) or --no-rebuild says to use the live map.
+`rebuild` does only that step; `rebuild --stop` stops what a rebuild of that
+survey left running.
 
 From roverhub-edge/ (or with it on PYTHONPATH), with the bridge's venv python.
 The cloud address, device key, site and robot come from the environment, and
@@ -22,6 +29,7 @@ import json
 import os
 import sys
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -70,7 +78,7 @@ def _child() -> int:
 
         if job["command"] == "process":
             result = run_process(Path(job["survey_dir"]), job["params"], config, report,
-                                 fresh=bool(job.get("fresh")))
+                                 fresh=bool(job.get("fresh")), source=job.get("source"))
         elif job["command"] == "find-moving":
             result = run_find_moving(job["params"], config, report)
         else:
@@ -84,6 +92,19 @@ def _child() -> int:
 
 def _print_progress(stage: str, progress: float) -> None:
     print("[{:4.0%}] {}".format(progress, stage), file=sys.stderr, flush=True)
+
+
+async def _print_rebuild_progress(stage: str, fraction: float) -> None:
+    print("[rebuild {:4.0%}] {}".format(fraction, stage), file=sys.stderr, flush=True)
+
+
+def _rebuild(survey_dir: Path, params: dict, config: PipelineConfig, fresh: bool) -> dict:
+    from .rebuild import rebuild_survey
+    outcome = asyncio.run(rebuild_survey(survey_dir, params, config, _print_rebuild_progress,
+                                         fresh=fresh))
+    if outcome.warning:
+        print("WARNING: " + outcome.warning, file=sys.stderr)
+    return outcome.record
 
 
 def _params_from_dir(survey_dir: Path) -> dict:
@@ -113,7 +134,16 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--floor", type=int, help="floor index (default 0)")
     p.add_argument("--map-id", help="replace this map's floor (default: a new map)")
     p.add_argument("--fresh", action="store_true",
-                   help="redo everything, ignoring the cached steps in pipeline/")
+                   help="redo everything, the rebuild too, ignoring the cached steps in pipeline/")
+    p.add_argument("--no-rebuild", action="store_true",
+                   help="use the map and path FAST-LIO2 made live during the survey, not a "
+                        "rebuild from the recording")
+    b = sub.add_parser("rebuild", help="rebuild the map from the recording (FAST-LIO2 on the bag)")
+    b.add_argument("survey_dir", type=Path)
+    b.add_argument("--rate", type=float, help="ros2 bag play --rate (default SURVEY_REBUILD_RATE, 1.0)")
+    b.add_argument("--fresh", action="store_true", help="rebuild even if it was done already")
+    b.add_argument("--stop", action="store_true",
+                   help="only stop what a rebuild of this survey left running")
     f = sub.add_parser("find-moving", help="search a kept survey again and replace the moved list")
     f.add_argument("survey_id")
     f.add_argument("--map-id", required=True)
@@ -139,7 +169,10 @@ def main(argv: Optional[list] = None) -> int:
                            ("floor_index", args.floor), ("map_id", args.map_id)):
             if value is not None:
                 params[key] = value
-        result = run_process(survey_dir, params, config, _print_progress, fresh=args.fresh)
+        if not args.no_rebuild and config.rebuild.enabled:
+            _rebuild(survey_dir, params, config, args.fresh)
+        result = run_process(survey_dir, params, config, _print_progress, fresh=args.fresh,
+                             source="live" if args.no_rebuild else None)
     elif args.command == "find-moving":
         from .pipeline import run_find_moving
         if not 0.0 <= args.sensitivity <= 1.0:
@@ -147,6 +180,22 @@ def main(argv: Optional[list] = None) -> int:
         result = run_find_moving({"survey_id": args.survey_id, "map_id": args.map_id,
                                   "floor_index": args.floor, "sensitivity": args.sensitivity},
                                  config, _print_progress)
+    elif args.command == "rebuild":
+        survey_dir = args.survey_dir.expanduser()
+        if args.stop:
+            from .rebuild import stop_leftovers
+            stopped = asyncio.run(stop_leftovers(survey_dir))
+            print(json.dumps({"stopped": stopped}))
+            return 0
+        if args.rate is not None:
+            config = replace(config, rebuild=replace(config.rebuild, rate=args.rate, enabled=True))
+        else:
+            config = replace(config, rebuild=replace(config.rebuild, enabled=True))
+        params = _params_from_dir(survey_dir)
+        params.setdefault("survey_id", survey_dir.name)
+        record = _rebuild(survey_dir, params, config, args.fresh)
+        print(json.dumps(record, indent=2, default=str))
+        return 0 if record.get("used") == "rebuild" else 1
     elif args.command == "retention":
         from . import retention
         actions = retention.apply(config.survey_root, config, dry_run=args.dry_run)

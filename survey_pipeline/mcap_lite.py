@@ -263,5 +263,38 @@ def metadata_counts(bag: Path) -> Dict[str, int]:
     return counts
 
 
+def metadata_duration_s(bag: Path) -> Optional[float]:
+    """The bag's length in seconds from metadata.yaml (`duration: nanoseconds:`),
+    or None when there is no metadata.yaml or it has no duration."""
+    meta = Path(bag) / "metadata.yaml" if Path(bag).is_dir() else Path(bag).parent / "metadata.yaml"
+    if not meta.is_file():
+        return None
+    in_duration = False
+    for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if stripped == "duration:":
+            in_duration = True
+        elif in_duration and stripped.startswith("nanoseconds:"):
+            try:
+                return int(stripped.split(":", 1)[1]) / 1e9
+            except ValueError:
+                return None
+        elif in_duration and stripped:
+            in_duration = False
+    return None
+
+
+def count_messages(path: Path, topic: str) -> Tuple[int, Optional[int], Optional[int]]:
+    """(messages on `topic`, first and last log_time ns), by reading the file:
+    for a bag whose recorder never wrote metadata.yaml."""
+    n, first, last = 0, None, None
+    with open(path, "rb") as handle:
+        for _schema, _channel, message in Reader(handle).iter_messages(topics=[topic]):
+            n += 1
+            first = message.log_time if first is None else first
+            last = message.log_time
+    return n, first, last
+
+
 def total_bytes(bag: Path) -> int:
     return sum(os.path.getsize(p) for p in bag_files(bag))

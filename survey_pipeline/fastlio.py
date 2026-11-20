@@ -15,6 +15,11 @@ sets when it starts FAST-LIO2 (start.sh: `-p map_file_path:=...`); point it at
 The service is called with ROS sourced the way scripts/survey/env.sh sources it.
 Success is judged by the FILE, not the service's answer: it must exist, be
 newer than the call, be non-empty, and stop growing.
+
+The rebuild (rebuild.py) calls the same function for ITS FAST-LIO2, in its own
+ROS domain: `prelude` (shell, run after env.sh) and `env` (the process
+environment) carry that domain, so the call reaches the rebuild's /map_save and
+never a live survey's or a hand replay's.
 """
 from __future__ import annotations
 
@@ -22,7 +27,7 @@ import asyncio
 import shlex
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from .common import PipelineError
 
@@ -31,23 +36,27 @@ ENV_SCRIPT = EDGE_ROOT / "scripts" / "survey" / "env.sh"
 SERVICE_CALL = "ros2 service call /map_save std_srvs/srv/Trigger"
 
 
-def save_command(env_script: Path, timeout_s: float) -> str:
-    return ". {} >/dev/null 2>&1; timeout {} {}".format(
-        shlex.quote(str(env_script)), int(timeout_s), SERVICE_CALL)
+def save_command(env_script: Path, timeout_s: float, prelude: str = "") -> str:
+    """The shell line that calls /map_save: env.sh, then `prelude` (e.g. the
+    rebuild's `export ROS_DOMAIN_ID=78 ...`), then the call."""
+    return ". {} >/dev/null 2>&1; {}timeout {} {}".format(
+        shlex.quote(str(env_script)), prelude, int(timeout_s), SERVICE_CALL)
 
 
 async def save_fastlio_map(pcd_path: Path, timeout_s: float = 60.0, settle_s: float = 2.0,
                            env_script: Optional[Path] = None, command: Optional[str] = None,
-                           wait_s: Optional[float] = None) -> int:
+                           wait_s: Optional[float] = None, prelude: str = "",
+                           env: Optional[Dict[str, str]] = None) -> int:
     """Call /map_save and wait for `pcd_path` to be written; its size in bytes.
     Raises PipelineError, in plain words, when the map did not arrive. Call it
     while FAST-LIO2 is still running."""
     pcd_path = Path(pcd_path)
     before = pcd_path.stat().st_mtime if pcd_path.exists() else None
     called = time.time()
-    shell = command or save_command(env_script or ENV_SCRIPT, timeout_s)
+    shell = command or save_command(env_script or ENV_SCRIPT, timeout_s, prelude)
     process = await asyncio.create_subprocess_exec(
-        "bash", "-c", shell, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        "bash", "-c", shell, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        env=env)
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout_s + 15)
     except asyncio.TimeoutError:
