@@ -16,7 +16,7 @@
 # What it does, in order (each step skips what is already done, so a re-run
 # after a failure or a dropped SSH session picks up where it stopped):
 #    1. checks the device: aarch64, L4T R36.5, Python 3.10, user rover;
-#    2. power mode 25W (nvpmodel mode 1, what rover-jetson runs);
+#    2. power mode MAXN_SUPER (nvpmodel mode 2 on JetPack 6.2.2, what rover-jetson runs);
 #    3. WiFi power saving off at both layers (deploy/rtl8822ce.conf; guide 06 4.4);
 #    4. JetPack's CUDA/TensorRT/OpenCV if SDK Manager did not install them,
 #       then the apt packages rover-jetson has (never lets apt REMOVE one);
@@ -40,7 +40,7 @@
 # Exit: 0 done, nothing left; 2 done, but something is left for a person
 # (listed); 1 a step failed (fix it and re-run).
 #
-# Overridable: NVP_MODE (1), ROBOT_LINK_ADDR (192.168.5.10/24),
+# Overridable: NVP_MODE_NAME (MAXN_SUPER) or NVP_MODE (an id), ROBOT_LINK_ADDR (192.168.5.10/24),
 #   LIDAR_LINK_ADDR (192.168.1.5/24), LIDAR_IP (the lidar's own address; found
 #   by a sweep when the lidar is plugged in), LIDAR_IFACE, SHARED_BRANCH,
 #   ROS_APT_SOURCE_VERSION (latest; 1.3.0 if GitHub's API does not answer).
@@ -61,7 +61,11 @@ NAV_WS="$HOME/roverhub/nav_ws"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/roverhub/provision"
 REBOOT_FILE="$STATE_DIR/reboot-needed"
 
-NVP_MODE="${NVP_MODE:-1}"                          # 25W on rover-jetson (id 1)
+# Power mode by NAME; its id is read from /etc/nvpmodel.conf (2 on JetPack
+# 6.2.2). MAXN_SUPER since 2026-11-19: at 25W the CPU could not keep up and the
+# WiFi stalled (guide 06 section 5). NVP_MODE (an id) overrides the name.
+NVP_MODE_NAME="${NVP_MODE_NAME:-MAXN_SUPER}"
+NVP_MODE="${NVP_MODE:-$(sed -n "s/^< POWER_MODEL ID=\([0-9]*\) NAME=$NVP_MODE_NAME >.*/\1/p" /etc/nvpmodel.conf 2>/dev/null | head -1)}"
 ROBOT_LINK_ADDR="${ROBOT_LINK_ADDR:-192.168.5.10/24}"
 LIDAR_LINK_ADDR="${LIDAR_LINK_ADDR:-192.168.1.5/24}" # the lidar ARPs for .5 (guide 11 section 3)
 LIDAR_IP="${LIDAR_IP:-}"
@@ -72,6 +76,9 @@ RMEM_MAX=16777216                                    # setup_dds_env.sh's ceilin
 LIVOX_SDK2_REV="c0796f04c143143899c87a773d9f6b7136453c0b"     # v1.3.1-3
 LIVOX_DRIVER_REV="21445540f0d100dc86a7e6df312dd70bbdb4afdf"   # 1.2.6-2
 FAST_LIO_REV="a4743b095409588842a5b30ddfa27e29d2f99164"       # branch ROS2
+# ...plus scripts/patches/fast_lio_imu_queue.py (IMU queue 10 -> 4000, no whole-map copy each
+# second): without it every survey longer than ~10 min slid along corridors (2026-11-20).
+FAST_LIO_BUILD="$FAST_LIO_REV+imuq1"
 
 # rover-jetson's manually installed packages that RoverHub uses (apt-mark
 # showmanual, 2026-11-19), minus what JetPack or ROS pull in themselves.
@@ -347,7 +354,9 @@ start_sudo
 step "2. power mode"
 cur_mode="$(nvpmodel -q 2>/dev/null | tail -n 1 | tr -d ' \r')"
 mode_name="$(sed -n "s/^< POWER_MODEL ID=$NVP_MODE NAME=\([^ ]*\) >.*/\1/p" /etc/nvpmodel.conf 2>/dev/null)"
-if [ "$cur_mode" = "$NVP_MODE" ]; then
+if [ -z "$NVP_MODE" ]; then
+    warn nvpmodel "no $NVP_MODE_NAME in /etc/nvpmodel.conf -- power mode left as it is (mode ${cur_mode:-?})"
+elif [ "$cur_mode" = "$NVP_MODE" ]; then
     ok nvpmodel "mode $NVP_MODE (${mode_name:-?})"
 elif need nvpmodel "mode ${cur_mode:-?} -> $NVP_MODE (${mode_name:-?})"; then
     # nvpmodel may ask whether to reboot now; the answer is no, we ask at the end.
@@ -765,8 +774,15 @@ if [ -d "$fl/.git" ] && [ ! -f "$fl/include/ikd-Tree/ikd_Tree.h" ] && [ ! -d "$f
    && need fast-lio "git submodule update (ikd-Tree)"; then
     git -C "$fl" submodule update --init --recursive -q || die fast-lio "submodule update failed"
 fi
+if [ -f "$fl/src/laserMapping.cpp" ] && ! grep -q "RoverHub: nobody listens" "$fl/src/laserMapping.cpp" \
+   && need fast-lio "patch laserMapping.cpp (scripts/patches/fast_lio_imu_queue.py)"; then
+    python3 "$EDGE/scripts/patches/fast_lio_imu_queue.py" "$fl/src/laserMapping.cpp" \
+        || die fast-lio "the patch did not apply: is FAST_LIO at ${FAST_LIO_REV:0:7}?"
+    fastlio_rebuild=1
+    did fast-lio "patched (IMU queue, no whole-map copy)"
+fi
 if [ -f "$LIVOX_WS/install/fast_lio/share/fast_lio/package.xml" ] && [ "$fastlio_rebuild" = 0 ] \
-   && built_at fast_lio.rev "$fl" "$FAST_LIO_REV"; then
+   && [ "$(stamp_get fast_lio.rev)" = "$FAST_LIO_BUILD" ]; then
     ok fast-lio "built"
 elif [ -d "$fl/.git" ] && [ -f "$LIVOX_WS/install/setup.bash" ] && need fast-lio "colcon build fast_lio (-j1, several minutes)"; then
     # -j1, one worker: laserMapping.cpp alone can take 2-3 GB (guide 12 section 3).
@@ -775,8 +791,8 @@ elif [ -d "$fl/.git" ] && [ -f "$LIVOX_WS/install/setup.bash" ] && need fast-lio
         >"$STATE_DIR/fast_lio_build.log" 2>&1 \
         && [ -f "$LIVOX_WS/install/fast_lio/share/fast_lio/package.xml" ] \
         || die fast-lio "build failed: $STATE_DIR/fast_lio_build.log"
-    stamp_set fast_lio.rev "$FAST_LIO_REV"
-    did fast-lio "built ${FAST_LIO_REV:0:7}"
+    stamp_set fast_lio.rev "$FAST_LIO_BUILD"
+    did fast-lio "built ${FAST_LIO_REV:0:7} + patch"
 fi
 
 # --- 11: nav_ws (guide 15 section 2) ----------------------------------------

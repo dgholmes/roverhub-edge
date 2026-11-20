@@ -9,6 +9,9 @@ The bridge's survey controller (robot_bridge/survey_controller.py) calls:
     ... stop the recorders and FAST-LIO2 ...
     result = await process_survey(survey_dir, start_params, report, config=cfg)
     # result.map_id, result.moved_spots, result.error, result.warnings
+    # (process_survey first rebuilds the map from the bag -- rebuild.py)
+
+    await stop_rebuild(survey_dir)    # after a bridge restart mid-rebuild
 
     result = await find_moving(find_moving_params, report, config=cfg)   # FIND_MOVING
 
@@ -22,10 +25,10 @@ Importing this package imports neither numpy nor the vendored map tools: the
 bridge only pays for them in the child.
 """
 from .common import (PipelineError, PipelineResult, state_for_stage)
-from .config import PipelineConfig, PlanningOptions, survey_dir_for
+from .config import PipelineConfig, PlanningOptions, RebuildOptions, survey_dir_for
 from .fastlio import save_fastlio_map
-from .runner import find_moving, process_survey
+from .runner import find_moving, process_survey, stop_rebuild
 
 __all__ = ["PipelineConfig", "PipelineError", "PipelineResult", "PlanningOptions",
-           "find_moving", "process_survey", "save_fastlio_map", "state_for_stage",
-           "survey_dir_for"]
+           "RebuildOptions", "find_moving", "process_survey", "save_fastlio_map",
+           "state_for_stage", "stop_rebuild", "survey_dir_for"]

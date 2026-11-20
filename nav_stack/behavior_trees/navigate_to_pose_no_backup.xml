@@ -1,44 +1,64 @@
 <!--
-  Nav2 Humble's navigate_to_pose_w_replanning_and_recovery.xml WITHOUT BackUp.
+  NavigateToPose for the quad: PLAN ONCE, keep the route, plan again only when
+  following it fails.
 
-  The stock tree ends its recovery round-robin with BackUp. Reverse has never
-  been measured on this robot, the rear costmap is fed only by /back_scan
-  (3.5 m, 74 degrees), and stopping takes most of a metre, so no recovery may
-  drive it backwards (final review M3). Everything else is the stock tree:
-  replan at 1 Hz, clear the costmaps, spin, wait. The `backup` behavior is not
-  loaded either (nav2_quad.yaml), and tests/test_behavior_trees.py pins both.
+  Built on Nav2 Humble's navigate_w_replanning_only_if_goal_is_updated.xml (as
+  installed on rover-jetson, nav2_bt_navigator 1.1.20), with recovery added.
+
+  1. One plan per goal. GoalUpdatedController ticks ComputePathToPose when the
+     goal is new or changed, and again whenever the pipeline restarts after a
+     failure (it is halted back to IDLE). Otherwise the route the robot was
+     given is the route it follows. History: the stock tree replanned at 1 Hz
+     whatever happened (2026-11-19 morning: 38 new paths in one walk, routes
+     swapping aisles, RPP turning on the spot at every swap). The first fix
+     replanned only when IsPathValid failed, but this Humble build's check
+     counts INSCRIBED cost as blocked, along the whole remaining path, with no
+     setting to change it; in the office's 0.6-0.8 m aisles the lidar's live
+     marks of the desks put some cell of a 5 m route inside the 0.21 m band
+     nearly every second, so it still replanned about once a second
+     (2026-11-19 afternoon: 27 and 39 plans in 36 s and 49 s walks, each new
+     path starting with a hook behind the robot that RPP turned round to face).
+  2. Following fails only when something is really in the way: RPP's own
+     collision check ("collision ahead") or the progress checker. Then the
+     robot stands, waits MARK_LIFETIME_S local (5 s, nav_stack/
+     obstacle_overlay.py) so a person who stepped away and any stale mark
+     have expired, and plans again from where it stands, round whatever the
+     lidar still sees. After six such rounds the goal aborts and the bridge's
+     stuck handling (A / B / nearest, guide 15 §7.4) takes over.
+  3. Every new path is smoothed (smoother_server's simple_smoother,
+     nav2_quad.yaml). ForceSuccess: a smoother that fails leaves NavFn's path
+     in place rather than failing the plan.
+  4. No Spin and no BackUp. BackUp: reverse is unmeasured and the rear costmap
+     is thin (final review M3). Spin: turning in place sweeps a circle 0.85 m
+     across, the office aisles are 0.6-0.8 m, and it failed 9 times out of 9.
+  5. The costmaps are not cleared in recovery any more: their marks expire on
+     their own (obstacle_memory decay), and a clear also erases the box the
+     robot just stopped for. A failed PLAN still clears the global costmap
+     once before it counts as failed, as before.
+
+  tests/test_behavior_trees.py pins all of it.
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="6" name="NavigateRecovery">
-      <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="1.0">
+      <PipelineSequence name="PlanOnceThenFollow">
+        <GoalUpdatedController>
           <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-            <ReactiveFallback name="ComputePathToPoseRecoveryFallback">
-              <GoalUpdated/>
-              <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
-            </ReactiveFallback>
+            <Sequence name="PlanAndSmooth">
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+              <ForceSuccess>
+                <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}"
+                            smoother_id="simple_smoother" max_smoothing_duration="0.5"/>
+              </ForceSuccess>
+            </Sequence>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
           </RecoveryNode>
-        </RateController>
-        <RecoveryNode number_of_retries="1" name="FollowPath">
-          <FollowPath path="{path}" controller_id="FollowPath"/>
-          <ReactiveFallback name="FollowPathRecoveryFallback">
-            <GoalUpdated/>
-            <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
-          </ReactiveFallback>
-        </RecoveryNode>
+        </GoalUpdatedController>
+        <FollowPath path="{path}" controller_id="FollowPath"/>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>
-        <RoundRobin name="RecoveryActions">
-          <Sequence name="ClearingActions">
-            <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
-          </Sequence>
-          <Spin spin_dist="1.57"/>
-          <Wait wait_duration="5"/>
-        </RoundRobin>
+        <Wait wait_duration="5"/>
       </ReactiveFallback>
     </RecoveryNode>
   </BehaviorTree>

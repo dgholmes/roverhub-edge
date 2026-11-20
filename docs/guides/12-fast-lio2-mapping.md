@@ -64,6 +64,22 @@ git clone --recursive -b ROS2 https://github.com/hku-mars/FAST_LIO.git
 
 ## 3. Build
 
+**Patch it first** (2026-11-20). Stock FAST_LIO keeps only 10 IMU messages
+(50 ms) waiting. Once a second it also copies the whole survey's map into a
+`/Laser_map` message that nothing reads. On the Orin that copy blocks
+FAST-LIO2 for 0.3–0.8 s after about 10 minutes of surveying, so IMU samples
+were thrown away, and every survey longer than that slid along its
+corridors. The patch raises the queues and skips the copy when nothing
+listens; `/map_save` is unchanged. `provision_jetson_device.sh` applies it.
+By hand:
+
+```bash
+python3 ~/roverhub/roverhub-edge/scripts/patches/fast_lio_imu_queue.py \
+  ~/livox_ws/src/FAST_LIO/src/laserMapping.cpp     # says "patched" or "already patched"
+```
+
+Evidence: root repo `docs/research-notes/_inbox/2026-11-19-corridor-slides-degeneracy.log`.
+
 ```bash
 source /opt/ros/humble/setup.bash && source ~/livox_ws/install/setup.bash
 cd ~/livox_ws
@@ -153,6 +169,12 @@ ls -lh ~/maps/
 
 It writes the accumulated map (`pcl_wait_pub`) to `map_file_path` as binary
 PCD. You can call it repeatedly, and it overwrites the file each time.
+
+A survey from the console no longer uses this live map by default: since
+2026-11-19 the map is **rebuilt offline** from the survey's own bag after Stop
+& save (FAST-LIO2 replayed alone, in ROS domain 78, then `/map_save`), and the
+live map is kept as the fallback (guide 17, "Rebuilding the map from the
+recording").
 
 ⚠️ **This is the only way to save. Ctrl+C saves nothing.** The shutdown code
 does write `PCD/scans.pcd` from `pcl_wait_save`, but on this ROS2 branch the
@@ -368,6 +390,10 @@ How it stays out of the lidar survey's way:
   `/tmp/survey/camera_qos.yaml` at start.
 - It uses the robot-link DDS config that `scripts/setup_dds_env.sh` writes
   (8 MiB receive buffer); without it, it warns and runs on default discovery.
+- It runs at the lowest priority, `nice -n 19` and `ionice -c 3` (idle IO, when
+  `ionice` is there), so it never takes CPU or disk from FAST-LIO2 and the
+  lidar bag, which stay at normal priority. On 2026-11-18 a front-camera
+  survey's FAST-LIO2 starved and drifted beside 16 GB of camera bag.
 
 What it costs (measured on rover-jetson 2026-11-16; full numbers in the design
 doc §1):

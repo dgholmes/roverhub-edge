@@ -53,8 +53,9 @@ subscribed_by() {
 # `ros2 lifecycle get /x` -> the state ("active", "inactive", ...), or nothing.
 lifecycle_state() { sed -n 's/^\([a-z_]*\) \[[0-9]*\].*/\1/p' | head -n 1; }
 
-# `ros2 param get` -> the value after "... value is: ", or nothing.
-param_value() { sed -n 's/^.*[Vv]alue is:[[:space:]]*//p' | head -n 1; }
+# `ros2 param get` -> the value after "... value is: " (a single value) or
+# "... values are: " (an array, e.g. "String values are: ['a', 'b']"), or nothing.
+param_value() { sed -n -e 's/^.*[Vv]alue is:[[:space:]]*//p' -e 's/^.*[Vv]alues are:[[:space:]]*//p' | head -n 1; }
 
 # `ros2 run tf2_ros tf2_echo a b` -> exit 0 if it printed a transform.
 tf_resolved() { grep -q 'Translation:'; }
@@ -376,6 +377,33 @@ if [ "$NAV2" = true ]; then
     fi
 else
     say SKIP "/scan height limit" "Nav2 not running, skipped"
+fi
+
+# ---- ghost obstacles: survey-free floor the live layers hold solid -----------------------------
+# 2026-11-19: standing still, 55 % of the survey-free cells within 2 m of the
+# robot were lethal in the global costmap -- marks the voxel layer never
+# clears -- and every walk detoured, stopped and spun round them. The check
+# subscribes to the two latched grids and reads map -> base_link; read-only.
+# Run by path from this checkout, so it needs no workspace rebuild.
+GHOST_CHECK="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nav_stack/nav_stack/ghost_check.py"
+if [ "$NAV2" = true ]; then
+    # Which obstacle memory the RUNNING local costmap has: the spatio-temporal
+    # voxel layer declares voxel_decay, VoxelLayer does not (nav.launch.py's
+    # obstacle_memory, guide 15 §7.5).
+    decay="$(ros2q 10 param get /local_costmap/local_costmap low_obstacle_layer.voxel_decay | param_value)"
+    if [ -n "$decay" ]; then
+        say PASS "obstacle memory" "decay: obstacle-cloud marks expire after $decay s locally"
+    else
+        say WARN "obstacle memory" "voxel: obstacle-cloud marks never expire (ghosts pile up); sudo apt install ros-humble-spatio-temporal-voxel-layer, then restart the stack"
+    fi
+    out="$(timeout -s INT -k 3 30 python3 "$GHOST_CHECK" 2>&1 | tail -n 1)"
+    verdict="${out%%$'\t'*}"
+    case "$verdict" in
+        PASS|WARN|FAIL|SKIP) say "$verdict" "ghost obstacles" "${out#*$'\t'}" ;;
+        *) say WARN "ghost obstacles" "ghost_check.py gave no verdict: ${out:-no output}" ;;
+    esac
+else
+    say SKIP "ghost obstacles" "Nav2 not running, skipped"
 fi
 
 # ---- the launch log ------------------------------------------------------------------------------

@@ -17,7 +17,10 @@ into `<survey_dir>/pipeline/`, and prunes old ones (retention.py):
       cameras/          the optional camera bag (never read here)
       survey.json       optional: the controller's own record
       KEEP              optional: never prune this survey
-      pipeline/         this package's work and results (layout.py)
+      pipeline/         this package's work and results
+        rebuild/        the map and path rebuilt from bag/ after Stop & save
+                        (rebuild.py): map.pcd, odometry/ (a bag of /Odometry),
+                        rebuild.json saying which map the steps used and why
 """
 from __future__ import annotations
 
@@ -66,6 +69,59 @@ class PlanningOptions:
     min_path_coverage: float = 0.95
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+# The FAST-LIO2 config scripts/survey/start.sh runs the live survey with
+# (tests/test_rebuild.py checks the two agree). `~` is the device user's home.
+FASTLIO_PARAMS_FILE = "~/livox_ws/install/fast_lio/share/fast_lio/config/mid360.yaml"
+
+
+@dataclass(frozen=True)
+class RebuildOptions:
+    """The map rebuilt from the recording after Stop & save (rebuild.py).
+
+    `rate` is ros2 bag play's --rate; the one retry runs at half of it. The
+    rebuild is used when FAST-LIO2 published a pose for at least
+    `kept_up_ratio` of the bag's lidar scans. `domain_id` is the ROS domain it
+    runs in, alone (ROS_LOCALHOST_ONLY=1): NOT 77, which the hand replays on
+    rover-jetson use. Each attempt may take `timeout_factor` x the bag's
+    length / rate, plus `timeout_margin_s`. `legs_check` compares each
+    rebuilt path with the robot's leg odometry (legs_check.py): an attempt
+    that disagrees counts as failed, like one that fell behind."""
+    enabled: bool = True
+    rate: float = 1.0
+    domain_id: int = 78
+    kept_up_ratio: float = 0.99
+    timeout_factor: float = 1.5
+    timeout_margin_s: float = 180.0
+    params_file: str = FASTLIO_PARAMS_FILE
+    legs_check: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0.05 <= float(self.rate) <= 4.0:
+            raise ValueError("SURVEY_REBUILD_RATE must be between 0.05 and 4 (got {})"
+                             .format(self.rate))
+        if not 0 <= int(self.domain_id) <= 232:
+            raise ValueError("SURVEY_REBUILD_DOMAIN_ID must be a ROS domain, 0..232 (got {})"
+                             .format(self.domain_id))
+        if not 0.0 < float(self.kept_up_ratio) <= 1.0:
+            raise ValueError("SURVEY_REBUILD_KEPT_UP must be above 0 and at most 1 (got {})"
+                             .format(self.kept_up_ratio))
+        if float(self.timeout_factor) < 1.0 or float(self.timeout_margin_s) < 0:
+            raise ValueError("SURVEY_REBUILD_TIMEOUT_FACTOR must be at least 1 and "
+                             "SURVEY_REBUILD_TIMEOUT_MARGIN_S at least 0")
+
+    def attempt_timeout_s(self, bag_seconds: float, rate: float) -> float:
+        """How long one attempt at `rate` may take, for a bag `bag_seconds` long."""
+        return (float(self.timeout_factor) * max(float(bag_seconds), 0.0) / float(rate)
+                + float(self.timeout_margin_s))
+
+
 @dataclass(frozen=True)
 class PipelineConfig:
     cloud_api_url: str
@@ -91,6 +147,7 @@ class PipelineConfig:
     job_timeout_s: float = 1800.0
     job_poll_s: float = 2.0
     planning: PlanningOptions = field(default_factory=PlanningOptions)
+    rebuild: RebuildOptions = field(default_factory=RebuildOptions)
 
     def survey_dir_for(self, survey_id: str) -> Path:
         return survey_dir_for(self.survey_root, survey_id)
@@ -100,7 +157,11 @@ class PipelineConfig:
         """CLOUD_API_URL (else http://<CLOUD_MQTT_URL host>:8000), CLOUD_API_KEY,
         SITE_ID, ROBOT_ID -- the bridge's own names -- plus SURVEY_ROOT,
         SURVEY_KEEP_RECORDINGS, SURVEY_KEEP_GB, SURVEY_KEEP_RESULTS,
-        SURVEY_PLANNING_CORRIDOR_M, SURVEY_PLANNING_MIN_OBSTACLE_AREA."""
+        SURVEY_PLANNING_CORRIDOR_M, SURVEY_PLANNING_MIN_OBSTACLE_AREA, and the
+        rebuild's SURVEY_REBUILD (on), SURVEY_REBUILD_RATE (1.0),
+        SURVEY_REBUILD_DOMAIN_ID (78), SURVEY_REBUILD_KEPT_UP (0.99),
+        SURVEY_REBUILD_TIMEOUT_FACTOR (1.5), SURVEY_REBUILD_TIMEOUT_MARGIN_S (180),
+        SURVEY_LEGS_CHECK (on)."""
         url = os.environ.get("CLOUD_API_URL", "").strip() or default_cloud_api_url(
             os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"))
         root = os.environ.get("SURVEY_ROOT", "").strip()
@@ -116,6 +177,14 @@ class PipelineConfig:
             planning=PlanningOptions(
                 corridor_m=_env_float("SURVEY_PLANNING_CORRIDOR_M", 1.5),
                 min_obstacle_area_m2=_env_float("SURVEY_PLANNING_MIN_OBSTACLE_AREA", 0.0)),
+            rebuild=RebuildOptions(
+                enabled=_env_bool("SURVEY_REBUILD", True),
+                rate=_env_float("SURVEY_REBUILD_RATE", 1.0),
+                domain_id=_env_int("SURVEY_REBUILD_DOMAIN_ID", 78),
+                kept_up_ratio=_env_float("SURVEY_REBUILD_KEPT_UP", 0.99),
+                timeout_factor=_env_float("SURVEY_REBUILD_TIMEOUT_FACTOR", 1.5),
+                timeout_margin_s=_env_float("SURVEY_REBUILD_TIMEOUT_MARGIN_S", 180.0),
+                legs_check=_env_bool("SURVEY_LEGS_CHECK", True)),
         )
         values.update(overrides)
         return cls(**values)
@@ -130,6 +199,7 @@ class PipelineConfig:
         data = dict(data)
         data["survey_root"] = Path(data["survey_root"])
         data["planning"] = PlanningOptions(**data.get("planning", {}))
+        data["rebuild"] = RebuildOptions(**data.get("rebuild", {}))
         return cls(**data)
 
 

@@ -4,7 +4,9 @@ A survey leaves two kinds of files in `<SURVEY_ROOT>/<survey_id>/`:
 
   the RECORDING   bag/ (the lidar bag: ~3 MB/s, so ~1.1 GB for a 6-minute
                   survey), cameras/ (the optional camera bag: ~455 MB/min more),
-                  and FAST-LIO2's map.pcd. Needed to redo the whole run.
+                  FAST-LIO2's map.pcd, and the rebuilt one
+                  (pipeline/rebuild/map.pcd, rebuild.py). Needed to redo the
+                  whole run.
   the RESULTS     pipeline/: the cloud as x,y,z, the path, the moved list and
                   counts.npz (~40-60 MB together). Enough to re-run FIND_MOVING
                   at another sensitivity, which only re-judges the counts.
@@ -67,9 +69,12 @@ def is_survey_dir(path: Path) -> bool:
 def recording_paths(survey: Path) -> List[Path]:
     out = [survey / name for name in RECORDING_NAMES if (survey / name).exists()]
     out += [p for p in survey.glob("*_cameras") if p.is_dir()]
-    # FAST-LIO2's own file goes with the recording once the slim copy exists.
+    # FAST-LIO2's own files -- the live one and the rebuilt one -- go with the
+    # recording once the slim copy exists. The rebuild's /Odometry (a few MB)
+    # and rebuild.json stay with the results.
     if (survey / "pipeline" / "cloud.pcd").is_file():
         out += [p for p in survey.glob("*.pcd") if p.is_file()]
+        out += [p for p in (survey / "pipeline" / "rebuild").glob("*.pcd") if p.is_file()]
     return out
 
 

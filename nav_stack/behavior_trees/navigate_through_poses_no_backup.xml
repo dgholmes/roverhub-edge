@@ -1,10 +1,13 @@
 <!--
   Nav2 Humble's navigate_through_poses_w_replanning_and_recovery.xml WITHOUT
-  BackUp (final review M3; see navigate_to_pose_no_backup.xml for why).
+  BackUp (final review M3) and, since 2026-11-19, without Spin: the
+  behavior_server no longer loads `spin`, which failed 9 times out of 9 in the
+  office aisles (see navigate_to_pose_no_backup.xml for both).
 
   The bridge only sends NavigateToPose, but bt_navigator loads this navigator's
-  tree at activation too, and a tree that calls BackUp with no `backup` server
-  would stop Nav2 coming up at all.
+  tree at activation too, and a tree that calls a behaviour with no server
+  would stop Nav2 coming up at all. Its replanning is left as it was: nothing
+  sends it a goal.
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
@@ -37,7 +40,6 @@
             <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
             <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
           </Sequence>
-          <Spin spin_dist="1.57"/>
           <Wait wait_duration="5"/>
         </RoundRobin>
       </ReactiveFallback>

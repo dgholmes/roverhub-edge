@@ -1225,6 +1225,131 @@ stuck walk as follows:
 **Test on the robot, with someone watching:** put a box in a doorway that has
 another way round, tap a goal through the doorway, and choose A.
 
+### 7.5 Walking naturally: keep the route, forget old marks, measure it (2026-11-19)
+
+*Written from the code and from rover-jetson's logs on 2026-11-19; the new
+behaviour has not been run on the robot yet.*
+
+**What was wrong.** On 2026-11-19 tap-to-walk looked unnatural: whole new
+routes round small things, turning on the spot, zig-zags. That day's six walks
+in `~/nav_logs/nav.log` showed:
+
+- up to 14 controller aborts ("RegulatedPurePursuitController detected
+  collision ahead") per walk;
+- up to 38 new paths in one walk;
+- 9 spin recoveries, all failed ("Collision Ahead - Exiting Spin").
+
+Standing still, **55 % of the floor within 2 m of the robot that the survey
+calls free was marked solid** in the planner's costmap (68 % within 1 m).
+Nav2's voxel layer erases a mark only when a lidar ray passes through it, and
+the obstacle cloud never carries the floor, so over open floor nothing ever
+erased anything. Clearing the costmaps made a stuck goal walkable at once.
+The diagnosis and the options are in the "Natural Walking Plan" page (shared
+on 2026-11-19).
+
+**What changed:**
+
+| Change | Where | What it fixes |
+|---|---|---|
+| Obstacle-cloud marks **expire**: 5 s in the local costmap, 10 s in the global one, unless the lidar sees them again | `nav.launch.py` `obstacle_memory` (auto / decay / voxel); `obstacle_overlay.py` renders the layers as the spatio-temporal voxel layer | ghost obstacles |
+| The route is **planned once per goal** and planned again only when following it fails (RPP stops for something on the path), instead of every second | `behavior_trees/navigate_to_pose_no_backup.xml` | route swaps, stop-and-turn on every new path |
+| Every new path is **smoothed** | the same tree, `SmoothPath`; `smoother_server` in `nav2_quad.yaml` | stair-step paths |
+| **No spin recovery**. Recovery is now: stand, wait 5 s (one mark lifetime), plan again from where it stands; after six rounds the bridge's stuck handling (§7.4) takes over. The costmaps are cleared only when a plan fails | the trees, and `behavior_server` loads only `wait` | 9 of 9 failed spins |
+| A **ghost check** line in `nav_check.sh` | `nav_stack/nav_stack/ghost_check.py` | finds the ghosts before a walk |
+| A **walk score** line in the bridge's journal after every goal, and a per-walk **report** from `nav.log` | `robot_bridge/walk_score.py`; `nav_stack/nav_stack/walk_report.py` | measures each change |
+
+**1. Install the spatio-temporal voxel layer, once.** It is what makes marks
+expire. You run this; it needs sudo:
+
+```bash
+ssh -t rover@10.0.12.116 'sudo apt install ros-humble-spatio-temporal-voxel-layer'
+```
+
+Without it the launch falls back to the old voxel layer: `nav.log` then says
+`WARNING: obstacle marks NEVER EXPIRE` and `nav_check.sh` shows
+`WARN obstacle memory`. `obstacle_memory:=decay` makes the launch refuse to
+start without the package; `obstacle_memory:=voxel` brings back the old
+behaviour on purpose.
+
+**2. Deploy and restart** with `scripts/update_edge.sh` (§5.1), then rebuild
+the workspace once and restart the nav stack and the bridge:
+
+```bash
+ssh rover@10.0.12.116 'cd ~/roverhub/nav_ws && source /opt/ros/humble/setup.bash && colcon build --symlink-install --packages-select nav_stack'
+```
+
+In `nav.log` look for `obstacle memory DECAY -- marks expire (local 5 s,
+global 10 s)`, and no plugin or parameter error from `local_costmap`,
+`global_costmap`, `smoother_server` or `bt_navigator`. A tree that fails to
+load stops `bt_navigator` from activating, and no goal is accepted.
+
+**3. Check before standing the robot up.** `scripts/nav_check.sh` now prints:
+
+- `PASS obstacle memory  decay: obstacle-cloud marks expire after 5.0 s locally`
+- `PASS ghost obstacles  survey-free cells marked solid: 1 m 0 %, 2 m 1 %, 3 m 2 %, map 0.4 %`
+
+The ghost line reads PASS under 5 % within 2 m, WARN up to 20 %, and FAIL
+above that. A person or a chair beside the robot adds a few per cent. To see
+where the marks are:
+
+```bash
+ssh rover@10.0.12.116 'source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp CYCLONEDDS_URI=file://$HOME/.config/roverhub/cyclonedds.xml; python3 ~/roverhub/roverhub-edge/nav_stack/nav_stack/ghost_check.py --picture'
+```
+
+In the picture, `#` is survey-free floor marked solid, `X` is not free on the
+survey, and `R` is the robot. Baseline on 2026-11-19, before the change:
+`FAIL ... 1 m 68 %, 2 m 55 %, 3 m 31 %, map 6.3 %`.
+
+**4. Measure each walk.** After every goal the bridge logs one line:
+
+```
+walk score, last nav goal: 38 s; walked 5.9 m, first plan 5.1 m (x1.16), straight 4.6 m (x1.28); heading change 41 deg/m walking; turning in place 12.0 s (32 %); plans 19, route changes over 0.5 m 3
+```
+
+```bash
+ssh rover@10.0.12.116 'journalctl -u roverhub-bridge --since today --no-pager | grep "walk score"'
+ssh rover@10.0.12.116 'python3 ~/roverhub/roverhub-edge/nav_stack/nav_stack/walk_report.py ~/nav_logs/nav.log --last 5'
+```
+
+The report prints one row per walk with controller aborts, plan failures,
+new paths, costmap clears, spins and behaviour-tree overruns. The targets on
+an open route:
+
+| Number | Target | 2026-11-19, before |
+|---|---|---|
+| walked ÷ first plan | ≤ 1.15 | not measured |
+| turning in place | < 10 % of the walk | walk 4: ~39 s turning, 8 s walking |
+| route changes over 0.5 m | 0 unless something blocked the way | up to 38 new paths |
+| controller aborts | 0 | up to 14 |
+| spins | 0 (none are loaded) | 9, all failed |
+| ghost check, 2 m | < 5 % | 55 % |
+
+**5. Walk it, supervised** (handheld remote off, tether on, E-Stop in hand):
+the same goals as on 2026-11-19, (4.17, −5.03) and (4.59, −6.00) from near
+(1.4, −0.1), then §7.2's box in an aisle. Write each walk's score line and
+report row here.
+
+**First walks with it (2026-11-19, 14:47-14:50, MAXN_SUPER).** Ghosts gone
+(`ghost obstacles` 3 % at 2 m, from 55 %), no spins. But the route still
+changed about once a second (27 and 39 plans in 36 s and 49 s walks, 3 and 5
+route changes over 0.5 m, 15 % and 41 % of the walk turning in place). The
+first version of the tree replanned when `IsPathValid` failed, and this Humble
+build's check counts the 0.21 m inscribed band as blocked, along the whole
+remaining path; in the 0.6-0.8 m aisles the lidar's live marks of the desk
+edges sit inside that band somewhere on a 5 m route nearly every second. Each
+new path began with a hook behind the robot, and RPP turned to face it. The
+tree was then changed to plan once per goal and again only after following
+fails (table above). One walk also could not start: standing at the goal
+facing the way it came, the robot could not turn round without sweeping a
+desk (14 "collision ahead"), and the only other route was a 12.7 m loop.
+That needs reversing or a controller that manoeuvres (the plan's step 3).
+
+**What it does not fix yet.** RPP still cannot steer round anything: it
+follows the path and stops. A box on the path is passed by a replan round it,
+not by a local swerve (the plan's step 3, MPPI). Small turn corrections still
+jump to the 0.18 rad/s floor of the `/joy` turn curve (step 4). Both need
+their own change, and the turn curve needs robot time.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
@@ -1248,6 +1373,8 @@ another way round, tap a goal through the doorway, and choose A.
 | Walk refused `zones_not_loaded` | `NAV_ZONES_FILE` is unset, unreadable, malformed, or made for a different map than `NAV_MAP_ID`. The bridge log says which at start-up. |
 | Walk refused or stopped "in or too close to a no-go zone" or "outside the site boundary" | The robot's own position is within `NAV_ZONE_MARGIN_M` of a zone. Drive it clear by hand; nav will not. |
 | Robot stops facing a wall and will not turn | Until 2026-11-12 the collision monitor's stop zone reached 0.95 m ahead of the robot's centre, and a stop also zeroes turning. It is now `footprint_approach`, which slows only motion that would carry the body into something within 1.2 s, so turning away is allowed. Two things still stop it: something within 0.12 m dead ahead of the nose (`touch_zone`, a stop, which freezes turning too), or a turn that would itself sweep a corner of the body into something (`/footprint_approach` in RViz shows the body). Take control and turn it away. |
+| `nav_check.sh`: `FAIL ghost obstacles`; walks detour round nothing, stop with "collision ahead", or spin (*2026-11-19*) | Obstacle-cloud marks that never expire: the stack runs the old voxel layer (`WARN obstacle memory`, and `obstacle marks NEVER EXPIRE` in `nav.log`). Install `ros-humble-spatio-temporal-voxel-layer` and restart the stack (§7.5). Meanwhile, clearing both costmaps removes them for a while: `ros2 service call /global_costmap/clear_entirely_global_costmap nav2_msgs/srv/ClearEntireCostmap`, and the same for `/local_costmap/clear_entirely_local_costmap`. |
+| Nav2 never accepts a goal after the 2026-11-19 update; `nav.log` shows a `bt_navigator` error about the tree | The behaviour tree failed to load, so `bt_navigator` did not activate. Read the error; the tree must use only nodes Humble 1.1.20 has (`tests/test_behavior_trees.py` lists them). Roll back by redeploying the previous commit. |
 | Nav goals refused "joy_unusable" | `DRIVE_CHANNEL` is not `joy`, the robot is not in a walk state, or the handheld remote is on. |
 | Low-level telemetry (battery, IMU) goes silent after a nav change | ROS 2 sourced into the bridge's own environment: its CycloneDDS libraries shadow the ones `dds_middleware_python` bundles. Only `NAV_PYTHON` (the relay child) may load ROS 2. |
 | The local costmap shows nothing from the lidar: only the robot's two narrow scans mark, and walls beyond 3.5 m never appear (*from the code, 2026-11-11, not seen on the device*) | The height-limit trap. In Nav2 Humble a costmap source's `min_obstacle_height` and `max_obstacle_height` both default to 0.0. Points outside that window, measured in `odom`, are dropped. `/scan` arrives `lidar_z` (0.25 m) above `base_link`, so it fell outside. `nav2_quad.yaml` now sets −1.0…2.0 on all three sources and on the layer. `nav_check.sh`'s `/scan height limit` line reads the value the running costmap uses: a WARN means the installed yaml is older than the fix, so pull and restart. Found by reading the configuration, not on the device. |

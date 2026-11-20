@@ -50,7 +50,7 @@ the localisation map.
 """
 import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, GroupAction, LogInfo, OpaqueFunction,
                             SetLaunchConfiguration)
@@ -59,9 +59,10 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import (obstacle_cloud_enabled, planning_map_problem,
-                                     planning_map_to_serve, tf2_deadlock_problem)
-from nav_stack.obstacle_overlay import write_rendered_overlay
+from nav_stack.launch_checks import (STVL_PACKAGE, obstacle_cloud_enabled, obstacle_memory_mode,
+                                     planning_map_problem, planning_map_to_serve,
+                                     tf2_deadlock_problem)
+from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
 from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
 
 
@@ -124,12 +125,30 @@ def _obstacle_cloud_params(context, base, overlay):
                                 "the planner sees only the planning grid")]
         lidar_x, lidar_y, lidar_z = (float(LaunchConfiguration(n).perform(context))
                                      for n in ("lidar_x", "lidar_y", "lidar_z"))
+        memory, warning = obstacle_memory_mode(
+            LaunchConfiguration("obstacle_memory").perform(context), _stvl_installed())
         chosen = write_rendered_overlay(base, overlay, lidar_z, _cache_dir(),
-                                        lidar_xy=(lidar_x, lidar_y))
+                                        lidar_xy=(lidar_x, lidar_y), memory=memory)
     except (ValueError, OSError) as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
-    return [SetLaunchConfiguration("obstacle_cloud_params", chosen),
-            LogInfo(msg=f"nav.launch.py: obstacle cloud ON -- {chosen}")]
+    lifetimes = ", ".join(f"{k.split('_')[0]} {v:g} s" for k, v in MARK_LIFETIME_S.items())
+    actions = [SetLaunchConfiguration("obstacle_cloud_params", chosen),
+               LogInfo(msg=f"nav.launch.py: obstacle cloud ON -- {chosen}"),
+               LogInfo(msg=("nav.launch.py: obstacle memory DECAY -- marks expire "
+                            f"({lifetimes}) unless the lidar sees them again")
+                       if memory == "decay" else
+                       "nav.launch.py: obstacle memory VOXEL -- marks stay until a ray clears them")]
+    if warning:
+        actions.append(LogInfo(msg=f"nav.launch.py: WARNING: {warning}"))
+    return actions
+
+
+def _stvl_installed() -> bool:
+    try:
+        get_package_share_directory(STVL_PACKAGE)
+    except PackageNotFoundError:
+        return False
+    return True
 
 
 def _serve_planning_map(context):
@@ -199,6 +218,17 @@ def generate_launch_description() -> LaunchDescription:
                                           "(config/obstacle_cloud.yaml). false = "
                                           "nav2_quad.yaml alone. Its CPU on the device "
                                           "is unmeasured"),
+        # How the costmaps REMEMBER the obstacle cloud (2026-11-19). decay: the
+        # spatio-temporal voxel layer, whose marks expire seconds after the
+        # lidar last saw them; voxel: VoxelLayer, whose marks stay until a ray
+        # clears them -- over open floor, never (ghost_check.py measured 55 %
+        # of the free floor round the robot marked solid). auto: decay when
+        # ros-humble-spatio-temporal-voxel-layer is installed, else voxel with
+        # a WARNING in nav.log. launch_checks.obstacle_memory_mode.
+        DeclareLaunchArgument("obstacle_memory", default_value="auto",
+                              description="auto / decay / voxel: whether obstacle marks "
+                                          "expire (decay, needs ros-humble-spatio-temporal-"
+                                          "voxel-layer) or stay until cleared (voxel)"),
         # base_link -> livox_level: where the lidar's optical centre sits
         # relative to base_link, the foot odometry's origin (the body centre).
         #
@@ -383,8 +413,8 @@ def generate_launch_description() -> LaunchDescription:
                      name="smoother_server", output="screen", parameters=[params]),
                 # Hosts the global costmap, so it gets obstacle_params too:
                 # with the obstacle cloud on the costmap gains
-                # scan_obstacle_layer and low_obstacle_layer, and the planner's 1 Hz
-                # replan routes round what they mark.
+                # scan_obstacle_layer and low_obstacle_layer, and the planner
+                # replans round what they mark when it blocks the path.
                 Node(package="nav2_planner", executable="planner_server",
                      name="planner_server", output="screen",
                      parameters=[params, obstacle_params]),

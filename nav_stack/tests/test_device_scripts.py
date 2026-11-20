@@ -166,6 +166,12 @@ def test_lifecycle_state():
     ("Double value is: 0.0", "0.0"),
     ("String array value is: ['obstacle_layer', 'low_obstacle_layer', 'inflation_layer']",
      "['obstacle_layer', 'low_obstacle_layer', 'inflation_layer']"),
+    # What Humble's `ros2 param get` really prints for a string array (rover-jetson,
+    # 2026-11-19). Unparsed, the costmap plugin check read an empty list and
+    # FAILed both costmaps while low_obstacle_layer was loaded.
+    ("String values are: ['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']",
+     "['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']"),
+    ("Double values are: [0.5, 0.0, 1.0]", "[0.5, 0.0, 1.0]"),
 ])
 def test_param_value(line, value):
     assert check("param_value", line + "\n").stdout.strip() == value
@@ -195,6 +201,19 @@ def test_nav_check_reads_the_odometry_distance_scale():
     """1.0 is the raw foot odometry, ~10 % short (2026-11-13): it must show."""
     text = NAV_CHECK.read_text(encoding="utf-8")
     assert "param get /odom_tf distance_scale" in text
+
+
+def test_nav_check_runs_the_ghost_check_bounded_and_by_path():
+    """2026-11-19: ghost marks drove every walk off its route. nav_check runs
+    the read-only ghost check from this checkout (no rebuild needed), under a
+    timeout, and turns its first word into the verdict."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "nav_stack/nav_stack/ghost_check.py" in text
+    (call,) = [line for line in text.splitlines() if "python3 \"$GHOST_CHECK\"" in line]
+    assert "timeout" in call
+    assert (NAV_CHECK.parents[1] / "nav_stack" / "nav_stack" / "ghost_check.py").is_file()
+    # And it says whether the running costmap's marks expire.
+    assert "param get /local_costmap/local_costmap low_obstacle_layer.voxel_decay" in text
 
 
 def test_nav_check_reads_where_the_lidar_sits():

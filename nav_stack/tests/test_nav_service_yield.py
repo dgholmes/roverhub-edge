@@ -84,6 +84,40 @@ def test_a_survey_holds_the_lidar_while_its_driver_or_fastlio_runs(tmp_path, run
     assert f"rc={expect}" in r.stdout
 
 
+REBUILD = ["fastlio_mapping", "--ros-args", "-r", "__node:=rebuild_lio_sv_1", "--params-file", "m.yaml"]
+SURVEY_LIO = ["fastlio_mapping", "--ros-args", "--params-file", "m.yaml", "-p", "map_file_path:=/s/map.pcd"]
+REPLAY_LIO = ["fastlio_mapping", "--ros-args", "-r", "__node:=rp_lio_a", "--params-file", "m.yaml"]
+
+
+@needs_bash
+@pytest.mark.parametrize("cmdlines, expect", [
+    ({"101": REBUILD}, 1),                        # only a map rebuild: nav takes the lidar back
+    ({"101": REBUILD, "102": SURVEY_LIO}, 0),     # the survey's own FAST-LIO2 still counts
+    ({"103": REPLAY_LIO}, 0),                     # so does a hand replay (not ours to judge)
+    ({"104": None}, 0),                           # a pid whose cmdline cannot be read counts
+])
+def test_a_survey_map_rebuild_does_not_hold_the_lidar(tmp_path, cmdlines, expect):
+    """survey_pipeline/rebuild.py replays a bag in its own ROS domain after
+    Stop & save, for about the survey's length; nav must not wait for it."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    pids = " ".join(cmdlines)
+    (stubs / "pgrep").write_bytes(('#!/usr/bin/env bash\n[ "$2" = fastlio_mapping ] && '
+                                   f'{{ printf "%s\\n" {pids}; exit 0; }}\nexit 1\n').encode())
+    (stubs / "pgrep").chmod(0o755)
+    proc = tmp_path / "proc"
+    for pid, argv in cmdlines.items():
+        if argv is not None:
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "cmdline").write_bytes(b"\x00".join(a.encode() for a in argv) + b"\x00")
+    env = dict(os.environ, PROC_DIR=_bash_path(proc))
+    cmd = (f'export PATH="{_bash_path(stubs)}:$PATH"; NAV_SERVICE_LIB=1 source "{SERVICE.as_posix()}"\n'
+           'survey_holds_lidar; echo rc=$?')
+    r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=60, env=env)
+    assert f"rc={expect}" in r.stdout, r.stdout + r.stderr
+    assert "No such file" not in r.stderr
+
+
 @needs_bash
 def test_yield_waits_for_the_file_and_the_survey_driver_then_returns(tmp_path):
     (tmp_path / "nav.pause").write_text("boot_id=this-boot\n")

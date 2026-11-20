@@ -32,11 +32,14 @@ def survey_root(tmp_path, recorded):
 
 @pytest.fixture
 def config_for(survey_root):
-    from survey_pipeline.config import PipelineConfig
+    from survey_pipeline.config import PipelineConfig, RebuildOptions
 
     def make(url, **kw):
+        # No ROS here: the rebuild (rebuild.py) is off unless a test turns it
+        # on with its own fakes (test_rebuild.py).
         values = dict(cloud_api_url=url, site_id="site-test", robot_id="rover-test",
-                      survey_root=survey_root, job_poll_s=0.01, http_timeout_s=10.0, nice=0)
+                      survey_root=survey_root, job_poll_s=0.01, http_timeout_s=10.0, nice=0,
+                      rebuild=RebuildOptions(enabled=False))
         values.update(kw)
         return PipelineConfig(**values)
     return make

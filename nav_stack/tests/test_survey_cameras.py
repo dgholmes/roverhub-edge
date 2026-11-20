@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -162,3 +163,63 @@ def test_stop_without_a_camera_bag_is_a_no_op(device):
     tmp, _, env = device
     assert run(env, "stop").returncode == 0
     assert not (tmp / "calls").exists()
+
+
+# ---- the recorder yields: lowest CPU and disk priority ------------------------
+
+LOGGING_WRAPPER = """#!/bin/bash
+echo "${0##*/} $*" >> "$FAKE_LOG"
+shift 2
+[ "$1" = true ] && exit 0      # camera_low_priority's probe, `ionice -c 3 true`
+exec "$@"
+"""
+
+
+def _stubs(tmp_path, names, ionice_ok=True):
+    stubs = tmp_path / "prio"
+    stubs.mkdir(exist_ok=True)
+    for name in names:
+        body = LOGGING_WRAPPER if (name != "ionice" or ionice_ok) else "#!/bin/bash\nexit 1\n"
+        (stubs / name).write_text(body, newline="\n")
+        (stubs / name).chmod(0o755)
+    return stubs
+
+
+@pytest.mark.parametrize("names, ionice_ok, words", [
+    (("nice", "ionice"), True, "nice -n 19 ionice -c 3"),
+    (("nice", "ionice"), False, "nice -n 19"),          # ionice refused: silently without it
+    (("nice",), True, "nice -n 19"),                     # no ionice on this host
+    ((), True, ""),
+])
+def test_the_camera_recorder_asks_for_the_lowest_priority(tmp_path, names, ionice_ok, words):
+    stubs = _stubs(tmp_path, names, ionice_ok)
+    r = lib("camera_low_priority", {"PATH": stubs.as_posix(), "FAKE_LOG": (tmp_path / "log").as_posix()})
+    assert r.returncode == 0 and r.stdout.strip() == words
+
+
+def test_the_camera_recorder_runs_under_nice_and_ionice_and_its_pid_is_the_recorders(device):
+    tmp, d, env = device
+    stubs = _stubs(tmp, ("nice", "ionice"))
+    env = {**env, "PATH": stubs.as_posix() + os.pathsep + env["PATH"]}
+    try:
+        r = run(env, "start", "20261116_1700", "front")
+        assert r.returncode == 0, r.stderr
+        calls = (tmp / "calls").read_text().splitlines()
+        nice = next(i for i, ln in enumerate(calls) if ln.startswith("nice -n 19 ionice -c 3 ros2 bag record"))
+        ionice = next(i for i, ln in enumerate(calls) if ln.startswith("ionice -c 3 ros2 bag record"))
+        record = next(i for i, ln in enumerate(calls) if ln.startswith("bag record"))
+        assert nice < ionice < record
+        pid = (d / "cam_bag.pid").read_text().strip()
+        if sys.platform.startswith("linux"):
+            # nohup -> nice -> ionice -> ros2 -> (the fake's) sleep: one pid, exec'd through
+            assert Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].endswith(b"sleep")
+    finally:
+        r = run(env, "stop")
+    assert r.returncode == 0 and not (d / "cam_bag.pid").exists()
+
+
+def test_the_lidar_bag_and_fastlio_stay_at_normal_priority():
+    text = START.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if "ros2 bag record" in line or "fastlio_mapping --ros-args" in line:
+            assert "nice" not in line and "ionice" not in line, line

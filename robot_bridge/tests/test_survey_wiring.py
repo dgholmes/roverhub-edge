@@ -495,6 +495,25 @@ def test_the_pipeline_is_built_with_this_bridges_settings(make_config, tmp_path)
     assert (cfg.cloud_api_url, cfg.cloud_api_key, cfg.site_id, cfg.robot_id, cfg.survey_root) == \
         ("http://cloud:8000", "k", "site-dev", "robot-dev-01", tmp_path)
     assert adapter.state_for_stage("anything") in ("processing", "uploading")
+    # the map rebuilt from the recording is on by default, in its own ROS domain
+    assert cfg.rebuild.enabled and cfg.rebuild.domain_id == 78 and cfg.rebuild.rate == 1.0
+    assert hasattr(adapter, "stop_rebuild")
+
+
+async def test_the_adapter_stops_a_rebuild_through_the_pipeline(make_config, tmp_path):
+    from survey_controller import PipelineAdapter
+    calls = []
+
+    async def stop_rebuild(survey_dir, config=None):
+        calls.append((survey_dir, config))
+        return [1]
+
+    module = SimpleNamespace(stop_rebuild=stop_rebuild)
+    adapter = PipelineAdapter(module, "the-config")
+    assert await adapter.stop_rebuild(tmp_path) == [1]
+    assert calls == [(tmp_path, "the-config")]
+    # a pipeline from before the rebuild has nothing to stop
+    assert await PipelineAdapter(SimpleNamespace(), "c").stop_rebuild(tmp_path) == []
 
 
 def test_asyncio_is_used():  # keeps the import honest for the async tests above

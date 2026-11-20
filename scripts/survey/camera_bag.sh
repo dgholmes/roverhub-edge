@@ -9,7 +9,10 @@
 #   * start.sh calls it only after the driver, the lidar bag and FAST-LIO2 are
 #     running, and ignores its exit status;
 #   * a camera topic that is missing or silent only warns: `ros2 bag record`
-#     waits for a named topic that is not there yet, it does not fail.
+#     waits for a named topic that is not there yet, it does not fail;
+#   * it runs at the lowest CPU and disk priority (`nice -n 19`, `ionice -c 3`
+#     where available: camera_low_priority), so it never starves FAST-LIO2.
+#     The lidar bag and FAST-LIO2 in start.sh stay at normal priority.
 #
 #   camera_bag.sh start STAMP SET   SET = off | front | front+depth
 #                                    (into CAM_BAG_OUT when set, as start.sh
@@ -83,6 +86,23 @@ camera_dds_uri() {   # the robot-link CycloneDDS config, if setup_dds_env.sh wro
     return 1
 }
 
+camera_low_priority() {   # the words to run the recorder under: lowest CPU and disk priority
+    # The cameras are the optional extra; FAST-LIO2 and the lidar bag are the
+    # survey. On 2026-11-18 a front-camera survey wrote 16 GB beside a FAST-LIO2
+    # that starved and drifted (survey_pipeline/rebuild.py, guide 17). So the
+    # camera recorder yields: `nice -n 19` for the CPU and, where ionice exists
+    # and is allowed, `ionice -c 3` (idle: it writes only when the disk is
+    # otherwise idle; no root needed for one's own processes). Each execs the
+    # next, so `$!` after `nohup` is still the recorder's own pid. Without
+    # ionice (or nice) the recorder simply runs without it.
+    local words=""
+    command -v nice >/dev/null 2>&1 && words="nice -n 19"
+    if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
+        words="${words:+$words }ionice -c 3"
+    fi
+    echo "$words"
+}
+
 [ "${CAMERA_BAG_LIB:-0}" = "1" ] && return 0
 
 cam_bag_dir() {   # where this survey's camera bag is (start.sh wrote it), or the stamp's name
@@ -109,9 +129,10 @@ cam_start() {
     else
         echo "cameras: WARNING: no robot-link DDS config (run scripts/setup_dds_env.sh once); large frames may drop"
     fi
-    # shellcheck disable=SC2086
-    nohup ros2 bag record -s mcap --qos-profile-overrides-path "$D/camera_qos.yaml" \
+    # shellcheck disable=SC2086  # one topic per word; the priority words likewise
+    nohup $(camera_low_priority) ros2 bag record -s mcap --qos-profile-overrides-path "$D/camera_qos.yaml" \
         $topics -o "$out" > "$D/cam_bag.log" 2>&1 &
+    # nohup, nice and ionice each exec the next: this is the recorder's pid.
     echo $! > "$D/cam_bag.pid"
     sleep "${CAMERA_BAG_SETTLE_S:-3}"
     if kill -0 "$(cat "$D/cam_bag.pid")" 2>/dev/null; then

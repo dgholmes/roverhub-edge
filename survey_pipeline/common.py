@@ -13,6 +13,15 @@ from typing import Callable, Dict, List, Optional
 
 Report = Callable[[str, float], None]
 
+# Before the child's steps, in the bridge (rebuild.py): FAST-LIO2 re-run on the
+# survey's own bag. Not in PROCESS_PLAN -- runner.py gives it the first
+# REBUILD_SHARE of the run and scales the child's 0..1 into the rest.
+STAGE_REBUILD = "rebuilding the map from the recording"
+STAGE_REBUILD_AGAIN = "rebuilding the map again, at half speed"
+STAGE_REBUILD_SAVE = "saving the rebuilt map"
+STAGE_LEGS_CHECK = "checking the rebuilt path against the legs"
+REBUILD_SHARE = 0.5
+
 # process_survey, in order, with where each starts in the whole run's 0..1.
 STAGE_CHECKING = "checking the recording"
 STAGE_TRACK = "reading the path the robot walked"
@@ -47,8 +56,14 @@ _STATES: Dict[str, str] = {
 
 def state_for_stage(stage: str) -> str:
     """The SurveyState a stage belongs to: "uploading" while the cloud is
-    involved, else "processing"."""
-    return _STATES.get(stage, "processing")
+    involved, else "processing". A stage may carry a note after it in
+    brackets (runner.py adds one when the live map is used): "uploading the
+    map (with the live map: ...)" is still uploading."""
+    stage = str(stage)
+    for known, state in _STATES.items():
+        if stage == known or stage.startswith(known + " ("):
+            return state
+    return "processing"
 
 
 class Progress:
