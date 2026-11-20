@@ -65,7 +65,7 @@ Point = tuple[float, float]
 
 
 def polyline_length(points: Sequence[Point]) -> float:
-    return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+    return sum(math.dist(a, b) for a, b in zip(points, points[1:], strict=False))
 
 
 def resample(points: Sequence[Point], step: float = PLAN_STEP_M) -> list[Point]:
@@ -94,7 +94,7 @@ def _segment_distance(p: Point, a: Point, b: Point) -> float:
 def distance_to_polyline(p: Point, line: Sequence[Point]) -> float:
     if len(line) == 1:
         return math.dist(p, line[0])
-    return min(_segment_distance(p, a, b) for a, b in zip(line, line[1:]))
+    return min(_segment_distance(p, a, b) for a, b in zip(line, line[1:], strict=False))
 
 
 def route_departure(new: Sequence[Point], old: Sequence[Point]) -> float:

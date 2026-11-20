@@ -3,8 +3,6 @@ scorecard can never change what the supervisor does. Same rig as
 test_nav_supervisor.py."""
 import logging
 
-import pytest
-
 from nav_link import CmdVel, NavPathSample
 from test_nav_supervisor import rig  # noqa: F401 -- the fixture
 
