@@ -31,6 +31,12 @@ On the edge device, once:
    | `SURVEY_MAX_DURATION_S` | 3600 | A survey still recording after this is stopped and saved by itself |
    | `SURVEY_MIN_FREE_GB` | 2 | Below this a survey is refused; below half of it a recording is stopped and saved |
    | `SURVEY_NAV_YIELD_TIMEOUT_S` | 45 | How long a start waits for the nav stack to let go of the lidar |
+   | `SURVEY_REBUILD` | true | Rebuild the map from the recording after Stop & save ("Rebuilding the map from the recording" below). `false` uses the live map, as before 2026-11-19 |
+   | `SURVEY_REBUILD_RATE` | 1.0 | `ros2 bag play --rate` for the rebuild; its one retry runs at half of it |
+   | `SURVEY_REBUILD_DOMAIN_ID` | 78 | The rebuild's own ROS domain. Not 77: the hand replays use that one |
+   | `SURVEY_REBUILD_KEPT_UP` | 0.99 | Poses per lidar scan the rebuild must reach to be used |
+   | `SURVEY_REBUILD_TIMEOUT_FACTOR` / `_MARGIN_S` | 1.5 / 180 | One attempt may take factor × the survey's length ÷ rate, plus the margin |
+   | `SURVEY_LEGS_CHECK` | true | Check each rebuilt path against the robot's leg odometry ("Checked against the legs" below). `false` uses the first rebuild that kept up |
 
 4. Restart the bridge (`sudo systemctl restart roverhub-bridge`, or
    `kill -INT` its MainPID). It publishes `survey/status` = `idle` once.
@@ -115,8 +121,9 @@ time (`top -p $(pgrep -f survey_map.py)`).
 - **Stop & save**: `saving` — `/map_save` while FAST-LIO2 still runs (the only
   way the map reaches disk, guide 12 §5), then the recorders stop; the pause
   file goes and **nav comes back by itself** (driver, then Nav2, ~10 s;
-  AMCL then waits for Set position). Then the pipeline (below). If no map was
-  written, the survey ends **failed** and the recording is kept.
+  AMCL then waits for Set position). Then the map is rebuilt from the
+  recording and the pipeline runs (below). If no map was written, the survey
+  ends **failed** and the recording is kept.
 - **Discard**: the recorders stop without saving and the survey's folder is
   deleted. Nav comes back the same way.
 - A stop is accepted from anyone, under the E-Stop latch, at any battery.
@@ -137,13 +144,133 @@ bridge restarted during the survey — the recording is kept (<folder>)*.
 After a **reboot** the pause file's `boot_id` is not this boot's, so the nav
 unit ignores it even before the bridge is up.
 
+If it restarts while the map is being **rebuilt or processed**, the survey
+ends **failed** — *the bridge restarted while the map was being processed —
+the recording is kept*. The rebuild's FAST-LIO2, recorder and player were in
+the bridge's cgroup, so the unit took them down. A bridge run by hand did not:
+the bridge that starts next stops them by the pids in
+`<survey>/pipeline/rebuild/pids.json` (each checked against its own command
+line first) and by the rebuild's own node name, `rebuild_lio_<survey id>`,
+never with `pkill`. Make the map by hand afterwards ("Making the map again by
+hand").
+
 ## After the survey: what the robot does with the recording
 
 When you press **Stop & save**, the robot saves FAST-LIO2's map, stops
-recording, gives the lidar back to Nav2, and then makes a **draft map** from
-the recording by itself. You do not copy anything off the robot. The console
-shows each step under the survey's state, and the survey ends **done** with
-the draft map's name, or **failed** with the reason.
+recording, gives the lidar back to Nav2, **rebuilds the map from the
+recording**, and then makes a **draft map** from it by itself. You do not copy
+anything off the robot. The console shows each step under the survey's state,
+and the survey ends **done** with the draft map's name, or **failed** with the
+reason.
+
+### Rebuilding the map from the recording
+
+*Added 2026-11-19. Checked with fakes at the desk; not yet run on the robot.*
+
+**Why.** Survey `survey-20261118-222656-f936` on rover-jetson drifted badly:
+from minute 16 the live FAST-LIO2 computed 5.7 km of path, 1.9 km of height
+range and steps of up to 64 m. Its own bag, replayed through FAST-LIO2 with
+the stock config and nothing else running, stayed on track for all 22 minutes
+(largest step 7 cm). The recording was fine; the live run was starved — the
+front camera was recording 16 GB beside it. Until now the pipeline used the
+live map and the live path, so a starved live run ruined the map.
+
+**What it does.** After the recorders stop, before the steps below, the robot
+runs FAST-LIO2 again on the survey's own `bag/`
+(`survey_pipeline/rebuild.py`):
+
+- alone in ROS domain `SURVEY_REBUILD_DOMAIN_ID` (78), with
+  `ROS_LOCALHOST_ONLY=1` and `CYCLONEDDS_URI` unset, so nothing it publishes
+  reaches Nav2, the bridge or a hand replay (77), and its `/map_save` is its own;
+- under the node name `rebuild_lio_<survey id>`, with the same
+  `mid360.yaml` and `-p publish.dense_publish_en:=true` as `start.sh`
+  (`publish.map_en` stays true, guide 12 §5);
+- playing `/livox/lidar` and `/livox/imu` at `SURVEY_REBUILD_RATE` (1.0),
+  recording its `/Odometry`, then saving its map with `/map_save`;
+- at **normal priority**: the bridge starts these processes itself. The
+  pipeline's own process runs at `nice 10`, and anything it started would
+  inherit that — a starved FAST-LIO2 is the bug being fixed.
+  `rebuild.json` records each process's niceness (expect 0).
+
+The console shows *rebuilding the map from the recording (7 of 22 min)*, the
+minutes being bag time played.
+
+**Kept up?** `ros2 bag play` does not wait for FAST-LIO2, so one that falls
+behind drops scans without saying so. The rebuild counts its poses against
+the bag's lidar scans: at least 99 % (`SURVEY_REBUILD_KEPT_UP`) is kept up.
+Measured on rover-jetson 2026-11-19: 13,549 poses for 13,554 scans at rate
+1.0, at 25 W with Nav2 running.
+
+- Kept up: steps 2–4 use the **rebuilt** map and path.
+- Not kept up: it runs once more at **half the rate** (*rebuilding the map
+  again, at half speed*).
+- Still not, or FAST-LIO2 failed to start, or the map was not saved: the
+  pipeline uses the **live** map and path exactly as before, every later step
+  in the console says *(with the live map: the rebuild could not keep up)*,
+  and the result carries a warning (`result.json`, the bridge's journal).
+
+The live `map.pcd` is never changed: it stays as the fallback and the
+reference.
+
+**Checked against the legs.** Keeping up is not enough. On 2026-11-18 and
+11-19 the live FAST-LIO2 kept up and still **slid** several metres along a
+corridor while the robot stood near its end (2–4 m/s, while the legs read
+1 cm/s), then went on mapping in the wrong place: 11-19's map grew a ghost
+copy of the office 19 m away. So every rebuild that kept up is compared with
+the robot's own leg odometry, which is in the same bag
+(`survey_pipeline/legs_check.py`):
+
+- every second, the next 2 s of travel in each one's own body frame; a
+  difference over 0.3 m (or a quarter of the legs' travel) is a **slip**. In
+  clean runs the two never differed by more than 0.18 m; every slide went
+  over 0.3 m;
+- over 30 s windows, the straight-line distance each covered; a difference
+  over 0.75 m and over 10 % is **drift**: a long corridor read short or long.
+  This is the one to watch on big sites with no loop (a mall, a tunnel), where
+  nothing else would ever correct it. Clean runs differed by at most 0.25 m
+  and 7 %;
+- the legs read distances short (×0.85–0.91 measured); the factor is fitted
+  per survey from the windows where both walked.
+
+A rebuild that disagrees is set aside and run once more at half the rate (the
+same retry as falling behind); the one that disagrees for fewer seconds is
+used. Whatever disagreement is left becomes a warning naming when (time into
+the survey, and the clock) and how far, so you know which part of the map to
+check. A bag without leg odometry (`/foot_odom/data`) is not checked.
+Measured on the 11-18 and 11-19 bags: the clean replays agree, the live runs
+flag both slides; reading a 6 GB bag for it takes seconds.
+
+**Nav stays up meanwhile.** The pause file is removed at Stop & save, as
+before, so Nav2 comes back while the rebuild runs. The rebuild never touches
+the lidar, rate 1.0 kept up with Nav2 running, and the kept-up check and the
+slower retry catch a run that did not. `nav_service.sh` ignores a FAST-LIO2
+named `rebuild_lio_…` when it decides whether a survey still holds the lidar.
+(A device whose `nav_service.sh` predates this waits for the rebuild to end
+before taking the lidar back: safe, just slower.)
+
+**How long.** About the survey's length at rate 1.0 — a 22-minute survey adds
+about 22 minutes — plus up to twice that again if it has to retry. It comes
+before the steps below. A new survey cannot start until the processing is
+done (`REJECTED_SURVEY_BUSY`).
+
+**What it writes**, in `<survey>/pipeline/rebuild/`:
+
+```
+map.pcd          the rebuilt map (the live one stays at <survey>/map.pcd)
+odometry/        the rebuild's /Odometry (rosbag2, mcap)
+legs-1.json      each attempt's path against the legs (legs-2.json for a retry),
+legs-live.json   and the live path's, for comparison: agrees, the stretches
+                 that disagree (when, where in track.csv's frame, how far),
+                 and a value per second for a drift strip
+rebuild.json     what happened: rate, attempts, poses and scans, kept up,
+                 wall time, which map was used and why; after the steps,
+                 "comparison": path length, largest step and height range
+                 of the rebuilt path and the live one (diagnostic only)
+fastlio-1.log, recorder-1.log, player-1.log    each attempt's output
+```
+
+Its decisions are also in `pipeline/pipeline.log`, lines starting `[rebuild`.
+
 
 ### What it does, step by step
 
@@ -152,8 +279,10 @@ survey on rover-jetson (see "How long it takes" below).
 
 | Step shown in the console | State | What happens | Time |
 |---|---|---|---|
-| checking the recording | processing | The lidar bag and FAST-LIO2's map are both there | instant |
-| reading the path the robot walked | processing | FAST-LIO2's path, from the bag | ~2 s |
+| rebuilding the map from the recording (n of m min) | processing | FAST-LIO2 replays the survey's bag (above) | ~ the survey's length |
+| checking the recording | processing | The lidar bag and the map to use (rebuilt, or live) are there | instant |
+| checking the rebuilt path against the legs | processing | The rebuilt path against the robot's leg odometry (above) | seconds |
+| reading the path the robot walked | processing | FAST-LIO2's path: the rebuild's, or the live one from the bag; then that path against the legs, written to `legs_check.json` | ~2 s, plus seconds when the rebuild did not check it |
 | reading the map | processing | The map, re-written as plain x, y, z (a third of FAST-LIO2's file) | ~2 s |
 | finding things that moved | processing | Every scan in the bag is checked for things that were there and then gone: people walking past (`docs/superpowers/specs/2026-11-16-moving-object-removal.md`) | ~4–5 min |
 | uploading the map | uploading | The map, the path and the moved list go to the cloud | seconds on the office LAN |
@@ -193,7 +322,9 @@ the search at low priority (`nice 10`), on the office survey of 2026-11-09
 | Second pass (what each scan saw through) | 40–45 ms | ~2.5–3 min |
 
 So **a 6-minute survey takes about 6–7 minutes** from Stop & save to the draft
-map: about 4–5 minutes for the search and 1–2 minutes for the rest. The rest
+map: about 4–5 minutes for the search and 1–2 minutes for the rest — **plus
+the rebuild, about the survey's length again** (6 minutes here; not yet
+measured end to end). The rest
 was estimated, not measured on the device: the cloud's job, and the planning
 grid on 2 M points. A 9-minute survey takes about 9 minutes. Memory peaks
 around 2 GB. The Jetson has about 6 GB free with Nav2 running.
@@ -211,10 +342,12 @@ place):
 ```
 bag/          the lidar recording (rosbag2, /livox/lidar + /Odometry + IMU + foot odometry)
 cameras/      the camera recording, only if cameras were on
-map.pcd       FAST-LIO2's map, written by /map_save
+map.pcd       FAST-LIO2's live map, written by /map_save
 survey.json   what was asked: name, floor, map, cameras, when
 pipeline/     the pipeline's work:
+  rebuild/      the map and path rebuilt from bag/, and rebuild.json (above)
   cloud.pcd     the map as x,y,z            track.csv    the path walked
+  legs_check.json  that path against the robot's legs: where they disagree
   counts.npz    the moving search's evidence (for Find moving things again)
   moved.json    the moved list              moved.pcd    its points
   moved.png     top-down: still in grey, moved in amber
@@ -230,9 +363,10 @@ frame.
 
 After every survey the robot removes old files:
 
-1. **Recordings** (`bag/`, `cameras/`, `map.pcd`, about 1.1 GB for a 6-minute
-   lidar-only survey, plus ~455 MB a minute with the front camera) are kept
-   for the **5 newest surveys**,
+1. **Recordings** (`bag/`, `cameras/`, `map.pcd` and the rebuilt
+   `pipeline/rebuild/map.pcd`, about 1.1 GB for a 6-minute lidar-only survey,
+   plus ~455 MB a minute with the front camera) are kept for the **5 newest
+   surveys**,
 2. and only while they fit in **30 GB** together. The oldest go first. The
    newest recording is never removed, even if it alone is larger.
 3. **Results** (`pipeline/`, 40–60 MB) are kept for the **20 newest
@@ -274,6 +408,9 @@ These are **warnings**. The draft map is made anyway, and the warning is in
 
 | Warning | Meaning |
 |---|---|
+| the map was not rebuilt from the recording (…), so it is the map FAST-LIO2 made live during the survey … | The rebuild fell behind twice, or failed (the reason is in the brackets and in `pipeline/rebuild/rebuild.json`). The map is the live one, as before 2026-11-19. Look at it for doubled walls or a bent floor before you activate it. To try again: `process --fresh` (below) |
+| The rebuilt map's path and the robot's legs disagree by up to … m for … s from … into the survey … the lidar odometry slipped there … | FAST-LIO2 slid there even in the rebuild, and its retry. Look at the map around that time on the path (`pipeline/legs_check.json` gives where, in the track's frame) for doubled or shifted walls before you activate it. Walk that part again in a new survey if it is wrong |
+| … measured … m longer (shorter) than the legs walked (… %): a long corridor there may be stretched (shortened) … | FAST-LIO2 read a stretch of corridor at the wrong length. Measure that corridor in the map against the building before you trust distances there |
 | the search for things that moved could not run … | The map has no moved list. Its people are still in it as obstacles. Use delete boxes in the map editor |
 | only N% of the map's points lie where the recording's returns landed … | The map and the bag are not from the same run. No moved list is sent |
 | no planning grid was made (… the walked path is not one connected free area …) | Usually a tracking jump split the path. Look at `pipeline/planning/floor0_planning.png`. Draw the planning grid with the editor's brush |
@@ -294,16 +431,27 @@ $PY -m survey_pipeline process ~/surveys/<survey id> --fresh
 $PY -m survey_pipeline process ~/surveys/<survey id> --map-id <map id> --floor 0
 # The moving search again, at another sensitivity (0 = only the clearest, 1 = anything):
 $PY -m survey_pipeline find-moving <survey id> --map-id <map id> --sensitivity 0.7
+# Only the rebuild (exit 0 when it kept up), e.g. slower on a busy robot:
+$PY -m survey_pipeline rebuild ~/surveys/<survey id> --rate 0.5 --fresh
+# Use the live map and path instead of the rebuilt ones:
+$PY -m survey_pipeline process ~/surveys/<survey id> --no-rebuild
+# Stop whatever a rebuild of this survey left running (its own pids and node name only):
+$PY -m survey_pipeline rebuild ~/surveys/<survey id> --stop
 ```
+
+`process` rebuilds the map first, exactly as Stop & save does, unless
+`pipeline/rebuild/rebuild.json` says it was already done for this bag;
+`--fresh` rebuilds it again too. The rebuild needs ROS (it sources
+`scripts/survey/env.sh`), and runs fine with Nav2 up.
 
 Progress is printed to the terminal, and the result as JSON at the end. A new
 map is named `map-<name>-<survey id>`, so two surveys called "Office" never
 replace each other.
 
-If the map was never saved, it cannot be made from the bag by this tool. Re-run
-FAST-LIO2 on the bag (`scripts/survey/replay.sh`, guide 12 §7), save with
-`/map_save`, copy the file to `~/surveys/<survey id>/map.pcd`, then run
-`process`.
+If the live map was never saved, the console run ends **failed** before the
+rebuild (Stop & save needs `/map_save` to succeed). The rebuild can still make
+one: run `rebuild` (above), and if it kept up, `process`. (`process` alone
+still asks for the live `map.pcd` when the rebuild did not keep up.)
 
 ### What it needs on the robot
 
@@ -334,7 +482,14 @@ frame.
 
 - **Nothing here has run with the lidar on the robot.** The reader and the
   timing were checked on a real bag; the whole chain was checked against
-  synthetic surveys and the real backend's map endpoints on a laptop.
+  synthetic surveys and the real backend's map endpoints on a laptop. The
+  rebuild's ROS side (FAST-LIO2, `ros2 bag play`/`record`, `/map_save` in
+  domain 78) was checked only with fakes; the replay it copies was measured by
+  hand on rover-jetson on 2026-11-19.
+- **The rebuild is FAST-LIO2 again, on the same data.** It removes the
+  starvation, not FAST-LIO2's own limits: no loop closure, and a survey that
+  drifts with the computer idle drifts in the rebuild too. Read the
+  `comparison` in `rebuild.json`.
 - **The search trusts FAST-LIO2's path.** FAST-LIO2 has no loop closure. If
   the survey drifted between two passes, a wall's second copy can be "seen
   through" its first and marked as moved. Look at the amber before you remove
@@ -358,8 +513,16 @@ frame.
 3. Survey a room for about 2 minutes from the console with Cameras off. During
    it, have one person walk across an aisle in front of the robot twice. Put a
    box down halfway and leave it there.
-4. Press **Stop & save**. Watch the steps above appear in the console. Time
-   them, and write the real times into the table above.
+4. Press **Stop & save**. Watch the steps above appear in the console,
+   *rebuilding the map from the recording (n of m min)* first. Time them, and
+   write the real times into the table above. During the rebuild:
+   `ps -o pid,ni,args -C fastlio_mapping` shows `rebuild_lio_<id>` at `NI 0`;
+   `journalctl -u roverhub-nav -n 5` says *taking the lidar back* without
+   waiting for it; `ROS_DOMAIN_ID=78 ROS_LOCALHOST_ONLY=1 ros2 node list`
+   shows `/rebuild_lio_<id>`, and the same in the nav stack's domain does not.
+   Afterwards `cat ~/surveys/<id>/pipeline/rebuild/rebuild.json`: `"used":
+   "rebuild"`, poses ≥ 99 % of scans, `nice` 0 for all three, and a
+   `comparison` whose two paths are about the same length.
 5. Expect **done**, a draft map `map-<name>-<survey id>`, and on it a moved
    list with spots along the person's two crossings, and none on the box or
    the walls. Expect a planning grid that is white along the path.
@@ -367,12 +530,20 @@ frame.
    warnings. `pipeline/moved.png` shows the crossings in amber.
 7. In the map editor, press **Find moving things again** at a higher
    sensitivity. Expect it back in a few seconds, with as many spots or more.
-8. Unplug the network cable before pressing Stop & save on a second short
+8. **Fallback.** Rebuild that survey by hand faster than FAST-LIO2 can
+   follow: `python -m survey_pipeline rebuild ~/surveys/<id> --rate 4 --fresh`.
+   Expect two attempts (4, then 2), exit 1, `"used": "live"` and the warning;
+   `process` then puts the warning in `result.json`. (If rate 4 keeps up,
+   write that here: the Jetson is faster than measured.) Then restart the
+   bridge in the middle of a rebuild on another survey: no `rebuild_lio_`
+   process is left (`pgrep -af rebuild_lio_`), and a hand replay in domain 77
+   running beside it is untouched.
+9. Unplug the network cable before pressing Stop & save on a second short
    survey. Expect **failed** with "could not reach the cloud … The recording is
    kept". Plug it back in, then run `python -m survey_pipeline process
    ~/surveys/<id>`. Expect the upload without a second search:
    `pipeline/counts.npz` keeps its old time (`ls -l --time-style=full-iso`).
-9. `python -m survey_pipeline retention --dry-run` lists nothing until there
+10. `python -m survey_pipeline retention --dry-run` lists nothing until there
    are more than 5 recordings.
 
 ## Verifying the survey controls on the robot when the lidar is back
