@@ -76,6 +76,9 @@ RMEM_MAX=16777216                                    # setup_dds_env.sh's ceilin
 LIVOX_SDK2_REV="c0796f04c143143899c87a773d9f6b7136453c0b"     # v1.3.1-3
 LIVOX_DRIVER_REV="21445540f0d100dc86a7e6df312dd70bbdb4afdf"   # 1.2.6-2
 FAST_LIO_REV="a4743b095409588842a5b30ddfa27e29d2f99164"       # branch ROS2
+# ...plus scripts/patches/fast_lio_imu_queue.py (IMU queue 10 -> 4000, no whole-map copy each
+# second): without it every survey longer than ~10 min slid along corridors (2026-11-20).
+FAST_LIO_BUILD="$FAST_LIO_REV+imuq1"
 
 # rover-jetson's manually installed packages that RoverHub uses (apt-mark
 # showmanual, 2026-11-19), minus what JetPack or ROS pull in themselves.
@@ -771,8 +774,15 @@ if [ -d "$fl/.git" ] && [ ! -f "$fl/include/ikd-Tree/ikd_Tree.h" ] && [ ! -d "$f
    && need fast-lio "git submodule update (ikd-Tree)"; then
     git -C "$fl" submodule update --init --recursive -q || die fast-lio "submodule update failed"
 fi
+if [ -f "$fl/src/laserMapping.cpp" ] && ! grep -q "RoverHub: nobody listens" "$fl/src/laserMapping.cpp" \
+   && need fast-lio "patch laserMapping.cpp (scripts/patches/fast_lio_imu_queue.py)"; then
+    python3 "$EDGE/scripts/patches/fast_lio_imu_queue.py" "$fl/src/laserMapping.cpp" \
+        || die fast-lio "the patch did not apply: is FAST_LIO at ${FAST_LIO_REV:0:7}?"
+    fastlio_rebuild=1
+    did fast-lio "patched (IMU queue, no whole-map copy)"
+fi
 if [ -f "$LIVOX_WS/install/fast_lio/share/fast_lio/package.xml" ] && [ "$fastlio_rebuild" = 0 ] \
-   && built_at fast_lio.rev "$fl" "$FAST_LIO_REV"; then
+   && [ "$(stamp_get fast_lio.rev)" = "$FAST_LIO_BUILD" ]; then
     ok fast-lio "built"
 elif [ -d "$fl/.git" ] && [ -f "$LIVOX_WS/install/setup.bash" ] && need fast-lio "colcon build fast_lio (-j1, several minutes)"; then
     # -j1, one worker: laserMapping.cpp alone can take 2-3 GB (guide 12 section 3).
@@ -781,8 +791,8 @@ elif [ -d "$fl/.git" ] && [ -f "$LIVOX_WS/install/setup.bash" ] && need fast-lio
         >"$STATE_DIR/fast_lio_build.log" 2>&1 \
         && [ -f "$LIVOX_WS/install/fast_lio/share/fast_lio/package.xml" ] \
         || die fast-lio "build failed: $STATE_DIR/fast_lio_build.log"
-    stamp_set fast_lio.rev "$FAST_LIO_REV"
-    did fast-lio "built ${FAST_LIO_REV:0:7}"
+    stamp_set fast_lio.rev "$FAST_LIO_BUILD"
+    did fast-lio "built ${FAST_LIO_REV:0:7} + patch"
 fi
 
 # --- 11: nav_ws (guide 15 section 2) ----------------------------------------
