@@ -88,6 +88,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Processing a survey again (0.0.29) is a person's decision about a map,
     # and keeping or deleting a recording one about the robot's disk.
     "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
+    # Skipping the search for things that moved (0.0.29) is a person's call
+    # about a map, like processing it again.
+    "SKIP_MOVING_SEARCH",
     # Changing which map the robot runs (0.0.29) restarts its nav stack: a
     # person's decision, and refused while a run is active anyway.
     "USE_NAV_MAP",
@@ -163,9 +166,13 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # and moves nothing -- manual driving does not use the map. Its refusals (a
 # walk, a run, a survey, nav not installed or not running) are command_sender's
 # and map_sync's, which name them.
+# SKIP_MOVING_SEARCH (0.0.29) too: a flag file in the survey being processed,
+# which stops the device's search early. It starts nothing, so a map being
+# sent to the robot does not lock it out (not MAP_SYNC_LOCKED). Its refusal
+# (nothing processing) is the survey controller's.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
-                                   "DELETE_SURVEY_RECORDING", "USE_NAV_MAP"})
+                                   "DELETE_SURVEY_RECORDING", "USE_NAV_MAP", "SKIP_MOVING_SEARCH"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -214,7 +221,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
-    "USE_NAV_MAP",
+    "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

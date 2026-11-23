@@ -43,6 +43,13 @@ PROCESS_PLAN = (
     (STAGE_UPLOAD, 0.70), (STAGE_SERVER, 0.80), (STAGE_PLANNING, 0.88),
     (STAGE_UPLOAD_PLANNING, 0.96), (STAGE_TIDY, 0.99),
 )
+# Skip for now (SKIP_MOVING_SEARCH, 0.0.29): the bridge writes this file in the
+# survey's pipeline/ while STAGE_MOVING runs, and the search stops cleanly
+# (moving.count polls it); the map is uploaded without a moved list. The
+# console shows Skip for now only while the stage is STAGE_MOVING -- a console
+# test reads that string, so it does not change.
+SKIP_MOVING_FILE = "skip_moving"
+
 FIND_MOVING_PLAN = (
     (STAGE_CHECKING, 0.00), (STAGE_CLOUD, 0.05), (STAGE_REJUDGE, 0.15),
     (STAGE_UPLOAD_MOVED, 0.85),

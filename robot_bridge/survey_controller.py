@@ -1,5 +1,5 @@
 """Surveying a site from the console (schema 0.0.23): START_SURVEY, STOP_SURVEY, FIND_MOVING,
-and REPROCESS_SURVEY (0.0.29).
+and REPROCESS_SURVEY and SKIP_MOVING_SEARCH (0.0.29).
 
 Until 2026-11-16 a survey meant SSH to the device and scripts/survey/start.sh
 by hand. This runs the same scripts for the console, with the map growing live
@@ -46,6 +46,16 @@ REPROCESS_SURVEY ("Process again"; with `rebuild`, "Rebuild from recording"):
   without it a finished rebuild is reused, as after Stop & save. Reported
   processing -> uploading -> done | failed; its ack waits for the end, like
   FIND_MOVING's, within commands.REPROCESS_SURVEY_BUDGET_S.
+SKIP_MOVING_SEARCH ("Skip for now", while the stage is MOVING_STAGE): writes
+  pipeline/skip_moving in the survey being processed (after Stop & save, or
+  REPROCESS_SURVEY -- never FIND_MOVING, which is someone asking for the
+  search). The pipeline's child polls it, stops the search and uploads the
+  map without a moved list. Ack at once: {"skipped": true}, or, once the
+  search's stage has passed, {"skipped": false, "why": "already finished"}
+  with nothing written. Nothing processing, or another survey processing:
+  REJECTED_SURVEY_NOT_PROCESSING (the survey may well exist, so not
+  _UNKNOWN). Every run removes a skip left from the run before, so Process
+  again searches again.
 
 WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a second survey, or FIND_MOVING, while one is starting, recording or being
@@ -120,6 +130,12 @@ START_TIMEOUT_S = 60.0
 STOP_TIMEOUT_S = 120.0
 MAP_CHILD_CLOSE_S = 3.0
 LIDAR_PROCESSES = ("livox_ros_drive", "fastlio_mapping")
+# Skip for now (0.0.29): survey_pipeline.common's STAGE_MOVING and
+# SKIP_MOVING_FILE, repeated here because the bridge imports survey_pipeline
+# only lazily (tests/test_survey_skip.py checks they agree). The console
+# shows Skip for now on exactly this stage text: do not change it.
+MOVING_STAGE = "finding things that moved"
+SKIP_MOVING_FILE = "skip_moving"
 
 
 class SurveyRejected(Exception):
@@ -578,6 +594,10 @@ class SurveyController:
         # saved position (pose_memory.invalidate). Never allowed to fail it.
         self.on_recording: Optional[Callable[[str], None]] = None
         self._lock = asyncio.Lock()
+        # The post-survey processing running now (Skip for now applies to it),
+        # and where its search is: "before", "searching" or "finished".
+        self._processing_dir: Optional[Path] = None
+        self._moving_phase = "before"
 
     # -- what others read --
     @property
@@ -885,6 +905,14 @@ class SurveyController:
             return
         self._set(state="processing", stage="Preparing the map", progress=0.0)
         self._remember()
+        # A skip belongs to the run it was pressed in: this one searches.
+        try:
+            (sdir / "pipeline" / SKIP_MOVING_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.exception("survey: could not remove a skip left from the last run")
+        self._processing_dir, self._moving_phase = sdir, "before"
         try:
             if reprocess:
                 result = await pipeline.process_survey(sdir, params, self._reporter(),
@@ -897,6 +925,8 @@ class SurveyController:
             error = f"the post-survey pipeline failed: {exc}"
         else:
             error = getattr(result, "error", None)
+        finally:
+            self._processing_dir = None
         self._forget()
         for warning in (getattr(result, "warnings", None) or []):
             logger.warning("survey %s: %s", params.survey_id, warning)
@@ -920,6 +950,7 @@ class SurveyController:
             except (TypeError, ValueError):
                 p = None
             state = _state_for_stage(self._pipeline, str(stage))
+            self._note_moving(str(stage), state)
             self._set(state=state, stage=str(stage)[:200], progress=p)
 
         def report(stage: str, progress: float) -> None:
@@ -933,6 +964,46 @@ class SurveyController:
                 loop.call_soon_threadsafe(apply, stage, progress)
 
         return report
+
+    def _note_moving(self, stage: str, state: str) -> None:
+        """Where the processing's search is, from the stage it reports: the
+        search's own stage (a note in brackets after it, runner.py's "(with
+        the live map: ...)", still counts), then any other stage after it --
+        or an upload -- means it has finished."""
+        if self._processing_dir is None:
+            return
+        if stage == MOVING_STAGE or stage.startswith(MOVING_STAGE + " ("):
+            self._moving_phase = "searching"
+        elif self._moving_phase == "searching" or state == "uploading":
+            self._moving_phase = "finished"
+
+    # -- SKIP_MOVING_SEARCH --
+    async def skip_moving(self, params, by: Optional[str] = None) -> dict:
+        """Skip for now: write pipeline/skip_moving for the survey being
+        processed, which the pipeline's search polls. Returns the ack's
+        result at once: {"skipped": True}, or {"skipped": False, "why":
+        "already finished"} once the search is over (nothing is written).
+        Refused REJECTED_SURVEY_NOT_PROCESSING when no post-survey processing
+        runs, or another survey's does."""
+        sdir = self._processing_dir
+        current = self._status.survey_id
+        if sdir is None or not self.busy:
+            raise SurveyRejected("REJECTED_SURVEY_NOT_PROCESSING",
+                                 "no survey is being processed on this robot, so there is no search to skip")
+        if params.survey_id != current:
+            raise SurveyRejected("REJECTED_SURVEY_NOT_PROCESSING",
+                                 f"survey {params.survey_id!r} is not being processed (survey {current!r} is)")
+        if self._moving_phase == "finished":
+            logger.info("survey %s: skip asked by %s after the search finished", current, by or "unknown")
+            return {"skipped": False, "why": "already finished"}
+        flag = sdir / "pipeline" / SKIP_MOVING_FILE
+        body = json.dumps({"requested_by": by, "requested_at": utc_now().isoformat()})
+        try:
+            await asyncio.to_thread(_atomic_write, flag, body)
+        except OSError as exc:
+            raise SurveyFailed(f"could not ask the search to stop: {exc}") from exc
+        logger.info("survey %s: the search for things that moved skipped by %s", current, by or "unknown")
+        return {"skipped": True}
 
     # -- FIND_MOVING --
     async def find_moving(self, params, by: Optional[str] = None) -> dict:

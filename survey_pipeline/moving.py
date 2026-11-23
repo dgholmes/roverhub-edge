@@ -45,6 +45,14 @@ from .map_prep import load
 
 DEFAULT_SENSITIVITY = 0.5
 LIDAR_HZ = 10.0         # the Mid-360S's scan rate, for progress when the bag has no metadata
+# Skip for now (SKIP_MOVING_SEARCH, 0.0.29): count() asks its should_stop
+# before it starts and every this many scans of either pass (20 s of a 10 Hz
+# recording) -- for the pipeline, one stat() of the skip flag each time.
+MOVING_SKIP_POLL_SCANS = 200
+
+
+class Skipped(Exception):
+    """count() stopped because should_stop() said so (Skip for now)."""
 
 
 def params_for(sensitivity: float):
@@ -78,9 +86,15 @@ class MovingResult:
 
 
 def count(bag_file: Path, cloud: "np.ndarray", progress: Callable[[float], None],
-          expected_scans: Optional[int] = None, params=None, traj=None):
+          expected_scans: Optional[int] = None, params=None, traj=None,
+          should_stop: Optional[Callable[[], bool]] = None):
     """Both passes over the bag: (Counts, scan tally). The slow part -- about
-    two thirds of the run on the Jetson (see guide 17)."""
+    two thirds of the run on the Jetson (see guide 17). `should_stop` is
+    asked before the first scan and every MOVING_SKIP_POLL_SCANS scans after
+    (both passes counted together); when it answers True the search raises
+    Skipped and nothing it counted is kept."""
+    if should_stop is not None and should_stop():
+        raise Skipped()
     mods = load()
     tf, sb = mods["tf"], mods["sb"]
     params = params or tf.Params()
@@ -99,11 +113,16 @@ def count(bag_file: Path, cloud: "np.ndarray", progress: Callable[[float], None]
         expected_scans = int((traj.stamps[-1] - traj.stamps[0]) / 1e9 * LIDAR_HZ) + 1
     expected_scans = max(int(expected_scans), 1)
     tally: Dict[str, int] = {}
+    every = max(int(MOVING_SKIP_POLL_SCANS), 1)
+    done = [0]
 
     def on_scan(phase: str, scan: int) -> None:
         within = min(scan / expected_scans, 1.0)
         # Pass 1 (hits) is about 45% of the time, pass 2 (seen-through) 55%.
         progress(0.45 * within if phase == "hits" else 0.45 + 0.55 * within)
+        done[0] += 1
+        if should_stop is not None and done[0] % every == 0 and should_stop():
+            raise Skipped()
 
     counts = tf.accumulate(space, params, sb.read_scans(bag_file, traj, level, counts=tally),
                            sb.read_scans(bag_file, traj, level), on_scan)

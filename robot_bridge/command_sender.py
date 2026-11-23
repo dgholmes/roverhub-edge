@@ -965,12 +965,14 @@ class CommandSender:
             # down must work whatever state the robot is in.
             self._adapter.set_speak_volume(_volume_fraction(params))
         elif command.type in ("START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "REPROCESS_SURVEY",
-                              "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING"):
+                              "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING", "SKIP_MOVING_SEARCH"):
             # Nothing here moves the robot: the survey is the lidar's, driven by
             # hand with the ordinary controls. START/STOP ack once their work is
             # under way, FIND_MOVING and REPROCESS_SURVEY when it ends; how it
             # goes is on survey/status (survey_controller.py). Keep and Delete
             # recording (0.0.29) change the survey's files (recordings.py).
+            # Skip for now (SKIP_MOVING_SEARCH, 0.0.29) acks at once: the
+            # search stops on its own next poll.
             try:
                 await self._survey_command(command, params)
             finally:
@@ -1025,6 +1027,15 @@ class CommandSender:
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
                                             "than keeping or deleting a recording (schema 0.0.29)")
                 command.result = await handler(_validated(model, params, ()), by)
+            elif kind == "SKIP_MOVING_SEARCH":
+                # "Skip for now" (0.0.29): the ack's result is {"skipped": true},
+                # or {"skipped": false, "why": "already finished"} -- a skip
+                # that came too late changes nothing and is not a failure.
+                model = getattr(schema, "SurveyIdParams", None)
+                if model is None or not hasattr(self._survey, "skip_moving"):
+                    raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
+                                            "than skipping the search for things that moved (schema 0.0.29)")
+                command.result = await self._survey.skip_moving(_validated(model, params, ()), by)
             elif kind == "REPROCESS_SURVEY":
                 # "Process again" / "Rebuild from recording" (0.0.29): returns
                 # once the processing has ended, {"map_id", "moved_spots"} or

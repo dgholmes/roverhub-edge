@@ -28,7 +28,13 @@ stopped by then -- see fastlio.py):
      which carries normals) -> cloud.pcd;
   4. what moved (moving.py over the vendored transient_filter.py) ->
      moved.json + moved.pcd, and counts.npz so FIND_MOVING can re-judge later
-     without the bag. A failure here costs the moved list, not the map;
+     without the bag. A failure here costs the moved list, not the map.
+     Skip for now (SKIP_MOVING_SEARCH, 0.0.29): pipeline/skip_moving, written
+     by the bridge, is checked before the search, every
+     moving.MOVING_SKIP_POLL_SCANS scans of it and once more after it; when
+     present the map goes on without a moved list, details.moving "skipped"
+     -- not a warning: someone chose it, and FIND_MOVING can search later.
+     A skipped search is never cached: a run with the flag gone searches;
   5. upload: POST /map-surveys with the cloud, the track and the moved layer,
      all in the survey's RAW frame (track_frame=raw), and the floor's name
      (floor_label) when there is one. THE SERVER LEVELS IT (maps/survey.py),
@@ -79,10 +85,10 @@ import numpy as np
 
 from . import legs_check, mcap_lite, sources
 from .backend import BackendClient, BackendError
-from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, STAGE_CHECKING, STAGE_CLOUD, STAGE_MOVING,
-                     STAGE_PLANNING, STAGE_REJUDGE, STAGE_REPLAY, STAGE_SERVER, STAGE_TIDY,
-                     STAGE_TRACK, STAGE_UPLOAD, STAGE_UPLOAD_MOVED, STAGE_UPLOAD_PLANNING,
-                     PipelineError, PipelineResult, Progress, Report)
+from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, SKIP_MOVING_FILE, STAGE_CHECKING, STAGE_CLOUD,
+                     STAGE_MOVING, STAGE_PLANNING, STAGE_REJUDGE, STAGE_REPLAY, STAGE_SERVER,
+                     STAGE_TIDY, STAGE_TRACK, STAGE_UPLOAD, STAGE_UPLOAD_MOVED,
+                     STAGE_UPLOAD_PLANNING, PipelineError, PipelineResult, Progress, Report)
 from .config import PipelineConfig
 from .map_prep import load
 from . import moving
@@ -587,13 +593,23 @@ def _compare_paths(inputs: Inputs, traj, sb) -> None:
 def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: Progress,
                             result: PipelineResult) -> bool:
     work = inputs.work
-    if (state.get("moved") and (work / "moved.json").is_file() and (work / "moved.pcd").is_file()):
+    flag = work / SKIP_MOVING_FILE
+
+    def skip_asked() -> bool:
+        return flag.exists()
+
+    # The flag first, even over a finished search kept from a run before: the
+    # bridge acked the skip, so this run sends no moved list.
+    if skip_asked():
+        return _moving_skipped(work, state, result)
+    if (state.get("moved") and not state["moved"].get("skipped")
+            and (work / "moved.json").is_file() and (work / "moved.pcd").is_file()):
         return bool(state["moved"].get("uploadable"))
     try:
         expected = mcap_lite.metadata_counts(inputs.bag_dir).get(LIDAR_TOPIC)
         counts, tally = moving.count(inputs.bag_file, cloud,
                                      lambda f: progress(STAGE_MOVING, f),
-                                     expected_scans=expected, traj=traj)
+                                     expected_scans=expected, traj=traj, should_stop=skip_asked)
         moving.save_counts(counts, work / "counts.npz", tally, inputs.bag_file.name)
         found = moving.judge(counts, cloud, moving.DEFAULT_SENSITIVITY, {"scans": tally})
         moving.write_outputs(found, work, cloud)
@@ -601,6 +617,8 @@ def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: 
             moving.write_preview(found, cloud, work / "moved.png")
         except Exception as error:  # a preview is never worth the run
             _log("preview not written: {}".format(error))
+    except moving.Skipped:
+        return _moving_skipped(work, state, result)
     except SystemExit as stop:
         result.warnings.append("the search for things that moved stopped: {}".format(stop.code))
         return False
@@ -610,6 +628,10 @@ def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: 
         result.warnings.append("the search for things that moved could not run ({}); the map "
                                "goes without a moved list".format(error))
         return False
+    if skip_asked():
+        # Asked while the verdict was being written: the bridge has said
+        # "skipped", so it is. counts.npz stays, so FIND_MOVING is quick.
+        return _moving_skipped(work, state, result)
     if not found.accepted:
         result.warnings.append(found.reason)
         state["moved"] = {"spots": None, "uploadable": False, "reason": found.reason}
@@ -627,6 +649,17 @@ def _find_moving_first_time(inputs: Inputs, cloud, traj, state: dict, progress: 
     _write_json(work / "state.json", state)
     result.moved_spots = found.spots if uploadable else None
     return uploadable
+
+
+def _moving_skipped(work: Path, state: dict, result: PipelineResult) -> bool:
+    """Skip for now: no moved list goes up, and the result says so without a
+    warning. Recorded as skipped, which the cache never reuses."""
+    _log("survey {}: the search for things that moved was skipped".format(result.survey_id))
+    state["moved"] = {"spots": None, "uploadable": False, "skipped": True}
+    _write_json(work / "state.json", state)
+    result.details["moving"] = "skipped"
+    result.moved_spots = None
+    return False
 
 
 def _write_like(work: Path, floor: dict, grid: bytes) -> Path:
