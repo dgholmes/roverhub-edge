@@ -81,6 +81,14 @@ jobs:
       # a stand-in backend: numpy only, from the same environment. Its drift
       # test against the root repo's tools/map_prep originals skips here (no
       # root checkout); it runs on a dev machine.
+      # The edge-side camera stabiliser (video_stab/, off by default on a
+      # device): numpy + OpenCV against synthetic shaken frames, and the
+      # go2rtc-run process with fake reader/writer -- no ffmpeg, no network.
+      - name: Test video_stab
+        working-directory: roverhub-edge
+        run: |
+          pip install -r video_stab/requirements.txt
+          pytest -q video_stab/tests
       - name: Test survey_pipeline
         working-directory: roverhub-edge/survey_pipeline
         run: pytest -q

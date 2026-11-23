@@ -960,14 +960,20 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     if config.video_source == "rtsp":
         # The robot's own H.264 stream via go2rtc -- no DDS needed, and no media
         # through this process. See video_relay.py.
+        # VIDEO_STABILISE sends the named cameras to go2rtc's <camera>_steady
+        # stream (video_stab/), unless the browser asks for ?raw=1.
         signal_proxy = WebRtcSignalProxy(
             config.go2rtc_api_url, host=config.video_stream_host, port=config.video_stream_port,
+            stabilised=config.video_stabilise,
         )
         signal_proxy.start()
         video_keeper = VideoStreamKeeper(adapter)
         snapshot_capturer = make_snapshot_capturer(Go2rtcFrameSource(config.go2rtc_api_url))
     elif config.video_source != "dds":
         logger.warning("unknown VIDEO_SOURCE %r -- expected dds or rtsp; video disabled", config.video_source)
+    if config.video_stabilise and config.video_source != "rtsp":
+        logger.warning("VIDEO_STABILISE=%s is ignored: stabilised video needs VIDEO_SOURCE=rtsp (go2rtc)",
+                       ",".join(config.video_stabilise))
 
     low_level_retry = None
     if config.low_level_enabled:

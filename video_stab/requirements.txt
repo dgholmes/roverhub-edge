@@ -1,0 +1,10 @@
+# video_stab/ -- the edge-side live camera stabiliser (steady_stream.py).
+#
+# ON THE DEVICE these come from apt, not pip: the Jetson's system python3
+# (3.10) with python3-opencv (4.5.4) and python3-numpy, which is what go2rtc's
+# exec: source runs. ffmpeg (apt) does the decode and the x264 re-encode.
+#
+# This file is for CI and dev machines: pip install -r video_stab/requirements.txt
+numpy
+opencv-python-headless
+pytest

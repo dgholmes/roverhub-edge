@@ -125,6 +125,70 @@ def test_proxy_only_serves_known_cameras_and_real_offers():
     assert proxy.answer("front", b"")[0] == 400
 
 
+def _recording_proxy(**kwargs):
+    calls = []
+
+    def post(url, body, content_type, timeout):
+        calls.append(url)
+        return 201, ANSWER
+
+    return WebRtcSignalProxy("http://127.0.0.1:1984", post=post, **kwargs), calls
+
+
+def test_proxy_sends_a_stabilised_camera_to_its_steady_stream():
+    proxy, calls = _recording_proxy(stabilised=("front",))
+
+    assert proxy.answer("front", OFFER) == (200, ANSWER)
+    assert proxy.answer("back", OFFER) == (200, ANSWER)
+    assert calls == [
+        "http://127.0.0.1:1984/api/webrtc?src=front_steady",
+        "http://127.0.0.1:1984/api/webrtc?src=back",
+    ]
+
+
+def test_proxy_gives_the_raw_stream_when_the_viewer_asks():
+    proxy, calls = _recording_proxy(stabilised=("front", "back"))
+
+    proxy.answer("front", OFFER, raw=True)
+    proxy.answer("back", OFFER, raw=False)
+    assert calls == [
+        "http://127.0.0.1:1984/api/webrtc?src=front",
+        "http://127.0.0.1:1984/api/webrtc?src=back_steady",
+    ]
+
+
+def test_proxy_accepts_and_ignores_raw_for_an_unstabilised_camera():
+    proxy, calls = _recording_proxy()
+
+    assert proxy.answer("front", OFFER, raw=True) == (200, ANSWER)
+    assert calls == ["http://127.0.0.1:1984/api/webrtc?src=front"]
+
+
+def test_proxy_never_routes_an_unknown_camera_even_if_named_stabilised():
+    proxy, calls = _recording_proxy(stabilised=("front", "left"))
+
+    assert proxy.answer("left", OFFER)[0] == 404
+    assert calls == []
+
+
+def test_proxy_reads_raw_from_the_query_over_http():
+    proxy, calls = _recording_proxy(stabilised=("front",), host="127.0.0.1", port=0)
+    proxy.start()
+    try:
+        base = f"http://127.0.0.1:{proxy.port}"
+        for query in ("", "?raw=1", "?raw=0", "?raw=true&x=1"):
+            request = urllib.request.Request(
+                f"{base}/video/front/webrtc{query}", data=OFFER, method="POST",
+                headers={"Content-Type": "text/plain"},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                assert response.status == 200
+    finally:
+        proxy.stop()
+
+    assert [c.rsplit("=", 1)[1] for c in calls] == ["front_steady", "front", "front_steady", "front"]
+
+
 def test_proxy_reports_unreachable_go2rtc_as_502():
     def post(*_):
         raise urllib.error.URLError("connection refused")
