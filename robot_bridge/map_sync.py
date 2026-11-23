@@ -1095,23 +1095,48 @@ class MapSync:
         map under a bridge that has no map and refuses every goal (config.py).
         Without this Nav2 kept the old site's chosen map (final review I2).
 
-        Blocking (systemctl): call it in a worker thread. Never raises -- the
-        move has happened by now and must not be failed by its nav stack:
-        returns the PID signalled, 0 for a unit with no main process (it
-        reads the new files when it starts), or None when it was not
+        A signal that cannot be sent leaves Nav2 on the old site's map, so
+        it writes the hold (nav_map_choice, fix round 2): the restarted bridge
+        has no map until "Use this map". Otherwise -- restarted, not running,
+        not installed: nothing runs a wrong map -- any old hold is lifted.
+
+        Blocking (systemctl, files): call it in a worker thread. Never raises
+        -- the move has happened by now and must not be failed by its nav
+        stack: returns the PID signalled, 0 for a unit with no main process
+        (it reads the new files when it starts), or None when it was not
         restarted (not installed, or the signal could not be sent), logged."""
+        import nav_map_choice
+
         system = self._system
         problem = system.installed()
+        pid: Optional[int] = None
         if problem is not None:
             logger.warning("move to site: the nav stack is not restarted: %s", problem)
-            return None
+        else:
+            try:
+                pid = sigint_nav_unit(system, "move to site")
+            except (OSError, ValueError) as exc:
+                reason = (f"the nav stack ({system.unit}) could not be restarted when the robot moved site ({exc}), "
+                          "so it may still run the old site's map -- use \"Use this map\" in Missions > Maps to "
+                          "load a map on the robot")
+                try:
+                    nav_map_choice.hold(reason)
+                except OSError as hold_exc:
+                    logger.critical("move to site: %s; and the hold could not be written to %s (%s), so the "
+                                    "restarted bridge may accept goals on a map Nav2 is not running -- on the "
+                                    "device: sudo systemctl restart %s", reason, nav_map_choice.hold_path(),
+                                    hold_exc, system.unit)
+                    return None
+                logger.error("move to site: %s. The restarted bridge has no map and refuses every walk and Set "
+                             "position until then (hold: %s); or on the device: sudo systemctl restart %s, then "
+                             "delete the hold file", reason, nav_map_choice.hold_path(), system.unit)
+                return None
         try:
-            return sigint_nav_unit(system, "move to site")
-        except (OSError, ValueError) as exc:
-            logger.error("move to site: the nav stack could not be restarted (%s); until it is, it runs the map it "
-                         "had and the bridge refuses goals that do not match -- on the device: sudo systemctl "
-                         "restart %s", exc, system.unit)
-            return None
+            nav_map_choice.release_hold()
+        except OSError as exc:
+            logger.error("move to site: could not remove the map hold %s (%s); the bridge will start with no map",
+                         nav_map_choice.hold_path(), exc)
+        return pid
 
     async def use_map(self, map_id: str, floor_index: int, map_hash: str) -> dict:
         """One whole USE_NAV_MAP (module doc, USE THIS MAP); returns the
@@ -1162,7 +1187,14 @@ class MapSync:
         except Exception as exc:  # noqa: BLE001 -- nothing was signalled: put everything back
             raise MapSyncError(undo(f"the nav stack could not be restarted onto the new map ({exc})")) from None
 
-        # From here the choice stands: it is what the stack loads now.
+        # From here the choice stands: it is what the stack loads now. So a
+        # hold a failed site move left (nav_map_choice) is lifted: Nav2 and the
+        # bridge read the same choice from here on.
+        try:
+            await asyncio.to_thread(nav_map_choice.release_hold)
+        except OSError as exc:
+            logger.error("use map: could not remove the map hold %s (%s); the bridge will start with no map -- "
+                         "delete it on the device", nav_map_choice.hold_path(), exc)
         device = await asyncio.to_thread(device_map_hash, map_id, choice.zones_file, self._nav_env_file)
         self._map_id, self._zones_file = map_id, choice.zones_file
         zone_problem = self._zone_gate.reload(choice.zones_file, map_id)

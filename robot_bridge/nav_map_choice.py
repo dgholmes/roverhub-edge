@@ -33,6 +33,17 @@ NAV_PAUSE_FILE). A file that exists but cannot be read is an error, never "no
 choice": falling back to the env files would put the bridge and the stack on
 different maps.
 
+THE HOLD (fix round 2)
+----------------------
+"Move to site" restarts the nav unit so Nav2 loads what the restarted bridge
+reads. When that restart cannot be sent (the signal refused), Nav2 keeps the
+old site's map, and at .env's site the restarted bridge would accept goals on
+.env's map under it. So the move writes a hold, nav_map.hold beside the
+choice file: while it exists -- even unreadable -- config.py gives the bridge
+no map (every goal and Set position refused), whatever the choice or .env
+say. "Use this map" lifts it once its own restart has been sent, because Nav2
+and the bridge then read the same choice. Written and removed with fsync.
+
 Stdlib only.
 """
 from __future__ import annotations
@@ -114,6 +125,41 @@ def read(path: Optional[str] = None) -> Optional[NavMapChoice]:
         planning_yaml=_text(doc, "planning_yaml", where, optional=True),
         zones_file=_text(doc, "zones_file", where),
     )
+
+
+def hold_path() -> str:
+    """nav_map.hold, beside the choice file (so NAV_MAP_CHOICE_FILE moves both)."""
+    return os.path.join(os.path.dirname(choice_path()) or ".", "nav_map.hold")
+
+
+def held() -> Optional[str]:
+    """Why the bridge must run with no map (the hold, module doc), or None.
+    A hold that exists but cannot be read still holds: failing closed is the
+    point of it. Never raises."""
+    where = hold_path()
+    if not os.path.lexists(where):
+        return None
+    try:
+        with open(where, "rb") as handle:
+            text = handle.read().decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return f"the hold file {where} exists but cannot be read ({exc.strerror or exc})"
+    return text or f"the hold file {where} exists"
+
+
+def hold(reason: str) -> None:
+    """Write the hold atomically, fsynced. Raises OSError."""
+    _replace(hold_path(), (reason.strip() + "\n").encode("utf-8"))
+
+
+def release_hold() -> None:
+    """Remove the hold, fsynced; nothing to do without one. Raises OSError."""
+    where = hold_path()
+    try:
+        os.remove(where)
+    except FileNotFoundError:
+        return
+    _fsync_directory(os.path.dirname(where) or ".")
 
 
 def read_bytes(path: Optional[str] = None) -> Optional[bytes]:

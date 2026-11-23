@@ -993,3 +993,25 @@ def test_the_lidar_held_states_match_the_survey_controllers():
     from survey_controller import LIDAR_HELD_STATES
 
     assert SURVEY_LIDAR_HELD_STATES == LIDAR_HELD_STATES
+
+
+async def test_use_this_map_lifts_the_hold_a_failed_site_move_left(tmp_path):
+    """Round 2 item 3: once the choice is written and the nav unit signalled,
+    Nav2 and the bridge read the same map again, so the hold goes."""
+    FreshDevice(tmp_path)
+    cloud, system = Cloud(), FakeSystem()
+    nav_map_choice.hold("the nav stack could not be restarted when the robot moved site")
+    sync, _, _ = _sync(tmp_path, cloud, system)
+    await sync.use_map(LOBBY, 0, cloud.hash)
+    assert nav_map_choice.held() is None
+
+
+async def test_a_use_that_fails_before_the_signal_keeps_the_hold(tmp_path):
+    FreshDevice(tmp_path)
+    cloud = Cloud()
+    system = FakeSystem(signal_error=PermissionError(1, "Operation not permitted"))
+    nav_map_choice.hold("held")
+    sync, _, _ = _sync(tmp_path, cloud, system)
+    with pytest.raises(MapSyncError):
+        await sync.use_map(LOBBY, 0, cloud.hash)
+    assert nav_map_choice.held()

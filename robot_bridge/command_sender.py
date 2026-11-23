@@ -274,10 +274,17 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 # files start moving until the bridge has restarted -- or, if the move fails,
 # until it has failed (final review M1). New work only: E-Stop and everything
 # that stops or releases the robot are never in here.
+# Checked three times: at entry, again at dispatch beside the motion epoch
+# (a command can be past the entry gate, awaiting the robot, when a move
+# starts), and at the top of _execute (wait_for runs it as a task, so a move
+# can start in between) -- and _set_site checks it itself (fix round 2).
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
-    "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL",
+    "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
+    "SET_LIDAR_MOUNT",
 })
+SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
+                       "-- try again once it is back online there")
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
@@ -540,8 +547,7 @@ class CommandSender:
         self._advance(command, "cloud_received", ack)
         self._advance(command, "cloud_validated", ack)
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
-            command.failure_reason = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge "
-                                      "is restarting -- try again once it is back online there")
+            command.failure_reason = SITE_MOVING_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
         if command.type == "ESTOP":
@@ -611,6 +617,12 @@ class CommandSender:
             # asking it here, with no await between this and the epoch capture,
             # closes that window (final review C1).
             command.failure_reason = "REJECTED_NOT_CONTROL_OWNER"
+            self._advance(command, "execution_failed", ack)
+            return command
+        if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
+            # Past the entry gate before the move started (the awaits above):
+            # a TAKE_CONTROL here would stand the robot up mid-move.
+            command.failure_reason = SITE_MOVING_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
         # Captured in the same synchronous step as the safety approval. An E-Stop
@@ -726,6 +738,11 @@ class CommandSender:
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
     ) -> None:
         params = command.params or {}
+        if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
+            # wait_for runs this as a task: a SET_SITE can start its move in
+            # the turn between dispatch and here. Synchronous from here to
+            # TAKE_CONTROL's _takeovers, which SET_SITE refuses on.
+            raise SdkExecutionError(SITE_MOVING_REFUSAL)
         if not self._mission_step_may_dispatch(command):
             # Again, synchronously before the first robot call: wait_for runs
             # this coroutine as a task, so a pause or a stop can land between
@@ -1366,6 +1383,10 @@ class CommandSender:
         request = _validated(model, params, ())
         import site_choice
 
+        # Synchronous from here to setting _site_moving below: two SET_SITEs
+        # both past the gates (each awaited the robot) must not both move.
+        if self._site_moving or self._site_move is not None:
+            raise SdkExecutionError(SITE_MOVING_REFUSAL)
         if not site_choice.plain_site_id(request.site_id):
             # It becomes a topic level.
             raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: site_id: {request.site_id!r} is not a site id")

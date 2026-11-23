@@ -353,7 +353,8 @@ async def test_while_the_files_move_new_work_is_refused(make_config, monkeypatch
 def test_the_site_move_lock_never_holds_a_stop():
     locked = command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES
     assert locked == {"SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY",
-                      "DELETE_SURVEY_RECORDING", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL"}
+                      "DELETE_SURVEY_RECORDING", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL",
+                      "FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT"}
     for stop in ("ESTOP", "RESET_ESTOP", "STOP_MISSION", "RELEASE_CONTROL", "NAV_CANCEL", "STOP_SURVEY",
                  "SET_STATE", "DRIVE"):
         assert stop not in locked
@@ -589,3 +590,164 @@ async def test_use_nav_map_on_an_old_shared_says_how_to_update(make_config, monk
         params={"map_id": "map-lobby", "floor_index": 0, "map_hash": "ab" * 32}, initiated_by="engineer-1"))
     assert result.failure_reason.startswith("REJECTED_MAP_SYNC_UNAVAILABLE:"), result.failure_reason
     assert "update_edge.sh" in result.failure_reason
+
+
+# ---- fix round 2 (re-review of d518da6) ------------------------------------------------
+
+
+class _HeldAdapter(_StubAdapter):
+    """get_sdk_state waits on `gate` (an asyncio.Event) for every command:
+    each one is held past the entry gate, before the safety check."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.waiting = 0
+
+    async def get_sdk_state(self):
+        self.waiting += 1
+        await self.gate.wait()
+        return await super().get_sdk_state()
+
+
+def _held_sender(make_config, events, sync=None):
+    adapter = _HeldAdapter()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(
+        adapter, safety, lambda c: events.append(("ack", c.current_stage)),
+        battery_percent_provider=lambda: 80.0, map_sync=sync, site_id=HERE,
+        restart_bridge=lambda site: events.append(("restart", site)))
+    return sender, safety, adapter
+
+
+async def _until(predicate, turns=400):
+    for _ in range(turns):
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition never held")
+
+
+async def test_two_set_sites_past_the_entry_gate_move_once(make_config, monkeypatch):
+    """Round 2 item 1: both pass the entry gate while held in an await; only
+    one moves, the other is refused REJECTED_SITE_MOVING."""
+    moves = []
+    real = command_sender._move_site_files
+
+    def _counted(site_id, *args):
+        moves.append(site_id)
+        return real(site_id, *args)
+
+    monkeypatch.setattr(command_sender, "_move_site_files", _counted)
+    events = []
+    sender, _, adapter = _held_sender(make_config, events)
+    first = asyncio.ensure_future(sender.handle_command(_cmd({"site_id": THERE})))
+    second = asyncio.ensure_future(sender.handle_command(
+        Command(command_id="c-site-second", robot_id="robot-dev-01", type="SET_SITE", label="SET_SITE",
+                params={"site_id": "site-c"}, initiated_by="engineer-1")))
+    await _until(lambda: adapter.waiting == 2)
+    adapter.gate.set()
+    results = await asyncio.gather(first, second)
+    stages = sorted(r.current_stage for r in results)
+    assert stages == ["execution_completed", "execution_failed"], [r.failure_reason for r in results]
+    refused = next(r for r in results if r.current_stage == "execution_failed")
+    assert refused.failure_reason.startswith("REJECTED_SITE_MOVING"), refused.failure_reason
+    assert len(moves) == 1
+    assert [e for e in events if e[0] == "restart"] == [("restart", moves[0])]
+
+
+async def test_set_site_itself_refuses_while_a_move_is_in_flight(make_config):
+    """Round 2 item 1, the check inside _set_site on its own."""
+    events = []
+    sender, _ = _sender(make_config, events)
+    sender._site_moving = True
+    with pytest.raises(Exception) as caught:
+        await sender._set_site({"site_id": THERE})
+    assert str(caught.value).startswith("REJECTED_SITE_MOVING")
+    assert not os.path.exists(_site_file())
+
+
+async def test_the_dispatch_gate_refuses_what_the_entry_gate_let_through(make_config):
+    """Round 2 item 2: the flag rises while a TAKE_CONTROL is held between the
+    entry gate and the safety check; it is refused at dispatch and the robot
+    is never stood up."""
+    events = []
+    sender, safety, adapter = _held_sender(make_config, events)
+    take = asyncio.ensure_future(sender.handle_command(_other("TAKE_CONTROL", by="operator-1")))
+    await _until(lambda: adapter.waiting == 1)
+    sender._site_moving = True
+    adapter.gate.set()
+    result = await take
+    assert result.current_stage == "execution_failed"
+    assert result.failure_reason.startswith("REJECTED_SITE_MOVING"), result.failure_reason
+    assert adapter.set_state_calls == [] and safety.control_owner is None
+
+
+async def test_execute_refuses_a_locked_command_when_the_move_starts_after_dispatch(make_config):
+    """Round 2 item 2, the last gap: wait_for runs _execute as a task, so a
+    SET_SITE can set the flag between dispatch and the handler."""
+    events = []
+    sender, safety = _sender(make_config, events)
+    sender._site_moving = True
+    with pytest.raises(Exception) as caught:
+        await sender._execute(_other("TAKE_CONTROL", by="operator-1"), "stand_down", None, None)
+    assert str(caught.value).startswith("REJECTED_SITE_MOVING")
+    assert safety.control_owner is None and sender._takeovers == 0
+
+
+async def test_an_estop_past_the_entry_gate_is_never_refused_at_dispatch(make_config):
+    events = []
+    sender, safety, adapter = _held_sender(make_config, events)
+    sender._site_moving = True
+    adapter.gate.set()
+    for kind in ("ESTOP", "RELEASE_CONTROL", "STOP_MISSION", "NAV_CANCEL"):
+        result = await sender.handle_command(_other(kind))
+        assert not (result.failure_reason or "").startswith("REJECTED_SITE_MOVING"), (kind, result.failure_reason)
+
+
+def test_round_2_adds_the_walks_the_search_and_the_mount_to_the_lock():
+    locked = command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES
+    assert {"FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT"} <= locked
+
+
+# -- a nav unit that could not be restarted holds the map (round 2 item 3) --
+
+
+def test_a_failed_nav_signal_holds_the_map_until_use_this_map(monkeypatch):
+    monkeypatch.setenv("SITE_ID", HERE)
+    monkeypatch.setenv("NAV_MAP_ID", "map-from-env")
+    monkeypatch.setenv("NAV_ZONES_FILE", "/env/zones.json")
+    system = _nav_system(signal_error=PermissionError(1, "Operation not permitted"))
+    assert _real_sync(system).restart_nav_for_move() is None
+    reason = nav_map_choice.held()
+    assert reason and "Use this map" in reason
+    # Even at the .env site the restarted bridge has no map: it refuses every
+    # goal and Set position rather than walk on the .env map under the old one.
+    config = BridgeConfig.from_env()
+    assert (config.site_id, config.nav_map_id, config.nav_zones_file) == (HERE, "", "")
+
+
+@pytest.mark.parametrize("kw", [
+    {"pid": 4242},                                                         # restarted
+    {"pid": 0},                                                            # not running
+    {"installed": "roverhub-nav.service is not installed on this device"},  # not installed
+])
+def test_a_nav_unit_restarted_or_not_running_holds_nothing_and_clears_an_old_hold(kw):
+    nav_map_choice.hold("an earlier move could not restart the nav stack")
+    assert nav_map_choice.held()
+    _real_sync(_nav_system(**kw)).restart_nav_for_move()
+    assert nav_map_choice.held() is None
+
+
+def test_the_hold_is_fsynced_and_an_unreadable_one_still_holds(monkeypatch):
+    import site_choice
+
+    synced = []
+    monkeypatch.setattr(site_choice, "fsync_directory", synced.append)
+    nav_map_choice.hold("why")
+    assert synced == [os.path.dirname(nav_map_choice.hold_path())]
+    nav_map_choice.release_hold()
+    assert synced == [os.path.dirname(nav_map_choice.hold_path())] * 2
+    assert nav_map_choice.held() is None
+    os.makedirs(nav_map_choice.hold_path())               # a directory there: still a hold
+    assert nav_map_choice.held()

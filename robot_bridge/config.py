@@ -37,6 +37,16 @@ def _nav_map_from_choice(env_map_id: str, env_zones_file: str) -> "tuple[str, st
     import nav_map_choice
 
     try:
+        hold = nav_map_choice.held()
+    except Exception as exc:  # noqa: BLE001 -- never crash-loop; a hold that cannot be checked holds
+        hold = f"the map hold could not be checked ({exc})"
+    if hold is not None:
+        # A site move could not restart the nav stack (fix round 2): Nav2 may
+        # still run the old site's map, so no map here until "Use this map".
+        logger.error("no map is set, every nav goal and Set position will be refused: %s (%s)", hold,
+                     nav_map_choice.hold_path())
+        return "", ""
+    try:
         choice = nav_map_choice.read()
     except (nav_map_choice.NavMapChoiceError, OSError, ValueError) as exc:  # never crash-loop on this file
         logger.error("the map choice cannot be read (%s): no map is set, every nav goal will be refused -- "

@@ -388,7 +388,15 @@ What the bridge does:
    restarts the nav unit the way **Use this map** does, without sudo (a
    SIGINT to `roverhub-nav`'s main process; `Restart=always` brings it
    back), so Nav2 drops the old site's map. A nav unit that is not installed
-   or not running is skipped, and the bridge's log says so; the move goes on;
+   or not running is skipped, and the bridge's log says so; the move goes on.
+   If the unit runs but the signal cannot be sent, Nav2 may still hold the
+   old site's map, so the bridge writes a **hold**
+   (`~/.local/state/roverhub/nav_map.hold`, next to the map choice) and the
+   move still goes on: while the hold is there the bridge starts with **no
+   map**, even at `.env`'s site, and refuses every walk and Set position.
+   **Use this map** lifts it (its restart puts Nav2 and the bridge on the
+   same map). By hand instead: `sudo systemctl restart roverhub-nav`, delete
+   the hold file, restart the bridge;
 3. acks `restarting`, says goodbye to the broker and exits. `Restart=always`
    starts it again about 10 s later, and every topic it writes is now under
    `roverhub/<new site>/<robot>/…`;
@@ -417,7 +425,9 @@ Worth knowing:
 - From the moment the files start moving until the bridge is back, it refuses
   new work with `REJECTED_SITE_MOVING`: another move, **Use this map**, **Send
   to robot**, starting a survey or a mission, processing, keeping or deleting a
-  recording, and Take control. E-Stop and everything that stops the robot are
+  recording, finding things that moved, a walk to a point, Set position,
+  changing the lidar mount, and Take control -- also when it was sent just
+  before the move started. E-Stop and everything that stops the robot are
   never refused for it. A move that fails lifts this at once.
 - The nav unit restarts with the move (step 2). Moved back to `.env`'s site,
   it loads `nav.env`'s map and the bridge uses `.env`'s `NAV_MAP_ID` with it:
