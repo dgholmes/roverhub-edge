@@ -108,6 +108,21 @@ HELD_FRACTION = 0.25
 # not integrate seconds of error at once.
 MAX_STEP_S = 0.2
 
+# -- turning while walking (2026-11-23) --------------------------------------
+# While Nav2 walks the robot forward, its controller corrects heading with
+# small yaw rates that change sign every few ticks. Lifting each one to the
+# turn floor (stick 0.3 = 0.18 rad/s) and trimming against odometry's yaw
+# rate -- mostly the gait's own sway while walking -- turned every correction
+# into a full turn and walked straight routes as a zigzag (Pictlab, 48-87 deg
+# of heading change per metre; turn error 0.39-0.43 rad/s, trim pinned at the
+# cap). So while walking a turn under WALK_TURN_ON_RADPS is no turn, a turn
+# once started holds until under WALK_TURN_OFF_RADPS (so a request hovering at
+# the threshold does not flicker), and a walking turn is the curve's open-loop
+# stick, untrimmed. On is half the floor's speed: a request closer to 0 than
+# to what the robot would do is 0. A turn in place keeps the floor and trim.
+WALK_TURN_ON_RADPS = 0.09
+WALK_TURN_OFF_RADPS = 0.05
+
 
 @dataclass(frozen=True)
 class Measured:
@@ -231,16 +246,35 @@ class ClosedLoop:
     def __init__(self) -> None:
         self.forward = AxisTrim("forward", FORWARD_CURVE, FORWARD_TRIM_RATE)
         self.turn = AxisTrim("turn", TURN_CURVE, TURN_TRIM_RATE)
+        # The sign of the turn under way while walking, 0 for none.
+        self._walk_turn_sign = 0
         self._new_stats()
 
     def _new_stats(self) -> None:
         self._stats = {"forward": _AxisStats(), "turn": _AxisStats()}
         self._ticks = 0
         self._stale_ticks = 0
+        self._walk_turn_held = 0
 
     def reset(self) -> None:
         self.forward.reset()
         self.turn.reset()
+        self._walk_turn_sign = 0
+
+    def _walking_turn(self, wz: float) -> float:
+        """The turn stick while walking forward: hysteresis on |wz|, the
+        curve's open-loop stick, no trim (see WALK_TURN_ON_RADPS)."""
+        self.turn.reset()
+        sign = (wz > 0) - (wz < 0)
+        if self._walk_turn_sign and sign == self._walk_turn_sign and abs(wz) >= WALK_TURN_OFF_RADPS:
+            pass                                   # carrying on with a turn
+        elif abs(wz) >= WALK_TURN_ON_RADPS:
+            self._walk_turn_sign = sign            # starting one (or reversing)
+        else:
+            self._walk_turn_sign = 0
+            self._walk_turn_held += 1
+            return 0.0
+        return stick_for(wz, TURN_CURVE)
 
     def sticks(self, vx: float, wz: float, measured: Optional[Measured], dt: float) -> tuple[float, float]:
         """(forward stick, turn stick) for target (vx, wz)."""
@@ -248,9 +282,16 @@ class ClosedLoop:
         if measured is None:
             self._stale_ticks += 1
         forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
-        turn = self.turn.step(wz, None if measured is None else measured.wz, dt)
+        walking = vx != 0.0
+        if walking:
+            turn = self._walking_turn(wz)
+            turn_target = wz if turn != 0.0 else 0.0
+        else:
+            self._walk_turn_sign = 0
+            turn = self.turn.step(wz, None if measured is None else measured.wz, dt)
+            turn_target = wz
         for axis, target, got in ((self.forward, vx, None if measured is None else measured.vx),
-                                  (self.turn, wz, None if measured is None else measured.wz)):
+                                  (self.turn, turn_target, None if measured is None else measured.wz)):
             stats = self._stats[axis.name]
             stats.max_trim = max(stats.max_trim, abs(axis.trim))
             # Only while the axis is asked to move: a forward error during an
@@ -274,5 +315,6 @@ class ClosedLoop:
             mean = (f"{stats.error_sum / stats.samples:.3f} {unit} over {stats.samples} ticks"
                     if stats.samples else "not asked to move")
             parts.append(f"{name} mean |error| {mean}, max |trim| {stats.max_trim:.2f}")
+        parts.append(f"turn held at 0 while walking on {self._walk_turn_held} ticks")
         return (f"{'; '.join(parts)}; measurement stale on {self._stale_ticks} of "
                 f"{self._ticks} ticks")
