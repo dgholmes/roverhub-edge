@@ -70,6 +70,20 @@ def test_a_move_stops_perception_so_systemd_restarts_it_there(choice):
     assert PerceptionConfig.from_env(choice.env).site_id == "site-mall"
 
 
+def test_a_padded_site_id_never_reads_as_a_move(choice):
+    """config and the watcher work the site out the same way: "site-a " in
+    .env is "site-a" to both, so perception does not restart for ever."""
+    env = {**choice.env, "SITE_ID": "site-a "}
+    choice.env.update(env)
+    config = PerceptionConfig.from_env(choice.env)
+    assert config.site_id == "site-a"
+    stop, moved, thread = _watch(choice, config)
+    assert not moved.wait(0.2)
+    stop.set()
+    thread.join(1.0)
+    assert not moved.is_set()
+
+
 def test_no_move_no_stop(choice):
     choice.write({"site_id": "site-mall"})
     config = PerceptionConfig.from_env(choice.env)

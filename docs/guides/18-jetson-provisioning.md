@@ -391,8 +391,10 @@ What the bridge does:
 4. **perception follows by itself.** `roverhub-perception` reads the same
    `site.json` over its own `.env`'s `SITE_ID`, at start and every 5 s while it
    runs (`perception/site_choice.py`, `main.watch_site`). When the site
-   changes it stops, and its own `Restart=always` starts it again under the
-   new site about 10 s later. Its `.env` is not edited and no sudo is needed.
+   changes it exits 0, and its own `Restart=always` starts it again under the
+   new site about 10 s later. (Keep the unit at `Restart=always`: under
+   `Restart=on-failure` that clean exit would leave perception stopped.
+   `perception/tests/test_deploy.py` holds the unit to it.) Its `.env` is not edited and no sudo is needed.
    The bridge's exit does not restart it (they are separate units); this check
    is what does.
 

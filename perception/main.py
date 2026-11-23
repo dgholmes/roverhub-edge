@@ -92,15 +92,22 @@ def watch_site(config, stop: threading.Event, moved: threading.Event, env=None,
     restarts; perception is another unit, so it notices here instead. When
     the site it would start at now (site_choice over SITE_ID) is not the one
     it runs at, it sets `moved` and `stop`: start() returns, the process
-    exits, and Restart=always starts it under the new site within about
-    interval_s + RestartSec (5 + 5 s). Nothing needs sudo or a person."""
+    exits 0, and the unit's Restart=always (deploy/roverhub-perception.service,
+    held there by tests/test_deploy.py) starts it under the new site within
+    about interval_s + RestartSec (5 + 5 s). Nothing needs sudo or a person.
+    The site is worked out by config.site_from_env, the same function the
+    config used at start."""
     import os
 
-    import site_choice
+    from config import site_from_env
 
     env = os.environ if env is None else env
     while not stop.wait(interval_s):
-        now = site_choice.site_for(env, (env.get("SITE_ID") or "").strip() or config.site_id)
+        try:
+            now = site_from_env(env)
+        except ValueError as exc:
+            log.error("cannot tell this robot's site (%s); still running at %s", exc, config.site_id)
+            continue
         if now != config.site_id:
             log.warning("this robot was moved to site %s (perception runs at %s): exiting so systemd "
                         "restarts perception there", now, config.site_id)

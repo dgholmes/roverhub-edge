@@ -189,20 +189,29 @@ async def test_a_move_that_outlives_the_wait_still_acks_restarting(make_config, 
     assert result.result == {"site_id": THERE, "restarting": True}
     assert site_choice.read() == THERE and nav_map_choice.read() is None
     assert events[-2:] == [("ack", "execution_completed"), ("restart", THERE)]
+    assert [e for e in events if e[0] == "restart"] == [("restart", THERE)]
+    assert ("ack", "timed_out") not in events
 
 
-async def test_a_move_that_fails_after_the_wait_times_out_without_a_restart(make_config, monkeypatch):
-    def _slow_and_broken(site_id):
+async def test_a_move_that_fails_after_the_wait_acks_failed_without_a_restart(make_config, monkeypatch):
+    """The wait ran out, then the site write failed: the ack says failed (not
+    timed_out), nothing restarts, no site.json, and the map choice is back."""
+    def _slow_and_full(site_id, path=None):
         import time
-        time.sleep(0.2)
-        raise OSError(5, "Input/output error")
+        time.sleep(0.3)
+        raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(command_sender, "_move_site_files", _slow_and_broken)
+    monkeypatch.setattr(site_choice, "write", _slow_and_full)
+    nav_map_choice.write(CHOICE)
     events = []
     sender, _ = _sender(make_config, events, cmd_timeout_s=0.05)
     result = await sender.handle_command(_cmd({"site_id": THERE}))
-    assert result.current_stage == "timed_out"
+    assert result.current_stage == "execution_failed", result.failure_reason
+    assert result.failure_reason.startswith("moving the robot failed:"), result.failure_reason
     assert not any(e[0] == "restart" for e in events)
+    assert not os.path.exists(_site_file())
+    assert nav_map_choice.read() == CHOICE
+    assert ("ack", "timed_out") not in events
 
 
 async def test_a_failed_write_puts_the_map_choice_back(make_config, monkeypatch):

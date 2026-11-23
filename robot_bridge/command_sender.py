@@ -203,10 +203,6 @@ LOCALISED_OUTCOMES = frozenset({"confirmed", "corrected"})
 # command's timeout and ends on survey/status by itself.
 REPROCESS_SURVEY_BUDGET_S = float(getattr(_commands_schema, "REPROCESS_SURVEY_BUDGET_S", 3600.0))
 
-# How long a SET_SITE whose wait ran out still waits for its file move (two
-# small local files): long enough that the ack and the files agree.
-SITE_MOVE_SETTLE_S = 5.0
-
 
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
@@ -276,6 +272,7 @@ def _move_site_files(site_id: str) -> None:
     except BaseException:
         try:
             nav_map_choice.put_back(previous)
+            site_choice.fsync_directory(os.path.dirname(nav_map_choice.choice_path()))
         except OSError:
             logger.exception("could not put the map choice back in %s", nav_map_choice.choice_path())
         raise
@@ -325,7 +322,7 @@ class CommandSender:
         self._restart_bridge = restart_bridge
         # The SET_SITE file move in flight (_set_site), shielded from the
         # command's timeout so it never stops half-way; a timeout then waits
-        # for it (_settle_site_move) so the ack agrees with the files.
+        # for it, unbounded (_settle_site_move), so the ack agrees with the files.
         self._site_move: Optional[asyncio.Future] = None
         # Told whether the nav stack is localised on its map (0.0.29,
         # BridgeRegistration.nav_localised): True after a RESET_POSITION the
@@ -607,9 +604,19 @@ class CommandSender:
                 timeout=budget_s,
             )
         except asyncio.TimeoutError:
-            if command.type == "SET_SITE" and await self._settle_site_move(command):
-                self._advance(command, "execution_completed", ack)
-                self._restart_for_site(command)
+            if command.type == "SET_SITE" and self._site_move is not None:
+                # The move's worker thread cannot be cancelled, so the wait
+                # ending says nothing about the files: wait for the move itself
+                # (two small local files) and ack what actually happened -- a
+                # timed_out ack would withdraw the backend's grant at the new
+                # site while the robot went there anyway.
+                failure = await self._settle_site_move(command)
+                if failure is None:
+                    self._advance(command, "execution_completed", ack)
+                    self._restart_for_site(command)
+                else:
+                    command.failure_reason = failure
+                    self._advance(command, "execution_failed", ack)
                 return command
             # ⚠️ This bounds the COMMAND, not the ROBOT. Cancelling the coroutine
             # does not stop the underlying SDK call: it is running in a worker
@@ -650,30 +657,21 @@ class CommandSender:
         if self._restart_bridge is not None:
             self._restart_bridge((command.params or {}).get("site_id", ""))
 
-    async def _settle_site_move(self, command: Command) -> bool:
-        """A SET_SITE whose wait ran out: was its file move done after all?
-        Waits up to SITE_MOVE_SETTLE_S for it. True (and command.result set)
-        when the site choice is written: the robot IS moving, so the ack must
-        say `restarting` and the bridge must restart. A move still running
-        after that restarts the bridge when it lands, so the process never
-        stays at a site its files have left."""
+    async def _settle_site_move(self, command: Command) -> Optional[str]:
+        """A SET_SITE whose wait ran out while its file move ran: wait for the
+        move, without a bound, and say how it ended. None when the site choice
+        is written (command.result set: the robot IS moving, so the ack says
+        `restarting` and the bridge restarts); otherwise the failure, with the
+        map choice put back and no site choice written (_move_site_files)."""
         move, self._site_move = self._site_move, None
-        if move is None:
-            return False
-        if not move.done():
-            await asyncio.wait({move}, timeout=SITE_MOVE_SETTLE_S)
-        if not move.done():
-            def _late(done: "asyncio.Future") -> None:
-                if not done.cancelled() and done.exception() is None:
-                    logger.warning("the move to another site finished after its command timed out; restarting")
-                    self._restart_for_site(command)
-            move.add_done_callback(_late)
-            return False
-        if move.cancelled() or move.exception() is not None:
-            return False
+        try:
+            # Shielded: a shutdown cancelling this wait must not cancel the move.
+            await asyncio.shield(move)
+        except Exception as exc:  # noqa: BLE001 -- the move's own failure, said in the ack
+            return f"moving the robot failed: {exc}"
         site = (command.params or {}).get("site_id", "")
         command.result = {"site_id": site, "restarting": True}
-        return True
+        return None
 
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],

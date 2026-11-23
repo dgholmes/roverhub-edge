@@ -67,6 +67,15 @@ def _state_dir(env: Mapping[str, str]) -> Path:
     return Path(raw) if raw else Path(os.path.expanduser("~")) / ".local" / "state"
 
 
+def site_from_env(env: Mapping[str, str]) -> str:
+    """The site perception runs at: the console's site choice (site_choice.py,
+    "Move to site", 0.0.29) over SITE_ID. The one rule for it -- config at
+    start and main.watch_site while running both call this, so the two can
+    never disagree (a stray space in SITE_ID would otherwise restart
+    perception for ever). Raises ValueError when SITE_ID is not set."""
+    return site_choice.site_for(env, _required(env, "SITE_ID"))
+
+
 @dataclass(frozen=True)
 class PerceptionConfig:
     cloud_mqtt_url: str
@@ -111,8 +120,7 @@ class PerceptionConfig:
         return cls(
             cloud_mqtt_url=mqtt,
             cloud_api_url=_str(env, "CLOUD_API_URL", _default_cloud_api_url(mqtt)),
-            # The console's site choice over .env's (site_choice.py, 0.0.29).
-            site_id=site_choice.site_for(env, _required(env, "SITE_ID")),
+            site_id=site_from_env(env),
             robot_id=_required(env, "ROBOT_ID"),
             models_dir=models_dir,
             evidence_dir=_path(env, "PERCEPTION_EVIDENCE_DIR", _HERE / "evidence"),
