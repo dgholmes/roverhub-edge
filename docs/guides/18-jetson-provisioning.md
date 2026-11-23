@@ -375,7 +375,9 @@ A map belongs to one site, so a robot going to work somewhere else moves
 first, then gets that site's map. From the console (engineers, schema 0.0.29):
 **Org › Devices › the robot's row › Move to site…**, pick the site, confirm.
 The robot must be online and idle: not in E-Stop, not on a mission, not
-walking, no survey recording or processing, no map being sent.
+walking, nobody holding control (release it first), no survey recording or
+processing, no map being sent. The bridge must run under systemd: one started
+by hand refuses the move, because it could not come back by itself.
 
 What the bridge does:
 
@@ -385,7 +387,14 @@ What the bridge does:
 2. removes the map choice `~/.local/state/roverhub/nav_map.json`;
 3. acks `restarting`, says goodbye to the broker and exits. `Restart=always`
    starts it again 5 s later, and every topic it writes is now under
-   `roverhub/<new site>/<robot>/…`.
+   `roverhub/<new site>/<robot>/…`;
+4. **perception follows by itself.** `roverhub-perception` reads the same
+   `site.json` over its own `.env`'s `SITE_ID`, at start and every 5 s while it
+   runs (`perception/site_choice.py`, `main.watch_site`). When the site
+   changes it stops, and its own `Restart=always` starts it again under the
+   new site about 10 s later. Its `.env` is not edited and no sudo is needed.
+   The bridge's exit does not restart it (they are separate units); this check
+   is what does.
 
 The robot then shows at the new site **with no map**: use **Use this map**
 there (§7). At a site other than `.env`'s, `.env`'s `NAV_MAP_ID` /
@@ -399,10 +408,6 @@ Worth knowing:
   start it again.
 - The nav unit keeps running the old map until **Use this map** restarts it;
   the bridge refuses every walk meanwhile (no map chosen).
-- **Perception does not move.** `roverhub-perception` reads `SITE_ID` from its
-  own `.env` (copied at install), so after a move set `SITE_ID` there to the
-  new site and restart it (`sudo systemctl restart roverhub-perception`).
-  With sign-in on, the broker refuses its messages under the old site.
 - The broker lets the robot's device key write under the new site from the
   moment the move is sent, so the first messages after the restart are not
   lost (`roverhub-backend/robots/site_moves.py`).

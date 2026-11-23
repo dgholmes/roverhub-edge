@@ -57,7 +57,7 @@ def _site_from_choice(env_site_id: str) -> str:
 
     try:
         chosen = site_choice.read()
-    except site_choice.SiteChoiceError as exc:
+    except (site_choice.SiteChoiceError, OSError, ValueError) as exc:  # never crash-loop on this file
         logger.error("the site choice cannot be read (%s): using SITE_ID=%s from .env -- move the robot from "
                      "the console again, or delete the file", exc, env_site_id)
         return env_site_id

@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import sys
 import time
 import uuid
@@ -340,6 +341,17 @@ class SiteRestart:
         except Exception:
             logger.exception("could not say goodbye to the broker; restarting anyway")
         raise BridgeRestart(self._site_id)
+
+
+def site_restart_seam(restart: SiteRestart, environ=None) -> Optional[Callable[[str], None]]:
+    """The command sender's restart seam, only under systemd (INVOCATION_ID
+    or NOTIFY_SOCKET in the environment): there Restart=always brings the
+    bridge back under the new site. A bridge run by hand would exit and stay
+    down, so it gets None and SET_SITE is refused with the reason."""
+    env = os.environ if environ is None else environ
+    if env.get("INVOCATION_ID") or env.get("NOTIFY_SOCKET"):
+        return restart.request
+    return None
 
 
 async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDOWN_RUN_TIMEOUT_S) -> None:
@@ -1188,7 +1200,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
         nav_localised_changed=nav_localised.set,
         site_id=config.site_id,
-        restart_bridge=site_restart.request,
+        restart_bridge=site_restart_seam(site_restart),
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)

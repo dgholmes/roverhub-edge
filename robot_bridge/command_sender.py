@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -202,6 +203,10 @@ LOCALISED_OUTCOMES = frozenset({"confirmed", "corrected"})
 # command's timeout and ends on survey/status by itself.
 REPROCESS_SURVEY_BUDGET_S = float(getattr(_commands_schema, "REPROCESS_SURVEY_BUDGET_S", 3600.0))
 
+# How long a SET_SITE whose wait ran out still waits for its file move (two
+# small local files): long enough that the ack and the files agree.
+SITE_MOVE_SETTLE_S = 5.0
+
 
 def expected_duration_s(command: Command) -> float:
     """How long this command's own motion should take, from what it declares.
@@ -264,6 +269,8 @@ def _move_site_files(site_id: str) -> None:
 
     previous = nav_map_choice.read_bytes()
     nav_map_choice.put_back(None)
+    # The removal survives a power cut before the restart, like the write.
+    site_choice.fsync_directory(os.path.dirname(nav_map_choice.choice_path()))
     try:
         site_choice.write(site_id)
     except BaseException:
@@ -316,6 +323,10 @@ class CommandSender:
         # restart itself would write the choice and stay where it is.
         self._site_id = site_id
         self._restart_bridge = restart_bridge
+        # The SET_SITE file move in flight (_set_site), shielded from the
+        # command's timeout so it never stops half-way; a timeout then waits
+        # for it (_settle_site_move) so the ack agrees with the files.
+        self._site_move: Optional[asyncio.Future] = None
         # Told whether the nav stack is localised on its map (0.0.29,
         # BridgeRegistration.nav_localised): True after a RESET_POSITION the
         # lidar confirmed or corrected, False after one it could not, and
@@ -596,6 +607,10 @@ class CommandSender:
                 timeout=budget_s,
             )
         except asyncio.TimeoutError:
+            if command.type == "SET_SITE" and await self._settle_site_move(command):
+                self._advance(command, "execution_completed", ack)
+                self._restart_for_site(command)
+                return command
             # ⚠️ This bounds the COMMAND, not the ROBOT. Cancelling the coroutine
             # does not stop the underlying SDK call: it is running in a worker
             # thread via asyncio.to_thread, and Python cannot cancel a thread.
@@ -625,11 +640,40 @@ class CommandSender:
             return command
 
         self._advance(command, "execution_completed", ack)
-        if command.type == "SET_SITE" and self._restart_bridge is not None:
+        if command.type == "SET_SITE":
             # After the ack, never before: the console must hear `restarting`
             # before the bridge goes. _set_site has written the choice.
-            self._restart_bridge((command.params or {}).get("site_id", ""))
+            self._restart_for_site(command)
         return command
+
+    def _restart_for_site(self, command: Command) -> None:
+        if self._restart_bridge is not None:
+            self._restart_bridge((command.params or {}).get("site_id", ""))
+
+    async def _settle_site_move(self, command: Command) -> bool:
+        """A SET_SITE whose wait ran out: was its file move done after all?
+        Waits up to SITE_MOVE_SETTLE_S for it. True (and command.result set)
+        when the site choice is written: the robot IS moving, so the ack must
+        say `restarting` and the bridge must restart. A move still running
+        after that restarts the bridge when it lands, so the process never
+        stays at a site its files have left."""
+        move, self._site_move = self._site_move, None
+        if move is None:
+            return False
+        if not move.done():
+            await asyncio.wait({move}, timeout=SITE_MOVE_SETTLE_S)
+        if not move.done():
+            def _late(done: "asyncio.Future") -> None:
+                if not done.cancelled() and done.exception() is None:
+                    logger.warning("the move to another site finished after its command timed out; restarting")
+                    self._restart_for_site(command)
+            move.add_done_callback(_late)
+            return False
+        if move.cancelled() or move.exception() is not None:
+            return False
+        site = (command.params or {}).get("site_id", "")
+        command.result = {"site_id": site, "restarting": True}
+        return True
 
     async def _execute(
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
@@ -1265,8 +1309,8 @@ class CommandSender:
         if self._site_id is not None and request.site_id == self._site_id:
             raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already at site {request.site_id}")
         if self._restart_bridge is None:
-            raise SdkExecutionError("this bridge cannot restart itself, so it cannot move to another site "
-                                    "-- change SITE_ID in its .env and restart it")
+            raise SdkExecutionError("this bridge cannot restart itself (it is not run by systemd), so it cannot "
+                                    "move to another site -- change SITE_ID in its .env and restart it")
         if self._safety.estop_active:
             raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before moving it "
                                     "to another site")
@@ -1279,6 +1323,12 @@ class CommandSender:
             raise SdkExecutionError(
                 "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before moving the robot "
                 "to another site")
+        owner = self._safety.control_owner
+        if owner is not None:
+            # A person driving (or just holding the robot): the restart would
+            # drop their control mid-drive (ruling, Task 7b fix round 1).
+            raise SdkExecutionError(
+                f"REJECTED_CONTROL_HELD: {owner} has control -- release it before moving the robot to another site")
         survey = self._survey
         if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
             raise SdkExecutionError(
@@ -1291,10 +1341,17 @@ class CommandSender:
                 "the robot to another site")
         import nav_map_choice
 
+        # Shielded, like a map switch: the command's timeout stops the wait,
+        # never the move (a cut one would leave the map choice gone and the
+        # site unwritten); handle_command then settles it (_settle_site_move).
+        move = asyncio.ensure_future(asyncio.to_thread(_move_site_files, request.site_id))
+        self._site_move = move
         try:
-            await asyncio.to_thread(_move_site_files, request.site_id)
+            await asyncio.shield(move)
         except (OSError, ValueError) as exc:
+            self._site_move = None
             raise SdkExecutionError(f"moving the robot failed: {exc}") from None
+        self._site_move = None
         logger.warning("moving to site %s: the site choice is written and the map choice cleared (%s); "
                        "the bridge restarts once the ack is out", request.site_id, nav_map_choice.choice_path())
         return {"site_id": request.site_id, "restarting": True}

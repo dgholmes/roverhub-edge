@@ -82,6 +82,31 @@ def build(config):
 
 
 MAINTENANCE_INTERVAL_S = 300.0
+# How often perception looks whether the robot was moved to another site.
+SITE_CHECK_INTERVAL_S = 5.0
+
+
+def watch_site(config, stop: threading.Event, moved: threading.Event, env=None,
+               interval_s: float = SITE_CHECK_INTERVAL_S) -> None:
+    """"Move to site" (SET_SITE, 0.0.29): the bridge writes the new site and
+    restarts; perception is another unit, so it notices here instead. When
+    the site it would start at now (site_choice over SITE_ID) is not the one
+    it runs at, it sets `moved` and `stop`: start() returns, the process
+    exits, and Restart=always starts it under the new site within about
+    interval_s + RestartSec (5 + 5 s). Nothing needs sudo or a person."""
+    import os
+
+    import site_choice
+
+    env = os.environ if env is None else env
+    while not stop.wait(interval_s):
+        now = site_choice.site_for(env, (env.get("SITE_ID") or "").strip() or config.site_id)
+        if now != config.site_id:
+            log.warning("this robot was moved to site %s (perception runs at %s): exiting so systemd "
+                        "restarts perception there", now, config.site_id)
+            moved.set()
+            stop.set()
+            return
 
 
 def maintain(config, evidence, stop: threading.Event) -> None:
@@ -118,7 +143,9 @@ def start(config) -> int:
     publisher.connect()
 
     stop = threading.Event()
+    moved = threading.Event()
     threading.Thread(target=maintain, args=(config, evidence, stop), name="maintenance", daemon=True).start()
+    threading.Thread(target=watch_site, args=(config, stop, moved), name="site-watch", daemon=True).start()
     # Incidents spooled by an earlier run go out now; reconnects ask again.
     publisher.request_drain()
     threading.Thread(target=publisher.run_drainer, args=(stop,), name="spool-drain", daemon=True).start()
@@ -141,6 +168,8 @@ def start(config) -> int:
             log.exception("could not publish the final status")
         source.close()
         publisher.disconnect()
+    if moved.is_set():
+        log.info("exiting so systemd restarts perception at the robot's new site")
     return 0
 
 

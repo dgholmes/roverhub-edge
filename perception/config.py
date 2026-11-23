@@ -1,7 +1,8 @@
 """Perception settings, read from the environment (perception/.env on a device).
 
 Required: CLOUD_MQTT_URL, SITE_ID, ROBOT_ID -- the same names robot_bridge uses,
-so a device's values can be copied across. Everything perception-specific is
+so a device's values can be copied across. Like the bridge, a site chosen from
+the console (site_choice.py, "Move to site") wins over SITE_ID. Everything perception-specific is
 PERCEPTION_*. A missing required key or an unparseable number raises
 ValueError naming the key, so a bad unit file fails at start, loudly.
 
@@ -18,6 +19,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional
+
+import site_choice
 
 _HERE = Path(__file__).resolve().parent
 log = logging.getLogger("perception.config")
@@ -108,7 +111,8 @@ class PerceptionConfig:
         return cls(
             cloud_mqtt_url=mqtt,
             cloud_api_url=_str(env, "CLOUD_API_URL", _default_cloud_api_url(mqtt)),
-            site_id=_required(env, "SITE_ID"),
+            # The console's site choice over .env's (site_choice.py, 0.0.29).
+            site_id=site_choice.site_for(env, _required(env, "SITE_ID")),
             robot_id=_required(env, "ROBOT_ID"),
             models_dir=models_dir,
             evidence_dir=_path(env, "PERCEPTION_EVIDENCE_DIR", _HERE / "evidence"),

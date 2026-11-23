@@ -17,7 +17,8 @@ import nav_map_choice
 import site_choice
 from command_sender import CommandSender
 from config import BridgeConfig
-from main import BridgeRestart, SiteRestart
+import command_sender
+from main import BridgeRestart, SiteRestart, site_restart_seam
 from safety_manager import (
     BATTERY_ALWAYS_COMMAND_TYPES,
     MAP_SYNC_LOCKED_COMMAND_TYPES,
@@ -61,7 +62,7 @@ class FakeSync:
         self.active = active
 
 
-def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None, restart=True):
+def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None, restart=True, cmd_timeout_s=10.0):
     """`events` records acks ("ack", stage) and restarts ("restart", site)
     in the order they happen."""
     safety = SafetyManager(make_config())
@@ -72,6 +73,7 @@ def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None
     sender = CommandSender(
         _StubAdapter(), safety, lambda c: events.append(("ack", c.current_stage)),
         battery_percent_provider=lambda: 80.0, nav=nav, map_sync=sync, survey=survey, site_id=HERE,
+        cmd_timeout_s=cmd_timeout_s,
         restart_bridge=(lambda site: events.append(("restart", site))) if restart else None)
     if executor is not None:
         sender.attach_mission_executor(executor)
@@ -123,6 +125,7 @@ async def test_a_device_with_no_map_choice_moves_too(make_config):
     ({"survey": FakeSurvey(busy=True)}, "REJECTED_SURVEY_ACTIVE"),             # processing
     ({"survey": FakeSurvey(busy=True, lidar_held=True)}, "REJECTED_SURVEY_ACTIVE"),
     ({"estop": True}, "REJECTED_ESTOP"),
+    ({"owner": "operator-1"}, "REJECTED_CONTROL_HELD"),                        # a person holds it
     ({"sync": FakeSync(active=True)}, "REJECTED_MAP_SYNCING"),
     ({"params": {"site_id": "site/b"}}, "REJECTED_INVALID_PARAMS"),
     ({"params": {"site_id": "+"}}, "REJECTED_INVALID_PARAMS"),
@@ -139,7 +142,10 @@ async def test_set_site_refused_unless_idle(make_config, case, code):
         safety.trigger_estop()
     if case.get("takeover"):
         sender._takeovers = 1
-    result = await sender.handle_command(_cmd(case.get("params", {"site_id": THERE})))
+    if case.get("owner"):
+        safety.acquire_control(case["owner"])
+    by = case.get("owner", "engineer-1")
+    result = await sender.handle_command(_cmd(case.get("params", {"site_id": THERE}), by=by))
     assert result.current_stage == "execution_failed"
     assert result.failure_reason.startswith(code), result.failure_reason
     assert not os.path.exists(_site_file())
@@ -152,8 +158,51 @@ async def test_a_bridge_that_cannot_restart_itself_refuses(make_config):
     sender, _ = _sender(make_config, events, restart=False)
     result = await sender.handle_command(_cmd({"site_id": THERE}))
     assert result.current_stage == "execution_failed"
-    assert "restart" in result.failure_reason
+    assert "restart" in result.failure_reason and "systemd" in result.failure_reason
     assert not os.path.exists(_site_file())
+
+
+def test_the_restart_seam_is_given_only_under_systemd():
+    restart = SiteRestart(lambda: None)
+    assert site_restart_seam(restart, {}) is None
+    assert site_restart_seam(restart, {"PATH": "/usr/bin"}) is None
+    assert site_restart_seam(restart, {"INVOCATION_ID": "0f3c"}) == restart.request
+    assert site_restart_seam(restart, {"NOTIFY_SOCKET": "/run/systemd/notify"}) == restart.request
+
+
+async def test_a_move_that_outlives_the_wait_still_acks_restarting(make_config, monkeypatch):
+    """The move is shielded from the command's timeout, and the timeout waits
+    for it: the ack never says timed_out over a site choice already written."""
+    real = command_sender._move_site_files
+
+    def _slow(site_id):
+        import time
+        time.sleep(0.3)
+        real(site_id)
+
+    monkeypatch.setattr(command_sender, "_move_site_files", _slow)
+    nav_map_choice.write(CHOICE)
+    events = []
+    sender, _ = _sender(make_config, events, cmd_timeout_s=0.05)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert result.result == {"site_id": THERE, "restarting": True}
+    assert site_choice.read() == THERE and nav_map_choice.read() is None
+    assert events[-2:] == [("ack", "execution_completed"), ("restart", THERE)]
+
+
+async def test_a_move_that_fails_after_the_wait_times_out_without_a_restart(make_config, monkeypatch):
+    def _slow_and_broken(site_id):
+        import time
+        time.sleep(0.2)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(command_sender, "_move_site_files", _slow_and_broken)
+    events = []
+    sender, _ = _sender(make_config, events, cmd_timeout_s=0.05)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "timed_out"
+    assert not any(e[0] == "restart" for e in events)
 
 
 async def test_a_failed_write_puts_the_map_choice_back(make_config, monkeypatch):
@@ -229,11 +278,17 @@ def test_moved_back_to_the_env_site_uses_its_map_again(monkeypatch):
     assert (config.site_id, config.nav_map_id) == (HERE, "map-from-env")
 
 
-def test_a_broken_site_choice_falls_back_to_env(monkeypatch):
+@pytest.mark.parametrize("raw", [b"{broken", b"\xff\xfe\x00garbage\x80", b'{"site_id": "\xc3\x28"}', b"",
+                                 b'{"site_id": "a/b"}', b"[]"])
+def test_a_broken_site_choice_falls_back_to_env(monkeypatch, raw):
+    """Never an exception out of config: one would crash-loop the bridge
+    under Restart=always."""
     monkeypatch.setenv("SITE_ID", HERE)
     monkeypatch.setenv("NAV_MAP_ID", "map-from-env")
-    with open(_site_file(), "w", encoding="utf-8") as handle:
-        handle.write("{broken")
+    with open(_site_file(), "wb") as handle:
+        handle.write(raw)
+    with pytest.raises(site_choice.SiteChoiceError):
+        site_choice.read()
     config = BridgeConfig.from_env()
     assert (config.site_id, config.nav_map_id) == (HERE, "map-from-env")
 

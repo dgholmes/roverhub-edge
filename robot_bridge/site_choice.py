@@ -16,9 +16,14 @@ site they are not used (config.py): the robot arrives with no map, and "Use
 this map" gives it one there (nav_map_choice.py, which SET_SITE clears).
 
 The path is ~/.local/state/roverhub/site.json, or SITE_CHOICE_FILE when set.
-A file that exists but cannot be read raises SiteChoiceError; config.py then
-falls back to SITE_ID, loudly -- the bridge must still start and be reachable
-somewhere to be moved again.
+A file that exists but cannot be read -- unreadable, not UTF-8, not JSON, not
+a site id -- raises SiteChoiceError and nothing else; config.py then falls
+back to SITE_ID, loudly. The bridge must still start and be reachable
+somewhere to be moved again: an exception escaping here would crash-loop it
+forever under Restart=always.
+
+perception/site_choice.py reads the same file the same way (perception may
+not import the bridge).
 
 Stdlib only.
 """
@@ -56,14 +61,15 @@ def read(path: Optional[str] = None) -> Optional[str]:
     SiteChoiceError for a file that exists but is not a usable choice."""
     where = choice_path(path)
     try:
-        with open(where, encoding="utf-8") as handle:
+        with open(where, "rb") as handle:
             raw = handle.read()
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise SiteChoiceError(f"cannot read {where}: {exc.strerror or exc}") from None
     try:
-        doc = json.loads(raw)
+        # UnicodeDecodeError is a ValueError: garbage bytes are "not JSON".
+        doc = json.loads(raw.decode("utf-8"))
     except ValueError:
         raise SiteChoiceError(f"{where} is not JSON") from None
     if not isinstance(doc, dict):
@@ -95,3 +101,20 @@ def write(site_id: str, path: Optional[str] = None) -> None:
         except OSError:
             pass
         raise
+    fsync_directory(directory)
+
+
+def fsync_directory(directory: str) -> None:
+    """Make a rename or a removal in `directory` survive a power cut (the
+    Jetson's abrupt restarts are power cuts). Best effort: a platform that
+    cannot open a directory (Windows) is skipped."""
+    try:
+        fd = os.open(directory or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)

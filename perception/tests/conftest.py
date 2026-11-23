@@ -34,3 +34,14 @@ def _write_video(path: Path) -> Path:
 @pytest.fixture(scope="session")
 def fixture_video(tmp_path_factory) -> Path:
     return _write_video(tmp_path_factory.mktemp("data") / "shapes.mp4")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_site_choice(tmp_path_factory, monkeypatch):
+    """The console's site choice (site_choice.py) is read wherever the config
+    is built, from the env mapping or ~: point the default at an empty
+    directory, so a choice on the machine running the tests never leaks in."""
+    import site_choice
+
+    monkeypatch.setattr(site_choice, "STATE_FILE", str(tmp_path_factory.mktemp("site-choice") / "site.json"))
+    monkeypatch.delenv("SITE_CHOICE_FILE", raising=False)
