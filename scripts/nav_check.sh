@@ -271,7 +271,7 @@ if [ "$NAV2" = true ]; then
         say PASS "/planning_map" "$pubs publisher(s), read by global_costmap"
     fi
     topics="$(ros2q 10 topic list)"
-    for z in /touch_zone /footprint_approach /slow_zone; do
+    for z in /footprint_approach /slow_zone; do   # no stop zone since 2026-11-23
         if grep -qx -- "$z" <<<"$topics"; then
             say PASS "$z" "listed"
         else
@@ -294,7 +294,7 @@ if [ "$NAV2" = true ]; then
     fi
 else
     say SKIP "/planning_map" "Nav2 not running, skipped"
-    say SKIP "/touch_zone /footprint_approach /slow_zone" "Nav2 not running, skipped"
+    say SKIP "/footprint_approach /slow_zone" "Nav2 not running, skipped"
 fi
 
 # ---- lifecycle ----------------------------------------------------------------------------

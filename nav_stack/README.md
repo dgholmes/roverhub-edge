@@ -250,7 +250,6 @@ relationship from the yaml.
 
 | | shape | why |
 |---|---|---|
-| `touch_zone` (stop) | x +0.38 … +0.50, y ±0.15 | stops once something is within 0.12 m dead ahead of the nose, so the approach cannot creep into it; narrower than the body so a turn in place does not catch a desk corner beside the nose |
 | `footprint_approach` (approach) | the body, from `/local_costmap/published_footprint`, projected along the commanded motion (turn included) for 1.2 s in 0.05 s steps | 1.2 s ≥ worst stop 0.891 s + 0.25 s; at 0.5 m/s it looks 0.6 m past the nose. Scales the velocity by time-to-collision / 1.2 |
 | `slow_zone` (×0.4) | x −0.45 … +1.50, y ±0.45 | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
 
@@ -264,14 +263,17 @@ slowed.
 ⚠️ **Known costs.**
 
 - On its own, the approach slows the robot in proportion to the gap, so it
-  creeps up to whatever is straight ahead. `joy_mapping` lifts any request
-  under 0.07 m/s to 0.07, so the nose could end at or into it. `touch_zone` is
-  there for that. An offline model puts the nose about 0.09–0.10 m short with
-  the measured stop ramp, and up to 0.03 m past in the pure-delay worst case.
-- Something within 0.12 m dead ahead of the nose still freezes the robot,
-  turning included. The operator takes control.
-- Something reached by a corner of the body, outside the touch box, is only
-  slowed.
+  creeps up to whatever is ahead, and `joy_mapping` would lift the last asks
+  under 0.07 m/s to 0.07. Since 2026-11-23 the bridge drops a Nav2 forward ask
+  under `joy_trim.NAV_FORWARD_MIN_MPS` (0.055 m/s) instead, so stepping ends
+  with the body 0.055 × 1.2 = 0.066 m short — more than the worst coast from
+  the floor, 0.07 × 0.891 = 0.062 m. Unmeasured on the robot.
+- The `touch_zone` stop box that did that job until then (x +0.38 … +0.50,
+  y ±0.15) is gone: a stop freezes turning too, and on 2026-11-23 it held the
+  robot nose to a pillar until an operator took over.
+- The bridge's drop applies to any small forward ask: the slow zone's ×0.4
+  turns an ask under 0.14 m/s into one it drops. The closed-loop summary in the
+  bridge journal counts those ticks per walk.
 - If `/local_costmap/published_footprint` never reaches the monitor, the
   approach polygon stays empty and acts on nothing; `scripts/nav_check.sh`
   checks that the monitor reads it.

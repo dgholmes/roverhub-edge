@@ -123,6 +123,20 @@ MAX_STEP_S = 0.2
 WALK_TURN_ON_RADPS = 0.09
 WALK_TURN_OFF_RADPS = 0.05
 
+# -- the last centimetres before an obstacle (2026-11-23) ---------------------
+# While Nav2 drives, a forward request under this is no step at all, instead
+# of being lifted to the 0.07 m/s floor. It replaces the collision monitor's
+# touch_zone stop box, which froze the robot -- turning included -- nose to a
+# pillar at a Pictlab waypoint until an operator took over (nav2_quad.yaml).
+# The monitor's approach asks for gap / time_before_collision (1.2 s), so the
+# robot stops stepping with the body still 0.055 x 1.2 = 0.066 m short of the
+# obstacle, more than its worst coast from the floor speed, 0.07 m/s x 0.891 s
+# = 0.062 m (nav_stack/tests/test_footprint_and_zones.py pins this). The cost:
+# a request of 0.055-0.07 is still lifted to the floor, and one under it is
+# dropped wherever it comes from -- the slow zone's x0.4 makes that any ask
+# under 0.14 m/s there; the summary counts the ticks so a walk shows it.
+NAV_FORWARD_MIN_MPS = 0.055
+
 
 @dataclass(frozen=True)
 class Measured:
@@ -255,6 +269,7 @@ class ClosedLoop:
         self._ticks = 0
         self._stale_ticks = 0
         self._walk_turn_held = 0
+        self._forward_dropped = 0
 
     def reset(self) -> None:
         self.forward.reset()
@@ -281,6 +296,9 @@ class ClosedLoop:
         self._ticks += 1
         if measured is None:
             self._stale_ticks += 1
+        if 0.0 < abs(vx) < NAV_FORWARD_MIN_MPS:
+            vx = 0.0
+            self._forward_dropped += 1
         forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
         walking = vx != 0.0
         if walking:
@@ -316,5 +334,6 @@ class ClosedLoop:
                     if stats.samples else "not asked to move")
             parts.append(f"{name} mean |error| {mean}, max |trim| {stats.max_trim:.2f}")
         parts.append(f"turn held at 0 while walking on {self._walk_turn_held} ticks")
+        parts.append(f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on {self._forward_dropped} ticks")
         return (f"{'; '.join(parts)}; measurement stale on {self._stale_ticks} of "
                 f"{self._ticks} ticks")

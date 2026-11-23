@@ -524,30 +524,25 @@ collision_monitor:
     # The layer independent of the controller, on the robot's own near-field
     # scans. This is the layer that stops for a person stepping in.
     #
-    # Three shapes, in base_link (x forward, y left; base_link is the body's
-    # centre). Humble acts on the most restrictive of them.
+    # Two shapes, in base_link (x forward, y left; base_link is the body's
+    # centre). Humble acts on the more restrictive of them. Neither is a
+    # `stop`: in Humble a stop (and a slowdown) acts on rotation too, so any
+    # stop zone that holds an obstacle freezes the robot where it could turn
+    # away.
     #
-    # touch_zone (since 2026-11-12) -- a small STOP box just ahead of the
-    # nose: x 0.38 .. 0.50, y +-0.15. It exists because footprint_approach
-    # alone creeps the robot up to anything dead ahead (KNOWN COST below):
-    # the approach slows in proportion to the gap and joy_mapping lifts the
-    # last requests to 0.07 m/s, so the nose could end at or into the
-    # obstacle. The box stops the robot once something is within 0.12 m of
-    # the nose. Offline model (2026-11-12, head-on at a wall): the nose ends
-    # ~0.09-0.10 m short with the measured stop ramp (0.18 s dead time,
-    # then slowing), and in the pure 0.891 s delay worst case ~0.03 m past
-    # it at cruise input and ~0.05 m short at 0.2 m/s -- against ~0.01-0.07 m
-    # past with no touch zone.
-    #   Narrower than the body (+-0.15 < +-0.186) ON PURPOSE: a turn in
-    #   place swings the nose's corners sideways, and a box as wide as the
-    #   body would catch a desk corner beside the nose -- the stop that froze
-    #   the robot between desks, again. +-0.15 still holds a whole person's
-    #   leg or a chair leg dead ahead: the front scan's origin is base_link
-    #   and it reads every 0.46 deg, so a 3 cm leg 0.45 m out returns ~8
-    #   points, more than the 3 the trigger needs (range_min 0.10 is well
-    #   inside 0.38).
-    #   ⚠️ COST: something dead ahead within 0.12 m of the nose still
-    #   freezes the robot, turning included; the operator takes control.
+    # touch_zone (2026-11-12 .. 2026-11-23, REMOVED) was a small STOP box
+    # just ahead of the nose (x 0.38 .. 0.50, y +-0.15), against the approach
+    # creeping the nose into what is dead ahead. On 2026-11-23 it held the
+    # robot nose-to-a-pillar after a turn at a Pictlab waypoint: nothing could
+    # turn it away, and it waited until an operator took control. The creep
+    # it stopped is now stopped at its cause, in the bridge: while Nav2
+    # drives, a forward request under joy_trim.NAV_FORWARD_MIN_MPS (0.055)
+    # is no step at all, instead of being lifted to the 0.07 m/s floor. The
+    # approach asks for gap / 1.2 s, so the robot stops stepping with the
+    # body still 0.055 x 1.2 = 0.066 m short -- more than the worst coast at
+    # the floor speed, 0.07 x 0.891 = 0.062 m (tests/test_footprint_and_zones
+    # .py pins that inequality). Turning away stays governed by the approach,
+    # which projects the turn too and does not slow one that clears.
     #
     # footprint_approach (since 2026-11-12) -- the body itself, as the local
     # costmap publishes it, projected along the COMMANDED velocity, turn
@@ -588,32 +583,20 @@ collision_monitor:
     # relationships from this file and the RPP cruise speed.
     #
     # ⚠️ KNOWN COST of approach: it slows the robot in proportion to the gap,
-    # so straight at an obstacle it CREEPS UP TO IT rather than stopping short
-    # -- and joy_mapping lifts any request under 0.07 m/s to 0.07, so the
-    # last centimetres are walked at 0.07 until the body holds the points;
-    # with the measured stop lag the body can end at, or a few cm past, the
-    # obstacle's surface (offline model, 2026-11-12; unmeasured). touch_zone
-    # above stops that for anything dead ahead; something reached by a
-    # corner of the body, outside the box, is still only slowed. On a route
-    # RPP's own collision check (max_allowed_time_to_collision_up_to_carrot)
-    # also stops short, if the obstacle is in the local costmap. The old
-    # stop zone stopped 0.6 m short.
+    # so straight at an obstacle it would CREEP UP TO IT -- joy_mapping lifts
+    # any request under 0.07 m/s to 0.07, and with the measured stop lag the
+    # body could end at, or a few cm past, the obstacle's surface (offline
+    # model, 2026-11-12). The bridge's NAV_FORWARD_MIN_MPS (above) ends that
+    # creep 0.066 m short, for an obstacle reached by any part of the body,
+    # not only dead ahead. Unmeasured on the robot: the first supervised walk
+    # at a wall after 2026-11-23 is the check.
     # ⚠️ The flanks beside the body are outside both scans' 73.8 deg cones
     # (sensor positions unmeasured), so the shapes' sides near the body are
     # blind -- including the corners a turn in place sweeps out to 0.42 m.
     # There the only cover is RPP's footprint check on the local costmap,
     # which knows only what /scan (torso height) and the two cones have
     # marked -- a low object beside the body is in neither.
-    polygons: [touch_zone, footprint_approach, slow_zone]
-    touch_zone:
-      type: polygon
-      # Humble: a flat [x1, y1, x2, y2, ...] list.
-      points: [0.50, 0.15, 0.50, -0.15, 0.38, -0.15, 0.38, 0.15]
-      action_type: stop
-      max_points: 3
-      min_points: 4
-      visualize: true
-      polygon_pub_topic: touch_zone
+    polygons: [footprint_approach, slow_zone]
     footprint_approach:
       type: polygon
       action_type: approach

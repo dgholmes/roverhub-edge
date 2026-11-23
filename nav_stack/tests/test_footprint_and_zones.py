@@ -15,10 +15,11 @@ And two from 2026-11-12, in the office: the footprint was smaller than the
 robot (0.65 x 0.35 against Dobot's 761 x 372 mm), and the stop rectangle that
 replaced the circle froze the robot beside desk corners it would have passed --
 a stop zeroes rotation too, so it could not steer away. The monitor now
-projects the body along the commanded motion (`approach`) instead, with a
-small stop box just ahead of the nose so the approach cannot creep into what is
-dead ahead; and steep inflation keeps NavFn's routes in the middle of the
-office's narrow aisles.
+projects the body along the commanded motion (`approach`) instead; and steep
+inflation keeps NavFn's routes in the middle of the
+office's narrow aisles. A small stop box ahead of the nose followed the same
+way on 2026-11-23 (it froze the robot facing a pillar); the creep it stopped is
+now stopped by the bridge dropping Nav2's smallest forward asks.
 
 Every number is read from nav2_quad.yaml and from the measurement constants
 below, never written twice, so a retune that breaks a relationship fails here.
@@ -66,6 +67,20 @@ def _load_joy_mapping():
 joy = _load_joy_mapping()
 FORWARD_FLOOR = joy.FORWARD_CURVE[0][1]
 TURN_FLOOR = joy.TURN_CURVE[0][1]
+
+
+def _load_nav_forward_min():
+    # Read the literal from the bridge's source: importing joy_trim here would
+    # need the bridge's import path.
+    tree = ast.parse((JOY_MAPPING.parent / "joy_trim.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                getattr(t, "id", None) == "NAV_FORWARD_MIN_MPS" for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError("robot_bridge/joy_trim.py has no NAV_FORWARD_MIN_MPS")
+
+
+NAV_FORWARD_MIN = _load_nav_forward_min()
 
 
 @pytest.fixture(scope="module")
@@ -250,47 +265,31 @@ def approach(params):
     return monitor(params)["footprint_approach"]
 
 
-def test_the_monitor_approaches_with_the_body_and_stops_only_at_the_nose(params):
-    # No big stop rectangle any more: a stop zeroes rotation too, so a desk
-    # corner inside it froze the robot where it could have steered away
-    # (2026-11-12). The only stop left is the touch box at the nose.
+def test_the_monitor_approaches_with_the_body_and_never_stops(params):
+    # No stop shape at all. A stop zeroes rotation too in Humble: the stop
+    # rectangle froze the robot beside desk corners (2026-11-12), and the
+    # touch box at the nose froze it nose-to-a-pillar after a turn, waiting
+    # for an operator (Pictlab, 2026-11-23). The approach projects turns too
+    # and does not slow one that clears.
     cm = monitor(params)
-    assert cm["polygons"] == ["touch_zone", "footprint_approach", "slow_zone"]
-    assert cm["touch_zone"]["action_type"] == "stop"
+    assert cm["polygons"] == ["footprint_approach", "slow_zone"]
     assert cm["footprint_approach"]["action_type"] == "approach"
     assert cm["slow_zone"]["action_type"] == "slowdown"
-    assert "stop_zone" not in cm
+    assert "stop_zone" not in cm and "touch_zone" not in cm
     stops = [k for k, v in cm.items() if isinstance(v, dict) and v.get("action_type") == "stop"]
-    assert stops == ["touch_zone"]
+    assert stops == []
 
 
-def test_the_touch_zone_is_wholly_ahead_of_the_nose(params):
-    # It stops for what the approach would creep into, dead ahead; nothing
-    # beside or behind the nose may freeze a turn.
-    x0, x1, _, _ = polygon(params, "touch_zone")
-    assert NOSE <= x0 < x1
-
-
-def test_the_touch_zone_is_short(params):
-    # The approach does the rest; a deep box would bring back the stop zone
-    # that froze the robot. It reaches no further than the worst coast at the
-    # joy floor's 0.07 m/s (the speed the approach creeps at), plus 0.1 m.
-    x0, x1, _, _ = polygon(params, "touch_zone")
-    assert x1 - x0 <= FORWARD_FLOOR * WORST_STOP_S + 0.1
-
-
-def test_the_touch_zone_is_narrower_than_the_body(params):
-    # A turn in place swings the nose's corners sideways: a box as wide as the
-    # body would catch a desk corner beside the nose and freeze the turn.
-    _, _, y0, y1 = polygon(params, "touch_zone")
-    for half in (-y0, y1):
-        assert 0.0 < half < HALF_WIDTH
-
-
-def test_the_touch_zone_is_inside_the_slow_zone(params):
-    tx0, tx1, ty0, ty1 = polygon(params, "touch_zone")
-    sx0, sx1, sy0, sy1 = polygon(params, "slow_zone")
-    assert sx0 <= tx0 and tx1 <= sx1 and sy0 <= ty0 and ty1 <= sy1
+def test_the_approach_stops_stepping_further_out_than_the_robot_coasts(params):
+    # What the touch box was for: the approach asks for gap / T, and the
+    # bridge once lifted every small ask to the 0.07 m/s floor, so the robot
+    # crept into what was ahead. The bridge now drops a Nav2 ask under
+    # NAV_FORWARD_MIN_MPS, so stepping ends with gap = min x T -- which must
+    # be more than the worst coast from the floor speed.
+    gap_when_stepping_ends = NAV_FORWARD_MIN * approach(params)["time_before_collision"]
+    assert gap_when_stepping_ends > FORWARD_FLOOR * WORST_STOP_S
+    # And it only drops asks the floor would have lifted.
+    assert 0.0 < NAV_FORWARD_MIN < FORWARD_FLOOR
 
 
 def test_the_approach_shape_is_the_local_costmaps_published_footprint(params):
@@ -364,7 +363,7 @@ def test_slowing_down_a_turn_to_heading_stays_above_the_turn_floor(params):
     assert ratio * rpp(params)["rotate_to_heading_angular_vel"] >= TURN_FLOOR
 
 
-@pytest.mark.parametrize("name", ["touch_zone", "footprint_approach", "slow_zone"])
+@pytest.mark.parametrize("name", ["footprint_approach", "slow_zone"])
 def test_every_zone_spells_its_trigger_for_humble_and_later(params, name):
     # Humble: max_points (act on MORE than this many); later: min_points (AT
     # LEAST this many). Same threshold, both spellings.
@@ -372,7 +371,7 @@ def test_every_zone_spells_its_trigger_for_humble_and_later(params, name):
     assert zone["max_points"] + 1 == zone["min_points"]
 
 
-@pytest.mark.parametrize("name", ["touch_zone", "footprint_approach", "slow_zone"])
+@pytest.mark.parametrize("name", ["footprint_approach", "slow_zone"])
 def test_every_zone_is_drawn(params, name):
     zone = monitor(params)[name]
     assert zone["visualize"] is True

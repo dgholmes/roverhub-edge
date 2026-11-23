@@ -492,9 +492,10 @@ def generate_launch_description() -> LaunchDescription:
                 # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the
                 # yaml). Motion that would carry the robot's body into a person
                 # within 1.2 s is slowed, no matter what the planner wants
-                # (footprint_approach); something within 0.12 m dead ahead of
-                # the nose stops it (touch_zone); inside its slow zone it
-                # scales it down. ⚠️ It does NOT stop the robot when /front_scan_now or
+                # (footprint_approach) -- the bridge drops the approach's last,
+                # smallest asks (joy_trim.NAV_FORWARD_MIN_MPS), so the body
+                # stops short; nothing here stops a turn. Inside its slow zone
+                # it scales it down. ⚠️ It does NOT stop the robot when /front_scan_now or
                 # /back_scan_now stop arriving: in Humble a source older than
                 # source_timeout is ignored, and the monitor goes on passing
                 # velocity through, blind on that side. The stop for a dead

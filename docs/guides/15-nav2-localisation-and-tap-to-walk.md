@@ -32,7 +32,7 @@ robot ─► /foot_odom/data (200 Hz) ─► odom_tf ─► odom → base_link (
                                      map_server ◄── the survey's high slice (localisation)
                                      Nav2 (--nav2 only): planning_map_server ◄── the planning grid,
                                        planner, RPP controller, velocity smoother,
-                                       collision monitor (touch stop + body approach + slow zone) ─► /cmd_vel
+                                       collision monitor (body approach + slow zone) ─► /cmd_vel
 bridge ─► nav relay child (ROS 2) ◄─► /amcl_pose, /initialpose, navigate_to_pose, /cmd_vel,
                                       and the age of /scan, /front_scan_now, /back_scan_now
         ─► NavSupervisor ─► DriveChannel ─► /joy ─► robot
@@ -862,7 +862,7 @@ topic at a time. Expect:
   `/obstacle_cloud reader` on both `local_costmap` and `global_costmap`
   (§7.1). `WARN obstacle cloud off` means the stack was started with
   `--no-obstacle-cloud`: the planner will not route round anything new.
-- `/touch_zone`, `/footprint_approach` and `/slow_zone` listed, and `/local_costmap/published_footprint`
+- `/footprint_approach` and `/slow_zone` listed (`/touch_zone` is gone since 2026-11-23), and `/local_costmap/published_footprint`
   read by `collision_monitor` (without it the approach acts on nothing).
 - `map_server`, `amcl`, `planning_map_server`, `controller_server`,
   `planner_server` and `collision_monitor` all `active`.
@@ -1477,7 +1477,7 @@ After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
 | Walk refused `REJECTED_NOT_LOCALISED` | The pre-walk check (§6.2): the scan does not match the map where AMCL has the robot, or no recent `/scan` / no `/map` reached the relay. Set the position again; if it comes back `unconfirmed`, its reason says which. |
 | Walk refused `zones_not_loaded` | `NAV_ZONES_FILE` is unset, unreadable, malformed, or made for a different map than `NAV_MAP_ID`. The bridge log says which at start-up. |
 | Walk refused or stopped "in or too close to a no-go zone" or "outside the site boundary" | The robot's own position is within `NAV_ZONE_MARGIN_M` of a zone. Drive it clear by hand; nav will not. |
-| Robot stops facing a wall and will not turn | Until 2026-11-12 the collision monitor's stop zone reached 0.95 m ahead of the robot's centre, and a stop also zeroes turning. It is now `footprint_approach`, which slows only motion that would carry the body into something within 1.2 s, so turning away is allowed. Two things still stop it: something within 0.12 m dead ahead of the nose (`touch_zone`, a stop, which freezes turning too), or a turn that would itself sweep a corner of the body into something (`/footprint_approach` in RViz shows the body). Take control and turn it away. |
+| Robot stops facing a wall and will not turn | Until 2026-11-12 the collision monitor's stop zone reached 0.95 m ahead of the robot's centre, and a stop also zeroes turning. It is now `footprint_approach`, which slows only motion that would carry the body into something within 1.2 s, so turning away is allowed. Since 2026-11-23 there is no stop zone at all (the `touch_zone` box that froze it facing a pillar is gone). What still holds a turn is a turn that would itself sweep a corner of the body into something (`/footprint_approach` in RViz shows the body). Take control and turn it away. |
 | `nav_check.sh`: `FAIL ghost obstacles`; walks detour round nothing, stop with "collision ahead", or spin (*2026-11-19*) | Obstacle-cloud marks that never expire: the stack runs the old voxel layer (`WARN obstacle memory`, and `obstacle marks NEVER EXPIRE` in `nav.log`). Install `ros-humble-spatio-temporal-voxel-layer` and restart the stack (§7.5). Meanwhile, clearing both costmaps removes them for a while: `ros2 service call /global_costmap/clear_entirely_global_costmap nav2_msgs/srv/ClearEntireCostmap`, and the same for `/local_costmap/clear_entirely_local_costmap`. |
 | Nav2 never accepts a goal after the 2026-11-19 update; `nav.log` shows a `bt_navigator` error about the tree | The behaviour tree failed to load, so `bt_navigator` did not activate. Read the error; the tree must use only nodes Humble 1.1.20 has (`tests/test_behavior_trees.py` lists them). Roll back by redeploying the previous commit. |
 | Nav goals refused "joy_unusable" | `DRIVE_CHANNEL` is not `joy`, the robot is not in a walk state, or the handheld remote is on. |

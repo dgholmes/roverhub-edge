@@ -87,3 +87,38 @@ def test_the_summary_counts_the_walking_turns_held_at_zero():
     for _ in range(10):
         loop.sticks(0.3, 0.02, _measured(), DT)
     assert "turn held at 0 while walking on 10 ticks" in loop.summary()
+
+
+# -- the last centimetres: Nav2's smallest forward asks are no step ------------
+
+from joy_mapping import FORWARD_CURVE  # noqa: E402
+from joy_trim import NAV_FORWARD_MIN_MPS  # noqa: E402
+
+
+def test_a_forward_ask_under_the_minimum_is_no_step():
+    loop = ClosedLoop()
+    for vx in (0.01, 0.03, NAV_FORWARD_MIN_MPS - 0.001, -0.04):
+        forward, _ = loop.sticks(vx, 0.0, _measured(vx=0.0), DT)
+        assert forward == 0.0
+    assert loop.forward.trim == 0.0
+
+
+def test_a_forward_ask_at_or_over_the_minimum_still_gets_at_least_the_floor():
+    loop = ClosedLoop()
+    forward, _ = loop.sticks(NAV_FORWARD_MIN_MPS, 0.0, _measured(vx=0.0), DT)
+    assert forward >= FORWARD_CURVE[0][0]
+
+
+def test_with_its_forward_ask_dropped_a_turn_is_a_turn_in_place():
+    # The approach scales both axes down together near an obstacle; what is
+    # left of the turn is turned in place, with the floor and the trim.
+    loop = ClosedLoop()
+    _, turn = loop.sticks(0.02, 0.05, _measured(vx=0.0), DT)
+    assert turn >= TURN_CURVE[0][0]
+
+
+def test_the_summary_counts_the_dropped_forward_asks():
+    loop = ClosedLoop()
+    for _ in range(4):
+        loop.sticks(0.02, 0.0, _measured(vx=0.0), DT)
+    assert f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on 4 ticks" in loop.summary()
