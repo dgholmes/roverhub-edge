@@ -751,3 +751,85 @@ def test_the_hold_is_fsynced_and_an_unreadable_one_still_holds(monkeypatch):
     assert nav_map_choice.held() is None
     os.makedirs(nav_map_choice.hold_path())               # a directory there: still a hold
     assert nav_map_choice.held()
+
+
+# ---- fix round 3 (re-review of 600101e) ------------------------------------------------
+
+
+async def test_a_sync_map_whose_floor_check_spans_a_move_start_is_refused(make_config, monkeypatch):
+    """Round 3 item 1: M4's floor check awaits a thread after _execute's gate;
+    a move starting in that await must stop the sync before begin()."""
+    from tests.test_map_sync import MAP, FakeSync as SyncFake
+
+    sync = SyncFake()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(_StubAdapter(), safety, lambda c: None, battery_percent_provider=lambda: 80.0,
+                           nav_map_id=MAP, map_sync=sync, site_id=HERE)
+
+    def _move_starts_meanwhile(map_id):
+        sender._site_moving = True
+        return None
+
+    monkeypatch.setattr(command_sender, "_chosen_floor", _move_starts_meanwhile)
+    with pytest.raises(Exception) as caught:
+        await sender._sync_map({"map_id": MAP, "floor_index": 0, "map_hash": "ab" * 32})
+    assert str(caught.value).startswith("REJECTED_SITE_MOVING"), str(caught.value)
+    assert sync.begun == []
+
+
+class _OpenGate:
+    def check(self, x, y):
+        return None
+
+
+class _RecordingNav:
+    """NavGoalController as _nav_goto sees it: start() asks may_start, the
+    supervisor's last synchronous gate, and records the answer."""
+
+    active = rechecking = False
+
+    def __init__(self):
+        self.answers = []
+
+    async def start(self, goal_id, goal, may_start, **kwargs):
+        refusal = may_start()
+        self.answers.append(refusal)
+        if refusal is not None:
+            raise RuntimeError(refusal)
+
+
+class _MoveDuringRatioAdapter(_StubAdapter):
+    """set_speed_ratio is the last await before nav.start: a move starts in it."""
+
+    def __init__(self):
+        super().__init__(sdk_state="balance_stand")
+        self.sender = None
+
+    async def set_speed_ratio(self, ratio):
+        self.sender._site_moving = True
+
+
+async def test_a_nav_goal_never_reaches_nav2_once_a_move_has_started(make_config):
+    """Round 3 item 2: _nav_goto awaits the localisation check and the speed
+    ratio before nav.start; may_start refuses once a move is under way."""
+    adapter = _MoveDuringRatioAdapter()
+    nav = _RecordingNav()
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: 80.0, nav=nav, nav_map_id="map-lobby",
+                           nav_zone_gate=_OpenGate(), nav_locate_check=False, nav_speed_ratio=50, site_id=HERE)
+    adapter.sender = sender
+    with pytest.raises(RuntimeError):
+        await sender._nav_goto({"x_m": 1.0, "y_m": 2.0, "map_id": "map-lobby", "floor_id": "f1"}, "goal-1",
+                               dispatch_epoch=adapter.motion_epoch, initiated_by="operator-1")
+    assert len(nav.answers) == 1 and nav.answers[0].startswith("REJECTED_SITE_MOVING"), nav.answers
+
+
+async def test_a_nav_goal_with_no_move_still_starts(make_config):
+    adapter = _StubAdapter(sdk_state="balance_stand")
+    nav = _RecordingNav()
+    sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: 80.0, nav=nav, nav_map_id="map-lobby",
+                           nav_zone_gate=_OpenGate(), nav_locate_check=False, site_id=HERE)
+    await sender._nav_goto({"x_m": 1.0, "y_m": 2.0, "map_id": "map-lobby", "floor_id": "f1"}, "goal-1",
+                           dispatch_epoch=adapter.motion_epoch, initiated_by="operator-1")
+    assert nav.answers == [None]

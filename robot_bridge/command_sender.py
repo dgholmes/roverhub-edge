@@ -1269,6 +1269,10 @@ class CommandSender:
                 f"not floor {request.floor_index} -- use \"Use this map\" for floor {request.floor_index} "
                 "to change floors")
         # Synchronous from here to begin().
+        if self._site_moving:
+            # A move started during the await above (fix round 3): _execute's
+            # check came before it.
+            raise SdkExecutionError(SITE_MOVING_REFUSAL)
         if self._safety.estop_active:
             raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before sending a map")
         executor = self._mission_executor
@@ -1625,6 +1629,10 @@ class CommandSender:
             # A stop (E-Stop, release) that landed since the gate approved this.
             if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
                 return "REJECTED_NAV_CANCELLED: a stop request landed before the goal was sent"
+            # A site move that started during the awaits above (fix round 3):
+            # nav.active is still false then, so SET_SITE did not refuse.
+            if self._site_moving:
+                return SITE_MOVING_REFUSAL
             return None
 
         # A route leg (0.0.16) runs under its mission's hold. Its top speed is
