@@ -54,8 +54,10 @@ SKIP_MOVING_SEARCH ("Skip for now", while the stage is MOVING_STAGE): writes
   search's stage has passed, {"skipped": false, "why": "already finished"}
   with nothing written. Nothing processing, or another survey processing:
   REJECTED_SURVEY_NOT_PROCESSING (the survey may well exist, so not
-  _UNKNOWN). Every run removes a skip left from the run before, so Process
-  again searches again.
+  _UNKNOWN). The flag lives only as long as its run: removed when a run
+  starts and when it ends, however it ends, so Process again searches again
+  and a hand-run CLI retry is never skipped by a leftover. Allowed under
+  the E-Stop latch, like STOP_SURVEY: it moves nothing.
 
 WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a second survey, or FIND_MOVING, while one is starting, recording or being
@@ -280,6 +282,16 @@ def running_process_names() -> List[str]:
         except OSError:
             continue
     return names
+
+
+def _remove_skip_flag(survey_dir: Path) -> None:
+    """Best effort: pipeline/skip_moving gone (Skip for now, 0.0.29)."""
+    try:
+        (Path(survey_dir) / "pipeline" / SKIP_MOVING_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.exception("survey: could not remove %s", Path(survey_dir) / "pipeline" / SKIP_MOVING_FILE)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -905,13 +917,10 @@ class SurveyController:
             return
         self._set(state="processing", stage="Preparing the map", progress=0.0)
         self._remember()
-        # A skip belongs to the run it was pressed in: this one searches.
-        try:
-            (sdir / "pipeline" / SKIP_MOVING_FILE).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.exception("survey: could not remove a skip left from the last run")
+        # A skip belongs to the run it was pressed in: this one searches, and
+        # its own skip is removed when it ends (below), so it can never
+        # silently skip a hand-run CLI retry or a later run.
+        _remove_skip_flag(sdir)
         self._processing_dir, self._moving_phase = sdir, "before"
         try:
             if reprocess:
@@ -927,6 +936,7 @@ class SurveyController:
             error = getattr(result, "error", None)
         finally:
             self._processing_dir = None
+            _remove_skip_flag(sdir)
         self._forget()
         for warning in (getattr(result, "warnings", None) or []):
             logger.warning("survey %s: %s", params.survey_id, warning)

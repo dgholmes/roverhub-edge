@@ -612,8 +612,11 @@ class SafetyManager:
         # STOP_SURVEY too (0.0.23): ending a recording -- saving it or not --
         # must work from anyone, under the latch (E-Stop does not stop a
         # survey; the operator decides what becomes of it) and at any battery.
+        # SKIP_MOVING_SEARCH too (0.0.29, ruling 2026-11-23): it moves nothing
+        # and only stops the device's own CPU work, so the latch is no reason
+        # to make the operator wait out the search.
         if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL",
-                            "STOP_SURVEY"):
+                            "STOP_SURVEY", "SKIP_MOVING_SEARCH"):
             return SafetyCheckResult(approved=True)
         # Answering a stuck walk with "cancel" (0.0.27) is NAV_CANCEL by
         # another name: it only ends the walk. A route or a retry walks, and

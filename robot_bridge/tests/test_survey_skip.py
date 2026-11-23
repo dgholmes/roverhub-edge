@@ -101,6 +101,28 @@ async def test_skip_writes_the_flag_while_the_search_runs(rig):
     assert await r.c.skip_moving(skip(), "operator-1") == {"skipped": True}
     assert (sdir / "pipeline" / "skip_moving").is_file()
     assert (await _finish(r, run))["map_id"] == "map-draft-1"
+    # The flag lives only as long as its run.
+    assert not (sdir / "pipeline" / "skip_moving").exists()
+
+
+async def test_the_flag_does_not_outlive_a_run_that_fails(rig):
+    """However the run ends -- here the pipeline raises -- its skip is gone,
+    so a hand-run CLI retry or a later run is never skipped by a leftover."""
+    r = rig()
+    sdir = recorded(r.root)
+    seen = []
+
+    async def boom(survey_dir, params, report, **_kw):
+        report(sc.MOVING_STAGE, 0.3)
+        seen.append(await r.c.skip_moving(skip()))     # pressed mid-search
+        seen.append((Path(survey_dir) / "pipeline" / "skip_moving").is_file())
+        raise RuntimeError("the child died")
+
+    r.pipeline.process_survey = boom
+    result = await r.c.reprocess(reprocess_params())
+    assert seen == [{"skipped": True}, True]
+    assert "the child died" in result["error"] and r.c.state == "failed"
+    assert not (sdir / "pipeline" / "skip_moving").exists()
 
 
 async def test_skip_before_the_search_starts_is_kept_for_it(rig):
@@ -245,6 +267,28 @@ def test_skip_is_wired_a_setting_and_never_a_mission_step(make_config):
     assert safety.check("SKIP_MOVING_SEARCH", True, 80.0, initiated_by="operator-2").approved
     assert (safety.check("SKIP_MOVING_SEARCH", True, 80.0, initiated_by="mission:run-1").rejection_code
             == "REJECTED_NOT_ALLOWED_IN_MISSION")
+
+
+def test_skip_is_allowed_under_the_estop_latch(make_config):
+    """Like STOP_SURVEY (ruling 2026-11-23): it moves nothing and only stops
+    the device's own CPU work. A setting beside it is still refused."""
+    safety = SafetyManager(make_config())
+    safety.trigger_estop()
+    assert safety.check("SKIP_MOVING_SEARCH", True, 80.0).approved
+    assert safety.check("SKIP_MOVING_SEARCH", False, None).approved
+    assert safety.check("REPROCESS_SURVEY", True, 80.0).rejection_code == "REJECTED_ESTOP"
+    # Still never from a mission, latch or not.
+    assert (safety.check("SKIP_MOVING_SEARCH", True, 80.0, initiated_by="mission:run-1").rejection_code
+            == "REJECTED_NOT_ALLOWED_IN_MISSION")
+
+
+async def test_skip_reaches_the_controller_while_estopped(make_config):
+    survey = FakeSurvey()
+    sender, safety = _sender(make_config, survey)
+    safety.trigger_estop()
+    result = await sender.handle_command(_cmd({"survey_id": "sv-1"}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert result.result == {"skipped": True}
 
 
 async def test_skip_reaches_the_controller(make_config):
