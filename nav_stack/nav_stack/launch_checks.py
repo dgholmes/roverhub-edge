@@ -136,6 +136,23 @@ def controller_choice(value: str) -> str:
     return v
 
 
+def controller_server_overlays(obstacle_file: str, ctrl: str, mppi_file: str,
+                               reverse_on: bool, reverse_file: str) -> tuple[str, str]:
+    """The two files controller_server loads after nav2_quad.yaml and
+    `obstacle_file` (the rendered obstacle overlay, or nav2_quad.yaml when the
+    cloud is off): (controller, last).
+
+    An overlay that is off REPEATS the file before it, which changes nothing.
+    It must never be nav2_quad.yaml again: loaded later, the base file puts
+    back every value an earlier overlay changed. Until 2026-11-23 reverse off
+    meant nav2_quad.yaml last, so controller_server ran Regulated Pure Pursuit
+    with no low_obstacle_layer while the launch logged MPPI and the obstacle
+    cloud ON (tests/test_controller_param_order.py).
+    """
+    controller = mppi_file if ctrl == "mppi" else obstacle_file
+    return controller, reverse_file if reverse_on else controller
+
+
 def reverse_enabled(value: str) -> bool:
     """reverse:=<value> -> whether config/reverse.yaml is loaded (2026-11-19):
     a short, slow step backwards when the robot cannot turn where it stands.

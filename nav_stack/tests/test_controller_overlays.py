@@ -87,7 +87,7 @@ def test_the_defaults_are_mppi_and_no_reverse():
 
 def test_the_overlays_reach_the_right_nodes_last():
     source = LAUNCH.read_text(encoding="utf-8")
-    assert "parameters=[params, obstacle_params, controller_params, reverse_params]" in source
+    assert "parameters=[params, obstacle_params, controller_params, controller_last_params]" in source
     assert "parameters=[params, reverse_params]" in source       # velocity_smoother
     assert "_controller_params" in source and "controller_mppi.yaml" in source
     assert "reverse.yaml" in source
