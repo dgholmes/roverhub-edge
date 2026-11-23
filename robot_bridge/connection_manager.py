@@ -322,6 +322,12 @@ class ConnectionManager:
             # Whether nav is localised on its map now (0.0.29): the console's
             # "robot placed" row. An older backend ignores it.
             "nav_localised": self.nav_localised if self._config.nav_enabled else None,
+            # Cameras the bridge sends to a stabilised go2rtc stream (0.0.30),
+            # so the console can say the picture is steadied on the device.
+            # Only real on the rtsp path, where go2rtc runs. An older backend
+            # ignores it.
+            "stabilised_cameras": (sorted(self._config.video_stabilise)
+                                   if self._config.video_source == "rtsp" else []),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 

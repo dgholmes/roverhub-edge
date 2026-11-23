@@ -27,6 +27,21 @@ streams:
   # ROBOT_HOST comes from the systemd unit; the robot's wired address by default.
   front: rtsp://${ROBOT_HOST:192.168.5.2}:8554/camera1
   back: rtsp://${ROBOT_HOST:192.168.5.2}:8554/camera2
+  # Stabilised copies (video_stab/steady_stream.py): decode the loopback
+  # restream above, steady it, re-encode with x264 and publish back into go2rtc
+  # at {output} (go2rtc's own loopback RTSP server). go2rtc runs the command
+  # only while someone watches the stream, and the bridge sends a browser here
+  # only for a camera named in VIDEO_STABILISE -- so with that empty (the
+  # default) these cost nothing. One running costs about half an Orin Nano
+  # core: there is no hardware video encoder. killsignal=15 (SIGTERM) lets it
+  # stop its ffmpeg children; go2rtc's default is SIGKILL.
+  # EDGE_PATH is not set by the unit: the default is the deployed checkout.
+  front_steady: "exec:/usr/bin/python3 ${EDGE_PATH:/home/rover/roverhub/roverhub-edge}/video_stab/steady_stream.py --src rtsp://127.0.0.1:8554/front --output {output}#killsignal=15#killtimeout=5"
+  back_steady: "exec:/usr/bin/python3 ${EDGE_PATH:/home/rover/roverhub/roverhub-edge}/video_stab/steady_stream.py --src rtsp://127.0.0.1:8554/back --output {output}#killsignal=15#killtimeout=5"
 
 log:
   level: info
+  # go2rtc writes an exec: child's stderr to its log only at debug. That is
+  # where steady_stream.py reports its per-frame cost, read with
+  # journalctl -u roverhub-go2rtc | grep steady_stream
+  exec: debug

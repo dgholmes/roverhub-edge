@@ -401,6 +401,22 @@ def test_registration_carries_the_map_hash_main_set_only_while_nav_runs(make_con
     assert BridgeRegistration.model_validate(payload).nav_map_hash == expected
 
 
+@pytest.mark.parametrize("config, expected", [
+    (dict(video_source="rtsp", video_stabilise=("back", "front")), ["back", "front"]),
+    (dict(video_source="rtsp", video_stabilise=()), []),
+    # Stabilisation is a go2rtc stream: without the rtsp path there is none.
+    (dict(video_source="dds", video_stabilise=("front",)), []),
+])
+def test_registration_lists_stabilised_cameras_only_on_the_rtsp_path(make_config, config, expected):
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    ConnectionManager(make_config(**config), lambda: fake).publish_registration("quad")
+    payload = json.loads(fake.published[0][1])
+    assert payload["stabilised_cameras"] == expected
+    assert sorted(BridgeRegistration.model_validate(payload).stabilised_cameras) == sorted(expected)
+
+
 def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):
     from shared.schemas.scan import ScanFrame, SensorPose
 

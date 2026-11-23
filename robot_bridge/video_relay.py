@@ -16,7 +16,9 @@ Three pieces:
   until it has.
 - `WebRtcSignalProxy` serves `POST /video/{camera}/webrtc` on the same port the
   MJPEG relay used, forwarding the browser's SDP offer to go2rtc and returning
-  its answer. Only the handshake goes through here; the media then flows straight
+  its answer. A camera named in VIDEO_STABILISE is sent to go2rtc's
+  `<camera>_steady` stream (video_stab/steady_stream.py) unless the browser asks
+  for `?raw=1`. Only the handshake goes through here; the media then flows straight
   from go2rtc to the browser. go2rtc's own API stays on loopback because it is
   unauthenticated and will add streams -- including `exec:` sources that run
   commands -- for anyone who asks.
@@ -32,7 +34,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from clock import utc_now
 from snapshots import SnapshotError
@@ -43,6 +46,10 @@ CAMERAS = ("front", "back")
 # Stream names in deploy/go2rtc.yaml. Kept identical to our camera names so a
 # go2rtc URL reads the same as the bridge's.
 GO2RTC_STREAMS = {"front": "front", "back": "back"}
+# A stabilised camera's go2rtc stream is its name plus this (front_steady,
+# back_steady in deploy/go2rtc.yaml): an exec: source running
+# video_stab/steady_stream.py, started by go2rtc only while someone watches.
+STEADY_SUFFIX = "_steady"
 
 OPEN_RETRY_S = 10.0
 # An SDP offer is a few KB; anything far larger is not one.
@@ -147,10 +154,19 @@ class WebRtcSignalProxy:
     The body is sent as text/plain by the browser so the request stays a CORS
     "simple request" and needs no preflight; OPTIONS is answered anyway in case
     a client sends application/sdp.
+
+    `stabilised` names the cameras whose offers go to `<camera>_steady`
+    (BridgeConfig.video_stabilise). `?raw=1` asks for the unstabilised stream
+    -- the browser sends it when its viewer has turned Steady off or is
+    driving, where the lookahead's delay matters -- and is accepted and ignored
+    for a camera that is not stabilised. Only known camera names ever reach
+    go2rtc, whatever the list says.
     """
 
-    def __init__(self, go2rtc_api_url: str, host: str = "0.0.0.0", port: int = 8090, post: Poster = _http_post):
+    def __init__(self, go2rtc_api_url: str, host: str = "0.0.0.0", port: int = 8090, post: Poster = _http_post,
+                 stabilised: Iterable[str] = ()):
         self._go2rtc = go2rtc_api_url.rstrip("/")
+        self._stabilised = frozenset(c for c in stabilised if c in GO2RTC_STREAMS)
         self._host = host
         self._port = port
         self._post = post
@@ -163,10 +179,17 @@ class WebRtcSignalProxy:
             return self._server.server_address[1]
         return self._port
 
-    def answer(self, camera: str, offer: bytes) -> Tuple[int, bytes]:
-        """(status, body) for an offer. Separate from the HTTP handler so it can
-        be tested without a socket."""
+    def stream_for(self, camera: str, raw: bool = False) -> Optional[str]:
+        """The go2rtc stream an offer for `camera` goes to; None if unknown."""
         stream = GO2RTC_STREAMS.get(camera)
+        if stream is not None and camera in self._stabilised and not raw:
+            stream += STEADY_SUFFIX
+        return stream
+
+    def answer(self, camera: str, offer: bytes, raw: bool = False) -> Tuple[int, bytes]:
+        """(status, body) for an offer. Separate from the HTTP handler so it can
+        be tested without a socket. raw=True: the unstabilised stream."""
+        stream = self.stream_for(camera, raw)
         if stream is None:
             return 404, b"unknown camera"
         if not offer or len(offer) > MAX_OFFER_BYTES or not offer.lstrip().startswith(b"v=0"):
@@ -177,10 +200,10 @@ class WebRtcSignalProxy:
             )
         except Exception as exc:
             # go2rtc not installed or not running -- the browser falls back to MJPEG.
-            logger.warning("video: go2rtc did not answer the %s WebRTC offer: %s", camera, exc)
+            logger.warning("video: go2rtc did not answer the %s WebRTC offer: %s", stream, exc)
             return 502, b"go2rtc unreachable"
         if status not in (200, 201):
-            logger.warning("video: go2rtc refused the %s WebRTC offer (%s): %s", camera, status, body[:200])
+            logger.warning("video: go2rtc refused the %s WebRTC offer (%s): %s", stream, status, body[:200])
             return 502, b"go2rtc refused the offer"
         return 200, body
 
@@ -204,6 +227,10 @@ class WebRtcSignalProxy:
                     return parts[1]
                 return None
 
+            def _raw(self) -> bool:
+                values = parse_qs(urlsplit(self.path).query).get("raw", [])
+                return bool(values) and values[-1].strip().lower() in ("1", "true", "yes")
+
             def do_OPTIONS(self) -> None:
                 self.send_response(204 if self._camera() else 404)
                 self._cors()
@@ -218,7 +245,7 @@ class WebRtcSignalProxy:
                     # Read the body even when refusing: closing a socket with
                     # unread data can send a TCP reset instead of the response.
                     offer = self.rfile.read(length)
-                    status, body = (404, b"") if camera is None else proxy.answer(camera, offer)
+                    status, body = (404, b"") if camera is None else proxy.answer(camera, offer, raw=self._raw())
                 self.send_response(status)
                 self._cors()
                 self.send_header("Content-Type", "application/sdp" if status == 200 else "text/plain")
@@ -229,7 +256,8 @@ class WebRtcSignalProxy:
         self._server = ThreadingHTTPServer((self._host, self._port), _Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        logger.info("video_relay forwarding WebRTC offers on http://%s:%s/video/{camera}/webrtc", self._host, self.port)
+        logger.info("video_relay forwarding WebRTC offers on http://%s:%s/video/{camera}/webrtc (stabilised: %s)",
+                    self._host, self.port, ", ".join(sorted(self._stabilised)) or "none")
 
     def stop(self) -> None:
         if self._server is not None:

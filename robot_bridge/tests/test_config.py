@@ -105,6 +105,34 @@ def test_video_source_rtsp_and_status_lights_off_from_env(monkeypatch):
     assert config.status_lights_enabled is False
 
 
+def test_video_stabilise_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("VIDEO_STABILISE", raising=False)
+
+    assert BridgeConfig.from_env().video_stabilise == ()
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("front", ("front",)),
+    (" Back , FRONT ", ("front", "back")),
+    ("front,front,", ("front",)),
+    ("", ()),
+])
+def test_video_stabilise_names_cameras_from_env(monkeypatch, raw, expected):
+    monkeypatch.setenv("VIDEO_STABILISE", raw)
+
+    assert BridgeConfig.from_env().video_stabilise == expected
+
+
+def test_video_stabilise_ignores_unknown_cameras_and_says_so(monkeypatch, caplog):
+    monkeypatch.setenv("VIDEO_STABILISE", "front,left,exec:rm")
+
+    with caplog.at_level("WARNING", logger="robot_bridge.config"):
+        config = BridgeConfig.from_env()
+
+    assert config.video_stabilise == ("front",)
+    assert "left" in caplog.text and "VIDEO_STABILISE" in caplog.text
+
+
 def test_drive_floor_defaults_to_five_percent(monkeypatch):
     monkeypatch.delenv("SAFETY_DRIVE_FLOOR_BATTERY_PCT", raising=False)
 

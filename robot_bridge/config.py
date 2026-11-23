@@ -81,6 +81,22 @@ def _site_from_choice(env_site_id: str) -> str:
     return chosen
 
 
+# The cameras VIDEO_STABILISE may name, in the order they are listed.
+_STABILISABLE_CAMERAS = ("front", "back")
+
+
+def _video_stabilise_from_env(raw: str) -> "tuple[str, ...]":
+    """VIDEO_STABILISE: a comma-separated subset of front,back. An unknown name
+    is logged and ignored rather than failing the bridge, because the switch
+    only decides which go2rtc stream a browser is sent to."""
+    named = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    unknown = sorted(set(named) - set(_STABILISABLE_CAMERAS))
+    if unknown:
+        logger.warning("VIDEO_STABILISE names unknown camera(s) %s -- ignored; expected any of %s",
+                       ", ".join(unknown), ",".join(_STABILISABLE_CAMERAS))
+    return tuple(camera for camera in _STABILISABLE_CAMERAS if camera in named)
+
+
 def _default_cloud_api_url(mqtt_url: str) -> str:
     """http://<mqtt host>:8000 -- the broker and the backend are co-located in
     every deployment so far, so this spares both edge devices a new env var."""
@@ -152,6 +168,16 @@ class BridgeConfig:
     # go2rtc's API. Loopback only: it is unauthenticated and can be told to run
     # commands, so the bridge exposes just the WebRTC handshake on its behalf.
     go2rtc_api_url: str = "http://127.0.0.1:1984"
+    # Which cameras the browser gets STABILISED (VIDEO_STABILISE=front,back;
+    # empty, the default, is none). Only meaningful with video_source "rtsp": a
+    # named camera's WebRTC offer goes to go2rtc's `<camera>_steady` stream,
+    # which runs video_stab/steady_stream.py, unless the browser asks for
+    # ?raw=1 (its viewer turned Steady off, or is driving). Off by default
+    # because the Orin Nano has no hardware video encoder: one stabilised 720p15
+    # stream costs about half a core (stabilise + x264 re-encode on the CPU),
+    # while a viewer watches it. Meant for a faster compute module. The browser
+    # stabilises per viewer on its own either way.
+    video_stabilise: "tuple[str, ...]" = ()
     # Colour the leg lights by abstract state (status_lights.py). Off only for
     # a robot whose firmware predates SetLeds, where every attempt just fails.
     status_lights_enabled: bool = True
@@ -567,6 +593,7 @@ class BridgeConfig:
             video_source=os.environ.get("VIDEO_SOURCE", "dds").strip().lower(),
             dds_cameras=os.environ.get("DDS_CAMERAS", "depth").strip().lower(),
             go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),
+            video_stabilise=_video_stabilise_from_env(os.environ.get("VIDEO_STABILISE", "")),
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
             drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),
