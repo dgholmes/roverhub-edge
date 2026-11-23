@@ -303,6 +303,45 @@ def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[
     )
 
 
+class BridgeRestart(Exception):
+    """"Move to site" (SET_SITE, 0.0.29): the bridge ends so systemd
+    (Restart=always) starts it again under the new site. Raised out of run()'s
+    loops, so its cleanup runs; __main__ turns it into a clean exit."""
+
+    def __init__(self, site_id: str):
+        super().__init__(f"moving to site {site_id}")
+        self.site_id = site_id
+
+
+class SiteRestart:
+    """The command sender's restart seam (CommandSender restart_bridge).
+    request() is called on the loop once SET_SITE's ack has been handed to
+    paho; run(), one of run()'s loops, then says goodbye to the broker --
+    `disconnect`: the offline heartbeat and a clean DISCONNECT, written after
+    everything queued before them, the ack included -- and raises
+    BridgeRestart. A clean DISCONNECT also means no last will. A goodbye that
+    fails does not stop the restart: the broker sends the will instead."""
+
+    def __init__(self, disconnect: Callable[[], None]):
+        self._disconnect = disconnect
+        self._requested = asyncio.Event()
+        self._site_id = ""
+
+    def request(self, site_id: str) -> None:
+        self._site_id = site_id
+        self._requested.set()
+
+    async def run(self) -> None:
+        await self._requested.wait()
+        logger.warning("moving to site %s: disconnecting, then exiting so systemd restarts the bridge there",
+                       self._site_id)
+        try:
+            await asyncio.to_thread(self._disconnect)
+        except Exception:
+            logger.exception("could not say goodbye to the broker; restarting anyway")
+        raise BridgeRestart(self._site_id)
+
+
 async def shutdown_missions(executor: MissionExecutor, timeout_s: float = SHUTDOWN_RUN_TIMEOUT_S) -> None:
     """End any active run as failed/bridgeRestarted on the way out, bounded,
     never blocking on the cloud. Never raises: shutdown must finish."""
@@ -1121,6 +1160,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     if map_sync is not None:
         safety.map_sync_source = lambda: map_sync.active
 
+    # "Move to site" (SET_SITE, 0.0.29): the sender asks for this once the
+    # move's ack is out; the loop below ends the process.
+    site_restart = SiteRestart(connection.disconnect)
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
@@ -1145,6 +1187,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
         nav_localised_changed=nav_localised.set,
+        site_id=config.site_id,
+        restart_bridge=site_restart.request,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1342,6 +1386,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
             # systemd restarts the bridge (WatchdogSec in the unit).
             notifier.run_watchdog(drive_stop),
+            # Ends the bridge after a SET_SITE (BridgeRestart), so systemd
+            # starts it again under the new site.
+            site_restart.run(),
         )
     finally:
         notifier.stopping()
@@ -1379,4 +1426,11 @@ if __name__ == "__main__":
     faulthandler.enable()
 
     load_dotenv()  # loads .env in this directory, if present; real env vars still win
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except BridgeRestart as moved:
+        # Not SIGINT: the SDK's handler would lie the robot down. A plain exit
+        # leaves it as it stands, idle (SET_SITE refused anything else), and
+        # Restart=always starts the bridge again RestartSec later.
+        logger.warning("exiting so systemd restarts the bridge under site %s", moved.site_id)
+        sys.exit(0)

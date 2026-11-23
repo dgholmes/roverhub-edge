@@ -255,6 +255,25 @@ def _volume_fraction(params: dict) -> float:
     return max(0.0, min(100.0, volume_pct)) / 100.0
 
 
+def _move_site_files(site_id: str) -> None:
+    """SET_SITE's files: the map choice removed, then the site choice written;
+    on a failed write the map choice is put back as it was. Raises OSError
+    (or site_choice.SiteChoiceError)."""
+    import nav_map_choice
+    import site_choice
+
+    previous = nav_map_choice.read_bytes()
+    nav_map_choice.put_back(None)
+    try:
+        site_choice.write(site_id)
+    except BaseException:
+        try:
+            nav_map_choice.put_back(previous)
+        except OSError:
+            logger.exception("could not put the map choice back in %s", nav_map_choice.choice_path())
+        raise
+
+
 class CommandSender:
     """Executes commands against dobot_adapter, gated by safety_manager,
     emitting ACK stage updates via on_ack. Covers the full wired command
@@ -287,7 +306,16 @@ class CommandSender:
         nav_stuck_policy=None,
         recordings_changed: Optional[Callable[[], None]] = None,
         nav_localised_changed: Optional[Callable[[bool], None]] = None,
+        site_id: Optional[str] = None,
+        restart_bridge: Optional[Callable[[str], None]] = None,
     ):
+        # "Move to site" (SET_SITE, 0.0.29): the site this bridge runs at, and
+        # the seam that ends the process once the move's ack is out, so
+        # systemd (Restart=always) starts it again under the new site (main:
+        # SiteRestart.request). None refuses SET_SITE: a bridge that cannot
+        # restart itself would write the choice and stay where it is.
+        self._site_id = site_id
+        self._restart_bridge = restart_bridge
         # Told whether the nav stack is localised on its map (0.0.29,
         # BridgeRegistration.nav_localised): True after a RESET_POSITION the
         # lidar confirmed or corrected, False after one it could not, and
@@ -597,6 +625,10 @@ class CommandSender:
             return command
 
         self._advance(command, "execution_completed", ack)
+        if command.type == "SET_SITE" and self._restart_bridge is not None:
+            # After the ack, never before: the console must hear `restarting`
+            # before the bridge goes. _set_site has written the choice.
+            self._restart_bridge((command.params or {}).get("site_id", ""))
         return command
 
     async def _execute(
@@ -985,6 +1017,8 @@ class CommandSender:
             command.result = await self._sync_map(params)
         elif command.type == "USE_NAV_MAP":
             command.result = await self._use_nav_map(params)
+        elif command.type == "SET_SITE":
+            command.result = await self._set_site(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1203,6 +1237,67 @@ class CommandSender:
             raise SdkExecutionError(str(exc)) from None
         except MapSyncError as exc:
             raise SdkExecutionError(f"using the map failed: {exc}") from None
+
+    # -- "Move to site" (0.0.29) ---------------------------------------------
+
+    async def _set_site(self, params: dict) -> dict:
+        """SET_SITE: move this robot to another site of the organisation.
+        Refused, with nothing written, unless the robot is idle -- E-Stop
+        (the gate refuses it first; checked again here), a mission run, a walk
+        or its re-check or a take-over, a survey recording or processing, a
+        map being sent or used -- or when this bridge cannot restart itself.
+        Then: the map choice is removed (a map belongs to one site; put back
+        if the site cannot be written), the site choice written
+        (site_choice.py, read at start over SITE_ID), and handle_command asks
+        for the restart once the ack is out. Returns the ack's result:
+        {"site_id", "restarting": true}."""
+        from shared.schemas import commands as schema
+
+        model = getattr(schema, "SetSiteParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_INVALID_PARAMS: this robot's shared/ is older than 0.0.29")
+        request = _validated(model, params, ())
+        import site_choice
+
+        if not site_choice.plain_site_id(request.site_id):
+            # It becomes a topic level.
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: site_id: {request.site_id!r} is not a site id")
+        if self._site_id is not None and request.site_id == self._site_id:
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already at site {request.site_id}")
+        if self._restart_bridge is None:
+            raise SdkExecutionError("this bridge cannot restart itself, so it cannot move to another site "
+                                    "-- change SITE_ID in its .env and restart it")
+        if self._safety.estop_active:
+            raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before moving it "
+                                    "to another site")
+        executor = self._mission_executor
+        if executor is not None and executor.active_run is not None:
+            raise SdkExecutionError(
+                "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before moving the robot to another site")
+        nav = self._nav
+        if self._takeovers or (nav is not None and (nav.active or nav.rechecking)):
+            raise SdkExecutionError(
+                "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before moving the robot "
+                "to another site")
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            raise SdkExecutionError(
+                "REJECTED_SURVEY_ACTIVE: a survey is recording or being processed -- wait until it is done "
+                "before moving the robot to another site")
+        sync = self._map_sync
+        if sync is not None and getattr(sync, "active", False):
+            raise SdkExecutionError(
+                "REJECTED_MAP_SYNCING: a map is being sent to the robot -- wait until it is done before moving "
+                "the robot to another site")
+        import nav_map_choice
+
+        try:
+            await asyncio.to_thread(_move_site_files, request.site_id)
+        except (OSError, ValueError) as exc:
+            raise SdkExecutionError(f"moving the robot failed: {exc}") from None
+        logger.warning("moving to site %s: the site choice is written and the map choice cleared (%s); "
+                       "the bridge restarts once the ack is out", request.site_id, nav_map_choice.choice_path())
+        return {"site_id": request.site_id, "restarting": True}
 
     async def warm_up(self, robot_type: Optional[str]) -> None:
         """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with

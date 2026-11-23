@@ -26,3 +26,13 @@ def make_config():
         base.update(overrides)
         return BridgeConfig(**base)
     return _make
+
+
+@pytest.fixture(autouse=True)
+def _no_real_site_choice(tmp_path_factory, monkeypatch):
+    """The console's site choice (site_choice.py) is read wherever the config
+    is built: point it at an empty directory, so a choice on the machine
+    running the tests never leaks into them."""
+    where = tmp_path_factory.mktemp("site-choice") / "site.json"
+    monkeypatch.setenv("SITE_CHOICE_FILE", str(where))
+    return where

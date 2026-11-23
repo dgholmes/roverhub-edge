@@ -38,7 +38,7 @@ pinned SDK wheel.
 | 4 | Add the device's GitHub key at github.com/settings/keys | Your GitHub account | §5 |
 | 5 | Type rover's sudo password when the script asks (twice) | sudo on the Jetson wants it, by design | §6 |
 | 6 | Fill in `robot_bridge/.env`: `ROBOT_ID`, `BRIDGE_ID`, `CLOUD_MQTT_URL`, the device key `CLOUD_API_KEY` | Per robot; the key is a secret | §6 |
-| 7 | Give the robot a map: Missions › Maps › **Use this map** | It comes from a survey of the site | §7 |
+| 7 | Give the robot a map: Missions › Maps › **Use this map** (at another site: Org › Devices › **Move to site…** first) | It comes from a survey of the site | §7, §7.1 |
 | 8 | Plug in the lidar, and give its IP if the sweep cannot find it | Hardware | §9 |
 | 9 | Calibrate the lidar mount | Per robot, on the robot | §9 |
 | 10 | Reboot when the script asks | The WiFi driver and power mode only apply at boot | §6 |
@@ -324,6 +324,7 @@ ssh -t rover@<new-ip> nano ~/roverhub/roverhub-edge/robot_bridge/.env
 | `BRIDGE_ID` | Unique per device (rover-jetson is `bridge-jetson-01`) |
 | `CLOUD_MQTT_URL` | `mqtt://<dev machine LAN address>:1884`, as rover-jetson |
 | `CLOUD_API_KEY` | This robot's device key, equal to its entry in the backend's `DEVICE_KEYS` (`robot_id:key`). Add that entry on the backend too. Empty only while sign-in is off |
+| `SITE_ID` | The site the robot starts at. Org › Devices › **Move to site…** changes it later without editing this file (§7.1) |
 | `NAV_MAP_ID`, `NAV_ZONES_FILE` | Leave empty: **Use this map** (§7) sets the map and overrides both. Until then the bridge refuses walks |
 
 Then run `provision_jetson.sh` again. It stops at phase 5 until no `CHANGE_ME`
@@ -367,6 +368,44 @@ edited.
 
 A run of `provision_jetson.sh` installs the nav unit either way and checks it
 with `install_nav_service.sh --verify` (`active`, waiting for a map, counts).
+
+### 7.1 Move the robot to another site
+
+A map belongs to one site, so a robot going to work somewhere else moves
+first, then gets that site's map. From the console (engineers, schema 0.0.29):
+**Org › Devices › the robot's row › Move to site…**, pick the site, confirm.
+The robot must be online and idle: not in E-Stop, not on a mission, not
+walking, no survey recording or processing, no map being sent.
+
+What the bridge does:
+
+1. writes `~/.local/state/roverhub/site.json` (`{"site_id": "<new site>"}`),
+   which it reads at every start **over `SITE_ID` in `.env`**; `.env` is never
+   edited, and deleting the file goes back to it;
+2. removes the map choice `~/.local/state/roverhub/nav_map.json`;
+3. acks `restarting`, says goodbye to the broker and exits. `Restart=always`
+   starts it again 5 s later, and every topic it writes is now under
+   `roverhub/<new site>/<robot>/…`.
+
+The robot then shows at the new site **with no map**: use **Use this map**
+there (§7). At a site other than `.env`'s, `.env`'s `NAV_MAP_ID` /
+`NAV_ZONES_FILE` are not used either (they name `.env`'s site's map); moved
+back to `.env`'s site, they apply again unless a map has been chosen since.
+
+Worth knowing:
+
+- The bridge exits without SIGINT, so the robot is **not** laid down; it stays
+  as it stood. A bridge started by hand (not under systemd) simply stops:
+  start it again.
+- The nav unit keeps running the old map until **Use this map** restarts it;
+  the bridge refuses every walk meanwhile (no map chosen).
+- **Perception does not move.** `roverhub-perception` reads `SITE_ID` from its
+  own `.env` (copied at install), so after a move set `SITE_ID` there to the
+  new site and restart it (`sudo systemctl restart roverhub-perception`).
+  With sign-in on, the broker refuses its messages under the old site.
+- The broker lets the robot's device key write under the new site from the
+  moment the move is sent, so the first messages after the restart are not
+  lost (`roverhub-backend/robots/site_moves.py`).
 
 ---
 

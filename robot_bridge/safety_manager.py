@@ -94,6 +94,8 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Changing which map the robot runs (0.0.29) restarts its nav stack: a
     # person's decision, and refused while a run is active anyway.
     "USE_NAV_MAP",
+    # Moving the robot to another site (0.0.29) restarts the bridge: the same.
+    "SET_SITE",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -126,7 +128,10 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
                                          # No map server runs to reload (0.0.26).
                                          "SYNC_MAP",
                                          # Nor a nav stack to restart (0.0.29).
-                                         "USE_NAV_MAP"})
+                                         "USE_NAV_MAP",
+                                         # Nor a bridge to restart: the survey
+                                         # would end half-recorded (0.0.29).
+                                         "SET_SITE"})
 
 # While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
 # map files are being replaced and reloaded, so nothing may start that walks
@@ -136,8 +141,10 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
 # USE_NAV_MAP (0.0.29) holds the same lock while it builds a map and restarts
 # the nav stack; processing a survey again (REPROCESS_SURVEY) is locked out
 # too, so a rebuild never starts beside a nav restart or a half-replaced map.
+# So is moving the robot to another site (SET_SITE): the bridge restarts, and
+# would leave the map half-replaced.
 MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
-                                           "START_SURVEY", "REPROCESS_SURVEY"})
+                                           "START_SURVEY", "REPROCESS_SURVEY", "SET_SITE"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -170,9 +177,13 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # which stops the device's search early. It starts nothing, so a map being
 # sent to the robot does not lock it out (not MAP_SYNC_LOCKED). Its refusal
 # (nothing processing) is the survey controller's.
+# SET_SITE (0.0.29) too: it writes the site choice and restarts the bridge,
+# and moves nothing. Its refusals (a walk, a run, a survey) are
+# command_sender's, which name them.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
-                                   "DELETE_SURVEY_RECORDING", "USE_NAV_MAP", "SKIP_MOVING_SEARCH"})
+                                   "DELETE_SURVEY_RECORDING", "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
+                                   "SET_SITE"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -221,7 +232,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
-    "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
+    "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

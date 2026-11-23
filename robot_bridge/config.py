@@ -47,6 +47,27 @@ def _nav_map_from_choice(env_map_id: str, env_zones_file: str) -> "tuple[str, st
     return choice.map_id, choice.zones_file
 
 
+def _site_from_choice(env_site_id: str) -> str:
+    """SITE_ID as this bridge uses it: the console's site choice ("Move to
+    site", site_choice.py) over .env's, which is never edited. A choice file
+    that cannot be read falls back to .env's, loudly: unlike a map, a site
+    has no safe "none", and the bridge must come up somewhere to be moved
+    again."""
+    import site_choice
+
+    try:
+        chosen = site_choice.read()
+    except site_choice.SiteChoiceError as exc:
+        logger.error("the site choice cannot be read (%s): using SITE_ID=%s from .env -- move the robot from "
+                     "the console again, or delete the file", exc, env_site_id)
+        return env_site_id
+    if chosen is None:
+        return env_site_id
+    if chosen != env_site_id:
+        logger.info("site %s was chosen from the console; SITE_ID=%s in .env is not used", chosen, env_site_id)
+    return chosen
+
+
 def _default_cloud_api_url(mqtt_url: str) -> str:
     """http://<mqtt host>:8000 -- the broker and the backend are co-located in
     every deployment so far, so this spares both edge devices a new env var."""
@@ -485,8 +506,17 @@ class BridgeConfig:
 
     @staticmethod
     def from_env() -> "BridgeConfig":
-        nav_map_id, nav_zones_file = _nav_map_from_choice(
-            os.environ.get("NAV_MAP_ID", "").strip(), os.environ.get("NAV_ZONES_FILE", "").strip())
+        env_site_id = os.environ.get("SITE_ID", "site-dev")
+        site_id = _site_from_choice(env_site_id)
+        if site_id == env_site_id:
+            env_map_id, env_zones_file = (os.environ.get("NAV_MAP_ID", "").strip(),
+                                          os.environ.get("NAV_ZONES_FILE", "").strip())
+        else:
+            # .env's map is .env's site's: the robot arrives at another site
+            # with none, until "Use this map" chooses one there (SET_SITE
+            # cleared the old choice).
+            env_map_id, env_zones_file = "", ""
+        nav_map_id, nav_zones_file = _nav_map_from_choice(env_map_id, env_zones_file)
         return BridgeConfig(
             robot_ip=os.environ.get("ROBOT_IP", "192.168.5.2:50051"),
             cloud_mqtt_url=os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"),
@@ -496,7 +526,8 @@ class BridgeConfig:
             ),
             cloud_api_key=os.environ.get("CLOUD_API_KEY", "").strip(),
             bridge_id=os.environ.get("BRIDGE_ID", "bridge-dev-01"),
-            site_id=os.environ.get("SITE_ID", "site-dev"),
+            # The console's choice over .env's (site_choice.py, 0.0.29).
+            site_id=site_id,
             robot_id=os.environ.get("ROBOT_ID", "robot-dev-01"),
             telemetry_poll_hz=int(os.environ.get("TELEMETRY_POLL_HZ", "10")),
             heartbeat_interval_s=float(os.environ.get("HEARTBEAT_INTERVAL_S", "5.0")),
