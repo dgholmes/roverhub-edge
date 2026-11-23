@@ -59,7 +59,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, obstacle_cloud_enabled,
+from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller_server_overlays,
+                                     obstacle_cloud_enabled,
                                      obstacle_memory_mode, planning_map_problem,
                                      planning_map_to_serve, reverse_enabled, tf2_deadlock_problem)
 from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
@@ -144,18 +145,26 @@ def _obstacle_cloud_params(context, base, overlay):
 
 
 def _controller_params(context, base, mppi, reverse):
-    """Set controller_params and reverse_params: the files controller_server
-    (and, for reverse, velocity_smoother) load after nav2_quad.yaml and the
-    obstacle overlay. controller:=mppi -> config/controller_mppi.yaml;
-    controller:=rpp -> nav2_quad.yaml again (no change: RPP as before).
-    reverse:=true -> config/reverse.yaml; false -> nav2_quad.yaml again.
-    A bad value refuses the launch before any node starts (launch_checks)."""
+    """Set the files loaded after nav2_quad.yaml and the obstacle overlay:
+    controller_params and controller_last_params for controller_server
+    (launch_checks.controller_server_overlays: an overlay that is off repeats
+    the file before it, never nav2_quad.yaml, which would undo the overlays
+    loaded before it -- the 2026-11-23 Pictlab run ran RPP that way), and
+    reverse_params for velocity_smoother, which loads only nav2_quad.yaml
+    before it, so there nav2_quad.yaml again is a true no-op.
+    controller:=mppi -> config/controller_mppi.yaml; rpp -> no MPPI overlay.
+    reverse:=true -> config/reverse.yaml last; false -> nothing more.
+    Runs after _obstacle_cloud_params, whose answer it reads. A bad value
+    refuses the launch before any node starts (launch_checks)."""
     try:
         ctrl = controller_choice(LaunchConfiguration("controller").perform(context))
         rev = reverse_enabled(LaunchConfiguration("reverse").perform(context))
     except ValueError as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
-    return [SetLaunchConfiguration("controller_params", mppi if ctrl == "mppi" else base),
+    obstacle = LaunchConfiguration("obstacle_cloud_params").perform(context)
+    controller, last = controller_server_overlays(obstacle, ctrl, mppi, rev, reverse)
+    return [SetLaunchConfiguration("controller_params", controller),
+            SetLaunchConfiguration("controller_last_params", last),
             SetLaunchConfiguration("reverse_params", reverse if rev else base),
             LogInfo(msg=f"nav.launch.py: controller {ctrl.upper()}"
                         + (" -- MPPI, config/controller_mppi.yaml" if ctrl == "mppi"
@@ -224,9 +233,12 @@ def generate_launch_description() -> LaunchDescription:
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
     # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
     planning_map_served = LaunchConfiguration("planning_map_served")
-    # Set by _controller_params: the MPPI overlay or nav2_quad.yaml again, and
-    # the reverse overlay or nav2_quad.yaml again.
+    # Set by _controller_params (launch_checks.controller_server_overlays):
+    # controller_server's MPPI overlay and its last file (the reverse overlay),
+    # each repeating the file before it when off; velocity_smoother's reverse
+    # overlay or nav2_quad.yaml again.
     controller_params = LaunchConfiguration("controller_params")
+    controller_last_params = LaunchConfiguration("controller_last_params")
     reverse_params = LaunchConfiguration("reverse_params")
 
     return LaunchDescription([
@@ -451,7 +463,7 @@ def generate_launch_description() -> LaunchDescription:
                 # the obstacle cloud on the costmap gains low_obstacle_layer.
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen",
-                     parameters=[params, obstacle_params, controller_params, reverse_params],
+                     parameters=[params, obstacle_params, controller_params, controller_last_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 Node(package="nav2_smoother", executable="smoother_server",
                      name="smoother_server", output="screen", parameters=[params]),
