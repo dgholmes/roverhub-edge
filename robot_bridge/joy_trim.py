@@ -136,6 +136,12 @@ WALK_TURN_OFF_RADPS = 0.05
 # dropped wherever it comes from -- the slow zone's x0.4 makes that any ask
 # under 0.14 m/s there; the summary counts the ticks so a walk shows it.
 NAV_FORWARD_MIN_MPS = 0.055
+# ...and once stopped, stepping starts again only at the floor's own speed.
+# In the slow zone MPPI's ~0.1-0.15 m/s asks land either side of 0.055 after
+# the x0.4, and without this the speed flicked between 0 and the floor every
+# few ticks (Pictlab, 2026-11-23: up to 113 dropped ticks in one walk). A stop
+# from the approach is unchanged: it ends stepping under the minimum.
+NAV_FORWARD_RESUME_MPS = 0.07
 
 
 @dataclass(frozen=True)
@@ -262,6 +268,8 @@ class ClosedLoop:
         self.turn = AxisTrim("turn", TURN_CURVE, TURN_TRIM_RATE)
         # The sign of the turn under way while walking, 0 for none.
         self._walk_turn_sign = 0
+        # Whether the last tick stepped forward (see NAV_FORWARD_RESUME_MPS).
+        self._stepping = False
         self._new_stats()
 
     def _new_stats(self) -> None:
@@ -275,6 +283,7 @@ class ClosedLoop:
         self.forward.reset()
         self.turn.reset()
         self._walk_turn_sign = 0
+        self._stepping = False
 
     def _walking_turn(self, wz: float) -> float:
         """The turn stick while walking forward: hysteresis on |wz|, the
@@ -296,9 +305,13 @@ class ClosedLoop:
         self._ticks += 1
         if measured is None:
             self._stale_ticks += 1
-        if 0.0 < abs(vx) < NAV_FORWARD_MIN_MPS:
+        # Stepping stops under NAV_FORWARD_MIN_MPS and starts again only at
+        # NAV_FORWARD_RESUME_MPS: no flicker for an ask hovering between.
+        needed = NAV_FORWARD_MIN_MPS if self._stepping else NAV_FORWARD_RESUME_MPS
+        if 0.0 < abs(vx) < needed:
             vx = 0.0
             self._forward_dropped += 1
+        self._stepping = vx != 0.0
         forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
         walking = vx != 0.0
         if walking:

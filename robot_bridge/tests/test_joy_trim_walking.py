@@ -103,9 +103,10 @@ def test_a_forward_ask_under_the_minimum_is_no_step():
     assert loop.forward.trim == 0.0
 
 
-def test_a_forward_ask_at_or_over_the_minimum_still_gets_at_least_the_floor():
+def test_a_forward_ask_at_or_over_the_minimum_while_stepping_still_gets_at_least_the_floor():
     loop = ClosedLoop()
-    forward, _ = loop.sticks(NAV_FORWARD_MIN_MPS, 0.0, _measured(vx=0.0), DT)
+    loop.sticks(0.3, 0.0, _measured(), DT)
+    forward, _ = loop.sticks(NAV_FORWARD_MIN_MPS, 0.0, _measured(), DT)
     assert forward >= FORWARD_CURVE[0][0]
 
 
@@ -122,3 +123,33 @@ def test_the_summary_counts_the_dropped_forward_asks():
     for _ in range(4):
         loop.sticks(0.02, 0.0, _measured(vx=0.0), DT)
     assert f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on 4 ticks" in loop.summary()
+
+
+# -- no flicker between standing and the floor speed ---------------------------
+
+from joy_trim import NAV_FORWARD_RESUME_MPS  # noqa: E402
+
+
+def test_resuming_needs_the_floor_speed_so_an_ask_hovering_at_the_minimum_does_not_flicker():
+    # Pictlab, 2026-11-23: inside the slow zone (x0.4) MPPI's ~0.1-0.15 m/s
+    # asks landed either side of the minimum, and the speed flicked between 0
+    # and the floor -- up to 113 dropped ticks in one walk.
+    assert NAV_FORWARD_MIN_MPS < NAV_FORWARD_RESUME_MPS <= FORWARD_CURVE[0][1]
+    loop = ClosedLoop()
+    hover = (NAV_FORWARD_MIN_MPS + NAV_FORWARD_RESUME_MPS) / 2
+    assert loop.sticks(hover, 0.0, _measured(vx=0.0), DT)[0] == 0.0      # standing: not yet
+    assert loop.sticks(NAV_FORWARD_RESUME_MPS, 0.0, _measured(vx=0.0), DT)[0] > 0
+    assert loop.sticks(hover, 0.0, _measured(), DT)[0] > 0               # stepping: carries on
+    assert loop.sticks(NAV_FORWARD_MIN_MPS - 0.001, 0.0, _measured(), DT)[0] == 0.0
+    assert loop.sticks(hover, 0.0, _measured(vx=0.0), DT)[0] == 0.0      # stopped again
+
+
+def test_a_stop_or_a_reset_means_the_next_start_needs_the_resume_speed():
+    loop = ClosedLoop()
+    hover = (NAV_FORWARD_MIN_MPS + NAV_FORWARD_RESUME_MPS) / 2
+    assert loop.sticks(0.3, 0.0, _measured(), DT)[0] > 0
+    loop.sticks(0.0, 0.0, _measured(vx=0.0), DT)
+    assert loop.sticks(hover, 0.0, _measured(vx=0.0), DT)[0] == 0.0
+    assert loop.sticks(0.3, 0.0, _measured(), DT)[0] > 0
+    loop.reset()
+    assert loop.sticks(hover, 0.0, _measured(vx=0.0), DT)[0] == 0.0

@@ -644,8 +644,17 @@ velocity_smoother:
     # vx floor 0.0: no reverse under Nav2 (final review M3) -- unmeasured,
     # and the rear costmap is thin.
     min_velocity: [0.0, 0.0, -1.0]
-    max_accel: [1.0, 0.0, 2.0]
-    max_decel: [-1.0, 0.0, -2.0]
+    # Speeding up 0.5 m/s^2 and the turn rate 0.8 rad/s^2 either way (since
+    # 2026-11-23, from 1.0 and 2.0): MPPI samples a fresh command every 50 ms,
+    # and passed straight on its jitter reached a robot that answers with
+    # ~0.3 s of lag -- the Pictlab walks weaved and hunted for speed. At 0.8 a
+    # turn swings from +0.18 to -0.18 rad/s (the floor either way) in 0.45 s,
+    # longer than that lag, and a turn in place still reaches 0.5 rad/s in
+    # 0.63 s. Slowing stays at 1.0 m/s^2: the controller's own stops are not
+    # delayed. This node is BEFORE the collision monitor, so nothing here
+    # delays a slowdown or stop the monitor makes (tests/test_nav_limits.py).
+    max_accel: [0.5, 0.0, 0.8]
+    max_decel: [-1.0, 0.0, -0.8]
     # Read only in CLOSED_LOOP; named anyway so switching feedback mode does
     # not silently bring back a topic this server cannot match (BEST_EFFORT
     # writer, RELIABLE reader).

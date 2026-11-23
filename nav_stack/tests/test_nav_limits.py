@@ -138,3 +138,29 @@ def test_recovery_behaviours_check_an_odom_pose_against_the_odom_costmap(params)
     assert local == "odom"
     assert b["global_frame"] == local
     assert b["local_frame"] == local
+
+
+# -- smoothing what reaches the robot (2026-11-23) ------------------------------
+# MPPI samples its command afresh every 50 ms, so its yaw rate and speed jitter
+# tick to tick; the robot answers with ~0.3 s of lag and a dead zone, and the
+# Pictlab walks weaved (30-51 deg of heading change per metre even after the
+# bridge's walking dead band) with the speed hunting. The velocity smoother
+# sits BEFORE the collision monitor, so how fast it lets the command change
+# limits the jitter without delaying any slowdown or stop the monitor makes.
+
+def test_the_turn_rate_cannot_flip_within_a_few_strides(params):
+    sm = params["velocity_smoother"]["ros__parameters"]
+    # A full swing from +0.18 to -0.18 rad/s (the turn floor, either way)
+    # takes at least ~0.4 s: longer than the robot's response lag.
+    assert sm["max_accel"][2] <= 1.0 and -sm["max_decel"][2] <= 1.0
+    assert 2 * TURN_FLOOR / sm["max_accel"][2] >= 0.36
+    # but a turn in place still reaches 0.5 rad/s within a second.
+    assert sm["max_accel"][2] >= 0.5
+
+
+def test_speeding_up_is_gentle_but_slowing_down_is_not(params):
+    sm = params["velocity_smoother"]["ros__parameters"]
+    assert sm["max_accel"][0] <= 0.5
+    # Slowing stays at least as quick as speeding up was before: the
+    # controller's own stops are not delayed (the monitor's never pass here).
+    assert -sm["max_decel"][0] >= 1.0
