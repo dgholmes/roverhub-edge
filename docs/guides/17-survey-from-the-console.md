@@ -16,7 +16,8 @@ A survey from the console runs the same programs as the hand-run survey in
 guide 12 (`scripts/survey/start.sh` and `stop.sh`), started by the bridge.
 On the edge device, once:
 
-1. **Deploy** the bridge, `shared/` at schema **0.0.23** and the nav stack
+1. **Deploy** the bridge, `shared/` at schema **0.0.23** (**0.0.29** for the
+   buttons in "Making the map ready") and the nav stack
    together (`scripts/update_edge.sh`, guide 07 §2.4). A bridge on older
    `shared/` refuses every survey command with *surveys are not available*.
 2. **Restart the nav unit once** so it runs the new `nav_service.sh` (the one
@@ -51,6 +52,13 @@ survey). Give it a name; cameras are **off** unless you pick one. The robot
 must **stand still** while it starts: FAST-LIO2 fixes gravity in its first
 2–3 s, and the live map takes "down" from the same seconds.
 
+**Which floor.** Choose **New map** and the survey is the map's **ground
+floor**: there is no floor number to pick, only an optional **floor name** (up to
+40 characters, for example *2F*). Choose an existing map and you pick one of its
+floors to replace, or **Add the next floor**. A floor further up than the next
+one is refused before the survey starts, in words, instead of after 20 minutes of
+processing (the old *floor 2 of a new map* failure). Needs `shared/` 0.0.29.
+
 What the robot does, as `survey/status` shows it:
 
 | State | What happens | Time |
@@ -70,6 +78,11 @@ A start is refused, with the reason in the toast, when:
 | `REJECTED_SURVEY_EXISTS` | That survey id was already recorded on this robot |
 | `REJECTED_DISK_FULL` | Less than `SURVEY_MIN_FREE_GB` free under `SURVEY_ROOT` |
 | `REJECTED_SURVEY_UNAVAILABLE` | The device's `shared/` is older than 0.0.23 |
+
+The buttons added on 2026-11-23 (Process again, Keep, Delete, Skip for now, Use
+this map, Move to site) need the device on `shared/` **0.0.29**; the console
+refuses them for an older bridge and says so. They are on the branch
+`feat/map-ready`, not yet deployed.
 
 A start that fails after it was accepted ends **failed** with the reason, the
 pause file removed (nav comes back) and anything it started stopped. The
@@ -284,7 +297,7 @@ survey on rover-jetson (see "How long it takes" below).
 | checking the rebuilt path against the legs | processing | The rebuilt path against the robot's leg odometry (above) | seconds |
 | reading the path the robot walked | processing | FAST-LIO2's path: the rebuild's, or the live one from the bag; then that path against the legs, written to `legs_check.json` | ~2 s, plus seconds when the rebuild did not check it |
 | reading the map | processing | The map, re-written as plain x, y, z (a third of FAST-LIO2's file) | ~2 s |
-| finding things that moved | processing | Every scan in the bag is checked for things that were there and then gone: people walking past (`docs/superpowers/specs/2026-11-16-moving-object-removal.md`) | ~4–5 min |
+| finding things that moved | processing | Every scan in the bag is checked for things that were there and then gone: people walking past (`docs/superpowers/specs/2026-11-16-moving-object-removal.md`). **Skip for now**, beside the step in the console, stops it cleanly and goes on without a moved list | ~4–5 min |
 | uploading the map | uploading | The map, the path and the moved list go to the cloud | seconds on the office LAN |
 | levelling and checking the map in the cloud | uploading | The cloud levels the map (the lidar's mount tilt is in every FAST-LIO2 map), builds the map grid, and runs the quality check | ~1 min |
 | building where the robot can walk | processing | The planning grid, on the robot, in the levelled map's exact cells | ~30 s |
@@ -302,6 +315,13 @@ The draft map arrives in **Missions › Maps** with:
   of the path, in plain sight of it). It does not use zones to make space
   free. Draw the boundary as a geofence and the stairs and drops as zones
   before you activate the map.
+
+**Skip for now.** While the console says *finding things that moved*, **Skip
+for now** (engineers) stops the search within a few seconds and the survey goes
+on to upload. That is not a warning and not a failure: the draft map simply has
+no moved list, its people stay in it as obstacles, and the checklist's *Things
+that moved* row is amber with **Find now** (below). Finding needs the recording
+to still be on the robot.
 
 **Find moving things again** in the map editor re-runs the moving-object
 search on this robot with another sensitivity. It takes a few seconds,
@@ -333,6 +353,47 @@ The robot stays usable meanwhile. The pipeline runs as its own process at low
 priority. The bridge (E-Stop, drive, telemetry) and Nav2 keep their cores. If
 the robot runs out of memory, only the survey run fails; the bridge keeps
 running.
+
+### Process again, and Rebuild from recording
+
+If processing failed, or the map came out wrong, you do not need SSH: the
+buttons run the same processing as after Stop & save on the recording that is
+still on the robot (engineers; needs `shared/` 0.0.29). They are in **Data ›
+Surveys** (on the survey's row and page), on the **failed-survey card** in
+Missions › Maps › Survey and LiveOps (beside **Survey another**), and in the
+map's checklist (below).
+
+- **Process again** repeats the pipeline. It always uploads again, and makes a
+  **new map** unless you pick an existing map and floor to replace. The same
+  floor rule as above applies (a new map has a ground floor and an optional
+  name). It asks you to confirm first.
+- **Rebuild from recording** does the same, with the rebuild and the check
+  against the legs first ("Rebuilding the map from the recording" above), for a
+  survey whose live map drifted.
+
+Both take as long as the first time (the rebuild about the survey's length, up
+to an hour in all). They are refused while a survey records or processes, and
+when the recording is gone (*Delete recording* below, or the robot's
+clean-up): the survey's row says so.
+
+### Recordings on the robot: size, Keep, Delete
+
+**Data › Surveys** lists the robot's recordings with their **size on the robot**
+(the bag, the cameras and `map.pcd`), and the robot's **free disk** above the
+list. Two controls (engineers; need `shared/` 0.0.29):
+
+- **Keep** puts the `KEEP` file on that survey (the same as `touch
+  ~/surveys/<survey id>/KEEP` in "What is kept on the robot"), so the clean-up
+  never removes it. Press it again to let the clean-up have it.
+- **Delete recording** removes the recording (`bag/`, `cameras/`, `map.pcd` and
+  the rebuilt map) to free the disk. It asks you to type the survey's name,
+  and says it cannot be undone. **The map in the cloud stays**, and so do the
+  results (`pipeline/`) and `survey.json`, but with no recording you can no
+  longer Process again, Rebuild from recording, or Find moving things again
+  for that survey. Refused while that survey records or is being processed.
+
+The list is the robot's own report (newest first, the 20 newest); it updates a
+few seconds after any change.
 
 ### Where the files are
 
@@ -545,6 +606,69 @@ frame.
    `pipeline/counts.npz` keeps its old time (`ls -l --time-style=full-iso`).
 10. `python -m survey_pipeline retention --dry-run` lists nothing until there
    are more than 5 recordings.
+
+## Making the map ready
+
+*Added 2026-11-23, branch `feat/map-ready`. Nothing here has been run on a
+robot. Correct this section from the first time.*
+
+A draft map is not ready to walk on until it has been checked, activated and
+given to a robot. **Missions › Maps** shows that as a **checklist** above the map,
+for the selected map and floor: one row each with a dot (green done, amber look
+at it, red failed, grey not yet), one line saying why, and at most one button.
+A person who may not act sees the state and the reason, without the button.
+
+| # | Row | Green when | The button |
+|---|---|---|---|
+| 1 | Recorded and mapped | the floor exists | |
+| 2 | Checked against the legs | the survey that made this floor shows no drift against the robot's legs. Amber: drift found, and when. Grey: no legs, or no survey record | **See drift** (the survey's replay page); **Rebuild from recording** when amber and the recording is on the robot |
+| 3 | Things that moved | the floor has a moved list. Amber: skipped or failed | **Find now** |
+| 4 | Quality check | passed and current. Red: failed | **Check again** |
+| 5 | Trimmed | the floor is not much bigger than the walked area | **Trim** |
+| 6 | Zones over stairs, drops and glass | a zone is drawn, or you said at Activate that none are needed | **Draw zones** |
+| 7 | Active | the map is active | **Activate** |
+| 8 | On a robot | a robot runs this map, and this version of it | **Use this map** (grey: no robot has it); **Send to robot** (amber: it has an older version) |
+| 9 | Robot placed | that robot reports itself localised on this map | **Set position** (opens LiveOps) |
+
+Things worth knowing about the rows:
+
+- **Trim.** The survey's map is cropped by itself when it is made: points more
+  than **30 m** from the path walked do not stretch the canvas (the stray
+  points of 2026-11-20 were 40–58 m out and made the canvas 58 m wide; 30 m is
+  wide enough for a mall atrium). The robot's recording keeps everything.
+  **Trim** crops an existing floor tighter, to the walked area plus 10 m, as a
+  new draft version; one already inside that is left alone.
+- **Activate** on a map with no zones asks: *no zones are drawn; the lidar
+  cannot see stairs, drops or glass at floor level.* **Draw zones**, or
+  **Activate anyway (none needed)**, which row 6 then remembers.
+- **Rename** the map and its floors on the map's page; it does not change the
+  map's version.
+- **Show things that moved** (editor tool rail, on by default) hides the amber
+  moved points without changing the moved list. It is remembered per viewer.
+
+### Use this map
+
+The row-8 button (and Maps › the map › Robot maps, which lists **every robot
+at the map's site**) puts the map on a robot: engineers; the robot online and
+**standing still** (no walk, no mission, no survey recording or processing, not
+E-Stopped). It builds the map's files on the robot, restarts the nav stack on
+it (the robot is not restarted), and then asks you to **Set position** (row 9),
+because it must be placed again. It works on a robot that has never had a map.
+Details, refusals and where the choice is kept: guide 15 "Change maps" and
+guide 18 §7. The first time on a robot, check that the map has actually loaded.
+
+Row 9 goes grey again whenever the nav stack restarts or a survey ends, until
+the robot is placed: a stale "placed" is worse than a grey one.
+
+### Move to site
+
+A map belongs to one site. To work somewhere else, **Org › Devices › the
+robot's row › Move to site…**: pick the site, confirm (engineers). The robot
+must be online and idle, **and nobody holding control** (release it first);
+the bridge must run under systemd. It restarts itself on the new site about 10
+s later, perception follows, and the robot then shows at the new site **with no
+map**: survey there (this guide), then **Use this map**. Guide 18 §7.1 has the
+details and what stays behind.
 
 ## Verifying the survey controls on the robot when the lidar is back
 
