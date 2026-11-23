@@ -11,6 +11,7 @@ already normalised to the original frame.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import List, Tuple
 
@@ -18,6 +19,8 @@ import numpy as np
 
 from frames import Frame
 from shared.schemas.detection import Detection
+
+log = logging.getLogger(__name__)
 
 COCO_PERSON = 0
 INPUT_SIZE = 640
@@ -62,7 +65,7 @@ def iso_ts(ts: float) -> str:
 
 class PersonDetector:
     def __init__(self, model, detector_id: str, threshold: float = 0.5,
-                 redact_threshold: float = 0.2) -> None:
+                 redact_threshold: float = 0.2, gpu_preprocess=None) -> None:
         self.model = model
         self.detector_id = detector_id
         self.threshold = threshold
@@ -70,15 +73,29 @@ class PersonDetector:
         # is still certain enough to blur (review I8).
         self.redact_threshold = min(redact_threshold, threshold)
         self.model_name = getattr(model, "name", detector_id)
+        # gpu_preprocess.GpuDetrPreprocessor, or None for preprocess_detr on
+        # the CPU. It is dropped for good on its first failure: the CPU path
+        # gives the same input, so perception carries on rather than failing
+        # every frame.
+        self.gpu_preprocess = gpu_preprocess
 
     def detect(self, frame: Frame) -> List[Detection]:
         """People confident enough to track and alert on."""
         return [d for d in self.detect_all(frame) if d.confidence >= self.threshold]
 
+    def _infer(self, image: np.ndarray) -> dict:
+        if self.gpu_preprocess is not None:
+            try:
+                return self.model.run_device(self.gpu_preprocess(image))
+            except Exception:
+                log.exception("GPU preprocessing failed; preprocessing on the CPU from now on")
+                self.gpu_preprocess = None
+        return self.model.run({self.model.input_name: preprocess_detr(image)})
+
     def detect_all(self, frame: Frame) -> List[Detection]:
         """Every person at or above redact_threshold, best first: the list
         evidence redaction must cover."""
-        outs = self.model.run({self.model.input_name: preprocess_detr(frame.image)})
+        outs = self._infer(frame.image)
         found = decode_detr(outs["logits"], outs["pred_boxes"], self.redact_threshold, COCO_PERSON)
         ts = iso_ts(frame.ts)
         dets = []

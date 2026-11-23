@@ -95,6 +95,28 @@ from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
 from walk_score import WalkScorer
 
+# The approach cap (2026-11-19). The robot needs 0.74-0.89 s to stop (measured
+# 2026-11-09), so it must arrive slowly: 37-45 cm of coast at the 0.5 m/s
+# cruise is more than the 0.25 m goal tolerance. RPP slowed itself over the
+# last metre (approach_velocity_scaling_dist 1.0, down to 0.2 m/s); MPPI, the
+# controller since 2026-11-19, has no such cap, so the supervisor applies it
+# to whatever the controller asks, under either controller: the linear-speed
+# cap ramps from APPROACH_CRUISE_MPS at APPROACH_DIST_M from the goal down to
+# APPROACH_SPEED_MPS at it. One factor for all three axes, like the mission
+# speed cap, so the curve keeps its shape.
+APPROACH_DIST_M = 1.0
+APPROACH_SPEED_MPS = 0.2
+APPROACH_CRUISE_MPS = 0.5
+
+
+def approach_cap(distance_m: float) -> Optional[float]:
+    """The linear-speed cap at `distance_m` from the goal, or None beyond
+    APPROACH_DIST_M (or for a distance that is not a number)."""
+    if not math.isfinite(distance_m) or distance_m >= APPROACH_DIST_M:
+        return None
+    frac = max(0.0, distance_m) / APPROACH_DIST_M
+    return APPROACH_SPEED_MPS + (APPROACH_CRUISE_MPS - APPROACH_SPEED_MPS) * frac
+
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
     from drive_channel import DriveChannel
     from joy_driver import JoyDriver
@@ -391,6 +413,9 @@ class NavSupervisor:
         # disarm and refusal.
         self._owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
+        # Where the armed goal ends, in the map frame: the approach cap's
+        # target. None = no approach cap (set by arm(), cleared with the goal).
+        self._goal_xy: Optional[tuple] = None
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
@@ -430,14 +455,17 @@ class NavSupervisor:
         for its position on it, since nothing ticks the gate meanwhile."""
         return robot_state_stale(self._state.refreshed_at, self._clock())
 
-    def arm(self, owner: Optional[str] = None, speed_cap: Optional[float] = None) -> None:
+    def arm(self, owner: Optional[str] = None, speed_cap: Optional[float] = None,
+            goal_xy: Optional[tuple] = None) -> None:
         """A person sent a goal, or a mission leg started: nav may drive again,
         while may_drive() allows. `owner` is the hold the goal runs under when
         it is not `nav:<goal_id>` (a mission leg's `mission:<run_id>`);
-        `speed_cap` caps the linear speed forwarded, in m/s."""
+        `speed_cap` caps the linear speed forwarded, in m/s; `goal_xy` is
+        where the walk ends (map frame), for the approach cap."""
         self._armed = True
         self._owner = owner
         self._speed_cap = speed_cap
+        self._goal_xy = goal_xy
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
@@ -448,6 +476,7 @@ class NavSupervisor:
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._goal_xy = None
         self._end_walk_gate()
         self._closed_loop_goal(begin=False)
         self._walk_score(begin=False)
@@ -598,6 +627,9 @@ class NavSupervisor:
         self._driving = True
         vx, vy, wz = sample.vx, sample.vy, sample.wz
         cap = self._speed_cap
+        near = self._approach_cap()
+        if near is not None:
+            cap = near if cap is None else min(cap, near)
         linear = math.hypot(vx, vy)
         if cap is not None and linear > cap:
             # One factor for all three (orchestrator's ruling 2, 2026-11-11):
@@ -615,6 +647,17 @@ class NavSupervisor:
         except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
             await self._refuse(f"drive_failed: {exc}")
 
+    def _approach_cap(self) -> Optional[float]:
+        """approach_cap() for where may_drive judged the robot to be this
+        tick, or None (no goal end, no pose)."""
+        goal, pos = self._goal_xy, self._judged_position
+        if goal is None or pos is None:
+            return None
+        try:
+            return approach_cap(math.hypot(goal[0] - pos.x_m, goal[1] - pos.y_m))
+        except (TypeError, ValueError, IndexError):
+            return None
+
     async def _stop_if_driving(self) -> None:
         if self._driving:
             self._driving = False
@@ -627,6 +670,7 @@ class NavSupervisor:
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._goal_xy = None
         self._driving = False
         self.refusal = reason
         try:

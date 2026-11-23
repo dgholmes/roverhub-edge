@@ -127,3 +127,46 @@ def test_a_used_folder_or_an_odd_stamp_is_refused(run_dir):
     assert r.returncode == 1 and "already exists" in r.stdout
     r = _run(run, dict(env, SURVEY_STAMP="a b"), str(run / "start.sh"))
     assert r.returncode == 1 and "SURVEY_STAMP" in r.stdout
+
+
+# ---- DDS: the survey uses the robot-link config (2026-11-19) ------------------------------
+#
+# Default discovery found nothing on rover-jetson on 2026-11-19 (three
+# interfaces up), and every console survey failed "no /livox/lidar after
+# 20 s" while the driver was publishing. env.sh now exports the same
+# robot-link file the nav stack, the bridge and camera_bag.sh use.
+
+def _env_dds(home):
+    """Run env.sh's lines, minus the ROS `source` lines, with HOME=home;
+    return the CYCLONEDDS_URI it leaves."""
+    lines = [ln for ln in (SURVEY / "env.sh").read_text(encoding="utf-8").splitlines()
+             if not ln.lstrip().startswith("source ")]
+    script = "\n".join(lines) + '\necho "URI=${CYCLONEDDS_URI:-unset}"\n'
+    env = dict(os.environ, HOME=str(home), CYCLONEDDS_URI="file:///stale.xml")
+    r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip().splitlines()[-1].split("=", 1)[1]
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_env_uses_the_robot_link_dds_config_when_there_is_one(tmp_path):
+    cfg = tmp_path / ".config" / "roverhub"
+    cfg.mkdir(parents=True)
+    (cfg / "cyclonedds.xml").write_text("<CycloneDDS/>", encoding="utf-8")
+    uri = _env_dds(tmp_path)
+    assert uri.startswith("file://") and uri.endswith("/.config/roverhub/cyclonedds.xml")
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+def test_env_falls_back_to_default_discovery_without_one(tmp_path):
+    # /etc/roverhub/cyclonedds.xml is the second place; on a dev machine
+    # neither exists, and a stale URI from the caller is never kept.
+    if os.path.exists("/etc/roverhub/cyclonedds.xml"):
+        pytest.skip("this machine has /etc/roverhub/cyclonedds.xml")
+    assert _env_dds(tmp_path) == "unset"
+
+
+def test_start_waits_for_the_lidar_without_the_ros2_daemon():
+    # A daemon started from another shell answers with its own DDS settings.
+    waits = [ln for ln in _code("start.sh").splitlines() if "/livox/lidar" in ln and "topic list" in ln]
+    assert waits and all("--no-daemon" in ln and "timeout" in ln for ln in waits)

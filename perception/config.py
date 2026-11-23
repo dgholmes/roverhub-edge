@@ -56,6 +56,20 @@ def _float(env: Mapping[str, str], key: str, default: float) -> float:
     return value
 
 
+_TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
+
+
+def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = (env.get(key) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    raise ValueError(f"perception config: {key}={raw!r} is not true or false")
+
+
 def _path(env: Mapping[str, str], key: str, default: Path) -> str:
     raw = (env.get(key) or "").strip()
     return str(Path(os.path.expanduser(raw)) if raw else default)
@@ -97,6 +111,9 @@ class PerceptionConfig:
     pose_model: str = "vitpose_plus_s.onnx"
     face_model: str = "face_detection_yunet_2023mar.onnx"
     status_interval_s: float = 5.0
+    # The detector's resize and normalise on the GPU (gpu_preprocess.py);
+    # falls back to the CPU by itself when the GPU path is unavailable.
+    gpu_preprocess: bool = True
     # This robot's device key (the backend's DEVICE_KEYS), the same value as
     # robot_bridge's CLOUD_API_KEY. Empty = sign-in off, nothing sent.
     cloud_api_key: str = ""
@@ -132,6 +149,7 @@ class PerceptionConfig:
             pose_model=_str(env, "PERCEPTION_POSE_MODEL", cls.pose_model),
             face_model=_str(env, "PERCEPTION_FACE_MODEL", cls.face_model),
             status_interval_s=_float(env, "PERCEPTION_STATUS_INTERVAL_S", cls.status_interval_s),
+            gpu_preprocess=_flag(env, "PERCEPTION_GPU_PREPROCESS", cls.gpu_preprocess),
             cloud_api_key=(env.get("CLOUD_API_KEY") or "").strip(),
             evidence_max_days=_float(env, "PERCEPTION_EVIDENCE_MAX_DAYS", cls.evidence_max_days),
             evidence_max_mb=_float(env, "PERCEPTION_EVIDENCE_MAX_MB", cls.evidence_max_mb),

@@ -41,6 +41,32 @@ def _engine_models(config):
     return [(str(models / config.detector_model), None), (str(models / config.pose_model), POSE_PROFILE)]
 
 
+GPU_PROVIDERS = ("TensorrtExecutionProvider", "CUDAExecutionProvider")
+
+
+def _gpu_preprocess(config, detector_model):
+    """The detector's preprocessing on the GPU (gpu_preprocess.py), or None
+    for the CPU: when PERCEPTION_GPU_PREPROCESS is off, when the detector
+    itself is not on the GPU (its input would only come straight back), or
+    when the GPU session cannot be made. Logged either way."""
+    if not config.gpu_preprocess:
+        log.info("detector preprocessing on the CPU (PERCEPTION_GPU_PREPROCESS is off)")
+        return None
+    if detector_model.provider not in GPU_PROVIDERS:
+        log.info("detector preprocessing on the CPU: the detector runs on %s", detector_model.provider)
+        return None
+    try:
+        from detectors.person import INPUT_SIZE
+        from gpu_preprocess import GpuDetrPreprocessor
+
+        pre = GpuDetrPreprocessor(INPUT_SIZE)
+    except Exception as exc:  # noqa: BLE001 - the CPU path is always there
+        log.warning("detector preprocessing on the CPU: the GPU path is unavailable (%s)", exc)
+        return None
+    log.info("detector preprocessing on the GPU")
+    return pre
+
+
 def build(config):
     import runtime
     from alerts import BuiltinFallAlert
@@ -62,8 +88,9 @@ def build(config):
         raise runtime.EngineNotBuilt(missing)
 
     models = Path(config.models_dir)
-    detector = PersonDetector(OnnxModel(str(models / config.detector_model), config.trt_cache_dir),
-                              detector_id="base.person")
+    detector_model = OnnxModel(str(models / config.detector_model), config.trt_cache_dir)
+    detector = PersonDetector(detector_model, detector_id="base.person",
+                              gpu_preprocess=_gpu_preprocess(config, detector_model))
     pose = PoseEstimator(OnnxModel(str(models / config.pose_model), config.trt_cache_dir,
                                    trt_profile=POSE_PROFILE), max_people=POSE_PROFILE[3][0])
     face_path = models / config.face_model
@@ -75,7 +102,7 @@ def build(config):
     publisher = PerceptionPublisher(config, spool=spool, refresh=evidence.complete)
     alert = BuiltinFallAlert(config.site_id, config.robot_id, config.camera, evidence,
                              publisher.publish_incident, spool=spool)
-    source = open_frame_source(config.frame_source, config.camera)
+    source = open_frame_source(config.frame_source, config.camera, max_fps=config.target_fps)
     pipeline = Pipeline(config, source, detector, pose, IouTracker(), FallClassifier(), alert,
                         blurrer, publisher)
     return pipeline, publisher, source, evidence

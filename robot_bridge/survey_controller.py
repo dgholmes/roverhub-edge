@@ -531,17 +531,36 @@ class MapChild:
             self._reader = None
 
 
+# Where scripts/setup_dds_env.sh writes the robot-link CycloneDDS config, in
+# the order scripts/survey/env.sh looks for it.
+SURVEY_DDS_FILES = ("~/.config/roverhub/cyclonedds.xml", "/etc/roverhub/cyclonedds.xml")
+
+
+def survey_dds_uri(files: tuple = SURVEY_DDS_FILES) -> Optional[str]:
+    """CYCLONEDDS_URI for the survey's processes, exactly as env.sh picks it:
+    the first readable robot-link config, or None (default discovery)."""
+    for f in files:
+        path = os.path.expanduser(f)
+        if os.access(path, os.R_OK):
+            return f"file://{path}"
+    return None
+
+
 def spawn_map_child(python: str) -> Callable[[], Awaitable[Any]]:
     """survey_map.py under `python` (SURVEY_PYTHON: one that can import rclpy
     and numpy, scripts/ros2_python.sh on a device). The child runs on the
-    survey's own DDS settings: start.sh's env.sh unsets CYCLONEDDS_URI, so the
-    bridge's robot-link config is dropped here too, or the two would not see
-    each other."""
+    survey's own DDS settings, which are scripts/survey/env.sh's: the
+    robot-link config file when one exists (survey_dds_uri), else Cyclone's
+    default discovery. Until 2026-11-19 both dropped the file; on rover-jetson
+    that day the default found nothing and every survey failed to start."""
     here = os.path.dirname(os.path.abspath(__file__))
 
     async def spawn():
         env = dict(os.environ)
         env.pop("CYCLONEDDS_URI", None)
+        uri = survey_dds_uri()
+        if uri is not None:
+            env["CYCLONEDDS_URI"] = uri
         return await asyncio.create_subprocess_exec(
             python, os.path.join(here, "survey_map.py"),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=here, env=env,

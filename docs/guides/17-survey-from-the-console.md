@@ -90,6 +90,28 @@ common one: *the lidar is still in use (livox_ros_drive) after 45 s: the nav
 stack did not let go of it* — a nav stack started by hand (`nav_up.sh`)
 ignores the pause file; stop it with `scripts/nav_down.sh`.
 
+**`FAILED: no /livox/lidar after 20 s` while the lidar works** (2026-11-19,
+rover-jetson; fixed in edge after `3739ee3`). The survey's driver started and
+published within 3 s (`~/.local/state/roverhub/survey-run/driver.log`: "livox/lidar
+publish use livox custom format"), but `start.sh` never saw the topic. The
+survey scripts ran on CycloneDDS's default discovery (`env.sh` unset
+`CYCLONEDDS_URI`), and with three interfaces up (WiFi, the robot link
+`enP8p1s0`, the lidar's USB adapter) the default found nothing, not even the
+driver on the same host. `env.sh` now uses the robot-link config
+`~/.config/roverhub/cyclonedds.xml` (from `scripts/setup_dds_env.sh`), the
+same file the nav stack and the bridge use. The bridge's live-map child gets
+the same file, and `start.sh` checks for the topic with `--no-daemon`, so a
+`ros2` daemon left over from another shell cannot answer for it. Needs the
+bridge restarted after the deploy (the live map runs from the bridge). Check
+by hand, read-only:
+
+```bash
+ssh rover@10.0.12.116 "source ~/.local/state/roverhub/survey-run/env.sh; echo \$CYCLONEDDS_URI; timeout 15 ros2 topic list --no-daemon | grep -c ."
+```
+
+It should print the `cyclonedds.xml` path and a count well above 2 while the
+nav stack runs. A count of 2 is the fault: only the query's own topics.
+
 ## While recording
 
 - **The live map** (`survey/map`, every ~2 s): seen-and-open floor, things

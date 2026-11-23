@@ -89,6 +89,7 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 # (tests/test_nav_service.py).
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
               NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z NAV_ODOM_DISTANCE_SCALE
+              NAV_CONTROLLER NAV_REVERSE
               NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
 
 # The range odom_tf accepts for its distance scale (odom_tf.DISTANCE_SCALE_MIN
@@ -259,6 +260,27 @@ build_commands() {
             refuse "NAV_OBSTACLE_CLOUD=true needs NAV_NAV2=true: only Nav2's costmaps read it."
         fi
         LAUNCH_ARGS+=(obstacle_cloud:="$oc")
+    fi
+    # The controller (nav.launch.py controller:=, 2026-11-19): mppi or rpp.
+    # Empty = the launch file's default, mppi.
+    if [ -n "${NAV_CONTROLLER:-}" ]; then
+        ctrl="$(printf '%s' "$NAV_CONTROLLER" | tr '[:upper:]' '[:lower:]')"
+        case "$ctrl" in
+            mppi|rpp) ;;
+            *) refuse "NAV_CONTROLLER must be mppi or rpp, not '$NAV_CONTROLLER'" ;;
+        esac
+        LAUNCH_ARGS+=(controller:="$ctrl")
+    fi
+    # Backing out of a spot it cannot turn in (nav.launch.py reverse:=,
+    # config/reverse.yaml). Empty = the launch default, false: measure reverse
+    # first (guide 15 §7.6).
+    if [ -n "${NAV_REVERSE:-}" ]; then
+        rev="$(printf '%s' "$NAV_REVERSE" | tr '[:upper:]' '[:lower:]')"
+        case "$rev" in
+            true|false|1|0) ;;
+            *) refuse "NAV_REVERSE must be true or false, not '$NAV_REVERSE'" ;;
+        esac
+        LAUNCH_ARGS+=(reverse:="$rev")
     fi
     # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
     # Empty = the launch file's default: x and y measured, z a placeholder.

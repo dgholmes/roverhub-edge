@@ -118,6 +118,38 @@ def obstacle_memory_mode(value: str, stvl_installed: bool) -> tuple[str, str | N
     return v, None
 
 
+CONTROLLERS = ("mppi", "rpp")
+
+
+def controller_choice(value: str) -> str:
+    """controller:=<value> -> "mppi" or "rpp" (2026-11-19).
+
+    mppi (the default) loads config/controller_mppi.yaml on top of
+    nav2_quad.yaml: a controller that steers round things and turns while
+    walking. rpp loads nothing more: nav2_quad.yaml's Regulated Pure Pursuit,
+    as before -- the way back if MPPI misbehaves on the robot. Anything else is
+    refused: a typo must not silently pick one.
+    """
+    v = value.strip().lower()
+    if v not in CONTROLLERS:
+        raise ValueError(f"controller:={value!r} -- use mppi or rpp")
+    return v
+
+
+def reverse_enabled(value: str) -> bool:
+    """reverse:=<value> -> whether config/reverse.yaml is loaded (2026-11-19):
+    a short, slow step backwards when the robot cannot turn where it stands.
+    Off by default until the supervised measurement in guide 15 §7.6. Strict,
+    like obstacle_cloud: only true/false/1/0, any case.
+    """
+    v = value.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ValueError(f"reverse:={value!r} -- use true or false")
+
+
 def planning_map_to_serve(nav2: str, obstacle_cloud: str, planning_map: str,
                           convert: Callable[[str], str]) -> str:
     """The yaml planning_map_server is given.

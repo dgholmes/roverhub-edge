@@ -9,4 +9,4 @@ pydantic>=2
 paho-mqtt>=1.6,<2
 python-dotenv>=1.0
 pytest>=7
-onnx  # tests only
+onnx  # tests, and gpu_preprocess.py builds its graph with it (absent: CPU preprocessing)

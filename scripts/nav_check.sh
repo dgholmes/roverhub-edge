@@ -390,6 +390,20 @@ if [ "$NAV2" = true ]; then
     # Which obstacle memory the RUNNING local costmap has: the spatio-temporal
     # voxel layer declares voxel_decay, VoxelLayer does not (nav.launch.py's
     # obstacle_memory, guide 15 §7.5).
+    # The controller and reverse the RUNNING stack has (nav.launch.py
+    # controller:= / reverse:=, guide 15 §7.6).
+    plugin="$(ros2q 10 param get /controller_server FollowPath.plugin | param_value)"
+    case "$plugin" in
+        *MPPI*) say PASS "controller" "MPPI ($plugin)" ;;
+        *RegulatedPurePursuit*) say PASS "controller" "Regulated Pure Pursuit (controller:=rpp): follows the route, cannot steer round things" ;;
+        *) say WARN "controller" "could not read /controller_server FollowPath.plugin (${plugin:-no answer})" ;;
+    esac
+    vmin="$(ros2q 10 param get /velocity_smoother min_velocity | param_value)"
+    case "$vmin" in
+        "[0.0,"*|"[0,"*) say PASS "reverse" "off: Nav2 never walks the robot backwards" ;;
+        "[-"*) say PASS "reverse" "ON: velocity_smoother min_velocity $vmin (config/reverse.yaml)" ;;
+        *) say WARN "reverse" "could not read /velocity_smoother min_velocity (${vmin:-no answer})" ;;
+    esac
     decay="$(ros2q 10 param get /local_costmap/local_costmap low_obstacle_layer.voxel_decay | param_value)"
     if [ -n "$decay" ]; then
         say PASS "obstacle memory" "decay: obstacle-cloud marks expire after $decay s locally"

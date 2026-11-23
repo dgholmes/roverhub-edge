@@ -1,0 +1,42 @@
+# REVERSE: a short, slow step backwards when the robot cannot turn where it
+# stands (2026-11-19). Loaded on top of everything else by nav.launch.py only
+# with reverse:=true (NAV_REVERSE=true). OFF by default.
+#
+# WHY. On 2026-11-19 the robot walked nose-first into a pocket and could not
+# leave it: a turn on the spot would have swept its back corner into a desk,
+# and with no reverse there was no other move. A quadruped walks backwards as
+# easily as forwards; Nav2 here was simply never allowed to ask (final review
+# M3: reverse unmeasured, the rear seen only by the robot's back scan).
+#
+# WHY IT IS OFF UNTIL MEASURED. Two things are still unknown, and both decide
+# whether this is safe:
+#   * what the robot does with a backward stick: the speed curve
+#     (joy_mapping.FORWARD_CURVE) was measured forwards only. The bridge's
+#     closed loop corrects the speed from odometry, but not the first second;
+#   * how far it coasts after a backward stop (forwards: 0.74-0.89 s).
+# Guide 15 §7.6 is the supervised measurement. Turn this on only after it.
+#
+# WHAT GUARDS THE REAR when it is on:
+#   * the collision monitor's footprint_approach projects the body along the
+#     COMMANDED velocity, reverse included, and slows it to a stop before the
+#     back scan's points (nav2_quad.yaml);
+#   * the slow zone reaches 0.45 m behind the centre;
+#   * MPPI's CostCritic scores the whole body against the local costmap;
+#   * PreferForwardCritic keeps reversing the exception.
+# ⚠️ What does not: the lidar, pitched 19.4 deg nose-down on the backpack,
+# sees nothing low behind the robot; behind it there is only the back scan's
+# 74 deg cone (3.5 m). Something low behind and to the side is not seen.
+#
+# THE SPEED. -0.12 m/s: at the worst forward stop delay (0.891 s) that is
+# 0.11 m of coast, inside the 1.2 s the approach polygon looks ahead. Not
+# below the joy floor (0.07 m/s), or stick_for would lift it anyway.
+controller_server:
+  ros__parameters:
+    FollowPath:
+      vx_min: -0.12
+
+# The smoother clamps whatever the controller asks; its floor must let the
+# reverse through. A list replaces nav2_quad.yaml's whole: y and z unchanged.
+velocity_smoother:
+  ros__parameters:
+    min_velocity: [-0.12, 0.0, -1.0]

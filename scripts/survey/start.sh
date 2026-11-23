@@ -58,8 +58,10 @@ echo "$STAMP" > $D/stamp; mkdir -p ~/maps ~/bags
 echo "$BAG" > $D/bag_path; echo "$MAP" > $D/map_path; echo "$CAM_BAG_OUT" > $D/cam_bag_path
 nohup ros2 launch livox_ros_driver2 msg_MID360s_launch.py > $D/driver.log 2>&1 &
 echo $! > $D/driver.pid
-for i in $(seq 1 20); do ros2 topic list 2>/dev/null | grep -qx /livox/lidar && break; sleep 1; done
-ros2 topic list 2>/dev/null | grep -qx /livox/lidar || { echo "FAILED: no /livox/lidar after 20 s"; exit 2; }
+# --no-daemon: a ros2 daemon left over from another shell keeps the DDS
+# settings it was started with, and answers for them, not for env.sh's.
+for i in $(seq 1 20); do timeout 5 ros2 topic list --no-daemon 2>/dev/null | grep -qx /livox/lidar && break; sleep 1; done
+timeout 5 ros2 topic list --no-daemon 2>/dev/null | grep -qx /livox/lidar || { echo "FAILED: no /livox/lidar after 20 s (CYCLONEDDS_URI=${CYCLONEDDS_URI:-unset})"; exit 2; }
 # Raw lidar + IMU is what lets the map, and later the ray-cast free space, be
 # rebuilt offline without walking again. /Odometry and /path are FAST-LIO2's
 # trajectory -- the input ray-casting needs -- and cost almost nothing.

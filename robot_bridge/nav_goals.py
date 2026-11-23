@@ -278,6 +278,21 @@ ResendGoal = Callable[[str, NavGotoParams, Optional[str]], Awaitable[Optional[st
 AutoResolve = Callable[[str, str, Optional[str]], Awaitable[Optional[str]]]
 
 
+def walk_end_xy(goal, route) -> Optional[tuple]:
+    """Where a walk ends, in the map frame, for NavSupervisor's approach cap:
+    the chosen route's last point when walking a NavRouteOption, else the
+    goal's (x, y). None when neither is a finite pair."""
+    try:
+        if route is not None and getattr(route, "points", None):
+            x, y = route.points[-1][0], route.points[-1][1]
+        else:
+            x, y = goal.x_m, goal.y_m
+        x, y = float(x), float(y)
+    except (AttributeError, TypeError, ValueError, IndexError):
+        return None
+    return (x, y) if math.isfinite(x) and math.isfinite(y) else None
+
+
 @dataclass
 class _Stuck:
     """A goal held stuck (WHEN A WALK GETS STUCK)."""
@@ -598,7 +613,7 @@ class NavGoalController:
         # No await between this check and arming: a stop cannot slip in.
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm(owner, speed_cap)
+        self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, None))
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
         """Send the goal -- or the chosen `route` (a NavRouteOption), walked
@@ -703,7 +718,7 @@ class NavGoalController:
             raise
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm(owner, self._speed_cap)
+        self._supervisor.arm(owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, option))
 
     def _robot_xy(self) -> Optional[tuple]:
         """Where AMCL has the robot now, from the relay's pose report; None
