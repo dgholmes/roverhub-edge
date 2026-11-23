@@ -191,3 +191,98 @@ def test_a_sigint_while_waiting_for_a_map_exits_0(tmp_path, stubs):
     r = _run(tmp_path, stubs, None, snippet=snippet)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "stopped while waiting for a map" in r.stdout and "never-here" not in r.stdout
+
+
+# ---- a device that has never had a map: provisioning (fix round 1) -----------------
+#
+# install_nav_service.sh runs on the dev machine and drives the device over
+# ssh/scp. Here `ssh` runs its command locally, `scp` copies locally and
+# `sudo` is not passwordless, so the installer goes as far as a real Jetson
+# does before its sudo step (exit 2, unit staged), against a fake home.
+
+ENV_EXAMPLE = ROOT / "deploy" / "nav.env.example"
+INSTALL = ROOT / "scripts" / "install_nav_service.sh"
+PROVISION = ROOT / "scripts" / "provision_jetson.sh"
+
+
+def _device_home(tmp_path):
+    home = tmp_path / "home"
+    for rel in ("livox_ws/install/setup.bash", "roverhub/nav_ws/install/setup.bash", "ros/setup.bash"):
+        f = home / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("")
+    return home
+
+
+def _remote_stubs(stubs):
+    for name, body in (
+        ("ssh", 'exec bash -c "${@: -1}"\n'),
+        ("scp", 'dest="${@: -1}"; src="${@: -2:1}"; cp "$src" "${dest#*:}"\n'),
+        ("sudo", "exit 1\n"),
+    ):
+        p = stubs / name
+        p.write_bytes(("#!/usr/bin/env bash\n" + body).encode())
+        p.chmod(0o755)
+
+
+def _install(tmp_path, stubs, home):
+    _remote_stubs(stubs)
+    log = tmp_path / "stub.log"
+    env = dict(os.environ, HOME=_bash_path(home), EDGE_HOME=_bash_path(home), EDGE_PATH=_bash_path(ROOT),
+               ROS_SETUP=_bash_path(home / "ros" / "setup.bash"), STUB_LOG=_bash_path(log))
+    for key in ("NAV_ENV_FILE", "NAV_MAP_CHOICE_FILE", "DRY_RUN"):
+        env.pop(key, None)
+    cmd = f'export PATH="{_bash_path(stubs)}:$PATH"; exec bash "{INSTALL.as_posix()}"'
+    r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, env=env, timeout=120)
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert [c for c in calls if c.split()[0] in ("ros2", "setsid", "tee")] == []
+    return r
+
+
+def test_the_env_example_names_no_map():
+    text = ENV_EXAMPLE.read_text(encoding="utf-8")
+    assert re.search(r"^NAV_MAP_YAML=$", text, re.M) and re.search(r"^NAV_PLANNING_YAML=$", text, re.M)
+    assert not re.search(r"^NAV_[A-Z_]*YAML=/", text, re.M)
+
+
+@needs_bash
+def test_the_env_example_as_installed_waits_for_a_map(tmp_path, stubs):
+    r = _run(tmp_path, stubs, ENV_EXAMPLE.read_text(encoding="utf-8"), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no map yet" in r.stdout and "would run" in r.stdout
+
+
+@needs_bash
+def test_the_installer_accepts_a_device_with_no_map_yet(tmp_path, stubs):
+    home = _device_home(tmp_path)
+    r = _install(tmp_path, stubs, home)
+    out = r.stdout + r.stderr
+    # staged and stopped at sudo, as on the Jetson: provisioning installs it in its step 7
+    assert r.returncode == 2, out
+    nav_env = home / ".config" / "roverhub" / "nav.env"
+    assert nav_env.read_text(encoding="utf-8") == ENV_EXAMPLE.read_text(encoding="utf-8")
+    assert "no map yet: give it one from the console" in out
+    assert "nav_service.sh --dry-run accepts it" in out and "FAIL" not in out
+    assert (home / "roverhub" / "staging" / "roverhub-nav.service").is_file()
+
+
+@needs_bash
+def test_the_installer_keeps_an_existing_env_file_and_still_refuses_a_missing_map(tmp_path, stubs):
+    home = _device_home(tmp_path)
+    nav_env = home / ".config" / "roverhub" / "nav.env"
+    nav_env.parent.mkdir(parents=True)
+    nav_env.write_text("NAV_MAP_YAML=/nowhere/map.yaml\nNAV_NAV2=false\n")
+    r = _install(tmp_path, stubs, home)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "kept as it is" in r.stdout and "refused nav.env" in r.stdout and "no map at" in r.stdout
+    assert not (home / "roverhub" / "staging" / "roverhub-nav.service").exists()
+
+
+def test_provisioning_no_longer_needs_a_map_for_the_nav_unit():
+    code = PROVISION.read_text(encoding="utf-8")
+    assert "it needs this robot's map on the device" not in code
+    assert 'run_installer nav roverhub-nav.service "$SCRIPT_DIR/install_nav_service.sh"' in code
+    install = INSTALL.read_text(encoding="utf-8")
+    assert "rover-jetson's office maps" not in install
+    # the dry run's "no map yet" line contains what the installer looks for
+    assert 'grep -q "would run"' in install

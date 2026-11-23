@@ -38,7 +38,7 @@ pinned SDK wheel.
 | 4 | Add the device's GitHub key at github.com/settings/keys | Your GitHub account | §5 |
 | 5 | Type rover's sudo password when the script asks (twice) | sudo on the Jetson wants it, by design | §6 |
 | 6 | Fill in `robot_bridge/.env`: `ROBOT_ID`, `BRIDGE_ID`, `CLOUD_MQTT_URL`, the device key `CLOUD_API_KEY` | Per robot; the key is a secret | §6 |
-| 7 | Give the robot a map, for the nav service | It comes from a survey of the site | §7 |
+| 7 | Give the robot a map: Missions › Maps › **Use this map** | It comes from a survey of the site | §7 |
 | 8 | Plug in the lidar, and give its IP if the sweep cannot find it | Hardware | §9 |
 | 9 | Calibrate the lidar mount | Per robot, on the robot | §9 |
 | 10 | Reboot when the script asks | The WiFi driver and power mode only apply at boot | §6 |
@@ -324,7 +324,7 @@ ssh -t rover@<new-ip> nano ~/roverhub/roverhub-edge/robot_bridge/.env
 | `BRIDGE_ID` | Unique per device (rover-jetson is `bridge-jetson-01`) |
 | `CLOUD_MQTT_URL` | `mqtt://<dev machine LAN address>:1884`, as rover-jetson |
 | `CLOUD_API_KEY` | This robot's device key, equal to its entry in the backend's `DEVICE_KEYS` (`robot_id:key`). Add that entry on the backend too. Empty only while sign-in is off |
-| `NAV_MAP_ID`, `NAV_ZONES_FILE` | Once the robot has a map (§7). Empty until then, so the bridge refuses walks |
+| `NAV_MAP_ID`, `NAV_ZONES_FILE` | Leave empty: **Use this map** (§7) sets the map and overrides both. Until then the bridge refuses walks |
 
 Then run `provision_jetson.sh` again. It stops at phase 5 until no `CHANGE_ME`
 is left. The reason: perception copies `ROBOT_ID`, `SITE_ID`, the broker and
@@ -336,18 +336,24 @@ the key from this file when it is installed, and a bridge with the wrong
 ## 7. A map for the nav service
 
 `install_nav_service.sh` writes `~/.config/roverhub/nav.env` from
-`deploy/nav.env.example`. Those are **rover-jetson's office maps**. Then it
-checks them with `nav_service.sh --dry-run`. On a new device the maps aren't
-there yet, so the check refuses, the nav unit is not installed, and the run
-ends with that step left for a person. That is intended: Nav2 must not start
-without a map it can trust.
+`deploy/nav.env.example`, which names **no map** (since 2026-11-20). Its
+`nav_service.sh --dry-run` check accepts that ("no map yet … would run
+nothing until one is chosen"), so the nav unit is installed on a new device
+like any other. Until the robot has a map the unit stays `active` and waits;
+Nav2 never starts without one.
 
-Pick one of these:
+Give the robot its map from the console: **Missions › Maps › the map › Robot
+maps › Use this map** on this robot (the map must be at the robot's site, and
+the robot standing idle). The bridge builds the map's files into
+`~/maps/<map_id>/`, records the choice, restarts the nav unit on it and asks
+for Set position (guide 15 "Change maps"). Nothing in `nav.env` or `.env` is
+edited.
 
-- **A new site:** survey it (guide 17, or guide 12 by hand), put the map in both
-  places (guide 15 §3–§3.1), and set `nav.env` and the bridge's `NAV_MAP_ID` /
-  `NAV_ZONES_FILE` (guide 15 §4.1, §5).
-- **The same office as rover-jetson, for a first test:** copy its map. This is
+- **A new site:** survey it (guide 17), then **Use this map**.
+- **By hand, the fallback** (no console, or a map not in the cloud): put the
+  map in both places (guide 15 §3–§3.1), set `nav.env` and the bridge's
+  `NAV_MAP_ID` / `NAV_ZONES_FILE` (guide 15 §4.1, §5), and restart both.
+- **The same office as rover-jetson, for a first test, by hand:** copy its map. This is
   read-only on rover-jetson; `scp -3` copies through this PC:
 
   ```bash
@@ -359,8 +365,8 @@ Pick one of these:
   `NAV_ZONES_FILE=/home/rover/maps/office-survey2/zones.json` in `.env`. The
   robot must be placed on this map before a walk (guide 15 §6).
 
-Then run `provision_jetson.sh` again. It installs the nav unit and checks it
-with `install_nav_service.sh --verify`.
+A run of `provision_jetson.sh` installs the nav unit either way and checks it
+with `install_nav_service.sh --verify` (`active`, waiting for a map, counts).
 
 ---
 
@@ -493,7 +499,7 @@ Correct this section with what the first run shows.
 | `branch ... is not on GitHub` | Push this PC's branch. The device clones from GitHub |
 | `apt would REMOVE: ...` | apt wanted to remove a package to install another, most often JetPack's OpenCV when ROS goes on first (guide 10 §3.1). Nothing was changed. Check that the JetPack components are installed (§3 step 3), then run again |
 | Stops at phase 5, `fill in ROBOT_ID ...` | §6: edit `.env`, then run again |
-| `nav service not installed: it needs this robot's map` | §7 |
+| `nav service not installed: install_nav_service.sh failed` | §7: most often a map named in `nav.env` that is not on the device. Blank `NAV_MAP_YAML` / `NAV_PLANNING_YAML` and use the console's **Use this map** |
 | `lidar IP unknown` | §9: plug the lidar in, or give `LIDAR_IP=` |
 | `robot link: no cable` | Expected at a desk. The profile comes up by itself when the robot is cabled. Then run `setup_dds_env.sh --write-only` on the device and restart the bridge, or run the installer again |
 | `install_joy_publisher.sh`: `no /joy reader yet` | The robot is off or not cabled. Run `scripts/install_joy_publisher.sh` on the device with the robot on |

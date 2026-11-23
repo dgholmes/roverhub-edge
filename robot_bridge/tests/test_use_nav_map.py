@@ -6,6 +6,7 @@ command sender's idle guards; the choice file read over the env files
 
 The choice file is conftest's `_no_real_map_choice`: NAV_MAP_CHOICE_FILE
 pointed at an empty temp directory for every test."""
+import asyncio
 import json
 import os
 import signal
@@ -74,13 +75,20 @@ class Cloud:
 
 class FakeSystem:
     """roverhub-nav.service, as NavServiceSystem sees it. `restarts`: the
-    MainPID after a SIGINT (None: it never comes back)."""
+    MainPID after a SIGINT (None: it never comes back). `pids`: MainPIDs to
+    answer first, one per read, before `pid`. `after_signal`: the
+    ActiveState and the MainPID readings that follow a SIGINT, overriding
+    `restarts` (a stack that comes up and dies)."""
 
     unit = "roverhub-nav.service"
 
-    def __init__(self, installed=None, pid=4242, restarts=5151, signal_error=None):
+    def __init__(self, installed=None, pid=4242, restarts=5151, signal_error=None, pids=(), state="active",
+                 after_signal=None):
         self.problem, self.pid, self.after = installed, pid, restarts
         self.signal_error = signal_error
+        self.pids = list(pids)
+        self.state = state
+        self.after_signal = after_signal
         self.signals = []
         self.asked = []
 
@@ -90,12 +98,25 @@ class FakeSystem:
 
     def main_pid(self):
         self.asked.append("main_pid")
+        if self.pids:
+            return self.pids.pop(0)
         return self.pid
 
+    def active_state(self):
+        return self.state
+
     def signal(self, pid, sig):
+        # The real seam's own guard, so a test sees a bad PID refused here too.
+        if not map_sync.signalable(pid):
+            raise ValueError(f"refusing to signal PID {pid!r}")
         if self.signal_error is not None:
             raise self.signal_error
         self.signals.append((pid, sig))
+        if self.after_signal is not None:
+            self.state, pids = self.after_signal
+            self.pids = list(pids)
+            self.pid = self.pids[-1] if self.pids else 0
+            return
         self.pid = self.after or 0
         if self.after:
             self.after += 1         # each restart is a new process
@@ -128,6 +149,7 @@ def _sync(root, cloud, system=None, map_id="", zones_file="", env=None, gate=Non
 def _fast_restart(monkeypatch):
     monkeypatch.setattr(map_sync, "NAV_RESTART_POLL_S", 0.01)
     monkeypatch.setattr(map_sync, "NAV_RESTART_WAIT_S", 0.2)
+    monkeypatch.setattr(map_sync, "NAV_RESTART_STABLE_S", 0.01)
 
 
 def _choice_file():
@@ -319,8 +341,9 @@ async def test_a_stack_that_does_not_come_back_leaves_every_goal_refused(tmp_pat
     FreshDevice(tmp_path)
     cloud, system = Cloud(), FakeSystem(restarts=None)
     sync, gate, switched = _sync(tmp_path, cloud, system)
-    with pytest.raises(MapSyncError, match="did not come back"):
+    with pytest.raises(map_sync.MapSyncRefused, match="did not come back") as caught:
         await sync.use_map(LOBBY, 0, cloud.hash)
+    assert str(caught.value).startswith("REJECTED_NAV_NOT_RUNNING: ")
     # the choice stands (it is what the stack loads), but nothing walks on it
     assert nav_map_choice.read().map_id == LOBBY and switched[0][0] == LOBBY
     assert not gate.loaded and "did not come back" in gate.check(0.0, 0.0)
@@ -340,9 +363,12 @@ async def test_a_second_use_or_a_sync_while_one_runs_is_refused(tmp_path):
     assert not sync.active
 
 
-def test_the_switch_fits_inside_the_schemas_budget():
-    # building, then the restart wait, with room for the writes and hashes
-    assert PREPARE_BUDGET_S + 90.0 + 30.0 <= schema.USE_NAV_MAP_BUDGET_S
+def test_the_switch_fits_inside_the_schemas_budget(monkeypatch):
+    monkeypatch.undo()
+    # building, then the restart wait and its stability check, with room for
+    # the writes and the hashes
+    assert (PREPARE_BUDGET_S + map_sync.NAV_RESTART_WAIT_S + map_sync.NAV_RESTART_STABLE_S + 30.0
+            <= schema.USE_NAV_MAP_BUDGET_S)
 
 
 def test_a_written_yaml_keeps_unknown_cells_unknown():
@@ -610,9 +636,12 @@ def test_main_wires_the_switch_and_nav_localised():
     import main
 
     src = inspect.getsource(main.run)
-    assert "connection.nav_localised = False if config.nav_enabled else None" in src
+    assert "nav_localised = NavLocalised(config.nav_enabled, on_nav_localised)" in src
+    assert "connection.nav_localised = nav_localised.value" in src
+    assert "nav_localised.survey_state(status.state)" in src
+    assert "nav_localised.watch(NavServiceSystem(), drive_stop)" in src
     assert "build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)" in src
-    assert "sender.set_nav_map(map_id, device)" in src and "nav_localised_changed=set_nav_localised," in src
+    assert "sender.set_nav_map(map_id, device)" in src and "nav_localised_changed=nav_localised.set," in src
     assert "pose_memory.map_switched(map_id, device.hash, device.problem)" in src
     assert "retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)" in src
 
@@ -656,3 +685,255 @@ def test_the_saved_pose_is_cleared_and_follows_the_switch(tmp_path):
     assert memory.saved is None and memory._map_id == LOBBY and memory._map_hash == "cd" * 32
     assert load_saved(tmp_path / "pose.json") is None
 
+
+
+# ---- fix round 1 (review 2026-11-23) ---------------------------------------------
+
+
+@pytest.mark.parametrize("pid", [1, -1])
+async def test_pid_1_and_minus_1_are_never_signalled(tmp_path, pid):
+    """1 is init; -1 would signal every process the bridge's user owns."""
+    FreshDevice(tmp_path)
+    cloud, system = Cloud(), FakeSystem(pid=pid)
+    sync, _, switched = _sync(tmp_path, cloud, system)
+    with pytest.raises(map_sync.MapSyncRefused, match="REJECTED_NAV_NOT_RUNNING"):
+        await sync.use_map(LOBBY, 0, cloud.hash)
+    _nothing_touched(tmp_path, system, cloud)
+    assert switched == []
+
+
+@pytest.mark.parametrize("pid", [1, -1])
+async def test_a_bad_pid_read_just_before_the_signal_puts_everything_back(tmp_path, pid):
+    FreshDevice(tmp_path)
+    cloud = Cloud()
+    system = FakeSystem(pids=[4242, pid])          # fine at the check, then 1 / -1 at the signal
+    sync, _, switched = _sync(tmp_path, cloud, system)
+    with pytest.raises(MapSyncError, match="never signalled.*nothing was changed"):
+        await sync.use_map(LOBBY, 0, cloud.hash)
+    assert system.signals == [] and switched == [] and not os.path.exists(_choice_file())
+
+
+@pytest.mark.parametrize("pid", [0, 1, -1, True])
+def test_the_real_seam_refuses_to_signal_a_bad_pid(monkeypatch, pid):
+    killed = []
+    monkeypatch.setattr(map_sync.os, "kill", lambda p, s: killed.append((p, s)))
+    with pytest.raises(ValueError):
+        map_sync.NavServiceSystem().signal(pid, signal.SIGINT)
+    assert killed == []
+
+
+@pytest.mark.parametrize("after", [
+    ("failed", [5151]),          # a new main process, but the unit failed (a bad map: exit 78)
+    ("active", [5151, 0]),       # came up, then died before it was stable
+    ("activating", [5151]),      # never became active
+])
+async def test_a_restart_counts_only_when_active_and_still_up(make_config, tmp_path, after):
+    FreshDevice(tmp_path)
+    cloud, system = Cloud(), FakeSystem(after_signal=after)
+    sync, gate, _ = _sync(tmp_path, cloud, system)
+    sender, _ = _sender(make_config, sync, nav_map_id="")
+    result = await sender.handle_command(_cmd({"map_id": LOBBY, "floor_index": 0, "map_hash": cloud.hash}))
+    assert result.current_stage == "execution_failed"
+    assert result.failure_reason.startswith("REJECTED_NAV_NOT_RUNNING: "), result.failure_reason
+    assert "did not come back" in result.failure_reason
+    assert not gate.loaded
+
+
+async def test_a_restart_that_settles_is_confirmed(tmp_path):
+    FreshDevice(tmp_path)
+    cloud = Cloud()
+    # after the SIGINT: no main process (RestartSec), then the new one, steady
+    system = FakeSystem(after_signal=("active", [0, 0, 5151, 5151, 5151]))
+    sync, _, _ = _sync(tmp_path, cloud, system)
+    assert (await sync.use_map(LOBBY, 0, cloud.hash))["relocalise"] is True
+
+
+class _BlockingSystem(FakeSystem):
+    """signal() waits (in its worker thread) until released, then succeeds or
+    raises `fail`: what a cancellation can land in the middle of."""
+
+    def __init__(self, fail=None):
+        super().__init__()
+        import threading
+
+        self.entered, self.release, self.fail = threading.Event(), threading.Event(), fail
+
+    def signal(self, pid, sig):
+        self.entered.set()
+        self.release.wait(5)
+        if self.fail is not None:
+            raise self.fail
+        super().signal(pid, sig)
+
+
+async def _cancel_during_signal(tmp_path, system):
+    FreshDevice(tmp_path)
+    cloud = Cloud()
+    sync, _, switched = _sync(tmp_path, cloud, system)
+    task = asyncio.ensure_future(sync.use_map(LOBBY, 0, cloud.hash))
+    await asyncio.to_thread(system.entered.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()              # it waits for the signal's thread to end, never undoes beside it
+    assert nav_map_choice.read().map_id == LOBBY
+    system.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    return switched
+
+
+async def test_a_cancel_during_the_signal_waits_for_it_and_keeps_a_sent_signal(tmp_path):
+    system = _BlockingSystem()
+    switched = await _cancel_during_signal(tmp_path, system)
+    # the SIGINT went: the choice stands, it is what the stack loads
+    assert system.signals == [(4242, signal.SIGINT)] and nav_map_choice.read().map_id == LOBBY
+    assert switched == []
+
+
+async def test_a_cancel_during_a_signal_that_fails_puts_everything_back_after_it(tmp_path):
+    system = _BlockingSystem(fail=PermissionError("not ours"))
+    await _cancel_during_signal(tmp_path, system)
+    assert system.signals == [] and not os.path.exists(_choice_file())
+    d = tmp_path / "maps" / LOBBY
+    assert not d.exists() or os.listdir(d) == []
+
+
+async def test_only_download_and_build_are_under_the_prepare_budget(tmp_path, monkeypatch):
+    """A slow install is never cut by the budget (it would finish after the
+    files were restored)."""
+    import time
+
+    FreshDevice(tmp_path)
+    cloud = Cloud()
+    real_install = map_sync.install
+
+    def slow_install(path, data, stamp):
+        time.sleep(0.1)
+        return real_install(path, data, stamp)
+
+    monkeypatch.setattr(map_sync, "install", slow_install)
+    monkeypatch.setattr(map_sync, "PREPARE_BUDGET_S", 0.2)     # five files x 0.1 s is longer
+    sync, _, _ = _sync(tmp_path, cloud)
+    assert (await sync.use_map(LOBBY, 0, cloud.hash))["relocalise"] is True
+
+
+async def test_a_slow_cloud_is_abandoned_with_nothing_written(tmp_path, monkeypatch):
+    import time
+
+    FreshDevice(tmp_path)
+    cloud, system = Cloud(), FakeSystem()
+    fetch = cloud.fetch
+    cloud.fetch = lambda path: (time.sleep(0.3), fetch(path))[1]
+    monkeypatch.setattr(map_sync, "PREPARE_BUDGET_S", 0.1)
+    sync, _, _ = _sync(tmp_path, cloud, system)
+    with pytest.raises(MapSyncError, match="took longer than"):
+        await sync.use_map(LOBBY, 0, cloud.hash)
+    assert not (tmp_path / "maps").exists() and system.signals == []
+
+
+async def test_refused_while_a_take_over_is_in_progress(make_config, tmp_path):
+    """TAKE_CONTROL in flight (between ending a nav goal and claiming control)
+    counts as a walk: nothing downloaded, written or restarted."""
+    FreshDevice(tmp_path)
+    cloud, system = Cloud(), FakeSystem()
+    sync, _, switched = _sync(tmp_path, cloud, system)
+    sender, _ = _sender(make_config, sync, nav=FakeNav())
+    sender._takeovers = 1
+    result = await sender.handle_command(_cmd({"map_id": LOBBY, "floor_index": 0, "map_hash": cloud.hash}))
+    assert result.failure_reason.startswith("REJECTED_NAV_GOAL_ACTIVE"), result.failure_reason
+    _nothing_touched(tmp_path, system, cloud)
+    assert switched == []
+
+
+def test_processing_a_survey_again_waits_for_a_map_change(make_config):
+    safety = SafetyManager(make_config())
+    safety.map_sync_source = lambda: True
+    assert safety.check("REPROCESS_SURVEY", True, 80.0, initiated_by="engineer-1").rejection_code == \
+        "REJECTED_MAP_SYNCING"
+    safety.map_sync_source = lambda: False
+    assert safety.check("REPROCESS_SURVEY", True, 80.0, initiated_by="engineer-1").approved
+
+
+# ---- nav_localised: every way the robot stops counting as placed -------------------
+
+
+def _tracker(enabled=True):
+    from nav_localised import NavLocalised
+
+    told = []
+    return NavLocalised(enabled, told.append), told
+
+
+def test_nav_localised_starts_false_and_is_none_without_nav():
+    tracker, told = _tracker()
+    assert tracker.value is False and told == []
+    off, told_off = _tracker(enabled=False)
+    off.set(True)
+    off.nav_service_pid(1)
+    off.nav_service_pid(2)
+    assert off.value is None and told_off == []
+
+
+def test_a_nav_stack_restart_seen_in_its_main_pid_clears_it():
+    tracker, told = _tracker()
+    tracker.nav_service_pid(100)          # the first reading is only a baseline
+    tracker.set(True)
+    tracker.nav_service_pid(100)
+    assert tracker.value is True
+    tracker.nav_service_pid(0)            # a crash: no main process, Restart=always pending
+    assert tracker.value is False and told == [True, False]
+    tracker.set(True)
+    tracker.nav_service_pid(250)          # back, as another process
+    assert told == [True, False, True, False]
+
+
+async def test_the_watch_reads_the_main_pid_until_stopped():
+    tracker, told = _tracker()
+    system = FakeSystem(pids=[10, 10, 11])
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(tracker.watch(system, stop, poll_s=0.01))
+    await asyncio.sleep(0.005)
+    tracker.set(True)
+    for _ in range(100):
+        if tracker.value is False:
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await task
+    assert tracker.value is False and told == [True, False]
+
+
+async def test_the_watch_does_nothing_where_the_unit_is_not_installed():
+    tracker, _ = _tracker()
+    system = FakeSystem(installed="not installed")
+    await asyncio.wait_for(tracker.watch(system, asyncio.Event(), poll_s=0.01), 1.0)
+    assert "main_pid" not in system.asked
+
+
+@pytest.mark.parametrize("states", [
+    ["starting"],                                   # a survey takes the lidar
+    ["recording", "saving", "processing"],          # a survey ends and gives it back
+    ["recording", "idle"],                          # one stopped without saving
+])
+def test_a_survey_taking_or_giving_back_the_lidar_clears_it(states):
+    tracker, told = _tracker()
+    tracker.set(True)
+    for state in states:
+        tracker.set(True)                           # placed again in between: still cleared at each edge
+        tracker.survey_state(state)
+    assert tracker.value is False and told[-1] is False
+
+
+def test_survey_states_that_hold_nothing_leave_it_alone():
+    tracker, _ = _tracker()
+    tracker.set(True)
+    for state in ("idle", "processing", "done", "failed"):
+        tracker.survey_state(state)
+    assert tracker.value is True
+
+
+def test_the_lidar_held_states_match_the_survey_controllers():
+    from nav_localised import SURVEY_LIDAR_HELD_STATES
+    from survey_controller import LIDAR_HELD_STATES
+
+    assert SURVEY_LIDAR_HELD_STATES == LIDAR_HELD_STATES

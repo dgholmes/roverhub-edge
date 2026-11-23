@@ -84,8 +84,14 @@ the unit is not installed or nav_ws is not built, and REJECTED_NAV_NOT_RUNNING
 when the unit has no main process (failed or stopped: without sudo nothing
 here can start it). A failure before the restart puts back every file it
 replaced and the previous choice; once the signal is sent the choice stands
-(it is what the stack loads), and a stack that does not come back within
-NAV_RESTART_WAIT_S leaves the zone gate refusing every goal.
+(it is what the stack loads). The restart counts only as a new MainPID with
+the unit active, still the same process NAV_RESTART_STABLE_S later; a stack
+that does not come back so within NAV_RESTART_WAIT_S fails the command
+REJECTED_NAV_NOT_RUNNING and leaves the zone gate refusing every goal. The
+choice write and the SIGINT run together in one worker thread, shielded, and
+a cancellation waits for them before deciding whether to undo; only the
+download and the build are under PREPARE_BUDGET_S, never the install. A PID
+of 1 or below is never signalled (signalable).
 
 Stdlib only (urllib, like snapshots.py and audio_clips.py), and no numpy: the
 bridge never imports it. map_hash is imported lazily, like map_integrity does.
@@ -141,8 +147,10 @@ class MapSyncBusy(MapSyncError):
 
 
 class MapSyncRefused(MapSyncError):
-    """Refused before anything was downloaded or written. The message starts
-    with its REJECTED_ code and is the command's failure reason as it is."""
+    """A failure whose message starts with its REJECTED_ code and is the
+    command's failure reason as it is: refused before anything was downloaded
+    or written, or (REJECTED_NAV_NOT_RUNNING) a nav stack that did not come
+    back after the switch."""
 
 
 # --- the cloud ----------------------------------------------------------------
@@ -583,7 +591,16 @@ DEFAULT_MAPS_ROOT = "~/maps"
 # (10 s). A new MainPID within this long is the restart seen.
 NAV_RESTART_WAIT_S = 90.0
 NAV_RESTART_POLL_S = 1.0
+# ...and is still the same process, the unit still active, this long after it
+# is first seen: a stack that exits at once on a bad map shows a new PID too.
+NAV_RESTART_STABLE_S = 5.0
 SYSTEMCTL_TIMEOUT_S = 10.0
+
+
+def signalable(pid) -> bool:
+    """Whether `pid` may be signalled: a real process other than init. 0 is
+    "no main process"; 1 is init, and -1 would signal every process we own."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
 
 
 class NavServiceSystem:
@@ -628,9 +645,16 @@ class NavServiceSystem:
         except ValueError:
             return 0
 
+    def active_state(self) -> Optional[str]:
+        """systemd's ActiveState for the unit (active, activating, failed...),
+        or None when systemctl did not answer."""
+        return self._show("ActiveState")
+
     def signal(self, pid: int, sig: int) -> None:
         """Raises ProcessLookupError when it is gone, PermissionError when it
-        is not ours."""
+        is not ours, ValueError for a PID that is never signalled."""
+        if not signalable(pid):
+            raise ValueError(f"refusing to signal PID {pid!r}")
         os.kill(pid, sig)
 
 
@@ -958,14 +982,10 @@ class MapSync:
             raise MapSyncError(f"cannot read the nav stack's env file {env_file}: {exc}") from None
         return _nav2_setting(env.get("NAV_NAV2", ""))
 
-    async def install_new_map(self, map_id: str, floor_index: int, map_hash: str):
-        """Download the floor, build it into MAPS_ROOT/<map_id>/ with
-        build_plan, check the hash, then install the files (backups beside
-        them). Returns (NavMapChoice, the installed files' Replaced list, the
-        stamp) -- the choice is not written here. Nothing is written when the
-        built files do not hash to `map_hash`."""
-        from nav_map_choice import NavMapChoice
-
+    async def _build_new_map(self, map_id: str, floor_index: int, map_hash: str) -> "Tuple[NavFiles, Plan]":
+        """Download the floor and build it for MAPS_ROOT/<map_id>/ in a
+        staging directory outside it, and check the hash. Touches nothing on
+        the device, so abandoning it at PREPARE_BUDGET_S is safe."""
         nav2 = await asyncio.to_thread(self._nav2)
         site_map, has_planning = await self._floor_doc(map_id, floor_index, map_hash)
         if nav2 == "true" and not has_planning:
@@ -986,6 +1006,26 @@ class MapSync:
             raise MapSyncError(
                 f"the files built from the cloud's map hash to {plan.staged_hash[:12]}, not the version the "
                 f"console sent ({map_hash[:12]}); nothing was changed")
+        return files, plan
+
+    async def install_new_map(self, map_id: str, floor_index: int, map_hash: str):
+        """Download and build the floor (_build_new_map, bounded by
+        PREPARE_BUDGET_S), then install its files into MAPS_ROOT/<map_id>/
+        (backups beside them). Returns (NavMapChoice, the installed files'
+        Replaced list, the stamp) -- the choice is not written here. Nothing
+        is written when the built files do not hash to `map_hash`.
+
+        Only the download and the build are under the budget: a timeout that
+        landed during the install would cancel it between a file and its
+        restore. The install is a few local writes, and is never abandoned."""
+        from nav_map_choice import NavMapChoice
+
+        try:
+            files, plan = await asyncio.wait_for(self._build_new_map(map_id, floor_index, map_hash),
+                                                 PREPARE_BUDGET_S)
+        except asyncio.TimeoutError:
+            raise MapSyncError(f"getting the map ready took longer than {PREPARE_BUDGET_S:g}s (is the cloud slow "
+                               "or unreachable?); nothing was changed") from None
         stamp = _stamp()
         replaced: List[Replaced] = []
         try:
@@ -996,6 +1036,8 @@ class MapSync:
                     replaced.append(await asyncio.to_thread(install, path, data, stamp))
                     logger.info("use map: wrote %s", path)
         except BaseException as exc:
+            # Only the bridge shutting down can cancel this (the command's
+            # timeout cannot: the task is shielded). Put back at once.
             self._restore_files_now({"use": replaced}, stamp)
             if isinstance(exc, Exception):
                 raise MapSyncError(f"writing the map's files failed ({exc}); nothing was changed") from None
@@ -1007,6 +1049,32 @@ class MapSync:
                               planning_yaml=files.planning_yaml, zones_file=files.zones_file)
         return choice, replaced, stamp
 
+    def _commit_and_restart(self, choice) -> int:
+        """In a worker thread, all of it, so nothing on the loop can land
+        between the steps: write the choice, read the unit's MainPID and send
+        it SIGINT. Returns the PID signalled, or 0 when the unit was between a
+        stop and its restart (it starts on the new choice by itself). Raises
+        OSError / ValueError when nothing was signalled; the choice may have
+        been written by then, and the caller puts it back."""
+        import nav_map_choice
+
+        system = self._system
+        nav_map_choice.write(choice)
+        logger.info("use map: recorded the choice in %s", nav_map_choice.choice_path())
+        # Read again: it may have restarted since the check before the build.
+        pid = system.main_pid()
+        if pid == 0:
+            logger.info("use map: %s is between a stop and its restart; it starts on the new map", system.unit)
+            return 0
+        if not signalable(pid):
+            raise ValueError(f"{system.unit}'s MainPID is {pid}, which is never signalled")
+        try:
+            system.signal(pid, signal.SIGINT)
+            logger.info("use map: SIGINT sent to %s (MainPID %d) to restart it on the new map", system.unit, pid)
+        except ProcessLookupError:
+            logger.info("use map: %s (MainPID %d) had already exited; systemd restarts it", system.unit, pid)
+        return pid
+
     async def use_map(self, map_id: str, floor_index: int, map_hash: str) -> dict:
         """One whole USE_NAV_MAP (module doc, USE THIS MAP); returns the
         ack's result. Raises MapSyncRefused / MapSyncError with the reason."""
@@ -1016,19 +1084,15 @@ class MapSync:
         problem = await asyncio.to_thread(system.installed)
         if problem is not None:
             raise MapSyncRefused(f"REJECTED_NAV_NOT_INSTALLED: {problem}")
-        if not await asyncio.to_thread(system.main_pid):
+        pid = await asyncio.to_thread(system.main_pid)
+        if not signalable(pid):
             raise MapSyncRefused(
-                f"REJECTED_NAV_NOT_RUNNING: the nav stack's service ({system.unit}) is not running, and the "
-                f"bridge cannot start it without sudo -- on the device: sudo systemctl restart {system.unit}, "
-                "then try again")
+                f"REJECTED_NAV_NOT_RUNNING: the nav stack's service ({system.unit}) is not running "
+                f"(MainPID {pid}), and the bridge cannot start it without sudo -- on the device: "
+                f"sudo systemctl restart {system.unit}, then try again")
         logger.info("use map: making map %s floor %d version %s this robot's map (it runs %s)", map_id,
                     floor_index, map_hash[:12], self._map_id or "no map")
-        try:
-            choice, replaced, stamp = await asyncio.wait_for(
-                self.install_new_map(map_id, floor_index, map_hash), PREPARE_BUDGET_S)
-        except asyncio.TimeoutError:
-            raise MapSyncError(f"getting the map ready took longer than {PREPARE_BUDGET_S:g}s (is the cloud slow "
-                               "or unreachable?); nothing was changed") from None
+        choice, replaced, stamp = await self.install_new_map(map_id, floor_index, map_hash)
         previous = await asyncio.to_thread(nav_map_choice.read_bytes)
 
         def undo(why: str) -> str:
@@ -1042,29 +1106,22 @@ class MapSync:
                         f"{nav_map_choice.choice_path()}")
             return f"{why}; nothing was changed"
 
-        pid = 0
-        signalled = False
+        # Shielded, and waited for to its end even when this task is
+        # cancelled: the undo below must never run beside a write of the
+        # choice or after the SIGINT has gone.
+        job = asyncio.ensure_future(asyncio.to_thread(self._commit_and_restart, choice))
         try:
-            await asyncio.to_thread(nav_map_choice.write, choice)
-            logger.info("use map: recorded the choice in %s", nav_map_choice.choice_path())
-            # Read again: it may have restarted since the check above.
-            pid = await asyncio.to_thread(system.main_pid)
-            if pid:
-                try:
-                    await asyncio.to_thread(system.signal, pid, signal.SIGINT)
-                    logger.info("use map: SIGINT sent to %s (MainPID %d) to restart it on the new map",
-                                system.unit, pid)
-                except ProcessLookupError:
-                    logger.info("use map: %s (MainPID %d) had already exited; systemd restarts it", system.unit,
-                                pid)
-            else:
-                logger.info("use map: %s is between a stop and its restart; it starts on the new map", system.unit)
-            signalled = True
+            pid = await asyncio.shield(job)
         except asyncio.CancelledError:
-            if not signalled:
-                undo("the bridge is stopping")
+            if job.cancelled():
+                raise
+            try:
+                await asyncio.wait({job})
+            finally:
+                if job.done() and not job.cancelled() and job.exception() is not None:
+                    undo("the bridge is stopping")
             raise
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- nothing was signalled: put everything back
             raise MapSyncError(undo(f"the nav stack could not be restarted onto the new map ({exc})")) from None
 
         # From here the choice stands: it is what the stack loads now.
@@ -1084,29 +1141,41 @@ class MapSync:
                             f"({device.problem or 'different files'}), not {map_hash[:12]}")
         new_pid = await self._await_restart(pid)
         if new_pid is None:
-            problems.append(f"the nav stack did not come back within {NAV_RESTART_WAIT_S:g}s "
-                            f"(journalctl -u {system.unit})")
+            problems.insert(0, f"the nav stack did not come back within {NAV_RESTART_WAIT_S:g}s (a new main "
+                               f"process, active, still the same {NAV_RESTART_STABLE_S:g}s later -- journalctl -u "
+                               f"{system.unit})")
         if problems:
             reason = "; ".join(problems)
             refuse = getattr(self._zone_gate, "refuse_all", None)
             if refuse is not None:
                 refuse(f"this robot was switched to map {map_id!r} but {reason} -- restart the nav stack and the "
                        "bridge")
-            raise MapSyncError(f"this robot now runs map {map_id!r}, but {reason}; nav goals are refused until "
-                               "that is put right")
+            words = f"this robot now runs map {map_id!r}, but {reason}; nav goals are refused until that is put right"
+            if new_pid is None:
+                raise MapSyncRefused(f"REJECTED_NAV_NOT_RUNNING: {words}")
+            raise MapSyncError(words)
         logger.info("use map: done -- this robot runs map %s floor %d version %s; nav restarted (MainPID %d); "
                     "its position must be set", map_id, floor_index, map_hash[:12], new_pid)
         return {"map_id": map_id, "floor_index": floor_index, "map_hash": map_hash, "relocalise": True}
 
     async def _await_restart(self, old_pid: int) -> Optional[int]:
-        """The unit's new MainPID once one that is not `old_pid` appears, or
-        None after NAV_RESTART_WAIT_S."""
+        """The unit's new MainPID once it has really come back: a main
+        process that is not `old_pid`, the unit `active`, and the same
+        process, still active, NAV_RESTART_STABLE_S later (a stack that dies
+        at once -- a bad map, a crash loop -- shows a new PID too). None after
+        NAV_RESTART_WAIT_S."""
+        system = self._system
         loop = asyncio.get_running_loop()
         deadline = loop.time() + NAV_RESTART_WAIT_S
         while True:
-            pid = await asyncio.to_thread(self._system.main_pid)
-            if pid and pid != old_pid:
-                return pid
+            pid = await asyncio.to_thread(system.main_pid)
+            if signalable(pid) and pid != old_pid and await asyncio.to_thread(system.active_state) == "active":
+                await asyncio.sleep(NAV_RESTART_STABLE_S)
+                same = await asyncio.to_thread(system.main_pid)
+                if same == pid and await asyncio.to_thread(system.active_state) == "active":
+                    return pid
+                logger.warning("use map: %s's new main process %d did not stay up (now %d)", system.unit, pid,
+                               same)
             if loop.time() >= deadline:
                 return None
             await asyncio.sleep(NAV_RESTART_POLL_S)

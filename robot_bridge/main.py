@@ -30,7 +30,8 @@ from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
-from map_sync import build_map_sync
+from map_sync import NavServiceSystem, build_map_sync
+from nav_localised import NavLocalised
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
 from nav_link import NavLink, spawn_nav_relay
@@ -744,7 +745,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # placed"): never at start -- AMCL starts with no pose, and a pose put back
     # from pose_memory is not a placement anyone vouched for -- until a
     # RESET_POSITION the lidar confirms or corrects (command_sender).
-    connection.nav_localised = False if config.nav_enabled else None
+    def on_nav_localised(value) -> None:
+        connection.nav_localised = value
+        publish_registration()
+
+    # Every rule that makes it True or False lives in nav_localised.py: a
+    # placement the lidar vouched for, a map switch, the nav stack restarting
+    # (its MainPID, watched below), a survey taking or giving back the lidar.
+    nav_localised = NavLocalised(config.nav_enabled, on_nav_localised)
+    connection.nav_localised = nav_localised.value
     safety = SafetyManager(config)
     # Before anything can deliver a command (tracker 2-05): the E-Stop latch
     # and the control owner the previous bridge left, and every later change
@@ -840,6 +849,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     def publish_survey_status(status) -> None:
         connection.publish_survey_status(status)
+        nav_localised.survey_state(status.state)
         if recordings_watcher is not None and status.state != survey_state_seen[0]:
             survey_state_seen[0] = status.state
             recordings_watcher.poke()
@@ -1069,15 +1079,6 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,
                                     goal_active=lambda: nav is not None and nav.active)
-    def set_nav_localised(localised: bool) -> None:
-        """BridgeRegistration.nav_localised (0.0.29), sent again on a change."""
-        if not config.nav_enabled or connection.nav_localised == localised:
-            return
-        connection.nav_localised = localised
-        logger.info("nav is %s localised on map %s", "now" if localised else "no longer",
-                    connection.nav_map_id or "(none)")
-        publish_registration()
-
     # A survey drives the robot with nothing localising it: once one is
     # recording, the saved pose is cleared and not restored when nav returns,
     # and the robot no longer counts as placed (the nav stack lends the lidar).
@@ -1085,7 +1086,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         def on_survey_recording(survey_id: str) -> None:
             if pose_memory is not None:
                 pose_memory.invalidate(f"survey {survey_id}")
-            set_nav_localised(False)
+            nav_localised.set(False, f"survey {survey_id} is recording")
 
         survey.on_recording = on_survey_recording
 
@@ -1143,7 +1144,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
-        nav_localised_changed=set_nav_localised,
+        nav_localised_changed=nav_localised.set,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1333,6 +1334,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([survey.run(drive_stop)] if survey is not None else []),
             # The recordings in the registration (recordings.py).
             *([recordings_watcher.run(drive_stop)] if recordings_watcher is not None else []),
+            # The nav unit's MainPID: a restart for any reason means the
+            # robot is no longer placed (nav_localised.py).
+            *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and

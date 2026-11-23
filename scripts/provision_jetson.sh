@@ -22,8 +22,9 @@
 #      and re-run (perception copies its ids and key from that file);
 #   6. reuses the dev-machine installers: install_go2rtc.sh,
 #      install_perception.sh (models from this machine, or from rover-jetson
-#      when this machine has none), install_nav_service.sh (needs a map on the
-#      device) and install_service.sh. They stage their units and stop at sudo;
+#      when this machine has none), install_nav_service.sh (no map needed:
+#      the nav unit waits for one from the console's Use this map) and
+#      install_service.sh. They stage their units and stop at sudo;
 #   7. installs and starts the staged units in one `ssh -t` (password again),
 #      and offers the reboot the WiFi driver and power mode need;
 #   8. verifies: update_edge.sh (stubs, the bridge tests on the device,
@@ -251,7 +252,7 @@ if run_installer perception roverhub-perception.service "$SCRIPT_DIR/install_per
 fi
 
 if run_installer nav roverhub-nav.service "$SCRIPT_DIR/install_nav_service.sh"; then :; else
-    todo nav "nav service not installed: it needs this robot's map on the device and in ~/.config/roverhub/nav.env (guide 18 section 7), then re-run"
+    todo nav "nav service not installed: install_nav_service.sh failed -- read above (a map named in ~/.config/roverhub/nav.env that is not on the device? guide 18 section 7), then re-run"
 fi
 
 run_installer bridge roverhub-bridge.service "$SCRIPT_DIR/install_service.sh" \

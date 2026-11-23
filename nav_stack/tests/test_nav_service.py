@@ -151,8 +151,10 @@ def test_env_example_names_exactly_the_keys_the_wrapper_reads():
     assert b"\r\n" not in ENV_EXAMPLE.read_bytes()
     assert sorted(_example_keys()) == sorted(_allowed_keys())
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
-    assert re.search(r"^NAV_MAP_YAML=/", text, re.M)
-    assert re.search(r"^NAV_PLANNING_YAML=/", text, re.M)
+    # No map by default (2026-11-20): a device gets its map from the console's
+    # Use this map, and waits for one until then (test_nav_service_choice.py).
+    assert re.search(r"^NAV_MAP_YAML=$", text, re.M)
+    assert re.search(r"^NAV_PLANNING_YAML=$", text, re.M)
     assert re.search(r"^NAV_NAV2=true$", text, re.M)
 
 

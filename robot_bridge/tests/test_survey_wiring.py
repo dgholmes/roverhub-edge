@@ -474,7 +474,7 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     assert "survey.run(drive_stop)" in src and "calibration.run(drive_stop)" in src
     assert "safety.moving_source = make_robot_moving(drive," in src
     # recording clears the saved pose, and the robot no longer counts as placed (0.0.29)
-    assert 'pose_memory.invalidate(f"survey {survey_id}")' in src and "set_nav_localised(False)" in src
+    assert 'pose_memory.invalidate(f"survey {survey_id}")' in src and "nav_localised.set(False" in src
     assert "survey.on_recording = on_survey_recording" in src
     assert src.index("pose_memory = build_pose_memory(") < src.index("survey.on_recording =")
 

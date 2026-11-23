@@ -130,8 +130,11 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
 # on the map, places the robot on it, or takes the lidar from the nav stack.
 # Refused REJECTED_MAP_SYNCING, right after the E-Stop latch. The manual
 # controls stay: driving by hand does not use the map.
+# USE_NAV_MAP (0.0.29) holds the same lock while it builds a map and restarts
+# the nav stack; processing a survey again (REPROCESS_SURVEY) is locked out
+# too, so a rebuild never starts beside a nav restart or a half-replaced map.
 MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
-                                           "START_SURVEY"})
+                                           "START_SURVEY", "REPROCESS_SURVEY"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the

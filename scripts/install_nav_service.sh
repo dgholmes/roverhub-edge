@@ -12,10 +12,14 @@
 #      first with update_edge.sh) and that ROS 2, the Livox workspace and
 #      nav_ws are built there (guide 15 §2);
 #   2. writes ~/.config/roverhub/nav.env from deploy/nav.env.example if the
-#      device has none -- its maps are rover-jetson's office maps; edit the
-#      file on any other device. An existing nav.env is kept as it is;
+#      device has none. The example names NO map: a device gets its map from
+#      the console (Use this map, guide 15 "Change maps"), and until then the
+#      service stays active and waits for one. An existing nav.env is kept as
+#      it is;
 #   3. runs `nav_service.sh --dry-run` on the device, which reads nav.env the
-#      way the service will and refuses a missing map or a bad value;
+#      way the service will and refuses a map file that is missing or a bad
+#      value (no map at all is accepted: "would run nothing until one is
+#      chosen");
 #   4. stages the unit under the home directory ($STAGE_DIR -- not /tmp, which
 #      the Jetson wipes on every boot);
 #   5. where sudo is passwordless, stops a hand-started stack (nav_down.sh) and
@@ -33,6 +37,8 @@ EDGE_PATH="${EDGE_PATH:-${EDGE_HOME}/roverhub/roverhub-edge}"
 STAGE_DIR="${STAGE_DIR:-${EDGE_HOME}/roverhub/staging}"
 NAV_ENV="${EDGE_HOME}/.config/roverhub/nav.env"
 DRY_RUN="${DRY_RUN:-}"
+# ROS 2 on the device (nav_service.sh's own default; overridable for tests).
+ROS_SETUP="${ROS_SETUP:-/opt/ros/humble/setup.bash}"
 UNIT_NAME="roverhub-nav.service"
 ENV_EXAMPLE="nav.env.example"
 
@@ -95,7 +101,7 @@ _ssh "test -f $SVC" || {
 }
 _say OK code "$SVC"
 
-missing="$(_ssh "for f in /opt/ros/humble/setup.bash $EDGE_HOME/livox_ws/install/setup.bash \
+missing="$(_ssh "for f in $ROS_SETUP $EDGE_HOME/livox_ws/install/setup.bash \
     $EDGE_HOME/roverhub/nav_ws/install/setup.bash; do test -f \$f || echo \$f; done" | tr -d '\r')"
 if [ -n "$missing" ]; then
     _say FAIL ros "not built: $(echo $missing) -- guide 15 §2"
@@ -116,7 +122,7 @@ if _ssh "test -f $NAV_ENV"; then
 else
     _ssh "mkdir -p $(dirname "$NAV_ENV")" \
         && scp -q -o BatchMode=yes "$ENV_SRC" "${EDGE_USER}@${EDGE_HOST}:$NAV_ENV" \
-        && _say OK env "written from $ENV_EXAMPLE -- rover-jetson's office maps; edit it on any other device" \
+        && _say OK env "written from $ENV_EXAMPLE -- no map yet: give it one from the console (Use this map)" \
         || { _say FAIL env "could not write $NAV_ENV"; exit 1; }
 fi
 
