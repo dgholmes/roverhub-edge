@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 import sys
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from joy_mapping import FORWARD_CURVE
 
+logger = logging.getLogger("robot_bridge.config")
 
 # Resolved off __file__, never cwd: the vendor example only worked because it
 # was run from low_level/python, where "config/dds_config.yaml" is relative.
@@ -20,6 +22,29 @@ _DEFAULT_DDS_CONFIG_PATH = (
 # The ROS 2 Python wrapper the survey's live-map child runs under unless
 # SURVEY_PYTHON or NAV_PYTHON names another (survey_controller.spawn_map_child).
 _DEFAULT_SURVEY_PYTHON = str(Path(__file__).resolve().parent.parent / "scripts" / "ros2_python.sh")
+
+
+def _nav_map_from_choice(env_map_id: str, env_zones_file: str) -> "tuple[str, str]":
+    """(NAV_MAP_ID, NAV_ZONES_FILE) as this bridge uses them: the console's
+    map choice ("Use this map", nav_map_choice.py) over .env's, which are
+    never edited. A choice file that exists but cannot be read gives ("",
+    ""): every nav goal is then refused (an empty NAV_MAP_ID fails closed),
+    rather than the bridge enforcing .env's map while nav_service.sh -- which
+    refuses to start on the same broken file -- runs none."""
+    import nav_map_choice
+
+    try:
+        choice = nav_map_choice.read()
+    except nav_map_choice.NavMapChoiceError as exc:
+        logger.error("the map choice cannot be read (%s): no map is set, every nav goal will be refused -- "
+                     "use a map from the console again, or delete the file to go back to .env's", exc)
+        return "", ""
+    if choice is None:
+        return env_map_id, env_zones_file
+    if env_map_id and env_map_id != choice.map_id:
+        logger.info("map %s was chosen from the console; NAV_MAP_ID=%s in .env is not used", choice.map_id,
+                    env_map_id)
+    return choice.map_id, choice.zones_file
 
 
 def _default_cloud_api_url(mqtt_url: str) -> str:
@@ -460,6 +485,8 @@ class BridgeConfig:
 
     @staticmethod
     def from_env() -> "BridgeConfig":
+        nav_map_id, nav_zones_file = _nav_map_from_choice(
+            os.environ.get("NAV_MAP_ID", "").strip(), os.environ.get("NAV_ZONES_FILE", "").strip())
         return BridgeConfig(
             robot_ip=os.environ.get("ROBOT_IP", "192.168.5.2:50051"),
             cloud_mqtt_url=os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"),
@@ -504,13 +531,14 @@ class BridgeConfig:
             nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
-            nav_map_id=os.environ.get("NAV_MAP_ID", "").strip(),
+            # The console's choice over .env's (nav_map_choice.py, 0.0.29).
+            nav_map_id=nav_map_id,
             # Safe by default: only an explicit "off" value turns expiry off.
             command_ttl_enforced=os.environ.get("COMMAND_TTL_ENFORCED", "true").strip().lower()
             not in ("false", "0", "no", "off"),
             nav_silent_goal_s=float(os.environ.get("NAV_SILENT_GOAL_S", "45.0")),
             nav_scan_stale_ms=int(os.environ.get("NAV_SCAN_STALE_MS", "500")),
-            nav_zones_file=os.environ.get("NAV_ZONES_FILE", "").strip(),
+            nav_zones_file=nav_zones_file,
             nav_zone_margin_m=float(os.environ.get("NAV_ZONE_MARGIN_M", "0.4")),
             # Anything but an explicit "false" keeps the check on: a typo must
             # not turn off a safety gate.

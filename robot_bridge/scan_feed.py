@@ -84,6 +84,16 @@ class ScanPublisher:
             self._drop(f"publish failed: {exc!r}")
 
     @property
+    def map_id(self) -> str:
+        return self._map_id
+
+    @map_id.setter
+    def map_id(self, map_id: str) -> None:
+        """The map the bridge switched to ("Use this map", USE_NAV_MAP): every
+        later frame names it."""
+        self._map_id = map_id
+
+    @property
     def dropped(self) -> int:
         return self._dropped
 
@@ -106,6 +116,22 @@ def build_scan_publisher(config, publish: Callable[[ScanFrame], None]) -> Option
         logger.warning("NAV_MAP_ID is empty: the lidar scan feed is off")
         return None
     return ScanPublisher(config.robot_id, config.site_id, config.nav_map_id, publish)
+
+
+def retarget_scan_feed(link, config, publish: Callable[[ScanFrame], None], map_id: str) -> Optional[ScanPublisher]:
+    """After "Use this map" (USE_NAV_MAP, 0.0.29): the link's publisher names
+    `map_id` from now on; a bridge that started with no map (so no feed) gets
+    one now. Nothing without a link or with NAV_SCAN_HZ=0. Returns the
+    publisher."""
+    if link is None or config.nav_scan_hz <= 0 or not map_id:
+        return None
+    publisher = getattr(link, "on_scan", None)
+    if isinstance(publisher, ScanPublisher):
+        publisher.map_id = map_id
+        return publisher
+    publisher = ScanPublisher(config.robot_id, config.site_id, map_id, publish)
+    link.on_scan = publisher
+    return publisher
 
 
 def attach_scan_feed(link, config, publish: Callable[[ScanFrame], None]) -> Optional[ScanPublisher]:

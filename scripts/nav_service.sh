@@ -42,6 +42,22 @@
 # file present when the unit starts means a survey holds the lidar, so the
 # "already running" refusal below does not apply then.
 #
+# The map chosen from the console (2026-11-20, schema 0.0.29). "Use this map"
+# (USE_NAV_MAP) has the bridge build a map's files into ~/maps/<map_id>/ and
+# record the choice in NAV_MAP_CHOICE_FILE (default
+# ~/.local/state/roverhub/nav_map.json; robot_bridge/nav_map_choice.py), then
+# restart this unit with a SIGINT to its main process. When that file exists
+# its map_yaml and planning_yaml REPLACE the env file's NAV_MAP_YAML and
+# NAV_PLANNING_YAML (a choice without a planning grid unsets it); the env file
+# is never edited, and may then be missing altogether. Delete the choice file
+# to go back to the env file's maps. A choice file that cannot be read is
+# refused (78): the bridge reads the same file, and the two must not run
+# different maps.
+#
+# No map at all -- neither the env file nor a choice names one, as on a device
+# that has never had a map -- is not an error: the unit stays active and waits
+# for a choice, then exits 0 so Restart=always starts the stack on it.
+#
 # Exit status: 78 (EX_CONFIG) for a problem only an edit can fix -- no env
 # file, a missing map, a bad value, ROS 2 or a workspace not installed. The
 # unit's RestartPreventExitStatus=78 stops it retrying every 10 s on those.
@@ -90,6 +106,11 @@ NAV_PAUSE_FILE="${NAV_PAUSE_FILE:-$HOME/.local/state/roverhub/nav.pause}"
 BOOT_ID_FILE="${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PAUSE_POLL_S="${PAUSE_POLL_S:-1}"
 
+# The map chosen from the console (header). From the process environment like
+# NAV_PAUSE_FILE: the bridge must agree on the path.
+NAV_MAP_CHOICE_FILE="${NAV_MAP_CHOICE_FILE:-$HOME/.local/state/roverhub/nav_map.json}"
+CHOICE_POLL_S="${CHOICE_POLL_S:-2}"
+
 say() { echo "nav_service: $*"; }
 refuse() { echo "nav_service: $*" >&2; exit "$EX_CONFIG"; }
 
@@ -126,6 +147,75 @@ load_env_file() {
         printf -v "$key" '%s' "$value"
         export "${key?}"
     done <"$file"
+}
+
+# ---- the map chosen from the console (header) ----------------------------------
+
+# Four lines from the choice file -- map_yaml, planning_yaml (empty for none),
+# map_id, floor_index -- checked the way robot_bridge/nav_map_choice.py reads
+# it. Exits non-zero for a file that is not a usable choice. python3 for the
+# JSON: it is on every device (ROS 2 needs it), and nothing is evaluated.
+read_map_choice() {
+    python3 -I -c '
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        d = json.load(handle)
+except (OSError, ValueError) as exc:
+    sys.exit("not readable JSON: %s" % exc)
+if not isinstance(d, dict):
+    sys.exit("not a JSON object")
+if not (isinstance(d.get("map_id"), str)
+        and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_-])?", d["map_id"])):
+    sys.exit("map_id is not a map id")
+if type(d.get("floor_index")) is not int or d["floor_index"] < 0:
+    sys.exit("floor_index is not a floor number")
+def path(key, optional=False):
+    v = d.get(key)
+    if v is None and optional:
+        return ""
+    if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
+        sys.exit("%s is not a path" % key)
+    return v
+print(path("map_yaml"))
+print(path("planning_yaml", True))
+print(d["map_id"])
+print(d["floor_index"])
+' "$NAV_MAP_CHOICE_FILE"
+}
+
+# With a choice file: its maps over the env file's (header). Without: nothing.
+load_map_choice() {
+    [ -f "$NAV_MAP_CHOICE_FILE" ] || return 0
+    local out lines
+    out="$(read_map_choice 2>&1)" \
+        || refuse "the map choice $NAV_MAP_CHOICE_FILE cannot be used (${out:-python3 failed}) -- use the map again from the console, or delete the file to go back to the maps in $NAV_ENV_FILE"
+    out="${out//$'\r'/}"
+    mapfile -t lines <<<"$out"
+    NAV_MAP_YAML="${lines[0]}"
+    NAV_PLANNING_YAML="${lines[1]}"
+    export NAV_MAP_YAML NAV_PLANNING_YAML
+    say "map ${lines[2]} floor ${lines[3]} was chosen from the console ($NAV_MAP_CHOICE_FILE): its maps replace NAV_MAP_YAML / NAV_PLANNING_YAML in $NAV_ENV_FILE"
+}
+
+# No map anywhere (header): wait, the unit active, until a choice appears or
+# the unit is stopped -- either way exit 0, and Restart=always starts again
+# and reads the choice. "Use this map" also sends a SIGINT, which ends the
+# wait the same way.
+wait_for_map() {
+    say "no map yet: $NAV_ENV_FILE sets no NAV_MAP_YAML and there is no $NAV_MAP_CHOICE_FILE. Waiting for one -- Missions > Maps > Use this map in the console."
+    STOPPING=false
+    trap 'STOPPING=true' INT TERM
+    while [ ! -f "$NAV_MAP_CHOICE_FILE" ]; do
+        sleep "$CHOICE_POLL_S" &
+        wait $! 2>/dev/null
+        if [ "$STOPPING" = true ]; then
+            say "stopped while waiting for a map"
+            exit 0
+        fi
+    done
+    say "a map was chosen ($NAV_MAP_CHOICE_FILE); starting again on it"
+    exit 0
 }
 
 # Fills LAUNCH_ARGS and DRIVER_ARGS from the NAV_* variables, refusing what
@@ -392,7 +482,22 @@ main() {
         *) echo "usage: nav_service.sh [--dry-run]" >&2; exit 2 ;;
     esac
 
-    load_env_file "$NAV_ENV_FILE"
+    # The env file, then the console's map choice over it (header). With a
+    # choice the env file may be missing: its other settings are optional.
+    if [ -f "$NAV_ENV_FILE" ] || [ ! -f "$NAV_MAP_CHOICE_FILE" ]; then
+        load_env_file "$NAV_ENV_FILE"
+    else
+        say "no env file at $NAV_ENV_FILE: the launch file's defaults, and the map chosen from the console"
+    fi
+    load_map_choice
+    if [ -z "${NAV_MAP_YAML:-}" ]; then
+        if [ "$dry_run" = true ]; then
+            say "env file $NAV_ENV_FILE"
+            say "no map yet (no NAV_MAP_YAML, no $NAV_MAP_CHOICE_FILE): would run nothing until one is chosen from the console (Use this map), then start on it"
+            exit 0
+        fi
+        wait_for_map
+    fi
     build_commands
 
     if [ "$dry_run" = true ]; then

@@ -186,6 +186,16 @@ FIND_MOVING_BUDGET_S = 3600.0
 # finishes, or restores the old files, by itself.
 MAP_SYNC_BUDGET_S = float(getattr(_commands_schema, "SYNC_MAP_BUDGET_S", 240.0))
 
+# USE_NAV_MAP's wait beyond the cmd_timeout_s grace: the schema's
+# USE_NAV_MAP_BUDGET_S (300 s, 0.0.29) -- the downloads, building the files and
+# the nav stack's restart, each bounded inside it by map_sync. Shielded like a
+# sync: a wait that ends never cuts a switch half-way.
+USE_NAV_MAP_BUDGET_S = float(getattr(_commands_schema, "USE_NAV_MAP_BUDGET_S", 300.0))
+
+# RESET_POSITION outcomes that say the lidar vouched for the placement: the
+# robot counts as localised on its map (BridgeRegistration.nav_localised).
+LOCALISED_OUTCOMES = frozenset({"confirmed", "corrected"})
+
 # REPROCESS_SURVEY's ack completes when the processing ends, like
 # FIND_MOVING's: the schema's REPROCESS_SURVEY_BUDGET_S (3600 s, 0.0.29). It
 # bounds the WAIT, never the run -- the processing is shielded from the
@@ -215,6 +225,8 @@ def expected_duration_s(command: Command) -> float:
         return REPROCESS_SURVEY_BUDGET_S
     if command.type == "SYNC_MAP":
         return MAP_SYNC_BUDGET_S
+    if command.type == "USE_NAV_MAP":
+        return USE_NAV_MAP_BUDGET_S
     if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
         # The costmaps are cleared before the goal is sent again.
         return CLEAR_COSTMAPS_TIMEOUT_S
@@ -274,7 +286,17 @@ class CommandSender:
         map_sync=None,
         nav_stuck_policy=None,
         recordings_changed: Optional[Callable[[], None]] = None,
+        nav_localised_changed: Optional[Callable[[bool], None]] = None,
     ):
+        # Told whether the nav stack is localised on its map (0.0.29,
+        # BridgeRegistration.nav_localised): True after a RESET_POSITION the
+        # lidar confirmed or corrected, False after one it could not, and
+        # False after "Use this map" (set_nav_map). main stores it and sends
+        # the registration again. None: nothing to tell.
+        self._nav_localised_changed = nav_localised_changed
+        # Raised by every map switch (set_nav_map): a placement that started
+        # on the old map never marks the robot localised on the new one.
+        self._nav_map_epoch = 0
         # Called (on the loop) once a survey or recording command has finished,
         # refused or not: main's RecordingsWatcher looks at the disk again, so
         # the registration's `recordings` follows a Keep or a Delete at once
@@ -359,6 +381,24 @@ class CommandSender:
 
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
+
+    def set_nav_map(self, map_id: str, nav_map_hash) -> None:
+        """Use this map switched this device to `map_id` (map_sync.py,
+        USE_NAV_MAP): every later NAV_GOTO, RESET_POSITION, route leg and
+        SYNC_MAP names it, and is checked against its hash. AMCL restarted
+        with no pose, so the robot is not localised until it is placed."""
+        self._nav_map_id = map_id or None
+        self._nav_map_hash = nav_map_hash
+        self._nav_map_epoch += 1
+        self._tell_nav_localised(False)
+
+    def _tell_nav_localised(self, localised: bool) -> None:
+        if self._nav_localised_changed is None:
+            return
+        try:
+            self._nav_localised_changed(localised)
+        except Exception:  # noqa: BLE001 -- never fail the command over it
+            logger.exception("telling whether the robot is localised failed")
 
     def set_nav_map_hash(self, nav_map_hash) -> None:
         """The device's map hash after "Send to robot" replaced its files
@@ -941,6 +981,8 @@ class CommandSender:
                 command.result = result
         elif command.type == "SYNC_MAP":
             command.result = await self._sync_map(params)
+        elif command.type == "USE_NAV_MAP":
+            command.result = await self._use_nav_map(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1088,6 +1130,68 @@ class CommandSender:
             return await asyncio.shield(task)
         except MapSyncError as exc:
             raise SdkExecutionError(f"sending the map failed: {exc}") from None
+
+    # -- "Use this map" (0.0.29) ---------------------------------------------
+
+    async def _use_nav_map(self, params: dict) -> dict:
+        """USE_NAV_MAP: make another map (or a first one) this device's, and
+        restart its nav stack on it (map_sync.MapSync.begin_use). Refused,
+        with nothing downloaded or written, unless the robot is idle: nav off,
+        E-Stop (the gate refuses it first; checked again here, after its
+        awaits), a mission run, a walk or its re-check or a take-over, a survey
+        recording or processing, or another map being sent or used. The nav
+        stack's own refusals (not installed, not running) are map_sync's,
+        before it downloads anything. Returns the ack's result:
+        {"map_id", "floor_index", "map_hash", "relocalise": true}."""
+        sync = self._map_sync
+        if sync is None or not hasattr(sync, "begin_use"):
+            raise SdkExecutionError(
+                "REJECTED_NAV_DISABLED: nav is not on on this robot (NAV_ENABLED is not true, or its nav relay "
+                "cannot run), so it has no map to change")
+        from shared.schemas import commands as schema
+
+        model = getattr(schema, "UseNavMapParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_MAP_SYNC_UNAVAILABLE: this robot's shared/ is older than 0.0.29")
+        request = _validated(model, params, ("floor_index",))
+        from nav_map_choice import plain_map_id
+
+        if not plain_map_id(request.map_id):
+            # It becomes a directory name (~/maps/<map_id>/).
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: map_id: {request.map_id!r} is not a map id")
+        if self._safety.estop_active:
+            raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before changing its map")
+        executor = self._mission_executor
+        if executor is not None and executor.active_run is not None:
+            raise SdkExecutionError(
+                "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before changing the robot's map")
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            raise SdkExecutionError(
+                "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before changing its map")
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            raise SdkExecutionError(
+                "REJECTED_SURVEY_ACTIVE: a survey is recording or being processed -- wait until it is done "
+                "before changing the robot's map")
+        from map_sync import MapSyncError, MapSyncRefused
+
+        try:
+            # Synchronous from the checks to here: from begin_use() on the gate
+            # refuses every walk, placement and survey start, and a second
+            # USE_NAV_MAP or SYNC_MAP, until it ends.
+            task = sync.begin_use(request.map_id, request.floor_index, request.map_hash)
+        except MapSyncError as exc:
+            raise SdkExecutionError(str(exc)) from None
+        try:
+            # Shielded: the command's own timeout stops the wait, never the
+            # switch -- one cut half-way would leave the files, the choice and
+            # the nav stack disagreeing.
+            return await asyncio.shield(task)
+        except MapSyncRefused as exc:
+            raise SdkExecutionError(str(exc)) from None
+        except MapSyncError as exc:
+            raise SdkExecutionError(f"using the map failed: {exc}") from None
 
     async def warm_up(self, robot_type: Optional[str]) -> None:
         """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with
@@ -1459,8 +1563,14 @@ class CommandSender:
         place_hash = getattr(place, "map_hash", None)  # None on shared/ before 0.0.20
         if self._nav is not None:
             self._check_map(place.map_id, place_hash, "the position")
+            epoch = self._nav_map_epoch
             placed = await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
-            return placement_result(place.x_m, place.y_m, place.heading_deg, placed)
+            result = placement_result(place.x_m, place.y_m, place.heading_deg, placed)
+            # Localised (0.0.29) only when the lidar vouched for it, on the map
+            # this robot still runs: a switch meanwhile restarted AMCL.
+            if epoch == self._nav_map_epoch:
+                self._tell_nav_localised(result["locate"]["outcome"] in LOCALISED_OUTCOMES)
+            return result
         if self._nav_unavailable_reason:
             raise SdkExecutionError(f"REJECTED_NAV_UNAVAILABLE: {self._nav_unavailable_reason}")
         if self._nav_map_id is not None:

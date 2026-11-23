@@ -88,6 +88,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Processing a survey again (0.0.29) is a person's decision about a map,
     # and keeping or deleting a recording one about the robot's disk.
     "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
+    # Changing which map the robot runs (0.0.29) restarts its nav stack: a
+    # person's decision, and refused while a run is active anyway.
+    "USE_NAV_MAP",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -118,7 +121,9 @@ NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "RESET_POSITION
 # a survey is driven by hand.
 SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
                                          # No map server runs to reload (0.0.26).
-                                         "SYNC_MAP"})
+                                         "SYNC_MAP",
+                                         # Nor a nav stack to restart (0.0.29).
+                                         "USE_NAV_MAP"})
 
 # While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
 # map files are being replaced and reloaded, so nothing may start that walks
@@ -151,9 +156,13 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # SET_SURVEY_KEEP and DELETE_SURVEY_RECORDING (0.0.29) too: a file in the
 # survey's folder, or its recording gone from the device's disk. Delete's
 # refusals (the survey active, an unknown id) are recordings.py's.
+# USE_NAV_MAP (0.0.29) too: it writes map files and restarts the nav stack,
+# and moves nothing -- manual driving does not use the map. Its refusals (a
+# walk, a run, a survey, nav not installed or not running) are command_sender's
+# and map_sync's, which name them.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
-                                   "DELETE_SURVEY_RECORDING"})
+                                   "DELETE_SURVEY_RECORDING", "USE_NAV_MAP"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -202,6 +211,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "NAV_CANCEL", "RESET_POSITION",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
+    "USE_NAV_MAP",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

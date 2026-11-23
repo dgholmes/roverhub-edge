@@ -1,0 +1,193 @@
+"""nav_service.sh and the map chosen from the console ("Use this map",
+USE_NAV_MAP, schema 0.0.29): the choice file's maps replace nav.env's, nav.env
+may then be missing, a broken choice is refused, and with no map anywhere the
+unit waits for one instead of failing -- so a device that has never had a map
+can be given one from the console (spec 2026-11-20 section 4.4, "Any robot,
+any map").
+
+Run with --dry-run, or the functions loaded with NAV_SERVICE_LIB=1, with stubs
+for ros2/setsid/pgrep/tee that record being called (none may start), and a
+`python3` stub that runs the interpreter running these tests (the script reads
+the choice's JSON with python3). Skipped where there is no bash.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SERVICE = ROOT / "scripts" / "nav_service.sh"
+BASH = shutil.which("bash")
+needs_bash = pytest.mark.skipif(BASH is None, reason="no bash")
+
+
+def _bash_path(p) -> str:
+    s = Path(p).as_posix()
+    if re.match(r"^[A-Za-z]:/", s) and os.name == "nt":
+        return "/" + s[0].lower() + s[2:]
+    return s
+
+
+@pytest.fixture
+def stubs(tmp_path):
+    d = tmp_path / "stubs"
+    d.mkdir()
+    for name in ("ros2", "setsid", "pgrep", "tee"):
+        p = d / name
+        p.write_bytes(b'#!/usr/bin/env bash\necho "$(basename "$0") $*" >>"$STUB_LOG"; exit 1\n')
+        p.chmod(0o755)
+    py = d / "python3"
+    py.write_bytes(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n'.encode())
+    py.chmod(0o755)
+    return d
+
+
+def _maps(root, name):
+    m = root / name
+    m.mkdir()
+    (m / "loc.yaml").write_text("image: loc.pgm\n")
+    (m / "plan.yaml").write_text("image: plan.pgm\n")
+    return m
+
+
+def _choice(path, map_yaml, planning_yaml, map_id="map-new", floor=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "map_id": map_id, "floor_index": floor,
+        "map_yaml": None if map_yaml is None else _bash_path(map_yaml),
+        "planning_yaml": None if planning_yaml is None else _bash_path(planning_yaml),
+        "zones_file": "/somewhere/zones.json"}))
+
+
+def _run(tmp_path, stubs, env_text, *args, snippet=None):
+    env_file = tmp_path / "nav.env"
+    if env_text is not None:
+        env_file.write_text(env_text)
+    log = tmp_path / "stub.log"
+    env = dict(os.environ, HOME=_bash_path(tmp_path), STUB_LOG=_bash_path(log),
+               NAV_ENV_FILE=_bash_path(env_file), CHOICE_POLL_S="0.2")
+    env.pop("NAV_MAP_CHOICE_FILE", None)
+    if snippet is None:
+        cmd = f'export PATH="{_bash_path(stubs)}:$PATH"; exec bash "{SERVICE.as_posix()}" "$@"'
+    else:
+        cmd = (f'export PATH="{_bash_path(stubs)}:$PATH"; NAV_SERVICE_LIB=1 source "{SERVICE.as_posix()}"\n'
+               f'{snippet}')
+    r = subprocess.run([BASH, "-c", cmd, "x", *args], capture_output=True, text=True, env=env, timeout=60)
+    calls = log.read_text().splitlines() if log.exists() else []
+    started = [c for c in calls if c.split()[0] in ("ros2", "setsid", "tee")]
+    assert started == [], f"nav_service.sh reached a process start: {started}"
+    return r
+
+
+def _choice_file(tmp_path):
+    return tmp_path / ".local" / "state" / "roverhub" / "nav_map.json"
+
+
+def _launch_args(stdout):
+    line = next(line for line in stdout.splitlines() if "then after" in line)
+    return line.split("nav.launch.py", 1)[1].split()
+
+
+def _env(maps):
+    return (f"NAV_MAP_YAML={_bash_path(maps / 'loc.yaml')}\nNAV_NAV2=true\n"
+            f"NAV_PLANNING_YAML={_bash_path(maps / 'plan.yaml')}\nNAV_LIDAR_Z=0.31\n")
+
+
+@needs_bash
+def test_nav_service_prefers_the_choice(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = _launch_args(r.stdout)
+    assert any(a.startswith("map:=") and a.endswith("new/loc.yaml") for a in args), args
+    assert any(a.startswith("planning_map:=") and a.endswith("new/plan.yaml") for a in args), args
+    assert not any("old/" in a for a in args), args
+    # the env file's other settings still apply, and it is not edited
+    assert "lidar_z:=0.31" in args
+    assert (tmp_path / "nav.env").read_text() == _env(old)
+    assert "map map-new floor 0 was chosen from the console" in r.stdout
+
+
+@needs_bash
+def test_without_a_choice_the_env_files_maps_are_used(tmp_path, stubs):
+    old = _maps(tmp_path, "old")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert any(a.endswith("old/loc.yaml") for a in _launch_args(r.stdout))
+    assert "chosen from the console" not in r.stdout
+
+
+@needs_bash
+def test_a_choice_needs_no_env_file(tmp_path, stubs):
+    new = _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    r = _run(tmp_path, stubs, None, "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(a.endswith("new/loc.yaml") for a in _launch_args(r.stdout))
+    assert "no env file" in r.stdout
+
+
+@needs_bash
+def test_a_choice_without_a_planning_grid_does_not_borrow_the_env_files(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", None)
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    # NAV_NAV2=true needs a planning grid, and the old map's is not this map's
+    assert r.returncode == 78, r.stdout + r.stderr
+    assert "needs NAV_PLANNING_YAML" in r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("text, words", [
+    ("{not json", "not readable JSON"),
+    ('{"map_id": "../etc", "floor_index": 0, "map_yaml": "/a.yaml", "zones_file": "/z"}', "map_id"),
+    ('{"map_id": "map-x", "floor_index": -1, "map_yaml": "/a.yaml", "zones_file": "/z"}', "floor_index"),
+    ('{"map_id": "map-x", "floor_index": 0, "map_yaml": "", "zones_file": "/z"}', "map_yaml"),
+])
+def test_a_broken_choice_is_refused_78(tmp_path, stubs, text, words):
+    old = _maps(tmp_path, "old")
+    path = _choice_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 78, r.stdout + r.stderr
+    assert "cannot be used" in r.stderr and words in r.stderr
+
+
+@needs_bash
+def test_no_map_anywhere_is_not_a_config_error(tmp_path, stubs):
+    r = _run(tmp_path, stubs, "NAV_NAV2=true\n", "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    # install_nav_service.sh accepts a dry run that says "would run"
+    assert "no map yet" in r.stdout and "would run" in r.stdout
+
+
+@needs_bash
+def test_with_no_map_the_unit_waits_and_exits_0_once_one_is_chosen(tmp_path, stubs):
+    new = _maps(tmp_path, "new")
+    staged = tmp_path / "staged.json"
+    _choice(staged, new / "loc.yaml", new / "plan.yaml")
+    target = _choice_file(tmp_path)
+    target.parent.mkdir(parents=True)
+    snippet = (f'( sleep 0.6; cp "{_bash_path(staged)}" "$NAV_MAP_CHOICE_FILE" ) &\n'
+               "wait_for_map\necho never-here\n")
+    r = _run(tmp_path, stubs, None, snippet=snippet)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no map yet" in r.stdout and "a map was chosen" in r.stdout
+    assert "never-here" not in r.stdout
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or BASH is None, reason="needs Linux signals")
+def test_a_sigint_while_waiting_for_a_map_exits_0(tmp_path, stubs):
+    """USE_NAV_MAP's restart is a SIGINT to the unit's main process: while
+    the script waits for a map, that ends it cleanly for Restart=always."""
+    snippet = "( sleep 0.6; kill -INT $$ ) &\nwait_for_map\necho never-here\n"
+    r = _run(tmp_path, stubs, None, snippet=snippet)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "stopped while waiting for a map" in r.stdout and "never-here" not in r.stdout

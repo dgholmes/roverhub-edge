@@ -252,7 +252,9 @@ def test_env_file_saved_on_windows_quoted_and_with_tilde(tmp_path, stubs, maps):
 @needs_bash
 @pytest.mark.parametrize("text, words", [
     (None, "no env file"),
-    ("NAV_NAV2=true\n", "NAV_MAP_YAML is not set"),
+    # An env file with no NAV_MAP_YAML is no longer refused: with no map
+    # chosen from the console either, the unit waits for one
+    # (test_nav_service_choice.py, 0.0.29).
     ("NAV_MAP_YAML=/nowhere/map.yaml\n", "no map at"),
     ("NAV_MAP_YML=x\n", "unknown key 'NAV_MAP_YML'"),
     ("just words\n", "not KEY=value"),

@@ -76,6 +76,32 @@ def read_nav_env(path: str) -> Dict[str, str]:
     return values
 
 
+def read_nav_env_with_choice(nav_env_file: str = "") -> Dict[str, str]:
+    """nav.env as nav_service.sh reads it, with the console's map choice
+    (nav_map_choice.py, "Use this map") laid over it: when there is a choice,
+    its map_yaml and planning_yaml replace NAV_MAP_YAML and NAV_PLANNING_YAML
+    (a choice with no planning grid removes NAV_PLANNING_YAML), and a missing
+    env file is no error -- a device that has never had a map has none. Raises
+    OSError or ValueError (nav_map_choice.NavMapChoiceError for a broken
+    choice file)."""
+    import nav_map_choice
+
+    env_file = os.path.expanduser(nav_env_file or DEFAULT_NAV_ENV_FILE)
+    choice = nav_map_choice.read()
+    if choice is None:
+        return read_nav_env(env_file)
+    try:
+        env = read_nav_env(env_file)
+    except FileNotFoundError:
+        env = {}
+    env["NAV_MAP_YAML"] = choice.map_yaml
+    if choice.planning_yaml:
+        env["NAV_PLANNING_YAML"] = choice.planning_yaml
+    else:
+        env.pop("NAV_PLANNING_YAML", None)
+    return env
+
+
 def device_map_hash(map_id: str, zones_file: str, nav_env_file: str = "") -> DeviceMapHash:
     """Hash the files this device's nav runs on. Never raises."""
     if not map_id:
@@ -89,9 +115,9 @@ def device_map_hash(map_id: str, zones_file: str, nav_env_file: str = "") -> Dev
                              zones_file=zones_file)
     env_file = os.path.expanduser(nav_env_file or DEFAULT_NAV_ENV_FILE)
     try:
-        env = read_nav_env(env_file)
+        env = read_nav_env_with_choice(env_file)
     except (OSError, ValueError) as exc:
-        return DeviceMapHash(None, f"cannot read the nav stack's env file {env_file}: {exc}",
+        return DeviceMapHash(None, f"cannot read the nav stack's env file {env_file} or the map choice: {exc}",
                              zones_file=zones_file)
     map_yaml = env.get("NAV_MAP_YAML") or None
     planning_yaml = env.get("NAV_PLANNING_YAML") or None

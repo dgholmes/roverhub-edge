@@ -3,6 +3,16 @@ import pytest
 from config import BridgeConfig
 
 
+@pytest.fixture(autouse=True)
+def _no_real_map_choice(tmp_path_factory, monkeypatch):
+    """The console's map choice (nav_map_choice.py) is read wherever the map
+    files are hashed or the config is built: point it at an empty directory,
+    so a choice on the machine running the tests never leaks into them."""
+    where = tmp_path_factory.mktemp("map-choice") / "nav_map.json"
+    monkeypatch.setenv("NAV_MAP_CHOICE_FILE", str(where))
+    return where
+
+
 @pytest.fixture
 def make_config():
     def _make(**overrides):

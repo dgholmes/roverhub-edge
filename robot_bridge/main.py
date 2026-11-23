@@ -45,7 +45,7 @@ from program_runner import RobotView
 from robot_link import RobotLinkSupervisor
 from run_reporter import RunReporter, post_run_events
 from safety_manager import SafetyManager
-from scan_feed import attach_scan_feed
+from scan_feed import attach_scan_feed, retarget_scan_feed
 from sd_notify import SystemdNotifier
 from shared.schemas.bridge_status import ActiveRun, StateUpdate
 from shared.schemas.commands import DRIVE_WATCHDOG_TIMEOUT_S, Command
@@ -740,6 +740,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     if map_hash is not None:
         (logger.info if map_hash.hash else logger.warning)(describe_map_hash(map_hash))
     connection.nav_map_hash = map_hash.hash if map_hash is not None else None
+    # Whether nav is localised on its map (0.0.29, the checklist's "robot
+    # placed"): never at start -- AMCL starts with no pose, and a pose put back
+    # from pose_memory is not a placement anyone vouched for -- until a
+    # RESET_POSITION the lidar confirms or corrects (command_sender).
+    connection.nav_localised = False if config.nav_enabled else None
     safety = SafetyManager(config)
     # Before anything can deliver a command (tracker 2-05): the E-Stop latch
     # and the control owner the previous bridge left, and every later change
@@ -1064,10 +1069,25 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,
                                     goal_active=lambda: nav is not None and nav.active)
+    def set_nav_localised(localised: bool) -> None:
+        """BridgeRegistration.nav_localised (0.0.29), sent again on a change."""
+        if not config.nav_enabled or connection.nav_localised == localised:
+            return
+        connection.nav_localised = localised
+        logger.info("nav is %s localised on map %s", "now" if localised else "no longer",
+                    connection.nav_map_id or "(none)")
+        publish_registration()
+
     # A survey drives the robot with nothing localising it: once one is
-    # recording, the saved pose is cleared and not restored when nav returns.
-    if survey is not None and pose_memory is not None:
-        survey.on_recording = lambda survey_id: pose_memory.invalidate(f"survey {survey_id}")
+    # recording, the saved pose is cleared and not restored when nav returns,
+    # and the robot no longer counts as placed (the nav stack lends the lidar).
+    if survey is not None:
+        def on_survey_recording(survey_id: str) -> None:
+            if pose_memory is not None:
+                pose_memory.invalidate(f"survey {survey_id}")
+            set_nav_localised(False)
+
+        survey.on_recording = on_survey_recording
 
     # "Send to robot" (map_sync.py, SYNC_MAP, 0.0.26): replaces the map files
     # the nav stack and the zone gate run on, reloads them in place, and hands
@@ -1080,7 +1100,23 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             pose_memory.map_changed(device.hash, device.problem, relocalise)
         publish_registration()
 
-    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash)
+    # "Use this map" (USE_NAV_MAP, 0.0.29): map_sync has built the new map's
+    # files, recorded the choice and restarted the nav stack; everything in
+    # this process that names the map moves to it here, without a restart.
+    def on_map_switched(map_id: str, zones_file: str, device) -> None:
+        sender.set_nav_map(map_id, device)        # also: not localised
+        connection.nav_map_id = map_id
+        connection.nav_map_hash = device.hash
+        (logger.info if device.hash else logger.warning)(describe_map_hash(device))
+        if pose_memory is not None:
+            pose_memory.map_switched(map_id, device.hash, device.problem)
+        else:
+            logger.info("this bridge started with no map, so the robot's position is not saved or restored "
+                        "until the bridge restarts")
+        retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)
+        publish_registration()
+
+    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)
     if map_sync is not None:
         safety.map_sync_source = lambda: map_sync.active
 
@@ -1107,6 +1143,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
+        nav_localised_changed=set_nav_localised,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)

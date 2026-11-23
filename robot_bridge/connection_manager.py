@@ -120,6 +120,14 @@ class ConnectionManager:
         # The device's map hash (map_integrity), set by main once at start;
         # None without nav or when the files could not be hashed.
         self.nav_map_hash: Optional[str] = None
+        # The map nav runs on: NAV_MAP_ID (or the console's choice,
+        # nav_map_choice.py) at start, and whatever "Use this map" switched
+        # to since (USE_NAV_MAP, 0.0.29) -- main sets it then.
+        self.nav_map_id: Optional[str] = config.nav_map_id or None
+        # Whether nav is localised on that map now (0.0.29): main sets False
+        # at start and after a switch, True after a placement the lidar
+        # vouched for. Sent as None without nav.
+        self.nav_localised: Optional[bool] = None
         # Survey recordings on this device and its free disk (0.0.29), set by
         # main's RecordingsWatcher (recordings.py): KeptRecording dicts, newest
         # first, and GB. [] and None until the first scan ("not reported").
@@ -302,7 +310,7 @@ class ConnectionManager:
             "host": host,
             # The map nav is localised on (0.0.16): lets the backend refuse a
             # route on another map before START_MISSION. None without nav.
-            "nav_map_id": (self._config.nav_map_id or None) if self._config.nav_enabled else None,
+            "nav_map_id": self.nav_map_id if self._config.nav_enabled else None,
             # Its content hash (0.0.20): the backend refuses a route planned on
             # another version of the map before START_MISSION.
             "nav_map_hash": self.nav_map_hash if self._config.nav_enabled else None,
@@ -311,6 +319,9 @@ class ConnectionManager:
             # ignores both.
             "recordings": list(self.recordings),
             "disk_free_gb": self.disk_free_gb,
+            # Whether nav is localised on its map now (0.0.29): the console's
+            # "robot placed" row. An older backend ignores it.
+            "nav_localised": self.nav_localised if self._config.nav_enabled else None,
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 

@@ -405,6 +405,18 @@ class PoseMemory:
         except Exception:  # noqa: BLE001
             logger.exception("updating the saved position for a new map failed")
 
+    def map_switched(self, map_id: str, map_hash: Optional[str], problem: Optional[str]) -> None:
+        """This robot now runs another map ("Use this map", USE_NAV_MAP,
+        0.0.29): a pose saved on the old one is in another frame and must
+        never be put back, so it is cleared, and poses are saved under the new
+        map from the next placement on. Never raises."""
+        try:
+            old = self._map_id
+            self._map_id, self._map_hash, self._map_problem = map_id, map_hash, problem
+            self.invalidate(f"the robot was switched from map {old or 'none'} to map {map_id}")
+        except Exception:  # noqa: BLE001
+            logger.exception("updating the saved position for a new map failed")
+
     def close(self) -> None:
         """A last save on the way out, then wait (bounded) for the disk.
         Never raises: it runs in run()'s finally."""

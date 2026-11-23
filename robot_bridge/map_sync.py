@@ -56,6 +56,37 @@ command sender's (command_sender._sync_map) and the safety gate's; while a
 sync runs the gate refuses everything that walks on the map
 (safety_manager.MAP_SYNC_LOCKED_COMMAND_TYPES).
 
+USE THIS MAP (USE_NAV_MAP, 0.0.29, MapSync.begin_use)
+----------------------------------------------------
+Makes another map -- or a first map, on a device that has never had one --
+the one this device navigates on. It shares `active` with SYNC_MAP, so the
+two never run together and the gate refuses every walk meanwhile. It differs
+from a sync in four ways:
+
+  1. the map may be any map, not NAV_MAP_ID's, and NAV_MAP_ID may be empty;
+  2. the files are built into MAPS_ROOT/<map_id>/ (~/maps/<map_id>/):
+     floor<i>_localisation.{pgm,yaml}, floor<i>_planning.{pgm,yaml} and
+     zones.json -- never edited from the old map's files. A yaml already
+     there (this map used before) is edited as a sync edits; one that is not
+     is written whole (nav2_yaml_text). The staged files must hash to the
+     console's version before anything is written, as in a sync;
+  3. the choice is recorded in ~/.local/state/roverhub/nav_map.json
+     (nav_map_choice.py), which the bridge (config.py) and nav_service.sh read
+     over their env files -- neither env file is edited;
+  4. the nav stack is restarted the way guide 15 does without sudo: SIGINT to
+     roverhub-nav.service's MainPID (the unit has Restart=always), through
+     NavServiceSystem so tests never signal anything. Then the bridge switches
+     its own map id, hash and zone gate in-process (`on_switch`), and the ack
+     says `relocalise`: AMCL starts with no pose on the new map.
+
+Before anything is downloaded it is refused REJECTED_NAV_NOT_INSTALLED when
+the unit is not installed or nav_ws is not built, and REJECTED_NAV_NOT_RUNNING
+when the unit has no main process (failed or stopped: without sudo nothing
+here can start it). A failure before the restart puts back every file it
+replaced and the previous choice; once the signal is sent the choice stands
+(it is what the stack loads), and a stack that does not come back within
+NAV_RESTART_WAIT_S leaves the zone gate refusing every goal.
+
 Stdlib only (urllib, like snapshots.py and audio_clips.py), and no numpy: the
 bridge never imports it. map_hash is imported lazily, like map_integrity does.
 """
@@ -68,6 +99,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import tempfile
 import urllib.error
 import urllib.parse
@@ -77,7 +109,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from clock import utc_now
 from cloud_auth import auth_headers, describe_refusal
-from map_integrity import DEFAULT_NAV_ENV_FILE, DeviceMapHash, device_map_hash, read_nav_env
+from map_integrity import DEFAULT_NAV_ENV_FILE, DeviceMapHash, device_map_hash, read_nav_env_with_choice
 
 logger = logging.getLogger("robot_bridge.map_sync")
 
@@ -106,6 +138,11 @@ class MapSyncError(Exception):
 
 class MapSyncBusy(MapSyncError):
     """Another sync is running."""
+
+
+class MapSyncRefused(MapSyncError):
+    """Refused before anything was downloaded or written. The message starts
+    with its REJECTED_ code and is the command's failure reason as it is."""
 
 
 # --- the cloud ----------------------------------------------------------------
@@ -192,9 +229,11 @@ def resolve_nav_files(zones_file: str, nav_env_file: str = "") -> NavFiles:
         raise MapSyncError("NAV_ZONES_FILE is not set on this bridge")
     env_file = os.path.expanduser(nav_env_file or DEFAULT_NAV_ENV_FILE)
     try:
-        env = read_nav_env(env_file)
+        # The console's map choice (nav_map_choice.py) over nav.env's maps,
+        # as nav_service.sh reads them.
+        env = read_nav_env_with_choice(env_file)
     except (OSError, ValueError) as exc:
-        raise MapSyncError(f"cannot read the nav stack's env file {env_file}: {exc}") from None
+        raise MapSyncError(f"cannot read the nav stack's env file {env_file} or the map choice: {exc}") from None
     if not env.get("NAV_MAP_YAML"):
         raise MapSyncError(f"{env_file} sets no NAV_MAP_YAML")
     map_yaml = _real(env["NAV_MAP_YAML"])
@@ -306,6 +345,37 @@ def with_image(text: str, image_path: str) -> str:
     return "".join(lines)
 
 
+# A Nav2 map yaml written whole, for "Use this map" (USE_NAV_MAP) on a device
+# that has no yaml of its own to edit (spec 2026-11-20 section 4.4, "Any
+# robot, any map"). Trinary, as every map in this system is read.
+#
+# free_thresh is 0.196, NOT the 0.25 the spec and the task brief name: the
+# backend's grids mark unknown cells 205, which map_server reads as
+# occ = (255 - 205) / 255 = 0.196, and a cell is free when occ < free_thresh.
+# At 0.25 every unknown cell would load as FREE -- the planner would plan
+# through space nobody has seen, and unknown_as_occupied.py (which turns
+# unknown into lethal for the planning grid) would find none to turn. 0.196 is
+# what the pipeline writes (pipeline.py, map_prep/pcd_to_floorgrid.py) and
+# what the backend counts with (maps/store.py FREE_THRESH), so 205 stays
+# unknown. The content hash does not cover the thresholds either way.
+NAV2_OCCUPIED_THRESH = 0.65
+NAV2_FREE_THRESH = 0.196
+
+
+def nav2_yaml_text(image_path: str, resolution: float, origin_xy: Tuple[float, float]) -> str:
+    """A complete Nav2 map yaml naming `image_path`."""
+    lines = [
+        f"image: {image_path}",
+        "mode: trinary",
+        f"resolution: {_yaml_number(resolution)}",
+        f"origin: [{_yaml_number(origin_xy[0])}, {_yaml_number(origin_xy[1])}, 0.0]",
+        "negate: 0",
+        f"occupied_thresh: {NAV2_OCCUPIED_THRESH}",
+        f"free_thresh: {NAV2_FREE_THRESH}",
+    ]
+    return "".join(line + "\n" for line in lines)
+
+
 def zones_document(map_id: str, zones: List[dict]) -> bytes:
     """zones.json, as tools/map_prep/planning_grid.py writes it, from the
     backend's MapZone dicts. Labels are kept (the hash leaves them out)."""
@@ -361,10 +431,11 @@ def _part_entry(kind: str, path: Optional[str], map_id: str):
 
 
 def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
-               grid_pgm: bytes, planning_pgm: Optional[bytes], staging_dir: str) -> Plan:
+               grid_pgm: bytes, planning_pgm: Optional[bytes], staging_dir: str, new_yaml: bool = False) -> Plan:
     """Stage the new files in `staging_dir`, hash them, and say what changed.
     Raises MapSyncError naming the problem; touches nothing outside the
-    staging directory."""
+    staging directory. `new_yaml` (USE_NAV_MAP): a yaml that does not exist
+    yet is written whole (nav2_yaml_text) instead of being an error."""
     from shared.schemas.map_hash import MapHashError, hash_device_files
 
     floor = next((f for f in site_map.get("floors") or [] if f.get("index") == floor_index), None)
@@ -393,7 +464,11 @@ def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
         grids.append(("planning", files.planning_yaml, files.planning_pgm, planning_pgm))
     for kind, yaml_path, pgm_path, data in grids:
         pgm = canonical_pgm(data, f"{kind} grid")
-        text = edit_nav2_yaml(read_text(yaml_path), float(resolution), (float(origin[0]), float(origin[1])))
+        origin_xy = (float(origin[0]), float(origin[1]))
+        if new_yaml and not os.path.exists(yaml_path):
+            text = nav2_yaml_text(pgm_path, float(resolution), origin_xy)
+        else:
+            text = edit_nav2_yaml(read_text(yaml_path), float(resolution), origin_xy)
         staged_pgm = stage(f"{kind}.pgm", pgm)
         # The hashed yaml names the staged pixels; the one installed keeps
         # the device's own image line. They differ in that line only.
@@ -496,6 +571,69 @@ def prune_backups(path: str, keep: int = BACKUPS_KEPT) -> None:
         logger.warning("map sync: could not prune old backups of %s: %s", path, exc)
 
 
+# --- the nav stack's service (USE_NAV_MAP) ----------------------------------------
+
+NAV_UNIT = "roverhub-nav.service"
+# What nav_service.sh sources before anything starts (guide 15 section 2).
+NAV_WS_SETUP = "~/roverhub/nav_ws/install/setup.bash"
+# Where "Use this map" builds each map's files: <root>/<map_id>/.
+DEFAULT_MAPS_ROOT = "~/maps"
+# After the SIGINT: the script stops both children in order (ros2 launch
+# escalates within 15 s), exits, and systemd starts it again after RestartSec
+# (10 s). A new MainPID within this long is the restart seen.
+NAV_RESTART_WAIT_S = 90.0
+NAV_RESTART_POLL_S = 1.0
+SYSTEMCTL_TIMEOUT_S = 10.0
+
+
+class NavServiceSystem:
+    """The OS calls USE_NAV_MAP makes about roverhub-nav.service (cf.
+    survey_pipeline/rebuild.py System); tests replace it with a fake, so no
+    test runs systemctl or signals anything."""
+
+    def __init__(self, unit: str = NAV_UNIT, nav_ws_setup: str = NAV_WS_SETUP) -> None:
+        self.unit = unit
+        self.nav_ws_setup = nav_ws_setup
+
+    def _show(self, prop: str) -> Optional[str]:
+        import subprocess
+
+        try:
+            done = subprocess.run(["systemctl", "show", "-p", prop, "--value", self.unit],
+                                  capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("systemctl show %s %s failed: %s", prop, self.unit, exc)
+            return None
+        if done.returncode != 0:
+            return None
+        return done.stdout.strip()
+
+    def installed(self) -> Optional[str]:
+        """None when the nav stack can be restarted onto a map here, else why not."""
+        state = self._show("LoadState")
+        if state != "loaded":
+            return (f"{self.unit} is not installed on this device ({state or 'systemctl did not answer'}) -- "
+                    "install the nav stack (provisioning, guide 18; install_nav_service.sh)")
+        setup = os.path.expanduser(self.nav_ws_setup)
+        if not os.path.isfile(setup):
+            return f"nav_ws is not built on this device (no {setup}) -- guide 15 section 2"
+        return None
+
+    def main_pid(self) -> int:
+        """The unit's main process, or 0: not running (stopped, failed, or
+        between a stop and Restart=always's start)."""
+        value = self._show("MainPID")
+        try:
+            return int(value or 0)
+        except ValueError:
+            return 0
+
+    def signal(self, pid: int, sig: int) -> None:
+        """Raises ProcessLookupError when it is gone, PermissionError when it
+        is not ours."""
+        os.kill(pid, sig)
+
+
 # --- the sync -------------------------------------------------------------------
 
 
@@ -509,7 +647,9 @@ class MapSync:
     every sync that touched anything, successful or restored."""
 
     def __init__(self, *, map_id: str, zones_file: str, nav_env_file: str, fetch: Callable[[str], bytes],
-                 link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None]) -> None:
+                 link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None],
+                 on_switch: Optional[Callable[[str, str, DeviceMapHash], None]] = None,
+                 system: Optional[NavServiceSystem] = None, maps_root: str = "") -> None:
         self._map_id = map_id
         self._zones_file = zones_file
         self._nav_env_file = nav_env_file
@@ -517,7 +657,21 @@ class MapSync:
         self._link = link
         self._zone_gate = zone_gate
         self._on_hash = on_hash
+        # USE_NAV_MAP: told (map_id, zones_file, the new DeviceMapHash) once
+        # the bridge has switched, so main can move everything else that names
+        # the map (the command sender, the registration, the saved pose, the
+        # scan feed). Then the restart seam, and where maps are built. The
+        # choice file is nav_map_choice's own path (NAV_MAP_CHOICE_FILE or
+        # ~/.local/state/roverhub/nav_map.json) -- the one map_integrity,
+        # config.py and nav_service.sh read, never a second one.
+        self._on_switch = on_switch
+        self._system = system if system is not None else NavServiceSystem()
+        self._maps_root = maps_root or DEFAULT_MAPS_ROOT
         self.active = False
+
+    @property
+    def map_id(self) -> str:
+        return self._map_id
 
     def begin(self, map_hash: str, floor_index: int) -> "asyncio.Task":
         """Start a sync now -- `active` is set before this returns, so nothing
@@ -574,19 +728,7 @@ class MapSync:
                     files.planning_pgm, files.zones_file, files.nav2, files.obstacle_cloud)
 
         # 1. Download.
-        quoted = urllib.parse.quote(map_id, safe="")
-        site_map = await self._get_json(f"/maps/{quoted}")
-        if site_map.get("map_id") != map_id:
-            raise MapSyncError(f"the cloud answered with map {site_map.get('map_id')!r}, not {map_id!r}")
-        floor = next((f for f in site_map.get("floors") or [] if f.get("index") == floor_index), None)
-        if floor is None:
-            raise MapSyncError(f"map {map_id!r} has no floor {floor_index} in the cloud")
-        cloud_hash = floor.get("content_hash")
-        if cloud_hash is not None and cloud_hash != map_hash:
-            raise MapSyncError(
-                f"the map changed since the console sent it: the cloud's floor {floor_index} is version "
-                f"{cloud_hash[:12]}, the console asked for {map_hash[:12]} -- reload Maps and send it again")
-        has_planning = floor.get("planning") is not None
+        site_map, has_planning = await self._floor_doc(map_id, floor_index, map_hash)
         if files.planning_yaml is not None and not has_planning:
             raise MapSyncError(f"map {map_id!r} floor {floor_index} has no planning grid, and this robot "
                                "plans on one -- make it in Missions > Maps first")
@@ -594,11 +736,7 @@ class MapSync:
             raise MapSyncError("this robot's nav stack has no planning grid (NAV_PLANNING_YAML is not set in "
                                "its env file), so it cannot run this map's -- set one up by hand first "
                                "(guide 15, section 3.1)")
-        grid = await asyncio.to_thread(self._fetch, f"/maps/{quoted}/floors/{floor_index}/grid")
-        planning = (await asyncio.to_thread(self._fetch, f"/maps/{quoted}/floors/{floor_index}/planning")
-                    if has_planning else None)
-        logger.info("map sync: downloaded the floor (grid %d bytes, planning %s bytes, %d zones)", len(grid),
-                    "no" if planning is None else len(planning), len(site_map.get("zones") or []))
+        grid, planning = await self._grids(map_id, floor_index, has_planning, site_map)
 
         # 2-3. Build beside the targets, and check the hash.
         staging = await asyncio.to_thread(
@@ -615,6 +753,35 @@ class MapSync:
         logger.info("map sync: the built files hash to %s, as asked; changed: %s", map_hash[:12],
                     ", ".join(plan.changed) or "nothing")
         return files, plan
+
+    async def _floor_doc(self, map_id: str, floor_index: int, map_hash: str) -> "Tuple[dict, bool]":
+        """GET /maps/{id}: the map, checked to be the one and the version the
+        console sent. Returns (site_map, whether the floor has a planning grid)."""
+        quoted = urllib.parse.quote(map_id, safe="")
+        site_map = await self._get_json(f"/maps/{quoted}")
+        if site_map.get("map_id") != map_id:
+            raise MapSyncError(f"the cloud answered with map {site_map.get('map_id')!r}, not {map_id!r}")
+        floor = next((f for f in site_map.get("floors") or [] if f.get("index") == floor_index), None)
+        if floor is None:
+            raise MapSyncError(f"map {map_id!r} has no floor {floor_index} in the cloud")
+        cloud_hash = floor.get("content_hash")
+        if cloud_hash is not None and cloud_hash != map_hash:
+            raise MapSyncError(
+                f"the map changed since the console sent it: the cloud's floor {floor_index} is version "
+                f"{cloud_hash[:12]}, the console asked for {map_hash[:12]} -- reload Maps and send it again")
+        return site_map, floor.get("planning") is not None
+
+    async def _grids(self, map_id: str, floor_index: int, has_planning: bool,
+                     site_map: dict) -> "Tuple[bytes, Optional[bytes]]":
+        """The floor's localisation grid and (when it has one) planning grid."""
+        quoted = urllib.parse.quote(map_id, safe="")
+        grid = await asyncio.to_thread(self._fetch, f"/maps/{quoted}/floors/{floor_index}/grid")
+        planning = (await asyncio.to_thread(self._fetch, f"/maps/{quoted}/floors/{floor_index}/planning")
+                    if has_planning else None)
+        logger.info("map sync: downloaded map %s floor %d (grid %d bytes, planning %s bytes, %d zones)", map_id,
+                    floor_index, len(grid), "no" if planning is None else len(planning),
+                    len(site_map.get("zones") or []))
+        return grid, planning
 
     async def _apply(self, files: NavFiles, plan: Plan, map_hash: str) -> dict:
         stamp = _stamp()
@@ -750,6 +917,200 @@ class MapSync:
             words += " -- set the robot's position again"
         return words
 
+    # -- "Use this map" (USE_NAV_MAP, 0.0.29) ----------------------------------
+
+    def begin_use(self, map_id: str, floor_index: int, map_hash: str) -> "asyncio.Task":
+        """Start USE_NAV_MAP now (`active` set before this returns, as begin
+        does) and return its task. Raises MapSyncBusy while a sync or another
+        USE_NAV_MAP runs."""
+        if self.active:
+            raise MapSyncBusy("REJECTED_MAP_SYNC_BUSY: a map is already being sent to this robot")
+        self.active = True
+        task = asyncio.ensure_future(self._use_and_clear(map_id, floor_index, map_hash))
+        task.add_done_callback(_log_unretrieved)
+        return task
+
+    async def _use_and_clear(self, map_id: str, floor_index: int, map_hash: str) -> dict:
+        try:
+            return await self.use_map(map_id, floor_index, map_hash)
+        finally:
+            self.active = False
+
+    def _target_files(self, map_id: str, floor_index: int, planning: bool, nav2: str) -> NavFiles:
+        directory = _real(os.path.join(self._maps_root, map_id))
+        stem = os.path.join(directory, f"floor{floor_index}_")
+        return NavFiles(
+            map_yaml=stem + "localisation.yaml", map_pgm=stem + "localisation.pgm",
+            planning_yaml=stem + "planning.yaml" if planning else None,
+            planning_pgm=stem + "planning.pgm" if planning else None,
+            zones_file=os.path.join(directory, "zones.json"), nav2=nav2)
+
+    def _nav2(self) -> str:
+        """nav.env's NAV_NAV2 (no file -- a device that never had a map: true)."""
+        from map_integrity import read_nav_env
+
+        env_file = os.path.expanduser(self._nav_env_file or DEFAULT_NAV_ENV_FILE)
+        try:
+            env = read_nav_env(env_file)
+        except FileNotFoundError:
+            env = {}
+        except (OSError, ValueError) as exc:
+            raise MapSyncError(f"cannot read the nav stack's env file {env_file}: {exc}") from None
+        return _nav2_setting(env.get("NAV_NAV2", ""))
+
+    async def install_new_map(self, map_id: str, floor_index: int, map_hash: str):
+        """Download the floor, build it into MAPS_ROOT/<map_id>/ with
+        build_plan, check the hash, then install the files (backups beside
+        them). Returns (NavMapChoice, the installed files' Replaced list, the
+        stamp) -- the choice is not written here. Nothing is written when the
+        built files do not hash to `map_hash`."""
+        from nav_map_choice import NavMapChoice
+
+        nav2 = await asyncio.to_thread(self._nav2)
+        site_map, has_planning = await self._floor_doc(map_id, floor_index, map_hash)
+        if nav2 == "true" and not has_planning:
+            raise MapSyncError(f"map {map_id!r} floor {floor_index} has no planning grid, and this robot's nav "
+                               "stack plans (NAV_NAV2=true) -- make it in Missions > Maps first; nothing was "
+                               "changed")
+        grid, planning = await self._grids(map_id, floor_index, has_planning, site_map)
+        files = self._target_files(map_id, floor_index, has_planning, nav2)
+        # Staged outside the maps directory: a version that fails its hash
+        # leaves no trace on the device, not even its directory.
+        staging = await asyncio.to_thread(tempfile.mkdtemp, prefix=".use-map-")
+        try:
+            plan = await asyncio.to_thread(build_plan, files, map_id, site_map, floor_index, grid, planning,
+                                           staging, True)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        if plan.staged_hash != map_hash:
+            raise MapSyncError(
+                f"the files built from the cloud's map hash to {plan.staged_hash[:12]}, not the version the "
+                f"console sent ({map_hash[:12]}); nothing was changed")
+        stamp = _stamp()
+        replaced: List[Replaced] = []
+        try:
+            await asyncio.to_thread(os.makedirs, os.path.dirname(files.map_yaml), exist_ok=True)
+            for kind in PARTS:
+                # Pixels before the yaml that names them.
+                for path, data in sorted(plan.writes.get(kind, {}).items(), key=lambda kv: kv[0].endswith(".yaml")):
+                    replaced.append(await asyncio.to_thread(install, path, data, stamp))
+                    logger.info("use map: wrote %s", path)
+        except BaseException as exc:
+            self._restore_files_now({"use": replaced}, stamp)
+            if isinstance(exc, Exception):
+                raise MapSyncError(f"writing the map's files failed ({exc}); nothing was changed") from None
+            raise
+        finally:
+            for item in replaced:
+                await asyncio.to_thread(prune_backups, item.path)
+        choice = NavMapChoice(map_id=map_id, floor_index=floor_index, map_yaml=files.map_yaml,
+                              planning_yaml=files.planning_yaml, zones_file=files.zones_file)
+        return choice, replaced, stamp
+
+    async def use_map(self, map_id: str, floor_index: int, map_hash: str) -> dict:
+        """One whole USE_NAV_MAP (module doc, USE THIS MAP); returns the
+        ack's result. Raises MapSyncRefused / MapSyncError with the reason."""
+        import nav_map_choice
+
+        system = self._system
+        problem = await asyncio.to_thread(system.installed)
+        if problem is not None:
+            raise MapSyncRefused(f"REJECTED_NAV_NOT_INSTALLED: {problem}")
+        if not await asyncio.to_thread(system.main_pid):
+            raise MapSyncRefused(
+                f"REJECTED_NAV_NOT_RUNNING: the nav stack's service ({system.unit}) is not running, and the "
+                f"bridge cannot start it without sudo -- on the device: sudo systemctl restart {system.unit}, "
+                "then try again")
+        logger.info("use map: making map %s floor %d version %s this robot's map (it runs %s)", map_id,
+                    floor_index, map_hash[:12], self._map_id or "no map")
+        try:
+            choice, replaced, stamp = await asyncio.wait_for(
+                self.install_new_map(map_id, floor_index, map_hash), PREPARE_BUDGET_S)
+        except asyncio.TimeoutError:
+            raise MapSyncError(f"getting the map ready took longer than {PREPARE_BUDGET_S:g}s (is the cloud slow "
+                               "or unreachable?); nothing was changed") from None
+        previous = await asyncio.to_thread(nav_map_choice.read_bytes)
+
+        def undo(why: str) -> str:
+            """Put the files and the previous choice back (nothing restarted)."""
+            self._restore_files_now({"use": replaced}, stamp)
+            try:
+                nav_map_choice.put_back(previous)
+            except OSError as exc:
+                logger.error("use map: could not put the previous map choice back: %s", exc)
+                return (f"{why}; putting the previous map choice back failed too ({exc}) -- check "
+                        f"{nav_map_choice.choice_path()}")
+            return f"{why}; nothing was changed"
+
+        pid = 0
+        signalled = False
+        try:
+            await asyncio.to_thread(nav_map_choice.write, choice)
+            logger.info("use map: recorded the choice in %s", nav_map_choice.choice_path())
+            # Read again: it may have restarted since the check above.
+            pid = await asyncio.to_thread(system.main_pid)
+            if pid:
+                try:
+                    await asyncio.to_thread(system.signal, pid, signal.SIGINT)
+                    logger.info("use map: SIGINT sent to %s (MainPID %d) to restart it on the new map",
+                                system.unit, pid)
+                except ProcessLookupError:
+                    logger.info("use map: %s (MainPID %d) had already exited; systemd restarts it", system.unit,
+                                pid)
+            else:
+                logger.info("use map: %s is between a stop and its restart; it starts on the new map", system.unit)
+            signalled = True
+        except asyncio.CancelledError:
+            if not signalled:
+                undo("the bridge is stopping")
+            raise
+        except (OSError, ValueError) as exc:
+            raise MapSyncError(undo(f"the nav stack could not be restarted onto the new map ({exc})")) from None
+
+        # From here the choice stands: it is what the stack loads now.
+        device = await asyncio.to_thread(device_map_hash, map_id, choice.zones_file, self._nav_env_file)
+        self._map_id, self._zones_file = map_id, choice.zones_file
+        zone_problem = self._zone_gate.reload(choice.zones_file, map_id)
+        try:
+            if self._on_switch is not None:
+                self._on_switch(map_id, choice.zones_file, device)
+        except Exception:  # noqa: BLE001 -- the switch has happened; telling must not undo it
+            logger.exception("use map: telling the bridge about the new map failed")
+        problems = []
+        if zone_problem is not None:
+            problems.append(f"its zones did not load: {zone_problem}")
+        if device.hash != map_hash:
+            problems.append(f"it hashes to {device.hash[:12] if device.hash else 'nothing'} "
+                            f"({device.problem or 'different files'}), not {map_hash[:12]}")
+        new_pid = await self._await_restart(pid)
+        if new_pid is None:
+            problems.append(f"the nav stack did not come back within {NAV_RESTART_WAIT_S:g}s "
+                            f"(journalctl -u {system.unit})")
+        if problems:
+            reason = "; ".join(problems)
+            refuse = getattr(self._zone_gate, "refuse_all", None)
+            if refuse is not None:
+                refuse(f"this robot was switched to map {map_id!r} but {reason} -- restart the nav stack and the "
+                       "bridge")
+            raise MapSyncError(f"this robot now runs map {map_id!r}, but {reason}; nav goals are refused until "
+                               "that is put right")
+        logger.info("use map: done -- this robot runs map %s floor %d version %s; nav restarted (MainPID %d); "
+                    "its position must be set", map_id, floor_index, map_hash[:12], new_pid)
+        return {"map_id": map_id, "floor_index": floor_index, "map_hash": map_hash, "relocalise": True}
+
+    async def _await_restart(self, old_pid: int) -> Optional[int]:
+        """The unit's new MainPID once one that is not `old_pid` appears, or
+        None after NAV_RESTART_WAIT_S."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + NAV_RESTART_WAIT_S
+        while True:
+            pid = await asyncio.to_thread(self._system.main_pid)
+            if pid and pid != old_pid:
+                return pid
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(NAV_RESTART_POLL_S)
+
     def _tell(self, device: DeviceMapHash, relocalise: bool) -> None:
         try:
             self._on_hash(device, relocalise)
@@ -757,7 +1118,8 @@ class MapSync:
             logger.exception("map sync: publishing the new map hash failed")
 
 
-def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None]) -> Optional[MapSync]:
+def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None],
+                   on_switch: Optional[Callable[[str, str, DeviceMapHash], None]] = None) -> Optional[MapSync]:
     """The device's MapSync, or None: with nav off (no relay link, no zone
     gate), and on a device whose shared/ predates SYNC_MAP (0.0.26), where
     SYNC_MAP is then refused as unknown before it gets here."""
@@ -771,7 +1133,7 @@ def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bo
     return MapSync(
         map_id=config.nav_map_id, zones_file=config.nav_zones_file, nav_env_file=config.nav_env_file,
         fetch=http_fetch(config.cloud_api_url, config.cloud_api_key), link=link, zone_gate=zone_gate,
-        on_hash=on_hash,
+        on_hash=on_hash, on_switch=on_switch,
     )
 
 

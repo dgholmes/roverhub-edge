@@ -422,18 +422,51 @@ The output goes to the journal and also to `~/nav_logs/driver.log` and
 §7 work unchanged. Each start moves the previous log to `.log.1`; older runs
 are only in the journal.
 
-**Change maps:**
+**Change maps: use the console (2026-11-20, schema 0.0.29).** Missions ›
+Maps › the map › Robot maps › **Use this map** on the robot (engineers; the
+robot must be standing idle: no walk, no mission run, no survey, not
+E-Stopped). The bridge (`USE_NAV_MAP`, `robot_bridge/map_sync.py`):
+
+1. builds the floor's files from the cloud into `~/maps/<map_id>/`
+   (`floor<i>_localisation.{pgm,yaml}`, `floor<i>_planning.{pgm,yaml}`,
+   `zones.json`) and checks they hash to the console's version — nothing is
+   written if they do not;
+2. records the choice in `~/.local/state/roverhub/nav_map.json`, which the
+   bridge reads over `NAV_MAP_ID` / `NAV_ZONES_FILE` in its `.env`, and
+   `nav_service.sh` over `NAV_MAP_YAML` / `NAV_PLANNING_YAML` in `nav.env`.
+   **Neither env file is edited**;
+3. restarts this unit with the no-sudo restart below, switches its own map in
+   place (no bridge restart), and answers *relocalise*: place the robot again
+   (§6, LiveOps › Set position).
+
+It works on a device that has never had a map: with no map in `nav.env` and no
+choice, the unit stays `active` and waits (journal: *no map yet … Waiting for
+one*), and the first **Use this map** starts it. It is refused
+`REJECTED_NAV_NOT_INSTALLED` where this unit is not installed or nav_ws is not
+built, and `REJECTED_NAV_NOT_RUNNING` where the unit is installed but failed or
+stopped (the bridge has no sudo to start it: `sudo systemctl restart
+roverhub-nav.service`, then try again).
+
+Which map a device runs: `cat ~/.local/state/roverhub/nav_map.json` (no file:
+`nav.env`'s). **To go back to `nav.env`'s maps**, delete that file and restart
+both the nav unit and the bridge.
+
+**Change maps by hand — the fallback** (no console, or a map that is not in
+the cloud). First delete `~/.local/state/roverhub/nav_map.json` if it exists:
+while it does, it overrides everything below.
 
 ```bash
 ssh rover@10.0.12.116
+rm -f ~/.local/state/roverhub/nav_map.json               # the console's choice, if any
 nano ~/.config/roverhub/nav.env                          # NAV_MAP_YAML, NAV_PLANNING_YAML, ...
 ~/roverhub/roverhub-edge/scripts/nav_service.sh --dry-run   # must print "would run"
 sudo systemctl restart roverhub-nav.service
 ```
 
 Then set `NAV_MAP_ID` and `NAV_ZONES_FILE` in the bridge for the new map (§5),
-and place the robot again (§6). A key the file does not list is refused, so a
-typo stops the service rather than silently changing what the robot plans on.
+restart the bridge, and place the robot again (§6). A key the file does not
+list is refused, so a typo stops the service rather than silently changing
+what the robot plans on.
 
 **Restart without sudo.** For the §8 workaround, for example. Stopping the
 wrapper by itself makes systemd start it again:
