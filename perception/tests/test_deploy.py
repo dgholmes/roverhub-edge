@@ -72,7 +72,7 @@ def test_installer_parses():
 def test_installer_checks_every_element_the_pipeline_uses():
     text = INSTALLER.read_text(encoding="utf-8")
     listed = set(re.findall(r"^\s+([a-z0-9]+):[a-z0-9.-]+$", text, re.M))
-    pipeline = build_gst_pipeline("rtsp://127.0.0.1:8554/front", hw_decode=True, max_fps=10)
+    pipeline = build_gst_pipeline("rtsp://127.0.0.1:8554/front", hw_decode=True)
     used = {part.split()[0] for part in pipeline.split("!") if "/" not in part.split()[0]}
     assert used <= listed, used - listed
 

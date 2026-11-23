@@ -9,7 +9,6 @@ Raw frames exist only in memory here; nothing in this module writes to disk.
 from __future__ import annotations
 
 import logging
-import math
 import platform
 import threading
 import time
@@ -40,23 +39,14 @@ class FrameSource(Protocol):
     def close(self) -> None: ...
 
 
-def build_gst_pipeline(url: str, hw_decode: bool, max_fps: Optional[float] = None) -> str:
-    """The RTSP pipeline. `max_fps` drops decoded frames above that rate
-    BEFORE colour conversion and the copy into Python: the camera sends 15 fps
-    and the pipeline uses target_fps (10), so a third of the frames used to be
-    converted, copied and thrown away. On the Jetson the drop sits on the
-    decoder's NVMM buffers, ahead of nvvidconv (measured 2026-11-19: 1.25 s ->
-    0.93 s of CPU per 12 s of stream). H.264 itself is still decoded in full:
-    every P-frame depends on the one before."""
-    decode = "nvv4l2decoder" if hw_decode else "avdec_h264"
-    rate = f" ! videorate drop-only=true max-rate={math.ceil(max_fps)}" if max_fps else ""
-    convert = " ! nvvidconv" if hw_decode else ""
+def build_gst_pipeline(url: str, hw_decode: bool) -> str:
+    decode = "nvv4l2decoder ! nvvidconv" if hw_decode else "avdec_h264"
     # TCP with a 3 s timeout: a go2rtc session left open with nothing behind
     # it (robot rebooting, cable pulled) must error out so the source
     # reconnects, not block read() forever (review I6).
     return (f"rtspsrc location={url} protocols=tcp tcp-timeout=3000000 latency=0 "
             "drop-on-latency=true ! rtph264depay ! "
-            f"h264parse ! {decode}{rate}{convert} ! video/x-raw,format=BGRx ! videoconvert ! "
+            f"h264parse ! {decode} ! video/x-raw,format=BGRx ! videoconvert ! "
             "video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false")
 
 
@@ -143,20 +133,13 @@ class _ThreadedSource:
 class RtspFrameSource(_ThreadedSource):
     """GStreamer pipeline when this OpenCV has GStreamer (hardware decode on
     aarch64, i.e. the Jetson), else OpenCV's FFmpeg backend on the bare URL --
-    the dev-machine path, since pip's opencv-python has no GStreamer.
-    `max_fps` caps the GStreamer pipeline's rate (build_gst_pipeline); the
-    FFmpeg path delivers every frame and the pipeline's pacing skips them."""
-
-    def __init__(self, url: str, camera: str, max_fps: Optional[float] = None) -> None:
-        self.max_fps = max_fps
-        super().__init__(url, camera)
+    the dev-machine path, since pip's opencv-python has no GStreamer."""
 
     def _run_once(self) -> bool:
         import cv2
 
         if _has_gstreamer(cv2):
-            cap = cv2.VideoCapture(build_gst_pipeline(self.url, _is_aarch64(), self.max_fps),
-                                   cv2.CAP_GSTREAMER)
+            cap = cv2.VideoCapture(build_gst_pipeline(self.url, _is_aarch64()), cv2.CAP_GSTREAMER)
         else:
             # FFmpeg's own default is 30 s; a dropped stream must surface well
             # inside the 5 s the pipeline has to report it unavailable.
@@ -238,10 +221,10 @@ class FileFrameSource:
         self._cap.release()
 
 
-def open_frame_source(url: str, camera: str, max_fps: Optional[float] = None) -> FrameSource:
+def open_frame_source(url: str, camera: str) -> FrameSource:
     lower = url.lower()
     if lower.startswith("rtsp://"):
-        return RtspFrameSource(url, camera, max_fps=max_fps)
+        return RtspFrameSource(url, camera)
     if lower.startswith(("http://", "https://")):
         return MjpegFrameSource(url, camera)
     return FileFrameSource(url, camera)
