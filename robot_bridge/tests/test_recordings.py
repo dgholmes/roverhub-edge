@@ -182,6 +182,20 @@ def test_keep_writes_and_removes_the_keep_file(tmp_path):
     assert not (tmp_path / "sv-2").exists()
 
 
+def test_keep_and_unkeep_are_fsynced_in_the_survey_directory(tmp_path, monkeypatch):
+    """Final review M3: the KEEP file's creation or removal survives a power
+    cut (retention would otherwise delete a recording the operator kept)."""
+    import site_choice
+
+    synced = []
+    monkeypatch.setattr(site_choice, "fsync_directory", lambda d: synced.append(Path(d)))
+    sdir = survey(tmp_path, "sv-1")
+    recordings.set_keep(tmp_path, "sv-1", True)
+    assert synced == [sdir]
+    recordings.set_keep(tmp_path, "sv-1", False)
+    assert synced == [sdir, sdir]
+
+
 def test_retention_honours_the_keep_file_set_keep_writes(tmp_path):
     from survey_pipeline import retention
 

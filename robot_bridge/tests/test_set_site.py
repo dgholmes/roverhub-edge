@@ -58,11 +58,21 @@ class FakeSurvey:
 
 
 class FakeSync:
+    """MapSync as SET_SITE sees it: `active`, and the nav unit's restart
+    (MapSync.restart_nav_for_move), recorded with what the files held when
+    it was asked for."""
+
     def __init__(self, active=False):
         self.active = active
+        self.nav_restarts = []
+
+    def restart_nav_for_move(self):
+        self.nav_restarts.append((site_choice.read(), nav_map_choice.read_bytes()))
+        return 4242
 
 
-def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None, restart=True, cmd_timeout_s=10.0):
+def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None, restart=True, cmd_timeout_s=10.0,
+            site_id=HERE):
     """`events` records acks ("ack", stage) and restarts ("restart", site)
     in the order they happen."""
     safety = SafetyManager(make_config())
@@ -72,7 +82,7 @@ def _sender(make_config, events, nav=None, executor=None, survey=None, sync=None
         safety.survey_source = lambda: survey.lidar_held
     sender = CommandSender(
         _StubAdapter(), safety, lambda c: events.append(("ack", c.current_stage)),
-        battery_percent_provider=lambda: 80.0, nav=nav, map_sync=sync, survey=survey, site_id=HERE,
+        battery_percent_provider=lambda: 80.0, nav=nav, map_sync=sync, survey=survey, site_id=site_id,
         cmd_timeout_s=cmd_timeout_s,
         restart_bridge=(lambda site: events.append(("restart", site))) if restart else None)
     if executor is not None:
@@ -158,8 +168,230 @@ async def test_a_bridge_that_cannot_restart_itself_refuses(make_config):
     sender, _ = _sender(make_config, events, restart=False)
     result = await sender.handle_command(_cmd({"site_id": THERE}))
     assert result.current_stage == "execution_failed"
+    # Final review M6: a code the console can word, not a bare sentence.
+    assert result.failure_reason.startswith("REJECTED_SITE_MOVE_UNAVAILABLE:"), result.failure_reason
     assert "restart" in result.failure_reason and "systemd" in result.failure_reason
     assert not os.path.exists(_site_file())
+
+
+async def test_an_old_shared_refuses_with_a_code_and_says_how_to_update(make_config, monkeypatch):
+    """Final review M6: not REJECTED_INVALID_PARAMS, and what to do."""
+    from shared.schemas import commands as schema
+
+    monkeypatch.delattr(schema, "SetSiteParams")
+    events = []
+    sender, _ = _sender(make_config, events)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_failed"
+    assert result.failure_reason.startswith("REJECTED_SITE_MOVE_UNAVAILABLE:"), result.failure_reason
+    assert "0.0.29" in result.failure_reason and "update_edge.sh" in result.failure_reason
+    assert not os.path.exists(_site_file())
+
+
+# ---- the nav stack follows the move (final review I2) ------------------------------
+
+
+async def test_moving_back_to_the_env_site_restarts_nav_onto_envs_map(make_config, monkeypatch):
+    """The bug: the map choice was removed but Nav2 kept running the other
+    site's map while the restarted bridge read .env's. Now the nav unit is
+    restarted after the files move, so both read .env's / nav.env's."""
+    monkeypatch.setenv("SITE_ID", HERE)
+    monkeypatch.setenv("NAV_MAP_ID", "map-from-env")
+    monkeypatch.setenv("NAV_ZONES_FILE", "/env/zones.json")
+    site_choice.write(THERE)
+    nav_map_choice.write(CHOICE)                       # a map chosen at THERE
+    sync = FakeSync()
+    events = []
+    sender, _ = _sender(make_config, events, sync=sync, site_id=THERE)
+    result = await sender.handle_command(_cmd({"site_id": HERE}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    # Asked for once, after the site was written and the choice removed.
+    assert sync.nav_restarts == [(HERE, None)]
+    config = BridgeConfig.from_env()
+    assert (config.site_id, config.nav_map_id, config.nav_zones_file) == \
+        (HERE, "map-from-env", "/env/zones.json")
+
+
+async def test_moving_elsewhere_restarts_nav_and_leaves_the_bridge_with_no_map(make_config, monkeypatch):
+    monkeypatch.setenv("SITE_ID", HERE)
+    monkeypatch.setenv("NAV_MAP_ID", "map-from-env")
+    nav_map_choice.write(CHOICE)
+    sync = FakeSync()
+    events = []
+    sender, _ = _sender(make_config, events, sync=sync)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert sync.nav_restarts == [(THERE, None)]
+    config = BridgeConfig.from_env()
+    assert (config.site_id, config.nav_map_id, config.nav_zones_file) == (THERE, "", "")
+
+
+async def test_a_failed_move_restarts_nothing(make_config, monkeypatch):
+    def _full(site_id, path=None):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(site_choice, "write", _full)
+    nav_map_choice.write(CHOICE)
+    sync = FakeSync()
+    events = []
+    sender, _ = _sender(make_config, events, sync=sync)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_failed"
+    assert sync.nav_restarts == []
+    assert nav_map_choice.read() == CHOICE
+
+
+async def test_a_nav_restart_that_fails_never_fails_the_move(make_config):
+    class _Broken(FakeSync):
+        def restart_nav_for_move(self):
+            raise RuntimeError("systemctl exploded")
+
+    nav_map_choice.write(CHOICE)
+    events = []
+    sender, _ = _sender(make_config, events, sync=_Broken())
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert site_choice.read() == THERE and nav_map_choice.read() is None
+    assert events[-1] == ("restart", THERE)
+
+
+async def test_with_nav_off_the_move_still_happens(make_config):
+    """No MapSync (NAV_ENABLED off): nothing to restart, the move goes on."""
+    events = []
+    sender, _ = _sender(make_config, events, sync=None)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+
+
+def _nav_system(**kw):
+    from tests.test_use_nav_map import FakeSystem
+
+    return FakeSystem(**kw)
+
+
+def _real_sync(system):
+    from map_sync import MapSync
+
+    return MapSync(map_id="", zones_file="", nav_env_file="", fetch=lambda p: b"", link=None, zone_gate=None,
+                   on_hash=lambda *a: None, system=system)
+
+
+def test_map_sync_restarts_the_nav_unit_for_a_move_the_no_sudo_way():
+    import signal
+
+    system = _nav_system(pid=4242)
+    assert _real_sync(system).restart_nav_for_move() == 4242
+    assert system.signals == [(4242, signal.SIGINT)]
+
+
+@pytest.mark.parametrize("kw", [
+    {"installed": "roverhub-nav.service is not installed on this device"},
+    {"signal_error": PermissionError(1, "Operation not permitted")},
+    {"pid": 1},
+])
+def test_a_nav_unit_that_cannot_be_restarted_is_skipped_never_raised(kw):
+    system = _nav_system(**kw)
+    assert _real_sync(system).restart_nav_for_move() is None
+    assert system.signals == []
+
+
+def test_a_nav_unit_with_no_main_process_is_left_to_start_on_the_new_files():
+    system = _nav_system(pid=0)
+    assert _real_sync(system).restart_nav_for_move() == 0
+    assert system.signals == []
+
+
+# ---- nothing else starts while the robot moves (final review M1) ----------------------
+
+
+async def _moving(make_config, monkeypatch, outcome="ok"):
+    """A SET_SITE held inside its file move until `release` is set; returns
+    (sender, safety, task, release, events)."""
+    import threading
+
+    release = threading.Event()
+    real = command_sender._move_site_files
+
+    def _held(site_id, *args, **kwargs):
+        release.wait(5)
+        if outcome == "fail":
+            raise OSError(28, "No space left on device")
+        return real(site_id, *args, **kwargs)
+
+    monkeypatch.setattr(command_sender, "_move_site_files", _held)
+    events = []
+    sender, safety = _sender(make_config, events)
+    task = asyncio.ensure_future(sender.handle_command(_cmd({"site_id": THERE})))
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if sender._site_moving:
+            break
+    assert sender._site_moving
+    return sender, safety, task, release, events
+
+
+def _other(kind, by="engineer-1"):
+    return Command(command_id=f"c-{kind}-during-move", robot_id="robot-dev-01", type=kind, label=kind,
+                   params={}, initiated_by=by)
+
+
+async def test_while_the_files_move_new_work_is_refused(make_config, monkeypatch):
+    sender, _, task, release, _ = await _moving(make_config, monkeypatch)
+    try:
+        for kind in sorted(command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES):
+            result = await sender.handle_command(_other(kind))
+            assert result.current_stage == "execution_failed", kind
+            assert result.failure_reason.startswith("REJECTED_SITE_MOVING"), (kind, result.failure_reason)
+    finally:
+        release.set()
+    result = await task
+    assert result.current_stage == "execution_completed", result.failure_reason
+    # It moved: the bridge is going, so the lock stays until it has.
+    assert sender._site_moving
+
+
+def test_the_site_move_lock_never_holds_a_stop():
+    locked = command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES
+    assert locked == {"SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY",
+                      "DELETE_SURVEY_RECORDING", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL"}
+    for stop in ("ESTOP", "RESET_ESTOP", "STOP_MISSION", "RELEASE_CONTROL", "NAV_CANCEL", "STOP_SURVEY",
+                 "SET_STATE", "DRIVE"):
+        assert stop not in locked
+
+
+async def test_an_estop_during_the_move_is_never_refused_for_it(make_config, monkeypatch):
+    sender, safety, task, release, _ = await _moving(make_config, monkeypatch)
+    try:
+        result = await sender.handle_command(_other("ESTOP"))
+        assert not (result.failure_reason or "").startswith("REJECTED_SITE_MOVING"), result.failure_reason
+        assert safety.estop_active
+    finally:
+        release.set()
+    await task
+
+
+async def test_a_failed_move_lifts_the_lock(make_config, monkeypatch):
+    sender, _, task, release, _ = await _moving(make_config, monkeypatch, outcome="fail")
+    release.set()
+    result = await task
+    assert result.current_stage == "execution_failed"
+    assert not sender._site_moving
+    again = await sender.handle_command(_other("TAKE_CONTROL"))
+    assert not (again.failure_reason or "").startswith("REJECTED_SITE_MOVING"), again.failure_reason
+
+
+async def test_a_move_that_fails_after_its_wait_lifts_the_lock_too(make_config, monkeypatch):
+    def _slow_and_full(site_id, path=None):
+        import time
+        time.sleep(0.3)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(site_choice, "write", _slow_and_full)
+    events = []
+    sender, _ = _sender(make_config, events, cmd_timeout_s=0.05)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_failed"
+    assert not sender._site_moving
 
 
 def test_the_restart_seam_is_given_only_under_systemd():
@@ -175,10 +407,10 @@ async def test_a_move_that_outlives_the_wait_still_acks_restarting(make_config, 
     for it: the ack never says timed_out over a site choice already written."""
     real = command_sender._move_site_files
 
-    def _slow(site_id):
+    def _slow(site_id, *args):
         import time
         time.sleep(0.3)
-        real(site_id)
+        real(site_id, *args)
 
     monkeypatch.setattr(command_sender, "_move_site_files", _slow)
     nav_map_choice.write(CHOICE)
@@ -327,3 +559,33 @@ async def test_site_restart_ends_the_bridge_even_if_the_goodbye_fails():
     restart.request(THERE)
     with pytest.raises(BridgeRestart):
         await asyncio.wait_for(task, 1.0)
+
+
+async def test_a_move_that_fails_any_other_way_lifts_the_lock_too(make_config, monkeypatch):
+    def _odd(site_id, *args):
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(command_sender, "_move_site_files", _odd)
+    events = []
+    sender, _ = _sender(make_config, events)
+    result = await sender.handle_command(_cmd({"site_id": THERE}))
+    assert result.current_stage == "execution_failed"
+    assert not sender._site_moving and not any(e[0] == "restart" for e in events)
+
+
+async def test_use_nav_map_on_an_old_shared_says_how_to_update(make_config, monkeypatch):
+    """Final review M6: the old-schema refusal says what to do."""
+    from shared.schemas import commands as schema
+
+    class _Sync(FakeSync):
+        def begin_use(self, *a):
+            raise AssertionError("never reached")
+
+    monkeypatch.delattr(schema, "UseNavMapParams")
+    events = []
+    sender, _ = _sender(make_config, events, sync=_Sync())
+    result = await sender.handle_command(Command(
+        command_id="c-use-old", robot_id="robot-dev-01", type="USE_NAV_MAP", label="USE_NAV_MAP",
+        params={"map_id": "map-lobby", "floor_index": 0, "map_hash": "ab" * 32}, initiated_by="engineer-1"))
+    assert result.failure_reason.startswith("REJECTED_MAP_SYNC_UNAVAILABLE:"), result.failure_reason
+    assert "update_edge.sh" in result.failure_reason

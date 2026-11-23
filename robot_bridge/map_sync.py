@@ -603,6 +603,29 @@ def signalable(pid) -> bool:
     return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
 
 
+def sigint_nav_unit(system: "NavServiceSystem", why: str) -> int:
+    """The no-sudo restart of the nav unit (guide 15): read its MainPID and
+    send it SIGINT; nav_service.sh stops both children and exits, and
+    Restart=always starts it again on the files as they are now. Returns the
+    PID signalled, or 0 when the unit has no main process (stopped, or between
+    a stop and its restart: it reads the new files when it starts). Raises
+    OSError / ValueError when nothing was signalled. `why` starts every log
+    line ("use map", "move to site"). Blocking: call it in a worker thread."""
+    pid = system.main_pid()
+    if pid == 0:
+        logger.info("%s: %s has no main process (stopped, or between a stop and its restart); it reads the new "
+                    "files when it starts", why, system.unit)
+        return 0
+    if not signalable(pid):
+        raise ValueError(f"{system.unit}'s MainPID is {pid}, which is never signalled")
+    try:
+        system.signal(pid, signal.SIGINT)
+        logger.info("%s: SIGINT sent to %s (MainPID %d) to restart it on the new files", why, system.unit, pid)
+    except ProcessLookupError:
+        logger.info("%s: %s (MainPID %d) had already exited; systemd restarts it", why, system.unit, pid)
+    return pid
+
+
 class NavServiceSystem:
     """The OS calls USE_NAV_MAP makes about roverhub-nav.service (cf.
     survey_pipeline/rebuild.py System); tests replace it with a fake, so no
@@ -1058,22 +1081,37 @@ class MapSync:
         been written by then, and the caller puts it back."""
         import nav_map_choice
 
-        system = self._system
         nav_map_choice.write(choice)
         logger.info("use map: recorded the choice in %s", nav_map_choice.choice_path())
-        # Read again: it may have restarted since the check before the build.
-        pid = system.main_pid()
-        if pid == 0:
-            logger.info("use map: %s is between a stop and its restart; it starts on the new map", system.unit)
-            return 0
-        if not signalable(pid):
-            raise ValueError(f"{system.unit}'s MainPID is {pid}, which is never signalled")
+        # Reads the MainPID again: it may have restarted since the check
+        # before the build.
+        return sigint_nav_unit(self._system, "use map")
+
+    def restart_nav_for_move(self) -> Optional[int]:
+        """"Move to site" (SET_SITE): once the map choice is removed and the
+        site written, restart the nav unit the way "Use this map" does, so
+        Nav2 loads what the restarted bridge will read -- nav.env's map, which
+        the bridge also uses at .env's site, or, at any other site, nav.env's
+        map under a bridge that has no map and refuses every goal (config.py).
+        Without this Nav2 kept the old site's chosen map (final review I2).
+
+        Blocking (systemctl): call it in a worker thread. Never raises -- the
+        move has happened by now and must not be failed by its nav stack:
+        returns the PID signalled, 0 for a unit with no main process (it
+        reads the new files when it starts), or None when it was not
+        restarted (not installed, or the signal could not be sent), logged."""
+        system = self._system
+        problem = system.installed()
+        if problem is not None:
+            logger.warning("move to site: the nav stack is not restarted: %s", problem)
+            return None
         try:
-            system.signal(pid, signal.SIGINT)
-            logger.info("use map: SIGINT sent to %s (MainPID %d) to restart it on the new map", system.unit, pid)
-        except ProcessLookupError:
-            logger.info("use map: %s (MainPID %d) had already exited; systemd restarts it", system.unit, pid)
-        return pid
+            return sigint_nav_unit(system, "move to site")
+        except (OSError, ValueError) as exc:
+            logger.error("move to site: the nav stack could not be restarted (%s); until it is, it runs the map it "
+                         "had and the bridge refuses goals that do not match -- on the device: sudo systemctl "
+                         "restart %s", exc, system.unit)
+            return None
 
     async def use_map(self, map_id: str, floor_index: int, map_hash: str) -> dict:
         """One whole USE_NAV_MAP (module doc, USE THIS MAP); returns the

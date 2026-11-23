@@ -89,14 +89,16 @@ def read(path: Optional[str] = None) -> Optional[NavMapChoice]:
     for a file that exists but is not a usable choice."""
     where = choice_path(path)
     try:
-        with open(where, encoding="utf-8") as handle:
+        with open(where, "rb") as handle:
             raw = handle.read()
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except OSError as exc:  # a directory there, no permission, an I/O error
         raise NavMapChoiceError(f"cannot read {where}: {exc.strerror or exc}") from None
     try:
-        doc = json.loads(raw)
+        # UnicodeDecodeError is a ValueError: garbage bytes are "not JSON"
+        # (final review I1 -- uncaught, it crash-looped the bridge).
+        doc = json.loads(raw.decode("utf-8"))
     except ValueError:
         raise NavMapChoiceError(f"{where} is not JSON") from None
     if not isinstance(doc, dict):
@@ -140,6 +142,16 @@ def _replace(where: str, data: bytes) -> None:
         except OSError:
             pass
         raise
+    _fsync_directory(directory)
+
+
+def _fsync_directory(directory: str) -> None:
+    """The rename or removal survives a power cut before the restart that
+    follows it (the Jetson's abrupt restarts are power cuts): site_choice's
+    helper, one copy of it."""
+    import site_choice
+
+    site_choice.fsync_directory(directory)
 
 
 def write(choice: NavMapChoice, path: Optional[str] = None) -> None:
@@ -153,13 +165,14 @@ def write(choice: NavMapChoice, path: Optional[str] = None) -> None:
 
 
 def put_back(previous: Optional[bytes], path: Optional[str] = None) -> None:
-    """Restore what read_bytes() returned: those bytes, or no file at all.
-    Raises OSError."""
+    """Restore what read_bytes() returned: those bytes, or no file at all,
+    fsynced in the directory like write(). Raises OSError."""
     where = choice_path(path)
     if previous is None:
         try:
             os.remove(where)
         except FileNotFoundError:
-            pass
+            return
+        _fsync_directory(os.path.dirname(where) or ".")
         return
     _replace(where, previous)

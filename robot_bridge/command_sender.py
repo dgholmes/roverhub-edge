@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -256,26 +255,64 @@ def _volume_fraction(params: dict) -> float:
     return max(0.0, min(100.0, volume_pct)) / 100.0
 
 
-def _move_site_files(site_id: str) -> None:
+def _chosen_floor(map_id: str) -> Optional[int]:
+    """The floor "Use this map" chose, when it chose `map_id`; else None (no
+    choice, another map's, or a choice that cannot be read -- map_sync then
+    refuses on its own reading of the same file)."""
+    import nav_map_choice
+
+    try:
+        choice = nav_map_choice.read()
+    except (OSError, ValueError):  # NavMapChoiceError is a ValueError
+        return None
+    if choice is None or choice.map_id != map_id:
+        return None
+    return choice.floor_index
+
+
+# "Move to site" (SET_SITE): refused REJECTED_SITE_MOVING from the moment its
+# files start moving until the bridge has restarted -- or, if the move fails,
+# until it has failed (final review M1). New work only: E-Stop and everything
+# that stops or releases the robot are never in here.
+SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
+    "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
+    "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL",
+})
+
+# What an old shared/ refusal says to do about it.
+UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
+
+
+def _move_site_files(site_id: str, restart_nav: Optional[Callable[[], object]] = None) -> None:
     """SET_SITE's files: the map choice removed, then the site choice written;
     on a failed write the map choice is put back as it was. Raises OSError
-    (or site_choice.SiteChoiceError)."""
+    (or site_choice.SiteChoiceError). Then, once both are on disk,
+    `restart_nav` (MapSync.restart_nav_for_move): Nav2 must load what the
+    restarted bridge reads (final review I2). Its failure is logged, never
+    raised -- the move has happened."""
     import nav_map_choice
     import site_choice
 
     previous = nav_map_choice.read_bytes()
+    # Both fsync their directory (the removal survives a power cut before the
+    # restart, like the write).
     nav_map_choice.put_back(None)
-    # The removal survives a power cut before the restart, like the write.
-    site_choice.fsync_directory(os.path.dirname(nav_map_choice.choice_path()))
     try:
         site_choice.write(site_id)
     except BaseException:
         try:
             nav_map_choice.put_back(previous)
-            site_choice.fsync_directory(os.path.dirname(nav_map_choice.choice_path()))
         except OSError:
             logger.exception("could not put the map choice back in %s", nav_map_choice.choice_path())
         raise
+    if restart_nav is None:
+        logger.warning("moving to site %s: nav is off on this bridge, so its nav stack is not restarted -- if "
+                       "roverhub-nav runs here, restart it so it drops the old site's map", site_id)
+        return
+    try:
+        restart_nav()
+    except Exception:  # noqa: BLE001 -- never fail a move that has happened
+        logger.exception("moving to site %s: restarting the nav stack failed", site_id)
 
 
 class CommandSender:
@@ -324,6 +361,10 @@ class CommandSender:
         # command's timeout so it never stops half-way; a timeout then waits
         # for it, unbounded (_settle_site_move), so the ack agrees with the files.
         self._site_move: Optional[asyncio.Future] = None
+        # Set when a SET_SITE starts moving its files, and only cleared when
+        # the move fails: SITE_MOVE_LOCKED_COMMAND_TYPES are refused
+        # REJECTED_SITE_MOVING until the bridge restarts (final review M1).
+        self._site_moving = False
         # Told whether the nav stack is localised on its map (0.0.29,
         # BridgeRegistration.nav_localised): True after a RESET_POSITION the
         # lidar confirmed or corrected, False after one it could not, and
@@ -498,6 +539,11 @@ class CommandSender:
                 estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
         self._advance(command, "cloud_received", ack)
         self._advance(command, "cloud_validated", ack)
+        if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
+            command.failure_reason = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge "
+                                      "is restarting -- try again once it is back online there")
+            self._advance(command, "execution_failed", ack)
+            return command
         if command.type == "ESTOP":
             # Every motion cut that needs no answer from the robot, before it is
             # asked anything: tracked motions first (a LINE_WALK kept walking
@@ -668,6 +714,7 @@ class CommandSender:
             # Shielded: a shutdown cancelling this wait must not cancel the move.
             await asyncio.shield(move)
         except Exception as exc:  # noqa: BLE001 -- the move's own failure, said in the ack
+            self._site_moving = False
             return f"moving the robot failed: {exc}"
         site = (command.params or {}).get("site_id", "")
         command.result = {"site_id": site, "restarting": True}
@@ -1101,7 +1148,8 @@ class CommandSender:
                 handler = getattr(self._survey, "set_survey_keep" if keep else "delete_recording", None)
                 if model is None or handler is None:
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
-                                            "than keeping or deleting a recording (schema 0.0.29)")
+                                            "than keeping or deleting a recording (schema 0.0.29) -- "
+                                            f"{UPDATE_SHARED_0_0_29}")
                 command.result = await handler(_validated(model, params, ()), by)
             elif kind == "SKIP_MOVING_SEARCH":
                 # "Skip for now" (0.0.29): the ack's result is {"skipped": true},
@@ -1110,7 +1158,8 @@ class CommandSender:
                 model = getattr(schema, "SurveyIdParams", None)
                 if model is None or not hasattr(self._survey, "skip_moving"):
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
-                                            "than skipping the search for things that moved (schema 0.0.29)")
+                                            "than skipping the search for things that moved (schema 0.0.29) -- "
+                                            f"{UPDATE_SHARED_0_0_29}")
                 command.result = await self._survey.skip_moving(_validated(model, params, ()), by)
             elif kind == "REPROCESS_SURVEY":
                 # "Process again" / "Rebuild from recording" (0.0.29): returns
@@ -1119,7 +1168,8 @@ class CommandSender:
                 model = getattr(schema, "ReprocessSurveyParams", None)
                 if model is None or not hasattr(self._survey, "reprocess"):
                     raise SdkExecutionError("REJECTED_SURVEY_UNAVAILABLE: this robot's software is older "
-                                            "than processing a survey again (schema 0.0.29)")
+                                            "than processing a survey again (schema 0.0.29) -- "
+                                            f"{UPDATE_SHARED_0_0_29}")
                 result = await self._survey.reprocess(_validated(model, params, ("floor_index",)), by)
                 if isinstance(result, dict):
                     command.result = result
@@ -1193,6 +1243,15 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: this robot is set up for map {self._nav_map_id!r}, not "
                 f"{request.map_id!r} -- its NAV_MAP_ID names the map it runs")
+        chosen_floor = await asyncio.to_thread(_chosen_floor, request.map_id)
+        if chosen_floor is not None and chosen_floor != request.floor_index:
+            # "Use this map" chose another floor of this map: a sync would put
+            # this floor's grids into the chosen floor's files (final review M4).
+            raise SdkExecutionError(
+                f"REJECTED_NAV_MAP_MISMATCH: this robot runs floor {chosen_floor} of map {request.map_id!r}, "
+                f"not floor {request.floor_index} -- use \"Use this map\" for floor {request.floor_index} "
+                "to change floors")
+        # Synchronous from here to begin().
         if self._safety.estop_active:
             raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before sending a map")
         executor = self._mission_executor
@@ -1239,7 +1298,8 @@ class CommandSender:
 
         model = getattr(schema, "UseNavMapParams", None)
         if model is None:
-            raise SdkExecutionError("REJECTED_MAP_SYNC_UNAVAILABLE: this robot's shared/ is older than 0.0.29")
+            raise SdkExecutionError(
+                f"REJECTED_MAP_SYNC_UNAVAILABLE: this robot's shared/ is older than 0.0.29 -- {UPDATE_SHARED_0_0_29}")
         request = _validated(model, params, ("floor_index",))
         from nav_map_choice import plain_map_id
 
@@ -1290,14 +1350,19 @@ class CommandSender:
         map being sent or used -- or when this bridge cannot restart itself.
         Then: the map choice is removed (a map belongs to one site; put back
         if the site cannot be written), the site choice written
-        (site_choice.py, read at start over SITE_ID), and handle_command asks
-        for the restart once the ack is out. Returns the ack's result:
-        {"site_id", "restarting": true}."""
+        (site_choice.py, read at start over SITE_ID), the nav unit restarted
+        so Nav2 loads what the restarted bridge reads (MapSync.
+        restart_nav_for_move; skipped, logged, when it cannot be), and
+        handle_command asks for the restart once the ack is out. From the
+        move's start, SITE_MOVE_LOCKED_COMMAND_TYPES are refused
+        REJECTED_SITE_MOVING until the bridge has gone (or the move failed).
+        Returns the ack's result: {"site_id", "restarting": true}."""
         from shared.schemas import commands as schema
 
         model = getattr(schema, "SetSiteParams", None)
         if model is None:
-            raise SdkExecutionError("REJECTED_INVALID_PARAMS: this robot's shared/ is older than 0.0.29")
+            raise SdkExecutionError(
+                f"REJECTED_SITE_MOVE_UNAVAILABLE: this robot's shared/ is older than 0.0.29 -- {UPDATE_SHARED_0_0_29}")
         request = _validated(model, params, ())
         import site_choice
 
@@ -1307,8 +1372,10 @@ class CommandSender:
         if self._site_id is not None and request.site_id == self._site_id:
             raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already at site {request.site_id}")
         if self._restart_bridge is None:
-            raise SdkExecutionError("this bridge cannot restart itself (it is not run by systemd), so it cannot "
-                                    "move to another site -- change SITE_ID in its .env and restart it")
+            raise SdkExecutionError("REJECTED_SITE_MOVE_UNAVAILABLE: this bridge cannot restart itself (it is not "
+                                    "run by systemd), so it cannot move to another site -- run it as the "
+                                    "roverhub-bridge service (guide 06), or change SITE_ID in its .env and "
+                                    "restart it by hand")
         if self._safety.estop_active:
             raise SdkExecutionError("REJECTED_ESTOP: the robot is in E-Stop -- release it before moving it "
                                     "to another site")
@@ -1342,16 +1409,28 @@ class CommandSender:
         # Shielded, like a map switch: the command's timeout stops the wait,
         # never the move (a cut one would leave the map choice gone and the
         # site unwritten); handle_command then settles it (_settle_site_move).
-        move = asyncio.ensure_future(asyncio.to_thread(_move_site_files, request.site_id))
+        # From here until the bridge has restarted, new work is refused
+        # (SITE_MOVE_LOCKED_COMMAND_TYPES); set with no await since the checks.
+        self._site_moving = True
+        restart_nav = getattr(sync, "restart_nav_for_move", None) if sync is not None else None
+        move = asyncio.ensure_future(asyncio.to_thread(_move_site_files, request.site_id, restart_nav))
         self._site_move = move
         try:
             await asyncio.shield(move)
         except (OSError, ValueError) as exc:
             self._site_move = None
+            self._site_moving = False
             raise SdkExecutionError(f"moving the robot failed: {exc}") from None
+        except Exception:
+            # Anything else failed it too (never a CancelledError, which is
+            # the command's timeout: _settle_site_move then waits for the move).
+            self._site_move = None
+            self._site_moving = False
+            raise
         self._site_move = None
-        logger.warning("moving to site %s: the site choice is written and the map choice cleared (%s); "
-                       "the bridge restarts once the ack is out", request.site_id, nav_map_choice.choice_path())
+        logger.warning("moving to site %s: the site choice is written, the map choice cleared (%s) and the nav "
+                       "stack restarted; the bridge restarts once the ack is out", request.site_id,
+                       nav_map_choice.choice_path())
         return {"site_id": request.site_id, "restarting": True}
 
     async def warm_up(self, robot_type: Optional[str]) -> None:

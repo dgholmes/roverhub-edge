@@ -148,12 +148,18 @@ def _survey_dir(root: Path, survey_id: str) -> Path:
 
 
 def set_keep(root: Path, survey_id: str, keep: bool) -> None:
-    """Write (keep) or remove the survey's KEEP file; either is idempotent."""
-    marker = _survey_dir(root, survey_id) / _retention().KEEP_FILE
+    """Write (keep) or remove the survey's KEEP file; either is idempotent.
+    The survey directory is fsynced after, so the change survives a power cut
+    (retention reads KEEP to decide what it may delete)."""
+    import site_choice  # its fsync_directory: one copy of it
+
+    sdir = _survey_dir(root, survey_id)
+    marker = sdir / _retention().KEEP_FILE
     if keep:
         marker.touch(exist_ok=True)
     else:
         marker.unlink(missing_ok=True)
+    site_choice.fsync_directory(str(sdir))
 
 
 def recording_parts(survey: Path) -> List[Path]:

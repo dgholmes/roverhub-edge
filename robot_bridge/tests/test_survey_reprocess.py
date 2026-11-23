@@ -140,6 +140,34 @@ async def test_reprocess_refused_while_a_survey_records_or_processes(rig):
     assert len(r.pipeline.calls) == 2
 
 
+async def test_reprocess_pre_checks_touch_the_disk_off_the_loop_in_one_thread(rig, monkeypatch):
+    """Final review M5: the recording's rglob and the params.json write ran
+    on the event loop; both now run in one worker thread."""
+    import threading
+
+    loop_thread = threading.get_ident()
+    seen = {}
+    real_has, real_write = sc.has_recording, sc._atomic_write
+
+    def _has(sdir):
+        seen["has_recording"] = threading.get_ident()
+        return real_has(sdir)
+
+    def _write(path, text):
+        if Path(path).name == "params.json":
+            seen["params.json"] = threading.get_ident()
+        return real_write(path, text)
+
+    monkeypatch.setattr(sc, "has_recording", _has)
+    monkeypatch.setattr(sc, "_atomic_write", _write)
+    r = rig()
+    recorded(r.root)
+    await r.c.reprocess(reprocess_params(floor_index=0), "operator-1")
+    assert set(seen) == {"has_recording", "params.json"}
+    assert loop_thread not in seen.values()
+    assert seen["has_recording"] == seen["params.json"]
+
+
 async def test_reprocess_refused_when_the_bag_is_gone(rig):
     r = rig()
     sdir = recorded(r.root, bag=False)
@@ -191,6 +219,12 @@ async def test_status_reports_processing_then_done(rig):
     await settle(r.c, "processing")
     # while it runs, a bridge restart would know to say so (survey-active.json)
     assert json.loads(r.state_file.read_text())["state"] == "processing"
+    # The pre-checks now end in a worker thread (final review M5), so the
+    # processing task may take its first step a loop turn after "processing".
+    for _ in range(400):
+        if r.c.status.stage == "Finding what moved":
+            break
+        await asyncio.sleep(0.005)
     assert r.c.status.stage == "Finding what moved"
     r.pipeline.release.set()
     await task

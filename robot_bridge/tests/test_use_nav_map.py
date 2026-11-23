@@ -423,6 +423,62 @@ def test_a_choice_file_is_checked(doc, words):
         nav_map_choice.read()
 
 
+@pytest.mark.parametrize("raw", [b"\xff\xfe\x00garbage\x80", b'{"map_id": "\xc3\x28"}'])
+def test_a_choice_file_that_is_not_utf8_is_a_choice_error(raw):
+    """Final review I1: never a bare UnicodeDecodeError out of read()."""
+    os.makedirs(os.path.dirname(_choice_file()), exist_ok=True)
+    with open(_choice_file(), "wb") as handle:
+        handle.write(raw)
+    with pytest.raises(nav_map_choice.NavMapChoiceError, match="not JSON"):
+        nav_map_choice.read()
+
+
+def test_a_directory_at_the_choice_path_is_a_choice_error():
+    os.makedirs(_choice_file())
+    with pytest.raises(nav_map_choice.NavMapChoiceError):
+        nav_map_choice.read()
+
+
+@pytest.mark.parametrize("make", ["garbage", "directory", "oserror", "valueerror"])
+def test_an_unreadable_choice_never_stops_the_bridge_starting(monkeypatch, make):
+    """Final review I1: a broken nav_map.json crash-looped the bridge under
+    Restart=always. config.from_env must come up, with no map (fail closed:
+    nav_service.sh refuses the same file, so .env's map is not running)."""
+    monkeypatch.setenv("NAV_MAP_ID", "map-from-env")
+    monkeypatch.setenv("NAV_ZONES_FILE", "/env/zones.json")
+    if make == "garbage":
+        os.makedirs(os.path.dirname(_choice_file()), exist_ok=True)
+        with open(_choice_file(), "wb") as handle:
+            handle.write(b"\xff\xfe\x00garbage\x80")
+    elif make == "directory":
+        os.makedirs(_choice_file())
+    else:
+        error = OSError(5, "Input/output error") if make == "oserror" else ValueError("odd")
+
+        def _broken(path=None):
+            raise error
+
+        monkeypatch.setattr(nav_map_choice, "read", _broken)
+    config = BridgeConfig.from_env()
+    assert (config.nav_map_id, config.nav_zones_file) == ("", "")
+
+
+def test_writing_and_putting_back_the_choice_survive_a_power_cut(monkeypatch):
+    """Final review M2: the rename in write() and the removal in put_back()
+    are fsynced in their directory, like the site choice's."""
+    import site_choice
+
+    synced = []
+    monkeypatch.setattr(site_choice, "fsync_directory", synced.append)
+    directory = os.path.dirname(_choice_file())
+    nav_map_choice.write(nav_map_choice.NavMapChoice(LOBBY, 0, "/a", None, "/z"))
+    assert synced == [directory]
+    nav_map_choice.put_back(b"{}")
+    assert synced == [directory] * 2
+    nav_map_choice.put_back(None)
+    assert synced == [directory] * 3
+
+
 def test_put_back_restores_bytes_or_removes():
     assert nav_map_choice.read_bytes() is None
     nav_map_choice.write(nav_map_choice.NavMapChoice(LOBBY, 0, "/a", None, "/z"))

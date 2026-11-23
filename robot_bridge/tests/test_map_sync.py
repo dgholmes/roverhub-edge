@@ -490,6 +490,34 @@ async def test_the_map_mismatch_names_this_robots_map(make_config):
     assert f"this robot is set up for map {MAP!r}" in result.failure_reason
 
 
+async def test_a_sync_of_another_floor_than_the_chosen_one_is_refused(make_config):
+    """Final review M4: with "Use this map" choosing floor 1 of this map, a
+    Send to robot of floor 0 would overwrite floor 1's files with floor 0's
+    grids. Refused, pointing at Use this map; the chosen floor syncs."""
+    import nav_map_choice
+
+    nav_map_choice.write(nav_map_choice.NavMapChoice(MAP, 1, "/m/floor1_localisation.yaml",
+                                                     "/m/floor1_planning.yaml", "/m/zones.json"))
+    sync = FakeSync()
+    sender, _, _ = _sender(make_config, sync, nav=FakeNav())
+    result = await sender.handle_command(_cmd(PARAMS))
+    assert result.current_stage == "execution_failed"
+    assert result.failure_reason.startswith("REJECTED_NAV_MAP_MISMATCH"), result.failure_reason
+    assert "floor 1" in result.failure_reason and "Use this map" in result.failure_reason
+    assert sync.begun == []
+    result = await sender.handle_command(_cmd(dict(PARAMS, floor_index=1)))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert sync.begun == [("ab" * 32, 1)]
+
+
+async def test_a_sync_with_no_map_choice_is_not_floor_checked(make_config):
+    """A device on .env's map (no choice): nav.env names the floor, as before."""
+    sync = FakeSync()
+    sender, _, _ = _sender(make_config, sync, nav=FakeNav())
+    result = await sender.handle_command(_cmd(dict(PARAMS, floor_index=2)))
+    assert result.current_stage == "execution_completed", result.failure_reason
+
+
 async def test_the_command_timeout_never_cuts_a_sync_short(make_config, monkeypatch):
     import command_sender
     monkeypatch.setattr(command_sender, "MAP_SYNC_BUDGET_S", 0.0)

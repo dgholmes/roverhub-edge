@@ -30,12 +30,15 @@ def _nav_map_from_choice(env_map_id: str, env_zones_file: str) -> "tuple[str, st
     never edited. A choice file that exists but cannot be read gives ("",
     ""): every nav goal is then refused (an empty NAV_MAP_ID fails closed),
     rather than the bridge enforcing .env's map while nav_service.sh -- which
-    refuses to start on the same broken file -- runs none."""
+    refuses to start on the same broken file -- runs none. Nothing read here
+    may raise out of BridgeConfig.from_env: under Restart=always that is a
+    crash loop, and a bridge that never comes up cannot be told to use a map
+    again (final review I1)."""
     import nav_map_choice
 
     try:
         choice = nav_map_choice.read()
-    except nav_map_choice.NavMapChoiceError as exc:
+    except (nav_map_choice.NavMapChoiceError, OSError, ValueError) as exc:  # never crash-loop on this file
         logger.error("the map choice cannot be read (%s): no map is set, every nav goal will be refused -- "
                      "use a map from the console again, or delete the file to go back to .env's", exc)
         return "", ""

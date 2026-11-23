@@ -52,7 +52,7 @@ survey). Give it a name; cameras are **off** unless you pick one. The robot
 must **stand still** while it starts: FAST-LIO2 fixes gravity in its first
 2–3 s, and the live map takes "down" from the same seconds.
 
-**Which floor.** Choose **New map** and the survey is the map's **ground
+**Which floor.** Choose **A new map** and the survey is the map's **ground
 floor**: there is no floor number to pick, only an optional **floor name** (up to
 40 characters, for example *2F*). Choose an existing map and you pick one of its
 floors to replace, or **Add the next floor**. A floor further up than the next
@@ -360,7 +360,7 @@ If processing failed, or the map came out wrong, you do not need SSH: the
 buttons run the same processing as after Stop & save on the recording that is
 still on the robot (engineers; needs `shared/` 0.0.29). They are in **Data ›
 Surveys** (on the survey's row and page), on the **failed-survey card** in
-Missions › Maps › Survey and LiveOps (beside **Survey another**), and in the
+Missions › Maps › Survey and LiveOps (beside **Start another survey**), and in the
 map's checklist (below).
 
 - **Process again** repeats the pipeline. It always uploads again, and makes a
@@ -384,7 +384,8 @@ list. Two controls (engineers; need `shared/` 0.0.29):
 
 - **Keep** puts the `KEEP` file on that survey (the same as `touch
   ~/surveys/<survey id>/KEEP` in "What is kept on the robot"), so the clean-up
-  never removes it. Press it again to let the clean-up have it.
+  never removes it. The button then reads **Stop keeping**: press it to let
+  the clean-up have it.
 - **Delete recording** removes the recording (`bag/`, `cameras/`, `map.pcd` and
   the rebuilt map) to free the disk. It asks you to type the survey's name,
   and says it cannot be undone. **The map in the cloud stays**, and so do the
@@ -643,7 +644,7 @@ Things worth knowing about the rows:
   **Activate anyway (none needed)**, which row 6 then remembers.
 - **Rename** the map and its floors on the map's page; it does not change the
   map's version.
-- **Show things that moved** (editor tool rail, on by default) hides the amber
+- **Show the things that moved** (editor tool rail, on by default) hides the amber
   moved points without changing the moved list. It is remembered per viewer.
 
 ### Use this map
@@ -665,10 +666,10 @@ the robot is placed: a stale "placed" is worse than a grey one.
 A map belongs to one site. To work somewhere else, **Org › Devices › the
 robot's row › Move to site…**: pick the site, confirm (engineers). The robot
 must be online and idle, **and nobody holding control** (release it first);
-the bridge must run under systemd. It restarts itself on the new site about 10
-s later, perception follows, and the robot then shows at the new site **with no
-map**: survey there (this guide), then **Use this map**. Guide 18 §7.1 has the
-details and what stays behind.
+the bridge must run under systemd. It restarts the nav stack, then itself on
+the new site about 10 s later, perception follows, and the robot then shows at
+the new site **with no map**: survey there (this guide), then **Use this map**.
+Guide 18 §7.1 has the details and what stays behind.
 
 ## Verifying the survey controls on the robot when the lidar is back
 

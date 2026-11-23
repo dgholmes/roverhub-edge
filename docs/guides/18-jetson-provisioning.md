@@ -384,9 +384,13 @@ What the bridge does:
 1. writes `~/.local/state/roverhub/site.json` (`{"site_id": "<new site>"}`),
    which it reads at every start **over `SITE_ID` in `.env`**; `.env` is never
    edited, and deleting the file goes back to it;
-2. removes the map choice `~/.local/state/roverhub/nav_map.json`;
+2. removes the map choice `~/.local/state/roverhub/nav_map.json`, and then
+   restarts the nav unit the way **Use this map** does, without sudo (a
+   SIGINT to `roverhub-nav`'s main process; `Restart=always` brings it
+   back), so Nav2 drops the old site's map. A nav unit that is not installed
+   or not running is skipped, and the bridge's log says so; the move goes on;
 3. acks `restarting`, says goodbye to the broker and exits. `Restart=always`
-   starts it again 5 s later, and every topic it writes is now under
+   starts it again about 10 s later, and every topic it writes is now under
    `roverhub/<new site>/<robot>/…`;
 4. **perception follows by itself.** `roverhub-perception` reads the same
    `site.json` over its own `.env`'s `SITE_ID`, at start and every 5 s while it
@@ -406,10 +410,21 @@ back to `.env`'s site, they apply again unless a map has been chosen since.
 Worth knowing:
 
 - The bridge exits without SIGINT, so the robot is **not** laid down; it stays
-  as it stood. A bridge started by hand (not under systemd) simply stops:
-  start it again.
-- The nav unit keeps running the old map until **Use this map** restarts it;
-  the bridge refuses every walk meanwhile (no map chosen).
+  as it stood. A bridge started by hand (not under systemd) refuses the move
+  (`REJECTED_SITE_MOVE_UNAVAILABLE`), because it could not come back by
+  itself: run it as the `roverhub-bridge` service, or change `SITE_ID` in its
+  `.env` and restart it by hand.
+- From the moment the files start moving until the bridge is back, it refuses
+  new work with `REJECTED_SITE_MOVING`: another move, **Use this map**, **Send
+  to robot**, starting a survey or a mission, processing, keeping or deleting a
+  recording, and Take control. E-Stop and everything that stops the robot are
+  never refused for it. A move that fails lifts this at once.
+- The nav unit restarts with the move (step 2). Moved back to `.env`'s site,
+  it loads `nav.env`'s map and the bridge uses `.env`'s `NAV_MAP_ID` with it:
+  the same map. At any other site it also loads `nav.env`'s map (`nav.env`
+  names no site), but the bridge has no map there and refuses every walk and
+  Set position until **Use this map** chooses one, which restarts the nav
+  unit onto it.
 - The broker lets the robot's device key write under the new site from the
   moment the move is sent, so the first messages after the restart are not
   lost (`roverhub-backend/robots/site_moves.py`).

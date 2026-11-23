@@ -1114,22 +1114,10 @@ class SurveyController:
                 raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
                                      "the post-survey pipeline is not installed on this robot")
             sdir = self.survey_dir(params.survey_id)
-            if not sdir.is_dir():
-                raise SurveyRejected("REJECTED_SURVEY_UNKNOWN",
-                                     f"this robot has no survey {params.survey_id!r}")
-            if not has_recording(sdir):
-                raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
-                                     f"the recording of survey {params.survey_id!r} is no longer on the "
-                                     "robot (old recordings are deleted to free the disk), so it cannot "
-                                     "be processed again")
-            doc = _read_survey_json(sdir)
-            run = self._reprocess_params(params, doc, sdir)
-            try:
-                _atomic_write(sdir / "pipeline" / "params.json", json.dumps({
-                    **run.model_dump(mode="json"), "rebuild": bool(params.rebuild),
-                    "requested_by": by, "requested_at": utc_now().isoformat()}, indent=2))
-            except OSError:
-                logger.exception("survey: could not write %s", sdir / "pipeline" / "params.json")
+            # The disk work -- the recording's rglob, survey.json, the
+            # params.json write -- in one worker thread, off the loop (final
+            # review M5). Under the lock, so nothing starts meanwhile.
+            doc, run = await asyncio.to_thread(self._prepare_reprocess, params, sdir, by)
             self._params = run
             self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
             self._stop_requested = None
@@ -1148,6 +1136,28 @@ class SurveyController:
                         ", rebuilt from the recording first" if params.rebuild else "")
             self._task = asyncio.ensure_future(
                 self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True))
+
+    def _prepare_reprocess(self, params, sdir: Path, by: Optional[str]):
+        """REPROCESS_SURVEY's checks and its params.json, in a worker thread:
+        (survey.json's doc, the run's StartSurveyParams). Raises
+        SurveyRejected for a survey that is not there or has no recording."""
+        if not sdir.is_dir():
+            raise SurveyRejected("REJECTED_SURVEY_UNKNOWN",
+                                 f"this robot has no survey {params.survey_id!r}")
+        if not has_recording(sdir):
+            raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                 f"the recording of survey {params.survey_id!r} is no longer on the "
+                                 "robot (old recordings are deleted to free the disk), so it cannot "
+                                 "be processed again")
+        doc = _read_survey_json(sdir)
+        run = self._reprocess_params(params, doc, sdir)
+        try:
+            _atomic_write(sdir / "pipeline" / "params.json", json.dumps({
+                **run.model_dump(mode="json"), "rebuild": bool(params.rebuild),
+                "requested_by": by, "requested_at": utc_now().isoformat()}, indent=2))
+        except OSError:
+            logger.exception("survey: could not write %s", sdir / "pipeline" / "params.json")
+        return doc, run
 
     def _reprocess_params(self, params, doc: dict, sdir: Path):
         """The StartSurveyParams this run hands the pipeline: the survey's own
