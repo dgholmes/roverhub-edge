@@ -89,7 +89,7 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 # (tests/test_nav_service.py).
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
               NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z NAV_ODOM_DISTANCE_SCALE
-              NAV_CONTROLLER NAV_REVERSE
+              NAV_CONTROLLER NAV_REVERSE NAV_STRAFE
               NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
 
 # The range odom_tf accepts for its distance scale (odom_tf.DISTANCE_SCALE_MIN
@@ -281,6 +281,32 @@ build_commands() {
             *) refuse "NAV_REVERSE must be true or false, not '$NAV_REVERSE'" ;;
         esac
         LAUNCH_ARGS+=(reverse:="$rev")
+    fi
+    # Sideways steps (nav.launch.py strafe:=, config/strafe.yaml, 2026-11-24).
+    # Empty = the launch default, false. The launch refuses strafe without
+    # MPPI or without the obstacle cloud -- the collision monitor's only view
+    # beside the body. A launch that fails after the driver has started would
+    # restart the unit every 10 s, so the same refusals are made here, exit
+    # 78, before anything starts (guide 15 §7.7).
+    if [ -n "${NAV_STRAFE:-}" ]; then
+        local strafe sctrl soc
+        strafe="$(printf '%s' "$NAV_STRAFE" | tr '[:upper:]' '[:lower:]')"
+        case "$strafe" in
+            true|false|1|0) ;;
+            *) refuse "NAV_STRAFE must be true or false, not '$NAV_STRAFE'" ;;
+        esac
+        if [ "$strafe" = true ] || [ "$strafe" = 1 ]; then
+            sctrl="$(printf '%s' "${NAV_CONTROLLER:-mppi}" | tr '[:upper:]' '[:lower:]')"
+            soc="$(printf '%s' "${NAV_OBSTACLE_CLOUD:-auto}" | tr '[:upper:]' '[:lower:]')"
+            [ "$sctrl" = mppi ] \
+                || refuse "NAV_STRAFE=true needs NAV_CONTROLLER=mppi (or empty): Regulated Pure Pursuit cannot step sideways."
+            [ "$nav2" = true ] \
+                || refuse "NAV_STRAFE=true needs NAV_NAV2=true: only Nav2 steps the robot sideways."
+            case "$soc" in
+                false|0) refuse "NAV_STRAFE=true needs the obstacle cloud (NAV_OBSTACLE_CLOUD empty, auto or true): it is the collision monitor's only view beside the robot." ;;
+            esac
+        fi
+        LAUNCH_ARGS+=(strafe:="$strafe")
     fi
     # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
     # Empty = the launch file's default: x and y measured, z a placeholder.

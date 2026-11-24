@@ -12,7 +12,9 @@ setup(
         ("share/" + package_name + "/config", ["config/nav2_quad.yaml",
                                                "config/obstacle_cloud.yaml",
                                                "config/controller_mppi.yaml",
-                                               "config/reverse.yaml"]),
+                                               "config/reverse.yaml",
+                                               "config/strafe.yaml",
+                                               "config/reverse_strafe.yaml"]),
         ("share/" + package_name + "/launch", ["launch/nav.launch.py"]),
         ("share/" + package_name + "/behavior_trees", [
             "behavior_trees/navigate_to_pose_no_backup.xml",

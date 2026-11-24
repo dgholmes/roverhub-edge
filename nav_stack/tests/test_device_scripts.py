@@ -172,9 +172,48 @@ def test_lifecycle_state():
     ("String values are: ['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']",
      "['static_layer', 'scan_obstacle_layer', 'low_obstacle_layer', 'inflation_layer']"),
     ("Double values are: [0.5, 0.0, 1.0]", "[0.5, 0.0, 1.0]"),
+    # What it really prints for a double array (rover-jetson, 2026-11-24).
+    # Unwrapped, or the reverse and strafe checks match nothing.
+    ("Double values are: array('d', [0.5, 0.0, 1.0])", "[0.5, 0.0, 1.0]"),
+    ("Double values are: array('d', [-0.12, -0.25, -1.0])", "[-0.12, -0.25, -1.0]"),
+    ("String value is: Omni", "Omni"),
 ])
 def test_param_value(line, value):
     assert check("param_value", line + "\n").stdout.strip() == value
+
+
+@pytest.mark.parametrize("item,stdin,value", [
+    (1, "[0.5, 0.25, 1.0]", "0.5"),
+    (2, "[0.5, 0.25, 1.0]", "0.25"),
+    (3, "[0.0, -0.25, -1.0]", "-1.0"),
+    (4, "[0.5, 0.25, 1.0]", ""),
+    (3, "['front', 'back', 'side']", "side"),
+    (2, "", ""),
+])
+def test_array_item(item, stdin, value):
+    assert check(f"array_item {item}", stdin + "\n").stdout.strip() == value
+
+
+def test_the_reverse_check_reads_the_unwrapped_array():
+    """The reverse check's patterns, on what the device prints."""
+    for raw, want in (("Double values are: array('d', [-0.12, 0.0, -1.0])", "ON"),
+                      ("Double values are: array('d', [0.0, -0.25, -1.0])", "off")):
+        snippet = ('v="$(param_value)"; case "$v" in "[0.0,"*|"[0,"*) echo off ;; '
+                   '"[-"*) echo ON ;; *) echo unread ;; esac')
+        assert check(snippet, raw + "\n").stdout.strip() == want
+
+
+def test_nav_check_reports_strafe_and_the_side_source():
+    """Strafe on is three things (guide 15 §7.7): MPPI's Omni model, a y in
+    the smoother's ceiling, and the collision monitor reading /obstacle_cloud
+    -- its only view beside the robot."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "param get /controller_server FollowPath.motion_model" in text
+    assert "param get /velocity_smoother max_velocity" in text
+    assert "param get /collision_monitor observation_sources" in text
+    assert "param get /collision_monitor side.topic" in text
+    assert "topic info -v /obstacle_cloud | subscribed_by collision_monitor" in text
+    assert 'say PASS "strafe" "off' in text and 'say PASS "strafe" "ON' in text
 
 
 def test_param_value_of_an_unset_parameter_is_empty():

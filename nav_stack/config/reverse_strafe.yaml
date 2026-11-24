@@ -1,0 +1,16 @@
+# REVERSE + STRAFE (2026-11-24): the velocity smoother's floor when both
+# reverse:=true and strafe:=true. Loaded by velocity_smoother only, last, in
+# place of reverse.yaml (launch_checks.smoother_overlays); controller_server
+# takes reverse.yaml and strafe.yaml as they are, because their FollowPath
+# keys do not overlap.
+#
+# Why a file of its own: a parameter LIST in a later file replaces the earlier
+# list whole. reverse.yaml's floor is [-0.12, 0.0, -1.0] (no sideways) and
+# strafe.yaml's [0.0, -0.25, -1.0] (no reverse): whichever loaded last would
+# take the other's axis away, and the smoother would clamp it to zero with
+# nothing in nav.log to say so. This is both and nothing else -- reverse's x,
+# strafe's y, nav2_quad.yaml's theta. tests/test_strafe.py fails if it drifts
+# from any of the three.
+velocity_smoother:
+  ros__parameters:
+    min_velocity: [-0.12, -0.25, -1.0]

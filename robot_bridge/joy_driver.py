@@ -43,6 +43,13 @@ The trim never touches a stop. STOPPED is checked before any trim is worked
 out and rests at once, exactly as open loop; every rest, stop and silence
 drops the trims; an axis asked for 0 gets stick 0. The measurement is a plain
 attribute read (NavLink.body_velocity), never an await.
+
+Nav2's sideways (2026-11-24) is not trimmed: its stick comes straight from the
+per-side curves measured that day at Nav2's 80 % (joy_mapping.nav_strafe_stick,
+with a dead band so MPPI's vy noise is no sidestep), closed loop or not.
+STRAFE_CURVE stays manual DRIVE's: its low end is the console sweep's lookup
+keys, not speeds -- through it Nav2's 0.1 m/s would have been stick 0.7, which
+the robot walks at 0.25-0.32 m/s.
 """
 from __future__ import annotations
 
@@ -60,6 +67,7 @@ from joy_mapping import (
     STRAFE_CURVE,
     TURN_CURVE,
     joy_frame,
+    nav_strafe_stick,
     stick_for,
 )
 from joy_trim import ClosedLoop, fresh
@@ -106,8 +114,8 @@ class JoyDriver:
         self._adapter = adapter
         self.watchdog_timeout_s = watchdog_timeout_s
         self._clock = clock
-        # The robot's measured body velocity (NavLink.body_velocity: vx, wz and
-        # its age), and the trims it feeds. None when JOY_CLOSED_LOOP=off or
+        # The robot's measured body velocity (NavLink.body_velocity: vx, vy, wz
+        # and its age), and the trims it feeds (vy only reported, not trimmed). None when JOY_CLOSED_LOOP=off or
         # nothing measures: closed-loop setpoints then go through the curves.
         self._measured = measured_velocity
         self._loop: Optional[ClosedLoop] = (
@@ -135,19 +143,25 @@ class JoyDriver:
     # -- internals -------------------------------------------------------
 
     @staticmethod
-    def _frame_for(velocity: Velocity) -> Frame:
+    def _frame_for(velocity: Velocity, nav: bool = False) -> Frame:
+        """The open-loop frame. `nav`: a Nav2 setpoint with no closed loop
+        (JOY_CLOSED_LOOP=off, nothing measured), whose sideways still goes
+        through the measured per-side curves, never STRAFE_CURVE."""
         # No speed_ratio here: the robot applies its own speed % to the stick.
         vx, vy, vyaw = velocity
         axes, buttons = joy_frame(
             stick_for(vyaw, TURN_CURVE),
             stick_for(vx, FORWARD_CURVE),
-            stick_for(vy, STRAFE_CURVE),
+            nav_strafe_stick(vy) if nav else stick_for(vy, STRAFE_CURVE),
         )
         return axes, buttons
 
     def _closed_loop_frame(self, velocity: Velocity) -> Frame:
         """The frame for a setpoint Nav2 sent: forward and turn trimmed against
-        the measurement, strafe (0 under Nav2) through its curve as ever."""
+        the measurement, strafe open loop through the measured per-side curves
+        (nav_strafe_stick; vy is 0 under MPPI's DiffDrive, non-zero under Omni).
+        ClosedLoop is told vy too, to reckon the strafe the same way: a sidestep
+        is walking for the turn stick, and its response is in the summary."""
         vx, vy, vyaw = velocity
         now = self._clock()
         dt = 0.0 if self._loop_at is None else now - self._loop_at
@@ -157,8 +171,8 @@ class JoyDriver:
         except Exception:  # a broken measurement is a missing one: open loop
             logger.debug("measured velocity unreadable", exc_info=True)
             measured = None
-        forward, turn = self._loop.sticks(vx, vyaw, measured, dt)
-        return joy_frame(turn, forward, stick_for(vy, STRAFE_CURVE))
+        forward, turn = self._loop.sticks(vx, vyaw, measured, dt, vy=vy)
+        return joy_frame(turn, forward, nav_strafe_stick(vy))
 
     def _reset_trim(self) -> None:
         if self._loop is not None:
@@ -302,7 +316,7 @@ class JoyDriver:
             else:
                 # An open-loop setpoint (manual DRIVE) carries no trim forward.
                 self._reset_trim()
-                frame = self._frame_for(velocity)
+                frame = self._frame_for(velocity, nav=closed_loop)
             if self._driving:
                 changed = frame != self._frame
                 self._frame = frame

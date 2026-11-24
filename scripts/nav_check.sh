@@ -55,7 +55,20 @@ lifecycle_state() { sed -n 's/^\([a-z_]*\) \[[0-9]*\].*/\1/p' | head -n 1; }
 
 # `ros2 param get` -> the value after "... value is: " (a single value) or
 # "... values are: " (an array, e.g. "String values are: ['a', 'b']"), or nothing.
-param_value() { sed -n -e 's/^.*[Vv]alue is:[[:space:]]*//p' -e 's/^.*[Vv]alues are:[[:space:]]*//p' | head -n 1; }
+# A numeric array comes as Python's array repr -- Humble on rover-jetson,
+# 2026-11-24: "Double values are: array('d', [0.5, 0.0, 1.0])" -- and is
+# unwrapped to "[0.5, 0.0, 1.0]". Before that, the reverse check matched
+# nothing on the device and always said "could not read".
+param_value() {
+    sed -n -e 's/^.*[Vv]alue is:[[:space:]]*//p' -e 's/^.*[Vv]alues are:[[:space:]]*//p' \
+        | head -n 1 | sed -e "s/^array('[A-Za-z]',[[:space:]]*\(\[.*\]\))[[:space:]]*\$/\1/"
+}
+
+# A param_value array ("[0.5, 0.25, 1.0]", or "['front', 'back']") -> its
+# item $1 (1-based), unquoted, or nothing. For the smoother's [x, y, theta].
+array_item() {
+    tr -d "[] '\"" | awk -F, -v i="$1" 'NF >= i && i >= 1 { print $i }' | head -n 1
+}
 
 # `ros2 run tf2_ros tf2_echo a b` -> exit 0 if it printed a transform.
 tf_resolved() { grep -q 'Translation:'; }
@@ -407,6 +420,41 @@ if [ "$NAV2" = true ]; then
         "[0.0,"*|"[0,"*) say PASS "reverse" "off: Nav2 never walks the robot backwards" ;;
         "[-"*) say PASS "reverse" "ON: velocity_smoother min_velocity $vmin (config/reverse.yaml)" ;;
         *) say WARN "reverse" "could not read /velocity_smoother min_velocity (${vmin:-no answer})" ;;
+    esac
+    # Sideways steps (nav.launch.py strafe:=, config/strafe.yaml, guide 15
+    # §7.7). On, three things must hold, or a step is clamped to nothing or,
+    # worse, taken with no hard stop beside the body: MPPI's Omni model, a
+    # non-zero y in the smoother's ceiling, and the collision monitor reading
+    # /obstacle_cloud -- its only view beside the robot (the two scans are
+    # cones fore and aft). The cloud's rate is checked above.
+    model="$(ros2q 10 param get /controller_server FollowPath.motion_model | param_value)"
+    case "$model" in
+        Omni)
+            vmax="$(ros2q 10 param get /velocity_smoother max_velocity | param_value)"
+            vy="$(array_item 2 <<<"$vmax")"
+            if [ -n "$vy" ] && fcmp "$vy" ">" 0; then
+                say PASS "strafe" "ON: MPPI Omni, velocity_smoother max_velocity $vmax (config/strafe.yaml)"
+            else
+                say FAIL "strafe" "MPPI is Omni but velocity_smoother max_velocity is ${vmax:-unreadable}: every sideways step is clamped to 0"
+            fi
+            sources="$(ros2q 10 param get /collision_monitor observation_sources | param_value)"
+            stopic="$(ros2q 10 param get /collision_monitor side.topic | param_value)"
+            subs="$(ros2q 10 topic info -v /obstacle_cloud | subscribed_by collision_monitor)"
+            if ! grep -q "side" <<<"$sources" || [ "$stopic" != /obstacle_cloud ]; then
+                say FAIL "collision_monitor sides" "sources ${sources:-unreadable}, side.topic ${stopic:-unset}: nothing stops a sideways step into something beside the robot"
+            elif [ "$oc" != True ]; then
+                say FAIL "collision_monitor sides" "it reads /obstacle_cloud, but the obstacle cloud is off: blind beside the robot"
+            elif [ "$subs" -gt 0 ]; then
+                say PASS "collision_monitor sides" "sources $sources; subscribed to /obstacle_cloud"
+            else
+                say FAIL "collision_monitor sides" "side source configured, but collision_monitor is not subscribed to /obstacle_cloud"
+            fi ;;
+        DiffDrive) say PASS "strafe" "off: Nav2 never steps the robot sideways" ;;
+        "") case "$plugin" in
+                *RegulatedPurePursuit*) say PASS "strafe" "off (RPP cannot step sideways)" ;;
+                *) say WARN "strafe" "could not read /controller_server FollowPath.motion_model" ;;
+            esac ;;
+        *) say WARN "strafe" "unexpected MPPI motion_model '$model'" ;;
     esac
     decay="$(ros2q 10 param get /local_costmap/local_costmap low_obstacle_layer.voxel_decay | param_value)"
     if [ -n "$decay" ]; then

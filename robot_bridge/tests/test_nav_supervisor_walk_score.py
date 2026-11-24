@@ -108,3 +108,20 @@ async def test_the_position_is_still_read_once_per_tick(rig):  # noqa: F811
     before = r.position.calls
     await tick(r, vx=0.3)
     assert r.position.calls - before == 1
+
+
+async def test_a_sidestep_that_turns_is_walking_not_turning_in_place(rig, caplog):  # noqa: F811
+    # MPPI's Omni mode (2026-11-24): vx ~0, vy 0.2 m/s, correcting heading.
+    r = rig()
+    r.clock.t = 1.0
+    r.sup.arm()
+    for i in range(31):
+        r.clock.t = 1.0 + i * 0.1
+        r.state.mark_refreshed(r.clock())
+        r.link.last_cmd_vel = CmdVel(vx=0.0, vy=0.2, wz=0.3, captured_at=r.clock())
+        await r.sup.tick()
+    assert r.drive.sets[-1][0] == (0.0, 0.2, 0.3)                        # sent unchanged
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        r.sup.disarm()
+    (line,) = score_lines(caplog)
+    assert "turning in place 0.0 s" in line

@@ -22,6 +22,7 @@ from joy_mapping import (
     STRAFE_CURVE,
     TURN_CURVE,
     is_safe_frame,
+    nav_strafe_stick,
     stick_for,
 )
 from velocity_driver import STOPPED
@@ -646,8 +647,8 @@ def test_remote_active_is_the_links_word_and_never_publishes():
 class Odom:
     """The measured body velocity a JoyDriver reads: settable, and countable."""
 
-    def __init__(self, vx=0.0, wz=0.0, age_s=0.0):
-        self.value = SimpleNamespace(vx=vx, vy=0.0, wz=wz, age_s=age_s)
+    def __init__(self, vx=0.0, wz=0.0, age_s=0.0, vy=0.0):
+        self.value = SimpleNamespace(vx=vx, vy=vy, wz=wz, age_s=age_s)
         self.reads = 0
         self.fault = None
 
@@ -781,3 +782,46 @@ async def test_a_new_goal_starts_from_no_trim():
     driver.begin_closed_loop_goal()
     await _nav_ticks(driver, clock, (0.0, 0.0, 0.1), 1)
     assert link.frames[-1][0][0] == pytest.approx(stick_for(0.1, TURN_CURVE))
+
+
+# --- Nav2's sideways: the measured per-side curves (2026-11-24) ---------------
+
+
+@pytest.mark.parametrize("vy, stick", [(0.26, 0.6), (-0.155, -0.6), (0.03, 0.0), (-0.06, -0.5)])
+async def test_a_nav_sidestep_goes_through_its_sides_measured_curve(vy, stick):
+    driver, link, clock, _odom = _loop_driver(Odom(vy=vy))
+    await _nav_ticks(driver, clock, (0.0, vy, 0.0), 3)
+    assert all(axes[3] == pytest.approx(stick, abs=0.001) for axes, _ in link.frames)
+    assert all(axes[0] == 0.0 and axes[1] == 0.0 for axes, _ in link.frames)
+    assert all(is_safe_frame(*f) for f in link.frames)
+
+
+@pytest.mark.parametrize("mode, odom", [("off", Odom()), ("nav", None)])
+async def test_a_nav_sidestep_open_loop_still_uses_the_measured_curves(mode, odom):
+    link, clock = FakeLink(), ManualClock()
+    driver = JoyDriver(link, FakeAdapter(), 2.0, clock=clock, measured_velocity=odom, closed_loop=mode)
+    await _nav_ticks(driver, clock, (0.0, -0.155, 0.0), 2)
+    assert all(axes[3] == pytest.approx(-0.6) for axes, _ in link.frames)
+    await _nav_ticks(driver, clock, (0.0, 0.03, 0.0), 2)                 # the dead band
+    assert link.frames[-1][0][3] == 0.0
+
+
+async def test_manual_sideways_keeps_the_console_curve():
+    driver, link, _, clock, _ = _driver()
+    await driver.set_velocity((0.0, 0.32, 0.0), "walk", speed_ratio=80)
+    await _ticks(driver, clock, 1)
+    assert link.frames[-1][0][3] == pytest.approx(1.0)
+    await driver.set_velocity((0.0, 0.07, 0.0), "walk", speed_ratio=80)
+    await _ticks(driver, clock, 1)
+    assert link.frames[-1][0][3] == pytest.approx(stick_for(0.07, STRAFE_CURVE)) == pytest.approx(0.6)
+    assert nav_strafe_stick(0.07) == 0.5                                  # Nav2's would differ
+
+
+async def test_a_nav_goal_summary_reports_the_sideways_response(caplog):
+    driver, link, clock, _odom = _loop_driver(Odom(vy=0.25))
+    driver.begin_closed_loop_goal()
+    await _nav_ticks(driver, clock, (0.0, 0.26, 0.0), 20)
+    with caplog.at_level(logging.INFO, logger="robot_bridge.joy_driver"):
+        driver.end_closed_loop_goal()
+    (line,) = [r.getMessage() for r in caplog.records if "joy closed loop" in r.getMessage()]
+    assert "sideways response: left stick 0.5-0.6 (mean 0.60, curve 0.26) -> 0.25 m/s (n " in line

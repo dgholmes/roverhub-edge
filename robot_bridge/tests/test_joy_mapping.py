@@ -90,3 +90,78 @@ def test_the_slow_end_sweep_keys_reach_their_sticks_exactly():
     for vy, stick in ((0.025, 0.5), (0.05, 0.55), (0.07, 0.6), (0.085, 0.65), (0.10, 0.7), (0.32, 1.0)):
         assert stick_for(vy, STRAFE_CURVE) == pytest.approx(stick)
         assert stick_for(-vy, STRAFE_CURVE) == pytest.approx(-stick)
+
+
+# -- Nav2's sideways: the per-side curves measured 2026-11-24 at 80 % ----------
+
+from joy_mapping import (  # noqa: E402
+    NAV_STRAFE_MIN_MPS,
+    STRAFE_LEFT_CURVE,
+    STRAFE_RIGHT_CURVE,
+    nav_strafe_stick,
+    speed_on,
+)
+
+# docs/research-notes/_inbox/2026-11-24-sideways-curve-both-sides-80pct.log
+MEASURED = (
+    (0.50, 0.090, 0.087), (0.55, 0.187, 0.106), (0.60, 0.261, 0.155), (0.65, 0.278, 0.185),
+    (0.70, 0.320, 0.245), (0.80, 0.372, 0.312), (0.90, 0.424, 0.383), (1.00, 0.480, 0.436),
+)
+
+
+def test_the_per_side_curves_are_the_measured_table():
+    assert STRAFE_LEFT_CURVE == tuple((s, left) for s, left, _right in MEASURED)
+    assert STRAFE_RIGHT_CURVE == tuple((s, right) for s, _left, right in MEASURED)
+
+
+def test_the_per_side_curves_rise_in_both_stick_and_speed():
+    for curve in (STRAFE_LEFT_CURVE, STRAFE_RIGHT_CURVE):
+        sticks = [s for s, _ in curve]
+        speeds = [v for _, v in curve]
+        assert sticks == sorted(set(sticks)) and speeds == sorted(set(speeds))
+    sticks = [nav_strafe_stick(v / 1000) for v in range(-600, 601)]
+    assert sticks == sorted(sticks)
+
+
+@pytest.mark.parametrize("stick, left, right", MEASURED)
+def test_each_measured_point_maps_back_to_its_stick_on_its_own_side(stick, left, right):
+    assert nav_strafe_stick(left) == pytest.approx(stick)
+    assert nav_strafe_stick(-right) == pytest.approx(-stick)
+    assert speed_on(stick, STRAFE_LEFT_CURVE) == pytest.approx(left)
+    assert speed_on(stick, STRAFE_RIGHT_CURVE) == pytest.approx(right)
+
+
+def test_the_same_speed_needs_more_stick_to_the_right():
+    # 0.155 m/s is stick 0.6 to the right, ~0.53 to the left.
+    assert nav_strafe_stick(-0.155) == pytest.approx(-0.6)
+    assert nav_strafe_stick(0.155) == pytest.approx(0.55 - 0.05 * (0.187 - 0.155) / (0.187 - 0.090))
+    assert nav_strafe_stick(0.26) == pytest.approx(0.6, abs=0.001)
+
+
+def test_a_nav_vy_in_the_dead_band_is_no_sidestep():
+    assert NAV_STRAFE_MIN_MPS == pytest.approx(0.06)    # the stop-short rule's minimum, 0.059
+    for vy in (0.0, 0.03, -0.03, 0.045, -0.045, 0.0599, -0.0599):
+        assert nav_strafe_stick(vy) == 0.0
+    for vy in (float("nan"), float("inf"), float("-inf")):
+        assert nav_strafe_stick(vy) == 0.0
+
+
+def test_a_nav_vy_between_the_dead_band_and_the_floor_is_lifted_to_the_floor_stick():
+    for vy in (NAV_STRAFE_MIN_MPS, 0.07, 0.087, 0.09):                   # left floor 0.090
+        assert nav_strafe_stick(vy) == 0.5
+    for vy in (NAV_STRAFE_MIN_MPS, 0.07, 0.087):                         # right floor 0.087
+        assert nav_strafe_stick(-vy) == -0.5
+    assert nav_strafe_stick(-0.09) < -0.5
+
+
+def test_a_nav_vy_above_the_top_saturates_at_full_stick():
+    for vy in (0.48, 0.6, 5.0):
+        assert nav_strafe_stick(vy) == 1.0
+    for vy in (0.436, 0.47, 5.0):
+        assert nav_strafe_stick(-vy) == -1.0
+
+
+def test_the_manual_strafe_curve_is_unchanged():
+    # Manual DRIVE and the console keep STRAFE_CURVE: full stick at 0.32.
+    assert STRAFE_CURVE == ((0.5, 0.025), (0.55, 0.05), (0.6, 0.07), (0.65, 0.085),
+                            (0.7, 0.10), (0.9, 0.27), (1.0, 0.32))

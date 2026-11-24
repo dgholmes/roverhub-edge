@@ -137,20 +137,49 @@ def controller_choice(value: str) -> str:
 
 
 def controller_server_overlays(obstacle_file: str, ctrl: str, mppi_file: str,
-                               reverse_on: bool, reverse_file: str) -> tuple[str, str]:
-    """The two files controller_server loads after nav2_quad.yaml and
+                               reverse_on: bool, reverse_file: str,
+                               strafe_on: bool = False,
+                               strafe_file: str = "") -> tuple[str, str, str]:
+    """The three files controller_server loads after nav2_quad.yaml and
     `obstacle_file` (the rendered obstacle overlay, or nav2_quad.yaml when the
-    cloud is off): (controller, last).
+    cloud is off): (controller, strafe, last).
 
     An overlay that is off REPEATS the file before it, which changes nothing.
     It must never be nav2_quad.yaml again: loaded later, the base file puts
     back every value an earlier overlay changed. Until 2026-11-23 reverse off
     meant nav2_quad.yaml last, so controller_server ran Regulated Pure Pursuit
     with no low_obstacle_layer while the launch logged MPPI and the obstacle
-    cloud ON (tests/test_controller_param_order.py).
+    cloud ON (tests/test_controller_param_order.py). The same rule is why
+    reverse off repeats the STRAFE file when strafe is on (2026-11-24):
+    repeating MPPI's there would put motion_model back to DiffDrive.
+    strafe.yaml and reverse.yaml set different FollowPath keys (motion_model,
+    vy_*, PathAngleCritic / vx_min), so their order does not matter here.
     """
     controller = mppi_file if ctrl == "mppi" else obstacle_file
-    return controller, reverse_file if reverse_on else controller
+    strafe = strafe_file if strafe_on else controller
+    return controller, strafe, reverse_file if reverse_on else strafe
+
+
+def smoother_overlays(base_file: str, reverse_on: bool, reverse_file: str,
+                      strafe_on: bool, strafe_file: str,
+                      reverse_strafe_file: str) -> tuple[str, str]:
+    """The two files velocity_smoother (and, the first of them, the collision
+    monitor) loads after nav2_quad.yaml: (strafe, reverse) (2026-11-24).
+
+    The smoother's limits are LISTS, [x, y, theta], and a list in a later file
+    replaces the earlier one whole. reverse.yaml's min_velocity is
+    [-0.12, 0.0, -1.0] and strafe.yaml's is [0.0, -0.25, -1.0]; loaded one
+    after the other, the second would silently undo the first's axis. So with
+    BOTH on the last file is config/reverse_strafe.yaml, which holds only the
+    combined min_velocity [-0.12, -0.25, -1.0] (tests/test_strafe.py checks it
+    is exactly reverse's x, strafe's y and the base's theta). Off repeats the
+    file before it, as for controller_server: here that may be nav2_quad.yaml
+    itself, because nothing but nav2_quad.yaml comes before it.
+    """
+    strafe = strafe_file if strafe_on else base_file
+    if not reverse_on:
+        return strafe, strafe
+    return strafe, reverse_strafe_file if strafe_on else reverse_file
 
 
 def reverse_enabled(value: str) -> bool:
@@ -165,6 +194,42 @@ def reverse_enabled(value: str) -> bool:
     if v in _FALSE:
         return False
     raise ValueError(f"reverse:={value!r} -- use true or false")
+
+
+def strafe_enabled(value: str) -> bool:
+    """strafe:=<value> -> whether config/strafe.yaml is loaded (2026-11-24):
+    MPPI's Omni model, sideways steps up to 0.25 m/s, and the obstacle cloud
+    as a third collision-monitor source so the hard stop sees beside the body.
+    Off by default. Strict, like reverse: only true/false/1/0, any case.
+    """
+    v = value.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ValueError(f"strafe:={value!r} -- use true or false")
+
+
+def strafe_problem(strafe_on: bool, ctrl: str, obstacle_cloud_on: bool) -> str | None:
+    """Why strafe:=true cannot run with these switches, or None.
+
+    * controller:=rpp: Regulated Pure Pursuit never asks for a sideways
+      speed. The launch would log "strafe ON" while nothing could strafe.
+    * the obstacle cloud off (or nav2:=false, which turns it off): the
+      collision monitor's side source IS /obstacle_cloud. Without it the
+      monitor sees only the two scan cones, fore and aft, and a sideways step
+      would have no hard stop at all -- Humble ignores a source that never
+      publishes, it does not stop for it. Refused, never run blind.
+    """
+    if not strafe_on:
+        return None
+    if ctrl != "mppi":
+        return ("strafe:=true needs controller:=mppi -- Regulated Pure Pursuit cannot step "
+                "sideways")
+    if not obstacle_cloud_on:
+        return ("strafe:=true needs the obstacle cloud (obstacle_cloud:=auto or true, with "
+                "nav2:=true): it is the collision monitor's only view beside the robot")
+    return None
 
 
 def planning_map_to_serve(nav2: str, obstacle_cloud: str, planning_map: str,

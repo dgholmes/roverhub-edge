@@ -266,3 +266,99 @@ def test_a_stop_or_a_reset_means_the_next_start_needs_the_resume_speed():
     assert loop.sticks(0.3, 0.0, _measured(), DT)[0] > 0
     loop.reset()
     assert loop.sticks(hover, 0.0, _measured(vx=0.0), DT)[0] == 0.0
+
+
+
+# -- sideways: Nav2's vy through the per-side curves (2026-11-24) --------------
+
+from joy_trim import SIDEWAYS_BANDS, SIDEWAYS_LAG_S, fresh  # noqa: E402
+
+
+def _side(loop, vy_ask, vy_measured, ticks, vx=0.0, wz=0.0, age_s=0.0):
+    for _ in range(ticks):
+        loop.sticks(vx, wz, Measured(vx=0.0, wz=0.0, age_s=age_s, vy=vy_measured), DT, vy=vy_ask)
+
+
+def test_no_strafe_sent_is_none_measured():
+    loop = ClosedLoop()
+    _walk(loop, 0.14, 0.12, 30)
+    assert loop.sideways_response() == "sideways response: none measured"
+    assert "sideways response: none measured" in loop.summary()
+
+
+def test_the_sideways_response_by_side_and_band_after_the_lag():
+    loop = ClosedLoop()
+    _side(loop, 0.26, 0.24, 30)                                           # left, stick ~0.6
+    _side(loop, -0.18, -0.16, 30)                                         # right, stick ~0.64
+    lag_ticks = math.ceil(SIDEWAYS_LAG_S / DT)
+    response = loop.sideways_response()
+    # The first lag_ticks of the goal pair with nothing; the first lag_ticks
+    # after the switch still pair with the left stick (and measure -0.16 m/s
+    # left, i.e. moving the other way).
+    n_left = 30
+    left_mean = ((30 - lag_ticks) * 0.24 + lag_ticks * -0.16) / n_left
+    assert f"left stick 0.5-0.6 (mean 0.60, curve 0.26) -> {left_mean:.2f} m/s (n {n_left})" in response
+    assert f"right stick 0.6-0.7 (mean 0.64, curve 0.18) -> 0.16 m/s (n {30 - lag_ticks})" in response
+    assert response in loop.summary()
+
+
+def test_a_strafe_in_the_dead_band_is_not_counted_and_a_lifted_one_is():
+    loop = ClosedLoop()
+    _side(loop, 0.03, 0.0, 20)
+    assert loop.sideways_response() == "sideways response: none measured"
+    _side(loop, -0.06, -0.05, 20)
+    assert "right stick 0.5-0.6 (mean 0.50, curve 0.09) -> 0.05 m/s" in loop.sideways_response()
+
+
+def test_a_measurement_without_vy_counts_nowhere():
+    loop = ClosedLoop()
+    for _ in range(20):
+        loop.sticks(0.0, 0.0, Measured(vx=0.0, wz=0.0, age_s=0.0), DT, vy=0.3)
+    assert loop.sideways_response() == "sideways response: none measured"
+    assert fresh(Measured(vx=0.1, wz=0.0, age_s=0.0, vy=float("nan"))) == Measured(0.1, 0.0, 0.0)
+    assert fresh(Measured(vx=0.1, wz=0.0, age_s=0.0, vy=0.2)).vy == 0.2
+
+
+@pytest.mark.parametrize("vy, label", [
+    (0.06, "left stick 0.5-0.6"), (0.27, "left stick 0.6-0.7"), (0.35, "left stick 0.7-0.8"),
+    (0.40, "left stick 0.8-0.9"), (0.48, "left stick 0.9+"), (-0.2, "right stick 0.6-0.7"),
+    (-0.436, "right stick 0.9+"),
+])
+def test_each_strafe_lands_in_its_side_and_band(vy, label):
+    loop = ClosedLoop()
+    _side(loop, vy, vy, 20)
+    response = loop.sideways_response()
+    assert label in response and response.count(" stick ") == 1, response
+    assert len(SIDEWAYS_BANDS) == 5
+
+
+def test_a_sidestep_turns_like_a_walk_never_lifted_to_the_in_place_floor():
+    # MPPI's Omni mode corrects heading while stepping sideways: lifting its
+    # 0.02-0.14 rad/s to stick 0.3 and trimming on gait sway is the 2026-11-23
+    # zigzag.
+    loop = ClosedLoop()
+    _, turn = loop.sticks(0.0, 0.02, _measured(vx=0.0, wz=0.3), DT, vy=0.2)
+    assert turn == 0.0                                                    # the walking deadband
+    for _ in range(40):
+        _, turn = loop.sticks(0.0, 0.14, _measured(vx=0.0, wz=0.0), DT, vy=0.2)
+        assert turn == pytest.approx(walk_turn_stick(0.14))               # never 0.3, never trimmed
+    assert loop.turn.trim == 0.0
+    # ...but a vy in the strafe dead band is no sidestep: an in-place turn.
+    _, turn = loop.sticks(0.0, 0.05, None, DT, vy=0.03)
+    assert turn == TURN_CURVE[0][0]
+
+
+def test_a_sidestep_does_not_feed_the_walking_turn_response():
+    loop = ClosedLoop()
+    for _ in range(30):
+        loop.sticks(0.0, 0.14, Measured(vx=0.0, wz=0.12, age_s=0.0, vy=0.2), DT, vy=0.2)
+    assert loop.walk_response() == "walking turn response: none measured"
+    assert "left stick" in loop.sideways_response()
+
+
+def test_a_goal_end_clears_the_sideways_response():
+    loop = ClosedLoop()
+    _side(loop, 0.26, 0.24, 20)
+    summary = loop.end_goal()
+    assert "sideways response: left stick 0.5-0.6" in summary
+    assert loop.sideways_response() == "sideways response: none measured"

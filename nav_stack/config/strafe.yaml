@@ -1,0 +1,208 @@
+# STRAFE: sideways steps, for small corrections and tight spots (2026-11-24).
+# Loaded by nav.launch.py only with strafe:=true (NAV_STRAFE=true in
+# ~/.config/roverhub/nav.env). OFF by default. Combines with reverse:=true:
+# then the smoother's floor comes from config/reverse_strafe.yaml instead
+# (launch_checks.smoother_overlays). Refused under controller:=rpp (RPP never
+# asks for a sideways speed) and without the obstacle cloud (the collision
+# monitor's side source below IS /obstacle_cloud) -- launch_checks.
+# strafe_problem, and nav_service.sh refuses the same before starting anything.
+#
+# WHY. Under DiffDrive MPPI can only walk forwards and turn. In the office's
+# 0.6-0.8 m aisles and Pictlab's 1-1.5 m corridors that leaves no move when a
+# desk corner or a box sits a few cm to one side of the body: an arc swings
+# the tail into the other side, a turn in place sweeps a circle 0.85 m across
+# (the footprint's corners). A quadruped steps sideways as easily as it
+# walks; Nav2 here was simply never allowed to ask.
+#
+# MEASURED 2026-11-24, rover-jetson, user-supervised, at the 80 % speed ratio
+# Nav2's walks run at (docs/research-notes/_inbox/2026-11-24-sideways-curve-
+# both-sides-80pct.log, -backward-and-sideways-drive-measured.log):
+#   stick   left m/s   right m/s
+#   0.50    0.090      0.087      sideways starts here, ~0.09 both ways
+#   0.55    0.187      0.106
+#   0.60    0.261      0.155
+#   0.70    0.320      0.245      the right is the weaker side (0.57-0.91 x left)
+#   1.00    0.480      0.436
+#   stop after letting go: left 0.42-0.78 s (0.06-0.19 m),
+#                          right 0.60-0.77 s (0.05-0.15 m)
+#   every 2 s hold also crept BACKWARDS 0.03-0.13 m, with no forward stick.
+# The bridge turns Nav2's vy into a stick on the measured curve of that side
+# (joy_mapping.nav_strafe_stick): under 0.06 m/s no step at all, 0.06-0.09
+# lifted to the 0.09 floor.
+
+controller_server:
+  ros__parameters:
+    FollowPath:
+      # Omni: MPPI samples vy as well as vx and wz. Humble 1.1.20 has NO
+      # vy_min: ControlConstraints carries one `vy`, and vy is clamped to
+      # [-vy_max, +vy_max] (nav2_mppi_controller/models/constraints.hpp;
+      # libmppi_controller.so declares vy_max and vy_std, no vy_min -- read on
+      # rover-jetson 2026-11-24). So both sides get the same limit.
+      motion_model: Omni
+      # 0.25 m/s, both sides: the left reaches it at stick ~0.59, the right at
+      # ~0.70, so an ask up to it is a speed both sides really walk, not the
+      # left's curve with the right saturated.
+      #   Its worst stop, 0.25 x 0.78 s = 0.195 m, is inside what the collision
+      #   monitor's footprint_approach looks ahead at that speed, 0.25 x 1.2 s
+      #   = 0.30 m, with no pre-slowing -- unlike the 0.5 m/s forward cruise
+      #   (0.45 m of coast), which is why forwards has the speed cap. And
+      #   0.78 s + 0.25 s for the monitor's latency = 1.03 s <= 1.2 s, the
+      #   same inequality the forward stop was held to.
+      #   Under the speed cap's 40 % (speed_cap.py; MPPI's setSpeedLimit scales
+      #   vy_max too) it is 0.10 m/s, still above both sides' 0.09 floor.
+      vy_max: 0.25
+      # 0.1, half the base's 0.2. Half, because vy_max is half of vx_max (the
+      # same spread for its range), and because MPPI's answer is a weighted
+      # mean of noisy samples: on a straight walk the vy it leaves is that
+      # noise, averaged. The bridge drops |vy| < 0.06 and lifts 0.06-0.09 to
+      # 0.09 m/s, so a leftover near 0.06 would become stray 0.09 m/s
+      # sidesteps either way -- the trap the 0.18 rad/s turn floor set for
+      # small turns until 2026-11-24 (controller_mppi.yaml). A smaller spread
+      # keeps the leftover well under the drop; MPPI still reaches vy_max over
+      # a few cycles where the costs ask for it (its control sequence carries
+      # over). UNMEASURED: the sideways asks on a straight leg are the check
+      # (guide 15 §7.7).
+      vy_std: 0.1
+      # THE CRITICS FOR OMNI -- the list is controller_mppi.yaml's, unchanged:
+      #   * TwirlingCritic is NOT added. It scores |wz|, i.e. it makes an Omni
+      #     robot crab instead of turning. Here turning to face the route and
+      #     walking forwards is the habit wanted; sideways is the exception.
+      #   * VelocityDeadbandCritic stays out (controller_mppi.yaml: it also
+      #     penalises zero).
+      #   * PreferForwardCritic scores only vx < 0. It keeps reversing the
+      #     exception (reverse.yaml) and says nothing about sideways.
+      #   * PathAlignCritic and PathFollowCritic score POSITIONS (use_path_
+      #     orientations false): a sidestep past a box that rejoins the route
+      #     satisfies them. Being the faster axis (0.5 against 0.25 m/s),
+      #     forwards is what makes progress along a route quickest.
+      #   * CostCritic scores the whole body against the local costmap, in
+      #     every direction, as before.
+      #   * PathAngleCritic is what makes the robot FACE the route, and the one
+      #     changed. Humble's is silent while the robot heads within
+      #     max_angle_to_furthest of the route ahead, and otherwise scores every
+      #     sample by how far its heading is off (forward_preference, Humble's
+      #     default). Under DiffDrive 1.0 rad was enough, because the only way
+      #     along a route was to face it; under Omni the robot could follow a
+      #     route crabwise at up to 57 deg and nothing else would turn it.
+      #     atan(vy_max / vx_max) = atan(0.5) = 0.46 rad (26.6 deg): within it,
+      #     a diagonal walk is forwards with a sideways part at most half the
+      #     forward one -- a correction; beyond it the route lies more beside
+      #     the robot than ahead, and the critic turns it to face the route.
+      #     Where a turn would hit something, CostCritic (collision_cost 1e6)
+      #     outweighs it -- the tight spot, where a sideways step is the move.
+      PathAngleCritic:
+        max_angle_to_furthest: 0.46
+
+# The smoother clamps whatever the controller asks. A list replaces
+# nav2_quad.yaml's whole, so x and theta are restated exactly as there
+# (tests/test_strafe.py compares them); only y is new.
+velocity_smoother:
+  ros__parameters:
+    max_velocity: [0.5, 0.25, 1.0]     # y = vy_max
+    # y = -vy_max. With reverse:=true as well the smoother loads
+    # reverse_strafe.yaml after this, [-0.12, -0.25, -1.0].
+    min_velocity: [0.0, -0.25, -1.0]
+    # Speeding up sideways at 0.5 m/s^2, as forwards: MPPI's jitter is
+    # smoothed the same way, and a swing from one side's 0.09 m/s floor to the
+    # other's takes 0.36 s, longer than the robot's ~0.3 s lag -- the reason
+    # the turn rate's 0.8 rad/s^2 was chosen (nav2_quad.yaml). Slowing at
+    # 1.0 m/s^2, as forwards: the controller's own stops are not delayed.
+    # Nothing here delays the collision monitor, which comes after this node.
+    max_accel: [0.5, 0.5, 0.8]
+    max_decel: [-1.0, -1.0, -0.8]
+
+# THE SIDES -- the safety point of this file. nav2_quad.yaml's two sources are
+# the robot's own scans: a 74 deg cone ahead and one behind, 3.5 m. Beside the
+# body the monitor sees nothing, so a sideways step would have no hard stop.
+# /obstacle_cloud is the lidar's 0.05-0.9 m band (cloud_to_scan,
+# config/obstacle_cloud.yaml): all round the robot within 1.7 m, one point per
+# 5 cm voxel, the body cropped out (its footprint + 0.05 m).
+#
+# footprint_approach projects the body along the COMMANDED velocity, vy
+# included (Humble's Velocity is {x, y, tw}, nav2_collision_monitor/types.hpp;
+# projectState moves the pose by all three), and scales the whole velocity by
+# time-to-collision / 1.2 s. So a step towards something beside the body slows
+# and stops short of it, as a walk towards something ahead does.
+#
+# ⚠️ Humble 1.1.20 has no per-polygon source list (libcollision_monitor_core
+# declares no sources_names): every polygon reads every source, so the
+# approach now acts on the cloud for EVERY motion, forwards and turning too.
+# That closes the blind flanks nav2_quad.yaml warns about (a turn in place
+# sweeps the corners out to 0.42 m), and it means a turn or an arc that would
+# swing a corner into something beside the body is slowed as well.
+#
+# The frame. The cloud is stamped livox_level_<hash of the mount>
+# (live_mount.scan_frame_for), an identity child of livox_level on /tf_static
+# (lidar_mount_tf.py). Humble's PointCloud source looks the transform up from
+# each message's own header.frame_id (nav2_util::getTransform, with
+# base_shift_correction -- the node's default, true -- through odom at the
+# cloud's stamp, which is this host's clock), so a new hash needs nothing
+# here. A cloud whose transform is not there yet -- for a moment after a mount
+# change, as the costmaps' "earlier than all the data in the transform cache"
+# lines in nav.log show -- is skipped for that cycle, not treated as clear
+# for longer. QoS: the source subscribes best effort, as the cloud is written.
+#
+# MEASURED 2026-11-24 ~18:40, rover-jetson, robot standing, Nav2 up and idle,
+# read-only subscriber, 79 clouds: 10.0 Hz, 999-1138 points (mean 1082) of
+# 12 bytes; beside the body (along its length, outside its width) 291-357
+# points, the nearest 0.30 m out and the lowest 0.34 m above the floor;
+# NOTHING within 0.10 m of the footprint, so the robot's own legs are not in
+# it (the approach would otherwise brake every sideways step at once).
+# ⚠️ WHAT IT DOES NOT SEE: the lidar's lowest beam is 7 deg below its horizon,
+# and its 20 deg nose-down pitch tilts only fore and aft, so beside the robot
+# it sees nothing lower than ~0.5 m at 0.5 m out (lidar ~0.58 m up, standing)
+# or ~0.4 m at 1.7 m. A low box beside the body is NOT in this source. There
+# the guard is MPPI's CostCritic on the local costmap, whose low layer holds
+# what the lidar saw from further off (5 s with decay memory, until cleared
+# with voxel memory). Walls, people, desks, chair backs and cabinets are seen.
+#
+# CPU: the monitor ran at 6.6 % of one core (0.66 s in 10 s, Nav2 idle,
+# 2026-11-24). This adds ~1080 points to the two scans' ~320: each cycle
+# (20 Hz while walking) transforms them and the approach re-tests them in up
+# to 24 projected steps -- ~35 k point-in-polygon tests, well under a
+# millisecond of C++. cloud_to_scan already publishes the cloud for both
+# costmaps; a third reader costs one more best-effort delivery of ~13 kB at
+# 10 Hz. UNMEASURED with the source on: scripts/measure_nav_load.sh 60
+# (guide 15 §7.7).
+#
+# THE STOP SHORT, by the forward rule. Forwards it is pinned that the bridge's
+# drop (0.055) x 1.2 s >= floor speed x worst stop (0.07 x 0.891): the
+# approach's last ask is dropped with the body still further off than the
+# coast. Sideways the bridge drops under 0.06 m/s (raised from 0.045 on
+# 2026-11-24 for exactly this): 0.06 x 1.2 = 0.072 m >= 0.09 x 0.78 = 0.070 m.
+# The worst stop TIME (0.78 s) is from releases at 0.16-0.47 m/s; a release
+# at the 0.09 floor is still unmeasured -- guide 15 §7.7 test 3.
+# ⚠️ The approach projects the COMMANDED motion only: the backward creep of a
+# sideways step (above) is not projected. Behind, the back scan's cone sees
+# low; the lidar sees only above ~0.4 m (pitched away). MPPI corrects the creep
+# from odometry, as it does any drift off the route.
+#
+# THE SPEED CAP (speed_cap.py) is NOT widened to the sides, on purpose:
+#   * the cap exists because forwards at 0.5 m/s the approach alone would act
+#     too late (0.45 m of coast); sideways at most 0.25 m/s coasts 0.195 m,
+#     inside the approach's 0.30 m reach, so there is nothing to pre-slow;
+#   * a rectangle wide enough to see beside the body sees the walls of every
+#     corridor. That is exactly why it was narrowed from +-0.45 to +-0.25 on
+#     2026-11-24: in Pictlab's 1-1.5 m corridors the walls swayed in and out
+#     and flipped the speed 0.15 <-> 0.4 m/s every second or two;
+#   * it would also have to know which way the robot is stepping (a wall to
+#     the left is no reason to slow a step to the right), which means reading
+#     the command it is meant to shape.
+# It still slows sideways steps when something is in the body's forward path:
+# MPPI's setSpeedLimit scales vy_max with vx_max, 0.25 -> 0.10 m/s.
+collision_monitor:
+  ros__parameters:
+    # A list replaces nav2_quad.yaml's whole: front and back restated.
+    observation_sources: [front, back, side]
+    side:
+      type: pointcloud
+      topic: /obstacle_cloud     # = obstacle_cloud.yaml cloud_to_scan.obstacle_topic
+      enabled: true
+      # Heights in base_link. Humble's defaults (0.05 / 0.5) would drop the
+      # band's bottom and top: it sits at -0.15..0.70 there (0.05-0.9 m above
+      # the floor less base_link_height 0.20 -- measured -0.15..0.70 in the 79
+      # clouds above). cloud_to_scan has already cut the band, so this window
+      # only has to hold it, whatever base_link_height is rendered to -- as
+      # the costmaps' planar scan sources do (nav2_quad.yaml).
+      min_height: -1.0
+      max_height: 2.0

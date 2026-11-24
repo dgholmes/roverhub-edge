@@ -19,6 +19,13 @@ nav2_quad.yaml's stack with the grid as it is. Both generated files go to
 nav_stack/README.md "The obstacle cloud" for what it sees, what it cannot,
 and what to check on the device.
 
+controller (mppi | rpp), reverse and strafe (both default false) choose the
+controller and its opt-in moves: config/controller_mppi.yaml, reverse.yaml
+(backwards, 0.12 m/s) and strafe.yaml (sideways, 0.25 m/s, 2026-11-24 -- it
+also gives the collision monitor /obstacle_cloud, its only view beside the
+body, so it is refused without MPPI or without the obstacle cloud). Both
+together are fine: the smoother's combined floor is config/reverse_strafe.yaml.
+
 lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
 relative to base_link. x and y are MEASURED (0.234, 0.015 m, 2026-11-13: a
 hand-eye fit of foot odometry against FAST-LIO2, localiser/fit_lidar_offset.py);
@@ -62,7 +69,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller_server_overlays,
                                      obstacle_cloud_enabled,
                                      obstacle_memory_mode, planning_map_problem,
-                                     planning_map_to_serve, reverse_enabled, tf2_deadlock_problem)
+                                     planning_map_to_serve, reverse_enabled, smoother_overlays,
+                                     strafe_enabled, strafe_problem, tf2_deadlock_problem)
 from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
 from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
 
@@ -144,34 +152,54 @@ def _obstacle_cloud_params(context, base, overlay):
     return actions
 
 
-def _controller_params(context, base, mppi, reverse):
+def _controller_params(context, base, mppi, reverse, strafe, reverse_strafe):
     """Set the files loaded after nav2_quad.yaml and the obstacle overlay:
-    controller_params and controller_last_params for controller_server
-    (launch_checks.controller_server_overlays: an overlay that is off repeats
-    the file before it, never nav2_quad.yaml, which would undo the overlays
-    loaded before it -- the 2026-11-23 Pictlab run ran RPP that way), and
-    reverse_params for velocity_smoother, which loads only nav2_quad.yaml
-    before it, so there nav2_quad.yaml again is a true no-op.
+    controller_params, controller_strafe_params and controller_last_params
+    for controller_server (launch_checks.controller_server_overlays: an
+    overlay that is off repeats the file before it, never nav2_quad.yaml,
+    which would undo the overlays loaded before it -- the 2026-11-23 Pictlab
+    run ran RPP that way); strafe_params and reverse_params for
+    velocity_smoother, which loads only nav2_quad.yaml before them, so there
+    nav2_quad.yaml again is a true no-op (launch_checks.smoother_overlays:
+    with both on, config/reverse_strafe.yaml, because a list replaces a list
+    whole); and strafe_params again for the collision monitor.
     controller:=mppi -> config/controller_mppi.yaml; rpp -> no MPPI overlay.
+    strafe:=true -> config/strafe.yaml (2026-11-24); false -> nothing more.
     reverse:=true -> config/reverse.yaml last; false -> nothing more.
-    Runs after _obstacle_cloud_params, whose answer it reads. A bad value
-    refuses the launch before any node starts (launch_checks)."""
+    Runs after _obstacle_cloud_params. A bad value, or strafe without MPPI or
+    without the obstacle cloud, refuses the launch before any node starts
+    (launch_checks)."""
     try:
         ctrl = controller_choice(LaunchConfiguration("controller").perform(context))
         rev = reverse_enabled(LaunchConfiguration("reverse").perform(context))
+        side = strafe_enabled(LaunchConfiguration("strafe").perform(context))
+        cloud = obstacle_cloud_enabled(LaunchConfiguration("obstacle_cloud").perform(context),
+                                       LaunchConfiguration("nav2").perform(context))
     except ValueError as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
+    problem = strafe_problem(side, ctrl, cloud)
+    if problem:
+        raise RuntimeError(f"nav.launch.py: {problem}")
     obstacle = LaunchConfiguration("obstacle_cloud_params").perform(context)
-    controller, last = controller_server_overlays(obstacle, ctrl, mppi, rev, reverse)
+    controller, strafe_ctrl, last = controller_server_overlays(obstacle, ctrl, mppi, rev, reverse,
+                                                               side, strafe)
+    strafe_params, reverse_params = smoother_overlays(base, rev, reverse, side, strafe,
+                                                      reverse_strafe)
     return [SetLaunchConfiguration("controller_params", controller),
+            SetLaunchConfiguration("controller_strafe_params", strafe_ctrl),
             SetLaunchConfiguration("controller_last_params", last),
-            SetLaunchConfiguration("reverse_params", reverse if rev else base),
+            SetLaunchConfiguration("strafe_params", strafe_params),
+            SetLaunchConfiguration("reverse_params", reverse_params),
             LogInfo(msg=f"nav.launch.py: controller {ctrl.upper()}"
                         + (" -- MPPI, config/controller_mppi.yaml" if ctrl == "mppi"
                            else " -- Regulated Pure Pursuit, nav2_quad.yaml")),
             LogInfo(msg="nav.launch.py: reverse "
                         + ("ON -- up to 0.12 m/s backwards (config/reverse.yaml)" if rev
-                           else "OFF -- Nav2 never walks the robot backwards"))]
+                           else "OFF -- Nav2 never walks the robot backwards")),
+            LogInfo(msg="nav.launch.py: strafe "
+                        + ("ON -- sideways up to 0.25 m/s; the collision monitor also reads "
+                           "/obstacle_cloud beside the body (config/strafe.yaml)" if side
+                           else "OFF -- Nav2 never steps the robot sideways"))]
 
 
 def _stvl_installed() -> bool:
@@ -221,6 +249,11 @@ def generate_launch_description() -> LaunchDescription:
     controller_mppi = os.path.join(share, "config", "controller_mppi.yaml")
     # Loaded last by controller_server and velocity_smoother with reverse:=true.
     reverse_overlay = os.path.join(share, "config", "reverse.yaml")
+    # Loaded by controller_server, velocity_smoother and collision_monitor with
+    # strafe:=true (2026-11-24); with reverse:=true too, the smoother's last
+    # file is reverse_strafe.yaml instead of reverse.yaml (smoother_overlays).
+    strafe_overlay = os.path.join(share, "config", "strafe.yaml")
+    reverse_strafe_overlay = os.path.join(share, "config", "reverse_strafe.yaml")
     # Nav2's stock trees end their recoveries with BackUp; these are the same
     # trees without it (final review M3 -- reverse is unmeasured and the rear
     # costmap is thin). Both navigators load their tree at activation.
@@ -233,12 +266,15 @@ def generate_launch_description() -> LaunchDescription:
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
     # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
     planning_map_served = LaunchConfiguration("planning_map_served")
-    # Set by _controller_params (launch_checks.controller_server_overlays):
-    # controller_server's MPPI overlay and its last file (the reverse overlay),
-    # each repeating the file before it when off; velocity_smoother's reverse
-    # overlay or nav2_quad.yaml again.
+    # Set by _controller_params (launch_checks.controller_server_overlays and
+    # smoother_overlays): controller_server's MPPI overlay, its strafe overlay
+    # and its last file (the reverse overlay), each repeating the file before
+    # it when off; velocity_smoother's strafe and reverse overlays (or
+    # nav2_quad.yaml again), the first of which the collision monitor loads too.
     controller_params = LaunchConfiguration("controller_params")
+    controller_strafe_params = LaunchConfiguration("controller_strafe_params")
     controller_last_params = LaunchConfiguration("controller_last_params")
+    strafe_params = LaunchConfiguration("strafe_params")
     reverse_params = LaunchConfiguration("reverse_params")
 
     return LaunchDescription([
@@ -278,6 +314,13 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("reverse", default_value="false",
                               description="true lets Nav2 walk the robot backwards, slowly "
                                           "(config/reverse.yaml); measure reverse first"),
+        # Sideways steps for small corrections and tight spots (2026-11-24).
+        # OFF by default; needs MPPI and the obstacle cloud, which becomes the
+        # collision monitor's view beside the body (config/strafe.yaml).
+        DeclareLaunchArgument("strafe", default_value="false",
+                              description="true lets MPPI step the robot sideways, up to "
+                                          "0.25 m/s (config/strafe.yaml); needs "
+                                          "controller:=mppi and the obstacle cloud"),
         DeclareLaunchArgument("obstacle_memory", default_value="auto",
                               description="auto / decay / voxel: whether obstacle marks "
                                           "expire (decay, needs ros-humble-spatio-temporal-"
@@ -348,7 +391,8 @@ def generate_launch_description() -> LaunchDescription:
         OpaqueFunction(function=_serve_planning_map),
         OpaqueFunction(function=_controller_params,
                        kwargs={"base": params, "mppi": controller_mppi,
-                               "reverse": reverse_overlay}),
+                               "reverse": reverse_overlay, "strafe": strafe_overlay,
+                               "reverse_strafe": reverse_strafe_overlay}),
 
         # ---- the scan AMCL localises from -------------------------------
         # Respawned: the node exits when its input goes silent, because on
@@ -464,7 +508,8 @@ def generate_launch_description() -> LaunchDescription:
                 # the obstacle cloud on the costmap gains low_obstacle_layer.
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen",
-                     parameters=[params, obstacle_params, controller_params, controller_last_params],
+                     parameters=[params, obstacle_params, controller_params,
+                                 controller_strafe_params, controller_last_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 # The speed CAP the controller plans under (2026-11-24): 40 %
                 # while either restamped scan has points in the body's path,
@@ -499,7 +544,7 @@ def generate_launch_description() -> LaunchDescription:
                 # Reads cmd_vel_nav, publishes cmd_vel_smoothed (its default).
                 Node(package="nav2_velocity_smoother", executable="velocity_smoother",
                      name="velocity_smoother", output="screen",
-                     parameters=[params, reverse_params],
+                     parameters=[params, strafe_params, reverse_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 # The LAST node before /cmd_vel: reads /cmd_vel_smoothed and
                 # publishes /cmd_vel (cmd_vel_in_topic / cmd_vel_out_topic in the
@@ -514,8 +559,13 @@ def generate_launch_description() -> LaunchDescription:
                 # source_timeout is ignored, and the monitor goes on passing
                 # velocity through, blind on that side. The stop for a dead
                 # scan is robot_bridge's drive gate (nav_supervisor.py).
+                # With strafe:=true it loads config/strafe.yaml after
+                # nav2_quad.yaml: a third source, /obstacle_cloud, the only
+                # one that sees beside the body (nav2_quad.yaml alone again
+                # when off, which changes nothing).
                 Node(package="nav2_collision_monitor", executable="collision_monitor",
-                     name="collision_monitor", output="screen", parameters=[params]),
+                     name="collision_monitor", output="screen",
+                     parameters=[params, strafe_params]),
                 Node(package="nav2_lifecycle_manager", executable="lifecycle_manager",
                      name="lifecycle_manager_navigation", output="screen",
                      parameters=[{"autostart": True,

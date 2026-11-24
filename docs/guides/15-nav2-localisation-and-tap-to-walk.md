@@ -1455,6 +1455,102 @@ from §7.5's:
 
 After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
 
+### 7.7 Sideways steps (2026-11-24)
+
+*Written from the code and the 2026-11-24 sideways measurements; Nav2 has not
+stepped the robot sideways yet. Off by default.*
+
+**Why.** Under MPPI's DiffDrive model the robot can only walk forwards (or,
+with reverse, back) and turn. When a desk corner or a box sits a few cm to one
+side of the body in a 0.6–0.8 m aisle there is no move: an arc swings the tail
+into the other side, and a turn in place sweeps a circle 0.85 m across. The
+robot steps sideways as easily as it walks; Nav2 was never allowed to ask.
+With strafe on, MPPI uses its Omni model: it still walks forwards and turns to
+face the route in open space, and uses sideways steps for small corrections
+and tight spots.
+
+**Measured** (rover-jetson, at the 80 % speed ratio Nav2 walks at, supervised;
+`docs/research-notes/_inbox/2026-11-24-sideways-curve-both-sides-80pct.log`):
+
+| stick | left | right |
+|---|---|---|
+| 0.50 | 0.09 m/s | 0.09 m/s — sideways starts here, both ways |
+| 0.55 | 0.19 | 0.11 |
+| 0.60 | 0.26 | 0.16 |
+| 0.70 | 0.32 | 0.25 — the right side is weaker |
+
+After letting go it stops in 0.42–0.78 s (left, 0.06–0.19 m) and 0.60–0.77 s
+(right, 0.05–0.15 m). Every hold also crept backwards 0.03–0.13 m. The bridge
+turns a sideways speed under 0.06 m/s into no step and lifts 0.06–0.09 to
+the 0.09 floor, on each side's own curve.
+
+**What it sets** (`config/strafe.yaml`, which says why for each):
+
+| | value | why |
+|---|---|---|
+| MPPI `motion_model` | `Omni` | samples sideways speed too |
+| `vy_max` | 0.25 m/s | both sides really walk it; worst coast 0.195 m < the approach's 0.30 m reach at that speed; under the speed cap, 0.10 m/s, still above the floor. Humble has no `vy_min`: the limit is ±0.25 |
+| `vy_std` | 0.1 (base 0.2) | keeps the leftover sideways jitter on a straight walk well under the bridge's 0.06 drop |
+| `PathAngleCritic.max_angle_to_furthest` | 0.46 rad (base 1.0) | atan(0.25 / 0.5): beyond it the route is more beside the robot than ahead, and MPPI turns to face it rather than crab. `TwirlingCritic` is not added: it would make the robot crab instead of turn |
+| velocity smoother | y: ±0.25, accel 0.5, decel 1.0 | as forwards; x and theta unchanged |
+| collision monitor | source `side`: `/obstacle_cloud` | see below |
+
+**What guards the sides.** The collision monitor's two scans are 74° cones
+fore and aft: beside the body it saw nothing. With strafe on it also reads
+`/obstacle_cloud` (the lidar's 0.05–0.9 m band within 1.7 m, all round, the
+body cropped out), and `footprint_approach` projects the body along the
+commanded sideways speed and slows it to a stop short of what is there, as it
+does forwards. Measured standing, 2026-11-24: 10 Hz, ~1080 points a cloud,
+300-odd beside the body, none within 0.10 m of it (the legs are not in it).
+Humble applies every source to every polygon, so this guards turns and arcs
+too. What it does **not** see: anything low beside the body. The lidar's
+lowest beam is 7° below level sideways, so at 0.5 m out it sees nothing under
+~0.5 m. There the guard is MPPI's own check of the body against the local
+costmap, which remembers what the lidar saw from further off. The speed cap is
+not widened to the sides (it would cap every corridor; `config/strafe.yaml`
+says why), and strafe is refused without MPPI or without the obstacle cloud.
+
+Stopping short sideways holds by the rule the forward stop is held to: the
+bridge drops sideways asks under 0.06 m/s (raised from 0.045 for this), which
+leaves 0.072 m, against a worst coast of 0.070 m at the 0.09 m/s floor. The
+worst stop time comes from faster releases; test 3 below measures one at the
+floor.
+
+**Switching it on** (needs the bridge that maps Nav2's sideways speed onto the
+strafe stick, `joy_mapping.nav_strafe_stick`):
+
+```bash
+# once, after the deploy: install the two new config files into the workspace
+ssh rover@10.0.12.116 "cd ~/roverhub/nav_ws && source /opt/ros/humble/setup.bash && colcon build --symlink-install --packages-select nav_stack"
+# then in ~/.config/roverhub/nav.env:   NAV_STRAFE=true
+ssh -t rover@10.0.12.116 "sudo systemctl restart roverhub-nav.service"
+```
+
+`nav.log` then reads `strafe ON -- sideways up to 0.25 m/s`, and
+`scripts/nav_check.sh` shows `PASS strafe  ON: MPPI Omni ...` and
+`PASS collision_monitor sides  sources [...side]; subscribed to /obstacle_cloud`.
+A `NAV_STRAFE=true` with `NAV_CONTROLLER=rpp` or `NAV_OBSTACLE_CLOUD=false`
+is refused (status 78, `journalctl -u roverhub-nav.service` names it). It
+combines with `NAV_REVERSE=true`. To turn it off, `NAV_STRAFE=false` and restart.
+Check the load once with `scripts/measure_nav_load.sh 60`: the collision
+monitor ran at 6.6 % of a core before (idle), and is expected to add little.
+
+**The walks to repeat** (tether on, E-Stop in hand, strafe on):
+
+1. A straight 5 m walk in open space. Expect no sideways steps: the bridge's
+   journal should show no strafe stick on a straight leg, and `walk_report.py`
+   no weave. If it sidesteps, lower `vy_std`.
+2. The aisle with a box beside the route (§7.2, test 1), the box leaving
+   ~0.1 m beside the body. Expect a short sidestep past it, not an arc, and no
+   stop.
+3. Stand the robot 0.6 m from a wall, beside it, and send a goal whose route
+   steps towards the wall. Expect it to slow and stop short. Measure from the
+   journal and `/odom` how far it ends from the wall, on each side; it must
+   not touch.
+4. The pocket at (4.4, −5.4) with reverse and strafe on (§7.6, walk 2).
+
+After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

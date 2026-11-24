@@ -478,3 +478,45 @@ def test_a_bad_clock_wait_is_refused(tmp_path, stubs, maps):
     r = _service(tmp_path, stubs, _env(maps, NAV_CLOCK_WAIT_S="two minutes"), "--dry-run")
     assert r.returncode == 78
     assert "NAV_CLOCK_WAIT_S" in r.stderr
+
+
+# ---- the opt-in moves: reverse (2026-11-19) and strafe (2026-11-24) ---------------
+
+def test_strafe_is_a_key_the_wrapper_reads():
+    assert "NAV_STRAFE" in _allowed_keys()
+
+
+@needs_bash
+@pytest.mark.parametrize("over, want", [
+    ({}, []),
+    ({"NAV_STRAFE": "true"}, ["strafe:=true"]),
+    ({"NAV_STRAFE": "FALSE"}, ["strafe:=false"]),
+    ({"NAV_STRAFE": "1", "NAV_REVERSE": "true"}, ["reverse:=true", "strafe:=1"]),
+    ({"NAV_STRAFE": "true", "NAV_CONTROLLER": "mppi", "NAV_OBSTACLE_CLOUD": "auto"},
+     ["controller:=mppi", "strafe:=true"]),
+    ({"NAV_STRAFE": "true", "NAV_OBSTACLE_CLOUD": "true"}, ["strafe:=true"]),
+    # Off needs nothing else: RPP and no obstacle cloud are fine.
+    ({"NAV_STRAFE": "false", "NAV_CONTROLLER": "rpp", "NAV_OBSTACLE_CLOUD": "false"},
+     ["controller:=rpp", "strafe:=false"]),
+])
+def test_strafe_and_reverse_reach_the_launch(tmp_path, stubs, maps, over, want):
+    r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    args = _launch_args(r.stdout, "then after")
+    assert [a for a in args if a.startswith(("strafe:=", "reverse:=", "controller:="))] == want
+
+
+@needs_bash
+@pytest.mark.parametrize("over, words", [
+    ({"NAV_STRAFE": "yes"}, "NAV_STRAFE must be true or false"),
+    ({"NAV_STRAFE": "omni"}, "NAV_STRAFE must be true or false"),
+    ({"NAV_STRAFE": "true", "NAV_CONTROLLER": "rpp"}, "needs NAV_CONTROLLER=mppi"),
+    ({"NAV_STRAFE": "true", "NAV_OBSTACLE_CLOUD": "false"}, "needs the obstacle cloud"),
+    ({"NAV_STRAFE": "1", "NAV_OBSTACLE_CLOUD": "0"}, "needs the obstacle cloud"),
+    ({"NAV_STRAFE": "true", "NAV_NAV2": "false"}, "needs NAV_NAV2=true"),
+    ({"NAV_REVERSE": "maybe"}, "NAV_REVERSE must be true or false"),
+])
+def test_strafe_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps, over, words):
+    r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
+    assert r.returncode == 78, r.stdout + r.stderr
+    assert words in r.stderr

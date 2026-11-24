@@ -11,9 +11,12 @@ on rover-jetson, 2026-11-11: the curves have a dead zone (forward below stick
 rotate-to-heading at 0.1 rad/s got the floor's 0.18, and with the robot's speed
 % elsewhere the same stick gave far less -- the real speed differed from the
 asked one in both directions and nothing measured it. So while Nav2 drives,
-each axis it uses (forward vx, turn wz; vy stays 0 under Nav2) gets a trim
-learnt from the robot's foot odometry. Manual DRIVE never comes here: the
-operator closes that loop.
+each axis it uses (forward vx, turn wz) gets a trim learnt from the robot's
+foot odometry. Sideways (vy, MPPI's Omni mode; 0 under DiffDrive) is not
+trimmed: JoyDriver sends joy_mapping.nav_strafe_stick, the per-side curves
+measured 2026-11-24, and this module only reports how the robot answered (see
+"sideways" below). Manual DRIVE never comes here: the operator closes that
+loop.
 
 THE LAW, per axis, once per NavSupervisor tick (JOY_HZ)
 --------------------------------------------------------
@@ -68,7 +71,16 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from joy_mapping import FORWARD_CURVE, TURN_CURVE, WALK_TURN_CURVE, stick_for
+from joy_mapping import (
+    FORWARD_CURVE,
+    STRAFE_LEFT_CURVE,
+    STRAFE_RIGHT_CURVE,
+    TURN_CURVE,
+    WALK_TURN_CURVE,
+    nav_strafe_stick,
+    speed_on,
+    stick_for,
+)
 
 # -- limits and gains (2026-11-11; to be tuned on the robot) -----------------
 
@@ -134,6 +146,25 @@ WALK_TURN_BANDS = ((0.02, 0.1), (0.1, 0.2), (0.2, 0.3), (0.3, 0.4), (0.4, None))
 # How much stick history is kept to pair a measurement with its stick.
 _STICK_HISTORY_S = 1.0
 
+# -- sideways (2026-11-24) -----------------------------------------------------
+# Nav2's vy (MPPI's Omni mode) goes to the robot through the per-side curves
+# measured 2026-11-24 at 80 % (joy_mapping.STRAFE_LEFT_CURVE /
+# STRAFE_RIGHT_CURVE) -- steady speeds, from the last 1 s of 2 s holds of one
+# stick. Whether they hold for a walk, where MPPI changes vy every tick and
+# mixes it with forward and turn, is unmeasured, so each goal's summary reports
+# the sideways response per side by stick band: the mean measured vy (foot
+# odometry, signed so moving the way the stick asked is positive) against the
+# curve's speed for the sticks sent. Not trimmed: no walk has shown it needs
+# one, and right differs from left by up to 43 % -- a per-side curve, not a
+# loop, is the fix that matches what was measured.
+# The stick -> measured lag is WALK_TURN_LAG_S's, measured for yaw only (the
+# same /joy -> foot odometry path); unmeasured for sideways.
+SIDEWAYS_LAG_S = WALK_TURN_LAG_S
+# The |stick| bands the summary reports, as (low, high); high None = no top.
+# Nav2's strafe stick is 0 or 0.5-1.0 (nav_strafe_stick), so nothing under 0.5.
+SIDEWAYS_BANDS = ((0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, None))
+_SIDES = (("left", STRAFE_LEFT_CURVE), ("right", STRAFE_RIGHT_CURVE))
+
 # -- the last centimetres before an obstacle (2026-11-23) ---------------------
 # While Nav2 drives, a forward request under this is no step at all, instead
 # of being lifted to the 0.07 m/s floor. It replaces the collision monitor's
@@ -165,17 +196,21 @@ NAV_FORWARD_RESUME_MPS = 0.07
 
 @dataclass(frozen=True)
 class Measured:
-    """The robot's body velocity as measured, and how old it is."""
+    """The robot's body velocity as measured, and how old it is. `vy` (+ =
+    left) is None when the measurement has none fit to report: it feeds only
+    the sideways response, never a trim."""
 
     vx: float
     wz: float
     age_s: float
+    vy: Optional[float] = None
 
 
 def fresh(measured) -> Optional[Measured]:
     """`measured` (anything with vx, wz and age_s) if it is fit to close a loop
     on now, else None: missing, older than MEASUREMENT_STALE_S, dated in the
-    future, or not finite."""
+    future, or not finite. A missing or broken vy only leaves vy None: the
+    loops close on vx and wz, and vy is only reported."""
     if measured is None:
         return None
     try:
@@ -186,7 +221,13 @@ def fresh(measured) -> Optional[Measured]:
         return None
     if not 0.0 <= age <= MEASUREMENT_STALE_S:
         return None
-    return Measured(vx, wz, age)
+    try:
+        vy: Optional[float] = float(measured.vy)
+    except (AttributeError, TypeError, ValueError):
+        vy = None
+    if vy is not None and not math.isfinite(vy):
+        vy = None
+    return Measured(vx, wz, age, vy)
 
 
 # Float slack for "at the cap" and "at the top": a trim clamped to the top
@@ -304,11 +345,12 @@ class ClosedLoop:
         self.turn = AxisTrim("turn", TURN_CURVE, TURN_TRIM_RATE)
         # Whether the last tick stepped forward (see NAV_FORWARD_RESUME_MPS).
         self._stepping = False
-        # The time since the last reset (the sum of the dts) and the turn
-        # sticks sent in it, [(time, stick, walking)], to pair a measured yaw
-        # rate with the stick WALK_TURN_LAG_S before it.
+        # The time since the last reset (the sum of the dts) and the sticks
+        # sent in it, [(time, turn stick, walking forward, strafe stick)], to
+        # pair a measured yaw rate or sideways speed with the stick a lag
+        # before it.
         self._clock = 0.0
-        self._history: deque[tuple[float, float, bool]] = deque()
+        self._history: deque[tuple[float, float, bool, float]] = deque()
         self._new_stats()
 
     def _new_stats(self) -> None:
@@ -319,6 +361,10 @@ class ClosedLoop:
         self._forward_dropped = 0
         # Per WALK_TURN_BANDS: [sum of |stick|, sum of measured wz * sign(stick), n].
         self._walk_response = [[0.0, 0.0, 0] for _ in WALK_TURN_BANDS]
+        # Per side (_SIDES), per SIDEWAYS_BANDS: [sum of |stick|, sum of the
+        # curve's speed for it, sum of measured vy * sign(stick), n].
+        self._sideways_response = {
+            side: [[0.0, 0.0, 0.0, 0] for _ in SIDEWAYS_BANDS] for side, _curve in _SIDES}
 
     def reset(self) -> None:
         self.forward.reset()
@@ -338,23 +384,23 @@ class ClosedLoop:
             self._walk_turn_held += 1
         return stick
 
-    def _stick_at(self, when: float) -> Optional[tuple[float, bool]]:
-        """(stick, walking) of the frame in force at `when`, or None if the
-        history does not reach back that far."""
+    def _sent_at(self, when: float) -> Optional[tuple[float, bool, float]]:
+        """(turn stick, walking forward, strafe stick) of the frame in force at
+        `when`, or None if the history does not reach back that far."""
         found = None
-        for t, stick, walking in self._history:
+        for t, turn, walking, strafe in self._history:
             if t > when:
                 break
-            found = (stick, walking)
+            found = (turn, walking, strafe)
         return found
 
     def _record_walk_response(self, measured: Measured) -> None:
         """Pair a measured yaw rate with the walking turn stick sent
         WALK_TURN_LAG_S before the robot was measured, by |stick| band."""
-        sent = self._stick_at(self._clock - measured.age_s - WALK_TURN_LAG_S)
+        sent = self._sent_at(self._clock - measured.age_s - WALK_TURN_LAG_S)
         if sent is None:
             return
-        stick, walking = sent
+        stick, walking, _strafe = sent
         if not walking:
             return
         mag = abs(stick)
@@ -365,8 +411,33 @@ class ClosedLoop:
                 acc[2] += 1
                 return
 
-    def sticks(self, vx: float, wz: float, measured: Optional[Measured], dt: float) -> tuple[float, float]:
-        """(forward stick, turn stick) for target (vx, wz)."""
+    def _record_sideways_response(self, measured: Measured) -> None:
+        """Pair a measured sideways speed with the strafe stick sent
+        SIDEWAYS_LAG_S before the robot was measured, by side and |stick|
+        band."""
+        if measured.vy is None:
+            return
+        sent = self._sent_at(self._clock - measured.age_s - SIDEWAYS_LAG_S)
+        if sent is None:
+            return
+        strafe = sent[2]
+        if strafe == 0.0:
+            return
+        side, curve = _SIDES[0] if strafe > 0 else _SIDES[1]
+        mag = abs(strafe)
+        for (low, high), acc in zip(SIDEWAYS_BANDS, self._sideways_response[side], strict=True):
+            if mag >= low and (high is None or mag < high):
+                acc[0] += mag
+                acc[1] += speed_on(mag, curve)
+                acc[2] += measured.vy * _sign(strafe)
+                acc[3] += 1
+                return
+
+    def sticks(self, vx: float, wz: float, measured: Optional[Measured], dt: float,
+               vy: float = 0.0) -> tuple[float, float]:
+        """(forward stick, turn stick) for target (vx, wz). `vy` is the
+        sideways target: its stick is JoyDriver's (nav_strafe_stick), but a
+        sidestep is walking for the turn stick and is reported here."""
         self._ticks += 1
         self._clock += max(dt, 0.0)
         if measured is None:
@@ -379,16 +450,27 @@ class ClosedLoop:
             self._forward_dropped += 1
         self._stepping = vx != 0.0
         forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
+        strafe = nav_strafe_stick(vy)
         walking = vx != 0.0
-        if walking:
+        # A sidestep is walking too, for the turn stick (2026-11-24): MPPI's
+        # Omni mode corrects heading with small yaw rates while it steps
+        # sideways, and the in-place path would lift each to TURN_CURVE's
+        # floor and trim it against the gait's yaw sway -- the 2026-11-23
+        # zigzag. How the robot turns while stepping sideways is unmeasured;
+        # WALK_TURN_CURVE (measured walking forward) asks for less turn than
+        # the in-place floor would, never more. Only forward walking feeds the
+        # walking turn response, which calibrates that curve.
+        if walking or strafe != 0.0:
             turn = self._walking_turn(wz)
             turn_target = wz if turn != 0.0 else 0.0
-            if measured is not None:
+            if measured is not None and walking:
                 self._record_walk_response(measured)
         else:
             turn = self.turn.step(wz, None if measured is None else measured.wz, dt)
             turn_target = wz
-        self._history.append((self._clock, turn, walking))
+        if measured is not None:
+            self._record_sideways_response(measured)
+        self._history.append((self._clock, turn, walking, strafe))
         while len(self._history) > 1 and self._history[1][0] <= self._clock - _STICK_HISTORY_S:
             self._history.popleft()
         for axis, target, got in ((self.forward, vx, None if measured is None else measured.vx),
@@ -420,6 +502,7 @@ class ClosedLoop:
         parts.append(f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on {self._forward_dropped} ticks")
         parts.append(f"measurement stale on {self._stale_ticks} of {self._ticks} ticks")
         parts.append(self.walk_response())
+        parts.append(self.sideways_response())
         return "; ".join(parts)
 
     def walk_response(self) -> str:
@@ -433,3 +516,19 @@ class ClosedLoop:
                 bands.append(f"stick {_band_label(low, high)} (mean {stick_sum / n:.2f}) -> "
                              f"{wz_sum / n:.2f} rad/s (n {n})")
         return "walking turn response: " + (", ".join(bands) if bands else "none measured")
+
+    def sideways_response(self) -> str:
+        """The sideways response this goal, per side and |stick| band: the
+        mean sideways speed measured SIDEWAYS_LAG_S after a strafe stick in
+        the band, signed so that moving the way the stick asked is positive,
+        against the mean speed the side's curve gives for those sticks. Bands
+        never sent are left out; "none measured" when no strafe was sent (or
+        nothing measured it)."""
+        bands = []
+        for side, _curve in _SIDES:
+            for (low, high), (stick_sum, curve_sum, vy_sum, n) in zip(
+                    SIDEWAYS_BANDS, self._sideways_response[side], strict=True):
+                if n:
+                    bands.append(f"{side} stick {_band_label(low, high)} (mean {stick_sum / n:.2f}, "
+                                 f"curve {curve_sum / n:.2f}) -> {vy_sum / n:.2f} m/s (n {n})")
+        return "sideways response: " + (", ".join(bands) if bands else "none measured")

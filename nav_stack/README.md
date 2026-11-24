@@ -255,6 +255,7 @@ relationship from the yaml.
 |---|---|---|
 | `footprint_approach` (approach) | the body, from `/local_costmap/published_footprint`, projected along the commanded motion (turn included) for 1.2 s in 0.05 s steps | 1.2 s ≥ worst stop 0.891 s + 0.25 s; at 0.5 m/s it looks 0.6 m past the nose. Scales the velocity by time-to-collision / 1.2 |
 | `speed_cap` (40 %, not in the monitor since 2026-11-24) | x −0.45 … +1.50, y ±0.25 in `base_link` (±0.45 until 2026-11-24: corridor walls swayed in and out of it); ≥ 4 points of both scans, lifted after 1.0 s clear | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; MPPI's vx_max 0.5 → 0.2 m/s and wz_max 1.0 → 0.4 rad/s, still above the joystick floors |
+| source `side` (only with `strafe:=true`, 2026-11-24, `config/strafe.yaml`) | `/obstacle_cloud` as a `pointcloud` source, heights −1.0 … 2.0 in `base_link` (the band is −0.15 … 0.70 there, already cut): all round the body within 1.7 m | the scans are 74° cones fore and aft, so without it nothing stops a sideways step. Humble has no per-polygon sources, so the approach acts on it for every motion. It does not see low things beside the body (lowest beam 7° down: nothing under ~0.5 m at 0.5 m out). Not widened into the speed cap: at vy_max 0.25 the worst stop coasts 0.195 m, inside the approach's 0.30 m reach |
 
 **The slow zone is a speed cap now (2026-11-24).** It was the monitor's
 `slow_zone`, a ×0.4 on the velocity AFTER the controller. Measured 2026-11-24
@@ -347,12 +348,25 @@ slowed.
   section for what the live layers are, and why the fault that removed the old
   one (its clearing turned unknown free) cannot recur.
 
-⚠️ **Nothing under Nav2 drives the robot backwards.** Reverse is unmeasured and
-the rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
+⚠️ **By default nothing under Nav2 drives the robot backwards or sideways.**
+The rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
 loaded, `bt_navigator` gets the stock trees minus `BackUp`
 (`behavior_trees/`, passed by `nav.launch.py`), the velocity smoother's
 `min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
-`tests/test_behavior_trees.py` pins all four.
+`tests/test_behavior_trees.py` pins all four. MPPI may take two opt-in moves,
+each its own overlay, off unless switched on; they combine:
+
+| move | switch | what it loads | refused when |
+|---|---|---|---|
+| reverse (2026-11-19), up to 0.12 m/s, to back out of a spot it cannot turn in | `reverse:=true` / `NAV_REVERSE=true` | `config/reverse.yaml`: MPPI `vx_min` −0.12, smoother floor x −0.12 | — |
+| strafe (2026-11-24), sideways up to 0.25 m/s, for small corrections and tight spots | `strafe:=true` / `NAV_STRAFE=true` | `config/strafe.yaml`: MPPI `Omni`, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic.max_angle_to_furthest` 0.46; smoother y limits; the collision monitor's `side` source (`/obstacle_cloud`, table above) | `controller:=rpp`, or the obstacle cloud off (`obstacle_cloud:=false`, `nav2:=false`): the side source would have nothing to read |
+| both | both | the smoother's floor becomes `config/reverse_strafe.yaml`, [−0.12, −0.25, −1.0]: a list in a later file replaces the earlier one whole, so reverse.yaml after strafe.yaml would clamp sideways to 0 | as strafe |
+
+`nav.log` says `reverse ON/OFF` and `strafe ON/OFF`; `scripts/nav_check.sh`
+reports both, and with strafe on checks the side source is configured and
+subscribed. The sideways measurements and the walks to repeat are guide 15
+§7.7. `tests/test_strafe.py` pins the switch, the overlays each node loads in
+every combination, and every number against the 2026-11-24 measurement.
 
 ## The obstacle cloud (on by default with Nav2, since 2026-11-11)
 

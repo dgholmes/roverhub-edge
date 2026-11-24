@@ -20,8 +20,11 @@ They are provisional, to be replaced by Task 6's calibration. The robot has a
 dead zone, so each curve has a floor: a tiny request jumps to the first stick
 rather than doing nothing. The turn stick never goes above 0.8 (higher is
 unmeasured). STRAFE_CURVE's floor moved from 0.7 to 0.5 on 2026-11-24 so the
-slow end can be measured: see the comment on STRAFE_CURVE.
+slow end can be measured: see the comment on STRAFE_CURVE. Nav2's sideways goes
+through the measured per-side curves instead (STRAFE_LEFT_CURVE,
+STRAFE_RIGHT_CURVE, `nav_strafe_stick`).
 """
+
 JOY_HZ = 22.0  # the handheld remote's publish rate, and ours
 JOY_AXES = 8
 JOY_BUTTONS = 11
@@ -48,10 +51,40 @@ WALK_TURN_CURVE = ((0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6,
 # (docs/research-notes/_inbox/2026-11-24-sideways-sweep-80pct.log). Below 0.7,
 # added 2026-11-24, the vy values are LOOKUP KEYS for the console's slow-end
 # sweep (src/liveops/strafeSweep.ts) -- 0.025 / 0.05 / 0.07 / 0.085 m/s reach
-# sticks 0.5 / 0.55 / 0.6 / 0.65 exactly -- not measured speeds. Nav2 sends no
-# sideways (vy 0, DiffDrive), so nothing else reaches below 0.7. Replace the
-# whole curve, per side, once the slow end is measured.
+# sticks 0.5 / 0.55 / 0.6 / 0.65 exactly -- not measured speeds. So this curve
+# is manual DRIVE's, and the console's, and nothing else's: since 2026-11-24
+# Nav2's sideways goes through the measured per-side curves below.
 STRAFE_CURVE = ((0.5, 0.025), (0.55, 0.05), (0.6, 0.07), (0.65, 0.085), (0.7, 0.10), (0.9, 0.27), (1.0, 0.32))
+# Sideways, per side, as the robot actually does it -- for Nav2's vy (MPPI's
+# Omni mode; DiffDrive sends vy 0). Measured 2026-11-24 on rover-jetson, two
+# supervised console sweeps: steady sideways speed from odometry over the last
+# 1 s of 2 s holds (docs/research-notes/_inbox/
+# 2026-11-24-sideways-curve-both-sides-80pct.log). Valid at speed ratio 80 only
+# -- NAV_SPEED_RATIO's default (config.nav_speed_ratio), the % command_sender
+# sets on the robot as a walk starts; the robot scales the stick by its own %,
+# so a device set to another NAV_SPEED_RATIO walks sideways off these curves.
+# The two sides differ: right is 3 % weaker at 0.5, 41-43 % weaker at 0.55-0.6
+# and ~9 % weaker at the top. Both start at stick 0.5 (~0.09 m/s, slow enough
+# to edge through a gap); below 0.5 is unmeasured (at another ratio, earlier,
+# 0.5 did nothing), so 0.5 is the floor.
+STRAFE_LEFT_CURVE = (
+    (0.50, 0.090), (0.55, 0.187), (0.60, 0.261), (0.65, 0.278),
+    (0.70, 0.320), (0.80, 0.372), (0.90, 0.424), (1.00, 0.480),
+)
+STRAFE_RIGHT_CURVE = (
+    (0.50, 0.087), (0.55, 0.106), (0.60, 0.155), (0.65, 0.185),
+    (0.70, 0.245), (0.80, 0.312), (0.90, 0.383), (1.00, 0.436),
+)
+# A Nav2 vy under this is no sidestep at all. Half the curves' 0.09 m/s floor:
+# MPPI's sampled trajectories leave a few cm/s of vy noise on a forward walk,
+# and lifting every such wobble to the floor stick would sidestep the robot at
+# 0.09 m/s each time -- several times the ask, in either direction. Between
+# this and the floor speed the ask is lifted to the floor stick (the dead-zone
+# jump, as stick_for does); above the top speed it saturates at stick 1.0.
+# 0.06, not half the floor (0.045), since 2026-11-24: the stop-short rule the
+# forward drop is held to (drop x 1.2 s >= floor x worst stop) needs >= 0.059
+# sideways -- 0.06 x 1.2 = 0.072 m >= 0.09 x 0.78 = 0.070 m (strafe.yaml).
+NAV_STRAFE_MIN_MPS = 0.06
 
 
 def stick_for(speed: float, curve: tuple[tuple[float, float], ...]) -> float:
@@ -71,6 +104,31 @@ def stick_for(speed: float, curve: tuple[tuple[float, float], ...]) -> float:
         if mag <= v1:
             return sign * (s0 + (s1 - s0) * (mag - v0) / (v1 - v0))
     return sign * curve[-1][0]
+
+
+def nav_strafe_stick(vy: float) -> float:
+    """Signed strafe stick (+ = left) for a sideways speed Nav2 asked for, on
+    the measured curve for that side: 0 under NAV_STRAFE_MIN_MPS (and for
+    anything not a number), the floor stick 0.5 from there up to the side's
+    floor speed, saturating at 1.0 above its top speed."""
+    # No imports in this module (nav_stack's tests load it by path): NaN fails
+    # vy == vy, and +-inf fails abs(vy) < inf.
+    if not (vy == vy and abs(vy) < float("inf")) or abs(vy) < NAV_STRAFE_MIN_MPS:
+        return 0.0
+    return stick_for(vy, STRAFE_LEFT_CURVE if vy > 0 else STRAFE_RIGHT_CURVE)
+
+
+def speed_on(stick: float, curve: tuple[tuple[float, float], ...]) -> float:
+    """The speed `curve` gives for |stick| (the inverse of stick_for, unsigned):
+    the floor's speed at or under the floor stick, the top's at or over the
+    top. For reporting what a stick was expected to do."""
+    mag = abs(stick)
+    if mag <= curve[0][0]:
+        return curve[0][1]
+    for (s0, v0), (s1, v1) in zip(curve, curve[1:], strict=False):
+        if mag <= s1:
+            return v0 + (v1 - v0) * (mag - s0) / (s1 - s0)
+    return curve[-1][1]
 
 
 def _clamp(x: float) -> float:

@@ -671,7 +671,12 @@ class NavSupervisor:
             # tighten every turn.
             factor = cap / linear
             vx, vy, wz = vx * factor, vy * factor, wz * factor
-        self._score_tick(vx, wz)
+        # The scorecard's "turning in place" is a turn with no linear speed
+        # (walk_score IN_PLACE_VX, on |vx| only). Under MPPI's Omni mode
+        # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
+        # walking, not turning on the spot, so the scorecard gets the linear
+        # speed, signed as vx: the same number as before whenever vy is 0.
+        self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
         try:
             await self._drive.set_velocity(
                 (vx, vy, wz), NAV_GAIT,
