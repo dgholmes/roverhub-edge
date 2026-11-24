@@ -479,3 +479,84 @@ def test_main_finds_the_builder(tmp_path, monkeypatch):
                                        robot_id="r", site_id="s", survey_active=lambda: False)
     assert isinstance(cal, lc.LidarCalibration)
     assert cal.state_file == tmp_path / "roverhub" / lc.STATE_FILE_NAME
+
+
+# ---- a paused mission run is not idle (2026-11-24) --------------------------------------
+#
+# On rover-jetson an operator released control after taking over a paused run; for
+# that moment nobody held control, auto moved the mount 133 ms later, and the resumed
+# run's pre-walk check refused REJECTED_NOT_LOCALISED. The run itself is asked now.
+
+# Away from the launch default (which is TRUE_D), so auto has something to move.
+OFF_LAUNCH = (0.30, 0.015)
+
+
+class FakeExecutor:
+    def __init__(self, active_run=None):
+        self.active_run = active_run
+
+
+def paused_run():
+    from shared.schemas.bridge_status import ActiveRun
+    return ActiveRun(run_id="run-1", status="paused", started_at="2026-11-24T04:42:00Z",
+                     paused_for="operator")
+
+
+def build_auto(make_config, tmp_path, monkeypatch, **kw):
+    monkeypatch.setenv("ROVERHUB_LIDAR_MOUNT_FILE", str(tmp_path / "m.json"))
+    monkeypatch.setenv("NAV_ENV_FILE", str(tmp_path / "none.env"))
+    return lc.build_lidar_calibration(
+        make_config(bridge_state_dir=str(tmp_path / "state")), [].append, nav_link=None,
+        safety=FakeSafety(), robot_id="rover-jetson", site_id="pict", **kw)
+
+
+async def test_auto_does_not_move_the_mount_under_a_paused_run_nobody_holds(
+        make_config, tmp_path, monkeypatch):
+    import main
+    executor = FakeExecutor(paused_run())
+    cal = build_auto(make_config, tmp_path, monkeypatch,
+                     run_active=lambda: main.mission_run_exists(executor))
+    await cal.set_mode(SetCalibrationModeParams(mode="auto"), "op")
+    feed_turns(cal, d=OFF_LAUNCH)
+    before = cal.in_use
+    assert cal.auto_blocked() == "busy"  # control is free; the run is not over
+    await cal.tick()
+    assert cal.in_use == before
+    # The run ends: now it is idle, and auto applies.
+    executor.active_run = None
+    assert cal.auto_blocked() is None
+    await cal.tick()
+    assert cal.in_use != before and cal.history[0].source == "auto"
+
+
+async def test_auto_applies_with_no_run(make_config, tmp_path, monkeypatch):
+    import main
+    cal = build_auto(make_config, tmp_path, monkeypatch,
+                     run_active=lambda: main.mission_run_exists(FakeExecutor(None)))
+    await cal.set_mode(SetCalibrationModeParams(mode="auto"), "op")
+    feed_turns(cal, d=OFF_LAUNCH)
+    before = cal.in_use
+    await cal.tick()
+    assert cal.in_use != before and cal.history[0].source == "auto"
+
+
+def test_a_builder_called_without_run_active_treats_no_run_as_idle(make_config, tmp_path, monkeypatch):
+    # Old callers keep working: no run_active is "no run".
+    cal = build_auto(make_config, tmp_path, monkeypatch)
+    cal.mode = "auto"
+    assert cal.auto_blocked() is None
+
+
+def test_a_run_active_that_raises_is_busy(make_config, tmp_path, monkeypatch):
+    def broken():
+        raise RuntimeError("executor gone")
+    cal = build_auto(make_config, tmp_path, monkeypatch, run_active=broken)
+    cal.mode = "auto"
+    assert cal.auto_blocked() == "busy"
+
+
+def test_mission_run_exists_before_the_executor_is_built_and_after():
+    import main
+    assert main.mission_run_exists(None) is False
+    assert main.mission_run_exists(FakeExecutor(None)) is False
+    assert main.mission_run_exists(FakeExecutor(paused_run())) is True

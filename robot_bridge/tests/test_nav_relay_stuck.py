@@ -157,6 +157,41 @@ def test_route_options_job_without_a_map():
     assert answer["reason"] == "no_map" and answer["routes"] == []
 
 
+def test_route_options_job_with_the_local_costmap_reads_the_obstacle():
+    # A corridor 1.2 m wide (y 1.0..2.2) with a 0.3 m box on its floor side: the
+    # disc would close it, the costmap's box leaves 0.9 m (THE LOCAL COSTMAP).
+    import route_options
+
+    res = 0.05
+    cells = np.full((int(3.2 / res), int(10 / res)), 100, dtype=np.int16)
+    cells[int(1.0 / res):int(2.2 / res), 1:-1] = 0
+    grid = route_options.PlanGrid.from_occupancy(cells.ravel().tolist(), cells.shape[1], cells.shape[0], res, (0, 0))
+    costmap = np.zeros((40, 40), dtype=np.int16)       # odom == map here; origin (3.5, 0.5)
+    costmap[10:16, 26:34] = 100                         # x 4.8..5.2, y 1.0..1.3
+    costmap[16:18, 26:34] = 99                          # its inscribed ring: not the obstacle
+    live = route_options.LiveObstacles.from_costmap(costmap.ravel().tolist(), 40, 40, res, (3.5, 0.5, 0.0), [],
+                                                    (0.0, 0.0, 0.0), 0.4)
+    request = parse_command_line(_options_line(robot=[4, 1.6], goal=[8, 1.6], stuck_at=[4.7, 1.6]))["route_options"]
+    answer = relay.route_options_job(request, grid, live)["route_options_result"]
+    assert answer["obstacle_source"] == "live"
+    assert [r["id"] for r in answer["routes"]] == ["A"]
+    opening = answer["opening"]
+    assert opening["fits"] is True and opening["through"] is True and abs(opening["width_m"] - 0.9) <= 0.1
+    assert answer["notes"][0].startswith("obstacles live: through the opening (0.9")
+    # without it: the disc, and why
+    guessed = relay.route_options_job(request, grid, None, "local costmap 2.0 s old")["route_options_result"]
+    assert guessed["obstacle_source"] == "guessed" and guessed["routes"] == []
+    assert guessed["notes"][0] == "obstacles guessed (local costmap 2.0 s old): a 0.6 m disc round the stuck spot"
+
+
+def test_local_costmap_age():
+    assert relay.local_costmap_age(None, 10.0) == (None, "no local costmap")
+    assert relay.local_costmap_age(9.0, 10.0) == (1.0, None)
+    age, why = relay.local_costmap_age(7.5, 10.0)
+    assert age == 2.5 and why == "local costmap 2.5 s old"
+    assert relay.LOCAL_COSTMAP_MAX_AGE_S == 1.5
+
+
 # --- pinned in the ROS half ------------------------------------------------------------------
 
 
@@ -183,3 +218,17 @@ def test_the_ros_half_reads_the_served_planning_grid_and_clears_both_costmaps():
     assert relay.CLEAR_COSTMAP_SERVICES == ("/global_costmap/clear_entirely_global_costmap",
                                             "/local_costmap/clear_entirely_local_costmap")
     assert "node.create_client(ClearEntireCostmap, service" in SOURCE
+
+
+def test_the_ros_half_keeps_the_local_costmap_raw_and_decodes_it_only_when_asked():
+    assert relay.LOCAL_COSTMAP_TOPIC == "/local_costmap/costmap"
+    assert relay.LOCAL_COSTMAP_UPDATES_TOPIC == "/local_costmap/costmap_updates"
+    assert "node.create_subscription(OccupancyGrid, LOCAL_COSTMAP_TOPIC, on_local_costmap, map_qos," in SOURCE
+    assert SOURCE.count("callback_group=local_costmap_group, raw=True)") == 2
+    assert "OccupancyGridUpdate, LOCAL_COSTMAP_UPDATES_TOPIC, on_local_costmap_update," in SOURCE
+    # a full grid starts the updates over; only the last few are kept
+    assert 'state["local_costmap_updates"] = []' in SOURCE
+    assert "if len(updates) > LOCAL_COSTMAP_UPDATES_KEEP:" in SOURCE
+    # into the map frame with the latest map -> <costmap frame>
+    assert "to_map = latest_pose(MAP_FRAME, frame)" in SOURCE
+    assert "_emit(route_options_job(request, plan_grid(), live, no_live))" in SOURCE

@@ -118,10 +118,37 @@ controller_server:
     odom_topic: /odom
     min_x_velocity_threshold: 0.03
     min_theta_velocity_threshold: 0.05
+    # The speed CAP (2026-11-24): nav_stack/speed_cap.py publishes
+    # nav2_msgs/SpeedLimit here -- 40 % while something is in the body's path,
+    # 0.0 (no limit) once it has been clear for 1 s -- and the controller
+    # plans under it, instead of the collision monitor scaling the answer
+    # afterwards (speed_cap below has the measurement). Humble 1.1.20's
+    # controller_server reads this parameter (default "speed_limit") and hands
+    # every message to the controller's setSpeedLimit; MPPI scales vx_max,
+    # vx_min, vy_max and wz_max alike. Named in full, and pinned equal to
+    # speed_cap.speed_limit_topic by tests/test_speed_cap.py.
+    speed_limit_topic: /speed_limit
     progress_checker_plugin: progress_checker
     goal_checker_plugins: [general_goal_checker]
     controller_plugins: [FollowPath]
 
+    # "Failed to make progress" = the robot has not moved required_movement_
+    # radius from where the checker last reset within movement_time_allowance.
+    # Humble's SimpleProgressChecker measures straight-line distance only, so
+    # turning on the spot never counts as progress. A creep must count:
+    #   0.3 m / 20 s = 0.015 m/s average is enough -- a quarter of the bridge's
+    #   0.055 m/s drop threshold (joy_trim.NAV_FORWARD_MIN_MPS);
+    #   at the stick floor 0.07 m/s the radius takes 4.3 s, at MPPI's ~0.1 m/s
+    #   corridor ask 3 s, at the 0.2 m/s cap 1.5 s.
+    # So no creep that actually steps is "no progress". The 2026-11-24 Pictlab
+    # failure was not this check being impatient: the robot took NO step for
+    # 25 s (the slow zone's x0.4 put every ask under the drop), which is what
+    # the speed cap fixes. What still ends in "no progress" is a robot that
+    # stands, which here means the approach polygon has stopped it short of
+    # something (by design) -- then the tree waits 5 s and plans again from
+    # where it stands, up to 6 rounds (behavior_trees/). Longer than 20 s would
+    # only make the robot stand longer in front of a real blockage before
+    # that replan. tests/test_speed_cap.py pins this arithmetic.
     progress_checker:
       plugin: nav2_controller::SimpleProgressChecker
       required_movement_radius: 0.3
@@ -524,11 +551,12 @@ collision_monitor:
     # The layer independent of the controller, on the robot's own near-field
     # scans. This is the layer that stops for a person stepping in.
     #
-    # Two shapes, in base_link (x forward, y left; base_link is the body's
-    # centre). Humble acts on the more restrictive of them. Neither is a
-    # `stop`: in Humble a stop (and a slowdown) acts on rotation too, so any
-    # stop zone that holds an obstacle freezes the robot where it could turn
-    # away.
+    # One shape, in base_link (x forward, y left; base_link is the body's
+    # centre), and it is not a `stop`: in Humble a stop (and a slowdown) acts
+    # on rotation too, so any stop zone that holds an obstacle freezes the
+    # robot where it could turn away. The slow zone that stood beside it until
+    # 2026-11-24 is now a speed cap the controller plans under (speed_cap,
+    # below the monitor's section).
     #
     # touch_zone (2026-11-12 .. 2026-11-23, REMOVED) was a small STOP box
     # just ahead of the nose (x 0.38 .. 0.50, y +-0.15), against the approach
@@ -569,25 +597,14 @@ collision_monitor:
     #   arrives, Humble's approach polygon stays EMPTY and acts on nothing
     #   -- scripts/nav_check.sh checks the monitor is subscribed to it.
     #
-    # slow_zone -- a rectangle: slows (x0.4), never stops.
-    #   slow front  >= approach reach at cruise 0.98 + worst coast at cruise
-    #                  0.4455 (covered while the slowdown takes effect)
-    #                  = 1.4255 -> 1.50 (0.0745 m margin), so the approach
-    #                  acts on a robot already slowed to 0.2 m/s, whose
-    #                  worst coast is 0.18 m, not 0.45.
-    #   rear         = tail 0.38 + 0.07 margin -> -0.45. Nav2 never reverses
-    #                  here, but a turn in place sweeps the tail.
-    #   slow width   = +-0.25: the body (+-0.186) plus 0.064 m -- what is in
-    #                  the robot's own path. It was +-0.45 (2026-11-12 ..
-    #                  2026-11-24), wide enough to slow for a doorframe, and
-    #                  in Pictlab's 1-1.5 m corridors the walls drifted in and
-    #                  out of it as the robot swayed: the speed after the
-    #                  monitor flipped 0.15 <-> 0.4 m/s every second or two
-    #                  (rosbag, 2026-11-24). A wall beside the path is not a
-    #                  collision; anything the body would actually reach,
-    #                  turning included, is still the approach's.
-    # tests/test_footprint_and_zones.py recomputes every one of these
-    # relationships from this file and the RPP cruise speed.
+    # slow_zone (2026-11-12 .. 2026-11-24, MOVED OUT of the monitor) slowed
+    # the commanded velocity x0.4 inside the body's path. It is now speed_cap
+    # (the section after this one): the same rectangle, as a cap the
+    # controller plans under. A multiplier AFTER the controller turned MPPI's
+    # ~0.1 m/s corridor asks into ~0.04, under the bridge's drop, and the
+    # robot stood still (Pictlab, 2026-11-24 13:41).
+    # tests/test_footprint_and_zones.py recomputes every relationship of the
+    # approach and the cap from this file and the RPP cruise speed.
     #
     # ⚠️ KNOWN COST of approach: it slows the robot in proportion to the gap,
     # so straight at an obstacle it would CREEP UP TO IT -- joy_mapping lifts
@@ -603,7 +620,7 @@ collision_monitor:
     # There the only cover is RPP's footprint check on the local costmap,
     # which knows only what /scan (torso height) and the two cones have
     # marked -- a low object beside the body is in neither.
-    polygons: [footprint_approach, slow_zone]
+    polygons: [footprint_approach]
     footprint_approach:
       type: polygon
       action_type: approach
@@ -619,18 +636,6 @@ collision_monitor:
       min_points: 4
       visualize: true
       polygon_pub_topic: footprint_approach
-    slow_zone:
-      type: polygon
-      points: [1.50, 0.25, 1.50, -0.25, -0.45, -0.25, -0.45, 0.25]
-      action_type: slowdown
-      # 0.5 -> 0.2 m/s: the cruise where the worst coast is 0.18 m, not 0.45.
-      # Never below joy_mapping's floors: 0.4 x RPP's slowest 0.2 m/s is 0.08
-      # (floor 0.07), 0.4 x the 0.5 rad/s turn-to-heading is 0.2 (floor 0.18).
-      slowdown_ratio: 0.4
-      max_points: 3
-      min_points: 4
-      visualize: true
-      polygon_pub_topic: slow_zone
     observation_sources: [front, back]
     front:
       type: scan
@@ -638,6 +643,78 @@ collision_monitor:
     back:
       type: scan
       topic: /back_scan_now
+
+# The SPEED CAP (2026-11-24): while something is in the body's path the
+# controller plans under 40 % of its top speed, instead of the collision
+# monitor multiplying its answer by 0.4 afterwards (the old slow_zone).
+#
+# WHY. Measured 2026-11-24 13:41, Pictlab, rover-jetson: with an object in a
+# corridor MPPI asked ~0.1 m/s for 25 s; the slow zone made that ~0.04; the
+# bridge drops a Nav2 forward ask under joy_trim.NAV_FORWARD_MIN_MPS (0.055 --
+# deliberately: that drop is how footprint_approach stops the robot short), so
+# it dropped 397 of 556 ticks; the robot stood still, the controller reported
+# "Failed to make progress", and it gave up where a person driving got
+# through. x0.4 after the controller made EVERY ask under 0.14 m/s no step at
+# all. As a cap before it, MPPI's vx_max becomes 0.2 and what it asks inside
+# that reaches the bridge unscaled: the corridor's ~0.1 m/s steps.
+#
+# nav_stack/speed_cap.py, launched with the Nav2 servers by nav.launch.py,
+# reads both restamped scans (best effort, frame base_footprint, which is
+# base_link) and publishes nav2_msgs/SpeedLimit on speed_limit_topic, which
+# controller_server reads (its own speed_limit_topic, pinned equal):
+#   percentage true, 40.0  while >= min_points scan points are inside `points`
+#                          (summed over both scans, as the monitor counted),
+#                          or while either scan is older than source_timeout_s;
+#   0.0 (= no limit)       once the rectangle has read clear for clear_hold_s.
+# On change, and repeated every repeat_s so a restarted controller_server has
+# the answer within a second. It also draws the rectangle on /slow_zone.
+#
+# What 40 % is, under each controller (Humble 1.1.20; MPPI's setSpeedLimit
+# scales all four constraints by the same ratio):
+#   MPPI  vx_max 0.5 -> 0.2 m/s, wz_max 1.0 -> 0.4 rad/s (turn floor 0.18)
+#   RPP   desired_linear_vel 0.5 -> 0.2 m/s; its rotate-to-heading is not scaled
+# Both as the slow zone's x0.4 left them at cruise -- the cruise where the
+# worst coast is 0.18 m, not 0.45. Neither is below a joy floor
+# (tests/test_footprint_and_zones.py).
+#
+# THE SHAPE is the slow zone's, unchanged -- this is now its only copy:
+#   front  >= approach reach at cruise 0.98 + worst coast at cruise 0.4455
+#             (covered while the slowing takes effect) = 1.4255 -> 1.50
+#             (0.0745 m margin), so the approach acts on a robot already
+#             slowed to 0.2 m/s.
+#   rear   = tail 0.38 + 0.07 margin -> -0.45. Nav2 never reverses here, but
+#             a turn in place sweeps the tail.
+#   width  = +-0.25: the body (+-0.186) plus 0.064 m -- what is in the
+#             robot's own path. It was +-0.45 (2026-11-12 .. 2026-11-24),
+#             wide enough to slow for a doorframe, and in Pictlab's 1-1.5 m
+#             corridors the walls drifted in and out of it as the robot
+#             swayed: the speed flipped 0.15 <-> 0.4 m/s every second or two
+#             (rosbag, 2026-11-24). A wall beside the path is not a
+#             collision; anything the body would reach is the approach's.
+# ⚠️ The cap acts LATER than the monitor's multiplier did. The multiplier hit
+# the command after the velocity smoother, at once; the cap reaches the robot
+# through MPPI's next cycle (<= 0.05 s, 0.025 m at cruise) and then the
+# smoother's 1.0 m/s^2 deceleration (0.5 -> 0.2 m/s in 0.3 s, 0.105 m). That
+# ~0.13 m is more than the front's 0.0745 m margin: at full cruise the
+# approach may meet an obstacle while the robot is still slowing (at ~0.3
+# m/s rather than 0.2). Safety does not rest on it -- the approach scales
+# with speed and looks 1.2 s ahead at any speed -- but it is unmeasured; a
+# front of ~1.65 m would restore the margin, at the cost of capping for
+# things 1.5-1.65 m ahead.
+# ⚠️ The clear hold (1 s) is the price of not flicking MPPI between two speed
+# ranges as a chair leg or a wall corner blinks at the rectangle's edge.
+speed_cap:
+  ros__parameters:
+    scan_topics: [/front_scan_now, /back_scan_now]
+    frames: [base_footprint, base_link]   # identical: a static zero transform
+    points: [1.50, 0.25, 1.50, -0.25, -0.45, -0.25, -0.45, 0.25]
+    min_points: 4                 # the slow zone's: more than max_points 3
+    speed_limit_percent: 40.0     # the slow zone's x0.4
+    clear_hold_s: 1.0
+    source_timeout_s: 1.0         # = collision_monitor.source_timeout
+    repeat_s: 1.0
+    speed_limit_topic: /speed_limit
+    polygon_pub_topic: /slow_zone
 
 velocity_smoother:
   ros__parameters:
@@ -660,6 +737,8 @@ velocity_smoother:
     # 0.63 s. Slowing stays at 1.0 m/s^2: the controller's own stops are not
     # delayed. This node is BEFORE the collision monitor, so nothing here
     # delays a slowdown or stop the monitor makes (tests/test_nav_limits.py).
+    # The speed cap (speed_cap, 2026-11-24) acts in the controller, so it DOES
+    # pass through here: 0.5 -> 0.2 m/s takes 0.3 s at max_decel 1.0.
     max_accel: [0.5, 0.0, 0.8]
     max_decel: [-1.0, 0.0, -0.8]
     # Read only in CLOSED_LOOP; named anyway so switching feedback mode does

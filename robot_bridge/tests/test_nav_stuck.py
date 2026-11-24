@@ -188,7 +188,8 @@ def test_auto_choice():
     def opt(i, n):
         return robot_state.NavRouteOption(option_id=i, points=[(0, 0), (1, 0)], length_m=n, end=(1, 0))
     base = dict(reason="no_route", since="t", stuck_at=(0, 0))
-    assert nav_stuck.auto_choice(robot_state.NavStuck(**base, routes=[opt("A", 9), opt("B", 7)])) == "B"
+    # A, not the shorter B: A is through the opening when the robot fits (2026-11-24)
+    assert nav_stuck.auto_choice(robot_state.NavStuck(**base, routes=[opt("A", 9), opt("B", 7)])) == "A"
     assert nav_stuck.auto_choice(robot_state.NavStuck(**base, nearest=opt("nearest", 1), back=opt("back", 1))) \
         == "nearest"
     assert nav_stuck.auto_choice(robot_state.NavStuck(**base, back=opt("back", 1))) is None
@@ -294,12 +295,13 @@ async def test_stop_ends_it_with_the_stuck_reason_and_keeps_the_options(make_con
     assert rig.safety.control_owner is None
 
 
-async def test_auto_walks_the_shortest_route_with_follow_path(make_config):
+async def test_auto_walks_a_with_follow_path(make_config):
     rig = await _rig(make_config, policy="auto")
     await _stuck_by_abort(rig)
     await until(lambda: _sent(rig, "follow"), "the route sent")
     follow = _sent(rig, "follow")[-1]
-    assert follow["points"] == B["points"] and follow["yaw"] is None   # B is the shorter
+    # A, though B is shorter: A is through the opening when the robot fits (2026-11-24)
+    assert follow["points"] == A["points"] and follow["yaw"] is None
     await rig.answer("accepted")
     await until(lambda: rig.sup.armed, "armed")
     status = rig.nav.status

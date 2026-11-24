@@ -19,7 +19,11 @@ projects the body along the commanded motion (`approach`) instead; and steep
 inflation keeps NavFn's routes in the middle of the
 office's narrow aisles. A small stop box ahead of the nose followed the same
 way on 2026-11-23 (it froze the robot facing a pillar); the creep it stopped is
-now stopped by the bridge dropping Nav2's smallest forward asks.
+now stopped by the bridge dropping Nav2's smallest forward asks. And on
+2026-11-24 the monitor's slow zone (x0.4 after the controller) became a speed
+cap the controller plans under (speed_cap, nav_stack/speed_cap.py): the x0.4
+had put MPPI's ~0.1 m/s corridor asks under that drop and stood the robot
+still. Same rectangle, now the cap's.
 
 Every number is read from nav2_quad.yaml and from the measurement constants
 below, never written twice, so a retune that breaks a relationship fails here.
@@ -34,6 +38,7 @@ import yaml
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 PARAMS = NAV_STACK / "config" / "nav2_quad.yaml"
+MPPI = NAV_STACK / "config" / "controller_mppi.yaml"
 JOY_MAPPING = NAV_STACK.parent / "robot_bridge" / "joy_mapping.py"
 
 # The body -- Dobot's spec for the point-leg robot standing, 761 x 372 mm,
@@ -45,7 +50,7 @@ NOSE = BODY_LENGTH / 2
 HALF_WIDTH = BODY_WIDTH / 2
 CIRCUMSCRIBED = math.hypot(NOSE, HALF_WIDTH)
 WORST_STOP_S = 0.891
-# The slow zone's sides: the body's half-width plus at most this much.
+# The speed cap's sides: the body's half-width plus at most this much.
 PATH_MARGIN_M = 0.1
 # The approach must look further ahead in time than the worst stop by at least
 # this much: the monitor's own latency and the scans' rate, both unmeasured.
@@ -105,14 +110,26 @@ def monitor(params):
     return params["collision_monitor"]["ros__parameters"]
 
 
-def polygon(params, name):
-    """(x_min, x_max, y_min, y_max) of a collision-monitor polygon."""
-    zone = monitor(params)[name]
-    assert zone["type"] == "polygon", name
-    pts = zone["points"]
-    assert len(pts) % 2 == 0 and len(pts) >= 6, name     # Humble: flat [x1, y1, x2, y2, ...]
+def speed_cap(params):
+    return params["speed_cap"]["ros__parameters"]
+
+
+def cap_rectangle(params):
+    """(x_min, x_max, y_min, y_max) of the speed cap's rectangle -- the old
+    slow zone's, in the same flat [x1, y1, x2, y2, ...] form."""
+    pts = speed_cap(params)["points"]
+    assert len(pts) == 8                                   # four corners
     xs, ys = pts[0::2], pts[1::2]
     return min(xs), max(xs), min(ys), max(ys)
+
+
+def cap_ratio(params):
+    return speed_cap(params)["speed_limit_percent"] / 100.0
+
+
+def mppi():
+    return yaml.safe_load(MPPI.read_text(encoding="utf-8"))["controller_server"][
+        "ros__parameters"]["FollowPath"]
 
 
 def footprint(params):
@@ -260,7 +277,7 @@ def test_a_moved_goal_stays_inside_what_the_goal_checker_accepts(params):
     assert 0.0 < planner(params)["tolerance"] <= checker["xy_goal_tolerance"]
 
 
-# ---- the collision monitor: touch stop, the body's approach, the slow-down zone ---
+# ---- the collision monitor's approach, and the speed cap in the body's path ---------
 
 def approach(params):
     return monitor(params)["footprint_approach"]
@@ -272,11 +289,11 @@ def test_the_monitor_approaches_with_the_body_and_never_stops(params):
     # touch box at the nose froze it nose-to-a-pillar after a turn, waiting
     # for an operator (Pictlab, 2026-11-23). The approach projects turns too
     # and does not slow one that clears.
+    # Nor a slowdown since 2026-11-24: the slow zone is the speed cap now.
     cm = monitor(params)
-    assert cm["polygons"] == ["footprint_approach", "slow_zone"]
+    assert cm["polygons"] == ["footprint_approach"]
     assert cm["footprint_approach"]["action_type"] == "approach"
-    assert cm["slow_zone"]["action_type"] == "slowdown"
-    assert "stop_zone" not in cm and "touch_zone" not in cm
+    assert "stop_zone" not in cm and "touch_zone" not in cm and "slow_zone" not in cm
     stops = [k for k, v in cm.items() if isinstance(v, dict) and v.get("action_type") == "stop"]
     assert stops == []
 
@@ -321,63 +338,60 @@ def test_the_approach_projection_never_steps_over_a_costmap_cell(params):
     assert cruise(params) * step <= costmap(params, "local_costmap")["resolution"]
 
 
-def test_the_slow_zone_contains_the_body(params):
-    x0, x1, y0, y1 = polygon(params, "slow_zone")
+def test_the_cap_rectangle_contains_the_body(params):
+    x0, x1, y0, y1 = cap_rectangle(params)
     assert x0 <= -NOSE and x1 >= NOSE
     assert y0 <= -HALF_WIDTH and y1 >= HALF_WIDTH
 
 
-def test_the_slow_zone_covers_the_tail_with_a_margin(params):
+def test_the_cap_rectangle_covers_the_tail_with_a_margin(params):
     # Nav2 never reverses here, but a turn in place sweeps the tail.
-    rear, _, _, _ = polygon(params, "slow_zone")
+    rear, _, _, _ = cap_rectangle(params)
     assert rear <= -NOSE - MIN_FRONT_MARGIN
 
 
-def test_the_slow_zone_leaves_a_whole_stopping_distance_before_the_approach_acts(params):
-    # The robot is already slowed by the time the approach's reach at cruise
-    # (nose + cruise * time_before_collision) meets an obstacle.
-    _, slow_front, _, _ = polygon(params, "slow_zone")
+def test_the_cap_leaves_a_whole_stopping_distance_before_the_approach_acts(params):
+    # The robot is told to slow by the time the approach's reach at cruise
+    # (nose + cruise * time_before_collision) meets an obstacle. As the slow
+    # zone this held exactly; as a cap it reaches the robot ~0.13 m later
+    # (MPPI's next cycle, then the smoother's deceleration -- nav2_quad.yaml
+    # speed_cap), which this margin does NOT cover: an open question, not a
+    # safety one (the approach looks 1.2 s ahead at any speed).
+    _, front, _, _ = cap_rectangle(params)
     approach_reach = NOSE + cruise(params) * approach(params)["time_before_collision"]
-    assert slow_front >= approach_reach + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
+    assert front >= approach_reach + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
 
 
-def test_the_slow_zone_is_the_bodys_path_not_the_corridor(params):
+def test_the_cap_rectangle_is_the_bodys_path_not_the_corridor(params):
     # Wide enough to hold the body, narrow enough that a corridor's walls do
     # not sway in and out of it: at +-0.45 they did, and the speed after the
     # monitor flipped 0.15 <-> 0.4 m/s along Pictlab's corridors (2026-11-24).
-    _, _, y0, y1 = polygon(params, "slow_zone")
+    _, _, y0, y1 = cap_rectangle(params)
     for half in (-y0, y1):
         assert HALF_WIDTH < half <= HALF_WIDTH + PATH_MARGIN_M
 
 
-def test_slowing_down_never_asks_below_the_forward_floor(params):
-    # joy_mapping jumps any smaller forward request up to its floor, so a
-    # slowdown below it would be a lie: the robot would walk at the floor.
-    ratio = monitor(params)["slow_zone"]["slowdown_ratio"]
-    assert 0.0 < ratio < 1.0
-    assert ratio * cruise(params) >= FORWARD_FLOOR
-    # And for the slowest forward speed RPP asks for while moving.
-    p = rpp(params)
-    slowest = min(p["min_approach_linear_velocity"], p["regulated_linear_scaling_min_speed"])
-    assert ratio * slowest >= FORWARD_FLOOR
+def test_the_capped_cruise_is_above_the_forward_floor(params):
+    # joy_mapping lifts any smaller forward request to its floor, so a cap
+    # below it would be a lie. Under the cap the controller plans up to
+    # ratio x its top speed: MPPI's vx_max, RPP's desired_linear_vel.
+    for top in (mppi()["vx_max"], cruise(params)):
+        assert cap_ratio(params) * top >= FORWARD_FLOOR
+    # And the capped cruise is the one whose coast the front was sized for.
+    assert cap_ratio(params) * cruise(params) * WORST_STOP_S <= 0.2
 
 
-def test_slowing_down_a_turn_to_heading_stays_above_the_turn_floor(params):
-    ratio = monitor(params)["slow_zone"]["slowdown_ratio"]
-    assert ratio * rpp(params)["rotate_to_heading_angular_vel"] >= TURN_FLOOR
+def test_the_capped_turn_is_above_the_turn_floor(params):
+    # Humble MPPI's setSpeedLimit scales wz_max by the same ratio as vx_max
+    # (libmppi_controller.so 1.1.20, read on rover-jetson 2026-11-24).
+    assert cap_ratio(params) * mppi()["wz_max"] >= TURN_FLOOR
 
 
-@pytest.mark.parametrize("name", ["footprint_approach", "slow_zone"])
-def test_every_zone_spells_its_trigger_for_humble_and_later(params, name):
+def test_the_approach_is_drawn_and_spells_its_trigger_for_humble_and_later(params):
     # Humble: max_points (act on MORE than this many); later: min_points (AT
     # LEAST this many). Same threshold, both spellings.
-    zone = monitor(params)[name]
+    zone = approach(params)
     assert zone["max_points"] + 1 == zone["min_points"]
-
-
-@pytest.mark.parametrize("name", ["footprint_approach", "slow_zone"])
-def test_every_zone_is_drawn(params, name):
-    zone = monitor(params)[name]
     assert zone["visualize"] is True
     assert zone["polygon_pub_topic"]
 

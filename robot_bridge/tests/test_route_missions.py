@@ -391,3 +391,63 @@ async def test_a_leg_refused_by_the_supervisor_pauses_with_the_supervisors_own_r
     assert [e.reason for e in b.events if e.kind == "alert"] == ["localization_lost"] * 2
     assert len(b.rig.goals()) == 1  # nothing after wp-1 reached Nav2
     await b.send("STOP_MISSION", "operator-2", {"run_id": RUN})
+
+
+async def test_a_leg_refused_not_localised_waits_for_the_idle_relocalisation_then_walks(make_config):
+    """Pictlab 2026-11-24, end to end: the pre-walk check refuses the leg
+    (REJECTED_NOT_LOCALISED), the run does not pause but waits with the robot
+    standing and no goal held, the relay's idle re-localisation reseeds the
+    pose, and the leg is retried at once -- its pre-walk check passing now."""
+    from nav_relay_process import idle_relocalise_line
+    from test_command_sender import _ok_check
+    from test_nav_resume import _lost_check
+
+    b = await route_bridge(make_config)
+    answers = [_lost_check]
+    b.rig.check_answer = lambda request: (answers.pop(0) if answers else _ok_check)(request)
+    nav2 = Nav2(b.rig, [])
+
+    async def keep_scans_fresh():
+        # The relay keeps reporting its scans; the wait runs on real time here.
+        while True:
+            b.rig.proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 0.0}})
+            await asyncio.sleep(0.02)
+
+    scans = asyncio.ensure_future(keep_scans_fresh())
+    try:
+        await b.start([nav_step("wp-1", retries=1)])
+        await b.until(lambda: any(e.kind == "alert" and e.reason == "waiting_to_relocalise" for e in b.events))
+        assert b.rig.goals() == []          # refused before anything reached Nav2
+        assert b.executor.active_run.status == "running"
+        assert not b.rig.nav.active          # no goal held: the idle check may run
+        assert b.rig.safety.control_owner == OWNER
+        b.rig.proc.say(idle_relocalise_line("reseeded", None, (0.0, 0.0, 0.0), (0.18, 0.0, 0.0), 0.93, 0.76, 0))
+        await b.until(lambda: b.ended() is not None)
+    finally:
+        scans.cancel()
+        nav2.close()
+    assert b.ended() == ("completed", None)
+    assert len(b.rig.goals()) == 1 and len(b.rig.checks()) == 2
+    assert [e.reason for e in b.events if e.kind == "alert"] == ["waiting_to_relocalise"]
+    assert not any(e.kind == "paused" for e in b.events)
+
+
+async def test_take_control_while_a_leg_waits_for_its_position_pauses_the_run(make_config):
+    b = await route_bridge(make_config)
+    from test_nav_resume import _lost_check
+
+    b.rig.check_answer = _lost_check
+    nav2 = Nav2(b.rig, [])
+    try:
+        await b.start([nav_step("wp-1", retries=1)])
+        await b.until(lambda: any(e.kind == "alert" and e.reason == "waiting_to_relocalise" for e in b.events))
+        await b.send("TAKE_CONTROL", "operator-2")
+        await b.until(lambda: b.executor.active_run is not None and b.executor.active_run.status == "paused")
+        assert b.executor.active_run.paused_for == "operator"
+        assert b.rig.safety.control_owner == "operator-2"
+        await b.send("STOP_MISSION", "operator-2", {"run_id": RUN})
+        await b.until(lambda: b.ended() is not None)
+    finally:
+        nav2.close()
+    assert b.ended() == ("aborted", "stopped")
+    assert b.rig.goals() == []

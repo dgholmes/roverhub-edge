@@ -252,6 +252,18 @@ def make_idle_mission_active(
         nav is not None and nav.active)
 
 
+def mission_run_exists(executor: Optional[MissionExecutor]) -> bool:
+    """Whether the bridge has a mission run, running or paused (False before
+    the executor is built). The lidar calibration's auto mode asks it, because
+    control is not the run: an operator who takes over a paused run and
+    releases leaves nobody holding control while the run waits to resume.
+    On rover-jetson, 2026-11-24, auto moved the lidar mount 133 ms after such
+    a release (13:43:01.208 -> .341), and the resumed run's pre-walk check
+    refused REJECTED_NOT_LOCALISED (fit 0.63) with the scan pipeline
+    restarting under it."""
+    return executor is not None and executor.active_run is not None
+
+
 def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Callable[[], None]:
     """IdleMonitor's on_release_control. It bypasses handle_command, so the
     run's side is handled here: idle power-down while a run is paused ends that
@@ -1110,11 +1122,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     # Where the lidar sits, measured by the robot itself (lidar_calibration.py,
     # 0.0.23): SET_LIDAR_MOUNT / SET_CALIBRATION_MODE, and sensors/lidar_mount.
-    # None when the module is not on this bridge.
+    # None when the module is not on this bridge. `run_active` reads `executor`
+    # when called, so it sees the one built further down (2026-11-24: a paused
+    # run holds no control, and auto moved the mount under one -- see
+    # mission_run_exists).
     calibration = build_lidar_calibration(
         config, connection.publish_lidar_mount, nav_link=nav_link, safety=safety,
         robot_id=config.robot_id, site_id=config.site_id,
         survey_active=lambda: survey is not None and survey.lidar_held,
+        run_active=lambda: mission_run_exists(executor),
     )
 
     # A new lidar mount waits for the robot to stand still (safety_manager).

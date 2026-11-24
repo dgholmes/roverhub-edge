@@ -271,9 +271,13 @@ if [ "$NAV2" = true ]; then
         say PASS "/planning_map" "$pubs publisher(s), read by global_costmap"
     fi
     topics="$(ros2q 10 topic list)"
+    # /slow_zone is drawn by speed_cap since 2026-11-24 (the slow zone became a
+    # speed cap MPPI plans under); /footprint_approach is still the monitor's.
     for z in /footprint_approach /slow_zone; do   # no stop zone since 2026-11-23
         if grep -qx -- "$z" <<<"$topics"; then
             say PASS "$z" "listed"
+        elif [ "$z" = /slow_zone ]; then
+            say FAIL "$z" "not listed: is speed_cap up?"
         else
             say FAIL "$z" "not listed: is collision_monitor up, and did it accept its polygons?"
         fi

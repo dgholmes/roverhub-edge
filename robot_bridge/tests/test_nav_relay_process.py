@@ -715,6 +715,32 @@ def test_the_scan_feed_runs_in_its_own_callback_group():
     assert "callback_group=MutuallyExclusiveCallbackGroup()" in timer[:timer.index(")\n") + 60]
 
 
+def test_scan_arrivals_and_their_age_report_run_outside_the_default_group():
+    """2026-11-24: queued behind /cmd_vel, the TF ticks and goal handling in
+    the default group, a /back_scan_now arrival was timestamped late, and a
+    forward walk stopped `scan_stale: back`. Each source's subscription and
+    the report timer get a group of their own (a fresh one per source: the
+    call sits inside the loop). Pinned in the source, since the ROS half
+    cannot run here."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    loop = source[source.index("for name, topic in SCAN_TOPICS.items():"):]
+    subscribe = loop[:loop.index("node.create_timer(1.0 / SCAN_REPORT_HZ")]
+    assert "on_scan_from(name)" in subscribe
+    assert "callback_group=MutuallyExclusiveCallbackGroup()" in subscribe
+    report = loop[loop.index("node.create_timer(1.0 / SCAN_REPORT_HZ"):]
+    report = report[:report.index(")\n") + 1]
+    assert "on_scan_tick" in report
+    assert "callback_group=MutuallyExclusiveCallbackGroup()" in report
+
+
+def test_a_scan_arrival_is_timestamped_before_anything_else():
+    """The arrival time is the callback's first statement, taken before the
+    shared state lock, so waiting for the lock never ages a scan."""
+    source = pathlib.Path(nav_relay_process.__file__).read_text(encoding="utf-8")
+    body = source[source.index("def on_scan(raw) -> None:"):]
+    assert body.split("\n")[1].strip() == "arrived = time.monotonic()"
+
+
 # --- the measured speed (THE MEASURED SPEED in the module doc) ---------------------
 
 from nav_relay_process import ODOM_REPORT_HZ, OdomAverager  # noqa: E402

@@ -132,11 +132,20 @@ stdout one JSON object per line:
                                    "nearest": option | null,
                                    "back": option | null,
                                    "reason": str | null, "notes": [str],
-                                   "ms": n}}
+                                   "ms": n,
+                                   "obstacle_source": "live" | "guessed"
+                                                      | "none",
+                                   "opening": opening | null}}
                                                  one per route_options; an
                                                  option is {"id", "points":
                                                  [[x, y], ...], "length_m",
-                                                 "end": [x, y]}
+                                                 "end": [x, y]}; an opening is
+                                                 route_options.opening_body's
+                                                 {"body_m", "width_m", "fits",
+                                                 "through", "narrowest_m",
+                                                 "narrowest_at", "turn_at_start",
+                                                 "turn_at_narrowest"}; notes[0]
+                                                 sums both up for the log
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -443,10 +452,26 @@ is stuck (nav_stuck.py) and asks this child three things.
   OTHER WAYS. A route_options line runs route_options.compute_options on its
   own short thread, against the newest /planning_map -- the grid as
   planning_map_server serves it, unknown cells occupied when the obstacle
-  cloud is on, exactly what Nav2's global costmap plans on -- with a disc
-  round `stuck_at` blocked and the robot's inflation, and answers with up to
-  two routes, the nearest reachable point, and the way back. Bounded by
-  `budget_s`; no /planning_map yet answers reason "no_map".
+  cloud is on, exactly what Nav2's global costmap plans on -- with the
+  local costmap's lethal cells on it (THE LOCAL COSTMAP) and the robot's
+  inflation, and answers whether the robot fits through the opening at
+  `stuck_at`, up to two routes (A through that opening when it fits), the
+  nearest reachable point, and the way back. Bounded by `budget_s`; no
+  /planning_map yet answers reason "no_map".
+
+  THE LOCAL COSTMAP (2026-11-24). Until then a disc of `block_m` round
+  `stuck_at` stood in for whatever stopped the walk, and closed a 1.2 m
+  corridor the robot could have walked through. Now /local_costmap/costmap
+  (full grids) and /local_costmap/costmap_updates (the changed rectangle in
+  between) are kept as they arrive -- raw bytes and an arrival time, nothing
+  else, on a host at load 6-7 of 6 cores -- and decoded only when options are
+  asked for. Measured on rover-jetson: odom frame, 120 x 120 at 0.05 m,
+  rolling; both topics ~1.67 Hz (publish_frequency 2.0, late under load);
+  an update's stamp is 0, so age is by arrival here; an update covered
+  107 x 120 of the 120 x 120, so the last LOCAL_COSTMAP_UPDATES_KEEP since a
+  full grid hold it all. The cells are taken to the map frame with the latest
+  map -> odom. Nothing for LOCAL_COSTMAP_MAX_AGE_S, or no map -> odom, and the
+  disc stands in again, with why in the answer (obstacle_source "guessed").
 
   WALKING A CHOSEN ROUTE. A follow line walks those points with Nav2's
   FollowPath action -- controller_server's own (follow_path), the action the
@@ -507,6 +532,8 @@ SCAN_TOPICS = {
 }
 # How often the ages are reported. The bridge's limit (NAV_SCAN_STALE_MS) has a
 # floor of 200 ms because of this: a gap between two reports is an age too.
+# The arrivals and this report each run in their own callback group, never the
+# node's default one (2026-11-24; see where they are subscribed in main()).
 SCAN_REPORT_HZ = 5.0
 
 # The measured speed (THE MEASURED SPEED in the module doc): reported at the
@@ -758,6 +785,13 @@ FOLLOW_STEP_M = 0.05
 FOLLOW_MAX_POINTS = 2000
 PLANNING_MAP_TOPIC = "/planning_map"
 ROUTE_OPTIONS_MAX_BUDGET_S = 5.0
+# THE LOCAL COSTMAP (the module doc). Both topics arrived every 0.6 s on
+# rover-jetson (2026-11-24, load ~7 of 6 cores), so 1 s would leave 0.4 s for a
+# late one; 1.5 s allows one missed publish.
+LOCAL_COSTMAP_TOPIC = "/local_costmap/costmap"
+LOCAL_COSTMAP_UPDATES_TOPIC = "/local_costmap/costmap_updates"
+LOCAL_COSTMAP_MAX_AGE_S = 1.5
+LOCAL_COSTMAP_UPDATES_KEEP = 8
 
 
 def _xy(value) -> "tuple | None":
@@ -881,18 +915,34 @@ def route_options_result_line(request_id: int, result) -> dict:
         "reason": result.reason,
         "notes": list(result.notes),
         "ms": int(round(result.elapsed_s * 1000)),
+        "obstacle_source": result.obstacle_source,
+        "opening": route_options.opening_body(result.opening),
     }}
 
 
-def route_options_job(request: dict, grid) -> dict:
+def route_options_job(request: dict, grid, live=None, no_live_reason: "str | None" = None) -> dict:
     """Work out the other ways (OTHER WAYS) for one route_options line, on
-    `grid` (a route_options.PlanGrid, or None before any /planning_map)."""
+    `grid` (a route_options.PlanGrid, or None before any /planning_map), with
+    `live` (a route_options.LiveObstacles; THE LOCAL COSTMAP) or, without it,
+    the disc and why there is none."""
     import route_options
 
     result = route_options.compute_options(
         grid, request["robot"], request["goal"], start=request["start"], stuck_at=request["stuck_at"],
-        block_m=request["block_m"], inflate_m=request["inflate_m"], budget_s=request["budget_s"])
+        block_m=request["block_m"], inflate_m=request["inflate_m"], budget_s=request["budget_s"],
+        live=live, no_live_reason=no_live_reason)
     return route_options_result_line(request["id"], result)
+
+
+def local_costmap_age(arrived_at: "float | None", now: float) -> "tuple[float | None, str | None]":
+    """(age, None) of the newest local costmap message when it is fresh enough
+    to read the stuck spot from (THE LOCAL COSTMAP), else (age, why not)."""
+    if arrived_at is None:
+        return None, "no local costmap"
+    age = now - arrived_at
+    if age > LOCAL_COSTMAP_MAX_AGE_S:
+        return age, f"local costmap {age:.1f} s old"
+    return age, None
 
 
 def _parse_load_map(value) -> "dict | str":
@@ -2517,12 +2567,17 @@ def main() -> int:
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
     # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
     # its route_options.PlanGrid), built on first use (OTHER WAYS).
+    # "local_costmap": raw bytes of the newest full local costmap,
+    # "local_costmap_updates": raw bytes of the updates since it (the last
+    # LOCAL_COSTMAP_UPDATES_KEEP), "local_costmap_at": time.monotonic() of
+    # the newest of either (THE LOCAL COSTMAP).
     # "preplan": (PrePlanGate, its finish) of the null-yaw goal waiting for
     # its pre-plan, or None (CHOOSING A NULL YAW).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None,
-             "planning_map": None, "plan_grid": None, "preplan": None}
+             "planning_map": None, "plan_grid": None, "preplan": None,
+             "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -2689,12 +2744,28 @@ def main() -> int:
     node.create_timer(1.0 / TF_POSE_HZ, on_tf_tick)
     # Sensor-data QoS is best effort, which matches a reliable writer and a
     # best-effort one alike; a reliable reader would silently miss the latter.
+    # Each source in its own callback group, and the age report in another
+    # (2026-11-24). In the default group an arrival waited behind /cmd_vel, the
+    # TF ticks and goal handling, and was timestamped late -- a gap that reads
+    # as age. A mission walk on rover-jetson stopped `scan_stale: back` on a
+    # host at load 6-7.7 of 6 cores with this process alone at ~62 % of one,
+    # while the robot's own /back_scan already had gaps of up to 438 ms as it
+    # arrived (measured over 60 s): ~60 ms of queueing was all it took to cross
+    # the bridge's 500 ms. Here the MultiThreadedExecutor runs each arrival on
+    # whatever thread is free, so it is timestamped (time.monotonic(), the
+    # callback's first statement) when it arrives, not when the default group
+    # gets round to it; one group per source, so the lidar's ring buffer never
+    # delays a near-field arrival either. The report is in its own group for
+    # the same reason: while one is held up, the bridge counts the age up from
+    # the last report (nav_link.scan_age_s), though fresh scans have arrived.
     for name, topic in SCAN_TOPICS.items():
-        node.create_subscription(LaserScan, topic, on_scan_from(name), qos_profile_sensor_data, raw=True)
-    node.create_timer(1.0 / SCAN_REPORT_HZ, on_scan_tick)
+        node.create_subscription(LaserScan, topic, on_scan_from(name), qos_profile_sensor_data, raw=True,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+    node.create_timer(1.0 / SCAN_REPORT_HZ, on_scan_tick,
+                      callback_group=MutuallyExclusiveCallbackGroup())
     if scan_hz > 0:
-        # Its own callback group. Everything above is in the node's default
-        # group, which is mutually exclusive: a feed tick there would make
+        # Its own callback group. /cmd_vel and the TF ticks above are in the
+        # node's default group, which is mutually exclusive: a feed tick there would make
         # /cmd_vel wait behind a deserialise and a transform. Here the
         # MultiThreadedExecutor runs it on another thread, beside them.
         node.create_timer(1.0 / scan_hz, on_scan_feed_tick,
@@ -3397,9 +3468,74 @@ def main() -> int:
             state["plan_grid"] = (msg, grid)
         return grid
 
+    # THE LOCAL COSTMAP: stored as it arrives, decoded only for OTHER WAYS.
+    # Both in one mutually exclusive group, so a full grid and the updates
+    # after it are taken in the order they are delivered. RELIABLE +
+    # TRANSIENT_LOCAL like the publisher (map_qos), so the last full grid is
+    # there from the start.
+    from map_msgs.msg import OccupancyGridUpdate
+
+    def on_local_costmap(raw: bytes) -> None:
+        now = time.monotonic()
+        with state_lock:
+            state["local_costmap"] = raw
+            state["local_costmap_updates"] = []
+            state["local_costmap_at"] = now
+
+    def on_local_costmap_update(raw: bytes) -> None:
+        now = time.monotonic()
+        with state_lock:
+            updates = state["local_costmap_updates"]
+            updates.append(raw)
+            if len(updates) > LOCAL_COSTMAP_UPDATES_KEEP:
+                del updates[0]
+            state["local_costmap_at"] = now
+
+    local_costmap_group = MutuallyExclusiveCallbackGroup()
+    node.create_subscription(OccupancyGrid, LOCAL_COSTMAP_TOPIC, on_local_costmap, map_qos,
+                             callback_group=local_costmap_group, raw=True)
+    node.create_subscription(OccupancyGridUpdate, LOCAL_COSTMAP_UPDATES_TOPIC, on_local_costmap_update,
+                             map_qos, callback_group=local_costmap_group, raw=True)
+
+    def live_obstacles():
+        """(route_options.LiveObstacles, None) from the newest local costmap,
+        or (None, why not)."""
+        import route_options
+
+        with state_lock:
+            full, raw_updates = state["local_costmap"], list(state["local_costmap_updates"])
+            age, why = local_costmap_age(state["local_costmap_at"], time.monotonic())
+        if why is not None:
+            return None, why
+        if full is None:
+            return None, "only costmap updates, no full grid yet"
+        msg = deserialize_message(full, OccupancyGrid)
+        frame = msg.header.frame_id
+        to_map = latest_pose(MAP_FRAME, frame)
+        if to_map is None:
+            return None, f"no {MAP_FRAME} -> {frame} transform"
+        updates = []
+        for raw in raw_updates:
+            update = deserialize_message(raw, OccupancyGridUpdate)
+            if update.header.frame_id in ("", frame):
+                updates.append((update.x, update.y, update.width, update.height, update.data))
+        info = msg.info
+        o = info.origin.orientation
+        live = route_options.LiveObstacles.from_costmap(
+            msg.data, info.width, info.height, info.resolution,
+            (info.origin.position.x, info.origin.position.y, quaternion_to_yaw(o.x, o.y, o.z, o.w)),
+            updates, to_map, age)
+        if live.skipped_updates:
+            _emit({"error": f"route options: {live.skipped_updates} local costmap update(s) did not fit its grid"})
+        return live, None
+
     def run_route_options(request: dict) -> None:
         try:
-            _emit(route_options_job(request, plan_grid()))
+            try:
+                live, no_live = live_obstacles()
+            except Exception as exc:  # noqa: BLE001 -- the disc still answers
+                live, no_live = None, f"local costmap unreadable: {exc!r}"
+            _emit(route_options_job(request, plan_grid(), live, no_live))
         except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
             _emit({"error": f"route options failed: {exc!r}"})
             _emit({"route_options_result": {"id": request["id"], "routes": [], "nearest": None,

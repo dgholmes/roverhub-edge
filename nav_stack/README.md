@@ -219,7 +219,8 @@ for both). Nothing here starts them for you.
    first, so the grid is up before anything plans; with the obstacle cloud on
    it serves the unknown-as-occupied copy), `controller_server`, `smoother_server`,
    `planner_server`, `behavior_server`, `bt_navigator`, `waypoint_follower`,
-   `velocity_smoother`, and **`collision_monitor` last**.
+   `velocity_smoother`, and **`collision_monitor` last**. Beside them, not
+   lifecycle-managed, `speed_cap` (2026-11-24, below).
 
 The velocity chain, topic by topic — the monitor is the only thing that writes
 `/cmd_vel`, which the bridge's nav relay reads:
@@ -228,6 +229,8 @@ The velocity chain, topic by topic — the monitor is the only thing that writes
 controller_server ─┐
                    ├─ cmd_vel_nav ─▶ velocity_smoother ─ cmd_vel_smoothed ─▶ collision_monitor ─ /cmd_vel ─▶ nav relay
 behavior_server ───┘                                                           ▲ /front_scan_now, /back_scan_now
+        ▲ /speed_limit (a cap MPPI plans under, not a velocity)
+speed_cap ◀── /front_scan_now, /back_scan_now
 ```
 
 ⚠️ Nav2's stock `navigation_launch.py` ends at the smoother and leaves
@@ -251,7 +254,27 @@ relationship from the yaml.
 | | shape | why |
 |---|---|---|
 | `footprint_approach` (approach) | the body, from `/local_costmap/published_footprint`, projected along the commanded motion (turn included) for 1.2 s in 0.05 s steps | 1.2 s ≥ worst stop 0.891 s + 0.25 s; at 0.5 m/s it looks 0.6 m past the nose. Scales the velocity by time-to-collision / 1.2 |
-| `slow_zone` (×0.4) | x −0.45 … +1.50, y ±0.25 (±0.45 until 2026-11-24: corridor walls swayed in and out of it) | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
+| `speed_cap` (40 %, not in the monitor since 2026-11-24) | x −0.45 … +1.50, y ±0.25 in `base_link` (±0.45 until 2026-11-24: corridor walls swayed in and out of it); ≥ 4 points of both scans, lifted after 1.0 s clear | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; MPPI's vx_max 0.5 → 0.2 m/s and wz_max 1.0 → 0.4 rad/s, still above the joystick floors |
+
+**The slow zone is a speed cap now (2026-11-24).** It was the monitor's
+`slow_zone`, a ×0.4 on the velocity AFTER the controller. Measured 2026-11-24
+13:41, Pictlab, rover-jetson: with an object in a corridor MPPI asked ~0.1 m/s
+for 25 s, ×0.4 made it ~0.04, the bridge dropped 397 of 556 ticks as under
+`joy_trim.NAV_FORWARD_MIN_MPS` (0.055), the robot stood still and Nav2 reported
+"Failed to make progress". `nav_stack/speed_cap.py` reads the same two scans and
+publishes `nav2_msgs/SpeedLimit` (percentage 40 while ≥ 4 points are inside the
+same rectangle or a scan is silent > 1 s; 0.0, Nav2's "no limit", once it has
+been clear 1 s) on `/speed_limit`, on change and every second.
+`controller_server` reads it (`speed_limit_topic`), and Humble 1.1.20's MPPI
+`setSpeedLimit` scales vx_max, vx_min, vy_max and wz_max by that ratio — so
+MPPI plans under 0.2 m/s and its ~0.1 m/s ask reaches the bridge unscaled and
+steps. Under `controller:=rpp` it scales `desired_linear_vel` only. The shape's
+one copy is `speed_cap.points` in `nav2_quad.yaml`; the node also draws it on
+`/slow_zone`, so RViz and `nav_check.sh` still find that topic.
+⚠️ The cap reaches the robot ~0.13 m later at cruise than the ×0.4 did (MPPI's
+next cycle, then the velocity smoother's 1.0 m/s² deceleration, 0.5 → 0.2 in
+0.3 s), more than the front's 0.07 m margin. The approach does not depend on
+it; whether the front should grow to ~1.65 m is open.
 
 Until 2026-11-12 a `stop_zone` rectangle (−0.45 … +0.95, ±0.24) stood where
 `footprint_approach` is. A stop zeroes rotation too, so a desk corner inside it
@@ -271,9 +294,17 @@ slowed.
 - The `touch_zone` stop box that did that job until then (x +0.38 … +0.50,
   y ±0.15) is gone: a stop freezes turning too, and on 2026-11-23 it held the
   robot nose to a pillar until an operator took over.
-- The bridge's drop applies to any small forward ask: the slow zone's ×0.4
-  turns an ask under 0.14 m/s into one it drops. The closed-loop summary in the
-  bridge journal counts those ticks per walk.
+- The bridge's drop applies to any small forward ask. Until 2026-11-24 the
+  slow zone's ×0.4 turned every ask under 0.14 m/s into one it dropped; the
+  speed cap above replaced it for that reason. MPPI can still ask under 0.055
+  on its own. The closed-loop summary in the bridge journal counts those ticks
+  per walk.
+- "Failed to make progress" is `progress_checker`: 0.3 m within 20 s, straight
+  line only. That needs 0.015 m/s on average — a quarter of the bridge's drop;
+  the floor 0.07 m/s covers it in 4.3 s, the corridor's 0.1 m/s in 3 s. So any
+  creep that steps is progress; a robot the approach has stopped short of
+  something is not, and the tree waits 5 s and replans from where it stands
+  (up to 6 rounds). `tests/test_speed_cap.py` pins it.
 - If `/local_costmap/published_footprint` never reaches the monitor, the
   approach polygon stays empty and acts on nothing; `scripts/nav_check.sh`
   checks that the monitor reads it.

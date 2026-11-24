@@ -30,7 +30,10 @@ stops, or forwards the latest sample.
     the robot's own scans dead, Nav2 would keep walking the robot blind. The
     relay child reports each scan's age (nav_link `scan_age_s`); a scan that
     is stale, has never been heard, or whose child has stopped reporting is
-    `scan_stale: <source>`. There is no setting that turns it off.
+    `scan_stale: <source>`. There is no setting that turns it off. The rear
+    scan alone is allowed BACK_SCAN_STALE_MIN_S while Nav2 is not sending the
+    robot backwards (2026-11-24): the robot's own rear scan has gaps of up to
+    ~0.44 s as it arrives, and walking forwards it looks behind.
   * A sample older than `cmd_vel_stale_ms` is a stop, not a hold: the robot
     keeps walking on its last stick (plan Task 1), so Nav2 going quiet must
     not mean "carry on". The goal stands, and a fresh sample drives again.
@@ -139,6 +142,22 @@ NAV_SPEED_RATIO = 100
 # one failed one, so a robot that stops answering stops nav before the first
 # failure has even returned.
 STATE_STALE_S = 1.5
+
+# The rear scan's own floor under the scan limit (2026-11-24). A mission walk on
+# rover-jetson stopped with `scan_stale: back` while the robot walked forwards.
+# Measured on the Jetson over 60 s with the robot standing: the robot's own
+# /back_scan arrives at 10 Hz with a median gap of 87 ms but a p99 of 264 ms and
+# a worst of 438 ms *as received*, before anything of ours touches it
+# (/back_scan_now after scan_restamp: 439 ms; /front_scan_now at worst 275 ms;
+# the lidar's /scan 111 ms). A 438 ms gap from the robot leaves ~60 ms for the
+# relay child to timestamp it under the 500 ms default, on a host at load 6-7.7
+# of 6 cores. So the rear scan is held to max(scan_stale_ms, this) -- but only
+# while the robot walks forwards: Nav2's vx_min is 0 unless reverse is on
+# (nav_stack config/reverse.yaml), and walking forwards the rear scan watches
+# where the robot has been. The moment Nav2's latest sample for the goal asks
+# for vx < 0 the rear scan is the one looking ahead, and it gets the normal
+# limit back. The front scan and the lidar keep the normal limit always.
+BACK_SCAN_STALE_MIN_S = 1.0
 
 
 def robot_state_stale(refreshed_at: Optional[float], now: float) -> bool:
@@ -576,13 +595,28 @@ class NavSupervisor:
         for source in SCAN_SOURCES:
             age = self._link.scan_age_s(source, now)
             # Written so that None and NaN both refuse: NaN compares false.
-            if age is None or not age <= self._scan_stale_s:
+            if age is None or not age <= self._scan_limit_s(source):
                 return f"scan_stale: {source}"
         state = self._state
         reason = self._joy.unusable_reason(state.gait, state.robot_type, state.sdk_state)
         if reason is not None:
             return f"joy_unusable: {reason}"
         return self.walk_gate.refusal(now)
+
+    def _scan_limit_s(self, source: str) -> float:
+        """How old `source`'s scan may be, in seconds: `scan_stale_ms` for all
+        but the rear scan, which gets at least BACK_SCAN_STALE_MIN_S while the
+        robot is not being sent backwards (see that constant). "Backwards" is
+        Nav2's latest sample for this goal with vx < 0, whatever its age: the
+        link forgets the previous goal's samples when a new one starts, and a
+        reverse that has just stopped still has the robot coasting back."""
+        if source != "back":
+            return self._scan_stale_s
+        sample = self._link.last_cmd_vel
+        # Not `sample.vx < 0`: a NaN vx is not known to be forwards.
+        if sample is not None and not sample.vx >= 0.0:
+            return self._scan_stale_s
+        return max(self._scan_stale_s, BACK_SCAN_STALE_MIN_S)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Tick every `period_s` until `stop_event`; a drive still going when

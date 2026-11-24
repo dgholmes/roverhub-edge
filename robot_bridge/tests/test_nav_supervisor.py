@@ -18,7 +18,7 @@ from drive_channel import DriveChannel
 from joy_driver import JoyDriver
 from main import _LatestState
 from nav_link import SCAN_SOURCES, CmdVel, NavLink
-from nav_supervisor import NAV_OWNER_PREFIX, STATE_STALE_S, NavSupervisor
+from nav_supervisor import BACK_SCAN_STALE_MIN_S, NAV_OWNER_PREFIX, STATE_STALE_S, NavSupervisor
 from safety_manager import SafetyManager
 from shared.schemas.robot_state import RobotPosition
 from test_joy_driver import FakeLink as FakeJoyLink
@@ -505,11 +505,102 @@ def test_the_scan_sources_are_checked_in_order_lidar_front_back():
     assert SCAN_SOURCES == ("lidar", "front", "back")
 
 
-@pytest.mark.parametrize("source", ["lidar", "front", "back"])
+@pytest.mark.parametrize("source", ["lidar", "front"])
 def test_may_drive_refuses_a_stale_scan(rig, source):
     r = rig()
     r.link.scan_ages[source] = 0.6  # the default limit is 500 ms
     assert r.sup.may_drive() == f"scan_stale: {source}"
+
+
+def test_may_drive_refuses_a_stale_rear_scan_past_its_own_floor(rig):
+    r = rig()
+    r.link.scan_ages["back"] = 1.1  # BACK_SCAN_STALE_MIN_S is 1.0
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+# --- the rear scan's own limit (2026-11-24) ---------------------------------------
+#
+# The robot's own /back_scan arrives with gaps of up to 438 ms (measured on
+# rover-jetson over 60 s), which stopped a forward mission walk at the 500 ms
+# limit. Walking forwards the rear scan looks behind, so it gets 1 s; sent
+# backwards it is the one looking ahead and gets the normal limit back.
+
+
+def test_the_rear_scan_floor_is_one_second():
+    assert BACK_SCAN_STALE_MIN_S == 1.0
+
+
+def test_a_rear_scan_under_its_floor_passes_while_walking_forwards(rig):
+    r = rig()
+    r.fresh()  # FORWARD: vx 0.3
+    r.link.scan_ages["back"] = 0.9
+    assert r.sup.may_drive() is None
+
+
+def test_a_rear_scan_under_its_floor_passes_before_nav2_has_said_anything(rig):
+    # No sample yet: the goal is starting, and Nav2 walks forwards unless
+    # reverse is on -- the first reverse sample takes the floor away.
+    r = rig()
+    r.link.last_cmd_vel = None
+    r.link.scan_ages["back"] = 0.9
+    assert r.sup.may_drive() is None
+
+
+def test_a_rear_scan_past_its_floor_refuses_while_walking_forwards(rig):
+    r = rig()
+    r.fresh()
+    r.link.scan_ages["back"] = 1.1
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+def test_the_front_scan_keeps_the_normal_limit(rig):
+    r = rig()
+    r.fresh()
+    r.link.scan_ages["front"] = 0.6
+    assert r.sup.may_drive() == "scan_stale: front"
+
+
+def test_the_lidar_keeps_the_normal_limit(rig):
+    r = rig()
+    r.fresh()
+    r.link.scan_ages["lidar"] = 0.6
+    assert r.sup.may_drive() == "scan_stale: lidar"
+
+
+def test_a_rear_scan_gets_the_normal_limit_while_nav2_sends_the_robot_backwards(rig):
+    r = rig()
+    r.fresh(CmdVel(vx=-0.1, vy=0.0, wz=0.0, captured_at=0.0))
+    r.link.scan_ages["back"] = 0.5
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["back"] = 0.6
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+def test_a_stale_reverse_sample_still_takes_the_floor_away(rig):
+    # The robot coasts 0.74-0.89 s after a stop, so a reverse that just ended
+    # is still a robot moving backwards.
+    clock = Clock(10.0)
+    r = rig(clock=clock)
+    r.fresh(CmdVel(vx=-0.1, vy=0.0, wz=0.0, captured_at=0.0))
+    clock.t = 10.4  # past cmd_vel_stale_ms
+    r.link.scan_ages["back"] = 0.6
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+def test_a_non_finite_vx_is_not_taken_as_forwards(rig):
+    r = rig()
+    r.fresh(CmdVel(vx=float("nan"), vy=0.0, wz=0.0, captured_at=0.0))
+    r.link.scan_ages["back"] = 0.6
+    assert r.sup.may_drive() == "scan_stale: back"
+
+
+def test_a_longer_configured_limit_wins_over_the_rear_floor(rig):
+    r = rig(scan_stale_ms=1500)
+    r.fresh()
+    r.link.scan_ages["back"] = 1.4
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["back"] = 1.51
+    assert r.sup.may_drive() == "scan_stale: back"
 
 
 @pytest.mark.parametrize("source", ["lidar", "front", "back"])
@@ -536,7 +627,12 @@ def test_may_drive_allows_scans_at_the_limit_and_refuses_just_past_it(rig):
     r = rig()
     r.link.scan_ages = {source: 0.5 for source in SCAN_SOURCES}
     assert r.sup.may_drive() is None
-    r.link.scan_ages["back"] = 0.501
+    r.link.scan_ages["front"] = 0.501
+    assert r.sup.may_drive() == "scan_stale: front"
+    r.link.scan_ages["front"] = 0.5
+    r.link.scan_ages["back"] = 1.0  # the rear scan's own floor, walking forwards
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["back"] = 1.001
     assert r.sup.may_drive() == "scan_stale: back"
 
 

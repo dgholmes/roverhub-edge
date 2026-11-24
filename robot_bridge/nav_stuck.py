@@ -26,9 +26,12 @@ STUCK) holds the walk and decides; this module only judges and builds.
 
 THE STUCK SPOT. What stopped the walk is usually just ahead of the robot on the
 route it was walking: STUCK_AHEAD_M along the failed route from the robot's
-place on it. That is the cross the console draws and the centre of the disc the
-alternatives avoid (route_options.py). With no failed route at all, the robot's
-own position, and no disc.
+place on it. That is the cross the console draws, and where the relay first
+asks whether the robot fits through the opening that is actually there, from
+the local costmap's obstacles (route_options.py THE OPENING; 2026-11-24). Only
+with no fresh local costmap is it the centre of a BLOCK_M disc the
+alternatives avoid. With no failed route at all, the robot's own position,
+and no disc.
 
 WHAT IS OFFERED. The relay's answer (NavLink.route_options), with every option
 that would cross a no-go zone, a stairs zone or the site boundary -- checked
@@ -36,7 +39,10 @@ every ZONE_STEP_M along it with the zone gate's own rule and margin, the rule
 the supervisor applies to the robot's pose on every tick -- left out. Routes
 are named "A", "B" in the order kept. `est_s` is the length at the walk's speed
 limit (or the stack's cruise): an optimistic figure, since the controller slows
-for curves and the robot turns on the spot first.
+for curves and the robot turns on the spot first. "auto" takes A: through the
+opening when there is a way through it, which the operator showed was most
+of the time (2026-11-24: the stuck logic took a 6.4 m detour round a box the
+robot was then walked past by hand).
 """
 from __future__ import annotations
 
@@ -62,7 +68,8 @@ DECIDE_S = 60.0
 
 NEAR_GOAL_M = 0.5
 STUCK_AHEAD_M = 0.7
-# What the relay is asked for (route_options.py).
+# What the relay is asked for (route_options.py). BLOCK_M is used only when the
+# relay has no fresh local costmap to read the obstacle from (2026-11-24).
 BLOCK_M = 0.6
 INFLATE_M = 0.21
 OPTIONS_BUDGET_S = 1.5
@@ -243,10 +250,12 @@ def build_stuck(schema, reason: str, since: str, failed_route: Sequence, stuck_a
 
 
 def auto_choice(stuck) -> Optional[str]:
-    """What "auto" walks: the shortest other route, else the nearest
-    reachable point, else nothing. Never `back`."""
+    """What "auto" walks: A, else the nearest reachable point, else nothing.
+    Never `back`. A, not the shortest (until 2026-11-24): A goes through the
+    opening at the stuck spot whenever the robot fits (route_options THE
+    ROUTES), and B is a way round that only differs from it."""
     if stuck.routes:
-        return min(stuck.routes, key=lambda o: o.length_m).option_id
+        return stuck.routes[0].option_id
     if stuck.nearest is not None:
         return stuck.nearest.option_id
     return None

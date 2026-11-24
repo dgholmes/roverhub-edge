@@ -186,6 +186,13 @@ class ExecutorHost(Protocol):
         """Walk one route leg as `owner` and wait for its end (0.0.16)."""
         ...
 
+    async def wait_localised(self, owner: str, timeout_s: float, may_continue: Callable[[], bool]) -> bool:
+        """After a leg refused REJECTED_NOT_LOCALISED: wait for the lidar to
+        confirm or correct the position since that refusal (2026-11-24,
+        program_runner.LOCALISE_WAIT_S). False on timeout or once
+        `may_continue()` is False."""
+        ...
+
     async def hand_back(self, reason: str, owner: str) -> None:
         """A blocked run lets go: cut the mission's motion, bring the robot to
         its release posture, then release `owner`'s hold (0.0.16)."""
@@ -312,6 +319,13 @@ class _Effects:
 
     async def warm_up(self) -> None:
         await self._ex._host.warm_up()
+
+    async def wait_localised(self, step: NavStep, timeout_s: float, may_continue: Callable[[], bool]) -> bool:
+        """The host's wait, which also ends once a step of this run could no
+        longer reach the robot (paused, stopped, or no longer the active run)."""
+        ex, run = self._ex, self._run
+        return await ex._host.wait_localised(
+            run.owner, timeout_s, lambda: may_continue() and ex.step_may_dispatch(run.owner))
 
     async def stairs(self, step) -> StairsOutcome:
         ex, run = self._ex, self._run
@@ -999,6 +1013,10 @@ class BridgeExecutorHost(ExecutorHost):
         # Stamped on each step's Command (a required field). The steps never
         # leave the bridge, so this is for logs and parity only.
         self._robot_id = robot_id
+        # When (the nav controller's clock) the latest leg was refused
+        # REJECTED_NOT_LOCALISED: wait_localised counts only what the lidar
+        # said after it.
+        self._not_localised_at: Optional[float] = None
 
     async def run_step(self, type: str, params: dict, label: str, initiated_by: str) -> SendResult:
         command = Command(
@@ -1106,6 +1124,8 @@ class BridgeExecutorHost(ExecutorHost):
             # so pause_reason reads "localization_lost" either way.
             if reason.startswith("REJECTED_NAV_REFUSED: "):
                 reason = reason[len("REJECTED_NAV_REFUSED: "):]
+            if reason.startswith("REJECTED_NOT_LOCALISED"):
+                self._not_localised_at = self._nav.now()
             return LegResult("failed", reason)
         try:
             status = await asyncio.wait_for(
@@ -1121,6 +1141,19 @@ class BridgeExecutorHost(ExecutorHost):
         if not _within(position, step.goal.x_m, step.goal.y_m, step.toleranceM):
             return LegResult("failed", "off_target", position)
         return LegResult("arrived", None, position)
+
+    async def wait_localised(self, owner: str, timeout_s: float, may_continue: Callable[[], bool]) -> bool:
+        """Wait for the lidar to confirm or correct the robot's position after
+        the leg's refusal (NavGoalController.wait_localised: an idle
+        "reseeded", a good verdict, or its own check once the robot is still).
+        Only while `owner` still holds control and the E-Stop is not latched:
+        its own checks must never run under a person's drive."""
+        if self._nav is None:
+            return False
+        after = self._not_localised_at if self._not_localised_at is not None else self._nav.now()
+        return await self._nav.wait_localised(
+            after, timeout_s,
+            lambda: may_continue() and self._safety.control_owner == owner and not self._safety.estop_active)
 
     def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
         return self._stairs_traversal.unsupported_reason(robot_type)

@@ -34,12 +34,20 @@ MODES (sensors.py)
            mount in use. Nothing changes until someone applies it.
   auto     as suggest, and when it differs the bridge applies it itself --
            only while `is_idle()` says nothing is running (Edge A's rule: no
-           mission, no nav goal, no survey, nobody driving) AND the robot's
-           measured body velocity is still, at most once every
-           AUTO_MIN_INTERVAL_S, and by at most AUTO_MAX_STEP_M /
-           AUTO_MAX_STEP_DEG per axis per change, so a bad estimate creeps
-           rather than jumps. Height and yaw are never changed by auto
-           (neither is measured).
+           mission run -- running *or paused* -- no nav goal, no survey,
+           nobody driving) AND the robot's measured body velocity is still,
+           at most once every AUTO_MIN_INTERVAL_S, and by at most
+           AUTO_MAX_STEP_M / AUTO_MAX_STEP_DEG per axis per change, so a bad
+           estimate creeps rather than jumps. Height and yaw are never
+           changed by auto (neither is measured).
+
+           A paused run counts (2026-11-24). On rover-jetson an operator took
+           over a paused mission and released control at 13:43:01.208; for
+           that moment nobody held control, auto applied a new mount at
+           .341 (roll -0.95), and the scan pipeline restarting under it made
+           the run's pre-walk check refuse REJECTED_NOT_LOCALISED (fit 0.63)
+           when it resumed at 13:43:03.8. Control being free is not the run
+           being over, so the run itself is asked (`run_active`).
 
 A typed mount (SET_LIDAR_MOUNT) is applied at once in every mode. Every
 change, typed or auto, goes into `history`, newest first, MAX_MOUNT_HISTORY
@@ -567,20 +575,25 @@ class LidarCalibration:
 def build_lidar_calibration(config, publish_status, *, nav_link=None, safety=None,
                             robot_id: Optional[str] = None, site_id: Optional[str] = None,
                             survey_active: Optional[Callable[[], bool]] = None,
+                            run_active: Optional[Callable[[], bool]] = None,
                             **_unused) -> LidarCalibration:
     """main.py's builder (build_lidar_calibration there looks for this one).
 
     Idle, for auto, is: nobody holds control -- an operator driving, a
     mission (`mission:<run>`) and a nav goal all hold it -- no E-Stop latched,
-    and no survey holding the lidar. Without a SafetyManager auto never
+    no survey holding the lidar, and no mission run on the bridge, running or
+    paused (`run_active`; MODES has the 2026-11-24 release that showed a
+    paused run holding no control). Without a SafetyManager auto never
     applies. The relay's lines and its measured body velocity come through
     `nav_link` when there is one."""
     survey = survey_active or (lambda: False)
+    run = run_active or (lambda: False)
     is_idle = None
     if safety is not None:
         def is_idle() -> bool:
+            # A raise here is "busy" (auto_blocked), never idle.
             return (safety.control_owner is None and not safety.estop_active
-                    and not bool(survey()))
+                    and not bool(survey()) and not bool(run()))
     cal = LidarCalibration(
         publish_status, robot_id=robot_id or config.robot_id, site_id=site_id or config.site_id,
         state_dir=getattr(config, "bridge_state_dir", "") or "", is_idle=is_idle)

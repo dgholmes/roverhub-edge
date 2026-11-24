@@ -441,6 +441,7 @@ def generate_launch_description() -> LaunchDescription:
         #   behavior_server    --cmd_vel_nav-->  velocity_smoother   (spin; no backup)
         #   velocity_smoother  --cmd_vel_smoothed-->  collision_monitor
         #   collision_monitor  --/cmd_vel-->  robot_bridge's nav relay
+        #   speed_cap          --/speed_limit-->  controller_server  (a cap, not a velocity)
         #
         # Nothing else is remapped onto /cmd_vel; tests/test_launch_chain.py
         # keeps it that way. Humble's behavior_server publishes a bare `cmd_vel`,
@@ -465,6 +466,18 @@ def generate_launch_description() -> LaunchDescription:
                      name="controller_server", output="screen",
                      parameters=[params, obstacle_params, controller_params, controller_last_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
+                # The speed CAP the controller plans under (2026-11-24): 40 %
+                # while either restamped scan has points in the body's path,
+                # lifted 1 s after it clears, on /speed_limit, which
+                # controller_server reads (speed_limit_topic in the yaml). It
+                # replaces the collision monitor's slow zone, whose x0.4 after
+                # MPPI put its ~0.1 m/s corridor asks under the bridge's drop
+                # and stood the robot still (speed_cap.py). A plain node, not
+                # lifecycle-managed; respawned like scan_restamp, and it
+                # re-sends its answer every second, so a respawn on either side
+                # heals within one. Only with Nav2: nothing else reads it.
+                Node(package="nav_stack", executable="speed_cap", name="speed_cap",
+                     parameters=[params], output="screen", respawn=True, respawn_delay=1.0),
                 Node(package="nav2_smoother", executable="smoother_server",
                      name="smoother_server", output="screen", parameters=[params]),
                 # Hosts the global costmap, so it gets obstacle_params too:
@@ -494,8 +507,9 @@ def generate_launch_description() -> LaunchDescription:
                 # within 1.2 s is slowed, no matter what the planner wants
                 # (footprint_approach) -- the bridge drops the approach's last,
                 # smallest asks (joy_trim.NAV_FORWARD_MIN_MPS), so the body
-                # stops short; nothing here stops a turn. Inside its slow zone
-                # it scales it down. ⚠️ It does NOT stop the robot when /front_scan_now or
+                # stops short; nothing here stops a turn. (Its slow zone is
+                # gone since 2026-11-24: speed_cap above slows the controller
+                # instead.) ⚠️ It does NOT stop the robot when /front_scan_now or
                 # /back_scan_now stop arriving: in Humble a source older than
                 # source_timeout is ignored, and the monitor goes on passing
                 # velocity through, blind on that side. The stop for a dead

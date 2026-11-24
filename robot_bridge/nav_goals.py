@@ -133,6 +133,25 @@ a take-over never releases the mission's (or the operator's) hold.
 `wait_for_end(goal_id)` is how a leg learns its outcome: resolved by `_end()`
 and on supersede, with the goal's terminal status.
 
+A leg refused by the pre-walk check (REJECTED_NOT_LOCALISED) waits for its
+position through `wait_localised()` before program_runner retries it
+(2026-11-24). On 2026-11-24 at Pictlab (rover-jetson) the resumed leg after an
+operator's drive was refused "the lidar scan does not match the map where the
+robot believes it is", and the run paused blocked -- while 75 s later the
+relay's idle re-localisation moved the pose 0.18 m (fit 0.76 -> 0.93) with
+the robot standing still, and nobody was there to resume it. The rule is the
+re-check's below, with no goal held: good on an `idle_relocalise` "reseeded"
+read after the refusal, on any good LocalisationVerdict after it (an
+operator's matched placement, say), or on this side's own check answering
+"ok" or "reseeded" once odometry has read still for RESUME_STILL_S -- the
+relay never sends an idle "ok", so without the own check a pose that already
+fits would be invisible. Own checks are LOCALISE_CHECK_GAP_S apart (the
+relay's own IDLE_RECHECK_S): the wait is 90 s, not the re-check's 15, and a
+check costs the Jetson up to a few seconds. Nothing is asked while a goal is
+active or once `may_continue()` turns False (the run paused, stopped, or lost
+its hold, or the E-Stop latched); the caller ends the wait on a take-over by
+cancelling it.
+
 WHEN A WALK GETS STUCK (2026-11-18, schema 0.0.27)
 --------------------------------------------------
 On 2026-11-17 a 5.7 m tap-to-walk turned on the spot for a minute and the
@@ -152,7 +171,8 @@ is HELD instead of ended (or left to spin):
      bridge_state.py; a mission leg always "auto"):
        ask   wait for NAV_RESOLVE until `decide_by` (NAV_STUCK_DECIDE_S, 60 s),
              then end aborted / "stuck_timeout";
-       auto  take the shortest route, else the nearest point, through
+       auto  take route A (through the opening when the robot fits past
+             the obstacle, 2026-11-24), else the nearest point, through
              `on_auto_resolve` -- CommandSender's NAV_RESOLVE path, so every
              gate applies -- once per goal: a second stuck, or nothing to
              take, ends it aborted with the stuck reason;
@@ -260,6 +280,14 @@ RESUME_ODOM_MAX_AGE_S = 0.5
 # After an answer that is not good ("lost", "unavailable", none), the next
 # own check waits this long: a check costs the Jetson up to a few seconds.
 RESUME_CHECK_GAP_S = 2.0
+
+# A mission leg waiting for its position (wait_localised, MISSION LEGS in the
+# module doc). How often the wait looks at the relay's latest word, and the
+# least time between two of its own checks: the relay's own idle re-check
+# spacing (nav_relay_process.IDLE_RECHECK_S), since over a 90 s wait the
+# re-check's 2 s would be ~40 matches of up to a few seconds each on the Jetson.
+LOCALISE_POLL_S = 0.5
+LOCALISE_CHECK_GAP_S = 5.0
 
 # A walk the supervisor drove is "stuck" while held (WHEN A WALK GETS STUCK).
 LIVE_STATES = ("active", "stuck")
@@ -841,7 +869,9 @@ class NavGoalController:
             stuck_at if stuck_at is not None else stuck.robot, answer, speed, self._zone_check)
 
     async def _auto(self, stuck: _Stuck, model) -> None:
-        """"auto": walk the shortest other way, once per goal."""
+        """"auto": walk option A once per goal -- through the opening when the
+        robot fits past what blocked it, else the other way (route_options,
+        2026-11-24)."""
         option_id = nav_stuck.auto_choice(model)
         if self._alternatives >= 1:
             logger.warning("nav goal %s stuck again after taking an alternative; ending it", stuck.goal_id)
@@ -906,6 +936,76 @@ class NavGoalController:
         """The pre-walk check (NavLink.check_localisation). Raises NavLinkError
         when it cannot run. The caller never asks while a goal walks."""
         return await self._link.check_localisation()
+
+    def now(self) -> float:
+        """This controller's clock: the one NavLink stamps its samples with."""
+        return self._clock()
+
+    async def wait_localised(
+        self,
+        after: float,
+        timeout_s: float,
+        may_continue: Callable[[], bool],
+        *,
+        poll_s: float = LOCALISE_POLL_S,
+        check_gap_s: float = LOCALISE_CHECK_GAP_S,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> bool:
+        """Wait, with no goal held, for the lidar to confirm or correct the
+        robot's position after `after` (this clock): True once it has, False
+        when `timeout_s` passes or `may_continue()` turns False first. See
+        MISSION LEGS in the module doc. Cancel it to end it at once."""
+        deadline = self._clock() + timeout_s
+        still_since: Optional[float] = None
+        last_check_at: Optional[float] = None
+        while True:
+            if not may_continue():
+                return False
+            source = self._localised_since(after)
+            if source is not None:
+                logger.info("the robot's position is confirmed again (%s, %.1f s after the refusal)",
+                            source, self._clock() - after)
+                return True
+            now = self._clock()
+            if not now < deadline:
+                return False
+            if not self._still(now):
+                still_since = None
+            else:
+                if still_since is None:
+                    still_since = now
+                if (now - still_since >= RESUME_STILL_S and not self.active
+                        and self._link.unavailable_reason() is None
+                        and (last_check_at is None or now - last_check_at >= check_gap_s)):
+                    try:
+                        check = await self._link.check_localisation()
+                    except NavLinkError as exc:
+                        logger.info("position check while waiting could not run (%s); still waiting", exc)
+                        check = None
+                    finally:
+                        last_check_at = self._clock()
+                    if check is not None and check.outcome in ("ok", "reseeded"):
+                        if not may_continue():
+                            return False
+                        logger.info("the robot's position is confirmed again (position check %s, "
+                                    "%.1f s after the refusal)", check.outcome, self._clock() - after)
+                        return True
+                    if check is not None:
+                        logger.info("position check while waiting says %s (%s); still waiting",
+                                    check.outcome, check.reason)
+            await sleep(poll_s)
+
+    def _localised_since(self, after: float) -> Optional[str]:
+        """What has confirmed or corrected the position since `after`, or
+        None: an idle "reseeded", or any good verdict (a matched placement, a
+        check that passed)."""
+        idle = self._link.last_idle_relocalise
+        if idle is not None and idle.captured_at > after and idle.outcome == "reseeded":
+            return "idle re-localisation"
+        verdict = self._link.last_localisation
+        if verdict is not None and verdict.good and verdict.captured_at > after:
+            return verdict.what
+        return None
 
     # -- ending -------------------------------------------------------------
 

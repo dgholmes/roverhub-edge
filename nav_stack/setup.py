@@ -31,6 +31,7 @@ setup(
             "odom_tf = nav_stack.odom_tf:main",
             "scan_restamp = nav_stack.scan_restamp:main",
             "lidar_mount_tf = nav_stack.lidar_mount_tf:main",
+            "speed_cap = nav_stack.speed_cap:main",
         ],
     },
 )

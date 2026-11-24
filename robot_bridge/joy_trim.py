@@ -144,14 +144,22 @@ _STICK_HISTORY_S = 1.0
 # obstacle, more than its worst coast from the floor speed, 0.07 m/s x 0.891 s
 # = 0.062 m (nav_stack/tests/test_footprint_and_zones.py pins this). The cost:
 # a request of 0.055-0.07 is still lifted to the floor, and one under it is
-# dropped wherever it comes from -- the slow zone's x0.4 makes that any ask
-# under 0.14 m/s there; the summary counts the ticks so a walk shows it.
+# dropped wherever it comes from; the summary counts the ticks so a walk shows
+# it. Until 2026-11-24 the collision monitor's slow zone multiplied every ask
+# by 0.4 AFTER the controller, which put any ask under 0.14 m/s under this
+# drop: in a Pictlab corridor MPPI asked ~0.1 m/s for 25 s, 397 of 556 ticks
+# were dropped, and the robot stood until Nav2 reported no progress. The slow
+# zone is now a speed CAP MPPI plans under (nav_stack/speed_cap.py: vx_max
+# 0.5 -> 0.2 m/s while something is in the body's path), so its asks reach
+# here unscaled and a ~0.1 m/s creep steps.
 NAV_FORWARD_MIN_MPS = 0.055
 # ...and once stopped, stepping starts again only at the floor's own speed.
-# In the slow zone MPPI's ~0.1-0.15 m/s asks land either side of 0.055 after
-# the x0.4, and without this the speed flicked between 0 and the floor every
-# few ticks (Pictlab, 2026-11-23: up to 113 dropped ticks in one walk). A stop
-# from the approach is unchanged: it ends stepping under the minimum.
+# In the old slow zone MPPI's ~0.1-0.15 m/s asks landed either side of 0.055
+# after the x0.4, and without this the speed flicked between 0 and the floor
+# every few ticks (Pictlab, 2026-11-23: up to 113 dropped ticks in one walk).
+# Under the cap that no longer happens to a steady ask, but MPPI can still ask
+# anywhere in 0..0.2 m/s. A stop from the approach is unchanged: it ends
+# stepping under the minimum.
 NAV_FORWARD_RESUME_MPS = 0.07
 
 

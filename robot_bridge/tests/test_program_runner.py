@@ -1136,6 +1136,166 @@ async def test_a_leg_never_starts_on_a_fallen_robot():
     assert out == RunOutcome("aborted", "fallen", 0) and fx.navigated == []
 
 
+# --- not localised: wait for the lidar, then retry (2026-11-24) -----------------
+
+from program_runner import LOCALISE_WAIT_S, WAITING_TO_RELOCALISE  # noqa: E402
+
+NOT_LOCALISED = ("REJECTED_NOT_LOCALISED: the lidar scan does not match the map where the robot "
+                 "believes it is -- set its position again before walking")
+
+
+class LocaliseEffects(LegEffects):
+    """LegEffects plus wait_localised: each wait plays the next of `waits`, an
+    async callable taking (timeout_s, may_continue) -- or a bool, answered
+    at once. Past their end a wait answers True."""
+
+    def __init__(self, gate, waits=(), **kw):
+        super().__init__(gate, **kw)
+        self._waits = list(waits)
+        self.waited = []  # (waypoint, timeout_s) per wait
+        self.wait_ended = []  # "returned" or "cancelled", per wait
+
+    async def wait_localised(self, step, timeout_s, may_continue):
+        self.waited.append((step.waypointId, timeout_s))
+        answer = self._waits.pop(0) if self._waits else True
+        try:
+            result = await answer(timeout_s, may_continue) if callable(answer) else answer
+        except asyncio.CancelledError:
+            self.wait_ended.append("cancelled")
+            raise
+        self.wait_ended.append("returned")
+        return result
+
+
+async def test_not_localised_waits_for_the_lidar_then_retries_at_once():
+    """Pictlab 2026-11-24: refused REJECTED_NOT_LOCALISED, then the idle
+    re-localisation fixed the pose with the robot standing. The leg waits
+    for that, then retries without its retryWaitS, counting one retry."""
+    gate, clock = make_gate()
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[True])
+    out = await run_program([leg(retries=1, retryWaitS=20.0)], fx, gate)
+    assert out == RunOutcome("completed", None, 1)
+    assert fx.navigated == ["wp-1"] * 2
+    assert fx.waited == [("wp-1", LOCALISE_WAIT_S)] and LOCALISE_WAIT_S == 90.0
+    assert clock.t == 0.0  # no retryWaitS sleep: the wait was the wait
+    assert [r for r in results(fx) if r[1] == "retry"] == [("wp:wp-1:go", "retry", WAITING_TO_RELOCALISE)]
+    assert fx.blocked == []
+
+
+async def test_not_localised_that_the_lidar_never_confirms_pauses_as_blocked():
+    gate, _ = make_gate()
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[False],
+                         on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=2)], fx, gate)
+    assert out == RunOutcome("aborted", "blocked", 1)
+    assert fx.navigated == ["wp-1"] and len(fx.waited) == 1
+    # Blocked with the refusal's own words, as before this wait existed.
+    assert fx.blocked == [("wp-1", NOT_LOCALISED)]
+
+
+async def test_not_localised_waits_count_against_the_steps_retries():
+    gate, _ = make_gate()
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)] * 3, waits=[True, True],
+                         on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=2)], fx, gate)
+    assert out.reason == "blocked"
+    assert fx.navigated == ["wp-1"] * 3 and len(fx.waited) == 2
+    assert fx.blocked == [("wp-1", NOT_LOCALISED)]
+
+
+async def test_not_localised_with_no_retries_blocks_without_waiting():
+    gate, _ = make_gate()
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=0)], fx, gate)
+    assert out.reason == "blocked" and fx.waited == []
+
+
+async def test_the_waits_may_continue_follows_the_guards():
+    """The runner hands the wait its guards: false once the E-Stop latches,
+    and the run then ends estop, never retried or blocked."""
+    gate, _ = make_gate()
+    latch = {"on": False}
+    seen = []
+
+    async def estop_mid_wait(timeout_s, may_continue):
+        seen.append(may_continue())
+        latch["on"] = True
+        seen.append(may_continue())
+        return False
+
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[estop_mid_wait],
+                         estop=lambda: latch["on"])
+    out = await run_program([leg(retries=2)], fx, gate)
+    assert seen == [True, False]
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.navigated == ["wp-1"] and fx.blocked == []
+
+
+async def test_a_take_over_during_the_wait_ends_it_and_redoes_the_leg_after_resume():
+    gate, _ = make_gate()
+
+    async def taken_over(timeout_s, may_continue):
+        gate.pause()  # the operator's TAKE_CONTROL
+        await asyncio.Event().wait()  # never confirms by itself
+
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[taken_over])
+    task = asyncio.ensure_future(run_program([leg(retries=1)], fx, gate))
+    await settle()
+    assert fx.wait_ended == ["cancelled"]  # the wait ended at the pause
+    assert fx.redos == ["wp:wp-1:go"] and fx.navigated == ["wp-1"]
+    gate.resume()
+    out = await asyncio.wait_for(task, 1.0)
+    assert out == RunOutcome("completed", None, 1)
+    assert fx.navigated == ["wp-1"] * 2 and fx.blocked == []
+
+
+async def test_a_stop_during_the_wait_ends_the_run_at_once():
+    gate, _ = make_gate()
+
+    async def forever(timeout_s, may_continue):
+        await asyncio.Event().wait()
+
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[forever])
+    task = asyncio.ensure_future(run_program([leg(retries=1)], fx, gate))
+    await settle()
+    gate.stop("stopped")
+    out = await asyncio.wait_for(task, 1.0)
+    assert out == RunOutcome("aborted", "stopped", 1)
+    assert fx.wait_ended == ["cancelled"] and fx.navigated == ["wp-1"]
+
+
+async def test_a_wait_that_raises_never_confirms_the_position():
+    gate, _ = make_gate()
+
+    async def broken(timeout_s, may_continue):
+        raise RuntimeError("host bug")
+
+    fx = LocaliseEffects(gate, legs=[("failed", NOT_LOCALISED, None)], waits=[broken],
+                         on_block=lambda: gate.stop("blocked"))
+    out = await run_program([leg(retries=1)], fx, gate)
+    assert out.reason == "blocked" and fx.navigated == ["wp-1"]
+
+
+async def test_gate_wait_for_answers_paused_or_stopped_without_starting():
+    gate, _ = make_gate()
+    started = []
+
+    async def never():
+        started.append(True)
+
+    gate.pause()
+    assert await gate.wait_for(never()) == ("paused", None)
+    gate.stop("stopped")
+    assert await gate.wait_for(never()) == ("stopped", None)
+    assert started == []
+    gate2, _ = make_gate()
+
+    async def answer():
+        return 42
+
+    assert await gate2.wait_for(answer()) == ("done", 42)
+
+
 # --- the disposition table ------------------------------------------------------
 
 from program_runner import (  # noqa: E402
@@ -1213,6 +1373,11 @@ def test_the_reader_sees_the_reasons_it_must():
     ("", ("block", None)),
     (None, ("block", None)),
     ("brand_new_reason: x", ("block", None)),
+    # The pre-walk check's refusal (2026-11-24): its text has a ":" after the code.
+    ("REJECTED_NOT_LOCALISED: the lidar scan does not match the map where the robot believes it is "
+     "-- set its position again before walking", ("relocalise", None)),
+    ("REJECTED_NOT_LOCALISED: the robot's position could not be checked against the lidar (no answer)",
+     ("relocalise", None)),
 ])
 def test_leg_disposition_rows(reason, row):
     assert leg_disposition(reason) == row
@@ -1220,7 +1385,7 @@ def test_leg_disposition_rows(reason, row):
 
 def test_no_row_ever_reads_as_arrival_and_every_abort_names_a_run_reason():
     for key, (action, run_reason) in LEG_DISPOSITION.items():
-        assert action in ("retry", "warm_retry", "block", "abort"), key
+        assert action in ("retry", "warm_retry", "relocalise", "block", "abort"), key
         assert (run_reason is not None) == (action == "abort"), key
 
 

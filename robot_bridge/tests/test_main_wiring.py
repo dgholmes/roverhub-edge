@@ -969,3 +969,17 @@ def test_a_failed_low_level_start_is_retried_in_the_gather_not_raised():
     assert "await start_low_level()" in source
     assert "low_level_retry = retry_until_started(start_low_level" in source
     assert "*([low_level_retry] if low_level_retry is not None else [])" in source
+
+
+def test_the_lidar_calibration_asks_the_mission_run_not_just_control():
+    """2026-11-24: a paused run holds no control for a moment after an
+    operator releases, and auto moved the lidar mount under it. run() hands
+    the calibration a run_active that reads `executor` when called -- the
+    executor is built after the calibration, and `executor` starts None."""
+    import inspect
+    source = inspect.getsource(main.run)
+    call = source[source.index("calibration = build_lidar_calibration("):]
+    call = call[:call.index("\n    )\n")]
+    assert "run_active=lambda: mission_run_exists(executor)" in call
+    assert source.index("executor: MissionExecutor | None = None") < source.index(
+        "calibration = build_lidar_calibration(")

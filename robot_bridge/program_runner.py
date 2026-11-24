@@ -41,7 +41,10 @@ Where it differs from run.ts, on purpose:
   table (`LEG_DISPOSITION`): retry it (waiting `retryWaitS` x attempt), pause
   the run as blocked (`RunnerEffects.block`) and redo the leg once someone
   resumes it, or end the run. Unknown reasons pause -- never retry forever,
-  never read as arrived.
+  never read as arrived. A leg the pre-walk check refused
+  (REJECTED_NOT_LOCALISED) first waits, standing, for the lidar to confirm
+  or correct the position (`RunnerEffects.wait_localised`, up to
+  LOCALISE_WAIT_S), then retries; see LOCALISE_WAIT_S.
 - `stairs` (0.0.21) has no run.ts counterpart: a Stairs step is one attempt
   through `RunnerEffects.stairs` (stairs_step.run_stairs on the bridge), which
   answers `StairsOutcome(outcome, reason)`. A take-over redoes it whole after
@@ -156,11 +159,28 @@ class LegResult(NamedTuple):
     position: Any = None
 
 
-LegAction = Literal["retry", "warm_retry", "block", "abort"]
+LegAction = Literal["retry", "warm_retry", "relocalise", "block", "abort"]
+
+# A leg refused by the pre-walk check ("relocalise" below) waits this long
+# for the lidar to confirm or correct the robot's position before it pauses
+# as blocked. Measured 2026-11-24 at Pictlab (rover-jetson): after an
+# operator's drive the resumed leg was refused REJECTED_NOT_LOCALISED and the
+# run paused blocked for 4.5 minutes until stopped by hand, while the relay's
+# idle re-localisation fixed the pose by itself 75 s after the refusal (0.18 m,
+# fit 0.76 -> 0.93) with the robot standing still. 90 s covers that with a
+# margin; an idle re-check runs at most every 30 s in one still spell
+# (nav_relay_process.IDLE_SAME_STILL_RECHECK_S), so this is three of them.
+LOCALISE_WAIT_S = 90.0
+# The `alert` reason the console sees while a leg waits for its position.
+WAITING_TO_RELOCALISE = "waiting_to_relocalise"
 
 # What a failed leg does next, by leg_reason_key(reason). "retry": try again,
 # up to the step's `retries`, then pause as blocked. "warm_retry": the same,
 # with the walk warm-up first (the robot is not in a state /joy can drive).
+# "relocalise": the same, but instead of `retryWaitS` the robot stands, with
+# no goal held, until the lidar confirms or corrects its position
+# (`RunnerEffects.wait_localised`); then the retry goes at once, and a wait
+# that runs out LOCALISE_WAIT_S pauses as blocked.
 # "block": pause as blocked at once -- only a person can fix it. "abort": end
 # the run aborted with the second value as its reason. A reason with no row
 # blocks: never retried forever, never read as arrived. Every reason the nav
@@ -211,6 +231,10 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     "REJECTED_NO_CONNECTION": ("retry", None),
     "timed_out": ("retry", None),
     "joy_unusable": ("warm_retry", None),
+    # The pre-walk check (command_sender): the scan does not match the map
+    # where AMCL has the robot, or the check could not run. Standing still is
+    # what lets the relay's idle re-localisation fix it (LOCALISE_WAIT_S).
+    "REJECTED_NOT_LOCALISED": ("relocalise", None),
     # Only a person can fix these.
     "joy_unusable: remote active": ("block", None),
     "in_no_go_zone": ("block", None),
@@ -361,6 +385,14 @@ class RunnerEffects(Protocol):
         """Stand the robot up and into walk before a leg is retried."""
         ...
 
+    async def wait_localised(self, step: NavStep, timeout_s: float, may_continue: Callable[[], bool]) -> bool:
+        """After the leg's NAV_GOTO was refused REJECTED_NOT_LOCALISED: wait,
+        the robot standing with no goal held, for the lidar to confirm or
+        correct its position since that refusal. True once it has; False when
+        `timeout_s` passes or `may_continue()` turns False. The runner races
+        it against the gate, and cancels it on a pause or a stop."""
+        ...
+
     async def stairs(self, step: Any) -> StairsOutcome:
         """One attempt at a Stairs step (0.0.21): its checks, the leg switch if
         needed, the flight. See stairs_step.run_stairs."""
@@ -490,6 +522,23 @@ class RunGate:
         if self._stopped is not None:
             return "stopped"
         return "paused" if self._pause_epoch != epoch else "done"
+
+    async def wait_for(self, aw: Awaitable[Any]) -> Tuple[Literal["done", "paused", "stopped"], Any]:
+        """Await `aw` the way `sleep` sleeps: a stop or a pause ends the wait
+        at once, cancelling `aw`. ("done", its result) -- raising what it
+        raised -- or ("paused" | "stopped", None)."""
+        if self._stopped is not None or self._paused:
+            if asyncio.iscoroutine(aw):
+                aw.close()  # never started: no "never awaited" warning
+            return ("stopped" if self._stopped is not None else "paused"), None
+        epoch = self._pause_epoch
+        task = asyncio.ensure_future(aw)
+        await self._race(task, self._pause_event.wait())
+        if self._stopped is not None:
+            return "stopped", None
+        if self._pause_epoch != epoch:
+            return "paused", None
+        return "done", task.result()
 
     async def _race(self, *aws: Awaitable) -> None:
         """Await the first of `aws` or the stop event, cancelling the rest."""
@@ -667,7 +716,41 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             action, run_reason = leg_disposition(leg.reason)
             if action == "abort":
                 return halt(step, "aborted", run_reason or "commandFailed", "failed")
-            if action in ("retry", "warm_retry") and attempt < step.retries:
+            if action == "relocalise" and attempt < step.retries:
+                attempt += 1
+                logger.info("leg %s refused (%s); waiting up to %.0f s for the lidar to confirm "
+                            "the robot's position", step.blockId, leg.reason, LOCALISE_WAIT_S)
+                note(step, "retry", WAITING_TO_RELOCALISE)
+
+                def may_continue() -> bool:
+                    return guard_failure(fx.robot(), fx.owns_control(), fx.estop_active()) is None
+
+                try:
+                    waited, localised = await gate.wait_for(
+                        fx.wait_localised(step, LOCALISE_WAIT_S, may_continue))
+                except Exception:
+                    # A fault in the wait never confirms the position: block.
+                    logger.exception("waiting for %s's position failed", step.blockId)
+                    waited, localised = "done", False
+                if waited == "stopped":
+                    return stop_halt(step)
+                if waited == "paused":
+                    h = await redo_after_pause(step)
+                    if h:
+                        return h
+                    attempt = 0
+                    continue
+                if _estop_seen(fx):
+                    return halt(step, "aborted", "estop", "cancelled")
+                guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+                if guard:
+                    return halt(step, "aborted", guard, "cancelled")
+                if localised:
+                    continue
+                logger.warning("leg %s: the lidar did not confirm the robot's position within %.0f s; "
+                               "pausing as blocked", step.blockId, LOCALISE_WAIT_S)
+                # Not confirmed in time: blocked, below, with the refusal's reason.
+            elif action in ("retry", "warm_retry") and attempt < step.retries:
                 attempt += 1
                 note(step, "retry", leg.reason)
                 slept, guard = await guarded_sleep(step.retryWaitS * attempt)

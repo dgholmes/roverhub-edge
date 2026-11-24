@@ -174,3 +174,90 @@ async def test_a_walk_check_that_loses_the_map_ends_the_goal_like_any_refusal(ma
     assert status.reason.startswith("localization_lost: scan no longer matches the map (fit 0.27")
     assert not rig.sup.armed and rig.safety.control_owner is None
     assert {"cancel": True} in rig.proc.sent()
+
+
+# --- a leg waiting for its position (wait_localised, 2026-11-24) -----------------
+#
+# Pictlab 2026-11-24: a resumed leg was refused REJECTED_NOT_LOCALISED and the
+# run paused blocked, while the relay's idle re-localisation fixed the pose by
+# itself 75 s later. The leg now waits for that. The rig is test_nav_resume's:
+# the real NavLink over a fake child on a fake clock.
+
+from nav_goals import LOCALISE_CHECK_GAP_S  # noqa: E402
+from nav_goals import RESUME_STILL_S  # noqa: E402
+from test_nav_resume import _advance, _idle, _lost_check, _reseeded_check  # noqa: E402
+from test_nav_resume import _rig as _resume_rig  # noqa: E402
+
+
+def _still_sleep(rig):
+    """The wait's sleep: time passes and the relay reports the robot still."""
+    async def sleep(seconds):
+        await _advance(rig, seconds, still=True)
+    return sleep
+
+
+async def test_wait_localised_ends_on_an_idle_reseed_read_after_the_refusal(make_config):
+    rig = await _resume_rig(make_config, wire=False)
+    rig.check_answer = lambda request: None  # its own checks never answer: only the idle line counts
+    after = rig.nav.now()
+    _idle(rig, "reseeded")
+    await _advance(rig, 0.1)
+    assert await rig.nav.wait_localised(after, 90.0, lambda: True, sleep=_still_sleep(rig)) is True
+    assert rig.checks() == []
+
+
+async def test_wait_localised_ignores_what_came_before_the_refusal_and_asks_once_still(make_config):
+    """An idle reseed read before the refusal says nothing about the pose
+    after it. The relay never sends an idle "ok", so once the robot has stood
+    still RESUME_STILL_S the wait asks the relay itself; "ok" ends it."""
+    rig = await _resume_rig(make_config, wire=False)
+    _idle(rig, "reseeded")
+    await _advance(rig, 0.1)
+    after = rig.nav.now()
+    rig.check_answer = _lost_check
+    task = asyncio.ensure_future(rig.nav.wait_localised(after, 90.0, lambda: True, sleep=_still_sleep(rig)))
+    await _nav_settle()
+    while len(rig.checks()) < 1:
+        await asyncio.sleep(0)
+    assert rig.clock.t - after >= RESUME_STILL_S
+    assert not task.done()  # "lost": still waiting
+    from test_command_sender import _ok_check
+    rig.check_answer = _ok_check
+    assert await asyncio.wait_for(task, 5.0) is True
+    assert len(rig.checks()) == 2
+
+
+async def test_wait_localised_spaces_its_own_checks_and_times_out(make_config):
+    rig = await _resume_rig(make_config, wire=False)
+    rig.check_answer = _lost_check
+    after = rig.nav.now()
+    assert await rig.nav.wait_localised(after, 30.0, lambda: True, sleep=_still_sleep(rig)) is False
+    assert 30.0 <= rig.clock.t - after < 31.0
+    # About one check every LOCALISE_CHECK_GAP_S once still, never one per poll.
+    assert 4 <= len(rig.checks()) <= 30.0 / LOCALISE_CHECK_GAP_S + 1
+
+
+async def test_wait_localised_takes_a_reseeding_check(make_config):
+    rig = await _resume_rig(make_config, wire=False)
+    rig.check_answer = _reseeded_check
+    assert await rig.nav.wait_localised(rig.nav.now(), 90.0, lambda: True, sleep=_still_sleep(rig)) is True
+
+
+async def test_wait_localised_never_asks_while_the_robot_moves(make_config):
+    """No odometry saying still (an operator's drive, say): no check."""
+    rig = await _resume_rig(make_config, wire=False)
+
+    async def moving(seconds):
+        await _advance(rig, seconds)  # no odom line: not known to be still
+
+    assert await rig.nav.wait_localised(rig.nav.now(), 10.0, lambda: True, sleep=moving) is False
+    assert rig.checks() == []
+
+
+async def test_wait_localised_ends_at_once_when_it_may_not_continue(make_config):
+    rig = await _resume_rig(make_config, wire=False)
+    after = rig.nav.now()
+    _idle(rig, "reseeded")
+    await _advance(rig, 0.1)
+    assert await rig.nav.wait_localised(after, 90.0, lambda: False, sleep=_still_sleep(rig)) is False
+    assert rig.checks() == []
