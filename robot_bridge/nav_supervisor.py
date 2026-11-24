@@ -529,6 +529,10 @@ class NavSupervisor:
                 if not path.planning_failed:
                     self._score.add_plan(path.points, now)
             self._score.add_command(vx, wz, now)
+            # Which of Nav2's controllers walks (nav_relay_process.py CHOOSING
+            # THE CONTROLLER): None when there is no tight one to choose.
+            controller = getattr(self._link, "last_controller", None)
+            self._score.add_controller(None if controller is None else controller.tight, now)
         except Exception:
             logger.exception("walk score tick failed")
 

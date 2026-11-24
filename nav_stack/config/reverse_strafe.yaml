@@ -1,8 +1,9 @@
 # REVERSE + STRAFE (2026-11-24): the velocity smoother's floor when both
 # reverse:=true and strafe:=true. Loaded by velocity_smoother only, last, in
 # place of reverse.yaml (launch_checks.smoother_overlays); controller_server
-# takes reverse.yaml and strafe.yaml as they are, because their FollowPath
-# keys do not overlap.
+# takes reverse.yaml and strafe.yaml as they are, because their
+# FollowPathTight keys do not overlap (both configure the tight-space
+# controller only since 2026-11-24; FollowPath never reverses or strafes).
 #
 # Why a file of its own: a parameter LIST in a later file replaces the earlier
 # list whole. reverse.yaml's floor is [-0.12, 0.0, -1.0] (no sideways) and

@@ -560,7 +560,9 @@ def test_importing_the_module_does_not_import_ros_or_the_sdk():
 
 
 def test_the_child_has_no_robot_bound_publisher():
-    """The one publisher this file may create is /initialpose.
+    """The publishers this file may create are /initialpose and, since
+    2026-11-24, /controller_selector (a std_msgs/String naming which of Nav2's
+    controllers the tree walks with -- it moves nothing itself).
 
     Stopping the robot is the parent's job through DriveChannel; a velocity or
     /joy publisher here would be the second control path the plan exists to avoid.
@@ -574,8 +576,11 @@ def test_the_child_has_no_robot_bound_publisher():
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "create_publisher"
     ]
-    assert len(publishers) == 1
+    assert len(publishers) == 2
     assert publishers[0].args[1].value == "/initialpose"
+    assert publishers[1].args[0].id == "String"
+    assert publishers[1].args[1].id == "CONTROLLER_SELECTOR_TOPIC"
+    assert nav_relay_process.CONTROLLER_SELECTOR_TOPIC == "/controller_selector"
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

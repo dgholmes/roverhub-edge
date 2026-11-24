@@ -10,6 +10,12 @@ against the sideways measurement of 2026-11-24 (rover-jetson, 80 % ratio:
 docs/research-notes/_inbox/2026-11-24-sideways-curve-both-sides-80pct.log) and
 the zone arithmetic the forward limits are held to
 (tests/test_footprint_and_zones.py, tests/test_speed_cap.py).
+
+Since 2026-11-24 (evening) its controller settings are the tight-space
+controller FollowPathTight's, never FollowPath's: the 19:34 Pictlab run, with
+them in the one controller, crabbed on 33-68 % of every leg
+(nav_stack/tight_controller.py). test_controller_param_order.py checks that
+FollowPath comes out DiffDrive in every combination.
 """
 import ast
 import itertools
@@ -21,6 +27,7 @@ import yaml
 
 from nav_stack.launch_checks import (controller_server_overlays, smoother_overlays,
                                      strafe_enabled, strafe_problem)
+from nav_stack.tight_controller import TIGHT
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
@@ -75,7 +82,8 @@ def strafe():
 
 @pytest.fixture(scope="module")
 def follow(strafe):
-    return _ros(strafe, "controller_server")["FollowPath"]
+    """strafe.yaml's controller settings -- FollowPathTight's (2026-11-24)."""
+    return _ros(strafe, "controller_server")[TIGHT]
 
 
 # ---- the switch ----------------------------------------------------------------------------
@@ -120,7 +128,8 @@ def test_the_launch_refuses_before_any_node_and_logs_the_answer():
     assert "ON -- sideways up to 0.25 m/s" in source and "OFF -- Nav2 never steps" in source
     # Every node that takes the overlay, and in which place.
     assert ("parameters=[params, obstacle_params, controller_params, "
-            "controller_strafe_params, controller_last_params]") in source     # controller_server
+            "controller_tight_params, controller_strafe_params, "
+            "controller_last_params]") in source                               # controller_server
     assert "parameters=[params, strafe_params, reverse_params]" in source       # velocity_smoother
     assert 'name="collision_monitor", output="screen", parameters=[params, strafe_params])' in source
 
@@ -133,10 +142,33 @@ def test_the_overlays_are_installed():
 # ---- which file each node loads --------------------------------------------------------------
 
 def test_controller_server_overlays_repeat_the_file_before_when_off():
-    assert controller_server_overlays("obs", "mppi", "m", False, "r", False, "s") == ("m", "m", "m")
-    assert controller_server_overlays("obs", "mppi", "m", False, "r", True, "s") == ("m", "s", "s")
-    assert controller_server_overlays("obs", "mppi", "m", True, "r", True, "s") == ("m", "s", "r")
-    assert controller_server_overlays("obs", "mppi", "m", True, "r", False, "s") == ("m", "m", "r")
+    def t():
+        return "t"
+
+    assert controller_server_overlays("obs", "mppi", "m", False, "r", False, "s", tight_base=t) \
+        == ("m", "m", "m", "m")
+    assert controller_server_overlays("obs", "mppi", "m", False, "r", True, "s", tight_base=t) \
+        == ("m", "t", "s", "s")
+    assert controller_server_overlays("obs", "mppi", "m", True, "r", True, "s", tight_base=t) \
+        == ("m", "t", "s", "r")
+    assert controller_server_overlays("obs", "mppi", "m", True, "r", False, "s", tight_base=t) \
+        == ("m", "t", "t", "r")
+    # RPP, both off: the obstacle file repeats, and nothing is rendered.
+    assert controller_server_overlays("obs", "rpp", "m", False, "r", False, "s") \
+        == ("obs", "obs", "obs", "obs")
+
+
+def test_the_tight_base_is_rendered_only_when_needed():
+    calls = []
+
+    def t():
+        calls.append(1)
+        return "t"
+
+    controller_server_overlays("obs", "mppi", "m", False, "r", False, "s", tight_base=t)
+    assert calls == []
+    with pytest.raises(ValueError):          # on, but nothing to render it
+        controller_server_overlays("obs", "mppi", "m", True, "r", False, "s")
 
 
 def test_smoother_overlays():
@@ -163,7 +195,7 @@ def test_the_smoother_lets_through_exactly_what_is_switched_on(reverse_on, straf
     sm = _smoother(reverse_on, strafe_on)
     base = _ros(_y(BASE), "velocity_smoother")
     vy = follow["vy_max"] if strafe_on else 0.0
-    vx_min = _ros(_y(REVERSE), "controller_server")["FollowPath"]["vx_min"] if reverse_on else 0.0
+    vx_min = _ros(_y(REVERSE), "controller_server")[TIGHT]["vx_min"] if reverse_on else 0.0
     assert sm["max_velocity"] == [base["max_velocity"][0], vy, base["max_velocity"][2]]
     assert sm["min_velocity"] == [vx_min, -vy, base["min_velocity"][2]]
     # x and theta of the rates are always the base's; y is non-zero only with strafe.
@@ -197,10 +229,11 @@ def test_the_side_source_exists_only_with_strafe(strafe_on):
 
 def test_strafe_touches_only_these_keys(strafe):
     assert set(strafe) == {"controller_server", "velocity_smoother", "collision_monitor"}
-    assert set(_ros(strafe, "controller_server")) == {"FollowPath"}
-    assert set(_ros(strafe, "controller_server")["FollowPath"]) == {
+    # The tight-space controller only: FollowPath is never Omni (2026-11-24).
+    assert set(_ros(strafe, "controller_server")) == {TIGHT}
+    assert set(_ros(strafe, "controller_server")[TIGHT]) == {
         "motion_model", "vy_max", "vy_std", "PathAngleCritic"}
-    assert set(_ros(strafe, "controller_server")["FollowPath"]["PathAngleCritic"]) == {
+    assert set(_ros(strafe, "controller_server")[TIGHT]["PathAngleCritic"]) == {
         "max_angle_to_furthest"}
     assert set(_ros(strafe, "velocity_smoother")) == {
         "max_velocity", "min_velocity", "max_accel", "max_decel"}

@@ -25,7 +25,16 @@
 #   vx_max 0.5   = RPP's desired_linear_vel, the cruise the collision monitor's
 #                  zones were sized for (tests/test_footprint_and_zones.py)
 #   wz_max 1.0   <= the turn curve's top, 1.04 rad/s (joy_mapping.TURN_CURVE)
-#   vx_min 0.0   no reverse; config/reverse.yaml lowers it when reverse:=true
+#   vx_min 0.0   no reverse, ever, in FollowPath
+#
+# THE TIGHT-SPACE CONTROLLER (2026-11-24). With reverse:=true or strafe:=true
+# this FollowPath is ALSO copied, unchanged, as FollowPathTight
+# (nav_stack/tight_controller.py, rendered at launch so the two cannot drift),
+# and config/reverse.yaml / strafe.yaml then give FollowPathTight -- never
+# FollowPath -- vx_min -0.12 and the Omni model. FollowPath stays as below,
+# forwards and turning only, whatever the switches; the bridge selects
+# FollowPathTight in tight spots (/controller_selector). Tune here, and both
+# controllers change.
 # ⚠️ MPPI is free to ask for any speed in between, and the bridge's stick
 # mapping lifts a forward request under 0.07 m/s to 0.07 (joy_mapping.stick_for)
 # and, turning in place, a turn under 0.18 rad/s to 0.18. A turn while walking
@@ -119,8 +128,10 @@ controller_server:
         threshold_to_consider: 0.5
         max_angle_to_furthest: 1.0
         mode: 0
-      # Walk forwards. With reverse off (vx_min 0) it never has to choose;
-      # with reverse on it makes backing out the exception, not a habit.
+      # Walk forwards. In FollowPath (vx_min 0) it never has to choose; in
+      # FollowPathTight with reverse on it weighs against backing out -- but
+      # on 2026-11-24 it did not stop 17 s of reverse asks in a walk with
+      # nothing tight in it, which is why reverse moved to its own controller.
       PreferForwardCritic:
         enabled: true
         cost_power: 1

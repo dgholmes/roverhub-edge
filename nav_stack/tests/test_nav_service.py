@@ -498,6 +498,8 @@ def test_strafe_is_a_key_the_wrapper_reads():
     # Off needs nothing else: RPP and no obstacle cloud are fine.
     ({"NAV_STRAFE": "false", "NAV_CONTROLLER": "rpp", "NAV_OBSTACLE_CLOUD": "false"},
      ["controller:=rpp", "strafe:=false"]),
+    ({"NAV_REVERSE": "false", "NAV_CONTROLLER": "rpp"}, ["controller:=rpp", "reverse:=false"]),
+    ({"NAV_REVERSE": "true", "NAV_CONTROLLER": "MPPI"}, ["controller:=mppi", "reverse:=true"]),
 ])
 def test_strafe_and_reverse_reach_the_launch(tmp_path, stubs, maps, over, want):
     r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
@@ -515,6 +517,9 @@ def test_strafe_and_reverse_reach_the_launch(tmp_path, stubs, maps, over, want):
     ({"NAV_STRAFE": "1", "NAV_OBSTACLE_CLOUD": "0"}, "needs the obstacle cloud"),
     ({"NAV_STRAFE": "true", "NAV_NAV2": "false"}, "needs NAV_NAV2=true"),
     ({"NAV_REVERSE": "maybe"}, "NAV_REVERSE must be true or false"),
+    # Reverse is the MPPI tight-space controller's since 2026-11-24.
+    ({"NAV_REVERSE": "true", "NAV_CONTROLLER": "rpp"}, "NAV_REVERSE=true needs NAV_CONTROLLER=mppi"),
+    ({"NAV_REVERSE": "1", "NAV_CONTROLLER": "RPP"}, "NAV_REVERSE=true needs NAV_CONTROLLER=mppi"),
 ])
 def test_strafe_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps, over, words):
     r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")

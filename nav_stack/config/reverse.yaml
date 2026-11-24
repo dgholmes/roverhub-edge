@@ -1,6 +1,19 @@
 # REVERSE: a short, slow step backwards when the robot cannot turn where it
 # stands (2026-11-19). Loaded on top of everything else by nav.launch.py only
-# with reverse:=true (NAV_REVERSE=true). OFF by default.
+# with reverse:=true (NAV_REVERSE=true). OFF by default. Needs
+# controller:=mppi (launch_checks.reverse_problem).
+#
+# ⚠️ IT CONFIGURES FollowPathTight, NOT FollowPath (2026-11-24). With
+# reverse:=true controller_server loads a second MPPI, FollowPathTight
+# (nav_stack/tight_controller.py renders its base from controller_mppi.yaml),
+# and only that one may back up. FollowPath, the controller every walk uses,
+# keeps vx_min 0.0. The bridge switches to FollowPathTight in tight spots, on
+# /controller_selector, and names it in its stuck-recovery walks. Why: on the
+# 2026-11-24 19:34 Pictlab run, with reverse in the one controller, MPPI
+# asked for 17 s of reverse in a walk with nothing tight in it, and turned
+# round at a waypoint by backing and sidestepping instead of turning
+# (tight_controller.py has the run). PreferForwardCritic alone did not keep
+# reversing the exception.
 #
 # WHY. On 2026-11-19 the robot walked nose-first into a pocket and could not
 # leave it: a turn on the spot would have swept its back corner into a desk,
@@ -32,11 +45,13 @@
 # below the joy floor (0.07 m/s), or stick_for would lift it anyway.
 controller_server:
   ros__parameters:
-    FollowPath:
+    FollowPathTight:
       vx_min: -0.12
 
 # The smoother clamps whatever the controller asks; its floor must let the
 # reverse through. A list replaces nav2_quad.yaml's whole: y and z unchanged.
+# It cannot tell the controllers apart: FollowPath never asks for a negative
+# x (its vx_min stays 0.0), so this floor is used by FollowPathTight only.
 velocity_smoother:
   ros__parameters:
     min_velocity: [-0.12, 0.0, -1.0]

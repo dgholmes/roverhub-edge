@@ -207,8 +207,10 @@ for both). Nothing here starts them for you.
 0. Before any node: the tf2 version check, the planning-map check, and — with
    the obstacle cloud on — the two generated files in `~/.cache/roverhub/nav_stack`
    (`$ROVERHUB_NAV_CACHE` overrides): `obstacle_cloud.rendered.yaml` and
-   `planning_map/<name>.unknown-occupied.{yaml,pgm}`. A failure in any of them
-   refuses the launch with nothing started.
+   `planning_map/<name>.unknown-occupied.{yaml,pgm}`; with reverse or strafe
+   on, a third, `controller_tight.rendered.yaml` (the tight-space controller,
+   2026-11-24, below). A failure in any of them refuses the launch with
+   nothing started.
 1. `cloud_to_scan` — `/livox/lidar` to `/scan` (and `/obstacle_cloud` with the
    obstacle cloud on, the default under Nav2).
 2. TF: `base_link→livox_level`, `base_link→base_footprint`, and `odom_tf`
@@ -353,20 +355,84 @@ The rear costmap is fed only by `/back_scan`, so the `backup` behavior is not
 loaded, `bt_navigator` gets the stock trees minus `BackUp`
 (`behavior_trees/`, passed by `nav.launch.py`), the velocity smoother's
 `min_velocity` x is 0.0 and RPP's `allow_reversing` is false.
-`tests/test_behavior_trees.py` pins all four. MPPI may take two opt-in moves,
-each its own overlay, off unless switched on; they combine:
+`tests/test_behavior_trees.py` pins all four. Two opt-in moves exist, each its
+own overlay, off unless switched on; they combine. **Since 2026-11-24 they are
+the tight-space controller's, not every walk's** (next section):
 
 | move | switch | what it loads | refused when |
 |---|---|---|---|
-| reverse (2026-11-19), up to 0.12 m/s, to back out of a spot it cannot turn in | `reverse:=true` / `NAV_REVERSE=true` | `config/reverse.yaml`: MPPI `vx_min` −0.12, smoother floor x −0.12 | — |
-| strafe (2026-11-24), sideways up to 0.25 m/s, for small corrections and tight spots | `strafe:=true` / `NAV_STRAFE=true` | `config/strafe.yaml`: MPPI `Omni`, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic.max_angle_to_furthest` 0.46; smoother y limits; the collision monitor's `side` source (`/obstacle_cloud`, table above) | `controller:=rpp`, or the obstacle cloud off (`obstacle_cloud:=false`, `nav2:=false`): the side source would have nothing to read |
+| reverse (2026-11-19), up to 0.12 m/s, to back out of a spot it cannot turn in | `reverse:=true` / `NAV_REVERSE=true` | `config/reverse.yaml`: `FollowPathTight.vx_min` −0.12, smoother floor x −0.12 | `controller:=rpp`: reverse is the MPPI tight controller's, and RPP never backs up |
+| strafe (2026-11-24), sideways up to 0.25 m/s, for tight spots | `strafe:=true` / `NAV_STRAFE=true` | `config/strafe.yaml`: `FollowPathTight` `Omni`, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic.max_angle_to_furthest` 0.46; smoother y limits; the collision monitor's `side` source (`/obstacle_cloud`, table above) | `controller:=rpp`, or the obstacle cloud off (`obstacle_cloud:=false`, `nav2:=false`): the side source would have nothing to read |
 | both | both | the smoother's floor becomes `config/reverse_strafe.yaml`, [−0.12, −0.25, −1.0]: a list in a later file replaces the earlier one whole, so reverse.yaml after strafe.yaml would clamp sideways to 0 | as strafe |
 
-`nav.log` says `reverse ON/OFF` and `strafe ON/OFF`; `scripts/nav_check.sh`
-reports both, and with strafe on checks the side source is configured and
-subscribed. The sideways measurements and the walks to repeat are guide 15
-§7.7. `tests/test_strafe.py` pins the switch, the overlays each node loads in
-every combination, and every number against the 2026-11-24 measurement.
+`nav.log` says `reverse ON/OFF`, `strafe ON/OFF` and `controllers ...`;
+`scripts/nav_check.sh` reports all three, and with strafe on checks the side
+source is configured and subscribed. The sideways measurements and the walks to
+repeat are guide 15 §7.7. `tests/test_strafe.py` pins the switch and every
+number against the 2026-11-24 measurement; `tests/test_controller_param_order.py`
+the files each node loads in every combination.
+
+### The tight-space controller, FollowPathTight (2026-11-24)
+
+**Why.** The 2026-11-24 19:34 Pictlab walk (rover-jetson, `NAV_REVERSE=true`
+and `NAV_STRAFE=true`, both moves in the one controller) completed all 7
+waypoints with no takeover in 2:15, the best of the day, but MPPI used the moves
+for cruising: a sideways ask on **33-68 %** of every leg, the heading 16-47°
+off the direction of motion on average (p90 up to 103°, i.e. partly backwards),
+**17 s of reverse** with nothing tight in the way, a turnaround at a waypoint
+done by backing and sidestepping, and an S-shaped ±0.2 m snake in the corridor
+(13 left/right switches on a 9 m leg). `PreferForwardCritic` and the narrower
+`PathAngleCritic` did not stop it. The robot sees best forwards (the lidar
+pitched nose-down, the long front scan), so crabbing is also the less safe way
+to walk. Evidence: `docs/research-notes/_inbox/2026-11-24-pictlab-sideways-on-completes-but-crabs.png`
+(root repo).
+
+**What.** With reverse or strafe on, `controller_server` loads **two** MPPI
+controllers (`controller_plugins: [FollowPath, FollowPathTight]`):
+
+| controller | what it is | used |
+|---|---|---|
+| `FollowPath` | `config/controller_mppi.yaml` exactly: `DiffDrive`, `vx_min` 0, `vy_max` 0, whatever the switches | every walk, by default |
+| `FollowPathTight` | a copy of `FollowPath`, rendered at launch into `~/.cache/roverhub/nav_stack/controller_tight.rendered.yaml` (`nav_stack/tight_controller.py`, so a retune of MPPI reaches both), then `reverse.yaml` / `strafe.yaml` on top | when the bridge selects it: tight spots, and its stuck-recovery walks |
+
+With both off there is one controller, `FollowPath`, exactly as before.
+
+**How it is chosen.** Both behaviour trees put a `ControllerSelector` before
+`FollowPath` in their `PipelineSequence`: it reads **`/controller_selector`**
+(`std_msgs/String`, `FollowPath` or `FollowPathTight`), defaults to `FollowPath`
+when nothing was ever received, and `FollowPath`'s `controller_id` is its
+output. The bridge publishes it; it also names `FollowPathTight` as
+`controller_id` in the `FollowPath` action goals of its stuck-recovery walks.
+Read from Nav2 1.1.20's source (`follow_path_action.cpp`,
+`controller_selector_node.cpp`, `controller_server.cpp` at tag 1.1.20; the
+installed headers on rover-jetson match, and `bt_navigator`'s default
+`plugin_lib_names` there includes `nav2_controller_selector_bt_node`):
+
+- **QoS.** The selector subscribes `KeepLast(1)`, **`RELIABLE`,
+  `TRANSIENT_LOCAL`**. A `VOLATILE` or `BEST_EFFORT` publisher does not match
+  and is never heard (no error anywhere). By hand:
+  `ros2 topic pub -1 -w 2 --qos-reliability reliable --qos-durability transient_local /controller_selector std_msgs/msg/String "{data: FollowPathTight}"`.
+- **Mid-goal.** The pipeline re-ticks the selector before `FollowPath` every BT
+  cycle (10 ms). When the value changes, Humble's `FollowPath` sends the
+  controller server a new goal with the same path; the server takes it as a
+  preemption, switches its controller and hands it the path. The robot does
+  not stop, and the progress checker is not reset. MPPI resets the incoming
+  controller's optimizer if it has not run for `reset_period` (1 s). The speed
+  cap reaches both: the server hands `/speed_limit` to every loaded controller.
+- **It persists.** The tree is loaded once, so the last value received holds for
+  the next goal too: the bridge sets `FollowPath` back when it leaves the tight
+  spot.
+- **An unknown name** (`FollowPathTight` with both switches off) makes the
+  server abort the follow ("invalid controller"); the tree treats that as a
+  failed follow (wait 5 s, plan again) until the goal aborts. Publish
+  `FollowPathTight` only when `controller_plugins` has it. Also: with two
+  controllers loaded, a `FollowPath` action goal with an **empty**
+  `controller_id` is refused, so name it.
+
+`scripts/nav_check.sh` reports the controller plugins, FAILs a `FollowPath`
+that is not `DiffDrive` with `vx_min` ≥ 0, and, with `FollowPathTight` loaded,
+checks the trees subscribe to `/controller_selector` and every publisher offers
+`RELIABLE TRANSIENT_LOCAL`. `tests/test_tight_controller.py` pins the contract.
 
 ## The obstacle cloud (on by default with Nav2, since 2026-11-11)
 

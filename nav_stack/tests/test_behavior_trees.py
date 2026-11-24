@@ -60,11 +60,17 @@ def test_every_behavior_the_trees_call_is_a_loaded_plugin(name, params):
 def test_the_trees_use_the_configured_planner_and_controller(name, params):
     planners = set(params["planner_server"]["ros__parameters"]["planner_plugins"])
     controllers = set(params["controller_server"]["ros__parameters"]["controller_plugins"])
-    for el in ET.parse(BT_DIR / name).iter():
+    root = ET.parse(BT_DIR / name).getroot()
+    # FollowPath's controller comes from the ControllerSelector (2026-11-24):
+    # its default is the controller every stack has.
+    selected = {sel.attrib["selected_controller"]: sel.attrib["default_controller"]
+                for sel in root.iter("ControllerSelector")}
+    for el in root.iter():
         if "planner_id" in el.attrib:
             assert el.attrib["planner_id"] in planners
         if "controller_id" in el.attrib:
-            assert el.attrib["controller_id"] in controllers
+            cid = selected.get(el.attrib["controller_id"], el.attrib["controller_id"])
+            assert cid in controllers
 
 
 def test_the_backup_behavior_is_not_loaded(params):
@@ -133,6 +139,10 @@ KNOWN_TAGS = {
     "GoalUpdatedController", "GlobalUpdatedGoal", "GoalUpdated", "ComputePathToPose",
     "ComputePathThroughPoses", "RemovePassedGoals", "SmoothPath", "FollowPath",
     "ClearEntireCostmap", "Wait",
+    # nav2_controller_selector_bt_node: in bt_navigator's default
+    # plugin_lib_names on rover-jetson (ros2 param get, 2026-11-24), and
+    # /opt/ros/humble/lib/libnav2_controller_selector_bt_node.so is installed.
+    "ControllerSelector",
 }
 
 
@@ -215,3 +225,67 @@ def test_recovery_waits_for_marks_to_expire_and_clears_nothing():
         ["global_costmap/clear_entirely_global_costmap"]
     parent = _parents(root)
     assert parent[clears[0]].attrib.get("name") == "ComputePathToPose"
+
+
+# ---- 2026-11-24: the controller is chosen live, by the bridge ------------------------------
+#
+# The 19:34 Pictlab run that day, with reverse and strafe in the one
+# controller, crabbed on 33-68 % of every leg and backed for 17 s with nothing
+# tight in the way. Now FollowPath walks forwards and FollowPathTight (loaded
+# only with reverse or strafe on) has the moves; the bridge switches between
+# them on /controller_selector while a goal runs (nav_stack/tight_controller.py).
+
+def _selector_and_follow(root):
+    (selector,) = root.iter("ControllerSelector")
+    (follow,) = root.iter("FollowPath")
+    return selector, follow
+
+
+@pytest.mark.parametrize("name", sorted(TREES.values()))
+def test_followpath_takes_its_controller_from_the_selector(name):
+    from nav_stack.tight_controller import NORMAL, SELECTOR_TOPIC
+
+    root = ET.parse(BT_DIR / name).getroot()
+    selector, follow = _selector_and_follow(root)
+    # The contract with the bridge: this topic, and with no message ever
+    # received the forward controller -- which every stack loads, so the tree
+    # works with nothing publishing.
+    assert selector.attrib["topic_name"] == SELECTOR_TOPIC == "/controller_selector"
+    assert selector.attrib["default_controller"] == NORMAL == "FollowPath"
+    key = selector.attrib["selected_controller"]
+    assert key.startswith("{") and key.endswith("}")
+    assert follow.attrib["controller_id"] == key
+
+
+@pytest.mark.parametrize("name", sorted(TREES.values()))
+def test_the_selector_is_ticked_on_every_cycle_while_followpath_runs(name):
+    """Humble's FollowPath switches controller only when its controller_id
+    input changes while it runs (on_wait_for_result -> a new goal, which the
+    controller server takes as a preemption). That input changes only when
+    the selector is ticked, so the selector must sit in the PipelineSequence
+    BEFORE the branch holding FollowPath: the pipeline re-ticks earlier
+    children every cycle; a RecoveryNode or Sequence would not."""
+    root = ET.parse(BT_DIR / name).getroot()
+    parent = _parents(root)
+    selector, follow = _selector_and_follow(root)
+    pipeline = parent[selector]
+    assert pipeline.tag == "PipelineSequence"
+    children = list(pipeline)
+    branch = follow
+    while parent[branch] is not pipeline:
+        branch = parent[branch]
+    assert children.index(selector) < children.index(branch)
+    # Between them nothing that could hold the tick back.
+    assert children.index(branch) == children.index(selector) + 1
+
+
+def test_bt_navigator_loads_the_selector_node(params):
+    """nav2_quad.yaml does not set bt_navigator's plugin_lib_names, so Humble
+    1.1.20's default list applies, which has nav2_controller_selector_bt_node
+    (bt_navigator.cpp at tag 1.1.20; read live on rover-jetson 2026-11-24).
+    Setting the list REPLACES the default: if it is ever set, it must name
+    the selector, or bt_navigator fails to load the trees at activation."""
+    bt = params["bt_navigator"]["ros__parameters"]
+    if "plugin_lib_names" in bt:
+        assert "nav2_controller_selector_bt_node" in bt["plugin_lib_names"]
+

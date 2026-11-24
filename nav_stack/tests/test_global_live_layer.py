@@ -266,14 +266,17 @@ def test_a_new_plan_after_a_stop_replaces_the_old_one():
     restarts after FollowPath failed -- never while the route is being
     followed (the 1 Hz replan this test used to pin swapped routes and made
     RPP turn on the spot). Both share {path}, so the new plan is what
-    FollowPath follows next."""
+    FollowPath follows next. Between them since 2026-11-24 the
+    ControllerSelector, which picks FollowPath's controller and plans
+    nothing."""
     root = ET.parse(BT_TO_POSE).getroot()
     (pipeline,) = root.iter("PipelineSequence")
-    first, second = _children(pipeline)
+    first, selector, follow = _children(pipeline)
     assert first.tag == "GoalUpdatedController"
     (plan,) = first.iter("ComputePathToPose")
-    assert second.tag == "FollowPath"
-    assert plan.attrib["path"] == second.attrib["path"] == "{path}"
+    assert selector.tag == "ControllerSelector"
+    assert follow.tag == "FollowPath"
+    assert plan.attrib["path"] == follow.attrib["path"] == "{path}"
 
 
 def test_a_failed_plan_or_follow_is_retried_not_the_end_of_the_goal():

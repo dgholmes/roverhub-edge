@@ -50,6 +50,17 @@ subscribed_by() {
         END { print n + 0 }'
 }
 
+# `ros2 topic info -v` -> "RELIABILITY DURABILITY" of each publisher, one per
+# line (e.g. "RELIABLE TRANSIENT_LOCAL"). For /controller_selector, whose
+# subscriber (Nav2's ControllerSelector) needs both of those (2026-11-24).
+publisher_qos() {
+    awk '
+        /^Publisher count:/    { pubs = 1; next }
+        /^Subscription count:/ { pubs = 0; next }
+        pubs && $1 == "Reliability:" { rel = $2 }
+        pubs && $1 == "Durability:"  { print rel, $2; rel = "" }'
+}
+
 # `ros2 lifecycle get /x` -> the state ("active", "inactive", ...), or nothing.
 lifecycle_state() { sed -n 's/^\([a-z_]*\) \[[0-9]*\].*/\1/p' | head -n 1; }
 
@@ -407,33 +418,87 @@ if [ "$NAV2" = true ]; then
     # Which obstacle memory the RUNNING local costmap has: the spatio-temporal
     # voxel layer declares voxel_decay, VoxelLayer does not (nav.launch.py's
     # obstacle_memory, guide 15 §7.5).
-    # The controller and reverse the RUNNING stack has (nav.launch.py
-    # controller:= / reverse:=, guide 15 §7.6).
+    # The controllers the RUNNING stack has (nav.launch.py controller:= /
+    # reverse:= / strafe:=, guide 15 §7.6, §7.7). Since 2026-11-24 reverse and
+    # strafe belong to a second controller, FollowPathTight, loaded only when
+    # either is on and chosen by the bridge in tight spots on
+    # /controller_selector. FollowPath, the one every walk uses, must stay
+    # forwards-and-turning whatever the switches: on the 19:34 Pictlab run of
+    # that day, with both moves in the one controller, it crabbed on 33-68 %
+    # of every leg and backed for 17 s with nothing tight in the way.
     plugin="$(ros2q 10 param get /controller_server FollowPath.plugin | param_value)"
     case "$plugin" in
         *MPPI*) say PASS "controller" "MPPI ($plugin)" ;;
         *RegulatedPurePursuit*) say PASS "controller" "Regulated Pure Pursuit (controller:=rpp): follows the route, cannot steer round things" ;;
         *) say WARN "controller" "could not read /controller_server FollowPath.plugin (${plugin:-no answer})" ;;
     esac
+    plugins="$(ros2q 10 param get /controller_server controller_plugins | param_value)"
+    tight=false
+    if grep -q "FollowPathTight" <<<"$plugins"; then tight=true; fi
+    if [ -n "$plugins" ]; then
+        say PASS "controller plugins" "$plugins"
+    else
+        say WARN "controller plugins" "could not read /controller_server controller_plugins"
+    fi
+    case "$plugin" in
+        *MPPI*)
+            fmodel="$(ros2q 10 param get /controller_server FollowPath.motion_model | param_value)"
+            fvx="$(ros2q 10 param get /controller_server FollowPath.vx_min | param_value)"
+            if [ -z "$fmodel" ] || [ -z "$fvx" ]; then
+                say WARN "FollowPath" "could not read its motion_model / vx_min"
+            elif [ "$fmodel" = DiffDrive ] && ! fcmp "$fvx" "<" 0; then
+                say PASS "FollowPath" "DiffDrive, vx_min $fvx: forwards and turning only"
+            else
+                say FAIL "FollowPath" "$fmodel, vx_min $fvx: every walk may crab or back up -- the installed reverse.yaml / strafe.yaml predate 2026-11-24 (they must set FollowPathTight)"
+            fi ;;
+    esac
+    if [ "$tight" = true ]; then
+        tmodel="$(ros2q 10 param get /controller_server FollowPathTight.motion_model | param_value)"
+        tvx="$(ros2q 10 param get /controller_server FollowPathTight.vx_min | param_value)"
+        tvy="$(ros2q 10 param get /controller_server FollowPathTight.vy_max | param_value)"
+        say PASS "tight controller" "FollowPathTight: ${tmodel:-?}, vx_min ${tvx:-?}, vy_max ${tvy:-?} -- the bridge selects it in tight spots"
+        # The behaviour trees' ControllerSelector (both navigators) subscribes
+        # RELIABLE + TRANSIENT_LOCAL; a publisher offering less is never heard
+        # (DDS refuses the match), and the switch silently never happens.
+        sel="$(ros2q 10 topic info -v /controller_selector)"
+        nsub="$(subscribed_by bt_navigator_navigate_to_pose_rclcpp_node <<<"$sel")"
+        npub="$(publisher_count <<<"$sel")"
+        badqos="$(publisher_qos <<<"$sel" | grep -v '^RELIABLE TRANSIENT_LOCAL$' | head -n 1)"
+        if [ "$nsub" -eq 0 ]; then
+            say FAIL "/controller_selector" "bt_navigator's tree does not subscribe: the installed behaviour trees predate 2026-11-24, and nothing can switch to FollowPathTight"
+        elif [ -n "$badqos" ]; then
+            say FAIL "/controller_selector" "a publisher offers $badqos; the ControllerSelector needs RELIABLE TRANSIENT_LOCAL and never hears it"
+        else
+            say PASS "/controller_selector" "bt_navigator's tree subscribes; ${npub:-0} publisher(s) (the bridge's, when it runs Nav2)"
+        fi
+    else
+        case "$plugin" in
+            *MPPI*) say PASS "tight controller" "none: reverse and strafe off, FollowPath only" ;;
+        esac
+    fi
     vmin="$(ros2q 10 param get /velocity_smoother min_velocity | param_value)"
     case "$vmin" in
         "[0.0,"*|"[0,"*) say PASS "reverse" "off: Nav2 never walks the robot backwards" ;;
-        "[-"*) say PASS "reverse" "ON: velocity_smoother min_velocity $vmin (config/reverse.yaml)" ;;
+        "[-"*) say PASS "reverse" "ON, FollowPathTight only: velocity_smoother min_velocity $vmin (config/reverse.yaml)" ;;
         *) say WARN "reverse" "could not read /velocity_smoother min_velocity (${vmin:-no answer})" ;;
     esac
     # Sideways steps (nav.launch.py strafe:=, config/strafe.yaml, guide 15
     # §7.7). On, three things must hold, or a step is clamped to nothing or,
-    # worse, taken with no hard stop beside the body: MPPI's Omni model, a
-    # non-zero y in the smoother's ceiling, and the collision monitor reading
-    # /obstacle_cloud -- its only view beside the robot (the two scans are
-    # cones fore and aft). The cloud's rate is checked above.
-    model="$(ros2q 10 param get /controller_server FollowPath.motion_model | param_value)"
+    # worse, taken with no hard stop beside the body: FollowPathTight's Omni
+    # model, a non-zero y in the smoother's ceiling, and the collision monitor
+    # reading /obstacle_cloud -- its only view beside the robot (the two scans
+    # are cones fore and aft). The cloud's rate is checked above.
+    if [ "$tight" = true ]; then
+        model="$tmodel"
+    else
+        model="$(ros2q 10 param get /controller_server FollowPath.motion_model | param_value)"
+    fi
     case "$model" in
         Omni)
             vmax="$(ros2q 10 param get /velocity_smoother max_velocity | param_value)"
             vy="$(array_item 2 <<<"$vmax")"
             if [ -n "$vy" ] && fcmp "$vy" ">" 0; then
-                say PASS "strafe" "ON: MPPI Omni, velocity_smoother max_velocity $vmax (config/strafe.yaml)"
+                say PASS "strafe" "ON, FollowPathTight only: MPPI Omni, velocity_smoother max_velocity $vmax (config/strafe.yaml)"
             else
                 say FAIL "strafe" "MPPI is Omni but velocity_smoother max_velocity is ${vmax:-unreadable}: every sideways step is clamped to 0"
             fi
@@ -452,7 +517,7 @@ if [ "$NAV2" = true ]; then
         DiffDrive) say PASS "strafe" "off: Nav2 never steps the robot sideways" ;;
         "") case "$plugin" in
                 *RegulatedPurePursuit*) say PASS "strafe" "off (RPP cannot step sideways)" ;;
-                *) say WARN "strafe" "could not read /controller_server FollowPath.motion_model" ;;
+                *) say WARN "strafe" "could not read the controller's motion_model" ;;
             esac ;;
         *) say WARN "strafe" "unexpected MPPI motion_model '$model'" ;;
     esac

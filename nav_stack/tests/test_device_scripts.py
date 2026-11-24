@@ -204,11 +204,12 @@ def test_the_reverse_check_reads_the_unwrapped_array():
 
 
 def test_nav_check_reports_strafe_and_the_side_source():
-    """Strafe on is three things (guide 15 §7.7): MPPI's Omni model, a y in
-    the smoother's ceiling, and the collision monitor reading /obstacle_cloud
-    -- its only view beside the robot."""
+    """Strafe on is three things (guide 15 §7.7): the tight controller's Omni
+    model, a y in the smoother's ceiling, and the collision monitor reading
+    /obstacle_cloud -- its only view beside the robot."""
     text = NAV_CHECK.read_text(encoding="utf-8")
     assert "param get /controller_server FollowPath.motion_model" in text
+    assert "param get /controller_server FollowPathTight.motion_model" in text
     assert "param get /velocity_smoother max_velocity" in text
     assert "param get /collision_monitor observation_sources" in text
     assert "param get /collision_monitor side.topic" in text
@@ -370,3 +371,90 @@ def test_a_flooding_lidar_fails_with_the_fix():
     text = NAV_CHECK.read_text(encoding="utf-8")
     assert "check_rate /livox/lidar 5 15" in text
     assert re.search(r'lidar_flooding "\$rate".*?say FAIL.*?restart roverhub-nav', text, re.S)
+
+
+# ---- 2026-11-24: two controllers, and the selector ----------------------------------------
+
+# `ros2 topic info -v /controller_selector` as Humble prints it (the format of
+# /speed_limit's on rover-jetson, 2026-11-24): the bridge's publisher, then
+# the two navigators' ControllerSelector subscriptions.
+SELECTOR_INFO = """Type: std_msgs/msg/String
+
+Publisher count: 1
+
+Node name: roverhub_nav_relay
+Node namespace: /
+Topic type: std_msgs/msg/String
+Endpoint type: PUBLISHER
+GID: 01.10.e1.af.dd.d4.37.d4.eb.0f.00.b5.00.00.14.03.00.00.00.00.00.00.00.00
+QoS profile:
+  Reliability: RELIABLE
+  History (Depth): KEEP_LAST (1)
+  Durability: TRANSIENT_LOCAL
+  Lifespan: Infinite
+  Deadline: Infinite
+  Liveliness: AUTOMATIC
+  Liveliness lease duration: Infinite
+
+Subscription count: 2
+
+Node name: bt_navigator_navigate_to_pose_rclcpp_node
+Node namespace: /
+Topic type: std_msgs/msg/String
+Endpoint type: SUBSCRIPTION
+GID: 01.10.d3.fe.26.3c.64.9a.e4.c3.c3.35.00.00.5f.04.00.00.00.00.00.00.00.00
+QoS profile:
+  Reliability: RELIABLE
+  History (Depth): KEEP_LAST (1)
+  Durability: TRANSIENT_LOCAL
+  Lifespan: Infinite
+  Deadline: Infinite
+  Liveliness: AUTOMATIC
+  Liveliness lease duration: Infinite
+
+Node name: bt_navigator_navigate_through_poses_rclcpp_node
+Node namespace: /
+Topic type: std_msgs/msg/String
+Endpoint type: SUBSCRIPTION
+GID: 01.10.d3.fe.26.3c.64.9a.e4.c3.c3.35.00.00.60.04.00.00.00.00.00.00.00.00
+QoS profile:
+  Reliability: RELIABLE
+  History (Depth): KEEP_LAST (1)
+  Durability: TRANSIENT_LOCAL
+  Lifespan: Infinite
+  Deadline: Infinite
+  Liveliness: AUTOMATIC
+  Liveliness lease duration: Infinite
+"""
+
+
+def test_publisher_qos_reads_each_publisher_and_no_subscriber():
+    assert check("publisher_qos", SELECTOR_INFO).stdout == "RELIABLE TRANSIENT_LOCAL\n"
+    volatile = SELECTOR_INFO.replace("Durability: TRANSIENT_LOCAL", "Durability: VOLATILE", 1)
+    assert check("publisher_qos", volatile).stdout == "RELIABLE VOLATILE\n"
+    assert check("publisher_qos", "Unknown topic '/controller_selector'\n").stdout == ""
+
+
+def test_the_selector_subscription_is_the_navigators():
+    assert check("subscribed_by bt_navigator_navigate_to_pose_rclcpp_node",
+                 SELECTOR_INFO).stdout.strip() == "1"
+
+
+def test_nav_check_reports_both_controllers_and_the_selector():
+    """FollowPath must stay forwards-only whatever the switches (the 19:34
+    Pictlab run crabbed when it was not); FollowPathTight is reported when
+    loaded, with the selector its switch depends on, and a publisher whose
+    QoS the ControllerSelector cannot hear (it needs RELIABLE TRANSIENT_LOCAL)
+    is a FAIL, not a silence."""
+    text = NAV_CHECK.read_text(encoding="utf-8")
+    assert "param get /controller_server controller_plugins" in text
+    assert "param get /controller_server FollowPath.vx_min" in text
+    assert "param get /controller_server FollowPathTight.vx_min" in text
+    assert "param get /controller_server FollowPathTight.vy_max" in text
+    assert "topic info -v /controller_selector" in text
+    assert "subscribed_by bt_navigator_navigate_to_pose_rclcpp_node" in text
+    assert "grep -v '^RELIABLE TRANSIENT_LOCAL$'" in text
+    assert 'say FAIL "FollowPath"' in text and 'say PASS "FollowPath"' in text
+    assert 'say PASS "tight controller"' in text
+    assert 'say FAIL "/controller_selector"' in text
+

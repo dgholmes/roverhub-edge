@@ -25,6 +25,11 @@ controller and its opt-in moves: config/controller_mppi.yaml, reverse.yaml
 also gives the collision monitor /obstacle_cloud, its only view beside the
 body, so it is refused without MPPI or without the obstacle cloud). Both
 together are fine: the smoother's combined floor is config/reverse_strafe.yaml.
+Since 2026-11-24 the two moves belong to a SECOND controller, FollowPathTight,
+loaded beside FollowPath only when either is on; FollowPath stays forward-only
+(DiffDrive, vx_min 0) and the bridge switches to FollowPathTight in tight
+spots, on /controller_selector (nav_stack/tight_controller.py has the
+measurement that made one controller for everything a bad idea).
 
 lidar_x / lidar_y / lidar_z place the lidar (its level frame, livox_level)
 relative to base_link. x and y are MEASURED (0.234, 0.015 m, 2026-11-13: a
@@ -69,9 +74,11 @@ from launch_ros.parameter_descriptions import ParameterValue
 from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller_server_overlays,
                                      obstacle_cloud_enabled,
                                      obstacle_memory_mode, planning_map_problem,
-                                     planning_map_to_serve, reverse_enabled, smoother_overlays,
-                                     strafe_enabled, strafe_problem, tf2_deadlock_problem)
+                                     planning_map_to_serve, reverse_enabled, reverse_problem,
+                                     smoother_overlays, strafe_enabled, strafe_problem,
+                                     tf2_deadlock_problem)
 from nav_stack.obstacle_overlay import MARK_LIFETIME_S, write_rendered_overlay
+from nav_stack.tight_controller import SELECTOR_TOPIC, TIGHT, write_tight_base
 from nav_stack.unknown_as_occupied import serve_unknown_as_occupied
 
 
@@ -154,8 +161,12 @@ def _obstacle_cloud_params(context, base, overlay):
 
 def _controller_params(context, base, mppi, reverse, strafe, reverse_strafe):
     """Set the files loaded after nav2_quad.yaml and the obstacle overlay:
-    controller_params, controller_strafe_params and controller_last_params
-    for controller_server (launch_checks.controller_server_overlays: an
+    controller_params, controller_tight_params, controller_strafe_params and
+    controller_last_params for controller_server
+    (launch_checks.controller_server_overlays: with reverse or strafe on,
+    controller_tight_params is FollowPathTight's base, rendered from
+    controller_mppi.yaml into the cache by tight_controller.write_tight_base,
+    and strafe.yaml / reverse.yaml then configure FollowPathTight only; an
     overlay that is off repeats the file before it, never nav2_quad.yaml,
     which would undo the overlays loaded before it -- the 2026-11-23 Pictlab
     run ran RPP that way); strafe_params and reverse_params for
@@ -166,9 +177,9 @@ def _controller_params(context, base, mppi, reverse, strafe, reverse_strafe):
     controller:=mppi -> config/controller_mppi.yaml; rpp -> no MPPI overlay.
     strafe:=true -> config/strafe.yaml (2026-11-24); false -> nothing more.
     reverse:=true -> config/reverse.yaml last; false -> nothing more.
-    Runs after _obstacle_cloud_params. A bad value, or strafe without MPPI or
-    without the obstacle cloud, refuses the launch before any node starts
-    (launch_checks)."""
+    Runs after _obstacle_cloud_params. A bad value, reverse or strafe without
+    MPPI, or strafe without the obstacle cloud, refuses the launch before any
+    node starts (launch_checks)."""
     try:
         ctrl = controller_choice(LaunchConfiguration("controller").perform(context))
         rev = reverse_enabled(LaunchConfiguration("reverse").perform(context))
@@ -177,15 +188,21 @@ def _controller_params(context, base, mppi, reverse, strafe, reverse_strafe):
                                        LaunchConfiguration("nav2").perform(context))
     except ValueError as e:
         raise RuntimeError(f"nav.launch.py: {e}") from None
-    problem = strafe_problem(side, ctrl, cloud)
+    problem = reverse_problem(rev, ctrl) or strafe_problem(side, ctrl, cloud)
     if problem:
         raise RuntimeError(f"nav.launch.py: {problem}")
     obstacle = LaunchConfiguration("obstacle_cloud_params").perform(context)
-    controller, strafe_ctrl, last = controller_server_overlays(obstacle, ctrl, mppi, rev, reverse,
-                                                               side, strafe)
+    try:
+        controller, tight, strafe_ctrl, last = controller_server_overlays(
+            obstacle, ctrl, mppi, rev, reverse, side, strafe,
+            tight_base=lambda: write_tight_base(mppi, _cache_dir()))
+    except (ValueError, OSError) as e:
+        raise RuntimeError(f"nav.launch.py: {e}") from None
     strafe_params, reverse_params = smoother_overlays(base, rev, reverse, side, strafe,
                                                       reverse_strafe)
+    tight_moves = " and ".join(m for m, on in (("reverse", rev), ("sideways", side)) if on)
     return [SetLaunchConfiguration("controller_params", controller),
+            SetLaunchConfiguration("controller_tight_params", tight),
             SetLaunchConfiguration("controller_strafe_params", strafe_ctrl),
             SetLaunchConfiguration("controller_last_params", last),
             SetLaunchConfiguration("strafe_params", strafe_params),
@@ -194,12 +211,16 @@ def _controller_params(context, base, mppi, reverse, strafe, reverse_strafe):
                         + (" -- MPPI, config/controller_mppi.yaml" if ctrl == "mppi"
                            else " -- Regulated Pure Pursuit, nav2_quad.yaml")),
             LogInfo(msg="nav.launch.py: reverse "
-                        + ("ON -- up to 0.12 m/s backwards (config/reverse.yaml)" if rev
-                           else "OFF -- Nav2 never walks the robot backwards")),
+                        + (f"ON -- up to 0.12 m/s backwards, {TIGHT} only (config/reverse.yaml)"
+                           if rev else "OFF -- Nav2 never walks the robot backwards")),
             LogInfo(msg="nav.launch.py: strafe "
-                        + ("ON -- sideways up to 0.25 m/s; the collision monitor also reads "
-                           "/obstacle_cloud beside the body (config/strafe.yaml)" if side
-                           else "OFF -- Nav2 never steps the robot sideways"))]
+                        + (f"ON -- sideways up to 0.25 m/s, {TIGHT} only; the collision monitor "
+                           "also reads /obstacle_cloud beside the body (config/strafe.yaml)" if side
+                           else "OFF -- Nav2 never steps the robot sideways")),
+            LogInfo(msg="nav.launch.py: controllers "
+                        + (f"FollowPath (forwards) + {TIGHT} (tight spots: {tight_moves}), "
+                           f"chosen by the bridge on {SELECTOR_TOPIC} -- {tight}"
+                           if tight_moves else "FollowPath only"))]
 
 
 def _stvl_installed() -> bool:
@@ -247,7 +268,8 @@ def generate_launch_description() -> LaunchDescription:
     obstacle_overlay = os.path.join(share, "config", "obstacle_cloud.yaml")
     # Loaded after both of those by controller_server: MPPI unless controller:=rpp.
     controller_mppi = os.path.join(share, "config", "controller_mppi.yaml")
-    # Loaded last by controller_server and velocity_smoother with reverse:=true.
+    # Loaded last by controller_server and velocity_smoother with reverse:=true;
+    # in controller_server it configures FollowPathTight (2026-11-24).
     reverse_overlay = os.path.join(share, "config", "reverse.yaml")
     # Loaded by controller_server, velocity_smoother and collision_monitor with
     # strafe:=true (2026-11-24); with reverse:=true too, the smoother's last
@@ -256,7 +278,11 @@ def generate_launch_description() -> LaunchDescription:
     reverse_strafe_overlay = os.path.join(share, "config", "reverse_strafe.yaml")
     # Nav2's stock trees end their recoveries with BackUp; these are the same
     # trees without it (final review M3 -- reverse is unmeasured and the rear
-    # costmap is thin). Both navigators load their tree at activation.
+    # costmap is thin). Both navigators load their tree at activation. Since
+    # 2026-11-24 both pick FollowPath's controller with a ControllerSelector
+    # on /controller_selector (default FollowPath), so the bridge can switch
+    # to FollowPathTight mid-goal; bt_navigator's default plugin_lib_names
+    # (not set here) includes nav2_controller_selector_bt_node.
     bt_to_pose = os.path.join(share, "behavior_trees", "navigate_to_pose_no_backup.xml")
     bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")
@@ -267,11 +293,13 @@ def generate_launch_description() -> LaunchDescription:
     # The planning grid, or its unknown-as-occupied copy: _serve_planning_map.
     planning_map_served = LaunchConfiguration("planning_map_served")
     # Set by _controller_params (launch_checks.controller_server_overlays and
-    # smoother_overlays): controller_server's MPPI overlay, its strafe overlay
-    # and its last file (the reverse overlay), each repeating the file before
-    # it when off; velocity_smoother's strafe and reverse overlays (or
-    # nav2_quad.yaml again), the first of which the collision monitor loads too.
+    # smoother_overlays): controller_server's MPPI overlay, FollowPathTight's
+    # rendered base (2026-11-24), its strafe overlay and its last file (the
+    # reverse overlay), each repeating the file before it when off;
+    # velocity_smoother's strafe and reverse overlays (or nav2_quad.yaml
+    # again), the first of which the collision monitor loads too.
     controller_params = LaunchConfiguration("controller_params")
+    controller_tight_params = LaunchConfiguration("controller_tight_params")
     controller_strafe_params = LaunchConfiguration("controller_strafe_params")
     controller_last_params = LaunchConfiguration("controller_last_params")
     strafe_params = LaunchConfiguration("strafe_params")
@@ -309,16 +337,19 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("controller", default_value="mppi",
                               description="mppi (default) or rpp: the controller that "
                                           "follows the planned route"),
-        # Backing out of a spot the robot cannot turn in (2026-11-19). OFF until
-        # the supervised reverse measurement (guide 15 §7.6).
+        # Backing out of a spot the robot cannot turn in (2026-11-19). OFF by
+        # default. Since 2026-11-24 a setting of FollowPathTight, the
+        # controller the bridge picks in tight spots; needs MPPI.
         DeclareLaunchArgument("reverse", default_value="false",
-                              description="true lets Nav2 walk the robot backwards, slowly "
-                                          "(config/reverse.yaml); measure reverse first"),
-        # Sideways steps for small corrections and tight spots (2026-11-24).
-        # OFF by default; needs MPPI and the obstacle cloud, which becomes the
-        # collision monitor's view beside the body (config/strafe.yaml).
+                              description="true gives the tight-space controller "
+                                          "FollowPathTight slow backward steps "
+                                          "(config/reverse.yaml); needs controller:=mppi"),
+        # Sideways steps for tight spots (2026-11-24). OFF by default; needs
+        # MPPI and the obstacle cloud, which becomes the collision monitor's
+        # view beside the body (config/strafe.yaml). FollowPathTight only.
         DeclareLaunchArgument("strafe", default_value="false",
-                              description="true lets MPPI step the robot sideways, up to "
+                              description="true gives the tight-space controller "
+                                          "FollowPathTight sideways steps, up to "
                                           "0.25 m/s (config/strafe.yaml); needs "
                                           "controller:=mppi and the obstacle cloud"),
         DeclareLaunchArgument("obstacle_memory", default_value="auto",
@@ -506,10 +537,13 @@ def generate_launch_description() -> LaunchDescription:
                      parameters=[params, {"yaml_filename": planning_map_served}]),
                 # Hosts the local costmap, so it gets obstacle_params too: with
                 # the obstacle cloud on the costmap gains low_obstacle_layer.
+                # With reverse or strafe on it also hosts FollowPathTight
+                # beside FollowPath (2026-11-24, tight_controller.py).
                 Node(package="nav2_controller", executable="controller_server",
                      name="controller_server", output="screen",
                      parameters=[params, obstacle_params, controller_params,
-                                 controller_strafe_params, controller_last_params],
+                                 controller_tight_params, controller_strafe_params,
+                                 controller_last_params],
                      remappings=[("cmd_vel", "cmd_vel_nav")]),
                 # The speed CAP the controller plans under (2026-11-24): 40 %
                 # while either restamped scan has points in the body's path,

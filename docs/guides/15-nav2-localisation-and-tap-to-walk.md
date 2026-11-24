@@ -1388,6 +1388,15 @@ their own change, and the turn curve needs robot time.
 *Written from the code and the 2026-11-19 walks; MPPI has not been run on the
 robot yet, and reverse is off until measured.*
 
+> **Since 2026-11-24 reverse is the tight-space controller's, not every
+> walk's.** `NAV_REVERSE=true` now gives the backward step to a second
+> controller, `FollowPathTight`, which the bridge selects in tight spots on
+> `/controller_selector`; `FollowPath`, which every walk uses, keeps
+> `vx_min` 0. With reverse in the one controller, the 19:34 Pictlab walk that
+> day asked for 17 s of reverse with nothing tight in the way.
+> `NAV_REVERSE=true` is now refused with `NAV_CONTROLLER=rpp`. The whole
+> change is §7.7, "Only in tight spots".
+
 **Why.** With one plan per goal (§7.5), the robot followed its route, but
 Regulated Pure Pursuit (RPP) can only follow a path and stop: it never steers
 round anything, and when the path points more than 34° away it stops and
@@ -1457,8 +1466,11 @@ After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
 
 ### 7.7 Sideways steps (2026-11-24)
 
-*Written from the code and the 2026-11-24 sideways measurements; Nav2 has not
-stepped the robot sideways yet. Off by default.*
+*Written from the code and the 2026-11-24 sideways measurements. Off by
+default. Since the evening of 2026-11-24 sideways (and reverse) belong to the
+tight-space controller only: "Only in tight spots" at the end of this section
+supersedes what is said below about MPPI using sideways steps for small
+corrections in open space.*
 
 **Why.** Under MPPI's DiffDrive model the robot can only walk forwards (or,
 with reverse, back) and turn. When a desk corner or a box sits a few cm to one
@@ -1550,6 +1562,104 @@ monitor ran at 6.6 % of a core before (idle), and is expected to add little.
 4. The pocket at (4.4, −5.4) with reverse and strafe on (§7.6, walk 2).
 
 After each: `walk_report.py` and the bridge's `walk score` line (§7.5).
+
+#### Only in tight spots: the tight-space controller (2026-11-24, evening)
+
+*Written from the code and Nav2 1.1.20's source; not yet walked.*
+
+**Why.** The 19:34 Pictlab walk (rover-jetson, `NAV_REVERSE=true` and
+`NAV_STRAFE=true`, both in the one controller) completed all 7 waypoints with
+no takeover in 2:15, the best of the day. But MPPI used the moves for
+cruising, not for tight spots:
+
+| measured, 19:34 run | |
+|---|---|
+| legs with a sideways ask | **33-68 %** of every leg |
+| angle between heading and motion | 16-47° mean per leg, p90 up to 103° (partly backwards) |
+| reverse asks | **17 s**, in a run with nothing tight |
+| turnaround at a waypoint | by backing and sidestepping, not turning |
+| corridor | an S-shaped ±0.2 m snake, 13 left/right switches on a 9 m leg |
+
+Evidence: `docs/research-notes/_inbox/2026-11-24-pictlab-sideways-on-completes-but-crabs.png`
+(root repo). The narrower `PathAngleCritic` (0.46 rad) and
+`PreferForwardCritic` did not stop it. The robot sees best forwards (the lidar
+is pitched nose-down; the front scan is the long one), so crabbing is also the
+less safe way to walk.
+
+**What changed.** With `NAV_REVERSE` or `NAV_STRAFE` on, `controller_server`
+loads two MPPI controllers:
+
+| controller | settings | used |
+|---|---|---|
+| `FollowPath` | `config/controller_mppi.yaml` exactly: `DiffDrive`, `vx_min` 0, `vy_max` 0, whatever the switches | every walk, by default |
+| `FollowPathTight` | the same MPPI (rendered at launch from `controller_mppi.yaml`, `nav_stack/tight_controller.py`), plus `strafe.yaml` (Omni, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic` 0.46) and/or `reverse.yaml` (`vx_min` −0.12) | when the bridge selects it |
+
+With both off there is one controller, as before. The velocity smoother's
+limits and the collision monitor's `side` source stay as above whenever strafe
+is on; neither can tell the controllers apart, and `FollowPath` never asks for
+a sideways or backward speed.
+
+**How it is chosen.** Both behaviour trees have a `ControllerSelector` in front
+of `FollowPath`. It reads **`/controller_selector`** (`std_msgs/String`,
+exactly `FollowPath` or `FollowPathTight`) and defaults to `FollowPath` when no
+message was ever received. The bridge decides when the robot is in a tight spot
+and publishes; it also sends its stuck-recovery walks as `FollowPath` action
+goals with `controller_id` `FollowPathTight` when that controller exists.
+Behaviour, read from Nav2 1.1.20's source (`follow_path_action.cpp`,
+`controller_selector_node.cpp`, `controller_server.cpp`; the installed headers
+on rover-jetson match, and `bt_navigator`'s default plugin list there includes
+`nav2_controller_selector_bt_node`):
+
+- **QoS:** the selector subscribes `KeepLast(1)`, `RELIABLE`,
+  **`TRANSIENT_LOCAL`**. A `VOLATILE` or best-effort publisher never matches,
+  and nothing logs it (`ros2 topic pub`'s default is `VOLATILE`).
+- **Mid-goal:** it is re-ticked before `FollowPath` every BT cycle; a changed
+  value makes `FollowPath` send the controller server a new goal with the same
+  path, which it takes as a preemption and switches controller. No stop; the
+  progress checker is not reset; the incoming MPPI starts fresh if it has not
+  run for 1 s. The speed cap applies to both.
+- **It persists across goals** (the tree is loaded once): the bridge must set
+  `FollowPath` back when it leaves the tight spot.
+- **A name that is not loaded** (`FollowPathTight` with both switches off)
+  aborts the follow; the tree waits 5 s and plans again, then gives up after
+  six rounds.
+
+**After the deploy** (no rebuild: no new installed file; the Python package and
+the config and tree files are symlinked into the workspace):
+
+```bash
+ssh -t rover@10.0.12.116 "sudo systemctl restart roverhub-nav.service"
+```
+
+`nav.log` then reads `controllers FollowPath (forwards) + FollowPathTight
+(tight spots: reverse and sideways), chosen by the bridge on
+/controller_selector -- ...controller_tight.rendered.yaml`, and
+`scripts/nav_check.sh` shows `PASS FollowPath  DiffDrive, vx_min 0.0`,
+`PASS tight controller  FollowPathTight: Omni, vx_min -0.12, vy_max 0.25`,
+and `PASS /controller_selector  bt_navigator's tree subscribes`. A
+`FAIL FollowPath` means old overlay files are installed; a
+`FAIL /controller_selector ... offers RELIABLE VOLATILE` means the publisher's
+QoS is wrong. Restart the bridge too, for its half.
+
+To switch by hand while a goal runs (supervised; this is what the bridge does):
+
+```bash
+ros2 topic pub -1 -w 2 --qos-reliability reliable --qos-durability transient_local \
+  /controller_selector std_msgs/msg/String "{data: FollowPathTight}"
+# and back:
+ros2 topic pub -1 -w 2 --qos-reliability reliable --qos-durability transient_local \
+  /controller_selector std_msgs/msg/String "{data: FollowPath}"
+```
+
+(`-w 2`: wait for both navigators' selectors.) `ros2 topic echo
+--qos-durability transient_local --qos-reliability reliable /controller_selector`
+shows the value in force.
+
+**The walks to repeat:** the Pictlab route of the 19:34 run, then the four
+walks above. Expect, on open legs, no sideways asks and no reverse in the
+bridge's journal (`walk_report.py`: heading and motion within a few degrees),
+and sideways or backward steps only where the bridge logged a switch to
+`FollowPathTight`.
 
 ## 8. When something's wrong
 

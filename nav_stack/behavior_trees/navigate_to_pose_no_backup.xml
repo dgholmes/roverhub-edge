@@ -35,6 +35,29 @@
      their own (obstacle_memory decay), and a clear also erases the box the
      robot just stopped for. A failed PLAN still clears the global costmap
      once before it counts as failed, as before.
+  6. The controller is chosen live (2026-11-24). ControllerSelector reads
+     /controller_selector (std_msgs/String) and FollowPath takes its answer
+     as controller_id: "FollowPath" (forwards and turning, the default with
+     no message ever received) or "FollowPathTight" (the same MPPI with the
+     sideways and/or backward steps of strafe.yaml / reverse.yaml, loaded only
+     when NAV_STRAFE or NAV_REVERSE is on). The bridge switches it in tight
+     spots. Why: with those moves in the one controller, the 2026-11-24 19:34
+     Pictlab walk crabbed on 33-68 % of every leg and backed for 17 s with
+     nothing tight in it (nav_stack/tight_controller.py).
+     How it acts mid-goal, read from Nav2 1.1.20's source: the
+     PipelineSequence re-ticks the selector before FollowPath on every BT
+     cycle (10 ms); the selector spins its own subscription and outputs the
+     last value received. FollowPath's on_wait_for_result sees a changed
+     controller_id and sends the controller server a NEW goal, same path;
+     the server takes it as a preemption (updateGlobalPath), switches its
+     current controller and hands it the path: no stop, and the progress
+     checker is not reset. MPPI resets the incoming controller's optimizer
+     if it has not run for reset_period (1 s). An unknown name makes the
+     server abort the follow ("invalid controller"), which this tree treats
+     as a failed follow: wait 5 s, plan again.
+     ⚠️ The selector keeps its last value across goals (the tree is loaded
+     once), and subscribes KeepLast(1) RELIABLE TRANSIENT_LOCAL: a publisher
+     must match that, or it is never heard.
 
   tests/test_behavior_trees.py pins all of it.
 -->
@@ -54,7 +77,9 @@
             <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
           </RecoveryNode>
         </GoalUpdatedController>
-        <FollowPath path="{path}" controller_id="FollowPath"/>
+        <ControllerSelector selected_controller="{selected_controller}"
+                            default_controller="FollowPath" topic_name="/controller_selector"/>
+        <FollowPath path="{path}" controller_id="{selected_controller}"/>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>

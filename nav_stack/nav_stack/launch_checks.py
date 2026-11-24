@@ -138,11 +138,20 @@ def controller_choice(value: str) -> str:
 
 def controller_server_overlays(obstacle_file: str, ctrl: str, mppi_file: str,
                                reverse_on: bool, reverse_file: str,
-                               strafe_on: bool = False,
-                               strafe_file: str = "") -> tuple[str, str, str]:
-    """The three files controller_server loads after nav2_quad.yaml and
+                               strafe_on: bool = False, strafe_file: str = "",
+                               tight_base: Callable[[], str] | None = None
+                               ) -> tuple[str, str, str, str]:
+    """The four files controller_server loads after nav2_quad.yaml and
     `obstacle_file` (the rendered obstacle overlay, or nav2_quad.yaml when the
-    cloud is off): (controller, strafe, last).
+    cloud is off): (controller, tight, strafe, last).
+
+    tight is the base of the tight-space controller FollowPathTight
+    (2026-11-24, nav_stack/tight_controller.py): `tight_base()` renders it and
+    returns its path, and it is called only when reverse or strafe is on.
+    strafe.yaml and reverse.yaml then set FollowPathTight's keys, never
+    FollowPath's: FollowPath stays controller_mppi.yaml's DiffDrive, vx_min 0,
+    whatever the switches. Reverse and strafe need MPPI (reverse_problem,
+    strafe_problem); asked for without it this raises ValueError.
 
     An overlay that is off REPEATS the file before it, which changes nothing.
     It must never be nav2_quad.yaml again: loaded later, the base file puts
@@ -150,14 +159,23 @@ def controller_server_overlays(obstacle_file: str, ctrl: str, mppi_file: str,
     meant nav2_quad.yaml last, so controller_server ran Regulated Pure Pursuit
     with no low_obstacle_layer while the launch logged MPPI and the obstacle
     cloud ON (tests/test_controller_param_order.py). The same rule is why
-    reverse off repeats the STRAFE file when strafe is on (2026-11-24):
-    repeating MPPI's there would put motion_model back to DiffDrive.
-    strafe.yaml and reverse.yaml set different FollowPath keys (motion_model,
-    vy_*, PathAngleCritic / vx_min), so their order does not matter here.
+    reverse off repeats the STRAFE file when strafe is on (2026-11-24).
+    strafe.yaml and reverse.yaml set different FollowPathTight keys
+    (motion_model, vy_*, PathAngleCritic / vx_min), so their order does not
+    matter here.
     """
     controller = mppi_file if ctrl == "mppi" else obstacle_file
-    strafe = strafe_file if strafe_on else controller
-    return controller, strafe, reverse_file if reverse_on else strafe
+    if reverse_on or strafe_on:
+        if ctrl != "mppi":
+            raise ValueError("reverse and strafe are the MPPI tight-space controller's: "
+                             "they need controller:=mppi")
+        if tight_base is None:
+            raise ValueError("reverse or strafe is on, but nothing renders FollowPathTight")
+        tight = tight_base()
+    else:
+        tight = controller
+    strafe = strafe_file if strafe_on else tight
+    return controller, tight, strafe, reverse_file if reverse_on else strafe
 
 
 def smoother_overlays(base_file: str, reverse_on: bool, reverse_file: str,
@@ -185,8 +203,9 @@ def smoother_overlays(base_file: str, reverse_on: bool, reverse_file: str,
 def reverse_enabled(value: str) -> bool:
     """reverse:=<value> -> whether config/reverse.yaml is loaded (2026-11-19):
     a short, slow step backwards when the robot cannot turn where it stands.
-    Off by default until the supervised measurement in guide 15 §7.6. Strict,
-    like obstacle_cloud: only true/false/1/0, any case.
+    Since 2026-11-24 it configures the tight-space controller FollowPathTight
+    only, which the bridge selects in tight spots; FollowPath never reverses.
+    Strict, like obstacle_cloud: only true/false/1/0, any case.
     """
     v = value.strip().lower()
     if v in _TRUE:
@@ -198,9 +217,10 @@ def reverse_enabled(value: str) -> bool:
 
 def strafe_enabled(value: str) -> bool:
     """strafe:=<value> -> whether config/strafe.yaml is loaded (2026-11-24):
-    MPPI's Omni model, sideways steps up to 0.25 m/s, and the obstacle cloud
-    as a third collision-monitor source so the hard stop sees beside the body.
-    Off by default. Strict, like reverse: only true/false/1/0, any case.
+    MPPI's Omni model, sideways steps up to 0.25 m/s -- for the tight-space
+    controller FollowPathTight only, never FollowPath -- and the obstacle
+    cloud as a third collision-monitor source so the hard stop sees beside the
+    body. Off by default. Strict, like reverse: only true/false/1/0, any case.
     """
     v = value.strip().lower()
     if v in _TRUE:
@@ -208,6 +228,22 @@ def strafe_enabled(value: str) -> bool:
     if v in _FALSE:
         return False
     raise ValueError(f"strafe:={value!r} -- use true or false")
+
+
+def reverse_problem(reverse_on: bool, ctrl: str) -> str | None:
+    """Why reverse:=true cannot run with this controller, or None.
+
+    Since 2026-11-24 reverse is a setting of the tight-space controller
+    FollowPathTight, which is MPPI. Under controller:=rpp there is no tight
+    controller, and Regulated Pure Pursuit never reverses (allow_reversing
+    false): the launch would log "reverse ON" while nothing could back up.
+    Until 2026-11-24 that combination was accepted and did nothing but open
+    the smoother's floor.
+    """
+    if reverse_on and ctrl != "mppi":
+        return ("reverse:=true needs controller:=mppi -- reverse belongs to the MPPI "
+                "tight-space controller, and Regulated Pure Pursuit never backs up")
+    return None
 
 
 def strafe_problem(strafe_on: bool, ctrl: str, obstacle_cloud_on: bool) -> str | None:

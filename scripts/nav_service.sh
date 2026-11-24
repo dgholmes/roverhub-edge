@@ -272,17 +272,25 @@ build_commands() {
         LAUNCH_ARGS+=(controller:="$ctrl")
     fi
     # Backing out of a spot it cannot turn in (nav.launch.py reverse:=,
-    # config/reverse.yaml). Empty = the launch default, false: measure reverse
-    # first (guide 15 §7.6).
+    # config/reverse.yaml). Empty = the launch default, false (guide 15 §7.6).
+    # Since 2026-11-24 it is a setting of the MPPI tight-space controller
+    # FollowPathTight, which the bridge selects in tight spots, so the launch
+    # refuses it under RPP (launch_checks.reverse_problem); refused here too,
+    # before anything starts, for the reason given for strafe below.
     if [ -n "${NAV_REVERSE:-}" ]; then
         rev="$(printf '%s' "$NAV_REVERSE" | tr '[:upper:]' '[:lower:]')"
         case "$rev" in
             true|false|1|0) ;;
             *) refuse "NAV_REVERSE must be true or false, not '$NAV_REVERSE'" ;;
         esac
+        if [ "$rev" = true ] || [ "$rev" = 1 ]; then
+            [ "$(printf '%s' "${NAV_CONTROLLER:-mppi}" | tr '[:upper:]' '[:lower:]')" = mppi ] \
+                || refuse "NAV_REVERSE=true needs NAV_CONTROLLER=mppi (or empty): reverse belongs to the MPPI tight-space controller; Regulated Pure Pursuit never backs up."
+        fi
         LAUNCH_ARGS+=(reverse:="$rev")
     fi
-    # Sideways steps (nav.launch.py strafe:=, config/strafe.yaml, 2026-11-24).
+    # Sideways steps (nav.launch.py strafe:=, config/strafe.yaml, 2026-11-24),
+    # for the tight-space controller FollowPathTight only since the same day.
     # Empty = the launch default, false. The launch refuses strafe without
     # MPPI or without the obstacle cloud -- the collision monitor's only view
     # beside the body. A launch that fails after the driver has started would

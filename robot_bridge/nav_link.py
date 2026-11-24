@@ -89,6 +89,12 @@ line about the latest goal is also kept, as `last_nav_path` (with
 `last_nav_path_at`), because the stuck detector (nav_stuck.py) reads whether
 the planner keeps failing and how far the plan says the goal still is.
 
+Choosing the controller (2026-11-24, nav_relay_process.py CHOOSING THE
+CONTROLLER, tight_spot.py) is the child's alone: with reverse or sideways on
+it switches Nav2 between the forward-only FollowPath and FollowPathTight. Each
+`controller` line is kept as `last_controller`, for the walk scorecard's
+"tight controller 4.2 s (12 %)"; no rule here reads it.
+
 Restoring a saved pose (2026-11-16, pose_memory.py): `restore_pose` sends the
 pose the bridge saved as an initial_pose marked `restore`, placed like an
 operator's but never published without a scan to match it against. Every
@@ -118,6 +124,7 @@ from nav_relay_process import (
     WALK_POSE_SOURCES,
     WALK_REASONS,
 )
+from tight_spot import CONTROLLER_NAMES, FOLLOW_PATH_TIGHT
 
 logger = logging.getLogger("robot_bridge.nav_link")
 
@@ -223,6 +230,26 @@ class ScanReport:
 
     ages: dict[str, Optional[float]]
     captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class ControllerReport:
+    """The child's latest `controller` line (nav_relay_process.py CHOOSING THE
+    CONTROLLER): the controller Nav2's tree was told to walk with, whether
+    the tight one exists at all, and why."""
+
+    name: str
+    available: bool
+    why: Optional[str]
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def tight(self) -> Optional[bool]:
+        """True walking with the tight controller, False with the normal one,
+        None when there is no tight controller to choose."""
+        if not self.available:
+            return None
+        return self.name == FOLLOW_PATH_TIGHT
 
 
 @dataclass(frozen=True)
@@ -696,6 +723,10 @@ class NavLink:
         self.last_odom: Optional[OdomTwist] = None
         # None until the child's first `scans` line: every scan reads unheard.
         self.last_scans: Optional[ScanReport] = None
+        # The child's latest `controller` line; None until the first (and
+        # after a restart, until the fresh child has asked controller_server).
+        # The walk scorecard reads it; nothing decides on it.
+        self.last_controller: Optional[ControllerReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -859,6 +890,8 @@ class NavLink:
         self._skipped_lines = 0
         self.last_cmd_vel = None
         self.goal_state = None
+        # The fresh child asks controller_server again and says what it chose.
+        self.last_controller = None
         self.restarts += 1
         await self.start()
 
@@ -1270,6 +1303,17 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
+        elif "controller" in msg:
+            body = msg["controller"]
+            if (not isinstance(body, dict) or body.get("name") not in CONTROLLER_NAMES
+                    or type(body.get("available")) is not bool
+                    or not (body.get("why") is None or isinstance(body.get("why"), str))):
+                self._skip(raw)
+                return
+            # Not logged here: the child has written it to the journal already.
+            self.last_controller = ControllerReport(
+                name=body["name"], available=body["available"], why=body.get("why"),
+                captured_at=self._clock())
         elif "goal_state" in msg:
             word = msg["goal_state"]
             if word not in GOAL_STATES:

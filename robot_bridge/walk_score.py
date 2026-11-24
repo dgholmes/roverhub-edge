@@ -30,6 +30,14 @@ What each number says, and the target it is held to (the 2026-11-19 plan,
                           ROUTE_CHANGE_M somewhere: the "whole new route"
                           the operator saw. Target 0 unless something blocked
                           the way.
+    tight controller      (2026-11-24; only when Nav2 has one, i.e. reverse or
+                          sideways steps are on) how long the walk ran on
+                          FollowPathTight, which may step sideways and
+                          reverse, rather than the forward-only FollowPath
+                          (tight_spot.py). Pictlab's run that day, with the
+                          tight behaviour everywhere, went sideways on
+                          33-68 % of every leg; the point of choosing is that
+                          this share is small on an open route.
 
 Pure Python, no clock and no I/O: NavSupervisor hands it what it already holds
 on each tick (the pose may_drive judged, the velocity it sent, the relay's
@@ -120,6 +128,8 @@ class WalkScore:
     turn_in_place_s: float
     plans: int
     route_changes: int
+    # Seconds on the tight controller; None when there was none to choose.
+    tight_s: Optional[float] = None
 
     @property
     def plan_ratio(self) -> Optional[float]:
@@ -154,6 +164,9 @@ class WalkScore:
         parts.append(f"turning in place {self.turn_in_place_s:.1f} s"
                      + (f" ({100 * share:.0f} %)" if share is not None else ""))
         parts.append(f"plans {self.plans}, route changes over {ROUTE_CHANGE_M} m {self.route_changes}")
+        if self.tight_s is not None:
+            parts.append(f"tight controller {self.tight_s:.1f} s"
+                         + (f" ({100 * self.tight_s / self.duration_s:.0f} %)" if self.duration_s > 0 else ""))
         return "; ".join(parts)
 
 
@@ -179,6 +192,9 @@ class WalkScorer:
         self._last_plan: Optional[list[Point]] = None
         self._plans = 0
         self._route_changes = 0
+        self._controller: Optional[tuple[float, bool]] = None  # t, tight
+        self._tight = 0.0
+        self._tight_known = False
 
     @property
     def active(self) -> bool:
@@ -223,6 +239,20 @@ class WalkScorer:
                 self._turn_in_place += t - prev[0]
         self._cmd = (t, vx, wz)
 
+    def add_controller(self, tight: Optional[bool], t: float) -> None:
+        """Which controller Nav2 walks with from `t` on: True the tight one,
+        False the normal one, None when there is no tight one to choose (or
+        no word yet), which counts as normal."""
+        if not self._active or not math.isfinite(t):
+            return
+        self._touch(t)
+        prev = self._controller
+        if prev is not None and t > prev[0] and prev[1]:
+            self._tight += t - prev[0]
+        if tight is not None:
+            self._tight_known = True
+        self._controller = (t, bool(tight))
+
     def add_plan(self, points: Sequence[Point], t: float) -> None:
         """A new plan from the planner (a successful one: a failed attempt
         carries the previous plan, and is not passed in)."""
@@ -250,6 +280,10 @@ class WalkScorer:
             _, pvx, pwz = self._cmd
             if abs(pvx) < IN_PLACE_VX and abs(pwz) >= IN_PLACE_WZ:
                 self._turn_in_place += self._t_last - self._cmd[0]
+        # ...and so does the last controller.
+        if (self._controller is not None and self._controller[1] and self._t_last is not None
+                and self._t_last > self._controller[0]):
+            self._tight += self._t_last - self._controller[0]
         first = self._first_plan
         straight = None
         if first is not None:
@@ -265,6 +299,7 @@ class WalkScorer:
             turn_in_place_s=self._turn_in_place,
             plans=self._plans,
             route_changes=self._route_changes,
+            tight_s=self._tight if self._tight_known else None,
         )
         self._reset()
         return score

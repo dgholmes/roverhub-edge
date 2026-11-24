@@ -5,7 +5,9 @@ this process needs its own ROS 2 environment (sourced setup.bash) and its own
 ROS_DOMAIN_ID. It is the bridge's window onto Nav2 and nothing more.
 
 It is a subscriber and an action client. It has NO robot-bound publisher: the
-only publisher it creates is /initialpose, which seeds AMCL. Every velocity
+only publishers it creates are /initialpose, which seeds AMCL, and
+/controller_selector, which tells Nav2's tree which of its controllers to walk
+with (CHOOSING THE CONTROLLER) and moves nothing itself. Every velocity
 Nav2 wants goes up to the parent as a `cmd_vel` line, and the parent alone
 sends it to the robot through DriveChannel. Stopping the robot is likewise the
 parent's job; a velocity publisher here would be a second control path.
@@ -146,6 +148,12 @@ stdout one JSON object per line:
                                                  "narrowest_at", "turn_at_start",
                                                  "turn_at_narrowest"}; notes[0]
                                                  sums both up for the log
+         {"controller": {"name": "FollowPath" | "FollowPathTight",
+                         "available": bool, "why": str | null}}
+                                                 on each /controller_selector
+                                                 publish, and when the tight
+                                                 controller appears or goes
+                                                 (CHOOSING THE CONTROLLER)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -493,6 +501,34 @@ is stuck (nav_stuck.py) and asks this child three things.
   ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
   a stuck walk's "retry", for when the box has just been moved.
 
+CHOOSING THE CONTROLLER (2026-11-24; tight_spot.py has the why and the
+rule). With reverse or sideways steps on, controller_server has two
+controllers: FollowPath, forward-only, and FollowPathTight, which may step
+sideways and reverse. Pictlab's run that day showed MPPI cruising sideways on
+33-68 % of every leg when allowed to, so the tight one is chosen only where
+there is no room: a lethal cell of the local costmap inside the turn circle,
+speed_cap's x0.4 held 2 s, or a stuck-recovery walk; and left after 3 s
+clear. This child:
+  * asks controller_server for `controller_plugins` (GetParameters, its own
+    service: Humble's rclpy has no parameter client) as soon as it is up,
+    every 10 s until answered, and again whenever it has gone and come back;
+  * without FollowPathTight never publishes -- the tree's default is
+    FollowPath -- and never asks for it;
+  * with it, decides at 5 Hz (tight_spot.ControllerChoice) and publishes
+    std_msgs/String on /controller_selector on change and once on each
+    discovery, KeepLast(1) + reliable + transient local, exactly as Humble
+    1.1.20's ControllerSelector subscribes; latched, so FollowPath is
+    published before anything else whenever the tight one stops being known,
+    and when this child ends;
+  * walks a stuck-recovery route (a follow line) with controller_id
+    FollowPathTight when it exists;
+  * reports each choice on a `controller` line, which the walk scorecard
+    turns into "tight controller 4.2 s (12 %)".
+The decide tick reads the local costmap kept raw for OTHER WAYS, decoded only
+when a new one has arrived and then only round the robot (~19 x 19 cells),
+and /speed_limit's newest message: a few milliseconds a second on a host that
+runs this child at ~65 % of a core.
+
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
 the text and the newline separately.
@@ -510,6 +546,19 @@ import uuid
 
 # Pure math, no numpy: the bridge imports this module for its constants.
 from lidar_mount import MOUNT_MISSING, base_from_scan, compose, mount_or_none, scan_from_base
+from tight_spot import (
+    CONTROLLER_PARAMS_SERVICE,
+    CONTROLLER_PLUGINS_PARAM,
+    CONTROLLER_SELECTOR_TOPIC,
+    DECIDE_HZ,
+    DISCOVERY_CALL_S,
+    DISCOVERY_CHECK_HZ,
+    TURN_RADIUS_M,
+    ControllerChoice,
+    LocalGrid,
+    plugin_names,
+    speed_cap_tight,
+)
 
 MAP_FRAME = "map"
 BASE_FRAME = "base_link"  # AMCL's base_frame_id in nav2_quad.yaml
@@ -778,7 +827,9 @@ CLEAR_COSTMAP_WAIT_S = 2.0
 CLEAR_COSTMAP_CALL_S = 5.0
 FOLLOW_ACTION = "follow_path"
 # nav2_quad.yaml's controller_server: controller_plugins [FollowPath],
-# goal_checker_plugins [general_goal_checker].
+# goal_checker_plugins [general_goal_checker]. With reverse or sideways on it
+# also has tight_spot.FOLLOW_PATH_TIGHT, and a route is walked with that
+# (ControllerChoice.follow_controller_id, CHOOSING THE CONTROLLER).
 FOLLOW_CONTROLLER_ID = "FollowPath"
 FOLLOW_GOAL_CHECKER_ID = "general_goal_checker"
 FOLLOW_STEP_M = 0.05
@@ -792,6 +843,10 @@ LOCAL_COSTMAP_TOPIC = "/local_costmap/costmap"
 LOCAL_COSTMAP_UPDATES_TOPIC = "/local_costmap/costmap_updates"
 LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
+# CHOOSING THE CONTROLLER: nav2_quad.yaml's speed_cap.speed_limit_topic.
+SPEED_LIMIT_TOPIC = "/speed_limit"
+# A failing decide tick says so at most this often: it runs 5 times a second.
+TIGHT_ERROR_EVERY_S = 30.0
 
 
 def _xy(value) -> "tuple | None":
@@ -2528,7 +2583,10 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
+    from rcl_interfaces.srv import GetParameters
+    from std_msgs.msg import String
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.duration import Duration
@@ -2573,11 +2631,15 @@ def main() -> int:
     # the newest of either (THE LOCAL COSTMAP).
     # "preplan": (PrePlanGate, its finish) of the null-yaw goal waiting for
     # its pre-plan, or None (CHOOSING A NULL YAW).
+    # "follow_token": the tracker token of the last follow line's goal, and
+    # "speed_limit": (percentage, speed_limit, time.monotonic()) of the
+    # newest /speed_limit (CHOOSING THE CONTROLLER).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
-             "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None}
+             "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
+             "follow_token": None, "speed_limit": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -3070,6 +3132,7 @@ def main() -> int:
         end_preplan("superseded")
         with state_lock:
             state["walk_goal"] = (token, gid)
+            state["follow_token"] = token
         points = goal["points"]
         path_feed.begin(gid, node.get_clock().now().nanoseconds * 1e-9)
         path_feed.set_route(thin_path(points), path_length(points))
@@ -3085,10 +3148,14 @@ def main() -> int:
             path.poses.append(stamped(x, y, yaw))
         request = FollowPath.Goal()
         request.path = path
-        request.controller_id = FOLLOW_CONTROLLER_ID
+        # Going through an opening or backing out is the tight case itself:
+        # FollowPathTight when controller_server has it (CHOOSING THE
+        # CONTROLLER), else FollowPath as before.
+        request.controller_id = controllers.follow_controller_id()
         if hasattr(request, "goal_checker_id"):
             request.goal_checker_id = FOLLOW_GOAL_CHECKER_ID
         follow_client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
+        _note(f"goal {gid}: route walked with {request.controller_id}")
 
     def cancel_goal() -> None:
         if tracker.active() is None:
@@ -3586,6 +3653,124 @@ def main() -> int:
     def run_load_map(request: dict) -> None:
         _emit(load_map_job(request, call_load_map))
 
+    # CHOOSING THE CONTROLLER. Every callback below in its own group, so
+    # neither a discovery answer nor a decide tick waits behind /cmd_vel or
+    # holds it up.
+    def on_speed_limit(msg: "SpeedLimit") -> None:
+        arrived = time.monotonic()
+        with state_lock:
+            state["speed_limit"] = (bool(msg.percentage), float(msg.speed_limit), arrived)
+
+    # speed_cap publishes reliable + volatile, depth 10, repeated every second
+    # (nav_stack/speed_cap.py; `ros2 topic info -v` on rover-jetson,
+    # 2026-11-24): a reliable volatile reader matches it.
+    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit,
+                             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
+                             callback_group=MutuallyExclusiveCallbackGroup())
+    # KeepLast(1), reliable, transient local: what Humble 1.1.20's
+    # ControllerSelector subscribes with (controller_selector_node.cpp at tag
+    # 1.1.20; the device has ros-humble-nav2-behavior-tree 1.1.20). Latched,
+    # so a navigator (re)started later still hears the latest choice.
+    selector_pub = node.create_publisher(String, CONTROLLER_SELECTOR_TOPIC, QoSProfile(
+        depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def publish_controller(name: str) -> None:
+        msg = String()
+        msg.data = name
+        selector_pub.publish(msg)
+
+    controllers = ControllerChoice(publish_controller, _emit, _note)
+    discovery_group = MutuallyExclusiveCallbackGroup()
+    params_client = node.create_client(GetParameters, CONTROLLER_PARAMS_SERVICE, callback_group=discovery_group)
+    asking = {"future": None, "at": 0.0}
+
+    def on_plugins(future) -> None:
+        try:
+            if asking["future"] is future:
+                asking["future"] = None
+            if future.cancelled():
+                return
+            response = future.result()
+            if response is None:
+                return
+            controllers.plugins(plugin_names(response.values))
+        except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+            _emit({"error": f"controller discovery failed: {exc!r}"})
+
+    def on_discovery_tick() -> None:
+        try:
+            now = time.monotonic()
+            pending = asking["future"]
+            if pending is not None:
+                if now - asking["at"] < DISCOVERY_CALL_S:
+                    return
+                # Unanswered: dropped, and asked again on the slow timer.
+                asking["future"] = None
+                pending.cancel()
+            if not controllers.should_ask(now, params_client.service_is_ready()):
+                return
+            request = GetParameters.Request()
+            request.names = [CONTROLLER_PLUGINS_PARAM]
+            future = params_client.call_async(request)
+            asking["future"], asking["at"] = future, now
+            future.add_done_callback(on_plugins)
+        except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
+            _emit({"error": f"controller discovery tick failed: {exc!r}"})
+
+    node.create_timer(1.0 / DISCOVERY_CHECK_HZ, on_discovery_tick, callback_group=discovery_group)
+
+    # The decide tick's view of the local costmap: the LocalGrid decoded from
+    # the stored messages it was built from, rebuilt only when one is new.
+    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None}
+    tight_failed = {"at": None}
+
+    def turn_clearance(now: float) -> "float | None":
+        """The nearest lethal cell's distance from base_link inside the turn
+        circle (TURN_RADIUS_M), or None: none there, or no fresh costmap or
+        transform -- unknown walks normally."""
+        with state_lock:
+            full, updates = state["local_costmap"], list(state["local_costmap_updates"])
+            _age, why = local_costmap_age(state["local_costmap_at"], now)
+        if why is not None or full is None:
+            return None
+        last = updates[-1] if updates else None
+        if not (turn_grid["full"] is full and turn_grid["n"] == len(updates) and turn_grid["last"] is last):
+            msg = deserialize_message(full, OccupancyGrid)
+            info = msg.info
+            o = info.origin.orientation
+            grid = LocalGrid(msg.data, info.width, info.height, info.resolution,
+                             (info.origin.position.x, info.origin.position.y,
+                              quaternion_to_yaw(o.x, o.y, o.z, o.w)))
+            frame = msg.header.frame_id
+            for raw in updates:
+                update = deserialize_message(raw, OccupancyGridUpdate)
+                if update.header.frame_id in ("", frame):
+                    grid.apply_update(update.x, update.y, update.width, update.height, update.data)
+            turn_grid.update(full=full, n=len(updates), last=last, grid=grid, frame=frame)
+        robot = latest_pose(turn_grid["frame"], BASE_FRAME)
+        if robot is None:
+            return None
+        return turn_grid["grid"].nearest_lethal(robot[0], robot[1], TURN_RADIUS_M)
+
+    def on_decide_tick() -> None:
+        try:
+            if not controllers.available:
+                return  # nothing to choose between: no decoding, no lookups
+            now = time.monotonic()
+            with state_lock:
+                limit = state["speed_limit"]
+                follow_token = state["follow_token"]
+            active = tracker.active()
+            stuck = active is not None and active == follow_token
+            controllers.decide(now, turn_clearance(now), speed_cap_tight(limit, now), stuck)
+        except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
+            now = time.monotonic()
+            if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:
+                tight_failed["at"] = now
+                _emit({"error": f"controller decide tick failed: {exc!r}"})
+
+    node.create_timer(1.0 / DECIDE_HZ, on_decide_tick, callback_group=MutuallyExclusiveCallbackGroup())
+
     executor = MultiThreadedExecutor()
     executor.add_node(node)
     worker.start()
@@ -3639,6 +3824,12 @@ def main() -> int:
             while tracker.active() is not None and time.monotonic() < deadline:
                 time.sleep(0.02)
         finally:
+            try:
+                # A latched FollowPathTight must not outlive the child that
+                # chose it: a navigator would keep walking with it.
+                controllers.release()
+            except Exception:  # noqa: BLE001 -- shutting down regardless
+                pass
             worker.stop()
             if calib_worker is not None:
                 calib_worker.stop()

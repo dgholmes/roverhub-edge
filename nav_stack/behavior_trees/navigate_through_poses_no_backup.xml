@@ -8,6 +8,13 @@
   tree at activation too, and a tree that calls a behaviour with no server
   would stop Nav2 coming up at all. Its replanning is left as it was: nothing
   sends it a goal.
+
+  Its FollowPath picks the controller as navigate_to_pose_no_backup.xml's
+  does (2026-11-24, item 6 there): a ControllerSelector on
+  /controller_selector, default FollowPath. Here it sits in the
+  PipelineSequence before the RecoveryNode, not inside it, so it is re-ticked
+  on every cycle while FollowPath runs; a RecoveryNode ticks only its
+  running child.
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
@@ -25,8 +32,10 @@
             </ReactiveFallback>
           </RecoveryNode>
         </RateController>
+        <ControllerSelector selected_controller="{selected_controller}"
+                            default_controller="FollowPath" topic_name="/controller_selector"/>
         <RecoveryNode number_of_retries="1" name="FollowPath">
-          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <FollowPath path="{path}" controller_id="{selected_controller}"/>
           <ReactiveFallback name="FollowPathRecoveryFallback">
             <GoalUpdated/>
             <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>

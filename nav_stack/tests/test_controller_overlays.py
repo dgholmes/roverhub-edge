@@ -2,10 +2,11 @@
 
 config/controller_mppi.yaml is loaded on top of nav2_quad.yaml by default
 (controller:=mppi); controller:=rpp leaves nav2_quad.yaml's Regulated Pure
-Pursuit. config/reverse.yaml is loaded last only with reverse:=true, which
-stays off until reverse is measured (guide 15 §7.6). Every limit is checked
-against the same joy curves and zone arithmetic RPP's are
-(tests/test_nav_limits.py, tests/test_footprint_and_zones.py).
+Pursuit. config/reverse.yaml is loaded last only with reverse:=true, and since
+2026-11-24 it sets the tight-space controller FollowPathTight's vx_min, never
+FollowPath's (nav_stack/tight_controller.py). Every limit is checked against
+the same joy curves and zone arithmetic RPP's are (tests/test_nav_limits.py,
+tests/test_footprint_and_zones.py).
 """
 import ast
 import importlib.util
@@ -14,7 +15,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from nav_stack.launch_checks import controller_choice, reverse_enabled
+from nav_stack.launch_checks import controller_choice, reverse_enabled, reverse_problem
+from nav_stack.tight_controller import TIGHT
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
@@ -68,6 +70,19 @@ def test_a_vague_reverse_is_refused(value):
         reverse_enabled(value)
 
 
+def test_reverse_needs_mppi():
+    # Reverse is a setting of the MPPI tight-space controller (2026-11-24);
+    # RPP never backs up, so "reverse ON" under it would be a lie.
+    assert reverse_problem(False, "rpp") is None
+    assert reverse_problem(True, "mppi") is None
+    assert "controller:=mppi" in reverse_problem(True, "rpp")
+
+
+def test_the_launch_refuses_reverse_without_mppi_before_any_node():
+    source = " ".join(LAUNCH.read_text(encoding="utf-8").split())
+    assert "reverse_problem(rev, ctrl) or strafe_problem(side, ctrl, cloud)" in source
+
+
 def _launch_defaults():
     tree = ast.parse(LAUNCH.read_text(encoding="utf-8"))
     out = {}
@@ -89,7 +104,8 @@ def test_the_overlays_reach_the_right_nodes_last():
     source = LAUNCH.read_text(encoding="utf-8")
     flat = " ".join(source.split())
     assert ("parameters=[params, obstacle_params, controller_params, "
-            "controller_strafe_params, controller_last_params]") in flat
+            "controller_tight_params, controller_strafe_params, "
+            "controller_last_params]") in flat
     assert "parameters=[params, strafe_params, reverse_params]" in flat   # velocity_smoother
     assert "_controller_params" in source and "controller_mppi.yaml" in source
     assert "reverse.yaml" in source
@@ -146,8 +162,14 @@ def test_every_listed_critic_is_configured_and_enabled(mppi):
 
 # ---- reverse --------------------------------------------------------------------------------
 
+def test_reverse_is_the_tight_controllers_alone():
+    # 2026-11-24 19:34, Pictlab: with vx_min -0.12 in the one controller MPPI
+    # asked for 17 s of reverse in a walk with nothing tight in it.
+    assert set(_cs(_y(REVERSE))) == {TIGHT}
+
+
 def test_reverse_is_slow_but_not_below_the_joy_floor():
-    vx_min = _cs(_y(REVERSE))["FollowPath"]["vx_min"]
+    vx_min = _cs(_y(REVERSE))[TIGHT]["vx_min"]
     assert -0.15 <= vx_min < 0
     assert abs(vx_min) >= FORWARD_FLOOR        # or stick_for lifts it anyway
     # The worst measured stop (0.891 s, forwards) coasts it less than the
@@ -159,10 +181,10 @@ def test_the_smoother_lets_exactly_that_reverse_through_and_nothing_else():
     rev = _y(REVERSE)
     base_sm = _y(BASE)["velocity_smoother"]["ros__parameters"]
     new_min = rev["velocity_smoother"]["ros__parameters"]["min_velocity"]
-    assert new_min[0] == _cs(rev)["FollowPath"]["vx_min"]
+    assert new_min[0] == _cs(rev)[TIGHT]["vx_min"]
     # A list replaces the base's whole: y and z must be the base's.
     assert new_min[1:] == base_sm["min_velocity"][1:]
     # And the overlay touches nothing else.
     assert set(rev) == {"controller_server", "velocity_smoother"}
     assert set(rev["velocity_smoother"]["ros__parameters"]) == {"min_velocity"}
-    assert set(_cs(rev)) == {"FollowPath"} and set(_cs(rev)["FollowPath"]) == {"vx_min"}
+    assert set(_cs(rev)) == {TIGHT} and set(_cs(rev)[TIGHT]) == {"vx_min"}
