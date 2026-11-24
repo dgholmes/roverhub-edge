@@ -991,6 +991,10 @@ async def test_run_never_calls_the_adapter(rig):
         r.safety.clear_estop()
         r.sup.arm()
         await wait_for(lambda: reads["n"] >= 50)
+        # Reads are not ticks: the rear scan's limit reads last_cmd_vel too
+        # (2026-11-24), so on a slow host 50 reads can come before /joy has
+        # carried a frame. Wait for the drive itself.
+        await wait_for(lambda: bool(joy_link.frames))
     stop_event.set()
     await joy_loop
     assert touched == []
