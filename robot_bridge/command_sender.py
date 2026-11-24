@@ -27,7 +27,7 @@ from shared.schemas.commands import (
 from shared.schemas import commands as _commands_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
-from state_machine import PASSIVE_SDK_STATES
+from state_machine import PASSIVE_SDK_STATES, DriveGait
 
 logger = logging.getLogger("robot_bridge.command_sender")
 
@@ -356,7 +356,11 @@ class CommandSender:
         nav_localised_changed: Optional[Callable[[bool], None]] = None,
         site_id: Optional[str] = None,
         restart_bridge: Optional[Callable[[str], None]] = None,
+        drive_gait: Optional[DriveGait] = None,
     ):
+        # The gait a DRIVE that names none drives in (state_machine.DriveGait).
+        # main.py shares it with TelemetryReader, which publishes it.
+        self._drive_gait = drive_gait if drive_gait is not None else DriveGait()
         # "Move to site" (SET_SITE, 0.0.29): the site this bridge runs at, and
         # the seam that ends the process once the move's ack is out, so
         # systemd (Restart=always) starts it again under the new site (main:
@@ -583,6 +587,15 @@ class CommandSender:
         # under "speed_ratio". Check both so safety clamping applies to either.
         requested_speed_ratio = command_params.get("speed_ratio", command_params.get("ratio"))
 
+        gait = command_params.get("gait")
+        if sdk_connected:
+            drive_gait = self._drive_gait.observe(sdk_state, robot_type)
+            if command.type == "DRIVE" and gait is None:
+                # The remembered gait, not one read off this instant's state:
+                # mid-drive the robot reads balance_stand between sequences
+                # (state_machine.DriveGait). safety_manager still validates it.
+                gait = drive_gait
+
         check = self._safety.check(
             command_type=command.type,
             sdk_connected=sdk_connected,
@@ -590,7 +603,7 @@ class CommandSender:
             robot_type=robot_type,
             speed_ratio=requested_speed_ratio,
             state=command_params.get("state"),
-            gait=command_params.get("gait"),
+            gait=gait,
             initiated_by=command.initiated_by,
             sdk_state=sdk_state,
             params=command_params,

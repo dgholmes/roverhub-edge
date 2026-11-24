@@ -1,6 +1,6 @@
 import pytest
 
-from state_machine import compute_abstract_state, gait_for_sdk_state
+from state_machine import DriveGait, compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state
 
 
 def test_estop_takes_priority_over_everything():
@@ -298,3 +298,63 @@ def test_return_and_dock_phases_keep_their_handling(phase, want):
         "walk", estop_active=False, obstacle_avoidance_enabled=False,
         mission_active=True, mission_phase=phase,
     ) == want
+
+
+# --- stand_up (2026-11-24) ---------------------------------------------------
+# The robot reports `stand_up` while it gets up: between stand_down and walk on
+# every SET_GAIT flying_trot from walk, and on a Stand from lying. It was in no
+# set, so it read FAULT for ~2.5 s and the console blocked most controls.
+
+
+def test_stand_up_is_stand_not_fault():
+    assert compute_abstract_state("stand_up", estop_active=False,
+                                  obstacle_avoidance_enabled=True) == "STAND"
+    assert is_listed_sdk_state("stand_up")
+
+
+def test_stand_up_still_yields_to_estop():
+    assert compute_abstract_state("stand_up", estop_active=True,
+                                  obstacle_avoidance_enabled=False) == "E_STOP"
+
+
+# --- DriveGait (2026-11-24) --------------------------------------------------
+# Cancelling a held trot sequence to change velocity (a turn key) drops the
+# robot into balance_stand for a moment. Read off the state alone, the next
+# setpoint was "walk" -- the drive switched to walk and the trot stopped.
+
+
+def test_drive_gait_follows_the_gait_the_robot_is_in():
+    gait = DriveGait()
+    assert gait.observe("walk", "quad") == "walk"
+    assert gait.observe("flying_trot", "quad") == "flying_trot"
+    assert gait.observe("flying_trot_velocity_seq", "quad") == "flying_trot"
+    assert gait.observe("walk_velocity_seq", "quad") == "walk"
+
+
+def test_drive_gait_keeps_trot_while_the_robot_stands_between_sequences():
+    gait = DriveGait()
+    gait.observe("flying_trot", "quad")
+    for between in ("balance_stand", "stand_up", "wave", "some-future-state", None):
+        assert gait.observe(between, "quad") == "flying_trot", between
+    assert gait.current("quad") == "flying_trot"
+
+
+def test_drive_gait_forgets_trot_once_the_robot_lies_down():
+    for lying in ("stand_down", "ready", "passive"):
+        gait = DriveGait()
+        gait.observe("flying_trot", "quad")
+        assert gait.observe(lying, "quad") == "walk", lying
+        assert gait.observe("balance_stand", "quad") == "walk", lying
+
+
+def test_drive_gait_defaults_to_the_types_gait():
+    assert DriveGait().current("quad") == "walk"
+    assert DriveGait().current(None) == "walk"
+    assert DriveGait().observe("stand_down", "wheel") == "wheel_loco"
+    assert DriveGait().observe("wheel_loco", "wheel") == "wheel_loco"
+
+
+def test_drive_gait_never_offers_a_gait_the_type_lacks():
+    gait = DriveGait()
+    gait.observe("flying_trot", "quad")
+    assert gait.current("wheel") == "wheel_loco"

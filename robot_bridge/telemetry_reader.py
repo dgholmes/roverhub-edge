@@ -11,7 +11,7 @@ from config import BridgeConfig
 from dobot_adapter import DobotAdapter, RobotLinkDown
 from shared.schemas.telemetry import TelemetryFrame, TelemetrySnapshot
 from state_machine import (
-    GESTURE_SDK_STATES, compute_abstract_state, gait_for_sdk_state, is_listed_sdk_state,
+    GESTURE_SDK_STATES, DriveGait, compute_abstract_state, is_listed_sdk_state,
 )
 
 logger = logging.getLogger("robot_bridge.telemetry_reader")
@@ -51,8 +51,13 @@ class TelemetryReader:
         # last snapshot, so this is the only signal that the picture is current
         # (main stamps _LatestState with it; nav refuses a stale one).
         on_poll_success: Optional[Callable[[], None]] = None,
+        # The published gait (state_machine.DriveGait). main.py passes the one
+        # CommandSender resolves DRIVE with, so the console's gait picker shows
+        # the gait the next drive will use.
+        drive_gait: Optional[DriveGait] = None,
     ):
         self._adapter = adapter
+        self._drive_gait = drive_gait if drive_gait is not None else DriveGait()
         self._config = config
         self._on_frame = on_frame
         self._clock = clock
@@ -178,7 +183,7 @@ class TelemetryReader:
         self._last_sdk_state = sdk_state
         return (
             sdk_state, abstract_state,
-            gait_for_sdk_state(sdk_state, snapshot.robot_type), snapshot.robot_type,
+            self._drive_gait.observe(sdk_state, snapshot.robot_type), snapshot.robot_type,
         )
 
     def _warn_if_unlisted_motion(self, sdk_state: str, reported_motions: frozenset[str]) -> None:

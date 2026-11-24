@@ -57,6 +57,7 @@ from status_lights import StatusLights
 from stream_manager import StreamManager
 from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
+from state_machine import DriveGait
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
 from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
@@ -1197,6 +1198,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # "Move to site" (SET_SITE, 0.0.29): the sender asks for this once the
     # move's ack is out; the loop below ends the process.
     site_restart = SiteRestart(connection.disconnect)
+    # One gait for DRIVE and the published state (state_machine.DriveGait).
+    drive_gait = DriveGait()
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
@@ -1223,6 +1226,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         nav_localised_changed=nav_localised.set,
         site_id=config.site_id,
         restart_bridge=site_restart_seam(site_restart),
+        drive_gait=drive_gait,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1334,6 +1338,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         estop_active_provider=lambda: safety.estop_active,
         mission_active_provider=lambda: executor.executing,
         on_poll_success=lambda: latest_state.mark_refreshed(NAV_CLOCK()),
+        drive_gait=drive_gait,
     )
     heartbeat = HeartbeatSender(
         adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,

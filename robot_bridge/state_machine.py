@@ -31,7 +31,13 @@ PASSIVE_SDK_STATES = {"stand_down", "ready", "passive"}
 # Upright + controller active, holding position. Quad only: wheel mode has no
 # equivalent, because its upright state `wheel_loco` is also its drive state
 # and so lives in WALK_SDK_STATES below.
-STAND_SDK_STATES = {"balance_stand"}
+#
+# `stand_up` is the robot getting up -- between stand_down and walk on every
+# SET_GAIT flying_trot from walk, and on a Stand from lying. It was in no set,
+# so it fell through to FAULT for ~2.5 s and the console blocked most controls
+# mid gait switch (rover-jetson, 2026-11-24). STAND rather than an active
+# motion: nobody is driving it, and MANUAL would flash "manual control".
+STAND_SDK_STATES = {"balance_stand", "stand_up"}
 
 WALK_SDK_STATES = {"walk", "flying_trot", "wheel_loco"}
 
@@ -195,3 +201,42 @@ def gait_for_sdk_state(sdk_state: Optional[str], robot_type: Optional[str]) -> s
     caps = capabilities_for(robot_type)
     gait = _GAIT_BY_SDK_STATE.get(sdk_state, caps.default_gait)
     return gait if gait in caps.velocity_gaits else caps.default_gait
+
+
+class DriveGait:
+    """The gait the robot drives in: what DRIVE uses when it names none (the
+    browser never names one), and what the bridge publishes as the robot's gait
+    -- the console's gait picker. main.py shares one between TelemetryReader
+    and CommandSender so the two can never disagree.
+
+    Read off the current state alone (gait_for_sdk_state), trot did not survive
+    a drive. A velocity change cancels the held sequence and opens a new one,
+    and in between the robot reads balance_stand -- so the next setpoint and
+    the brake went out as walk and the trot stopped (pressing e/q to turn,
+    rover-jetson 2026-11-24). A trot sequence also ends in balance_stand, so
+    the next drive walked. So the gait is remembered:
+
+      * a gait state (walk, flying_trot, wheel_loco or their *_velocity_seq
+        forms) sets it -- SET_GAIT, the handheld remote or a /joy drive;
+      * lying down (stand_down, ready, passive) forgets it -- the next stand
+        walks, as it always did;
+      * anything else (balance_stand, stand_up, a gesture, an unknown state)
+        keeps it.
+    """
+
+    def __init__(self) -> None:
+        self._gait: Optional[str] = None
+
+    def observe(self, sdk_state: Optional[str], robot_type: Optional[str]) -> str:
+        """Take in the robot's state; return the gait it now drives in."""
+        gait = _GAIT_BY_SDK_STATE.get(sdk_state) if sdk_state is not None else None
+        if gait is not None:
+            self._gait = gait
+        elif sdk_state in PASSIVE_SDK_STATES:
+            self._gait = None
+        return self.current(robot_type)
+
+    def current(self, robot_type: Optional[str]) -> str:
+        """Never a gait the connected type cannot perform."""
+        caps = capabilities_for(robot_type)
+        return self._gait if self._gait in caps.velocity_gaits else caps.default_gait

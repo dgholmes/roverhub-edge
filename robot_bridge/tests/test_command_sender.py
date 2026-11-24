@@ -1230,6 +1230,77 @@ async def test_drive_in_flying_trot_on_a_joy_bridge_drives_trot_over_grpc(make_c
     assert link.frames == []
 
 
+def _joy_bridge(make_config, sdk_state, drive_gait=None):
+    """A DRIVE_CHANNEL=joy bridge as on rover-jetson: the real DriveChannel
+    over a recording gRPC fake and a real JoyDriver."""
+    from drive_channel import DriveChannel
+    from joy_driver import JoyDriver
+    from test_drive_channel import UPRIGHT, FakeGrpc
+    from test_joy_driver import FakeAdapter as FakeJoyAdapter
+    from test_joy_driver import FakeLink as FakeJoyLink
+
+    acks = []
+    adapter = _StubAdapter(sdk_state=sdk_state)
+    grpc = FakeGrpc()
+    link = FakeJoyLink([])
+    channel = DriveChannel(
+        grpc, JoyDriver(link, FakeJoyAdapter([]), 2.0), "joy", lambda: "quad", fallen=UPRIGHT,
+    )
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=channel, drive_gait=drive_gait,
+    )
+    return sender, adapter, grpc, link, acks
+
+
+@pytest.mark.asyncio
+async def test_turning_mid_trot_keeps_the_drive_in_trot(make_config):
+    """rover-jetson 2026-11-24 16:27:08: trotting forward, the operator pressed
+    e. The velocity change cancels the held sequence, the robot reads
+    balance_stand for a moment, and the next setpoints resolved to walk -- the
+    turn and the brake went out as walk_velocity_seq and the trot stopped."""
+    from state_machine import DriveGait
+
+    sender, adapter, grpc, link, acks = _joy_bridge(make_config, "flying_trot", DriveGait())
+    await sender.handle_command(_command("DRIVE", {"vx": 0.64, "speed_ratio": 60}))
+    await sender.handle_command(_command("DRIVE", {"vx": 0.64, "vyaw": -1.04, "speed_ratio": 60}))
+    adapter._sdk_state = "balance_stand"  # between the cancelled and the new sequence
+    await sender.handle_command(_command("DRIVE", {"vyaw": -1.04, "speed_ratio": 60}))
+    await sender.handle_command(_command("DRIVE", {"speed_ratio": 60}))
+
+    finals = [a.failure_reason for a in acks if a.current_stage == "execution_failed"]
+    assert finals == []
+    assert [gait for _v, gait, _r, _s in grpc.setpoints] == ["flying_trot"] * 4
+    assert link.frames == []
+
+
+@pytest.mark.asyncio
+async def test_the_drive_after_a_trot_drive_is_still_trot(make_config):
+    """A trot sequence ends with the robot in balance_stand. The next press must
+    trot again, not switch the robot to walk over /joy."""
+    from state_machine import DriveGait
+
+    drive_gait = DriveGait()
+    drive_gait.observe("flying_trot", "quad")
+    sender, adapter, grpc, link, acks = _joy_bridge(make_config, "balance_stand", drive_gait)
+    await sender.handle_command(_command("DRIVE", {"vyaw": 1.04, "speed_ratio": 10}))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert grpc.setpoints == [((0.0, 0.0, 1.04), "flying_trot", 10, "balance_stand")]
+    assert link.frames == []
+
+
+@pytest.mark.asyncio
+async def test_a_standing_robot_that_never_trotted_drives_walk_on_joy(make_config):
+    from state_machine import DriveGait
+
+    sender, adapter, grpc, link, acks = _joy_bridge(make_config, "balance_stand", DriveGait())
+    await sender.handle_command(_command("DRIVE", {"vx": 0.3}))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert grpc.setpoints == []
+
+
 @pytest.mark.asyncio
 async def test_drive_with_a_gait_the_hardware_lacks_is_rejected(make_config):
     """safety_manager validates rather than substitutes ("validate, never

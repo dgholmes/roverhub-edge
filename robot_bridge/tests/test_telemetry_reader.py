@@ -513,3 +513,33 @@ async def test_on_poll_success_fires_only_when_the_robot_answered(make_config):
     assert successes == [0]
     await reader.poll_once()
     assert successes == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_published_gait_stays_trot_between_trot_drives(make_config):
+    """After a trot drive the robot stands in balance_stand. The console's gait
+    picker reads the published gait, and DRIVE (sharing the same DriveGait)
+    drives in it: both must still say flying_trot, until the robot lies down
+    (2026-11-24)."""
+    from state_machine import DriveGait
+
+    calls = []
+
+    async def on_state_change(sdk_state, abstract_state, gait, robot_type):
+        calls.append((sdk_state, gait))
+
+    states = ["walk", "flying_trot", "balance_stand", "flying_trot", "stand_down", "balance_stand"]
+    drive_gait = DriveGait()
+    reader = TelemetryReader(
+        _StubAdapter([_snapshot(current_state=s) for s in states]), make_config(), lambda f: None,
+        clock=lambda: datetime(2026, 11, 24, tzinfo=timezone.utc),
+        on_state_change=on_state_change, drive_gait=drive_gait,
+    )
+    for _ in states:
+        await reader.poll_once()
+
+    assert calls == [
+        ("walk", "walk"), ("flying_trot", "flying_trot"), ("balance_stand", "flying_trot"),
+        ("flying_trot", "flying_trot"), ("stand_down", "walk"), ("balance_stand", "walk"),
+    ]
+    assert drive_gait.current("quad") == "walk"
