@@ -332,24 +332,46 @@ is left. The reason: perception copies `ROBOT_ID`, `SITE_ID`, the broker and
 the key from this file when it is installed, and a bridge with the wrong
 `ROBOT_ID` would talk to the cloud as another robot.
 
-### Steady video on the device (off by default, untested on hardware)
+### Steady video on the device (works, but keep it off on an Orin Nano)
 
 The robot has no gimbal, so its picture shakes with the gait. The console
-already steadies it **in the browser**, per viewer. The bridge can also send a
-browser a copy steadied **on the device**: go2rtc's `front_steady` and
-`back_steady` streams run `video_stab/steady_stream.py`, which decodes the
-camera from go2rtc's loopback restream, removes the shake (lookahead 4 frames =
-267 ms, 0.6 Hz cutoff, 8 % crop) and re-encodes it with x264.
+already steadies it **in the browser**, per viewer, and that is the way to use
+it for now. The bridge can also send a browser a copy steadied **on the
+device**: go2rtc's `front_steady` and `back_steady` streams run
+`video_stab/steady_stream.py`, which decodes the camera from go2rtc's loopback
+restream, removes the shake (lookahead 4 frames = 267 ms, 0.6 Hz cutoff, 8 %
+crop) and re-encodes it with x264.
 
-**It is off by default, and should stay off on an Orin Nano.** The Orin Nano has
-no hardware video encoder, so the re-encode is on the CPU: one 720p15 stream is
-about half a core (~24 ms/frame to stabilise, measured on rover-jetson
-2026-11-18 under Nav2 load, plus x264 ultrafast). It is there for a faster
-compute module. It costs nothing while off: go2rtc starts the process only
-while someone watches a steady stream, and the bridge only sends a browser
-there for a camera that `VIDEO_STABILISE` names.
+**It is off by default, and stays off on rover-jetson and any other Orin
+Nano.** It was tested on rover-jetson on 2026-11-23 and works, but costs too
+much there. The Orin Nano has no hardware video encoder, so the re-encode is on
+the CPU, and the Nav2 stack and perception already use most of the six cores.
+Measured on rover-jetson (`VIDEO_STABILISE=front`, robot standing still, Nav2
+and perception running):
 
-To turn it on (needs `VIDEO_SOURCE=rtsp`; ignored otherwise, with a warning):
+| | Measured |
+|---|---|
+| Frame rate out | 15.9 fps (381 frames in 25 s), 1280×720 |
+| Stabilise | 28.4–28.7 ms/frame, max 56 ms, plus ~5 ms to write; budget 66.7 ms |
+| CPU while someone watches | ~1.1 cores: `steady_stream.py` 79 %, x264 17 %, decoder 14 % |
+| Load average | ~6.5–7 on 6 cores while it ran |
+| First steady frame in a browser | 4.6 s, against 0.23 s for the raw stream |
+| go2rtc start-up of the process | 3.8–4.4 s |
+
+That extra core is enough to break a walk. A mission (Pictlab, 17:49) ran on
+rover-jetson while the stream was still switched on: the load reached 9.35, the
+front lidar scan reached the bridge later than its 0.5 s limit, and the walk
+stopped with `scan_stale: front`. The stream was turned off at 18:00. **Do not
+turn it on while Nav2 runs on an Orin Nano.** It is there for a faster compute
+module, or one with a hardware encoder. While off it costs nothing: go2rtc
+starts the process only while someone watches a steady stream, and the bridge
+sends a browser there only for a camera that `VIDEO_STABILISE` names.
+
+For comparison, the browser's own Steady costs the Jetson nothing: it runs on
+each viewer's computer, at ~8 ms/frame in Chrome on the dev PC.
+
+To turn it on (needs `VIDEO_SOURCE=rtsp`; ignored otherwise, with a warning),
+on a device that has the headroom:
 
 ```bash
 # 1. Name the camera(s) in the bridge's .env: front, back, or front,back
@@ -362,12 +384,15 @@ ssh -t rover@<ip> 'sudo systemctl restart roverhub-go2rtc && sudo systemctl rest
 The bridge then sends that camera's WebRTC offers to `<camera>_steady`, unless
 the browser asks for `POST /video/<camera>/webrtc?raw=1` (its viewer turned
 Steady off, or is driving, where 267 ms of delay matters). Its registration
-lists the camera in `stabilised_cameras` (schema 0.0.30). To turn it off,
-empty `VIDEO_STABILISE` and restart the bridge.
+lists the camera in `stabilised_cameras` (schema 0.0.30), and the console then
+does not smooth that camera a second time. If the steady stream fails to
+start, the console falls back to the raw stream and smooths it in the browser.
+To turn it off, empty `VIDEO_STABILISE` and restart the bridge; the log line
+`(stabilised: none)` confirms it.
 
 **Reading its cost.** Every 150 frames (10 s) the process logs a line such as
-`steady_stream front: 150 frames, stabilise 23.4 ms/frame (max 31.0), write
-1.2 ms, budget 66.7 ms; 0 clamped, 0 resets, 267 ms delay`. go2rtc passes an
+`steady_stream front: 150 frames, stabilise 28.4 ms/frame (max 51.4), write
+5.1 ms, budget 66.7 ms; 0 clamped, 0 resets, 267 ms delay`. go2rtc passes an
 exec child's stderr to its log only at debug, so `deploy/go2rtc.yaml` sets
 `log: exec: debug`:
 
@@ -379,15 +404,19 @@ ssh rover@<ip> 'top -b -n1 | grep -E "python3|ffmpeg"'      # the CPU it takes
 A stabilise time near the 66.7 ms budget means the device cannot keep up: turn
 it off. Frequent `clamped` means the gait outruns the 8 % crop.
 
-**What is not verified.** None of this has run on a device. In particular,
-from go2rtc v1.9.10's source rather than from a test: that `{output}` is
-replaced with a loopback RTSP URL on go2rtc's own server, that `${EDGE_PATH:...}`
-is substituted inside an exec: string, that `#killsignal=15#killtimeout=5`
-makes go2rtc stop the process with SIGTERM (its default is SIGKILL; the ffmpeg
-children are also told to die with their parent either way), and that
-`log: exec: debug` is the key that shows the cost lines. If the steady stream
-does not start, `journalctl -u roverhub-go2rtc` shows go2rtc's `[exec]` error,
-which includes the first lines of the process's stderr.
+**Verified on rover-jetson, 2026-11-23:** go2rtc replaces `{output}` with a
+loopback RTSP URL on its own server, substitutes `${EDGE_PATH:...}` inside the
+exec string, stops the process with SIGTERM (`kill with signal=15` in its log,
+from `#killsignal=15#killtimeout=5`) when the last viewer leaves, and shows the
+cost lines with `log: exec: debug`. The bridge's 10 s signalling timeout covers
+the ~4 s start-up. `?raw=1` gives the raw stream and starts no stabiliser.
+
+**Not verified:** how much shake it removes on hardware. The robot stood still
+for the device test; the 74.6 % figure is from the same code run on a recorded
+2026-11-18 rover-jetson walk on the dev PC. The `back` stream has not been
+started on a device. If the steady stream does not start,
+`journalctl -u roverhub-go2rtc` shows go2rtc's `[exec]` error, which includes
+the first lines of the process's stderr.
 
 ---
 

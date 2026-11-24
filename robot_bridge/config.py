@@ -174,8 +174,9 @@ class BridgeConfig:
     # which runs video_stab/steady_stream.py, unless the browser asks for
     # ?raw=1 (its viewer turned Steady off, or is driving). Off by default
     # because the Orin Nano has no hardware video encoder: one stabilised 720p15
-    # stream costs about half a core (stabilise + x264 re-encode on the CPU),
-    # while a viewer watches it. Meant for a faster compute module. The browser
+    # stream took ~1.1 cores on rover-jetson (stabilise + x264 re-encode on the
+    # CPU, 2026-11-23) while a viewer watched it, enough to stall Nav2. Meant
+    # for a faster compute module. The browser
     # stabilises per viewer on its own either way.
     video_stabilise: "tuple[str, ...]" = ()
     # Colour the leg lights by abstract state (status_lights.py). Off only for
