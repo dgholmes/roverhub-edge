@@ -1,92 +1,205 @@
-"""joy_trim while Nav2 walks the robot forward: no lifted micro-turns.
+"""joy_trim while Nav2 walks the robot forward: a proportional, open-loop turn.
 
-On 2026-11-23 the Pictlab route walked straight lines as a left-right zigzag
-(48-87 deg of heading change per metre on near-straight legs, under RPP and
-MPPI alike), and the bridge's own summary read a turn tracking error of
-0.39-0.43 rad/s with the turn trim pinned at its 0.30 cap on every walk. The
-mechanism: Nav2's controller corrects heading with small, sign-changing yaw
-rates (a few hundredths of a rad/s); stick_for lifts every one of them to the
-dead-zone floor, stick 0.3 = 0.18 rad/s, and the trim -- dividing its error by
-that floor -- pushes the stick further while the robot's yaw lags a reversal.
-Each tiny correction became a full turn, the robot overshot, and the next
-correction went the other way.
+On 2026-11-23 the Pictlab route walked straight lines as a left-right zigzag:
+every small heading correction was lifted to the in-place floor (stick 0.3)
+and trimmed against the gait's own sway. The trim went and a hysteresis came
+in, but the turns it let through were still lifted to stick 0.3 -- and a
+rosbag of the 2026-11-24 mission showed stick 0.3 turns the robot 0.37 rad/s
+while walking, not the 0.18 it does in place: Nav2's 0.14 became 0.36-0.41,
+~2.5x the ask, and MPPI corrected back and forth at 0.28 Hz.
 
-So while walking (a forward target), a turn under WALK_TURN_ON_RADPS is no
-turn; once turning it carries on until under WALK_TURN_OFF_RADPS (hysteresis,
-so a request hovering at the threshold does not flicker), and it is the
-curve's open-loop stick with no trim: the yaw rate odometry reports while
-walking is mostly the gait's own sway. A turn in place (no forward target)
-keeps the floor lift and the trim: rotating to a heading needs them.
+So while walking (a forward target) a turn under WALK_TURN_DEADBAND_RADPS is
+no turn, one under WALK_TURN_CURVE's first speed scales linearly to stick 0
+(no lift), and above it the curve; open loop, no trim. A turn in place (no
+forward target) keeps TURN_CURVE's floor and the trim. Each goal's summary
+reports the walking turn response by stick band, measured WALK_TURN_LAG_S
+after the stick, to calibrate the unmeasured low end.
 """
+import math
+
 import pytest
 
-from joy_mapping import JOY_HZ, TURN_CURVE, stick_for
-from joy_trim import WALK_TURN_OFF_RADPS, WALK_TURN_ON_RADPS, ClosedLoop, Measured
+from joy_mapping import JOY_HZ, TURN_CURVE, WALK_TURN_CURVE, stick_for
+from joy_trim import (
+    WALK_TURN_BANDS,
+    WALK_TURN_DEADBAND_RADPS,
+    WALK_TURN_LAG_S,
+    ClosedLoop,
+    Measured,
+    walk_turn_stick,
+)
 
 DT = 1.0 / JOY_HZ
 
 
-def _measured(vx=0.3, wz=0.0):
-    return Measured(vx=vx, wz=wz, age_s=0.05)
+def _measured(vx=0.3, wz=0.0, age_s=0.05):
+    return Measured(vx=vx, wz=wz, age_s=age_s)
 
 
-def test_the_thresholds_sit_under_the_floor_and_off_under_on():
-    floor_speed = TURN_CURVE[0][1]
-    assert 0 < WALK_TURN_OFF_RADPS < WALK_TURN_ON_RADPS <= floor_speed / 2
-
-
-def test_small_sign_changing_corrections_while_walking_give_no_turn():
+def test_a_turn_in_the_deadband_while_walking_is_no_turn_and_is_counted():
     loop = ClosedLoop()
     for i in range(200):
-        wz = 0.03 if i % 3 else -0.04
+        wz = 0.02 if i % 3 else -0.025
         _, turn = loop.sticks(0.3, wz, _measured(wz=0.4 if i % 2 else -0.4), DT)
         assert turn == 0.0
     assert loop.turn.trim == 0.0
+    assert "turn held at 0 while walking on 200 ticks" in loop.summary()
 
 
-def test_a_real_turn_while_walking_uses_the_curve_and_no_trim():
+def test_the_deadband_edge():
+    assert walk_turn_stick(0.0) == 0.0
+    assert walk_turn_stick(WALK_TURN_DEADBAND_RADPS - 1e-6) == 0.0
+    assert walk_turn_stick(WALK_TURN_DEADBAND_RADPS) > 0.0
+
+
+def test_under_the_curve_the_stick_is_linear_to_zero_and_never_lifted():
+    floor_stick, floor_speed = WALK_TURN_CURVE[0]
+    assert walk_turn_stick(0.14) == pytest.approx(0.1135, abs=1e-3)       # 0.30 * 0.14 / 0.37
+    for wz in (0.03, 0.05, 0.1, 0.2, 0.3, 0.36):
+        assert walk_turn_stick(wz) == pytest.approx(floor_stick * wz / floor_speed)
+        assert walk_turn_stick(wz) < floor_stick
     loop = ClosedLoop()
-    for _ in range(100):
-        # the robot apparently far short of the target: an untrimmed stick anyway
-        _, turn = loop.sticks(0.3, 0.12, _measured(wz=0.0), DT)
-        assert turn == pytest.approx(stick_for(0.12, TURN_CURVE))
+    for _ in range(50):
+        _, turn = loop.sticks(0.3, 0.14, _measured(wz=0.0), DT)
+        assert turn == pytest.approx(0.30 * 0.14 / 0.37)                  # never 0.3, never trimmed
     assert loop.turn.trim == 0.0
-    _, turn = loop.sticks(0.3, -0.5, _measured(wz=0.0), DT)
+
+
+def test_on_the_curve_the_walking_curve_gives_the_stick():
+    assert walk_turn_stick(0.37) == pytest.approx(0.30)                   # continuous at the joint
+    assert walk_turn_stick(0.46) == pytest.approx(0.35)
+    assert walk_turn_stick(0.63) == pytest.approx(0.45)
+    assert walk_turn_stick(5.0) == pytest.approx(WALK_TURN_CURVE[-1][0])  # saturates
+    loop = ClosedLoop()
+    for _ in range(20):
+        _, turn = loop.sticks(0.3, 0.46, _measured(wz=0.0), DT)
+        assert turn == pytest.approx(0.35)
+
+
+def test_the_walking_stick_rises_with_the_asked_rate():
+    sticks = [walk_turn_stick(v / 100) for v in range(0, 120)]
+    assert sticks == sorted(sticks)
+
+
+def test_left_and_right_are_mirror_images():
+    for wz in (0.02, 0.03, 0.1, 0.14, 0.37, 0.46, 0.7, 2.0):
+        assert walk_turn_stick(-wz) == -walk_turn_stick(wz)
+        left, right = ClosedLoop(), ClosedLoop()
+        assert left.sticks(0.3, wz, _measured(), DT)[1] == -right.sticks(0.3, -wz, _measured(), DT)[1]
+
+
+def test_a_turn_in_place_is_unchanged_the_turn_curve_with_its_floor_and_trim():
+    loop = ClosedLoop()
+    _, turn = loop.sticks(0.0, 0.05, None, DT)
+    assert turn == TURN_CURVE[0][0]                                       # lifted to the floor
+    _, turn = loop.sticks(0.0, -0.5, None, DT)
     assert turn == pytest.approx(stick_for(-0.5, TURN_CURVE))
-
-
-def test_hysteresis_keeps_a_walking_turn_until_it_falls_under_the_off_threshold():
-    loop = ClosedLoop()
-    between = (WALK_TURN_ON_RADPS + WALK_TURN_OFF_RADPS) / 2
-    assert loop.sticks(0.3, between, _measured(), DT)[1] == 0.0       # not started yet
-    assert loop.sticks(0.3, WALK_TURN_ON_RADPS + 0.01, _measured(), DT)[1] > 0
-    assert loop.sticks(0.3, between, _measured(), DT)[1] > 0          # still turning
-    assert loop.sticks(0.3, WALK_TURN_OFF_RADPS - 0.01, _measured(), DT)[1] == 0.0
-    assert loop.sticks(0.3, between, _measured(), DT)[1] == 0.0       # stopped again
-
-
-def test_a_walking_turn_that_reverses_must_clear_the_on_threshold_again():
-    loop = ClosedLoop()
-    assert loop.sticks(0.3, 0.15, _measured(), DT)[1] > 0
-    between = (WALK_TURN_ON_RADPS + WALK_TURN_OFF_RADPS) / 2
-    assert loop.sticks(0.3, -between, _measured(), DT)[1] == 0.0
-    assert loop.sticks(0.3, -0.15, _measured(), DT)[1] < 0
-
-
-def test_a_turn_in_place_still_gets_the_floor_and_the_trim():
-    loop = ClosedLoop()
-    _, turn = loop.sticks(0.0, 0.05, _measured(vx=0.0, wz=0.0), DT)
-    assert turn >= TURN_CURVE[0][0]                                   # lifted to the floor (or past it)
     for _ in range(40):
         loop.sticks(0.0, 0.3, _measured(vx=0.0, wz=0.05), DT)
-    assert loop.turn.trim > 0                                         # trimmed up
+    assert loop.turn.trim > 0                                             # trimmed up
 
 
-def test_the_summary_counts_the_walking_turns_held_at_zero():
+def test_walking_drops_an_in_place_trim():
     loop = ClosedLoop()
-    for _ in range(10):
-        loop.sticks(0.3, 0.02, _measured(), DT)
-    assert "turn held at 0 while walking on 10 ticks" in loop.summary()
+    for _ in range(40):
+        loop.sticks(0.0, 0.3, _measured(vx=0.0, wz=0.05), DT)
+    assert loop.turn.trim > 0
+    _, turn = loop.sticks(0.3, 0.3, _measured(wz=0.05), DT)
+    assert loop.turn.trim == 0.0 and turn == pytest.approx(walk_turn_stick(0.3))
+
+
+# -- the walking turn response, by stick band ----------------------------------
+
+
+def _walk(loop, wz_ask, wz_measured, ticks, age_s=0.0):
+    for _ in range(ticks):
+        loop.sticks(0.3, wz_ask, _measured(wz=wz_measured, age_s=age_s), DT)
+
+
+def _counts(loop):
+    return [n for _stick_sum, _wz_sum, n in loop._walk_response]
+
+
+def test_the_response_pairs_a_measurement_with_the_stick_sent_the_lag_before():
+    # 30 ticks asking 0.14 (stick ~0.114, band 0.1-0.2), then 20 asking 0.46
+    # (stick 0.35, band 0.3-0.4), the robot measured turning 0.12 then 0.50.
+    loop = ClosedLoop()
+    _walk(loop, 0.14, 0.12, 30)
+    _walk(loop, 0.46, 0.50, 20)
+    # Tick k (from 1) is at time (k-1)*DT; a fresh measurement pairs with the
+    # stick in force WALK_TURN_LAG_S earlier, so the first ticks -- no history
+    # that far back -- count nowhere, and the first ticks after the switch
+    # still count for the old stick.
+    lag_ticks = math.ceil(WALK_TURN_LAG_S / DT)                           # 4 at 22 Hz
+    counts = _counts(loop)
+    assert counts[1] == 30                                                # 30 - lag_ticks + lag_ticks
+    assert counts[3] == 20 - lag_ticks
+    assert sum(counts) == 50 - lag_ticks
+    response = loop.walk_response()
+    # The 0.1-0.2 band saw 26 x 0.12 and 4 x 0.50 (the old stick, measured after the switch).
+    old = (26 * 0.12 + 4 * 0.50) / 30
+    assert f"stick 0.1-0.2 (mean 0.11) -> {old:.2f} rad/s (n 30)" in response
+    assert f"stick 0.3-0.4 (mean 0.35) -> 0.50 rad/s (n {20 - lag_ticks})" in response
+    for omitted in ("0.02-0.1", "0.2-0.3", "0.4+"):
+        assert omitted not in response
+    assert response in loop.summary()
+
+
+def test_the_pairing_also_allows_for_the_measurement_age():
+    # A measurement 0.3 s old shows the robot as it was 0.3 s ago, turning
+    # under the stick sent 0.45 s ago.
+    loop = ClosedLoop()
+    _walk(loop, 0.14, 0.12, 30)
+    before = _counts(loop)
+    _walk(loop, 0.46, 0.50, 6, age_s=0.3)                                 # 6 ticks = 0.27 s
+    after = _counts(loop)
+    assert after[3] == before[3] == 0
+    assert after[1] == before[1] + 6
+
+
+def test_the_response_is_signed_so_turning_as_asked_is_positive():
+    loop = ClosedLoop()
+    _walk(loop, -0.14, -0.10, 30)
+    assert "stick 0.1-0.2 (mean 0.11) -> 0.10 rad/s" in loop.walk_response()
+    loop = ClosedLoop()
+    _walk(loop, -0.14, 0.05, 30)                                          # turned the wrong way
+    assert "stick 0.1-0.2 (mean 0.11) -> -0.05 rad/s" in loop.walk_response()
+
+
+def test_only_walking_ticks_with_a_fresh_measurement_and_a_turn_count():
+    loop = ClosedLoop()
+    for _ in range(30):
+        loop.sticks(0.3, 0.14, None, DT)                                  # no measurement
+    for _ in range(30):
+        loop.sticks(0.0, 0.3, _measured(vx=0.0, wz=0.3), DT)              # turning in place
+    for _ in range(30):
+        loop.sticks(0.3, 0.0, _measured(wz=0.02), DT)                     # walking, no turn
+    assert loop.walk_response() == "walking turn response: none measured"
+    assert "walking turn response: none measured" in loop.summary()
+
+
+@pytest.mark.parametrize("ask, band", [
+    (0.03, "0.02-0.1"), (0.1, "0.02-0.1"), (0.14, "0.1-0.2"), (0.3, "0.2-0.3"),
+    (0.46, "0.3-0.4"), (0.48, "0.3-0.4"), (0.63, "0.4+"), (2.0, "0.4+"),
+])
+def test_each_ask_lands_in_its_stick_band(ask, band):
+    loop = ClosedLoop()
+    _walk(loop, ask, 0.1, 20)
+    labels = [f"{lo:g}+" if hi is None else f"{lo:g}-{hi:g}" for lo, hi in WALK_TURN_BANDS]
+    counts = dict(zip(labels, _counts(loop), strict=True))
+    assert counts[band] > 0 and sum(counts.values()) == counts[band], counts
+
+
+def test_a_reset_clears_the_history_and_a_goal_end_the_response():
+    loop = ClosedLoop()
+    _walk(loop, 0.14, 0.12, 30)
+    counted = sum(_counts(loop))
+    loop.reset()                                                          # JoyDriver's next dt is 0
+    loop.sticks(0.3, 0.14, _measured(wz=0.12), 0.0)
+    assert sum(_counts(loop)) == counted                                  # nothing that far back yet
+    summary = loop.end_goal()
+    assert "walking turn response: stick 0.1-0.2" in summary
+    assert loop.walk_response() == "walking turn response: none measured"
 
 
 # -- the last centimetres: Nav2's smallest forward asks are no step ------------

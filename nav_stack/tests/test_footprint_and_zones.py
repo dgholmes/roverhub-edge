@@ -45,7 +45,8 @@ NOSE = BODY_LENGTH / 2
 HALF_WIDTH = BODY_WIDTH / 2
 CIRCUMSCRIBED = math.hypot(NOSE, HALF_WIDTH)
 WORST_STOP_S = 0.891
-DOORWAY_HALF_WIDTH = 0.45   # a 0.9 m doorway
+# The slow zone's sides: the body's half-width plus at most this much.
+PATH_MARGIN_M = 0.1
 # The approach must look further ahead in time than the worst stop by at least
 # this much: the monitor's own latency and the scans' rate, both unmeasured.
 APPROACH_TIME_MARGIN_S = 0.25
@@ -340,10 +341,13 @@ def test_the_slow_zone_leaves_a_whole_stopping_distance_before_the_approach_acts
     assert slow_front >= approach_reach + cruise(params) * WORST_STOP_S + MIN_FRONT_MARGIN
 
 
-def test_the_slow_zone_slows_in_a_doorway_without_spanning_the_room(params):
+def test_the_slow_zone_is_the_bodys_path_not_the_corridor(params):
+    # Wide enough to hold the body, narrow enough that a corridor's walls do
+    # not sway in and out of it: at +-0.45 they did, and the speed after the
+    # monitor flipped 0.15 <-> 0.4 m/s along Pictlab's corridors (2026-11-24).
     _, _, y0, y1 = polygon(params, "slow_zone")
     for half in (-y0, y1):
-        assert HALF_WIDTH < half <= DOORWAY_HALF_WIDTH
+        assert HALF_WIDTH < half <= HALF_WIDTH + PATH_MARGIN_M
 
 
 def test_slowing_down_never_asks_below_the_forward_floor(params):

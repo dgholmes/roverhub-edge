@@ -40,9 +40,13 @@ stdin  one JSON object per line:
                             "block_m": f, "inflate_m": f, "budget_s": f}}
                                                 other ways to the goal on the
                                                 planning grid (see OTHER WAYS)
-       Goals and poses are in the `map` frame. A null goal yaw means "face the
-       direction of travel": the yaw of the vector from the latest /amcl_pose
-       to the goal, or 0.0 if no pose has arrived yet. `id` is the parent's
+       Goals and poses are in the `map` frame. A null goal yaw means "arrive
+       facing the way the path arrives": planner_server is asked for the path
+       first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
+       usable plan within PREPLAN_TIMEOUT_S, the yaw of the vector from the
+       latest robot position to the goal, or 0.0 if no pose has arrived yet
+       (CHOOSING A NULL YAW). A follow line's null yaw is its last segment's.
+       `id` is the parent's
        number for the goal (a natural number; optional) and is echoed on every
        goal_state line about it. Every goal line first cancels the previous
        goal, so a replacement Nav2 rejects cannot orphan it
@@ -361,6 +365,39 @@ matters: an attempt preempted by a newer one is aborted too, and must not
 read as a failure. Every part of this is display: nothing here sends, cancels
 or changes a goal because of it.
 
+CHOOSING A NULL YAW (2026-11-24). A mission waypoint with no heading used to
+face the straight-line bearing from the robot to the goal. Nav2 does not walk
+that line: NavFn with the steep inflation plans down the corridor's middle,
+and the path's last stretch often points elsewhere. The goal checker
+(yaw_goal_tolerance 0.35 rad) and MPPI's GoalAngleCritic (inside 0.5 m) then
+turned the robot in its last half-metre -- on the 2026-11-24 Pictlab run the
+goal yaw and the arrival direction differed by 26-30 deg at two waypoints, and
+the robot swept 64 and 95 deg of yaw in its last 0.8 m; one waypoint looped
+262 deg. So a null-yaw goal now asks planner_server for its path first
+(ComputePathToPose on PREPLAN_ACTION, planner PREPLAN_PLANNER_ID, from the
+robot's current pose) and faces along the path's last ARRIVAL_YAW_BACK_M
+(arrival_yaw). The navigator plans again itself, from the same costmap, so
+its path should end the same way.
+
+  * Nothing waits for it. The request goes from the stdin thread; the answer,
+    a refusal, PREPLAN_TIMEOUT_S, a cancel or a newer goal settles the goal
+    (PrePlanGate), on whichever thread brings it, once.
+  * Without a usable plan -- timeout, rejected, aborted (the single-goal
+    planner preempted by a cancelled goal's still-running tree, say), no
+    planner, a path under ARRIVAL_YAW_MIN_M -- the bearing is used, as before.
+    One stderr line per goal says which, and the angle between the two.
+  * Supersede: a newer goal or a cancel arriving while the plan is pending
+    settles it at once; it is never sent. A cancel ends it "canceled" (said
+    by this child, since Nav2 never saw it); a newer goal drops it silently.
+    The verdict and the send are under supersede_previous_goal's lock, so a
+    goal line cannot slip between them.
+  * THE PLANNED PATH: the pre-plan's goal id is generated here and passed to
+    PathFeed.ignore before the request goes, so its accepted / aborted
+    entries in the planner's status are never counted as the goal's attempt.
+    Its /plan, stamped after the goal began, is drawn: it is this goal's path.
+  * Explicit yaws are untouched, and so are follow lines (route_poses already
+    faces along the last segment).
+
 Why the id (Task 8): GoalTracker silences a superseded goal's callbacks once
 the new goal's line has been read, but a terminal word written just BEFORE that
 is already in the pipe, and the parent would read it as the new goal's
@@ -444,6 +481,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 
 # Pure math, no numpy: the bridge imports this module for its constants.
 from lidar_mount import MOUNT_MISSING, base_from_scan, compose, mount_or_none, scan_from_base
@@ -579,6 +617,27 @@ NAV_PATH_TOLERANCE_M = 0.03
 # The last line again after this long with nothing new: under the console's
 # NAV_PATH_STALE_S (5 s), so a route Nav2 stopped replanning stays drawn.
 NAV_PATH_KEEPALIVE_S = 2.0
+
+# Choosing a null yaw (CHOOSING A NULL YAW in the module doc). The planner's
+# own action and the id nav2_quad.yaml's planner_server and the trees use.
+PREPLAN_ACTION = "compute_path_to_pose"
+PREPLAN_PLANNER_ID = "GridBased"
+# The longest a goal waits for its pre-plan before it is sent with the bearing.
+# NavFn on the site maps answers in tens of milliseconds; a planner that has
+# not answered in this long is busy, gone or preempted.
+PREPLAN_TIMEOUT_S = 1.5
+# How long to wait for planner_server's action to be discovered, on the stdin
+# thread: short, because a missing planner only costs the fallback.
+PREPLAN_SERVER_WAIT_S = 0.2
+# The arrival direction is read over the path's last half-metre: the stretch
+# where the goal checker and MPPI's GoalAngleCritic (within 0.5 m) turn the
+# robot to the goal's yaw.
+ARRIVAL_YAW_BACK_M = 0.5
+# Shorter than this between that point and the end, the path says nothing
+# about a direction (the robot is all but on the goal): the bearing is used.
+ARRIVAL_YAW_MIN_M = 0.1
+# How many pre-plan ids PathFeed keeps leaving out of the planner's status.
+PREPLAN_IGNORE_MAX = 16
 
 # The walk check (WALK CHECK in the module doc).
 # Once a second. One check is ~0.012 s of one core on a desktop over the
@@ -1291,6 +1350,10 @@ class PathFeed:
         self._keepalive_s = keepalive_s
         self._gen = 0
         self._live = False
+        # The relay's own pre-plans (CHOOSING A NULL YAW), newest last: their
+        # attempts are not the goal's. Kept across goals -- a pre-plan still
+        # running when the next goal begins is stamped after it -- and bounded.
+        self._ignored: list = []
         self._reset(None, 0.0)
 
     def _reset(self, goal_id: "int | None", since_s: float) -> None:
@@ -1332,13 +1395,28 @@ class PathFeed:
             self._failed = False
             self._dirty = True
 
+    def ignore(self, key) -> None:
+        """Leave the planner attempt `key` (its goal id's uuid bytes, as
+        on_status gets them) out of every status array from now on: the
+        relay's own pre-plan, which is not one of the goal's attempts. Call
+        BEFORE its request is sent, so no array can carry it first."""
+        with self._lock:
+            if key not in self._ignored:
+                self._ignored.append(key)
+                del self._ignored[:-PREPLAN_IGNORE_MAX]
+
     def on_status(self, attempts) -> None:
         """The planner's status array, as (uuid key, stamp s, status) per
         attempt. The newest attempt ABORTED, and stamped after the goal was
         sent, sets `failed` -- once per attempt, so a re-sent array cannot set
-        it again after a /plan cleared it."""
+        it again after a /plan cleared it. Attempts passed to `ignore` (the
+        relay's pre-plans) are not the goal's and are left out first."""
+        with self._lock:
+            ignored = list(self._ignored)
         newest = None
         for key, stamp_s, status in attempts:
+            if key in ignored:
+                continue
             if isinstance(stamp_s, (int, float)) and math.isfinite(stamp_s) and (
                     newest is None or stamp_s > newest[1]):
                 newest = (key, stamp_s, status)
@@ -1400,6 +1478,126 @@ def goal_yaw(yaw: "float | None", goal_x: float, goal_y: float, pose: "tuple[flo
     if dx == 0.0 and dy == 0.0:
         return 0.0
     return math.atan2(dy, dx)
+
+
+def arrival_yaw(points, back_m: float = ARRIVAL_YAW_BACK_M,
+                min_m: float = ARRIVAL_YAW_MIN_M) -> "float | None":
+    """The direction a planned path arrives in: from the point `back_m` before
+    its end, measured along the path (interpolated between its points), to its
+    last point. A path shorter than `back_m` is read from its first point.
+    None when that stretch is under `min_m` -- an empty path, one point, or a
+    goal the robot is all but on -- and then there is no direction to read.
+    Non-finite points are left out."""
+    pts = _finite_points(points)
+    if len(pts) < 2:
+        return None
+    end = pts[-1]
+    anchor = pts[0]
+    walked = 0.0
+    for i in range(len(pts) - 1, 0, -1):
+        b, a = pts[i], pts[i - 1]
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        if walked + seg >= back_m:
+            u = (back_m - walked) / seg  # seg > 0 here: walked < back_m
+            anchor = (b[0] + u * (a[0] - b[0]), b[1] + u * (a[1] - b[1]))
+            break
+        walked += seg
+    dx, dy = end[0] - anchor[0], end[1] - anchor[1]
+    if math.hypot(dx, dy) < min_m:
+        return None
+    return math.atan2(dy, dx)
+
+
+def angle_between_deg(a: float, b: float) -> float:
+    """The unsigned angle between two yaws, in degrees, 0..180."""
+    return abs(math.degrees(_wrap(a - b)))
+
+
+def choose_goal_yaw(goal_x: float, goal_y: float, pose: "tuple[float, float] | None",
+                    path_points, why: str) -> "tuple[float, str, str]":
+    """A null-yaw goal's yaw (CHOOSING A NULL YAW): (yaw, source, note).
+
+    `path_points` is the pre-plan's path in the map frame, or None when there
+    is none -- and `why` then says why not ("timeout", "rejected", "aborted",
+    "no_server", ...). The path's arrival direction (arrival_yaw) is used
+    when it has one, source "path"; otherwise the bearing from `pose` to the
+    goal (goal_yaw), source "bearing". `note` is the one line logged for the
+    goal: which was used and, when both exist, the angle between them."""
+    bearing = goal_yaw(None, goal_x, goal_y, pose)
+    path_yaw = arrival_yaw(path_points) if path_points is not None else None
+    if path_yaw is not None:
+        note = (f"yaw from the plan's end {math.degrees(path_yaw):.1f} deg "
+                f"(bearing {math.degrees(bearing):.1f} deg, "
+                f"{angle_between_deg(path_yaw, bearing):.1f} deg apart)")
+        if pose is None:
+            note += " -- no pose yet for the bearing"
+        return path_yaw, "path", note
+    if path_points is not None:
+        why = "path too short"
+    return bearing, "bearing", f"yaw from the bearing {math.degrees(bearing):.1f} deg (no plan: {why})"
+
+
+class PrePlanGate:
+    """One null-yaw goal's wait for its pre-plan, apart from ROS so it can be
+    tested (CHOOSING A NULL YAW).
+
+    Settled exactly once, by whichever comes first: the plan's result, the
+    planner refusing or failing it, PREPLAN_TIMEOUT_S, a newer goal, or a
+    cancel. `settle` answers what the goal does now -- "send" it, "cancel" it
+    (a cancel arrived while it waited: it is never sent) or "drop" it (a newer
+    goal superseded it: it is never sent and says nothing) -- or None to a
+    second caller. Call it under the lock supersede_previous_goal takes, and
+    send under the same lock: a goal line read in between would otherwise
+    begin a newer goal that this stale one then preempts in Nav2.
+
+    `attach` stores the planner goal's handle; after settling, `handle_to_cancel`
+    hands it back unless the plan finished (a planner still working on a goal
+    nobody waits for would hold up the navigator's first plan)."""
+
+    def __init__(self, tracker: "GoalTracker", token: int) -> None:
+        self._lock = threading.Lock()
+        self._tracker = tracker
+        self._token = token
+        self._settled = False
+        self._planned = False
+        self._handle = None
+
+    @property
+    def token(self) -> int:
+        return self._token
+
+    def settled(self) -> bool:
+        with self._lock:
+            return self._settled
+
+    def settle(self, planned: bool = False) -> "str | None":
+        with self._lock:
+            if self._settled:
+                return None
+            self._settled = True
+            self._planned = planned
+        if not self._tracker.is_current(self._token):
+            return "drop"
+        if self._tracker.cancel_requested(self._token):
+            return "cancel"
+        return "send"
+
+    def attach(self, handle) -> bool:
+        """Keep the planner's handle. False when the gate has already settled
+        without its plan: the caller cancels that planner goal then."""
+        with self._lock:
+            if self._settled:
+                return False
+            self._handle = handle
+            return True
+
+    def handle_to_cancel(self):
+        """After settling: the planner goal to cancel, or None."""
+        with self._lock:
+            if not self._settled or self._planned:
+                return None
+            handle, self._handle = self._handle, None
+            return handle
 
 
 def goal_state_for_status(status: int) -> str:
@@ -2245,6 +2443,14 @@ def _emit(obj: dict) -> None:
         sys.stdout.flush()
 
 
+def _note(text: str) -> None:
+    """One informational line on stderr, which the bridge's process inherits
+    (its journal). Never on stdout: that is the line protocol, and the bridge
+    reads anything it does not know there as malformed."""
+    sys.stderr.write(f"nav relay: {text}\n")
+    sys.stderr.flush()
+
+
 def parse_args(argv: "list[str]") -> "tuple[int, float, float, bool, bool]":
     """(domain_id, max_speed, scan_hz, idle_relocalise, walk_check) from the
     command line. A scan_hz that is not a finite number above zero turns the
@@ -2271,7 +2477,7 @@ def main() -> int:
 
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
-    from nav2_msgs.action import FollowPath, NavigateToPose
+    from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -2288,6 +2494,7 @@ def main() -> int:
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
     from tf2_ros import Buffer, TransformListener
+    from unique_identifier_msgs.msg import UUID
 
     # numpy, through scan_locate: like rclpy, never at module level.
     import scan_locate
@@ -2310,10 +2517,12 @@ def main() -> int:
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
     # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
     # its route_options.PlanGrid), built on first use (OTHER WAYS).
+    # "preplan": (PrePlanGate, its finish) of the null-yaw goal waiting for
+    # its pre-plan, or None (CHOOSING A NULL YAW).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None,
-             "planning_map": None, "plan_grid": None}
+             "planning_map": None, "plan_grid": None, "preplan": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -2633,10 +2842,140 @@ def main() -> int:
             handle.cancel_goal_async()
         handle.get_result_async().add_done_callback(lambda f: on_result(token, gid, f))
 
+    def send_nav_goal(token: int, gid: "int | None", x: float, y: float, yaw: float) -> None:
+        request = NavigateToPose.Goal()
+        request.pose = stamped(x, y, yaw)
+        client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
+
+    # --- CHOOSING A NULL YAW: the pre-plan ------------------------------------
+    planner_client = ActionClient(node, ComputePathToPose, PREPLAN_ACTION)
+
+    def finish_preplan(gate: PrePlanGate, gid: "int | None", goal: dict, points, why: str,
+                       timer: dict) -> None:
+        """Settle a null-yaw goal's pre-plan (once; later calls do nothing)
+        and act on the verdict. The check and the send share
+        supersede_previous_goal's lock, so a goal line read meanwhile either
+        supersedes this one before the check (it is dropped, never sent) or
+        begins after the send (Nav2 then hears the two in order, and the
+        stale one is cancelled on acceptance like any goal superseded in
+        flight)."""
+        note = None
+        with state_lock:
+            verdict = gate.settle(planned=why == "planned")
+            if verdict is None:
+                return
+            if state["preplan"] is not None and state["preplan"][0] is gate:
+                state["preplan"] = None
+            if verdict == "send":
+                yaw, _source, note = choose_goal_yaw(goal["x"], goal["y"], state["pose"], points, why)
+                try:
+                    send_nav_goal(gate.token, gid, goal["x"], goal["y"], yaw)
+                except Exception as exc:  # noqa: BLE001 -- the parent must hear a terminal word
+                    _emit({"error": f"goal request failed: {exc!r}"})
+                    _emit(goal_state_line("rejected", gid))
+                    tracker.end(gate.token)
+                    verdict = "failed"
+        if timer.get("t") is not None:
+            timer["t"].cancel()
+        handle = gate.handle_to_cancel()
+        if handle is not None:
+            # Nobody waits for this plan any more: free the planner for the
+            # navigator's own first attempt.
+            handle.cancel_goal_async()
+        if verdict == "send":
+            _note(f"goal {gid}: {note}")
+        elif verdict == "cancel":
+            # Never sent, so Nav2 will never say it: the terminal word is ours.
+            _emit(goal_state_line("canceled", gid))
+            tracker.end(gate.token)
+            _note(f"goal {gid}: canceled while its plan was pending; not sent")
+        elif verdict == "drop":
+            _note(f"goal {gid}: superseded while its plan was pending; not sent")
+
+    def end_preplan(why: str) -> None:
+        """Settle whatever pre-plan is pending now: on a cancel (it ends as
+        "canceled") or a newer goal (it is dropped)."""
+        with state_lock:
+            pending = state["preplan"]
+        if pending is not None:
+            pending[1](None, why)
+
+    def preplan_goal(token: int, gid: "int | None", goal: dict) -> None:
+        """Ask planner_server for the path before a null-yaw goal is sent, and
+        send it facing along the path's end. Nothing here waits for the plan
+        (only, at most PREPLAN_SERVER_WAIT_S, for an undiscovered planner):
+        the answer, a refusal, PREPLAN_TIMEOUT_S, a cancel or a newer goal
+        settles it, on whichever thread brings it (finish_preplan)."""
+        gate = PrePlanGate(tracker, token)
+        timer: dict = {"t": None}
+
+        def finish(points, why: str) -> None:
+            try:
+                finish_preplan(gate, gid, goal, points, why, timer)
+            except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+                _emit({"error": f"goal pre-plan failed: {exc!r}"})
+
+        def on_plan_result(future) -> None:
+            try:
+                if gate.settled():
+                    return
+                response = future.result()
+                if response.status != STATUS_SUCCEEDED:
+                    finish(None, "canceled" if response.status == STATUS_CANCELED else "aborted")
+                    return
+                points = plan_in_map(response.result.path)
+                finish(points, "planned" if points is not None else "no map transform")
+            except Exception as exc:  # noqa: BLE001
+                finish(None, f"result failed: {exc!r}")
+
+        def on_plan_response(future) -> None:
+            try:
+                handle = future.result()
+            except Exception as exc:  # noqa: BLE001
+                finish(None, f"request failed: {exc!r}")
+                return
+            try:
+                if not handle.accepted:
+                    finish(None, "rejected")
+                    return
+                if not gate.attach(handle):
+                    handle.cancel_goal_async()
+                    return
+                handle.get_result_async().add_done_callback(on_plan_result)
+            except Exception as exc:  # noqa: BLE001
+                finish(None, f"request failed: {exc!r}")
+
+        with state_lock:
+            state["preplan"] = (gate, finish)
+        if not planner_client.wait_for_server(timeout_sec=PREPLAN_SERVER_WAIT_S):
+            finish(None, "no_server")
+            return
+        if gate.settled():
+            return
+        # Our own goal id, left out of the planner's status for the path feed
+        # BEFORE the request goes: this attempt is not one of the goal's.
+        key = uuid.uuid4().bytes
+        path_feed.ignore(key)
+        with state_lock:
+            pose = state["pose"]
+        request = ComputePathToPose.Goal()
+        request.goal = stamped(goal["x"], goal["y"], goal_yaw(None, goal["x"], goal["y"], pose))
+        request.planner_id = PREPLAN_PLANNER_ID
+        request.use_start = False  # from the robot's pose in the global costmap
+        timer["t"] = threading.Timer(PREPLAN_TIMEOUT_S, finish, args=(None, "timeout"))
+        timer["t"].daemon = True
+        timer["t"].start()
+        try:
+            planner_client.send_goal_async(request, goal_uuid=UUID(uuid=list(key))).add_done_callback(
+                on_plan_response)
+        except Exception as exc:  # noqa: BLE001
+            finish(None, f"request failed: {exc!r}")
+
     def send_goal(goal: dict) -> None:
         gid = goal.get("id")
         # First, whatever becomes of this goal: the previous one is over.
         token = supersede_previous_goal(tracker, state, state_lock)
+        end_preplan("superseded")
         with state_lock:
             state["walk_goal"] = (token, gid)
         # The planned path starts afresh: nothing older is this goal's.
@@ -2646,12 +2985,10 @@ def main() -> int:
             _emit(goal_state_line("rejected", gid))
             tracker.end(token)
             return
-        with state_lock:
-            pose = state["pose"]
-        yaw = goal_yaw(goal["yaw"], goal["x"], goal["y"], pose)
-        request = NavigateToPose.Goal()
-        request.pose = stamped(goal["x"], goal["y"], yaw)
-        client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
+        if goal["yaw"] is not None:
+            send_nav_goal(token, gid, goal["x"], goal["y"], goal["yaw"])
+            return
+        preplan_goal(token, gid, goal)
 
     follow_client = ActionClient(node, FollowPath, FOLLOW_ACTION)
 
@@ -2659,6 +2996,7 @@ def main() -> int:
         """WALKING A CHOSEN ROUTE: a FollowPath goal through the points."""
         gid = goal.get("id")
         token = supersede_previous_goal(tracker, state, state_lock)
+        end_preplan("superseded")
         with state_lock:
             state["walk_goal"] = (token, gid)
         points = goal["points"]
@@ -2685,6 +3023,8 @@ def main() -> int:
         if tracker.active() is None:
             return
         tracker.request_cancel()
+        # A goal still waiting for its pre-plan is never sent: it ends here.
+        end_preplan("canceled")
         with state_lock:
             handle = state["handle"]
         if handle is not None:

@@ -33,6 +33,14 @@ TRIGGER_AXES = (2, 5)
 # (stick, speed) ascending. Forward m/s, turn rad/s, strafe m/s.
 FORWARD_CURVE = ((0.3, 0.07), (0.4, 0.09), (0.5, 0.31), (0.6, 0.38), (0.8, 0.51), (1.0, 0.64))
 TURN_CURVE = ((0.3, 0.18), (0.4, 0.27), (0.5, 0.63), (0.6, 0.78), (0.8, 1.04))
+# The turn stick while walking forward turns the robot faster than the same
+# stick in place. Measured from a rosbag of the Pictlab mission, 2026-11-24
+# 10:36 on rover-jetson: walking 0.2-0.5 m/s, steady sticks, /odom yaw rate
+# 0.15 s after the stick -- 0.30 -> 0.37 rad/s (n 135), 0.35 -> 0.46, 0.40 ->
+# 0.49, 0.45 -> 0.63. The top two points are TURN_CURVE's, unmeasured while
+# walking. Under 0.3 is unmeasured too: the bridge had never sent it walking.
+# joy_trim scales linearly to 0 below the first point instead of lifting.
+WALK_TURN_CURVE = ((0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6, 0.78), (0.8, 1.04))
 STRAFE_CURVE = ((0.7, 0.10), (0.9, 0.27), (1.0, 0.32))
 
 

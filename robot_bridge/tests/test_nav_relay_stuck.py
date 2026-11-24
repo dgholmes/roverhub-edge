@@ -161,7 +161,7 @@ def test_route_options_job_without_a_map():
 
 
 def test_the_ros_half_walks_with_follow_path_on_the_controller():
-    assert "from nav2_msgs.action import FollowPath, NavigateToPose" in SOURCE
+    assert "from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose" in SOURCE
     assert "ActionClient(node, FollowPath, FOLLOW_ACTION)" in SOURCE
     assert relay.FOLLOW_ACTION == "follow_path"
     assert relay.FOLLOW_CONTROLLER_ID == "FollowPath"

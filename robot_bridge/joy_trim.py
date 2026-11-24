@@ -55,7 +55,8 @@ Why the stick never goes under the curve's floor. Below it the robot does
 nothing useful (measured 2026-10-30), so a trim that took the stick there would
 stop the robot, the error would push it back, and the loop would hunt between
 standing and the floor's speed. An asked speed under the floor's gets the floor,
-as it did open loop: 0.18 rad/s, 0.07 m/s.
+as it did open loop: 0.18 rad/s, 0.07 m/s. A turn while walking forward is
+none of this: open loop, proportional, no floor (see "turning while walking").
 
 Pure functions and plain state, no I/O and no clock: JoyDriver passes dt and
 the measurement, so all of it is testable without ROS or a robot.
@@ -63,10 +64,11 @@ the measurement, so all of it is testable without ROS or a robot.
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from joy_mapping import FORWARD_CURVE, TURN_CURVE, stick_for
+from joy_mapping import FORWARD_CURVE, TURN_CURVE, WALK_TURN_CURVE, stick_for
 
 # -- limits and gains (2026-11-11; to be tuned on the robot) -----------------
 
@@ -108,20 +110,29 @@ HELD_FRACTION = 0.25
 # not integrate seconds of error at once.
 MAX_STEP_S = 0.2
 
-# -- turning while walking (2026-11-23) --------------------------------------
+# -- turning while walking (2026-11-23, 2026-11-24) ---------------------------
 # While Nav2 walks the robot forward, its controller corrects heading with
-# small yaw rates that change sign every few ticks. Lifting each one to the
-# turn floor (stick 0.3 = 0.18 rad/s) and trimming against odometry's yaw
-# rate -- mostly the gait's own sway while walking -- turned every correction
-# into a full turn and walked straight routes as a zigzag (Pictlab, 48-87 deg
-# of heading change per metre; turn error 0.39-0.43 rad/s, trim pinned at the
-# cap). So while walking a turn under WALK_TURN_ON_RADPS is no turn, a turn
-# once started holds until under WALK_TURN_OFF_RADPS (so a request hovering at
-# the threshold does not flicker), and a walking turn is the curve's open-loop
-# stick, untrimmed. On is half the floor's speed: a request closer to 0 than
-# to what the robot would do is 0. A turn in place keeps the floor and trim.
-WALK_TURN_ON_RADPS = 0.09
-WALK_TURN_OFF_RADPS = 0.05
+# small yaw rates. 2026-11-23: lifting each to the in-place floor and trimming
+# against odometry's yaw rate (mostly gait sway while walking) zigzagged
+# straight routes, so the trim went and a hysteresis (on 0.09, off 0.05 rad/s)
+# came in -- still lifting every turn it let through to stick 0.3. 2026-11-24,
+# a rosbag of the Pictlab mission: walking, stick 0.3 turns the robot 0.37
+# rad/s, not the 0.18 it does in place, so Nav2's 0.14 became 0.36-0.41 --
+# ~2.5x the ask -- and MPPI corrected back and forth at 0.28 Hz (36-102 deg of
+# heading change per metre). So a walking turn is proportional: under
+# WALK_TURN_DEADBAND_RADPS no turn, under WALK_TURN_CURVE's first speed the
+# stick scales linearly to 0 (no lift), above it the curve; open loop, no trim.
+# What sticks under 0.3 do walking is unmeasured (the bridge never sent one),
+# so each goal's summary reports the response by stick band, measured
+# WALK_TURN_LAG_S after the stick -- that is how the low end gets calibrated.
+# A turn in place keeps TURN_CURVE, its floor and its trim.
+WALK_TURN_DEADBAND_RADPS = 0.03
+# Stick -> /odom yaw rate while walking, measured on the same rosbag.
+WALK_TURN_LAG_S = 0.15
+# The |stick| bands the summary reports, as (low, high); high None = no top.
+WALK_TURN_BANDS = ((0.02, 0.1), (0.1, 0.2), (0.2, 0.3), (0.3, 0.4), (0.4, None))
+# How much stick history is kept to pair a measurement with its stick.
+_STICK_HISTORY_S = 1.0
 
 # -- the last centimetres before an obstacle (2026-11-23) ---------------------
 # While Nav2 drives, a forward request under this is no step at all, instead
@@ -250,6 +261,23 @@ class AxisTrim:
         return sign * magnitude
 
 
+def walk_turn_stick(wz: float) -> float:
+    """The open-loop turn stick for `wz` while walking forward (see
+    WALK_TURN_DEADBAND_RADPS): 0 in the deadband, linear to 0 under
+    WALK_TURN_CURVE's first speed, the curve above it."""
+    mag = abs(wz)
+    if mag < WALK_TURN_DEADBAND_RADPS:
+        return 0.0
+    floor_stick, floor_speed = WALK_TURN_CURVE[0]
+    if mag < floor_speed:
+        return _sign(wz) * floor_stick * mag / floor_speed
+    return stick_for(wz, WALK_TURN_CURVE)
+
+
+def _band_label(low: float, high: Optional[float]) -> str:
+    return f"{low:g}+" if high is None else f"{low:g}-{high:g}"
+
+
 class _AxisStats:
     def __init__(self) -> None:
         self.error_sum = 0.0
@@ -266,10 +294,13 @@ class ClosedLoop:
     def __init__(self) -> None:
         self.forward = AxisTrim("forward", FORWARD_CURVE, FORWARD_TRIM_RATE)
         self.turn = AxisTrim("turn", TURN_CURVE, TURN_TRIM_RATE)
-        # The sign of the turn under way while walking, 0 for none.
-        self._walk_turn_sign = 0
         # Whether the last tick stepped forward (see NAV_FORWARD_RESUME_MPS).
         self._stepping = False
+        # The time since the last reset (the sum of the dts) and the turn
+        # sticks sent in it, [(time, stick, walking)], to pair a measured yaw
+        # rate with the stick WALK_TURN_LAG_S before it.
+        self._clock = 0.0
+        self._history: deque[tuple[float, float, bool]] = deque()
         self._new_stats()
 
     def _new_stats(self) -> None:
@@ -278,31 +309,58 @@ class ClosedLoop:
         self._stale_ticks = 0
         self._walk_turn_held = 0
         self._forward_dropped = 0
+        # Per WALK_TURN_BANDS: [sum of |stick|, sum of measured wz * sign(stick), n].
+        self._walk_response = [[0.0, 0.0, 0] for _ in WALK_TURN_BANDS]
 
     def reset(self) -> None:
         self.forward.reset()
         self.turn.reset()
-        self._walk_turn_sign = 0
         self._stepping = False
+        # The dt after a reset is 0 (JoyDriver restarts its clock), so the
+        # history's times no longer line up with the next tick's.
+        self._clock = 0.0
+        self._history.clear()
 
     def _walking_turn(self, wz: float) -> float:
-        """The turn stick while walking forward: hysteresis on |wz|, the
-        curve's open-loop stick, no trim (see WALK_TURN_ON_RADPS)."""
+        """The turn stick while walking forward: walk_turn_stick, open loop,
+        no trim."""
         self.turn.reset()
-        sign = (wz > 0) - (wz < 0)
-        if self._walk_turn_sign and sign == self._walk_turn_sign and abs(wz) >= WALK_TURN_OFF_RADPS:
-            pass                                   # carrying on with a turn
-        elif abs(wz) >= WALK_TURN_ON_RADPS:
-            self._walk_turn_sign = sign            # starting one (or reversing)
-        else:
-            self._walk_turn_sign = 0
+        stick = walk_turn_stick(wz)
+        if stick == 0.0:
             self._walk_turn_held += 1
-            return 0.0
-        return stick_for(wz, TURN_CURVE)
+        return stick
+
+    def _stick_at(self, when: float) -> Optional[tuple[float, bool]]:
+        """(stick, walking) of the frame in force at `when`, or None if the
+        history does not reach back that far."""
+        found = None
+        for t, stick, walking in self._history:
+            if t > when:
+                break
+            found = (stick, walking)
+        return found
+
+    def _record_walk_response(self, measured: Measured) -> None:
+        """Pair a measured yaw rate with the walking turn stick sent
+        WALK_TURN_LAG_S before the robot was measured, by |stick| band."""
+        sent = self._stick_at(self._clock - measured.age_s - WALK_TURN_LAG_S)
+        if sent is None:
+            return
+        stick, walking = sent
+        if not walking:
+            return
+        mag = abs(stick)
+        for (low, high), acc in zip(WALK_TURN_BANDS, self._walk_response, strict=True):
+            if mag >= low and (high is None or mag < high):
+                acc[0] += mag
+                acc[1] += measured.wz * _sign(stick)
+                acc[2] += 1
+                return
 
     def sticks(self, vx: float, wz: float, measured: Optional[Measured], dt: float) -> tuple[float, float]:
         """(forward stick, turn stick) for target (vx, wz)."""
         self._ticks += 1
+        self._clock += max(dt, 0.0)
         if measured is None:
             self._stale_ticks += 1
         # Stepping stops under NAV_FORWARD_MIN_MPS and starts again only at
@@ -317,10 +375,14 @@ class ClosedLoop:
         if walking:
             turn = self._walking_turn(wz)
             turn_target = wz if turn != 0.0 else 0.0
+            if measured is not None:
+                self._record_walk_response(measured)
         else:
-            self._walk_turn_sign = 0
             turn = self.turn.step(wz, None if measured is None else measured.wz, dt)
             turn_target = wz
+        self._history.append((self._clock, turn, walking))
+        while len(self._history) > 1 and self._history[1][0] <= self._clock - _STICK_HISTORY_S:
+            self._history.popleft()
         for axis, target, got in ((self.forward, vx, None if measured is None else measured.vx),
                                   (self.turn, turn_target, None if measured is None else measured.wz)):
             stats = self._stats[axis.name]
@@ -348,5 +410,18 @@ class ClosedLoop:
             parts.append(f"{name} mean |error| {mean}, max |trim| {stats.max_trim:.2f}")
         parts.append(f"turn held at 0 while walking on {self._walk_turn_held} ticks")
         parts.append(f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on {self._forward_dropped} ticks")
-        return (f"{'; '.join(parts)}; measurement stale on {self._stale_ticks} of "
-                f"{self._ticks} ticks")
+        parts.append(f"measurement stale on {self._stale_ticks} of {self._ticks} ticks")
+        parts.append(self.walk_response())
+        return "; ".join(parts)
+
+    def walk_response(self) -> str:
+        """The walking turn response this goal, by |stick| band: the mean yaw
+        rate measured WALK_TURN_LAG_S after a stick in the band, signed so that
+        turning the way the stick asked is positive. Bands never sent are left
+        out."""
+        bands = []
+        for (low, high), (stick_sum, wz_sum, n) in zip(WALK_TURN_BANDS, self._walk_response, strict=True):
+            if n:
+                bands.append(f"stick {_band_label(low, high)} (mean {stick_sum / n:.2f}) -> "
+                             f"{wz_sum / n:.2f} rad/s (n {n})")
+        return "walking turn response: " + (", ".join(bands) if bands else "none measured")

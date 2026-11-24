@@ -10,6 +10,7 @@ from joy_mapping import (
     REST_FRAME,
     STRAFE_CURVE,
     TURN_CURVE,
+    WALK_TURN_CURVE,
     is_safe_frame,
     joy_frame,
     stick_for,
@@ -34,6 +35,18 @@ def test_measured_points_map_back_to_their_stick():
 def test_between_points_interpolates_and_is_monotonic():
     sticks = [stick_for(v / 100, FORWARD_CURVE) for v in range(1, 70)]
     assert sticks == sorted(sticks)
+
+
+def test_every_curve_rises_in_both_stick_and_speed():
+    for curve in (FORWARD_CURVE, TURN_CURVE, WALK_TURN_CURVE, STRAFE_CURVE):
+        sticks = [s for s, _ in curve]
+        speeds = [v for _, v in curve]
+        assert sticks == sorted(set(sticks)) and speeds == sorted(set(speeds))
+
+
+def test_the_walking_turn_curve_starts_at_the_turn_floor_stick_and_tops_out_with_it():
+    assert WALK_TURN_CURVE[0] == (0.30, 0.37)
+    assert WALK_TURN_CURVE[-1] == TURN_CURVE[-1]
 
 
 def test_above_the_curve_saturates():

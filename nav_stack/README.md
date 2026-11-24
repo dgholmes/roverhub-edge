@@ -251,7 +251,7 @@ relationship from the yaml.
 | | shape | why |
 |---|---|---|
 | `footprint_approach` (approach) | the body, from `/local_costmap/published_footprint`, projected along the commanded motion (turn included) for 1.2 s in 0.05 s steps | 1.2 s ≥ worst stop 0.891 s + 0.25 s; at 0.5 m/s it looks 0.6 m past the nose. Scales the velocity by time-to-collision / 1.2 |
-| `slow_zone` (×0.4) | x −0.45 … +1.50, y ±0.45 | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
+| `slow_zone` (×0.4) | x −0.45 … +1.50, y ±0.25 (±0.45 until 2026-11-24: corridor walls swayed in and out of it) | front ≥ approach reach at cruise 0.98 + 0.4455 covered while slowing = 1.4255, plus 0.07 m margin; 0.5 → 0.2 m/s, still above the joystick floors |
 
 Until 2026-11-12 a `stop_zone` rectangle (−0.45 … +0.95, ±0.24) stood where
 `footprint_approach` is. A stop zeroes rotation too, so a desk corner inside it

@@ -577,8 +577,15 @@ collision_monitor:
     #                  worst coast is 0.18 m, not 0.45.
     #   rear         = tail 0.38 + 0.07 margin -> -0.45. Nav2 never reverses
     #                  here, but a turn in place sweeps the tail.
-    #   slow width   = +-0.45: contains the body (+-0.186) and slows (does
-    #                  not stop) for a doorframe.
+    #   slow width   = +-0.25: the body (+-0.186) plus 0.064 m -- what is in
+    #                  the robot's own path. It was +-0.45 (2026-11-12 ..
+    #                  2026-11-24), wide enough to slow for a doorframe, and
+    #                  in Pictlab's 1-1.5 m corridors the walls drifted in and
+    #                  out of it as the robot swayed: the speed after the
+    #                  monitor flipped 0.15 <-> 0.4 m/s every second or two
+    #                  (rosbag, 2026-11-24). A wall beside the path is not a
+    #                  collision; anything the body would actually reach,
+    #                  turning included, is still the approach's.
     # tests/test_footprint_and_zones.py recomputes every one of these
     # relationships from this file and the RPP cruise speed.
     #
@@ -614,7 +621,7 @@ collision_monitor:
       polygon_pub_topic: footprint_approach
     slow_zone:
       type: polygon
-      points: [1.50, 0.45, 1.50, -0.45, -0.45, -0.45, -0.45, 0.45]
+      points: [1.50, 0.25, 1.50, -0.25, -0.45, -0.25, -0.45, 0.25]
       action_type: slowdown
       # 0.5 -> 0.2 m/s: the cruise where the worst coast is 0.18 m, not 0.45.
       # Never below joy_mapping's floors: 0.4 x RPP's slowest 0.2 m/s is 0.08

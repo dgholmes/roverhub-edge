@@ -27,8 +27,11 @@
 #   wz_max 1.0   <= the turn curve's top, 1.04 rad/s (joy_mapping.TURN_CURVE)
 #   vx_min 0.0   no reverse; config/reverse.yaml lowers it when reverse:=true
 # ⚠️ MPPI is free to ask for any speed in between, and the bridge's stick
-# mapping lifts a request under 0.07 m/s to 0.07 and under 0.18 rad/s to 0.18
-# (joy_mapping.stick_for). Nav2's VelocityDeadbandCritic would steer MPPI away
+# mapping lifts a forward request under 0.07 m/s to 0.07 (joy_mapping.stick_for)
+# and, turning in place, a turn under 0.18 rad/s to 0.18. A turn while walking
+# is NOT lifted since 2026-11-24 (joy_trim, WALK_TURN_CURVE): lifting it made
+# 0.14 rad/s asks into 0.37 rad/s turns, and MPPI weaved correcting them.
+# Nav2's VelocityDeadbandCritic would steer MPPI away
 # from that band, but it also penalises zero -- it would push the robot to turn
 # constantly on a straight line -- so it is NOT used.
 #
