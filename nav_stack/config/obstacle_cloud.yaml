@@ -231,6 +231,20 @@ global_costmap:
       # low box the cloud is holding, and the cloud's rays cannot erase what
       # these mark. /scan is NOT here: it is a slice 1.2-2.0 m above the floor
       # (people's heads, walls already in the grid), not what a dog walks into.
+      #
+      # inf_is_valid: true (2026-11-24). The robot's scans report a beam that
+      # hit nothing as +inf -- 71-83 of 161 beams, measured on rover-jetson --
+      # and with inf_is_valid false Humble drops those beams, so they clear
+      # nothing. In an open lane, where most beams hit nothing, a mark left by
+      # something that has gone (a person walking past) was held until the
+      # planner failed and the BT wiped the whole costmap: Pictlab 15:15, a
+      # 0.75 m stretch of the straight lane to WP1 sat at cost 99 here while
+      # the local costmap read 3-26, and the planner walked a 14.9 m loop for
+      # 4.2 m. True makes Humble read +inf as range_max (3.5 m) minus a hair:
+      # the beam clears up to raytrace_max_range and marks nothing, because
+      # obstacle_max_range (3.0) is shorter. -inf (too close) is not touched.
+      # The GLOBAL layer only: this decides routes, not stopping. The local
+      # costmap, the collision monitor and the speed cap keep their settings.
       scan_obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
@@ -247,6 +261,7 @@ global_costmap:
           data_type: LaserScan
           marking: true
           clearing: true
+          inf_is_valid: true       # a beam that hit nothing clears (see above)
           min_obstacle_height: -1.0
           max_obstacle_height: 2.0
           obstacle_max_range: 3.0  # as in the local costmap: the scans reach 3.5 m
@@ -256,6 +271,7 @@ global_costmap:
           data_type: LaserScan
           marking: true
           clearing: true
+          inf_is_valid: true       # a beam that hit nothing clears (see above)
           min_obstacle_height: -1.0
           max_obstacle_height: 2.0
           obstacle_max_range: 3.0

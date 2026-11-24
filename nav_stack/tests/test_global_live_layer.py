@@ -126,7 +126,8 @@ def test_the_scan_layer_reads_the_robots_restamped_scans_as_the_local_costmap_do
     assert layer["plugin"] == "nav2_costmap_2d::ObstacleLayer"
     assert layer["observation_sources"].split() == ["front", "back"]
     for src in ("front", "back"):
-        assert layer[src] == local["obstacle_layer"][src], src
+        same = {k: v for k, v in layer[src].items() if k != "inf_is_valid"}
+        assert same == local["obstacle_layer"][src], src
         assert layer[src]["topic"].endswith("_now")      # scan_restamp's copies
         assert layer[src]["marking"] is True and layer[src]["clearing"] is True
 
@@ -287,3 +288,16 @@ def test_a_failed_plan_or_follow_is_retried_not_the_end_of_the_goal():
     # clears the global costmap -- every live mark goes, the grid is re-applied.
     services = {el.attrib["service_name"] for el in root.iter("ClearEntireCostmap")}
     assert "global_costmap/clear_entirely_global_costmap" in services
+
+
+def test_a_scan_beam_that_hit_nothing_clears_the_global_layer_only(glob, local):
+    # 2026-11-24: the robot's scans report no return as +inf; with
+    # inf_is_valid false those beams cleared nothing, and stale marks held the
+    # straight lane to Pictlab's WP1 shut (a 14.9 m plan for 4.2 m).
+    for src in ("front", "back"):
+        g = glob["scan_obstacle_layer"][src]
+        assert g["inf_is_valid"] is True, src
+        # clears to range_max (3.5) without marking there
+        assert g["obstacle_max_range"] < g["raytrace_max_range"] <= 3.5, src
+        # the local costmap, which decides stopping, is unchanged
+        assert local["obstacle_layer"][src].get("inf_is_valid", False) is False, src
