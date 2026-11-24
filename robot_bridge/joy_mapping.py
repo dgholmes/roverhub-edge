@@ -19,8 +19,8 @@ The curves are (stick, speed) pairs from 1 s peak measurements on 2026-10-30.
 They are provisional, to be replaced by Task 6's calibration. The robot has a
 dead zone, so each curve has a floor: a tiny request jumps to the first stick
 rather than doing nothing. The turn stick never goes above 0.8 (higher is
-unmeasured). STRAFE_CURVE deliberately omits the measured 0.6 -> 0.06 point:
-the strafe floor is 0.7, so the curve starts there.
+unmeasured). STRAFE_CURVE's floor moved from 0.7 to 0.5 on 2026-11-24 so the
+slow end can be measured: see the comment on STRAFE_CURVE.
 """
 JOY_HZ = 22.0  # the handheld remote's publish rate, and ours
 JOY_AXES = 8
@@ -41,7 +41,17 @@ TURN_CURVE = ((0.3, 0.18), (0.4, 0.27), (0.5, 0.63), (0.6, 0.78), (0.8, 1.04))
 # walking. Under 0.3 is unmeasured too: the bridge had never sent it walking.
 # joy_trim scales linearly to 0 below the first point instead of lifting.
 WALK_TURN_CURVE = ((0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6, 0.78), (0.8, 1.04))
-STRAFE_CURVE = ((0.7, 0.10), (0.9, 0.27), (1.0, 0.32))
+# Sideways. From 0.7 up, the 2026-10-30 points, kept so the console's full
+# stick (FULL_STICK_STRAFE_MPS 0.32) still reaches 1.0. They are NOT the robot's
+# speeds at Nav2's 80 %: the 2026-11-24 sweep measured 0.7 -> 0.30 / 0.25 m/s
+# (left / right) up to 1.0 -> 0.49 / 0.42, right 11-19 % weaker
+# (docs/research-notes/_inbox/2026-11-24-sideways-sweep-80pct.log). Below 0.7,
+# added 2026-11-24, the vy values are LOOKUP KEYS for the console's slow-end
+# sweep (src/liveops/strafeSweep.ts) -- 0.025 / 0.05 / 0.07 / 0.085 m/s reach
+# sticks 0.5 / 0.55 / 0.6 / 0.65 exactly -- not measured speeds. Nav2 sends no
+# sideways (vy 0, DiffDrive), so nothing else reaches below 0.7. Replace the
+# whole curve, per side, once the slow end is measured.
+STRAFE_CURVE = ((0.5, 0.025), (0.55, 0.05), (0.6, 0.07), (0.65, 0.085), (0.7, 0.10), (0.9, 0.27), (1.0, 0.32))
 
 
 def stick_for(speed: float, curve: tuple[tuple[float, float], ...]) -> float:

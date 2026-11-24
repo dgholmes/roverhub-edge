@@ -24,7 +24,7 @@ def test_zero_speed_is_exactly_zero_stick():
 def test_a_tiny_request_jumps_the_dead_zone():
     assert stick_for(0.01, FORWARD_CURVE) == 0.3
     assert stick_for(-0.05, TURN_CURVE) == -0.3
-    assert stick_for(0.02, STRAFE_CURVE) == 0.7
+    assert stick_for(0.02, STRAFE_CURVE) == 0.5   # floor 0.5 since 2026-11-24
 
 
 def test_measured_points_map_back_to_their_stick():
@@ -82,3 +82,11 @@ def test_is_safe_frame_rejects_any_button_trigger_or_stray_axis():
     assert not is_safe_frame([0.2, 0.3, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], buttons)  # LT half-pressed
     assert not is_safe_frame([0.2, 0.3, 1.0, 0.0, 0.5, 1.0, 0.0, 0.0], buttons)  # axes[4]
     assert not is_safe_frame(axes[:7], buttons)
+
+
+def test_the_slow_end_sweep_keys_reach_their_sticks_exactly():
+    # The console's sideways sweep (strafeSweep.ts) sends these vy to measure
+    # sticks 0.5-0.65; full stick (0.32) must still reach 1.0 for manual drive.
+    for vy, stick in ((0.025, 0.5), (0.05, 0.55), (0.07, 0.6), (0.085, 0.65), (0.10, 0.7), (0.32, 1.0)):
+        assert stick_for(vy, STRAFE_CURVE) == pytest.approx(stick)
+        assert stick_for(-vy, STRAFE_CURVE) == pytest.approx(-stick)
