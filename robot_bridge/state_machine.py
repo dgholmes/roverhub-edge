@@ -183,7 +183,7 @@ _GAIT_BY_SDK_STATE = {
 }
 
 
-def gait_for_sdk_state(sdk_state: str, robot_type: Optional[str]) -> str:
+def gait_for_sdk_state(sdk_state: Optional[str], robot_type: Optional[str]) -> str:
     """The robot's current gait, or the gait a drive command would use when it
     isn't moving.
 

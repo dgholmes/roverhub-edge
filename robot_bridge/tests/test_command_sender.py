@@ -1200,6 +1200,37 @@ async def test_drive_without_a_gait_resolves_to_the_robots_default(make_config):
 
 
 @pytest.mark.asyncio
+async def test_drive_in_flying_trot_on_a_joy_bridge_drives_trot_over_grpc(make_config):
+    """The rover-jetson failure of 2026-11-24, end to end: DRIVE_CHANNEL=joy,
+    the operator picks Flying trot, and every DRIVE (no gait, as the browser
+    sends it) failed "DRIVE_CHANNEL=joy but /joy is unusable: robot in
+    flying_trot". It must drive, in trot, over gRPC."""
+    from drive_channel import DriveChannel
+    from joy_driver import JoyDriver
+    from test_drive_channel import UPRIGHT, FakeGrpc
+    from test_joy_driver import FakeAdapter as FakeJoyAdapter
+    from test_joy_driver import FakeLink as FakeJoyLink
+
+    acks = []
+    adapter = _StubAdapter(sdk_state="flying_trot")
+    grpc = FakeGrpc()
+    link = FakeJoyLink([])
+    channel = DriveChannel(
+        grpc, JoyDriver(link, FakeJoyAdapter([]), 2.0), "joy", lambda: "quad", fallen=UPRIGHT,
+    )
+    sender = CommandSender(
+        adapter, SafetyManager(make_config()), acks.append,
+        battery_percent_provider=lambda: 80.0, velocity_driver=channel,
+    )
+
+    await sender.handle_command(_command("DRIVE", {"vx": 0.64, "speed_ratio": 10}))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert grpc.setpoints == [((0.64, 0.0, 0.0), "flying_trot", 10, "flying_trot")]
+    assert link.frames == []
+
+
+@pytest.mark.asyncio
 async def test_drive_with_a_gait_the_hardware_lacks_is_rejected(make_config):
     """safety_manager validates rather than substitutes ("validate, never
     select"), so a quad gait aimed at a wheel robot must be refused, not quietly

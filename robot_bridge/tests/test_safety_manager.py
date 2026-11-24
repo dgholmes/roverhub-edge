@@ -173,6 +173,40 @@ def test_resolves_default_gait_for_quad(make_config):
     assert result.resolved_gait == "walk"
 
 
+# DRIVE without a gait drives in the gait the robot is in (2026-11-24). The
+# browser sends none, and the old default of "walk" made every DRIVE after
+# SET_GAIT flying_trot a walk drive: on DRIVE_CHANNEL=joy it was refused
+# outright ("robot in flying_trot"), and over gRPC it would have opened
+# walk_velocity_seq on a trotting robot.
+@pytest.mark.parametrize("sdk_state, robot_type, expected", [
+    ("flying_trot", "quad", "flying_trot"),
+    ("flying_trot_velocity_seq", "quad", "flying_trot"),
+    ("walk", "quad", "walk"),
+    ("walk_velocity_seq", "quad", "walk"),
+    ("balance_stand", "quad", "walk"),
+    (None, "quad", "walk"),
+    ("wheel_loco", "wheel", "wheel_loco"),
+])
+def test_drive_without_a_gait_drives_in_the_robots_current_gait(
+    make_config, sdk_state, robot_type, expected,
+):
+    result = SafetyManager(make_config()).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0,
+        robot_type=robot_type, gait=None, sdk_state=sdk_state,
+    )
+    assert result.approved is True
+    assert result.resolved_gait == expected
+
+
+def test_drive_with_a_gait_keeps_it_whatever_the_robot_is_in(make_config):
+    """Only an omitted gait follows the robot: a named one is the caller's."""
+    result = SafetyManager(make_config()).check(
+        "DRIVE", sdk_connected=True, battery_percent=80.0,
+        robot_type="quad", gait="walk", sdk_state="flying_trot",
+    )
+    assert result.resolved_gait == "walk"
+
+
 def test_set_gait_validated_the_same_way(make_config):
     safety = SafetyManager(make_config())
     result = safety.check(

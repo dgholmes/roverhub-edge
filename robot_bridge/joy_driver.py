@@ -74,6 +74,9 @@ REST_S = 0.5
 # The robot states a /joy drive may start from: walk itself, or balance_stand,
 # which set_velocity switches to walk before the first stick.
 JOY_SDK_STATES = ("walk", "balance_stand")
+# The one gait /joy drives: the stick curves in joy_mapping are measured in
+# walk. Trot (flying_trot) and wheel_loco drive over gRPC (drive_channel.py).
+JOY_GAIT = "walk"
 WALK_SWITCH_TIMEOUT_S = 5.0
 
 PUBLISH_TIMEOUT_S = 2 / JOY_HZ
@@ -244,7 +247,7 @@ class JoyDriver:
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
         if sdk_state not in JOY_SDK_STATES:
             return f"robot in {sdk_state or 'an unknown state'}"
-        if gait != "walk":
+        if gait != JOY_GAIT:
             return f"gait {gait}"
         if not self._link.available:
             return f"link unavailable: {self._link.unavailable_reason()}"

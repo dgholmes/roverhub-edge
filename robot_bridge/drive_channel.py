@@ -7,8 +7,15 @@ but only on a quad whose own state is `walk` (or `balance_stand`, switched to
 walk first), only while the joy publisher child is up and the robot
 is reading it, and never while the handheld remote is live. `velocity_driver.py`
 drives everywhere. DRIVE_CHANNEL picks the policy: `grpc` (never /joy), `joy`
-(only /joy -- a drive that cannot use it fails loudly), or `auto` (/joy when
-usable, else gRPC).
+(/joy for every walk drive -- one that cannot use it fails loudly), or `auto`
+(/joy when usable, else gRPC).
+
+/joy drives walk only. A drive in another gait -- flying_trot, which DRIVE
+follows from the robot's own state since 2026-11-24 (safety_manager), or
+wheel_loco -- goes over gRPC in either mode, on that gait's own velocity
+motion. Under `joy` that is not /joy failing: it was never /joy's to drive.
+Before this, a bridge on `joy` refused every DRIVE once the operator picked
+Flying trot ("/joy is unusable: robot in flying_trot", rover-jetson).
 
 THE CHOICE IS PER DRIVE
 -----------------------
@@ -41,7 +48,7 @@ import time
 from typing import Callable, Optional
 
 from dobot_adapter import SdkExecutionError
-from joy_driver import REST_S
+from joy_driver import JOY_GAIT, REST_S
 from joy_mapping import JOY_HZ
 from velocity_driver import STOPPED, Velocity
 
@@ -109,6 +116,10 @@ class DriveChannel:
             logger.info("drive channel: joy")
             return "joy"
         if self.mode == "joy":
+            if gait != JOY_GAIT:
+                # Not /joy failing: a gait it never drives (module docstring).
+                logger.info("drive channel: grpc (gait %s: /joy drives %s only)", gait, JOY_GAIT)
+                return "grpc"
             raise SdkExecutionError(f"DRIVE_CHANNEL=joy but /joy is unusable: {reason}")
         logger.info("drive channel: grpc (%s)", reason)
         return "grpc"

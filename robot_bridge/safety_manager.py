@@ -12,7 +12,7 @@ from shared.schemas.commands import (
     WIRED_COMMAND_TYPES,
 )
 from shared.schemas.robot_capabilities import RobotCapabilities, capabilities_for
-from state_machine import GESTURE_SDK_STATES
+from state_machine import GESTURE_SDK_STATES, gait_for_sdk_state
 
 logger = logging.getLogger("robot_bridge.safety_manager")
 
@@ -23,6 +23,17 @@ logger = logging.getLogger("robot_bridge.safety_manager")
 # than relayed. A wheel robot has no `walk_velocity_seq`, so trusting the
 # browser's gait is how every wheel drive burst came to fail silently.
 GAIT_BEARING_COMMAND_TYPES = {"VELOCITY_SEQUENCE", "SET_GAIT", "DRIVE"}
+
+# A DRIVE that names no gait -- the browser's never does -- drives in the gait
+# the robot is in (state_machine.gait_for_sdk_state: flying_trot and
+# flying_trot_velocity_seq are trot, anything that is not a gait is the type's
+# default). Defaulting it to "walk" undid the operator's SET_GAIT: on 2026-11-24
+# rover-jetson (DRIVE_CHANNEL=joy) refused every DRIVE after Flying trot with
+# "/joy is unusable: robot in flying_trot", and over gRPC the same default
+# would have opened walk_velocity_seq on a trotting robot. VELOCITY_SEQUENCE
+# and SET_GAIT keep the type's default: a sequence is a discrete motion, and
+# SET_GAIT's gait is its target.
+GAIT_FOLLOWS_ROBOT_COMMAND_TYPES = {"DRIVE"}
 
 # `passive` is the robot's own E-Stop state, not a resting posture, on the
 # firmware both robots run. Measured 2026-10-26 on both devices, three times
@@ -750,7 +761,12 @@ class SafetyManager:
 
         resolved_gait = None
         if command_type in GAIT_BEARING_COMMAND_TYPES:
-            resolved_gait = gait if gait is not None else caps.default_gait
+            if gait is not None:
+                resolved_gait = gait
+            elif command_type in GAIT_FOLLOWS_ROBOT_COMMAND_TYPES:
+                resolved_gait = gait_for_sdk_state(sdk_state, robot_type)
+            else:
+                resolved_gait = caps.default_gait
             if resolved_gait not in caps.velocity_gaits:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_GAIT_UNSUPPORTED")
 

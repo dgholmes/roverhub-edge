@@ -531,7 +531,37 @@ async def test_auto_drives_grpc_when_the_robot_state_is_unknown():
     assert channel.channel == "grpc"
 
 
+async def test_joy_mode_drives_a_trotting_robot_on_grpc_in_its_own_gait(caplog):
+    """2026-11-24, rover-jetson (DRIVE_CHANNEL=joy): after SET_GAIT flying_trot
+    every DRIVE failed "DRIVE_CHANNEL=joy but /joy is unusable: robot in
+    flying_trot". /joy is measured in walk only; trot has its own velocity
+    motion (flying_trot_velocity_seq), so it goes over gRPC -- that is not
+    /joy failing, it is a gait /joy does not drive."""
+    caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy")
+    await channel.set_velocity(FORWARD, "flying_trot", speed_ratio=10, sdk_state="flying_trot")
+    await _ticks(joy, clock, 3)
+    assert channel.channel == "grpc"
+    assert link.frames == []
+    assert grpc.setpoints == [(FORWARD, "flying_trot", 10, "flying_trot")]
+    assert "drive channel: grpc (gait flying_trot: /joy drives walk only)" in caplog.text
+
+
+async def test_joy_mode_trot_drive_stays_on_grpc_until_it_ends_then_walk_uses_joy():
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy")
+    await channel.set_velocity(FORWARD, "flying_trot", sdk_state="flying_trot")
+    await channel.set_velocity(STOPPED, "flying_trot", sdk_state="flying_trot_velocity_seq")
+    assert channel.channel is None
+
+    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
+    await _ticks(joy, clock, 1)
+    assert channel.channel == "joy"
+    assert len(link.frames) == 1
+
+
 async def test_joy_mode_names_the_robot_state_it_cannot_drive_in():
+    """A walk drive on a robot that is not in walk -- what NavSupervisor sends
+    (NAV_GAIT) -- still fails: nav must never fall back to gRPC."""
     channel, grpc, joy, link, clock, _ = _channel(mode="joy")
     with pytest.raises(SdkExecutionError, match="flying_trot"):
         await channel.set_velocity(FORWARD, "walk", sdk_state="flying_trot")
