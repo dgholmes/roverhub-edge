@@ -488,7 +488,7 @@ def mark_swept(frame: Frame, runs: List["np.ndarray"], radius: float) -> "np.nda
     res = frame.resolution
     reach = int(math.ceil(radius / res)) + 1
     for run in runs:
-        segments = [(run[0], run[0])] if len(run) == 1 else zip(run[:-1], run[1:])
+        segments = [(run[0], run[0])] if len(run) == 1 else zip(run[:-1], run[1:], strict=False)
         for a, b in segments:
             rows, cols, _ = frame.cells(np.array([a, b]))
             r0 = max(0, int(rows.min()) - reach)
@@ -515,7 +515,7 @@ def densify(runs: List["np.ndarray"], spacing: float) -> "np.ndarray":
         if len(run) == 1:
             out.append(run)
             continue
-        for a, b in zip(run[:-1], run[1:]):
+        for a, b in zip(run[:-1], run[1:], strict=False):
             n = max(1, int(math.ceil(math.hypot(*(b - a)) / spacing)))
             k = np.arange(n)[:, None] / n
             out.append(a + k * (b - a))
@@ -611,7 +611,7 @@ def inside_polygon(frame: Frame, polygon: List[List[float]]) -> "np.ndarray":
     xs, ys = frame.centres()
     poly = np.asarray(polygon, dtype=np.float64)
     inside = np.zeros(frame.shape, dtype=bool)
-    for (x1, y1), (x2, y2) in zip(poly, np.roll(poly, -1, axis=0)):
+    for (x1, y1), (x2, y2) in zip(poly, np.roll(poly, -1, axis=0), strict=False):
         crosses = (y1 > ys) != (y2 > ys)
         if not crosses.any():
             continue

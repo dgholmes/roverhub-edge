@@ -18,7 +18,7 @@ doesn't matter.
 | NetworkManager connection | `roverhub-lidar-link` — static `192.168.1.5/24`, `never-default`, IPv6 off |
 | Lidar IP | **`192.168.1.137`** (factory default, found by sweep, §4) |
 | ROS 2 | Humble desktop installed, plus `rtabmap`, `slam_toolbox`, `nav2_bringup`, `pcl_ros`, `rmw_cyclonedds_cpp` |
-| Livox-SDK2 / driver | SDK in `/usr/local`; `livox_ros_driver2` 1.2.8 in `~/livox_ws` |
+| Livox-SDK2 / driver | Livox-SDK2 `c0796f0` (v1.3.1-3) in `/usr/local`; `livox_ros_driver2` `2144554` (master, `git describe` 1.2.6-2) in `~/livox_ws`. Checked on the device 2026-11-19; this row said 1.2.8 before, which no tag or `package.xml` on the device bears out |
 | **Verified working** | `/livox/lidar` **10.000 Hz** (jitter < 1 ms), about **20,064 pts/frame**; `/livox/imu` **199.96 Hz**, at rest z ≈ 0.99 **g** |
 
 ---
@@ -109,26 +109,60 @@ Check the order. No sudo is needed to read it:
 efibootmgr
 ```
 
-The adapter's entries carry its MAC (`00E04C680AC7` on rover-jetson). If any of
-them comes before the NVMe entry in `BootOrder`, fix it in one go. Put the drive
-first, then switch the adapter's four entries off with `-A`:
+The adapter's entries carry its MAC (`00E04C680AC7` on rover-jetson). Any of them
+listed before the NVMe entry (`UEFI TEAM TM8FP6256G …` on rover-jetson) in
+`BootOrder` is the problem.
+
+**The fix is two firmware settings, made once per Jetson from Linux.** One
+command does both, and it asks for the sudo password:
 
 ```bash
-# rover-jetson's numbers; read yours from efibootmgr first
-sudo efibootmgr -o 0001,0000,0006,0007,0002,0003,0004,0005,0008,0009,000A,000B && \
-  for b in 0008 0009 000A 000B; do sudo efibootmgr -b $b -A; done
+V=/sys/firmware/efi/efivars/NewDeviceHierarchy-781e084c-a330-417c-b678-38e696380cb9
+sudo chattr -i $V
+printf "\x07\x00\x00\x00\x00" | sudo dd of=$V bs=5 status=none
+od -An -tx1 $V                       # must print: 07 00 00 00 00
+# rover-jetson's entry numbers; read yours from efibootmgr first
+sudo efibootmgr -o 0001,0000,0006,0007,0002,0003,0004,0005,000C,000D,000E,000F
 ```
 
-- `0001` is the NVMe drive (`UEFI TEAM TM8FP6256G …` on rover-jetson). The
-  `-o` list must still name **every** entry. Only the order changes.
-- Switch the entries off rather than deleting them (`-B`). A deleted entry is
-  recreated the next time the firmware sees the adapter, and may go back to the
-  front.
-- `efibootmgr` should now show `BootOrder: 0001,…` and no `*` on the adapter's
-  four entries. The robot-link NIC's entries (`3C6D66BF4D90`) can stay as they
-  are, because they come after the drive.
-- A different USB adapter, or the same one in a different port, may get new
-  entries. Check again after any hardware change.
+- `NewDeviceHierarchy` is the firmware's **"Add new devices to top or bottom of
+  boot order"** setting. `01` means top, which is the factory value. `00` means
+  bottom. The first four bytes, `07 00 00 00`, are the variable's attributes and
+  must be written with it.
+- `chattr -i` lifts Linux's guard against accidental writes to firmware
+  variables.
+- `efibootmgr -o` puts the NVMe entry first. The `-o` list must still name
+  **every** entry; only the order changes. Leave the adapter's entries switched
+  on. Don't use `-A` or `-B` (see the warning below).
+- Verified on rover-jetson 2026-11-19, power-cycled with the lidar plugged in.
+  From power-off, Linux started in about 1 min, compared with about 4.5 min
+  before. The Jetson reached the console in 1 min 22 s. `BootOrder` still began
+  `0001`, and the variable still read `00`, after the restart.
+
+**Fallback, if the `dd` write fails with a permission error:** use the UEFI menu.
+It needs a monitor on the dev kit's DisplayPort and a USB keyboard. Press
+**Esc** during the 5 s countdown, then **Device Manager → NVIDIA Configuration →
+Boot Configuration →** set **Add new devices to top or bottom of boot order** to
+**Bottom**. Then go to **Boot Maintenance Manager → Boot Options → Change Boot
+Order**, move NVMe to the top, and press F10. This is NVIDIA's own answer on its
+forum (forums.developer.nvidia.com threads 305599 and 269088).
+
+⚠️ **Reordering alone does not hold.** On 2026-11-19 the first attempt only
+put the drive first (`efibootmgr -o 0001,…`) and switched the adapter's four
+entries off (`efibootmgr -b <n> -A`), leaving `NewDeviceHierarchy` at `01`. On
+the next start the firmware deleted those entries, created four new ones
+(`000C`–`000F`), put them first again, and Linux started about four minutes
+after power-on. The variable is the part that makes the fix stick.
+
+- The default device priority in the firmware is `usb,nvme,emmc,sd,ufs`
+  (`DefaultBootPriority`), so a USB network adapter outranks the drive. The
+  robot-link NIC is PCIe, and its entries (`3C6D66BF4D90`) come after the
+  drive, which is why only the lidar's adapter causes this.
+- When flashing a new Jetson, the boot priority can also be set with an overlay
+  (`BootOrderNvme.dtbo`), but NVIDIA says that overlay applies only to the first
+  boot after flashing. Set `NewDeviceHierarchy` to `00` as above as well.
+- The setting lives in the Jetson's firmware, not on the drive, so cloning an
+  NVMe image to another Jetson does not carry it over. Do it on each device.
 
 ## 4. Discovery — finding the lidar's IP
 
