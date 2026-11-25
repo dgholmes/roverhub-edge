@@ -38,6 +38,20 @@ FollowPathTight on 65-90 % of most legs, and the run was 33 % sideways and
 20 % reverse. Something ahead is the forward controller's job, slowed by the
 cap: it is not a reason to step sideways.
 
+HANDING BACK (2026-11-25). Since 2026-11-25 FOLLOW_PATH is Nav2's rotation
+shim in front of MPPI: it turns on the spot to face a route before walking
+it. Switching controllers makes the tree hand FOLLOW_PATH the SAME route it
+was following, and the shim (Humble 1.1.20) aims at the route point
+SHIM_SAMPLE_M from the route's START -- which, after the robot has walked
+past it in tight mode, lies behind the robot. On the 2026-11-25 18:51
+Pictlab run that turned the robot ~180 deg away from its route and MPPI
+turned it back: twice, ~30 s, one leg stuck ("no progress") and one
+refused. So when RELAX_S has passed, the decider asks the relay which way
+the shim would turn on the route it would hand over (shim_turn); a turn
+holds FOLLOW_PATH_TIGHT until a route that starts ahead arrives (the next
+plan) or the goal ends. Asked only then, so it costs one transform lookup
+per tick only while a hand-back is due.
+
 Pure Python, no ROS and no numpy: the relay child (nav_relay_process.py)
 feeds it, and the bridge imports the names.
 """
@@ -76,6 +90,11 @@ RELAX_S = 3.0
 # How often the relay decides. The local costmap changes at ~1.7 Hz;
 # 5 Hz tracks the robot's own movement through the grid.
 DECIDE_HZ = 5.0
+# FOLLOW_PATH's rotation shim (nav_stack/config/controller_mppi.yaml,
+# forward_sampling_distance and angular_dist_threshold; HANDING BACK).
+# tests/test_tight_spot.py pins them to the yaml.
+SHIM_SAMPLE_M = 0.5
+SHIM_ENGAGE_RAD = 0.6
 # Discovery (ControllerChoice.should_ask): whether controller_server is up is
 # looked at once a second (a graph lookup, no traffic); its controllers are
 # asked as soon as it is, again every DISCOVERY_EVERY_S until answered, and
@@ -143,6 +162,34 @@ class LocalGrid:
         return math.sqrt(best_sq) if found else None
 
 
+def shim_turn(path_xy: Sequence[Sequence[float]], robot: Sequence[float],
+              sample_m: float = SHIM_SAMPLE_M, engage_rad: float = SHIM_ENGAGE_RAD
+              ) -> Optional[float]:
+    """The turn on the spot (rad, + = left) FOLLOW_PATH's rotation shim would
+    start if handed `path_xy` now, or None when it would not turn (or there
+    is no route to judge). `path_xy` and `robot` (x, y, yaw) in one frame.
+
+    Exactly the shim's own test (Humble 1.1.20, rotation_shim_controller.cpp
+    getSampledPathPt): the first route point at least `sample_m` from the
+    route's FIRST point -- not from the robot -- and the bearing to it from
+    the robot, against the robot's heading. Beyond `engage_rad` the shim
+    turns. A route with no point that far: its last point."""
+    if len(path_xy) < 2:
+        return None
+    x0, y0 = path_xy[0][0], path_xy[0][1]
+    target = path_xy[-1]
+    for p in path_xy[1:]:
+        if math.hypot(p[0] - x0, p[1] - y0) >= sample_m:
+            target = p
+            break
+    dx, dy = target[0] - robot[0], target[1] - robot[1]
+    if dx == 0.0 and dy == 0.0:
+        return None
+    angle = math.atan2(dy, dx) - robot[2]
+    angle = math.atan2(math.sin(angle), math.cos(angle))
+    return angle if abs(angle) > engage_rad else None
+
+
 def plugin_names(values) -> list:
     """The controller names from a GetParameters answer for
     CONTROLLER_PLUGINS_PARAM: the string array, or [] for a parameter that is
@@ -169,6 +216,8 @@ class TightSpot:
         self.tight = False
         self.reason: Optional[str] = None
         self._clear_since: Optional[float] = None
+        # Why FOLLOW_PATH_TIGHT is held past RELAX_S (HANDING BACK), or None.
+        self.holding: Optional[str] = None
 
     @property
     def name(self) -> str:
@@ -182,15 +231,21 @@ class TightSpot:
             return f"no room to turn: {clearance_m:.2f} m"
         return None
 
-    def update(self, now: float, clearance_m: Optional[float],
-               stuck: bool) -> "tuple[str, str] | None":
+    def update(self, now: float, clearance_m: Optional[float], stuck: bool,
+               handback_turn: Optional[Callable[[], Optional[float]]] = None
+               ) -> "tuple[str, str] | None":
         """`clearance_m`: the nearest lethal cell's distance from base_link
         when one lies within the turn circle, else None (none there, or no
         fresh costmap: unknown walks normally, as before this existed).
-        `stuck`: a stuck-recovery walk holds."""
+        `stuck`: a stuck-recovery walk holds.
+        `handback_turn`: asked only when it is time to go back to FOLLOW_PATH
+        -- the turn FOLLOW_PATH's rotation shim would make on the route it
+        would be handed (shim_turn), or None. A turn holds FOLLOW_PATH_TIGHT
+        (HANDING BACK in the module doc); `holding` says why, until it ends."""
         why = self.why_tight(clearance_m, stuck)
         if why is not None:
             self._clear_since = None
+            self.holding = None
             if self.tight:
                 return None
             self.tight, self.reason = True, why
@@ -201,6 +256,14 @@ class TightSpot:
             self._clear_since = now
         if now - self._clear_since < self._relax_s:
             return None
+        turn = handback_turn() if handback_turn is not None else None
+        if turn is not None:
+            # Keep _clear_since: the moment a route that starts ahead arrives,
+            # the hand-back goes at once.
+            self.holding = (f"the route starts {math.degrees(abs(turn)):.0f} deg off the "
+                            f"robot's heading")
+            return None
+        self.holding = None
         self.tight, self.reason = False, f"clear for {self._relax_s:g} s"
         self._clear_since = None
         return FOLLOW_PATH, self.reason
@@ -314,15 +377,21 @@ class ControllerChoice:
                 self._emit(controller_line(FOLLOW_PATH, False, "controller_server gone"))
                 self._note("controller_server gone; controllers asked again when it is back")
 
-    def decide(self, now: float, clearance_m: Optional[float], stuck: bool) -> None:
+    def decide(self, now: float, clearance_m: Optional[float], stuck: bool,
+               handback_turn: Optional[Callable[[], Optional[float]]] = None) -> None:
         """One decide tick (DECIDE_HZ). Does nothing while the tight
-        controller is not known to exist."""
+        controller is not known to exist. `handback_turn`: TightSpot.update's;
+        a hold is noted once when it starts."""
         with self._lock:
             if not self.available:
                 return
-            change = self._decider.update(now, clearance_m, stuck)
+            was_holding = self._decider.holding
+            change = self._decider.update(now, clearance_m, stuck, handback_turn)
             if change is not None:
                 self._send(*change)
+            elif self._decider.holding is not None and was_holding is None:
+                self._note(f"controller {FOLLOW_PATH_TIGHT} kept: {self._decider.holding}, "
+                           f"and {FOLLOW_PATH}'s turn-first would turn the robot round to it")
 
     def release(self) -> None:
         """The relay is ending: leave FOLLOW_PATH latched for the tree."""

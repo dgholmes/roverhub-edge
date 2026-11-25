@@ -557,6 +557,7 @@ from tight_spot import (
     ControllerChoice,
     LocalGrid,
     plugin_names,
+    shim_turn,
 )
 
 MAP_FRAME = "map"
@@ -1488,6 +1489,12 @@ class PathFeed:
             self._failed = False
             self._dirty = True
             self._raw = None
+
+    def route(self) -> list:
+        """The goal's route as last sent (map frame, thinned), [] before the
+        first: what FollowPath would be handed (tight_spot HANDING BACK)."""
+        with self._lock:
+            return list(self._points) if self._live else []
 
     def on_plan(self, raw) -> None:
         with self._lock:
@@ -3745,7 +3752,16 @@ def main() -> int:
                 follow_token = state["follow_token"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), stuck)
+
+            def handback_turn() -> "float | None":
+                # Only while a goal runs: with none, nothing is handed over.
+                if active is None:
+                    return None
+                route = path_feed.route()
+                robot = latest_pose(MAP_FRAME, BASE_FRAME) if route else None
+                return shim_turn(route, robot) if robot is not None else None
+
+            controllers.decide(now, turn_clearance(now), stuck, handback_turn)
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:

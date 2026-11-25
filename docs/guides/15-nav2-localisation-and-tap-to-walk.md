@@ -1713,6 +1713,28 @@ Judge the run by the share of time spent sideways and reversing (the 11:15
 run was 33 % and 20 %), and by whether reversing happens only after a turn
 and a sideways step could not do.
 
+**Measured, 18:51 the same day** (edge `2787599`):
+- **Result:** all legs done, no takeover.
+- **Moves:** 4 % sideways, 1 % reverse (one 1.4 s back-out), 61 % forwards.
+- **Tight mode:** 23 % of the run. Outside it there were 0.4 s of sideways
+  and 0.1 s of reverse.
+- **Evidence:** `docs/research-notes/_inbox/2026-11-25-pictlab-1851-turn-first-spins-on-controller-switch.log`
+  (root repo).
+
+One new fault showed up, and it is fixed since.
+
+- **The fault:** switching from `FollowPathTight` back to `FollowPath` makes
+  the tree hand over the same route. The shim aims 0.5 m from that route's
+  **start**, which the robot had already walked past.
+- **What it did:** twice the robot turned about 180° away from its route, and
+  MPPI turned it back. That cost about 30 s, left one leg stuck ("no
+  progress") and got one leg refused.
+- **The fix:** the bridge now hands back only when the shim would not turn
+  (`tight_spot.shim_turn`, HANDING BACK). Otherwise it keeps
+  `FollowPathTight` until a route that starts ahead arrives, or the goal
+  ends, and the journal says so once:
+  `controller FollowPathTight kept: the route starts N deg off ...`.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
