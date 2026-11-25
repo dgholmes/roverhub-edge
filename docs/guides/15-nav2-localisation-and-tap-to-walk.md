@@ -1661,59 +1661,35 @@ bridge's journal (`walk_report.py`: heading and motion within a few degrees),
 and sideways or backward steps only where the bridge logged a switch to
 `FollowPathTight`.
 
-### 7.8 Turn first, walk straight, tight moves only when tight (2026-11-25)
+### 7.8 Tight moves only when tight (2026-11-25)
 
 The 2026-11-25 11:15 Pictlab run (edge `a14690b`, `NAV_REVERSE` and
 `NAV_STRAFE` on) still crabbed: 33 % of the commands were sideways and 20 %
 backwards. The bridge had `FollowPathTight` selected on 65–90 % of most legs,
-mostly through the "creeping" trigger. The user asked for: **turn on the spot
-to face the way to go, then walk straight**, with sideways and reverse kept
-for real tight spots, in the order turn → sideways → reverse.
+mostly through the "creeping" trigger. The user wants sideways and reverse
+kept for real tight spots, in the order turn → sideways → reverse.
 
-Three changes:
+Two changes, in place since edge `2787599`:
 
-1. **Turn first, then walk.** `FollowPath` is now Nav2's rotation shim in
-   front of MPPI (`config/controller_mppi.yaml`, "TURN FIRST, THEN WALK").
-   - When a new route starts more than 0.6 rad (34°) from where the robot
-     faces, the shim turns it on the spot at 0.5 rad/s.
-   - It stops turning once the route point 0.5 m ahead is within 0.2 rad
-     (11°). Then MPPI walks it forwards, with no sideways speed.
-   - This happens again at each goal and each replan.
-   - Before every turn command, the shim checks 1 s of the turn's sweep
-     against the local costmap. If a corner would hit something, the
-     controller fails and the behaviour tree replans.
-   - `FollowPathTight` stays plain MPPI, without the shim.
-2. **No "creeping" trigger.** The bridge (`robot_bridge/tight_spot.py`) now
+1. **No "creeping" trigger.** The bridge (`robot_bridge/tight_spot.py`)
    switches to `FollowPathTight` only for two reasons:
    - no room to turn: a lethal cell within 0.448 m of `base_link`;
    - a stuck-recovery walk.
 
    The speed cap's ×0.4 held 2 s no longer counts, and the relay no longer
    reads `/speed_limit`.
-3. **Inside a tight spot: turn, then sideways, then reverse.** In
+2. **Inside a tight spot: turn, then sideways, then reverse.** In
    `FollowPathTight`:
    - `PreferForwardCritic.cost_weight` goes from 5 to **20** (`reverse.yaml`).
      Reverse is blind: behind the robot the lidar's lowest beam points 13° up.
    - `vy_std` goes from 0.1 to **0.06** (`strafe.yaml`), so a sideways step
      is what the costs ask for, not drift.
 
-`NAV_STRAFE` and `NAV_REVERSE` stay `true` on rover-jetson.
+`NAV_STRAFE` and `NAV_REVERSE` stay `true` on rover-jetson. `FollowPath` is
+plain MPPI (DiffDrive), as in `a14690b`: forwards and turning, and it turns
+while walking.
 
-After the deploy, `scripts/nav_check.sh` should print
-`PASS controller  turn first, then MPPI` and the tight controller line.
-
-**The walk to repeat:** the Pictlab route. Expect:
-
-- a turn on the spot at each leg start and after each replan;
-- forward walking on open legs;
-- `controller FollowPathTight` lines in the bridge journal only beside
-  something within 0.45 m, or in a stuck-recovery walk.
-
-Judge the run by the share of time spent sideways and reversing (the 11:15
-run was 33 % and 20 %), and by whether reversing happens only after a turn
-and a sideways step could not do.
-
-**Measured, 18:51 the same day** (edge `2787599`):
+**Measured, 18:51 the same day** (edge `2787599`, which still had the turn-first shim below):
 - **Result:** all legs done, no takeover.
 - **Moves:** 4 % sideways, 1 % reverse (one 1.4 s back-out), 61 % forwards.
 - **Tight mode:** 23 % of the run. Outside it there were 0.4 s of sideways
@@ -1721,19 +1697,38 @@ and a sideways step could not do.
 - **Evidence:** `docs/research-notes/_inbox/2026-11-25-pictlab-1851-turn-first-spins-on-controller-switch.log`
   (root repo).
 
-One new fault showed up, and it is fixed since.
+**Tried and removed the same evening: turn first, then walk.** From
+`2787599` to `ced60f6`, `FollowPath` was Nav2's rotation shim
+(`nav2_rotation_shim_controller`) in front of MPPI. When a new route started
+more than 34° off the robot's heading, the shim turned the robot on the spot
+until it faced within 11°.
 
-- **The fault:** switching from `FollowPathTight` back to `FollowPath` makes
-  the tree hand over the same route. The shim aims 0.5 m from that route's
-  **start**, which the robot had already walked past.
-- **What it did:** twice the robot turned about 180° away from its route, and
-  MPPI turned it back. That cost about 30 s, left one leg stuck ("no
-  progress") and got one leg refused.
-- **The fix:** the bridge now hands back only when the shim would not turn
-  (`tight_spot.shim_turn`, HANDING BACK). Otherwise it keeps
-  `FollowPathTight` until a route that starts ahead arrives, or the goal
-  ends, and the journal says so once:
-  `controller FollowPathTight kept: the route starts N deg off ...`.
+It made the walk worse, for two reasons:
+
+- **Switching back from tight mode.** The tree hands `FollowPath` the same
+  route again, and the shim aims 0.5 m from that route's **start**. That
+  point was already behind the robot. At 18:51 the robot turned about 180°
+  away from its route and MPPI turned it back, twice: about 30 s, one leg
+  stuck and one refused.
+- **Every replan.** `ced60f6` held tight mode instead of handing back in that
+  case. But the 20:11 run still turned on the spot whenever a replan bent
+  the route's first 0.5 m by more than 34°, and Nav2 replans every 2–4 s.
+  One leg spent 49 % of its time turning in place, and the user reported
+  that it turned round too much even with nothing in the way.
+
+The shim and the hold were removed. If turn-first is ever tried again, it
+needs:
+- a shim that samples ahead of the **robot**, not of the route's start;
+- no shim turn on a mid-goal replan.
+
+**The walk to repeat:** the Pictlab route. Expect:
+- forward walking that turns as it goes on open legs;
+- `controller FollowPathTight` lines in the bridge journal only beside
+  something within 0.45 m, or in a stuck-recovery walk.
+
+Judge the run by the share of time spent sideways and reversing (11:15:
+33 % and 20 %; 18:51: 4 % and 1 %), and by whether reversing happens only
+after a turn and a sideways step could not do.
 
 ## 8. When something's wrong
 

@@ -13,13 +13,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from nav_stack.tight_controller import (NORMAL, RENDERED_NAME, SELECTOR_TOPIC, SHIM_KEYS,
-                                        SHIM_PLUGIN, TIGHT, render_tight_base, tight_wanted,
-                                        write_tight_base)
+from nav_stack.tight_controller import (NORMAL, RENDERED_NAME, SELECTOR_TOPIC, TIGHT,
+                                        render_tight_base, tight_wanted, write_tight_base)
 
 NAV_STACK = Path(__file__).resolve().parents[1]
-# joy_mapping.TURN_CURVE[0]: the slowest turn the robot really makes (rad/s).
-TURN_FLOOR = 0.18
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
 MPPI = NAV_STACK / "config" / "controller_mppi.yaml"
 README = NAV_STACK / "README.md"
@@ -54,41 +51,9 @@ def test_the_base_is_followpath_copied_and_both_named():
     assert set(rendered) == {"controller_server"}
     assert set(cs) == {"controller_plugins", TIGHT}
     assert cs["controller_plugins"] == [NORMAL, TIGHT]
-    follow = _cs(_y(MPPI))[NORMAL]
-    # FollowPath is the turn-first shim in front of MPPI (2026-11-25); the
-    # tight controller is that MPPI alone, every MPPI key copied.
-    assert cs[TIGHT]["plugin"] == follow["primary_controller"] == \
-        "nav2_mppi_controller::MPPIController"
-    assert {k: v for k, v in cs[TIGHT].items() if k != "plugin"} == \
-        {k: v for k, v in follow.items() if k != "plugin" and k not in SHIM_KEYS}
+    assert cs[TIGHT] == _cs(_y(MPPI))[NORMAL]
     # A copy, not the same object: the overlays edit one, not both.
-    assert cs[TIGHT] is not follow
-
-
-def test_followpath_turns_first_then_walks():
-    """2026-11-25: yaw to the route, then walk straight -- the rotation shim."""
-    follow = _cs(_y(MPPI))[NORMAL]
-    assert follow["plugin"] == SHIM_PLUGIN
-    assert follow["primary_controller"] == "nav2_mppi_controller::MPPIController"
-    # Turn on the spot when the route is more than 34 deg off; stop turning
-    # within 11 deg, so the walk starts facing the route.
-    assert follow["angular_disengage_threshold"] < follow["angular_dist_threshold"] <= 0.6
-    # A turn the robot really makes, no faster than MPPI may turn.
-    assert TURN_FLOOR <= follow["rotate_to_heading_angular_vel"] <= follow["wz_max"]
-    # Set here, not inherited from RPP's keys of the same name in nav2_quad.yaml.
-    for key in ("rotate_to_heading_angular_vel", "max_angular_accel"):
-        assert key in follow
-    assert follow["simulate_ahead_time"] > 0   # checks the turn's sweep for collisions
-    assert set(SHIM_KEYS) <= set(follow)
-
-
-def test_a_shim_tight_controller_without_mppi_is_refused():
-    shim_rpp = {"controller_server": {"ros__parameters": {NORMAL: {
-        "plugin": SHIM_PLUGIN,
-        "primary_controller": "nav2_regulated_pure_pursuit_controller::"
-                              "RegulatedPurePursuitController"}}}}
-    with pytest.raises(ValueError):
-        render_tight_base(shim_rpp)
+    assert cs[TIGHT] is not _cs(_y(MPPI))[NORMAL]
 
 
 def test_the_base_list_keeps_followpath_first_and_replaces_the_one_plugin():

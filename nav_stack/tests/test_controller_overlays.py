@@ -119,9 +119,7 @@ def test_the_overlays_are_installed():
 # ---- MPPI's limits --------------------------------------------------------------------------
 
 def test_it_is_mppi_with_a_diff_drive_model(mppi):
-    # Behind the turn-first shim since 2026-11-25 (test_tight_controller.py).
-    assert mppi["plugin"] == "nav2_rotation_shim_controller::RotationShimController"
-    assert mppi["primary_controller"] == "nav2_mppi_controller::MPPIController"
+    assert mppi["plugin"] == "nav2_mppi_controller::MPPIController"
     assert mppi["motion_model"] == "DiffDrive"
     assert mppi["vy_max"] == 0.0
 

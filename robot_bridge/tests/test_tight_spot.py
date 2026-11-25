@@ -26,7 +26,6 @@ from tight_spot import (
     LocalGrid,
     TightSpot,
     plugin_names,
-    shim_turn,
 )
 from walk_score import WalkScorer
 
@@ -157,101 +156,6 @@ def test_reset_walks_normally_again():
     d.update(0.0, 0.30, False)
     d.reset()
     assert not d.tight and d.name == FOLLOW_PATH
-
-
-# --- handing back to the turn-first FollowPath (2026-11-25) ----------------------------
-
-# A straight route along +x from the origin, 5 cm apart, as /plan thins it.
-ROUTE = [(i * 0.05, 0.0) for i in range(60)]
-
-
-def test_shim_turn_matches_controller_mppi_yaml():
-    import yaml
-    mppi = yaml.safe_load((pathlib.Path(relay.__file__).resolve().parents[1] / "nav_stack" / "config"
-                           / "controller_mppi.yaml").read_text(encoding="utf-8"))
-    follow = mppi["controller_server"]["ros__parameters"][FOLLOW_PATH]
-    assert follow["forward_sampling_distance"] == tight_spot.SHIM_SAMPLE_M
-    assert follow["angular_dist_threshold"] == tight_spot.SHIM_ENGAGE_RAD
-
-
-def test_a_route_that_starts_ahead_gets_no_turn():
-    assert shim_turn(ROUTE, (0.0, 0.0, 0.0)) is None
-    assert shim_turn(ROUTE, (0.0, 0.0, 0.5)) is None          # 29 deg off: walks
-    assert shim_turn([], (0.0, 0.0, 0.0)) is None
-    assert shim_turn(ROUTE[:1], (0.0, 0.0, 0.0)) is None
-
-
-def test_a_route_already_walked_past_turns_the_robot_round():
-    """The 18:51 Pictlab case: 0.9 m along the route, facing along it, and
-    the shim's point (0.5 m from the route's start) is 0.4 m behind."""
-    turn = shim_turn(ROUTE, (0.9, 0.0, 0.0))
-    assert turn is not None and abs(abs(turn) - math.pi) < 1e-6
-
-
-def test_a_route_facing_away_at_its_start_turns():
-    turn = shim_turn(ROUTE, (0.0, 0.0, math.pi / 2))
-    assert turn == pytest.approx(-math.pi / 2)
-
-
-def test_a_short_route_aims_at_its_last_point():
-    assert shim_turn([(0.0, 0.0), (0.2, 0.0)], (0.5, 0.0, 0.0)) is not None
-    assert shim_turn([(0.0, 0.0), (0.2, 0.0)], (-0.5, 0.0, 0.0)) is None
-
-
-def test_the_hand_back_is_held_while_the_shim_would_turn_round():
-    d = TightSpot()
-    asked = []
-
-    def behind():
-        asked.append(1)
-        return math.pi
-
-    d.update(0.0, 0.30, False, behind)
-    d.update(0.2, None, False, behind)                    # clear from 0.2 s
-    assert d.update(1.0, None, False, behind) is None
-    assert asked == []                                    # not asked before RELAX_S
-    assert d.update(3.2, None, False, behind) is None     # due, but held
-    assert d.tight and d.holding and "180 deg" in d.holding
-    assert d.update(5.0, None, False, behind) is None
-    # A new route that starts ahead: handed back at once, not 3 s later.
-    assert d.update(5.2, None, False, lambda: None) == (FOLLOW_PATH, "clear for 3 s")
-    assert not d.tight and d.holding is None
-
-
-def test_a_hold_ends_when_tight_returns():
-    d = TightSpot()
-    d.update(0.0, 0.30, False)
-    d.update(0.2, None, False)
-    d.update(3.2, None, False, lambda: 1.0)
-    assert d.holding
-    assert d.update(3.4, 0.30, False) is None             # still tight, for a real reason
-    assert d.holding is None
-
-
-def test_a_hold_is_noted_once():
-    c = Choice()
-    c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
-    c.choice.decide(0.0, 0.30, False)
-    c.choice.decide(0.2, None, False, lambda: math.pi)
-    notes = len(c.notes)
-    for t in (3.2, 3.4, 3.6):
-        c.choice.decide(t, None, False, lambda: math.pi)
-    held = c.notes[notes:]
-    assert len(held) == 1 and "kept" in held[0] and "turn-first" in held[0]
-    assert c.published[-1] == FOLLOW_PATH_TIGHT
-    c.choice.decide(3.8, None, False, lambda: None)
-    assert c.published[-1] == FOLLOW_PATH
-
-
-def test_the_relay_asks_about_the_hand_back_from_the_routes_it_sends():
-    assert "controllers.decide(now, turn_clearance(now), stuck, handback_turn)" in SOURCE
-    assert "route = path_feed.route()" in SOURCE
-    assert "latest_pose(MAP_FRAME, BASE_FRAME) if route else None" in SOURCE
-    feed = relay.PathFeed()
-    assert feed.route() == []
-    feed.begin(1, 0.0)
-    feed.set_route([(0.0, 0.0), (1.0, 0.0)], 1.0)
-    assert feed.route() == [(0.0, 0.0), (1.0, 0.0)]
 
 
 # --- the relay's discovery and publish policy ---------------------------------------
