@@ -78,7 +78,7 @@ class PcdHeader:
     def dtype(self) -> "np.dtype":
         kind = {"F": "f", "U": "u", "I": "i"}
         parts = []
-        for name, size, type_, count in zip(self.fields, self.sizes, self.types, self.counts, strict=False):
+        for name, size, type_, count in zip(self.fields, self.sizes, self.types, self.counts):
             if count != 1:
                 raise ValueError("field " + repr(name) + " has COUNT " + str(count)
                                  + "; only COUNT 1 is handled")
