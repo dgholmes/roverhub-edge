@@ -51,6 +51,14 @@ TIGHT = "FollowPathTight"
 # BEST_EFFORT publisher is QoS-incompatible and is never heard.
 SELECTOR_TOPIC = "/controller_selector"
 RENDERED_NAME = "controller_tight.rendered.yaml"
+# FollowPath's turn-first wrapper (controller_mppi.yaml) and the keys only it
+# reads -- Humble 1.1.20's libnav2_rotation_shim_controller.so, read on
+# rover-jetson 2026-11-25.
+SHIM_PLUGIN = "nav2_rotation_shim_controller::RotationShimController"
+SHIM_KEYS = ("primary_controller", "angular_dist_threshold", "angular_disengage_threshold",
+             "forward_sampling_distance", "rotate_to_heading_angular_vel",
+             "max_angular_accel", "simulate_ahead_time", "rotate_to_goal_heading",
+             "closed_loop")
 
 
 def tight_wanted(reverse_on: bool, strafe_on: bool) -> bool:
@@ -67,16 +75,27 @@ def render_tight_base(mppi: dict) -> dict:
 
     Refuses a tree whose FollowPath is not MPPI: the tight controller is
     MPPI's Omni and vx_min, which Regulated Pure Pursuit does not have.
+
+    Since 2026-11-25 FollowPath is the rotation shim in front of MPPI
+    (controller_mppi.yaml, "TURN FIRST, THEN WALK"). FollowPathTight is MPPI
+    alone: its plugin is the shim's primary_controller and the shim's own
+    keys are dropped. In a tight spot the turn-first check would refuse the
+    very turns the sideways and reverse moves exist to avoid.
     """
     try:
         follow = mppi["controller_server"]["ros__parameters"][NORMAL]
     except (KeyError, TypeError):
         raise ValueError(f"no controller_server {NORMAL} to copy into {TIGHT}") from None
-    if "MPPIController" not in str(follow.get("plugin", "")):
+    tight = copy.deepcopy(follow)
+    if SHIM_PLUGIN in str(tight.get("plugin", "")):
+        tight["plugin"] = tight.get("primary_controller")
+        for key in SHIM_KEYS:
+            tight.pop(key, None)
+    if "MPPIController" not in str(tight.get("plugin", "")):
         raise ValueError(f"{TIGHT} is MPPI; {NORMAL} here is {follow.get('plugin')!r}")
     return {"controller_server": {"ros__parameters": {
         "controller_plugins": [NORMAL, TIGHT],
-        TIGHT: copy.deepcopy(follow),
+        TIGHT: tight,
     }}}
 
 

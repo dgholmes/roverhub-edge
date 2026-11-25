@@ -26,7 +26,8 @@ import pytest
 import yaml
 
 from nav_stack.launch_checks import controller_server_overlays
-from nav_stack.tight_controller import NORMAL, TIGHT, write_tight_base
+from nav_stack.tight_controller import (NORMAL, SHIM_KEYS, SHIM_PLUGIN, TIGHT,
+                                        write_tight_base)
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 BASE = str(NAV_STACK / "config" / "nav2_quad.yaml")
@@ -93,7 +94,7 @@ def test_every_switch_reaches_controller_server(obstacle_on, ctrl, reverse_on, s
                                                 tight_dir):
     tree = _layered(_controller_server_files(obstacle_on, ctrl, reverse_on, strafe_on, tight_dir))
     plugin = _cs(tree)[NORMAL]["plugin"]
-    expect = "nav2_mppi_controller::MPPIController" if ctrl == "mppi" else \
+    expect = SHIM_PLUGIN if ctrl == "mppi" else \
         "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
     assert plugin == expect
     layers = tree["local_costmap"]["local_costmap"]["ros__parameters"]["plugins"]
@@ -119,15 +120,20 @@ def test_every_switch_reaches_controller_server(obstacle_on, ctrl, reverse_on, s
     # with both on, reverse.yaml last must not undo Omni.
     assert tight["motion_model"] == ("Omni" if strafe_on else "DiffDrive")
     assert tight["vy_max"] == (0.25 if strafe_on else 0.0)
-    assert tight["vy_std"] == (0.1 if strafe_on else mppi["vy_std"])
+    assert tight["vy_std"] == (0.06 if strafe_on else mppi["vy_std"])
+    # Reverse last (2026-11-25): its penalty four times FollowPath's.
+    weight = mppi["PreferForwardCritic"]["cost_weight"]
+    assert tight["PreferForwardCritic"]["cost_weight"] == (20.0 if reverse_on else weight)
     assert tight["PathAngleCritic"]["max_angle_to_furthest"] == \
         (0.46 if strafe_on else mppi["PathAngleCritic"]["max_angle_to_furthest"])
     assert tight["vx_min"] == (-0.12 if reverse_on else 0.0)
-    # Everything else is FollowPath's: the two differ only in the moves.
-    assert set(tight) == set(mppi)
-    changed = {k for k in mppi if tight[k] != mppi[k]}
+    # Everything else is FollowPath's MPPI: the two differ only in the moves.
+    # FollowPathTight is MPPI alone -- no turn-first shim (2026-11-25).
+    assert tight["plugin"] == mppi["primary_controller"]
+    assert set(tight) == (set(mppi) - set(SHIM_KEYS)) | {"plugin"}
+    changed = {k for k in tight if k != "plugin" and tight[k] != mppi[k]}
     expect_changed = (({"motion_model", "vy_max", "vy_std", "PathAngleCritic"} if strafe_on
-                       else set()) | ({"vx_min"} if reverse_on else set()))
+                       else set()) | ({"vx_min", "PreferForwardCritic"} if reverse_on else set()))
     assert changed == expect_changed
 
 
@@ -135,7 +141,8 @@ def test_the_pictlab_case_mppi_with_the_obstacle_cloud_and_no_reverse(tight_dir)
     files = _controller_server_files(True, "mppi", False, False, tight_dir)
     assert BASE not in files[2:], "an off switch must never reload the base file"
     tree = _layered(files)
-    assert _cs(tree)[NORMAL]["plugin"] == "nav2_mppi_controller::MPPIController"
+    assert _cs(tree)[NORMAL]["plugin"] == SHIM_PLUGIN
+    assert _cs(tree)[NORMAL]["primary_controller"] == "nav2_mppi_controller::MPPIController"
 
 
 def test_the_1934_pictlab_case_both_moves_on_leaves_followpath_forwards(tight_dir):

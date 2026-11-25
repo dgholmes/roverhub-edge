@@ -428,6 +428,7 @@ if [ "$NAV2" = true ]; then
     # of every leg and backed for 17 s with nothing tight in the way.
     plugin="$(ros2q 10 param get /controller_server FollowPath.plugin | param_value)"
     case "$plugin" in
+        *RotationShim*) say PASS "controller" "turn first, then MPPI ($plugin): turns on the spot to face a new route, then walks it" ;;
         *MPPI*) say PASS "controller" "MPPI ($plugin)" ;;
         *RegulatedPurePursuit*) say PASS "controller" "Regulated Pure Pursuit (controller:=rpp): follows the route, cannot steer round things" ;;
         *) say WARN "controller" "could not read /controller_server FollowPath.plugin (${plugin:-no answer})" ;;
@@ -441,7 +442,7 @@ if [ "$NAV2" = true ]; then
         say WARN "controller plugins" "could not read /controller_server controller_plugins"
     fi
     case "$plugin" in
-        *MPPI*)
+        *MPPI*|*RotationShim*)
             fmodel="$(ros2q 10 param get /controller_server FollowPath.motion_model | param_value)"
             fvx="$(ros2q 10 param get /controller_server FollowPath.vx_min | param_value)"
             if [ -z "$fmodel" ] || [ -z "$fvx" ]; then
@@ -473,7 +474,7 @@ if [ "$NAV2" = true ]; then
         fi
     else
         case "$plugin" in
-            *MPPI*) say PASS "tight controller" "none: reverse and strafe off, FollowPath only" ;;
+            *MPPI*|*RotationShim*) say PASS "tight controller" "none: reverse and strafe off, FollowPath only" ;;
         esac
     fi
     vmin="$(ros2q 10 param get /velocity_smoother min_velocity | param_value)"

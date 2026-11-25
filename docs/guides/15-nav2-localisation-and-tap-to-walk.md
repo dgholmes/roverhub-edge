@@ -1661,6 +1661,58 @@ bridge's journal (`walk_report.py`: heading and motion within a few degrees),
 and sideways or backward steps only where the bridge logged a switch to
 `FollowPathTight`.
 
+### 7.8 Turn first, walk straight, tight moves only when tight (2026-11-25)
+
+The 2026-11-25 11:15 Pictlab run (edge `a14690b`, `NAV_REVERSE` and
+`NAV_STRAFE` on) still crabbed: 33 % of the commands were sideways and 20 %
+backwards. The bridge had `FollowPathTight` selected on 65–90 % of most legs,
+mostly through the "creeping" trigger. The user asked for: **turn on the spot
+to face the way to go, then walk straight**, with sideways and reverse kept
+for real tight spots, in the order turn → sideways → reverse.
+
+Three changes:
+
+1. **Turn first, then walk.** `FollowPath` is now Nav2's rotation shim in
+   front of MPPI (`config/controller_mppi.yaml`, "TURN FIRST, THEN WALK").
+   - When a new route starts more than 0.6 rad (34°) from where the robot
+     faces, the shim turns it on the spot at 0.5 rad/s.
+   - It stops turning once the route point 0.5 m ahead is within 0.2 rad
+     (11°). Then MPPI walks it forwards, with no sideways speed.
+   - This happens again at each goal and each replan.
+   - Before every turn command, the shim checks 1 s of the turn's sweep
+     against the local costmap. If a corner would hit something, the
+     controller fails and the behaviour tree replans.
+   - `FollowPathTight` stays plain MPPI, without the shim.
+2. **No "creeping" trigger.** The bridge (`robot_bridge/tight_spot.py`) now
+   switches to `FollowPathTight` only for two reasons:
+   - no room to turn: a lethal cell within 0.448 m of `base_link`;
+   - a stuck-recovery walk.
+
+   The speed cap's ×0.4 held 2 s no longer counts, and the relay no longer
+   reads `/speed_limit`.
+3. **Inside a tight spot: turn, then sideways, then reverse.** In
+   `FollowPathTight`:
+   - `PreferForwardCritic.cost_weight` goes from 5 to **20** (`reverse.yaml`).
+     Reverse is blind: behind the robot the lidar's lowest beam points 13° up.
+   - `vy_std` goes from 0.1 to **0.06** (`strafe.yaml`), so a sideways step
+     is what the costs ask for, not drift.
+
+`NAV_STRAFE` and `NAV_REVERSE` stay `true` on rover-jetson.
+
+After the deploy, `scripts/nav_check.sh` should print
+`PASS controller  turn first, then MPPI` and the tight controller line.
+
+**The walk to repeat:** the Pictlab route. Expect:
+
+- a turn on the spot at each leg start and after each replan;
+- forward walking on open legs;
+- `controller FollowPathTight` lines in the bridge journal only beside
+  something within 0.45 m, or in a stuck-recovery walk.
+
+Judge the run by the share of time spent sideways and reversing (the 11:15
+run was 33 % and 20 %), and by whether reversing happens only after a turn
+and a sideways step could not do.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

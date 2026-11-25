@@ -119,7 +119,9 @@ def test_the_overlays_are_installed():
 # ---- MPPI's limits --------------------------------------------------------------------------
 
 def test_it_is_mppi_with_a_diff_drive_model(mppi):
-    assert mppi["plugin"] == "nav2_mppi_controller::MPPIController"
+    # Behind the turn-first shim since 2026-11-25 (test_tight_controller.py).
+    assert mppi["plugin"] == "nav2_rotation_shim_controller::RotationShimController"
+    assert mppi["primary_controller"] == "nav2_mppi_controller::MPPIController"
     assert mppi["motion_model"] == "DiffDrive"
     assert mppi["vy_max"] == 0.0
 
@@ -187,4 +189,7 @@ def test_the_smoother_lets_exactly_that_reverse_through_and_nothing_else():
     # And the overlay touches nothing else.
     assert set(rev) == {"controller_server", "velocity_smoother"}
     assert set(rev["velocity_smoother"]["ros__parameters"]) == {"min_velocity"}
-    assert set(_cs(rev)) == {TIGHT} and set(_cs(rev)[TIGHT]) == {"vx_min"}
+    # vx_min, and since 2026-11-25 the reverse-last weight.
+    assert set(_cs(rev)) == {TIGHT}
+    assert set(_cs(rev)[TIGHT]) == {"vx_min", "PreferForwardCritic"}
+    assert _cs(rev)[TIGHT]["PreferForwardCritic"] == {"cost_weight": 20.0}

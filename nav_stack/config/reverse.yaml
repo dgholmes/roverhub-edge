@@ -47,6 +47,14 @@ controller_server:
   ros__parameters:
     FollowPathTight:
       vx_min: -0.12
+      # REVERSE LAST (2026-11-25): 5.0 -> 20.0, four times controller_mppi.yaml's.
+      # The user's order in a tight spot is turn on the spot, then a short
+      # sideways step, then reverse -- reverse is blind (the lidar's 20 deg
+      # nose-down pitch leaves its lowest beam 13 deg UP behind the robot). On
+      # the 2026-11-25 11:15 Pictlab run 20 % of the commands were reverse.
+      # The critic scores only vx < 0, so turning and sideways are untouched.
+      PreferForwardCritic:
+        cost_weight: 20.0
 
 # The smoother clamps whatever the controller asks; its floor must let the
 # reverse through. A list replaces nav2_quad.yaml's whole: y and z unchanged.

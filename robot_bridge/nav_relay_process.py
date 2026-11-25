@@ -507,8 +507,8 @@ controllers: FollowPath, forward-only, and FollowPathTight, which may step
 sideways and reverse. Pictlab's run that day showed MPPI cruising sideways on
 33-68 % of every leg when allowed to, so the tight one is chosen only where
 there is no room: a lethal cell of the local costmap inside the turn circle,
-speed_cap's x0.4 held 2 s, or a stuck-recovery walk; and left after 3 s
-clear. This child:
+or a stuck-recovery walk; and left after 3 s clear. (speed_cap's x0.4 held
+2 s counted too until 2026-11-25; tight_spot.py has why it no longer does.) This child:
   * asks controller_server for `controller_plugins` (GetParameters, its own
     service: Humble's rclpy has no parameter client) as soon as it is up,
     every 10 s until answered, and again whenever it has gone and come back;
@@ -525,8 +525,8 @@ clear. This child:
   * reports each choice on a `controller` line, which the walk scorecard
     turns into "tight controller 4.2 s (12 %)".
 The decide tick reads the local costmap kept raw for OTHER WAYS, decoded only
-when a new one has arrived and then only round the robot (~19 x 19 cells),
-and /speed_limit's newest message: a few milliseconds a second on a host that
+when a new one has arrived and then only round the robot (~19 x 19 cells):
+a few milliseconds a second on a host that
 runs this child at ~65 % of a core.
 
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
@@ -557,7 +557,6 @@ from tight_spot import (
     ControllerChoice,
     LocalGrid,
     plugin_names,
-    speed_cap_tight,
 )
 
 MAP_FRAME = "map"
@@ -843,8 +842,6 @@ LOCAL_COSTMAP_TOPIC = "/local_costmap/costmap"
 LOCAL_COSTMAP_UPDATES_TOPIC = "/local_costmap/costmap_updates"
 LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
-# CHOOSING THE CONTROLLER: nav2_quad.yaml's speed_cap.speed_limit_topic.
-SPEED_LIMIT_TOPIC = "/speed_limit"
 # A failing decide tick says so at most this often: it runs 5 times a second.
 TIGHT_ERROR_EVERY_S = 30.0
 
@@ -2583,7 +2580,6 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
-    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
@@ -2631,15 +2627,14 @@ def main() -> int:
     # the newest of either (THE LOCAL COSTMAP).
     # "preplan": (PrePlanGate, its finish) of the null-yaw goal waiting for
     # its pre-plan, or None (CHOOSING A NULL YAW).
-    # "follow_token": the tracker token of the last follow line's goal, and
-    # "speed_limit": (percentage, speed_limit, time.monotonic()) of the
-    # newest /speed_limit (CHOOSING THE CONTROLLER).
+    # "follow_token": the tracker token of the last follow line's goal
+    # (CHOOSING THE CONTROLLER).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
              "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
-             "follow_token": None, "speed_limit": None}
+             "follow_token": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -3656,17 +3651,6 @@ def main() -> int:
     # CHOOSING THE CONTROLLER. Every callback below in its own group, so
     # neither a discovery answer nor a decide tick waits behind /cmd_vel or
     # holds it up.
-    def on_speed_limit(msg: "SpeedLimit") -> None:
-        arrived = time.monotonic()
-        with state_lock:
-            state["speed_limit"] = (bool(msg.percentage), float(msg.speed_limit), arrived)
-
-    # speed_cap publishes reliable + volatile, depth 10, repeated every second
-    # (nav_stack/speed_cap.py; `ros2 topic info -v` on rover-jetson,
-    # 2026-11-24): a reliable volatile reader matches it.
-    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit,
-                             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
-                             callback_group=MutuallyExclusiveCallbackGroup())
     # KeepLast(1), reliable, transient local: what Humble 1.1.20's
     # ControllerSelector subscribes with (controller_selector_node.cpp at tag
     # 1.1.20; the device has ros-humble-nav2-behavior-tree 1.1.20). Latched,
@@ -3758,11 +3742,10 @@ def main() -> int:
                 return  # nothing to choose between: no decoding, no lookups
             now = time.monotonic()
             with state_lock:
-                limit = state["speed_limit"]
                 follow_token = state["follow_token"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), speed_cap_tight(limit, now), stuck)
+            controllers.decide(now, turn_clearance(now), stuck)
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:

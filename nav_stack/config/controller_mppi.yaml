@@ -53,7 +53,40 @@ controller_server:
     # MPPI's model step is its control period: model_dt = 1 / frequency.
     controller_frequency: 20.0
     FollowPath:
-      plugin: nav2_mppi_controller::MPPIController
+      # TURN FIRST, THEN WALK (2026-11-25). FollowPath is Nav2's rotation shim
+      # in front of MPPI: when a new route starts more than
+      # angular_dist_threshold (0.6 rad, 34 deg -- RPP's rotate_to_heading_
+      # min_angle) away from where the robot faces, the shim turns it on the
+      # spot until the route point forward_sampling_distance ahead is within
+      # angular_disengage_threshold (0.2 rad, 11 deg), then hands over to MPPI,
+      # which walks the route facing it. The user asked for exactly this after
+      # the 2026-11-25 Pictlab runs: yaw to the direction, then walk straight;
+      # no crab. The shim acts again on every new route (Humble 1.1.20 has no
+      # rotate_to_heading_once), i.e. at each goal and each replan.
+      # The shim reads its own keys under FollowPath, and two of them share
+      # RPP's names in nav2_quad.yaml (rotate_to_heading_angular_vel,
+      # max_angular_accel), so both are set here, not inherited.
+      #   rotate_to_heading_angular_vel 0.5 >= joy_mapping.TURN_CURVE[0] (0.18,
+      #     the slowest turn the robot really makes), <= wz_max below;
+      #   max_angular_accel 0.8 = the velocity smoother's theta accel;
+      #   simulate_ahead_time 1.0: before each turn command the shim sweeps
+      #     the footprint 1 s of turning ahead on the local costmap and fails
+      #     the controller rather than swing a corner into something
+      #     (the behaviour tree then replans, as after any controller failure);
+      #   rotate_to_goal_heading false: the goal's yaw stays MPPI's
+      #     GoalAngleCritic's job, as before.
+      # The tight controller (tight_controller.py) is NOT shimmed: it is MPPI
+      # alone, copied with primary_controller as its plugin.
+      plugin: nav2_rotation_shim_controller::RotationShimController
+      primary_controller: nav2_mppi_controller::MPPIController
+      angular_dist_threshold: 0.6
+      angular_disengage_threshold: 0.2
+      forward_sampling_distance: 0.5
+      rotate_to_heading_angular_vel: 0.5
+      max_angular_accel: 0.8
+      simulate_ahead_time: 1.0
+      rotate_to_goal_heading: false
+      closed_loop: true
       time_steps: 40               # x 0.05 s = a 2.0 s look-ahead: 1.0 m at cruise
       model_dt: 0.05
       batch_size: 1000

@@ -26,11 +26,17 @@ THE RULE (TightSpot). Tight at once when any of:
     footprint's circumscribed radius hypot(0.38, 0.186) = 0.423 m plus
     TURN_PADDING_M. The robot cannot turn where it stands, so a forward-only
     controller can only jerk.
-  * creeping: speed_cap has held /speed_limit at CAP_TIGHT_PERCENT (something
-    in the body's path within 1.5 m) for CAP_TIGHT_S.
   * a stuck-recovery walk (a `follow` line: going through an opening or
     backing out, the tight case by definition).
 Back to normal only once none has held for RELAX_S; any return restarts that.
+
+NOT "creeping" any more (removed 2026-11-25). Until then speed_cap's x0.4
+held 2 s also counted as tight. But speed_cap slows the robot whenever
+anything is in the body's path within 1.5 m -- nearly always in an office --
+so on the 2026-11-25 11:15 Pictlab run (rover-jetson, edge a14690b) it held
+FollowPathTight on 65-90 % of most legs, and the run was 33 % sideways and
+20 % reverse. Something ahead is the forward controller's job, slowed by the
+cap: it is not a reason to step sideways.
 
 Pure Python, no ROS and no numpy: the relay child (nav_relay_process.py)
 feeds it, and the bridge imports the names.
@@ -62,20 +68,13 @@ TURN_RADIUS_M = round(max(math.hypot(x, y) for x, y in FOOTPRINT) + TURN_PADDING
 # ring and below that inflation, neither of which is a thing.
 LETHAL = 100
 
-# speed_cap's x0.4 (nav2_quad.yaml speed_cap.speed_limit_percent). A cap at or
-# under this, held CAP_TIGHT_S, is creeping past something. speed_cap repeats
-# its answer every second, so one older than SPEED_LIMIT_MAX_AGE_S is a
-# speed_cap that has gone, not a cap still on.
-CAP_TIGHT_PERCENT = 40.0
-CAP_TIGHT_S = 2.0
-SPEED_LIMIT_MAX_AGE_S = 3.0
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
 # is ~5 grids in a row with room to turn: one grid that blinks clear as the
 # robot sways beside a box does not flip MPPI back and forth.
 RELAX_S = 3.0
-# How often the relay decides. The local costmap changes at ~1.7 Hz and
-# speed_cap at 1 Hz; 5 Hz tracks the robot's own movement through the grid.
+# How often the relay decides. The local costmap changes at ~1.7 Hz;
+# 5 Hz tracks the robot's own movement through the grid.
 DECIDE_HZ = 5.0
 # Discovery (ControllerChoice.should_ask): whether controller_server is up is
 # looked at once a second (a graph lookup, no traffic); its controllers are
@@ -144,19 +143,6 @@ class LocalGrid:
         return math.sqrt(best_sq) if found else None
 
 
-def speed_cap_tight(limit: "tuple[bool, float, float] | None", now: float) -> bool:
-    """Whether the newest /speed_limit -- (percentage, speed_limit, arrival
-    time) or None -- is speed_cap's creeping cap, and recent enough to be on.
-    0 is "no limit" (nav2_msgs/SpeedLimit), and an absolute cap is not
-    speed_cap's."""
-    if limit is None:
-        return False
-    percentage, value, arrived = limit
-    if now - arrived > SPEED_LIMIT_MAX_AGE_S:
-        return False
-    return bool(percentage) and 0.0 < value <= CAP_TIGHT_PERCENT + 1e-6
-
-
 def plugin_names(values) -> list:
     """The controller names from a GetParameters answer for
     CONTROLLER_PLUGINS_PARAM: the string array, or [] for a parameter that is
@@ -174,46 +160,35 @@ class TightSpot:
     returns the new controller's name and why when the choice changes, else
     None."""
 
-    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, cap_tight_s: float = CAP_TIGHT_S,
-                 relax_s: float = RELAX_S) -> None:
+    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, relax_s: float = RELAX_S) -> None:
         self._turn_radius_m = turn_radius_m
-        self._cap_tight_s = cap_tight_s
         self._relax_s = relax_s
         self.reset()
 
     def reset(self) -> None:
         self.tight = False
         self.reason: Optional[str] = None
-        self._cap_since: Optional[float] = None
         self._clear_since: Optional[float] = None
 
     @property
     def name(self) -> str:
         return FOLLOW_PATH_TIGHT if self.tight else FOLLOW_PATH
 
-    def why_tight(self, now: float, clearance_m: Optional[float], capped: bool, stuck: bool) -> Optional[str]:
-        """Why this tick is a tight spot, or None. Feeds the cap's timer, so
-        call it once per tick (update() does)."""
-        if capped:
-            if self._cap_since is None:
-                self._cap_since = now
-        else:
-            self._cap_since = None
+    def why_tight(self, clearance_m: Optional[float], stuck: bool) -> Optional[str]:
+        """Why this tick is a tight spot, or None."""
         if stuck:
             return "stuck-recovery walk"
         if clearance_m is not None and clearance_m < self._turn_radius_m:
             return f"no room to turn: {clearance_m:.2f} m"
-        if self._cap_since is not None and now - self._cap_since >= self._cap_tight_s:
-            return f"creeping: speed cap {CAP_TIGHT_PERCENT:g} % for {now - self._cap_since:.1f} s"
         return None
 
-    def update(self, now: float, clearance_m: Optional[float], capped: bool,
+    def update(self, now: float, clearance_m: Optional[float],
                stuck: bool) -> "tuple[str, str] | None":
         """`clearance_m`: the nearest lethal cell's distance from base_link
         when one lies within the turn circle, else None (none there, or no
         fresh costmap: unknown walks normally, as before this existed).
-        `capped`: speed_cap_tight now. `stuck`: a stuck-recovery walk holds."""
-        why = self.why_tight(now, clearance_m, capped, stuck)
+        `stuck`: a stuck-recovery walk holds."""
+        why = self.why_tight(clearance_m, stuck)
         if why is not None:
             self._clear_since = None
             if self.tight:
@@ -339,13 +314,13 @@ class ControllerChoice:
                 self._emit(controller_line(FOLLOW_PATH, False, "controller_server gone"))
                 self._note("controller_server gone; controllers asked again when it is back")
 
-    def decide(self, now: float, clearance_m: Optional[float], capped: bool, stuck: bool) -> None:
+    def decide(self, now: float, clearance_m: Optional[float], stuck: bool) -> None:
         """One decide tick (DECIDE_HZ). Does nothing while the tight
         controller is not known to exist."""
         with self._lock:
             if not self.available:
                 return
-            change = self._decider.update(now, clearance_m, capped, stuck)
+            change = self._decider.update(now, clearance_m, stuck)
             if change is not None:
                 self._send(*change)
 

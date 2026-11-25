@@ -17,7 +17,6 @@ from nav_link import ControllerReport
 from test_nav_link import Clock, make, settle
 from test_nav_supervisor import rig  # noqa: F401 -- the fixture
 from tight_spot import (
-    CAP_TIGHT_S,
     FOLLOW_PATH,
     FOLLOW_PATH_TIGHT,
     LETHAL,
@@ -27,7 +26,6 @@ from tight_spot import (
     LocalGrid,
     TightSpot,
     plugin_names,
-    speed_cap_tight,
 )
 from walk_score import WalkScorer
 
@@ -98,85 +96,64 @@ def test_updates_overwrite_their_rectangle_and_one_that_does_not_fit_is_skipped(
         LocalGrid([0] * 15, 4, 4, 0.1, (0.0, 0.0, 0.0))
 
 
-# --- the speed cap ---------------------------------------------------------------------
-
-
-def test_speed_cap_is_tight_only_at_the_creeping_cap_and_while_fresh():
-    assert speed_cap_tight((True, 40.0, 10.0), 10.5)
-    assert speed_cap_tight((True, 25.0, 10.0), 10.5)
-    assert not speed_cap_tight((True, 0.0, 10.0), 10.5)      # 0 = no limit
-    assert not speed_cap_tight((True, 60.0, 10.0), 10.5)
-    assert not speed_cap_tight((False, 0.2, 10.0), 10.5)     # absolute: not speed_cap's
-    assert not speed_cap_tight((True, 40.0, 10.0), 10.0 + tight_spot.SPEED_LIMIT_MAX_AGE_S + 0.1)
-    assert not speed_cap_tight(None, 10.0)
-
-
 # --- the decider -----------------------------------------------------------------------
 
 
 def test_lethal_at_040_is_tight_at_once_and_050_is_not():
     d = TightSpot()
-    assert d.update(0.0, 0.50, False, False) is None
+    assert d.update(0.0, 0.50, False) is None
     assert not d.tight
-    assert d.update(0.2, 0.40, False, False) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.40 m")
+    assert d.update(0.2, 0.40, False) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.40 m")
     assert d.tight and d.name == FOLLOW_PATH_TIGHT
 
 
 def test_a_clearance_at_the_radius_or_beyond_is_room_to_turn():
     d = TightSpot()
-    assert d.update(0.0, TURN_RADIUS_M, False, False) is None
-    assert d.update(0.1, 0.50, False, False) is None
+    assert d.update(0.0, TURN_RADIUS_M, False) is None
+    assert d.update(0.1, 0.50, False) is None
     assert not d.tight
 
 
-def test_the_cap_held_15_s_is_not_tight_and_21_s_is():
+def test_the_speed_cap_alone_is_not_a_tight_spot():
+    """2026-11-25: speed_cap's x0.4 held FollowPathTight on 65-90 % of most
+    legs of the 11:15 Pictlab run; something ahead is the forward walker's."""
     d = TightSpot()
-    for i in range(8):                      # 0.0 .. 1.4 s at 5 Hz
-        assert d.update(i * 0.2, None, True, False) is None
-    assert d.update(1.5, None, True, False) is None
+    for i in range(30):                     # 6 s with room to turn, not stuck
+        assert d.update(i * 0.2, None, False) is None
     assert not d.tight
-    assert d.update(2.1, None, True, False) is not None
-    assert d.tight and d.reason.startswith("creeping: speed cap 40 %")
-
-
-def test_a_cap_that_lifts_starts_its_timer_again():
-    d = TightSpot()
-    d.update(0.0, None, True, False)
-    d.update(1.8, None, False, False)       # lifted just short of 2 s
-    d.update(2.0, None, True, False)
-    assert d.update(3.9, None, True, False) is None
-    assert d.update(4.0, None, True, False) is not None
-    assert CAP_TIGHT_S == 2.0
+    assert not hasattr(tight_spot, "speed_cap_tight")
+    assert "creeping" not in "".join(
+        line for line in SOURCE.splitlines() if "controllers.decide(" in line)
 
 
 def test_a_stuck_walk_is_tight_at_once():
     d = TightSpot()
-    assert d.update(0.0, None, False, True) == (FOLLOW_PATH_TIGHT, "stuck-recovery walk")
+    assert d.update(0.0, None, True) == (FOLLOW_PATH_TIGHT, "stuck-recovery walk")
 
 
 def test_relax_only_after_3_s_clear():
     d = TightSpot()
-    d.update(0.0, 0.30, False, False)
-    assert d.update(0.2, None, False, False) is None     # clear from 0.2 s
-    assert d.update(3.0, None, False, False) is None     # 2.8 s
-    assert d.update(3.2, None, False, False) == (FOLLOW_PATH, "clear for 3 s")
+    d.update(0.0, 0.30, False)
+    assert d.update(0.2, None, False) is None     # clear from 0.2 s
+    assert d.update(3.0, None, False) is None     # 2.8 s
+    assert d.update(3.2, None, False) == (FOLLOW_PATH, "clear for 3 s")
     assert not d.tight
     assert RELAX_S == 3.0
 
 
 def test_a_flicker_restarts_the_relax_timer():
     d = TightSpot()
-    d.update(0.0, 0.30, False, False)
-    d.update(0.2, None, False, False)                     # clear from 0.2
-    d.update(2.8, 0.40, False, False)                     # back inside the circle
-    assert d.update(3.4, None, False, False) is None      # clear from 3.4
-    assert d.update(6.2, None, False, False) is None
-    assert d.update(6.4, None, False, False) == (FOLLOW_PATH, "clear for 3 s")
+    d.update(0.0, 0.30, False)
+    d.update(0.2, None, False)                     # clear from 0.2
+    d.update(2.8, 0.40, False)                     # back inside the circle
+    assert d.update(3.4, None, False) is None      # clear from 3.4
+    assert d.update(6.2, None, False) is None
+    assert d.update(6.4, None, False) == (FOLLOW_PATH, "clear for 3 s")
 
 
 def test_reset_walks_normally_again():
     d = TightSpot()
-    d.update(0.0, 0.30, False, False)
+    d.update(0.0, 0.30, False)
     d.reset()
     assert not d.tight and d.name == FOLLOW_PATH
 
@@ -195,7 +172,7 @@ def test_without_the_tight_controller_nothing_is_ever_published():
     assert c.choice.should_ask(0.0, True)
     c.choice.plugins([FOLLOW_PATH])
     assert c.choice.available is False
-    c.choice.decide(1.0, 0.2, True, True)                 # a tight spot by every rule
+    c.choice.decide(1.0, 0.2, True)                 # a tight spot by every rule
     assert c.published == []
     assert c.choice.follow_controller_id() == FOLLOW_PATH
     assert c.lines == [{"controller": {"name": FOLLOW_PATH, "available": False,
@@ -207,7 +184,7 @@ def test_without_the_tight_controller_nothing_is_ever_published():
 
 def test_before_any_answer_nothing_is_published_and_routes_walk_normally():
     c = Choice()
-    c.choice.decide(0.0, 0.2, False, True)
+    c.choice.decide(0.0, 0.2, True)
     assert c.published == [] and c.lines == []
     assert c.choice.follow_controller_id() == FOLLOW_PATH
 
@@ -217,17 +194,17 @@ def test_discovery_publishes_once_then_on_change_only():
     c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
     assert c.published == [FOLLOW_PATH]                   # once, after discovery
     assert c.choice.follow_controller_id() == FOLLOW_PATH_TIGHT
-    c.choice.decide(0.0, None, False, False)
-    c.choice.decide(0.2, None, False, False)
+    c.choice.decide(0.0, None, False)
+    c.choice.decide(0.2, None, False)
     assert c.published == [FOLLOW_PATH]
-    c.choice.decide(0.4, 0.31, False, False)
-    c.choice.decide(0.6, 0.30, False, False)
+    c.choice.decide(0.4, 0.31, False)
+    c.choice.decide(0.6, 0.30, False)
     assert c.published == [FOLLOW_PATH, FOLLOW_PATH_TIGHT]
     assert c.lines[-1] == {"controller": {"name": FOLLOW_PATH_TIGHT, "available": True,
                                           "why": "no room to turn: 0.31 m"}}
     assert c.notes[-1] == "controller FollowPathTight (no room to turn: 0.31 m)"
     for i in range(20):
-        c.choice.decide(0.8 + i * 0.2, None, False, False)
+        c.choice.decide(0.8 + i * 0.2, None, False)
     assert c.published == [FOLLOW_PATH, FOLLOW_PATH_TIGHT, FOLLOW_PATH]
     assert c.notes[-1] == "controller FollowPath (clear for 3 s)"
 
@@ -245,14 +222,14 @@ def test_a_nav_stack_restart_latches_followpath_then_asks_again():
     c = Choice()
     c.choice.should_ask(0.0, True)
     c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
-    c.choice.decide(1.0, 0.3, False, False)
+    c.choice.decide(1.0, 0.3, False)
     assert c.published[-1] == FOLLOW_PATH_TIGHT
     # controller_server goes: FollowPath is latched before a new navigator starts
     assert not c.choice.should_ask(2.0, False)
     assert c.published[-1] == FOLLOW_PATH
     assert c.choice.available is None
     assert c.choice.follow_controller_id() == FOLLOW_PATH
-    c.choice.decide(2.2, 0.3, False, False)                # nothing chosen meanwhile
+    c.choice.decide(2.2, 0.3, False)                # nothing chosen meanwhile
     assert c.published[-1] == FOLLOW_PATH
     # back: asked at once, and the choice said again
     assert c.choice.should_ask(3.0, True)
@@ -264,10 +241,10 @@ def test_a_nav_stack_restart_latches_followpath_then_asks_again():
 def test_back_without_the_tight_controller_leaves_followpath_latched():
     c = Choice()
     c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
-    c.choice.decide(0.0, 0.3, False, False)
+    c.choice.decide(0.0, 0.3, False)
     c.choice.plugins([FOLLOW_PATH])                        # same server, new settings
     assert c.published[-1] == FOLLOW_PATH
-    c.choice.decide(1.0, 0.3, False, True)
+    c.choice.decide(1.0, 0.3, True)
     assert c.published[-1] == FOLLOW_PATH
 
 
@@ -276,7 +253,7 @@ def test_release_latches_followpath_only_if_something_else_is_latched():
     c.choice.release()
     assert c.published == []
     c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
-    c.choice.decide(0.0, None, False, True)
+    c.choice.decide(0.0, None, True)
     c.choice.release()
     assert c.published[-1] == FOLLOW_PATH
 
@@ -316,23 +293,17 @@ def test_route_walks_ask_for_the_tight_controller_when_it_exists():
     assert 'state["follow_token"] = token' in SOURCE
 
 
-def test_the_relay_discovers_by_controller_servers_parameter_service_and_speed_limit():
+def test_the_relay_discovers_by_controller_servers_parameter_service():
     assert tight_spot.CONTROLLER_PARAMS_SERVICE == "/controller_server/get_parameters"
     assert tight_spot.CONTROLLER_PLUGINS_PARAM == "controller_plugins"
     assert "node.create_client(GetParameters, CONTROLLER_PARAMS_SERVICE" in SOURCE
     assert "controllers.should_ask(now, params_client.service_is_ready())" in SOURCE
-    assert relay.SPEED_LIMIT_TOPIC == "/speed_limit"
-    assert "node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit" in SOURCE
+    # No /speed_limit reader any more (2026-11-25): the cap is not a trigger.
+    assert not hasattr(relay, "SPEED_LIMIT_TOPIC")
+    assert "SpeedLimit" not in SOURCE
     # The decide tick does nothing at all without a tight controller.
     assert "if not controllers.available:\n                return" in SOURCE
     assert "controllers.release()" in SOURCE
-
-
-def test_the_speed_cap_topic_matches_nav_stack():
-    yaml_text = (pathlib.Path(relay.__file__).resolve().parents[1] / "nav_stack" / "config"
-                 / "nav2_quad.yaml").read_text(encoding="utf-8")
-    assert "speed_limit_topic: /speed_limit" in yaml_text
-    assert "speed_limit_percent: 40.0" in yaml_text
 
 
 # --- the bridge's side ---------------------------------------------------------------
