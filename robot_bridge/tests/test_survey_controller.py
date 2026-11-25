@@ -695,3 +695,99 @@ def test_the_map_child_gets_the_robot_link_dds_config_like_env_sh(tmp_path):
     present.write_text("<CycloneDDS/>", encoding="utf-8")
     assert survey_dds_uri((str(missing), str(present))) == f"file://{present}"
     assert survey_dds_uri((str(missing),)) is None
+
+
+# ---- AI detection is held off for the whole survey ------------------------------------
+# (perception/detection_switch.py reads the hold; FAST-LIO2 needs the memory)
+
+def detection_hold(tmp_path):
+    return sc.NavPause(tmp_path / "state" / "detection.pause", boot_id=lambda: "boot-1")
+
+
+async def test_detection_is_held_off_from_start_to_done_processing_included(rig, tmp_path):
+    hold = detection_hold(tmp_path)
+    r = rig(detection_pause=hold)
+    await r.c.start(start_params())
+    # at once, with this boot's id: perception has ~20 s before FAST-LIO2 starts
+    assert hold.engaged and hold.path.read_text().splitlines()[0] == "boot_id=boot-1"
+    await settle(r.c, "recording")
+    assert hold.engaged
+    r.pipeline.release.clear()
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1", save=True))
+    await settle(r.c, "processing")
+    # nav has the lidar back, but the rebuild runs FAST-LIO2 again: still off
+    assert not r.pause.exists() and hold.engaged
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+    assert not hold.engaged
+
+
+async def test_a_discarded_or_failed_survey_gives_detection_back(rig, tmp_path):
+    hold = detection_hold(tmp_path)
+    r = rig(detection_pause=hold)
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1", save=False))
+    await settle(r.c, "discarded")
+    assert not hold.engaged
+    r2 = rig(runner=FakeRunner(start_error="no lidar"), detection_pause=hold)
+    await r2.c.start(start_params(survey_id="sv-2"))
+    await settle(r2.c, "failed")
+    assert not hold.engaged
+
+
+async def test_processing_a_kept_survey_again_holds_detection_only_while_it_runs(rig, tmp_path):
+    hold = detection_hold(tmp_path)
+    r = rig(detection_pause=hold)
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1"))
+    await settle(r.c, "done")
+    held = []
+    publish = r.c._publish_status
+    r.c._publish_status = lambda status: (held.append((status.state, hold.engaged)), publish(status))
+    await r.c.find_moving(schema.FindMovingParams(survey_id="sv-1", map_id="map-draft-1", sensitivity=0.8))
+    assert ("processing", True) in held
+    assert r.c.state == "done" and not hold.engaged
+
+
+async def test_a_restarted_bridge_gives_detection_back(rig, tmp_path):
+    hold = detection_hold(tmp_path)
+    r = rig(detection_pause=hold)
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    assert hold.engaged
+    # the process dies here; a new bridge starts on the same files
+    r2 = rig(detection_pause=hold)
+    await r2.c.recover()
+    assert r2.published[-1].state == "failed" and not hold.engaged
+    # and a hold with no survey behind it is removed at a clean start
+    hold.engage("stray")
+    r3 = rig(detection_pause=hold)
+    r3.state_file.unlink(missing_ok=True)
+    await r3.c.recover()
+    assert r3.published[-1].state == "idle" and not hold.engaged
+
+
+async def test_close_mid_survey_gives_detection_back(rig, tmp_path):
+    hold = detection_hold(tmp_path)
+    r = rig(detection_pause=hold)
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.close()
+    assert r.c.state == "failed" and not hold.engaged
+
+
+async def test_a_hold_that_cannot_be_written_never_fails_the_survey(rig, tmp_path, caplog):
+    blocked = tmp_path / "state" / "detection.pause"
+    blocked.mkdir(parents=True)                    # a directory where the file should go
+    r = rig(detection_pause=sc.NavPause(blocked, boot_id=lambda: "boot-1"))
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    assert "detection" in caplog.text
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1", save=False))
+    await settle(r.c, "discarded")
+
+
+def test_detection_is_held_in_every_busy_state():
+    assert sc.DETECTION_HELD_STATES == sc.BUSY_STATES

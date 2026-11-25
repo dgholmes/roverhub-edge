@@ -400,6 +400,15 @@ class BridgeConfig:
     # lends the lidar to the survey. Must match the nav unit's NAV_PAUSE_FILE.
     # Empty: ~/.local/state/roverhub/nav.pause (nav_service.sh's default too).
     nav_pause_file: str = ""
+    # The hold that keeps AI detection off for a whole survey (survey_controller:
+    # AI DETECTION IS OFF ...). Must match perception's DETECTION_PAUSE_FILE.
+    # Empty: ~/.local/state/roverhub/detection.pause (perception's default too).
+    detection_pause_file: str = ""
+    # The operator's AI detection setting, written by SET_DETECTION (0.0.31,
+    # detection_setting.py) and read by perception. Must match perception's
+    # DETECTION_SETTING_FILE. Empty: ~/.local/state/roverhub/detection.json
+    # (perception's default too).
+    detection_setting_file: str = ""
     # A survey still recording after this long is stopped and saved by itself.
     survey_max_duration_s: float = 3600.0
     # A survey is refused with less than this free on the data disk, and one
@@ -648,6 +657,8 @@ class BridgeConfig:
             survey_python=(os.environ.get("SURVEY_PYTHON", "").strip()
                            or os.environ.get("NAV_PYTHON", "").strip() or _DEFAULT_SURVEY_PYTHON),
             nav_pause_file=os.environ.get("NAV_PAUSE_FILE", "").strip(),
+            detection_pause_file=os.environ.get("DETECTION_PAUSE_FILE", "").strip(),
+            detection_setting_file=os.environ.get("DETECTION_SETTING_FILE", "").strip(),
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),

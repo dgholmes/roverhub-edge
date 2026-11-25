@@ -191,10 +191,18 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 # SET_SITE (0.0.29) too: it writes the site choice and restarts the bridge,
 # and moves nothing. Its refusals (a walk, a run, a survey) are
 # command_sender's, which name them.
+# SET_DETECTION (0.0.31) too: it writes the operator's AI detection setting,
+# which perception -- its own unit -- reads. It moves nothing and needs
+# neither the robot nor its battery, so it is accepted from anyone, while a
+# mission runs (MISSION_SHARED_COMMAND_TYPES; and a program may carry it), while
+# a survey holds the lidar (the survey's hold keeps detection off regardless),
+# in passive, fallen, and at any battery. Under the E-Stop latch it is refused
+# like every setting here: that is the convention, not a judgement about
+# detection.
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
                                    "DELETE_SURVEY_RECORDING", "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
-                                   "SET_SITE"})
+                                   "SET_SITE", "SET_DETECTION"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -244,6 +252,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
+    # Switching AI detection (0.0.31) is a file perception reads.
+    "SET_DETECTION",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

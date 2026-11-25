@@ -11,6 +11,16 @@ the camera"), never "live"; that first frame is not a recovery.
 
 One clock throughout, wall time by default: Frame.ts is time.time() at decode,
 and the stale check compares against it.
+
+`selected` (detection_switch.Switch.detectors) is the detectors to run; None
+is all of them. One left out does no work -- no pose without base.pose, no
+tracking, fall rules or incidents without base.fall -- and its status says
+"switched off", never "running". off_status() is the status of a service
+with detection off altogether (main.wait_while_off).
+
+Every status also carries the operator's setting (0.0.31): `enabled`,
+`selected` (the chosen detectors with what they need, in DETECTORS order) and
+`off_reason` ("switched_off" / "survey", None while it runs).
 """
 from __future__ import annotations
 
@@ -21,6 +31,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Callable, Deque, List, Optional
 
+from detection_switch import OFF_BY_OPERATOR
 from shared.schemas.detection import DetectorInfo, PerceptionStatus
 
 log = logging.getLogger(__name__)
@@ -33,11 +44,68 @@ UNAVAILABLE_AFTER_S = 4.0
 DEGRADED_BELOW = 0.8          # of target_fps
 WINDOW = 100                  # frames in the rolling fps / latency window
 
+# Every detector a status lists, in order: id, kind, the config field (or the
+# literal) that is its version, labels. detection_switch.ALL_DETECTORS is the
+# same ids (tests/test_detection_switch.py keeps the two equal).
+DETECTORS = (
+    ("base.person", "model", "detector_model", ["person"]),
+    ("base.pose", "model", "pose_model", ["person"]),
+    ("base.fall", "derived", "fall.py", ["fallen_person", "person_lying"]),
+)
+
+
+def in_order(detectors) -> List[str]:
+    """`detectors` (None = all of them) in the order a status lists them."""
+    return [detector_id for detector_id, *_ in DETECTORS if detectors is None or detector_id in detectors]
+
+
+def build_status(config, state: str, why: Optional[str], fps: Optional[float], now: float,
+                 selected=None, switch=None) -> PerceptionStatus:
+    """The PerceptionStatus for detectors in `state`. A detector not in
+    `selected` (None = all) is "unavailable", switched off, whatever the rest
+    are doing.
+
+    The status's own enabled / selected / off_reason (0.0.31) are the
+    operator's setting as perception read it: `switch` (a detection_switch.
+    Switch) when given, else what is running -- on, with `selected`."""
+    if switch is None:
+        enabled, chosen, off_reason = True, in_order(selected), None
+    else:
+        enabled, chosen, off_reason = switch.enabled, in_order(switch.detectors), switch.off_reason
+    live_fps = None if state == "unavailable" else fps
+
+    def info(detector_id: str, kind: str, version: str, labels: List[str]) -> DetectorInfo:
+        if selected is not None and detector_id not in selected:
+            return DetectorInfo(detector_id=detector_id, kind=kind, version=version, labels=labels,
+                                status="unavailable", fps=None, reason=OFF_BY_OPERATOR)
+        return DetectorInfo(detector_id=detector_id, kind=kind, version=version, labels=labels,
+                            status=state, fps=live_fps, reason=why)
+
+    return PerceptionStatus(
+        robot_id=config.robot_id, site_id=config.site_id,
+        at=datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+        camera=config.camera, source_state="unavailable" if state == "unavailable" else "live",
+        fps=live_fps,
+        detectors=[info(detector_id, kind, getattr(config, version, version), labels)
+                   for detector_id, kind, version, labels in DETECTORS],
+        enabled=enabled, selected=chosen, off_reason=off_reason,
+    )
+
+
+def off_status(config, switch, now: float) -> PerceptionStatus:
+    """Detection is off (`switch`, a detection_switch.Switch that is not on):
+    nothing is running, and no camera is being read. Each detector's reason
+    is the switch's (detection_switch.OFF_*); the status carries the setting."""
+    return build_status(config, "unavailable", switch.reason, None, now, switch=switch)
+
 
 class Pipeline:
     def __init__(self, config, source, detector, pose, tracker, fall, alert, blurrer, publisher,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, selected=None) -> None:
         self.config = config
+        self.selected = selected
+        self._pose_on = pose is not None and (selected is None or "base.pose" in selected)
+        self._fall_on = selected is None or "base.fall" in selected
         self.source, self.detector, self.pose = source, detector, pose
         self.tracker, self.fall, self.alert = tracker, fall, alert
         self.blurrer, self.publisher, self.clock = blurrer, publisher, clock
@@ -91,12 +159,14 @@ class Pipeline:
             unsure = [d for d in everyone if d.confidence < self.detector.threshold]
         else:
             people, unsure = self.detector.detect(frame), []
-        people = self.pose.estimate(frame, people) if people else people
-        tracks = self.tracker.update(people, now=frame.ts)
-        events = self.fall.update(tracks, now=frame.ts)
-        if events:
-            # Redact everyone seen, including people too uncertain to track.
-            self.alert.handle(events, frame, [t.detection for t in tracks] + unsure, self.blurrer)
+        if people and self._pose_on:
+            people = self.pose.estimate(frame, people)
+        if self._fall_on:
+            tracks = self.tracker.update(people, now=frame.ts)
+            events = self.fall.update(tracks, now=frame.ts)
+            if events:
+                # Redact everyone seen, including people too uncertain to track.
+                self.alert.handle(events, frame, [t.detection for t in tracks] + unsure, self.blurrer)
         done = self.clock()
         self.latency_ms.append((done - started) * 1000.0)
         self._processed.append(done)
@@ -136,7 +206,10 @@ class Pipeline:
         span = self._processed[-1] - self._processed[0]
         return (len(self._processed) - 1) / span if span > 0 else None
 
-    def status(self, reason: Optional[str] = None) -> PerceptionStatus:
+    def status(self, reason: Optional[str] = None, switch=None) -> PerceptionStatus:
+        """`reason` makes every running detector "unavailable" with it (the
+        final status). `switch`: the setting the status reports, when it is no
+        longer the one this pipeline runs (main: a switch-exit)."""
         cfg = self.config
         fps = self.fps()
         if self.source_state == "unavailable" or reason:
@@ -146,20 +219,4 @@ class Pipeline:
             state, why = "degraded", f"{fps:.1f} fps, below {DEGRADED_BELOW:.0%} of {cfg.target_fps:g}"
         else:
             state, why = "running", None
-        live_fps = None if state == "unavailable" else fps
-
-        def info(detector_id: str, kind: str, version: str, labels: List[str]) -> DetectorInfo:
-            return DetectorInfo(detector_id=detector_id, kind=kind, version=version, labels=labels,
-                                status=state, fps=live_fps, reason=why)
-
-        return PerceptionStatus(
-            robot_id=cfg.robot_id, site_id=cfg.site_id,
-            at=datetime.fromtimestamp(self.clock(), tz=timezone.utc).isoformat(),
-            camera=cfg.camera, source_state="unavailable" if state == "unavailable" else "live",
-            fps=live_fps,
-            detectors=[
-                info("base.person", "model", cfg.detector_model, ["person"]),
-                info("base.pose", "model", cfg.pose_model, ["person"]),
-                info("base.fall", "derived", "fall.py", ["fallen_person", "person_lying"]),
-            ],
-        )
+        return build_status(cfg, state, why, fps, self.clock(), self.selected, switch=switch)

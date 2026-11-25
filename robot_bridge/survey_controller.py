@@ -74,6 +74,18 @@ safety_manager refuses NAV_GOTO, START_MISSION, RESET_POSITION and RESUME
 with REJECTED_SURVEY_ACTIVE. DRIVE and the manual controls work as always.
 E-Stop does not touch the survey: the operator decides to save or discard.
 
+AI DETECTION IS OFF FOR THE WHOLE SURVEY (2026-11-25). Perception holds about
+2.6 GB, a third of an Orin Nano's memory, and FAST-LIO2 is what it competes
+with. So in every busy state -- starting to uploading, the rebuild's FAST-LIO2
+and a later Process again / FIND_MOVING included -- a second pause file exists
+(DETECTION_PAUSE_FILE, default ~/.local/state/roverhub/detection.pause, with
+this boot's id like the nav stack's). perception/detection_switch.py reads it:
+the service stops, exits, and waits without its models until the file is
+gone, then comes back as the operator had it set. Nothing waits for
+perception to stop (start.sh takes ~20 s to reach FAST-LIO2; perception looks
+every 2 s). A hold that cannot be written is logged and never fails the
+survey. On a device with no perception the file is written and read by nobody.
+
 GUARDS while recording: past SURVEY_MAX_DURATION_S, or with the disk below
 half of SURVEY_MIN_FREE_GB, the survey is stopped and saved by itself.
 
@@ -123,6 +135,9 @@ logger = logging.getLogger("robot_bridge.survey_controller")
 
 LIDAR_HELD_STATES = frozenset({"starting", "recording", "saving"})
 BUSY_STATES = frozenset({"starting", "recording", "saving", "processing", "uploading"})
+# AI detection is held off (module doc): the lidar-held states for the live
+# FAST-LIO2, processing for the rebuild's, uploading so it is one stretch.
+DETECTION_HELD_STATES = BUSY_STATES
 
 SURVEY_SCRIPTS = ("env.sh", "start.sh", "stop.sh", "status.sh", "camera_bag.sh")
 STATUS_EVERY_S = 1.0
@@ -592,12 +607,16 @@ class SurveyController:
         yield_timeout_s: float = 45.0,
         poll_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
+        detection_pause: Optional[NavPause] = None,
     ) -> None:
         self._schema = schema
         self.robot_id = robot_id
         self.site_id = site_id
         self._runner = runner
         self._pause = nav_pause
+        # The hold perception reads (module doc: AI DETECTION IS OFF ...).
+        self._detection_pause = detection_pause
+        self._detection_held = False
         self._root = Path(survey_root)
         self._state_file = Path(state_file)
         self._publish_status = publish_status
@@ -675,7 +694,34 @@ class SurveyController:
         self._status = self._status.model_copy(update=changes)
         self._publish()
 
+    def _hold_detection(self, release: bool = False) -> None:
+        """Keep the detection hold in step with the state: there in every
+        DETECTION_HELD_STATES state, gone otherwise; `release` removes it
+        whatever this controller believes (a restart, a failed shutdown).
+        Written once per survey, not per status. Never raises: detection is
+        not worth a survey."""
+        hold = self._detection_pause
+        if hold is None:
+            return
+        want = self._status.state in DETECTION_HELD_STATES and not release
+        if want == self._detection_held and not release:
+            return
+        self._detection_held = want
+        try:
+            if want:
+                hold.engage(self._status.survey_id or "")
+                logger.info("survey: AI detection is held off until the survey is done (%s)", hold.path)
+            else:
+                hold.release()
+        except OSError:
+            logger.exception("survey: could not %s the AI detection hold %s -- detection %s",
+                             "write" if want else "remove", hold.path,
+                             "keeps running beside the survey" if want else "may stay off: remove the file")
+
     def _publish(self) -> None:
+        # Every state change is published, however the status was set: the
+        # one place that sees them all.
+        self._hold_detection()
         try:
             status = self._schema.SurveyStatus.model_validate(self._status.model_dump())
             self._publish_status(status)
@@ -723,6 +769,7 @@ class SurveyController:
             if self._pause.engaged:
                 logger.warning("survey: removing a pause file no survey owns (%s)", self._pause.path)
             self._pause.release()
+            self._hold_detection(release=True)
             self._publish()
             return
         stamp = record.get("stamp")
@@ -754,6 +801,7 @@ class SurveyController:
             survey_id=record.get("survey_id"), name=record.get("name"),
             started_at=record.get("started_at"), cameras=record.get("cameras") or "off",
             error=reason + where, updated_at=utc_now().isoformat())
+        self._hold_detection(release=True)
         self._publish()
 
     # -- START_SURVEY --
@@ -1314,6 +1362,7 @@ class SurveyController:
         except Exception:  # noqa: BLE001
             logger.exception("survey: shutdown cleanup failed")
             self._pause.release()
+            self._hold_detection(release=True)
 
     # -- files --
     def _write_metadata(self, stopped: bool = False) -> None:
@@ -1406,13 +1455,15 @@ def build_survey_controller(config, publish_status, publish_map, **overrides) ->
         pipeline=pipeline,
         max_duration_s=config.survey_max_duration_s, min_free_gb=config.survey_min_free_gb,
         yield_timeout_s=config.survey_nav_yield_timeout_s,
+        detection_pause=NavPause(Path(config.detection_pause_file) if config.detection_pause_file
+                                 else Path.home() / ".local" / "state" / "roverhub" / "detection.pause"),
     )
     kwargs.update(overrides)
     return SurveyController(**kwargs)
 
 
 __all__ = [
-    "BUSY_STATES", "LIDAR_HELD_STATES", "MapChild", "NavPause", "PipelineAdapter", "ScriptRunner",
+    "BUSY_STATES", "DETECTION_HELD_STATES", "LIDAR_HELD_STATES", "MapChild", "NavPause", "PipelineAdapter", "ScriptRunner",
     "SurveyController", "SurveyFailed", "SurveyRejected", "build_pipeline", "build_survey_controller",
     "has_recording", "load_survey_pipeline", "load_survey_schema", "outputs_in", "plain_survey_id", "safe_name",
     "spawn_map_child",

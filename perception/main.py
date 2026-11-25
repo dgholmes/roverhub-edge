@@ -15,6 +15,15 @@ unit allows (guide 14 §2.2). If an engine is missing or was built for another
 model or runtime, it logs the command to run and exits with
 ENGINES_NOT_BUILT_EXIT, which the unit's RestartPreventExitStatus leaves
 stopped instead of restarting every 5 s.
+
+Detection can be off (detection_switch.py: the operator's setting, or a
+survey's hold). Started off, the service loads no model and reads no camera:
+it waits in wait_while_off, a small process publishing a status in which
+nothing is running, and builds the pipeline when it is switched on. Switched
+off -- or given another choice of detectors -- while it runs, it stops and
+exits 0, and Restart=always starts it in the new state: a process that has
+loaded the models never gives all of that memory back, one that never loaded
+them never had it.
 """
 from __future__ import annotations
 
@@ -25,6 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 # ViTPose's batch is the number of people posed per frame: 1-4, usually 1-2.
@@ -36,9 +46,14 @@ UNIT = "roverhub-perception"
 log = logging.getLogger("perception")
 
 
-def _engine_models(config):
+def _engine_models(config, detectors=None):
+    """(model path, TensorRT profile) for each model `detectors` needs; None
+    is every detector (the engine build and check are for all of them)."""
     models = Path(config.models_dir)
-    return [(str(models / config.detector_model), None), (str(models / config.pose_model), POSE_PROFILE)]
+    specs = [(str(models / config.detector_model), None)]
+    if detectors is None or "base.pose" in detectors:
+        specs.append((str(models / config.pose_model), POSE_PROFILE))
+    return specs
 
 
 GPU_PROVIDERS = ("TensorrtExecutionProvider", "CUDAExecutionProvider")
@@ -67,7 +82,9 @@ def _gpu_preprocess(config, detector_model):
     return pre
 
 
-def build(config):
+def build(config, detectors=None):
+    """The pipeline for `detectors` (detection_switch.Switch.detectors; None =
+    all). The pose model is not loaded when no chosen detector needs it."""
     import runtime
     from alerts import BuiltinFallAlert
     from blur import FaceBlurrer
@@ -83,7 +100,7 @@ def build(config):
     from tracking import IouTracker
 
     # Before any session exists: creating one with no cached engine IS the build.
-    missing = runtime.engines_missing(_engine_models(config), config.trt_cache_dir)
+    missing = runtime.engines_missing(_engine_models(config, detectors), config.trt_cache_dir)
     if missing:
         raise runtime.EngineNotBuilt(missing)
 
@@ -91,8 +108,10 @@ def build(config):
     detector_model = OnnxModel(str(models / config.detector_model), config.trt_cache_dir)
     detector = PersonDetector(detector_model, detector_id="base.person",
                               gpu_preprocess=_gpu_preprocess(config, detector_model))
-    pose = PoseEstimator(OnnxModel(str(models / config.pose_model), config.trt_cache_dir,
-                                   trt_profile=POSE_PROFILE), max_people=POSE_PROFILE[3][0])
+    pose = None
+    if detectors is None or "base.pose" in detectors:
+        pose = PoseEstimator(OnnxModel(str(models / config.pose_model), config.trt_cache_dir,
+                                       trt_profile=POSE_PROFILE), max_people=POSE_PROFILE[3][0])
     face_path = models / config.face_model
     blurrer = FaceBlurrer(str(face_path) if face_path.exists() else None)
 
@@ -104,13 +123,17 @@ def build(config):
                              publisher.publish_incident, spool=spool)
     source = open_frame_source(config.frame_source, config.camera)
     pipeline = Pipeline(config, source, detector, pose, IouTracker(), FallClassifier(), alert,
-                        blurrer, publisher)
+                        blurrer, publisher, selected=detectors)
     return pipeline, publisher, source, evidence
 
 
 MAINTENANCE_INTERVAL_S = 300.0
 # How often perception looks whether the robot was moved to another site.
 SITE_CHECK_INTERVAL_S = 5.0
+# How often perception looks whether detection was switched on or off, or a
+# survey took or gave back its hold (detection_switch.py). A survey's FAST-LIO2
+# starts some 20 s after the hold is written, so 2 s is early enough.
+SWITCH_CHECK_INTERVAL_S = 2.0
 
 
 def watch_site(config, stop: threading.Event, moved: threading.Event, env=None,
@@ -143,6 +166,73 @@ def watch_site(config, stop: threading.Event, moved: threading.Event, env=None,
             return
 
 
+def watch_switch(running, stop: threading.Event, switched: threading.Event, env=None,
+                 interval_s: Optional[float] = None) -> None:
+    """While the pipeline runs: when the detection switch is no longer what it
+    was started with (`running`, a detection_switch.Switch) -- off, held by a
+    survey, other detectors -- set `switched` and `stop`: start() returns, the
+    process exits 0, and Restart=always starts perception in the new state.
+    Exiting is the point: it is the only way all of the models' memory comes
+    back."""
+    import detection_switch
+
+    interval_s = SWITCH_CHECK_INTERVAL_S if interval_s is None else interval_s
+    while not stop.wait(interval_s):
+        now = detection_switch.read(env)
+        if now != running:
+            log.warning("AI detection is now %s: stopping so systemd restarts perception that way",
+                        now.reason if not now.on else "on with " + ", ".join(sorted(now.detectors)))
+            switched.set()
+            stop.set()
+            return
+
+
+def status_publisher(config):
+    """The broker connection of a service with detection off: its status and
+    nothing else (no spool, no evidence)."""
+    from publisher import PerceptionPublisher
+
+    return PerceptionPublisher(config)
+
+
+def wait_while_off(config, switch, stop: threading.Event, env=None, interval_s: Optional[float] = None,
+                   clock=time.time):
+    """Detection is off (`switch`, a detection_switch.Switch): load nothing,
+    read no camera, and say so -- a retained status in which no detector is
+    running, with the reason and the operator's setting, sent again every
+    status_interval_s and whenever the switch changes (a new setting while a
+    survey holds it is said at once). Returns the switch once it is on, or
+    None when stopped (a signal, or a site move).
+
+    Incidents still spooled from an earlier run wait for the next time
+    detection runs; nothing new is made while it is off."""
+    import detection_switch
+    from pipeline import off_status
+
+    interval_s = SWITCH_CHECK_INTERVAL_S if interval_s is None else interval_s
+    log.info("AI detection is %s: no model is loaded and the camera is not read; waiting", switch.reason)
+    publisher = status_publisher(config)
+    publisher.connect()
+    said, said_at = None, 0.0
+    try:
+        while True:
+            now = clock()
+            if switch != said or now - said_at >= config.status_interval_s:
+                try:
+                    publisher.publish_status(off_status(config, switch, now))
+                except Exception:
+                    log.exception("could not publish the detection-off status")
+                said, said_at = switch, now
+            if stop.wait(interval_s):
+                return None
+            switch = detection_switch.read(env)
+            if switch.on:
+                log.info("AI detection is switched on: starting")
+                return switch
+    finally:
+        publisher.disconnect()
+
+
 def maintain(config, evidence, stop: threading.Event) -> None:
     """Every 5 minutes, off the frame loop: re-send evidence still pending, and
     keep the evidence folder within its age and size limits."""
@@ -160,30 +250,7 @@ def _build_command() -> str:
             f"sudo systemctl restart {UNIT}")
 
 
-def start(config) -> int:
-    """The service. Returns the process exit code."""
-    from config import log_identity
-    from runtime import EngineNotBuilt
-
-    log_identity(config)
-    try:
-        pipeline, publisher, source, evidence = build(config)
-    except EngineNotBuilt as exc:
-        log.error("TensorRT engine not built for %s (or built for a different model, onnxruntime or "
-                  "TensorRT). The service does not build engines: a build needs about 4 GB, more than "
-                  "its MemoryMax. Build them once, outside the unit (guide 14 section 2.2):  %s",
-                  ", ".join(Path(m).name for m in exc.models), _build_command())
-        return ENGINES_NOT_BUILT_EXIT
-    publisher.connect()
-
-    stop = threading.Event()
-    moved = threading.Event()
-    threading.Thread(target=maintain, args=(config, evidence, stop), name="maintenance", daemon=True).start()
-    threading.Thread(target=watch_site, args=(config, stop, moved), name="site-watch", daemon=True).start()
-    # Incidents spooled by an earlier run go out now; reconnects ask again.
-    publisher.request_drain()
-    threading.Thread(target=publisher.run_drainer, args=(stop,), name="spool-drain", daemon=True).start()
-
+def _stop_on_signals(stop: threading.Event) -> None:
     def _stop(signum, _frame):
         log.info("signal %s: stopping", signum)
         stop.set()
@@ -191,19 +258,78 @@ def start(config) -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
+
+def start(config, env=None) -> int:
+    """The service. Returns the process exit code."""
+    import detection_switch
+    from config import log_identity
+    from runtime import EngineNotBuilt
+
+    log_identity(config)
+    stop = threading.Event()
+    moved = threading.Event()
+    switched = threading.Event()
+    site_watch: list = []
+
+    def watch_the_site() -> None:
+        if not site_watch:
+            site_watch.append(threading.Thread(target=watch_site,
+                                               args=(config, stop, moved, env, SITE_CHECK_INTERVAL_S),
+                                               name="site-watch", daemon=True))
+            site_watch[0].start()
+
+    switch = detection_switch.read(env)
+    if not switch.on:
+        _stop_on_signals(stop)
+        watch_the_site()
+        switch = wait_while_off(config, switch, stop, env)
+        if switch is None:
+            if moved.is_set():
+                log.info("exiting so systemd restarts perception at the robot's new site")
+            return 0
+    try:
+        pipeline, publisher, source, evidence = build(config, switch.detectors)
+    except EngineNotBuilt as exc:
+        stop.set()
+        log.error("TensorRT engine not built for %s (or built for a different model, onnxruntime or "
+                  "TensorRT). The service does not build engines: a build needs about 4 GB, more than "
+                  "its MemoryMax. Build them once, outside the unit (guide 14 section 2.2):  %s",
+                  ", ".join(Path(m).name for m in exc.models), _build_command())
+        return ENGINES_NOT_BUILT_EXIT
+    publisher.connect()
+
+    threading.Thread(target=maintain, args=(config, evidence, stop), name="maintenance", daemon=True).start()
+    watch_the_site()
+    threading.Thread(target=watch_switch, args=(switch, stop, switched, env), name="switch-watch",
+                     daemon=True).start()
+    # Incidents spooled by an earlier run go out now; reconnects ask again.
+    publisher.request_drain()
+    threading.Thread(target=publisher.run_drainer, args=(stop,), name="spool-drain", daemon=True).start()
+
+    _stop_on_signals(stop)
+
     try:
         pipeline.run(stop)
     finally:
         stop.set()
         publisher.request_drain()   # wakes the drainer so it sees stop
+        why, now = "perception stopped", None
+        if switched.is_set():
+            # The retained status must say why nothing is running until the
+            # restarted service says it itself, some RestartSec later -- and
+            # carry the setting as it is now, not the one this run had.
+            now = detection_switch.read(env)
+            why = now.reason if not now.on else "restarting with other detectors"
         try:
-            publisher.publish_status(pipeline.status(reason="perception stopped"))
+            publisher.publish_status(pipeline.status(reason=why, switch=now))
         except Exception:
             log.exception("could not publish the final status")
         source.close()
         publisher.disconnect()
     if moved.is_set():
         log.info("exiting so systemd restarts perception at the robot's new site")
+    if switched.is_set():
+        log.info("exiting so systemd restarts perception with the detection switch as it is now")
     return 0
 
 

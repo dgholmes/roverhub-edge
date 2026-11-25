@@ -1227,6 +1227,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         site_id=config.site_id,
         restart_bridge=site_restart_seam(site_restart),
         drive_gait=drive_gait,
+        detection_setting_file=config.detection_setting_file,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)

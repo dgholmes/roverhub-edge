@@ -357,7 +357,12 @@ class CommandSender:
         site_id: Optional[str] = None,
         restart_bridge: Optional[Callable[[str], None]] = None,
         drive_gait: Optional[DriveGait] = None,
+        detection_setting_file: Optional[str] = None,
     ):
+        # Where SET_DETECTION (0.0.31) writes the operator's AI detection
+        # setting for perception (detection_setting.py). None or empty:
+        # $DETECTION_SETTING_FILE, else ~/.local/state/roverhub/detection.json.
+        self._detection_setting_file = detection_setting_file
         # The gait a DRIVE that names none drives in (state_machine.DriveGait).
         # main.py shares it with TelemetryReader, which publishes it.
         self._drive_gait = drive_gait if drive_gait is not None else DriveGait()
@@ -1138,6 +1143,8 @@ class CommandSender:
             command.result = await self._use_nav_map(params)
         elif command.type == "SET_SITE":
             command.result = await self._set_site(params)
+        elif command.type == "SET_DETECTION":
+            command.result = await self._set_detection(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1373,6 +1380,38 @@ class CommandSender:
             raise SdkExecutionError(str(exc)) from None
         except MapSyncError as exc:
             raise SdkExecutionError(f"using the map failed: {exc}") from None
+
+    # -- AI detection (0.0.31) -----------------------------------------------
+
+    async def _set_detection(self, params: dict) -> dict:
+        """SET_DETECTION: the operator's whole AI detection setting, written
+        atomically for perception (detection_setting.py), which switches
+        itself to match. Moves nothing and asks the robot nothing. Returns the
+        ack's result: {"enabled": bool, "detectors": [ids] | None}."""
+        try:
+            from shared.schemas import detection as schema
+        except ImportError:
+            schema = None
+        # getattr: a device whose shared/ is older than 0.0.31 still starts,
+        # and refuses this with what to do about it.
+        model = getattr(schema, "SetDetectionParams", None)
+        if model is None:
+            raise SdkExecutionError(
+                "REJECTED_DETECTION_UNAVAILABLE: this robot's shared/ is older than 0.0.31 -- update the "
+                "device's shared/ with update_edge.sh")
+        setting = _validated(model, params, ())
+        detectors = None if setting.detectors is None else list(setting.detectors)
+        import detection_setting
+
+        try:
+            # Offloaded: it fsyncs, and the loop carries telemetry and E-Stop.
+            await asyncio.to_thread(detection_setting.write, setting.enabled, detectors,
+                                    self._detection_setting_file)
+        except OSError as exc:
+            raise SdkExecutionError(f"writing the AI detection setting failed: {exc}") from None
+        logger.info("AI detection set %s%s", "on" if setting.enabled else "off",
+                    "" if detectors is None else " with " + ", ".join(detectors))
+        return {"enabled": setting.enabled, "detectors": detectors}
 
     # -- "Move to site" (0.0.29) ---------------------------------------------
 

@@ -36,3 +36,12 @@ def _no_real_site_choice(tmp_path_factory, monkeypatch):
     where = tmp_path_factory.mktemp("site-choice") / "site.json"
     monkeypatch.setenv("SITE_CHOICE_FILE", str(where))
     return where
+
+
+@pytest.fixture(autouse=True)
+def _no_real_detection_setting(tmp_path_factory, monkeypatch):
+    """SET_DETECTION writes the AI detection setting (detection_setting.py):
+    point it at an empty directory, so no test writes the real one."""
+    where = tmp_path_factory.mktemp("detection-setting") / "detection.json"
+    monkeypatch.setenv("DETECTION_SETTING_FILE", str(where))
+    return where
