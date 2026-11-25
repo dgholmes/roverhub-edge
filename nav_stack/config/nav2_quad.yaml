@@ -218,10 +218,16 @@ controller_server:
       max_allowed_time_to_collision_up_to_carrot: 1.5
       # RPP turns a cell's inflated cost back into a distance to the obstacle
       # with this factor, for its cost-regulated slowdown. It must equal the
-      # local costmap's cost_scaling_factor or that distance is wrong. RPP's
-      # default (3.0) matched the old 3.0 by accident; tests pin it now.
-      # 6.0 since 2026-11-12, with the inflation below.
-      inflation_cost_scaling_factor: 6.0
+      # LOCAL costmap's cost_scaling_factor (RPP reads the local costmap) or
+      # that distance is wrong. RPP's default (3.0) matched the old 3.0 by
+      # accident; tests pin it now. 6.0 from 2026-11-12, 10.0 since
+      # 2026-11-25, when the local costmap's inflation stopped copying the
+      # global one's (local_costmap below). With the local field ending at
+      # 0.55 m a cell further off has no cost to turn back into a distance,
+      # so RPP's cost-regulated slowdown (cost_scaling_dist, Humble's
+      # default 0.6 m) now starts at 0.55 m. Under controller:=rpp only,
+      # which is not the default.
+      inflation_cost_scaling_factor: 10.0
 
 planner_server:
   ros__parameters:
@@ -349,26 +355,51 @@ local_costmap:
         # distance d from the nearest obstacle: certain collision while d is
         # under the footprint's INSCRIBED radius (the padded half-width,
         # 0.186 + 0.01 = 0.196 m), then 252 * exp(-cost_scaling_factor *
-        # (d - 0.196)), falling to zero past inflation_radius. With 6.0 the
-        # cost halves every 0.116 m: ~182 at d = 0.25, ~100 at 0.35, ~41 at
-        # 0.50, ~12 at 0.70 and ~2 at the 1.0 m edge (0.80 m beyond the
-        # flanks, 0.61 m beyond the nose).
-        # 2026-11-12, from 0.8 / 2.5: STEEP, so that in the office's 0.6-0.8 m
-        # aisles, where no cell is more than ~0.35 m from a desk, a cell
-        # 0.1 m further from the desk is clearly cheaper -- 0.05 vs 0.15 m
-        # past the inscribed radius costs 187 vs 102 (85 apart; 2.5 gave
-        # 222 vs 173, 49 apart). NavFn charges 50 + 0.8 * cost per cell, so
-        # 85 is worth more than a whole extra cell of travel, and the route
-        # takes the middle of the aisle. Offline on the 2026-11-12 costmaps,
-        # goal 4 went from 35 % to 30 % of its length within 0.3 m of a desk;
-        # 29 % is the most any route through those aisles can do. The radius
-        # stays wide (1.0) so open floor still grades gently away from walls.
+        # (d - 0.196)), falling to zero past inflation_radius. With 10.0 the
+        # cost halves every 0.069 m: ~147 at d = 0.25, ~54 at 0.35, ~20 at
+        # 0.45 and ~7 at the 0.55 m edge (0.36 m beyond the flanks, 0.17 m
+        # beyond the nose), then 0.
+        #
+        # 0.55 / 10.0 since 2026-11-25 -- NO LONGER THE GLOBAL COSTMAP'S
+        # (1.0 / 6.0, below), on purpose. The two do different jobs:
+        #   * the PLANNER's field centres routes: NavFn charges for cost, so
+        #     a wide, steep field keeps a route in the middle of an aisle
+        #     (2026-11-12, global_costmap below);
+        #   * the CONTROLLER's must not fight a gap the body fits through. On
+        #     the 2026-11-25 11:15 Pictlab run (rover-jetson, edge a14690b;
+        #     root repo docs/research-notes/_inbox/2026-11-25-pictlab-1115-
+        #     crab-reverse-and-stale-plan.log) the real gaps were 1.18 m
+        #     (stacked chairs) and 1.30 m (a pole) for a 0.372 m wide robot.
+        #     At 1.0 / 6.0 the field covered every cell of both: centred in
+        #     the 1.18 m gap the robot still sat at cost ~24, and 0.1 m off
+        #     centre at ~43, so MPPI's CostCritic paid it to centre itself --
+        #     under Omni by strafing, part of why 33 % of that run's /cmd_vel
+        #     was sideways. At 0.55 / 10.0 the middle 0.08 m of the 1.18 m gap
+        #     and 0.20 m of the 1.30 m one cost nothing, and 0.1 m off centre
+        #     costs ~13.
+        # What it keeps: the band next to an obstacle stays steep -- 0.05 vs
+        # 0.15 m past the inscribed radius costs 153 vs 56, 0.8 x 97 = 77
+        # apart (6.0 gave 67) -- so hugging a desk still scores clearly
+        # worse; and the edge stays past the padded footprint's
+        # circumscribed radius, 0.437 m (hypot(0.39, 0.196)), the radius
+        # MPPI's CostCritic uses to decide when to score the whole body
+        # rather than its centre. The critic now switches to the body at a
+        # centre cost of ~23 (the cost at that radius), was ~60: it checks
+        # the body over a slightly wider band than before, the safe way.
+        # What it gives up: past 0.55 m open floor no longer grades away from
+        # walls for the controller. It follows the planner's centred route
+        # there (PathAlign/PathFollowCritic). Stopping in time is the
+        # collision monitor's approach and the speed cap's job, and neither
+        # reads this field (tests/test_footprint_and_zones.py).
         # (Until 2026-11-10 this was 0.55 with a 0.35 m circle: 0.20 m of
-        # graded cost, while the comment claimed 0.55.)
-        # ⚠️ Judgement call, not measured on the robot. RPP's
-        # inflation_cost_scaling_factor must match 6.0.
-        inflation_radius: 1.0
-        cost_scaling_factor: 6.0
+        # graded cost, while the comment claimed 0.55. 1.0 / 6.0, the global
+        # costmap's values, from 2026-11-12 to 2026-11-25.)
+        # ⚠️ Judgement call from one run's geometry, not measured on the
+        # robot: the next walk's sideways share is the check (guide 15 §7.8).
+        # RPP's inflation_cost_scaling_factor must match 10.0 (RPP reads THIS
+        # costmap, not the global one).
+        inflation_radius: 0.55
+        cost_scaling_factor: 10.0
 
 global_costmap:
   global_costmap:
@@ -435,12 +466,27 @@ global_costmap:
 
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        # Same radius and decay as the local costmap, so the planner and the
-        # controller agree on what "near a wall" costs. With the padded body
-        # (inscribed 0.211 m, the padded half-width 0.186 + 0.025) the graded
-        # band is d = 0.211 .. 1.0 m: ~199 at 0.25, ~109 at 0.35, ~2 at the
-        # edge. The steep slope is what keeps NavFn's routes in the middle
-        # of a narrow aisle (local_costmap above has the arithmetic).
+        # NOT the local costmap's since 2026-11-25 (that one is 0.55 / 10.0;
+        # local_costmap above says why). This is the PLANNER's field, and it
+        # stays wide and steep so that NavFn routes down the middle of an
+        # aisle and away from walls on open floor; the controller then
+        # follows that centred route, without a field of its own that makes
+        # it fight for the centre of a 1.2 m gap.
+        # With the padded body (inscribed 0.211 m, the padded half-width
+        # 0.186 + 0.025) the graded band is d = 0.211 .. 1.0 m; the cost
+        # halves every 0.116 m: ~199 at 0.25, ~109 at 0.35, ~44 at 0.50, ~13
+        # at 0.70 and ~2 at the edge.
+        # 2026-11-12, from 0.8 / 2.5: STEEP, so that in the office's 0.6-0.8 m
+        # aisles, where no cell is more than ~0.35 m from a desk, a cell
+        # 0.1 m further from the desk is clearly cheaper -- 0.05 vs 0.15 m
+        # past the inscribed radius costs 187 vs 102 (85 apart; 2.5 gave
+        # 222 vs 173, 49 apart). NavFn charges 50 + 0.8 * cost per cell, so
+        # 85 is worth more than a whole extra cell of travel, and the route
+        # takes the middle of the aisle. Offline on the 2026-11-12 costmaps,
+        # goal 4 went from 35 % to 30 % of its length within 0.3 m of a desk;
+        # 29 % is the most any route through those aisles can do. The radius
+        # stays wide (1.0) so open floor still grades gently away from walls.
+        # ⚠️ Judgement call, not measured on the robot.
         inflation_radius: 1.0
         cost_scaling_factor: 6.0
 

@@ -95,6 +95,13 @@ it switches Nav2 between the forward-only FollowPath and FollowPathTight. Each
 `controller` line is kept as `last_controller`, for the walk scorecard's
 "tight controller 4.2 s (12 %)"; no rule here reads it.
 
+Re-planning round a new obstacle (2026-11-25, nav_relay_process.py
+RE-PLANNING ROUND A NEW OBSTACLE, route_check.py) is the child's alone too:
+when a real obstacle blocks the route ahead it asks Nav2's tree for a new
+route. Each `route_blocked` line is logged and counted (`route_blocks`,
+`last_route_blocked`), and the walk scorecard says "re-routed N" per goal; no
+rule here reads it.
+
 Restoring a saved pose (2026-11-16, pose_memory.py): `restore_pose` sends the
 pose the bridge saved as an initial_pose marked `restore`, placed like an
 operator's but never published without a scan to match it against. Every
@@ -250,6 +257,19 @@ class ControllerReport:
         if not self.available:
             return None
         return self.name == FOLLOW_PATH_TIGHT
+
+
+@dataclass(frozen=True)
+class RouteBlocked:
+    """The child's latest `route_blocked` line (nav_relay_process.py
+    RE-PLANNING ROUND A NEW OBSTACLE): how far along the route ahead the
+    obstacle was, and where (map frame), when the child asked Nav2 for a new
+    route."""
+
+    ahead_m: float
+    x_m: float
+    y_m: float
+    captured_at: float  # monotonic, this process's clock
 
 
 @dataclass(frozen=True)
@@ -727,6 +747,10 @@ class NavLink:
         # after a restart, until the fresh child has asked controller_server).
         # The walk scorecard reads it; nothing decides on it.
         self.last_controller: Optional[ControllerReport] = None
+        # The child's `route_blocked` lines: how many in all (never reset, so
+        # the walk scorecard counts a goal's as a difference) and the latest.
+        self.route_blocks = 0
+        self.last_route_blocked: Optional[RouteBlocked] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -1314,6 +1338,18 @@ class NavLink:
             self.last_controller = ControllerReport(
                 name=body["name"], available=body["available"], why=body.get("why"),
                 captured_at=self._clock())
+        elif "route_blocked" in msg:
+            body = msg["route_blocked"]
+            at = body.get("at") if isinstance(body, dict) else None
+            ahead = body.get("ahead_m") if isinstance(body, dict) else None
+            if (not _finite(ahead) or ahead < 0 or not isinstance(at, list) or len(at) != 2
+                    or not all(_finite(v) for v in at)):
+                self._skip(raw)
+                return
+            self.route_blocks += 1
+            self.last_route_blocked = RouteBlocked(float(ahead), float(at[0]), float(at[1]), self._clock())
+            logger.info("nav relay: route blocked %.1f m ahead at (%.2f, %.2f); Nav2 asked for a new route",
+                        float(ahead), float(at[0]), float(at[1]))
         elif "goal_state" in msg:
             word = msg["goal_state"]
             if word not in GOAL_STATES:

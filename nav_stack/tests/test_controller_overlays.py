@@ -187,4 +187,22 @@ def test_the_smoother_lets_exactly_that_reverse_through_and_nothing_else():
     # And the overlay touches nothing else.
     assert set(rev) == {"controller_server", "velocity_smoother"}
     assert set(rev["velocity_smoother"]["ros__parameters"]) == {"min_velocity"}
-    assert set(_cs(rev)) == {TIGHT} and set(_cs(rev)[TIGHT]) == {"vx_min"}
+    assert set(_cs(rev)) == {TIGHT}
+    assert set(_cs(rev)[TIGHT]) == {"vx_min", "PreferForwardCritic"}
+    assert set(_cs(rev)[TIGHT]["PreferForwardCritic"]) == {"cost_weight"}
+
+
+def test_reverse_is_the_tight_controllers_last_resort(mppi):
+    """2026-11-25 11:15 Pictlab: 20 % of /cmd_vel was reverse (~43 s). The
+    user's ranking inside a tight spot is forwards > turn > sideways >
+    reverse, reverse last because the rear is blind (the lidar, ~20 deg
+    nose-down, points its lowest beam 13 deg UP behind). So the tight
+    controller charges reverse 4x what FollowPath's (never-used) weight
+    does, and FollowPath's own weight is untouched."""
+    tight = _cs(_y(REVERSE))[TIGHT]["PreferForwardCritic"]["cost_weight"]
+    assert tight == 20.0
+    assert mppi["PreferForwardCritic"]["cost_weight"] == 5.0
+    assert tight >= 4 * mppi["PreferForwardCritic"]["cost_weight"]
+    # The weight only reaches a critic that is in the list and enabled.
+    assert "PreferForwardCritic" in mppi["critics"]
+    assert mppi["PreferForwardCritic"]["enabled"] is True

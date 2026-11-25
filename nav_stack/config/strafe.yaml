@@ -73,18 +73,30 @@ controller_server:
       #   nav2_controller/src/controller_server.cpp at tag 1.1.20), so a cap
       #   set before a switch still holds after it.
       vy_max: 0.25
-      # 0.1, half the base's 0.2. Half, because vy_max is half of vx_max (the
-      # same spread for its range), and because MPPI's answer is a weighted
-      # mean of noisy samples: on a straight walk the vy it leaves is that
-      # noise, averaged. The bridge drops |vy| < 0.06 and lifts 0.06-0.09 to
-      # 0.09 m/s, so a leftover near 0.06 would become stray 0.09 m/s
-      # sidesteps either way -- the trap the 0.18 rad/s turn floor set for
-      # small turns until 2026-11-24 (controller_mppi.yaml). A smaller spread
-      # keeps the leftover well under the drop; MPPI still reaches vy_max over
-      # a few cycles where the costs ask for it (its control sequence carries
-      # over). UNMEASURED: the sideways asks on a straight leg are the check
-      # (guide 15 §7.7).
-      vy_std: 0.1
+      # 0.06 since 2026-11-25 (0.1 until then; the base's is 0.2). MPPI's
+      # answer is a weighted mean of noisy samples: on a straight walk the vy
+      # it leaves is that noise, averaged, and the wider the noise the more
+      # sideways the robot drifts where nothing asks for it. On the
+      # 2026-11-25 11:15 Pictlab run (rover-jetson, edge a14690b) 33 % of
+      # /cmd_vel was sideways with the tight controller on for 65-90 % of
+      # legs 3-8 (docs/research-notes/_inbox/2026-11-25-pictlab-1115-crab-
+      # reverse-and-stale-plan.log, root repo). The user's ranking inside a
+      # tight spot is turn first, a short sideways step next, reverse last
+      # (reverse.yaml): turning is sampled at wz_std 0.4 of wz_max 1.0, 40 %
+      # of its range; sideways now at 0.06 of 0.25, 24 % (0.1 gave 40 %, as
+      # much as turning), so a sidestep happens where the costs demand it
+      # rather than as drift. The bridge drops |vy| < 0.06 and lifts
+      # 0.06-0.09 to 0.09 m/s, so a leftover near 0.06 would become stray
+      # 0.09 m/s sidesteps either way -- the trap the 0.18 rad/s turn floor
+      # set for small turns until 2026-11-24 (controller_mppi.yaml). MPPI
+      # still reaches vy_max where the costs ask for it, over more cycles
+      # than before: its control sequence carries over from cycle to cycle,
+      # and each cycle can move it only about as far as the spread reaches.
+      # vy_max stays 0.25 (above): under the speed cap's 40 % it is still
+      # 0.10 m/s, above both sides' 0.09 floor.
+      # UNMEASURED: the sideways share on the next walk is the check
+      # (guide 15 §7.8).
+      vy_std: 0.06
       # THE CRITICS FOR OMNI -- the list is controller_mppi.yaml's, unchanged:
       #   * TwirlingCritic is NOT added. It scores |wz|, i.e. it makes an Omni
       #     robot crab instead of turning. Here turning to face the route and
@@ -92,7 +104,8 @@ controller_server:
       #   * VelocityDeadbandCritic stays out (controller_mppi.yaml: it also
       #     penalises zero).
       #   * PreferForwardCritic scores only vx < 0. It keeps reversing the
-      #     exception (reverse.yaml) and says nothing about sideways.
+      #     exception (reverse.yaml raises its weight to 20.0 for this
+      #     controller, 2026-11-25) and says nothing about sideways.
       #   * PathAlignCritic and PathFollowCritic score POSITIONS (use_path_
       #     orientations false): a sidestep past a box that rejoins the route
       #     satisfies them. Being the faster axis (0.5 against 0.25 m/s),

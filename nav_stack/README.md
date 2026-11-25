@@ -319,17 +319,25 @@ slowed.
   It was 0.65 × 0.35 m until 2026-11-12. Until 2026-11-11 the global costmap
   used a 0.37 m circle, which left 1.9 m² of the office's 135.6 m² plannable;
   a path no longer promises room to turn on it.
-- **Inflation** 1.0 m, `cost_scaling_factor` 6.0, in both (0.8 / 2.5 until
-  2026-11-12). The steep slope matters in the office's 0.6–0.8 m aisles, where
-  no cell is more than about 0.35 m from a desk. Stepping 0.1 m off the edge
-  saves more than a cell of NavFn travel, so routes take the middle.
+- **Inflation, global (the planner's)** 1.0 m, `cost_scaling_factor` 6.0
+  (0.8 / 2.5 until 2026-11-12). The steep slope matters in the office's
+  0.6–0.8 m aisles, where no cell is more than about 0.35 m from a desk.
+  Stepping 0.1 m off the edge saves more than a cell of NavFn travel, so routes
+  take the middle.
   - Offline on that day's costmaps, goal 4 went from 35 % to 30 % of its length
     within 0.3 m of a desk, against a 29 % floor that the aisles allow.
-  - The cost is ~2 at the 1.0 m edge. The band starts at 0.196 m locally
-    (half-width plus Humble's default 0.01 m padding) and at 0.211 m globally
-    (the padded half-width).
-  - RPP's `inflation_cost_scaling_factor` must equal the local factor and is
-    pinned.
+  - The cost is ~2 at the 1.0 m edge. The band starts at 0.211 m (the padded
+    half-width).
+- **Inflation, local (the controller's)** 0.55 m, `cost_scaling_factor` 10.0
+  since 2026-11-25 (1.0 / 6.0, the global values, until then). On the
+  2026-11-25 Pictlab run the real gaps were 1.18 m and 1.30 m, and the wide
+  field put cost on every cell of both, so MPPI strafed to centre itself. Now
+  the middle of such a gap costs nothing to the controller, while the planner
+  still centres the route. The band starts at 0.196 m (half-width plus
+  Humble's default 0.01 m padding): ~147 at 0.25 m, ~54 at 0.35, ~20 at 0.45,
+  ~7 at the edge.
+  - RPP's `inflation_cost_scaling_factor` must equal the **local** factor
+    (10.0) and is pinned.
 - **Planner: NavFn.** Smac 2D was tried offline on 2026-11-12 and rejected. It
   centred routes no better than NavFn with this inflation. It also refuses a
   start inside the inscribed radius, which is where this robot stands after a
@@ -361,8 +369,8 @@ the tight-space controller's, not every walk's** (next section):
 
 | move | switch | what it loads | refused when |
 |---|---|---|---|
-| reverse (2026-11-19), up to 0.12 m/s, to back out of a spot it cannot turn in | `reverse:=true` / `NAV_REVERSE=true` | `config/reverse.yaml`: `FollowPathTight.vx_min` −0.12, smoother floor x −0.12 | `controller:=rpp`: reverse is the MPPI tight controller's, and RPP never backs up |
-| strafe (2026-11-24), sideways up to 0.25 m/s, for tight spots | `strafe:=true` / `NAV_STRAFE=true` | `config/strafe.yaml`: `FollowPathTight` `Omni`, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic.max_angle_to_furthest` 0.46; smoother y limits; the collision monitor's `side` source (`/obstacle_cloud`, table above) | `controller:=rpp`, or the obstacle cloud off (`obstacle_cloud:=false`, `nav2:=false`): the side source would have nothing to read |
+| reverse (2026-11-19), up to 0.12 m/s, to back out of a spot it cannot turn in | `reverse:=true` / `NAV_REVERSE=true` | `config/reverse.yaml`: `FollowPathTight.vx_min` −0.12 and, since 2026-11-25, its `PreferForwardCritic.cost_weight` 20.0 (reverse last: the rear is blind), smoother floor x −0.12 | `controller:=rpp`: reverse is the MPPI tight controller's, and RPP never backs up |
+| strafe (2026-11-24), sideways up to 0.25 m/s, for tight spots | `strafe:=true` / `NAV_STRAFE=true` | `config/strafe.yaml`: `FollowPathTight` `Omni`, `vy_max` 0.25, `vy_std` 0.06 (0.1 until 2026-11-25), `PathAngleCritic.max_angle_to_furthest` 0.46; smoother y limits; the collision monitor's `side` source (`/obstacle_cloud`, table above) | `controller:=rpp`, or the obstacle cloud off (`obstacle_cloud:=false`, `nav2:=false`): the side source would have nothing to read |
 | both | both | the smoother's floor becomes `config/reverse_strafe.yaml`, [−0.12, −0.25, −1.0]: a list in a later file replaces the earlier one whole, so reverse.yaml after strafe.yaml would clamp sideways to 0 | as strafe |
 
 `nav.log` says `reverse ON/OFF`, `strafe ON/OFF` and `controllers ...`;
@@ -459,9 +467,14 @@ costmaps, and the global costmap also takes the robot's two near-field scans
 **The planner now routes round what it sees (2026-11-11).** The global costmap
 is `static_layer` → `scan_obstacle_layer` → `low_obstacle_layer` →
 `inflation_layer`. **Since 2026-11-19 the tree keeps the route**: it
-plans once per goal (`GoalUpdatedController`), and again only after
+plans once per goal (`GoalUpdatedController`), and again after
 following fails, when RPP stops for something on the path; it then waits 5 s
-and plans from where it stands. It smooths each new path and no longer spins
+and plans from where it stands. **Since 2026-11-25 it also replans when the
+bridge asks**: the nav relay re-sends the active goal, freshly stamped, on
+`/goal_update` when a new lethal mark blocks the route 0.3–3.0 m ahead, and a
+`GoalUpdater` around the `GoalUpdatedController` turns that into a new plan
+from where the robot stands, without stopping (the tree's comment, item 7,
+has the mechanism and the stamp rule). It smooths each new path and no longer spins
 in recovery. (`IsPathValid` was tried first and replanned about once a
 second: this Humble build's check counts the 0.21 m inscribed band as
 blocked, and the office aisles keep live marks inside it.) Since the same day the obstacle cloud's marks **expire**

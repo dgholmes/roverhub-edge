@@ -19,8 +19,15 @@ strafe:=true:
                    vy_max 0. Every walk, by default.
   FollowPathTight  the same MPPI, plus what config/reverse.yaml and
                    config/strafe.yaml switch on (they now key FollowPathTight,
-                   not FollowPath): Omni, vy_max 0.25, PathAngleCritic 0.46,
-                   vx_min -0.12, as switched.
+                   not FollowPath): Omni, vy_max 0.25, vy_std 0.06,
+                   PathAngleCritic 0.46 (strafe); vx_min -0.12 and
+                   PreferForwardCritic 20.0 (reverse), as switched.
+Inside it the order of moves wanted (2026-11-25, after that day's 11:15
+Pictlab run: 33 % of /cmd_vel sideways, 20 % reverse) is forwards > turn on
+the spot > a short sideways step > reverse, reverse last because the rear is
+blind (the lidar's lowest beam points 13 deg up behind the robot). strafe.yaml
+narrows the sideways sampling and reverse.yaml quadruples reverse's cost for
+that; nothing here changes.
 The bridge chooses between them while a goal runs, on the topic
 SELECTOR_TOPIC (std_msgs/String, "FollowPath" or "FollowPathTight"), read by
 the ControllerSelector in both behaviour trees; it also names FollowPathTight

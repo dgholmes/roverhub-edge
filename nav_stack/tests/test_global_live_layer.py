@@ -268,11 +268,14 @@ def test_a_new_plan_after_a_stop_replaces_the_old_one():
     RPP turn on the spot). Both share {path}, so the new plan is what
     FollowPath follows next. Between them since 2026-11-24 the
     ControllerSelector, which picks FollowPath's controller and plans
-    nothing."""
+    nothing. Since 2026-11-25 a GoalUpdater wraps the controller: the bridge
+    re-sends the active goal on /goal_update when a new obstacle blocks the
+    route ahead, which also replans (test_behavior_trees.py)."""
     root = ET.parse(BT_TO_POSE).getroot()
     (pipeline,) = root.iter("PipelineSequence")
     first, selector, follow = _children(pipeline)
-    assert first.tag == "GoalUpdatedController"
+    assert first.tag == "GoalUpdater"
+    assert [c.tag for c in first] == ["GoalUpdatedController"]
     (plan,) = first.iter("ComputePathToPose")
     assert selector.tag == "ControllerSelector"
     assert follow.tag == "FollowPath"

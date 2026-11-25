@@ -445,6 +445,9 @@ class NavSupervisor:
         self._score = WalkScorer()
         self._judged_position = None
         self._scored_path = None
+        # The link's route_blocks when the goal began: the goal's re-routes
+        # are the difference at its end. None when the link does not count.
+        self._route_blocks_at_begin: Optional[int] = None
         # Why the last goal was stopped, until the next arm().
         self.refusal: Optional[str] = None
         # Called with the reason after a refusal has stopped the drive and
@@ -508,12 +511,23 @@ class NavSupervisor:
                 self._score.begin(self._clock())
                 # A plan already held belongs to the goal before this one.
                 self._scored_path = getattr(self._link, "last_nav_path", None)
+                self._route_blocks_at_begin = self._route_blocks()
                 return
+            now_blocks, began = self._route_blocks(), self._route_blocks_at_begin
+            self._route_blocks_at_begin = None
+            self._score.set_reroutes(
+                None if now_blocks is None or began is None else now_blocks - began)
             score = self._score.end()
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
         except Exception:
             logger.exception("walk score bookkeeping failed")
+
+    def _route_blocks(self) -> Optional[int]:
+        """The link's count of route_blocked lines (nav_link.NavLink), or
+        None for a link without one."""
+        n = getattr(self._link, "route_blocks", None)
+        return n if type(n) is int else None
 
     def _score_tick(self, vx: float, wz: float) -> None:
         """Feed this tick's pose, sent velocity and any new plan to the

@@ -506,9 +506,14 @@ rule). With reverse or sideways steps on, controller_server has two
 controllers: FollowPath, forward-only, and FollowPathTight, which may step
 sideways and reverse. Pictlab's run that day showed MPPI cruising sideways on
 33-68 % of every leg when allowed to, so the tight one is chosen only where
-there is no room: a lethal cell of the local costmap inside the turn circle,
-speed_cap's x0.4 held 2 s, or a stuck-recovery walk; and left after 3 s
-clear. This child:
+there is no room; and left after 3 s clear. Since 2026-11-25 "no room" is a
+stuck-recovery walk, or a lethal cell of the local costmap inside the turn
+circle held 0.5 s together with a need to turn (the route 0.6 m ahead more
+than ~34 deg off the heading) or a stall (under 0.1 m in 2 s). The old third
+trigger, speed_cap's x0.4 held 2 s, kept the tight controller on for 65-90 %
+of legs in Pictlab's 11:15 walk that day -- speed_cap caps whenever anything
+is within 1.5 m of the body's path, i.e. nearly always indoors -- and is gone,
+with this child's /speed_limit subscription. This child:
   * asks controller_server for `controller_plugins` (GetParameters, its own
     service: Humble's rclpy has no parameter client) as soon as it is up,
     every 10 s until answered, and again whenever it has gone and come back;
@@ -525,9 +530,41 @@ clear. This child:
   * reports each choice on a `controller` line, which the walk scorecard
     turns into "tight controller 4.2 s (12 %)".
 The decide tick reads the local costmap kept raw for OTHER WAYS, decoded only
-when a new one has arrived and then only round the robot (~19 x 19 cells),
-and /speed_limit's newest message: a few milliseconds a second on a host that
-runs this child at ~65 % of a core.
+when a new one has arrived and then only round the robot (~19 x 19 cells);
+odom -> base_link for the stall (tight_spot.Progress, reset on every goal);
+and, only while something is inside the turn circle, the followed path
+(RE-PLANNING's, decoded once per path) and map -> base_link for the need to
+turn: a few milliseconds a second on a host that runs this child at ~65 % of
+a core.
+
+RE-PLANNING ROUND A NEW OBSTACLE (2026-11-25; route_check.py has the why and
+the numbers). The tree plans once per goal and replans only after following
+fails, and on 2026-11-25 the robot walked 10-23 s towards obstacles the
+global costmap had shown for that long. Now, at ROUTE_CHECK_HZ, with a
+NavigateToPose goal accepted (never during a stuck-recovery FollowPath walk,
+never with no goal), this child checks the route the robot follows -- the
+newest /plan_smoothed, or /plan when none has come since it -- against the
+global costmap: a lethal cell within 0.18 m of the path 0.3-3.0 m ahead,
+held 1 s, at most once per 4 s, and after an ask not again until a new plan
+(or 8 s without one). It then:
+  * publishes the CURRENT goal again on /goal_update (geometry_msgs/
+    PoseStamped, reliable + volatile, KeepLast 10, as Humble 1.1.20's
+    GoalUpdater subscribes): exactly the pose it sent Nav2, the yaw it chose
+    included, with a fresh stamp. The tree's GoalUpdater outputs it (newer
+    stamp than the goal), GoalUpdatedController sees a changed goal and plans
+    again from where the robot stands, and FollowPath takes the new path as a
+    preemption -- the robot does not stop;
+  * writes {"route_blocked": {"ahead_m": d, "at": [x, y]}} and the journal
+    note "route blocked 1.8 m ahead at (3.20, -1.05): asking for a new route".
+THE STAMP RULE: GoalUpdater keeps the last update forever, and would swap a
+later goal for it if the update's stamp were newer. Every NavigateToPose goal
+and every update is stamped through route_check.GoalStamps -- now, but
+always later than the one before, even if the clock steps back -- and an
+update is stamped and published under the lock supersede_previous_goal
+takes, only while its goal is still the current, accepted one: a goal line
+read meanwhile either supersedes it first (no update) or is stamped after it.
+The global costmap is kept as ONE grid (tight_spot.LocalGrid), its updates
+applied in place as they arrive; a new full map replaces it.
 
 Every stdout line is written whole, by `_emit`, under one lock: rclpy callbacks
 run on the executor thread while the stdin reader is another, and print() writes
@@ -556,8 +593,22 @@ from tight_spot import (
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
+    Progress,
+    heading_error,
     plugin_names,
-    speed_cap_tight,
+)
+from route_check import (
+    GLOBAL_COSTMAP_TOPIC,
+    GLOBAL_COSTMAP_UPDATES_TOPIC,
+    GOAL_UPDATE_DEPTH,
+    GOAL_UPDATE_TOPIC,
+    ROUTE_CHECK_HZ,
+    SMOOTHED_PATH_TOPIC,
+    GoalStamps,
+    RoutePaths,
+    RouteWatch,
+    blocked_ahead,
+    route_blocked_line,
 )
 
 MAP_FRAME = "map"
@@ -843,10 +894,11 @@ LOCAL_COSTMAP_TOPIC = "/local_costmap/costmap"
 LOCAL_COSTMAP_UPDATES_TOPIC = "/local_costmap/costmap_updates"
 LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
-# CHOOSING THE CONTROLLER: nav2_quad.yaml's speed_cap.speed_limit_topic.
-SPEED_LIMIT_TOPIC = "/speed_limit"
 # A failing decide tick says so at most this often: it runs 5 times a second.
 TIGHT_ERROR_EVERY_S = 30.0
+# RE-PLANNING ROUND A NEW OBSTACLE: a failing route check (tick or costmap
+# callback) says so at most this often.
+ROUTE_ERROR_EVERY_S = 30.0
 
 
 def _xy(value) -> "tuple | None":
@@ -2583,7 +2635,6 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
-    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
@@ -2631,15 +2682,17 @@ def main() -> int:
     # the newest of either (THE LOCAL COSTMAP).
     # "preplan": (PrePlanGate, its finish) of the null-yaw goal waiting for
     # its pre-plan, or None (CHOOSING A NULL YAW).
-    # "follow_token": the tracker token of the last follow line's goal, and
-    # "speed_limit": (percentage, speed_limit, time.monotonic()) of the
-    # newest /speed_limit (CHOOSING THE CONTROLLER).
+    # "follow_token": the tracker token of the last follow line's goal
+    # (CHOOSING THE CONTROLLER).
+    # "nav_goal": (token, x, y, yaw) of the NavigateToPose goal last sent,
+    # exactly as sent; None from each goal or follow line until its goal is
+    # sent, so never a follow walk's (RE-PLANNING ROUND A NEW OBSTACLE).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
              "odom_wz": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
              "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
-             "follow_token": None, "speed_limit": None}
+             "follow_token": None, "nav_goal": None}
     # Re-entrant: the idle re-check publishes /initialpose while holding it
     # (IdleRelocaliser's commit lock), and publish_initial_pose takes it again
     # to stamp initial_pose_at. With a plain Lock that second take hung the
@@ -2842,8 +2895,13 @@ def main() -> int:
             path_errors["at"] = now
             _emit({"error": f"nav path {what}"})
 
+    # The path the robot follows, for RE-PLANNING ROUND A NEW OBSTACLE and
+    # the need to turn: raw as it arrives, decoded by route_path() once each.
+    route_paths = RoutePaths()
+
     def on_plan(raw) -> None:  # undeserialised: the tick takes only the newest
         path_feed.on_plan(raw)
+        route_paths.on_plan(raw)
 
     def on_planner_status(msg) -> None:
         try:
@@ -2939,6 +2997,16 @@ def main() -> int:
         msg.pose.orientation.z, msg.pose.orientation.w = z, w
         return msg
 
+    # THE STAMP RULE (RE-PLANNING ROUND A NEW OBSTACLE): every NavigateToPose
+    # goal and every /goal_update is stamped later than the one before it.
+    goal_stamps = GoalStamps()
+
+    def goal_stamped(x: float, y: float, yaw: float) -> "PoseStamped":
+        msg = stamped(x, y, yaw)
+        sec, nanosec = divmod(goal_stamps.next(node.get_clock().now().nanoseconds), 1_000_000_000)
+        msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
+        return msg
+
     def on_result(token: int, gid: "int | None", future) -> None:
         try:
             status = future.result().status
@@ -2977,7 +3045,11 @@ def main() -> int:
 
     def send_nav_goal(token: int, gid: "int | None", x: float, y: float, yaw: float) -> None:
         request = NavigateToPose.Goal()
-        request.pose = stamped(x, y, yaw)
+        # Stamped and recorded under the lock the route check publishes
+        # under (THE STAMP RULE). Re-entrant: finish_preplan holds it already.
+        with state_lock:
+            request.pose = goal_stamped(x, y, yaw)
+            state["nav_goal"] = (token, x, y, yaw)
         client.send_goal_async(request).add_done_callback(lambda f: on_goal_response(token, gid, f))
 
     # --- CHOOSING A NULL YAW: the pre-plan ------------------------------------
@@ -3111,8 +3183,11 @@ def main() -> int:
         end_preplan("superseded")
         with state_lock:
             state["walk_goal"] = (token, gid)
+            state["nav_goal"] = None
         # The planned path starts afresh: nothing older is this goal's.
-        path_feed.begin(gid, node.get_clock().now().nanoseconds * 1e-9)
+        began = node.get_clock().now().nanoseconds * 1e-9
+        path_feed.begin(gid, began)
+        route_paths.reset(began)
         if not client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": "navigate_to_pose action server is not available"})
             _emit(goal_state_line("rejected", gid))
@@ -3133,8 +3208,14 @@ def main() -> int:
         with state_lock:
             state["walk_goal"] = (token, gid)
             state["follow_token"] = token
+            state["nav_goal"] = None
         points = goal["points"]
-        path_feed.begin(gid, node.get_clock().now().nanoseconds * 1e-9)
+        began = node.get_clock().now().nanoseconds * 1e-9
+        path_feed.begin(gid, began)
+        # No route check on a follow walk: it is not the tree's, and the
+        # given points are the route. (The need to turn has no path either;
+        # a follow walk is tight anyway.)
+        route_paths.reset(began)
         path_feed.set_route(thin_path(points), path_length(points))
         if not follow_client.wait_for_server(timeout_sec=SERVER_WAIT_S):
             _emit({"error": f"{FOLLOW_ACTION} action server (controller_server) is not available"})
@@ -3656,17 +3737,6 @@ def main() -> int:
     # CHOOSING THE CONTROLLER. Every callback below in its own group, so
     # neither a discovery answer nor a decide tick waits behind /cmd_vel or
     # holds it up.
-    def on_speed_limit(msg: "SpeedLimit") -> None:
-        arrived = time.monotonic()
-        with state_lock:
-            state["speed_limit"] = (bool(msg.percentage), float(msg.speed_limit), arrived)
-
-    # speed_cap publishes reliable + volatile, depth 10, repeated every second
-    # (nav_stack/speed_cap.py; `ros2 topic info -v` on rover-jetson,
-    # 2026-11-24): a reliable volatile reader matches it.
-    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit,
-                             QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
-                             callback_group=MutuallyExclusiveCallbackGroup())
     # KeepLast(1), reliable, transient local: what Humble 1.1.20's
     # ControllerSelector subscribes with (controller_selector_node.cpp at tag
     # 1.1.20; the device has ros-humble-nav2-behavior-tree 1.1.20). Latched,
@@ -3752,17 +3822,67 @@ def main() -> int:
             return None
         return turn_grid["grid"].nearest_lethal(robot[0], robot[1], TURN_RADIUS_M)
 
+    # The followed path, decoded: (key, points in the map frame or None) of
+    # the RoutePaths entry it was decoded from. Both ticks read it.
+    route_decoded = {"key": None, "points": None}
+    route_decode_lock = threading.Lock()
+
+    def route_path() -> "tuple[int, list] | None":
+        """(plan key, points in map) of the path the current goal follows,
+        or None: none yet, the previous goal's, or not in the map frame."""
+        current = route_paths.current()
+        if current is None:
+            return None
+        key, raw, since = current
+        with route_decode_lock:
+            if route_decoded["key"] != key:
+                path = deserialize_message(raw, NavPath)
+                stamp_s = Time.from_msg(path.header.stamp).nanoseconds * 1e-9
+                points = None
+                # Stamped before this goal began: the previous goal's plan.
+                if not stamp_s or since is None or stamp_s >= since:
+                    points = plan_in_map(path)
+                route_decoded.update(key=key, points=points or None)
+            points = route_decoded["points"]
+        return None if points is None else (key, points)
+
+    # The stall (THE RULE's "not getting anywhere"): odom positions since the
+    # current goal began, fed only by the decide tick.
+    progress = Progress()
+    progress_goal = {"token": None}
+
+    def need_to_turn() -> "float | None":
+        """tight_spot.heading_error against the followed path, in map; None
+        with no path or no map pose."""
+        current = route_path()
+        robot = latest_pose(MAP_FRAME, BASE_FRAME)
+        if current is None or robot is None:
+            return None
+        return heading_error(current[1], robot[0], robot[1], robot[2])
+
     def on_decide_tick() -> None:
         try:
             if not controllers.available:
                 return  # nothing to choose between: no decoding, no lookups
             now = time.monotonic()
             with state_lock:
-                limit = state["speed_limit"]
                 follow_token = state["follow_token"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), speed_cap_tight(limit, now), stuck)
+            if active != progress_goal["token"]:
+                progress.reset()
+                progress_goal["token"] = active
+            moved = None
+            if active is not None:
+                odom = latest_pose(ODOM_FRAME, BASE_FRAME)
+                if odom is not None:
+                    progress.add(now, odom[0], odom[1])
+                moved = progress.moved(now)
+            clearance = turn_clearance(now)
+            # The path and the map pose only matter with something inside the
+            # turn circle: no lookups otherwise.
+            heading = need_to_turn() if clearance is not None and active is not None else None
+            controllers.decide(now, clearance, heading, moved, stuck)
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:
@@ -3770,6 +3890,126 @@ def main() -> int:
                 _emit({"error": f"controller decide tick failed: {exc!r}"})
 
     node.create_timer(1.0 / DECIDE_HZ, on_decide_tick, callback_group=MutuallyExclusiveCallbackGroup())
+
+    # --- RE-PLANNING ROUND A NEW OBSTACLE -------------------------------------
+    # The global costmap as ONE grid, its updates applied in place under
+    # route_lock as they arrive (a full map is ~580k cells: never rebuilt per
+    # tick); a new full map replaces it.
+    global_grid = {"grid": None, "frame": None}
+    route_lock = threading.Lock()
+    route_errors = {"at": None}
+
+    def route_error(what: str) -> None:
+        now = time.monotonic()
+        if route_errors["at"] is None or now - route_errors["at"] >= ROUTE_ERROR_EVERY_S:
+            route_errors["at"] = now
+            _emit({"error": f"route check {what}"})
+
+    def on_global_costmap(msg: "OccupancyGrid") -> None:
+        try:
+            info = msg.info
+            o = info.origin.orientation
+            grid = LocalGrid(msg.data, info.width, info.height, info.resolution,
+                             (info.origin.position.x, info.origin.position.y,
+                              quaternion_to_yaw(o.x, o.y, o.z, o.w)))
+            with route_lock:
+                global_grid.update(grid=grid, frame=msg.header.frame_id.lstrip("/"))
+        except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+            route_error(f"global costmap failed: {exc!r}")
+
+    def on_global_costmap_update(msg) -> None:
+        try:
+            with route_lock:
+                grid, frame = global_grid["grid"], global_grid["frame"]
+                if grid is None:
+                    return  # nothing to update yet; the full map is latched
+                if msg.header.frame_id.lstrip("/") not in ("", frame):
+                    return
+                fits = grid.apply_update(msg.x, msg.y, msg.width, msg.height, msg.data)
+            if not fits:
+                route_error(f"global costmap update {msg.width} x {msg.height} at ({msg.x}, {msg.y}) "
+                            f"did not fit its grid")
+        except Exception as exc:  # noqa: BLE001
+            route_error(f"global costmap update failed: {exc!r}")
+
+    def on_smoothed_plan(raw) -> None:  # undeserialised, like /plan
+        route_paths.on_smoothed(raw)
+
+    # Both costmap topics in one mutually exclusive group, so a full map and
+    # the updates after it apply in the order delivered; RELIABLE +
+    # TRANSIENT_LOCAL like costmap_2d's publishers (map_qos). The smoothed
+    # path as /plan is read: RELIABLE, depth 1.
+    global_costmap_group = MutuallyExclusiveCallbackGroup()
+    node.create_subscription(OccupancyGrid, GLOBAL_COSTMAP_TOPIC, on_global_costmap, map_qos,
+                             callback_group=global_costmap_group)
+    node.create_subscription(OccupancyGridUpdate, GLOBAL_COSTMAP_UPDATES_TOPIC, on_global_costmap_update,
+                             map_qos, callback_group=global_costmap_group)
+    node.create_subscription(NavPath, SMOOTHED_PATH_TOPIC, on_smoothed_plan,
+                             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE),
+                             callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+    # What Humble 1.1.20's GoalUpdater subscribes with
+    # (rclcpp::SystemDefaultsQoS(): reliable, volatile, KeepLast 10).
+    goal_update_pub = node.create_publisher(PoseStamped, GOAL_UPDATE_TOPIC, QoSProfile(
+        depth=GOAL_UPDATE_DEPTH, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE))
+    route_watch = RouteWatch()
+    route_goal = {"token": None}
+
+    def current_nav_goal(token: int) -> "tuple | None":
+        """(x, y, yaw) of `token`'s NavigateToPose goal while it is the
+        current goal, sent and accepted by Nav2; else None. Call with
+        state_lock held."""
+        goal = state["nav_goal"]
+        if goal is None or goal[0] != token or state["handle"] is None or not tracker.is_current(token):
+            return None
+        return goal[1:]
+
+    def check_route() -> None:
+        active = tracker.active()
+        with state_lock:
+            goal = current_nav_goal(active) if active is not None else None
+        if goal is None:
+            # No goal, a goal not sent or not accepted yet, or a follow walk.
+            if route_goal["token"] is not None:
+                route_watch.reset()
+                route_goal["token"] = None
+            return
+        if route_goal["token"] != active:
+            route_watch.reset()
+            route_goal["token"] = active
+        current = route_path()
+        robot = latest_pose(MAP_FRAME, BASE_FRAME)
+        if current is None or robot is None:
+            return  # unknown: skip the tick
+        key, points = current
+        with route_lock:
+            grid, frame = global_grid["grid"], global_grid["frame"]
+            if grid is None:
+                return
+            if frame != MAP_FRAME:
+                route_error(f"off: the global costmap is in frame {frame!r}, not {MAP_FRAME!r}")
+                return
+            hit = blocked_ahead(grid, points, (robot[0], robot[1]))
+        note = route_watch.update(time.monotonic(), hit, key)
+        if note is None:
+            return
+        # THE STAMP RULE: stamped and published under the lock a goal line's
+        # supersede takes, and only while this goal is still the one Nav2
+        # walks -- else a newer goal could lose to an older goal's pose.
+        with state_lock:
+            goal = current_nav_goal(active)
+            if goal is None:
+                return
+            goal_update_pub.publish(goal_stamped(*goal))
+        _emit(route_blocked_line(hit))
+        _note(note)
+
+    def on_route_tick() -> None:
+        try:
+            check_route()
+        except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
+            route_error(f"tick failed: {exc!r}")
+
+    node.create_timer(1.0 / ROUTE_CHECK_HZ, on_route_tick, callback_group=MutuallyExclusiveCallbackGroup())
 
     executor = MultiThreadedExecutor()
     executor.add_node(node)

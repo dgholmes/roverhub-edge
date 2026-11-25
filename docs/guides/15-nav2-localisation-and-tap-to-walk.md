@@ -1502,7 +1502,7 @@ the 0.09 floor, on each side's own curve.
 |---|---|---|
 | MPPI `motion_model` | `Omni` | samples sideways speed too |
 | `vy_max` | 0.25 m/s | both sides really walk it; worst coast 0.195 m < the approach's 0.30 m reach at that speed; under the speed cap, 0.10 m/s, still above the floor. Humble has no `vy_min`: the limit is ±0.25 |
-| `vy_std` | 0.1 (base 0.2) | keeps the leftover sideways jitter on a straight walk well under the bridge's 0.06 drop |
+| `vy_std` | 0.06 since 2026-11-25 (0.1 before; base 0.2) | keeps the leftover sideways jitter on a straight walk well under the bridge's 0.06 drop, and sideways sampled less than turning (§7.8) |
 | `PathAngleCritic.max_angle_to_furthest` | 0.46 rad (base 1.0) | atan(0.25 / 0.5): beyond it the route is more beside the robot than ahead, and MPPI turns to face it rather than crab. `TwirlingCritic` is not added: it would make the robot crab instead of turn |
 | velocity smoother | y: ±0.25, accel 0.5, decel 1.0 | as forwards; x and theta unchanged |
 | collision monitor | source `side`: `/obstacle_cloud` | see below |
@@ -1592,7 +1592,7 @@ loads two MPPI controllers:
 | controller | settings | used |
 |---|---|---|
 | `FollowPath` | `config/controller_mppi.yaml` exactly: `DiffDrive`, `vx_min` 0, `vy_max` 0, whatever the switches | every walk, by default |
-| `FollowPathTight` | the same MPPI (rendered at launch from `controller_mppi.yaml`, `nav_stack/tight_controller.py`), plus `strafe.yaml` (Omni, `vy_max` 0.25, `vy_std` 0.1, `PathAngleCritic` 0.46) and/or `reverse.yaml` (`vx_min` −0.12) | when the bridge selects it |
+| `FollowPathTight` | the same MPPI (rendered at launch from `controller_mppi.yaml`, `nav_stack/tight_controller.py`), plus `strafe.yaml` (Omni, `vy_max` 0.25, `vy_std` 0.06 since 2026-11-25, `PathAngleCritic` 0.46) and/or `reverse.yaml` (`vx_min` −0.12, `PreferForwardCritic` weight 20.0 since 2026-11-25) | when the bridge selects it |
 
 With both off there is one controller, as before. The velocity smoother's
 limits and the collision monitor's `side` source stay as above whenever strafe
@@ -1660,6 +1660,83 @@ walks above. Expect, on open legs, no sideways asks and no reverse in the
 bridge's journal (`walk_report.py`: heading and motion within a few degrees),
 and sideways or backward steps only where the bridge logged a switch to
 `FollowPathTight`.
+
+### 7.8 Re-route early, tight mode only when tight, reverse last (2026-11-25)
+
+*Written from the code and Nav2 Humble 1.1.20's source, after the 11:15
+Pictlab run of 2026-11-25 (rover-jetson, edge `a14690b`; root repo
+`docs/research-notes/_inbox/2026-11-25-pictlab-1115-crab-reverse-and-stale-plan.log`).
+Not yet walked.*
+
+**What that run showed.** 33 % of `/cmd_vel` was sideways and 20 % reverse
+(~43 s). The tight controller was on for 65–90 % of legs 3–8, mostly because
+the bridge switched to it whenever the speed cap was on (something in the
+body's path within 1.5 m, which in an office is nearly always). Obstacles the
+robot ended nose-to-nose with had been on the global costmap 6–40 s earlier,
+1.5–2.5 m away, but the tree plans once per goal: in 49 of 108 snapshots the
+route ahead ran into a blocked cell for 10–23 s before a replan. And real gaps
+of 1.18 m and 1.30 m were costed on every cell by the local costmap, so MPPI
+strafed to centre itself. The lidar, pitched 20° nose-down, sees the floor
+ahead from 0.88 m, but behind the robot its lowest beam points 13° **up**:
+reverse is blind.
+
+**Four changes:**
+
+| | what | where |
+|---|---|---|
+| 1 | **Re-route as soon as a real obstacle blocks the route ahead.** The bridge's relay checks the smoothed route against the global costmap: a **lethal** cell within 0.18 m of the path 0.3–3.0 m ahead, held 1 s, at most once every 4 s (and not again until a new plan arrives, or 8 s pass). Then it re-sends the active goal, same pose, fresh stamp, on `/goal_update`; a `GoalUpdater` in the NavigateToPose tree turns that into a new plan from where the robot stands, without stopping. Unlike Humble's `IsPathValid` (tried 2026-11-19, replanned ~1/s) it ignores the 0.211 m inscribed band, so desk marks brushing the band do not trip it. | `robot_bridge/route_check.py`, `nav_relay_process.py`; `behavior_trees/navigate_to_pose_no_backup.xml` item 7 |
+| 2 | **Tight mode only when it really is tight.** The speed-cap trigger is gone. Tight now means a stuck-recovery walk, or no room to turn (a lethal local cell within 0.448 m) **and** either a need to turn (the route 0.6 m ahead is > ~34° off the heading) or no progress (< 0.10 m in 2 s), held 0.5 s. | `robot_bridge/tight_spot.py` |
+| 3 | **Inside tight mode: turn first, sideways next, reverse last.** `FollowPathTight` only: `PreferForwardCritic` weight 5.0 → **20.0** (`reverse.yaml`), `vy_std` 0.1 → **0.06** (`strafe.yaml`; `vy_max` stays 0.25, so under the 40 % speed cap still 0.10 m/s, above the 0.09 floor). `vx_min` stays −0.12. `FollowPath` is unchanged. | `config/reverse.yaml`, `config/strafe.yaml` |
+| 4 | **A smaller safety gradient for the controller.** Local costmap inflation 1.0 / 6.0 → **0.55 / 10.0**: ~147 at 0.25 m, ~54 at 0.35, ~20 at 0.45, ~7 at the 0.55 edge, so the middle of a 1.2–1.3 m gap costs nothing. The **global** costmap keeps 1.0 / 6.0, so NavFn still routes down the middle of aisles. RPP's `inflation_cost_scaling_factor` follows the local one, 10.0. | `config/nav2_quad.yaml` |
+
+**The stamp rule (fix 1).** `GoalUpdater` keeps the last update it received
+for as long as Nav2 runs, and uses it whenever its stamp is **strictly newer**
+than the goal's. The bridge stamps every goal with the time it sends it, so a
+new goal always beats an old update. A goal sent by hand with
+`ros2 action send_goal` carries stamp 0 unless you set one, and **would lose
+to any earlier update** (the robot would head for the bridge's last goal).
+Stamp hand-sent goals, or restart `roverhub-nav.service` first. The topic is
+Humble's default (`goal_updater_topic` unset → `/goal_update`); to see the
+asks: `ros2 topic echo /goal_update`.
+
+**After the deploy:** restart both halves (no rebuild: the tree and config
+files are symlinked into the workspace).
+
+```bash
+ssh -t rover@10.0.12.116 "sudo systemctl restart roverhub-nav.service"
+# and the bridge, for fixes 1 and 2
+```
+
+**What to grep on the next walk** (`journalctl -u roverhub-bridge.service`;
+the relay's exact wording may differ slightly from these):
+
+- `route blocked … m ahead at (x, y): asking for a new route` — the relay's
+  re-route ask (fix 1). The bridge also logs `nav relay: route blocked …`, and
+  the `walk score` line gains `re-routed N` for the goal. Expect it to fire a
+  few seconds **before** the robot reaches something new on its route, not
+  once per second; a burst of them means the check is tripping on the band
+  after all.
+- `nav relay: controller FollowPathTight (no room to turn: … m, needs to turn
+  … deg)` or `(… not getting anywhere (… m in 2 s))` — a switch into tight
+  mode (fix 2), with the reason. There should be **no** switch naming the
+  speed cap any more.
+
+**What to look for:**
+
+1. The Pictlab route of the 11:15 run. Expect the tight controller on for a
+   small share of each leg (it was 65–90 %), sideways well under the 33 % and
+   reverse well under the 20 % of that run (`walk_report.py`).
+2. Approaching a box placed on the route 2–3 m ahead after the route was
+   planned: expect a `route blocked` line and the robot bending round it
+   without stopping, instead of walking up to it.
+3. The 1.18 m chair gap and the 1.30 m pole gap: expect a straight walk
+   through, not a sideways centring.
+4. In a pocket it must turn out of: expect a turn first, a short sidestep if
+   the turn would hit, and a backward step only as the last resort.
+
+If sideways still dominates inside tight mode, lower `vy_std` further; if the
+robot now refuses to back out of a pocket it cannot turn in, the
+`PreferForwardCritic` weight is too high.
 
 ## 8. When something's wrong
 

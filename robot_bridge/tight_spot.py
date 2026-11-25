@@ -20,17 +20,37 @@ KeepLast(1), reliable, transient local (controller_selector_node.cpp at tag
 FollowPath node re-sends the goal when controller_id changes, so a switch
 takes effect mid-walk.
 
-THE RULE (TightSpot). Tight at once when any of:
-  * no room to turn: a LETHAL cell of the local costmap lies inside the circle
-    the body sweeps turning on the spot -- TURN_RADIUS_M from base_link, the
-    footprint's circumscribed radius hypot(0.38, 0.186) = 0.423 m plus
-    TURN_PADDING_M. The robot cannot turn where it stands, so a forward-only
-    controller can only jerk.
-  * creeping: speed_cap has held /speed_limit at CAP_TIGHT_PERCENT (something
-    in the body's path within 1.5 m) for CAP_TIGHT_S.
-  * a stuck-recovery walk (a `follow` line: going through an opening or
-    backing out, the tight case by definition).
-Back to normal only once none has held for RELAX_S; any return restarts that.
+THE RULE (TightSpot; rewritten 2026-11-25). Tight when either:
+  * a stuck-recovery walk holds (a `follow` line: going through an opening or
+    backing out, the tight case by definition) -- at once; or
+  * there is NO ROOM TO TURN -- a LETHAL cell of the local costmap inside the
+    circle the body sweeps turning on the spot, TURN_RADIUS_M from base_link
+    (the footprint's circumscribed radius hypot(0.38, 0.186) = 0.423 m plus
+    TURN_PADDING_M) -- AND the robot either
+      - NEEDS TO TURN: the route point TURN_LOOK_M along the path (from the
+        path point nearest the robot) is more than NEED_TURN_RAD (~34 deg)
+        off its heading, in the map frame; or
+      - IS NOT GETTING ANYWHERE: it moved less than PROGRESS_MIN_M in a
+        straight line (odom) over the last PROGRESS_WINDOW_S with a goal
+        active.
+    That must hold HOLD_S without a break before the switch (a tick without
+    it restarts the timer).
+Back to normal only once nothing has triggered for RELAX_S; any trigger
+restarts that.
+
+Why the second rule changed (2026-11-25, Pictlab 11:15, edge a14690b). The
+tight controller was on for 65-90 % of legs 3-8 and the robot went sideways
+on 33 % of its /cmd_vel and backwards on 20 % (~43 s). The main trigger was
+the old "creeping" rule -- speed_cap's x0.4 held 2 s -- and speed_cap caps
+whenever anything lies in the body's path within 1.5 m ahead, which in an
+office is almost always. "No room to turn" alone is not tight either:
+walking forward down an aisle narrower than the turning circle is exactly
+what the forward-only controller does well. It needs the sideways and
+backward moves only when it must turn and cannot, or when it is stuck where
+it stands. So the speed-cap trigger is gone (and the relay no longer reads
+/speed_limit), and no room to turn counts only with a need to turn or a
+stall. Unknown evidence walks normally, as before: no path or no map pose is
+no need to turn, no odom history is no stall.
 
 Pure Python, no ROS and no numpy: the relay child (nav_relay_process.py)
 feeds it, and the bridge imports the names.
@@ -40,7 +60,8 @@ from __future__ import annotations
 import math
 import threading
 from array import array
-from typing import Callable, Optional, Sequence
+from collections import deque
+from typing import Callable, Iterator, Optional, Sequence
 
 FOLLOW_PATH = "FollowPath"
 FOLLOW_PATH_TIGHT = "FollowPathTight"
@@ -62,20 +83,35 @@ TURN_RADIUS_M = round(max(math.hypot(x, y) for x, y in FOOTPRINT) + TURN_PADDING
 # ring and below that inflation, neither of which is a thing.
 LETHAL = 100
 
-# speed_cap's x0.4 (nav2_quad.yaml speed_cap.speed_limit_percent). A cap at or
-# under this, held CAP_TIGHT_S, is creeping past something. speed_cap repeats
-# its answer every second, so one older than SPEED_LIMIT_MAX_AGE_S is a
-# speed_cap that has gone, not a cap still on.
-CAP_TIGHT_PERCENT = 40.0
-CAP_TIGHT_S = 2.0
-SPEED_LIMIT_MAX_AGE_S = 3.0
+# THE RULE's "needs to turn" (2026-11-25). The route point TURN_LOOK_M along
+# the path is where the body is about to be: ~1.5 body lengths, past the
+# corner the robot stands at but not round the next one. More than
+# NEED_TURN_RAD (0.6 rad, ~34 deg) off the heading is a turn the forward-only
+# controller has to make on the spot, which it cannot with something inside
+# the turn circle. Less than that it walks the bend.
+TURN_LOOK_M = 0.6
+NEED_TURN_RAD = 0.6
+# Closer to the robot than this, the route point gives no direction (the robot
+# is on it -- the end of the path, all but arrived): no need to turn.
+TURN_LOOK_MIN_M = 0.05
+# THE RULE's "not getting anywhere": under PROGRESS_MIN_M in a straight line
+# over PROGRESS_WINDOW_S. The slowest walk is the 0.09 m/s joy floor, 0.18 m
+# in 2 s, so anything walking clears it; a robot jerking left-right on the
+# spot or held behind a box does not.
+PROGRESS_MIN_M = 0.10
+PROGRESS_WINDOW_S = 2.0
+# How long "no room to turn" with a need to turn or a stall must hold before
+# the switch: ~2-3 decide ticks, so one grid in which the robot sways next to
+# a box does not swap controllers, while a real tight spot still switches
+# within half a second.
+HOLD_S = 0.5
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
 # is ~5 grids in a row with room to turn: one grid that blinks clear as the
 # robot sways beside a box does not flip MPPI back and forth.
 RELAX_S = 3.0
-# How often the relay decides. The local costmap changes at ~1.7 Hz and
-# speed_cap at 1 Hz; 5 Hz tracks the robot's own movement through the grid.
+# How often the relay decides. The local costmap changes at ~1.7 Hz; 5 Hz
+# tracks the robot's own movement through the grid and along the path.
 DECIDE_HZ = 5.0
 # Discovery (ControllerChoice.should_ask): whether controller_server is up is
 # looked at once a second (a graph lookup, no traffic); its controllers are
@@ -88,10 +124,12 @@ DISCOVERY_CALL_S = 5.0
 
 
 class LocalGrid:
-    """Nav2's local costmap as the decider reads it: a full OccupancyGrid
-    (`data`, row 0 = lowest y; `origin` the (x, y, yaw) of cell (0, 0)'s
-    lower-left corner in its own frame, odom on the device) with the
-    OccupancyGridUpdates since it applied in order."""
+    """A Nav2 costmap as the decider reads it: a full OccupancyGrid (`data`,
+    row 0 = lowest y; `origin` the (x, y, yaw) of cell (0, 0)'s lower-left
+    corner in its own frame) with the OccupancyGridUpdates since it applied in
+    order. The local costmap here (odom frame on the device); since
+    2026-11-25 the global one too, for route_check.py (map frame, ~580k
+    cells: updated in place, never rebuilt per tick)."""
 
     def __init__(self, data, width: int, height: int, resolution: float, origin: Sequence[float]) -> None:
         if width <= 0 or height <= 0 or len(data) != width * height or not resolution > 0:
@@ -144,17 +182,135 @@ class LocalGrid:
         return math.sqrt(best_sq) if found else None
 
 
-def speed_cap_tight(limit: "tuple[bool, float, float] | None", now: float) -> bool:
-    """Whether the newest /speed_limit -- (percentage, speed_limit, arrival
-    time) or None -- is speed_cap's creeping cap, and recent enough to be on.
-    0 is "no limit" (nav2_msgs/SpeedLimit), and an absolute cap is not
-    speed_cap's."""
-    if limit is None:
-        return False
-    percentage, value, arrived = limit
-    if now - arrived > SPEED_LIMIT_MAX_AGE_S:
-        return False
-    return bool(percentage) and 0.0 < value <= CAP_TIGHT_PERCENT + 1e-6
+# --- the route ahead (needs to turn; route_check.py walks it too) -------------
+
+
+def _segments_from_nearest(path: Sequence[Sequence[float]], x: float,
+                           y: float) -> "Iterator[tuple[float, tuple, tuple]]":
+    """The path from its point nearest (x, y) onward, as segments (s0, a, b):
+    a -> b, starting s0 metres of arc along from that nearest point (the
+    first segment starts AT it). Nearest is over the segments, not just the
+    vertices; a tie goes to the earlier one. A one-point path is one segment
+    of length 0; an empty one yields nothing."""
+    n = len(path)
+    if n == 0:
+        return
+    if n == 1:
+        p = (float(path[0][0]), float(path[0][1]))
+        yield 0.0, p, p
+        return
+    best_d, best_i, best_p = math.inf, 0, (float(path[0][0]), float(path[0][1]))
+    for i in range(n - 1):
+        ax, ay = path[i][0], path[i][1]
+        dx, dy = path[i + 1][0] - ax, path[i + 1][1] - ay
+        seg = dx * dx + dy * dy
+        t = 0.0 if seg == 0.0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / seg))
+        px, py = ax + t * dx, ay + t * dy
+        d = (px - x) ** 2 + (py - y) ** 2
+        if d < best_d:
+            best_d, best_i, best_p = d, i, (px, py)
+    s, a = 0.0, best_p
+    for j in range(best_i + 1, n):
+        b = (float(path[j][0]), float(path[j][1]))
+        yield s, a, b
+        s += math.dist(a, b)
+        a = b
+
+
+def points_along(path: Sequence[Sequence[float]], x: float, y: float, from_m: float, to_m: float,
+                 step_m: float) -> "Iterator[tuple[float, tuple[float, float]]]":
+    """(arc, (x, y)) every `step_m` of arc length along `path` from its point
+    nearest (x, y), for arcs from `from_m` to `to_m` inclusive, in order. A
+    path that ends inside that window ends with its last point."""
+    if not step_m > 0:
+        raise ValueError(f"step {step_m}")
+    k, target = 0, from_m
+    last_s = None
+    end = None
+    for s0, a, b in _segments_from_nearest(path, x, y):
+        length = math.dist(a, b)
+        s1 = s0 + length
+        while target <= s1 + 1e-9 and target <= to_m + 1e-9:
+            f = 0.0 if length == 0.0 else min(1.0, max(0.0, (target - s0) / length))
+            yield target, (a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+            last_s = target
+            k += 1
+            target = from_m + k * step_m
+        if target > to_m + 1e-9:
+            return
+        end = (s1, b)
+    if end is not None and end[0] >= from_m - 1e-9 and (last_s is None or end[0] > last_s + 1e-9):
+        yield end
+
+
+def point_ahead(path: Sequence[Sequence[float]], x: float, y: float,
+                ahead_m: float) -> "tuple[float, float] | None":
+    """The path point `ahead_m` of arc along from its point nearest (x, y);
+    the path's end when less is left; None for an empty path."""
+    last = None
+    for s0, a, b in _segments_from_nearest(path, x, y):
+        length = math.dist(a, b)
+        if s0 + length >= ahead_m:
+            f = 0.0 if length == 0.0 else max(0.0, (ahead_m - s0) / length)
+            return a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])
+        last = b
+    return last
+
+
+def _wrap(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def heading_error(path: "Sequence[Sequence[float]] | None", x: float, y: float, yaw: float,
+                  look_m: float = TURN_LOOK_M) -> Optional[float]:
+    """|angle| in radians between the robot's heading `yaw` and the bearing
+    from (x, y) to the route point `look_m` ahead (point_ahead), all in the
+    path's frame (map). None -- no need to turn known -- with no path, or with
+    that point under TURN_LOOK_MIN_M away."""
+    if not path:
+        return None
+    target = point_ahead(path, x, y, look_m)
+    if target is None:
+        return None
+    dx, dy = target[0] - x, target[1] - y
+    if math.hypot(dx, dy) < TURN_LOOK_MIN_M:
+        return None
+    return abs(_wrap(math.atan2(dy, dx) - yaw))
+
+
+class Progress:
+    """How far the robot got over the last PROGRESS_WINDOW_S, from odom
+    positions fed each decide tick. Not thread-safe: the decide tick alone
+    feeds and reads it."""
+
+    def __init__(self, window_s: float = PROGRESS_WINDOW_S) -> None:
+        self._window_s = window_s
+        self._samples: deque = deque()
+
+    def reset(self) -> None:
+        """A goal began or ended: nothing before it says how this one goes."""
+        self._samples.clear()
+
+    def add(self, now: float, x: float, y: float) -> None:
+        samples = self._samples
+        samples.append((now, x, y))
+        # Keep the newest sample at or before the window's start, and after.
+        while len(samples) >= 2 and samples[1][0] <= now - self._window_s:
+            samples.popleft()
+
+    def moved(self, now: float) -> Optional[float]:
+        """The straight-line distance between the position at the window's
+        start and the newest, or None when unknown: no samples spanning the
+        window yet (a goal younger than it, or odom just back), or none
+        within the window's length of `now`."""
+        samples = self._samples
+        if not samples:
+            return None
+        t0, x0, y0 = samples[0]
+        tn, xn, yn = samples[-1]
+        if now - t0 < self._window_s - 1e-9 or now - tn > self._window_s:
+            return None
+        return math.hypot(xn - x0, yn - y0)
 
 
 def plugin_names(values) -> list:
@@ -174,46 +330,65 @@ class TightSpot:
     returns the new controller's name and why when the choice changes, else
     None."""
 
-    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, cap_tight_s: float = CAP_TIGHT_S,
+    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, need_turn_rad: float = NEED_TURN_RAD,
+                 progress_min_m: float = PROGRESS_MIN_M, hold_s: float = HOLD_S,
                  relax_s: float = RELAX_S) -> None:
         self._turn_radius_m = turn_radius_m
-        self._cap_tight_s = cap_tight_s
+        self._need_turn_rad = need_turn_rad
+        self._progress_min_m = progress_min_m
+        self._hold_s = hold_s
         self._relax_s = relax_s
         self.reset()
 
     def reset(self) -> None:
         self.tight = False
         self.reason: Optional[str] = None
-        self._cap_since: Optional[float] = None
+        self._hold_since: Optional[float] = None
         self._clear_since: Optional[float] = None
 
     @property
     def name(self) -> str:
         return FOLLOW_PATH_TIGHT if self.tight else FOLLOW_PATH
 
-    def why_tight(self, now: float, clearance_m: Optional[float], capped: bool, stuck: bool) -> Optional[str]:
-        """Why this tick is a tight spot, or None. Feeds the cap's timer, so
+    def _no_room(self, clearance_m: Optional[float], heading_err_rad: Optional[float],
+                 moved_m: Optional[float]) -> Optional[str]:
+        """Why this tick has no room to turn AND a need to turn or a stall,
+        or None."""
+        if clearance_m is None or not clearance_m < self._turn_radius_m:
+            return None
+        needs = []
+        if heading_err_rad is not None and heading_err_rad > self._need_turn_rad:
+            needs.append(f"needs to turn {math.degrees(heading_err_rad):.0f} deg")
+        if moved_m is not None and moved_m < self._progress_min_m:
+            needs.append(f"not getting anywhere ({moved_m:.2f} m in {PROGRESS_WINDOW_S:g} s)")
+        if not needs:
+            return None
+        return f"no room to turn: {clearance_m:.2f} m, " + ", ".join(needs)
+
+    def why_tight(self, now: float, clearance_m: Optional[float], heading_err_rad: Optional[float],
+                  moved_m: Optional[float], stuck: bool) -> Optional[str]:
+        """Why this tick is a tight spot, or None. Feeds the hold timer, so
         call it once per tick (update() does)."""
-        if capped:
-            if self._cap_since is None:
-                self._cap_since = now
-        else:
-            self._cap_since = None
+        no_room = self._no_room(clearance_m, heading_err_rad, moved_m)
+        if no_room is None:
+            self._hold_since = None
+        elif self._hold_since is None:
+            self._hold_since = now
         if stuck:
             return "stuck-recovery walk"
-        if clearance_m is not None and clearance_m < self._turn_radius_m:
-            return f"no room to turn: {clearance_m:.2f} m"
-        if self._cap_since is not None and now - self._cap_since >= self._cap_tight_s:
-            return f"creeping: speed cap {CAP_TIGHT_PERCENT:g} % for {now - self._cap_since:.1f} s"
+        if no_room is not None and now - self._hold_since >= self._hold_s - 1e-9:
+            return no_room
         return None
 
-    def update(self, now: float, clearance_m: Optional[float], capped: bool,
-               stuck: bool) -> "tuple[str, str] | None":
+    def update(self, now: float, clearance_m: Optional[float], heading_err_rad: Optional[float],
+               moved_m: Optional[float], stuck: bool) -> "tuple[str, str] | None":
         """`clearance_m`: the nearest lethal cell's distance from base_link
         when one lies within the turn circle, else None (none there, or no
         fresh costmap: unknown walks normally, as before this existed).
-        `capped`: speed_cap_tight now. `stuck`: a stuck-recovery walk holds."""
-        why = self.why_tight(now, clearance_m, capped, stuck)
+        `heading_err_rad`: heading_error() now, None when unknown (no path, no
+        map pose). `moved_m`: Progress.moved() now, None when unknown (no goal,
+        no odom history). `stuck`: a stuck-recovery walk holds."""
+        why = self.why_tight(now, clearance_m, heading_err_rad, moved_m, stuck)
         if why is not None:
             self._clear_since = None
             if self.tight:
@@ -339,13 +514,14 @@ class ControllerChoice:
                 self._emit(controller_line(FOLLOW_PATH, False, "controller_server gone"))
                 self._note("controller_server gone; controllers asked again when it is back")
 
-    def decide(self, now: float, clearance_m: Optional[float], capped: bool, stuck: bool) -> None:
-        """One decide tick (DECIDE_HZ). Does nothing while the tight
-        controller is not known to exist."""
+    def decide(self, now: float, clearance_m: Optional[float], heading_err_rad: Optional[float],
+               moved_m: Optional[float], stuck: bool) -> None:
+        """One decide tick (DECIDE_HZ); the evidence is TightSpot.update's.
+        Does nothing while the tight controller is not known to exist."""
         with self._lock:
             if not self.available:
                 return
-            change = self._decider.update(now, clearance_m, capped, stuck)
+            change = self._decider.update(now, clearance_m, heading_err_rad, moved_m, stuck)
             if change is not None:
                 self._send(*change)
 
