@@ -4,6 +4,7 @@ lidar calibration are fakes here (their own tests: test_survey_controller.py,
 test_lidar_calibration.py)."""
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -368,6 +369,10 @@ async def test_without_a_calibration_both_say_why(make_config):
 def test_survey_config_defaults_and_env(make_config, monkeypatch):
     c = make_config()
     assert (c.survey_root, c.nav_pause_file, c.survey_scripts_dir) == ("", "", "")
+    assert c.detection_pause_file == ""
+    monkeypatch.setenv("DETECTION_PAUSE_FILE", " /tmp/detection.pause ")
+    assert type(c).from_env().detection_pause_file == "/tmp/detection.pause"
+    monkeypatch.delenv("DETECTION_PAUSE_FILE")
     assert c.survey_python.endswith("ros2_python.sh")
     assert (c.survey_max_duration_s, c.survey_min_free_gb, c.survey_nav_yield_timeout_s) == (3600.0, 2.0, 45.0)
     monkeypatch.setenv("NAV_PYTHON", "/usr/bin/python3")
@@ -486,6 +491,12 @@ def test_build_survey_controller_uses_the_config(make_config, tmp_path):
     c = build_survey_controller(cfg, print, print, pipeline=None)
     assert c.survey_dir("sv-1") == tmp_path / "surveys" / "sv-1"
     assert c._pause.path == tmp_path / "nav.pause"
+    # the hold perception reads (perception/detection_switch.py PAUSE_FILE)
+    assert c._detection_pause.path == Path.home() / ".local" / "state" / "roverhub" / "detection.pause"
+    held = build_survey_controller(make_config(bridge_state_dir=str(tmp_path / "state"),
+                                               detection_pause_file=str(tmp_path / "detection.pause")),
+                                   print, print, pipeline=None)
+    assert held._detection_pause.path == tmp_path / "detection.pause"
     assert c._state_file == tmp_path / "state" / "survey-active.json"
     assert c.state == "idle" and not c.lidar_held
 

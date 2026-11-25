@@ -59,6 +59,13 @@ floors to replace, or **Add the next floor**. A floor further up than the next
 one is refused before the survey starts, in words, instead of after 20 minutes of
 processing (the old *floor 2 of a new map* failure). Needs `shared/` 0.0.29.
 
+**AI detection goes off for the survey.** It holds about 2.6 GB, and
+FAST-LIO2 needs that memory. From Start survey until the map is processed —
+and during *Process again* and *Find what moved* — the bridge holds it off
+(`~/.local/state/roverhub/detection.pause`); it comes back by itself, as it
+was set, when the survey is done, failed or discarded. Its status reads `off
+during a survey` meanwhile. Guide 14 §8.
+
 What the robot does, as `survey/status` shows it:
 
 | State | What happens | Time |

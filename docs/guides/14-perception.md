@@ -222,6 +222,8 @@ Check the cap is not being hit with
 | `PERCEPTION_EVIDENCE_DIR` | `perception/evidence` | Blurred evidence, one folder per incident |
 | `PERCEPTION_EVIDENCE_MAX_DAYS` | `30` | Older incident folders are deleted (0 = no age limit) |
 | `PERCEPTION_EVIDENCE_MAX_MB` | `2000` | Beyond this total, the oldest folders go first (0 = no size limit) |
+| `DETECTION_SETTING_FILE` | `~/.local/state/roverhub/detection.json` | The on/off setting and the choice of detectors (§8). Must match the bridge's `DETECTION_SETTING_FILE`, which writes it |
+| `DETECTION_PAUSE_FILE` | `~/.local/state/roverhub/detection.pause` | A survey's hold (§8). Must match the bridge's `DETECTION_PAUSE_FILE` |
 
 Every 5 minutes a background thread re-sends evidence whose upload failed
 (folders holding a `pending` file; `snapshot_id` once uploaded) and applies the
@@ -317,3 +319,86 @@ upload clips or their annotated copies.
 - The loopback restream is bound to `127.0.0.1` only.
 - Evidence uploads go through the backend's snapshot endpoint, so they follow
   the same retention and access rules as snapshots.
+
+## 8. Turning detection off
+
+Perception holds about 2.6 GB — a third of the Orin Nano's memory — and part
+of the GPU for as long as it runs (measured on rover-jetson, 2026-11-25:
+2.6 GB resident, 18 % of a core, with the robot idle). It can be off.
+
+**Off means:** no model is loaded and the camera is not read. The service
+stays `active` as a small process that publishes a status in which **no
+detector is running**, with the reason: `switched off` or `off during a
+survey`. Nothing reads as running while it is off. Expected, not yet measured
+on a device: about 50 MB instead of 2.6 GB, and no GPU use.
+
+**How it switches.** Started off, the service waits without loading anything
+and builds the pipeline in place when it is switched on. Switched off while
+it runs, it stops and **exits 0**, and the unit's `Restart=always` starts it
+again in the waiting state about 5 s later. Exiting is deliberate: a process
+that has loaded the models never gives all of that memory back. So after a
+switch the journal shows one clean stop and one start; that is not a crash.
+It looks at the switch every 2 s.
+
+Two files decide, both in `~/.local/state/roverhub/`:
+
+| File | Who writes it | What it does |
+|---|---|---|
+| `detection.pause` | The bridge, for a survey | Detection is off for the **whole** survey, from Start survey until the map is processed (the rebuild runs FAST-LIO2 again), and during *Process again* and *Find what moved*. Removed when the survey is done, failed or discarded, and when the bridge restarts. It carries the boot's id, so a reboot mid-survey never leaves detection off |
+| `detection.json` | The bridge, when the console sends `SET_DETECTION` (or you, by hand) | `{"enabled": false}` switches detection off until it is switched on again, across reboots. `{"enabled": true, "detectors": ["base.person"]}` runs only the detectors named |
+
+Detection runs when the setting says so **and** no survey holds it. A survey
+changes nothing in the setting, so detection comes back as it was.
+
+**Choosing detectors.** `detectors` may name `base.person`, `base.pose` and
+`base.fall`. A detector brings what it needs (a fall needs a pose, a pose
+needs a person), so `["base.fall"]` runs all three. Leave `base.fall` out and
+no fall or lying-person incident is raised; leave `base.pose` out too and the
+pose model is never loaded. A detector left out reports `switched off`. No
+`detectors` key means all of them. A new choice restarts the service the same
+way a switch does.
+
+**From the console.** Detection is switched from the console with the
+`SET_DETECTION` command (schema 0.0.31): `{"enabled": false}`, or
+`{"enabled": true}` with an optional `detectors` list (each named once; an
+empty list is refused — send `enabled: false` instead). The bridge writes it
+to `detection.json` atomically, replacing the whole setting, and the ack's
+`result` says what it wrote: `{"enabled": ..., "detectors": [...] | null}`.
+It moves nothing, so the bridge accepts it from anyone, while someone else
+holds control, while a mission runs (and as a mission step), during a survey
+(the survey's hold still wins until it is done), in passive, with the robot
+fallen and at any battery. Under the E-Stop latch it is refused, like every
+other setting. A device whose `shared/` is older than 0.0.31 refuses it with
+`REJECTED_DETECTION_UNAVAILABLE` — run `update_edge.sh`.
+
+The console reads the result back from perception's status, not from the
+ack: every status carries `enabled` (the operator's setting, also while a
+survey holds detection off), `selected` (the chosen detectors with what they
+need) and `off_reason` (`switched_off`, `survey`, or null while it runs).
+
+**By hand — the fallback.** The file stays the mechanism; the command only
+writes it. When the console cannot reach the robot, write it on the device:
+
+```bash
+ssh rover@10.0.12.116 'echo "{\"enabled\": false}" > ~/.local/state/roverhub/detection.json'   # off
+ssh rover@10.0.12.116 'rm -f ~/.local/state/roverhub/detection.json'                             # on, everything
+```
+
+No restart and no sudo: the service notices within 2 s. The next
+`SET_DETECTION` replaces whatever was written by hand.
+
+A setting that cannot be read (not JSON, wrong types) is logged and ignored:
+detection runs as if there were none. A survey's hold that cannot be read
+still holds.
+
+**Check it:**
+
+```bash
+ssh rover@10.0.12.116 'systemctl status roverhub-perception --no-pager | head -12; ls -la ~/.local/state/roverhub/detection.*'
+```
+
+`Memory:` in the status is the number to watch. `DETECTION_SETTING_FILE` and
+`DETECTION_PAUSE_FILE` in `perception/.env` move the two files; the bridge's
+`robot_bridge/.env` has the same two keys (`DETECTION_SETTING_FILE` is where
+`SET_DETECTION` writes, `DETECTION_PAUSE_FILE` where a survey holds), and each
+must name the same file as perception's. Both default to the paths above.

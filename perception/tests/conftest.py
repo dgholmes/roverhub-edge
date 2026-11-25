@@ -45,3 +45,17 @@ def _no_real_site_choice(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(site_choice, "STATE_FILE", str(tmp_path_factory.mktemp("site-choice") / "site.json"))
     monkeypatch.delenv("SITE_CHOICE_FILE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_detection_switch(tmp_path_factory, monkeypatch):
+    """The same for the detection switch (detection_switch.py): a setting or a
+    survey hold on the machine running the tests must never turn a test's
+    detection off."""
+    import detection_switch
+
+    state = tmp_path_factory.mktemp("detection-switch")
+    monkeypatch.setattr(detection_switch, "SETTING_FILE", str(state / "detection.json"))
+    monkeypatch.setattr(detection_switch, "PAUSE_FILE", str(state / "detection.pause"))
+    for key in ("DETECTION_SETTING_FILE", "DETECTION_PAUSE_FILE", "DETECTION_BOOT_ID_FILE"):
+        monkeypatch.delenv(key, raising=False)
