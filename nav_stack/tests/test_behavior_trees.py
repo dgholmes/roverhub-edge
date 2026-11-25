@@ -143,10 +143,6 @@ KNOWN_TAGS = {
     # plugin_lib_names on rover-jetson (ros2 param get, 2026-11-24), and
     # /opt/ros/humble/lib/libnav2_controller_selector_bt_node.so is installed.
     "ControllerSelector",
-    # nav2_goal_updater_node_bt_node (2026-11-25): also in Humble 1.1.20's
-    # default plugin_lib_names (bt_navigator.cpp at tag 1.1.20), which
-    # nav2_quad.yaml does not override.
-    "GoalUpdater",
 }
 
 
@@ -293,82 +289,3 @@ def test_bt_navigator_loads_the_selector_node(params):
     if "plugin_lib_names" in bt:
         assert "nav2_controller_selector_bt_node" in bt["plugin_lib_names"]
 
-
-# ---- 2026-11-25: re-plan when a REAL obstacle blocks the route ahead -----------------------
-#
-# The 11:15 Pictlab run (rover-jetson, edge a14690b): the obstacles the robot
-# ended nose-to-nose with were on the global costmap 6-40 s earlier, 1.5-2.5 m
-# away, but the tree plans once per goal -- in 49 of 108 snapshots the route
-# ahead ran through a blocked cell for 10-23 s before a replan. The bridge's
-# relay now checks the route against LETHAL cells (robot_bridge/route_check.py)
-# and re-sends the active goal, freshly stamped, on /goal_update; GoalUpdater
-# writes it into {goal}, and GoalUpdatedController replans from where the
-# robot stands.
-
-def test_a_goal_update_from_the_bridge_replans_from_where_the_robot_stands():
-    root = ET.parse(TO_POSE).getroot()
-    parent = _parents(root)
-    (updater,) = root.iter("GoalUpdater")
-    (controller,) = root.iter("GoalUpdatedController")
-    # GoalUpdater wraps the controller directly, and both read and write the
-    # one {goal}: a newer-stamped update replaces it, and the controller sees
-    # the change on the same tick.
-    assert list(updater) == [controller]
-    assert updater.attrib == {"input_goal": "{goal}", "output_goal": "{goal}"}
-    (compute,) = root.iter("ComputePathToPose")
-    assert compute.attrib["goal"] == "{goal}"
-    # In the PipelineSequence's first place, as the controller was: re-ticked
-    # every cycle while FollowPath runs, so an update lands mid-walk.
-    pipeline = parent[updater]
-    assert pipeline.tag == "PipelineSequence"
-    assert list(pipeline).index(updater) == 0
-    # Still no periodic replan and no IsPathValid (item 1 of the tree's comment).
-    above = [a.tag for a in _ancestors(compute, parent)]
-    assert above[:4] == ["Sequence", "RecoveryNode", "GoalUpdatedController", "GoalUpdater"]
-    assert "RateController" not in above
-
-
-def test_the_update_topic_is_humbles_default_goal_update(params):
-    """GoalUpdater reads its topic from the ROS parameter goal_updater_topic,
-    default "goal_update" -> /goal_update, the topic robot_bridge's nav relay
-    publishes on. Setting it anywhere would silently disconnect the two."""
-    bt = params["bt_navigator"]["ros__parameters"]
-    assert "goal_updater_topic" not in bt
-    # Nor in the launch file's own parameters for bt_navigator.
-    assert "goal_updater_topic" not in _bt_navigator_parameter_keys()
-    # GoalUpdater has no topic port in Humble 1.1.20, only input_goal and
-    # output_goal (an unknown attribute fails the tree at activation).
-    for name in TREES.values():
-        for el in ET.parse(BT_DIR / name).getroot().iter("GoalUpdater"):
-            assert set(el.attrib) == {"input_goal", "output_goal"}
-
-
-def test_bt_navigator_loads_the_goal_updater_node(params):
-    bt = params["bt_navigator"]["ros__parameters"]
-    if "plugin_lib_names" in bt:
-        assert "nav2_goal_updater_node_bt_node" in bt["plugin_lib_names"]
-
-
-def test_the_through_poses_tree_has_no_goal_updater():
-    # Missions send one NavigateToPose per leg; the bridge's update is a
-    # NavigateToPose goal, and Humble's GoalUpdater cannot update {goals}.
-    through = BT_DIR / TREES["default_nav_through_poses_bt_xml"]
-    assert "GoalUpdater" not in _tags(through)
-    assert "NavigateToPose per leg" in through.read_text(encoding="utf-8")
-
-
-def test_the_tree_documents_the_stamp_rule():
-    # GoalUpdater keeps its last message forever: a new goal must be stamped
-    # newer than any update, or the old update would replace it.
-    text = TO_POSE.read_text(encoding="utf-8")
-    assert "THE STAMP RULE" in text
-    assert "STRICTLY NEWER" in text
-    assert "/goal_update" in text
-
-
-def test_guide_15_describes_the_reroute_and_its_stamp_rule():
-    guide = (NAV_STACK.parent / "docs" / "guides"
-             / "15-nav2-localisation-and-tap-to-walk.md").read_text(encoding="utf-8")
-    assert "### 7.8 Re-route early, tight mode only when tight, reverse last (2026-11-25)" in guide
-    assert "/goal_update" in guide and "strictly newer" in guide
-    assert "asking for a new route" in guide

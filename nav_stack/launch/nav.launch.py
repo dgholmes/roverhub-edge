@@ -282,12 +282,7 @@ def generate_launch_description() -> LaunchDescription:
     # 2026-11-24 both pick FollowPath's controller with a ControllerSelector
     # on /controller_selector (default FollowPath), so the bridge can switch
     # to FollowPathTight mid-goal; bt_navigator's default plugin_lib_names
-    # (not set here) includes nav2_controller_selector_bt_node. Since
-    # 2026-11-25 the NavigateToPose tree also wraps its planning in a
-    # GoalUpdater (nav2_goal_updater_node_bt_node, in the same default list):
-    # the bridge re-sends the active goal on /goal_update when a new obstacle
-    # blocks the route ahead, and the tree replans. goal_updater_topic is left
-    # at its default ("goal_update") on purpose.
+    # (not set here) includes nav2_controller_selector_bt_node.
     bt_to_pose = os.path.join(share, "behavior_trees", "navigate_to_pose_no_backup.xml")
     bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")

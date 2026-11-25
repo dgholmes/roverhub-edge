@@ -35,11 +35,9 @@
 #     back scan's points (nav2_quad.yaml);
 #   * the slow zone reaches 0.45 m behind the centre;
 #   * MPPI's CostCritic scores the whole body against the local costmap;
-#   * PreferForwardCritic keeps reversing the exception, at 4x FollowPath's
-#     weight since 2026-11-25 (below).
-# ⚠️ What does not: the lidar, pitched ~20 deg nose-down on the backpack,
-# sees nothing low behind the robot -- its lowest beam (7 deg below its own
-# horizon) points 13 deg UP behind; behind it there is only the back scan's
+#   * PreferForwardCritic keeps reversing the exception.
+# ⚠️ What does not: the lidar, pitched 19.4 deg nose-down on the backpack,
+# sees nothing low behind the robot; behind it there is only the back scan's
 # 74 deg cone (3.5 m). Something low behind and to the side is not seen.
 #
 # THE SPEED. -0.12 m/s: at the worst forward stop delay (0.891 s) that is
@@ -48,31 +46,7 @@
 controller_server:
   ros__parameters:
     FollowPathTight:
-      # Unchanged 2026-11-25: its size stays above the joy floor (0.07 m/s),
-      # or stick_for would lift it anyway.
       vx_min: -0.12
-      # REVERSE LAST (2026-11-25). The user's ranking of the tight
-      # controller's moves: walk forwards > turn on the spot > a short
-      # sideways step > backwards, last, because the rear is blind (the
-      # lidar's lowest beam points 13 deg up behind the robot, above). On the
-      # 2026-11-25 11:15 Pictlab run (rover-jetson, edge a14690b; root repo
-      # docs/research-notes/_inbox/2026-11-25-pictlab-1115-crab-reverse-and-
-      # stale-plan.log) 20 % of /cmd_vel was reverse, ~43 s, with the tight
-      # controller on for 65-90 % of legs 3-8. Most of that time was the
-      # bridge's switch firing too often (fixed in robot_bridge/tight_spot.py),
-      # but inside the tight controller reversing was also too cheap: 5.0,
-      # controller_mppi.yaml's weight, is there for a FollowPath that cannot
-      # reverse at all. Humble's PreferForwardCritic adds weight x the metres
-      # a sample travels backwards over its 2 s horizon: a whole horizon at
-      # vx_min (0.24 m) now costs 4.8, was 1.2, while a turn on the spot
-      # pays no such penalty; CostCritic's collision cost (1e6) still
-      # outweighs it where backing out is the only way. Turning first is also what
-      # PathAngleCritic asks for (strafe.yaml); sideways is held back there by
-      # a smaller vy_std. UNMEASURED: the reverse share on the next walk is
-      # the check (guide 15 §7.8).
-      # FollowPath keeps 5.0 (controller_mppi.yaml): it never reverses.
-      PreferForwardCritic:
-        cost_weight: 20.0
 
 # The smoother clamps whatever the controller asks; its floor must let the
 # reverse through. A list replaces nav2_quad.yaml's whole: y and z unchanged.

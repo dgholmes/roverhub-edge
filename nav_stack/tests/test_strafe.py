@@ -249,20 +249,6 @@ def test_it_is_omni_with_a_symmetric_vy(follow):
     assert 0.0 < follow["vy_std"] < _ros(_y(MPPI), "controller_server")["FollowPath"]["vy_std"]
 
 
-def test_sideways_is_sampled_less_than_turning(follow):
-    """2026-11-25 11:15 Pictlab: 33 % of /cmd_vel sideways with the tight
-    controller on. Inside a tight spot the ranking is turn first, a short
-    sideways step next: sideways is sampled over a smaller share of its range
-    than turning is, so a sidestep happens where the costs ask for it, not as
-    drift. 0.06 (was 0.1, which matched turning's 40 %)."""
-    mppi = _ros(_y(MPPI), "controller_server")["FollowPath"]
-    assert follow["vy_std"] == 0.06
-    assert follow["vy_std"] / follow["vy_max"] < mppi["wz_std"] / mppi["wz_max"]
-    # The leftover noise must sit under the bridge's sideways drop (0.06 m/s),
-    # not above it, or straight legs would get stray 0.09 m/s floor steps.
-    assert follow["vy_std"] <= 0.06
-
-
 def test_vy_max_is_a_speed_both_sides_really_walk(follow):
     vy = follow["vy_max"]
     assert vy <= max(LEFT.values()) and vy <= max(RIGHT.values())

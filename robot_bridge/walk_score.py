@@ -38,11 +38,6 @@ What each number says, and the target it is held to (the 2026-11-19 plan,
                           tight behaviour everywhere, went sideways on
                           33-68 % of every leg; the point of choosing is that
                           this share is small on an open route.
-    re-routed             (2026-11-25) how many times the relay asked Nav2
-                          for a new route because a real obstacle blocked the
-                          route ahead (route_check.py). Counted by the bridge
-                          from the relay's `route_blocked` lines; absent when
-                          not known.
 
 Pure Python, no clock and no I/O: NavSupervisor hands it what it already holds
 on each tick (the pose may_drive judged, the velocity it sent, the relay's
@@ -135,9 +130,6 @@ class WalkScore:
     route_changes: int
     # Seconds on the tight controller; None when there was none to choose.
     tight_s: Optional[float] = None
-    # Times the relay asked for a new route round a new obstacle; None when
-    # not known.
-    reroutes: Optional[int] = None
 
     @property
     def plan_ratio(self) -> Optional[float]:
@@ -171,8 +163,7 @@ class WalkScore:
         share = self.turn_in_place_share
         parts.append(f"turning in place {self.turn_in_place_s:.1f} s"
                      + (f" ({100 * share:.0f} %)" if share is not None else ""))
-        parts.append(f"plans {self.plans}, route changes over {ROUTE_CHANGE_M} m {self.route_changes}"
-                     + (f", re-routed {self.reroutes}" if self.reroutes is not None else ""))
+        parts.append(f"plans {self.plans}, route changes over {ROUTE_CHANGE_M} m {self.route_changes}")
         if self.tight_s is not None:
             parts.append(f"tight controller {self.tight_s:.1f} s"
                          + (f" ({100 * self.tight_s / self.duration_s:.0f} %)" if self.duration_s > 0 else ""))
@@ -204,7 +195,6 @@ class WalkScorer:
         self._controller: Optional[tuple[float, bool]] = None  # t, tight
         self._tight = 0.0
         self._tight_known = False
-        self._reroutes: Optional[int] = None
 
     @property
     def active(self) -> bool:
@@ -263,12 +253,6 @@ class WalkScorer:
             self._tight_known = True
         self._controller = (t, bool(tight))
 
-    def set_reroutes(self, n: Optional[int]) -> None:
-        """How many times this goal was re-routed round a new obstacle (the
-        relay's route_blocked lines); None when not known."""
-        if self._active:
-            self._reroutes = None if n is None else max(0, int(n))
-
     def add_plan(self, points: Sequence[Point], t: float) -> None:
         """A new plan from the planner (a successful one: a failed attempt
         carries the previous plan, and is not passed in)."""
@@ -316,7 +300,6 @@ class WalkScorer:
             plans=self._plans,
             route_changes=self._route_changes,
             tight_s=self._tight if self._tight_known else None,
-            reroutes=self._reroutes,
         )
         self._reset()
         return score

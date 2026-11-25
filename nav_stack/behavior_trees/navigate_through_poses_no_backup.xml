@@ -15,14 +15,6 @@
   PipelineSequence before the RecoveryNode, not inside it, so it is re-ticked
   on every cycle while FollowPath runs; a RecoveryNode ticks only its
   running child.
-
-  It has NO GoalUpdater (2026-11-25, item 7 of navigate_to_pose_no_backup.xml),
-  on purpose: the bridge's re-route ask on /goal_update re-sends a
-  NavigateToPose goal, and missions send one NavigateToPose per leg, never
-  NavigateThroughPoses. This tree replans on its own ~3 s timer anyway
-  (RateController 0.333 Hz). Were it ever used, an update here would have to
-  be the whole {goals} list, and Humble 1.1.20's GoalUpdater writes {goal}
-  only.
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">

@@ -31,8 +31,7 @@
 # this FollowPath is ALSO copied, unchanged, as FollowPathTight
 # (nav_stack/tight_controller.py, rendered at launch so the two cannot drift),
 # and config/reverse.yaml / strafe.yaml then give FollowPathTight -- never
-# FollowPath -- vx_min -0.12 and the Omni model (and, since 2026-11-25,
-# PreferForwardCritic 20.0 and vy_std 0.06). FollowPath stays as below,
+# FollowPath -- vx_min -0.12 and the Omni model. FollowPath stays as below,
 # forwards and turning only, whatever the switches; the bridge selects
 # FollowPathTight in tight spots (/controller_selector). Tune here, and both
 # controllers change.
@@ -85,18 +84,6 @@ controller_server:
       # Obstacles, from the local costmap. consider_footprint: score the BODY
       # (0.76 x 0.372 m), not a circle round it -- a circle that holds the body
       # is 0.85 m across and would refuse every aisle the body fits.
-      # The local costmap's inflation is 0.55 m / 10.0 since 2026-11-25 (was
-      # 1.0 / 6.0, the global costmap's; nav2_quad.yaml says why). Nothing
-      # here assumed the old values: critical_cost and collision_cost are
-      # penalties for cells at the inscribed/lethal costs (253/254), which
-      # depend on neither the radius nor the slope, and no inflation_radius
-      # is copied here. What changes is how much a sample pays for being
-      # NEAR something: less at 0.35-0.55 m, nothing beyond, so PathAlign/
-      # PathFollowCritic weigh relatively more there -- intended, so the
-      # controller stops fighting for the centre of a gap the body fits
-      # through. The switch to scoring the whole body moves from a centre
-      # cost of ~60 to ~23 (the cost at the padded circumscribed radius,
-      # 0.437 m), so the body is checked over a slightly wider band.
       CostCritic:
         enabled: true
         cost_power: 1
@@ -145,8 +132,6 @@ controller_server:
       # FollowPathTight with reverse on it weighs against backing out -- but
       # on 2026-11-24 it did not stop 17 s of reverse asks in a walk with
       # nothing tight in it, which is why reverse moved to its own controller.
-      # FollowPathTight's weight is 20.0 since 2026-11-25 (reverse.yaml: the
-      # rear is blind, so reverse is the last move); this 5.0 is FollowPath's.
       PreferForwardCritic:
         enabled: true
         cost_power: 1

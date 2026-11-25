@@ -1,7 +1,6 @@
 <!--
-  NavigateToPose for the quad: PLAN ONCE, keep the route, plan again when
-  following it fails or when the bridge says a real obstacle blocks the route
-  ahead (item 7, 2026-11-25).
+  NavigateToPose for the quad: PLAN ONCE, keep the route, plan again only when
+  following it fails.
 
   Built on Nav2 Humble's navigate_w_replanning_only_if_goal_is_updated.xml (as
   installed on rover-jetson, nav2_bt_navigator 1.1.20), with recovery added.
@@ -19,10 +18,6 @@
      nearly every second, so it still replanned about once a second
      (2026-11-19 afternoon: 27 and 39 plans in 36 s and 49 s walks, each new
      path starting with a hook behind the robot that RPP turned round to face).
-     Since 2026-11-25 the bridge can also ask for a new plan mid-walk, by
-     re-sending the goal on /goal_update (item 7): that is the only other
-     trigger, and it fires on a new LETHAL mark on the route, not on the
-     inscribed band.
   2. Following fails only when something is really in the way: RPP's own
      collision check ("collision ahead") or the progress checker. Then the
      robot stands, waits MARK_LIFETIME_S local (5 s, nav_stack/
@@ -63,50 +58,6 @@
      ⚠️ The selector keeps its last value across goals (the tree is loaded
      once), and subscribes KeepLast(1) RELIABLE TRANSIENT_LOCAL: a publisher
      must match that, or it is never heard.
-  7. Re-plan when a REAL obstacle blocks the route ahead (2026-11-25). On the
-     2026-11-25 11:15 Pictlab run (rover-jetson, edge a14690b) the obstacles
-     the robot ended nose-to-nose with were on the global costmap 6-40 s
-     earlier, when it was still 1.5-2.5 m away; but this tree plans once per
-     goal and again only after following fails, so in 49 of 108 snapshots the
-     route ahead ran through a blocked cell, for 10-23 s before a replan
-     (root repo: docs/research-notes/_inbox/2026-11-25-pictlab-1115-crab-
-     reverse-and-stale-plan.log). IsPathValid is still not the answer (item
-     1). Instead the bridge's nav relay checks the route itself
-     (robot_bridge/route_check.py): a LETHAL cell within the body's
-     half-width (0.18 m) of the path 0.3-3.0 m ahead, held 1 s, at most once
-     every 4 s. The planner keeps the centre >= 0.211 m from lethal when it
-     plans, so only a NEW mark can trip that, and marks merely brushing the
-     inscribed band do not.
-     How the ask reaches this tree, read from Nav2 Humble 1.1.20's source
-     (goal_updater_node.cpp, goal_updated_controller.cpp):
-       * GoalUpdater wraps GoalUpdatedController, input_goal and output_goal
-         both {goal}. Every tick it spins its own subscription, and if the
-         last PoseStamped received has a header.stamp STRICTLY NEWER than
-         {goal}'s stamp it writes that pose to {goal}; otherwise it writes
-         {goal} back unchanged. It always ticks its child.
-       * GoalUpdatedController compares {goal} with the goal it last saw
-         (the generated message operator==, so a new stamp alone counts as a
-         change) and, when it changed, ticks its child: ComputePathToPose +
-         SmoothPath from where the robot stands. FollowPath takes the new
-         {path} as a preemption: the robot does not stop.
-       * The bridge sends exactly the active goal's pose (the yaw it chose
-         included) with a fresh stamp, so the destination never changes; only
-         the route does.
-       * The topic is the ROS parameter goal_updater_topic, NOT set here, so
-         Humble's default "goal_update" applies, which resolves to
-         /goal_update (bt_navigator has no namespace). The subscription is
-         rclcpp::SystemDefaultsQoS(): RELIABLE, VOLATILE, KeepLast(10); the
-         bridge publishes with the same.
-       ⚠️ THE STAMP RULE. GoalUpdater keeps its last message FOREVER (the
-       tree is loaded once). A later NavigateToPose goal must therefore carry
-       a NEWER stamp than any update ever sent, or the old update would
-       replace it: the robot would walk to the previous goal. The bridge
-       stamps every goal it sends with the time it sends it, which an older
-       update can never beat. A goal stamped 0 (as `ros2 action send_goal`
-       sends by default) WOULD lose to an earlier update: stamp hand-sent
-       goals, or restart Nav2 after any session that published /goal_update.
-     nav2_goal_updater_node_bt_node is in Humble 1.1.20's default
-     plugin_lib_names, which nav2_quad.yaml does not override.
 
   tests/test_behavior_trees.py pins all of it.
 -->
@@ -114,20 +65,18 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="6" name="NavigateRecovery">
       <PipelineSequence name="PlanOnceThenFollow">
-        <GoalUpdater input_goal="{goal}" output_goal="{goal}">
-          <GoalUpdatedController>
-            <RecoveryNode number_of_retries="1" name="ComputePathToPose">
-              <Sequence name="PlanAndSmooth">
-                <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-                <ForceSuccess>
-                  <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}"
-                              smoother_id="simple_smoother" max_smoothing_duration="0.5"/>
-                </ForceSuccess>
-              </Sequence>
-              <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
-            </RecoveryNode>
-          </GoalUpdatedController>
-        </GoalUpdater>
+        <GoalUpdatedController>
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <Sequence name="PlanAndSmooth">
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+              <ForceSuccess>
+                <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}"
+                            smoother_id="simple_smoother" max_smoothing_duration="0.5"/>
+              </ForceSuccess>
+            </Sequence>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+        </GoalUpdatedController>
         <ControllerSelector selected_controller="{selected_controller}"
                             default_controller="FollowPath" topic_name="/controller_selector"/>
         <FollowPath path="{path}" controller_id="{selected_controller}"/>

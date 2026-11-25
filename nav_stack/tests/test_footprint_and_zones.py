@@ -17,9 +17,7 @@ replaced the circle froze the robot beside desk corners it would have passed --
 a stop zeroes rotation too, so it could not steer away. The monitor now
 projects the body along the commanded motion (`approach`) instead; and steep
 inflation keeps NavFn's routes in the middle of the
-office's narrow aisles (since 2026-11-25 the global costmap's alone: the
-local one, which the controller reads, is narrower, so MPPI stops strafing to
-centre itself in a 1.2 m gap). A small stop box ahead of the nose followed the same
+office's narrow aisles. A small stop box ahead of the nose followed the same
 way on 2026-11-23 (it froze the robot facing a pillar); the creep it stopped is
 now stopped by the bridge dropping Nav2's smallest forward asks. And on
 2026-11-24 the monitor's slow zone (x0.4 after the controller) became a speed
@@ -201,13 +199,12 @@ def test_the_planner_plans_for_the_body_not_the_circle_it_turns_in(params):
     assert 0.0 < gc["footprint_padding"] <= 0.05
 
 
-def test_the_planners_inflation_reaches_well_past_the_body(params):
+@pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])
+def test_inflation_reaches_well_past_the_body(params, name):
     # Past the circumscribed radius by more than the worst coast at cruise, so
     # a route keeps the graded cost between itself and a desk all the way to
-    # where the robot could still stop. The planner's field only, since
-    # 2026-11-25: the controller's is narrower on purpose (below), and
-    # stopping in time is the collision monitor's and the speed cap's job.
-    inflation = costmap(params, "global_costmap")["inflation_layer"]["inflation_radius"]
+    # where the robot could still stop.
+    inflation = costmap(params, name)["inflation_layer"]["inflation_radius"]
     assert 0.6 <= inflation <= 1.2
     assert inflation > CIRCUMSCRIBED + cruise(params) * WORST_STOP_S
 
@@ -222,8 +219,6 @@ def _inflated_cost(params, name, d):
     return 252 * math.exp(-layer["cost_scaling_factor"] * (d - _inscribed(params, name)))
 
 
-# Both: the planner's, so NavFn centres the route; the controller's, so that
-# hugging a desk still scores clearly worse in MPPI's CostCritic.
 @pytest.mark.parametrize("name", ["local_costmap", "global_costmap"])
 def test_inflation_is_steep_enough_to_centre_a_route_in_a_narrow_aisle(params, name):
     """In the office's 0.6-0.8 m aisles no cell is more than ~0.35 m from a
@@ -244,67 +239,19 @@ def test_inflation_radius_is_not_past_where_the_cost_is_already_zero(params, nam
     assert _inflated_cost(params, name, radius) >= 1.0
 
 
-# ---- 2026-11-25: the controller's field is narrower than the planner's -------
-#
-# The 11:15 Pictlab run that day (rover-jetson, edge a14690b): the real gaps
-# were 1.18 m (stacked chairs) and 1.30 m (a pole), and the local costmap's
-# 1.0 m / 6.0 field put cost on every cell of both, so MPPI strafed to centre
-# itself (33 % of /cmd_vel sideways). The planner keeps the wide field, which
-# centres its routes; the controller follows the route without fighting for
-# the middle of a gap the body fits through.
-PICTLAB_GAPS_M = (1.18, 1.30)
-
-
-def _local_cost(params, d):
-    # Zero beyond the radius: the layer writes nothing there.
-    radius = costmap(params, "local_costmap")["inflation_layer"]["inflation_radius"]
-    return _inflated_cost(params, "local_costmap", d) if d <= radius else 0.0
-
-
-def test_the_controllers_inflation_is_no_wider_than_the_planners(params):
+def test_both_costmaps_inflate_alike(params):
     local = costmap(params, "local_costmap")["inflation_layer"]
     glob = costmap(params, "global_costmap")["inflation_layer"]
-    assert local["inflation_radius"] <= glob["inflation_radius"]
-    # The values chosen, and the planner's untouched (NavFn still routes down
-    # the middle of an aisle).
-    assert (local["inflation_radius"], local["cost_scaling_factor"]) == (0.55, 10.0)
-    assert (glob["inflation_radius"], glob["cost_scaling_factor"]) == (1.0, 6.0)
-
-
-def test_the_controllers_inflation_still_grades_past_the_body(params):
-    local = costmap(params, "local_costmap")["inflation_layer"]
-    # 0.3 m of graded cost beyond the flanks at least ...
-    assert local["inflation_radius"] >= _inscribed(params, "local_costmap") + 0.3
-    # ... and past the padded footprint's circumscribed radius, which MPPI's
-    # CostCritic uses to decide when to score the whole body rather than its
-    # centre (and Nav2 warns when the inflation radius is inside it).
-    pad = costmap(params, "local_costmap").get("footprint_padding", 0.01)
-    assert local["inflation_radius"] > math.hypot(NOSE + pad, HALF_WIDTH + pad)
-
-
-@pytest.mark.parametrize("gap", PICTLAB_GAPS_M)
-def test_a_gap_the_body_fits_has_a_free_middle_for_the_controller(params, gap):
-    # Centred, the robot's centre is gap/2 from each side: there the local
-    # field must be zero, so MPPI has nothing to gain by strafing to the exact
-    # middle. (At 1.0 / 6.0 the 1.18 m gap's middle cost ~24.)
-    assert _local_cost(params, gap / 2) == 0.0
-    # The planner's field still covers it: that is what centres the route.
-    glob = costmap(params, "global_costmap")["inflation_layer"]
-    assert glob["inflation_radius"] > gap / 2
-
-
-def test_a_tenth_off_the_middle_of_the_chair_gap_is_cheap(params):
-    # 0.1 m off the middle of the 1.18 m gap: ~13 now, ~43 at 1.0 / 6.0.
-    assert _local_cost(params, 1.18 / 2 - 0.1) < 20
+    assert local["inflation_radius"] == glob["inflation_radius"]
+    assert local["cost_scaling_factor"] == glob["cost_scaling_factor"]
 
 
 def test_rpp_reads_obstacle_distance_with_the_local_costmaps_decay(params):
     # RPP turns a cell's cost back into a distance with this factor; if it does
     # not match the inflation layer's, its cost-regulated slowdown is computed
-    # at the wrong distance. It reads the LOCAL costmap, whose factor is no
-    # longer the global one's (2026-11-25).
+    # at the wrong distance.
     local = costmap(params, "local_costmap")["inflation_layer"]
-    assert rpp(params)["inflation_cost_scaling_factor"] == local["cost_scaling_factor"] == 10.0
+    assert rpp(params)["inflation_cost_scaling_factor"] == local["cost_scaling_factor"]
 
 
 # ---- the planner ----------------------------------------------------------------
