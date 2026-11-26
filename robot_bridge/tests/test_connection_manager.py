@@ -417,6 +417,113 @@ def test_registration_lists_stabilised_cameras_only_on_the_rtsp_path(make_config
     assert sorted(BridgeRegistration.model_validate(payload).stabilised_cameras) == sorted(expected)
 
 
+# --- the video base URL (0.0.34) -----------------------------------------------
+# The address the console reaches this device's video relay on, taken from the
+# socket the bridge already uses to reach the broker: never the robot-link
+# subnet, and no interface name needed.
+
+
+def test_builds_url_from_ipv4_sockname():
+    from connection_manager import video_base_url_from_sockname
+
+    assert video_base_url_from_sockname(("10.0.12.101", 54321), 8090) == "http://10.0.12.101:8090"
+
+
+def test_brackets_an_ipv6_sockname():
+    from connection_manager import video_base_url_from_sockname
+
+    assert video_base_url_from_sockname(("fe80::1", 54321, 0, 0), 8090) == "http://[fe80::1]:8090"
+
+
+def test_returns_none_for_an_unusable_sockname():
+    from connection_manager import video_base_url_from_sockname
+
+    assert video_base_url_from_sockname((), 8090) is None
+    assert video_base_url_from_sockname(("", 0), 8090) is None
+
+
+class _FakeSocket:
+    def __init__(self, sockname):
+        self.sockname = sockname
+
+    def getsockname(self):
+        return self.sockname
+
+
+class _SocketedMqttClient(_FakeMqttClient):
+    """paho's Client.socket(): the connected socket, None before a connect."""
+
+    def __init__(self, sockname=None, error=None):
+        super().__init__()
+        self.sockname = sockname
+        self.error = error
+
+    def socket(self):
+        if self.error is not None:
+            raise self.error
+        return _FakeSocket(self.sockname)
+
+
+def test_registration_carries_the_video_base_url(make_config):
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    ConnectionManager(make_config(video_stream_port=8090), lambda: fake).publish_registration("quad")
+    published = json.loads(fake.published[0][1])
+    assert published["video_base_url"] == "http://10.0.12.101:8090"
+    assert BridgeRegistration.model_validate(published).video_base_url == "http://10.0.12.101:8090"
+
+
+def test_registration_uses_the_configured_video_port(make_config):
+    fake = _SocketedMqttClient(sockname=("10.0.12.4", 40000))
+    ConnectionManager(make_config(video_stream_port=9090), lambda: fake).publish_registration("quad")
+    assert json.loads(fake.published[0][1])["video_base_url"] == "http://10.0.12.4:9090"
+
+
+def test_registration_reports_none_when_the_socket_cannot_be_read(make_config, caplog):
+    fake = _SocketedMqttClient(error=OSError("not connected"))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    with caplog.at_level("WARNING", logger="robot_bridge.connection_manager"):
+        manager.publish_registration("quad")
+        manager.publish_registration("quad")  # main republishes every heartbeat
+    for _, payload, _, _ in fake.published:
+        assert json.loads(payload)["video_base_url"] is None
+    # Logged once, not on every heartbeat's republish.
+    warnings = [r for r in caplog.records if "video base URL" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_registration_reports_none_before_the_socket_exists(make_config):
+    fake = _SocketedMqttClient()
+    fake.socket = lambda: None  # paho before the first connect
+    ConnectionManager(make_config(), lambda: fake).publish_registration("quad")
+    assert json.loads(fake.published[0][1])["video_base_url"] is None
+
+
+def test_registration_rederives_the_url_on_every_publish(make_config):
+    """A reconnect on a new DHCP lease corrects itself: nothing is cached."""
+    fake = _SocketedMqttClient(sockname=("10.0.12.22", 1))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    fake.sockname = ("10.0.12.4", 2)
+    manager.publish_registration("quad")
+    urls = [json.loads(p[1])["video_base_url"] for p in fake.published]
+    assert urls == ["http://10.0.12.22:8090", "http://10.0.12.4:8090"]
+
+
+def test_registration_warns_again_after_the_socket_recovers_and_fails_anew(make_config, caplog):
+    fake = _SocketedMqttClient(error=OSError("down"))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    with caplog.at_level("WARNING", logger="robot_bridge.connection_manager"):
+        manager.publish_registration("quad")
+        fake.error, fake.sockname = None, ("10.0.12.4", 2)
+        manager.publish_registration("quad")
+        fake.error = OSError("down again")
+        manager.publish_registration("quad")
+    warnings = [r for r in caplog.records if "video base URL" in r.getMessage()]
+    assert len(warnings) == 2
+
+
 def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):
     from shared.schemas.scan import ScanFrame, SensorPose
 

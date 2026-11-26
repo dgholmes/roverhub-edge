@@ -61,6 +61,23 @@ def offline_heartbeat(bridge_id: str, robot_id: str, site_id: str, armed_at: str
     }
 
 
+def video_base_url_from_sockname(sockname: tuple, port: int) -> Optional[str]:
+    """The base URL the video relay is reachable on, from the local address of
+    the socket the bridge reaches the broker with (getsockname()): that is the
+    interface the cloud side can route back to, never the robot-link subnet,
+    and it needs no interface name. Element 0 is the host -- IPv4 is
+    (host, port), IPv6 (host, port, flowinfo, scope_id) and is bracketed.
+    Always http: the relay serves plain HTTP. None when there is no host."""
+    if not sockname:
+        return None
+    host = sockname[0]
+    if not isinstance(host, str) or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
 class ConnectionManager:
     """Wraps the outbound MQTT connection from the bridge to the cloud
     broker. The bridge always connects outbound -- the cloud never dials
@@ -133,6 +150,10 @@ class ConnectionManager:
         # first, and GB. [] and None until the first scan ("not reported").
         self.recordings: list = []
         self.disk_free_gb: Optional[float] = None
+        # Whether the current run of unreadable-socket registrations has been
+        # warned about: main republishes the registration every heartbeat, so
+        # warn once per failure, and again only after a success in between.
+        self._video_url_warned = False
         self._client = mqtt_client_factory()
         # Set and cleared on paho's thread, read anywhere: a bool is enough.
         self._connected = False
@@ -328,8 +349,32 @@ class ConnectionManager:
             # ignores it.
             "stabilised_cameras": (sorted(self._config.video_stabilise)
                                    if self._config.video_source == "rtsp" else []),
+            # Where the console reaches this device's video (0.0.34), so no
+            # hand-kept VITE_EDGE_VIDEO_BASE_URLS goes stale on a new DHCP
+            # lease. Re-derived on every publish, never cached, so a reconnect
+            # on a new address corrects it. None when the socket can't be
+            # read. An older backend ignores it.
+            "video_base_url": self._video_base_url(),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
+
+    def _video_base_url(self) -> Optional[str]:
+        # Never raises: a registration without the URL beats no registration.
+        # paho's socket() is None before the first connect.
+        try:
+            sock = self._client.socket()
+            if sock is None:
+                raise OSError("no broker socket yet")
+            url = video_base_url_from_sockname(sock.getsockname(), self._config.video_stream_port)
+            if url is None:
+                raise ValueError("broker socket has no local address")
+        except Exception as exc:
+            if not self._video_url_warned:
+                self._video_url_warned = True
+                logger.warning("video base URL unknown, registering without it: %s", exc)
+            return None
+        self._video_url_warned = False
+        return url
 
     def publish_telemetry(self, frame: TelemetryFrame) -> None:
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/telemetry"
