@@ -73,11 +73,11 @@ controller_server:
       #   nav2_controller/src/controller_server.cpp at tag 1.1.20), so a cap
       #   set before a switch still holds after it.
       vy_max: 0.25
-      # 0.06 since 2026-11-25 (0.1 before, half the base's 0.2): on the 11:15
-      # Pictlab run that day 33 % of the commands were sideways. Less
-      # sideways sampling noise, so a sideways step is what the costs ask
-      # for, not drift. Why the spread matters at all: MPPI's answer is a
-      # weighted mean of noisy samples: on a straight walk the vy it leaves is that
+      # 0.1, half the base's 0.2 (0.06 from 2026-11-25 to 2026-11-26: with it,
+      # and reversing weighted 20, the robot stood still in a tight spot
+      # instead of stepping out -- reverse.yaml). Half, because vy_max is half
+      # of vx_max (the same spread for its range), and because MPPI's answer
+      # is a weighted mean of noisy samples: on a straight walk the vy it leaves is that
       # noise, averaged. The bridge drops |vy| < 0.06 and lifts 0.06-0.09 to
       # 0.09 m/s, so a leftover near 0.06 would become stray 0.09 m/s
       # sidesteps either way -- the trap the 0.18 rad/s turn floor set for
@@ -86,7 +86,7 @@ controller_server:
       # a few cycles where the costs ask for it (its control sequence carries
       # over). UNMEASURED: the sideways asks on a straight leg are the check
       # (guide 15 §7.7).
-      vy_std: 0.06
+      vy_std: 0.1
       # THE CRITICS FOR OMNI -- the list is controller_mppi.yaml's, unchanged:
       #   * TwirlingCritic is NOT added. It scores |wz|, i.e. it makes an Omni
       #     robot crab instead of turning. Here turning to face the route and

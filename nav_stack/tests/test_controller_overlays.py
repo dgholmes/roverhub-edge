@@ -187,7 +187,4 @@ def test_the_smoother_lets_exactly_that_reverse_through_and_nothing_else():
     # And the overlay touches nothing else.
     assert set(rev) == {"controller_server", "velocity_smoother"}
     assert set(rev["velocity_smoother"]["ros__parameters"]) == {"min_velocity"}
-    # vx_min, and since 2026-11-25 the reverse-last weight.
-    assert set(_cs(rev)) == {TIGHT}
-    assert set(_cs(rev)[TIGHT]) == {"vx_min", "PreferForwardCritic"}
-    assert _cs(rev)[TIGHT]["PreferForwardCritic"] == {"cost_weight": 20.0}
+    assert set(_cs(rev)) == {TIGHT} and set(_cs(rev)[TIGHT]) == {"vx_min"}

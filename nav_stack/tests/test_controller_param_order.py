@@ -119,10 +119,9 @@ def test_every_switch_reaches_controller_server(obstacle_on, ctrl, reverse_on, s
     # with both on, reverse.yaml last must not undo Omni.
     assert tight["motion_model"] == ("Omni" if strafe_on else "DiffDrive")
     assert tight["vy_max"] == (0.25 if strafe_on else 0.0)
-    assert tight["vy_std"] == (0.06 if strafe_on else mppi["vy_std"])
-    # Reverse last (2026-11-25): its penalty four times FollowPath's.
-    weight = mppi["PreferForwardCritic"]["cost_weight"]
-    assert tight["PreferForwardCritic"]["cost_weight"] == (20.0 if reverse_on else weight)
+    assert tight["vy_std"] == (0.1 if strafe_on else mppi["vy_std"])
+    # Backing out is not penalised more than in FollowPath (2026-11-26).
+    assert tight["PreferForwardCritic"] == mppi["PreferForwardCritic"]
     assert tight["PathAngleCritic"]["max_angle_to_furthest"] == \
         (0.46 if strafe_on else mppi["PathAngleCritic"]["max_angle_to_furthest"])
     assert tight["vx_min"] == (-0.12 if reverse_on else 0.0)
@@ -130,7 +129,7 @@ def test_every_switch_reaches_controller_server(obstacle_on, ctrl, reverse_on, s
     assert set(tight) == set(mppi)
     changed = {k for k in mppi if tight[k] != mppi[k]}
     expect_changed = (({"motion_model", "vy_max", "vy_std", "PathAngleCritic"} if strafe_on
-                       else set()) | ({"vx_min", "PreferForwardCritic"} if reverse_on else set()))
+                       else set()) | ({"vx_min"} if reverse_on else set()))
     assert changed == expect_changed
 
 
