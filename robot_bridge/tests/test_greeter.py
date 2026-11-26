@@ -1,0 +1,605 @@
+"""Greeter mode (schema 0.0.36; greeter.py, greeter_setting.py).
+
+SET_GREETER persists the whole setting on the device and a restart never
+turns it on by itself. The watcher greets someone who walks up within
+trigger_distance_m for 0.5 s, or stands still facing the robot within
+facing_distance_m for 2 s; dances only when everyone is at least
+dance_min_distance_m away; keeps its cooldowns; and is blocked, saying why,
+whenever anything is in doubt. A fake clock throughout.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import greeter_setting
+from command_sender import CommandSender
+from greeter import (
+    CameraModel,
+    Greeter,
+    GreeterInputs,
+    PeopleFrame,
+    Person,
+    distance_estimate,
+    face_visible,
+    parse_feed,
+)
+from safety_manager import SafetyManager
+from shared.schemas.commands import Command
+from shared.schemas.greeter import GreeterStatus, SetGreeterParams
+from tests.test_greet import GreetAdapter, Sleeps
+
+CAMERA = CameraModel()
+PEOPLE_FEED = Path(__file__).resolve().parents[2] / "perception" / "people_feed.py"
+
+
+def box_at(distance_m: float, x: float = 0.4, w: float = 0.1, camera: CameraModel = CAMERA):
+    """A person whose feet are at `distance_m` on a flat floor, head cut off
+    by the top of the frame (as a knee-high camera sees an adult)."""
+    below = math.atan(camera.height_m / distance_m) - math.radians(camera.pitch_deg)
+    bottom = 0.5 + math.tan(below) / (2.0 * camera.half_tan)
+    return (x, 0.0, w, bottom)
+
+
+FACE = [(0.0, 0.0, 0.0)] * 17
+
+
+def facing_keypoints(bbox):
+    x, y, w, h = bbox
+    points = list(FACE)
+    points[0] = (x + w / 2, y + 0.05, 0.9)
+    points[1] = (x + w / 2 - 0.01, y + 0.04, 0.9)
+    points[2] = (x + w / 2 + 0.01, y + 0.04, 0.9)
+    return points
+
+
+class Clock:
+    def __init__(self, t: float = 1000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Wall:
+    def __init__(self) -> None:
+        self.at = datetime(2026, 11, 26, 3, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.at
+
+
+def idle_inputs(**over) -> GreeterInputs:
+    base = dict(estop=False, control_owner=None, mission_run=False, sdk_state="balance_stand", link_up=True,
+                fallen=False, battery_percent=80.0)
+    base.update(over)
+    return GreeterInputs(**base)
+
+
+class Rig:
+    def __init__(self, setting=None, **inputs) -> None:
+        self.clock = Clock()
+        self.wall = Wall()
+        self.inputs = idle_inputs(**inputs)
+        self.sent: list = []
+        self.result = None           # what send_greet answers: None = completed
+        self.changes = 0
+        self.greeting = False
+        self.release = asyncio.Event()
+        self.release.set()
+        self.greeter = Greeter(
+            self._send, lambda: self.inputs,
+            setting=setting if setting is not None else SetGreeterParams(enabled=True, clip_id="hello"),
+            clock=self.clock, wall=self.wall, greeting_active=lambda: self.greeting,
+            on_change=self._changed,
+        )
+
+    async def _send(self, params):
+        self.sent.append(params)
+        await self.release.wait()
+        return self.result
+
+    def _changed(self):
+        self.changes += 1
+
+    def frame(self, *people, source="perc-a"):
+        self.greeter.on_frame(PeopleFrame(self.clock.t, source, "front", list(people)))
+
+    def walk(self, seconds, *people, step=0.1, source="perc-a"):
+        """Frames every `step` s for `seconds`, ticking each time; returns
+        what fired."""
+        fired = []
+        end = self.clock.t + seconds
+        while self.clock.t < end - 1e-9:
+            self.clock.t += step
+            self.frame(*people, source=source)
+            what = self.greeter.tick()
+            if what is not None:
+                fired.append(what)
+        return fired
+
+
+def person(track="t1", distance=2.5, x=0.4, facing=False):
+    bbox = box_at(distance, x=x)
+    return Person(track, bbox, 0.9, facing_keypoints(bbox) if facing else None)
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+# ---- distance and facing -----------------------------------------------------------
+
+
+def test_box_distance_from_the_feet():
+    d, source = distance_estimate(person(distance=2.0), CAMERA)
+    assert source == "box_ground" and d == pytest.approx(2.0, rel=1e-3)
+
+
+def test_box_distance_from_the_height_when_whole():
+    # Whole person, feet hidden behind a box edge at the bottom: height only.
+    h_frac = CAMERA.person_height_m / (3.0 * 2 * CAMERA.half_tan)
+    whole = Person("t", (0.4, 0.3, 0.1, h_frac), 0.9)
+    d, _source = distance_estimate(whole, CAMERA)
+    assert d is not None and d <= 3.0 + 1e-6
+
+
+def test_no_usable_box_is_no_distance():
+    # Cut off at the top and the bottom: neither estimate holds.
+    d, source = distance_estimate(Person("t", (0.3, 0.0, 0.4, 1.0), 0.9), CAMERA)
+    assert d is None and source is None
+
+
+def test_depth_wins_when_the_bridge_has_it():
+    d, source = distance_estimate(person(distance=2.0), CAMERA, depth_lookup=lambda u, v: 1.1)
+    assert (d, source) == (1.1, "depth")
+    # No depth for that pixel: back to the box.
+    d, source = distance_estimate(person(distance=2.0), CAMERA, depth_lookup=lambda u, v: None)
+    assert source == "box_ground"
+
+
+def test_face_needs_the_nose_and_both_eyes():
+    p = person(facing=True)
+    assert face_visible(p)
+    no_eye = list(p.keypoints)
+    no_eye[2] = (no_eye[2][0], no_eye[2][1], 0.1)
+    assert not face_visible(Person("t", p.bbox, 0.9, no_eye))
+    assert not face_visible(person(facing=False))
+
+
+# ---- the feed ---------------------------------------------------------------------
+
+
+def _load_people_feed():
+    spec = importlib.util.spec_from_file_location("perception_people_feed", PEOPLE_FEED)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_perceptions_datagram_is_what_the_bridge_reads():
+    feed = _load_people_feed()
+
+    class Det:
+        track_id, bbox, confidence = "t7", (0.1, 0.2, 0.3, 0.4), 0.88
+        keypoints = [(0.2, 0.25, 0.9)] * 17
+
+    data = feed.encode("src1", 5000.0, "front", [Det()])
+    frame = parse_feed(data, received_at=12.0, wall_now=5000.5)
+    assert frame is not None and frame.source == "src1" and frame.camera == "front"
+    (p,) = frame.people
+    assert p.track_id == "t7" and p.bbox == pytest.approx((0.1, 0.2, 0.3, 0.4)) and len(p.keypoints) == 17
+    # Nobody seen is still a frame.
+    assert parse_feed(feed.encode("src1", 5000.0, "front", []), 1.0, 5000.0).people == []
+
+
+@pytest.mark.parametrize("payload", [
+    b"not json", b'{"v": 2, "at": 1, "people": []}', b'{"v": 1, "people": []}',
+    b'{"v": 1, "at": 1, "people": [{"track_id": "t", "bbox": [0, 0, "x", 1]}]}',
+    b'{"v": 1, "at": 1, "people": [{"track_id": "t", "bbox": [0, 0, NaN, 1]}]}',
+])
+def test_malformed_datagrams_are_dropped(payload):
+    assert parse_feed(payload, 1.0, 1.0) is None
+
+
+def test_an_old_frame_is_dropped():
+    data = json.dumps({"v": 1, "at": 100.0, "source": "s", "camera": "front", "people": []}).encode()
+    assert parse_feed(data, 1.0, wall_now=103.0) is None
+    assert parse_feed(data, 1.0, wall_now=101.0) is not None
+
+
+# ---- the decision -----------------------------------------------------------------
+
+
+async def test_walks_up_and_is_greeted_with_the_dance():
+    rig = Rig()
+    assert rig.walk(0.4, person(distance=2.5)) == []      # not yet 0.5 s
+    fired = rig.walk(0.3, person(distance=2.5))
+    assert [f.why for f in fired] == ["walk_up"]
+    await _settle()
+    assert rig.sent == [{"clip_id": "hello", "dance": "groove", "wave_seconds": 3.0}]
+    status = rig.greeter.status()
+    assert status.greetings_today == 1 and status.last_greeted_at == "2026-11-26T03:00:00+00:00"
+    assert status.phase == "cooldown"
+
+
+async def test_walking_past_quickly_is_not_a_greeting():
+    rig = Rig()
+    assert rig.walk(0.3, person(distance=2.5)) == []
+    rig.clock.t += 1.0                                        # gone, then back: a new streak
+    assert rig.walk(0.3, person(distance=2.5)) == []
+    assert rig.sent == []
+
+
+async def test_too_far_is_never_greeted():
+    rig = Rig()
+    assert rig.walk(5.0, person(distance=4.5, facing=True)) == []
+    assert rig.greeter.status().phase == "watching"
+
+
+async def test_stands_and_faces_it():
+    rig = Rig()
+    # 3.5 m: outside the trigger distance, inside the facing distance.
+    assert rig.walk(1.8, person(distance=3.5, facing=True)) == []
+    fired = rig.walk(0.4, person(distance=3.5, facing=True))
+    assert [f.why for f in fired] == ["facing"]
+
+
+async def test_standing_there_not_facing_is_not_a_greeting():
+    rig = Rig()
+    assert rig.walk(5.0, person(distance=3.5, facing=False)) == []
+
+
+async def test_facing_but_moving_is_not_a_greeting():
+    rig = Rig()
+    fired = []
+    for i in range(40):
+        fired += rig.walk(0.1, person(distance=3.5, x=0.1 + 0.02 * i, facing=True))
+    assert fired == []
+
+
+async def test_too_close_to_dance_waves_and_speaks_only():
+    rig = Rig()
+    rig.walk(0.7, person(distance=1.2))
+    await _settle()
+    assert rig.sent == [{"clip_id": "hello", "dance": None, "wave_seconds": 3.0}]
+
+
+async def test_anyone_near_stops_the_dance():
+    rig = Rig()
+    rig.walk(0.7, person("t1", distance=2.5), person("t2", distance=4.8, x=0.7))
+    await _settle()
+    assert rig.sent[0]["dance"] == "groove"
+    rig2 = Rig()
+    # Someone 1.4 m away, read as short (1.2 m) -- nearer, never farther.
+    near = Person("t2", (0.7, 0.3, 0.1, 1.2 / (1.4 * 2 * CAMERA.half_tan) - 0.0), 0.9)
+    rig2.walk(0.7, person("t1", distance=2.5), near)
+    await _settle()
+    assert rig2.sent[0]["dance"] is None
+
+
+async def test_someone_without_a_distance_stops_the_dance():
+    rig = Rig()
+    rig.walk(0.7, person("t1", distance=2.5), Person("t2", (0.3, 0.0, 0.4, 1.0), 0.9))
+    await _settle()
+    assert rig.sent[0]["dance"] is None
+
+
+async def test_no_dance_in_the_setting_is_no_dance():
+    rig = Rig(setting=SetGreeterParams(enabled=True, dance=None))
+    rig.walk(0.7, person(distance=2.5))
+    await _settle()
+    assert rig.sent == [{"clip_id": None, "dance": None, "wave_seconds": 3.0}]
+
+
+async def test_the_same_track_is_not_greeted_again_inside_the_cooldown():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=60))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    assert len(rig.sent) == 1
+    assert rig.walk(50, person("t1")) == []
+    assert rig.greeter.status().phase == "cooldown"
+
+
+async def test_a_different_track_inside_the_cooldown_waits_too():
+    """At most one greeting per cooldown overall."""
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=60))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    assert rig.walk(30, person("t2")) == []
+    # Past the cooldown, the new person is greeted.
+    fired = rig.walk(31, person("t2"))
+    assert [f.key[1] for f in fired] == ["t2"]
+
+
+async def test_the_same_track_after_the_cooldown_is_greeted_again():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    fired = rig.walk(31, person("t1"))
+    assert len(fired) == 1
+
+
+async def test_a_perception_restart_does_not_reuse_a_greeted_id():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.walk(0.7, person("t1"), source="perc-a")
+    await _settle()
+    rig.clock.t += 31
+    # A restarted perception's t1 is someone else; past the overall cooldown it is greeted.
+    fired = rig.walk(0.7, person("t1"), source="perc-b")
+    assert [f.key for f in fired] == [("perc-b", "t1")]
+
+
+@pytest.mark.parametrize("inputs,reason", [
+    ({"mission_run": True}, "mission_running"),
+    ({"control_owner": "operator-1"}, "operator_control"),
+    ({"control_owner": "nav:goal-1"}, "nav_goal"),
+    ({"control_owner": "mission:run-1"}, "mission_running"),
+    ({"sdk_state": "ready"}, "lying_down"),
+    ({"sdk_state": "stand_down"}, "lying_down"),
+    ({"sdk_state": "walk_velocity_seq"}, "not_standing"),
+    ({"sdk_state": None}, "robot_unreachable"),
+    ({"link_up": False}, "robot_unreachable"),
+    ({"estop": True}, "estop"),
+    ({"fallen": True}, "fallen"),
+    ({"battery_percent": 25.0}, "battery"),
+    ({"battery_percent": None}, "battery"),
+])
+async def test_blocked_whenever_not_idle_and_standing(inputs, reason):
+    rig = Rig(**inputs)
+    assert rig.walk(3.0, person(distance=2.0, facing=True)) == []
+    status = rig.greeter.status()
+    assert (status.phase, status.blocked_reason) == ("blocked", reason)
+    assert rig.sent == []
+
+
+async def test_no_depth_and_no_usable_box_is_blocked():
+    rig = Rig()
+    assert rig.walk(3.0, Person("t1", (0.3, 0.0, 0.4, 1.0), 0.9)) == []
+    assert rig.greeter.status().blocked_reason == "no_depth"
+
+
+async def test_stale_detections_block_it():
+    rig = Rig()
+    rig.walk(0.3, person(distance=2.5))
+    rig.clock.t += 2.0                                         # no frame for 2 s
+    assert rig.greeter.tick() is None
+    assert rig.greeter.status().blocked_reason == "no_detection"
+    # And with no frame ever.
+    fresh = Rig()
+    assert fresh.greeter.status().blocked_reason == "no_detection"
+
+
+async def test_a_greeting_that_did_not_complete_is_not_counted_but_waits_the_cooldown():
+    rig = Rig()
+    rig.result = "REJECTED_NOT_STANDING: the robot is not standing still"
+    rig.walk(0.7, person())
+    await _settle()
+    status = rig.greeter.status()
+    assert status.greetings_today == 0 and status.last_greeted_at is None
+    assert rig.walk(10, person()) == []
+
+
+async def test_greetings_today_starts_again_each_day():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    assert rig.greeter.status().greetings_today == 1
+    rig.wall.at += timedelta(days=1)
+    assert rig.greeter.status().greetings_today == 0
+    rig.clock.t += 31
+    rig.walk(0.7, person("t2"))
+    await _settle()
+    assert rig.greeter.status().greetings_today == 1
+
+
+async def test_status_transitions_and_each_change_is_reported():
+    rig = Rig(setting=SetGreeterParams(enabled=False))
+    rig.release.clear()
+    assert rig.greeter.status().phase == "off"
+    rig.greeter.apply(SetGreeterParams(enabled=True, cooldown_s=60))
+    rig.walk(0.3, person())
+    assert rig.greeter.status().phase == "watching"
+    changes = rig.changes
+    rig.walk(0.3, person())
+    await _settle()
+    assert rig.greeter.status().phase == "greeting"
+    assert rig.changes > changes
+    # While greeting, nothing else fires and no streak builds.
+    assert rig.walk(1.0, person("t9")) == []
+    rig.release.set()
+    await _settle()
+    assert rig.greeter.status().phase == "cooldown"
+    rig.clock.t += 61
+    rig.frame()
+    rig.greeter.tick()
+    assert rig.greeter.status().phase == "watching"
+    rig.greeter.apply(SetGreeterParams(enabled=False))
+    assert rig.greeter.status().phase == "off"
+
+
+async def test_a_greet_press_shows_as_greeting():
+    rig = Rig()
+    rig.walk(0.2, person(distance=5.5))
+    rig.greeting = True
+    assert rig.greeter.status().phase == "greeting"
+    assert rig.walk(2.0, person(distance=2.0)) == []
+
+
+async def test_off_never_greets():
+    rig = Rig(setting=SetGreeterParams(enabled=False))
+    assert rig.walk(3.0, person(distance=2.0, facing=True)) == []
+    assert rig.greeter.status().phase == "off" and rig.greeter.status().blocked_reason is None
+
+
+def test_the_status_is_the_wire_model():
+    status = Rig().greeter.status()
+    assert isinstance(status, GreeterStatus)
+    assert status.setting.clip_id == "hello"
+
+
+# ---- SET_GREETER: persisted on the device ------------------------------------------
+
+
+def _cmd(kind, params, by="operator-1"):
+    return Command(command_id=f"c-{kind}-{id(params)}", robot_id="robot-dev-01", type=kind, label=kind,
+                   params=params, initiated_by=by)
+
+
+def _sender(make_config, fetcher=None, greeter=None):
+    adapter = GreetAdapter()
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0,
+                           clip_fetcher=fetcher or (lambda clip_id: b"\x00\x00" * 100), greeter=greeter)
+    sender.greeting._sleep = Sleeps()
+    return sender, safety, adapter
+
+
+SETTING = {"enabled": True, "clip_id": "hello-ko", "dance": "bounce", "trigger_distance_m": 2.0,
+           "facing_distance_m": 3.0, "dance_min_distance_m": 2.0, "cooldown_s": 120, "min_battery_pct": 40}
+
+
+async def test_set_greeter_round_trips_and_survives_a_restart(make_config):
+    rig = Rig(setting=SetGreeterParams(enabled=False))
+    sender, _safety, adapter = _sender(make_config, greeter=rig.greeter)
+    done = await sender.handle_command(_cmd("SET_GREETER", SETTING))
+    assert done.current_stage == "execution_completed", done.failure_reason
+    assert done.result["enabled"] is True and done.result["setting"]["dance"] == "bounce"
+    assert rig.greeter.setting.trigger_distance_m == 2.0
+    assert adapter.calls == []                                 # it moves nothing
+    # On the device, whole, and the greeting with it.
+    stored, problem = greeter_setting.load(SetGreeterParams)
+    assert problem is None and stored == SetGreeterParams(**SETTING)
+    assert greeter_setting.read_clip("hello-ko") == b"\x00\x00" * 100
+    # A restart starts from it.
+    restarted = Greeter(lambda p: None, idle_inputs, setting=stored)
+    assert restarted.status().enabled is True
+
+
+def test_a_restart_never_turns_it_on():
+    # Nothing stored: off.
+    assert greeter_setting.load(SetGreeterParams) == (None, None)
+    assert Greeter(lambda p: None, idle_inputs, setting=None).status().phase == "off"
+    # Stored off: off.
+    greeter_setting.write(SetGreeterParams(enabled=False).model_dump(mode="json"))
+    stored, _ = greeter_setting.load(SetGreeterParams)
+    assert Greeter(lambda p: None, idle_inputs, setting=stored).status().phase == "off"
+
+
+@pytest.mark.parametrize("content", ['{"enabled": "yes"}', "not json", '{"enabled": true, "cooldown_s": 1}'])
+def test_an_unreadable_setting_is_off(content):
+    where = Path(greeter_setting.setting_path())
+    where.parent.mkdir(parents=True, exist_ok=True)
+    where.write_text(content, encoding="utf-8")
+    stored, problem = greeter_setting.load(SetGreeterParams)
+    assert stored is None and problem is not None
+
+
+async def test_turning_it_off_works_under_the_estop_latch_and_on_does_not(make_config):
+    sender, safety, _adapter = _sender(make_config)
+    safety.trigger_estop()
+    off = await sender.handle_command(_cmd("SET_GREETER", {"enabled": False}))
+    assert off.current_stage == "execution_completed", off.failure_reason
+    on = await sender.handle_command(_cmd("SET_GREETER", {"enabled": True}))
+    assert on.failure_reason == "REJECTED_ESTOP"
+
+
+async def test_a_greeting_that_cannot_be_fetched_is_refused_and_nothing_written(make_config):
+    def broken(_clip_id):
+        raise OSError("backend unreachable")
+
+    sender, _safety, _adapter = _sender(make_config, fetcher=broken)
+    done = await sender.handle_command(_cmd("SET_GREETER", SETTING))
+    assert done.failure_reason.startswith("REJECTED_CLIP_UNAVAILABLE")
+    assert greeter_setting.load(SetGreeterParams) == (None, None)
+
+
+@pytest.mark.parametrize("params", [{}, {"enabled": 1}, {"enabled": True, "trigger_distance_m": 9},
+                                    {"enabled": True, "cooldown_s": True}, {"enabled": True, "dance": "jump"}])
+async def test_set_greeter_refuses_bad_params(make_config, params):
+    sender, _safety, _adapter = _sender(make_config)
+    done = await sender.handle_command(_cmd("SET_GREETER", params))
+    assert done.current_stage == "execution_failed"
+    assert done.failure_reason.startswith("REJECTED_INVALID_PARAMS"), done.failure_reason
+
+
+async def test_set_greeter_from_a_mission_is_refused(make_config):
+    sender, _safety, _adapter = _sender(make_config)
+    done = await sender.handle_command(_cmd("SET_GREETER", {"enabled": True}, by="mission:run-1"))
+    assert done.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+# ---- the watcher's greeting goes through the gate ----------------------------------
+
+
+async def test_the_watcher_greets_through_the_same_gate(make_config):
+    """main.build_greeter's send_greet: a GREET from `greeter`, no ack."""
+    import main
+
+    config = make_config()
+    adapter = GreetAdapter()
+    safety = SafetyManager(config)
+    acks = []
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0,
+                           clip_fetcher=lambda clip_id: b"\x00\x00" * 10)
+    sender.greeting._sleep = Sleeps()
+    greeter_setting.write(SetGreeterParams(enabled=True, dance=None).model_dump(mode="json"))
+    watcher = main.build_greeter(config, sender, lambda: idle_inputs(), lambda: None)
+    assert watcher is not None and watcher.setting.enabled
+    clock = Clock()
+    watcher._clock = clock
+    for _ in range(8):
+        clock.t += 0.1
+        watcher.on_frame(PeopleFrame(clock.t, "s", "front", [person(distance=2.0)]))
+        watcher.tick()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if watcher._task is None and adapter.calls:
+            break
+    assert adapter.calls == ["wave", "wave", "balance_stand"]
+    assert acks == []                                          # nothing on the ack topic
+    assert watcher.status().greetings_today == 1
+    # Someone takes control: the gate refuses the watcher, which is blocked anyway.
+    safety.acquire_control("operator-1")
+    blocked = await sender.handle_command(Command(
+        command_id="g", robot_id="robot-dev-01", type="GREET", label="Greeter mode", params={},
+        initiated_by="greeter"), on_ack=lambda c: None)
+    assert blocked.failure_reason.startswith("REJECTED_NOT_CONTROL_OWNER")
+
+
+def test_main_passes_the_status_as_a_keyword(make_config):
+    import main
+
+    latest = main._LatestState()
+    latest.update("balance_stand", "STAND", "walk", "quad")
+    status = Rig().greeter.status()
+    update = main.build_state_update(make_config(), latest, "upright", None, None, "boot", "2026-11-26T00:00:00Z",
+                                     greeter=status)
+    assert update.greeter == status
+    assert main.build_state_update(make_config(), latest, "upright", None, None, "boot",
+                                   "2026-11-26T00:00:00Z").greeter is None
+
+
+def test_idle_never_powers_down_mid_greeting():
+    import main
+
+    active = {"greeting": False}
+    provider = main.make_idle_greeting_aware(lambda: False, lambda: active["greeting"])
+    assert provider() is False
+    active["greeting"] = True
+    assert provider() is True
+
+
+def test_nearest_is_for_measuring_the_camera():
+    rig = Rig(setting=SetGreeterParams(enabled=False))
+    assert rig.greeter.nearest() is None
+    rig.frame(person("t1", distance=3.0), person("t2", distance=1.8, x=0.7))
+    track_id, distance, source = rig.greeter.nearest()
+    assert (track_id, source) == ("t2", "box_ground") and distance == pytest.approx(1.8, rel=1e-3)

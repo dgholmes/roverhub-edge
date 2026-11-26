@@ -161,6 +161,7 @@ def build_state_update(
     bridge_boot_id: str,
     updated_at: str,
     leg_config: str = "unknown",
+    greeter=None,
 ) -> StateUpdate:
     """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
     a state transition, a posture change, a heartbeat tick, a run change --
@@ -182,6 +183,9 @@ def build_state_update(
         # A keyword: a shared/ older than 0.0.27 has no such field, and
         # pydantic then drops it rather than refusing the update.
         nav_stuck_policy=latest_state.nav_stuck_policy,
+        # Greeter mode's status (0.0.36, greeter.py); a keyword like the two
+        # above. None when this bridge runs no watcher.
+        greeter=greeter,
     )
 
 
@@ -251,6 +255,74 @@ def make_idle_mission_active(
     return lambda: executor.executing or (
         safety.mission_holds_control and executor.active_run is not None) or (
         nav is not None and nav.active)
+
+
+def greeter_inputs(safety: SafetyManager, executor_ref: Callable[[], Optional[MissionExecutor]],
+                   latest_state: "_LatestState", latest_battery: "_LatestBattery", adapter):
+    """Greeter mode's readings (greeter.GreeterInputs), at each tick. A
+    reading that cannot be had is doubt, and doubt is no greeting."""
+    from greeter import GreeterInputs
+
+    def read() -> GreeterInputs:
+        return GreeterInputs(
+            estop=safety.estop_active, control_owner=safety.control_owner,
+            mission_run=mission_run_exists(executor_ref()),
+            sdk_state=latest_state.sdk_state, link_up=bool(adapter.link_up),
+            fallen=safety.robot_fallen, battery_percent=latest_battery.read(),
+        )
+    return read
+
+
+def build_greeter(config: BridgeConfig, sender: CommandSender, inputs, on_change: Callable[[], None]):
+    """Greeter mode's watcher (greeter.py), from the setting stored on the
+    device -- which a restart never turns on by itself. None when
+    GREETER_PEOPLE_PORT is 0, or on a device whose shared/ predates 0.0.36
+    (GREET and SET_GREETER are then refused with what to do)."""
+    import greeter as greeter_module
+    import greeter_setting
+
+    if config.greeter_people_port == 0:
+        logger.info("GREETER_PEOPLE_PORT=0: Greeter mode is not available on this bridge")
+        return None
+    if greeter_module.SetGreeterParams is None:
+        logger.warning("this robot's shared/ is older than 0.0.36: Greeter mode is not available")
+        return None
+    setting, problem = greeter_setting.load(greeter_module.SetGreeterParams, config.greeter_setting_file)
+    if problem is not None:
+        logger.error("Greeter setting: %s", problem)
+
+    async def send_greet(params: dict) -> Optional[str]:
+        command = Command(
+            command_id=f"greeter-{uuid.uuid4().hex[:12]}", robot_id=config.robot_id, type="GREET",
+            label="Greeter mode", params=params, initiated_by=greeter_module.GREETER_INITIATOR,
+        )
+        # No ack: nobody in the cloud sent it. The log says what happened.
+        done = await sender.handle_command(command, on_ack=lambda _c: None)
+        if done.current_stage == "execution_completed":
+            return None
+        return done.failure_reason or done.current_stage
+
+    watcher = greeter_module.Greeter(
+        send_greet, inputs, setting=setting,
+        camera=greeter_module.CameraModel(
+            vfov_deg=config.greeter_camera_vfov_deg, height_m=config.greeter_camera_height_m,
+            pitch_deg=config.greeter_camera_pitch_deg),
+        greeting_active=lambda: sender.greeting.active,
+        on_change=on_change,
+    )
+    sender.attach_greeter(watcher)
+    sender.greeting.on_change = watcher.refresh
+    logger.info("Greeter mode %s (setting %s); listening for perception's people on 127.0.0.1:%s",
+                "ON" if watcher.setting.enabled else "off",
+                greeter_setting.setting_path(config.greeter_setting_file), config.greeter_people_port)
+    return watcher
+
+
+def make_idle_greeting_aware(base: Callable[[], bool], greeting_active: Callable[[], bool]) -> Callable[[], bool]:
+    """IdleMonitor's mission_active_provider, also True while a greeting runs
+    (greet.py): idle power-down never lies the robot down mid-greeting. Idle
+    re-arms while this is True, so a greeting restarts the idle count."""
+    return lambda: base() or greeting_active()
 
 
 def mission_run_exists(executor: Optional[MissionExecutor]) -> bool:
@@ -849,12 +921,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Built after the CommandSender below (BridgeExecutorHost sends every step
     # through it); until then a state publish simply reports no active run.
     executor: MissionExecutor | None = None
+    # Greeter mode's watcher (greeter.py), built after the CommandSender.
+    greeter = None
 
     def state_update() -> StateUpdate:
         return build_state_update(
             config, latest_state, posture_detector.posture, safety.control_owner,
             executor.active_run if executor is not None else None,
             BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
+            greeter=greeter.status() if greeter is not None else None,
         )
 
     def publish_state() -> None:
@@ -1233,6 +1308,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         restart_bridge=site_restart_seam(site_restart),
         drive_gait=drive_gait,
         detection_setting_file=config.detection_setting_file,
+        greeter_setting_file=config.greeter_setting_file,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1259,6 +1335,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         min_battery_pct=config.safety_min_battery_pct,
     )
     sender.attach_mission_executor(executor)
+    # Greeter mode (0.0.36): watches perception's people and greets through
+    # `sender`, so every greeting meets the same gate as a Greet press.
+    greeter = build_greeter(config, sender, greeter_inputs(
+        safety, lambda: executor, latest_state, latest_battery, adapter), publish_state)
     # Who holds control is part of /state (spec 7.4) and is published as soon
     # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
     # release, idle power-down's release (final review M6).
@@ -1270,7 +1350,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
-        mission_active_provider=make_idle_mission_active(safety, executor, nav),
+        # A greeting is not idleness either: a power-down mid-wave would lie
+        # the robot down under it.
+        mission_active_provider=make_idle_greeting_aware(
+            make_idle_mission_active(safety, executor, nav), lambda: sender.greeting.active),
         on_release_control=make_idle_release(safety, executor),
         on_idle_while_down=make_idle_while_down(executor),
     )
@@ -1428,6 +1511,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
+            # Greeter mode: perception's people in, greetings out (greeter.py).
+            *([greeter.run(drive_stop, config.greeter_people_port, log_distances=config.greeter_log_distances)]
+              if greeter is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
             # systemd restarts the bridge (WatchdogSec in the unit).
             notifier.run_watchdog(drive_stop),

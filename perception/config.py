@@ -70,6 +70,20 @@ def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
     raise ValueError(f"perception config: {key}={raw!r} is not true or false")
 
 
+def _port(env: Mapping[str, str], key: str, default: int) -> int:
+    """A UDP port, 0 meaning off."""
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"perception config: {key}={raw!r} is not a whole number") from None
+    if not 0 <= value <= 65535:
+        raise ValueError(f"perception config: {key}={raw!r} must be 0-65535")
+    return value
+
+
 def _path(env: Mapping[str, str], key: str, default: Path) -> str:
     raw = (env.get(key) or "").strip()
     return str(Path(os.path.expanduser(raw)) if raw else default)
@@ -128,6 +142,9 @@ class PerceptionConfig:
     # total size (oldest first), are deleted. 0 disables that limit.
     evidence_max_days: float = 30.0
     evidence_max_mb: float = 2000.0
+    # Greeter mode (0.0.36, people_feed.py): each frame's tracked people to
+    # the bridge on 127.0.0.1 at this port (its GREETER_PEOPLE_PORT). 0: off.
+    people_feed_port: int = 47811
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "PerceptionConfig":
@@ -159,6 +176,7 @@ class PerceptionConfig:
                             _state_dir(env) / "roverhub" / "perception" / "spool"),
             spool_max_incidents=int(_float(env, "PERCEPTION_SPOOL_MAX_INCIDENTS", cls.spool_max_incidents)),
             spool_max_mb=_float(env, "PERCEPTION_SPOOL_MAX_MB", cls.spool_max_mb),
+            people_feed_port=_port(env, "PERCEPTION_PEOPLE_FEED_PORT", cls.people_feed_port),
         )
 
     # --- identity ----------------------------------------------------------

@@ -1032,6 +1032,8 @@ MOVING = {
     "BALANCE_SEQUENCE": {"steps": [["balance_pitch", 5.0, 1.0, "dynamic"]]},
     "DYNAMIC_POSE": {"duration": 2.0, "pitch_deg": 5.0},
     "STATIC_POSE": {"duration": 2.0, "pitch_deg": 5.0},
+    # A greeting (0.0.36) waves and may dance.
+    "GREET": {},
 }
 
 

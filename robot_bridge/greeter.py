@@ -1,0 +1,633 @@
+"""Greeter mode: greet people who walk up to, or stand facing, an idle robot
+(schema 0.0.36; spec 2026-11-26-greet-and-greeter-mode-design.md; guide 19).
+
+WHERE THE PEOPLE COME FROM. Perception (its own unit, perception/) finds and
+tracks people on the front camera. It may not import the bridge, and until
+0.0.36 it published only incidents and its status, to the cloud broker -- no
+per-frame people at all, and nothing that works with the cloud link down. So
+perception now also sends each processed frame's tracked people to this
+bridge over a loopback UDP datagram (perception/people_feed.py,
+PERCEPTION_PEOPLE_FEED_PORT, default 47811; GREETER_PEOPLE_PORT here). One
+datagram per frame, also when nobody is seen, so silence means perception is
+not running (or detection is off), never "nobody there":
+
+    {"v": 1, "source": "<per-process id>", "at": <frame time, unix s>,
+     "camera": "front",
+     "people": [{"track_id": "t3", "bbox": [x, y, w, h], "confidence": 0.9,
+                 "keypoints": [[x, y, conf] x 17] | null}]}
+
+bbox and keypoints are normalised to the frame (0..1), keypoints in COCO-17
+order (0 nose, 1 left eye, 2 right eye), as shared.schemas.detection.Detection.
+
+THE DECISION (Greeter.tick), all of it on the robot:
+  * idle and standing: not E-Stopped, no mission run, nobody holding control
+    (an operator or a nav goal), the robot link up, not fallen, standing
+    (state_machine.GREET_STANDING_SDK_STATES), battery known and at or above
+    the setting's min_battery_pct, and people frames arriving (detection on);
+  * walks past or up: one track continuously within trigger_distance_m for
+    >= WALK_UP_HOLD_S (0.5 s) of frames;
+  * stands and faces it: one track within facing_distance_m, roughly still
+    (STATIONARY_*), nose and both eyes visible (FACE_KEYPOINT_MIN_CONF) in
+    every frame, for >= FACING_HOLD_S (2 s);
+  * dance only if, over the last DANCE_LOOKBACK_S of frames, everyone seen has
+    a distance and it is at least dance_min_distance_m (estimated as if they
+    were short, see DISTANCE) -- otherwise wave and speak only;
+  * cooldown: the same track is not greeted again within cooldown_s, and the
+    robot greets at most once per cooldown_s overall (counted from when a
+    greeting fires, whether it completes or not, so a refused greeting is not
+    retried in a loop).
+Any doubt is no greeting: no frames, a frame too old, a person with no usable
+distance, an unknown battery, an unknown state. The status says which
+(GreeterStatus.blocked_reason).
+
+DISTANCE (distance_estimate). From the depth camera if the bridge has depth
+for that pixel -- `depth_lookup`; nothing provides one yet, see guide 19 --
+otherwise from the bounding box, with the camera constants in CameraModel
+(GREETER_CAMERA_* in the bridge's .env, UNMEASURED defaults):
+  * ground: the box's bottom edge is the person's feet on a flat floor; with
+    the camera's height and pitch that gives a distance (works with heads cut
+    off, which on a knee-high camera is most people within 2-3 m);
+  * height: an upright person of person_height_m filling the box's height.
+The nearer of the two that is usable is taken (a box cut off at the bottom has
+no ground estimate; one cut off at the top has no height estimate). For the
+dance check the height estimate assumes a short person (short_person_height_m)
+-- a child reads nearer, never farther. Which one was used is logged with each
+greeting and kept in `last_distance_source` ("depth" | "box_ground" |
+"box_height"); GreeterStatus (0.0.36) has no field for it.
+
+A greeting is the same GREET a person presses (send_greet: main hands it to
+CommandSender.handle_command as initiated_by GREETER_INITIATOR, with no ack
+published), so it meets the same safety gate. The watcher pauses while any
+greeting runs, and forgets every track after one: the robot has moved.
+
+A restart never turns Greeter mode on: it starts from the stored setting
+(greeter_setting.py), and only an operator's SET_GREETER stores enabled true.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
+
+from clock import utc_now
+from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES
+
+try:  # shared/ older than 0.0.36: main does not build a Greeter at all
+    from shared.schemas.greeter import GreeterStatus, SetGreeterParams
+except ImportError:  # pragma: no cover - exercised only on an un-updated device
+    GreeterStatus = None  # type: ignore[assignment]
+    SetGreeterParams = None  # type: ignore[assignment]
+
+logger = logging.getLogger("robot_bridge.greeter")
+
+FEED_PORT_DEFAULT = 47811
+FEED_VERSION = 1
+# No frame for this long: perception is not running, or detection is off.
+FEED_STALE_S = 1.5
+# A frame whose own time is further than this from ours is not used (both
+# processes run on this device and share its clock).
+FRAME_MAX_AGE_S = 2.0
+# A track unseen for longer than this starts its streaks again.
+TRACK_GAP_S = 0.5
+# A track unseen for this long is forgotten (its greeting is remembered
+# separately, for the cooldown).
+TRACK_FORGET_S = 5.0
+WALK_UP_HOLD_S = 0.5
+FACING_HOLD_S = 2.0
+# "Roughly still": within this of where the facing streak started.
+STATIONARY_DISTANCE_M = 0.5
+STATIONARY_CENTRE = 0.08          # of the frame's width
+FACE_KEYPOINTS = (0, 1, 2)        # COCO-17: nose, left eye, right eye
+FACE_KEYPOINT_MIN_CONF = 0.5
+DANCE_LOOKBACK_S = 1.0
+TICK_S = 0.2
+# A box edge this close to the frame's edge is cut off there.
+EDGE_MARGIN = 0.02
+GREETER_WAVE_S = 3.0
+# Who a watcher's GREET is from: not an operator, not a mission or nav label.
+GREETER_INITIATOR = "greeter"
+
+# GreeterStatus.blocked_reason values (machine text; the console words them).
+BLOCKED_ESTOP = "estop"
+BLOCKED_MISSION = "mission_running"
+BLOCKED_OPERATOR = "operator_control"
+BLOCKED_NAV = "nav_goal"
+BLOCKED_NO_ROBOT = "robot_unreachable"
+BLOCKED_FALLEN = "fallen"
+BLOCKED_LYING = "lying_down"
+BLOCKED_NOT_STANDING = "not_standing"
+BLOCKED_BATTERY = "battery"
+BLOCKED_NO_DETECTION = "no_detection"
+BLOCKED_NO_DEPTH = "no_depth"
+BLOCKED_FEED = "feed_unavailable"
+
+
+@dataclass(frozen=True)
+class CameraModel:
+    """The front camera, for the box distance. UNMEASURED defaults -- measure
+    them on each robot before relying on Greeter mode (guide 19 section 4):
+    vfov_deg the vertical field of view of the frames perception reads,
+    height_m the lens above the floor with the robot standing, pitch_deg
+    positive looking down."""
+    vfov_deg: float = 58.0
+    height_m: float = 0.30
+    pitch_deg: float = 0.0
+    person_height_m: float = 1.70
+    short_person_height_m: float = 1.20
+
+    @property
+    def half_tan(self) -> float:
+        return math.tan(math.radians(self.vfov_deg) / 2.0)
+
+
+# One immutable default, shared: a frozen dataclass cannot be changed by whoever
+# receives it, so it is safe as an argument default.
+DEFAULT_CAMERA = CameraModel()
+
+
+@dataclass
+class Person:
+    track_id: str
+    bbox: Tuple[float, float, float, float]
+    confidence: float
+    keypoints: Optional[List[Tuple[float, float, float]]] = None
+
+
+@dataclass
+class PeopleFrame:
+    received_at: float            # our monotonic clock
+    source: str
+    camera: str
+    people: List[Person]
+
+
+def _num(value) -> float:
+    if isinstance(value, bool):
+        raise ValueError("a bool is not a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("not finite")
+    return number
+
+
+def parse_feed(data: bytes, received_at: float, wall_now: Optional[float] = None) -> Optional[PeopleFrame]:
+    """One datagram as a PeopleFrame, or None for anything malformed, of
+    another version, or too old (FRAME_MAX_AGE_S against `wall_now`)."""
+    try:
+        raw = json.loads(data.decode("utf-8"))
+        if raw.get("v") != FEED_VERSION:
+            return None
+        if wall_now is not None and abs(wall_now - _num(raw["at"])) > FRAME_MAX_AGE_S:
+            return None
+        people = []
+        for item in raw.get("people") or []:
+            x, y, w, h = (_num(v) for v in item["bbox"])
+            if w <= 0 or h <= 0:
+                continue
+            keypoints = None
+            if item.get("keypoints") is not None:
+                keypoints = [(_num(k[0]), _num(k[1]), _num(k[2])) for k in item["keypoints"]]
+            people.append(Person(str(item["track_id"]), (x, y, w, h), _num(item.get("confidence", 0.0)),
+                                 keypoints))
+        return PeopleFrame(received_at, str(raw.get("source", "")), str(raw.get("camera", "")), people)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, UnicodeDecodeError):
+        return None
+
+
+def ground_distance(bbox, camera: CameraModel) -> Optional[float]:
+    """Feet on a flat floor: the box's bottom edge below the horizon, from
+    the camera's height and pitch. None when the feet are cut off by the
+    frame's bottom, or at or above the horizon."""
+    _x, y, _w, h = bbox
+    bottom = y + h
+    if bottom >= 1.0 - EDGE_MARGIN:
+        return None
+    below_axis = math.atan((bottom - 0.5) * 2.0 * camera.half_tan)
+    below_horizon = below_axis + math.radians(camera.pitch_deg)
+    if below_horizon <= math.radians(1.0):
+        return None
+    return camera.height_m / math.tan(below_horizon)
+
+
+def height_distance(bbox, camera: CameraModel, person_height_m: float) -> Optional[float]:
+    """An upright person of `person_height_m` filling the box's height. None
+    when the box is cut off at the top or the bottom (then it is shorter than
+    the person, and the person reads farther than they are)."""
+    _x, y, _w, h = bbox
+    if y <= EDGE_MARGIN or y + h >= 1.0 - EDGE_MARGIN or h <= 0:
+        return None
+    return person_height_m / (h * 2.0 * camera.half_tan)
+
+
+def distance_estimate(person: Person, camera: CameraModel, person_height_m: Optional[float] = None,
+                      depth_lookup: Optional[Callable[[float, float], Optional[float]]] = None,
+                      ) -> Tuple[Optional[float], Optional[str]]:
+    """(metres, source): "depth" when depth_lookup has the box's centre,
+    else the nearer usable box estimate ("box_ground" / "box_height"), else
+    (None, None)."""
+    x, y, w, h = person.bbox
+    if depth_lookup is not None:
+        try:
+            depth = depth_lookup(x + w / 2.0, y + h / 2.0)
+        except Exception:  # noqa: BLE001 -- no depth is "no depth"
+            depth = None
+        if depth is not None and math.isfinite(depth) and depth > 0:
+            return float(depth), "depth"
+    tall = camera.person_height_m if person_height_m is None else person_height_m
+    estimates = [(d, source) for d, source in (
+        (ground_distance(person.bbox, camera), "box_ground"),
+        (height_distance(person.bbox, camera, tall), "box_height"),
+    ) if d is not None]
+    if not estimates:
+        return None, None
+    return min(estimates)
+
+
+def face_visible(person: Person) -> bool:
+    """Nose and both eyes found with confidence, inside the box: the person
+    faces the camera. No keypoints (pose off) is not facing."""
+    keypoints = person.keypoints
+    if not keypoints or len(keypoints) <= max(FACE_KEYPOINTS):
+        return False
+    x, y, w, h = person.bbox
+    for index in FACE_KEYPOINTS:
+        kx, ky, conf = keypoints[index]
+        if conf < FACE_KEYPOINT_MIN_CONF:
+            return False
+        if not (x <= kx <= x + w and y <= ky <= y + h):
+            return False
+    return True
+
+
+@dataclass
+class GreeterInputs:
+    """The bridge's own readings, read at each tick (main.greeter_inputs)."""
+    estop: bool
+    control_owner: Optional[str]
+    mission_run: bool
+    sdk_state: Optional[str]
+    link_up: bool
+    fallen: bool
+    battery_percent: Optional[float]
+
+
+@dataclass
+class _Track:
+    last_seen: float
+    within_since: Optional[float] = None
+    facing_since: Optional[float] = None
+    anchor: Optional[Tuple[float, float]] = None      # (distance, centre x) of the facing streak
+    distance: Optional[float] = None
+    source: Optional[str] = None
+
+
+@dataclass
+class _Candidate:
+    key: Tuple[str, str]
+    why: str
+    distance: float
+    source: str
+
+
+@dataclass
+class _Counters:
+    last_greeted_at: Optional[str] = None
+    greetings_today: int = 0
+    day: Optional[str] = None
+
+
+SendGreet = Callable[[dict], Awaitable[Optional[str]]]
+
+
+class Greeter:
+    """The watcher. on_frame() takes people frames; tick() decides; status()
+    reports. run() does both off the loopback feed until stopped."""
+
+    def __init__(self, send_greet: SendGreet, inputs: Callable[[], GreeterInputs],
+                 setting=None, camera: CameraModel = DEFAULT_CAMERA,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], datetime] = utc_now,
+                 system_time: Callable[[], float] = time.time,
+                 depth_lookup: Optional[Callable[[float, float], Optional[float]]] = None,
+                 greeting_active: Callable[[], bool] = lambda: False,
+                 on_change: Optional[Callable[[], None]] = None) -> None:
+        self._send_greet = send_greet
+        self._inputs = inputs
+        self._setting = setting if setting is not None else SetGreeterParams(enabled=False)
+        self._camera = camera
+        self._clock = clock
+        # utc_now: the time the bridge sends (last_greeted_at). system_time:
+        # this host's own clock, which perception stamps its frames with.
+        self._wall = wall
+        self._system_time = system_time
+        self._depth_lookup = depth_lookup
+        self._greeting_active = greeting_active
+        self.on_change = on_change
+        self._tracks: Dict[Tuple[str, str], _Track] = {}
+        self._greeted: Dict[Tuple[str, str], float] = {}
+        self._last_greet_at: Optional[float] = None
+        self._frames: Deque[PeopleFrame] = deque()
+        self._latest: Optional[PeopleFrame] = None
+        self._task: Optional[asyncio.Task] = None
+        self._counters = _Counters()
+        self._feed_problem: Optional[str] = None
+        self._published = None
+        self.last_distance_source: Optional[str] = None
+
+    # -- the setting -------------------------------------------------------
+
+    @property
+    def setting(self):
+        return self._setting
+
+    def apply(self, setting) -> None:
+        """A new setting (SET_GREETER). Streaks start again; the cooldowns,
+        counters and greeted tracks are kept."""
+        was_on = self._setting.enabled
+        self._setting = setting
+        self._reset_streaks()
+        if setting.enabled and not was_on:
+            logger.warning("Greeter mode is ON: the robot greets people by itself while it stands idle")
+        self.refresh()
+
+    # -- people ------------------------------------------------------------
+
+    def on_datagram(self, data: bytes) -> None:
+        frame = parse_feed(data, self._clock(), self._system_time())
+        if frame is not None:
+            self.on_frame(frame)
+
+    def on_frame(self, frame: PeopleFrame) -> None:
+        now = frame.received_at
+        self._latest = frame
+        self._frames.append(frame)
+        while self._frames and now - self._frames[0].received_at > DANCE_LOOKBACK_S:
+            self._frames.popleft()
+        if self._task is not None or self._greeting_active():
+            return
+        setting = self._setting
+        for person in frame.people:
+            key = (frame.source, person.track_id)
+            track = self._tracks.get(key)
+            if track is None or now - track.last_seen > TRACK_GAP_S:
+                track = _Track(last_seen=now)
+                self._tracks[key] = track
+            track.last_seen = now
+            distance, source = distance_estimate(person, self._camera, depth_lookup=self._depth_lookup)
+            track.distance, track.source = distance, source
+            if distance is not None and distance <= setting.trigger_distance_m:
+                if track.within_since is None:
+                    track.within_since = now
+            else:
+                track.within_since = None
+            centre = person.bbox[0] + person.bbox[2] / 2.0
+            if distance is not None and distance <= setting.facing_distance_m and face_visible(person):
+                anchor = track.anchor
+                still = anchor is not None and abs(distance - anchor[0]) <= STATIONARY_DISTANCE_M \
+                    and abs(centre - anchor[1]) <= STATIONARY_CENTRE
+                if track.facing_since is None or not still:
+                    track.facing_since, track.anchor = now, (distance, centre)
+            else:
+                track.facing_since, track.anchor = None, None
+        for key in [k for k, t in self._tracks.items() if now - t.last_seen > TRACK_FORGET_S]:
+            del self._tracks[key]
+
+    def _reset_streaks(self) -> None:
+        self._tracks.clear()
+
+    # -- the decision ------------------------------------------------------
+
+    def _blocked_reason(self, now: float) -> Optional[str]:
+        setting = self._setting
+        try:
+            inputs = self._inputs()
+        except Exception:  # noqa: BLE001 -- a reading we cannot have is doubt
+            logger.exception("Greeter inputs failed; not greeting")
+            return BLOCKED_NO_ROBOT
+        owner = inputs.control_owner
+        if inputs.estop:
+            return BLOCKED_ESTOP
+        if inputs.mission_run or (owner is not None and owner.startswith("mission:")):
+            return BLOCKED_MISSION
+        if owner is not None:
+            return BLOCKED_NAV if owner.startswith("nav:") else BLOCKED_OPERATOR
+        if not inputs.link_up or inputs.sdk_state is None:
+            return BLOCKED_NO_ROBOT
+        if inputs.fallen:
+            return BLOCKED_FALLEN
+        if inputs.sdk_state in PASSIVE_SDK_STATES:
+            return BLOCKED_LYING
+        if inputs.sdk_state not in GREET_STANDING_SDK_STATES:
+            return BLOCKED_NOT_STANDING
+        battery = inputs.battery_percent
+        if battery is None or not math.isfinite(battery) or battery < setting.min_battery_pct:
+            return BLOCKED_BATTERY
+        if self._feed_problem is not None:
+            return BLOCKED_FEED
+        latest = self._latest
+        if latest is None or now - latest.received_at > FEED_STALE_S:
+            return BLOCKED_NO_DETECTION
+        if latest.people and all(
+                distance_estimate(p, self._camera, depth_lookup=self._depth_lookup)[0] is None
+                for p in latest.people):
+            return BLOCKED_NO_DEPTH
+        return None
+
+    def _in_cooldown(self, now: float) -> bool:
+        return self._last_greet_at is not None and now - self._last_greet_at < self._setting.cooldown_s
+
+    def _candidate(self, now: float) -> Optional[_Candidate]:
+        setting = self._setting
+        best: Optional[_Candidate] = None
+        for key, track in self._tracks.items():
+            if now - track.last_seen > TRACK_GAP_S or track.distance is None:
+                continue
+            greeted = self._greeted.get(key)
+            if greeted is not None and now - greeted < setting.cooldown_s:
+                continue
+            why = None
+            if track.within_since is not None and track.last_seen - track.within_since >= WALK_UP_HOLD_S:
+                why = "walk_up"
+            elif track.facing_since is not None and track.last_seen - track.facing_since >= FACING_HOLD_S:
+                why = "facing"
+            if why is None:
+                continue
+            if best is None or track.distance < best.distance:
+                best = _Candidate(key, why, track.distance, track.source or "?")
+        return best
+
+    def dance_clear(self, now: float) -> bool:
+        """Everyone seen in the last DANCE_LOOKBACK_S is at least
+        dance_min_distance_m away, read as if they were short. Anyone without
+        a distance, or no frames at all, is not clear."""
+        frames = [f for f in self._frames if now - f.received_at <= DANCE_LOOKBACK_S]
+        if not frames:
+            return False
+        minimum = self._setting.dance_min_distance_m
+        for frame in frames:
+            for person in frame.people:
+                distance, _source = distance_estimate(
+                    person, self._camera, person_height_m=self._camera.short_person_height_m,
+                    depth_lookup=self._depth_lookup)
+                if distance is None or distance < minimum:
+                    return False
+        return True
+
+    def tick(self) -> Optional[_Candidate]:
+        """Decide, and fire a greeting if one is due. Returns what fired."""
+        now = self._clock()
+        fired = None
+        if (self._setting.enabled and self._task is None and not self._greeting_active()
+                and self._blocked_reason(now) is None and not self._in_cooldown(now)):
+            candidate = self._candidate(now)
+            if candidate is not None:
+                self._fire(candidate, now)
+                fired = candidate
+        self.refresh()
+        return fired
+
+    def _fire(self, candidate: _Candidate, now: float) -> None:
+        setting = self._setting
+        dance = setting.dance if setting.dance and self.dance_clear(now) else None
+        self._greeted[candidate.key] = now
+        self._last_greet_at = now
+        self.last_distance_source = candidate.source
+        for key in [k for k, at in self._greeted.items() if now - at >= setting.cooldown_s]:
+            del self._greeted[key]
+        params = {"clip_id": setting.clip_id, "dance": dance, "wave_seconds": GREETER_WAVE_S}
+        logger.warning("Greeter: greeting track %s (%s) at %.1f m (%s)%s", candidate.key[1], candidate.why,
+                       candidate.distance, candidate.source,
+                       f", then {dance}" if dance else (", no dance (someone is near, or unmeasured)"
+                                                        if setting.dance else ""))
+        self._task = asyncio.ensure_future(self._greet(params))
+
+    async def _greet(self, params: dict) -> None:
+        try:
+            failure = await self._send_greet(params)
+        except Exception as exc:  # noqa: BLE001 -- one failed greeting never stops the watcher
+            failure = repr(exc)
+        try:
+            if failure is None:
+                self._count_greeting()
+            else:
+                logger.warning("Greeter: the greeting did not complete: %s", failure)
+        finally:
+            self._task = None
+            # The robot moved: every streak starts again.
+            self._reset_streaks()
+            self.refresh()
+
+    def _count_greeting(self) -> None:
+        at = self._wall()
+        day = at.astimezone().date().isoformat()
+        counters = self._counters
+        if counters.day != day:
+            counters.day, counters.greetings_today = day, 0
+        counters.greetings_today += 1
+        counters.last_greeted_at = at.astimezone(timezone.utc).isoformat()
+
+    # -- status ------------------------------------------------------------
+
+    def status(self):
+        now = self._clock()
+        setting = self._setting
+        counters = self._counters
+        today = self._wall().astimezone().date().isoformat()
+        greetings_today = counters.greetings_today if counters.day == today else 0
+        blocked = None
+        if not setting.enabled:
+            phase = "off"
+        elif self._task is not None or self._greeting_active():
+            phase = "greeting"
+        else:
+            blocked = self._blocked_reason(now)
+            if blocked is not None:
+                phase = "blocked"
+            elif self._in_cooldown(now):
+                phase = "cooldown"
+            else:
+                phase = "watching"
+        return GreeterStatus(enabled=setting.enabled, phase=phase, blocked_reason=blocked,
+                             last_greeted_at=counters.last_greeted_at, greetings_today=greetings_today,
+                             setting=setting)
+
+    def refresh(self) -> None:
+        """Call on_change if the status differs from the one last reported
+        (also the greeting routine's on_change: a Greet press is `greeting`)."""
+        status = self.status()
+        dumped = status.model_dump(mode="json")
+        if dumped == self._published:
+            return
+        self._published = dumped
+        listener = self.on_change
+        if listener is not None:
+            try:
+                listener()
+            except Exception:  # noqa: BLE001
+                logger.exception("Greeter status listener failed")
+
+    # -- running -----------------------------------------------------------
+
+    def nearest(self) -> Optional[Tuple[str, float, str]]:
+        """(track id, metres, source) of the nearest person in the latest
+        frame with a distance, or None. For measuring the camera (guide 19)."""
+        latest = self._latest
+        if latest is None:
+            return None
+        found = []
+        for p in latest.people:
+            distance, source = distance_estimate(p, self._camera, depth_lookup=self._depth_lookup)
+            if distance is not None:
+                found.append((distance, p.track_id, source))
+        if not found:
+            return None
+        distance, track_id, source = min(found)
+        return track_id, distance, source
+
+    async def run(self, stop: asyncio.Event, port: int = FEED_PORT_DEFAULT, host: str = "127.0.0.1",
+                  log_distances: bool = False) -> None:
+        """Listen for perception's people on loopback UDP and tick until
+        `stop`. A port that cannot be bound leaves Greeter mode blocked
+        (feed_unavailable) and the bridge running."""
+        loop = asyncio.get_running_loop()
+        transport = None
+        greeter = self
+
+        class _Feed(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):  # noqa: D401 - asyncio protocol
+                greeter.on_datagram(data)
+
+        try:
+            transport, _ = await loop.create_datagram_endpoint(_Feed, local_addr=(host, port))
+            self._feed_problem = None
+        except OSError as exc:
+            self._feed_problem = str(exc)
+            logger.error("Greeter: cannot listen for perception's people on %s:%s (%s) -- Greeter mode "
+                         "stays blocked", host, port, exc)
+        logged_at = 0.0
+        try:
+            while not stop.is_set():
+                try:
+                    self.tick()
+                    # GREETER_LOG_DISTANCES: what the bridge makes of the
+                    # nearest person, every 2 s, to measure the camera by.
+                    if log_distances and self._clock() - logged_at >= 2.0:
+                        logged_at = self._clock()
+                        nearest = self.nearest()
+                        if nearest is not None:
+                            logger.info("Greeter: nearest person %s at %.2f m (%s)", *nearest)
+                except Exception:  # noqa: BLE001 -- never kill the bridge's gather
+                    logger.exception("Greeter tick failed")
+                try:
+                    await asyncio.wait_for(stop.wait(), TICK_S)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if transport is not None:
+                transport.close()

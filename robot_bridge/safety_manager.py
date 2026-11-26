@@ -12,7 +12,12 @@ from shared.schemas.commands import (
     WIRED_COMMAND_TYPES,
 )
 from shared.schemas.robot_capabilities import RobotCapabilities, capabilities_for
-from state_machine import GESTURE_SDK_STATES, gait_for_sdk_state
+from state_machine import (
+    GESTURE_SDK_STATES,
+    GREET_STANDING_SDK_STATES,
+    PASSIVE_SDK_STATES,
+    gait_for_sdk_state,
+)
 
 logger = logging.getLogger("robot_bridge.safety_manager")
 
@@ -57,6 +62,8 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
     "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
     "LINE_WALK", "ROTATE", "CIRCLE",
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
+    # A greeting (0.0.36) waves and may dance.
+    "GREET",
 }
 
 # What a mission program may never send (Task 8 review, 2026-10-29). A
@@ -114,6 +121,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # MISSION_FORBIDDEN_COMMAND_TYPES below). A "Return home" step in programs
     # is a follow-up, not part of 0.0.33.
     "RETURN",
+    # Greeting (0.0.36): no greeting runs during a mission (spec non-goal,
+    # v1), and Greeter mode is a supervisor's setting, never a program's.
+    "GREET", "SET_GREETER",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -215,7 +225,14 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
 SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE", "SYNC_MAP",
                                    "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP",
                                    "DELETE_SURVEY_RECORDING", "USE_NAV_MAP", "SKIP_MOVING_SEARCH",
-                                   "SET_SITE", "SET_DETECTION"})
+                                   "SET_SITE", "SET_DETECTION",
+                                   # Greeter mode's setting (0.0.36): a file on
+                                   # the device and the watcher's rules. It
+                                   # moves nothing itself. Turning it OFF is
+                                   # approved even under the E-Stop latch
+                                   # (check()): switching off an autonomous
+                                   # behaviour must never be refused.
+                                   "SET_GREETER"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -270,6 +287,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
     # Switching AI detection (0.0.31) is a file perception reads.
     "SET_DETECTION",
+    # Greeter mode's setting (0.0.36) moves nothing.
+    "SET_GREETER",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
@@ -300,6 +319,8 @@ FALLEN_LOCKED_COMMAND_TYPES = frozenset({
     "BALANCE_AXIS", "BALANCE_NEUTRAL", "BALANCE_SEQUENCE", "DYNAMIC_POSE", "STATIC_POSE",
     # Switches the leg configuration (parallel <-> X): it moves the legs.
     "CHANGE_MODE",
+    # A greeting (0.0.36) waves and may dance.
+    "GREET",
 })
 
 
@@ -386,6 +407,26 @@ def battery_tier(
         if state == caps.stand_state or state in caps.velocity_gaits:
             return "drive_home"
     return "new_work"
+
+
+def greet_rejection(sdk_state: Optional[str], robot_type: Optional[str], params: Optional[dict],
+                    caps: RobotCapabilities) -> Optional[str]:
+    """Why a GREET may not start from here, or None (spec 2026-11-26): a wheel
+    robot has no `wave`; a robot lying down (`stand_down`, `ready`, `passive`)
+    is not stood up by a greeting; anything but holding a stand -- getting up,
+    driving, mid-gesture, unknown -- is not standing; and a dance the robot
+    does not have is refused rather than relayed."""
+    if robot_type == "wheel" or "wave" not in caps.valid_states:
+        return "REJECTED_UNSUPPORTED_ON_WHEEL"
+    if sdk_state in PASSIVE_SDK_STATES:
+        return "REJECTED_ROBOT_LYING_DOWN"
+    if sdk_state not in GREET_STANDING_SDK_STATES:
+        return "REJECTED_NOT_STANDING"
+    dance = (params or {}).get("dance")
+    if dance is not None and dance not in caps.valid_states and dance not in getattr(
+            caps, "atomic_actions", frozenset()):
+        return "REJECTED_STATE_UNSUPPORTED"
+    return None
 
 
 def mission_step_allowed(command_type: str) -> bool:
@@ -671,6 +712,11 @@ class SafetyManager:
         # meets every gate below like NAV_GOTO.
         if command_type == "NAV_RESOLVE" and isinstance(params, dict) and params.get("choice") == "cancel":
             return SafetyCheckResult(approved=True)
+        # Turning Greeter mode off (0.0.36) only ever stops an autonomous
+        # behaviour near people: from anyone, under the latch, at any battery.
+        # Only a literal False -- anything else is a setting, checked below.
+        if command_type == "SET_GREETER" and isinstance(params, dict) and params.get("enabled") is False:
+            return SafetyCheckResult(approved=True)
 
         if self._estop_active and command_type != "RESET_ESTOP":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
@@ -800,6 +846,14 @@ class SafetyManager:
         # link down (and is then driven once it is back).
         if not sdk_connected and command_type != "START_SURVEY":
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_NO_CONNECTION")
+
+        # A greeting (0.0.36) starts only from a standing robot that has the
+        # moves it is asked for. Lying down and not standing are told apart,
+        # so the console can say which.
+        if command_type == "GREET":
+            rejection = greet_rejection(sdk_state, robot_type, params, caps)
+            if rejection is not None:
+                return SafetyCheckResult(approved=False, rejection_code=rejection)
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
         rejection = self.battery_rejection(

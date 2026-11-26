@@ -18,6 +18,11 @@ tracking, fall rules or incidents without base.fall -- and its status says
 "switched off", never "running". off_status() is the status of a service
 with detection off altogether (main.wait_while_off).
 
+`people_feed` (people_feed.PeopleFeed, Greeter mode, 0.0.36): when given,
+every processed frame's tracked people go to the bridge on this device --
+including a frame with nobody in it. The tracker then runs whether or not
+base.fall does, so the people carry track ids.
+
 Every status also carries the operator's setting (0.0.31): `enabled`,
 `selected` (the chosen detectors with what they need, in DETECTORS order) and
 `off_reason` ("switched_off" / "survey", None while it runs).
@@ -101,8 +106,9 @@ def off_status(config, switch, now: float) -> PerceptionStatus:
 
 class Pipeline:
     def __init__(self, config, source, detector, pose, tracker, fall, alert, blurrer, publisher,
-                 clock: Callable[[], float] = time.time, selected=None) -> None:
+                 clock: Callable[[], float] = time.time, selected=None, people_feed=None) -> None:
         self.config = config
+        self.people_feed = people_feed
         self.selected = selected
         self._pose_on = pose is not None and (selected is None or "base.pose" in selected)
         self._fall_on = selected is None or "base.fall" in selected
@@ -161,8 +167,14 @@ class Pipeline:
             people, unsure = self.detector.detect(frame), []
         if people and self._pose_on:
             people = self.pose.estimate(frame, people)
-        if self._fall_on:
+        if self._fall_on or self.people_feed is not None:
             tracks = self.tracker.update(people, now=frame.ts)
+            if self.people_feed is not None:
+                try:
+                    self.people_feed.send(frame.ts, frame.camera, [t.detection for t in tracks])
+                except Exception:
+                    log.exception("people feed failed; continuing")
+        if self._fall_on:
             events = self.fall.update(tracks, now=frame.ts)
             if events:
                 # Redact everyone seen, including people too uncertain to track.

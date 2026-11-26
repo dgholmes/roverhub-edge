@@ -95,6 +95,12 @@ GESTURE_SDK_STATES = {
     "head_circle", "hip_circle", "hop_step", "twirl_jump",
 }
 
+# Where a greeting may start (GREET, Greeter mode; greet.py): upright and
+# holding position, on a quad. `stand_up` is the robot still getting up, every
+# *_velocity_seq is a drive in progress, and `wheel_loco` is a wheel robot's,
+# which has no `wave`.
+GREET_STANDING_SDK_STATES = frozenset({"balance_stand", "walk", "flying_trot"})
+
 # Motions the robot may report in get_motions() that must still read as FAULT.
 # Checked before `reported_motions`, so a firmware that lists one cannot launder
 # it into an ordinary active motion.

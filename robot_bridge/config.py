@@ -409,6 +409,20 @@ class BridgeConfig:
     # DETECTION_SETTING_FILE. Empty: ~/.local/state/roverhub/detection.json
     # (perception's default too).
     detection_setting_file: str = ""
+    # Greeter mode (0.0.36, greeter.py, guide 19). The setting SET_GREETER
+    # writes, and the greeting clip kept beside it. Empty:
+    # ~/.local/state/roverhub/greeter.json.
+    greeter_setting_file: str = ""
+    # The loopback UDP port perception sends each frame's people to. Must
+    # match perception's PERCEPTION_PEOPLE_FEED_PORT. 0: no watcher at all.
+    greeter_people_port: int = 47811
+    # The front camera, for a person's distance from their box (greeter.
+    # CameraModel). UNMEASURED defaults: measure them per robot (guide 19).
+    greeter_camera_vfov_deg: float = 58.0
+    greeter_camera_height_m: float = 0.30
+    greeter_camera_pitch_deg: float = 0.0
+    # Log the nearest person's distance every 2 s (measuring the camera).
+    greeter_log_distances: bool = False
     # A survey still recording after this long is stopped and saved by itself.
     survey_max_duration_s: float = 3600.0
     # A survey is refused with less than this free on the data disk, and one
@@ -438,6 +452,20 @@ class BridgeConfig:
         if type(self.log_feed_enabled) is not bool:
             raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
         self._check_survey()
+        self._check_greeter()
+
+    def _check_greeter(self) -> None:
+        """Fail at startup, naming the setting, on a camera constant that
+        would make every distance nonsense (greeter.CameraModel)."""
+        if not (0 <= self.greeter_people_port <= 65535):
+            raise ValueError(f"GREETER_PEOPLE_PORT must be 0-65535, got {self.greeter_people_port!r}")
+        for name, value, lo, hi in (
+            ("GREETER_CAMERA_VFOV_DEG", self.greeter_camera_vfov_deg, 10.0, 170.0),
+            ("GREETER_CAMERA_HEIGHT_M", self.greeter_camera_height_m, 0.05, 2.0),
+            ("GREETER_CAMERA_PITCH_DEG", self.greeter_camera_pitch_deg, -45.0, 45.0),
+        ):
+            if not (math.isfinite(value) and lo <= value <= hi):
+                raise ValueError(f"{name} must be between {lo:g} and {hi:g}, got {value!r}")
 
     def _check_survey(self) -> None:
         """Fail at startup, naming the setting, on a survey limit that would
@@ -660,6 +688,13 @@ class BridgeConfig:
             nav_pause_file=os.environ.get("NAV_PAUSE_FILE", "").strip(),
             detection_pause_file=os.environ.get("DETECTION_PAUSE_FILE", "").strip(),
             detection_setting_file=os.environ.get("DETECTION_SETTING_FILE", "").strip(),
+            greeter_setting_file=os.environ.get("GREETER_SETTING_FILE", "").strip(),
+            greeter_people_port=int(os.environ.get("GREETER_PEOPLE_PORT", "47811")),
+            greeter_camera_vfov_deg=float(os.environ.get("GREETER_CAMERA_VFOV_DEG", "58")),
+            greeter_camera_height_m=float(os.environ.get("GREETER_CAMERA_HEIGHT_M", "0.30")),
+            greeter_camera_pitch_deg=float(os.environ.get("GREETER_CAMERA_PITCH_DEG", "0")),
+            greeter_log_distances=os.environ.get("GREETER_LOG_DISTANCES", "false").strip().lower()
+            in ("true", "1", "yes", "on"),
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),

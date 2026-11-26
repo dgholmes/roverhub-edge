@@ -45,3 +45,12 @@ def _no_real_detection_setting(tmp_path_factory, monkeypatch):
     where = tmp_path_factory.mktemp("detection-setting") / "detection.json"
     monkeypatch.setenv("DETECTION_SETTING_FILE", str(where))
     return where
+
+
+@pytest.fixture(autouse=True)
+def _no_real_greeter_setting(tmp_path_factory, monkeypatch):
+    """SET_GREETER and the greeting's clip (greeter_setting.py): point them at
+    an empty directory, so no test writes the real ones."""
+    where = tmp_path_factory.mktemp("greeter-setting") / "greeter.json"
+    monkeypatch.setenv("GREETER_SETTING_FILE", str(where))
+    return where

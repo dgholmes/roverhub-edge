@@ -9,6 +9,15 @@ from pydantic import TypeAdapter, ValidationError
 
 from clock import utc_now
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
+from greet import (
+    GREET_ENDED_BY_STATE_COMMAND,
+    GREET_ENDED_BY_STOP,
+    GREET_REFUSED_WHILE_GREETING,
+    ClipStore,
+    GreetCancelled,
+    GreetRoutine,
+)
+from greet import IN_PROGRESS as GREETING_IN_PROGRESS
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
@@ -27,7 +36,7 @@ from shared.schemas.commands import (
 from shared.schemas import commands as _commands_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
-from state_machine import PASSIVE_SDK_STATES, DriveGait
+from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait
 
 logger = logging.getLogger("robot_bridge.command_sender")
 
@@ -232,6 +241,8 @@ def expected_duration_s(command: Command) -> float:
     if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
         # The costmaps are cleared before the goal is sent again.
         return CLEAR_COSTMAPS_TIMEOUT_S
+    if command.type == "GREET":
+        return greet_budget_s(params)
     if command.type == "SET_STATE":
         # A gesture runs during the adapter's post-transition wait, which can
         # far outlast the grace margin (dance0: 126.5 s).
@@ -304,6 +315,54 @@ _ReturnParams = getattr(_commands_schema, "ReturnParams", None)
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
 
+# The Greet button and Greeter mode (0.0.36, greet.py / greeter.py). getattr
+# and a guarded import: a device whose shared/ is older still starts, and
+# refuses both with what to do about it.
+try:
+    from shared.schemas import greeter as _greeter_schema
+except ImportError:  # shared/ older than 0.0.36
+    _greeter_schema = None
+_GreetParams = getattr(_greeter_schema, "GreetParams", None)
+_SetGreeterParams = getattr(_greeter_schema, "SetGreeterParams", None)
+UPDATE_SHARED_0_0_36 = ("REJECTED_GREETER_UNAVAILABLE: this robot's shared/ is older than 0.0.36 -- "
+                        "update the device's shared/ with update_edge.sh")
+
+# A GREET while a mission run exists, running or paused (spec non-goal, v1:
+# no greeting during a run). Ahead of the gate, like RETURN's, so a running
+# run reads as itself rather than as its hold.
+GREET_RUN_ACTIVE_REFUSAL = ("REJECTED_RUN_ACTIVE: a mission run is active on this robot "
+                            "-- no greeting during a run")
+
+# What the operator reads when the gate refuses a GREET: the gate's code, then
+# why, in the "CODE: message" form the console already reads.
+GREET_REFUSAL_MESSAGES = {
+    "REJECTED_ESTOP": "the E-Stop is latched -- release it first",
+    "REJECTED_ROBOT_IN_PASSIVE": "the robot is in passive (its E-Stop state)",
+    "REJECTED_ROBOT_LYING_DOWN": "the robot is lying down -- stand it up first (a greeting never does)",
+    "REJECTED_NOT_STANDING": "the robot is not standing still -- greet once it stands",
+    "REJECTED_ROBOT_FALLEN": "the robot has fallen",
+    "REJECTED_NOT_CONTROL_OWNER": "someone else has control of the robot",
+    "REJECTED_LOW_BATTERY": "the battery is below the line for new work",
+    "REJECTED_BATTERY_UNKNOWN": "the battery level is unknown",
+    "REJECTED_UNSUPPORTED_ON_WHEEL": "a wheel robot cannot wave",
+    "REJECTED_STATE_UNSUPPORTED": "this robot does not have that dance",
+    "REJECTED_NO_CONNECTION": "the robot is not answering",
+    "REJECTED_NOT_ALLOWED_IN_MISSION": "a mission may not greet",
+}
+
+
+def greet_budget_s(params: dict) -> float:
+    """GREET's own motion time (expected_duration_s): the wave, the wave's
+    end, the dance's settle and the stand afterwards, each with the
+    adapter's default settle. The speech streams alongside."""
+    try:
+        wave_s = float(params.get("wave_seconds", 3.0))
+    except (TypeError, ValueError):
+        wave_s = 3.0
+    dance = params.get("dance")
+    dance_s = ATOMIC_ACTION_SETTLE_S.get(dance, STATE_SETTLE_S.get(dance, 2.0)) if dance else 0.0
+    return max(0.0, wave_s) + dance_s + 3 * DobotAdapter.DEFAULT_STATE_SETTLE_S
+
 
 def _move_site_files(site_id: str, restart_nav: Optional[Callable[[], object]] = None) -> None:
     """SET_SITE's files: the map choice removed, then the site choice written;
@@ -373,7 +432,21 @@ class CommandSender:
         restart_bridge: Optional[Callable[[str], None]] = None,
         drive_gait: Optional[DriveGait] = None,
         detection_setting_file: Optional[str] = None,
+        greeter_setting_file: Optional[str] = None,
+        greeter=None,
     ):
+        # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
+        # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
+        # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
+        self._greeter_setting_file = greeter_setting_file
+        self._clips = ClipStore(clip_fetcher, greeter_setting_file)
+        self.greeting = GreetRoutine(adapter, self._clips, estop_active=lambda: safety.estop_active)
+        # Bumped by every command that ends a greeting, so a GREET approved a
+        # moment before one never starts after it (checked at dispatch).
+        self._greet_generation = 0
+        # Greeter mode's watcher (greeter.Greeter): SET_GREETER applies the new
+        # setting to it. None: the setting is only written.
+        self._greeter = greeter
         # Where SET_DETECTION (0.0.31) writes the operator's AI detection
         # setting for perception (detection_setting.py). None or empty:
         # $DETECTION_SETTING_FILE, else ~/.local/state/roverhub/detection.json.
@@ -490,6 +563,14 @@ class CommandSender:
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
 
+    def attach_greeter(self, greeter) -> None:
+        self._greeter = greeter
+
+    def _end_greeting(self, reason: str, end_gesture: bool = False) -> None:
+        """Synchronously: no further step of a greeting reaches the robot."""
+        self._greet_generation += 1
+        self.greeting.cancel(reason, end_gesture=end_gesture)
+
     def set_nav_map(self, map_id: str, nav_map_hash) -> None:
         """Use this map switched this device to `map_id` (map_sync.py,
         USE_NAV_MAP): every later NAV_GOTO, RESET_POSITION, route leg and
@@ -568,6 +649,8 @@ class CommandSender:
         estop_nav_tail = None
         if command.type == "ESTOP":
             self._safety.trigger_estop()
+            # A greeting sends nothing more: `emergency` ends the gesture.
+            self._end_greeting("E-Stop")
             # With the latch set this early, a mission step dispatched while
             # the robot is slow to answer is refused REJECTED_ESTOP; pausing
             # the run first makes that refusal a step to redo, never a failed
@@ -578,10 +661,23 @@ class CommandSender:
                 self._mission_executor.pause_for_estop()
             if self._nav is not None:
                 estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
+        if command.type in GREET_ENDED_BY_STOP:
+            # Stop: the greeting ends, and ends its own gesture (greet.py).
+            self._end_greeting("Stop", end_gesture=True)
         self._advance(command, "cloud_received", ack)
         self._advance(command, "cloud_validated", ack)
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
             command.failure_reason = SITE_MOVING_REFUSAL
+            self._advance(command, "execution_failed", ack)
+            return command
+        if self.greeting.active and command.type in GREET_REFUSED_WHILE_GREETING:
+            # Two things commanding the legs at once is never safe: Stop or
+            # Take control ends the greeting first (greet.py).
+            command.failure_reason = GREETING_IN_PROGRESS
+            self._advance(command, "execution_failed", ack)
+            return command
+        if command.type == "GREET" and self._mission_run_exists():
+            command.failure_reason = GREET_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
         if command.type == "RETURN" and self._mission_run_exists():
@@ -647,8 +743,17 @@ class CommandSender:
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
+            if command.type == "GREET" and check.rejection_code in GREET_REFUSAL_MESSAGES:
+                command.failure_reason = f"{check.rejection_code}: {GREET_REFUSAL_MESSAGES[check.rejection_code]}"
             self._advance(command, "execution_failed", ack)
             return command
+        if command.type in GREET_ENDED_BY_STATE_COMMAND:
+            # Approved, and about to send a state of its own, which ends the
+            # gesture: the greeting sends nothing more (greet.py). Here, with no
+            # await since the approval, never for a refused command -- that
+            # would leave the robot waving with nothing to end it.
+            self._end_greeting(command.type.lower().replace("_", " "))
+        greet_generation = self._greet_generation
         if command.type == "TAKE_CONTROL" and self._mission_lying_down():
             # A run is laying the robot down for its battery (low or unknown).
             # Taking over now would pause a run that is already ending and
@@ -708,6 +813,7 @@ class CommandSender:
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
                     dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
+                    greet_generation=greet_generation,
                 ),
                 timeout=budget_s,
             )
@@ -786,6 +892,7 @@ class CommandSender:
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
+        greet_generation: Optional[int] = None,
     ) -> None:
         params = command.params or {}
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
@@ -1186,6 +1293,10 @@ class CommandSender:
             command.result = await self._set_site(params)
         elif command.type == "SET_DETECTION":
             command.result = await self._set_detection(params)
+        elif command.type == "GREET":
+            command.result = await self._greet(params, sdk_state, caps, dispatch_epoch, greet_generation)
+        elif command.type == "SET_GREETER":
+            command.result = await self._set_greeter(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1453,6 +1564,67 @@ class CommandSender:
         logger.info("AI detection set %s%s", "on" if setting.enabled else "off",
                     "" if detectors is None else " with " + ", ".join(detectors))
         return {"enabled": setting.enabled, "detectors": detectors}
+
+    # -- the Greet button and Greeter mode (0.0.36) -----------------------------
+
+    async def _greet(self, params: dict, sdk_state: Optional[str], caps, dispatch_epoch: Optional[int],
+                     greet_generation: Optional[int]) -> dict:
+        """GREET: wave, speak and maybe dance, then stand as before
+        (greet.GreetRoutine). The gate has checked the robot stands, nobody
+        else holds it, no E-Stop and the battery; the mission check ran ahead
+        of it."""
+        if _GreetParams is None:
+            raise SdkExecutionError(UPDATE_SHARED_0_0_36)
+        greet = _validated(_GreetParams, params, ("wave_seconds", "volume"))
+        # The stand the robot was in, to go back to; the type's stand state if
+        # the robot was read as something else (the gate refuses that anyway).
+        restore = sdk_state if sdk_state in GREET_STANDING_SDK_STATES else caps.stand_state
+        # A held drive from the same operator's other tab is cut first, as
+        # SET_STATE does.
+        await self._stop_drive()
+        # Synchronously from here into the routine (run() creates its task
+        # before its first await): a command that ended greetings, or a stop
+        # request, since this GREET was approved means it never starts.
+        if greet_generation is not None and greet_generation != self._greet_generation:
+            raise GreetCancelled("GREET was cancelled by a later command before it reached the robot")
+        if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+            raise GreetCancelled("GREET was cancelled by a stop request before it reached the robot")
+        return await self.greeting.run(greet.clip_id, greet.dance, greet.wave_seconds, greet.volume, restore)
+
+    async def _set_greeter(self, params: dict) -> dict:
+        """SET_GREETER: the whole Greeter setting, kept on the device
+        (greeter_setting.py) and handed to the watcher. Moves nothing. With
+        Greeter mode on, its greeting is kept on the device first, so a clip
+        that cannot be had is refused now rather than missing later. Returns
+        the ack's result: the Greeter status (GreeterStatus)."""
+        if _SetGreeterParams is None:
+            raise SdkExecutionError(UPDATE_SHARED_0_0_36)
+        setting = _validated(_SetGreeterParams, params, (
+            "trigger_distance_m", "facing_distance_m", "dance_min_distance_m", "cooldown_s", "min_battery_pct"))
+        if setting.clip_id:
+            try:
+                await self._clips.get(setting.clip_id)
+            except SdkExecutionError as exc:
+                if setting.enabled:
+                    raise SdkExecutionError(f"REJECTED_CLIP_UNAVAILABLE: {exc}") from None
+                logger.warning("Greeter setting stored without its greeting on the device: %s", exc)
+        import greeter_setting
+
+        try:
+            # Offloaded: it fsyncs, and the loop carries telemetry and E-Stop.
+            await asyncio.to_thread(greeter_setting.write, setting.model_dump(mode="json"),
+                                    self._greeter_setting_file)
+        except OSError as exc:
+            raise SdkExecutionError(f"writing the Greeter setting failed: {exc}") from None
+        logger.warning("Greeter mode set %s (greeting %s, dance %s, trigger %.1f m, facing %.1f m, cooldown %gs)",
+                       "ON" if setting.enabled else "off", setting.clip_id or "none", setting.dance or "none",
+                       setting.trigger_distance_m, setting.facing_distance_m, setting.cooldown_s)
+        if self._greeter is not None:
+            self._greeter.apply(setting)
+            return self._greeter.status().model_dump(mode="json")
+        return {"enabled": setting.enabled, "phase": "off" if not setting.enabled else "blocked",
+                "blocked_reason": None if not setting.enabled else "no_watcher",
+                "setting": setting.model_dump(mode="json")}
 
     # -- "Move to site" (0.0.29) ---------------------------------------------
 

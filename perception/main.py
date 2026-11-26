@@ -93,6 +93,7 @@ def build(config, detectors=None):
     from evidence import EvidenceStore
     from fall import FallClassifier
     from frames import open_frame_source
+    from people_feed import PeopleFeed
     from pipeline import Pipeline
     from publisher import PerceptionPublisher
     from runtime import OnnxModel
@@ -122,8 +123,10 @@ def build(config, detectors=None):
     alert = BuiltinFallAlert(config.site_id, config.robot_id, config.camera, evidence,
                              publisher.publish_incident, spool=spool)
     source = open_frame_source(config.frame_source, config.camera)
+    # Greeter mode's people, to the bridge on this device (people_feed.py).
+    feed = PeopleFeed(config.people_feed_port) if config.people_feed_port else None
     pipeline = Pipeline(config, source, detector, pose, IouTracker(), FallClassifier(), alert,
-                        blurrer, publisher, selected=detectors)
+                        blurrer, publisher, selected=detectors, people_feed=feed)
     return pipeline, publisher, source, evidence
 
 
