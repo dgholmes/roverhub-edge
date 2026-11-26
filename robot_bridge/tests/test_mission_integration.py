@@ -196,46 +196,86 @@ async def test_release_control_during_run_is_rejected_and_run_continues(make_con
     assert b.ended() == ("completed", None)
 
 
-async def test_estop_ends_the_run_as_estop(make_config):
+async def test_estop_pauses_the_run_and_resume_redoes_the_step(make_config):
+    """E-Stop pauses the run (2026-11-26): the walk is cut, the run waits.
+    Resume is refused while latched and while the robot is still in
+    `passive`, and neither refusal ends the run; once Release E-Stop has the
+    robot at `ready`, Resume stands it up and redoes the walk."""
     b = Bridge(make_config)
     await b.start(walk("a"), walk("b"))
 
     estop = await b.send("ESTOP", initiated_by="anyone")
 
     assert estop.current_stage == "execution_completed"
-    await b.executor.wait_idle()
-    assert b.ended() == ("aborted", "estop")
     assert b.adapter.set_state_calls[-1] == "emergency"
+    active = b.executor.active_run
+    assert (active.status, active.paused_for) == ("paused", "estop")
+    assert b.safety.control_owner is None  # the mission's hold, let go
+    assert "run_ended" not in b.kinds() and "step_failed" not in b.kinds()
     assert len(b.adapter.line_walk_calls) == 1
-    assert b.executor.active_run is None
-    assert b.safety.control_owner is None
+    b.adapter._sdk_state = "passive"  # where `emergency` leaves the robot
+
+    # test_resume_refused_while_latched_keeps_run_paused
+    resume = await b.send("RESUME", params={"run_id": RUN})
+    assert resume.failure_reason == "REJECTED_ESTOP"
+    assert b.executor.active_run.paused_for == "estop"
+
+    # test_resume_refused_in_passive_keeps_run_paused: the latch is clear, but
+    # the robot never came out of `passive` (the remote is the fallback).
+    b.adapter.try_set_state_answers = False
+    reset = await b.send("RESET_ESTOP")
+    assert reset.current_stage == "execution_failed" and not b.safety.estop_active
+    resume = await b.send("RESUME", params={"run_id": RUN})
+    assert resume.failure_reason == "REJECTED_ROBOT_IN_PASSIVE"
+    assert b.executor.active_run.paused_for == "estop"
+    assert "run_ended" not in b.kinds()
+
+    b.adapter._sdk_state = "ready"  # woken with the remote: lying, energised
+    states = len(b.adapter.set_state_calls)
+    resume = await b.send("RESUME", params={"run_id": RUN})
+    assert resume.current_stage == "execution_completed", resume.failure_reason
+
+    assert b.adapter.set_state_calls[states:] == ["balance_stand", "walk"]  # the warm-up
+    assert b.safety.control_owner == OWNER
+    assert len(b.adapter.line_walk_calls) == 2  # "a" redone
+    b.adapter.finish_walk()
+    await settle()
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.ended() == ("completed", None)
+    assert len(b.adapter.line_walk_calls) == 3
+    assert [e.actor for e in b.events if e.kind == "resumed"] == [OPERATOR]
 
 
-async def test_estop_while_paused_ends_run_and_release_estop_does_not_resume(make_config):
-    """Review focus: E-Stop pressed while paused, then Release E-Stop. The run
-    stays ended and nothing is sent to the robot on its behalf again."""
+async def test_estop_while_paused_makes_it_an_estop_pause_and_no_release_resumes_it(make_config):
+    """E-Stop pressed while an operator holds a paused run, then Release
+    E-Stop and a plain release of control: the run stays paused, as an E-Stop
+    pause, and nothing is sent to the robot on its behalf."""
     b = Bridge(make_config)
     await b.start(walk("a"), walk("b"))
     await b.send("TAKE_CONTROL")
     assert b.executor.active_run.status == "paused"
 
     await b.send("ESTOP")
-    await b.executor.wait_idle()
-    assert b.ended() == ("aborted", "estop")
+    assert b.executor.active_run.paused_for == "estop"
+    assert b.safety.control_owner == OPERATOR  # never someone else's hold
     walks = len(b.adapter.line_walk_calls)
     states = list(b.adapter.set_state_calls)
 
     reset = await b.send("RESET_ESTOP")
     assert reset.current_stage == "execution_completed"
-    # And a release of control, the other way a paused run would resume.
-    await b.send("RELEASE_CONTROL")
+    # Not even with the flag: whoever paused it no longer decides alone.
+    await b.send("RELEASE_CONTROL", params={"resume_run": True})
     await settle()
 
-    assert b.executor.active_run is None
+    assert b.executor.active_run.status == "paused"
     assert len(b.adapter.line_walk_calls) == walks == 1
     # RELEASE_CONTROL's own recovery only, never the mission's warm-up.
     assert b.adapter.set_state_calls == states + ["balance_stand"]
-    assert b.kinds().count("run_ended") == 1 and "resumed" not in b.kinds()
+    assert "run_ended" not in b.kinds() and "resumed" not in b.kinds()
+    await b.send("STOP_MISSION", params={"run_id": RUN})
+    await b.executor.wait_idle()
+    assert b.ended() == ("aborted", "stopped")
 
 
 async def test_stop_mission_from_any_operator_ends_the_run(make_config):
@@ -336,7 +376,10 @@ class _HeldWalkAdapter(_MotionAdapter):
             await self._release.wait()
 
 
-async def test_estop_during_resume_warm_up_ends_the_run_as_estop(make_config):
+async def test_estop_during_resume_warm_up_keeps_the_run_paused_as_estop(make_config):
+    """Review Focus 1 (2026-11-26): until then this ended the run `estop`.
+    The resume never reclaims control nor reopens the gate, and the run waits
+    for a Resume as an E-Stop pause."""
     b = Bridge(make_config)
     b.adapter = _HeldWalkAdapter(sdk_state="balance_stand")
     b.sender._adapter = b.adapter
@@ -351,13 +394,25 @@ async def test_estop_during_resume_warm_up_ends_the_run_as_estop(make_config):
 
     estop = await b.send("ESTOP")
     assert estop.current_stage == "execution_completed"
-    await b.executor.wait_idle()
+    b.adapter._release.set()
+    await settle()
 
-    assert b.ended() == ("aborted", "estop")
-    assert "resumed" not in b.kinds()
-    assert len(b.adapter.line_walk_calls) == 1  # "a" never redone
+    active = b.executor.active_run
+    assert (active.status, active.paused_for) == ("paused", "estop")
+    assert "resumed" not in b.kinds() and "run_ended" not in b.kinds()
+    assert len(b.adapter.line_walk_calls) == 1  # "a" not redone yet
     assert b.safety.control_owner is None
-    assert b.executor.active_run is None
+
+    b.adapter.hold_walk = False
+    await b.send("RESET_ESTOP")
+    resume = await b.send("RESUME", params={"run_id": RUN})
+    assert resume.current_stage == "execution_completed", resume.failure_reason
+    assert len(b.adapter.line_walk_calls) == 2
+    b.adapter.finish_walk()
+    await settle()
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.ended() == ("completed", None)
 
 
 # --- Final review C1: a step's pre-check must not outlive a Stop or take-over --

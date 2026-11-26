@@ -18,7 +18,15 @@ halt; this module owns everything around it:
   operator who paused the run asks for it (final review C2): any other release
   hands control back and leaves the run paused, for idle power-down to end.
 - §6.5 how a run ends: `stop()` → aborted/stopped, the cap → failed/timeLimit,
-  `abort()` for E-Stop and idle power-down, otherwise whatever the runner says.
+  `abort()` for idle power-down, otherwise whatever the runner says.
+- E-Stop pauses the run (0.0.33, 2026-11-26; until then `abort("estop")`
+  ended it): `pause_for_estop`, synchronous, before the motion is cut. The
+  run waits as `estop` -- the mission's hold let go -- and continues on RESUME
+  (`resume_paused`) once Release E-Stop has the robot at `ready`, the
+  interrupted step redone; or on Take control then Release & resume. Nothing
+  resumes it by itself. Never resumed, idle power-down ends it `estop`
+  (main._idle_end_reason), as before. An E-Stop during a Stairs step still
+  ends the run.
 - Battery (operator ruling 2026-10-30): a run whose reading falls below
   SAFETY_MIN_BATTERY_PCT ends aborted/lowBattery, and one whose reading goes
   missing ends aborted/batteryUnknown (review ruling: a run nobody can watch
@@ -46,7 +54,7 @@ halt; this module owns everything around it:
   blocked pauses the run as blocked (`_Effects.block`): the gate pauses at
   once, a `paused` event names the reason and waypoint, and
   `ExecutorHost.hand_back` stands the robot down to its release posture and
-  hands control back. It continues on RESUME (`resume_blocked`, from anyone,
+  hands control back. It continues on RESUME (`resume_paused`, from anyone,
   while nobody holds the robot), or on Take control then Release & resume
   (`pause_for_operator` turns the blocked pause into that operator's pause).
   Idle power-down ends it `blocked`; low battery lies the robot down if nobody
@@ -124,6 +132,19 @@ BATTERY_POLL_S = 0.5
 # robot itself.
 UNREACHABLE_AFTER_S = 5.0
 
+# How resume_paused words a guard_failure() reason, so a Resume pressed too
+# early is refused -- the run stays paused -- rather than ended by _resume
+# (2026-11-26). The gate's own codes, so the console reads one refusal either
+# way. "controlLost" never arises: the guard is asked as the owner-to-be.
+_RESUME_GUARD_REFUSALS: Dict[str, Tuple[str, str]] = {
+    "estop": ("REJECTED_ESTOP", "the robot's state still shows E-Stop"),
+    "poweredDown": ("REJECTED_ROBOT_IN_PASSIVE",
+                    "the robot is powered down (passive) -- Release E-Stop again, or use the remote"),
+    "fault": ("REJECTED_ROBOT_FAULT", "the robot is faulted"),
+    "fallen": ("REJECTED_ROBOT_FALLEN", "the robot has fallen"),
+    "unreachable": ("REJECTED_NO_CONNECTION", "the robot is not answering"),
+}
+
 _LOG_TO_EVENT = {
     "started": "step_started",
     "done": "step_done",
@@ -145,8 +166,8 @@ class MissionRejected(Exception):
     REJECTED_ROBOT_FAULT, REJECTED_ROBOT_STATE_STALE, REJECTED_ESTOP,
     REJECTED_NO_STEPS, and
     REJECTED_STOPPED (a Stop or abort arrived while the start was warming up).
-    resume_blocked raises it too: REJECTED_NOT_BLOCKED, REJECTED_CONTROL_HELD,
-    REJECTED_ESTOP."""
+    resume_paused raises it too: REJECTED_NOT_BLOCKED, REJECTED_CONTROL_HELD,
+    REJECTED_ESTOP, and the guard's refusals (_RESUME_GUARD_REFUSALS)."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
@@ -245,7 +266,8 @@ class _Run:
     # The operator whose take-over paused the run: the only one whose release
     # may resume it (final review C2).
     paused_by: Optional[str] = None
-    # Why it is paused (ActiveRun.paused_for): "operator" or "blocked" (0.0.16).
+    # Why it is paused (ActiveRun.paused_for): "operator" or "blocked" (0.0.16),
+    # or "estop" (0.0.33, pause_for_estop).
     paused_for: Optional[str] = None
     # A blocked pause's hand-back (ExecutorHost.hand_back), while it runs.
     hand_back: Optional[asyncio.Task] = None
@@ -419,14 +441,22 @@ class MissionExecutor:
         """A run exists and is not paused. Feeds heartbeat's `mission_active`."""
         return self._run is not None and not self._run.gate.paused
 
+    @property
+    def has_run(self) -> bool:
+        """A run exists, running or paused, or a start is still warming up.
+        RETURN is refused REJECTED_RUN_ACTIVE while this is True (0.0.33): a
+        paused run -- an E-Stop pause lets go of the mission's hold -- would
+        otherwise leave nothing on the bridge stopping a walk home under it."""
+        return self._run is not None or self._pending is not None
+
     def step_may_dispatch(self, owner: str) -> bool:
         """Whether a step sent as `owner` (mission:<run_id>) may still reach
         the robot: its run is the active one, not paused and not stopped.
 
         command_sender asks this synchronously next to the safety approval and
         the motion-epoch capture (final review C1). It is sound because
-        pause_for_operator(), stop() and the time-cap watchdog all flip the
-        gate (pause / stop) BEFORE they cut motion: a step that passes this
+        pause_for_operator(), pause_for_estop(), stop() and the time-cap
+        watchdog all flip the gate (pause / stop) BEFORE motion is cut: a step that passes this
         check captures the epoch before the cut, and is then cancelled by it.
         """
         run = self._run
@@ -674,8 +704,11 @@ class MissionExecutor:
         run.gate.stop(reason, "aborted")
         if not (resuming or not paused):
             # Paused: the robot is the operator's -- unless the robot paused
-            # it as blocked and nobody holds it, when nobody would lie it down.
-            if not (run.paused_for == "blocked" and self._host.control_owner() is None):
+            # it as blocked, or an E-Stop did (2026-11-26), and nobody holds
+            # it, when nobody would lie it down. Under the latch nothing is
+            # laid down (below); after its release the robot is already
+            # lying at `ready`, and the safe-stop target moves nothing.
+            if not (run.paused_for in ("blocked", "estop") and self._host.control_owner() is None):
                 return
             if run.hand_back is not None and not run.hand_back.done():
                 await asyncio.shield(run.hand_back)
@@ -754,6 +787,81 @@ class MissionExecutor:
             resume.cancel()
         run.gate.stop(reason, result)
 
+    def pause_for_estop(self) -> None:
+        """E-Stop: pause the run instead of ending it (0.0.33, 2026-11-26).
+
+        Until then E-Stop ended the run `estop`, and after Release E-Stop
+        there was nothing to resume: the patrol started again from its first
+        leg (rover-jetson, 11:41 KST that day). E-Stop is the button an
+        operator should press freely when unsure, so it must not throw the
+        patrol away.
+
+        Synchronous, with no await, and idempotent: command_sender calls it
+        where it called abort("estop") -- right after the latch, before any
+        motion is cut, and again in the ESTOP branch. Pausing the gate first
+        is what makes the runner read the cut step as a pause and redo it,
+        as pause_for_operator does. It never moves the robot: the caller
+        does that, and E-Stop's own path is unchanged.
+
+        - A start still warming up is refused REJECTED_ESTOP, as before:
+          there is no run to pause yet.
+        - A running run is paused as `estop`, nobody's pause (`paused_by`
+          None: Release & resume never resumes it, only RESUME does), and the
+          mission's own hold is released so RESUME's "nobody holds the robot"
+          can be met. Never anyone else's hold.
+        - A run already paused -- by an operator, or blocked -- becomes an
+          E-Stop pause (designer's call 2): whoever paused it is no longer the
+          right person to decide alone. A blocked hand-back still running is
+          left to finish; RESUME refuses while it does (it holds control).
+        - A resume still warming up is cancelled (its stand-up is cut by the
+          E-Stop itself); the run stays paused, now as `estop`.
+        - A Stairs step in flight ends the run `estop` instead (designer's
+          call 7): Resume would stand a dropped robot up mid-staircase.
+        """
+        pending = self._pending
+        if pending is not None:
+            if pending.stop_reason is None:
+                pending.stop_reason = "estop"
+            return
+        run = self._run
+        if run is None or run.gate.stopped is not None:
+            return
+        if run.in_flight is not None and run.active.step_kind == "stairs":
+            self.abort("estop")
+            return
+        resume = run.resume_task
+        if resume is not None and not resume.done() and resume is not asyncio.current_task():
+            # Before anything else: the resume must not reclaim control or
+            # reopen the gate once its warm-up returns.
+            resume.cancel()
+        if run.gate.paused:
+            if run.paused_for == "estop":
+                return  # E-Stop pressed again: the same pause, no second event
+            run.paused_by = None
+            run.paused_for = "estop"
+            self._release_own_hold(run)
+            self._update(run, paused_for="estop", pause_reason=None)
+            return
+        # Pause BEFORE the motion is cut (by the caller): the runner then
+        # reads the cancelled step as a pause and redoes it on resume.
+        run.gate.pause()
+        run.paused_by = None
+        run.paused_for = "estop"
+        current = run.in_flight
+        self._release_own_hold(run)
+        run.reporter.emit(
+            "paused",
+            block_id=current[0] if current else None,
+            message=current[1] if current else None,
+            waypoint_id=run.current_waypoint,
+        )
+        self._update(run, status="paused", paused_for="estop", pause_reason=None)
+
+    def _release_own_hold(self, run: _Run) -> None:
+        """Let go of the mission's own hold, and only that one."""
+        if self._host.control_owner() == run.owner:
+            self._host.release_control()
+
     # --- pause / resume ------------------------------------------------------
     async def pause_for_operator(self, operator: Optional[str] = None) -> None:
         """An operator (`operator`, TAKE_CONTROL's initiated_by) is taking
@@ -773,11 +881,14 @@ class MissionExecutor:
             run.resume_task.cancel()
             return
         if run.gate.paused:
-            if run.paused_for == "blocked":
+            if run.paused_for in ("blocked", "estop"):
                 # The robot paused it and is handing control back: let that
                 # finish (it releases the mission's hold), then the run is this
                 # operator's pause, resumed by their Release & resume. Nothing
-                # is moving, so nothing is cut again.
+                # is moving, so nothing is cut again. An E-Stop pause the same
+                # way (2026-11-26; TAKE_CONTROL is refused under the latch, so
+                # this is after Release E-Stop): a second, deliberate way to
+                # resume -- look first, then hand back.
                 await self._await_hand_back(run)
                 run.paused_by = operator
                 run.paused_for = "operator"
@@ -820,19 +931,27 @@ class MissionExecutor:
             except Exception:
                 pass  # _hand_back logs its own
 
-    async def resume_blocked(self, run_id: str, by: Optional[str]) -> None:
-        """RESUME {run_id} (0.0.16): retry a run the robot paused as blocked.
+    async def resume_paused(self, run_id: str, by: Optional[str]) -> None:
+        """RESUME {run_id}: continue a run the robot paused as blocked (0.0.16,
+        Retry) or that an E-Stop paused (0.0.33, Resume).
 
-        Only while it is paused as blocked (REJECTED_NOT_BLOCKED otherwise --
-        an operator's pause resumes only through that operator's Release &
-        resume), nobody holds the robot (REJECTED_CONTROL_HELD; the hand-back
-        still running counts) and no E-Stop is latched (REJECTED_ESTOP). Then
-        the ordinary resume: warm-up, the mission's hold, the leg redone from
-        wherever the robot stands. Returns once the resume has started."""
+        Only while it is paused as one of those (REJECTED_NOT_BLOCKED otherwise
+        -- an operator's pause resumes only through that operator's Release &
+        resume), no E-Stop is latched (REJECTED_ESTOP), and nobody holds the
+        robot (REJECTED_CONTROL_HELD; the hand-back still running counts).
+        A robot the guards would not let a step reach is refused here too,
+        rather than in the resume, where it would end the run: a refused
+        Resume never ends it (2026-11-26) -- `passive` (REJECTED_ROBOT_IN_PASSIVE;
+        Resume never wakes a robot from it, that is Release E-Stop's job), an
+        E-Stop the robot's state still shows, a fault, a fall, no connection.
+        Then the ordinary resume: warm-up, the mission's hold, the interrupted
+        step redone -- a leg from wherever the robot stands. Returns once the
+        resume has started; a second RESUME while it warms up is a no-op."""
         run = self._run
         if (run is None or run.run_id != run_id or not run.gate.paused
-                or run.gate.stopped is not None or run.paused_for != "blocked"):
-            raise MissionRejected("REJECTED_NOT_BLOCKED", f"run {run_id} is not paused as blocked")
+                or run.gate.stopped is not None or run.paused_for not in ("blocked", "estop")):
+            raise MissionRejected(
+                "REJECTED_NOT_BLOCKED", f"run {run_id} is not paused as blocked or by E-Stop")
         if self._host.estop_active():
             raise MissionRejected("REJECTED_ESTOP", "the robot is in E-Stop")
         holder = self._host.control_owner()
@@ -840,7 +959,14 @@ class MissionExecutor:
             raise MissionRejected("REJECTED_CONTROL_HELD", f"control is held by {holder}")
         if run.resume_task is not None and not run.resume_task.done():
             return
+        guard = guard_failure(self._host.robot(), True, False)
+        if guard is not None:
+            code, why = _RESUME_GUARD_REFUSALS.get(guard, ("REJECTED_NOT_BLOCKED", guard))
+            raise MissionRejected(code, why)
         run.resume_task = asyncio.create_task(self._resume(run, actor=by))
+
+    # The name RESUME had while it retried blocked runs only (0.0.16).
+    resume_blocked = resume_paused
 
     def resume_after_release(self, released_by: Optional[str]) -> None:
         """Resume a paused run after its operator released control with

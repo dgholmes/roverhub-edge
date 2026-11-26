@@ -34,6 +34,12 @@ Where it differs from run.ts, on purpose:
 - Pause and redo-on-resume (spec §6.3-6.4) have no run.ts counterpart: the
   browser runner could only stop. A step interrupted by a pause is redone in
   full after resume; a step that completed as the pause landed is not.
+  Since 2026-11-26 an E-Stop pauses the run too (the executor's
+  pause_for_estop, before the motion is cut), so a moved pause epoch is
+  checked before the E-Stop latch: the step waits for Resume and is redone.
+  An E-Stop the run was not paused for (the epoch did not move) still ends
+  it `estop`, and so does one during a Stairs step, whose loop keeps the
+  latch check first.
 - `navigate` (route missions, 0.0.16) has no run.ts counterpart either: the
   backend compiles routes, never the browser. A leg is walked through
   `RunnerEffects.navigate`, which answers `LegResult(outcome, reason,
@@ -689,6 +695,16 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
         note(step, "started")
         attempt = 0  # failed attempts since the leg was last (re)started
         while True:
+            if gate.paused and gate.stopped is None:
+                # A pause that landed between two attempts -- in a warm
+                # retry's warm-up, the one await not raced against the gate.
+                # The next attempt would go out on a paused run, be refused
+                # (an E-Stop's latch), and read as the run's end (2026-11-26).
+                note(step, "cancelled")
+                h = await redo_after_pause(step)
+                if h:
+                    return h
+                attempt = 0
             epoch = gate.pause_epoch
             try:
                 leg = LegResult(*await fx.navigate(step))
@@ -699,20 +715,25 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
             if leg.outcome == "arrived":
                 note(step, "done", position=leg.position)
                 return None
-            if _estop_seen(fx):
-                # An E-Stop is never retried, whatever the leg reported.
-                return halt(step, "aborted", "estop", "cancelled")
-            if gate.stopped is not None:
-                reason, result = gate.stopped
-                return halt(step, result, reason, "cancelled")
-            if gate.pause_epoch != epoch:
-                # A take-over cut the leg: redo it in full, attempts reset.
+            if gate.pause_epoch != epoch and gate.stopped is None:
+                # A pause cut the leg -- a take-over, or an E-Stop, which the
+                # executor pauses for before the cut (pause_for_estop,
+                # 2026-11-26): redo it in full after resume, attempts reset.
+                # Before the E-Stop check below, or an E-Stop pause would end
+                # the run.
                 note(step, "cancelled", leg.reason)
                 h = await redo_after_pause(step)
                 if h:
                     return h
                 attempt = 0
                 continue
+            if _estop_seen(fx):
+                # An E-Stop nobody paused the run for: never retried, whatever
+                # the leg reported.
+                return halt(step, "aborted", "estop", "cancelled")
+            if gate.stopped is not None:
+                reason, result = gate.stopped
+                return halt(step, result, reason, "cancelled")
             action, run_reason = leg_disposition(leg.reason)
             if action == "abort":
                 return halt(step, "aborted", run_reason or "commandFailed", "failed")
@@ -806,6 +827,10 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                 note(step, "done")
                 return None
             if _estop_seen(fx):
+                # Before the pause check, unlike a leg or a command step
+                # (designer's call, 2026-11-26): an E-Stop mid-flight ends the
+                # run even when the run was paused for it. Resume would stand
+                # a dropped robot up mid-staircase.
                 return halt(step, "aborted", "estop", "cancelled")
             if gate.stopped is not None:
                 reason, result = gate.stopped
@@ -875,19 +900,22 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                     fx.log(RunLogEntry(step.blockId, step.label, "done", snapshot_id=r.snapshot_id))
                     return None
                 log_as: LogResult = r.outcome
-                if _estop_seen(fx):
-                    # run.ts:214 — the bridge reports a motion cut short by E-Stop as a
-                    # plain failure. Checked for every outcome and before redo: an
-                    # E-Stop is never redone.
-                    return halt(step, "aborted", "estop", log_as)
-                if gate.stopped is not None:
-                    # Stopped during the send (spec §6.5): the run ends with the
-                    # stop's own reason, not commandCancelled, and announces no redo.
-                    reason, result = gate.stopped
-                    return halt(step, result, reason, log_as)
-                if gate.pause_epoch == epoch:
+                if gate.pause_epoch == epoch or gate.stopped is not None:
+                    if _estop_seen(fx):
+                        # run.ts:214 — the bridge reports a motion cut short by E-Stop
+                        # as a plain failure. An E-Stop nobody paused the run for is
+                        # never redone.
+                        return halt(step, "aborted", "estop", log_as)
+                    if gate.stopped is not None:
+                        # Stopped during the send (spec §6.5): the run ends with the
+                        # stop's own reason, not commandCancelled, and announces no redo.
+                        reason, result = gate.stopped
+                        return halt(step, result, reason, log_as)
                     break
-                # A take-over interrupted this step (spec §6.4): redo it in full.
+                # A pause interrupted this step (spec §6.4): a take-over, or an
+                # E-Stop, which the executor pauses for before the motion is cut
+                # (pause_for_estop, 2026-11-26). Checked before the E-Stop latch,
+                # which is still set: redo it in full once resumed.
                 note(step, "cancelled")
                 fx.on_redo(step)
                 if not await gate.wait_resumed():

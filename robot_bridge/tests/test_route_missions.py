@@ -259,7 +259,11 @@ async def test_take_control_mid_leg_pauses_and_release_and_resume_redoes_the_leg
     assert [e for e in b.events if e.kind == "alert"] == []  # a take-over is not a retry
 
 
-async def test_an_estop_mid_leg_aborts_the_run_and_nothing_retries(make_config):
+async def test_an_estop_mid_leg_pauses_the_run_and_resume_redoes_the_leg(make_config):
+    """E-Stop pauses the run (2026-11-26; until then it ended it `estop`).
+    The leg's goal ends `estop` and is not retried; after Release E-Stop a
+    Resume from any operator re-plans the same leg from where the robot
+    stands, and the route carries on."""
     b = await route_bridge(make_config)
     nav2 = Nav2(b.rig, ["hold"])
     try:
@@ -267,15 +271,30 @@ async def test_an_estop_mid_leg_aborts_the_run_and_nothing_retries(make_config):
         await b.until(lambda: nav2.held is not None)
         estop = await b.send("ESTOP", "operator-4")
         assert estop.current_stage == "execution_completed"
-        await b.until(lambda: b.ended() is not None)
         await settle(200)
+
+        active = b.executor.active_run
+        assert (active.status, active.paused_for, active.waypoint_id) == ("paused", "estop", "wp-1")
+        assert b.rig.nav.status.reason == "estop"
+        assert len(b.rig.goals()) == 1
+        assert [e for e in b.events if e.kind == "alert"] == []
+        assert [(e.kind, e.waypoint_id) for e in b.events if e.kind == "paused"] == [("paused", "wp-1")]
+        assert b.rig.safety.control_owner is None
+        refused = await b.send("RESUME", "operator-5", {"run_id": RUN})
+        assert refused.failure_reason == "REJECTED_ESTOP"
+
+        reset = await b.send("RESET_ESTOP", "operator-4")
+        assert reset.current_stage == "execution_completed"
+        resume = await b.send("RESUME", "operator-5", {"run_id": RUN})
+        assert resume.current_stage == "execution_completed", resume.failure_reason
+        await b.until(lambda: b.ended() is not None)
     finally:
         nav2.close()
 
-    assert b.ended() == ("aborted", "estop")
-    assert len(b.rig.goals()) == 1
-    assert [e for e in b.events if e.kind in ("alert", "paused")] == []
-    assert b.rig.nav.status.reason == "estop"
+    assert b.ended() == ("completed", None)
+    assert [(g["x"], g["y"]) for g in b.rig.goals()][:2] == [POINTS["wp-1"], POINTS["wp-1"]]
+    assert [(e.actor, e.waypoint_id) for e in b.events if e.kind == "resumed"] == [("operator-5", "wp-1")]
+    assert ("arrived", "wp-3") in b.kinds()
 
 
 @pytest.mark.parametrize("program, code", [

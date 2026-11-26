@@ -1573,8 +1573,18 @@ class _FakeExecutor:
     async def stop(self, run_id):
         self._log(f"stop:{run_id}")
 
+    @property
+    def has_run(self):
+        return self.paused
+
     def abort(self, reason, result="aborted"):
         self._log(f"abort:{reason}")
+
+    def pause_for_estop(self):
+        self._log("pause_for_estop")
+
+    async def resume_paused(self, run_id, by):
+        self._log(f"resume_paused:{run_id}:{by}")
 
     async def pause_for_operator(self, operator=None):
         self._log("pause")
@@ -1725,7 +1735,7 @@ async def test_stop_mission_calls_executor_stop(make_config):
 
 
 @pytest.mark.asyncio
-async def test_estop_aborts_the_run_before_stopping_motion(make_config):
+async def test_estop_pauses_the_run_before_stopping_motion(make_config):
     adapter = _StubAdapter(sdk_state="walk")
     sender = CommandSender(adapter, SafetyManager(make_config()), lambda c: None,
                            battery_percent_provider=lambda: 80.0)
@@ -1733,13 +1743,27 @@ async def test_estop_aborts_the_run_before_stopping_motion(make_config):
 
     await sender.handle_command(_command("ESTOP"))
 
-    # The run is ended before the robot is asked anything (fix round 2), and
-    # before its motion is cut, both times; the branch's own abort is a
-    # first-reason-wins no-op.
+    # The run is paused (2026-11-26; it used to be ended) before the robot is
+    # asked anything (fix round 2), and before its motion is cut, both times;
+    # the branch's own pause is an idempotent no-op.
     assert adapter.call_log == [
-        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"),
-        ("executor", "abort:estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
+        ("executor", "pause_for_estop"), ("cancel_motions", "E-Stop"),
+        ("executor", "pause_for_estop"), ("cancel_motions", "E-Stop"), ("set_state", "emergency"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_resume_goes_to_the_executors_resume_paused(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(sdk_state="ready"), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+
+    await sender.handle_command(_command("RESUME", params={"run_id": "r1"}))
+
+    assert acks[-1].current_stage == "execution_completed"
+    assert executor.calls == ["resume_paused:r1:operator-1"]
 
 
 @pytest.mark.asyncio
@@ -2735,10 +2759,11 @@ async def test_estop_disarms_nav_and_latches_before_it_awaits_anything(make_conf
     assert seen_at_first_await == [(False, True, False)]
 
 
-async def test_estop_ends_a_mission_run_before_it_asks_the_robot_anything(make_config):
+async def test_estop_pauses_a_mission_run_before_it_asks_the_robot_anything(make_config):
     """The latch is set before get_sdk_state now, so a step dispatched while
-    the robot is slow to answer is refused REJECTED_ESTOP. The run is ended
-    `estop` first, so that refusal is never read as a failed step."""
+    the robot is slow to answer is refused REJECTED_ESTOP. The run is paused
+    first (2026-11-26; it used to be ended `estop`), so that refusal is read
+    as a step to redo, never as a failed step."""
 
     class LoggedState(_StubAdapter):
         async def get_sdk_state(self):
@@ -2751,7 +2776,7 @@ async def test_estop_ends_a_mission_run_before_it_asks_the_robot_anything(make_c
     executor = _FakeExecutor(adapter)
     sender.attach_mission_executor(executor)
     await sender.handle_command(_command("ESTOP"))
-    assert adapter.call_log[0] == ("executor", "abort:estop")
+    assert adapter.call_log[0] == ("executor", "pause_for_estop")
     # Then the motion is cut, and the robot is never asked its state at all:
     # nothing on the E-Stop path reads it (2026-11-10 audit follow-up).
     assert adapter.call_log[1] == ("cancel_motions", "E-Stop")

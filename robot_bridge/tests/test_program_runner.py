@@ -772,36 +772,50 @@ async def test_resume_then_repause_in_one_tick_keeps_the_run_paused():
     assert out == RunOutcome("completed", None, 2)
 
 
-async def test_failed_send_during_pause_with_estop_latched_is_estop_not_redo():
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "unknown"])
+async def test_estop_during_command_step_pauses_and_redoes_step(outcome):
+    """E-Stop pauses the run (2026-11-26): the executor pauses the gate
+    before the motion is cut (pause_for_estop), so a moved pause epoch wins
+    over the latch. The step waits, then is redone after Resume. Until then
+    the same send ended the run `estop` and was never redone."""
     gate, _ = make_gate()
-    latched = False
+    latch = {"on": False}
 
     def on_send(step, n):
-        nonlocal latched
-        gate.pause()
-        latched = True
+        if n == 1:
+            latch["on"] = True
+            gate.pause()
 
-    fx = FakeEffects(results=["failed"], estop=lambda: latched, on_send=on_send)
-    out = await run_program([cmd("b1"), cmd("b2")], fx, gate)
-    assert out == RunOutcome("aborted", "estop", 1)
-    assert fx.redos == []
+    fx = FakeEffects(results=[outcome], estop=lambda: latch["on"], on_send=on_send)
+    task = asyncio.ensure_future(run_program([cmd("b1"), cmd("b2")], fx, gate))
+    await settle()
+    assert not task.done()
+    assert fx.sent == ["b1"] and fx.redos == ["b1"]
+    latch["on"] = False  # Release E-Stop, then Resume
+    gate.resume()
+    out = await asyncio.wait_for(task, timeout=1)
+    assert out == RunOutcome("completed", None, 2)
+    assert fx.sent == ["b1", "b1", "b2"]
+    b1 = [e.result for e in fx.log_entries if e.block_id == "b1"]
+    assert b1 == ["started", "cancelled", "started", "done"]
+
+
+async def test_a_stop_while_estop_paused_ends_with_the_stops_reason():
+    gate, _ = make_gate()
+    latch = {"on": False}
+
+    def on_send(step, n):
+        latch["on"] = True
+        gate.pause()
+
+    fx = FakeEffects(results=["cancelled"], estop=lambda: latch["on"], on_send=on_send)
+    task = asyncio.ensure_future(run_program([cmd("b1")], fx, gate))
+    await settle()
+    assert fx.redos == ["b1"] and not task.done()
+    gate.stop("stopped")  # Stop mission, the E-Stop still latched
+    out = await asyncio.wait_for(task, timeout=1)
+    assert out == RunOutcome("aborted", "stopped", 1)
     assert fx.sent == ["b1"]
-
-
-@pytest.mark.parametrize("outcome", ["cancelled", "unknown"])
-async def test_non_failed_outcome_during_pause_with_estop_latched_is_estop(outcome):
-    gate, _ = make_gate()
-    latched = False
-
-    def on_send(step, n):
-        nonlocal latched
-        gate.pause()
-        latched = True
-
-    fx = FakeEffects(results=[outcome], estop=lambda: latched, on_send=on_send)
-    out = await run_program([cmd("b1")], fx, gate)
-    assert out == RunOutcome("aborted", "estop", 1)
-    assert fx.redos == []
 
 
 @pytest.mark.parametrize("outcome", ["failed", "unknown"])
@@ -1087,6 +1101,74 @@ async def test_an_estop_mid_leg_ends_the_run_and_is_never_retried():
     out = await run_program([leg(retries=5)], fx, gate)
     assert out == RunOutcome("aborted", "estop", 1)
     assert fx.navigated == ["wp-1"] and fx.blocked == []
+
+
+async def test_an_estop_pause_mid_leg_redoes_the_leg_after_resume():
+    """E-Stop pauses the run (2026-11-26): the leg's goal ends `estop`, but
+    the pause epoch moved, so the leg is redone after Resume and never
+    counted as a retry."""
+    gate, _ = make_gate()
+    latch = {"on": False}
+
+    def estopped(step):
+        latch["on"] = True
+        gate.pause()
+        return ("failed", "estop", None)
+
+    fx = LegEffects(gate, legs=[estopped], estop=lambda: latch["on"])
+    task = asyncio.ensure_future(run_program([leg(retries=5)], fx, gate))
+    await settle()
+    assert not task.done()
+    assert fx.navigated == ["wp-1"] and fx.redos == ["wp:wp-1:go"]
+    latch["on"] = False
+    gate.resume()
+    out = await asyncio.wait_for(task, 1.0)
+    assert out == RunOutcome("completed", None, 1)
+    assert fx.navigated == ["wp-1", "wp-1"] and fx.blocked == []
+    assert [r for r in results(fx) if r[1] == "retry"] == []
+    assert ("wp:wp-1:go", "cancelled", "estop") in results(fx)
+
+
+async def test_estop_seen_only_in_robot_state_still_ends_run():
+    """An E-Stop nobody paused the run for (the pause epoch did not move):
+    the run ends `estop` as before, and the leg is never retried."""
+    gate, _ = make_gate()
+    state = {"s": "STAND"}
+
+    def estopped(step):
+        state["s"] = "E_STOP"
+        return ("failed", "estop", None)
+
+    fx = LegEffects(gate, legs=[estopped], robot=lambda: view(abstract_state=state["s"]))
+    out = await run_program([leg(retries=5)], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.navigated == ["wp-1"] and fx.redos == []
+
+
+async def test_a_pause_during_a_warm_retrys_warm_up_redoes_the_leg_after_resume():
+    """A warm retry's warm-up is awaited between two attempts. A pause landing
+    in it (an E-Stop) must hold the leg, not let the next attempt go out on a
+    paused run and be read as an E-Stop that ends it."""
+    gate, _ = make_gate()
+    latch = {"on": False}
+    fx = LegEffects(gate, legs=[("failed", "joy_unusable: robot in stand_down", None)],
+                    estop=lambda: latch["on"])
+
+    async def warm_up():
+        fx.warm_ups += 1
+        latch["on"] = True
+        gate.pause()
+
+    fx.warm_up = warm_up
+    task = asyncio.ensure_future(run_program([leg(retries=2, retryWaitS=1.0)], fx, gate))
+    await settle()
+    assert not task.done()
+    assert fx.navigated == ["wp-1"] and fx.warm_ups == 1
+    latch["on"] = False
+    gate.resume()
+    out = await asyncio.wait_for(task, 1.0)
+    assert out == RunOutcome("completed", None, 1)
+    assert fx.navigated == ["wp-1", "wp-1"]
 
 
 async def test_a_stop_during_the_retry_wait_ends_the_run_at_once():
@@ -1510,6 +1592,25 @@ async def test_an_estop_mid_flight_aborts_and_is_never_redone():
     out = await run_program([flight(), cmd("never")], fx, gate)
     assert out == RunOutcome("aborted", "estop", 1)
     assert fx.flights == ["st"] and fx.sent == []
+
+
+async def test_an_estop_pause_mid_flight_still_ends_the_run():
+    """Designer's call (2026-11-26): an E-Stop during a Stairs step ends the
+    run, even with the gate paused for it. Resume would stand a dropped robot
+    up mid-staircase."""
+    gate, _ = make_gate()
+    latched = False
+
+    async def estopped():
+        nonlocal latched
+        latched = True
+        gate.pause()
+        return StairsOutcome("cancelled", None)
+
+    fx = StairsEffects([estopped], estop=lambda: latched)
+    out = await run_program([flight(), cmd("never")], fx, gate)
+    assert out == RunOutcome("aborted", "estop", 1)
+    assert fx.flights == ["st"] and fx.redos == [] and fx.sent == []
 
 
 async def test_a_stop_mid_flight_ends_with_the_stops_reason():

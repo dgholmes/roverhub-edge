@@ -546,11 +546,13 @@ class CommandSender:
         if command.type == "ESTOP":
             self._safety.trigger_estop()
             # With the latch set this early, a mission step dispatched while
-            # the robot is slow to answer is refused REJECTED_ESTOP; ending the
-            # run first keeps its end reason `estop`, as the branch below
-            # intends (abort is first-reason-wins, so its second call is a no-op).
+            # the robot is slow to answer is refused REJECTED_ESTOP; pausing
+            # the run first makes that refusal a step to redo, never a failed
+            # one, as the branch below intends (pause_for_estop is
+            # idempotent, so its second call is a no-op). An E-Stop pauses a
+            # run since 0.0.33 (2026-11-26); until then it ended it `estop`.
             if self._mission_executor is not None:
-                self._mission_executor.abort("estop")
+                self._mission_executor.pause_for_estop()
             if self._nav is not None:
                 estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
         self._advance(command, "cloud_received", ack)
@@ -787,15 +789,17 @@ class CommandSender:
         caps = capabilities_for(robot_type)
         if command.type == "ESTOP":
             self._safety.trigger_estop()
-            # End the run BEFORE cutting its motion (spec 2026-10-29 section
-            # 6.5). The other way round, the cancelled step reaches the runner
-            # while the run is still live and is read as a failed step
-            # (commandFailed), or, while paused, as a step to redo. Ending it
-            # first means the run ends `estop`, and stays ended: Release E-Stop
-            # never resumes a run, because there is no run left to resume.
+            # Pause the run BEFORE cutting its motion (0.0.33, 2026-11-26;
+            # until then the run was ended here, spec 2026-10-29 section 6.5).
+            # The other way round, the cancelled step reaches the runner while
+            # the run is still live and is read as a failed step
+            # (commandFailed). Paused first, the step is redone once someone
+            # presses Resume after Release E-Stop. Release E-Stop itself never
+            # resumes a run: only RESUME, or Take control then Release &
+            # resume, does (mission_executor.pause_for_estop).
             executor = self._mission_executor
             if executor is not None:
-                executor.abort("estop")
+                executor.pause_for_estop()
             # BEFORE the state change, and without a braking ramp. A held DRIVE
             # sequence, or a LINE_WALK / ROTATE / balance / pose still executing,
             # is committed motion the robot will otherwise run to its end; left
@@ -969,11 +973,13 @@ class CommandSender:
                 raise SdkExecutionError("STOP_MISSION carries no run_id")
             await self._require_mission_executor().stop(str(run_id))
         elif command.type == "RESUME":
-            # Retry a run the robot paused as blocked (0.0.16); refused
-            # unless it is, and nobody holds the robot.
+            # Retry a run the robot paused as blocked (0.0.16), or resume one
+            # an E-Stop paused (0.0.33); refused unless it is, and nobody
+            # holds the robot. The gate has already refused it under the
+            # latch and in `passive`; a refusal never ends the run.
             resume = _validated(ResumeParams, params, ())
             try:
-                await self._require_mission_executor().resume_blocked(resume.run_id, command.initiated_by)
+                await self._require_mission_executor().resume_paused(resume.run_id, command.initiated_by)
             except MissionRejected as rejected:
                 raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
         elif command.type == "NAV_GOTO":

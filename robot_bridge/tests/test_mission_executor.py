@@ -180,6 +180,15 @@ class FakeHost:
     def estop_active(self):
         return self.estop
 
+    async def stairs(self, step, owner, may_continue):
+        """One attempt at a Stairs step: waits like a blocking step
+        (finish("stairs:<block>", answer) or stop_motion())."""
+        self.calls.append(f"stairs:{step.blockId}")
+        fut = asyncio.get_running_loop().create_future()
+        self._pending.append((f"stairs:{step.blockId}", fut))
+        answer = await fut
+        return answer if isinstance(answer, tuple) else ("cancelled", answer)
+
 
 class Harness:
     def __init__(self, upload_fails=False, min_battery_pct=0.0):
@@ -229,6 +238,20 @@ class Harness:
         self.host.owner = None
         self.ex.resume_after_release(operator)
         await settle()
+
+    async def estop(self):
+        """What command_sender does on ESTOP: latch, pause the run
+        (synchronously, before any await), then cut every motion."""
+        self.host.estop = True
+        self.ex.pause_for_estop()
+        await self.host.stop_motion("E-Stop")
+        await settle()
+
+    def release_estop(self, sdk_state="ready"):
+        """RESET_ESTOP: the latch clears and the robot lies, energised, at
+        `ready`. It is never stood up."""
+        self.host.estop = False
+        self.host.view = view(abstract_state="STAND", sdk_state=sdk_state)
 
 
 # --- start -------------------------------------------------------------------
@@ -1564,3 +1587,409 @@ async def test_an_estop_during_a_leg_ends_the_run_and_nothing_retries():
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
     assert h.ended() == ("aborted", "estop")
     assert len(h.host.navigations) == 1 and h.host.hand_backs == []
+
+
+# --- E-Stop pauses the run (2026-11-26) ----------------------------------------
+# docs/superpowers/specs/2026-11-26-resume-after-estop-and-return-home-design.md
+# Part 1. command_sender calls pause_for_estop() where it used to call
+# abort("estop"): synchronously, after the latch and before any motion is cut.
+from shared.schemas.missions import StairsStep  # noqa: E402
+
+
+def _paused_events(h):
+    return [e for e in h.events if e.kind == "paused"]
+
+
+async def test_estop_pauses_running_route_run():
+    h = Harness()
+    h.host.blocking.add("wp-1")
+    await h.ex.start(RUN, [leg("wp-1"), cmd("photo", "SNAPSHOT")], None)
+    await settle()
+    assert h.host.owner == OWNER
+
+    await h.estop()
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("paused", "estop", None)
+    assert h.ex.executing is False
+    # The mission's own hold is let go, so a Resume's "nobody holds the
+    # robot" rule can be met once the E-Stop is released.
+    assert h.host.owner is None
+    assert [(e.block_id, e.message, e.waypoint_id) for e in _paused_events(h)] == [
+        ("wp:wp-1:go", "wp-1", "wp-1")]
+    # The cut leg is a step to redo, not a failure, and the run goes on.
+    assert "step_failed" not in h.kinds() and "run_ended" not in h.kinds()
+    assert [(e.kind, e.block_id) for e in h.events if e.kind == "step_skipped"] == [
+        ("step_skipped", "wp:wp-1:go")]
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "stopped")
+
+
+async def test_estop_does_not_release_someone_elses_control():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control("operator-1")
+    releases = h.host.releases
+
+    await h.estop()
+
+    assert h.host.owner == "operator-1" and h.host.releases == releases
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.host.owner == "operator-1"
+
+
+async def test_resume_after_release_redoes_leg_and_completes():
+    h = Harness()
+    h.host.blocking.add("wp-1")
+    await h.ex.start(RUN, [leg("wp-1")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+    warm_ups = h.host.warm_ups
+
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+
+    assert h.host.warm_ups == warm_ups + 1
+    # Warm up, reclaim, then the runner wakes: nothing walks before the hold.
+    i_warm = len(h.host.calls) - 1 - h.host.calls[::-1].index("warm_up")
+    assert h.host.calls[i_warm + 1] == f"acquire:{OWNER}"
+    run = h.ex.active_run
+    assert (run.status, run.paused_for) == ("running", None)
+    assert [w for w, _ in h.host.navigations] == ["wp-1", "wp-1"]  # redone from where it stands
+    assert [e.actor for e in h.events if e.kind == "resumed"] == ["operator-9"]
+    h.host.finish("leg:wp-1", ("arrived", None, None))
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert h.host.owner is None
+
+
+async def test_resume_blocked_is_kept_as_an_alias():
+    assert MissionExecutor.resume_blocked is MissionExecutor.resume_paused
+
+
+async def test_estop_during_command_step_pauses_and_redoes_step():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], None)
+    await settle()
+
+    await h.estop()
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for) == ("paused", "estop")
+    assert [(e.block_id, e.message) for e in _paused_events(h)] == [("a", "a")]
+    assert [s[1] for s in h.host.steps] == ["a"]  # nothing resent while paused
+    h.release_estop()
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    assert [s[1] for s in h.host.steps] == ["a", "a"]
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["a", "a", "b"]
+
+
+async def test_estop_during_wait_pauses():
+    h = Harness()
+    await h.ex.start(RUN, [wait("w", 10.0), cmd("b")], None)
+    await settle()
+    await h.clock.advance(4.0)
+
+    await h.estop()
+
+    assert (h.ex.active_run.status, h.ex.active_run.paused_for) == ("paused", "estop")
+    await h.clock.advance(30.0)  # paused: the wait does not run out
+    assert h.host.steps == [] and "run_ended" not in h.kinds()
+    h.release_estop()
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    await h.clock.advance(9.0)
+    assert h.host.steps == []  # the wait restarts with its full 10 s
+    await h.clock.advance(1.5)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["b"]
+
+
+async def test_estop_during_stairs_ends_run_estop():
+    """Designer's call: an E-Stop during a Stairs step ends the run, as before
+    -- Resume would stand a dropped robot up mid-staircase."""
+    h = Harness()
+    step = StairsStep(kind="stairs", blockId="st", label="Stairs", zoneId="s1", direction="up")
+    await h.ex.start(RUN, [step, cmd("never")], None)
+    await settle()
+    assert h.ex.active_run.step_kind == "stairs"
+
+    await h.estop()
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+
+    assert h.ended() == ("aborted", "estop")
+    assert _paused_events(h) == [] and "resumed" not in h.kinds()
+    assert h.host.steps == [] and h.host.owner is None
+
+
+async def test_estop_turns_operator_pause_into_estop_pause():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.take_control("operator-1")
+    assert h.ex.active_run.paused_for == "operator"
+    stops = list(h.host.stops)
+
+    await h.estop()
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("paused", "estop", None)
+    assert len(_paused_events(h)) == 1  # the same pause; no second event
+    assert h.host.stops == stops + ["E-Stop"]
+    # Whoever paused it no longer decides alone: their Release & resume does
+    # not resume it any more.
+    h.release_estop()
+    await h.release("operator-1")
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    await h.ex.resume_paused(RUN, "operator-2")
+    await settle()
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+
+
+async def test_estop_turns_blocked_pause_into_estop_pause():
+    h = Harness()
+    await _blocked(h, "localization_lost")
+    assert h.ex.active_run.paused_for == "blocked"
+
+    await h.estop()
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for, run.pause_reason) == ("paused", "estop", None)
+    assert len(_paused_events(h)) == 1
+    h.release_estop()
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert [w for w, _ in h.host.navigations] == ["wp-1", "wp-1"]
+
+
+async def test_take_control_on_estop_pause_then_release_and_resume_resumes():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+    stops = list(h.host.stops)
+
+    await h.take_control("operator-2")
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for) == ("paused", "operator")
+    assert h.host.stops == stops  # nothing is cut twice
+    await h.release("operator-2")
+    assert h.ex.active_run.status == "running"
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+    assert [s[1] for s in h.host.steps] == ["a", "a"]
+
+
+async def test_estop_during_resume_warmup_stays_paused_and_resumable():
+    """Review Focus 1: the robot is standing up after Resume when E-Stop is
+    pressed again. The stand-up is cut (the resume never reclaims control nor
+    reopens the gate), the run is paused as estop, and a second Resume works."""
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+    slow = SlowWarmUp(h)
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    assert h.host.calls[-1] == "warm_up"  # mid-warm-up
+
+    await h.estop()
+    slow.release()
+    await settle()
+
+    run = h.ex.active_run
+    assert (run.status, run.paused_for) == ("paused", "estop")
+    assert h.host.owner is None and "resumed" not in h.kinds()
+    assert len(_paused_events(h)) == 1
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+    h.release_estop()
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    assert h.ex.active_run.status == "running"
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+
+
+async def test_second_estop_is_noop():
+    """Review Focus 2."""
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    changes = h.changes
+    events = len(h.events)
+
+    await h.estop()
+    h.ex.pause_for_estop()
+
+    assert h.changes == changes and len(h.events) == events
+    assert (h.ex.active_run.status, h.ex.active_run.paused_for) == ("paused", "estop")
+    h.release_estop()
+    await h.ex.resume_paused(RUN, "operator-9")
+    await settle()
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+
+
+async def test_concurrent_resume_is_noop():
+    """Review Focus 3: Resume from two console tabs at once. The second one
+    finds the first still warming up and does nothing."""
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+    slow = SlowWarmUp(h)
+    warm_ups = h.host.warm_ups
+
+    await h.ex.resume_paused(RUN, "operator-1")
+    await settle()
+    await h.ex.resume_paused(RUN, "operator-2")
+    await settle()
+    assert h.host.warm_ups == warm_ups + 1
+
+    slow.release()
+    await settle()
+    assert [e.actor for e in h.events if e.kind == "resumed"] == ["operator-1"]
+    h.host.finish("a")
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("completed", None)
+
+
+async def test_plain_release_does_not_resume_estop_pause():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+
+    for who in ("operator-dev", None):
+        h.ex.resume_after_release(who)
+        await settle()
+
+    assert h.ex.active_run.status == "paused" and "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+def _held_by_someone(h):
+    h.release_estop()
+    h.host.owner = "operator-1"
+
+
+def _not_caught_up(h):
+    # The latch is clear but the robot's state has not caught up yet.
+    h.release_estop()
+    h.host.view = view(abstract_state="E_STOP")
+
+
+@pytest.mark.parametrize("setup, code", [
+    (lambda h: None, "REJECTED_ESTOP"),  # still latched
+    (_held_by_someone, "REJECTED_CONTROL_HELD"),
+    (lambda h: h.release_estop(sdk_state="passive"), "REJECTED_ROBOT_IN_PASSIVE"),
+    (_not_caught_up, "REJECTED_ESTOP"),
+])
+async def test_a_refused_resume_never_ends_an_estop_pause(setup, code):
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    setup(h)
+
+    with pytest.raises(MissionRejected) as e:
+        await h.ex.resume_paused(RUN, "operator-9")
+
+    assert e.value.code == code
+    await settle()
+    assert (h.ex.active_run.status, h.ex.active_run.paused_for) == ("paused", "estop")
+    assert "run_ended" not in h.kinds() and h.host.warm_ups == 1
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+
+
+async def test_estop_on_a_start_still_warming_up_refuses_it():
+    h = Harness()
+    slow = SlowWarmUp(h)
+    task = await _start_in_background(h)
+    h.host.estop = True
+    h.ex.pause_for_estop()
+    slow.release()
+    with pytest.raises(MissionRejected) as e:
+        await task
+    assert e.value.code == "REJECTED_ESTOP"
+    assert h.ex.active_run is None and h.events == []
+
+
+async def test_has_run_counts_a_paused_run_and_a_start_warming_up():
+    h = Harness()
+    assert h.ex.has_run is False
+    slow = SlowWarmUp(h)
+    h.host.blocking.add("a")
+    task = await _start_in_background(h)
+    assert h.ex.has_run is True
+    slow.release()
+    await task
+    await settle()
+    await h.estop()
+    assert h.ex.active_run.status == "paused" and h.ex.has_run is True
+    await h.ex.stop(RUN)
+    await h.ex.wait_idle()
+    assert h.ex.has_run is False
+
+
+async def test_low_battery_ends_an_estop_pause_and_lies_down_only_once_released():
+    """As for a blocked pause nobody holds: under the latch nothing is laid
+    down (E-Stop wins); once released the robot is lowered to `ready`."""
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.host.view = view(battery_percent=10.0)
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == []
+
+    h = battery_harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a")], None)
+    await settle()
+    await h.estop()
+    h.release_estop()
+    h.host.view = view(battery_percent=10.0, sdk_state="ready")
+    await h.clock.advance(1.0)
+    await asyncio.wait_for(h.ex.wait_idle(), 2.0)
+    assert h.ended() == ("aborted", "lowBattery")
+    assert h.host.lie_downs == ["low battery"]

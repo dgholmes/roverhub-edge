@@ -287,8 +287,13 @@ def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Calla
 
 def _idle_end_reason(active: ActiveRun) -> str:
     """A run the robot paused as blocked, that nobody resumed, ends `blocked`;
-    any other paused run `poweredDown` (route missions, 0.0.16)."""
-    return "blocked" if active.paused_for == "blocked" else "poweredDown"
+    one an E-Stop paused ends `estop`, as it did when E-Stop ended the run
+    (0.0.33, 2026-11-26) -- idle does nothing under the latch, so it counts
+    from Release E-Stop; any other paused run `poweredDown` (route missions,
+    0.0.16)."""
+    if active.paused_for in ("blocked", "estop"):
+        return active.paused_for
+    return "poweredDown"
 
 
 def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
