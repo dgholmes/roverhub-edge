@@ -1730,6 +1730,56 @@ Judge the run by the share of time spent sideways and reversing (11:15:
 33 % and 20 %; 18:51: 4 % and 1 %), and by whether reversing happens only
 after a turn and a sideways step could not do.
 
+### 7.9 Home, and Return home (2026-11-26, schema 0.0.33)
+
+Each map floor can hold one **home**: a pose (`MapFloor.home`: x, y and the
+heading to face on arrival). Return home walks the robot there by itself from
+anywhere on the map, on the same path as tap-to-walk. There is no dock yet;
+the fiducial-tag alignment (look for a tag on arrival, turn and settle into
+the exact pose a charger needs) will be added as the last step of the same
+command on the bridge.
+
+**Set home** on the Map page › Overview › Home: *Set home*, then press on the
+plan and drag towards the way the robot should face, and *Save*; or *Use
+<robot>'s position* for a robot standing on that map. The backend refuses a
+spot the robot could not turn round on, and says why:
+
+- the cell is not on the walked area (the planning grid treats never-walked
+  cells as walls);
+- a wall or unwalked cell is within **0.45 m** (`HOME_CLEARANCE_M`,
+  `roverhub-backend/maps/home.py`);
+- it is inside or within 0.45 m of a no-go or stairs zone, or less than 0.45 m
+  inside a geofence when the map has one.
+
+The parking spot at the dead end of the surveyed corridor fails the 0.45 m
+check; on 2026-11-26 the nearest allowed spots on the active maps were
+0.3–0.5 m further in. Home is not part of the map's version hash, so moving
+it never means sending the map to the robot again.
+
+**Return home** is in LiveOps' robot controls. It sends `RETURN` with the
+home of the floor the robot itself runs (`nav_map_id`, and the floor whose
+hash matches `nav_map_hash`), whatever map the page shows. Then:
+
+- the backend refuses a pose that is not the stored home (409 `home_moved`,
+  `home_missing`), so an old tab cannot walk the robot to an old spot;
+- the bridge refuses it while a mission run exists, running or paused
+  (`REJECTED_RUN_ACTIVE`): stop the mission first;
+- otherwise it is a NAV_GOTO in every respect (map hash, zones, the pre-walk
+  localisation check, NAV_GOTO's battery tier, the stuck policy), reported as
+  `NavGoalStatus.purpose == "return"`. The console shows *Returning home ·
+  6.2 m to go* with Cancel (NAV_CANCEL), then *Home · arrived HH:MM*.
+
+First run on rover-jetson, 2026-11-26: 16:18:24 → arrived 16:19:09, 10.2 m;
+a Cancel halfway stopped it cleanly
+(`docs/research-notes/_inbox/2026-11-26-resume-after-estop-and-return-home-first-hardware-run.log`).
+
+**Resume after an E-Stop** (same day, same schema). An E-Stop during a
+mission now pauses the run instead of ending it. After *Release E-Stop* (the
+robot wakes lying down, at `ready`) the task bar offers **Resume**: the robot
+stands up and walks the interrupted leg again from where it stands, then the
+program carries on. If the robot was pushed or carried, the leg's pre-walk
+check refuses it until you place it (§6) and press Retry.
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
