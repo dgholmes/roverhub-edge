@@ -276,7 +276,8 @@ changes to `robot_bridge/`/`vendor/`, so clone it directly on the Jetson
 
 ```bash
 mkdir -p ~/roverhub
-git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
+# Private repo: needs this device's own GitHub key first (08 §8, 07 §1.5).
+git clone git@github.com:dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
 cd ~/roverhub/roverhub-edge
 git submodule update --init --recursive   # pulls in vendor/dobot_quad_sdk
 ls vendor/dobot_quad_sdk/dist/             # confirm populated -- should list .whl/.deb files

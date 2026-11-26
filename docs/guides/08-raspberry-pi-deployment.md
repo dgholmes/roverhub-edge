@@ -333,8 +333,11 @@ package — not the PRD, architecture docs and images that came with cloning the
 root repo, and no `scp` as in older revisions of the Jetson guide:
 
 ```bash
-# Edge repo -- the bridge itself. Public, so no credentials needed.
-git clone https://github.com/dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
+# Edge repo -- the bridge itself. Private, like all five repos: this device needs
+# its OWN GitHub key first (set up below), or the clone fails with
+# "fatal: could not read Username for 'https://github.com'" -- a permissions
+# error that reads like a network fault. SSH URL, not HTTPS.
+git clone git@github.com:dgholmes/roverhub-edge.git ~/roverhub/roverhub-edge
 
 # The vendored Dobot SDK is a submodule -- without this you get an empty directory
 cd ~/roverhub/roverhub-edge
@@ -433,9 +436,10 @@ public and that its clone needed no credentials. That was true once and is not n
   username, and a non-interactive `git pull` (anything scripted, including
   `update_edge.sh`) fails outright rather than prompting.
 
-The Jetson is the cautionary example: it has no key at all, still has HTTPS
-remotes, and therefore cannot `git pull` — its `shared/` is a stale `scp`'d copy
-from before the extraction. Don't provision a new device that way.
+The Jetson was the cautionary example: until 2026-08-13 it had no key and HTTPS
+remotes, so it could not `git pull`, and until 2026-09-22 its `shared/` was a stale
+`scp`'d copy from before the extraction. Both are fixed now. Don't provision a new
+device that way.
 
 <details>
 <summary>Alternative: install the schemas without any clone</summary>
