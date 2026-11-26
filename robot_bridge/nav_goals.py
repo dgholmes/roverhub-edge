@@ -30,6 +30,10 @@ supervisor is disarmed at once, because until Nav2 accepts the new goal its
 acceptance. The old goal is published `canceled` ("superseded") and then the
 new one `active`, so the new goal is what stays on the wire.
 
+RETURN (Return home, 0.0.33) is the same goal with `purpose="return"`, which
+NavGoalStatus carries so the console can say "Returning home" and "Home".
+Nothing else differs; the later tag alignment hooks into `_arrived()`.
+
 ENDING
 ------
 Every end goes through `_end()`, which does the bookkeeping synchronously --
@@ -419,6 +423,9 @@ class NavGoalController:
         self._origin: Optional[tuple] = None
         self._arm_owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
+        # What the goal is for (NavGoalStatus.purpose, 0.0.33): "return" for a
+        # RETURN (Return home), "goto" otherwise. Kept across a resend.
+        self._purpose = "goto"
         # The option being walked (NavRouteOption), None for the goal itself;
         # how many options this goal has taken.
         self._route = None
@@ -540,7 +547,7 @@ class NavGoalController:
     async def start(
         self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
         owner: Optional[str] = None, speed_cap: Optional[float] = None,
-        initiated_by: Optional[str] = None,
+        initiated_by: Optional[str] = None, purpose: str = "goto",
     ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
@@ -551,7 +558,9 @@ class NavGoalController:
         the current one, and no hold is taken or released. `speed_cap` caps
         the linear speed forwarded, in m/s (the supervisor scales the turn
         rate with it). `initiated_by`: who sent a tap goal, kept so the goal
-        can be sent again as them after a position re-check.
+        can be sent again as them after a position re-check. `purpose`
+        (0.0.33): "return" for RETURN, published on NavGoalStatus so the
+        console can say "Returning home" / "Home".
 
         The resend of a goal waiting for its position (is_resend) takes the
         goal back up under the same id and hold, with no `superseded` in
@@ -581,7 +590,10 @@ class NavGoalController:
 
         if resuming:
             # The same goal walks again: its wait is over, and it was never
-            # reported ended. Resumed once, never again.
+            # reported ended. Resumed once, never again. Its resend comes as
+            # a NAV_GOTO (resend_nav_goal), so a Return home keeps its own
+            # purpose here.
+            purpose = self._purpose
             self._clear_recheck()
             self._resumed = True
             self._route = None
@@ -606,9 +618,12 @@ class NavGoalController:
             self._settled.set()  # wakes a start this one replaces
         settled = self._settled = asyncio.Event()
         self._accepted = False
+        self._purpose = purpose
         self._status = NavGoalStatus(
             goal_id=goal_id, x_m=goal.x_m, y_m=goal.y_m, yaw_rad=goal.yaw_rad,
             map_id=goal.map_id, state="active", updated_at=self._wall_clock(),
+            # Ignored by a shared/ older than 0.0.33, which has no such field.
+            purpose=purpose,
         )
         kept = self._end_futures.get(goal_id)
         if kept is None or kept.done():
@@ -1314,7 +1329,7 @@ class NavGoalController:
             elif option_id == "back":
                 self._end(gen, "canceled", "returned_to_start", stop=True, cancel=False)
             else:
-                self._end(gen, "succeeded", None, stop=True, cancel=False)
+                self._arrived(gen)
         elif word == "aborted":
             if self._stuck_schema is not None and self._supervisor.armed:
                 self._begin_stuck("nav2_aborted")
@@ -1322,6 +1337,13 @@ class NavGoalController:
                 self._end(gen, "aborted", "nav2_aborted", stop=True, cancel=False)
         elif word == "canceled":
             self._end(gen, "canceled", "nav2_canceled", stop=True, cancel=False)
+
+    def _arrived(self, gen: int) -> None:
+        """Nav2 reached the goal itself: the one place that decides a goal
+        has arrived. The seam for Return home's later tag alignment (spec
+        2026-11-26 Part 2): a `purpose == "return"` goal will run a docking
+        phase here before it reads succeeded. Nothing for it yet."""
+        self._end(gen, "succeeded", None, stop=True, cancel=False)
 
     def _on_refusal(self, reason: str) -> None:
         """NavSupervisor's listener: it has already stopped the drive and

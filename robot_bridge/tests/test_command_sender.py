@@ -3534,3 +3534,191 @@ async def test_a_route_leg_still_walks_at_its_steps_cap(make_config):
     await rig.answer("accepted")
     await task
     assert rig.sup.armed and rig.sup.speed_cap == 0.3 and rig.sup.owner == "mission:run-1"
+
+
+# =============================================================================
+# RETURN: Return home (0.0.33). The NAV_GOTO path with purpose "return": the
+# pose comes from the command (the floor's home, checked against the stored
+# one by the backend), and the bridge refuses it while any run exists.
+# docs/superpowers/specs/2026-11-26-resume-after-estop-and-return-home-design.md
+# Part 2.
+# =============================================================================
+
+HOME = {"x_m": 0.5, "y_m": 1.0, "yaw_rad": 1.57, "map_id": NAV_MAP, "floor_id": "f1"}
+
+
+def _return_task(rig, goal_id="ret-1", who="operator-1", **over):
+    params = dict(HOME)
+    params.update(over)
+    return asyncio.ensure_future(rig.send("RETURN", who, params, goal_id))
+
+
+async def _return(rig, goal_id="ret-1", accept=True, **over):
+    before = len(rig.goals())
+    task = _return_task(rig, goal_id, **over)
+    if accept:
+        await rig.until_goal_sent(before + 1, task)
+        if not task.done():
+            await rig.answer("accepted")
+    return await task
+
+
+class _RunExecutor:
+    """The executor surface RETURN reads: a run exists, running or paused."""
+
+    def __init__(self, status):
+        from shared.schemas.bridge_status import ActiveRun
+        self.active_run = ActiveRun(run_id="r1", status=status, started_at="2026-11-26T00:00:00Z")
+        self.executing = status == "running"
+        self.has_run = True
+        self.lying_down = False
+
+    def pause_for_estop(self):
+        pass
+
+    def step_may_dispatch(self, owner):
+        return False
+
+
+async def test_return_walks_with_purpose_return(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await _return(rig)
+
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.goals() == [{"x": 0.5, "y": 1.0, "yaw": 1.57, "id": 1}]
+    assert rig.safety.control_owner == "nav:ret-1" and rig.sup.armed
+    status = rig.nav.status
+    assert (status.goal_id, status.state, status.purpose) == ("ret-1", "active", "return")
+    assert (status.x_m, status.y_m, status.yaw_rad, status.map_id) == (0.5, 1.0, 1.57, NAV_MAP)
+    # The pre-walk check ran, as for a tapped goal.
+    assert len(rig.checks()) == 1
+
+    await rig.answer("succeeded")
+    status = rig.nav.status
+    assert (status.state, status.purpose) == ("succeeded", "return")  # "Home"
+    assert rig.statuses[-1].purpose == "return"
+
+
+async def test_nav_goto_status_purpose_goto(make_config):
+    rig = await nav_rig(make_config)
+    await rig.goto()
+    assert rig.nav.status.purpose == "goto"
+    # A RETURN replacing it is told apart; the goal it supersedes keeps "goto".
+    await _return(rig)
+    assert [(s.goal_id, s.state, s.purpose) for s in rig.statuses if s.state == "canceled"] == [
+        ("goal-1", "canceled", "goto")]
+    assert rig.nav.status.purpose == "return"
+
+
+async def test_return_needs_a_heading(make_config):
+    rig = await nav_rig(make_config)
+    cmd = await _return(rig, accept=False, yaw_rad=None)
+    assert cmd.failure_reason.startswith("REJECTED_INVALID_PARAMS: yaw_rad"), cmd.failure_reason
+    assert rig.goals() == []
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+async def test_return_refused_while_a_run_exists(make_config, status):
+    """test_return_refused_while_run_running / _while_run_paused. A paused run
+    -- an E-Stop pause lets go of the mission's hold -- would otherwise leave
+    nothing on the bridge between Return home and the run."""
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_RunExecutor(status))
+    if status == "running":
+        rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False)
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason.startswith("REJECTED_RUN_ACTIVE"), cmd.failure_reason
+    assert rig.goals() == [] and rig.statuses == []
+
+
+async def test_return_refused_while_a_start_is_warming_up(make_config):
+    """A run started across the RETURN's awaits: refused at the hand-over."""
+    rig = await nav_rig(make_config)
+    executor = _RunExecutor("running")
+    executor.has_run = False
+    rig.sender.attach_mission_executor(executor)
+    real_check = rig.check_answer
+
+    def check_then_start(request):
+        executor.has_run = True  # START_MISSION's warm-up began meanwhile
+        return real_check(request)
+
+    rig.check_answer = check_then_start
+    cmd = await _return(rig, accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_RUN_ACTIVE"), cmd.failure_reason
+    assert rig.goals() == []
+
+
+async def test_return_refused_under_estop_latch(make_config):
+    rig = await nav_rig(make_config)
+    rig.safety.trigger_estop()
+    cmd = await _return(rig, accept=False)
+    assert cmd.failure_reason == "REJECTED_ESTOP"
+    assert rig.goals() == []
+
+
+async def test_return_refused_on_map_hash_mismatch(make_config):
+    from map_integrity import DeviceMapHash
+    rig = await nav_rig(make_config)
+    rig.sender._nav_map_hash = DeviceMapHash("a" * 64)
+    cmd = await _return(rig, accept=False, map_hash="b" * 64)
+    assert cmd.failure_reason.startswith("REJECTED_NAV_MAP_HASH_MISMATCH: "), cmd.failure_reason
+    cmd = await _return(rig, accept=False, map_id="map-old")
+    assert cmd.failure_reason.startswith("REJECTED_NAV_MAP_MISMATCH: ")
+    assert rig.goals() == []
+    ok = await _return(rig, map_hash="a" * 64)
+    assert ok.current_stage == "execution_completed", ok.failure_reason
+
+
+async def test_return_refused_in_no_go_zone(make_config):
+    around_home = ((0.0, 0.5), (1.0, 0.5), (1.0, 1.5), (0.0, 1.5))
+    rig = await nav_rig(make_config, zone_gate=_zone_gate(("dock", "no_go", "Loading dock", around_home)))
+    cmd = await _return(rig, accept=False)
+    assert cmd.failure_reason == "REJECTED_NAV_GOAL_IN_NO_GO_ZONE: Loading dock"
+    _assert_nothing_started(rig)
+
+
+async def test_return_refused_in_passive_and_at_low_battery(make_config):
+    rig = await nav_rig(make_config, sdk_state="passive")
+    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_ROBOT_IN_PASSIVE"
+    rig = await nav_rig(make_config, battery=10.0)
+    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_LOW_BATTERY"
+    assert rig.goals() == []
+
+
+async def test_return_replaces_a_walking_goal_like_nav_goto(make_config):
+    """Anyone may send a new goal while a tapped one walks (NAV_SHARED)."""
+    rig = await nav_rig(make_config)
+    await rig.goto(who="operator-1")
+    cmd = await _return(rig, who="operator-2")
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.safety.control_owner == "nav:ret-1"
+
+
+async def test_a_program_with_a_return_step_is_refused(make_config):
+    """test_program_with_return_step_refused: Return home inside a mission
+    program is a follow-up, not this change."""
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    step = {"kind": "command", "blockId": "home", "label": "Home", "type": "RETURN", "params": dict(HOME)}
+    await sender.handle_command(_start([LINE_WALK_STEP, step]))
+    assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: a mission may not send RETURN")
+    assert executor.calls == []
+
+
+async def test_a_mission_may_not_send_return(make_config):
+    rig = await nav_rig(make_config)
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="mission:r1")
+    assert cmd.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert rig.goals() == []
+
+
+def test_return_ends_a_goal_waiting_for_its_position_like_nav_goto():
+    from command_sender import RECHECK_ENDED_BY, SITE_MOVE_LOCKED_COMMAND_TYPES
+    assert RECHECK_ENDED_BY["RETURN"] == RECHECK_ENDED_BY["NAV_GOTO"]
+    assert "RETURN" in SITE_MOVE_LOCKED_COMMAND_TYPES

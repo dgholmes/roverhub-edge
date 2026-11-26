@@ -73,6 +73,8 @@ CONFIRM_YAW_DEG = 10.0
 RECHECK_ENDED_BY = {
     "NAV_CANCEL": "operator",
     "NAV_GOTO": "superseded",
+    # Return home (0.0.33) replaces the waiting goal as a NAV_GOTO does.
+    "RETURN": "superseded",
     "START_MISSION": "superseded",
     "TAKE_CONTROL": "operator_took_control",
     "RELEASE_CONTROL": "release_control",
@@ -281,10 +283,23 @@ def _chosen_floor(map_id: str) -> Optional[int]:
 SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
-    "SET_LIDAR_MOUNT",
+    "SET_LIDAR_MOUNT", "RETURN",
 })
 SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
+
+# RETURN (Return home, 0.0.33) while a mission run exists, running or paused
+# (designer's call 9). NAV_GOTO is stopped by a running run only because the
+# mission holds control; a paused run -- an E-Stop pause lets go of that hold
+# -- is guarded only in the console. RETURN gets the check on the bridge
+# (whether NAV_GOTO should too is a follow-up). After an E-Stop the choice is
+# Resume, or Stop mission then Return home.
+RETURN_RUN_ACTIVE_REFUSAL = ("REJECTED_RUN_ACTIVE: a mission run is active on this robot "
+                             "-- resume it, or stop it, before returning home")
+
+# ReturnParams (0.0.33). getattr: a device whose shared/ is older refuses
+# RETURN with a reason rather than failing to import.
+_ReturnParams = getattr(_commands_schema, "ReturnParams", None)
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
@@ -499,6 +514,14 @@ class CommandSender:
         route leg is checked against it."""
         self._nav_map_hash = nav_map_hash
 
+    def _mission_run_exists(self) -> bool:
+        """A mission run exists, running or paused, or a start is warming up
+        (MissionExecutor.has_run)."""
+        executor = self._mission_executor
+        if executor is None:
+            return False
+        return bool(getattr(executor, "has_run", False)) or executor.active_run is not None
+
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
         return executor is not None and bool(getattr(executor, "lying_down", False))
@@ -559,6 +582,13 @@ class CommandSender:
         self._advance(command, "cloud_validated", ack)
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
             command.failure_reason = SITE_MOVING_REFUSAL
+            self._advance(command, "execution_failed", ack)
+            return command
+        if command.type == "RETURN" and self._mission_run_exists():
+            # Ahead of the gate, so a running run reads as itself rather than
+            # as its hold (REJECTED_NOT_CONTROL_OWNER). Checked again at the
+            # hand-over (_nav_goto's may_start), past the awaits below.
+            command.failure_reason = RETURN_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
         if command.type == "ESTOP":
@@ -984,6 +1014,11 @@ class CommandSender:
                 raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
         elif command.type == "NAV_GOTO":
             await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by)
+        elif command.type == "RETURN":
+            # Return home (0.0.33): NAV_GOTO's path with the floor's home as
+            # the goal, reported with purpose "return".
+            await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by,
+                                 purpose="return")
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
         elif command.type == "NAV_RESOLVE":
@@ -1653,14 +1688,28 @@ class CommandSender:
 
     async def _nav_goto(
         self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None,
-        initiated_by: Optional[str] = None,
+        initiated_by: Optional[str] = None, purpose: str = "goto",
     ) -> None:
         """NAV_GOTO: walk to a map point. New work (battery tier 3, checked by
         the gate); refused if the supervisor would refuse it, so the remote,
         an operator holding control, localisation and /joy all count. Returns
-        once Nav2 accepts the goal; the walk's outcome is StateUpdate.nav_goal."""
+        once Nav2 accepts the goal; the walk's outcome is StateUpdate.nav_goal.
+
+        RETURN (`purpose="return"`, 0.0.33): the same walk to the pose its
+        ReturnParams carry -- the floor's home, which the backend checked
+        against the stored one -- with every check here, and refused
+        REJECTED_RUN_ACTIVE while a mission run exists."""
         nav = self._require_nav()
-        goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
+        if purpose == "return":
+            if _ReturnParams is None:
+                raise SdkExecutionError(
+                    "REJECTED_INVALID_PARAMS: this device's shared/ predates RETURN -- update it to "
+                    "0.0.33 with update_edge.sh")
+            home = _validated(_ReturnParams, params, ("x_m", "y_m", "yaw_rad"))
+            goal = NavGotoParams(x_m=home.x_m, y_m=home.y_m, yaw_rad=home.yaw_rad, map_id=home.map_id,
+                                 floor_id=home.floor_id, map_hash=home.map_hash)
+        else:
+            goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
         # getattr: a device whose shared/ predates 0.0.20 has no such field.
         self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal")
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
@@ -1691,6 +1740,10 @@ class CommandSender:
             # nav.active is still false then, so SET_SITE did not refuse.
             if self._site_moving:
                 return SITE_MOVING_REFUSAL
+            # A run started across the awaits above (its warm-up holds no
+            # control yet, so nothing else here would see it).
+            if purpose == "return" and self._mission_run_exists():
+                return RETURN_RUN_ACTIVE_REFUSAL
             return None
 
         # A route leg (0.0.16) runs under its mission's hold. Its top speed is
@@ -1702,7 +1755,7 @@ class CommandSender:
         # supervisor applies this cap, so the smaller of the two always wins.
         mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
-                        initiated_by=initiated_by)
+                        initiated_by=initiated_by, purpose=purpose)
 
     async def resend_nav_goal(
         self, goal_id: str, goal: NavGotoParams, initiated_by: Optional[str], *, robot_id: str = "",

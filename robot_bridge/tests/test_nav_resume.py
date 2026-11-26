@@ -542,3 +542,30 @@ async def test_without_the_resend_wired_or_with_no_wait_it_ends_as_before(make_c
         await _walking_then_stopped(rig)
         assert rig.nav.status.state == "refused" and rig.nav.status.reason.startswith(WALK_LOST)
         assert not rig.nav.rechecking
+
+
+# --- Return home (0.0.33) -----------------------------------------------------------
+
+
+async def test_a_return_home_resumes_as_a_return(make_config):
+    """The resend goes out as a NAV_GOTO (resend_nav_goal), but it is the same
+    goal: the console must keep reading "Returning home", not a tapped walk."""
+    rig = await _rig(make_config)
+    params = {"x_m": 1.5, "y_m": -2.0, "yaw_rad": 0.5, "map_id": NAV_MAP, "floor_id": "f1"}
+    task = asyncio.ensure_future(rig.send("RETURN", "operator-1", params, "goal-1"))
+    await rig.until_goal_sent(1, task)
+    await rig.answer("accepted")
+    assert (await task).current_stage == "execution_completed"
+    assert rig.sup.armed and rig.nav.status.purpose == "return"
+    await _advance(rig, 0.1)
+    await _walk_stop(rig)
+    _assert_waiting(rig)
+
+    await _advance(rig, 3.0)
+    _idle(rig, "reseeded", moved=0.26)
+    await _nav_settle()
+    await rig.nav.check_once()
+    await _resumed(rig)
+
+    assert rig.nav.status.state == "active" and rig.sup.armed
+    assert {s.purpose for s in rig.statuses} == {"return"}

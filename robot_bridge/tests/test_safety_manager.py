@@ -1115,3 +1115,56 @@ def test_resume_is_locked_while_the_robot_is_in_passive(make_config):
 def test_resume_is_new_work_for_the_battery(make_config):
     r = SafetyManager(make_config()).check("RESUME", True, 10.0, "quad", sdk_state="balance_stand")
     assert r.rejection_code == "REJECTED_LOW_BATTERY"
+
+
+# --- RETURN: Return home (0.0.33) -------------------------------------------------
+# Wherever NAV_GOTO is: a walk on the nav path, new work for the battery, and a
+# person's command that a program may not carry.
+
+
+def test_return_is_in_every_set_nav_goto_is_in():
+    import safety_manager as sm
+    for name in ("PASSIVE_LOCKED_COMMAND_TYPES", "MISSION_FORBIDDEN_STEP_TYPES", "NAV_SHARED_COMMAND_TYPES",
+                 "SURVEY_LOCKED_COMMAND_TYPES", "MAP_SYNC_LOCKED_COMMAND_TYPES"):
+        assert "RETURN" in getattr(sm, name), name
+    # Unlike NAV_GOTO, a mission never sends one at all.
+    assert "RETURN" in sm.MISSION_FORBIDDEN_COMMAND_TYPES
+
+
+def test_program_with_return_step_refused(make_config):
+    from safety_manager import mission_command_allowed, mission_step_allowed
+    assert mission_step_allowed("RETURN") is False
+    assert mission_command_allowed("RETURN") is False
+    s = _mission_safety(make_config, "mission:r1")
+    r = s.check("RETURN", True, 80.0, "quad", initiated_by="mission:r1", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+
+
+def test_return_battery_tier_matches_nav_goto(make_config):
+    """Designer's call 3: NAV_GOTO's tier (refused below 15 %). The drive-floor
+    tier is the alternative once home is a charger: one line."""
+    from safety_manager import battery_tier
+    from shared.schemas.robot_capabilities import capabilities_for
+    caps = capabilities_for("quad")
+    assert battery_tier("RETURN", None, caps) == battery_tier("NAV_GOTO", None, caps) == "new_work"
+    s = SafetyManager(make_config(safety_min_battery_pct=15.0, safety_drive_floor_battery_pct=5.0))
+    for t in ("NAV_GOTO", "RETURN"):
+        assert s.check(t, True, 10.0, "quad", sdk_state="walk").rejection_code == "REJECTED_LOW_BATTERY"
+        assert s.check(t, True, None, "quad", sdk_state="walk").rejection_code == "REJECTED_BATTERY_UNKNOWN"
+        assert s.check(t, True, 80.0, "quad", sdk_state="walk").approved
+
+
+def test_return_refused_under_the_latch_and_in_passive(make_config):
+    s = SafetyManager(make_config())
+    assert s.check("RETURN", True, 80.0, "quad", sdk_state="passive").rejection_code == "REJECTED_ROBOT_IN_PASSIVE"
+    s.trigger_estop()
+    assert s.check("RETURN", True, 80.0, "quad", sdk_state="walk").rejection_code == "REJECTED_ESTOP"
+
+
+def test_anyone_may_send_return_while_a_nav_goal_walks_but_not_over_a_person(make_config):
+    s = SafetyManager(make_config())
+    s.acquire_control(NAV_OWNER_PREFIX + "goal-1")
+    assert s.check("RETURN", True, 80.0, "quad", initiated_by="operator-2", sdk_state="walk").approved
+    s.acquire_control("operator-1")
+    r = s.check("RETURN", True, 80.0, "quad", initiated_by="operator-2", sdk_state="walk")
+    assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"

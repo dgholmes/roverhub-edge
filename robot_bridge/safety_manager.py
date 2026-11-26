@@ -50,6 +50,8 @@ GAIT_FOLLOWS_ROBOT_COMMAND_TYPES = {"DRIVE"}
 PASSIVE_LOCKED_COMMAND_TYPES = {
     # RESUME (0.0.16) restarts a blocked run, which stands the robot up first.
     "TAKE_CONTROL", "START_MISSION", "NAV_GOTO", "RESUME",
+    # Return home (0.0.33) walks on NAV_GOTO's path.
+    "RETURN",
     # Answering a stuck walk with a route or a retry walks it (0.0.27).
     "NAV_RESOLVE",
     "SET_STATE", "SET_GAIT", "CHANGE_MODE", "VELOCITY_SEQUENCE", "DRIVE",
@@ -107,6 +109,11 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "USE_NAV_MAP",
     # Moving the robot to another site (0.0.29) restarts the bridge: the same.
     "SET_SITE",
+    # Return home (0.0.33) is a person's, like a tapped goal, and unlike
+    # NAV_GOTO a mission never sends one at all (it stays in
+    # MISSION_FORBIDDEN_COMMAND_TYPES below). A "Return home" step in programs
+    # is a follow-up, not part of 0.0.33.
+    "RETURN",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -127,7 +134,9 @@ NAV_OWNER_PREFIX = "nav:"
 # person wins (Review Focus #4). NAV_RESOLVE (0.0.27) answers a stuck walk,
 # and like NAV_GOTO anyone may send it -- the gates that follow, and the
 # supervisor's, still apply to a route or a retry.
-NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "RESET_POSITION", "RELEASE_CONTROL"})
+# RETURN (0.0.33, Return home) replaces a walking goal as NAV_GOTO does.
+NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "RESET_POSITION", "RELEASE_CONTROL",
+                                      "RETURN"})
 
 # While a survey has the lidar (survey_controller.lidar_held: starting,
 # recording, saving) the nav stack has none: it has yielded the lidar
@@ -136,6 +145,8 @@ NAV_SHARED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "RESET_POSITION
 # latch, so the operator reads why. DRIVE and the manual controls are not here:
 # a survey is driven by hand.
 SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
+                                         # Return home walks like NAV_GOTO (0.0.33).
+                                         "RETURN",
                                          # No map server runs to reload (0.0.26).
                                          "SYNC_MAP",
                                          # Nor a nav stack to restart (0.0.29).
@@ -155,7 +166,9 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
 # So is moving the robot to another site (SET_SITE): the bridge restarts, and
 # would leave the map half-replaced.
 MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
-                                           "START_SURVEY", "REPROCESS_SURVEY", "SET_SITE"})
+                                           "START_SURVEY", "REPROCESS_SURVEY", "SET_SITE",
+                                           # Return home walks like NAV_GOTO (0.0.33).
+                                           "RETURN"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -242,7 +255,10 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
 # off, as it always has (a gRPC-only host has no reading to gate on).
 # NAV_CANCEL ends a walk and RESET_POSITION moves nothing (it seeds the
 # localiser), so both are tier 1. NAV_GOTO is new work and falls through to
-# tier 3 like every type not listed here.
+# tier 3 like every type not listed here, and so is RETURN (Return home,
+# 0.0.33; designer's call: the drive-home tier, down to the floor, is the
+# alternative once home is a charger -- adding it to
+# BATTERY_DRIVE_HOME_COMMAND_TYPES is the one-line change).
 # STOP_SURVEY ends a recording and the settings move nothing (0.0.23):
 # tier 1. START_SURVEY is new work (tier 3).
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({

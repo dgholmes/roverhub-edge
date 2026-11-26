@@ -354,7 +354,9 @@ def test_the_site_move_lock_never_holds_a_stop():
     locked = command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES
     assert locked == {"SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY",
                       "DELETE_SURVEY_RECORDING", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL",
-                      "FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT"}
+                      "FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT",
+                      # Return home walks like NAV_GOTO (0.0.33).
+                      "RETURN"}
     for stop in ("ESTOP", "RESET_ESTOP", "STOP_MISSION", "RELEASE_CONTROL", "NAV_CANCEL", "STOP_SURVEY",
                  "SET_STATE", "DRIVE"):
         assert stop not in locked
