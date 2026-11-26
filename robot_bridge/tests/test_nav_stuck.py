@@ -131,6 +131,70 @@ def test_no_progress_over_the_window():
     assert d.reason(40.0) == "no_progress"
 
 
+def test_a_plan_length_never_refreshed_is_not_the_distance_to_go():
+    # 2026-11-26: the plan-once tree sends one 10.1 m plan and the relay repeats
+    # it every 2 s with that same length. The robot walked 5 m of it in 30 s
+    # and was called stuck. on_path alone must record no distance.
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 41):
+        d.on_path(_path(length=10.1), float(t))        # a new object each time: the keepalive
+    assert d.reason(40.0) is None
+
+
+def test_measure_reads_what_is_left_of_the_plan_from_the_robot():
+    plan = _path(length=10.0, points=((0.0, 0.0), (10.0, 0.0)))
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 41):
+        d.measure(plan, (0.1 * t, 0.0), float(t))      # 4 m in 40 s, plan length unchanged
+    assert d.reason(40.0) is None                      # 3 m inside the 30 s window
+
+
+def test_a_robot_that_stays_put_on_the_plan_is_still_stuck():
+    plan = _path(length=10.0, points=((0.0, 0.0), (10.0, 0.0)))
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 41):
+        d.measure(plan, (0.2 + 0.001 * t, 0.0), float(t))   # 4 cm in 40 s: the 11:37 walk
+    assert d.reason(40.0) == "no_progress"
+
+
+def test_measure_records_nothing_without_a_plan_or_a_position():
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 41):
+        d.measure(None, (0.0, 0.0), float(t))
+        d.measure(_path(), None, float(t))
+        d.measure(_path(points=()), (0.0, 0.0), float(t))
+    assert d.reason(40.0) is None                      # unknown is not "no progress"
+
+
+def test_detect_stuck_samples_the_plan_each_second_from_the_robot():
+    import types
+
+    from nav_goals import NavGoalController
+    plan = _path(length=10.0, points=((0.0, 0.0), (10.0, 0.0)))
+    det = nav_stuck.StuckDetector()
+    det.reset(0.0)
+    me = types.SimpleNamespace(
+        _stuck_schema=object(), _accepted=True, _supervisor=types.SimpleNamespace(armed=True),
+        _clock=lambda: me.t, _route=None, _link=types.SimpleNamespace(last_nav_path=plan),
+        _detector=det, _route_sampled_at=None, t=0.0, x=0.0, _robot_xy=lambda: (me.x, 0.0))
+    reasons = set()
+    for step in range(0, 801):                         # 40 s at 20 Hz, 0.15 m/s
+        me.t = step * 0.05
+        me.x = 0.15 * me.t
+        reasons.add(NavGoalController._detect_stuck(me))
+    assert reasons == {None}
+    me.x_fixed = me.x
+    me._robot_xy = lambda: (me.x_fixed, 0.0)
+    for step in range(801, 1601):                      # now it stops walking
+        me.t = step * 0.05
+        reasons.add(NavGoalController._detect_stuck(me))
+    assert reasons == {None, "no_progress"}
+
+
 def test_progress_is_not_stuck_and_nothing_is_judged_before_the_window():
     d = nav_stuck.StuckDetector()
     d.reset(0.0)

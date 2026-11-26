@@ -789,11 +789,16 @@ class NavGoalController:
             return None
         now = self._clock()
         route = self._route
+        sample = None
         if route is None:
-            self._detector.on_path(self._link.last_nav_path, now)
-        elif self._route_sampled_at is None or now - self._route_sampled_at >= nav_stuck.ROUTE_SAMPLE_S:
+            sample = self._link.last_nav_path
+            self._detector.on_path(sample, now)
+        if self._route_sampled_at is None or now - self._route_sampled_at >= nav_stuck.ROUTE_SAMPLE_S:
             self._route_sampled_at = now
-            self._detector.distance(now, nav_stuck.remaining_length(route.points, self._robot_xy()))
+            if route is not None:
+                self._detector.distance(now, nav_stuck.remaining_length(route.points, self._robot_xy()))
+            else:
+                self._detector.measure(sample, self._robot_xy(), now)
         return self._detector.reason(now)
 
     def _begin_stuck(self, reason: str) -> None:

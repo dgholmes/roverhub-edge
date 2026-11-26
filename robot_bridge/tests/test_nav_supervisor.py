@@ -18,7 +18,7 @@ from drive_channel import DriveChannel
 from joy_driver import JoyDriver
 from main import _LatestState
 from nav_link import SCAN_SOURCES, CmdVel, NavLink
-from nav_supervisor import BACK_SCAN_STALE_MIN_S, NAV_OWNER_PREFIX, STATE_STALE_S, NavSupervisor
+from nav_supervisor import BACK_SCAN_STALE_MIN_S, NAV_OWNER_PREFIX, NEAR_SCAN_STALE_MIN_S, STATE_STALE_S, NavSupervisor
 from safety_manager import SafetyManager
 from shared.schemas.robot_state import RobotPosition
 from test_joy_driver import FakeLink as FakeJoyLink
@@ -505,11 +505,52 @@ def test_the_scan_sources_are_checked_in_order_lidar_front_back():
     assert SCAN_SOURCES == ("lidar", "front", "back")
 
 
-@pytest.mark.parametrize("source", ["lidar", "front"])
-def test_may_drive_refuses_a_stale_scan(rig, source):
+def test_may_drive_refuses_a_stale_lidar_scan(rig):
     r = rig()
-    r.link.scan_ages[source] = 0.6  # the default limit is 500 ms
-    assert r.sup.may_drive() == f"scan_stale: {source}"
+    r.link.scan_ages["lidar"] = 0.6  # the default limit is 500 ms
+    assert r.sup.may_drive() == "scan_stale: lidar"
+
+
+def test_may_drive_refuses_a_stale_front_scan_past_the_near_field_floor(rig):
+    r = rig()
+    r.link.scan_ages["front"] = 0.76  # NEAR_SCAN_STALE_MIN_S is 0.75
+    assert r.sup.may_drive() == "scan_stale: front"
+
+
+# --- the robot's own front scan (2026-11-26) --------------------------------------
+#
+# Its holes reach 479 ms in the robot's own stamps (measured on rover-jetson),
+# which stopped a Return home `scan_stale: front` at the 500 ms limit. Like the
+# rear scan it gets a floor; the lidar, with gaps of 128 ms at worst, does not.
+
+
+def test_the_near_field_floor_is_three_quarters_of_a_second():
+    assert NEAR_SCAN_STALE_MIN_S == 0.75
+
+
+def test_a_front_scan_under_the_near_field_floor_passes(rig):
+    r = rig()
+    r.fresh()
+    r.link.scan_ages["front"] = 0.7  # a 479 ms hole plus the report's phase
+    assert r.sup.may_drive() is None
+
+
+def test_a_front_scan_gets_the_floor_whichever_way_the_robot_goes(rig):
+    r = rig()
+    r.fresh(CmdVel(vx=-0.1, vy=0.0, wz=0.0, captured_at=0.0))
+    r.link.scan_ages["front"] = 0.7
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["front"] = 0.76
+    assert r.sup.may_drive() == "scan_stale: front"
+
+
+def test_a_longer_configured_limit_wins_over_the_near_field_floor(rig):
+    r = rig(scan_stale_ms=1500)
+    r.fresh()
+    r.link.scan_ages["front"] = 1.4
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["front"] = 1.51
+    assert r.sup.may_drive() == "scan_stale: front"
 
 
 def test_may_drive_refuses_a_stale_rear_scan_past_its_own_floor(rig):
@@ -553,13 +594,6 @@ def test_a_rear_scan_past_its_floor_refuses_while_walking_forwards(rig):
     assert r.sup.may_drive() == "scan_stale: back"
 
 
-def test_the_front_scan_keeps_the_normal_limit(rig):
-    r = rig()
-    r.fresh()
-    r.link.scan_ages["front"] = 0.6
-    assert r.sup.may_drive() == "scan_stale: front"
-
-
 def test_the_lidar_keeps_the_normal_limit(rig):
     r = rig()
     r.fresh()
@@ -570,9 +604,9 @@ def test_the_lidar_keeps_the_normal_limit(rig):
 def test_a_rear_scan_gets_the_normal_limit_while_nav2_sends_the_robot_backwards(rig):
     r = rig()
     r.fresh(CmdVel(vx=-0.1, vy=0.0, wz=0.0, captured_at=0.0))
-    r.link.scan_ages["back"] = 0.5
+    r.link.scan_ages["back"] = 0.75  # the near-field floor, not the rear's 1 s
     assert r.sup.may_drive() is None
-    r.link.scan_ages["back"] = 0.6
+    r.link.scan_ages["back"] = 0.76
     assert r.sup.may_drive() == "scan_stale: back"
 
 
@@ -583,14 +617,14 @@ def test_a_stale_reverse_sample_still_takes_the_floor_away(rig):
     r = rig(clock=clock)
     r.fresh(CmdVel(vx=-0.1, vy=0.0, wz=0.0, captured_at=0.0))
     clock.t = 10.4  # past cmd_vel_stale_ms
-    r.link.scan_ages["back"] = 0.6
+    r.link.scan_ages["back"] = 0.8
     assert r.sup.may_drive() == "scan_stale: back"
 
 
 def test_a_non_finite_vx_is_not_taken_as_forwards(rig):
     r = rig()
     r.fresh(CmdVel(vx=float("nan"), vy=0.0, wz=0.0, captured_at=0.0))
-    r.link.scan_ages["back"] = 0.6
+    r.link.scan_ages["back"] = 0.8
     assert r.sup.may_drive() == "scan_stale: back"
 
 
@@ -627,7 +661,12 @@ def test_may_drive_allows_scans_at_the_limit_and_refuses_just_past_it(rig):
     r = rig()
     r.link.scan_ages = {source: 0.5 for source in SCAN_SOURCES}
     assert r.sup.may_drive() is None
-    r.link.scan_ages["front"] = 0.501
+    r.link.scan_ages["lidar"] = 0.501  # the lidar keeps the configured limit
+    assert r.sup.may_drive() == "scan_stale: lidar"
+    r.link.scan_ages["lidar"] = 0.5
+    r.link.scan_ages["front"] = 0.75  # the near-field floor
+    assert r.sup.may_drive() is None
+    r.link.scan_ages["front"] = 0.751
     assert r.sup.may_drive() == "scan_stale: front"
     r.link.scan_ages["front"] = 0.5
     r.link.scan_ages["back"] = 1.0  # the rear scan's own floor, walking forwards
@@ -773,7 +812,7 @@ async def test_a_scan_going_stale_mid_drive_stops_cancels_and_says_so(rig):
     r.sup.arm()
     async with Running(r.sup):
         await wait_for(lambda: len(r.drive.sets) >= 2)
-        r.link.scan_ages["front"] = 0.7
+        r.link.scan_ages["front"] = 0.8
         await wait_for(lambda: reasons)
         sets_at_refusal = len(r.drive.sets)
         assert r.log[sets_at_refusal:] == [("stop",), ("cancel",)]

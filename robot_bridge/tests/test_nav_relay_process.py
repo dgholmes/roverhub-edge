@@ -340,7 +340,7 @@ def test_the_child_reports_scan_ages_on_a_timer():
     assert "for name, topic in SCAN_TOPICS.items()" in main_body
     assert "create_timer(1.0 / SCAN_REPORT_HZ" in main_body
     assert '_emit({"scans": scan_report(' in main_body
-    assert nav_relay_process.SCAN_REPORT_HZ == 5.0
+    assert nav_relay_process.SCAN_REPORT_HZ == 20.0
 
 
 # ---- goal status mapping and the tracker ---------------------------------

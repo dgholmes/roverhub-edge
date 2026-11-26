@@ -112,7 +112,12 @@ class StuckDetector:
 
     def on_path(self, sample, now: float) -> None:
         """A planned-path line (NavLink.last_nav_path); the same object twice
-        counts once."""
+        counts once. Only the planner's failures are judged here. The distance
+        still to go is NOT the line's `length_m`: the tree plans once per goal
+        (since 2026-11-19) and the relay re-sends that plan every 2 s with its
+        original length, so a walk that never replans would read "no progress"
+        however far it went (2026-11-26: 4.7 m and 5.0 m walked, both called
+        stuck). `measure` takes what is left of the plan from the robot."""
         if sample is None or sample is self._last_path:
             return
         self._last_path = sample
@@ -121,8 +126,14 @@ class StuckDetector:
                 self._failing_since = now
             return
         self._failing_since = None
-        if sample.points and sample.length_m is not None:
-            self.distance(now, sample.length_m)
+
+    def measure(self, sample, robot, now: float) -> None:
+        """The distance still to go: what is left of the latest plan from the
+        robot's place on it. Nothing is recorded without a plan or a position
+        -- an unknown is not "no progress"."""
+        if sample is None or robot is None or len(sample.points) < 2:
+            return
+        self.distance(now, remaining_length(sample.points, robot))
 
     def distance(self, now: float, distance_m: Optional[float]) -> None:
         if distance_m is None or not math.isfinite(distance_m):

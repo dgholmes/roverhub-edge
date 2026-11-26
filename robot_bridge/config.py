@@ -492,8 +492,9 @@ class BridgeConfig:
                 "nav_cmd_vel_stale_ms (NAV_CMD_VEL_STALE_MS) must be an integer in 1..1000 ms "
                 f"-- a /cmd_vel older than this stops the drive -- got {stale!r}"
             )
-        # The floor is the relay child's 5 Hz report period: any lower and the
-        # gap between two reports alone would refuse every walk.
+        # The floor was the relay child's 5 Hz report period (20 Hz since
+        # 2026-11-26; the floor stays, it is cheap): any lower and the gap
+        # between two reports alone would refuse every walk.
         scan = self.nav_scan_stale_ms
         if type(scan) is not int or not 200 <= scan <= 2000:
             raise ValueError(

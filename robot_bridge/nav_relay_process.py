@@ -579,10 +579,15 @@ SCAN_TOPICS = {
     "back": "/back_scan_now",
 }
 # How often the ages are reported. The bridge's limit (NAV_SCAN_STALE_MS) has a
-# floor of 200 ms because of this: a gap between two reports is an age too.
+# floor of 200 ms because of this: a gap between two reports is an age too. It
+# was 5 Hz until 2026-11-26: a scan that arrived just after a report was not
+# seen for up to 200 ms, which on top of the robot's own 300-480 ms holes in
+# /front_scan crossed the bridge's 500 ms (about 50 times an hour, estimated
+# from the 11:42-14:42 bag). At 20 Hz the report adds at most 50 ms. A line is
+# ~100 bytes.
 # The arrivals and this report each run in their own callback group, never the
 # node's default one (2026-11-24; see where they are subscribed in main()).
-SCAN_REPORT_HZ = 5.0
+SCAN_REPORT_HZ = 20.0
 
 # The measured speed (THE MEASURED SPEED in the module doc): reported at the
 # rate the bridge's closed loop runs (joy_mapping.JOY_HZ), each report the mean
