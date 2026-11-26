@@ -13,8 +13,10 @@ reporting and where the console got it from.
 | Make the reservations (§4) | The travel router's admin page |
 | Check the result (§6) | The console, and one `curl` from the laptop |
 
-This is network configuration, not code. Nothing here edits a `.env` or
-restarts a bridge. It pairs with the bridge advertising its own video address
+This is network configuration, not code. Nothing here is needed to make the
+video address be discovered: advertisement needs no `.env` edit and no bridge
+restart. The one `.env` edit the booth setup can need is pointing each
+device's `CLOUD_MQTT_URL` at the laptop's reserved address (§4). It pairs with the bridge advertising its own video address
 (schema `0.0.34`, design
 `docs/superpowers/specs/2026-11-26-edge-address-discovery-design.md` in the root
 repo): advertisement makes a moved lease heal itself, and reservations stop the
@@ -144,9 +146,20 @@ That rule means, by construction:
 - It names no interface, so it works the same on the Jetson and the Pi.
 - It is re-derived on every registration publish, and the registration is
   re-sent every heartbeat, so a new lease corrects itself without anyone acting.
-- If the bridge cannot read its socket, the field is `None` and the bridge logs
-  `video base URL unknown, registering without it` once. That means "this
-  device does not report one", never "no video".
+- If the bridge has never been able to read its socket, the field is `None` and
+  the bridge logs `video base URL unknown, registering without it` once. That
+  means "this device does not report one", never "no video".
+
+**What the bridge refuses to advertise, and what it does when it cannot read
+its connection.** The bridge never advertises a link-local address (`fe80::/10`,
+`169.254.x.x`) or one with an IPv6 zone id (`%wlan0`), because no browser can
+use them; it treats those like an unreadable connection. If it cannot read its
+connection to the broker for a moment (a reconnect), it keeps republishing the
+last good address instead of publishing nothing, so a reconnect does not blank
+the console's video (it logs `reusing the previous address` once). A moved lease
+is picked up on the next publish that can read the connection. A freshly
+restarted bridge has no last good address, so it advertises nothing until its
+first successful connect.
 
 **Its limits, stated plainly:**
 
@@ -168,17 +181,23 @@ That rule means, by construction:
 ## 6. Check the result
 
 **In the console:** Fleet › open the robot › the **Edge device** tab › the
-**Device** section. The device-address row shows the address the console will
-fetch video from, and a label saying where that address came from:
+**Device** section. Three rows matter:
 
-| Label | Meaning |
+- **Video address** is the address the console will fetch video from.
+- **Address from** says where that address came from (the badges below).
+- **Last reported** says when the device last sent its registration.
+
+| Address from | Meaning at the booth |
 |---|---|
-| **Reported by the device** | Advertisement is working. This is the goal |
-| **Set in this console** | It comes from the console's own `.env` (`VITE_EDGE_VIDEO_BASE_URLS`, or the single-device `VITE_EDGE_VIDEO_BASE_URL`). If it should be advertised, remove the entry (§5) |
-| **The device does not report one** | The bridge is older than `0.0.34`, or could not read its own address. Update it with `update_edge.sh` |
+| **Reported by the device** | The device told the console its address. Advertisement is working. This is the goal |
+| **Set in this console** | The console's own `.env` (`VITE_EDGE_VIDEO_BASE_URLS`, or the single-device `VITE_EDGE_VIDEO_BASE_URL`) is in use, and it **wins over** whatever the device reports. A stale entry hides advertisement; if the device should be the source, remove the entry (§5) |
+| **The device does not report one** | The bridge is older than `0.0.34`, or has not yet been able to read its own address. Update it with `update_edge.sh`, or wait for its first connect |
 
-The same section says when the address was last reported. Org › Devices shows
-the device address for every robot in one table.
+A reported address only says the device claims it; it does not prove the laptop
+can reach it (§5). The "For developers" block has a separate row also called
+"Device address" that shows only the host, used for the SSH hints. It is not
+the video address. Org › Devices shows the **Video address** for every robot in
+one table.
 
 **From the laptop, the quick proof that the device is reachable.** Which
 command depends on the device's `VIDEO_SOURCE`:
