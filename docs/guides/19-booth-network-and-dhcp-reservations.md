@@ -172,9 +172,10 @@ first successful connect.
   the device advertises. That is deliberate: it is the repair you have at a
   venue when the advertised address is wrong. But it also means a **stale entry
   hides advertisement completely.** To see advertisement working, remove that
-  robot's entry from `roverhub-frontend/.env` and restart the dev server. (A
-  single-device `VITE_EDGE_VIDEO_BASE_URL` is used only when a robot has
-  neither.)
+  robot's entry from `roverhub-frontend/.env` and restart the dev server (see
+  "Before the show" in §6). The single-device `VITE_EDGE_VIDEO_BASE_URL` is
+  different: it is only a fallback, used when a robot has neither a per-robot
+  entry nor a reported address.
 
 ---
 
@@ -190,8 +191,19 @@ first successful connect.
 | Address from | Meaning at the booth |
 |---|---|
 | **Reported by the device** | The device told the console its address. Advertisement is working. This is the goal |
-| **Set in this console** | The console's own `.env` (`VITE_EDGE_VIDEO_BASE_URLS`, or the single-device `VITE_EDGE_VIDEO_BASE_URL`) is in use, and it **wins over** whatever the device reports. A stale entry hides advertisement; if the device should be the source, remove the entry (§5) |
+| **Set in this console** | The console's own `.env` is in use. A per-robot `VITE_EDGE_VIDEO_BASE_URLS` entry **wins over** whatever the device reports, and a stale one hides advertisement: if the device should be the source, remove the entry (§5). The single `VITE_EDGE_VIDEO_BASE_URL` is only a fallback, shown when the device reports nothing; if that is what you are seeing, the device is not reporting an address (compare the next row, and check its bridge is `0.0.34` or later) |
 | **The device does not report one** | The bridge is older than `0.0.34`, or has not yet been able to read its own address. Update it with `update_edge.sh`, or wait for its first connect |
+
+### Before the show
+
+1. On the exhibition laptop, open `roverhub-frontend/.env` and **remove every
+   `VITE_EDGE_VIDEO_BASE_URLS` entry** of the form
+   `rover-<name>=http://<old-ip>:8090`. A stale entry hides the correct
+   advertised address, so the badge reads **Set in this console** and the video
+   stays dead.
+2. Restart the dev server (the `.env` is read at start-up).
+3. In the console, check each robot's **Address from** reads **Reported by the
+   device**.
 
 A reported address only says the device claims it; it does not prove the laptop
 can reach it (§5). The "For developers" block has a separate row also called

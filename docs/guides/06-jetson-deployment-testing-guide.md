@@ -783,6 +783,12 @@ VITE_EDGE_VIDEO_BASE_URL=http://<jetson-wlan0-ip>:8090
 VITE_USE_REAL_BACKEND=true
 ```
 
+A bridge on schema `0.0.34` or later reports its own video address in its
+registration, so the console needs no address here; `VITE_EDGE_VIDEO_BASE_URL`
+is now only a fallback for a device that reports nothing (a per-robot
+`VITE_EDGE_VIDEO_BASE_URLS` entry is an override that wins over the report).
+See guide 19.
+
 Restart the frontend dev server after editing `.env` — Vite reads `.env`
 once at startup and does not hot-reload it.
 
@@ -802,7 +808,7 @@ once at startup and does not hot-reload it.
 | gRPC connection to `192.168.5.2:50051` times out/resets (`Failed to connect to remote host`), even though `ping 192.168.5.2` works fine | **Not expected** — despite an earlier (now-corrected) note in this guide, this has been root-caused to a robot-side firewall on the specific unit affected, not a general SDK/wired limitation. Work through `02-vendor-high-level-examples-testing-guide.md` §4 (nmap filtered-vs-closed, cross-host verification, UDP fingerprint test) before falling back to the robot's WiFi address as a workaround — see §1. |
 | Moves, missions and take-control fail `REJECTED_BATTERY_UNKNOWN`, while E-Stop, sit and lights still work | No battery reading: gRPC has no battery field, and battery comes only from DDS BMS. Either DDS is off or `lower_state` is silent (see guide 09 §3.1). Set `SAFETY_MIN_BATTERY_PCT=0` in `.env` while DDS is off. |
 | Missions and walks fail `REJECTED_LOW_BATTERY`, but take-control and driving still work | Working as designed: the battery is below `SAFETY_MIN_BATTERY_PCT`, which holds back new work only. Drive the robot home. Under `SAFETY_DRIVE_FLOOR_BATTERY_PCT` driving is refused too (`REJECTED_BATTERY_CRITICAL`); sit or safe-stop it instead. See "The battery gate: three tiers". |
-| Frontend shows the static camera placeholder instead of real video | `VITE_EDGE_VIDEO_BASE_URL` unset/wrong, dev server not restarted after `.env` edit, or DDS not actually connected yet (`dds_connected` still `false` in telemetry). |
+| Frontend shows the static camera placeholder instead of real video | `VITE_EDGE_VIDEO_BASE_URL` unset/wrong and the bridge reporting no address of its own (schema older than 0.0.34), a stale per-robot `VITE_EDGE_VIDEO_BASE_URLS` entry overriding the reported one (guide 19), dev server not restarted after `.env` edit, or DDS not actually connected yet (`dds_connected` still `false` in telemetry). |
 
 ## 12. If something needs a hard stop
 

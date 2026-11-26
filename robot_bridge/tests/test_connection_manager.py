@@ -435,6 +435,13 @@ def test_brackets_an_ipv6_sockname():
     assert video_base_url_from_sockname(("2001:db8::1", 54321, 0, 0), 8090) == "http://[2001:db8::1]:8090"
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "0.0.0.0", "::"])
+def test_returns_none_for_loopback_and_unspecified_addresses(host):
+    from connection_manager import video_base_url_from_sockname
+
+    assert video_base_url_from_sockname((host, 54321), 8090) is None
+
+
 def test_returns_none_for_an_unusable_sockname():
     from connection_manager import video_base_url_from_sockname
 

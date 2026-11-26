@@ -71,14 +71,17 @@ def video_base_url_from_sockname(sockname: tuple, port: int) -> Optional[str]:
     Always http: the relay serves plain HTTP. None when there is no host, or
     one the console could never use: a zone id (fe80::1%wlan0 is not a valid
     URL host), a link-local address (fe80::/10, 169.254/16 after a failed
-    DHCP -- scoped to the edge's own link), or a host that isn't an IP."""
+    DHCP -- scoped to the edge's own link), loopback or the unspecified
+    address (the console could never reach the device there), or a host that
+    isn't an IP."""
     if not sockname:
         return None
     host = sockname[0]
     if not isinstance(host, str) or not host or "%" in host:
         return None
     try:
-        if ipaddress.ip_address(host).is_link_local:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_loopback or ip.is_unspecified:
             return None
     except ValueError:
         return None
