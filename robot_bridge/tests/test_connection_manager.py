@@ -432,7 +432,7 @@ def test_builds_url_from_ipv4_sockname():
 def test_brackets_an_ipv6_sockname():
     from connection_manager import video_base_url_from_sockname
 
-    assert video_base_url_from_sockname(("fe80::1", 54321, 0, 0), 8090) == "http://[fe80::1]:8090"
+    assert video_base_url_from_sockname(("2001:db8::1", 54321, 0, 0), 8090) == "http://[2001:db8::1]:8090"
 
 
 def test_returns_none_for_an_unusable_sockname():
@@ -440,6 +440,19 @@ def test_returns_none_for_an_unusable_sockname():
 
     assert video_base_url_from_sockname((), 8090) is None
     assert video_base_url_from_sockname(("", 0), 8090) is None
+
+
+@pytest.mark.parametrize("sockname", [
+    ("fe80::1%wlan0", 54321, 0, 0),  # a zone id is not valid in a URL
+    ("fe80::1%2", 54321, 0, 0),
+    ("fe80::1", 54321, 0, 0),        # link-local: scoped to the edge's own link
+    ("169.254.3.4", 54321),          # IPv4 link-local: a failed DHCP
+    ("not-an-ip", 1),
+])
+def test_returns_none_for_an_address_the_console_cannot_reach(sockname):
+    from connection_manager import video_base_url_from_sockname
+
+    assert video_base_url_from_sockname(sockname, 8090) is None
 
 
 class _FakeSocket:
@@ -522,6 +535,68 @@ def test_registration_warns_again_after_the_socket_recovers_and_fails_anew(make_
         manager.publish_registration("quad")
     warnings = [r for r in caplog.records if "video base URL" in r.getMessage()]
     assert len(warnings) == 2
+
+
+# The registration is retained: a republish during a reconnect gap must not
+# overwrite a good address with None, so the last good one is reused.
+
+
+def _published_urls(fake):
+    return [json.loads(p[1])["video_base_url"] for p in fake.published]
+
+
+@pytest.mark.parametrize("break_socket", [
+    lambda fake: setattr(fake, "error", OSError("reconnecting")),
+    lambda fake: setattr(fake, "socket", lambda: None),
+])
+def test_registration_keeps_the_last_good_url_through_a_socket_gap(make_config, break_socket):
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    break_socket(fake)
+    manager.publish_registration("quad")
+    assert _published_urls(fake) == ["http://10.0.12.101:8090", "http://10.0.12.101:8090"]
+
+
+def test_registration_replaces_the_last_good_url_when_the_lease_moves(make_config):
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    fake.sockname = ("10.0.12.77", 54321)
+    manager.publish_registration("quad")
+    fake.error = OSError("reconnecting")
+    manager.publish_registration("quad")
+    assert _published_urls(fake) == [
+        "http://10.0.12.101:8090", "http://10.0.12.77:8090", "http://10.0.12.77:8090",
+    ]
+
+
+def test_registration_reports_none_with_no_prior_good_read(make_config):
+    fake = _SocketedMqttClient(sockname=("fe80::1%wlan0", 54321, 0, 0))
+    ConnectionManager(make_config(), lambda: fake).publish_registration("quad")
+    assert _published_urls(fake) == [None]
+
+
+def test_registration_keeps_the_last_good_url_over_a_link_local_read(make_config):
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    fake.sockname = ("169.254.3.4", 54321)
+    manager.publish_registration("quad")
+    assert _published_urls(fake) == ["http://10.0.12.101:8090", "http://10.0.12.101:8090"]
+
+
+def test_registration_reuse_is_warned_once_and_says_so(make_config, caplog):
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.publish_registration("quad")
+    fake.error = OSError("reconnecting")
+    with caplog.at_level("WARNING", logger="robot_bridge.connection_manager"):
+        manager.publish_registration("quad")
+        manager.publish_registration("quad")
+    warnings = [r.getMessage() for r in caplog.records if "video base URL" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "previous" in warnings[0]
 
 
 def test_publish_scan_is_qos0_and_not_retained_on_the_scan_topic(make_config):

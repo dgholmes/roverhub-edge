@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import threading
@@ -67,11 +68,19 @@ def video_base_url_from_sockname(sockname: tuple, port: int) -> Optional[str]:
     interface the cloud side can route back to, never the robot-link subnet,
     and it needs no interface name. Element 0 is the host -- IPv4 is
     (host, port), IPv6 (host, port, flowinfo, scope_id) and is bracketed.
-    Always http: the relay serves plain HTTP. None when there is no host."""
+    Always http: the relay serves plain HTTP. None when there is no host, or
+    one the console could never use: a zone id (fe80::1%wlan0 is not a valid
+    URL host), a link-local address (fe80::/10, 169.254/16 after a failed
+    DHCP -- scoped to the edge's own link), or a host that isn't an IP."""
     if not sockname:
         return None
     host = sockname[0]
-    if not isinstance(host, str) or not host:
+    if not isinstance(host, str) or not host or "%" in host:
+        return None
+    try:
+        if ipaddress.ip_address(host).is_link_local:
+            return None
+    except ValueError:
         return None
     if ":" in host:
         host = f"[{host}]"
@@ -154,6 +163,10 @@ class ConnectionManager:
         # warned about: main republishes the registration every heartbeat, so
         # warn once per failure, and again only after a success in between.
         self._video_url_warned = False
+        # The last URL a read produced. The registration is retained, so a
+        # republish during a reconnect gap reuses it rather than overwriting
+        # a good address with None. Only a fallback: every publish re-reads.
+        self._last_video_base_url: Optional[str] = None
         self._client = mqtt_client_factory()
         # Set and cleared on paho's thread, read anywhere: a bool is enough.
         self._connected = False
@@ -351,9 +364,10 @@ class ConnectionManager:
                                    if self._config.video_source == "rtsp" else []),
             # Where the console reaches this device's video (0.0.34), so no
             # hand-kept VITE_EDGE_VIDEO_BASE_URLS goes stale on a new DHCP
-            # lease. Re-derived on every publish, never cached, so a reconnect
-            # on a new address corrects it. None when the socket can't be
-            # read. An older backend ignores it.
+            # lease. Re-derived on every publish, so a reconnect on a new
+            # address corrects it; when the read fails, the last good address
+            # is reused (None if there never was one). An older backend
+            # ignores it.
             "video_base_url": self._video_base_url(),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
@@ -367,13 +381,19 @@ class ConnectionManager:
                 raise OSError("no broker socket yet")
             url = video_base_url_from_sockname(sock.getsockname(), self._config.video_stream_port)
             if url is None:
-                raise ValueError("broker socket has no local address")
+                raise ValueError("broker socket has no usable local address")
         except Exception as exc:
+            last = self._last_video_base_url
             if not self._video_url_warned:
                 self._video_url_warned = True
-                logger.warning("video base URL unknown, registering without it: %s", exc)
-            return None
+                if last is None:
+                    logger.warning("video base URL unknown, registering without it: %s", exc)
+                else:
+                    logger.warning("video base URL unknown, reusing the previous address %s: %s",
+                                   last, exc)
+            return last
         self._video_url_warned = False
+        self._last_video_base_url = url
         return url
 
     def publish_telemetry(self, frame: TelemetryFrame) -> None:
