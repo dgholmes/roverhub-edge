@@ -158,7 +158,7 @@ When a lease moves, three things break, and only one of them is obvious:
 |---|---|
 | SSH | `Connection refused` — **not** a timeout. Host up, nothing listening, because you are talking to whatever machine took the address |
 | SSH host key | `REMOTE HOST IDENTIFICATION HAS CHANGED` — DHCP churn, not an attack. Clear with `ssh-keygen -R <old-ip>` **and** `<new-ip>` |
-| **Video in the browser** | **Nothing at all.** `roverhub-frontend/.env`'s `VITE_EDGE_VIDEO_BASE_URLS` hardcodes `<robot-id>=http://<lan-ip>:8090`, so the browser silently fetches from the wrong host. The camera, DDS, bridge and `stream_manager` all stay healthy — there is no error anywhere |
+| **Video in the browser** | **A device on schema `0.0.37` or later reports its own address, so a moved lease corrects itself.** A per-robot entry in `roverhub-frontend/.env`'s `VITE_EDGE_VIDEO_BASE_URLS` (`<robot-id>=http://<lan-ip>:8090`) overrides that report, and a stale one still makes the browser silently fetch from the wrong host: the camera, DDS, bridge and `stream_manager` all stay healthy and there is no error anywhere. Remove stale entries; see guide 19 |
 
 Before suspecting the camera, prove frames are leaving the device:
 

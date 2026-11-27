@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import threading
@@ -59,6 +60,34 @@ def offline_heartbeat(bridge_id: str, robot_id: str, site_id: str, armed_at: str
         "available_motions": [], "host_metrics": None,
         HEARTBEAT_STATUS_KEY: "offline",
     }
+
+
+def video_base_url_from_sockname(sockname: tuple, port: int) -> Optional[str]:
+    """The base URL the video relay is reachable on, from the local address of
+    the socket the bridge reaches the broker with (getsockname()): that is the
+    interface the cloud side can route back to, never the robot-link subnet,
+    and it needs no interface name. Element 0 is the host -- IPv4 is
+    (host, port), IPv6 (host, port, flowinfo, scope_id) and is bracketed.
+    Always http: the relay serves plain HTTP. None when there is no host, or
+    one the console could never use: a zone id (fe80::1%wlan0 is not a valid
+    URL host), a link-local address (fe80::/10, 169.254/16 after a failed
+    DHCP -- scoped to the edge's own link), loopback or the unspecified
+    address (the console could never reach the device there), or a host that
+    isn't an IP."""
+    if not sockname:
+        return None
+    host = sockname[0]
+    if not isinstance(host, str) or not host or "%" in host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_loopback or ip.is_unspecified:
+            return None
+    except ValueError:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
 
 
 class ConnectionManager:
@@ -133,6 +162,14 @@ class ConnectionManager:
         # first, and GB. [] and None until the first scan ("not reported").
         self.recordings: list = []
         self.disk_free_gb: Optional[float] = None
+        # Whether the current run of unreadable-socket registrations has been
+        # warned about: main republishes the registration every heartbeat, so
+        # warn once per failure, and again only after a success in between.
+        self._video_url_warned = False
+        # The last URL a read produced. The registration is retained, so a
+        # republish during a reconnect gap reuses it rather than overwriting
+        # a good address with None. Only a fallback: every publish re-reads.
+        self._last_video_base_url: Optional[str] = None
         self._client = mqtt_client_factory()
         # Set and cleared on paho's thread, read anywhere: a bool is enough.
         self._connected = False
@@ -328,8 +365,39 @@ class ConnectionManager:
             # ignores it.
             "stabilised_cameras": (sorted(self._config.video_stabilise)
                                    if self._config.video_source == "rtsp" else []),
+            # Where the console reaches this device's video (0.0.37), so no
+            # hand-kept VITE_EDGE_VIDEO_BASE_URLS goes stale on a new DHCP
+            # lease. Re-derived on every publish, so a reconnect on a new
+            # address corrects it; when the read fails, the last good address
+            # is reused (None if there never was one). An older backend
+            # ignores it.
+            "video_base_url": self._video_base_url(),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
+
+    def _video_base_url(self) -> Optional[str]:
+        # Never raises: a registration without the URL beats no registration.
+        # paho's socket() is None before the first connect.
+        try:
+            sock = self._client.socket()
+            if sock is None:
+                raise OSError("no broker socket yet")
+            url = video_base_url_from_sockname(sock.getsockname(), self._config.video_stream_port)
+            if url is None:
+                raise ValueError("broker socket has no usable local address")
+        except Exception as exc:
+            last = self._last_video_base_url
+            if not self._video_url_warned:
+                self._video_url_warned = True
+                if last is None:
+                    logger.warning("video base URL unknown, registering without it: %s", exc)
+                else:
+                    logger.warning("video base URL unknown, reusing the previous address %s: %s",
+                                   last, exc)
+            return last
+        self._video_url_warned = False
+        self._last_video_base_url = url
+        return url
 
     def publish_telemetry(self, frame: TelemetryFrame) -> None:
         topic = f"roverhub/{self._config.site_id}/{self._config.robot_id}/telemetry"
