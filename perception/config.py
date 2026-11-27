@@ -70,6 +70,20 @@ def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
     raise ValueError(f"perception config: {key}={raw!r} is not true or false")
 
 
+def _rate(env: Mapping[str, str], key: str, default: float) -> float:
+    """A rate in Hz, 0 meaning off."""
+    raw = (env.get(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"perception config: {key}={raw!r} is not a number") from None
+    if not 0 <= value < float("inf"):
+        raise ValueError(f"perception config: {key}={raw!r} must be 0 (off) or more")
+    return value
+
+
 def _port(env: Mapping[str, str], key: str, default: int) -> int:
     """A UDP port, 0 meaning off."""
     raw = (env.get(key) or "").strip()
@@ -145,6 +159,10 @@ class PerceptionConfig:
     # Greeter mode (0.0.36, people_feed.py): each frame's tracked people to
     # the bridge on 127.0.0.1 at this port (its GREETER_PEOPLE_PORT). 0: off.
     people_feed_port: int = 47811
+    # Each processed frame's people to the cloud broker as a PeopleFrame on
+    # .../perception/people (0.0.38, publisher.py), for boxes on the
+    # console's video: at most this often. 0: off.
+    people_publish_hz: float = 10.0
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "PerceptionConfig":
@@ -177,6 +195,7 @@ class PerceptionConfig:
             spool_max_incidents=int(_float(env, "PERCEPTION_SPOOL_MAX_INCIDENTS", cls.spool_max_incidents)),
             spool_max_mb=_float(env, "PERCEPTION_SPOOL_MAX_MB", cls.spool_max_mb),
             people_feed_port=_port(env, "PERCEPTION_PEOPLE_FEED_PORT", cls.people_feed_port),
+            people_publish_hz=_rate(env, "PERCEPTION_PEOPLE_PUBLISH_HZ", cls.people_publish_hz),
         )
 
     # --- identity ----------------------------------------------------------

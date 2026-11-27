@@ -39,8 +39,15 @@ while the robot stands idle, when the front camera sees someone:
 |---|---|
 | Walks past or up | One person within `trigger_distance_m` (default 3 m) for 0.5 s |
 | Stands and faces it | One person within `facing_distance_m` (default 4 m), roughly still, with nose and both eyes visible, for 2 s |
+| Waves (schema 0.0.38, `greet_on_wave`, on by default) | One person within `facing_distance_m` with a wrist raised above its shoulder swinging side to side: at least two changes of direction, each swing at least 2 % of the frame's width, within 1.5 s |
 | Dance | Only if everyone seen in the last second is at least `dance_min_distance_m` (default 1.5 m) away; otherwise wave and speak only |
-| Cooldown | The same person is not greeted again within `cooldown_s` (default 300 s), and the robot greets at most once per `cooldown_s` overall |
+| Cooldown | The same person is not greeted again within `cooldown_s` (default 300 s), and the robot greets at most once per `cooldown_s` overall. **A wave is answered even inside that overall wait**, unless the same person was greeted in the last 30 s; a greeting a wave fires still starts the overall wait for walk-ups and facing |
+
+A wave never gets round the safety guards in section 2: the robot still has to
+stand idle, with enough battery and nobody holding control. The bridge logs
+which trigger fired each greeting (`trigger walk_up`, `trigger facing` or
+`trigger wave`), so `journalctl -u roverhub-bridge | grep 'Greeter: greeting'`
+tells you why it greeted.
 
 Its greeting goes through exactly the same safety gate as a Greet press (it is
 sent as a `GREET` from `greeter`, with no ack published).
@@ -53,7 +60,8 @@ on **loopback UDP, port 47811** (`PERCEPTION_PEOPLE_FEED_PORT` in
 match, 0 turns it off). It is local on purpose: Greeter mode must work with the
 cloud link down. A frame is sent even when nobody is seen, so the bridge reads
 silence as "perception is not running", never as "nobody there". Facing needs
-the pose detector (`base.pose`); without it only the walk-up trigger works.
+the pose detector (`base.pose`); without it only the walk-up trigger works, and
+so does a wave (it reads the wrists and shoulders).
 
 ### How far away someone is
 
@@ -156,6 +164,11 @@ Do it in this order, and stop at the first surprise.
    **None**. Walk slowly up to the robot from 5 m and stop at 2.5 m: it should
    greet once. Stay: it must not greet again (cooldown). Take control: status
    *Blocked — operator control*. Turn it off.
+5a. **A wave** (Greeter mode on, dance **None**, operator alone): stand still at
+   3.5 m (beyond the walk-up distance), not facing it squarely, and wave one hand
+   above your shoulder. It should greet within about a second, and the journal
+   line should say `trigger wave`. Wave again straight away: nothing (30 s for
+   the same person). Hold the arm up without moving it: nothing.
 6. **Only then** a dance, with the operator the only person in view, starting
    farther than `dance_min_distance_m`.
 

@@ -23,6 +23,13 @@ every processed frame's tracked people go to the bridge on this device --
 including a frame with nobody in it. The tracker then runs whether or not
 base.fall does, so the people carry track ids.
 
+People on the console's video (0.0.38): with config.people_publish_hz > 0
+(PERCEPTION_PEOPLE_PUBLISH_HZ, default 10), processed frames' people go to
+the publisher as a PeopleFrame (publisher.publish_people, QoS 0), at most that
+often -- paced like the frames themselves -- and also when nobody is seen, so
+the console clears its boxes. Never while detection is off: then no pipeline
+runs. The tracker runs for it too, so the people carry track ids.
+
 Every status also carries the operator's setting (0.0.31): `enabled`,
 `selected` (the chosen detectors with what they need, in DETECTORS order) and
 `off_reason` ("switched_off" / "survey", None while it runs).
@@ -37,7 +44,7 @@ from datetime import datetime, timezone
 from typing import Callable, Deque, List, Optional
 
 from detection_switch import OFF_BY_OPERATOR
-from shared.schemas.detection import DetectorInfo, PerceptionStatus
+from shared.schemas.detection import PEOPLE_FRAME_MAX, DetectorInfo, PeopleFrame, PerceptionStatus
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +123,9 @@ class Pipeline:
         self.tracker, self.fall, self.alert = tracker, fall, alert
         self.blurrer, self.publisher, self.clock = blurrer, publisher, clock
         self.period = 1.0 / config.target_fps
+        people_hz = getattr(config, "people_publish_hz", 0.0) or 0.0
+        self._people_period = 1.0 / people_hz if people_hz > 0 else None
+        self._people_due: Optional[float] = None
         now = clock()
         self._next_due = now
         self._last_frame_at = now
@@ -167,13 +177,16 @@ class Pipeline:
             people, unsure = self.detector.detect(frame), []
         if people and self._pose_on:
             people = self.pose.estimate(frame, people)
-        if self._fall_on or self.people_feed is not None:
+        tracked = None
+        if self._fall_on or self.people_feed is not None or self._people_period is not None:
             tracks = self.tracker.update(people, now=frame.ts)
+            tracked = [t.detection for t in tracks]
             if self.people_feed is not None:
                 try:
-                    self.people_feed.send(frame.ts, frame.camera, [t.detection for t in tracks])
+                    self.people_feed.send(frame.ts, frame.camera, tracked)
                 except Exception:
                     log.exception("people feed failed; continuing")
+        self._maybe_publish_people(frame, people if tracked is None else tracked, now)
         if self._fall_on:
             events = self.fall.update(tracks, now=frame.ts)
             if events:
@@ -183,6 +196,25 @@ class Pipeline:
         self.latency_ms.append((done - started) * 1000.0)
         self._processed.append(done)
         self._maybe_status(done)
+
+    def _maybe_publish_people(self, frame, people, now: float) -> None:
+        """A PeopleFrame for this frame, unless it is not yet due. Paced on
+        the processing clock exactly as step() paces frames, so at a rate of
+        target_fps every processed frame goes out, and never bursting to
+        catch up after a gap."""
+        period = self._people_period
+        if period is None:
+            return
+        if self._people_due is not None and now < self._people_due:
+            return
+        self._people_due = now + period if self._people_due is None else max(self._people_due + period, now)
+        try:
+            self.publisher.publish_people(PeopleFrame(
+                robot_id=self.config.robot_id, site_id=self.config.site_id, camera=frame.camera,
+                at=datetime.fromtimestamp(frame.ts, tz=timezone.utc).isoformat(),
+                people=list(people)[:PEOPLE_FRAME_MAX]))
+        except Exception:
+            log.exception("could not publish the people frame; continuing")
 
     def run(self, stop: threading.Event) -> None:
         while not stop.is_set():

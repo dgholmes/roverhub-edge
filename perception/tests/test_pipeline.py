@@ -67,10 +67,13 @@ class FakeAlert:
 
 class FakePublisher:
     def __init__(self):
-        self.statuses, self.incidents = [], []
+        self.statuses, self.incidents, self.people = [], [], []
 
     def publish_status(self, s):
         self.statuses.append(s)
+
+    def publish_people(self, frame):
+        self.people.append(frame)
 
     def publish_incident(self, i):
         self.incidents.append(i)

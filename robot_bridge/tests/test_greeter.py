@@ -1,4 +1,4 @@
-"""Greeter mode (schema 0.0.36; greeter.py, greeter_setting.py).
+"""Greeter mode (schema 0.0.36, waves 0.0.38; greeter.py, greeter_setting.py).
 
 SET_GREETER persists the whole setting on the device and a restart never
 turns it on by itself. The watcher greets someone who walks up within
@@ -21,6 +21,7 @@ import pytest
 import greeter_setting
 from command_sender import CommandSender
 from greeter import (
+    WAVE_REPEAT_S,
     CameraModel,
     Greeter,
     GreeterInputs,
@@ -28,7 +29,10 @@ from greeter import (
     Person,
     distance_estimate,
     face_visible,
+    is_waving,
     parse_feed,
+    raised_wrists,
+    wave_direction_changes,
 )
 from safety_manager import SafetyManager
 from shared.schemas.commands import Command
@@ -603,3 +607,156 @@ def test_nearest_is_for_measuring_the_camera():
     rig.frame(person("t1", distance=3.0), person("t2", distance=1.8, x=0.7))
     track_id, distance, source = rig.greeter.nearest()
     assert (track_id, source) == ("t2", "box_ground") and distance == pytest.approx(1.8, rel=1e-3)
+
+
+# ---- a wave (0.0.38) ---------------------------------------------------------------
+
+
+def arm_keypoints(bbox, offset=0.0, side="right", raised=True, conf=0.9):
+    """No face; one arm's wrist `offset` to the side of its shoulder, above
+    it (`raised`) or below it."""
+    x, y, w, h = bbox
+    points = list(FACE)
+    shoulder, wrist = (6, 10) if side == "right" else (5, 9)
+    sx, sy = x + w / 2, y + 0.3 * h
+    points[shoulder] = (sx, sy, conf)
+    points[wrist] = (sx + offset, sy - 0.1 if raised else sy + 0.2, conf)
+    return points
+
+
+def waver(track="t1", distance=3.5, offset=0.0, **kw):
+    bbox = box_at(distance)
+    return Person(track, bbox, 0.9, arm_keypoints(bbox, offset, **kw))
+
+
+SWING = (0.0, 0.0, 0.04, 0.04)     # 2.5 Hz at 10 frames/s: right, right, left, left ...
+
+
+def wave_for(rig, seconds, track="t1", distance=3.5, amplitude=1.0, others=(), **kw):
+    fired = []
+    end = rig.clock.t + seconds
+    i = 0
+    while rig.clock.t < end - 1e-9:
+        rig.clock.t += 0.1
+        rig.frame(waver(track, distance, SWING[i % 4] * amplitude, **kw), *others)
+        i += 1
+        what = rig.greeter.tick()
+        if what is not None:
+            fired.append(what)
+    return fired
+
+
+def test_direction_changes_count_only_real_swings():
+    assert wave_direction_changes([0.0, 0.03, 0.0, 0.03]) == 2
+    assert wave_direction_changes([0.0, 0.03, 0.0]) == 1
+    assert wave_direction_changes([0.0, 0.01, 0.0, 0.01, 0.0, 0.01]) == 0      # jitter
+    assert wave_direction_changes([0.0, 0.02, 0.04, 0.06]) == 0                # one long swing
+    assert wave_direction_changes([0.05, 0.0, 0.05, 0.0]) == 2                 # starting leftwards
+    assert wave_direction_changes([]) == 0 and wave_direction_changes([0.1]) == 0
+
+
+def test_is_waving_needs_two_changes_inside_the_window():
+    quick = [(0.0, 0.0), (0.2, 0.03), (0.4, 0.0), (0.6, 0.03)]
+    assert is_waving(quick, now=0.6)
+    slow = [(0.0, 0.0), (1.0, 0.03), (2.0, 0.0), (3.0, 0.03)]
+    assert not is_waving(slow, now=3.0)
+
+
+def test_a_wrist_counts_only_raised_above_its_shoulder_and_found():
+    bbox = box_at(3.0)
+    assert set(raised_wrists(Person("t", bbox, 0.9, arm_keypoints(bbox, 0.02)))) == {"right"}
+    assert set(raised_wrists(Person("t", bbox, 0.9, arm_keypoints(bbox, side="left")))) == {"left"}
+    assert raised_wrists(Person("t", bbox, 0.9, arm_keypoints(bbox, raised=False))) == {}
+    assert raised_wrists(Person("t", bbox, 0.9, arm_keypoints(bbox, conf=0.2))) == {}
+    assert raised_wrists(Person("t", bbox, 0.9, None)) == {}
+
+
+async def test_a_wave_is_greeted_and_logged_as_one(caplog):
+    rig = Rig()
+    # 3.5 m: outside the walk-up distance, inside the facing distance, not facing.
+    with caplog.at_level("WARNING", logger="robot_bridge.greeter"):
+        fired = wave_for(rig, 1.5)
+    assert [f.why for f in fired] == ["wave"]
+    assert "trigger wave" in caplog.text
+    await _settle()
+    assert len(rig.sent) == 1
+
+
+async def test_an_arm_held_up_still_is_not_a_wave():
+    rig = Rig()
+    assert wave_for(rig, 3.0, amplitude=0.0) == []
+    assert wave_for(rig, 3.0, amplitude=0.25) == []           # 0.01 swings: jitter
+    assert wave_for(rig, 3.0, amplitude=1.0, raised=False) == []
+    assert rig.sent == []
+
+
+async def test_a_wave_too_far_away_is_not_greeted():
+    rig = Rig()
+    assert wave_for(rig, 3.0, distance=4.5) == []
+
+
+async def test_greet_on_wave_off_ignores_waves():
+    rig = Rig(setting=SetGreeterParams(enabled=True, greet_on_wave=False))
+    assert wave_for(rig, 3.0) == []
+
+
+async def test_a_wave_never_bypasses_the_blocks():
+    rig = Rig(estop=True)
+    assert wave_for(rig, 3.0) == []
+    assert rig.greeter.status().blocked_reason == "estop"
+    rig = Rig(battery_percent=20.0)
+    assert wave_for(rig, 3.0) == []
+
+
+async def test_a_wave_is_answered_inside_the_overall_cooldown():
+    rig = Rig()                                               # cooldown 300 s
+    rig.walk(0.7, person("t1", distance=2.5))
+    await _settle()
+    assert len(rig.sent) == 1
+    rig.clock.t += 10
+    fired = wave_for(rig, 1.5, track="t2")
+    assert [(f.key[1], f.why) for f in fired] == [("t2", "wave")]
+    await _settle()
+    # The same waver again inside WAVE_REPEAT_S: no.
+    assert wave_for(rig, 20, track="t2") == []
+    # After it: yes, though the overall cooldown still runs.
+    rig.clock.t += WAVE_REPEAT_S
+    fired = wave_for(rig, 1.5, track="t2")
+    assert [f.why for f in fired] == ["wave"]
+
+
+async def test_a_greeted_walker_who_waves_waits_the_wave_repeat():
+    rig = Rig()
+    rig.walk(0.7, person("t1", distance=2.5))
+    await _settle()
+    rig.clock.t += 5
+    # Not greeted twice within 30 s (the walk-up's track is the same t1).
+    assert wave_for(rig, 10, track="t1") == []
+    rig.clock.t += WAVE_REPEAT_S
+    assert [f.why for f in wave_for(rig, 1.5, track="t1")] == ["wave"]
+
+
+async def test_a_wave_greeting_starts_the_overall_cooldown():
+    rig = Rig()
+    fired = wave_for(rig, 1.5)
+    assert [f.why for f in fired] == ["wave"]
+    await _settle()
+    rig.clock.t += 5
+    assert rig.walk(3.0, person("t7", distance=2.0)) == []
+    assert rig.greeter.status().phase == "cooldown"
+
+
+async def test_set_greeter_keeps_greet_on_wave_and_an_older_file_reads_true(make_config):
+    rig = Rig(setting=SetGreeterParams(enabled=False))
+    sender, _safety, _adapter = _sender(make_config, greeter=rig.greeter)
+    done = await sender.handle_command(_cmd("SET_GREETER", {**SETTING, "greet_on_wave": False}))
+    assert done.current_stage == "execution_completed", done.failure_reason
+    assert done.result["setting"]["greet_on_wave"] is False
+    assert rig.greeter.setting.greet_on_wave is False
+    stored, problem = greeter_setting.load(SetGreeterParams)
+    assert problem is None and stored.greet_on_wave is False
+    # A setting stored by a 0.0.36 bridge has no greet_on_wave: on.
+    older = dict(SETTING)
+    Path(greeter_setting.setting_path()).write_text(json.dumps(older), encoding="utf-8")
+    stored, problem = greeter_setting.load(SetGreeterParams)
+    assert problem is None and stored.greet_on_wave is True

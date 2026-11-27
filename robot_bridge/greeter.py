@@ -29,13 +29,25 @@ THE DECISION (Greeter.tick), all of it on the robot:
   * stands and faces it: one track within facing_distance_m, roughly still
     (STATIONARY_*), nose and both eyes visible (FACE_KEYPOINT_MIN_CONF) in
     every frame, for >= FACING_HOLD_S (2 s);
+  * waves (0.0.38, only with the setting's greet_on_wave): one track within
+    facing_distance_m with a wrist (COCO 9 left / 10 right) above its own
+    shoulder (5 / 6; image y smaller), both found with confidence >=
+    WAVE_KEYPOINT_MIN_CONF (0.3), whose x relative to that shoulder changes
+    direction at least WAVE_MIN_DIRECTION_CHANGES (2) times within
+    WAVE_WINDOW_S (1.5 s), each swing >= WAVE_MIN_SWING (0.02 of the frame's
+    width) -- so left-right-left at the least (raised_wrists,
+    wave_direction_changes, is_waving). A wave never bypasses the rules above;
   * dance only if, over the last DANCE_LOOKBACK_S of frames, everyone seen has
     a distance and it is at least dance_min_distance_m (estimated as if they
     were short, see DISTANCE) -- otherwise wave and speak only;
   * cooldown: the same track is not greeted again within cooldown_s, and the
     robot greets at most once per cooldown_s overall (counted from when a
     greeting fires, whether it completes or not, so a refused greeting is not
-    retried in a loop).
+    retried in a loop). A WAVE is the exception (the operator's choice,
+    2026-11-27): it is answered also inside the overall cooldown, unless that
+    same track was greeted in the last WAVE_REPEAT_S (30 s). A greeting a wave
+    fires still starts the overall cooldown for walk-ups and facing.
+Each greeting logs which trigger fired it: walk_up, facing or wave.
 Any doubt is no greeting: no frames, a frame too old, a person with no usable
 distance, an unknown battery, an unknown state. The status says which
 (GreeterStatus.blocked_reason).
@@ -71,7 +83,7 @@ import logging
 import math
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
@@ -106,6 +118,16 @@ STATIONARY_CENTRE = 0.08          # of the frame's width
 FACE_KEYPOINTS = (0, 1, 2)        # COCO-17: nose, left eye, right eye
 FACE_KEYPOINT_MIN_CONF = 0.5
 DANCE_LOOKBACK_S = 1.0
+# A wave (0.0.38): a raised wrist swinging side to side.
+WAVE_WINDOW_S = 1.5
+WAVE_MIN_DIRECTION_CHANGES = 2
+WAVE_MIN_SWING = 0.02             # of the frame's width
+WAVE_KEYPOINT_MIN_CONF = 0.3
+# A wave is answered inside the overall cooldown, but not twice from the
+# same track within this.
+WAVE_REPEAT_S = 30.0
+# COCO-17: (side, shoulder, wrist).
+WAVE_ARMS = (("left", 5, 9), ("right", 6, 10))
 TICK_S = 0.2
 # A box edge this close to the frame's edge is cut off there.
 EDGE_MARGIN = 0.02
@@ -265,6 +287,58 @@ def face_visible(person: Person) -> bool:
     return True
 
 
+def raised_wrists(person: Person) -> Dict[str, float]:
+    """{side: wrist x - shoulder x} for each arm whose wrist is above its
+    shoulder (image y smaller), both found with confidence >=
+    WAVE_KEYPOINT_MIN_CONF. Empty without keypoints (pose off)."""
+    keypoints = person.keypoints
+    out: Dict[str, float] = {}
+    if not keypoints or len(keypoints) <= max(wrist for _side, _shoulder, wrist in WAVE_ARMS):
+        return out
+    for side, shoulder, wrist in WAVE_ARMS:
+        sx, sy, sconf = keypoints[shoulder]
+        wx, wy, wconf = keypoints[wrist]
+        if sconf >= WAVE_KEYPOINT_MIN_CONF and wconf >= WAVE_KEYPOINT_MIN_CONF and wy < sy:
+            out[side] = wx - sx
+    return out
+
+
+def wave_direction_changes(offsets, min_swing: float = WAVE_MIN_SWING) -> int:
+    """How many times a series of x offsets turns back, counting only swings
+    of at least `min_swing`: the first such swing sets a direction, and each
+    later one the other way is a change. Jitter below min_swing is no swing."""
+    values = list(offsets)
+    if len(values) < 2:
+        return 0
+    changes, direction = 0, 0
+    low = high = extreme = values[0]
+    for x in values[1:]:
+        if direction == 0:
+            low, high = min(low, x), max(high, x)
+            if x - low >= min_swing:
+                direction, extreme = 1, x
+            elif high - x >= min_swing:
+                direction, extreme = -1, x
+        elif direction > 0:
+            if x > extreme:
+                extreme = x
+            elif extreme - x >= min_swing:
+                changes, direction, extreme = changes + 1, -1, x
+        else:
+            if x < extreme:
+                extreme = x
+            elif x - extreme >= min_swing:
+                changes, direction, extreme = changes + 1, 1, x
+    return changes
+
+
+def is_waving(samples, now: float, window_s: float = WAVE_WINDOW_S) -> bool:
+    """`samples`: (time, wrist x - shoulder x) for one arm, oldest first. A
+    wave: >= WAVE_MIN_DIRECTION_CHANGES within the last `window_s`."""
+    recent = [x for t, x in samples if now - t <= window_s]
+    return wave_direction_changes(recent) >= WAVE_MIN_DIRECTION_CHANGES
+
+
 @dataclass
 class GreeterInputs:
     """The bridge's own readings, read at each tick (main.greeter_inputs)."""
@@ -285,6 +359,9 @@ class _Track:
     anchor: Optional[Tuple[float, float]] = None      # (distance, centre x) of the facing streak
     distance: Optional[float] = None
     source: Optional[str] = None
+    # (time, wrist x - shoulder x) per raised arm, WAVE_WINDOW_S deep.
+    arms: Dict[str, Deque[Tuple[float, float]]] = field(default_factory=dict)
+    waving: bool = False
 
 
 @dataclass
@@ -395,6 +472,13 @@ class Greeter:
                     track.facing_since, track.anchor = now, (distance, centre)
             else:
                 track.facing_since, track.anchor = None, None
+            for side, offset in raised_wrists(person).items():
+                track.arms.setdefault(side, deque()).append((now, offset))
+            for samples in track.arms.values():
+                while samples and now - samples[0][0] > WAVE_WINDOW_S:
+                    samples.popleft()
+            track.waving = (distance is not None and distance <= setting.facing_distance_m
+                            and any(is_waving(samples, now) for samples in track.arms.values()))
         for key in [k for k, t in self._tracks.items() if now - t.last_seen > TRACK_FORGET_S]:
             del self._tracks[key]
 
@@ -443,19 +527,25 @@ class Greeter:
         return self._last_greet_at is not None and now - self._last_greet_at < self._setting.cooldown_s
 
     def _candidate(self, now: float) -> Optional[_Candidate]:
+        """The nearest track due a greeting. A walk-up or facing waits out
+        both cooldowns; a wave (greet_on_wave) only that track's WAVE_REPEAT_S."""
         setting = self._setting
+        overall_wait = self._in_cooldown(now)
+        greet_on_wave = getattr(setting, "greet_on_wave", True)
         best: Optional[_Candidate] = None
         for key, track in self._tracks.items():
             if now - track.last_seen > TRACK_GAP_S or track.distance is None:
                 continue
             greeted = self._greeted.get(key)
-            if greeted is not None and now - greeted < setting.cooldown_s:
-                continue
             why = None
-            if track.within_since is not None and track.last_seen - track.within_since >= WALK_UP_HOLD_S:
-                why = "walk_up"
-            elif track.facing_since is not None and track.last_seen - track.facing_since >= FACING_HOLD_S:
-                why = "facing"
+            if not overall_wait and (greeted is None or now - greeted >= setting.cooldown_s):
+                if track.within_since is not None and track.last_seen - track.within_since >= WALK_UP_HOLD_S:
+                    why = "walk_up"
+                elif track.facing_since is not None and track.last_seen - track.facing_since >= FACING_HOLD_S:
+                    why = "facing"
+            if why is None and greet_on_wave and track.waving and (
+                    greeted is None or now - greeted >= WAVE_REPEAT_S):
+                why = "wave"
             if why is None:
                 continue
             if best is None or track.distance < best.distance:
@@ -484,7 +574,7 @@ class Greeter:
         now = self._clock()
         fired = None
         if (self._setting.enabled and self._task is None and not self._greeting_active()
-                and self._blocked_reason(now) is None and not self._in_cooldown(now)):
+                and self._blocked_reason(now) is None):
             candidate = self._candidate(now)
             if candidate is not None:
                 self._fire(candidate, now)
@@ -498,10 +588,11 @@ class Greeter:
         self._greeted[candidate.key] = now
         self._last_greet_at = now
         self.last_distance_source = candidate.source
-        for key in [k for k, at in self._greeted.items() if now - at >= setting.cooldown_s]:
+        keep_s = max(setting.cooldown_s, WAVE_REPEAT_S)
+        for key in [k for k, at in self._greeted.items() if now - at >= keep_s]:
             del self._greeted[key]
         params = {"clip_id": setting.clip_id, "dance": dance, "wave_seconds": GREETER_WAVE_S}
-        logger.warning("Greeter: greeting track %s (%s) at %.1f m (%s)%s", candidate.key[1], candidate.why,
+        logger.warning("Greeter: greeting track %s (trigger %s) at %.1f m (%s)%s", candidate.key[1], candidate.why,
                        candidate.distance, candidate.source,
                        f", then {dance}" if dance else (", no dance (someone is near, or unmeasured)"
                                                         if setting.dance else ""))

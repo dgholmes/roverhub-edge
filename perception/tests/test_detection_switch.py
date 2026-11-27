@@ -255,18 +255,23 @@ class Publisher:
     def publish_status(self, status):
         self.statuses.append(status)
 
+    def publish_people(self, frame):
+        pass
 
-def _pipeline(files, selected, pose="given"):
+
+def _pipeline(files, selected, pose="given", **env):
     clock = Clock()
     parts = SimpleNamespace(pose=Counting(), tracker=Counting(), fall=Counting(), pub=Publisher())
-    pipeline = Pipeline(PerceptionConfig.from_env(files.env), Source(clock), Detector(),
+    pipeline = Pipeline(PerceptionConfig.from_env({**files.env, **env}), Source(clock), Detector(),
                         parts.pose if pose == "given" else None, parts.tracker, parts.fall, alert=None,
                         blurrer=None, publisher=parts.pub, clock=clock, selected=selected)
     return pipeline, parts, clock
 
 
 def test_a_detector_left_out_does_no_work_and_reports_switched_off(files):
-    pipeline, parts, clock = _pipeline(files, frozenset({"base.person"}), pose=None)
+    # People on the console's video (0.0.38) track for themselves: off here.
+    pipeline, parts, clock = _pipeline(files, frozenset({"base.person"}), pose=None,
+                                       PERCEPTION_PEOPLE_PUBLISH_HZ="0")
     for _ in range(30):
         pipeline.step()
     assert parts.tracker.calls == 0 and parts.fall.calls == 0

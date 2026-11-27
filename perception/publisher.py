@@ -3,6 +3,11 @@
 Topics (docs/02-system-architecture.md):
   roverhub/{site}/{robot}/perception/status  QoS 1, retained -- PerceptionStatus
   roverhub/{site}/{robot}/incidents          QoS 1           -- Incident
+  roverhub/{site}/{robot}/perception/people  QoS 0           -- PeopleFrame (0.0.38)
+The people topic is not retained and best effort: a frame is worth nothing a
+tenth of a second later, so a lost one is never re-sent, and publish_people
+only hands it to paho (which sends it on its own thread), never waiting on the
+broker -- the inference loop calls it.
 Signs in to the broker with config.mqtt_username / config.device_key: its own
 identity when PERCEPTION_DEVICE_KEY is set, otherwise the bridge's (username
 robot_id, password CLOUD_API_KEY), and not at all when neither is set. A last
@@ -32,9 +37,14 @@ from datetime import datetime, timezone
 from typing import Callable, Deque, Dict, Optional, Set, Tuple
 
 from config import PerceptionConfig
-from shared.schemas.detection import Incident, PerceptionStatus
+from shared.schemas.detection import Incident, PeopleFrame, PerceptionStatus
 
 log = logging.getLogger(__name__)
+
+# Topic suffixes under roverhub/{site}/{robot}/ (docs/02-system-architecture.md).
+STATUS_TOPIC_SUFFIX = "perception/status"
+PEOPLE_TOPIC_SUFFIX = "perception/people"
+INCIDENT_TOPIC_SUFFIX = "incidents"
 
 # paho's MQTT_ERR_SUCCESS and MQTT_ERR_NO_CONN: for QoS 1 both mean "paho has
 # it and will deliver it", the second once the broker is back.
@@ -63,8 +73,9 @@ class PerceptionPublisher:
         self.config = config
         self._client = client_factory()
         base = f"roverhub/{config.site_id}/{config.robot_id}"
-        self.status_topic = f"{base}/perception/status"
-        self.incident_topic = f"{base}/incidents"
+        self.status_topic = f"{base}/{STATUS_TOPIC_SUFFIX}"
+        self.people_topic = f"{base}/{PEOPLE_TOPIC_SUFFIX}"
+        self.incident_topic = f"{base}/{INCIDENT_TOPIC_SUFFIX}"
         self.spool = spool
         self.refresh = refresh
         self._lock = threading.Lock()
@@ -105,6 +116,11 @@ class PerceptionPublisher:
 
     def publish_status(self, status: PerceptionStatus) -> None:
         self._client.publish(self.status_topic, status.model_dump_json(), qos=1, retain=True)
+
+    def publish_people(self, frame: PeopleFrame) -> None:
+        """QoS 0, not retained. paho queues it and returns; with the broker
+        away it is dropped (MQTT_ERR_NO_CONN), which is right for a live feed."""
+        self._client.publish(self.people_topic, frame.model_dump_json(), qos=0, retain=False)
 
     def publish_incident(self, incident: Incident) -> None:
         log.info("incident %s: %s", incident.incident_id, incident.message)
