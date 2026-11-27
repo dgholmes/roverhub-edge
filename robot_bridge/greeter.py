@@ -40,10 +40,18 @@ THE DECISION (Greeter.tick), all of it on the robot:
   * dance only if, over the last DANCE_LOOKBACK_S of frames, everyone seen has
     a distance and it is at least dance_min_distance_m (estimated as if they
     were short, see DISTANCE) -- otherwise wave and speak only;
-  * cooldown: the same track is not greeted again within cooldown_s, and the
-    robot greets at most once per cooldown_s overall (counted from when a
-    greeting fires, whether it completes or not, so a refused greeting is not
-    retried in a loop). A WAVE is the exception (the operator's choice,
+  * not while an operator is using it: any command an operator sends (a pose,
+    a gesture, a drive -- with or without taking control; not SET_GREETER)
+    holds Greeter mode off for OPERATOR_QUIET_S (2 min), blocked_reason
+    operator_control (2026-11-27: a pose from the console was overridden by a
+    greeting 7 s later);
+  * once per visit: a track greeted by walk-up or facing is not greeted that
+    way again while it stays in view; out of view for GREETED_GONE_S (10 s) it
+    is forgotten, and greeted again if it comes back (2026-11-27: one person
+    standing by the robot was greeted every 30 s, the cooldown, five times);
+  * cooldown: the robot greets at most once per cooldown_s overall (counted
+    from when a greeting fires, whether it completes or not, so a refused
+    greeting is not retried in a loop). A WAVE is the exception (the operator's choice,
     2026-11-27): it is answered also inside the overall cooldown, unless that
     same track was greeted in the last WAVE_REPEAT_S (30 s). A greeting a wave
     fires still starts the overall cooldown for walk-ups and facing.
@@ -126,6 +134,11 @@ WAVE_KEYPOINT_MIN_CONF = 0.3
 # A wave is answered inside the overall cooldown, but not twice from the
 # same track within this.
 WAVE_REPEAT_S = 30.0
+# A greeted person is greeted again (walk-up or facing) only after being out
+# of view this long: once per visit, not once per cooldown.
+GREETED_GONE_S = 10.0
+# An operator's command pauses Greeter mode this long.
+OPERATOR_QUIET_S = 120.0
 # COCO-17: (side, shoulder, wrist).
 WAVE_ARMS = (("left", 5, 9), ("right", 6, 10))
 TICK_S = 0.2
@@ -407,8 +420,14 @@ class Greeter:
         self._greeting_active = greeting_active
         self.on_change = on_change
         self._tracks: Dict[Tuple[str, str], _Track] = {}
+        # Greeted tracks: when they were greeted, and when last seen. A track
+        # stays greeted while it stays in view (once per visit); one out of
+        # view for GREETED_GONE_S is forgotten, and is a new visit if it returns.
         self._greeted: Dict[Tuple[str, str], float] = {}
+        self._greeted_seen: Dict[Tuple[str, str], float] = {}
         self._last_greet_at: Optional[float] = None
+        # The last operator command (operator_activity), for OPERATOR_QUIET_S.
+        self._operator_at: Optional[float] = None
         self._frames: Deque[PeopleFrame] = deque()
         self._latest: Optional[PeopleFrame] = None
         self._task: Optional[asyncio.Task] = None
@@ -433,6 +452,14 @@ class Greeter:
             logger.warning("Greeter mode is ON: the robot greets people by itself while it stands idle")
         self.refresh()
 
+    def operator_activity(self) -> None:
+        """An operator sent the robot a command (CommandSender.handle_command,
+        anything but SET_GREETER and the watcher's own GREET): Greeter mode
+        holds off for OPERATOR_QUIET_S, so it never pulls the robot out of a
+        pose or a gesture someone just asked for."""
+        self._operator_at = self._clock()
+        self.refresh()
+
     # -- people ------------------------------------------------------------
 
     def on_datagram(self, data: bytes) -> None:
@@ -446,6 +473,15 @@ class Greeter:
         self._frames.append(frame)
         while self._frames and now - self._frames[0].received_at > DANCE_LOOKBACK_S:
             self._frames.popleft()
+        # Greeted people are followed also while a greeting runs: whether they
+        # stayed decides whether they are greeted again.
+        for person in frame.people:
+            key = (frame.source, person.track_id)
+            if key in self._greeted:
+                self._greeted_seen[key] = now
+        for key in [k for k, seen in self._greeted_seen.items() if now - seen > GREETED_GONE_S]:
+            del self._greeted_seen[key]
+            self._greeted.pop(key, None)
         if self._task is not None or self._greeting_active():
             return
         setting = self._setting
@@ -501,6 +537,10 @@ class Greeter:
             return BLOCKED_MISSION
         if owner is not None:
             return BLOCKED_NAV if owner.startswith("nav:") else BLOCKED_OPERATOR
+        # An operator sent a command recently, with or without taking control
+        # (a pose from the console takes none): they are using the robot.
+        if self._operator_at is not None and now - self._operator_at < OPERATOR_QUIET_S:
+            return BLOCKED_OPERATOR
         if not inputs.link_up or inputs.sdk_state is None:
             return BLOCKED_NO_ROBOT
         if inputs.fallen:
@@ -538,7 +578,9 @@ class Greeter:
                 continue
             greeted = self._greeted.get(key)
             why = None
-            if not overall_wait and (greeted is None or now - greeted >= setting.cooldown_s):
+            # A walk-up or facing greeting is once per visit (greeted is
+            # forgotten only once they have been out of view GREETED_GONE_S).
+            if not overall_wait and greeted is None:
                 if track.within_since is not None and track.last_seen - track.within_since >= WALK_UP_HOLD_S:
                     why = "walk_up"
                 elif track.facing_since is not None and track.last_seen - track.facing_since >= FACING_HOLD_S:
@@ -586,11 +628,9 @@ class Greeter:
         setting = self._setting
         dance = setting.dance if setting.dance and self.dance_clear(now) else None
         self._greeted[candidate.key] = now
+        self._greeted_seen[candidate.key] = now
         self._last_greet_at = now
         self.last_distance_source = candidate.source
-        keep_s = max(setting.cooldown_s, WAVE_REPEAT_S)
-        for key in [k for k, at in self._greeted.items() if now - at >= keep_s]:
-            del self._greeted[key]
         params = {"clip_id": setting.clip_id, "dance": dance, "wave_seconds": GREETER_WAVE_S}
         logger.warning("Greeter: greeting track %s (trigger %s) at %.1f m (%s)%s", candidate.key[1], candidate.why,
                        candidate.distance, candidate.source,

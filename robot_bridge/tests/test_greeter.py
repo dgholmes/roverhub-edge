@@ -21,6 +21,8 @@ import pytest
 import greeter_setting
 from command_sender import CommandSender
 from greeter import (
+    GREETED_GONE_S,
+    OPERATOR_QUIET_S,
     WAVE_REPEAT_S,
     CameraModel,
     Greeter,
@@ -323,12 +325,38 @@ async def test_a_different_track_inside_the_cooldown_waits_too():
     assert [f.key[1] for f in fired] == ["t2"]
 
 
-async def test_the_same_track_after_the_cooldown_is_greeted_again():
+async def test_someone_who_stays_in_view_is_greeted_once():
+    """rover-jetson, 2026-11-27 20:48-20:50: cooldown 30 s, one person
+    standing near the robot, greeted five times in a row. A walk-up or facing
+    greeting is once per visit, however long the cooldown."""
     rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
     rig.walk(0.7, person("t1"))
     await _settle()
-    fired = rig.walk(31, person("t1"))
-    assert len(fired) == 1
+    assert len(rig.sent) == 1
+    assert rig.walk(120, person("t1")) == []
+    # Facing the robot, still in view, does not count as a new visit either.
+    assert rig.walk(10, person("t1", facing=True)) == []
+
+
+async def test_someone_who_leaves_and_comes_back_is_greeted_again():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    # Out of view (frames with nobody) for longer than GREETED_GONE_S, and past the cooldown.
+    rig.walk(GREETED_GONE_S + 31)
+    fired = rig.walk(0.7, person("t1"))
+    assert [f.key[1] for f in fired] == ["t1"]
+
+
+async def test_a_short_gap_in_tracking_is_not_a_new_visit():
+    """Perception drops a person for a few frames now and then; that is not
+    leaving."""
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.walk(0.7, person("t1"))
+    await _settle()
+    rig.walk(31, person("t1"))
+    rig.walk(GREETED_GONE_S - 2)               # gone, but not for long
+    assert rig.walk(5, person("t1")) == []
 
 
 async def test_a_perception_restart_does_not_reuse_a_greeted_id():
@@ -760,3 +788,47 @@ async def test_set_greeter_keeps_greet_on_wave_and_an_older_file_reads_true(make
     Path(greeter_setting.setting_path()).write_text(json.dumps(older), encoding="utf-8")
     stored, problem = greeter_setting.load(SetGreeterParams)
     assert problem is None and stored.greet_on_wave is True
+
+
+# ---- an operator using the robot pauses Greeter mode (2026-11-27) -------------------
+
+
+async def test_an_operator_command_pauses_the_greeter():
+    """rover-jetson, 2026-11-27 21:06:49: a pose from the console (nobody
+    holding control), and a greeting 7 s later took the robot out of it."""
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.greeter.operator_activity()
+    assert rig.walk(OPERATOR_QUIET_S - 1, person("t1")) == []
+    status = rig.greeter.status()
+    assert (status.phase, status.blocked_reason) == ("blocked", "operator_control")
+    fired = rig.walk(2, person("t1"))
+    assert [f.key[1] for f in fired] == ["t1"]
+
+
+async def test_each_operator_command_starts_the_pause_again():
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    rig.greeter.operator_activity()
+    rig.walk(OPERATOR_QUIET_S - 10, person("t1"))
+    rig.greeter.operator_activity()
+    assert rig.walk(OPERATOR_QUIET_S - 1, person("t1")) == []
+
+
+async def test_a_pose_through_the_command_route_pauses_the_greeter(make_config):
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    sender, _safety, _adapter = _sender(make_config, greeter=rig.greeter)
+    await sender.handle_command(_cmd("SET_STATE", {"state": "balance_stand"}))
+    assert rig.walk(0.7, person("t1")) == []
+    assert rig.greeter.status().blocked_reason == "operator_control"
+
+
+@pytest.mark.parametrize("kind, params, by", [
+    ("SET_GREETER", {"enabled": True}, "operator-1"),    # switching it on is not using the robot
+    ("GREET", {}, "greeter"),                             # its own greetings
+])
+async def test_what_does_not_pause_the_greeter(make_config, kind, params, by):
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    sender, _safety, _adapter = _sender(make_config, greeter=rig.greeter)
+    await sender.handle_command(_cmd(kind, params, by=by), on_ack=lambda c: None)
+    await _settle()
+    rig.frame(person("t1"))
+    assert rig.greeter.status().blocked_reason is None
