@@ -149,6 +149,21 @@ class WalkScore:
             return None
         return self.turn_in_place_s / self.duration_s
 
+    def as_dict(self) -> dict:
+        """The numbers as the run log's TraceLeg names them
+        (shared/schemas/run_trace.py); the tracer adds the times and goal."""
+        return {
+            "duration_s": self.duration_s,
+            "walked_m": self.walked_m,
+            "first_plan_m": self.first_plan_m,
+            "straight_m": self.straight_m,
+            "heading_change_deg_per_m": self.heading_deg_per_m,
+            "turn_in_place_s": self.turn_in_place_s,
+            "tight_s": self.tight_s,
+            "plans": self.plans,
+            "route_changes": self.route_changes,
+        }
+
     def line(self) -> str:
         def ratio(r: Optional[float]) -> str:
             return f" (x{r:.2f})" if r is not None else ""

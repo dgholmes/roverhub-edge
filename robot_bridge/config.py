@@ -89,11 +89,16 @@ def _video_stabilise_from_env(raw: str) -> "tuple[str, ...]":
     """VIDEO_STABILISE: a comma-separated subset of front,back. An unknown name
     is logged and ignored rather than failing the bridge, because the switch
     only decides which go2rtc stream a browser is sent to."""
+    return _cameras_from_env("VIDEO_STABILISE", raw)
+
+
+def _cameras_from_env(name: str, raw: str) -> "tuple[str, ...]":
+    """A comma-separated subset of front,back; unknown names logged and ignored."""
     named = [part.strip().lower() for part in raw.split(",") if part.strip()]
     unknown = sorted(set(named) - set(_STABILISABLE_CAMERAS))
     if unknown:
-        logger.warning("VIDEO_STABILISE names unknown camera(s) %s -- ignored; expected any of %s",
-                       ", ".join(unknown), ",".join(_STABILISABLE_CAMERAS))
+        logger.warning("%s names unknown camera(s) %s -- ignored; expected any of %s",
+                       name, ", ".join(unknown), ",".join(_STABILISABLE_CAMERAS))
     return tuple(camera for camera in _STABILISABLE_CAMERAS if camera in named)
 
 
@@ -179,6 +184,16 @@ class BridgeConfig:
     # for a faster compute module. The browser
     # stabilises per viewer on its own either way.
     video_stabilise: "tuple[str, ...]" = ()
+    # The mission run log (run_trace.py, spec 2026-11-27): every mission run
+    # writes a 5 Hz trace, Nav2's plans, the walk scores and its log lines to
+    # BRIDGE_STATE_DIR/runs/<run_id>/ and uploads them when the run ends.
+    # RUN_TRACE=off turns it off. RUN_TRACE_HZ: samples a second (0.5-20).
+    run_trace: bool = True
+    run_trace_hz: float = 5.0
+    # Cameras copied to the run log as video (RUN_VIDEO=front,back; empty is
+    # none). Only with video_source "rtsp": the copy is go2rtc's own fMP4,
+    # never re-encoded (run_video.py).
+    run_video: "tuple[str, ...]" = ("front",)
     # Colour the leg lights by abstract state (status_lights.py). Off only for
     # a robot whose firmware predates SetLeds, where every attempt just fails.
     status_lights_enabled: bool = True
@@ -453,6 +468,9 @@ class BridgeConfig:
             raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
         self._check_survey()
         self._check_greeter()
+        hz = self.run_trace_hz
+        if type(hz) not in (int, float) or not (math.isfinite(hz) and 0.5 <= hz <= 20.0):
+            raise ValueError(f"RUN_TRACE_HZ must be a number of samples a second in 0.5..20, got {hz!r}")
 
     def _check_greeter(self) -> None:
         """Fail at startup, naming the setting, on a camera constant that
@@ -633,6 +651,9 @@ class BridgeConfig:
             dds_cameras=os.environ.get("DDS_CAMERAS", "depth").strip().lower(),
             go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),
             video_stabilise=_video_stabilise_from_env(os.environ.get("VIDEO_STABILISE", "")),
+            run_trace=os.environ.get("RUN_TRACE", "on").strip().lower() not in ("off", "false", "0", "no"),
+            run_trace_hz=float(os.environ.get("RUN_TRACE_HZ", "5")),
+            run_video=_cameras_from_env("RUN_VIDEO", os.environ.get("RUN_VIDEO", "front")),
             status_lights_enabled=os.environ.get("STATUS_LIGHTS_ENABLED", "true").lower() == "true",
             drive_channel=os.environ.get("DRIVE_CHANNEL", "grpc").strip().lower(),
             joy_cyclonedds_home=os.environ.get("JOY_CYCLONEDDS_HOME", "/dobot_algs/middleware"),

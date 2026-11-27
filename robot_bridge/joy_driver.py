@@ -179,6 +179,13 @@ class JoyDriver:
             self._loop.reset()
         self._loop_at = None
 
+    @property
+    def forward_dropped_total(self) -> int:
+        """Forward asks dropped under joy_trim.NAV_FORWARD_MIN_MPS since the
+        bridge started, across goals (0 with no closed loop). Read-only; the
+        run log differences it per sample."""
+        return self._loop.forward_dropped_total if self._loop is not None else 0
+
     def begin_closed_loop_goal(self) -> None:
         """A nav goal (or route leg) starts: no trim or number from the last
         one carries over (a goal nobody ended is summed up now). NavSupervisor.arm

@@ -1780,6 +1780,70 @@ stands up and walks the interrupted leg again from where it stands, then the
 program carries on. If the robot was pushed or carried, the leg's pre-walk
 check refuses it until you place it (§6) and press Retry.
 
+### 7.10 The mission run log (2026-11-27)
+
+Every mission run is written down by the bridge itself, with nothing started
+by hand and no rosbag (`robot_bridge/run_trace.py`, spec
+`docs/superpowers/specs/2026-11-27-mission-run-log-design.md`). It starts at
+the run's `run_started` event, stops at `run_ended`, and is uploaded to the
+run store when the run ends, for the Data › Missions run page and its zip.
+
+**Where it lives on the device:** `BRIDGE_STATE_DIR/runs/<run_id>/`, which is
+`~/.local/state/roverhub/runs/<run_id>/` when `BRIDGE_STATE_DIR` is unset.
+
+| File | What |
+|---|---|
+| `samples.csv` | 5 rows a second: AMCL pose, Nav2's ask, what the bridge sent after its caps, foot odometry, controller, goal, robot state, control owner, E-Stop, dropped forward asks. Columns: `shared/schemas/run_trace.py` `TRACE_COLUMNS`. A blank cell means "not known then" (no fresh pose, no ask younger than `NAV_CMD_VEL_STALE_MS`), never zero. |
+| `plans.jsonl` | One line each time Nav2's plan changed. |
+| `legs.jsonl` | One line per nav goal: the walk score (§7.5). |
+| `log.txt` | The bridge's INFO+ lines from the nav, joy, tight-spot, mission and command loggers during the run (`t  LEVEL  logger  message`, tab-separated). |
+| `meta.json` | Run id, robot, site, map, boot id, start/end, sample count, video start time, `cut_short`. |
+| `video/run_front.mp4` | The front camera, only with `VIDEO_SOURCE=rtsp` (below). |
+| `uploaded` / `abandoned` | Markers: every file reached the cloud / the cloud answered 404 or 422 for this run, so it is kept here and not retried. |
+
+Files are written as the run goes (the CSV reaches the disk about once a
+second), so a bridge restart mid-run keeps what was recorded: on the next
+start the folder is marked `cut_short: true` and uploaded. A run that ends
+while the cloud is down stays on disk and is retried with backoff (5 s,
+doubling to 10 min), including after restarts; nothing uploads while another
+run is being recorded. The last 20 uploaded runs are kept; a run not yet
+uploaded is deleted only when the disk falls under 2 GB free, oldest first,
+with a warning in the journal.
+
+**Settings** (`robot_bridge/.env`, see `.env.example`):
+
+- `RUN_TRACE=off` turns the whole run log off (default on).
+- `RUN_TRACE_HZ=5`: samples a second, 0.5–20.
+- `RUN_VIDEO=front` (default; `front,back`, or empty for none): cameras
+  copied into the run log. **Only with `VIDEO_SOURCE=rtsp`**; ignored with
+  `dds`. The bridge copies go2rtc's own `GET /api/stream.mp4?src=front`
+  (fragmented MP4, no re-encode) to the file, ~21 MB a minute a camera. If
+  `ffmpeg` is installed it remuxes once at the end (`-c copy -movflags
+  +faststart`) so a browser can seek; without it the file is kept as
+  recorded. A camera that is down or go2rtc missing only leaves a note in
+  `meta.json` (`video_notes`); the run is untouched. CPU cost on the Jetson
+  is still to be measured on the first hardware run.
+
+**Look at a run, or one waiting to upload:**
+
+```bash
+ssh rover@<jetson> 'ls -lt ~/.local/state/roverhub/runs | head'
+# folders with no marker are still waiting for the cloud:
+ssh rover@<jetson> 'cd ~/.local/state/roverhub/runs && for d in */; do
+  [ -e "$d/uploaded" ] || [ -e "$d/abandoned" ] || echo "pending: $d"; done'
+ssh rover@<jetson> 'cat ~/.local/state/roverhub/runs/<run_id>/meta.json'
+ssh rover@<jetson> 'tail -5 ~/.local/state/roverhub/runs/<run_id>/samples.csv'
+# why it has not gone up yet:
+ssh rover@<jetson> 'journalctl -u roverhub-bridge --since -1h | grep "run trace"'
+```
+
+`run trace: upload of run ... failed (... kept on disk)` with `HTTP 400` means
+the backend does not accept `trace/` yet (a backend older than the run log):
+the folder is kept and retried, and goes up once the backend is updated. To
+send a pending run sooner, restart the bridge; to take one off the device,
+`scp -r` the folder. Never delete a folder while its run is being recorded.
+
+
 ## 8. When something's wrong
 
 | Symptom | Cause |

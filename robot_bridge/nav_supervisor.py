@@ -98,7 +98,7 @@ from joy_mapping import JOY_HZ
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
-from walk_score import WalkScorer
+from walk_score import WalkScore, WalkScorer
 
 # The approach cap (2026-11-19). The robot needs 0.74-0.89 s to stop (measured
 # 2026-11-09), so it must arrive slowly: 37-45 cm of coast at the 0.5 m/s
@@ -456,6 +456,13 @@ class NavSupervisor:
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
+        # What the last tick sent the robot after the speed and approach caps
+        # (vx, vy, wz), None once a stop has gone out. Read by the run log
+        # (run_trace.py `sent_*`); nothing decides on it.
+        self.last_sent: Optional[tuple[float, float, float]] = None
+        # Called with each goal's WalkScore when its line is logged (the run
+        # log's legs.jsonl). A failure in it never affects the supervisor.
+        self.on_walk_score: Optional[Callable[[WalkScore], None]] = None
         # The walk scorecard (walk_score.py): one log line per goal saying how
         # natural the walk was. Fed on each tick from what the tick already
         # holds -- the pose may_drive judged, the velocity sent, the relay's
@@ -472,6 +479,11 @@ class NavSupervisor:
         # the armed goal; the link hands it each one as it is read.
         self.walk_gate = WalkLocalisationGate(enabled=walk_check)
         link.on_walk_check = self.walk_gate.add
+
+    @property
+    def cmd_vel_stale_s(self) -> float:
+        """How old Nav2's /cmd_vel may be and still be driven on, in seconds."""
+        return self._stale_s
 
     @property
     def armed(self) -> bool:
@@ -530,6 +542,12 @@ class NavSupervisor:
             score = self._score.end()
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
+                listener = self.on_walk_score
+                if listener is not None:
+                    try:
+                        listener(score)
+                    except Exception:
+                        logger.exception("walk score listener failed")
         except Exception:
             logger.exception("walk score bookkeeping failed")
 
@@ -667,6 +685,7 @@ class NavSupervisor:
                 except asyncio.TimeoutError:
                     pass
         finally:
+            self.last_sent = None
             if self._driving:
                 self._driving = False
                 await self._drive.stop()
@@ -703,6 +722,7 @@ class NavSupervisor:
         # walking, not turning on the spot, so the scorecard gets the linear
         # speed, signed as vx: the same number as before whenever vy is 0.
         self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
+        self.last_sent = (vx, vy, wz)
         try:
             await self._drive.set_velocity(
                 (vx, vy, wz), NAV_GAIT,
@@ -724,6 +744,7 @@ class NavSupervisor:
             return None
 
     async def _stop_if_driving(self) -> None:
+        self.last_sent = None
         if self._driving:
             self._driving = False
             await self._drive.stop()
@@ -737,6 +758,7 @@ class NavSupervisor:
         self._speed_cap = None
         self._goal_xy = None
         self._driving = False
+        self.last_sent = None
         self.refusal = reason
         try:
             await self._drive.stop()

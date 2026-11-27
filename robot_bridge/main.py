@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -46,6 +47,8 @@ from posture_detector import PostureDetector
 from program_runner import RobotView
 from robot_link import RobotLinkSupervisor
 from run_reporter import RunReporter, post_run_events
+from run_trace import RunTracer, put_run_file
+from run_video import RunVideoRecorder
 from safety_manager import SafetyManager
 from scan_feed import attach_scan_feed, retarget_scan_feed
 from sd_notify import SystemdNotifier
@@ -383,14 +386,47 @@ def make_idle_while_down(executor: MissionExecutor) -> Callable[[], None]:
     return on_idle_while_down
 
 
-def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[[], str] = _utc_now_iso):
+def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[[], str] = _utc_now_iso,
+                          on_event: Optional[Callable] = None):
     """One RunReporter per run: live on MQTT `.../run`, durable over HTTP.
-    post_run_events is looked up at call time, so tests can replace it."""
+    post_run_events is looked up at call time, so tests can replace it.
+    `on_event` (the run log's RunTracer.on_event) hears every event after the
+    live publish; a failure in it costs the publish nothing."""
+    publish = connection.publish_run_event
+    if on_event is not None:
+        def publish(event, _live=connection.publish_run_event):
+            _live(event)
+            try:
+                on_event(event)
+            except Exception:
+                logger.exception("run log listener failed")
     return lambda run_id: RunReporter(
         run_id,
-        connection.publish_run_event,
+        publish,
         lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs, api_key=config.cloud_api_key),
         clock_iso,
+    )
+
+
+def build_run_tracer(config: BridgeConfig, nav_link: Optional[NavLink], nav: Optional[NavGoalController],
+                     joy, state_snapshot, boot_id: str, clock: Callable[[], float] = NAV_CLOCK,
+                     which=shutil.which) -> Optional[RunTracer]:
+    """The mission run log (run_trace.py), or None with RUN_TRACE=off. Its
+    video only with VIDEO_SOURCE=rtsp and RUN_VIDEO naming a camera. Uploads
+    go to the run store with the device key, like the run events."""
+    if not config.run_trace:
+        logger.info("RUN_TRACE is off: mission runs are not logged on this device")
+        return None
+    video = None
+    if config.video_source == "rtsp" and config.run_video:
+        video = RunVideoRecorder(config.go2rtc_api_url, config.run_video, which("ffmpeg"))
+    elif config.run_video and config.video_source != "rtsp":
+        logger.info("RUN_VIDEO=%s is ignored: run video needs VIDEO_SOURCE=rtsp (go2rtc)",
+                    ",".join(config.run_video))
+    return RunTracer(
+        config, nav_link, nav.supervisor if nav is not None else None, joy, state_snapshot,
+        lambda run_id, rel, path: put_run_file(config.cloud_api_url, config.cloud_api_key, run_id, rel, path),
+        clock, video=video, boot_id=boot_id,
     )
 
 
@@ -1313,6 +1349,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
 
+    # The mission run log (run_trace.py, spec 2026-11-27): a trace of every
+    # run, recorded from what the bridge already holds, uploaded when it ends.
+    run_tracer = build_run_tracer(
+        config, nav_link, nav, drive.joy,
+        lambda: (latest_state.abstract_state, safety.control_owner, safety.estop_active),
+        BRIDGE_BOOT_ID)
+
     # Runs block-program missions on the bridge (spec 2026-10-29 section 6).
     # Every step goes back through `sender`, so it meets the console's safety
     # gate. on_change runs on the loop thread; publish_state only queues a
@@ -1326,7 +1369,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
         ),
-        make_reporter_factory(config, connection),
+        make_reporter_factory(config, connection,
+                              on_event=run_tracer.on_event if run_tracer is not None else None),
         on_change=make_executor_change_handler(
             lambda: reader, latest_state, status_lights, publish_state),
         # A run that crosses the battery threshold ends itself lowBattery and
@@ -1514,6 +1558,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # Greeter mode: perception's people in, greetings out (greeter.py).
             *([greeter.run(drive_stop, config.greeter_people_port, log_distances=config.greeter_log_distances)]
               if greeter is not None else []),
+            # The mission run log: earlier runs' logs uploaded, then 5 Hz
+            # samples while a run is active (run_trace.py).
+            *([run_tracer.run(drive_stop)] if run_tracer is not None else []),
             # WATCHDOG=1 from this loop: a blocked loop stops saying it, and
             # systemd restarts the bridge (WatchdogSec in the unit).
             notifier.run_watchdog(drive_stop),
@@ -1528,6 +1575,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # SIGTERM kills the process without it. The backend's boot-id
         # reconciliation (spec 6.7) is the primary safety net, not this.
         await shutdown_missions(executor)
+        # The run log's files closed and its video copy stopped; the next
+        # start uploads them (run_trace.py recover_pending).
+        if run_tracer is not None:
+            await run_tracer.close()
         # Never leave the lidar held: a survey in progress is ended, its
         # recording kept, and nav given the lidar back.
         if survey is not None:

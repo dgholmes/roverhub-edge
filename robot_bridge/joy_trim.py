@@ -351,6 +351,10 @@ class ClosedLoop:
         # before it.
         self._clock = 0.0
         self._history: deque[tuple[float, float, bool, float]] = deque()
+        # Forward asks dropped under NAV_FORWARD_MIN_MPS since this loop was
+        # made: never reset, so the run log can difference it per sample
+        # (run_trace.py `fwd_dropped`). The per-goal count is _forward_dropped.
+        self.forward_dropped_total = 0
         self._new_stats()
 
     def _new_stats(self) -> None:
@@ -448,6 +452,7 @@ class ClosedLoop:
         if 0.0 < abs(vx) < needed:
             vx = 0.0
             self._forward_dropped += 1
+            self.forward_dropped_total += 1
         self._stepping = vx != 0.0
         forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
         strafe = nav_strafe_stick(vy)
