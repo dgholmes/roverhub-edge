@@ -1175,6 +1175,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         publish_state()
 
     async def on_heartbeat(payload):
+        # A dead paho network thread never reconnects by itself
+        # (ConnectionManager.revive_network_loop); checked every tick.
+        connection.revive_network_loop()
         # The mission executor's RobotView reads reachability from here.
         latest_state.sdk_connected = payload.sdk_connected
         # Only while the broker is connected: both are QoS 1, so paho queues

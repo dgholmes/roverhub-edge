@@ -804,3 +804,213 @@ def test_publish_logs_is_qos0_and_not_retained_on_the_logs_topic(make_config):
     assert topic == "roverhub/site-x/robot-x/logs"
     assert qos == 0 and retain is False
     assert LogBatch.model_validate_json(payload) == batch
+
+
+# --- a dead network thread (rover-jetson, 2026-11-29 12:36) ----------------
+#
+# A Wi-Fi blip made recv() raise OSError 113 "No route to host". paho 1.6
+# catches only ConnectionError there, so the error ended its network thread:
+# no on_disconnect, no reconnect, commands gone until a restart by hand.
+
+import errno
+import threading
+
+import paho.mqtt.client as paho
+
+from connection_manager import _socket_errors_are_connection_lost, real_mqtt_client_factory
+
+
+class _BrokenSocket:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def recv(self, bufsize):
+        raise self.exc
+
+    def send(self, buf):
+        raise self.exc
+
+    def close(self):
+        pass
+
+
+def _client_on(sock):
+    client = _socket_errors_are_connection_lost(paho.Client)()
+    client._sock = sock
+    return client
+
+
+def test_the_real_factory_builds_the_hardened_client():
+    assert isinstance(real_mqtt_client_factory(), paho.Client)
+    assert type(real_mqtt_client_factory())._sock_recv is not paho.Client._sock_recv
+
+
+def test_unpatched_paho_still_lets_no_route_to_host_escape():
+    """The bug itself: if paho ever handles this, the wrapper can go."""
+    client = paho.Client()
+    client._sock = _BrokenSocket(OSError(errno.EHOSTUNREACH, "No route to host"))
+    try:
+        client._packet_read()
+    except OSError as err:
+        assert err.errno == errno.EHOSTUNREACH
+    else:
+        raise AssertionError("paho now handles EHOSTUNREACH; _socket_errors_are_connection_lost is redundant")
+
+
+def test_no_route_to_host_on_read_is_a_lost_connection():
+    client = _client_on(_BrokenSocket(OSError(errno.EHOSTUNREACH, "No route to host")))
+    assert client._packet_read() == paho.MQTT_ERR_CONN_LOST
+
+
+def test_network_unreachable_and_timeout_on_read_are_lost_connections():
+    for code in (errno.ENETUNREACH, errno.ETIMEDOUT):
+        client = _client_on(_BrokenSocket(OSError(code, "x")))
+        assert client._packet_read() == paho.MQTT_ERR_CONN_LOST
+
+
+def test_no_route_to_host_on_write_is_a_lost_connection():
+    client = _client_on(_BrokenSocket(OSError(errno.EHOSTUNREACH, "No route to host")))
+    client._out_packet.append({"command": paho.PINGREQ, "mid": 0, "qos": 0, "pos": 0,
+                               "to_process": 2, "packet": b"\xc0\x00", "info": None})
+    assert client._packet_write() == paho.MQTT_ERR_CONN_LOST
+
+
+def test_would_block_still_means_try_again():
+    client = _client_on(_BrokenSocket(BlockingIOError()))
+    assert client._packet_read() == paho.MQTT_ERR_AGAIN
+
+
+def _dead_thread():
+    t = threading.Thread(target=lambda: None)
+    t.start()
+    t.join()
+    return t
+
+
+def test_a_dead_network_thread_is_restarted_and_counts_as_a_drop(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.connect()
+    fake.broker_accepts()
+    fake._thread = _dead_thread()
+    fake.loop_started = False
+
+    assert manager.revive_network_loop() is True
+    assert fake.loop_started is True
+    assert fake._thread is None  # cleared so paho's loop_start accepts a new one
+    assert manager.cloud_connected is False
+    assert manager.disconnected_for() is not None  # cloud_loss.py times from here
+
+
+def test_a_live_network_thread_is_left_alone(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.connect()
+    fake.broker_accepts()
+    stop = threading.Event()
+    fake._thread = threading.Thread(target=stop.wait)
+    fake._thread.start()
+    try:
+        assert manager.revive_network_loop() is False
+        assert manager.cloud_connected is True
+    finally:
+        stop.set()
+
+
+def test_a_thread_stopped_by_disconnect_is_not_revived(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.connect()
+    fake.broker_accepts()
+    manager.disconnect()
+    fake._thread = _dead_thread()
+    assert manager.revive_network_loop() is False
+    assert fake.loop_started is False
+
+
+class _StubBroker:
+    """Accepts TCP connections and answers each CONNECT with a CONNACK."""
+
+    def __init__(self):
+        import socket
+        self._srv = socket.socket()
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen()
+        self.port = self._srv.getsockname()[1]
+        self.accepted = 0
+        self._conns = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            self._conns.append(conn)
+            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
+
+    def _answer(self, conn):
+        try:
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                if data[0] >> 4 == 1:  # CONNECT
+                    conn.sendall(b"\x20\x02\x00\x00")
+        except OSError:
+            return
+
+    def poke(self):
+        """A PINGRESP on the newest connection, so the client has to read."""
+        self._conns[-1].sendall(bytes([0xD0, 0x00]))
+
+    def close(self):
+        self._srv.close()
+        for c in self._conns:
+            c.close()
+
+
+class _FailOnceSocket:
+    """The live socket, until recv raises No route to host once."""
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._failed = False
+
+    def recv(self, bufsize):
+        if not self._failed:
+            self._failed = True
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+        return self._sock.recv(bufsize)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def test_a_real_client_reconnects_after_no_route_to_host():
+    import time as _time
+    broker = _StubBroker()
+    client = real_mqtt_client_factory()
+    client.reconnect_delay_set(min_delay=0.05, max_delay=0.2)
+    connacks = []
+    client.on_connect = lambda *a: connacks.append(a[3])
+    try:
+        client.connect("127.0.0.1", broker.port, keepalive=60)
+        client.loop_start()
+        deadline = _time.monotonic() + 5
+        while not connacks and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert connacks == [0]
+        client._sock = _FailOnceSocket(client._sock)
+        broker.poke()
+        deadline = _time.monotonic() + 5
+        while len(connacks) < 2 and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert client._thread is not None and client._thread.is_alive()
+        assert len(connacks) == 2 and broker.accepted == 2
+    finally:
+        client.disconnect()
+        client.loop_stop()
+        broker.close()

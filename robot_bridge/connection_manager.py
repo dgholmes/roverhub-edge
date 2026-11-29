@@ -22,10 +22,45 @@ logger = logging.getLogger("robot_bridge.connection_manager")
 MqttClientFactory = Callable[[], object]
 
 
+def _socket_errors_are_connection_lost(client_class):
+    """paho 1.6's Client with every socket error treated as a lost connection.
+
+    paho's _packet_read/_packet_write catch only ConnectionError (resets,
+    broken pipes). Any other OSError from recv/send -- EHOSTUNREACH "No route
+    to host", ENETUNREACH, ETIMEDOUT -- escapes the network loop and ends its
+    thread: no on_disconnect, no reconnect, ever, while the rest of the bridge
+    (video, telemetry, the systemd watchdog) carries on. That is how
+    rover-jetson lost its commands for good on 2026-11-29 12:36 after a Wi-Fi
+    blip. Re-raised as ConnectionError, these take paho's own lost-connection
+    path instead: socket closed, on_disconnect, reconnect with backoff.
+    BlockingIOError (and the SSL want-read/write errors paho turns into it)
+    pass through untouched: they mean "try again", not "lost".
+    """
+
+    class _Client(client_class):
+        def _sock_recv(self, bufsize):
+            try:
+                return super()._sock_recv(bufsize)
+            except (BlockingIOError, ConnectionError):
+                raise
+            except OSError as err:
+                raise ConnectionError(err.errno, err.strerror or str(err)) from err
+
+        def _sock_send(self, buf):
+            try:
+                return super()._sock_send(buf)
+            except (BlockingIOError, ConnectionError):
+                raise
+            except OSError as err:
+                raise ConnectionError(err.errno, err.strerror or str(err)) from err
+
+    return _Client
+
+
 def real_mqtt_client_factory():
     import paho.mqtt.client as mqtt
 
-    client = mqtt.Client()
+    client = _socket_errors_are_connection_lost(mqtt.Client)()
     # paho re-raises an exception from a callback out of its network loop by
     # default, which ends the loop thread -- and with it every reconnect, for
     # good, while the process stays up. Our callbacks catch their own; this is
@@ -179,6 +214,8 @@ class ConnectionManager:
         self._connect_listeners: list[ConnectListener] = []
         self._connects = 0
         self._dropped_at: Optional[float] = None
+        # Set by disconnect(): its stopped network thread is not one to revive.
+        self._stopping = False
         # The last heartbeat published, as a dict: what the "online" message on
         # a reconnect repeats until the bridge's next real one. Written on the
         # loop thread, read on paho's: one reference swap.
@@ -248,6 +285,34 @@ class ConnectionManager:
         self._client.connect(host, port, keepalive=self._config.mqtt_keepalive_s)
         self._client.loop_start()
 
+    def revive_network_loop(self) -> bool:
+        """Restart paho's network thread if it has died; True if it had.
+
+        The backstop behind _socket_errors_are_connection_lost: any other
+        exception that escapes paho's loop ends its thread silently, and with
+        it every reconnect, while the process stays up and outwardly healthy.
+        main calls this on every heartbeat tick. A dead thread never ran
+        on_disconnect, so the drop is recorded here (cloud_loss.py then sees
+        the link down), and the new thread's loop dials again with backoff.
+        Never after disconnect(), which stops the thread on purpose.
+        """
+        thread = getattr(self._client, "_thread", None)
+        if self._stopping or thread is None or thread.is_alive():
+            return False
+        logger.error("MQTT network thread died (see the traceback above); "
+                     "commands were not arriving -- restarting it")
+        with self._lock:
+            self._connected = False
+            if self._dropped_at is None:
+                self._dropped_at = time.monotonic()
+        try:
+            # loop_start refuses while a thread object is set, dead or not.
+            self._client._thread = None
+            self._client.loop_start()
+        except Exception:
+            logger.exception("MQTT network thread could not be restarted")
+        return True
+
     def disconnect(self) -> None:
         """A clean DISCONNECT, which the broker answers by NOT sending the
         will -- so the offline heartbeat goes out first, by hand. Then the
@@ -257,6 +322,7 @@ class ConnectionManager:
             payload = offline_heartbeat(self._config.bridge_id, self._config.robot_id,
                                         self._config.site_id, utc_now().isoformat())
             self._client.publish(self.heartbeat_topic, json.dumps(payload), qos=1, retain=True)
+        self._stopping = True
         self._client.disconnect()
         self._client.loop_stop()
 
