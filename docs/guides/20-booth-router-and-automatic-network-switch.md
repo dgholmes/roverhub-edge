@@ -213,6 +213,10 @@ Files: `scripts/demo/device/roverhub-pick-broker.sh`, `scripts/demo/install-brok
 
 ## 5. Any computer
 
+**The easiest route is the Docker kit** (root repo `docs/demo-kit.md`): one zip with the images, the
+data and a double-click start file for Windows and Mac; it needs only Docker. The rest of this section is
+the developer route (`./demo`).
+
 A computer needs the repo, `./demo setup` done once (internet needed), and a connection to the router
 (the cable into a LAN port, or `wifi_ROVER`). Then `./demo up` and `./demo check`; the robots find it
 within about 20 seconds. Allow incoming connections for `mosquitto` and `python` (macOS) or Docker
