@@ -52,9 +52,13 @@ THE DECISION (Greeter.tick), all of it on the robot:
   * cooldown: the robot greets at most once per cooldown_s overall (counted
     from when a greeting fires, whether it completes or not, so a refused
     greeting is not retried in a loop). A WAVE is the exception (the operator's choice,
-    2026-11-27): it is answered also inside the overall cooldown, unless that
-    same track was greeted in the last WAVE_REPEAT_S (30 s). A greeting a wave
-    fires still starts the overall cooldown for walk-ups and facing.
+    2026-11-27): it is answered also inside the overall cooldown, and also
+    from someone already greeted by walk-up or facing once WAVE_AFTER_GREET_S
+    (5 s) have passed since -- only a WAVE greeting holds that track's next
+    wave off for WAVE_REPEAT_S (30 s) (2026-11-30: a walk-up greeting 14 s
+    before swallowed the operator's wave, and in practice nearly every wave,
+    since people wave as they come up). A greeting a wave fires still starts
+    the overall cooldown for walk-ups and facing.
 Each greeting logs which trigger fired it: walk_up, facing or wave.
 Any doubt is no greeting: no frames, a frame too old, a person with no usable
 distance, an unknown battery, an unknown state. The status says which
@@ -134,6 +138,9 @@ WAVE_KEYPOINT_MIN_CONF = 0.3
 # A wave is answered inside the overall cooldown, but not twice from the
 # same track within this.
 WAVE_REPEAT_S = 30.0
+# A wave from someone just greeted (walk-up or facing) waits this long, so
+# the greeting that is answering them is not repeated at once.
+WAVE_AFTER_GREET_S = 5.0
 # A greeted person is greeted again (walk-up or facing) only after being out
 # of view this long: once per visit, not once per cooldown.
 GREETED_GONE_S = 10.0
@@ -436,6 +443,9 @@ class Greeter:
         # view for GREETED_GONE_S is forgotten, and is a new visit if it returns.
         self._greeted: Dict[Tuple[str, str], float] = {}
         self._greeted_seen: Dict[Tuple[str, str], float] = {}
+        # When a track was last greeted for a WAVE (WAVE_REPEAT_S); forgotten
+        # with the track.
+        self._waved: Dict[Tuple[str, str], float] = {}
         self._last_greet_at: Optional[float] = None
         # The last operator command (operator_activity), for OPERATOR_QUIET_S.
         self._operator_at: Optional[float] = None
@@ -471,6 +481,14 @@ class Greeter:
         self._operator_at = self._clock()
         self.refresh()
 
+    def operator_done(self) -> None:
+        """The operator released control (RELEASE_CONTROL): they are done,
+        so the OPERATOR_QUIET_S pause ends now rather than 2 min later
+        (operator, 2026-11-30). While anyone holds control greeting stays
+        blocked anyway (BLOCKED_OPERATOR from the control owner)."""
+        self._operator_at = None
+        self.refresh()
+
     # -- people ------------------------------------------------------------
 
     def on_datagram(self, data: bytes) -> None:
@@ -493,6 +511,7 @@ class Greeter:
         for key in [k for k, seen in self._greeted_seen.items() if now - seen > GREETED_GONE_S]:
             del self._greeted_seen[key]
             self._greeted.pop(key, None)
+            self._waved.pop(key, None)
         if self._task is not None or self._greeting_active():
             return
         setting = self._setting
@@ -596,8 +615,10 @@ class Greeter:
                     why = "walk_up"
                 elif track.facing_since is not None and track.last_seen - track.facing_since >= FACING_HOLD_S:
                     why = "facing"
+            waved = self._waved.get(key)
             if why is None and greet_on_wave and track.waving and (
-                    greeted is None or now - greeted >= WAVE_REPEAT_S):
+                    greeted is None or now - greeted >= WAVE_AFTER_GREET_S) and (
+                    waved is None or now - waved >= WAVE_REPEAT_S):
                 why = "wave"
             if why is None:
                 continue
@@ -640,6 +661,8 @@ class Greeter:
         dance = setting.dance if setting.dance and self.dance_clear(now) else None
         self._greeted[candidate.key] = now
         self._greeted_seen[candidate.key] = now
+        if candidate.why == "wave":
+            self._waved[candidate.key] = now
         self._last_greet_at = now
         self.last_distance_source = candidate.source
         params = {"clip_id": setting.clip_id, "dance": dance, "wave_seconds": GREETER_WAVE_S}

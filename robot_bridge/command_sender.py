@@ -636,7 +636,12 @@ class CommandSender:
         # itself, AI detection, ...: greeter.SETTINGS_ONLY_COMMANDS).
         if (self._greeter is not None and command.initiated_by != GREETER_INITIATOR
                 and command.type not in SETTINGS_ONLY_COMMANDS):
-            self._greeter.operator_activity()
+            if command.type == "RELEASE_CONTROL":
+                # Releasing control is the operator saying they are done:
+                # greeting may start again at once (greeter.operator_done).
+                self._greeter.operator_done()
+            else:
+                self._greeter.operator_activity()
         # A nav goal waiting for its position is ended by any command that
         # overrides it, here, synchronously (RECHECK_ENDED_BY) -- except the
         # resend of that goal itself.

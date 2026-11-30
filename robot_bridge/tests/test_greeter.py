@@ -23,6 +23,7 @@ from command_sender import CommandSender
 from greeter import (
     GREETED_GONE_S,
     OPERATOR_QUIET_S,
+    WAVE_AFTER_GREET_S,
     WAVE_REPEAT_S,
     CameraModel,
     Greeter,
@@ -753,12 +754,20 @@ async def test_a_wave_is_answered_inside_the_overall_cooldown():
     assert [f.why for f in fired] == ["wave"]
 
 
-async def test_a_greeted_walker_who_waves_waits_the_wave_repeat():
+async def test_a_greeted_walker_who_waves_is_answered_after_a_short_gap():
+    """rover-jetson, 2026-11-30 15:34: greeted by walk-up at :04, waved at
+    :18, ignored for the old 30 s wave repeat. People wave as they come up,
+    so that rule swallowed nearly every wave."""
     rig = Rig()
     rig.walk(0.7, person("t1", distance=2.5))
     await _settle()
-    rig.clock.t += 5
-    # Not greeted twice within 30 s (the walk-up's track is the same t1).
+    # Straight after the walk-up greeting: not twice at once.
+    assert wave_for(rig, 1.5, track="t1") == []
+    rig.clock.t += WAVE_AFTER_GREET_S
+    assert [f.why for f in wave_for(rig, 1.5, track="t1")] == ["wave"]
+    await _settle()
+    # A second wave from them waits the wave repeat.
+    rig.clock.t += WAVE_AFTER_GREET_S
     assert wave_for(rig, 10, track="t1") == []
     rig.clock.t += WAVE_REPEAT_S
     assert [f.why for f in wave_for(rig, 1.5, track="t1")] == ["wave"]
@@ -803,6 +812,19 @@ async def test_an_operator_command_pauses_the_greeter():
     assert (status.phase, status.blocked_reason) == ("blocked", "operator_control")
     fired = rig.walk(2, person("t1"))
     assert [f.key[1] for f in fired] == ["t1"]
+
+
+async def test_releasing_control_ends_the_pause_at_once(make_config):
+    """Operator, 2026-11-30: once control is released, greet again."""
+    rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=30))
+    sender, _safety, _adapter = _sender(make_config, greeter=rig.greeter)
+    await sender.handle_command(_cmd("SET_STATE", {"state": "balance_stand"}))
+    assert rig.walk(0.7, person("t1")) == []
+    assert rig.greeter.status().blocked_reason == "operator_control"
+    await sender.handle_command(_cmd("RELEASE_CONTROL", {}))
+    # Greeted straight away, not 2 min later.
+    fired = rig.walk(0.7, person("t1"))
+    assert [(f.key[1], f.why) for f in fired] == [("t1", "walk_up")]
 
 
 async def test_each_operator_command_starts_the_pause_again():
