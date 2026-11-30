@@ -200,6 +200,19 @@ scripts/demo/set-cloud-host.sh rover@10.0.12.116 roverhub-cloud                 
 ssh -t rover@10.0.12.116 sudo systemctl restart roverhub-bridge
 ```
 
+**Do the Jetson first, then the Pi** once the Jetson is confirmed working. Each robot idle: the restart drops
+control and fails a running mission. After each command you should see:
+
+| Command | Expected |
+|---|---|
+| `install-broker-switch.sh ...` (asks the sudo password) | the last line printed is `10.0.10.117 roverhub-cloud` |
+| `set-cloud-host.sh ... roverhub-cloud` | `CLOUD_MQTT_URL host: 10.0.10.117 -> roverhub-cloud  (port 1884)`; it saves `.env.bak-<time>` first |
+| `systemctl restart roverhub-bridge` | about 15 s later the robot shows online again in the dev PC's console (at the office the name still points at the dev PC) |
+| `grep roverhub-cloud /etc/hosts; journalctl -t roverhub-pick-broker -n 3` | the same `/etc/hosts` line, and the journal line `on the office network: roverhub-cloud -> 10.0.10.117` |
+
+If the robot does not come back in the console, check what it dials (`grep CLOUD_MQTT_URL` in its `.env`, host
+only) and go back with `set-cloud-host.sh rover@<device> 10.0.10.117` plus a restart.
+
 Repeat for `rover@10.0.12.101`. `10.0.10.117` is the dev PC's office address (DHCP: check it). The
 restart drops control of the robot and fails a running mission, so only with the robot idle. Look at
 what it decided: `grep roverhub-cloud /etc/hosts` and `journalctl -t roverhub-pick-broker -n 5`.
