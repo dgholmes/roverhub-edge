@@ -59,7 +59,18 @@ THE DECISION (Greeter.tick), all of it on the robot:
     before swallowed the operator's wave, and in practice nearly every wave,
     since people wave as they come up). A greeting a wave fires still starts
     the overall cooldown for walk-ups and facing.
-Each greeting logs which trigger fired it: walk_up, facing or wave.
+THE TRIGGER (setting.trigger, 0.0.39). "approach" is everything above.
+"hand" greets only someone within facing_distance_m who raises a hand above
+the shoulder and holds it HAND_UP_HOLD_S (1 s) -- sightings may drop out for
+up to HAND_LOWERED_S without starting the hold again, since a moving hand
+blurs out of the pose model's frames -- or who waves; never someone who just
+walks past (operator, 2026-11-30: of 3,868 raised-hand moments only ~1 %
+showed the swing a wave needs). A raised hand is answered like a wave: also
+inside the overall cooldown, once per raise (the hand must come down for
+HAND_LOWERED_S first), and not from the same track again within
+WAVE_REPEAT_S.
+Each greeting logs which trigger fired it: walk_up, facing, wave or hand,
+and the status carries it (GreeterStatus.last_reason, 0.0.39).
 Any doubt is no greeting: no frames, a frame too old, a person with no usable
 distance, an unknown battery, an unknown state. The status says which
 (GreeterStatus.blocked_reason).
@@ -141,9 +152,23 @@ WAVE_REPEAT_S = 30.0
 # A wave from someone just greeted (walk-up or facing) waits this long, so
 # the greeting that is answering them is not repeated at once.
 WAVE_AFTER_GREET_S = 5.0
+# "hand" trigger (0.0.39): a hand held up this long is a request to be greeted.
+HAND_UP_HOLD_S = 1.0
+# Not seen raised for this long: the hand is down, and the next sighting is a
+# new raise. Shorter gaps are dropouts of a moving or blurred wrist.
+HAND_LOWERED_S = 1.0
 # A greeted person is greeted again (walk-up or facing) only after being out
 # of view this long: once per visit, not once per cooldown.
 GREETED_GONE_S = 10.0
+# A new track that appears where a greeted one was last seen, while that one
+# is out of view, is the same person picked up again (perception lost and
+# re-found them), not somebody new: it stays greeted. Centre and feet (box
+# bottom) within this of the frame, and the greeted one gone no longer than
+# SAME_PERSON_GAP_S. Two tracks in view at once are never merged, so a real
+# newcomer beside them is still greeted. (2026-11-30: one person at the robot
+# was greeted every 30 s cooldown under a new track id each time.)
+SAME_PERSON_NEAR = 0.15
+SAME_PERSON_GAP_S = 6.0
 # An operator's command pauses Greeter mode this long.
 OPERATOR_QUIET_S = 120.0
 # Commands that change a setting and neither move the robot nor make it
@@ -302,6 +327,12 @@ def distance_estimate(person: Person, camera: CameraModel, person_height_m: Opti
     return min(estimates)
 
 
+def _feet(person: Person) -> Tuple[float, float]:
+    """(horizontal centre, bottom edge) of the person's box, frame fractions."""
+    x, y, w, h = person.bbox
+    return x + w / 2.0, y + h
+
+
 def face_visible(person: Person) -> bool:
     """Nose and both eyes found with confidence, inside the box: the person
     faces the camera. No keypoints (pose off) is not facing."""
@@ -406,6 +437,8 @@ class _Candidate:
 @dataclass
 class _Counters:
     last_greeted_at: Optional[str] = None
+    last_reason: Optional[str] = None
+    last_distance_m: Optional[float] = None
     greetings_today: int = 0
     day: Optional[str] = None
 
@@ -446,6 +479,12 @@ class Greeter:
         # When a track was last greeted for a WAVE (WAVE_REPEAT_S); forgotten
         # with the track.
         self._waved: Dict[Tuple[str, str], float] = {}
+        # "hand" trigger: per track, (when this raise started, when the hand
+        # was last seen up). Kept across greetings (streaks are reset after
+        # each one), so a hand still held is not greeted again.
+        self._hands: Dict[Tuple[str, str], Tuple[float, float]] = {}
+        # Where each greeted track was last seen: (centre x, feet y).
+        self._greeted_at: Dict[Tuple[str, str], Tuple[float, float]] = {}
         self._last_greet_at: Optional[float] = None
         # The last operator command (operator_activity), for OPERATOR_QUIET_S.
         self._operator_at: Optional[float] = None
@@ -504,14 +543,19 @@ class Greeter:
             self._frames.popleft()
         # Greeted people are followed also while a greeting runs: whether they
         # stayed decides whether they are greeted again.
+        in_view = {(frame.source, person.track_id) for person in frame.people}
         for person in frame.people:
             key = (frame.source, person.track_id)
+            if key not in self._greeted:
+                self._pick_up_again(key, person, in_view, now)
             if key in self._greeted:
                 self._greeted_seen[key] = now
+                self._greeted_at[key] = _feet(person)
         for key in [k for k, seen in self._greeted_seen.items() if now - seen > GREETED_GONE_S]:
             del self._greeted_seen[key]
             self._greeted.pop(key, None)
             self._waved.pop(key, None)
+            self._greeted_at.pop(key, None)
         if self._task is not None or self._greeting_active():
             return
         setting = self._setting
@@ -538,8 +582,14 @@ class Greeter:
                     track.facing_since, track.anchor = now, (distance, centre)
             else:
                 track.facing_since, track.anchor = None, None
-            for side, offset in raised_wrists(person).items():
+            raised = raised_wrists(person)
+            for side, offset in raised.items():
                 track.arms.setdefault(side, deque()).append((now, offset))
+            if raised and distance is not None and distance <= setting.facing_distance_m:
+                hand = self._hands.get(key)
+                if hand is None or now - hand[1] > HAND_LOWERED_S:
+                    hand = (now, now)                     # a new raise
+                self._hands[key] = (hand[0], now)
             for samples in track.arms.values():
                 while samples and now - samples[0][0] > WAVE_WINDOW_S:
                     samples.popleft()
@@ -547,6 +597,8 @@ class Greeter:
                             and any(is_waving(samples, now) for samples in track.arms.values()))
         for key in [k for k, t in self._tracks.items() if now - t.last_seen > TRACK_FORGET_S]:
             del self._tracks[key]
+        for key in [k for k, (_since, up) in self._hands.items() if now - up > GREETED_GONE_S]:
+            del self._hands[key]
 
     def _reset_streaks(self) -> None:
         self._tracks.clear()
@@ -593,6 +645,48 @@ class Greeter:
             return BLOCKED_NO_DEPTH
         return None
 
+    def _hand_reason(self, key, track: _Track, now: float) -> Optional[str]:
+        """"hand" or "wave" if this track asks to be greeted in the "hand"
+        trigger, else None. Once per raise; not again within WAVE_REPEAT_S of
+        this track's last hand or wave greeting."""
+        answered = self._waved.get(key)
+        if answered is not None and now - answered < WAVE_REPEAT_S:
+            return None
+        hand = self._hands.get(key)
+        if hand is not None:
+            since, up = hand
+            fresh = answered is None or since > answered      # lowered since the last greeting
+            if fresh and now - up <= HAND_LOWERED_S and up - since >= HAND_UP_HOLD_S:
+                return "hand"
+        if track.waving:
+            return "wave"
+        return None
+
+    def _pick_up_again(self, key, person: Person, in_view, now: float) -> None:
+        """`key` is a track never greeted: if it stands where a greeted track
+        was last seen, and that track is out of view and was seen within
+        SAME_PERSON_GAP_S, it is that person again -- hand the greeting over
+        (SAME_PERSON_NEAR)."""
+        cx, feet = _feet(person)
+        best = None
+        for old, (ox, ofeet) in self._greeted_at.items():
+            if old in in_view or old[0] != key[0]:
+                continue
+            if now - self._greeted_seen.get(old, float("-inf")) > SAME_PERSON_GAP_S:
+                continue
+            gap = max(abs(cx - ox), abs(feet - ofeet))
+            if gap <= SAME_PERSON_NEAR and (best is None or gap < best[0]):
+                best = (gap, old)
+        if best is None:
+            return
+        old = best[1]
+        self._greeted[key] = self._greeted.pop(old)
+        self._greeted_seen.pop(old, None)
+        self._greeted_at.pop(old, None)
+        if old in self._waved:
+            self._waved[key] = self._waved.pop(old)
+        logger.info("Greeter: track %s is %s again (picked up where they were); not greeted twice", key[1], old[1])
+
     def _in_cooldown(self, now: float) -> bool:
         return self._last_greet_at is not None and now - self._last_greet_at < self._setting.cooldown_s
 
@@ -602,6 +696,7 @@ class Greeter:
         setting = self._setting
         overall_wait = self._in_cooldown(now)
         greet_on_wave = getattr(setting, "greet_on_wave", True)
+        by_hand = getattr(setting, "trigger", "approach") == "hand"
         best: Optional[_Candidate] = None
         for key, track in self._tracks.items():
             if now - track.last_seen > TRACK_GAP_S or track.distance is None:
@@ -610,6 +705,13 @@ class Greeter:
             why = None
             # A walk-up or facing greeting is once per visit (greeted is
             # forgotten only once they have been out of view GREETED_GONE_S).
+            if by_hand:
+                why = self._hand_reason(key, track, now)
+                if why is None:
+                    continue
+                if best is None or track.distance < best.distance:
+                    best = _Candidate(key, why, track.distance, track.source or "?")
+                continue
             if not overall_wait and greeted is None:
                 if track.within_since is not None and track.last_seen - track.within_since >= WALK_UP_HOLD_S:
                     why = "walk_up"
@@ -661,8 +763,14 @@ class Greeter:
         dance = setting.dance if setting.dance and self.dance_clear(now) else None
         self._greeted[candidate.key] = now
         self._greeted_seen[candidate.key] = now
-        if candidate.why == "wave":
+        latest = self._latest
+        for person in (latest.people if latest is not None else ()):
+            if (latest.source, person.track_id) == candidate.key:
+                self._greeted_at[candidate.key] = _feet(person)
+        if candidate.why in ("wave", "hand"):
             self._waved[candidate.key] = now
+        self._counters.last_reason = candidate.why
+        self._counters.last_distance_m = round(candidate.distance, 1)
         self._last_greet_at = now
         self.last_distance_source = candidate.source
         params = {"clip_id": setting.clip_id, "dance": dance, "wave_seconds": GREETER_WAVE_S}
@@ -720,7 +828,15 @@ class Greeter:
                 phase = "watching"
         return GreeterStatus(enabled=setting.enabled, phase=phase, blocked_reason=blocked,
                              last_greeted_at=counters.last_greeted_at, greetings_today=greetings_today,
-                             setting=setting)
+                             setting=setting, **self._last_fields(counters))
+
+    @staticmethod
+    def _last_fields(counters: _Counters) -> dict:
+        """last_reason / last_distance_m (0.0.39), only where shared/ has them:
+        a device still on 0.0.38 builds its status without."""
+        if "last_reason" not in GreeterStatus.model_fields or counters.last_reason is None:
+            return {}
+        return {"last_reason": counters.last_reason, "last_distance_m": counters.last_distance_m}
 
     def refresh(self) -> None:
         """Call on_change if the status differs from the one last reported

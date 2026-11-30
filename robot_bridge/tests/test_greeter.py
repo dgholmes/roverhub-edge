@@ -320,9 +320,10 @@ async def test_a_different_track_inside_the_cooldown_waits_too():
     rig = Rig(setting=SetGreeterParams(enabled=True, cooldown_s=60))
     rig.walk(0.7, person("t1"))
     await _settle()
-    assert rig.walk(30, person("t2")) == []
+    # Elsewhere in the picture: somebody else, not t1 picked up again.
+    assert rig.walk(30, person("t2", x=0.75)) == []
     # Past the cooldown, the new person is greeted.
-    fired = rig.walk(31, person("t2"))
+    fired = rig.walk(31, person("t2", x=0.75))
     assert [f.key[1] for f in fired] == ["t2"]
 
 
@@ -859,3 +860,130 @@ async def test_what_does_not_pause_the_greeter(make_config, kind, params, by):
     await _settle()
     rig.frame(person("t1"))
     assert rig.greeter.status().blocked_reason is None
+
+
+# ---- the same person under a new track id (2026-11-30) ---------------------------
+
+
+async def test_the_same_person_under_a_new_track_id_is_not_greeted_again():
+    """rover-jetson 2026-11-30 15:32-15:34: one person at the robot, a new
+    track id each time perception lost them, a greeting every 30 s."""
+    rig = Rig(setting=SetGreeterParams(enabled=True, clip_id="hello", cooldown_s=30))
+    assert [f.key[1] for f in rig.walk(1.0, person("t1", distance=1.0))] == ["t1"]
+    await _settle()
+    rig.walk(2.0)                                         # lost for 2 s
+    # Back where they were, as t2, past the cooldown: the same person.
+    assert rig.walk(40, person("t2", distance=1.0, x=0.42)) == []
+
+
+async def test_a_newcomer_beside_a_greeted_person_is_greeted():
+    rig = Rig(setting=SetGreeterParams(enabled=True, clip_id="hello", cooldown_s=30))
+    rig.walk(1.0, person("t1", distance=1.0))
+    await _settle()
+    # t1 stays in view; t2 arrives next to them: two people, never merged.
+    fired = rig.walk(40, person("t1", distance=1.0), person("t2", distance=1.0, x=0.45))
+    assert [f.key[1] for f in fired] == ["t2"]
+
+
+async def test_a_newcomer_elsewhere_after_the_greeted_one_left_is_greeted():
+    rig = Rig(setting=SetGreeterParams(enabled=True, clip_id="hello", cooldown_s=30))
+    rig.walk(1.0, person("t1", distance=1.0, x=0.1))
+    await _settle()
+    rig.walk(2.0)
+    fired = rig.walk(40, person("t2", distance=1.0, x=0.7))
+    assert [f.key[1] for f in fired] == ["t2"]
+
+
+async def test_someone_gone_longer_than_the_pick_up_gap_is_a_new_visit():
+    rig = Rig(setting=SetGreeterParams(enabled=True, clip_id="hello", cooldown_s=30))
+    rig.walk(1.0, person("t1", distance=1.0))
+    await _settle()
+    rig.walk(GREETED_GONE_S + 31)
+    fired = rig.walk(2.0, person("t2", distance=1.0))
+    assert [f.key[1] for f in fired] == ["t2"]
+
+
+# ---- the "hand" trigger (0.0.39) --------------------------------------------------
+
+HAND = SetGreeterParams(enabled=True, clip_id="hello", cooldown_s=30, trigger="hand")
+
+
+def hand_for(rig, seconds, track="t1", distance=2.0, every=1, raised=True):
+    """A hand held up (no swing) for `seconds`, seen in every `every`-th frame
+    (a blurred wrist drops out of the others); the person is in every frame."""
+    fired = []
+    end = rig.clock.t + seconds
+    i = 0
+    while rig.clock.t < end - 1e-9:
+        rig.clock.t += 0.1
+        bbox = box_at(distance)
+        up = raised and i % every == 0
+        rig.frame(Person(track, bbox, 0.9, arm_keypoints(bbox, raised=up)))
+        i += 1
+        what = rig.greeter.tick()
+        if what is not None:
+            fired.append(what)
+    return fired
+
+
+async def test_a_hand_held_up_a_second_is_greeted_and_reported(caplog):
+    rig = Rig(setting=HAND)
+    with caplog.at_level("WARNING", logger="robot_bridge.greeter"):
+        fired = hand_for(rig, 1.5)
+    assert [f.why for f in fired] == ["hand"]
+    assert "trigger hand" in caplog.text
+    await _settle()
+    status = rig.greeter.status()
+    assert (status.last_reason, status.last_distance_m) == ("hand", 2.0)
+
+
+async def test_a_hand_up_too_briefly_is_not_greeted():
+    rig = Rig(setting=HAND)
+    assert hand_for(rig, 0.7) == []
+
+
+async def test_hand_mode_does_not_greet_someone_just_walking_up():
+    rig = Rig(setting=HAND)
+    assert rig.walk(10, person("t1", distance=1.0)) == []
+    assert hand_for(rig, 5, raised=False) == []
+    assert rig.sent == []
+
+
+async def test_a_hand_seen_in_only_some_frames_still_counts():
+    """2026-11-30: a raised hand showed in <= 5 of 15 frames most of the time."""
+    rig = Rig(setting=HAND)
+    assert [f.why for f in hand_for(rig, 2.0, every=3)] == ["hand"]
+
+
+async def test_a_hand_kept_up_is_greeted_once():
+    rig = Rig(setting=HAND)
+    hand_for(rig, 1.5)
+    await _settle()
+    assert hand_for(rig, 60) == []
+    assert len(rig.sent) == 1
+
+
+async def test_lowered_and_raised_again_after_the_repeat_is_greeted_again():
+    rig = Rig(setting=HAND)
+    hand_for(rig, 1.5)
+    await _settle()
+    hand_for(rig, 2.0, raised=False)                       # down
+    assert hand_for(rig, 5) == []                          # up again, inside 30 s
+    hand_for(rig, WAVE_REPEAT_S, raised=False)
+    assert [f.why for f in hand_for(rig, 1.5)] == ["hand"]
+
+
+async def test_a_hand_beyond_the_facing_distance_is_not_greeted():
+    rig = Rig(setting=HAND)                                # facing_distance_m 4.0
+    assert hand_for(rig, 3, distance=5.0) == []
+
+
+async def test_a_wave_also_counts_in_hand_mode():
+    rig = Rig(setting=HAND)
+    assert [f.why for f in wave_for(rig, 1.5, distance=2.0)] in (["wave"], ["hand"])
+
+
+async def test_approach_mode_ignores_a_still_hand():
+    """The default trigger: a held hand with no swing is not a wave."""
+    rig = Rig()
+    assert hand_for(rig, 5, distance=3.5) == []            # outside the walk-up distance, not facing

@@ -1,8 +1,19 @@
 """Greedy IoU tracker: enough to give one person one id across frames.
 
-Matching is per frame, highest IoU first. A track survives `max_missed_s`
-without a match (a brief occlusion keeps its id) and is dropped after that.
-update() returns only the tracks matched or created in this frame.
+Matching is per frame, highest IoU first. A box the IoU step leaves
+unmatched then goes to the nearest unmatched track whose box has its centre
+and its bottom edge (the feet) within `near_match` of the frame of this one:
+the same person whose box jumped -- an arm raised over the head, a turn,
+half of them cut off by the frame -- rather than a new one. The top edge is
+left out on purpose: raising an arm moves it, the feet do not.
+
+A track survives `max_missed_s` without a match (a turn away, someone
+walking in front) and is dropped after that. update() returns only the
+tracks matched or created in this frame.
+
+Why (rover-jetson, 2026-11-30): with IoU alone and 1.5 s, one person
+standing at the robot got a new id every few seconds, and Greeter mode
+greeted them again every cooldown as somebody new.
 """
 from __future__ import annotations
 
@@ -24,6 +35,15 @@ def iou(a: Box, b: Box) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _feet_gap(a: Box, b: Box) -> float:
+    """How far apart two boxes stand: the larger of the gap between their
+    horizontal centres and the gap between their bottom edges, in frame
+    fractions."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return max(abs((ax + aw / 2) - (bx + bw / 2)), abs((ay + ah) - (by + bh)))
+
+
 @dataclass
 class Track:
     track_id: str
@@ -33,9 +53,10 @@ class Track:
 
 
 class IouTracker:
-    def __init__(self, iou_match: float = 0.3, max_missed_s: float = 1.5) -> None:
+    def __init__(self, iou_match: float = 0.3, max_missed_s: float = 4.0, near_match: float = 0.12) -> None:
         self.iou_match = iou_match
         self.max_missed_s = max_missed_s
+        self.near_match = near_match
         self._tracks: Dict[str, Track] = {}
         self._counter = 0
 
@@ -57,6 +78,23 @@ class IouTracker:
         for score, tid, j in pairs:
             if score < self.iou_match:
                 break
+            if tid in used_tracks or j in assigned:
+                continue
+            assigned[j] = tid
+            used_tracks.add(tid)
+
+        # The same person whose box jumped: nearest first, centre and feet.
+        near = []
+        for tid, t in self._tracks.items():
+            if tid in used_tracks:
+                continue
+            for j, d in enumerate(detections):
+                if j in assigned:
+                    continue
+                gap = _feet_gap(t.detection.bbox, d.bbox)
+                if gap <= self.near_match:
+                    near.append((gap, tid, j))
+        for _gap, tid, j in sorted(near):
             if tid in used_tracks or j in assigned:
                 continue
             assigned[j] = tid

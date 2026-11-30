@@ -53,3 +53,36 @@ def test_tracker_survives_short_gap_and_drops_after_max_missed():
     c = t.update([_d(0.1, 0.1)], now=3.0)      # 1.6 s unseen: dropped
     assert c[0].track_id != a[0].track_id
     assert c[0].first_seen == 3.0
+
+
+def test_a_raised_arm_keeps_the_id():
+    """The box grows upwards when an arm goes over the head; IoU drops, the
+    feet stay put (rover-jetson 2026-11-30: box top 0.23 -> 0.01)."""
+    t = IouTracker()
+    a = t.update([_d(0.40, 0.25, w=0.20, h=0.60)], now=0.0)        # feet at 0.85
+    b = t.update([_d(0.38, 0.01, w=0.30, h=0.84)], now=0.1)        # arm up, feet at 0.85
+    assert b[0].track_id == a[0].track_id
+
+
+def test_someone_back_after_turning_away_for_3_s_keeps_the_id():
+    t = IouTracker()
+    a = t.update([_d(0.4, 0.3)], now=0.0)
+    t.update([], now=1.0)
+    b = t.update([_d(0.43, 0.3)], now=3.0)
+    assert b[0].track_id == a[0].track_id
+
+
+def test_a_person_elsewhere_is_still_someone_new():
+    t = IouTracker()
+    a = t.update([_d(0.10, 0.3)], now=0.0)
+    b = t.update([_d(0.50, 0.3)], now=0.5)                          # 0.4 of the frame away
+    assert b[0].track_id != a[0].track_id
+
+
+def test_two_people_side_by_side_keep_their_own_ids():
+    t = IouTracker()
+    first = t.update([_d(0.30, 0.3), _d(0.45, 0.3)], now=0.0)
+    ids = [tr.track_id for tr in first]
+    # Both shift a little; the near step must not swap them.
+    second = t.update([_d(0.32, 0.3), _d(0.47, 0.3)], now=0.1)
+    assert [tr.track_id for tr in second] == ids
