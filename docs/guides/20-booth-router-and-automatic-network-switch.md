@@ -213,6 +213,18 @@ control and fails a running mission. After each command you should see:
 If the robot does not come back in the console, check what it dials (`grep CLOUD_MQTT_URL` in its `.env`, host
 only) and go back with `set-cloud-host.sh rover@<device> 10.0.10.117` plus a restart.
 
+**Run these in Git Bash, not PowerShell** (PowerShell silently does nothing with a `.sh` file). `set-cloud-host.sh`
+now refuses to switch a robot to a name that does not resolve on it, and the installer repairs a bad
+`/etc/roverhub-broker.conf` and checks every setting before it writes `/etc/hosts`.
+
+> **Incident, 2026-11-30 (rover-jetson, about 4 minutes without its bridge).** The first version of the installer
+> sent its script through `ssh` as quoted text, and the `
+` line breaks in the config it wrote arrived as a plain
+> `n`: a one-line config and a garbage `/etc/hosts` line. `roverhub-cloud` then did not resolve, and the bridge,
+> which exits when its broker name does not resolve at start, crash-looped. Fixed by putting the `.env` back
+> (`set-cloud-host.sh rover@<device> 10.0.10.117`; no sudo needed, the unit restarts itself), then copying files
+> instead of quoting text. If a bridge ever loops on `Temporary failure in name resolution`, that is this.
+
 Repeat for `rover@10.0.12.101`. `10.0.10.117` is the dev PC's office address (DHCP: check it). The
 restart drops control of the robot and fails a running mission, so only with the robot idle. Look at
 what it decided: `grep roverhub-cloud /etc/hosts` and `journalctl -t roverhub-pick-broker -n 5`.
