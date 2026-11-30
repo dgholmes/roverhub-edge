@@ -18,7 +18,7 @@ from greet import (
     GreetRoutine,
 )
 from greet import IN_PROGRESS as GREETING_IN_PROGRESS
-from greeter import GREETER_INITIATOR
+from greeter import GREETER_INITIATOR, SETTINGS_ONLY_COMMANDS
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
@@ -632,9 +632,10 @@ class CommandSender:
         ack = on_ack if on_ack is not None else self._on_ack
         # Someone is using the robot: Greeter mode holds off for a while
         # (greeter.OPERATOR_QUIET_S), whether or not they took control. Not
-        # its own greetings, and not switching Greeter mode itself.
+        # its own greetings, and not a settings-only command (Greeter mode
+        # itself, AI detection, ...: greeter.SETTINGS_ONLY_COMMANDS).
         if (self._greeter is not None and command.initiated_by != GREETER_INITIATOR
-                and command.type != "SET_GREETER"):
+                and command.type not in SETTINGS_ONLY_COMMANDS):
             self._greeter.operator_activity()
         # A nav goal waiting for its position is ended by any command that
         # overrides it, here, synchronously (RECHECK_ENDED_BY) -- except the

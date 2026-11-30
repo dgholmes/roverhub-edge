@@ -823,6 +823,11 @@ async def test_a_pose_through_the_command_route_pauses_the_greeter(make_config):
 
 @pytest.mark.parametrize("kind, params, by", [
     ("SET_GREETER", {"enabled": True}, "operator-1"),    # switching it on is not using the robot
+    # Switching AI detection on, which greeting needs (2026-11-30: it held
+    # Greeter mode off for 2 min), and other settings that move nothing.
+    ("SET_DETECTION", {"enabled": True}, "operator-1"),
+    ("SNAPSHOT", {}, "operator-1"),
+    ("SET_SPEAK_VOLUME", {"volume": 50}, "operator-1"),
     ("GREET", {}, "greeter"),                             # its own greetings
 ])
 async def test_what_does_not_pause_the_greeter(make_config, kind, params, by):

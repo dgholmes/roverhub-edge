@@ -139,6 +139,17 @@ WAVE_REPEAT_S = 30.0
 GREETED_GONE_S = 10.0
 # An operator's command pauses Greeter mode this long.
 OPERATOR_QUIET_S = 120.0
+# Commands that change a setting and neither move the robot nor make it
+# speak: sending one is not "using the robot", so it does not start
+# OPERATOR_QUIET_S. 2026-11-30: switching AI detection on -- which greeting
+# needs -- held Greeter mode off for 2 min, "an operator is using the robot".
+# Anything not listed (a new command type included) still pauses it.
+SETTINGS_ONLY_COMMANDS = frozenset({
+    "SET_GREETER", "SET_DETECTION", "SNAPSHOT", "SET_SPEAK_VOLUME",
+    "SET_OBSTACLE_AVOIDANCE", "SET_NAV_STUCK_POLICY", "SET_LIDAR_MOUNT",
+    "SYNC_MAP", "USE_NAV_MAP", "RESET_POSITION", "SET_SITE",
+    "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
+})
 # COCO-17: (side, shoulder, wrist).
 WAVE_ARMS = (("left", 5, 9), ("right", 6, 10))
 TICK_S = 0.2
