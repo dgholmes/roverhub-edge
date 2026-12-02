@@ -124,6 +124,8 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Greeting (0.0.36): no greeting runs during a mission (spec non-goal,
     # v1), and Greeter mode is a supervisor's setting, never a program's.
     "GREET", "SET_GREETER",
+    # Setting the device clock (0.0.40) restarts the nav stack: a person's.
+    "SYNC_CLOCK",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -232,7 +234,11 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
                                    # approved even under the E-Stop latch
                                    # (check()): switching off an autonomous
                                    # behaviour must never be refused.
-                                   "SET_GREETER"})
+                                   "SET_GREETER",
+                                   # Setting the device clock (0.0.40): the
+                                   # system clock, not the robot. The handler
+                                   # refuses it while anything is under way.
+                                   "SYNC_CLOCK"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -289,6 +295,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "SET_DETECTION",
     # Greeter mode's setting (0.0.36) moves nothing.
     "SET_GREETER",
+    # Nor does setting the device clock (0.0.40).
+    "SYNC_CLOCK",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

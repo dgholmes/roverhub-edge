@@ -435,11 +435,15 @@ class CommandSender:
         detection_setting_file: Optional[str] = None,
         greeter_setting_file: Optional[str] = None,
         greeter=None,
+        clock_keeper=None,
     ):
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
         self._greeter_setting_file = greeter_setting_file
+        # Setting the device's system clock (clock_setter.ClockKeeper, 0.0.40):
+        # SYNC_CLOCK. None and SYNC_CLOCK is refused REJECTED_CLOCK_UNAVAILABLE.
+        self._clock_keeper = clock_keeper
         self._clips = ClipStore(clip_fetcher, greeter_setting_file)
         self.greeting = GreetRoutine(adapter, self._clips, estop_active=lambda: safety.estop_active)
         # Bumped by every command that ends a greeting, so a GREET approved a
@@ -1310,6 +1314,8 @@ class CommandSender:
             command.result = await self._greet(params, sdk_state, caps, dispatch_epoch, greet_generation)
         elif command.type == "SET_GREETER":
             command.result = await self._set_greeter(params)
+        elif command.type == "SYNC_CLOCK":
+            command.result = await self._sync_clock()
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1545,6 +1551,37 @@ class CommandSender:
             raise SdkExecutionError(str(exc)) from None
         except MapSyncError as exc:
             raise SdkExecutionError(f"using the map failed: {exc}") from None
+
+    # -- the device's system clock (0.0.40) ----------------------------------
+
+    def clock_busy_reason(self) -> Optional[str]:
+        """Why the system clock may not be stepped now, or None. A step
+        restarts the nav stack (clock_setter.py), so anything that uses it --
+        a run, a walk, a survey, a map change -- must be over first."""
+        executor = self._mission_executor
+        if executor is not None and executor.active_run is not None:
+            return "a mission run is active"
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            return "the robot is walking to a point"
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            return "a survey is recording or being processed"
+        sync = self._map_sync
+        if sync is not None and getattr(sync, "active", False):
+            return "the robot's map is being changed"
+        return None
+
+    async def _sync_clock(self) -> dict:
+        keeper = self._clock_keeper
+        if keeper is None:
+            raise SdkExecutionError("REJECTED_CLOCK_UNAVAILABLE: this bridge cannot set the device's clock")
+        from clock_setter import ClockRefused
+
+        try:
+            return await keeper.sync()
+        except ClockRefused as exc:
+            raise SdkExecutionError(str(exc)) from None
 
     # -- AI detection (0.0.31) -----------------------------------------------
 

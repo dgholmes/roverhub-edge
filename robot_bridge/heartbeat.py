@@ -46,6 +46,8 @@ class HeartbeatSender:
         # on this side that reads the payload, and for the first heartbeat
         # after a reconnect, which must not claim the link never went away.
         cloud_connected_provider: Callable[[], bool] = lambda: True,
+        # The device's system clock (clock_setter.ClockKeeper.status, 0.0.40).
+        clock_provider: Optional[Callable[[], dict]] = None,
     ):
         self._adapter = adapter
         self._config = config
@@ -53,6 +55,7 @@ class HeartbeatSender:
         self._host_metrics_provider = host_metrics_provider
         self._mission_active_provider = mission_active_provider
         self._cloud_connected_provider = cloud_connected_provider
+        self._clock_provider = clock_provider
         self._running = False
         self._consecutive_failures = 0
 
@@ -125,10 +128,22 @@ class HeartbeatSender:
             mission_active=self._mission_active_provider(),
             available_motions=available_motions,
             host_metrics=host_metrics,
+            clock=self._clock_status(),
         )
         result = self._on_heartbeat(payload)
         if inspect.isawaitable(result):
             await result
+
+    def _clock_status(self) -> Optional[dict]:
+        """Never raises, like host metrics. A dict: against a shared/ older
+        than 0.0.40 it is an unknown kwarg pydantic ignores."""
+        if self._clock_provider is None:
+            return None
+        try:
+            return self._clock_provider()
+        except Exception:
+            logger.warning("heartbeat: clock status failed", exc_info=True)
+            return None
 
     async def _sample_host_metrics(self) -> Optional[dict]:
         """Never raises: a host-metrics failure costs that field, not the
