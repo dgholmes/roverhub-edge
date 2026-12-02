@@ -762,7 +762,9 @@ def test_main_wires_the_feed_with_the_other_features():
     import main
 
     source = inspect.getsource(main.run)
-    assert "log_feed = build_log_feed(config, connection.publish_logs)" in source
+    assert "log_feed = build_log_feed(config, connection.publish_logs,\n" in source
+    # journald stamps with the system clock, which can be 1970 on a host with no RTC
+    assert "offset=lambda: CLOCK.offset_s or 0.0" in source
     assert "connection.subscribe_log_requests(log_feed.on_request_bytes)" in source
     assert "log_feed.bind_loop(loop)" in source
     assert "*([log_feed.run(drive_stop)] if log_feed is not None else [])" in source
@@ -822,3 +824,54 @@ async def test_a_real_follower_is_read_live_and_killed_on_close():
     await asyncio.wait_for(task, timeout=5.0)
     assert [line.message for b in published for line in b.lines] == ["live"]
     assert proc is not None and proc.returncode is not None  # killed, not left behind
+
+
+# --- a host whose system clock is not the real time (2026-12-02, Douzone booth) --
+#
+# The Jetson has no RTC and boots at 1970; the bridge anchors its own clock to the
+# backend (clock.py) but leaves the system clock alone, so journald stamps lines in
+# 1970. The console asks "since" in real time. Without the offset, journalctl
+# refused (--since after --until=now) and every log request failed.
+
+OFF_S = 1_796_190_867   # real time minus the booth Jetson's system time
+OFF_US = OFF_S * 1_000_000
+
+
+def make_skewed_feed(spawn=None, published=None):
+    published = published if published is not None else []
+    feed = LogFeed("robot-x", "site-x", published.append, schema, spawn=spawn or FakeSpawn(),
+                   which=lambda name: "/usr/bin/journalctl",
+                   clock=lambda: (T0 - OFF_US) / 1_000_000, tz=KST, offset=lambda: float(OFF_S))
+    return feed, published
+
+
+async def test_a_request_is_asked_of_journalctl_in_the_hosts_own_clock():
+    spawn = FakeSpawn(FakeProc([]))
+    feed, published = make_skewed_feed(spawn)
+    await feed.answer(_request(since="2026-11-12T23:00:00Z"))   # 1 h before T0, real time
+    assert f"--since=@{(T0 - OFF_US) // 1_000_000 - 3600}" in spawn.calls[0]
+    assert published[-1].error is None
+
+
+async def test_answered_lines_carry_real_time_not_the_hosts():
+    stamp = T0 - OFF_US - 600_000_000          # 10 min ago on the host's clock
+    spawn = FakeSpawn(FakeProc([rec(BRIDGE, "INFO:robot_bridge.x:hello", stamp)]))
+    feed, published = make_skewed_feed(spawn)
+    await feed.answer(_request())
+    [line] = [line for b in published for line in b.lines]
+    assert line.at == iso_at(T0 - 600_000_000, KST)
+
+
+async def test_a_skewed_request_is_still_clamped_to_24_h():
+    spawn = FakeSpawn(FakeProc([]))
+    feed, _ = make_skewed_feed(spawn)
+    await feed.answer(_request(since="2026-11-10T00:00:00Z"))
+    assert f"--since=@{(T0 - OFF_US) // 1_000_000 - 24 * 3600}" in spawn.calls[0]
+
+
+def test_live_lines_carry_real_time_not_the_hosts():
+    feed, published = make_skewed_feed()
+    feed.ingest(raw(rec(BRIDGE, "WARNING:robot_bridge.x:live", T0 - OFF_US)))
+    feed.flush_live()
+    [line] = [line for b in published for line in b.lines]
+    assert line.at == iso_at(T0, KST)

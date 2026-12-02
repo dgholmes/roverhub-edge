@@ -1464,7 +1464,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # the bridge and nav units, live and on request. None -- and one warning --
     # on a device whose shared/ predates 0.0.22, which then runs without it.
     # Without journalctl it only answers requests, with an error saying so.
-    log_feed = build_log_feed(config, connection.publish_logs)
+    log_feed = build_log_feed(config, connection.publish_logs,
+                              offset=lambda: CLOCK.offset_s or 0.0)  # journald stamps with the system clock
     if log_feed is not None:
         log_feed.bind_loop(loop)
         connection.subscribe_log_requests(log_feed.on_request_bytes)

@@ -581,6 +581,7 @@ class LogFeed:
         clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, tz: Optional[tzinfo] = None,
         batch_interval_s: float = LIVE_BATCH_INTERVAL_S,
+        offset: Callable[[], float] = lambda: 0.0,
     ) -> None:
         self._robot_id = robot_id
         self._site_id = site_id
@@ -592,6 +593,15 @@ class LogFeed:
         self._monotonic = monotonic
         self._sleep = sleep
         self._tz = tz
+        # Real time minus this host's system clock, in seconds (clock.py's
+        # offset_s; 0 before a sync). journald stamps lines with the system
+        # clock, which on a Jetson without an RTC boots at 1970 (2026-12-02,
+        # Douzone booth: every log request failed with "--since= must be
+        # before --until="). Everything inside the feed -- journal stamps,
+        # folding, `since` -- stays on the system clock; the console's
+        # `since` is moved onto it on the way in, and each line's times onto
+        # real time on the way out (_send).
+        self._offset = offset
         self._batch_interval_s = batch_interval_s
         self.journal_available = which("journalctl") is not None
         if enabled and not self.journal_available:
@@ -653,9 +663,10 @@ class LogFeed:
         if since is None:
             self._publish_answer(request.request_id, [], False, ERROR_BAD_SINCE)
             return
-        now = datetime.fromtimestamp(self._clock(), tz=timezone.utc)
+        offset_us = self._offset_us()
+        now = datetime.fromtimestamp(self._clock() + offset_us / 1_000_000, tz=timezone.utc)
         since = clamp_since(since, now)
-        since_us = int(since.timestamp() * 1_000_000)
+        since_us = int(since.timestamp() * 1_000_000) - offset_us   # onto the host's clock
         async with self._requests:
             lines, truncated, error = await read_history(self._spawn, since_us, request.sources)
         self._publish_answer(request.request_id, lines, truncated, error)
@@ -670,7 +681,18 @@ class LogFeed:
             self._send(part, request_id=request_id, done=last, truncated=truncated,
                        error=error if last else None)
 
+    def _offset_us(self) -> int:
+        try:
+            return int(round((self._offset() or 0.0) * 1_000_000))
+        except Exception:  # noqa: BLE001 -- a bad offset reads as none, never a dead feed
+            return 0
+
     def _send(self, lines: Sequence[Line], **fields) -> None:
+        offset_us = self._offset_us()
+        if offset_us:
+            lines = [replace(line, at_us=line.at_us + offset_us,
+                             last_us=None if line.last_us is None else line.last_us + offset_us)
+                     for line in lines]
         batch = self._schema.LogBatch(
             robot_id=self._robot_id, site_id=self._site_id,
             lines=[self._schema.LogLine(**to_wire(line, self._tz)) for line in lines], **fields,
