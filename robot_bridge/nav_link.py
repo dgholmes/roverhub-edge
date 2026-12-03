@@ -116,6 +116,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 from nav_relay_process import (
     CANCEL_WAIT_S,
+    CLOUD_PLACE_WAIT_S,
+    CLOUD_TIMEOUT_REASON,
     IDLE_OUTCOMES,
     LOCATE_OUTCOMES,
     SCAN_FEED_HZ,
@@ -123,6 +125,7 @@ from nav_relay_process import (
     WALK_OUTCOMES,
     WALK_POSE_SOURCES,
     WALK_REASONS,
+    parse_cloud_status,
 )
 from tight_spot import CONTROLLER_NAMES, FOLLOW_PATH_TIGHT
 
@@ -156,7 +159,21 @@ MAP_KINDS = frozenset({"planning", "localisation"})
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
 # Why a placement was not matched (nav_relay_process.Localiser.place).
-PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable"})
+# "crowded" and "timeout" come only from the cloud localiser (nav_relay_process
+# THE CLOUD LOCALISER). The console's LocateReason (navLocate.ts) does not know
+# them yet and reads them as the plain "could not confirm" -- nothing in
+# shared/ types the reason (the ack's `result` is a free dict), so no schema
+# refuses them. TODO(frontend): wording for "crowded" and "timeout".
+PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable",
+                           "crowded", CLOUD_TIMEOUT_REASON})
+# Under the cloud localiser a placement waits for the node's own locate (the
+# child's CLOUD_PLACE_WAIT_S) before it is answered; this is that plus a margin.
+CLOUD_RESULT_TIMEOUT_S = CLOUD_PLACE_WAIT_S + 3.0
+LOCALISER_MODES = frozenset({"cloud", "amcl"})
+# The cloud localiser's fit and dynamic share are logged at most this often:
+# nothing in shared/ carries them yet (TODO(shared): a place on the robot's
+# state for `localiser`, `fit` and `dynamic_share`).
+CLOUD_STATUS_LOG_EVERY_S = 60.0
 
 # A stuck walk's other ways: the child's own budget (at most
 # nav_relay_process.ROUTE_OPTIONS_MAX_BUDGET_S) plus building the grid from a
@@ -326,6 +343,44 @@ class PlacedPose:
 
 
 @dataclass(frozen=True)
+class CloudLocate:
+    """The cloud localiser's latest finished locate (its status's `locate`).
+    Poses are (x_m, y_m, yaw_rad) of base_link in map, or None."""
+
+    seq: int
+    source: str
+    accepted: bool
+    reason: Optional[str]
+    fit: Optional[float]
+    rival_ratio: Optional[float]
+    seconds: Optional[float]
+    pose: Optional[tuple[float, float, float]]
+    hint: Optional[tuple[float, float, float]]
+
+
+@dataclass(frozen=True)
+class CloudLocaliserStatus:
+    """One /cloud_localiser/status, as the relay forwarded it (nav_relay_process
+    THE CLOUD LOCALISER). `state` is "starting" | "localised" |
+    "not_localised" | "locating"; `reason` the node's why, None when
+    localised. `t` is the node's ROS time."""
+
+    state: str
+    reason: Optional[str]
+    fit: Optional[float]
+    dynamic_share: Optional[float]
+    matched: Optional[int]
+    pose: Optional[tuple[float, float, float]]
+    t: float
+    locate: Optional[CloudLocate]
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def localised(self) -> bool:
+        return self.state == "localised"
+
+
+@dataclass(frozen=True)
 class MapLoad:
     """The child's answer to a load_map: whether the map server took the map,
     the yaml it was given (`url`: for the planning grid, the served copy with
@@ -485,6 +540,37 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     if obj["outcome"] in ("ok", "reseeded") and pose is None:
         return None  # a check that passed must say where the robot is
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
+
+
+def _xyz_or_none(pose) -> Optional[tuple[float, float, float]]:
+    return None if pose is None else (pose["x"], pose["y"], pose["yaw"])
+
+
+def _localiser_line(obj, captured_at: float) -> Optional[tuple[str, Optional[CloudLocaliserStatus]]]:
+    """A `localiser` body as (mode, status), or None if it is malformed. The
+    status is checked again with the child's own parser, so the two cannot
+    disagree about the contract."""
+    if not isinstance(obj, dict) or obj.get("mode") not in LOCALISER_MODES:
+        return None
+    raw = obj.get("status")
+    if raw is None:
+        return obj["mode"], None
+    if obj["mode"] != "cloud":
+        return None  # only the cloud localiser has a status
+    try:
+        status = parse_cloud_status(json.dumps(raw, allow_nan=False))
+    except ValueError:
+        return None
+    if isinstance(status, str):
+        return None
+    locate = status["locate"]
+    if locate is not None:
+        locate = CloudLocate(locate["seq"], locate["source"], locate["accepted"], locate["reason"],
+                             locate["fit"], locate["rival_ratio"], locate["seconds"],
+                             _xyz_or_none(locate["pose"]), _xyz_or_none(locate["hint"]))
+    return "cloud", CloudLocaliserStatus(
+        status["state"], status["reason"], status["fit"], status["dynamic_share"], status["matched"],
+        _xyz_or_none(status["pose"]), status["t"], locate, captured_at)
 
 
 def _map_load(obj) -> Optional[MapLoad]:
@@ -784,6 +870,17 @@ class NavLink:
         # never affects the link.
         self.on_calibration: Optional[Callable[[str, dict], None]] = None
         self._calibration_failures = 0
+        # Which localiser the nav stack runs ("cloud" | "amcl"), from the
+        # child's `localiser` lines; None until the first. Kept across a
+        # restart: the fresh child says it again.
+        self.localiser_mode: Optional[str] = None
+        # The cloud localiser's latest status (None under AMCL), and the
+        # listener told (mode, status) on every `localiser` line --
+        # nav_localised.NavLocalised.localiser. A failure in it never affects
+        # the link.
+        self.last_localiser: Optional[CloudLocaliserStatus] = None
+        self.on_localiser: Optional[Callable[[str, Optional[CloudLocaliserStatus]], None]] = None
+        self._cloud_logged_at: Optional[float] = None
 
     @property
     def available(self) -> bool:
@@ -997,7 +1094,7 @@ class NavLink:
         # placement in flight, not only for one that has been answered.
         self.placements += 1
         answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw},
-                                     "initial_pose_result")
+                                     "initial_pose_result", timeout_s=self._placement_timeout_s())
         if isinstance(answer, NavLinkError):
             logger.warning("initial pose sent, but %s", answer)
             return None
@@ -1012,11 +1109,19 @@ class NavLink:
         in time (the pose may have been published). Raises NavLinkError if it
         cannot be handed over. Not counted in `placements`."""
         answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw, "restore": True},
-                                     "initial_pose_result", restore=True)
+                                     "initial_pose_result", restore=True,
+                                     timeout_s=self._placement_timeout_s())
         if isinstance(answer, NavLinkError):
             logger.warning("saved pose sent for restoring, but %s", answer)
             return None
         return answer
+
+    def _placement_timeout_s(self) -> Optional[float]:
+        """None (the link's own) under AMCL; under the cloud localiser long
+        enough for the child to wait out the node's locate."""
+        if self.localiser_mode == "cloud":
+            return max(self._result_timeout_s, CLOUD_RESULT_TIMEOUT_S)
+        return None
 
     async def check_localisation(self) -> LocalisationCheck:
         """Ask the child whether the scan agrees with AMCL's pose, letting it
@@ -1205,6 +1310,49 @@ class NavLink:
             # "dropped" (the robot moved or a goal began while matching) and
             # "unavailable" (too few scan points) are routine.
             logger.debug("idle re-localisation %s (%s)", sample.outcome, sample.reason)
+
+    def _on_localiser(self, mode: str, status: Optional[CloudLocaliserStatus]) -> None:
+        """Keep and log a `localiser` line, and tell the listener."""
+        previous_mode, previous = self.localiser_mode, self.last_localiser
+        self.localiser_mode = mode
+        self.last_localiser = status
+        if mode != previous_mode:
+            logger.info("nav localiser: %s", "the cloud localiser (3D)" if mode == "cloud" else "AMCL")
+        if status is not None:
+            changed = previous is None or (previous.state, previous.reason) != (status.state, status.reason)
+            if changed:
+                # The lidar's word on the pose, as a placement's is
+                # (LocalisationVerdict): pose_memory saves only while it is good.
+                if status.localised:
+                    self._verdict(True, "the cloud localiser is localised")
+                elif status.state == "not_localised":
+                    self._verdict(False, f"the cloud localiser is not localised ({status.reason})")
+            now = status.captured_at
+            if changed or self._cloud_logged_at is None or now - self._cloud_logged_at >= CLOUD_STATUS_LOG_EVERY_S:
+                self._cloud_logged_at = now
+
+                def num(value: Optional[float]) -> str:
+                    return "?" if value is None else f"{value:.2f}"
+
+                (logger.info if status.localised or not changed else logger.warning)(
+                    "cloud localiser %s%s (fit %s, dynamic %s, matched %s)", status.state,
+                    f" ({status.reason})" if status.reason else "", num(status.fit),
+                    num(status.dynamic_share), "?" if status.matched is None else status.matched)
+            if previous is not None and status.locate is not None and (
+                    previous.locate is None or previous.locate.seq != status.locate.seq):
+                loc = status.locate
+                (logger.info if loc.accepted else logger.warning)(
+                    "cloud localiser locate %d (%s): %s in %s s (fit %s, rival ratio %s)", loc.seq, loc.source,
+                    "accepted" if loc.accepted else f"refused, {loc.reason}",
+                    "?" if loc.seconds is None else f"{loc.seconds:.1f}",
+                    "?" if loc.fit is None else f"{loc.fit:.2f}",
+                    "?" if loc.rival_ratio is None else f"{loc.rival_ratio:.2f}")
+        listener = self.on_localiser
+        if listener is not None:
+            try:
+                listener(mode, status)
+            except Exception:
+                logger.exception("nav localiser listener failed")
 
     def _verdict(self, good: bool, what: str) -> None:
         self.last_localisation = LocalisationVerdict(good, what, self._clock())
@@ -1425,6 +1573,12 @@ class NavLink:
                     listener(sample)
                 except Exception:
                     logger.exception("nav walk check listener failed")
+        elif "localiser" in msg:
+            parsed = _localiser_line(msg["localiser"], self._clock())
+            if parsed is None:
+                self._skip(raw)
+                return
+            self._on_localiser(*parsed)
         elif "calib_turn" in msg or "calib_tilt" in msg:
             key = "calib_turn" if "calib_turn" in msg else "calib_tilt"
             body = msg[key]

@@ -3,6 +3,19 @@
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml nav2:=false
     ros2 launch nav_stack nav.launch.py map:=/path/to/map.yaml planning_map:=/path/to/planning.yaml
     ros2 launch nav_stack nav.launch.py map:=... planning_map:=... obstacle_cloud:=false
+    ros2 launch nav_stack nav.launch.py map:=... planning_map:=... localiser:=cloud \
+        cloud_pcd:=~/surveys/<id>/pipeline/localisation_cloud.pcd
+
+localiser (amcl | cloud; default amcl; nav_service.sh passes NAV_LOCALISER; 2026-12-03) picks
+what publishes map -> odom. amcl is the stack exactly as it was. cloud starts
+nav_stack's cloud_localiser_node INSTEAD of AMCL: NDT of the live 3-D lidar
+against the survey's own cloud (cloud_localiser.py), for places where AMCL's
+2-D slice loses the robot, such as an exhibition booth. It publishes what AMCL
+did (map -> odom, /amcl_pose), so the bridge and the planner do not change;
+map_server still serves /map. cloud needs cloud_pcd (nav_service.sh passes NAV_CLOUD_PCD),
+the survey's pipeline/localisation_cloud.pcd, and is refused without it
+before any node starts (launch_checks.localiser_problem). cloud_to_scan runs
+in both: the costmaps and the collision chain read its outputs.
 
 obstacle_cloud (default auto = on whenever nav2 is) adds the live low band,
 0.05-0.9 m above the floor, to BOTH costmaps: cloud_to_scan publishes
@@ -66,13 +79,13 @@ from ament_index_python.packages import PackageNotFoundError, get_package_share_
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, GroupAction, LogInfo, OpaqueFunction,
                             SetLaunchConfiguration)
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller_server_overlays,
-                                     obstacle_cloud_enabled,
+                                     localiser_choice, localiser_problem, obstacle_cloud_enabled,
                                      obstacle_memory_mode, planning_map_problem,
                                      planning_map_to_serve, reverse_enabled, reverse_problem,
                                      smoother_overlays, strafe_enabled, strafe_problem,
@@ -119,6 +132,30 @@ def _require_planning_map(context):
     if problem:
         raise RuntimeError(f"nav.launch.py: {problem}")
     return []
+
+
+def _choose_localiser(context):
+    """Settle localiser to exactly amcl or cloud before any node, and refuse
+    cloud without its cloud. The nodes' conditions compare the exact string,
+    so `Cloud` or ` amcl` is rewritten here, and anything else -- which would
+    start no localiser at all -- refuses the launch. Pure logic in
+    launch_checks.localiser_choice / localiser_problem (tests/test_launch_chain.py).
+    """
+    try:
+        choice = localiser_choice(LaunchConfiguration("localiser").perform(context))
+    except ValueError as e:
+        raise RuntimeError(f"nav.launch.py: {e}") from None
+    cloud_pcd = os.path.expanduser(LaunchConfiguration("cloud_pcd").perform(context).strip())
+    problem = localiser_problem(choice, cloud_pcd)
+    if problem:
+        raise RuntimeError(f"nav.launch.py: {problem}")
+    if choice == "cloud":
+        return [SetLaunchConfiguration("localiser", choice),
+                SetLaunchConfiguration("cloud_pcd", cloud_pcd),
+                LogInfo(msg=f"nav.launch.py: localiser CLOUD -- cloud_localiser_node on {cloud_pcd}; "
+                            "no AMCL")]
+    return [SetLaunchConfiguration("localiser", choice),
+            LogInfo(msg="nav.launch.py: localiser AMCL -- the 2-D map")]
 
 
 def _obstacle_cloud_params(context, base, overlay):
@@ -287,6 +324,9 @@ def generate_launch_description() -> LaunchDescription:
     bt_through_poses = os.path.join(share, "behavior_trees", "navigate_through_poses_no_backup.xml")
     map_yaml = LaunchConfiguration("map")
     use_nav2 = LaunchConfiguration("nav2")
+    # amcl or cloud, settled by _choose_localiser before any node.
+    amcl_chosen = LaunchConfigurationEquals("localiser", "amcl")
+    cloud_chosen = LaunchConfigurationEquals("localiser", "cloud")
     # nav2_quad.yaml again, or the rendered config/obstacle_cloud.yaml: set
     # by _obstacle_cloud_params before any node is created.
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
@@ -316,6 +356,16 @@ def generate_launch_description() -> LaunchDescription:
                               description="Path to the PLANNING GRID .yaml "
                                           "(tools/map_prep/planning_grid.py). Required "
                                           "with nav2:=true; unused with nav2:=false"),
+        # The localiser (2026-12-03): what publishes map -> odom. The service
+        # (scripts/nav_service.sh) passes localiser:= and cloud_pcd:= only for
+        # cloud, read from nav.env; a hand launch says them itself. Literal
+        # defaults: the tests read every default as a literal.
+        DeclareLaunchArgument("localiser", default_value="amcl",
+                              description="amcl (default) or cloud: AMCL on the 2-D map, or "
+                                          "the 3-D cloud localiser on cloud_pcd instead"),
+        DeclareLaunchArgument("cloud_pcd", default_value="",
+                              description="The survey's pipeline/localisation_cloud.pcd. "
+                                          "Required with localiser:=cloud"),
         DeclareLaunchArgument("obstacle_cloud", default_value="auto",
                               description="auto (on with nav2) / true / false: the live "
                                           "0.05-0.9 m obstacle band in both costmaps, plus "
@@ -417,6 +467,7 @@ def generate_launch_description() -> LaunchDescription:
         # Before ANY node: a refused launch starts nothing.
         OpaqueFunction(function=_refuse_deadlocking_tf2),
         OpaqueFunction(function=_require_planning_map),
+        OpaqueFunction(function=_choose_localiser),
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
         OpaqueFunction(function=_serve_planning_map),
@@ -498,13 +549,36 @@ def generate_launch_description() -> LaunchDescription:
              output="screen"),
 
         # ---- map + localisation ------------------------------------------
+        # map_server in both: /map is the 2-D map AMCL localises on, and what
+        # the console and the bridge's checks read either way.
         Node(package="nav2_map_server", executable="map_server", name="map_server",
              parameters=[params, {"yaml_filename": map_yaml}], output="screen"),
+        # localiser:=amcl -- the stack as it was.
         Node(package="nav2_amcl", executable="amcl", name="amcl",
-             parameters=[params], output="screen"),
+             parameters=[params], output="screen", condition=amcl_chosen),
         Node(package="nav2_lifecycle_manager", executable="lifecycle_manager",
              name="lifecycle_manager_localization", output="screen",
-             parameters=[{"autostart": True, "node_names": ["map_server", "amcl"]}]),
+             parameters=[{"autostart": True, "node_names": ["map_server", "amcl"]}],
+             condition=amcl_chosen),
+        # localiser:=cloud -- no AMCL; the 3-D localiser publishes map -> odom
+        # and /amcl_pose in its place. Not a lifecycle node, so the manager
+        # brings up map_server only. Respawned: it rebuilds its map from the
+        # .pcd (or its cache) and starts unlocalised, as AMCL does after a
+        # restart, so a crash costs the pose, never the stack.
+        Node(package="nav2_lifecycle_manager", executable="lifecycle_manager",
+             name="lifecycle_manager_localization", output="screen",
+             parameters=[{"autostart": True, "node_names": ["map_server"]}],
+             condition=cloud_chosen),
+        Node(package="nav_stack", executable="cloud_localiser_node", name="cloud_localiser",
+             output="screen", respawn=True, respawn_delay=2.0, condition=cloud_chosen,
+             parameters=[{"cloud_pcd": ParameterValue(LaunchConfiguration("cloud_pcd"),
+                                                      value_type=str),
+                          # May be empty (nav2:=false): the node then guesses
+                          # where the robot can stand from the cloud.
+                          "planning_yaml": ParameterValue(LaunchConfiguration("planning_map"),
+                                                          value_type=str),
+                          "base_frame": "base_link", "odom_frame": "odom",
+                          "map_frame": "map", "lidar_frame": "livox_level"}]),
 
         # ---- planning and control ----------------------------------------
         # The Nav2 servers are launched here rather than through nav2_bringup's

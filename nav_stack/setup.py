@@ -25,7 +25,7 @@ setup(
     zip_safe=True,
     maintainer="dgholmes",
     maintainer_email="dogaragani@pict.kr",
-    description="RoverHub navigation: AMCL against a surveyed map.",
+    description="RoverHub navigation: AMCL or the 3-D cloud localiser against a surveyed map.",
     license="Proprietary",
     entry_points={
         "console_scripts": [
@@ -34,6 +34,7 @@ setup(
             "scan_restamp = nav_stack.scan_restamp:main",
             "lidar_mount_tf = nav_stack.lidar_mount_tf:main",
             "speed_cap = nav_stack.speed_cap:main",
+            "cloud_localiser_node = nav_stack.cloud_localiser_node:main",
         ],
     },
 )
