@@ -1049,6 +1049,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # bridge is unchanged). The link is built unstarted; run() starts it
     # inside the try whose finally closes it.
     nav_link, nav_off_reason = build_nav_link(config)
+    if nav_link is not None:
+        # Under the cloud localiser its status says whether the robot is
+        # placed (nav_localised.py); under AMCL the lines only say "amcl".
+        nav_link.on_localiser = nav_localised.localiser
     # The lidar on the console's map (scan_feed.py): each scan line the relay
     # sends goes straight out as a ScanFrame. Nothing when nav is off,
     # NAV_SCAN_HZ is 0 or no map is named.
@@ -1298,7 +1302,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # files, recorded the choice and restarted the nav stack; everything in
     # this process that names the map moves to it here, without a restart.
     def on_map_switched(map_id: str, zones_file: str, device) -> None:
-        sender.set_nav_map(map_id, device)        # also: not localised
+        # Not localised on the new map. Said here, before the sender says it
+        # too: the sender's word goes through NavLocalised.placement, which
+        # under the cloud localiser a False does not move.
+        nav_localised.set(False, f"Use this map switched to {map_id}")
+        sender.set_nav_map(map_id, device)
         connection.nav_map_id = map_id
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
@@ -1342,7 +1350,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
-        nav_localised_changed=nav_localised.set,
+        nav_localised_changed=nav_localised.placement,
         site_id=config.site_id,
         restart_bridge=site_restart_seam(site_restart),
         drive_gait=drive_gait,

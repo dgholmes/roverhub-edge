@@ -39,7 +39,12 @@ def _nodes():
         func = call.func
         name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
         if name == "Node":
-            found.append({kw.arg: _literal(kw.value) for kw in call.keywords if kw.arg})
+            node = {kw.arg: _literal(kw.value) for kw in call.keywords if kw.arg}
+            # The launch condition, as source: its name in the launch file
+            # (`amcl_chosen`), or None for a node that always starts.
+            node["condition"] = next((ast.unparse(kw.value) for kw in call.keywords
+                                      if kw.arg == "condition"), None)
+            found.append(node)
     return found
 
 
@@ -151,3 +156,128 @@ def test_restamped_topic_names():
     from nav_stack.scan_restamp import restamped_topic
     assert restamped_topic("/front_scan") == "/front_scan_now"
     assert restamped_topic("/back_scan/") == "/back_scan_now"
+
+
+# ---- the localiser: amcl or cloud (2026-12-03) -------------------------------------
+#
+# localiser:=amcl must start exactly what it did before the switch existed;
+# localiser:=cloud swaps AMCL for cloud_localiser_node and nothing else.
+
+import sys  # noqa: E402
+
+sys.path.insert(0, str(NAV_STACK))
+from nav_stack.launch_checks import localiser_choice, localiser_problem  # noqa: E402
+
+TREE = ast.parse(LAUNCH.read_text(encoding="utf-8"))
+CONDITIONS = {"amcl_chosen": "LaunchConfigurationEquals('localiser', 'amcl')",
+              "cloud_chosen": "LaunchConfigurationEquals('localiser', 'cloud')"}
+
+
+def _conditions():
+    """name -> source for the condition variables generate_launch_description assigns."""
+    return {n.targets[0].id: ast.unparse(n.value) for n in ast.walk(TREE)
+            if isinstance(n, ast.Assign) and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id in CONDITIONS}
+
+
+def _started(localiser):
+    """The Node()s that start with localiser:=<localiser>, nav2 aside (the
+    GroupAction's IfCondition is not a localiser condition)."""
+    want = {None, f"{localiser}_chosen"}
+    return [n for n in _nodes() if n["condition"] in want]
+
+
+def _localisation_managers(localiser):
+    return [n for n in _started(localiser) if n.get("name") == "lifecycle_manager_localization"]
+
+
+def test_the_localiser_conditions_compare_the_settled_argument():
+    assert _conditions() == CONDITIONS
+
+
+def test_amcl_starts_exactly_the_stack_as_it_was():
+    started = _started("amcl")
+    (amcl,) = [n for n in started if n.get("executable") == "amcl"]
+    # Byte for byte the keywords it had before the switch, plus its condition.
+    assert {k: v for k, v in amcl.items() if k != "parameters"} == {
+        "package": "nav2_amcl", "executable": "amcl", "name": "amcl", "output": "screen",
+        "condition": "amcl_chosen"}
+    (manager,) = _localisation_managers("amcl")
+    assert manager["parameters"] == [{"autostart": True, "node_names": ["map_server", "amcl"]}]
+    assert not [n for n in started if n.get("executable") == "cloud_localiser_node"]
+    (map_server,) = [n for n in started if n.get("name") == "map_server"]
+    assert map_server["condition"] is None
+
+
+def test_cloud_swaps_amcl_for_the_cloud_localiser_and_nothing_else():
+    amcl, cloud = _started("amcl"), _started("cloud")
+    assert not [n for n in cloud if n.get("executable") == "amcl"]
+    (node,) = [n for n in cloud if n.get("executable") == "cloud_localiser_node"]
+    assert (node["package"], node["name"], node["output"]) == ("nav_stack", "cloud_localiser", "screen")
+    assert node["respawn"] is True and node["respawn_delay"] == 2.0
+    (manager,) = _localisation_managers("cloud")
+    assert manager["parameters"] == [{"autostart": True, "node_names": ["map_server"]}]
+    # Every other node is the same in both: cloud_to_scan, map_server, TF, Nav2.
+    rest = lambda nodes: sorted(str(n.get("name")) for n in nodes if n["condition"] is None)
+    assert rest(amcl) == rest(cloud)
+    assert {"cloud_to_scan", "map_server", "odom_tf", "collision_monitor"} <= set(rest(cloud))
+
+
+def test_the_cloud_localiser_is_given_its_cloud_the_planning_grid_and_the_frames():
+    (call,) = [c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+               and any(kw.arg == "executable" and _literal(kw.value) == "cloud_localiser_node"
+                       for kw in c.keywords)]
+    (params,) = [kw.value for kw in call.keywords if kw.arg == "parameters"]
+    (d,) = params.elts
+    got = {k.value: ast.unparse(v) for k, v in zip(d.keys, d.values, strict=True)}
+    assert got == {
+        "cloud_pcd": "ParameterValue(LaunchConfiguration('cloud_pcd'), value_type=str)",
+        "planning_yaml": "ParameterValue(LaunchConfiguration('planning_map'), value_type=str)",
+        "base_frame": "'base_link'", "odom_frame": "'odom'", "map_frame": "'map'",
+        "lidar_frame": "'livox_level'"}
+
+
+def test_the_localiser_arguments_default_to_amcl_and_no_cloud():
+    decls = {ast.literal_eval(c.args[0]): c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+             and getattr(c.func, "id", None) == "DeclareLaunchArgument"}
+    default = lambda name: next(ast.unparse(kw.value) for kw in decls[name].keywords
+                                if kw.arg == "default_value")
+    assert default("localiser") == "'amcl'"
+    assert default("cloud_pcd") == "''"
+
+
+def test_the_localiser_is_settled_before_any_node():
+    body = next(c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+                and getattr(c.func, "id", None) == "LaunchDescription").args[0].elts
+    names = [getattr(e.func, "id", None) for e in body]
+    first_node = min(i for i, k in enumerate(names) if k in ("Node", "GroupAction"))
+    checks = [i for i, e in enumerate(body) if names[i] == "OpaqueFunction"
+              and "_choose_localiser" in ast.unparse(e)]
+    assert checks and checks[0] < first_node
+    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "_choose_localiser")
+    src = ast.unparse(fn)
+    assert "localiser_choice" in src and "localiser_problem" in src
+    assert "SetLaunchConfiguration('localiser', choice)" in src
+    assert any(isinstance(n, ast.Raise) for n in ast.walk(fn))
+
+
+@pytest.mark.parametrize("value, want", [("amcl", "amcl"), ("cloud", "cloud"), (" Cloud ", "cloud"),
+                                         ("AMCL", "amcl")])
+def test_localiser_choice_accepts_the_two(value, want):
+    assert localiser_choice(value) == want
+
+
+@pytest.mark.parametrize("value", ["", "ndt", "cloud3d", "amcl,cloud"])
+def test_localiser_choice_refuses_anything_else(value):
+    with pytest.raises(ValueError, match="use amcl or cloud"):
+        localiser_choice(value)
+
+
+def test_cloud_without_its_cloud_is_refused_and_says_how_to_make_one():
+    problem = localiser_problem("cloud", "  ", isfile=lambda p: True)
+    assert problem and "cloud_pcd:=" in problem and "make_localisation_cloud.py" in problem
+    problem = localiser_problem("cloud", "/no/such.pcd", isfile=lambda p: False)
+    assert problem and "/no/such.pcd" in problem
+    assert localiser_problem("cloud", "/a.pcd", isfile=lambda p: True) is None
+    # AMCL needs no cloud, and never looks for one.
+    assert localiser_problem("amcl", "", isfile=lambda p: 1 / 0) is None

@@ -89,7 +89,7 @@ CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID
 # (tests/test_nav_service.py).
 ALLOWED_KEYS=(NAV_MAP_YAML NAV_NAV2 NAV_PLANNING_YAML NAV_OBSTACLE_CLOUD
               NAV_LIDAR_X NAV_LIDAR_Y NAV_LIDAR_Z NAV_ODOM_DISTANCE_SCALE
-              NAV_CONTROLLER NAV_REVERSE NAV_STRAFE
+              NAV_CONTROLLER NAV_REVERSE NAV_STRAFE NAV_LOCALISER NAV_CLOUD_PCD
               NAV_DRIVER_SETTLE_S NAV_CLOCK_WAIT_S ROS_DOMAIN_ID)
 
 # The range odom_tf accepts for its distance scale (odom_tf.DISTANCE_SCALE_MIN
@@ -195,6 +195,8 @@ load_map_choice() {
     mapfile -t lines <<<"$out"
     NAV_MAP_YAML="${lines[0]}"
     NAV_PLANNING_YAML="${lines[1]}"
+    CHOICE_MAP_ID="${lines[2]}"
+    CHOICE_FLOOR="${lines[3]}"
     export NAV_MAP_YAML NAV_PLANNING_YAML
     say "map ${lines[2]} floor ${lines[3]} was chosen from the console ($NAV_MAP_CHOICE_FILE): its maps replace NAV_MAP_YAML / NAV_PLANNING_YAML in $NAV_ENV_FILE"
 }
@@ -217,6 +219,37 @@ wait_for_map() {
     done
     say "a map was chosen ($NAV_MAP_CHOICE_FILE); starting again on it"
     exit 0
+}
+
+# NAV_LOCALISER=cloud with a map chosen from the console: the cloud must be
+# that map's. NAV_CLOUD_PCD stays put when Use this map switches maps, and a
+# localiser matching against another map's cloud would place the robot in the
+# wrong frame -- or the wrong building. The cloud's .json beside it
+# (survey_pipeline/localisation_cloud.py) names its map and floor; a mismatch
+# is refused. With no choice (the env file's maps) or no .json there is
+# nothing to compare, and it says so.
+check_cloud_map() {
+    local meta out
+    meta="${NAV_CLOUD_PCD%.pcd}.json"
+    if [ -z "${CHOICE_MAP_ID:-}" ]; then
+        return 0
+    fi
+    if [ ! -f "$meta" ]; then
+        say "WARNING: no $meta beside NAV_CLOUD_PCD, so it cannot be checked against map $CHOICE_MAP_ID floor $CHOICE_FLOOR chosen from the console" >&2
+        return 0
+    fi
+    out="$(python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        d = json.load(handle)
+except (OSError, ValueError) as exc:
+    sys.exit("not readable JSON: %s" % exc)
+print("%s %s" % (d.get("map_id"), d.get("floor_index")))
+' "$meta" 2>&1)" || refuse "the localisation cloud's record $meta cannot be read (${out:-python3 failed})"
+    out="${out//$'\r'/}"
+    [ "$out" = "$CHOICE_MAP_ID $CHOICE_FLOOR" ] \
+        || refuse "NAV_CLOUD_PCD is map/floor '$out' ($meta), but the console chose map $CHOICE_MAP_ID floor $CHOICE_FLOOR ($NAV_MAP_CHOICE_FILE): point NAV_CLOUD_PCD at that survey's localisation_cloud.pcd, or set NAV_LOCALISER=amcl."
 }
 
 # Fills LAUNCH_ARGS and DRIVER_ARGS from the NAV_* variables, refusing what
@@ -316,6 +349,30 @@ build_commands() {
         fi
         LAUNCH_ARGS+=(strafe:="$strafe")
     fi
+    # The localiser (nav.launch.py localiser:= / cloud_pcd:=, 2026-12-03).
+    # Empty or amcl = AMCL on the 2-D grid, and nothing is added to the launch
+    # line, so the stack is exactly as before. cloud = the 3-D localiser
+    # (cloud_localiser_node) instead of AMCL, matching the lidar against
+    # NAV_CLOUD_PCD: a survey's pipeline/localisation_cloud.pcd (step 6, or
+    # scripts/make_localisation_cloud.py). The launch refuses cloud without
+    # the file too; refused here first, exit 78, before the driver starts.
+    local loc
+    loc="$(printf '%s' "${NAV_LOCALISER:-amcl}" | tr '[:upper:]' '[:lower:]')"
+    case "$loc" in
+        amcl)
+            [ -z "${NAV_CLOUD_PCD:-}" ] \
+                || say "NAV_CLOUD_PCD ignored with NAV_LOCALISER=amcl (AMCL localises on the 2-D map)." >&2
+            ;;
+        cloud)
+            if [ -z "${NAV_CLOUD_PCD:-}" ] || [ ! -f "$NAV_CLOUD_PCD" ]; then
+                refuse "NAV_LOCALISER=cloud needs NAV_CLOUD_PCD, a survey's localisation_cloud.pcd (no file at '${NAV_CLOUD_PCD:-}'). Make one with scripts/make_localisation_cloud.py, or set NAV_LOCALISER=amcl."
+            fi
+            NAV_CLOUD_PCD="$(readlink -f "$NAV_CLOUD_PCD")"
+            check_cloud_map
+            LAUNCH_ARGS+=(localiser:=cloud cloud_pcd:="$NAV_CLOUD_PCD")
+            ;;
+        *) refuse "NAV_LOCALISER must be amcl or cloud, not '$NAV_LOCALISER'" ;;
+    esac
     # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
     # Empty = the launch file's default: x and y measured, z a placeholder.
     if [ -n "${NAV_LIDAR_X:-}" ]; then

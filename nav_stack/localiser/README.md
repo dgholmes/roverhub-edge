@@ -1,8 +1,22 @@
 # 3-D cloud localiser — prototype and offline evaluation (tracker 1-4-02)
 
-**Status, 2026-11-12: a prototype measured offline on recorded bags. It is not
-wired into the running stack.** Nothing on the robot imports it. AMCL and
-`robot_bridge/scan_locate.py` are unchanged.
+**Status, 2026-12-03: in the stack, behind a switch.** `nav.launch.py
+localiser:=cloud` (`NAV_LOCALISER=cloud` and `NAV_CLOUD_PCD` in nav.env) runs
+`cloud_localiser_node` in place of AMCL; `amcl`, the default, is the stack as
+before. Not yet measured on the robot: the CPU budget, the replay of
+`room_20261109_1739` through the node (`replay_node.py`) and the booth. Until
+those are done, every number below is the 2026-11-12 offline evaluation.
+
+Since 2026-12-03 the matcher also drops **occluders** before judging a frame
+(scan points 0.15–2.1 m above the floor with no map point within ~0.3 m:
+people, a moved chair), judges `fit` over what is left (so `MIN_FIT` and
+`TRACK_MIN_FIT` are now 0.7 over the kept points), requires at least
+`MIN_MATCHED` (300, and 35 % of the frame) matched points, and applies a
+correction only in directions the map constrains (`constrained_directions`):
+along a single wall it keeps odometry. Synthetic tests in
+`../tests/test_cloud_localiser.py` (crowds of 30/50/70 %, one wall) and
+`../tests/test_cloud_localiser_node.py` (the node's rules). The node's own
+docstring has the lost and crowd rules.
 
 Tracker 1-4-02: "Match the live cloud against the survey cloud for the
 position on the map (small_gicp or NDT). This replaces AMCL and the scan
@@ -12,7 +26,9 @@ at what cost on the Orin Nano.
 | File | What it is |
 |---|---|
 | `../nav_stack/cloud_localiser.py` | The localiser. Pure numpy (numpy 1.21 API, the Jetson's ROS Python): NDT map, refinement, global search, tracking |
-| `../tests/test_cloud_localiser.py` | 20 synthetic-room tests (2.8 s) that run in CI (no bag, no ROS, no small_gicp), plus one bag-driven test that skips when the data is absent |
+| `../nav_stack/cloud_localiser_node.py` | The ROS 2 node (2026-12-03): `LocaliserCore` (the rules, no ROS) and the rclpy shell |
+| `../tests/test_cloud_localiser.py` | Synthetic-room tests that run in CI (no bag, no ROS, no small_gicp), plus one bag-driven test that skips when the data is absent |
+| `replay_node.py` | A recording through the node's rules: Set position once, then 2 Hz tracking; prints the done-criteria numbers |
 | `evaluate.py` | Offline evaluation: `extract` a bag to a cache, `run` the replay, `places` the scan_locate fixture comparison |
 | `bag_io.py` | Reads rosbag2 `.mcap` with the pure-Python `rosbags` package; decodes `livox_ros_driver2/CustomMsg` with numpy; also reads a truncated `.mcap` with the `mcap` package |
 | `align_session.py` | Puts a second recording's FAST-LIO2 trajectory into the survey map's frame (one rigid transform, GICP over the whole recording), so it can be scored |

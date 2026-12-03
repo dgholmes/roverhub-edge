@@ -525,3 +525,56 @@ def test_strafe_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps, o
     r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
     assert r.returncode == 78, r.stdout + r.stderr
     assert words in r.stderr
+
+
+# ---- the localiser: AMCL or the 3-D cloud localiser (2026-12-03) -------------------
+
+def test_the_localiser_keys_are_keys_the_wrapper_reads():
+    assert {"NAV_LOCALISER", "NAV_CLOUD_PCD"} <= set(_allowed_keys())
+    text = ENV_EXAMPLE.read_text(encoding="utf-8")
+    # Empty in the example: AMCL, exactly as before.
+    assert re.search(r"^NAV_LOCALISER=$", text, re.M)
+    assert re.search(r"^NAV_CLOUD_PCD=$", text, re.M)
+
+
+@needs_bash
+@pytest.mark.parametrize("over", [{}, {"NAV_LOCALISER": ""}, {"NAV_LOCALISER": "amcl"},
+                                  {"NAV_LOCALISER": "AMCL", "NAV_CLOUD_PCD": "/nowhere.pcd"}])
+def test_amcl_adds_nothing_to_the_launch_line(tmp_path, stubs, maps, over):
+    plain = _service(tmp_path, stubs, _env(maps), "--dry-run")
+    r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    args = _launch_args(r.stdout, "then after")
+    assert args == _launch_args(plain.stdout, "then after")
+    assert not any(a.startswith(("localiser:=", "cloud_pcd:=")) for a in args)
+    if over.get("NAV_CLOUD_PCD"):
+        assert "NAV_CLOUD_PCD ignored" in r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("value", ["cloud", "Cloud"])
+def test_cloud_passes_the_localiser_and_its_cloud(tmp_path, stubs, maps, value):
+    pcd = maps / "localisation_cloud.pcd"
+    pcd.write_bytes(b"pcd")
+    r = _service(tmp_path, stubs, _env(maps, NAV_LOCALISER=value, NAV_CLOUD_PCD=_bash_path(pcd)),
+                 "--dry-run")
+    assert r.returncode == 0, r.stderr
+    args = _launch_args(r.stdout, "then after")
+    got = [a for a in args if a.startswith(("localiser:=", "cloud_pcd:="))]
+    assert got[0] == "localiser:=cloud"
+    assert got[1].startswith("cloud_pcd:=/") and got[1].endswith("/localisation_cloud.pcd")
+    assert len(got) == 2
+
+
+@needs_bash
+@pytest.mark.parametrize("over, words", [
+    ({"NAV_LOCALISER": "cloud"}, "NAV_LOCALISER=cloud needs NAV_CLOUD_PCD"),
+    ({"NAV_LOCALISER": "cloud", "NAV_CLOUD_PCD": "/nowhere/localisation_cloud.pcd"},
+     "no file at '/nowhere/localisation_cloud.pcd'"),
+    ({"NAV_LOCALISER": "ndt"}, "NAV_LOCALISER must be amcl or cloud"),
+    ({"NAV_LOCALISER": "cloud3d"}, "NAV_LOCALISER must be amcl or cloud"),
+])
+def test_localiser_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps, over, words):
+    r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
+    assert r.returncode == 78, r.stdout + r.stderr
+    assert words in r.stderr

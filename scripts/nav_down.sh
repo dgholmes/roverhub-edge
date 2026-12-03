@@ -47,7 +47,8 @@ UNIT="roverhub-nav.service"
 # runs the map_server executable, so `map_server` covers both map servers.
 NAMES=(livox_ros_drive amcl map_server lifecycle_manag cloud_to_scan scan_restamp odom_tf lidar_mount_tf
        static_transfor controller_serv planner_server behavior_server bt_navigator
-       smoother_server velocity_smooth collision_monit waypoint_follow speed_cap)
+       smoother_server velocity_smooth collision_monit waypoint_follow speed_cap
+       cloud_localiser)
 PATTERN="$(IFS='|'; echo "${NAMES[*]}")"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$UNIT" 2>/dev/null; then
@@ -148,7 +149,7 @@ if [ "$killed" = true ]; then
     done
 fi
 
-left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|lidar_mount_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow|speed_cap' || true)
+left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|lidar_mount_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow|speed_cap|cloud_localiser' || true)
 if [ "${left:-0}" != 0 ]; then
     survivors="$(live_nav_pids)"
     if [ -n "$survivors" ]; then

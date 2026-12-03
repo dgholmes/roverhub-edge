@@ -286,3 +286,73 @@ def test_provisioning_no_longer_needs_a_map_for_the_nav_unit():
     assert "rover-jetson's office maps" not in install
     # the dry run's "no map yet" line contains what the installer looks for
     assert 'grep -q "would run"' in install
+
+
+# ---- NAV_LOCALISER=cloud against the map chosen from the console (2026-12-03) -------
+
+def _cloud(tmp_path, meta):
+    pcd = tmp_path / "srv" / "localisation_cloud.pcd"
+    pcd.parent.mkdir(parents=True, exist_ok=True)
+    pcd.write_bytes(b"pcd")
+    if meta is not None:
+        (tmp_path / "srv" / "localisation_cloud.json").write_text(
+            meta if isinstance(meta, str) else json.dumps(meta))
+    return pcd
+
+
+def _check(tmp_path, stubs, pcd, map_id="map-new", floor=0):
+    snippet = (f'NAV_CLOUD_PCD="{_bash_path(pcd)}"; CHOICE_MAP_ID="{map_id}"; CHOICE_FLOOR="{floor}"\n'
+               'check_cloud_map && echo CHECKED')
+    return _run(tmp_path, stubs, None, snippet=snippet)
+
+
+@needs_bash
+def test_a_cloud_of_the_chosen_map_is_accepted(tmp_path, stubs):
+    pcd = _cloud(tmp_path, {"map_id": "map-new", "floor_index": 0, "points": 5})
+    r = _check(tmp_path, stubs, pcd)
+    assert r.returncode == 0 and "CHECKED" in r.stdout, r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("meta, words", [
+    ({"map_id": "map-old", "floor_index": 0}, "the console chose map map-new floor 0"),
+    ({"map_id": "map-new", "floor_index": 1}, "map/floor 'map-new 1'"),
+    ("{not json", "cannot be read"),
+])
+def test_a_cloud_of_another_map_is_refused_78(tmp_path, stubs, meta, words):
+    r = _check(tmp_path, stubs, _cloud(tmp_path, meta))
+    assert r.returncode == 78, r.stdout + r.stderr
+    assert words in r.stderr and "CHECKED" not in r.stdout
+
+
+@needs_bash
+def test_a_cloud_with_no_record_is_let_through_with_a_warning(tmp_path, stubs):
+    r = _check(tmp_path, stubs, _cloud(tmp_path, None))
+    assert r.returncode == 0 and "CHECKED" in r.stdout
+    assert "cannot be checked against map map-new" in r.stderr
+
+
+@needs_bash
+def test_without_a_choice_there_is_nothing_to_compare(tmp_path, stubs):
+    pcd = _cloud(tmp_path, {"map_id": "map-old", "floor_index": 0})
+    r = _check(tmp_path, stubs, pcd, map_id="")
+    assert r.returncode == 0 and "CHECKED" in r.stdout and not r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("cloud_map, code", [("map-new", 0), ("map-old", 78)])
+def test_the_service_checks_the_cloud_against_the_chosen_map(tmp_path, stubs, cloud_map, code):
+    """The whole start: the console chose map-new; NAV_CLOUD_PCD from the env
+    file is map-new's (starts) or still the old map's (refused, nothing run)."""
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    pcd = _cloud(tmp_path, {"map_id": cloud_map, "floor_index": 0})
+    env = _env(old) + f"NAV_LOCALISER=cloud\nNAV_CLOUD_PCD={_bash_path(pcd)}\n"
+    r = _run(tmp_path, stubs, env, "--dry-run")
+    assert r.returncode == code, r.stdout + r.stderr
+    if code == 0:
+        args = _launch_args(r.stdout)
+        assert "localiser:=cloud" in args
+        assert any(a.startswith("cloud_pcd:=") and a.endswith("srv/localisation_cloud.pcd") for a in args)
+    else:
+        assert "the console chose map map-new floor 0" in r.stderr
