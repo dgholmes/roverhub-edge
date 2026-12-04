@@ -17,7 +17,7 @@ from audio_clips import fetch_clip_pcm
 from bridge_state import open_bridge_state
 from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
-from clock_setter import ClockKeeper
+from clock_setter import ClockKeeper, default_vouch_path
 from cloud_loss import CloudLossPolicy
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
@@ -1342,6 +1342,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         offset=lambda: CLOCK.offset_s,
         busy=lambda: sender.clock_busy_reason(),
         restart_nav=_restart_nav_after_clock_step if config.nav_enabled else None,
+        # Tells nav_service.sh the clock is right, so it starts the lidar at
+        # once rather than waiting out NTP at an offline site.
+        vouch_path=default_vouch_path() if config.nav_enabled else None,
     )
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
@@ -1566,6 +1569,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             CLOCK.run(config.cloud_api_url),
             # Steps the system clock after a power cut (clock_setter.py).
             clock_keeper.run(),
+            clock_keeper.run_vouch(),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
             # Low-level DDS, if it could not start with the robot's link down.
             *([low_level_retry] if low_level_retry is not None else []),
