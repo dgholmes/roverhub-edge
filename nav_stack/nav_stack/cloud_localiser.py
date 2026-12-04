@@ -128,6 +128,14 @@ MIN_RIVAL_RATIO = 1.25
 TRACK_MAX_JUMP_M = 0.5
 TRACK_MAX_JUMP_DEG = 10.0
 TRACK_MIN_FIT = 0.7
+# Tracking's bar for the structure fit (judge_points), lower than locate's
+# MIN_FIT: tracking starts from where the robot was and may move it at most
+# TRACK_MAX_JUMP_M, so the floor-only wrong place structure_fit guards
+# locate against is not reachable here. At the booth hall (2026-12-04) the
+# structure fit of right poses sat at 0.7-0.8, and holding tracking to 0.7
+# declared the robot lost every few seconds while it stood still (fit 0.75-0.85,
+# jump 0.00 m) -- each costing an 11-14 s whole-map re-locate with Nav2 stopped.
+TRACK_MIN_STRUCTURE_FIT = 0.5
 
 # --- crowds (2026-12-03) ------------------------------------------------------------------
 # At an exhibition booth visitors stand at exactly the height the 2-D slice
@@ -1011,7 +1019,7 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
         reason = "crowded"
     elif n < min_matched:
         reason = "crowded" if share > 0.3 else "poor_fit"
-    elif fit < TRACK_MIN_FIT or sfit < TRACK_MIN_FIT:
+    elif fit < TRACK_MIN_FIT or sfit < TRACK_MIN_STRUCTURE_FIT:
         reason = "poor_fit"
     elif jm > TRACK_MAX_JUMP_M or jd > TRACK_MAX_JUMP_DEG:
         reason = "jump"
