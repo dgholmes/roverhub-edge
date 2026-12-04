@@ -60,7 +60,7 @@ controller_server:
       iteration_count: 1
       vx_std: 0.2
       vy_std: 0.2
-      wz_std: 0.4
+      wz_std: 0.3                  # 0.4 until 2026-12-04: wide turn samples + no TwirlingCritic = the weave
       vx_max: 0.5
       vx_min: 0.0
       vy_max: 0.0                  # DiffDrive: no strafe under Nav2
@@ -76,7 +76,18 @@ controller_server:
       transform_tolerance: 0.2
       enforce_path_inversion: false
       critics: [ConstraintCritic, CostCritic, GoalCritic, GoalAngleCritic, PathAlignCritic,
-                PathFollowCritic, PathAngleCritic, PreferForwardCritic]
+                PathFollowCritic, PathAngleCritic, PreferForwardCritic, TwirlingCritic]
+      # Penalises turning rate, so the forward walk does not hunt left and
+      # right (2026-12-04, the booth: 24-86 deg of heading change per metre on
+      # straight legs; MPPI had nothing against swapping turn direction each
+      # cycle, and the quad's turn response lags ~0.13 rad/s behind the ask).
+      # Nav2's own default weight; nothing site-specific. FollowPath ONLY:
+      # tight_controller.render_tight_base drops it from FollowPathTight, where
+      # it would make an Omni robot crab instead of turning (strafe.yaml).
+      TwirlingCritic:
+        enabled: true
+        cost_power: 1
+        cost_weight: 10.0
       ConstraintCritic:
         enabled: true
         cost_power: 1

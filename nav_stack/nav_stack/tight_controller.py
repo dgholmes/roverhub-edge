@@ -53,6 +53,10 @@ SELECTOR_TOPIC = "/controller_selector"
 RENDERED_NAME = "controller_tight.rendered.yaml"
 
 
+# Critics FollowPath has and FollowPathTight must not (render_tight_base).
+TIGHT_DROPS = ("TwirlingCritic",)
+
+
 def tight_wanted(reverse_on: bool, strafe_on: bool) -> bool:
     """FollowPathTight exists exactly when it would differ from FollowPath."""
     return reverse_on or strafe_on
@@ -65,6 +69,11 @@ def render_tight_base(mppi: dict) -> dict:
     else: FollowPath, the checkers and controller_frequency stay where
     nav2_quad.yaml and controller_mppi.yaml put them.
 
+    One difference: TwirlingCritic is left out of FollowPathTight's critics
+    (and its block). It scores |wz|, which smooths FollowPath's forward walk
+    but would make an Omni FollowPathTight crab instead of turning to face
+    the route (strafe.yaml, "THE CRITICS FOR OMNI").
+
     Refuses a tree whose FollowPath is not MPPI: the tight controller is
     MPPI's Omni and vx_min, which Regulated Pure Pursuit does not have.
     """
@@ -74,9 +83,14 @@ def render_tight_base(mppi: dict) -> dict:
         raise ValueError(f"no controller_server {NORMAL} to copy into {TIGHT}") from None
     if "MPPIController" not in str(follow.get("plugin", "")):
         raise ValueError(f"{TIGHT} is MPPI; {NORMAL} here is {follow.get('plugin')!r}")
+    tight = copy.deepcopy(follow)
+    if isinstance(tight.get("critics"), list):
+        tight["critics"] = [c for c in tight["critics"] if c not in TIGHT_DROPS]
+    for name in TIGHT_DROPS:
+        tight.pop(name, None)
     return {"controller_server": {"ros__parameters": {
         "controller_plugins": [NORMAL, TIGHT],
-        TIGHT: copy.deepcopy(follow),
+        TIGHT: tight,
     }}}
 
 
