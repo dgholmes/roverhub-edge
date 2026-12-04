@@ -247,3 +247,25 @@ def test_imu_levelling_falls_back_to_the_fixed_tilt():
     assert src == "imu" and np.allclose(rot @ np.array([0.1, 0.0, 1.0]) / np.linalg.norm([0.1, 0, 1]),
                                          [0, 0, 1], atol=1e-9)
     assert lv.at(60.0)[1] == "fixed"
+
+
+# ---- the whole-map confirmation of a lost robot's local match (2026-12-04) ------
+
+def _lr(accepted, pose, score, reason=None):
+    return cl.LocateResult(accepted, reason, pose, 0.9 if accepted else 0.5, score, 0.0, [], 1.0)
+
+
+def test_a_whole_map_that_accepts_elsewhere_overrules_the_local_match():
+    local = _lr(True, (1.0, 1.0, 0.5, 0.0), 100.0)
+    assert not cn._whole_map_agrees(local, _lr(True, (6.0, 1.0, 0.5, 0.0), 90.0))
+    assert cn._whole_map_agrees(local, _lr(True, (1.02, 1.0, 0.5, 0.01), 100.0))
+
+
+def test_a_whole_map_that_cannot_decide_lets_a_clearly_better_local_match_stand():
+    local = _lr(True, (1.0, 1.0, 0.5, 0.0), 100.0)
+    # the booth, 14:37: refused poor_fit, and its best is far weaker than the local match
+    assert cn._whole_map_agrees(local, _lr(False, (6.0, 1.0, 0.5, 0.0), 60.0, "poor_fit"))
+    # refused, but somewhere else scores about as well: not settled
+    assert not cn._whole_map_agrees(local, _lr(False, (6.0, 1.0, 0.5, 0.0), 95.0, "ambiguous"))
+    # refused at the same place
+    assert cn._whole_map_agrees(local, _lr(False, (1.0, 1.05, 0.5, 0.0), 120.0, "ambiguous"))

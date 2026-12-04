@@ -559,6 +559,10 @@ class NavSupervisor:
             position = self._judged_position
             if position is not None:
                 self._score.add_pose(position.x_m, position.y_m, position.heading_deg, now)
+                goal = self._goal_xy
+                if goal is not None:
+                    self._score.add_goal_distance(
+                        math.hypot(goal[0] - position.x_m, goal[1] - position.y_m), now)
             path = getattr(self._link, "last_nav_path", None)
             if path is not None and path is not self._scored_path:
                 self._scored_path = path

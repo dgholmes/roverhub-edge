@@ -31,8 +31,11 @@ Two ways in:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import time
+from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from clock import utc_now
@@ -48,6 +51,24 @@ MANUAL_STEP_ABOVE_S = 0.5
 # Above this the nav stack is restarted after a step.
 NAV_RESTART_ABOVE_S = 1.0
 CHECK_EVERY_S = 30.0
+# Vouching for the clock to the nav stack (2026-12-04). Offline, NTP never
+# syncs, and scripts/nav_service.sh held the lidar back for its whole
+# 120 s wait on every restart. While the system clock is within VOUCH_WITHIN_S
+# of the backend's time, this file is refreshed every VOUCH_EVERY_S; the
+# script counts one refreshed in the last 60 s as a synchronised clock. Off
+# by more, or the backend unknown, and the file is removed.
+VOUCH_WITHIN_S = NAV_RESTART_ABOVE_S
+VOUCH_EVERY_S = 5.0
+
+
+def default_vouch_path() -> Path:
+    """NAV_CLOCK_OK_FILE, else $XDG_STATE_HOME/roverhub/clock.ok, else
+    ~/.local/state/roverhub/clock.ok -- nav_service.sh's default."""
+    env = os.environ.get("NAV_CLOCK_OK_FILE", "").strip()
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    return (Path(xdg) if xdg else Path.home() / ".local" / "state") / "roverhub" / "clock.ok"
 
 NO_CAPABILITY = ("this bridge may not set the clock: its unit lacks AmbientCapabilities=CAP_SYS_TIME "
                  "(run scripts/install_clock_sync.sh on the device once)")
@@ -84,11 +105,13 @@ class ClockKeeper:
         set_clock: Callable[[float], None] = set_realtime,
         wall: Callable[[], float] = time.time,
         now_iso: Callable[[], str] = lambda: utc_now().isoformat(),
+        vouch_path: Optional[Path] = None,
     ) -> None:
         """`offset`: backend time minus system time, None before a sync
         (CLOCK.offset_s). `busy`: why the robot may not have its clock stepped
         now, or None when it may. `restart_nav`: restart the nav stack after a
-        step, or None when this device has none."""
+        step, or None when this device has none. `vouch_path`: the file that
+        tells the nav stack the clock is right (`vouch`), or None for none."""
         self._offset = offset
         self._busy = busy
         self._restart_nav = restart_nav
@@ -100,6 +123,35 @@ class ClockKeeper:
         self.last_set_at: Optional[str] = None
         self.last_step_s: Optional[float] = None
         self._problem: Optional[str] = None
+        self._vouch_path = vouch_path
+
+    def vouch(self) -> bool:
+        """Refresh the vouch file when the clock is within VOUCH_WITHIN_S of
+        the backend's, remove it otherwise. Returns whether it vouched."""
+        path = self._vouch_path
+        if path is None:
+            return False
+        offset = self._offset()
+        good = offset is not None and abs(offset) <= VOUCH_WITHIN_S
+        try:
+            if good:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps({"offset_s": round(offset, 3), "at": self._now_iso()}) + "\n")
+                os.replace(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("clock: could not update %s: %s", path, exc)
+            return False
+        return good
+
+    async def run_vouch(self, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                        every_s: float = VOUCH_EVERY_S) -> None:
+        """`vouch` every `every_s`, from the start."""
+        while True:
+            self.vouch()
+            await sleep(every_s)
 
     def status(self) -> dict:
         """HeartbeatPayload.clock, as a dict (an older shared/ ignores it)."""
@@ -141,6 +193,7 @@ class ClockKeeper:
             self.last_step_s = round(offset, 3)
             self.last_set_at = self._now_iso()
             logger.warning("%s: system clock stepped by %+.1f s to the backend's time", why, offset)
+            self.vouch()
             nav_restarted = False
             if self._restart_nav is not None and abs(offset) > NAV_RESTART_ABOVE_S:
                 try:

@@ -26,7 +26,7 @@ import pytest
 import yaml
 
 from nav_stack.launch_checks import controller_server_overlays
-from nav_stack.tight_controller import NORMAL, TIGHT, write_tight_base
+from nav_stack.tight_controller import NORMAL, TIGHT, TIGHT_DROPS, write_tight_base
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 BASE = str(NAV_STACK / "config" / "nav2_quad.yaml")
@@ -125,9 +125,12 @@ def test_every_switch_reaches_controller_server(obstacle_on, ctrl, reverse_on, s
     assert tight["PathAngleCritic"]["max_angle_to_furthest"] == \
         (0.46 if strafe_on else mppi["PathAngleCritic"]["max_angle_to_furthest"])
     assert tight["vx_min"] == (-0.12 if reverse_on else 0.0)
-    # Everything else is FollowPath's: the two differ only in the moves.
-    assert set(tight) == set(mppi)
-    changed = {k for k in mppi if tight[k] != mppi[k]}
+    # Everything else is FollowPath's: the two differ only in the moves, and
+    # in the critics an Omni robot must not have (tight_controller.TIGHT_DROPS,
+    # 2026-12-04: TwirlingCritic).
+    assert set(tight) == set(mppi) - set(TIGHT_DROPS)
+    assert tight["critics"] == [c for c in mppi["critics"] if c not in TIGHT_DROPS]
+    changed = {k for k in tight if k != "critics" and tight[k] != mppi[k]}
     expect_changed = (({"motion_model", "vy_max", "vy_std", "PathAngleCritic"} if strafe_on
                        else set()) | ({"vx_min"} if reverse_on else set()))
     assert changed == expect_changed

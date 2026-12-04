@@ -193,6 +193,26 @@ NAV_FORWARD_MIN_MPS = 0.055
 # stepping under the minimum.
 NAV_FORWARD_RESUME_MPS = 0.07
 
+# -- small turns in place (2026-12-04) ----------------------------------------
+# Standing still, the slowest turn the robot makes is TURN_CURVE's floor, 0.18
+# rad/s, and every ask under it used to be lifted to it. Near a goal MPPI asks
+# for small heading corrections -- and with its forward ask under
+# NAV_FORWARD_MIN_MPS dropped, they arrive as turns in place -- so a 0.05 rad/s
+# nudge became 0.18 (3.6x), MPPI corrected back, and the robot twitched on the
+# spot. The booth, 2026-12-04, goal 36: 12.6 s of 38 turning in place, the
+# forward ask dropped on 444 of 799 ticks, then the operator cancelled it.
+# So a turn in place goes to the achievable speed NEAREST the ask: under half
+# the floor that is standing still. Nothing here is site-specific -- both
+# thresholds come from the robot's own measured curve, and move with it.
+#   on   |wz| >= floor / 2                     a turn: the floor or the curve
+#   off  a turn already going keeps going down to floor / 3 (no flicker)
+#   held a smaller ask is 0 -- unless the SAME sign persists SMALL_TURN_PERSIST_S:
+#        MPPI aligning slowly and steadily to the goal's yaw must still get
+#        there; a twitch changes sign long before that.
+IN_PLACE_TURN_ON_RADPS = TURN_CURVE[0][1] / 2
+IN_PLACE_TURN_OFF_RADPS = TURN_CURVE[0][1] / 3
+SMALL_TURN_PERSIST_S = 1.0
+
 
 @dataclass(frozen=True)
 class Measured:
@@ -345,6 +365,7 @@ class ClosedLoop:
         self.turn = AxisTrim("turn", TURN_CURVE, TURN_TRIM_RATE)
         # Whether the last tick stepped forward (see NAV_FORWARD_RESUME_MPS).
         self._stepping = False
+        self._reset_in_place()
         # The time since the last reset (the sum of the dts) and the sticks
         # sent in it, [(time, turn stick, walking forward, strafe stick)], to
         # pair a measured yaw rate or sideways speed with the stick a lag
@@ -362,6 +383,7 @@ class ClosedLoop:
         self._ticks = 0
         self._stale_ticks = 0
         self._walk_turn_held = 0
+        self._small_turn_held = 0
         self._forward_dropped = 0
         # Per WALK_TURN_BANDS: [sum of |stick|, sum of measured wz * sign(stick), n].
         self._walk_response = [[0.0, 0.0, 0] for _ in WALK_TURN_BANDS]
@@ -374,15 +396,46 @@ class ClosedLoop:
         self.forward.reset()
         self.turn.reset()
         self._stepping = False
+        self._reset_in_place()
         # The dt after a reset is 0 (JoyDriver restarts its clock), so the
         # history's times no longer line up with the next tick's.
         self._clock = 0.0
         self._history.clear()
 
+    def _reset_in_place(self) -> None:
+        # The sign of the turn in place going on (0: none), and the sign and
+        # age of a small ask being held (see SMALL_TURN_PERSIST_S).
+        self._turning_sign = 0
+        self._small_sign = 0
+        self._small_for = 0.0
+
+    def _in_place_turn(self, wz: float, dt: float) -> float:
+        """The turn-in-place target for Nav2's `wz`: `wz` itself, or 0 for a
+        small ask nearer standing still than the floor's speed (see
+        IN_PLACE_TURN_ON_RADPS)."""
+        sign, mag = _sign(wz), abs(wz)
+        if sign == 0:
+            self._reset_in_place()
+            return 0.0
+        if mag >= IN_PLACE_TURN_ON_RADPS or (sign == self._turning_sign and mag >= IN_PLACE_TURN_OFF_RADPS):
+            self._turning_sign, self._small_sign, self._small_for = sign, 0, 0.0
+            return wz
+        if sign == self._small_sign:
+            self._small_for += max(dt, 0.0)
+        else:
+            self._small_sign, self._small_for = sign, max(dt, 0.0)
+        if self._small_for >= SMALL_TURN_PERSIST_S:
+            self._turning_sign = sign
+            return wz
+        self._turning_sign = 0
+        self._small_turn_held += 1
+        return 0.0
+
     def _walking_turn(self, wz: float) -> float:
         """The turn stick while walking forward: walk_turn_stick, open loop,
         no trim."""
         self.turn.reset()
+        self._reset_in_place()
         stick = walk_turn_stick(wz)
         if stick == 0.0:
             self._walk_turn_held += 1
@@ -471,6 +524,7 @@ class ClosedLoop:
             if measured is not None and walking:
                 self._record_walk_response(measured)
         else:
+            wz = self._in_place_turn(wz, dt)
             turn = self.turn.step(wz, None if measured is None else measured.wz, dt)
             turn_target = wz
         if measured is not None:
@@ -504,6 +558,8 @@ class ClosedLoop:
                     if stats.samples else "not asked to move")
             parts.append(f"{name} mean |error| {mean}, max |trim| {stats.max_trim:.2f}")
         parts.append(f"turn held at 0 while walking on {self._walk_turn_held} ticks")
+        parts.append(f"small turn in place (under {IN_PLACE_TURN_ON_RADPS:.2f} rad/s) held at 0 "
+                     f"on {self._small_turn_held} ticks")
         parts.append(f"forward under {NAV_FORWARD_MIN_MPS} m/s dropped on {self._forward_dropped} ticks")
         parts.append(f"measurement stale on {self._stale_ticks} of {self._ticks} ticks")
         parts.append(self.walk_response())

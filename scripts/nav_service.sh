@@ -28,6 +28,11 @@
 # wall clock with the time since boot: if the clock is set by more than
 # CLOCK_JUMP_S, the whole stack is stopped and the script exits 1, so
 # Restart=always brings it back on the corrected time.
+# The bridge's word counts as a synchronised clock too (2026-12-04): offline,
+# NTP never syncs, so every restart sat out the whole wait with no lidar on
+# the console. While the system clock is within 1 s of the backend's time the
+# bridge refreshes NAV_CLOCK_OK_FILE (default ~/.local/state/roverhub/clock.ok,
+# robot_bridge/clock_setter.py); a file under CLOCK_OK_FRESH_S old means synced.
 #
 # Lending the lidar to a survey (2026-11-16). A survey from the console
 # (robot_bridge/survey_controller.py) needs the lidar for its own driver and
@@ -100,6 +105,10 @@ ODOM_SCALE_MAX=1.25
 EX_CONFIG=78
 # A clock set by more than this, while the stack runs, restarts it.
 CLOCK_JUMP_S=10
+# The bridge's clock vouching (header: "The clock"). From the process
+# environment, like NAV_PAUSE_FILE: the bridge must agree on the path.
+NAV_CLOCK_OK_FILE="${NAV_CLOCK_OK_FILE:-$HOME/.local/state/roverhub/clock.ok}"
+CLOCK_OK_FRESH_S=60
 
 # The lidar hand-over (header: "Lending the lidar to a survey"). Read from the
 # process environment, not the env file: the bridge must agree on the path.
@@ -498,15 +507,35 @@ clock_offset() {
     awk -v now="$(date +%s)" '{ printf "%d\n", now - $1 }' /proc/uptime
 }
 
-clock_synced() {
+ntp_synced() {
     [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]
 }
 
-# Up to $1 seconds for NTP. Returns either way: an offline site never syncs,
-# and the watcher below covers a clock that is set after all.
+# The bridge vouches: its clock.ok, refreshed within CLOCK_OK_FRESH_S.
+clock_vouched() {
+    local mtime age
+    [ -f "$NAV_CLOCK_OK_FILE" ] || return 1
+    mtime="$(stat -c %Y "$NAV_CLOCK_OK_FILE" 2>/dev/null)" || return 1
+    age=$(( $(date +%s) - mtime ))
+    [ "$age" -ge -5 ] && [ "$age" -le "$CLOCK_OK_FRESH_S" ]
+}
+
+clock_synced() {
+    ntp_synced || clock_vouched
+}
+
+# Up to $1 seconds for NTP or the bridge. Returns either way: an offline site
+# without a bridge never syncs, and the watcher below covers a clock that is
+# set after all.
 wait_for_clock() {
     local limit="$1" waited=0
-    clock_synced && return 0
+    if ntp_synced; then
+        return 0
+    fi
+    if clock_vouched; then
+        say "the clock is on the backend's time (the bridge vouches for it: $NAV_CLOCK_OK_FILE)"
+        return 0
+    fi
     say "the clock is not synchronised yet; waiting up to ${limit} s before starting the lidar driver"
     while [ "$waited" -lt "$limit" ]; do
         sleep 2
