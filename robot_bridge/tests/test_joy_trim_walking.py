@@ -90,7 +90,7 @@ def test_left_and_right_are_mirror_images():
 
 def test_a_turn_in_place_is_unchanged_the_turn_curve_with_its_floor_and_trim():
     loop = ClosedLoop()
-    _, turn = loop.sticks(0.0, 0.05, None, DT)
+    _, turn = loop.sticks(0.0, 0.1, None, DT)
     assert turn == TURN_CURVE[0][0]                                       # lifted to the floor
     _, turn = loop.sticks(0.0, -0.5, None, DT)
     assert turn == pytest.approx(stick_for(-0.5, TURN_CURVE))
@@ -225,9 +225,11 @@ def test_a_forward_ask_at_or_over_the_minimum_while_stepping_still_gets_at_least
 
 def test_with_its_forward_ask_dropped_a_turn_is_a_turn_in_place():
     # The approach scales both axes down together near an obstacle; what is
-    # left of the turn is turned in place, with the floor and the trim.
+    # left of the turn is turned in place, with the floor and the trim --
+    # when it is a turn: a leftover under half the floor's speed is held at 0
+    # (test_joy_trim_small_turns.py, 2026-12-04).
     loop = ClosedLoop()
-    _, turn = loop.sticks(0.02, 0.05, _measured(vx=0.0), DT)
+    _, turn = loop.sticks(0.02, 0.1, _measured(vx=0.0), DT)
     assert turn >= TURN_CURVE[0][0]
 
 
@@ -344,7 +346,7 @@ def test_a_sidestep_turns_like_a_walk_never_lifted_to_the_in_place_floor():
         assert turn == pytest.approx(walk_turn_stick(0.14))               # never 0.3, never trimmed
     assert loop.turn.trim == 0.0
     # ...but a vy in the strafe dead band is no sidestep: an in-place turn.
-    _, turn = loop.sticks(0.0, 0.05, None, DT, vy=0.03)
+    _, turn = loop.sticks(0.0, 0.1, None, DT, vy=0.03)
     assert turn == TURN_CURVE[0][0]
 
 
