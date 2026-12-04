@@ -527,7 +527,7 @@ def test_a_pose_that_pushes_the_scan_off_the_map_is_refused(booth_hall):
     rng = np.random.default_rng(23)
     scan = _hall_scan(rng, world, (5.0, 4.0, 0.0))
     for pose in ((-6.0, 3.0, LIDAR_Z, 0.0), (5.0, 20.0, LIDAR_Z, 1.0)):
-        _, fit, n, share, seen = cl.judge_points(cmap, scan, pose)
+        _, fit, n, share, seen, _sf = cl.judge_points(cmap, scan, pose)
         assert n < cl.MIN_MATCHED, (pose, fit, n, seen)
 
 
