@@ -11,6 +11,7 @@ from joy_mapping import (
     STRAFE_CURVE,
     TURN_CURVE,
     WALK_TURN_CURVE,
+    WALK_TURN_ONSET_STICK,
     is_safe_frame,
     joy_frame,
     stick_for,
@@ -44,9 +45,13 @@ def test_every_curve_rises_in_both_stick_and_speed():
         assert sticks == sorted(set(sticks)) and speeds == sorted(set(speeds))
 
 
-def test_the_walking_turn_curve_starts_at_the_turn_floor_stick_and_tops_out_with_it():
-    assert WALK_TURN_CURVE[0] == (0.30, 0.37)
+def test_the_walking_turn_curve_starts_at_its_measured_low_end_and_tops_out_with_the_turn_curve():
+    # 2026-12-07: stick 0.2-0.3 (mean 0.24) turned the walking robot 0.16 rad/s,
+    # 0.1-0.2 not at all; the 2026-11-24 rosbag's 0.30 -> 0.37 follows.
+    assert WALK_TURN_CURVE[0] == (0.24, 0.16)
+    assert WALK_TURN_CURVE[1] == (0.30, 0.37)
     assert WALK_TURN_CURVE[-1] == TURN_CURVE[-1]
+    assert 0.0 < WALK_TURN_ONSET_STICK < WALK_TURN_CURVE[0][0]
 
 
 def test_above_the_curve_saturates():

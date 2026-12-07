@@ -77,6 +77,7 @@ from joy_mapping import (
     STRAFE_RIGHT_CURVE,
     TURN_CURVE,
     WALK_TURN_CURVE,
+    WALK_TURN_ONSET_STICK,
     nav_strafe_stick,
     speed_on,
     stick_for,
@@ -332,14 +333,18 @@ class AxisTrim:
 
 def walk_turn_stick(wz: float) -> float:
     """The open-loop turn stick for `wz` while walking forward (see
-    WALK_TURN_DEADBAND_RADPS): 0 in the deadband, linear to 0 under
-    WALK_TURN_CURVE's first speed, the curve above it."""
+    WALK_TURN_DEADBAND_RADPS): 0 in the deadband; under WALK_TURN_CURVE's
+    first speed, linear from WALK_TURN_ONSET_STICK (where the robot starts
+    to turn) at 0 rad/s to the curve's first stick -- the inverse of the
+    measured response, so no ask is lost below the onset and none is lifted
+    to a speed it did not ask for; the curve above it."""
     mag = abs(wz)
     if mag < WALK_TURN_DEADBAND_RADPS:
         return 0.0
     floor_stick, floor_speed = WALK_TURN_CURVE[0]
     if mag < floor_speed:
-        return _sign(wz) * floor_stick * mag / floor_speed
+        frac = mag / floor_speed
+        return _sign(wz) * (WALK_TURN_ONSET_STICK + (floor_stick - WALK_TURN_ONSET_STICK) * frac)
     return stick_for(wz, WALK_TURN_CURVE)
 
 
