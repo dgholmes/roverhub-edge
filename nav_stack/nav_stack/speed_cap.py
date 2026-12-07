@@ -14,6 +14,17 @@ floor; a cap BEFORE it can: MPPI then plans under 40 % of its maximum (0.2 m/s
 of 0.5) and whatever it asks inside that, ~0.1 m/s in that corridor, reaches
 the bridge unscaled and above the floor.
 
+GRADED since 2026-12-07. A flat 40 % for anything in the rectangle held MPPI
+to 0.2 m/s on 75 % of the office walk of 2026-12-07 16:43 (a desk 1.4 m ahead
+slowed it as much as one 0.3 m ahead), and with turning scaled alike (below)
+it could not curve round a corner at walking speed, so it stopped and
+pivoted. Now the cap follows the gap from the nose to the nearest thing in the
+body's path: limit_percent within full_cap_gap_m (0.5 m), rising in a straight
+line to no limit at the rectangle's front (1.12 m from the nose), in
+step_percent steps. At every gap the capped speed still stops inside it, with
+the collision monitor's approach looking 1.2 s ahead plus the worst coast
+(tests/test_footprint_and_zones.py). The hold now covers every step up.
+
 Same shape as the slow zone (nav2_quad.yaml `speed_cap.points`, the one copy):
 the rectangle x -0.45 .. +1.50, y +-0.25 in base_link -- the body's own path,
 not the corridor. Same trigger: at least `min_points` (4) scan points inside
@@ -75,6 +86,9 @@ DEFAULTS = {
     "frames": ["base_footprint", "base_link"],
     "min_points": 4,
     "speed_limit_percent": 40.0,
+    "body_front_m": 0.38,
+    "full_cap_gap_m": 0.5,
+    "step_percent": 10.0,
     "clear_hold_s": CLEAR_HOLD_S,
     "source_timeout_s": 1.0,
     "repeat_s": REPEAT_S,
@@ -129,15 +143,60 @@ def count_inside(xy: np.ndarray, rect: Rect) -> int:
     return int(np.count_nonzero((x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)))
 
 
+def gaps_inside(xy: np.ndarray, rect: Rect, body_front_m: float, keep: int) -> np.ndarray:
+    """How far ahead of the nose each point inside the rectangle is, the
+    `keep` nearest, ascending. A point level with the body or behind it (a
+    turn in place sweeps the tail) is a gap of 0."""
+    if len(xy) == 0 or keep < 1:
+        return np.empty(0)
+    x0, x1, y0, y1 = rect
+    x, y = xy[:, 0], xy[:, 1]
+    inside = x[(x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)]
+    return np.sort(np.maximum(inside - body_front_m, 0.0))[:keep]
+
+
+def graded_percent(gap: Optional[float], limit_percent: float, full_cap_gap_m: float,
+                   free_gap_m: float, step_percent: float) -> float:
+    """The speed limit for the nearest thing `gap` metres ahead of the nose.
+
+    limit_percent at full_cap_gap_m or nearer, rising in a straight line to
+    no limit at free_gap_m (the rectangle's front), rounded DOWN to
+    step_percent so MPPI is not handed a new range on every scan. None (nothing
+    in the path) is no limit."""
+    if gap is None:
+        return NO_LIMIT
+    if gap <= full_cap_gap_m:
+        return limit_percent
+    if gap >= free_gap_m:
+        return NO_LIMIT
+    share = (gap - full_cap_gap_m) / (free_gap_m - full_cap_gap_m)
+    percent = limit_percent + (100.0 - limit_percent) * share
+    percent = max(limit_percent, math.floor(percent / step_percent + 1e-9) * step_percent)
+    return NO_LIMIT if percent >= 100.0 else percent
+
+
+def _as_percent(value: float) -> float:
+    return 100.0 if value == NO_LIMIT else value
+
+
 class CapState:
     """The cap's decision, its hold and its publishing, without ROS.
+
+    Since 2026-12-07 the cap is GRADED by how far ahead the nearest thing in
+    the body's path is (graded_percent), where it was 40 % for anything
+    anywhere in the rectangle. The nearest is the min_points-th nearest scan
+    point, summed over the fresh scans, so a few stray returns still do not
+    slow the robot. A lower limit applies at once; a higher one only once
+    every answer over the last clear_hold_s allows it (the old hold, now for
+    every step up, not only the last).
 
     Times are seconds on one monotonic clock (the node passes
     time.monotonic()). Starts capped: nothing has been seen yet."""
 
     def __init__(self, sources: Sequence[str], limit_percent: float, min_points: int,
                  clear_hold_s: float = CLEAR_HOLD_S, source_timeout_s: float = 1.0,
-                 repeat_s: float = REPEAT_S):
+                 repeat_s: float = REPEAT_S, full_cap_gap_m: float = 0.0,
+                 free_gap_m: float = 0.0, step_percent: float = 10.0):
         if not sources:
             raise ValueError("speed_cap: no scan sources")
         if not 0.0 < limit_percent < 100.0:
@@ -146,47 +205,71 @@ class CapState:
             raise ValueError(f"speed_cap: min_points must be >= 1, got {min_points}")
         if clear_hold_s < 0 or source_timeout_s <= 0 or repeat_s <= 0:
             raise ValueError("speed_cap: clear_hold_s >= 0, source_timeout_s > 0 and repeat_s > 0")
+        if not (0.0 <= full_cap_gap_m <= free_gap_m) or not 0.0 < step_percent <= 100.0:
+            raise ValueError("speed_cap: 0 <= full_cap_gap_m <= free_gap_m and 0 < step_percent <= 100")
         self.sources = tuple(sources)
         self.limit_percent = float(limit_percent)
         self.min_points = int(min_points)
         self.clear_hold_s = float(clear_hold_s)
         self.source_timeout_s = float(source_timeout_s)
         self.repeat_s = float(repeat_s)
-        self._seen: Dict[str, Tuple[int, float]] = {}   # source -> (count, when)
-        self._capped = True
-        self._blocked_at: Optional[float] = None
+        self.full_cap_gap_m = float(full_cap_gap_m)
+        self.free_gap_m = float(free_gap_m)
+        self.step_percent = float(step_percent)
+        self._seen: Dict[str, Tuple[Tuple[float, ...], float]] = {}   # source -> (gaps, when)
+        self._history: list = []          # (when, percent) over the last clear_hold_s
         self._published: Optional[float] = None
         self._published_at: Optional[float] = None
 
-    def observe(self, source: str, count: int, now: float) -> None:
-        """One scan from `source` held `count` points inside the rectangle."""
+    def observe(self, source: str, gaps, now: float) -> None:
+        """One scan from `source`: the gaps ahead of the nose of its points
+        inside the rectangle (gaps_inside). An int is that many points level
+        with the body (gap 0) -- the ungraded form."""
         if source not in self.sources:
             raise KeyError(source)
-        self._seen[source] = (int(count), float(now))
-        self.limit(now)     # a blocked read restarts the hold even if nobody asks
+        if isinstance(gaps, (int, np.integer)):
+            gaps = [0.0] * int(gaps)
+        self._seen[source] = (tuple(sorted(float(g) for g in gaps))[:self.min_points], float(now))
+        self.limit(now)     # a nearer read restarts the hold even if nobody asks
 
     def stale(self, now: float) -> Tuple[str, ...]:
         """Sources with no scan within source_timeout_s: they read NOT clear."""
         return tuple(s for s in self.sources
                      if s not in self._seen or now - self._seen[s][1] > self.source_timeout_s)
 
+    def _fresh_gaps(self, now: float) -> list:
+        return sorted(g for s, (gs, t) in self._seen.items()
+                      if now - t <= self.source_timeout_s for g in gs)
+
     def points(self, now: float) -> int:
-        """Points inside the rectangle, summed over the sources still fresh."""
-        return sum(c for s, (c, t) in self._seen.items() if now - t <= self.source_timeout_s)
+        """Points inside the rectangle, summed over the sources still fresh
+        (at most min_points per source are kept)."""
+        return len(self._fresh_gaps(now))
+
+    def gap(self, now: float) -> Optional[float]:
+        """How far ahead of the nose the min_points-th nearest point is, or
+        None when fewer than min_points are in the path."""
+        gaps = self._fresh_gaps(now)
+        return gaps[self.min_points - 1] if len(gaps) >= self.min_points else None
 
     def blocked(self, now: float) -> bool:
         return bool(self.stale(now)) or self.points(now) >= self.min_points
 
+    def target(self, now: float) -> float:
+        """The limit the path asks for this instant, before the hold."""
+        if self.stale(now):
+            return self.limit_percent
+        return graded_percent(self.gap(now), self.limit_percent, self.full_cap_gap_m,
+                              self.free_gap_m, self.step_percent)
+
     def limit(self, now: float) -> float:
-        """The speed limit now: limit_percent while blocked and for
-        clear_hold_s after, else NO_LIMIT."""
-        if self.blocked(now):
-            self._capped = True
-            self._blocked_at = now
-        elif self._capped and (self._blocked_at is None
-                               or now - self._blocked_at >= self.clear_hold_s):
-            self._capped = False
-        return self.limit_percent if self._capped else NO_LIMIT
+        """The speed limit now: the lowest target over the last clear_hold_s
+        (as percent, NO_LIMIT counting as 100)."""
+        target = _as_percent(self.target(now))
+        self._history = [(t, v) for t, v in self._history if now - t < self.clear_hold_s]
+        self._history.append((now, target))
+        held = min(v for _, v in self._history)
+        return NO_LIMIT if held >= 100.0 else held
 
     @property
     def published(self) -> Optional[float]:
@@ -224,8 +307,12 @@ def main(argv=None) -> None:
     rect = rectangle_from_points(p["points"])
     topics = list(p["scan_topics"])
     frames = set(p["frames"])
+    nose = p["body_front_m"]
+    if not 0.0 < nose < rect[1]:
+        raise SystemExit(f"speed_cap: body_front_m {nose} must be inside the rectangle's front {rect[1]}")
     state = CapState(topics, p["speed_limit_percent"], p["min_points"], p["clear_hold_s"],
-                     p["source_timeout_s"], p["repeat_s"])
+                     p["source_timeout_s"], p["repeat_s"], full_cap_gap_m=p["full_cap_gap_m"],
+                     free_gap_m=rect[1] - nose, step_percent=p["step_percent"])
 
     # The robot's scans are best effort; a reliable reader would never match.
     sensor_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -262,9 +349,11 @@ def main(argv=None) -> None:
         if value != before:
             stale = state.stale(now)
             if value != NO_LIMIT:
+                gap = state.gap(now)
                 why = (f"no scan from {', '.join(stale)}" if stale
-                       else f"{state.points(now)} points in the body's path")
-                log.info(f"speed cap ON: {value:g} % ({why})")
+                       else "held" if gap is None
+                       else f"nearest in the body's path {gap:.2f} m ahead of the nose")
+                log.info(f"speed cap: {value:g} % ({why})")
             else:
                 log.info(f"speed cap OFF: the body's path clear for {state.clear_hold_s:g} s")
         stale = state.stale(now)
@@ -285,7 +374,7 @@ def main(argv=None) -> None:
                 return
             xy = scan_xy(msg.ranges, msg.angle_min, msg.angle_increment,
                          msg.range_min, msg.range_max)
-            state.observe(topic, count_inside(xy, rect), now)
+            state.observe(topic, gaps_inside(xy, rect, nose, state.min_points), now)
             tick()
 
         node.create_subscription(LaserScan, topic, on_scan, sensor_qos)
@@ -294,9 +383,10 @@ def main(argv=None) -> None:
         subscribe(topic)
     node.create_timer(TICK_S, tick)
     log.info(f"speed_cap: {', '.join(topics)} -> {p['speed_limit_topic']}; "
-             f"{p['speed_limit_percent']:g} % while >= {p['min_points']} points in "
-             f"x {x0:g}..{x1:g}, y {y0:g}..{y1:g} (base_link), lifted after "
-             f"{p['clear_hold_s']:g} s clear")
+             f"{p['speed_limit_percent']:g} % for something within {p['full_cap_gap_m']:g} m "
+             f"of the nose, rising to no limit at {x1 - nose:g} m (x {x0:g}..{x1:g}, "
+             f"y {y0:g}..{y1:g} in base_link, >= {p['min_points']} points); a step up "
+             f"after {p['clear_hold_s']:g} s")
     tick()
 
     from rclpy.executors import ExternalShutdownException

@@ -262,8 +262,9 @@ class RearReport:
 @dataclass(frozen=True)
 class SpeedLimitReport:
     """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
-    /speed_limit -- 40 % while something is in the body's path, 0 (no limit)
-    once it has been clear for 1 s; re-sent every second."""
+    /speed_limit -- 40 % for something within 0.5 m of the nose, rising to 0
+    (no limit) at 1.12 m (graded, 2026-12-07); a step up only after 1 s;
+    re-sent every second."""
 
     value: float
     percentage: bool
