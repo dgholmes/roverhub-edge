@@ -250,6 +250,24 @@ class ScanReport:
 
 
 @dataclass(frozen=True)
+class SpeedLimitReport:
+    """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
+    /speed_limit -- 40 % while something is in the body's path, 0 (no limit)
+    once it has been clear for 1 s; re-sent every second."""
+
+    value: float
+    percentage: bool
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def limited(self) -> bool:
+        """Whether this caps the speed at all (Nav2: 0, or 100 %, is none)."""
+        if self.value <= 0.0:
+            return False
+        return not (self.percentage and self.value >= 100.0)
+
+
+@dataclass(frozen=True)
 class ControllerReport:
     """The child's latest `controller` line (nav_relay_process.py CHOOSING THE
     CONTROLLER): the controller Nav2's tree was told to walk with, whether
@@ -813,6 +831,7 @@ class NavLink:
         # after a restart, until the fresh child has asked controller_server).
         # The walk scorecard reads it; nothing decides on it.
         self.last_controller: Optional[ControllerReport] = None
+        self.last_speed_limit: Optional[SpeedLimitReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -989,6 +1008,7 @@ class NavLink:
         self.goal_state = None
         # The fresh child asks controller_server again and says what it chose.
         self.last_controller = None
+        self.last_speed_limit = None
         self.restarts += 1
         await self.start()
 
@@ -1451,6 +1471,15 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
+        elif "speed_limit" in msg:
+            body = msg["speed_limit"]
+            value = body.get("value") if isinstance(body, dict) else None
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or type(body.get("percentage")) is not bool):
+                self._skip(raw)
+                return
+            self.last_speed_limit = SpeedLimitReport(
+                value=float(value), percentage=body["percentage"], captured_at=self._clock())
         elif "controller" in msg:
             body = msg["controller"]
             if (not isinstance(body, dict) or body.get("name") not in CONTROLLER_NAMES

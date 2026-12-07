@@ -298,9 +298,10 @@ def test_the_relay_discovers_by_controller_servers_parameter_service():
     assert tight_spot.CONTROLLER_PLUGINS_PARAM == "controller_plugins"
     assert "node.create_client(GetParameters, CONTROLLER_PARAMS_SERVICE" in SOURCE
     assert "controllers.should_ask(now, params_client.service_is_ready())" in SOURCE
-    # No /speed_limit reader any more (2026-11-25): the cap is not a trigger.
-    assert not hasattr(relay, "SPEED_LIMIT_TOPIC")
-    assert "SpeedLimit" not in SOURCE
+    # The cap is not a tight-spot trigger (2026-11-25). The relay reads
+    # /speed_limit again since 2026-12-07, but only for the supervisor's
+    # arrival rule: nothing in tight_spot looks at it.
+    assert "speed_limit" not in pathlib.Path(tight_spot.__file__).read_text()
     # The decide tick does nothing at all without a tight controller.
     assert "if not controllers.available:\n                return" in SOURCE
     assert "controllers.release()" in SOURCE

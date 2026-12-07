@@ -172,6 +172,14 @@ stdout one JSON object per line:
                                                  whenever the mode changes
                                                  ("amcl": status null; "cloud"
                                                  before its first status: null)
+         {"speed_limit": {"value": float, "percentage": bool}}
+                                                 each /speed_limit message
+                                                 (nav_stack speed_cap: 40 %
+                                                 while something is in the
+                                                 body's path, 0 = no limit,
+                                                 re-sent every 1 s); the
+                                                 bridge's goal arrival reads
+                                                 it (nav_supervisor ARRIVAL)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -1802,6 +1810,22 @@ def goal_state_for_status(status: int) -> str:
     return "aborted"
 
 
+# nav_stack speed_cap's topic (nav2_quad.yaml speed_cap.speed_limit_topic).
+SPEED_LIMIT_TOPIC = "/speed_limit"
+
+
+def speed_limit_line(value, percentage) -> "dict | None":
+    """The `speed_limit` line for one nav2_msgs/SpeedLimit, or None for a
+    value that is not a finite number."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return {"speed_limit": {"value": value, "percentage": bool(percentage)}}
+
+
 def goal_state_line(word: str, goal_id: "int | None") -> dict:
     """The goal_state line for the goal the parent numbered `goal_id`."""
     line = {"goal_state": word}
@@ -2919,6 +2943,7 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
@@ -3132,6 +3157,19 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+
+    # speed_cap's answer, for the bridge's goal arrival (nav_supervisor
+    # ARRIVAL): it publishes reliable + volatile, depth 10, as controller_server
+    # subscribes, and re-sends every second.
+    def on_speed_limit(msg) -> None:
+        try:
+            line = speed_limit_line(msg.speed_limit, msg.percentage)
+            if line is not None:
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"speed limit failed: {exc!r}"})
+
+    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit, 10)
     # Its own callback group, like the scan feed: ~44 Hz in the default group
     # would queue /cmd_vel behind it. Sensor-data QoS (best effort) matches
     # odom_tf's reliable writer, and a late twist is worth nothing anyway.

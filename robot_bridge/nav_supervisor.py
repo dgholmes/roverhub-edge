@@ -95,6 +95,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
+from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
@@ -121,6 +122,49 @@ def approach_cap(distance_m: float) -> Optional[float]:
         return None
     frac = max(0.0, distance_m) / APPROACH_DIST_M
     return APPROACH_SPEED_MPS + (APPROACH_CRUISE_MPS - APPROACH_SPEED_MPS) * frac
+
+# The arrival (2026-12-07). Near a goal MPPI eases in with forward asks under
+# joy_trim.NAV_FORWARD_MIN_MPS, which the robot cannot step at, so they are
+# dropped (joy_trim, "the last centimetres before an obstacle") and the robot
+# stands short of the goal. The booth, 2026-12-02..04: 7 of 38 legs spent
+# 14-100 s within 1 m of the goal and ended 0.37-0.51 m off it, never inside
+# the 0.25 m pass mark (docs/research-notes/_inbox/2026-12-02-to-04-booth-logs).
+# The drop is there for an obstacle ahead, where a tiny ask is the collision
+# monitor slowing the robot, so a creep is lifted to the slowest step only
+# where it cannot be that:
+#   * within APPROACH_DIST_M of the goal, and still over ARRIVAL_DONE_M from it
+#     (inside nav2_quad.yaml's xy_goal_tolerance, Nav2 is done walking);
+#   * the goal in front, within ARRIVAL_AHEAD_DEG of the heading, so a step
+#     forward is a step towards it;
+#   * speed_cap's latest answer is "no limit" and under ARRIVAL_LIMIT_FRESH_S
+#     old: nothing in the 1.5 m x 0.5 m box ahead for the last second
+#     (nav2_quad.yaml speed_cap). No answer, an old one, or a cap: no lift;
+#   * a forward-only ask (no sideways), and a leg speed cap, if any, that
+#     allows the step.
+# Booth legs where the path was clear (4 of the 7) are the ones this walks in;
+# at the other 3 something was in the path, and the robot still stands.
+# Everything is the robot's measured floor and Nav2's own settings, not a site's.
+ARRIVAL_STEP_MPS = NAV_FORWARD_RESUME_MPS
+ARRIVAL_DONE_M = 0.2
+ARRIVAL_AHEAD_DEG = 45.0
+ARRIVAL_LIMIT_FRESH_S = 2.5
+
+
+def arrival_step(vx: float, vy: float, distance_m: float, bearing_off_deg: float,
+                 path_clear: bool, leg_cap: Optional[float] = None) -> bool:
+    """Whether a forward ask `vx` near the goal is lifted to ARRIVAL_STEP_MPS
+    (see ARRIVAL_STEP_MPS). `bearing_off_deg` is how far the goal's bearing is
+    from the robot's heading."""
+    if not path_clear or not (0.0 < vx < NAV_FORWARD_MIN_MPS) or vy != 0.0:
+        return False
+    if leg_cap is not None and leg_cap < ARRIVAL_STEP_MPS:
+        return False
+    if not all(math.isfinite(v) for v in (distance_m, bearing_off_deg)):
+        return False
+    if not (ARRIVAL_DONE_M < distance_m < APPROACH_DIST_M):
+        return False
+    return abs(bearing_off_deg) <= ARRIVAL_AHEAD_DEG
+
 
 if TYPE_CHECKING:  # main imports this module; only the type is wanted here
     from drive_channel import DriveChannel
@@ -453,6 +497,9 @@ class NavSupervisor:
         # Where the armed goal ends, in the map frame: the approach cap's
         # target. None = no approach cap (set by arm(), cleared with the goal).
         self._goal_xy: Optional[tuple] = None
+        # Ticks this goal's forward creep was lifted to ARRIVAL_STEP_MPS; logged
+        # once, when the first one is, and again when the goal ends.
+        self._arrival_ticks = 0
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
@@ -515,6 +562,7 @@ class NavSupervisor:
         self._owner = owner
         self._speed_cap = speed_cap
         self._goal_xy = goal_xy
+        self._arrival_ticks = 0
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
@@ -540,6 +588,10 @@ class NavSupervisor:
                 self._scored_path = getattr(self._link, "last_nav_path", None)
                 return
             score = self._score.end()
+            if self._arrival_ticks:
+                logger.info("arrival, last nav goal: the creep lifted to %.2f m/s on %d ticks (%.1f s)",
+                            ARRIVAL_STEP_MPS, self._arrival_ticks, self._arrival_ticks * self._period_s)
+                self._arrival_ticks = 0
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
                 listener = self.on_walk_score
@@ -720,6 +772,8 @@ class NavSupervisor:
             # tighten every turn.
             factor = cap / linear
             vx, vy, wz = vx * factor, vy * factor, wz * factor
+        if self._arrival(vx, vy):
+            vx = ARRIVAL_STEP_MPS
         # The scorecard's "turning in place" is a turn with no linear speed
         # (walk_score IN_PLACE_VX, on |vx| only). Under MPPI's Omni mode
         # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
@@ -735,6 +789,33 @@ class NavSupervisor:
             )
         except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
             await self._refuse(f"drive_failed: {exc}")
+
+    def _path_clear(self) -> bool:
+        report = getattr(self._link, "last_speed_limit", None)
+        if report is None:
+            return False
+        return (not report.limited) and self._clock() - report.captured_at <= ARRIVAL_LIMIT_FRESH_S
+
+    def _arrival(self, vx: float, vy: float) -> bool:
+        """arrival_step() for this tick's ask and judged pose; logs the first
+        lift of the goal. Never raises: any doubt is no lift."""
+        goal, pos = self._goal_xy, self._judged_position
+        if goal is None or pos is None or not (0.0 < vx < NAV_FORWARD_MIN_MPS):
+            return False
+        try:
+            dx, dy = goal[0] - pos.x_m, goal[1] - pos.y_m
+            distance = math.hypot(dx, dy)
+            off = (math.degrees(math.atan2(dy, dx)) - pos.heading_deg + 180.0) % 360.0 - 180.0
+            lift = arrival_step(vx, vy, distance, off, self._path_clear(), self._speed_cap)
+        except (TypeError, ValueError, IndexError):
+            return False
+        if lift:
+            if self._arrival_ticks == 0:
+                logger.info("arrival: Nav2 asked %.3f m/s, under the %.3f m/s the robot can step, "
+                            "%.2f m from the goal with the path ahead clear; stepping at %.2f m/s",
+                            vx, NAV_FORWARD_MIN_MPS, distance, ARRIVAL_STEP_MPS)
+            self._arrival_ticks += 1
+        return lift
 
     def _approach_cap(self) -> Optional[float]:
         """approach_cap() for where may_drive judged the robot to be this
