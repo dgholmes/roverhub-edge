@@ -20,15 +20,30 @@ KeepLast(1), reliable, transient local (controller_selector_node.cpp at tag
 FollowPath node re-sends the goal when controller_id changes, so a switch
 takes effect mid-walk.
 
-THE RULE (TightSpot). Tight at once when any of:
-  * no room to turn: a LETHAL cell of the local costmap lies inside the circle
-    the body sweeps turning on the spot -- TURN_RADIUS_M from base_link, the
-    footprint's circumscribed radius hypot(0.38, 0.186) = 0.423 m plus
-    TURN_PADDING_M. The robot cannot turn where it stands, so a forward-only
-    controller can only jerk.
+THE RULE (TightSpot). Tight when either:
+  * no room to turn, while the robot is not walking: a LETHAL cell of the
+    local costmap lies inside the circle the body sweeps turning on the spot
+    -- TURN_RADIUS_M from base_link, the footprint's circumscribed radius
+    hypot(0.38, 0.186) = 0.423 m plus TURN_PADDING_M -- and the robot walks
+    forward under TIGHT_WALKING_MPS, both held for TIGHT_ENTER_S. The robot
+    cannot turn where it stands, so a forward-only controller can only jerk.
   * a stuck-recovery walk (a `follow` line: going through an opening or
-    backing out, the tight case by definition).
-Back to normal only once none has held for RELAX_S; any return restarts that.
+    backing out, the tight case by definition) -- at once.
+Back to normal only once neither has held for RELAX_S, where clear means the
+nearest lethal cell at TURN_RADIUS_M + TIGHT_EXIT_MARGIN_M or beyond (or none
+there); any return restarts that.
+
+WHY NOT AT ONCE ANY MORE (2026-12-07). Walking straight past a desk with
+under ~0.26 m beside the body puts a lethal cell inside the turn circle with
+nothing wrong: the forward walker is doing its job. In the office, with
+furniture moved, the circle read 0.41-0.44 m again and again and the relay
+flipped FollowPath <-> FollowPathTight every few seconds -- half of a clean
+8.9 m corridor leg in the tight controller, and 88-100 % of the legs that
+stalled, where it asked for reverse the robot cannot step at (Pictlab route
+6, 2026-12-07 14:55). Not turning-room alone, then, but turning-room while
+the robot has stopped making way: what a robot boxed in looks like, in any
+room. Every number here is the robot's own (its footprint, its slowest step),
+none is a site's.
 
 NOT "creeping" any more (removed 2026-11-25). Until then speed_cap's x0.4
 held 2 s also counted as tight. But speed_cap slows the robot whenever
@@ -67,6 +82,19 @@ TURN_RADIUS_M = round(max(math.hypot(x, y) for x, y in FOOTPRINT) + TURN_PADDING
 # Nav2 writes lethal (254) as 100 on its OccupancyGrid; 99 is the inscribed
 # ring and below that inflation, neither of which is a thing.
 LETHAL = 100
+
+# "Not walking": measured forward speed (foot odometry, the relay's averaged
+# report) under this. Twice joy_trim.NAV_FORWARD_RESUME_MPS, the slowest step
+# the robot takes: a robot doing less than two of its slowest steps' worth is
+# not walking past anything. Unknown (no fresh report) counts as not walking,
+# as before this existed.
+TIGHT_WALKING_MPS = 0.14
+# How long no-room-while-not-walking must hold before switching: five decide
+# ticks, so one costmap that blinks a cell into the circle does not switch.
+TIGHT_ENTER_S = 1.0
+# Clear, once tight, means this much beyond TURN_RADIUS_M: one costmap cell
+# (0.05 m), so a clearance hovering at the radius does not flip back and forth.
+TIGHT_EXIT_MARGIN_M = 0.05
 
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
@@ -160,43 +188,67 @@ class TightSpot:
     returns the new controller's name and why when the choice changes, else
     None."""
 
-    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, relax_s: float = RELAX_S) -> None:
+    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, relax_s: float = RELAX_S,
+                 enter_s: float = TIGHT_ENTER_S, walking_mps: float = TIGHT_WALKING_MPS,
+                 exit_margin_m: float = TIGHT_EXIT_MARGIN_M) -> None:
         self._turn_radius_m = turn_radius_m
         self._relax_s = relax_s
+        self._enter_s = enter_s
+        self._walking_mps = walking_mps
+        self._exit_margin_m = exit_margin_m
         self.reset()
 
     def reset(self) -> None:
         self.tight = False
         self.reason: Optional[str] = None
         self._clear_since: Optional[float] = None
+        self._boxed_since: Optional[float] = None
 
     @property
     def name(self) -> str:
         return FOLLOW_PATH_TIGHT if self.tight else FOLLOW_PATH
 
-    def why_tight(self, clearance_m: Optional[float], stuck: bool) -> Optional[str]:
-        """Why this tick is a tight spot, or None."""
+    def why_tight(self, clearance_m: Optional[float], stuck: bool,
+                  forward_mps: Optional[float] = None) -> Optional[str]:
+        """Why this tick is evidence of a tight spot, or None. No room to turn
+        counts only while the robot is not walking (TIGHT_WALKING_MPS);
+        TightSpot.update() also wants it held for TIGHT_ENTER_S."""
         if stuck:
             return "stuck-recovery walk"
         if clearance_m is not None and clearance_m < self._turn_radius_m:
+            if forward_mps is not None and forward_mps >= self._walking_mps:
+                return None
             return f"no room to turn: {clearance_m:.2f} m"
         return None
 
+    def _clear(self, clearance_m: Optional[float]) -> bool:
+        return clearance_m is None or clearance_m >= self._turn_radius_m + self._exit_margin_m
+
     def update(self, now: float, clearance_m: Optional[float],
-               stuck: bool) -> "tuple[str, str] | None":
+               stuck: bool, forward_mps: Optional[float] = None) -> "tuple[str, str] | None":
         """`clearance_m`: the nearest lethal cell's distance from base_link
         when one lies within the turn circle, else None (none there, or no
         fresh costmap: unknown walks normally, as before this existed).
-        `stuck`: a stuck-recovery walk holds."""
-        why = self.why_tight(clearance_m, stuck)
-        if why is not None:
-            self._clear_since = None
-            if self.tight:
+        `stuck`: a stuck-recovery walk holds. `forward_mps`: the robot's
+        measured forward speed, None when unknown (counts as not walking)."""
+        why = self.why_tight(clearance_m, stuck, forward_mps)
+        if self.tight:
+            if why is not None or not self._clear(clearance_m):
+                self._clear_since = None
                 return None
+        else:
+            if why is None:
+                self._boxed_since = None
+                return None
+            if not stuck:
+                if self._boxed_since is None:
+                    self._boxed_since = now
+                if now - self._boxed_since < self._enter_s - 1e-6:  # float slack
+                    return None
+            self._boxed_since = None
+            self._clear_since = None
             self.tight, self.reason = True, why
             return FOLLOW_PATH_TIGHT, why
-        if not self.tight:
-            return None
         if self._clear_since is None:
             self._clear_since = now
         if now - self._clear_since < self._relax_s:
@@ -314,13 +366,14 @@ class ControllerChoice:
                 self._emit(controller_line(FOLLOW_PATH, False, "controller_server gone"))
                 self._note("controller_server gone; controllers asked again when it is back")
 
-    def decide(self, now: float, clearance_m: Optional[float], stuck: bool) -> None:
+    def decide(self, now: float, clearance_m: Optional[float], stuck: bool,
+               forward_mps: Optional[float] = None) -> None:
         """One decide tick (DECIDE_HZ). Does nothing while the tight
         controller is not known to exist."""
         with self._lock:
             if not self.available:
                 return
-            change = self._decider.update(now, clearance_m, stuck)
+            change = self._decider.update(now, clearance_m, stuck, forward_mps)
             if change is not None:
                 self._send(*change)
 

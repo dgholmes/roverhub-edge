@@ -938,6 +938,9 @@ LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
 # A failing decide tick says so at most this often: it runs 5 times a second.
 TIGHT_ERROR_EVERY_S = 30.0
+# An odom report older than this is no measure of whether the robot walks
+# now: the tight-spot decider then counts it as not walking (unknown).
+TIGHT_ODOM_FRESH_S = 1.0
 
 
 def _xy(value) -> "tuple | None":
@@ -2982,6 +2985,8 @@ def main() -> int:
     # worker; None until then.
     # "walk_goal": (token, goal id) of the goal last begun, for the walk check.
     # "odom_wz": (wz, time.monotonic()) of the latest odom report.
+    # "odom_vx": (vx, time.monotonic()) of the same report: tight_spot's
+    # "not walking" (TIGHT_ODOM_FRESH_S).
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
     # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
     # its route_options.PlanGrid), built on first use (OTHER WAYS).
@@ -2995,7 +3000,7 @@ def main() -> int:
     # (CHOOSING THE CONTROLLER).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
-             "odom_wz": None, "initial_pose_at": None,
+             "odom_wz": None, "odom_vx": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
              "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
              "follow_token": None}
@@ -3033,6 +3038,7 @@ def main() -> int:
                 still.add(report["vx"], report["vy"], report["wz"], report["t"])
                 with state_lock:
                     state["odom_wz"] = (report["wz"], report["t"])
+                    state["odom_vx"] = (report["vx"], report["t"])
         except Exception as exc:  # noqa: BLE001
             if not odom_failed["said"]:
                 odom_failed["said"] = True
@@ -4173,9 +4179,14 @@ def main() -> int:
             now = time.monotonic()
             with state_lock:
                 follow_token = state["follow_token"]
+                odom_vx = state["odom_vx"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), stuck)
+            # Measured forward speed, if fresh: tight_spot's "not walking".
+            forward = None
+            if odom_vx is not None and now - odom_vx[1] <= TIGHT_ODOM_FRESH_S:
+                forward = odom_vx[0]
+            controllers.decide(now, turn_clearance(now), stuck, forward)
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:
