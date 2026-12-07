@@ -58,11 +58,13 @@ async def test_a_slower_mission_cap_still_wins(rig):  # noqa: F811
     assert vx == pytest.approx(0.25)
 
 
-async def test_reverse_is_capped_by_magnitude(rig):  # noqa: F811
+async def test_reverse_outside_a_tight_spot_is_held(rig):  # noqa: F811
+    # 2026-12-07: backing up is tight_moves' call, and only in a tight spot.
+    # Its step (0.22 m/s, the slowest that moves) is not scaled by this cap.
     r = rig()
     r.sup.arm(goal_xy=(1.0, 2.0))                     # at the goal: 0.2
     vx, _, _ = await _tick(r, -0.12)
-    assert vx == pytest.approx(-0.12)                 # under the cap: untouched
+    assert vx == 0.0
 
 
 async def test_no_goal_end_no_cap_and_it_clears_with_the_goal(rig):  # noqa: F811

@@ -17,11 +17,12 @@ import pytest
 from drive_channel import DriveChannel
 from joy_driver import JoyDriver
 from main import _LatestState
-from nav_link import SCAN_SOURCES, CmdVel, NavLink
+from nav_link import SCAN_SOURCES, CmdVel, ControllerReport, NavLink
 from nav_supervisor import BACK_SCAN_STALE_MIN_S, NAV_OWNER_PREFIX, NEAR_SCAN_STALE_MIN_S, STATE_STALE_S, NavSupervisor
 from safety_manager import SafetyManager
 from shared.schemas.robot_state import RobotPosition
 from test_joy_driver import FakeLink as FakeJoyLink
+from tight_spot import FOLLOW_PATH_TIGHT
 from velocity_driver import VelocityDriver
 
 PERIOD_S = 0.001
@@ -1188,23 +1189,31 @@ def test_disarm_forgets_the_owner_and_the_cap(rig):
     assert r.sup.speed_cap is None and r.sup.owner is None
 
 
+def _tight(r):
+    # Sideways goes through only in a tight spot (tight_moves, 2026-12-07).
+    r.link.last_controller = ControllerReport(FOLLOW_PATH_TIGHT, True, None, r.clock())
+
+
 async def test_the_speed_cap_scales_the_whole_command_by_one_factor(rig):
     # Orchestrator's ruling 2: vx, vy AND wz by the same factor -- the same
-    # curve, slower. Linear speed here is hypot(0.3, 0.4) = 0.5 m/s.
+    # curve, slower. Linear speed here is hypot(0.12, 0.16) = 0.2 m/s (a
+    # sidestep, so slow and in a tight spot: tight_moves, 2026-12-07).
     r = rig()
-    r.sup.arm(speed_cap=0.25)
-    r.link.last_cmd_vel = CmdVel(0.3, 0.4, 0.6, captured_at=r.clock())
+    _tight(r)
+    r.sup.arm(speed_cap=0.1)
+    r.link.last_cmd_vel = CmdVel(0.12, 0.16, 0.6, captured_at=r.clock())
     await r.sup.tick()
     (vx, vy, wz), _gait, _ratio, _state = r.drive.sets[-1]
-    assert (vx, vy, wz) == pytest.approx((0.15, 0.2, 0.3))
+    assert (vx, vy, wz) == pytest.approx((0.06, 0.08, 0.3))
 
 
 async def test_a_command_under_the_cap_is_left_alone(rig):
     r = rig()
+    _tight(r)
     r.sup.arm(speed_cap=0.6)
-    r.link.last_cmd_vel = CmdVel(0.3, 0.4, 0.6, captured_at=r.clock())
+    r.link.last_cmd_vel = CmdVel(0.12, 0.16, 0.6, captured_at=r.clock())
     await r.sup.tick()
-    assert r.drive.sets[-1][0] == (0.3, 0.4, 0.6)
+    assert r.drive.sets[-1][0] == (0.12, 0.16, 0.6)
 
 
 async def test_a_turn_in_place_is_not_scaled_by_a_linear_cap(rig):

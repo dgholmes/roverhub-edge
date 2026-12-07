@@ -96,6 +96,30 @@ TIGHT_ENTER_S = 1.0
 # (0.05 m), so a clearance hovering at the radius does not flip back and forth.
 TIGHT_EXIT_MARGIN_M = 0.05
 
+# THE REAR BOX (2026-12-07; tight_moves.py BACKWARD). A backward step goes to
+# the robot only while no LETHAL cell of the local costmap lies in this box
+# behind the body, in base_link: from the tail (FOOTPRINT's -0.38) back
+# REAR_CLEAR_M, and the body's half-width plus REAR_SIDE_MARGIN_M either side.
+# 0.35 m: the stop from backwards 0.30 m/s took 0.11-0.17 m (2026-11-24,
+# supervised), plus one decide tick at the 0.22 m/s step (0.044 m), plus two
+# costmap cells. What it cannot see: the local costmap's obstacles behind the
+# robot come from the back scan (74 deg, 3.5 m); something low behind and to
+# the side is not in it (nav_stack/config/reverse.yaml).
+REAR_CLEAR_M = 0.35
+REAR_SIDE_MARGIN_M = 0.05
+_TAIL_X = min(x for x, _ in FOOTPRINT)
+_HALF_WIDTH = max(abs(y) for _, y in FOOTPRINT)
+REAR_BOX = (_TAIL_X - REAR_CLEAR_M, _TAIL_X, -(_HALF_WIDTH + REAR_SIDE_MARGIN_M),
+            _HALF_WIDTH + REAR_SIDE_MARGIN_M)   # x_min, x_max, y_min, y_max
+# The relay says the rear again at least this often, changed or not.
+REAR_REPEAT_S = 0.5
+
+
+def rear_line(clear: bool) -> dict:
+    """The relay's `rear` line: whether REAR_BOX is clear (unknown is not)."""
+    return {"rear": {"clear": bool(clear)}}
+
+
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
 # is ~5 grids in a row with room to turn: one grid that blinks clear as the
@@ -139,6 +163,39 @@ class LocalGrid:
             start = (y + r) * self.width + x
             self.cells[start:start + width] = rows[r * width:(r + 1) * width]
         return True
+
+    def lethal_in_box(self, x: float, y: float, yaw: float, box: Sequence[float]) -> bool:
+        """Whether any LETHAL cell's centre lies in `box` (x_min, x_max,
+        y_min, y_max), a rectangle in the frame of a body at (x, y, yaw) --
+        all in the grid's frame. Only the cells under the box's bounding
+        square are looked at."""
+        bx0, bx1, by0, by1 = box
+        cb, sb = math.cos(yaw), math.sin(yaw)
+        corners = [(x + px * cb - py * sb, y + px * sb + py * cb)
+                   for px in (bx0, bx1) for py in (by0, by1)]
+        ox, oy, oyaw = self.origin
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        res = self.resolution
+        gxs = [(cx - ox) * c + (cy - oy) * s for cx, cy in corners]
+        gys = [-(cx - ox) * s + (cy - oy) * c for cx, cy in corners]
+        col0 = max(0, int(math.floor(min(gxs) / res)))
+        col1 = min(self.width - 1, int(math.floor(max(gxs) / res)))
+        row0 = max(0, int(math.floor(min(gys) / res)))
+        row1 = min(self.height - 1, int(math.floor(max(gys) / res)))
+        cells, width = self.cells, self.width
+        for row in range(row0, row1 + 1):
+            base = row * width
+            for col in range(col0, col1 + 1):
+                if cells[base + col] != LETHAL:
+                    continue
+                # The cell's centre, grid frame -> the grid's parent frame -> body.
+                gx, gy = (col + 0.5) * res, (row + 0.5) * res
+                wx, wy = ox + gx * c - gy * s, oy + gx * s + gy * c
+                dx, dy = wx - x, wy - y
+                px, py = dx * cb + dy * sb, -dx * sb + dy * cb
+                if bx0 <= px <= bx1 and by0 <= py <= by1:
+                    return True
+        return False
 
     def nearest_lethal(self, x: float, y: float, radius_m: float) -> Optional[float]:
         """The distance from (x, y) -- in the grid's frame -- to the centre of

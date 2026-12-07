@@ -96,6 +96,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
 from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
+from tight_moves import REAR_FRESH_S, TightMoves
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
@@ -500,6 +501,7 @@ class NavSupervisor:
         # Ticks this goal's forward creep was lifted to ARRIVAL_STEP_MPS; logged
         # once, when the first one is, and again when the goal ends.
         self._arrival_ticks = 0
+        self._tight_moves = TightMoves()
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
@@ -563,6 +565,7 @@ class NavSupervisor:
         self._speed_cap = speed_cap
         self._goal_xy = goal_xy
         self._arrival_ticks = 0
+        self._tight_moves.reset()
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
@@ -592,6 +595,10 @@ class NavSupervisor:
                 logger.info("arrival, last nav goal: the creep lifted to %.2f m/s on %d ticks (%.1f s)",
                             ARRIVAL_STEP_MPS, self._arrival_ticks, self._arrival_ticks * self._period_s)
                 self._arrival_ticks = 0
+            moves = self._tight_moves.summary()
+            if moves is not None:
+                logger.info("tight moves, last nav goal: %s", moves)
+                self._tight_moves.reset()
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
                 listener = self.on_walk_score
@@ -774,6 +781,9 @@ class NavSupervisor:
             vx, vy, wz = vx * factor, vy * factor, wz * factor
         if self._arrival(vx, vy):
             vx = ARRIVAL_STEP_MPS
+        # Sideways and backward only to get out of a tight spot (tight_moves.py).
+        vx, vy = self._tight_moves.filter(vx, vy, self._clock(), self._tight(), self._rear_clear(),
+                                          self._speed_cap)
         # The scorecard's "turning in place" is a turn with no linear speed
         # (walk_score IN_PLACE_VX, on |vx| only). Under MPPI's Omni mode
         # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
@@ -789,6 +799,16 @@ class NavSupervisor:
             )
         except Exception as exc:  # noqa: BLE001 -- any failure to drive ends the goal
             await self._refuse(f"drive_failed: {exc}")
+
+    def _tight(self) -> bool:
+        report = getattr(self._link, "last_controller", None)
+        return report is not None and report.tight is True
+
+    def _rear_clear(self) -> bool:
+        report = getattr(self._link, "last_rear", None)
+        if report is None:
+            return False
+        return report.clear and self._clock() - report.captured_at <= REAR_FRESH_S
 
     def _path_clear(self) -> bool:
         report = getattr(self._link, "last_speed_limit", None)

@@ -73,6 +73,7 @@ from typing import Optional
 
 from joy_mapping import (
     FORWARD_CURVE,
+    REVERSE_STEP_STICK,
     STRAFE_LEFT_CURVE,
     STRAFE_RIGHT_CURVE,
     TURN_CURVE,
@@ -193,6 +194,11 @@ NAV_FORWARD_MIN_MPS = 0.055
 # anywhere in 0..0.2 m/s. A stop from the approach is unchanged: it ends
 # stepping under the minimum.
 NAV_FORWARD_RESUME_MPS = 0.07
+
+# A backward ask at least this fast goes out as REVERSE_STEP_STICK; under it,
+# nothing. tight_moves.REVERSE_STEP_MPS (0.22) is what it sends; the margin
+# keeps rounding from dropping it.
+REVERSE_STEP_MIN_MPS = 0.2
 
 # -- small turns in place (2026-12-04) ----------------------------------------
 # Standing still, the slowest turn the robot makes is TURN_CURVE's floor, 0.18
@@ -512,7 +518,15 @@ class ClosedLoop:
             self._forward_dropped += 1
             self.forward_dropped_total += 1
         self._stepping = vx != 0.0
-        forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
+        if vx < 0.0:
+            # Backwards is one step, the robot's slowest real one, open loop:
+            # a trim would take it under the stick where the robot steps at
+            # all (joy_mapping.REVERSE_STEP_STICK). tight_moves sends only
+            # that step or nothing; a smaller ask reaching here is nothing.
+            self.forward.reset()
+            forward = -REVERSE_STEP_STICK if -vx >= REVERSE_STEP_MIN_MPS else 0.0
+        else:
+            forward = self.forward.step(vx, None if measured is None else measured.vx, dt)
         strafe = nav_strafe_stick(vy)
         walking = vx != 0.0
         # A sidestep is walking too, for the turn stick (2026-11-24): MPPI's

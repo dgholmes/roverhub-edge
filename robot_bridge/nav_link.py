@@ -250,6 +250,16 @@ class ScanReport:
 
 
 @dataclass(frozen=True)
+class RearReport:
+    """The child's latest `rear` line: whether the box behind the body is
+    free of lethal local-costmap cells (tight_spot.REAR_BOX). Unknown there
+    is sent as not clear."""
+
+    clear: bool
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
 class SpeedLimitReport:
     """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
     /speed_limit -- 40 % while something is in the body's path, 0 (no limit)
@@ -832,6 +842,7 @@ class NavLink:
         # The walk scorecard reads it; nothing decides on it.
         self.last_controller: Optional[ControllerReport] = None
         self.last_speed_limit: Optional[SpeedLimitReport] = None
+        self.last_rear: Optional[RearReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -1009,6 +1020,7 @@ class NavLink:
         # The fresh child asks controller_server again and says what it chose.
         self.last_controller = None
         self.last_speed_limit = None
+        self.last_rear = None
         self.restarts += 1
         await self.start()
 
@@ -1471,6 +1483,12 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
+        elif "rear" in msg:
+            body = msg["rear"]
+            if not isinstance(body, dict) or type(body.get("clear")) is not bool:
+                self._skip(raw)
+                return
+            self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock())
         elif "speed_limit" in msg:
             body = msg["speed_limit"]
             value = body.get("value") if isinstance(body, dict) else None

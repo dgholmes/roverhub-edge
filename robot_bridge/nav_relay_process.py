@@ -174,6 +174,10 @@ stdout one JSON object per line:
                                                  before its first status: null)
          {"speed_limit": {"value": float, "percentage": bool}}
                                                  each /speed_limit message
+         {"rear": {"clear": bool}}               whether the box behind the body
+                                                 is free of lethal costmap cells
+                                                 (tight_spot.REAR_BOX), each decide
+                                                 tick it changes, else every 0.5 s
                                                  (nav_stack speed_cap: 40 %
                                                  while something is in the
                                                  body's path, 0 = no limit,
@@ -617,10 +621,13 @@ from tight_spot import (
     DECIDE_HZ,
     DISCOVERY_CALL_S,
     DISCOVERY_CHECK_HZ,
+    REAR_BOX,
+    REAR_REPEAT_S,
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
     plugin_names,
+    rear_line,
 )
 
 MAP_FRAME = "map"
@@ -4141,7 +4148,7 @@ def main() -> int:
 
     # The decide tick's view of the local costmap: the LocalGrid decoded from
     # the stored messages it was built from, rebuilt only when one is new.
-    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None}
+    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None, "robot": None}
     tight_failed = {"at": None}
 
     def turn_clearance(now: float) -> "float | None":
@@ -4168,9 +4175,20 @@ def main() -> int:
                     grid.apply_update(update.x, update.y, update.width, update.height, update.data)
             turn_grid.update(full=full, n=len(updates), last=last, grid=grid, frame=frame)
         robot = latest_pose(turn_grid["frame"], BASE_FRAME)
+        turn_grid["robot"] = robot
         if robot is None:
             return None
         return turn_grid["grid"].nearest_lethal(robot[0], robot[1], TURN_RADIUS_M)
+
+    def rear_clear() -> bool:
+        """Whether REAR_BOX is clear, by the grid and pose turn_clearance()
+        just used; no fresh costmap or no pose is not clear."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return not grid.lethal_in_box(robot[0], robot[1], robot[2], REAR_BOX)
+
+    rear_said = {"clear": None, "at": -math.inf}
 
     def on_decide_tick() -> None:
         try:
@@ -4186,7 +4204,15 @@ def main() -> int:
             forward = None
             if odom_vx is not None and now - odom_vx[1] <= TIGHT_ODOM_FRESH_S:
                 forward = odom_vx[0]
+            turn_grid["robot"] = None
             controllers.decide(now, turn_clearance(now), stuck, forward)
+            # The rear, for a backward step (tight_moves.py): on change at
+            # once, and again every REAR_REPEAT_S so the bridge can tell fresh
+            # from old.
+            clear = rear_clear()
+            if clear != rear_said["clear"] or now - rear_said["at"] >= REAR_REPEAT_S:
+                rear_said.update(clear=clear, at=now)
+                _emit(rear_line(clear))
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:

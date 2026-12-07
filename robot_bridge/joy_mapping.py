@@ -54,6 +54,11 @@ TURN_CURVE = ((0.3, 0.18), (0.4, 0.27), (0.5, 0.63), (0.6, 0.78), (0.8, 1.04))
 # WALK_TURN_ONSET_STICK (see walk_turn_stick).
 WALK_TURN_CURVE = ((0.24, 0.16), (0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6, 0.78),
                    (0.8, 1.04))
+# Backwards, the robot's slowest real step (2026-12-07, every trace on
+# rover-jetson): stick 0.3 backwards moved it in a third of samples at
+# -0.009 m/s mean; stick ~0.4 every time, at 0.21-0.23 m/s. Nav2's backward
+# asks go out only as this step (tight_moves.py decides when), open loop.
+REVERSE_STEP_STICK = 0.4
 # The walking turn stick at which the robot starts to turn: the 0.1-0.2 band
 # (mean 0.14) gave no turn, the 0.2-0.3 band (mean 0.24) 0.16 rad/s. Above
 # it the response is taken as linear up to WALK_TURN_CURVE's first point.
