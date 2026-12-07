@@ -322,3 +322,28 @@ async def test_the_supervisor_steps_out_then_asks_for_the_skip(rig):  # noqa: F8
     assert 0 < len(steps) <= round(ESCAPE_S / 0.1) + 1
     assert len(r.drive.sets) == len(steps)                  # nothing else driven
     assert len(skips) == 1
+
+
+async def test_the_zero_velocity_of_an_abort_does_not_cut_the_step_short(rig):  # noqa: F811
+    # controller_server publishes a zero Twist when it aborts the follow.
+    r = rig()
+    r.sup.arm(goal_xy=(10.0, 2.0))
+
+    async def skip_wait():
+        return True
+
+    r.link.skip_wait = skip_wait
+    r.link.last_steering_failure = SteeringFailureReport(True, r.clock())
+    for i in range(3):
+        r.clock.t += 0.1
+        r.state.mark_refreshed(r.clock())
+        r.link.last_rear = RearReport(True, r.clock())
+        r.link.last_cmd_vel = CmdVel(0.0, 0.0, 0.0, captured_at=r.clock())
+        await r.sup.tick()
+        assert r.drive.sets[-1][0] == (-REVERSE_STEP_MPS, 0.0, 0.0), i
+    # A moving sample is Nav2 steering again: the step gives way.
+    r.clock.t += 0.1
+    r.state.mark_refreshed(r.clock())
+    r.link.last_cmd_vel = CmdVel(0.2, 0.0, 0.0, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0][0] > 0
