@@ -1937,6 +1937,15 @@ class CommandSender:
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)
+        # A route leg's drawn path (0.0.42): every point meets the goal's own
+        # zone check, so a line through a no-go zone or onto stairs is refused
+        # here rather than walked. getattr: a shared/ older than 0.0.42 has no
+        # such field, and the leg then plans freely as before.
+        path = getattr(goal, "path", None) or None
+        for x, y in path or ():
+            zone_rejection = goal_zone_rejection(self._nav_zone_gate, x, y)
+            if zone_rejection is not None:
+                raise SdkExecutionError(f"{zone_rejection} (a point of the drawn path)")
         if self._nav_locate_check:
             # Before may_start below, never after it: the check awaits the
             # relay child for up to seconds, and a stop (E-Stop, release, a
@@ -1976,8 +1985,11 @@ class CommandSender:
         # already clamped Nav2's linear speed to NAV_MAX_SPEED_MPS before the
         # supervisor applies this cap, so the smaller of the two always wins.
         mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
+        # A drawn path is a route leg's only (the backend sets it from the
+        # mission's segment); a tapped goal never carries one.
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
-                        initiated_by=initiated_by, purpose=purpose)
+                        initiated_by=initiated_by, purpose=purpose,
+                        **({"path": path} if path else {}))
 
     async def resend_nav_goal(
         self, goal_id: str, goal: NavGotoParams, initiated_by: Optional[str], *, robot_id: str = "",

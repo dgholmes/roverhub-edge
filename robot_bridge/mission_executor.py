@@ -95,6 +95,7 @@ from program_runner import (
     SendResult,
     StepOutcome,
     guard_failure,
+    leg_reason_key,
     run_program,
 )
 from run_reporter import RunReporter
@@ -144,6 +145,21 @@ _RESUME_GUARD_REFUSALS: Dict[str, Tuple[str, str]] = {
     "fallen": ("REJECTED_ROBOT_FALLEN", "the robot has fallen"),
     "unreachable": ("REJECTED_NO_CONNECTION", "the robot is not answering"),
 }
+
+# -- a leg's drawn path (0.0.42) -----------------------------------------------
+# The leg reasons (program_runner.leg_reason_key) that mean the drawn line
+# could not be walked -- Nav2 gave up on it or refused it, the walk got stuck
+# and found no other way, or it ended away from the waypoint -- after which the
+# leg is walked again by a planned route. Never a safety ending, a stop or a
+# refusal of the leg itself: those answer the attempt as they would a planned
+# leg.
+FOLLOW_FALLBACK_REASONS = frozenset({
+    "nav2_aborted", "nav2_rejected", "REJECTED_NAV2_REJECTED", "nav2_unexpected_",
+    "no_route", "no_progress", "reached_nearest", "stuck_checking", "off_target",
+})
+# A fallback needs at least this much of the leg's time left to be worth sending.
+FOLLOW_FALLBACK_MIN_S = 10.0
+
 
 _LOG_TO_EVENT = {
     "started": "step_started",
@@ -1221,7 +1237,42 @@ class BridgeExecutorHost(ExecutorHost):
         return self._safety.estop_active
 
     async def navigate(self, step: NavStep, owner: str) -> LegResult:
-        """One attempt at a route leg: the leg's NAV_GOTO through the sender's
+        """One attempt at a route leg. A leg with a drawn path (0.0.42,
+        `step.goal.path`) follows it first; if that walk fails because the
+        drawn line is blocked (FOLLOW_FALLBACK_REASONS), the same attempt goes
+        on as a planned walk to the waypoint for what is left of the leg's
+        `maxSeconds`, and says so in the log. Everything else a follow ends
+        with -- a stop, a refusal, a safety ending -- is the attempt's answer,
+        exactly as for a planned leg."""
+        path = getattr(step.goal, "path", None)
+        if not path:
+            return await self._walk_leg(step, owner)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        leg = LegResult(*await self._walk_leg(step, owner))
+        if leg.outcome == "arrived" or leg_reason_key(leg.reason) not in FOLLOW_FALLBACK_REASONS:
+            return leg
+        left = step.maxSeconds - (loop.time() - started)
+        if left < FOLLOW_FALLBACK_MIN_S:
+            logger.warning("leg %s: the drawn path was blocked (%s) and too little of the leg's time is "
+                           "left to plan around it", step.waypointId, leg.reason)
+            return leg
+        if not self._may_fall_back(owner):
+            return leg
+        logger.warning("leg %s: the drawn path was blocked (%s); walking to the waypoint by a planned "
+                       "route instead", step.waypointId, leg.reason)
+        planned = step.model_copy(update={
+            "goal": step.goal.model_copy(update={"path": None}), "maxSeconds": left})
+        return await self._walk_leg(planned, owner)
+
+    def _may_fall_back(self, owner: str) -> bool:
+        """Whether a leg's fallback may still be sent as `owner`: the mission
+        holds control and the E-Stop is not latched. The sender's gate checks
+        it all again; this only keeps a stopped leg from trying."""
+        return self._safety.control_owner == owner and not self._safety.estop_active
+
+    async def _walk_leg(self, step: NavStep, owner: str) -> LegResult:
+        """One walk of a route leg: the leg's NAV_GOTO through the sender's
         own handler (so it meets the gate, the map and zone checks and the
         supervisor exactly as a tapped goal does), then wait for the goal's
         end. `maxSeconds` bounds the attempt, from the send: past it the goal

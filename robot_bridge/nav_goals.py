@@ -325,6 +325,45 @@ def walk_end_xy(goal, route) -> Optional[tuple]:
     return (x, y) if math.isfinite(x) and math.isfinite(y) else None
 
 
+# A route leg's drawn path (0.0.42) is walked as a route of this id: the
+# goal's own heading at the end, an arrival like the goal's own.
+DRAWN_OPTION_ID = "drawn"
+
+
+@dataclass(frozen=True)
+class DrawnRoute:
+    """The line a route leg was drawn along, walked with FollowPath. Shaped
+    like the NavRouteOption a stuck walk takes (option_id, points, length_m),
+    which is all the walk reads of one."""
+
+    option_id: str
+    points: tuple
+    length_m: float
+
+
+def drawn_route(start, path, goal) -> Optional[DrawnRoute]:
+    """The route a leg with a drawn `path` walks: from `start` (where the robot
+    stands, if known), through the path's points, to the goal. None for no
+    path, or for one with a point that is not a finite pair -- the leg then
+    plans as before."""
+    if not path:
+        return None
+    points = []
+    try:
+        for x, y in ([start] if start is not None else []) + list(path) + [(goal.x_m, goal.y_m)]:
+            x, y = float(x), float(y)
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return None
+            if not points or points[-1] != (x, y):
+                points.append((x, y))
+    except (TypeError, ValueError):
+        return None
+    if len(points) < 2:
+        return None
+    length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:], strict=False))
+    return DrawnRoute(DRAWN_OPTION_ID, tuple(points), length)
+
+
 @dataclass
 class _Stuck:
     """A goal held stuck (WHEN A WALK GETS STUCK)."""
@@ -547,7 +586,7 @@ class NavGoalController:
     async def start(
         self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
         owner: Optional[str] = None, speed_cap: Optional[float] = None,
-        initiated_by: Optional[str] = None, purpose: str = "goto",
+        initiated_by: Optional[str] = None, purpose: str = "goto", path=None,
     ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
@@ -560,7 +599,11 @@ class NavGoalController:
         rate with it). `initiated_by`: who sent a tap goal, kept so the goal
         can be sent again as them after a position re-check. `purpose`
         (0.0.33): "return" for RETURN, published on NavGoalStatus so the
-        console can say "Returning home" / "Home".
+        console can say "Returning home" / "Home". `path` (0.0.42, a route
+        leg's drawn line): map-frame (x, y) points between here and the
+        goal; the walk follows them with FollowPath (drawn_route) instead of
+        letting Nav2 plan, and a stuck walk is handled exactly as a planned
+        one -- its other ways are worked out to the goal.
 
         The resend of a goal waiting for its position (is_resend) takes the
         goal back up under the same id and hold, with no `superseded` in
@@ -641,12 +684,15 @@ class NavGoalController:
             # A new walk: its own start point, its own one alternative.
             self._origin = self._robot_xy()
             self._alternatives = 0
-            self._route = None
+            self._route = drawn_route(self._origin, path, goal)
+            if self._route is not None:
+                logger.info("nav goal %s: following the drawn path (%d points, %.1f m)",
+                            goal_id, len(self._route.points), self._route.length_m)
         self._goal, self._initiated_by = goal, initiated_by
         self._arm_owner, self._speed_cap = owner, speed_cap
         self._publish()
         try:
-            await self._hand_over(gen, goal, settled)
+            await self._hand_over(gen, goal, settled, route=self._route)
         except asyncio.CancelledError:
             # The command's own budget ran out, or the bridge is stopping: a
             # goal registered but never armed must not hold control, or sit in
@@ -656,7 +702,7 @@ class NavGoalController:
         # No await between this check and arming: a stop cannot slip in.
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, None))
+        self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, self._route))
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
         """Send the goal -- or the chosen `route` (a NavRouteOption), walked
@@ -666,7 +712,7 @@ class NavGoalController:
                 await self._link.send_goal(goal.x_m, goal.y_m, goal.yaw_rad)
             else:
                 # The goal's own heading at the goal; anywhere else, along the line.
-                yaw = goal.yaw_rad if route.option_id in ("A", "B") else None
+                yaw = goal.yaw_rad if route.option_id in ("A", "B", DRAWN_OPTION_ID) else None
                 await self._link.send_route(route.points, yaw)
         except NavLinkError as exc:
             await self._end_and_wait(gen, "refused", f"nav_link: {exc}", stop=True, cancel=False)
