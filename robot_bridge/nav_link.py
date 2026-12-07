@@ -260,6 +260,17 @@ class RearReport:
 
 
 @dataclass(frozen=True)
+class SteeringFailureReport:
+    """The child's latest `steering_failed` line: MPPI found no move
+    ("Optimizer fail to compute path"), and whether the robot was boxed in
+    (something inside its turn circle). tight_spot.py, "when the steering
+    finds no move"."""
+
+    boxed_in: bool
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
 class SpeedLimitReport:
     """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
     /speed_limit -- 40 % for something within 0.5 m of the nose, rising to 0
@@ -844,6 +855,7 @@ class NavLink:
         self.last_controller: Optional[ControllerReport] = None
         self.last_speed_limit: Optional[SpeedLimitReport] = None
         self.last_rear: Optional[RearReport] = None
+        self.last_steering_failure: Optional[SteeringFailureReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -1022,6 +1034,7 @@ class NavLink:
         self.last_controller = None
         self.last_speed_limit = None
         self.last_rear = None
+        self.last_steering_failure = None
         self.restarts += 1
         await self.start()
 
@@ -1224,6 +1237,16 @@ class NavLink:
             await self._send({"cancel": True})
         except NavLinkError as exc:
             logger.warning("nav goal cancel not sent: %s", exc)
+            return False
+        return True
+
+    async def skip_wait(self) -> bool:
+        """Ask the child to cut the tree's recovery wait short. Never raises;
+        False when it could not be sent (the wait then runs its 5 s)."""
+        try:
+            await self._send({"skip_wait": True})
+        except NavLinkError as exc:
+            logger.warning("nav skip_wait not sent: %s", exc)
             return False
         return True
 
@@ -1490,6 +1513,13 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock())
+        elif "steering_failed" in msg:
+            body = msg["steering_failed"]
+            if not isinstance(body, dict) or type(body.get("boxed_in")) is not bool:
+                self._skip(raw)
+                return
+            self.last_steering_failure = SteeringFailureReport(
+                boxed_in=body["boxed_in"], captured_at=self._clock())
         elif "speed_limit" in msg:
             body = msg["speed_limit"]
             value = body.get("value") if isinstance(body, dict) else None

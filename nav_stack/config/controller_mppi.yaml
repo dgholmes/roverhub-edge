@@ -71,7 +71,12 @@ controller_server:
       visualize: false
       reset_period: 1.0
       regenerate_noises: false
-      retry_attempt_limit: 1
+      # Before reporting "Optimizer fail to compute path", reset and sample
+      # again this many times in the same cycle. 1 until 2026-12-07: the
+      # office walk at 17:21 failed 5 times in a row in one spot (0.21 m to
+      # the nearest desk), each failure answered by the tree's 5 s wait.
+      # Costs extra optimisations only on a cycle that fails.
+      retry_attempt_limit: 3
       prune_distance: 1.7
       transform_tolerance: 0.2
       enforce_path_inversion: false

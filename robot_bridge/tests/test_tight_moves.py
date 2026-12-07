@@ -206,3 +206,119 @@ def test_joy_trim_sends_the_backward_step_open_loop():
     assert loop.forward.trim == 0.0
     forward, _ = loop.sticks(-0.1, 0.0, None, DT)            # anything less is no step
     assert forward == 0.0
+
+
+# --- when the steering finds no move (2026-12-07 17:21) ----------------------------------
+
+from nav_link import SteeringFailureReport  # noqa: E402
+from tight_moves import ESCAPE_S, FAILURE_FRESH_S, Escape  # noqa: E402
+from tight_spot import (SKIP_WAIT_MIN, SKIP_WAIT_PULSE_S, SkipWait, is_steering_failure,  # noqa: E402
+                        steering_failed_line)
+
+
+def _fail(at, boxed=True):
+    return SteeringFailureReport(boxed_in=boxed, captured_at=at)
+
+
+def test_the_failure_is_read_from_controller_servers_log():
+    assert is_steering_failure("controller_server", "Optimizer fail to compute path")
+    assert is_steering_failure("/controller_server", "Optimizer fail to compute path")
+    assert not is_steering_failure("planner_server", "Optimizer fail to compute path")
+    assert not is_steering_failure("controller_server", "Control loop missed its desired rate")
+    assert steering_failed_line(True) == {"steering_failed": {"boxed_in": True}}
+
+
+def test_the_skip_flag_is_a_pulse():
+    s = SkipWait()
+    assert s.value(0.0) == 1.0 > SKIP_WAIT_MIN               # nothing asked: no skip
+    s.request(1.0)
+    assert s.value(1.0) == 0.0 <= SKIP_WAIT_MIN
+    assert s.value(1.0 + SKIP_WAIT_PULSE_S - 0.01) == 0.0
+    assert s.value(1.0 + SKIP_WAIT_PULSE_S) == 1.0           # gone: the next wait is whole
+
+
+def test_boxed_in_with_a_clear_rear_steps_back_then_skips():
+    e = Escape()
+    f = _fail(10.0)
+    t = 10.0
+    for i in range(int(ESCAPE_S / 0.1)):
+        assert e.update(f, 10.0 + i * 0.1, True) == (-REVERSE_STEP_MPS, False)
+    t = 10.0 + ESCAPE_S + 0.01
+    assert e.update(f, t, True) == (None, True)
+    assert e.update(f, t + 0.1, True) == (None, False)       # once
+    assert (e.steps, e.skips, e.cut_short) == (1, 1, 0)
+    assert ESCAPE_S * REVERSE_STEP_MPS + 0.17 < REAR_CLEAR_M  # step + worst coast fit the box
+
+
+def test_boxed_in_with_something_behind_skips_at_once():
+    e = Escape()
+    assert e.update(_fail(5.0), 5.0, False) == (None, True)
+    assert e.steps == 0 and e.skips == 1
+
+
+def test_with_room_to_turn_the_wait_stays():
+    e = Escape()
+    assert e.update(_fail(5.0, boxed=False), 5.0, True) == (None, False)
+    assert e.with_room == 1 and e.skips == 0
+    assert "with room to turn" in e.summary()
+
+
+def test_the_step_stops_when_the_rear_closes_and_still_skips():
+    e = Escape()
+    f = _fail(1.0)
+    assert e.update(f, 1.0, True)[0] == -REVERSE_STEP_MPS
+    assert e.update(f, 1.2, False) == (None, True)
+    assert e.cut_short == 1
+
+
+def test_the_step_gives_way_when_nav2_steers_again():
+    e = Escape()
+    f = _fail(1.0)
+    assert e.update(f, 1.0, True)[0] == -REVERSE_STEP_MPS
+    assert e.update(f, 1.2, True, nav_resumed_at=1.15) == (None, False)   # no skip: it's planning
+    assert e.update(f, 1.3, True, nav_resumed_at=0.9)[0] is None          # done either way
+
+
+def test_an_old_failure_is_not_acted_on():
+    e = Escape()
+    assert e.update(_fail(1.0), 1.0 + FAILURE_FRESH_S + 0.1, True) == (None, False)
+    assert e.failures == 0 and e.summary() is None
+
+
+def test_the_relay_takes_skip_wait():
+    assert relay.parse_command_line('{"skip_wait": true}') == {"skip_wait": True}
+    assert isinstance(relay.parse_command_line('{"skip_wait": 1}'), str)
+
+
+async def test_the_link_keeps_the_latest_steering_failure_and_sends_the_skip():
+    link, proc = await make(clock=Clock(7.0))
+    proc.say({"steering_failed": {"boxed_in": True}})
+    await settle()
+    assert link.last_steering_failure == SteeringFailureReport(True, 7.0)
+    proc.say({"steering_failed": {"boxed_in": "yes"}})
+    await settle()
+    assert link.last_steering_failure == SteeringFailureReport(True, 7.0)
+    assert await link.skip_wait() is True
+    assert {"skip_wait": True} in proc.sent()
+
+
+async def test_the_supervisor_steps_out_then_asks_for_the_skip(rig):  # noqa: F811
+    r = rig()
+    r.sup.arm(goal_xy=(10.0, 2.0))
+    skips = []
+
+    async def skip_wait():
+        skips.append(r.clock())
+        return True
+
+    r.link.skip_wait = skip_wait
+    r.link.last_steering_failure = SteeringFailureReport(True, r.clock())
+    for _ in range(int(ESCAPE_S / 0.1) + 3):
+        r.state.mark_refreshed(r.clock())
+        r.link.last_rear = RearReport(True, r.clock())
+        await r.sup.tick()
+        r.clock.t += 0.1
+    steps = [s for s in r.drive.sets if s[0] == (-REVERSE_STEP_MPS, 0.0, 0.0)]
+    assert 0 < len(steps) <= round(ESCAPE_S / 0.1) + 1
+    assert len(r.drive.sets) == len(steps)                  # nothing else driven
+    assert len(skips) == 1

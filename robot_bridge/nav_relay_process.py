@@ -15,6 +15,9 @@ parent's job; a velocity publisher here would be a second control path.
 stdin  one JSON object per line:
          {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
+         {"skip_wait": true}                           cut the tree's recovery wait
+                                                 short (tight_spot, "when the
+                                                 steering finds no move")
          {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n, "restore": true}}
                                                 place the robot (see LOCALISING);
                                                 `restore` (optional) marks the
@@ -178,6 +181,11 @@ stdout one JSON object per line:
                                                  is free of lethal costmap cells
                                                  (tight_spot.REAR_BOX), each decide
                                                  tick it changes, else every 0.5 s
+         {"steering_failed": {"boxed_in": bool}}  controller_server logged
+                                                 "Optimizer fail to compute
+                                                 path"; boxed_in: something was
+                                                 inside the turn circle at the
+                                                 last decide tick (within 1 s)
                                                  (nav_stack speed_cap: 40 %
                                                  while something is in the
                                                  body's path, 0 = no limit,
@@ -621,13 +629,19 @@ from tight_spot import (
     DECIDE_HZ,
     DISCOVERY_CALL_S,
     DISCOVERY_CHECK_HZ,
+    BOXED_IN_FRESH_S,
     REAR_BOX,
     REAR_REPEAT_S,
+    SKIP_WAIT_REPEAT_S,
+    SKIP_WAIT_TOPIC,
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
+    SkipWait,
+    is_steering_failure,
     plugin_names,
     rear_line,
+    steering_failed_line,
 )
 
 MAP_FRAME = "map"
@@ -1139,11 +1153,13 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return ("exactly one of goal, cancel, initial_pose, locate_check, load_map, follow, "
-                "clear_costmaps, route_options per line")
+        return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
+                "follow, clear_costmaps, route_options per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
+    if key == "skip_wait":
+        return {"skip_wait": True} if value is True else "skip_wait must be true"
     if key == "goal":
         pose = _with_id(value, _pose_fields(value, need_yaw=False))
         return pose if isinstance(pose, str) else {"goal": pose}
@@ -2955,6 +2971,7 @@ def main() -> int:
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
     from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
+    from rcl_interfaces.msg import Log
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
     from rclpy.action import ActionClient
@@ -2967,7 +2984,7 @@ def main() -> int:
     from nav_msgs.msg import Path as NavPath
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import BatteryState, LaserScan
 
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
@@ -4189,6 +4206,40 @@ def main() -> int:
         return not grid.lethal_in_box(robot[0], robot[1], robot[2], REAR_BOX)
 
     rear_said = {"clear": None, "at": -math.inf}
+    # The last decide tick's answer to "is anything inside the turn circle".
+    boxed = {"in": False, "at": -math.inf}
+
+    # WHEN THE STEERING FINDS NO MOVE (tight_spot.py): controller_server's
+    # log says so, and the bridge decides what to do about it.
+    def on_rosout(msg) -> None:
+        try:
+            if not is_steering_failure(msg.name, msg.msg):
+                return
+            now = time.monotonic()
+            boxed_in = boxed["in"] and now - boxed["at"] <= BOXED_IN_FRESH_S
+            _emit(steering_failed_line(boxed_in))
+        except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+            _emit({"error": f"rosout callback failed: {exc!r}"})
+
+    # /rosout's publishers are reliable and transient local; a reliable,
+    # volatile reader matches them and hears only what is new.
+    node.create_subscription(Log, "/rosout", on_rosout, QoSProfile(
+        depth=50, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE),
+        callback_group=MutuallyExclusiveCallbackGroup())
+
+    # The skip flag: IsBatteryLow in the tree subscribes with the system
+    # default QoS (reliable, volatile), so it is repeated, not latched.
+    skip_wait = SkipWait()
+    skip_pub = node.create_publisher(BatteryState, SKIP_WAIT_TOPIC, QoSProfile(
+        depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE))
+
+    def publish_skip_wait() -> None:
+        msg = BatteryState()
+        msg.percentage = float(skip_wait.value(time.monotonic()))
+        msg.present = False
+        skip_pub.publish(msg)
+
+    node.create_timer(SKIP_WAIT_REPEAT_S, publish_skip_wait, callback_group=MutuallyExclusiveCallbackGroup())
 
     def on_decide_tick() -> None:
         try:
@@ -4205,7 +4256,9 @@ def main() -> int:
             if odom_vx is not None and now - odom_vx[1] <= TIGHT_ODOM_FRESH_S:
                 forward = odom_vx[0]
             turn_grid["robot"] = None
-            controllers.decide(now, turn_clearance(now), stuck, forward)
+            clearance = turn_clearance(now)
+            boxed["in"], boxed["at"] = clearance is not None, now
+            controllers.decide(now, clearance, stuck, forward)
             # The rear, for a backward step (tight_moves.py): on change at
             # once, and again every REAR_REPEAT_S so the bridge can tell fresh
             # from old.
@@ -4251,6 +4304,9 @@ def main() -> int:
                                      name="route-options", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
+                elif "skip_wait" in command:
+                    skip_wait.request(time.monotonic())
+                    publish_skip_wait()
                 elif "load_map" in command:
                     # Its own thread: a map server slow to answer must not hold
                     # up a cancel read after it (LOADING A MAP).

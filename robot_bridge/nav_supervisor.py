@@ -96,7 +96,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
 from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
-from tight_moves import REAR_FRESH_S, TightMoves
+from tight_moves import REAR_FRESH_S, Escape, TightMoves
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
@@ -502,6 +502,7 @@ class NavSupervisor:
         # once, when the first one is, and again when the goal ends.
         self._arrival_ticks = 0
         self._tight_moves = TightMoves()
+        self._escape = Escape()
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
         self._driving = False
@@ -566,6 +567,7 @@ class NavSupervisor:
         self._goal_xy = goal_xy
         self._arrival_ticks = 0
         self._tight_moves.reset()
+        self._escape.reset()
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
@@ -599,6 +601,10 @@ class NavSupervisor:
             if moves is not None:
                 logger.info("tight moves, last nav goal: %s", moves)
                 self._tight_moves.reset()
+            escape = self._escape.summary()
+            if escape is not None:
+                logger.info("steering failures, last nav goal: %s", escape)
+                self._escape.reset()
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
                 listener = self.on_walk_score
@@ -721,7 +727,7 @@ class NavSupervisor:
             return near
         sample = self._link.last_cmd_vel
         # Not `sample.vx < 0`: a NaN vx is not known to be forwards.
-        if sample is not None and not sample.vx >= 0.0:
+        if (sample is not None and not sample.vx >= 0.0) or self._escape.stepping:
             return near
         return max(self._scan_stale_s, BACK_SCAN_STALE_MIN_S)
 
@@ -762,7 +768,21 @@ class NavSupervisor:
             await self._refuse(reason)
             return
         sample = self._link.last_cmd_vel
-        if sample is None or self._clock() - sample.captured_at > self._stale_s:
+        fresh = sample is not None and self._clock() - sample.captured_at <= self._stale_s
+        # After a steering failure with the robot boxed in: a backward step
+        # out, then the tree's 5 s wait skipped (tight_moves.Escape).
+        step, skip = self._escape.update(
+            getattr(self._link, "last_steering_failure", None), self._clock(), self._rear_clear(),
+            sample.captured_at if fresh else None)
+        if skip:
+            logger.info("steering found no move, boxed in: asking Nav2 to plan again without its 5 s wait")
+            asker = getattr(self._link, "skip_wait", None)
+            if asker is not None:
+                await asker()
+        if step is not None:
+            await self._send_drive((step, 0.0, 0.0))
+            return
+        if not fresh:
             self._score_tick(0.0, 0.0)
             await self._stop_if_driving()
             return
@@ -790,10 +810,14 @@ class NavSupervisor:
         # walking, not turning on the spot, so the scorecard gets the linear
         # speed, signed as vx: the same number as before whenever vy is 0.
         self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
-        self.last_sent = (vx, vy, wz)
+        await self._send_drive((vx, vy, wz))
+
+    async def _send_drive(self, velocity) -> None:
+        self._driving = True
+        self.last_sent = velocity
         try:
             await self._drive.set_velocity(
-                (vx, vy, wz), NAV_GAIT,
+                velocity, NAV_GAIT,
                 speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
                 closed_loop=True,
             )

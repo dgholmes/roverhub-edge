@@ -120,6 +120,60 @@ def rear_line(clear: bool) -> dict:
     return {"rear": {"clear": bool(clear)}}
 
 
+# -- when the steering finds no move (2026-12-07) --------------------------------------
+#
+# MPPI reports "Optimizer fail to compute path" when every trajectory it
+# samples touches an obstacle; the follow aborts, and the tree waits 5 s
+# (MARK_LIFETIME_S) before planning again, so a person who stepped in front
+# has walked off. The office walk of 2026-12-07 17:21 did that 5 times in a
+# row with the robot 0.21 m from a desk and nothing moving: 21.6 s of a 53 s
+# leg with no command at all. So the relay reads controller_server's log for
+# that failure and tells the bridge, with whether the robot is BOXED IN
+# (something inside its turn circle, TURN_RADIUS_M). Boxed in, the bridge
+# steps back if the rear is clear (tight_moves.Escape) and then asks the relay
+# to skip the wait; with room to turn the wait stays, for the person.
+STEERING_FAILED_NODE = "controller_server"
+STEERING_FAILED_TEXT = "Optimizer fail to compute path"
+# The skip reaches the tree through Humble's IsBatteryLow condition, the one
+# built-in condition that reads a topic: SUCCESS while the latest
+# sensor_msgs/BatteryState on battery_topic has percentage <= min_battery.
+# The relay publishes 1.0 (do not skip) and, for SKIP_WAIT_PULSE_S after the
+# bridge asks, 0.0. It is not a battery; the topic name says what it is.
+SKIP_WAIT_TOPIC = "/nav_recovery/skip_wait"
+SKIP_WAIT_MIN = 0.5            # the tree's min_battery: 0.0 skips, 1.0 does not
+SKIP_WAIT_PULSE_S = 1.0
+SKIP_WAIT_REPEAT_S = 0.1
+# How old the relay's last turn-circle check may be to say "boxed in".
+BOXED_IN_FRESH_S = 1.0
+
+
+def is_steering_failure(node_name: str, text: str) -> bool:
+    """Whether a /rosout entry is controller_server's no-move failure."""
+    return node_name.lstrip("/").split(".")[-1] == STEERING_FAILED_NODE and STEERING_FAILED_TEXT in text
+
+
+def steering_failed_line(boxed_in: bool) -> dict:
+    """The relay's `steering_failed` line."""
+    return {"steering_failed": {"boxed_in": bool(boxed_in)}}
+
+
+class SkipWait:
+    """The skip flag's value over time: 0.0 (skip) for SKIP_WAIT_PULSE_S after
+    request(), else 1.0. A pulse, not a latch: a later failure of another
+    kind must find the wait in place."""
+
+    def __init__(self) -> None:
+        self._until = -math.inf
+        self.requests = 0
+
+    def request(self, now: float) -> None:
+        self._until = now + SKIP_WAIT_PULSE_S
+        self.requests += 1
+
+    def value(self, now: float) -> float:
+        return 0.0 if now < self._until else 1.0
+
+
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
 # is ~5 grids in a row with room to turn: one grid that blinks clear as the
