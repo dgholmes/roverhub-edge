@@ -145,6 +145,29 @@ _RESUME_GUARD_REFUSALS: Dict[str, Tuple[str, str]] = {
     "unreachable": ("REJECTED_NO_CONNECTION", "the robot is not answering"),
 }
 
+# -- arriving inside the leg's own tolerance (2026-12-07) ---------------------
+# A leg is done within its waypoint's `toleranceM` (0.5 m unless the author
+# set another), but Nav2 only reports success inside its own goal checker's
+# xy_goal_tolerance, 0.25 m. Where the robot cannot get that close -- a
+# waypoint beside new furniture, a spot too tight to turn -- it stood inside the
+# author's tolerance until the leg timed out: 2026-12-07, Pictlab route 6,
+# waypoint 2, 84 s then 55 s at 0.42-0.46 m, walking 0.0 m, then the run
+# blocked. So a leg whose waypoint asks no heading counts as arrived once the
+# robot has stood inside `toleranceM` for ARRIVAL_SETTLE_S without getting
+# ARRIVAL_PROGRESS_M closer; and a leg that ends for want of progress (one of
+# ARRIVAL_STALL_REASONS) with the robot inside it counts as arrived too.
+# Nothing here is site-specific: the tolerance is the mission author's, and
+# the settle only asks whether the robot is still closing in. Never for a
+# safety ending (E-Stop, control lost, localisation, scans): those stay what
+# they are, and the leg's own retry/block policy answers them.
+#   A waypoint with a heading is left to Nav2, whose goal checker also holds
+#   the yaw: the author asked the robot to face somewhere.
+ARRIVAL_SETTLE_S = 5.0
+ARRIVAL_PROGRESS_M = 0.05
+ARRIVAL_POLL_S = 0.25
+ARRIVAL_STALL_REASONS = frozenset({"leg_timeout", "nav2_aborted", "no_progress", "no_route", "reached_nearest"})
+
+
 _LOG_TO_EVENT = {
     "started": "step_started",
     "done": "step_done",
@@ -1121,8 +1144,12 @@ class BridgeExecutorHost(ExecutorHost):
         position=None,
         zone_gate=None,
         stairs_traversal: Optional[StairsTraversal] = None,
+        arrival_settle_s: float = ARRIVAL_SETTLE_S,
     ) -> None:
         self._sender = sender
+        # How long a heading-free leg stands inside its tolerance, not closing
+        # in, before it counts as arrived (ARRIVAL_SETTLE_S; tests shorten it).
+        self._arrival_settle_s = arrival_settle_s
         self._safety = safety
         self._robot_view = robot_view
         self._adapter = adapter
@@ -1253,17 +1280,39 @@ class BridgeExecutorHost(ExecutorHost):
             if reason.startswith("REJECTED_NOT_LOCALISED"):
                 self._not_localised_at = self._nav.now()
             return LegResult("failed", reason)
+        end = asyncio.ensure_future(self._nav.wait_for_end(command.command_id))
+        settle = _Settle(step, self._arrival_settle_s)
         try:
-            status = await asyncio.wait_for(
-                self._nav.wait_for_end(command.command_id), max(0.0, deadline - loop.time()))
-        except asyncio.TimeoutError:
-            await self._nav.stop("canceled", "leg_timeout")
-            return LegResult("failed", "leg_timeout", self._where())
+            while not end.done():
+                left = deadline - loop.time()
+                if left <= 0:
+                    await self._nav.stop("canceled", "leg_timeout")
+                    position = self._where()
+                    if settle.inside(position):
+                        _log_arrival(step, position, "leg_timeout")
+                        return LegResult("arrived", None, position)
+                    return LegResult("failed", "leg_timeout", position)
+                await asyncio.wait({end}, timeout=min(ARRIVAL_POLL_S, left))
+                if end.done():
+                    break
+                position = self._where()
+                if settle.settled(position, loop.time()):
+                    await self._nav.stop("canceled", "within_tolerance")
+                    _log_arrival(step, position, "settled")
+                    return LegResult("arrived", None, position)
+            status = end.result()
         except LookupError:
             return LegResult("failed", "nav_goal_unknown")
+        finally:
+            if not end.done():
+                end.cancel()
         position = self._where()
         if status.state != "succeeded":
-            return LegResult("failed", status.reason or status.state, position)
+            reason = status.reason or status.state
+            if reason in ARRIVAL_STALL_REASONS and settle.inside(position):
+                _log_arrival(step, position, reason)
+                return LegResult("arrived", None, position)
+            return LegResult("failed", reason, position)
         if not _within(position, step.goal.x_m, step.goal.y_m, step.toleranceM):
             return LegResult("failed", "off_target", position)
         return LegResult("arrived", None, position)
@@ -1343,6 +1392,56 @@ class BridgeExecutorHost(ExecutorHost):
         finally:
             if self._safety.control_owner == owner:
                 self._safety.release_control()
+
+
+def _distance(position, x: float, y: float) -> Optional[float]:
+    """How far `position` (a RobotPosition) is from (x, y), or None for a
+    lost, missing or non-finite fix."""
+    if position is None or getattr(position, "quality", "lost") == "lost":
+        return None
+    px, py = getattr(position, "x_m", None), getattr(position, "y_m", None)
+    if type(px) not in (int, float) or type(py) not in (int, float):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    return math.hypot(px - x, py - y)
+
+
+class _Settle:
+    """Whether a heading-free leg has stood inside its tolerance, no longer
+    closing in, for `settle_s` (see ARRIVAL_SETTLE_S). A leg with a heading
+    never settles here: inside() and settled() are always False for it."""
+
+    def __init__(self, step: NavStep, settle_s: float) -> None:
+        self._step = step
+        self._settle_s = settle_s
+        self._eligible = step.goal.yaw_rad is None
+        self._best: Optional[float] = None
+        self._since: Optional[float] = None
+
+    def inside(self, position) -> bool:
+        if not self._eligible:
+            return False
+        d = _distance(position, self._step.goal.x_m, self._step.goal.y_m)
+        return d is not None and d <= self._step.toleranceM
+
+    def settled(self, position, now: float) -> bool:
+        if not self.inside(position):
+            self._best = self._since = None
+            return False
+        d = _distance(position, self._step.goal.x_m, self._step.goal.y_m)
+        if self._best is None or d < self._best - ARRIVAL_PROGRESS_M:
+            # Still closing in: the settle clock starts again from here.
+            self._best, self._since = d, now
+            return False
+        return now - self._since >= self._settle_s
+
+
+def _log_arrival(step: NavStep, position, why: str) -> None:
+    d = _distance(position, step.goal.x_m, step.goal.y_m)
+    logger.info("leg %s: arrived %.2f m from the waypoint, inside its %.2f m tolerance "
+                "though Nav2 did not call it reached (%s)", step.waypointId,
+                d if d is not None else float("nan"), step.toleranceM, why)
 
 
 def _within(position, x: float, y: float, tolerance_m: float) -> bool:
