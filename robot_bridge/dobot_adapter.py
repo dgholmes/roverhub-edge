@@ -483,6 +483,10 @@ class DobotAdapter:
         # Volume of the playback in progress, 0.0-1.0. Read per chunk, so
         # set_speak_volume() reaches a clip that is already playing.
         self._speak_volume = 1.0
+        # How many speak_pcm calls are streaming right now (door prompts,
+        # 0.0.43): `speaking` is the arbiter's "is anything playing" -- the
+        # generation above only says something has ever played.
+        self._speaking = 0
         # Set by subscribe_lower_state()'s callback once a real DDS BMS
         # reading has arrived -- None until then (no DDS connection yet, or
         # low-level not wired up on this host).
@@ -1385,7 +1389,20 @@ class DobotAdapter:
             samples[i] = -32768 if scaled < -32768 else (32767 if scaled > 32767 else scaled)
         return samples.tobytes()
 
-    async def speak_pcm(self, pcm: bytes, volume: float = 1.0) -> int:
+    @property
+    def speak_volume(self) -> float:
+        """The volume the last SPEAK / SET_SPEAK_VOLUME set (0.0-1.0): what
+        the door-prompt lines play at (voice_lines.py)."""
+        return self._speak_volume
+
+    @property
+    def speaking(self) -> bool:
+        """True while any speak_pcm is streaming (door prompts, 0.0.43). A
+        clip's tail may still be sounding for ~100 ms after this goes False."""
+        return self._speaking > 0
+
+    async def speak_pcm(self, pcm: bytes, volume: float = 1.0,
+                        cancel: Optional[asyncio.Event] = None) -> int:
         """Streams raw PCM to the robot's speaker. Returns chunks published.
 
         `pcm` must be 24kHz/16-bit signed little-endian mono -- the format the
@@ -1402,9 +1419,24 @@ class DobotAdapter:
         the event loop, and a 3-second clip would otherwise hold it for the whole
         3 seconds, starving telemetry and every other command exactly as the
         un-offloaded gRPC calls used to.
+
+        `cancel` (door prompts, 0.0.43): setting it stops THIS clip at its next
+        chunk, with the same stream-end frame, and touches nothing shared -- so
+        ending a door prompt never cuts a SPEAK step the way stop_speaking()
+        would. A token already set plays nothing and returns 0.
         """
+        if cancel is not None and cancel.is_set():
+            return 0
         self._require_connected()
         middleware = self._get_dds_middleware()
+        self._speaking += 1
+        try:
+            return await self._stream_pcm(middleware, pcm, volume, cancel)
+        finally:
+            self._speaking -= 1
+
+    async def _stream_pcm(self, middleware, pcm: bytes, volume: float,
+                          cancel: Optional[asyncio.Event]) -> int:
         await self._ensure_voice_writer(middleware)
 
         self._speak_volume = volume
@@ -1416,7 +1448,7 @@ class DobotAdapter:
         generation = self._speak_generation
 
         for index, chunk in enumerate(chunks):
-            if generation != self._speak_generation:
+            if generation != self._speak_generation or (cancel is not None and cancel.is_set()):
                 # Stopped. Send an empty stream-end frame so the robot does not sit
                 # waiting for the rest of a stream that is never coming, then stop.
                 # Playback ends almost immediately because chunks are paced in real

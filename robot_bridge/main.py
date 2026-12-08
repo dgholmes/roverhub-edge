@@ -614,6 +614,10 @@ def build_nav_controller(
         stuck_min_progress_m=config.nav_stuck_min_progress_m,
         stuck_decide_s=config.nav_stuck_decide_s,
         stuck_stall_s=config.nav_stuck_stall_s,
+        # Door prompts (nav_doors.py, 0.0.43).
+        door_wait_s=config.nav_door_wait_s,
+        door_reask_s=config.nav_door_reask_s,
+        door_lookahead_m=config.nav_door_lookahead_m,
         cruise_mps=config.nav_max_speed_mps,
         zone_check=zone_gate.check,
     )
@@ -775,6 +779,8 @@ def build_cloud_loss_policy(config: BridgeConfig, connection, safety, executor, 
         safety=safety, executor=executor, nav=nav,
         stop_all_motion=sender.stop_all_motion, adapter=adapter,
         remote_active=joy.remote_active if joy is not None else (lambda: False),
+        # Only the door line being said (VoiceLines.stop), never a SPEAK step.
+        stop_speech=getattr(getattr(sender, "voice_lines", None), "stop", None),
     )
 
 

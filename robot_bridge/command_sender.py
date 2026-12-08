@@ -21,6 +21,7 @@ from greet import IN_PROGRESS as GREETING_IN_PROGRESS
 from greeter import GREETER_INITIATOR, SETTINGS_ONLY_COMMANDS
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
+from nav_doors import parse_doors
 from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
@@ -37,6 +38,7 @@ from shared.schemas.commands import (
 from shared.schemas import commands as _commands_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
+from voice_lines import VoiceLines
 from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait
 
 logger = logging.getLogger("robot_bridge.command_sender")
@@ -445,6 +447,11 @@ class CommandSender:
         # SYNC_CLOCK. None and SYNC_CLOCK is refused REJECTED_CLOCK_UNAVAILABLE.
         self._clock_keeper = clock_keeper
         self._clips = ClipStore(clip_fetcher, greeter_setting_file)
+        # The door prompts' lines (0.0.43, voice_lines.py): a run's clips,
+        # else the built-ins. Shared with the nav controller, which speaks them.
+        self.voice_lines = VoiceLines(
+            adapter, clip_fetcher, estop_active=lambda: safety.estop_active,
+            volume=lambda: getattr(adapter, "speak_volume", 1.0))
         self.greeting = GreetRoutine(adapter, self._clips, estop_active=lambda: safety.estop_active)
         # Bumped by every command that ends a greeting, so a GREET approved a
         # moment before one never starts after it (checked at dispatch).
@@ -525,6 +532,8 @@ class CommandSender:
         # refused with a reason; `nav_unavailable_reason` says why when nav is
         # on but could not be built (it needs DRIVE_CHANNEL=joy).
         self._nav = nav
+        if nav is not None and hasattr(nav, "set_voice"):
+            nav.set_voice(self.voice_lines)
         self._nav_unavailable_reason = nav_unavailable_reason
         # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
         # RESET_POSITION names the map it was picked on, and is refused when
@@ -567,6 +576,9 @@ class CommandSender:
 
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
+        # A door wait's lines in the run's log (0.0.43).
+        if self._nav is not None and hasattr(executor, "door_event"):
+            self._nav.on_door_event = executor.door_event
 
     def attach_greeter(self, greeter) -> None:
         self._greeter = greeter
@@ -673,6 +685,9 @@ class CommandSender:
             self._safety.trigger_estop()
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
+            # Nor a door-prompt line (0.0.43): one can still be playing after
+            # its leg ended -- a "thank you" -- with no goal active to stop it.
+            self.voice_lines.stop()
             # With the latch set this early, a mission step dispatched while
             # the robot is slow to answer is refused REJECTED_ESTOP; pausing
             # the run first makes that refusal a step to redo, never a failed
@@ -1883,8 +1898,20 @@ class CommandSender:
                 raise SdkExecutionError(
                     f"REJECTED_INVALID_PROGRAM: max_duration_s is not a number ({max_duration_s!r})"
                 ) from None
+        # Door prompts (0.0.43). Bad ones are logged and left out: the run
+        # starts without them rather than not at all. Sent only when there are
+        # any, so an executor from before them is called as it always was.
+        extras = {}
+        if params.get("doors") is not None:
+            floor = await asyncio.to_thread(_chosen_floor, self._nav_map_id) if self._nav_map_id else None
+            doors = parse_doors(params.get("doors"), floor)
+            if doors:
+                extras["doors"] = doors
+        voice_lines = params.get("voice_lines")
+        if isinstance(voice_lines, dict) and voice_lines:
+            extras["voice_lines"] = voice_lines
         try:
-            await executor.start(run_id, steps, max_duration_s)
+            await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
 

@@ -85,6 +85,7 @@ class CloudLossPolicy:
         adapter,
         remote_active: Callable[[], bool] = lambda: False,
         tick_s: float = TICK_S,
+        stop_speech: Optional[Callable[[], None]] = None,
     ) -> None:
         self._enabled = enabled
         self._grace_s = grace_s
@@ -103,6 +104,9 @@ class CloudLossPolicy:
         self._adapter = adapter
         self._remote_active = remote_active
         self._tick_s = tick_s
+        # VoiceLines.stop (door prompts, 0.0.43): the robot's own lines stop
+        # with the walk. Ending the walk ends a door wait (nav_goals._end).
+        self._stop_speech = stop_speech
         # "up" -> "down" (inside the grace) -> "lost" -> "stopped".
         self._phase = "up"
         self._remote_logged = False
@@ -183,6 +187,11 @@ class CloudLossPolicy:
             actions.append(f"run {run.run_id} ({run.status}) ends {RUN_REASON} after its current step")
         # After the abort: a route leg cut now finds the gate already stopped
         # and ends the run with cloudLost, rather than retrying or blocking.
+        if self._stop_speech is not None:
+            try:
+                self._stop_speech()
+            except Exception:  # noqa: BLE001 -- never in the way of the stop
+                logger.exception("cloud-loss: stopping the robot's door-prompt line failed")
         if self._nav is not None and self._nav.active:
             await self._nav.stop("canceled", NAV_REASON)
             actions.append(f"nav goal stopped ({NAV_REASON})")
