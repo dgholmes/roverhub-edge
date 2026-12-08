@@ -632,6 +632,7 @@ from tight_spot import (
     BOXED_IN_FRESH_S,
     REAR_BOX,
     REAR_REPEAT_S,
+    TURN_ROOM_RADIUS_M,
     SKIP_WAIT_REPEAT_S,
     SKIP_WAIT_TOPIC,
     TURN_RADIUS_M,
@@ -4205,7 +4206,16 @@ def main() -> int:
             return False
         return not grid.lethal_in_box(robot[0], robot[1], robot[2], REAR_BOX)
 
-    rear_said = {"clear": None, "at": -math.inf}
+    def turn_room() -> bool:
+        """Whether nothing lethal lies within TURN_ROOM_RADIUS_M of base_link,
+        by the grid and pose turn_clearance() just used; no fresh costmap or
+        no pose is no room."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return grid.nearest_lethal(robot[0], robot[1], TURN_ROOM_RADIUS_M) is None
+
+    rear_said = {"clear": None, "room": None, "at": -math.inf}
     # The last decide tick's answer to "is anything inside the turn circle".
     boxed = {"in": False, "at": -math.inf}
 
@@ -4262,10 +4272,11 @@ def main() -> int:
             # The rear, for a backward step (tight_moves.py): on change at
             # once, and again every REAR_REPEAT_S so the bridge can tell fresh
             # from old.
-            clear = rear_clear()
-            if clear != rear_said["clear"] or now - rear_said["at"] >= REAR_REPEAT_S:
-                rear_said.update(clear=clear, at=now)
-                _emit(rear_line(clear))
+            clear, room = rear_clear(), turn_room()
+            if (clear != rear_said["clear"] or room != rear_said["room"]
+                    or now - rear_said["at"] >= REAR_REPEAT_S):
+                rear_said.update(clear=clear, room=room, at=now)
+                _emit(rear_line(clear, room))
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:

@@ -96,7 +96,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from joy_mapping import JOY_HZ
 from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
-from tight_moves import REAR_FRESH_S, Escape, TightMoves
+from tight_moves import REAR_FRESH_S, Escape, TightMoves, Turnaround, path_heading_error
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
@@ -502,6 +502,7 @@ class NavSupervisor:
         # once, when the first one is, and again when the goal ends.
         self._arrival_ticks = 0
         self._tight_moves = TightMoves()
+        self._turnaround = Turnaround()
         self._escape = Escape()
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
@@ -568,6 +569,7 @@ class NavSupervisor:
         self._arrival_ticks = 0
         self._tight_moves.reset()
         self._escape.reset()
+        self._turnaround.reset()
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
@@ -605,6 +607,10 @@ class NavSupervisor:
             if escape is not None:
                 logger.info("steering failures, last nav goal: %s", escape)
                 self._escape.reset()
+            turnaround = self._turnaround.summary()
+            if turnaround is not None:
+                logger.info("turnarounds, last nav goal: %s", turnaround)
+            self._turnaround.reset()
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
                 listener = self.on_walk_score
@@ -788,11 +794,21 @@ class NavSupervisor:
             await self._send_drive((step, 0.0, 0.0))
             return
         if not fresh:
+            self._turnaround.stop()
             self._score_tick(0.0, 0.0)
             await self._stop_if_driving()
             return
         self._driving = True
         vx, vy, wz = sample.vx, sample.vy, sample.wz
+        # A turnaround: the bridge turns on the spot at the robot's pace
+        # while there is room (tight_moves.Turnaround). Not under the speed
+        # cap, which is about what is ahead of the nose.
+        spin = self._turnaround.update(vx, wz, self._route_heading_error(), self._turn_room(),
+                                       self._tight(), self._clock())
+        if spin is not None:
+            self._score_tick(0.0, spin)
+            await self._send_drive((0.0, 0.0, spin))
+            return
         cap = self._speed_cap
         near = self._approach_cap()
         if near is not None:
@@ -838,6 +854,23 @@ class NavSupervisor:
         if report is None:
             return False
         return report.clear and self._clock() - report.captured_at <= REAR_FRESH_S
+
+    def _turn_room(self) -> bool:
+        report = getattr(self._link, "last_rear", None)
+        if report is None:
+            return False
+        return report.turn_room and self._clock() - report.captured_at <= REAR_FRESH_S
+
+    def _route_heading_error(self) -> Optional[float]:
+        """The angle from the robot's heading to the route ahead
+        (tight_moves.path_heading_error), or None: no plan, no pose."""
+        path, pos = getattr(self._link, "last_nav_path", None), self._judged_position
+        if path is None or pos is None or path.planning_failed:
+            return None
+        try:
+            return path_heading_error(path.points, pos.x_m, pos.y_m, math.radians(pos.heading_deg))
+        except (TypeError, ValueError, IndexError):
+            return None
 
     def _path_clear(self) -> bool:
         report = getattr(self._link, "last_speed_limit", None)

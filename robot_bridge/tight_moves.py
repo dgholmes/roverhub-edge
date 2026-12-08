@@ -42,6 +42,7 @@ Pure Python, no ROS: nav_supervisor feeds it each tick.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 from tight_spot import TIGHT_WALKING_MPS
@@ -202,3 +203,137 @@ class Escape:
         return (f"steering found no move {self.failures} time(s): {self.steps} backward step(s) "
                 f"out ({self.cut_short} cut short), {self.skips} wait(s) skipped, "
                 f"{self.with_room} with room to turn (waited)")
+
+
+# -- turnarounds: turn on the spot at the robot's pace, not MPPI's (2026-12-08) ------
+#
+# At a leg that starts facing away from its route, MPPI turned the robot on
+# the spot at 0.06-0.15 rad/s -- though wz_max allowed 1.0 and the speed cap
+# 0.4-0.5 -- and broke the turn with forward nudges of 0.1-0.17 m/s, each of
+# which stopped it (a turn while walking is not lifted, joy_trim). The office
+# walk of 2026-12-08 11:33 spent 24 s of 180 turning on the spot, 34-45 % of
+# the turnaround legs; a 180 deg turn took 12-15 s. Its TwirlingCritic, there
+# to stop the walk weaving, penalises turning rate, so a lazy turn wins.
+#
+# So at a TURNAROUND the bridge turns the robot itself, at SPIN_RADPS, with
+# no forward speed, and hands back to MPPI for the last SPIN_EXIT_RAD:
+#   * the forward controller is walking (in a tight spot the tight one does
+#     what it must, slowly);
+#   * Nav2 asks for a turn on the spot: |vx| under SPIN_ASK_MAX_VX, |wz| at
+#     least SPIN_ASK_MIN_WZ;
+#   * the route ahead (Nav2's plan, PATH_LOOKAHEAD_M along from the point
+#     nearest the robot, at least PATH_MIN_AHEAD_M away) is SPIN_ENTER_RAD or
+#     more off the heading, and Nav2 turns the short way to it -- or either
+#     way when it is behind (SPIN_EITHER_WAY_RAD), where MPPI may have a
+#     reason to go round the long way;
+#   * there is TURN ROOM: nothing lethal in the local costmap within
+#     tight_spot.TURN_ROOM_RADIUS_M, fresh within REAR_FRESH_S. Then the turn
+#     cannot touch anything at any speed, and that is what replaces MPPI's
+#     own check of the slower turn.
+# It holds through MPPI's forward nudges, while Nav2 still turns the same way
+# (|wz| at least SPIN_KEEP_MIN_WZ) and asks under SPIN_WALK_VX forward. Any
+# of: the room closing, the tight controller, Nav2 stopping (a zero ask: the
+# collision monitor, an abort), Nav2 turning the other way, or the route
+# within SPIN_EXIT_RAD (or passed) -- hands straight back.
+# SPIN_RADPS: TURN_CURVE has the robot at 0.27 rad/s on stick 0.4 and 0.63 on
+# 0.5, nothing measured in between; 0.6 is the fast one, 180 deg in ~5 s.
+# The ~0.3 s turn lag at 0.6 rad/s is ~10 deg, inside SPIN_EXIT_RAD.
+SPIN_RADPS = 0.6
+SPIN_ENTER_RAD = math.radians(60.0)
+SPIN_EXIT_RAD = math.radians(25.0)
+SPIN_EITHER_WAY_RAD = math.radians(135.0)
+SPIN_ASK_MAX_VX = 0.05
+SPIN_ASK_MIN_WZ = 0.05
+SPIN_KEEP_MIN_WZ = 0.02
+SPIN_WALK_VX = 0.25
+PATH_LOOKAHEAD_M = 0.6
+PATH_MIN_AHEAD_M = 0.4
+
+
+def _wrap(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def path_heading_error(points, x: float, y: float, yaw: float,
+                       lookahead_m: float = PATH_LOOKAHEAD_M,
+                       min_ahead_m: float = PATH_MIN_AHEAD_M) -> Optional[float]:
+    """The signed angle (rad, left positive) from heading `yaw` to the route
+    ahead: the point `lookahead_m` along `points` from the one nearest (x, y).
+    None when the route ahead is under `min_ahead_m` away (near its end) or
+    there is no route."""
+    pts = list(points or ())
+    if len(pts) < 2:
+        return None
+    near = min(range(len(pts)), key=lambda i: (pts[i][0] - x) ** 2 + (pts[i][1] - y) ** 2)
+    target, walked = pts[near], 0.0
+    for i in range(near + 1, len(pts)):
+        walked += math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+        target = pts[i]
+        if walked >= lookahead_m:
+            break
+    if math.hypot(target[0] - x, target[1] - y) < min_ahead_m:
+        return None
+    return _wrap(math.atan2(target[1] - y, target[0] - x) - yaw)
+
+
+def _sign(v: float) -> int:
+    return (v > 0) - (v < 0)
+
+
+class Turnaround:
+    """update() each tick with Nav2's ask, the route's heading error (None:
+    unknown), the turn room and the controller; returns the turn rate to send
+    with no linear speed, or None to drive as asked. Counts for the goal's
+    line."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._sign = 0
+        self._last_at: Optional[float] = None
+        self.turns = 0
+        self.seconds = 0.0
+
+    @property
+    def turning(self) -> bool:
+        return self._sign != 0
+
+    def _remaining(self, error: float) -> float:
+        """How far there is still to turn the way we turn, 0..2pi."""
+        return (self._sign * error) % (2.0 * math.pi)
+
+    def stop(self) -> None:
+        self._sign = 0
+        self._last_at = None
+
+    def update(self, vx: float, wz: float, error: Optional[float], turn_room: bool,
+               tight: bool, now: float) -> Optional[float]:
+        if tight or not turn_room or error is None:
+            self.stop()
+            return None
+        if self._sign == 0:
+            sign = _sign(wz)
+            if not (abs(vx) < SPIN_ASK_MAX_VX and abs(wz) >= SPIN_ASK_MIN_WZ
+                    and abs(error) >= SPIN_ENTER_RAD):
+                return None
+            if sign != _sign(error) and abs(error) < SPIN_EITHER_WAY_RAD:
+                return None
+            self._sign = sign
+            self.turns += 1
+        else:
+            remaining = self._remaining(error)
+            if (_sign(wz) != self._sign or abs(wz) < SPIN_KEEP_MIN_WZ or vx >= SPIN_WALK_VX
+                    or remaining < SPIN_EXIT_RAD or remaining > 2.0 * math.pi - SPIN_EXIT_RAD):
+                self.stop()
+                return None
+        if self._last_at is not None:
+            self.seconds += now - self._last_at
+        self._last_at = now
+        return self._sign * SPIN_RADPS
+
+    def summary(self) -> Optional[str]:
+        if not self.turns:
+            return None
+        return (f"turned round on the spot at {SPIN_RADPS:.2f} rad/s {self.turns} time(s), "
+                f"{self.seconds:.1f} s")

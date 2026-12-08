@@ -114,10 +114,21 @@ REAR_BOX = (_TAIL_X - REAR_CLEAR_M, _TAIL_X, -(_HALF_WIDTH + REAR_SIDE_MARGIN_M)
 # The relay says the rear again at least this often, changed or not.
 REAR_REPEAT_S = 0.5
 
+# TURN ROOM (2026-12-08; tight_moves.Turnaround). The bridge turns the robot on
+# the spot briskly at a turnaround only while no LETHAL cell of the local
+# costmap lies within this radius of base_link: the circle the body sweeps
+# turning (TURN_RADIUS_M) plus TURN_ROOM_MARGIN_M for the drift of a quad
+# turning on the spot -- 0.01-0.10 m/s of forward and backward slip measured
+# while turning in place (office, 2026-12-08) -- and one decide tick. With
+# nothing there, how fast it turns cannot touch anything.
+TURN_ROOM_MARGIN_M = 0.10
+TURN_ROOM_RADIUS_M = round(TURN_RADIUS_M + TURN_ROOM_MARGIN_M, 3)  # 0.548
 
-def rear_line(clear: bool) -> dict:
-    """The relay's `rear` line: whether REAR_BOX is clear (unknown is not)."""
-    return {"rear": {"clear": bool(clear)}}
+
+def rear_line(clear: bool, turn_room: bool = False) -> dict:
+    """The relay's `rear` line: whether REAR_BOX is clear, and whether the
+    circle of TURN_ROOM_RADIUS_M is (unknown is neither)."""
+    return {"rear": {"clear": bool(clear), "turn_room": bool(turn_room)}}
 
 
 # -- when the steering finds no move (2026-12-07) --------------------------------------

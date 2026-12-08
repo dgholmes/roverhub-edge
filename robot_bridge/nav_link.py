@@ -252,11 +252,13 @@ class ScanReport:
 @dataclass(frozen=True)
 class RearReport:
     """The child's latest `rear` line: whether the box behind the body is
-    free of lethal local-costmap cells (tight_spot.REAR_BOX). Unknown there
-    is sent as not clear."""
+    free of lethal local-costmap cells (tight_spot.REAR_BOX), and whether the
+    turn-room circle is (tight_spot.TURN_ROOM_RADIUS_M). Unknown is sent as
+    not clear, and a line without `turn_room` (an older relay) as no room."""
 
     clear: bool
     captured_at: float  # monotonic, this process's clock
+    turn_room: bool = False
 
 
 @dataclass(frozen=True)
@@ -1509,10 +1511,11 @@ class NavLink:
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
         elif "rear" in msg:
             body = msg["rear"]
-            if not isinstance(body, dict) or type(body.get("clear")) is not bool:
+            room = body.get("turn_room", False) if isinstance(body, dict) else None
+            if not isinstance(body, dict) or type(body.get("clear")) is not bool or type(room) is not bool:
                 self._skip(raw)
                 return
-            self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock())
+            self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock(), turn_room=room)
         elif "steering_failed" in msg:
             body = msg["steering_failed"]
             if not isinstance(body, dict) or type(body.get("boxed_in")) is not bool:

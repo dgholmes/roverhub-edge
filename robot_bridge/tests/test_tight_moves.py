@@ -143,19 +143,25 @@ def test_the_rear_box_turns_with_the_body():
 
 
 def test_the_rear_line():
-    assert rear_line(True) == {"rear": {"clear": True}}
+    assert rear_line(True) == {"rear": {"clear": True, "turn_room": False}}
+    assert rear_line(False, True) == {"rear": {"clear": False, "turn_room": True}}
     assert relay.REAR_BOX == REAR_BOX
 
 
 async def test_the_link_keeps_the_latest_rear_line():
     link, proc = await make(clock=Clock(3.0))
     assert link.last_rear is None
-    proc.say({"rear": {"clear": True}})
+    proc.say({"rear": {"clear": True}})                      # an older relay: no turn room
     await settle()
     assert link.last_rear == RearReport(True, 3.0)
+    assert link.last_rear.turn_room is False
+    proc.say({"rear": {"clear": False, "turn_room": True}})
+    await settle()
+    assert link.last_rear == RearReport(False, 3.0, turn_room=True)
     proc.say({"rear": {"clear": "yes"}})                     # malformed: skipped
+    proc.say({"rear": {"clear": True, "turn_room": 1}})
     await settle()
-    assert link.last_rear == RearReport(True, 3.0)
+    assert link.last_rear == RearReport(False, 3.0, turn_room=True)
 
 
 # --- the supervisor and joy_trim ends ----------------------------------------------------
