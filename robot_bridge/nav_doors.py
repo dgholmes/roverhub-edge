@@ -125,6 +125,21 @@ def _door(raw) -> Tuple[Optional[Door], str]:
     return Door(door_id, label.strip()[:80] or "the door", floor, tuple(points)), ""
 
 
+def load_door_schema():
+    """shared.schemas.robot_state when it has NavDoorWait (0.0.43), else None:
+    a device whose shared/ is older keeps door prompts off and walks as today
+    (the nav_stuck.load_stuck_schema pattern)."""
+    try:
+        from shared.schemas import robot_state
+    except ImportError:
+        return None
+    if getattr(robot_state, "NavDoorWait", None) is None:
+        return None
+    if "door_wait" not in getattr(getattr(robot_state, "NavGoalStatus", None), "model_fields", {}):
+        return None
+    return robot_state
+
+
 def parse_doors(raw, floor: Optional[int] = None) -> Tuple[Door, ...]:
     """START_MISSION's `doors`, strictly: any bad door drops them all (and is
     logged), as does a duplicate id. Missing is no doors. With `floor` (the
@@ -301,25 +316,29 @@ class DoorWatch:
                 return c.door
         return None
 
-    def detour(self, nav_plan: Sequence[Point], nav_plan_len: Optional[float], door: Door) -> bool:
+    def detour(self, nav_plan: Sequence[Point], nav_plan_len: Optional[float], door: Door,
+               static_len: Optional[float] = None) -> bool:
         """Nav2's plan misses `door` and is more than detour_m longer than the
-        static plan: it has gone round a door it could not pass."""
-        if self.static_len is None or not nav_plan or len(nav_plan) < 2:
+        static plan (or `static_len`, what is left of it from where Nav2's
+        plan starts): it has gone round a door it could not pass."""
+        static_len = self.static_len if static_len is None else static_len
+        if static_len is None or not nav_plan or len(nav_plan) < 2:
             return False
         length = nav_plan_len if nav_plan_len is not None else path_length(nav_plan)
-        if length <= self.static_len + self.detour_m:
+        if length <= static_len + self.detour_m:
             return False
         return not crosses(nav_plan, door.polygon)
 
-    def near_stuck(self, stuck_at: Optional[Point]) -> Optional[Door]:
+    def near_stuck(self, stuck_at: Optional[Point], include_waited: bool = False) -> Optional[Door]:
         """The door (on the plan, or any door without one) within near_m of
-        the stuck spot that has not had its wait yet."""
+        the stuck spot that has not had its wait yet (or any, with
+        `include_waited`)."""
         if stuck_at is None:
             return None
         pool = [c.door for c in self.crossings] if self.crossings else list(self.doors)
         best = None
         for door in pool:
-            if self.waited(door):
+            if self.waited(door) and not include_waited:
                 continue
             d = distance_to(stuck_at, door.polygon)
             if d <= self.near_m and (best is None or d < best[0]):
@@ -375,7 +394,7 @@ class DoorWait:
             if self.clear_run >= self.clear_reads:
                 self.over = True
                 return "resume"
-        elapsed = now - self.started
+        elapsed = now - self.started + 1e-6   # a tick that lands on the mark counts
         if elapsed >= self.wait_s:
             self.over = True
             return "give_up"
@@ -389,5 +408,5 @@ __all__ = [
     "DOOR_CLEAR_READS", "DOOR_DETOUR_M", "DOOR_LOOKAHEAD_M", "DOOR_NEAR_M", "DOOR_REASK_S",
     "DOOR_THANKS_PROGRESS_M", "DOOR_THANKS_WINDOW_S", "DOOR_WAIT_S", "DOORWAY_POLL_S", "Door",
     "DoorCrossing", "DoorWait", "DoorWatch", "EXCUSE_ME_MIN_GAP_S", "crosses", "distance_to",
-    "doors_on_route", "inside", "parse_doors", "path_length",
+    "doors_on_route", "inside", "load_door_schema", "parse_doors", "path_length",
 ]

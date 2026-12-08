@@ -210,6 +210,45 @@ operator may choose again before the deadline. Then:
   cancel  ends it canceled ("operator"); the robot stays standing.
 Nothing starts motion without a NAV_RESOLVE or the "auto" policy.
 
+DOOR PROMPTS (2026-12-08, schema 0.0.43)
+----------------------------------------
+On a mission leg, a door drawn on the map (the run's doors, set_run_doors)
+that is shut when the robot reaches it: the robot holds short of it, asks for
+it to be opened, waits, walks through and thanks (nav_doors.py; spec
+docs/superpowers/specs/2026-12-08-door-prompts-design.md §6). Off for tap
+goals, with no doors, with NAV_DOOR_WAIT_S 0, and on a shared/ older than
+0.0.43 (no NavDoorWait: the walk goes as before).
+
+  * At the leg's start the relay works out its STATIC plan (route_options
+    with `static`: the planning grid alone), and the doors it crosses are the
+    doors on this leg (DoorWatch).
+  * Each tick (`_watch_doors`, beside -- never inside -- the stuck detector):
+    with the next door within DOOR_LOOKAHEAD_M, the relay is asked once a
+    second whether the doorway is open (NavLink.doorway); "blocked" starts the
+    wait. So does Nav2's own plan missing the door and running DOOR_DETOUR_M
+    longer than the static plan (it went round a door it could not pass).
+  * The backstop: a stuck leg (`_begin_stuck`) whose stuck spot is within
+    DOOR_NEAR_M of a door on the leg that has had no wait yet waits there
+    instead of taking `auto`. Stuck away from a door, it says "excuse me"
+    (at most once per EXCUSE_ME_MIN_GAP_S per robot) and goes on as before.
+  * The wait (`_begin_door_wait`, `_check_door`): disarmed at once, the drive
+    stopped and the Nav2 goal cancelled, as a stuck walk is held -- but the
+    goal stays `active`, with `door_wait` set. The stuck detector is
+    suspended: nothing it watches runs while disarmed, Nav2's words are
+    ignored, and it is reset on resume. Then nav_doors.DoorWait: "door_ask" at
+    once and again at DOOR_REASK_S; two "clear" answers in a row resume
+    (the same goal sent again, the alternative count untouched); at
+    DOOR_WAIT_S it gives up into the stuck path (`no_progress` -> auto). One
+    wait per door per leg.
+  * After a resume, "door_thanks" once: when the robot has been inside the
+    door and left it on the far side, or has DOOR_THANKS_PROGRESS_M less to go,
+    within DOOR_THANKS_WINDOW_S.
+  * Every end (`_end`: E-Stop, a take-over, Release, Stop mission, the cloud-
+    loss policy, a new goal) ends the wait, clears `door_wait` and stops the
+    line being said -- only that line (VoiceLines.stop). Nothing is resent.
+  * `on_door_event(kind, label)`: "asked", "through", "gave_up", for the run
+    log (MissionExecutor.door_event).
+
 WHICH WORDS COUNT
 -----------------
 NavLink numbers goals and drops any goal_state word that names an earlier one,
@@ -233,6 +272,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from clock import utc_now
 from dobot_adapter import SdkExecutionError
 from joy_mapping import JOY_HZ
+import nav_doors
 import nav_stuck
 from nav_link import NavLinkError
 from nav_relay_process import IDLE_STILL_V_MPS, IDLE_STILL_W_RADPS
@@ -346,6 +386,27 @@ class _Stuck:
 
 
 @dataclass
+class _DoorHold:
+    """A leg held short of a shut door (DOOR PROMPTS)."""
+
+    door: "nav_doors.Door"
+    wait: "nav_doors.DoorWait"
+    started: float          # self._clock()
+    cause: str              # "blocked", "detour", or the stuck reason
+    robot: Optional[tuple]
+    model: object           # the NavDoorWait on the wire
+
+
+@dataclass
+class _Thanks:
+    """After a resume: "door_thanks" once the robot is through."""
+
+    door: "nav_doors.Door"
+    since: float
+    start_left: Optional[float]
+
+
+@dataclass
 class _Recheck:
     """A tap goal stopped by the walk check, waiting for its position."""
 
@@ -363,6 +424,11 @@ class _Recheck:
     last_check_at: Optional[float] = None
     # A good answer to this side's own check: (moved_m, turned_deg).
     confirmed: Optional[tuple] = None
+
+
+def voice_lines_wait_s() -> float:
+    """How long a door line waits for other speech (voice_lines.SPEECH_WAIT_S)."""
+    return 3.0
 
 
 def _utc_now_iso() -> str:
@@ -397,8 +463,34 @@ class NavGoalController:
         cruise_mps: float = 0.5,
         zone_check: Optional[Callable[[float, float], Optional[str]]] = None,
         stuck_schema=None,
+        door_wait_s: float = nav_doors.DOOR_WAIT_S,
+        door_reask_s: float = nav_doors.DOOR_REASK_S,
+        door_lookahead_m: float = nav_doors.DOOR_LOOKAHEAD_M,
+        door_schema=None,
     ) -> None:
         self._clock = clock
+        # DOOR PROMPTS (0.0.43). The schema (robot_state with NavDoorWait):
+        # None turns them off -- a device whose shared/ is older walks as before.
+        self._door_schema = door_schema if door_schema is not None else nav_doors.load_door_schema()
+        self._door_wait_s = door_wait_s
+        self._door_reask_s = door_reask_s
+        self._door_lookahead_m = door_lookahead_m
+        # The run's doors (set_run_doors) and its lines (set_voice: VoiceLines).
+        self._run_doors: tuple = ()
+        self._voice = None
+        # (kind, label) -> None: "asked" / "through" / "gave_up" (the run log).
+        self.on_door_event: Optional[Callable[[str, str], None]] = None
+        # The current leg's doors, the wait, and the thanks watch.
+        self._door_watch: Optional[nav_doors.DoorWatch] = None
+        self._door: Optional[_DoorHold] = None
+        self._thanks: Optional[_Thanks] = None
+        self._door_tasks: set[asyncio.Task] = set()
+        # The doorway question in flight, its latest answer (door_id, state,
+        # asked_at) and when it was last asked.
+        self._doorway_task: Optional[asyncio.Task] = None
+        self._doorway_answer: Optional[tuple] = None
+        self._doorway_asked_at: Optional[float] = None
+        self._last_excuse_me_at: Optional[float] = None
         # WHEN A WALK GETS STUCK. The schema (shared.schemas.robot_state with
         # NavStuck, 0.0.27): None turns stuck handling off -- a device whose
         # shared/ is older ends walks as before.
@@ -512,6 +604,20 @@ class NavGoalController:
         return None
 
     @property
+    def door_waiting(self) -> bool:
+        """A leg is held at a shut door (DOOR PROMPTS); it reads `active`."""
+        return self._door is not None
+
+    def set_run_doors(self, doors) -> None:
+        """The run's doors (nav_doors.Door, parsed), for the legs that start
+        from now on; () at the run's end."""
+        self._run_doors = tuple(doors or ())
+
+    def set_voice(self, voice) -> None:
+        """The voice_lines.VoiceLines the door prompts speak through."""
+        self._voice = voice
+
+    @property
     def rechecking(self) -> bool:
         """A goal stopped by the walk check is waiting for its position, or
         being sent again (it still reads `active`)."""
@@ -604,6 +710,7 @@ class NavGoalController:
             # published below, is what stays on the wire.
             self._clear_recheck()
             self._clear_stuck()
+            self._clear_doors()
             self._supervisor.disarm()
             self._status = self._status.model_copy(update={
                 "state": "canceled", "reason": "superseded", "updated_at": self._wall_clock()})
@@ -642,6 +749,7 @@ class NavGoalController:
             self._origin = self._robot_xy()
             self._alternatives = 0
             self._route = None
+            self._clear_doors()
         self._goal, self._initiated_by = goal, initiated_by
         self._arm_owner, self._speed_cap = owner, speed_cap
         self._publish()
@@ -657,6 +765,8 @@ class NavGoalController:
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
         self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, None))
+        if not resuming:
+            self._plan_doors(gen, goal)
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
         """Send the goal -- or the chosen `route` (a NavRouteOption), walked
@@ -801,15 +911,19 @@ class NavGoalController:
                 self._detector.measure(sample, self._robot_xy(), now)
         return self._detector.reason(now)
 
-    def _begin_stuck(self, reason: str) -> None:
+    def _begin_stuck(self, reason: str, *, door_checked: bool = False) -> None:
         """Hold the goal: disarm now, then stop, cancel, work out the options
-        and publish them (_enter_stuck)."""
+        and publish them (_enter_stuck). On a mission leg, a stuck spot at a
+        door that has had no wait yet waits there instead (DOOR PROMPTS);
+        `door_checked`: that wait has just given up."""
         self._supervisor.disarm()
         if self._route is not None:
             failed = list(self._route.points)
         else:
             sample = self._link.last_nav_path
             failed = list(sample.points) if sample is not None else []
+        if not door_checked and self._stuck_at_door(reason, failed):
+            return
         stuck = _Stuck(
             goal_id=self._status.goal_id, reason=reason, since=self._clock(), since_iso=self._wall_clock(),
             # A leg answers as its mission, whatever sent the leg.
@@ -929,6 +1043,306 @@ class NavGoalController:
         if (stuck is not None and stuck.phase == "computing" and stuck.task is not None
                 and not stuck.task.done() and stuck.task is not asyncio.current_task()):
             stuck.task.cancel()
+
+    # -- door prompts (DOOR PROMPTS in the module doc) ---------------------------
+
+    def _is_leg(self) -> bool:
+        return self._acquired is None and self._arm_owner is not None
+
+    def _doors_on(self) -> bool:
+        """Door waits for the current goal: a leg, doors, the schema, and
+        NAV_DOOR_WAIT_S above 0."""
+        return (self._door_schema is not None and self._door_wait_s > 0 and bool(self._run_doors)
+                and self._is_leg())
+
+    def _clear_doors(self, stop_speech: bool = False) -> None:
+        """Forget the leg's doors, the wait and the thanks. Synchronous. The
+        line being said stops with a wait, or with `stop_speech` (every end
+        but an arrival). A static plan still being worked out lands nowhere:
+        it checks the watch is still this one."""
+        hold, self._door = self._door, None
+        self._thanks = None
+        self._door_watch = None
+        self._doorway_answer = None
+        self._doorway_asked_at = None
+        task, self._doorway_task = self._doorway_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        if (hold is not None or stop_speech) and self._voice is not None:
+            self._voice.stop()
+
+    def _door_event(self, kind: str, door) -> None:
+        listener = self.on_door_event
+        if listener is None:
+            return
+        try:
+            listener(kind, door.label)
+        except Exception:  # noqa: BLE001 -- the run log never stops a walk
+            logger.exception("door event listener failed")
+
+    def _speak(self, key: str, wait_s: float = 0.0) -> None:
+        """Say a line in the background (VoiceLines: never under the E-Stop,
+        never over other speech). The walk never waits for it."""
+        voice = self._voice
+        if voice is None:
+            return
+        task = asyncio.ensure_future(voice.say(key, wait_s=wait_s))
+        self._door_tasks.add(task)
+        task.add_done_callback(self._door_tasks.discard)
+
+    def _plan_doors(self, gen: int, goal: NavGotoParams) -> None:
+        """At a leg's start: its static plan, and the doors on it."""
+        if not self._doors_on():
+            return
+        watch = nav_doors.DoorWatch(self._run_doors, lookahead_m=self._door_lookahead_m)
+        self._door_watch = watch
+        task = asyncio.ensure_future(self._plan_doors_now(gen, watch, goal))
+        self._door_tasks.add(task)
+        task.add_done_callback(self._door_tasks.discard)
+
+    async def _plan_doors_now(self, gen: int, watch: "nav_doors.DoorWatch", goal: NavGotoParams) -> None:
+        robot = self._robot_xy() or self._origin
+        route = None
+        if robot is not None:
+            try:
+                answer = await self._link.route_options(
+                    robot, (goal.x_m, goal.y_m), block_m=0.0, inflate_m=nav_stuck.INFLATE_M,
+                    budget_s=nav_stuck.OPTIONS_BUDGET_S, static=True)
+                if answer.routes:
+                    route = list(answer.routes[0].points)
+            except NavLinkError as exc:
+                logger.info("nav goal %s: no static plan for its doors (%s)",
+                            self._status.goal_id if self._status else "?", exc)
+        if self._door_watch is not watch or gen != self._gen:
+            return
+        watch.plan(route)
+        if watch.crossings:
+            logger.info("nav goal %s crosses %s", self._status.goal_id,
+                        ", ".join(f"{c.door.label} at {c.along_m:.1f} m" for c in watch.crossings))
+
+    def _ask_doorway(self, door, robot) -> None:
+        """Ask the relay about `door`, at most once per DOORWAY_POLL_S."""
+        if robot is None or (self._doorway_task is not None and not self._doorway_task.done()):
+            return
+        now = self._clock()
+        if self._doorway_asked_at is not None and now - self._doorway_asked_at < nav_doors.DOORWAY_POLL_S:
+            return
+        self._doorway_asked_at = now
+        self._doorway_task = asyncio.ensure_future(self._doorway_query(door, robot, now))
+
+    async def _doorway_query(self, door, robot, asked_at: float) -> None:
+        state = await self._link.doorway(door.polygon, robot, nav_stuck.INFLATE_M)
+        self._doorway_answer = (door.door_id, state, asked_at)
+
+    def _take_doorway(self, door, since: float) -> Optional[str]:
+        answer = self._doorway_answer
+        if answer is None or answer[0] != door.door_id or answer[2] < since:
+            return None
+        self._doorway_answer = None
+        return answer[1]
+
+    def _watch_doors(self) -> bool:
+        """The tick's door check on a walking leg. True when it has started a
+        wait (the tick then judges nothing else)."""
+        watch = self._door_watch
+        if (watch is None or not watch.planned or not self._accepted or not self._supervisor.armed
+                or self._route is not None or self._door is not None or not self._doors_on()):
+            return False
+        robot = self._robot_xy()
+        ahead = watch.first_ahead(robot)
+        if ahead is None:
+            return False
+        sample = self._link.last_nav_path
+        if sample is not None and not sample.planning_failed and len(sample.points) >= 2:
+            static_left = watch.remaining(tuple(sample.points[0]))
+            if watch.detour(sample.points, sample.length_m, ahead, static_left):
+                logger.warning("nav goal %s: Nav2 planned round %s (%.1f m against %.1f m through it)",
+                               self._status.goal_id, ahead.label, sample.length_m or 0.0, static_left or 0.0)
+                self._begin_door_wait(ahead, "detour")
+                return True
+        due = watch.next_due(robot)
+        if due is None:
+            return False
+        state = self._take_doorway(due, 0.0)
+        if state == "blocked":
+            self._begin_door_wait(due, "blocked")
+            return True
+        self._ask_doorway(due, robot)
+        return False
+
+    def _stuck_at_door(self, reason: str, failed: list) -> bool:
+        """The backstop (and "excuse me"): on a leg, True when the stuck spot
+        is at a door with no wait yet, which then waits."""
+        if self._door_schema is None or not self._is_leg():
+            return False
+        robot = self._robot_xy()
+        watch = self._door_watch
+        if watch is None and self._doors_on():
+            watch = self._door_watch = nav_doors.DoorWatch(self._run_doors, lookahead_m=self._door_lookahead_m)
+            watch.plan(None)
+        if watch is not None and self._doors_on():
+            spot = nav_stuck.stuck_spot(failed, robot) or robot
+            door = watch.near_stuck(spot)
+            if door is not None:
+                self._begin_door_wait(door, reason)
+                return True
+            if watch.near_stuck(spot, include_waited=True) is not None:
+                return False  # stuck again at a door it has waited at: straight on
+        self._excuse_me()
+        return False
+
+    def _excuse_me(self) -> None:
+        if self._voice is None or self._door_wait_s <= 0:
+            return
+        now = self._clock()
+        if self._last_excuse_me_at is not None and now - self._last_excuse_me_at < nav_doors.EXCUSE_ME_MIN_GAP_S:
+            return
+        self._last_excuse_me_at = now
+        self._speak("excuse_me")
+
+    def _begin_door_wait(self, door, cause: str) -> None:
+        """Hold short of `door`: disarm now; stop and cancel; ask."""
+        self._supervisor.disarm()
+        watch = self._door_watch
+        if watch is not None:
+            watch.mark_waited(door)
+        now = self._clock()
+        wait = nav_doors.DoorWait(now, wait_s=self._door_wait_s, reask_s=self._door_reask_s)
+        since = nav_stuck_now()
+        model = self._door_schema.NavDoorWait(
+            door_id=door.door_id, label=door.label, since=since.isoformat(),
+            give_up_by=(since + timedelta(seconds=self._door_wait_s)).isoformat(), asks=1)
+        hold = _DoorHold(door=door, wait=wait, started=now, cause=cause, robot=self._robot_xy(), model=model)
+        self._door = hold
+        self._thanks = None
+        self._doorway_answer = None
+        self._status = self._status.model_copy(update={
+            "state": "active", "reason": None, "door_wait": model, "updated_at": self._wall_clock()})
+        logger.warning("nav goal %s: %s is shut (%s); holding and asking for it to be opened "
+                       "(up to %.0f s)", self._status.goal_id, door.label, cause, self._door_wait_s)
+        self._publish()
+        task = asyncio.ensure_future(self._hold_at_door(hold))
+        self._door_tasks.add(task)
+        task.add_done_callback(self._door_tasks.discard)
+        if wait.tick(now, None) == "ask":
+            self._speak("door_ask", voice_lines_wait_s())
+            self._door_event("asked", door)
+
+    async def _hold_at_door(self, hold: _DoorHold) -> None:
+        try:
+            await self._drive.stop()
+        except Exception:
+            logger.exception("nav drive stop failed while holding at a door")
+        if hold.cause != "nav2_aborted" and self._door is hold:
+            await self._link.cancel_goal()  # never raises
+
+    async def _check_door(self, hold: _DoorHold) -> None:
+        """One look at a leg held at a door: re-ask, resume or give up."""
+        holder = self._safety.control_owner
+        if self._safety.estop_active or holder != self._arm_owner:
+            why = "the E-Stop is latched" if self._safety.estop_active else f"control is held by {holder or 'nobody'}"
+            logger.warning("nav goal %s: the wait at %s ended (%s)", self._status.goal_id, hold.door.label, why)
+            await self._end_and_wait(self._gen, "canceled", "door_wait_ended", stop=True, cancel=False)
+            return
+        now = self._clock()
+        action = hold.wait.tick(now, self._take_doorway(hold.door, hold.started))
+        if action == "reask":
+            hold.model = hold.model.model_copy(update={"asks": hold.wait.asks})
+            self._status = self._status.model_copy(update={"door_wait": hold.model,
+                                                           "updated_at": self._wall_clock()})
+            self._publish()
+            self._speak("door_ask", voice_lines_wait_s())
+        elif action == "resume":
+            self._door_resume(hold)
+        elif action == "give_up":
+            self._door_give_up(hold)
+        else:
+            self._ask_doorway(hold.door, self._robot_xy() or hold.robot)
+
+    def _door_resume(self, hold: _DoorHold) -> None:
+        """The door is open: the same goal again, under the same id."""
+        self._door = None
+        if self._voice is not None:
+            self._voice.stop()  # the ask, if it is still playing
+        now = self._clock()
+        robot = self._robot_xy()
+        watch = self._door_watch
+        left = watch.remaining(robot) if watch is not None else None
+        if left is None and robot is not None and self._goal is not None:
+            left = math.hypot(self._goal.x_m - robot[0], self._goal.y_m - robot[1])
+        self._thanks = _Thanks(door=hold.door, since=now, start_left=left)
+        self._detector.reset(now)
+        self._route_sampled_at = None
+        logger.info("nav goal %s: %s is open; walking on", self._status.goal_id, hold.door.label)
+        why = self._link.unavailable_reason()
+        if why is None and self._safety.control_owner != self._arm_owner:
+            why = f"control is held by {self._safety.control_owner or 'nobody'}"
+        if why is None:
+            why = self._supervisor.may_drive(self._arm_owner)
+        if why is not None:
+            self._end(self._gen, "refused", f"door_resume: {why}", stop=True, cancel=False)
+            return
+        self._gen += 1
+        gen = self._gen
+        if self._settled is not None:
+            self._settled.set()
+        settled = self._settled = asyncio.Event()
+        self._accepted = False
+        self._status = self._status.model_copy(update={
+            "state": "active", "reason": None, "door_wait": None, "updated_at": self._wall_clock()})
+        self._publish()
+        task = asyncio.ensure_future(self._door_hand_over(gen, settled))
+        self._door_tasks.add(task)
+        task.add_done_callback(self._door_tasks.discard)
+
+    async def _door_hand_over(self, gen: int, settled: asyncio.Event) -> None:
+        try:
+            await self._hand_over(gen, self._goal, settled)
+        except SdkExecutionError as exc:
+            logger.warning("nav goal %s did not walk on after the door: %s",
+                           self._status.goal_id if self._status else "?", exc)
+            return
+        if gen != self._gen or not self._accepted:
+            return
+        self._supervisor.arm(self._arm_owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, None))
+
+    def _door_give_up(self, hold: _DoorHold) -> None:
+        """Nobody opened it: the leg's usual way on (`no_progress` -> auto)."""
+        self._door = None
+        if self._voice is not None:
+            self._voice.stop()
+        logger.warning("nav goal %s: %s stayed shut for %.0f s; rerouting", self._status.goal_id,
+                       hold.door.label, self._door_wait_s)
+        self._door_event("gave_up", hold.door)
+        self._status = self._status.model_copy(update={"door_wait": None})
+        if self._stuck_schema is None:
+            self._end(self._gen, "aborted", "no_progress", stop=True, cancel=False)
+            return
+        self._begin_stuck("no_progress", door_checked=True)
+
+    def _watch_thanks(self) -> None:
+        thanks = self._thanks
+        if thanks is None or self._door is not None:
+            return
+        now = self._clock()
+        if now - thanks.since > nav_doors.DOOR_THANKS_WINDOW_S:
+            self._thanks = None
+            return
+        if not self._accepted:
+            return
+        robot = self._robot_xy()
+        watch = self._door_watch
+        through = watch is not None and watch.passed(robot, thanks.door)
+        if not through and thanks.start_left is not None and robot is not None:
+            left = watch.remaining(robot) if watch is not None else None
+            if left is None and self._goal is not None:
+                left = math.hypot(self._goal.x_m - robot[0], self._goal.y_m - robot[1])
+            through = left is not None and thanks.start_left - left >= nav_doors.DOOR_THANKS_PROGRESS_M
+        if through:
+            self._thanks = None
+            logger.info("nav goal %s: through %s", self._status.goal_id, thanks.door.label)
+            self._speak("door_thanks", voice_lines_wait_s())
+            self._door_event("through", thanks.door)
 
     # -- placing the robot -------------------------------------------------
 
@@ -1092,9 +1506,14 @@ class NavGoalController:
             await self.stop("refused", "joy_unusable: remote active")
         elif self._recheck is not None:
             await self._check_recheck(self._recheck)
+        elif self._door is not None:
+            await self._check_door(self._door)
         elif self._stuck is not None:
             await self._check_stuck(self._stuck)
         else:
+            self._watch_thanks()
+            if self._watch_doors():
+                return
             reason = self._detect_stuck()
             if reason is not None:
                 self._begin_stuck(reason)
@@ -1311,6 +1730,10 @@ class NavGoalController:
             # The goal Nav2 was walking was cancelled when it got stuck.
             logger.debug("nav goal %d said %s while it is held stuck; ignored", seq, word)
             return
+        if self._door is not None:
+            # Cancelled when it was held at the door (DOOR PROMPTS).
+            logger.debug("nav goal %d said %s while it is held at a door; ignored", seq, word)
+            return
         gen = self._gen
         if word == "accepted":
             self._accepted = True
@@ -1371,9 +1794,15 @@ class NavGoalController:
         # a stuck one ends here too, keeping `stuck` on its terminal status.
         self._clear_recheck()
         self._clear_stuck()
+        # A door wait ends here too, and is never resumed. Its line -- any
+        # door-prompt line -- stops, unless the walk simply arrived (a
+        # "thank you" said on the way in plays out).
+        self._clear_doors(stop_speech=state != "succeeded")
         owner = self._acquired  # only a hold this goal took itself is released
-        self._status = self._status.model_copy(
-            update={"state": state, "reason": reason, "updated_at": self._wall_clock()})
+        update = {"state": state, "reason": reason, "updated_at": self._wall_clock()}
+        if getattr(self._status, "door_wait", None) is not None:
+            update["door_wait"] = None
+        self._status = self._status.model_copy(update=update)
         if self._settled is not None:
             self._settled.set()
         logger.info("nav goal %s %s%s", self._status.goal_id, state, f" ({reason})" if reason else "")

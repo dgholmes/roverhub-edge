@@ -191,3 +191,21 @@ def test_defaults_match_the_spec():
 def test_door_is_hashable_and_plain():
     door = Door("d", "Lab", 0, ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0)))
     assert {door: 1}[door] == 1
+
+
+def test_detour_against_what_is_left_of_the_static_plan():
+    watch = _watch()
+    round_it = [(4.0, 0.0), (4.0, 2.0), (6.0, 2.0), (6.0, 0.0), (10.0, 0.0)]   # 10 m from x = 4
+    assert watch.detour(round_it, 10.0, watch.doors[0], static_len=6.0) is True
+    assert watch.detour(round_it, 10.0, watch.doors[0]) is False             # against the whole 10 m
+
+
+def test_near_stuck_can_include_a_waited_door():
+    watch = _watch()
+    watch.mark_waited(watch.doors[0])
+    assert watch.near_stuck((4.1, 0.0), include_waited=True).door_id == "d1"
+
+
+def test_load_door_schema():
+    from shared.schemas import robot_state
+    assert nav_doors.load_door_schema() is robot_state
