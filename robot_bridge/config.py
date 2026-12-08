@@ -298,6 +298,15 @@ class BridgeConfig:
     # 2-15 s after two such stops). Past it the goal ends as before. 0..60 s;
     # 0 turns the wait off and every such stop ends the goal at once.
     nav_resume_wait_s: float = 15.0
+    # Dobot's own obstacle avoidance off while a Nav2 walk is armed, and back
+    # on when it ends (nav_avoidance.AvoidanceHold, 2026-12-08). Only "false"
+    # keeps it as the operator left it during walks.
+    nav_dobot_avoidance_off: bool = True
+    # The walk's top speed while perception sees someone within
+    # nav_people_near_m on the front camera (nav_avoidance.PeopleSlow). 0
+    # turns the slowdown off. 0.3 m/s stops in ~0.1 m (2026-12-08 13:12).
+    nav_people_speed_mps: float = 0.3
+    nav_people_near_m: float = 2.5
     # When a walk gets stuck (nav_stuck.py, schema 0.0.27): no successful plan
     # for NAV_STUCK_NO_ROUTE_S in a row, or less than NAV_STUCK_MIN_PROGRESS_M
     # closer to the goal in NAV_STUCK_PROGRESS_WINDOW_S; 0 turns that rule
@@ -584,6 +593,12 @@ class BridgeConfig:
                 "nav_resume_wait_s (NAV_RESUME_WAIT_S) must be a finite number in 0..60 s "
                 f"-- 0 turns the position re-check after a walk-check stop off -- got {wait!r}"
             )
+        # Above 0.5 m/s it would not slow anything (MPPI's vx_max).
+        for name, env, low, high in (("nav_people_speed_mps", "NAV_PEOPLE_SPEED_MPS", 0.0, 0.5),
+                                     ("nav_people_near_m", "NAV_PEOPLE_NEAR_M", 0.5, 10.0)):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not (math.isfinite(value) and low <= value <= high):
+                raise ValueError(f"{name} ({env}) must be a finite number in {low:g}..{high:g}, got {value!r}")
         for name, env, low, high in (
                 ("nav_stuck_no_route_s", "NAV_STUCK_NO_ROUTE_S", 0.0, 120.0),
                 ("nav_stuck_progress_window_s", "NAV_STUCK_PROGRESS_WINDOW_S", 0.0, 300.0),
@@ -677,6 +692,9 @@ class BridgeConfig:
             nav_idle_relocalise=os.environ.get("NAV_IDLE_RELOCALISE", "true").strip().lower() != "false",
             nav_walk_check=os.environ.get("NAV_WALK_CHECK", "true").strip().lower() != "false",
             nav_resume_wait_s=float(os.environ.get("NAV_RESUME_WAIT_S", "15.0")),
+            nav_dobot_avoidance_off=os.environ.get("NAV_DOBOT_AVOIDANCE_OFF", "true").strip().lower() != "false",
+            nav_people_speed_mps=float(os.environ.get("NAV_PEOPLE_SPEED_MPS", "0.3")),
+            nav_people_near_m=float(os.environ.get("NAV_PEOPLE_NEAR_M", "2.5")),
             nav_stuck_no_route_s=float(os.environ.get("NAV_STUCK_NO_ROUTE_S", "10")),
             nav_stuck_progress_window_s=float(os.environ.get("NAV_STUCK_PROGRESS_WINDOW_S", "30")),
             nav_stuck_min_progress_m=float(os.environ.get("NAV_STUCK_MIN_PROGRESS_M", "0.3")),

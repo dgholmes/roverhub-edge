@@ -618,6 +618,27 @@ def build_nav_controller(
     )
 
 
+def attach_nav_avoidance(config: BridgeConfig, nav: Optional[NavGoalController], adapter,
+                         latest_state: _LatestState, greeter, sender: CommandSender):
+    """Wire nav_avoidance into the supervisor; the AvoidanceHold to run, or
+    None (nav off, or NAV_DOBOT_AVOIDANCE_OFF=false)."""
+    if nav is None:
+        return None
+    from nav_avoidance import AvoidanceHold, PeopleSlow, avoidance_path
+    if config.nav_people_speed_mps > 0.0:
+        feed = greeter.people_distances if greeter is not None else (lambda: None)
+        nav.supervisor.people = PeopleSlow(feed, speed_mps=config.nav_people_speed_mps,
+                                           near_m=config.nav_people_near_m)
+    if not config.nav_dobot_avoidance_off:
+        logger.info("NAV_DOBOT_AVOIDANCE_OFF=false: Dobot's obstacle avoidance stays as set during Nav2 walks")
+        return None
+    hold = AvoidanceHold(adapter.enable_obstacle_avoidance, lambda: latest_state.obstacle_avoidance,
+                         avoidance_path(config.bridge_state_dir))
+    nav.supervisor.on_walk = hold.walking
+    sender.attach_avoidance_hold(hold)
+    return hold
+
+
 def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, robot_id: str) -> None:
     """A tap goal the walk check stopped is resent, once its position is
     confirmed, through the sender's NAV_GOTO path (nav_goals RE-CHECKING THE
@@ -1414,6 +1435,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # `sender`, so every greeting meets the same gate as a Greet press.
     greeter = build_greeter(config, sender, greeter_inputs(
         safety, lambda: executor, latest_state, latest_battery, adapter), publish_state)
+    # While Nav2 walks: Dobot's own avoidance off, and a slower walk with
+    # people near (nav_avoidance.py).
+    avoidance_hold = attach_nav_avoidance(config, nav, adapter, latest_state, greeter, sender)
     # Who holds control is part of /state (spec 7.4) and is published as soon
     # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
     # release, idle power-down's release (final review M6).
@@ -1591,6 +1615,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
+            # Dobot's avoidance off while Nav2 walks, back on after (nav_avoidance.py).
+            *([avoidance_hold.run(drive_stop)] if avoidance_hold is not None else []),
             # Greeter mode: perception's people in, greetings out (greeter.py).
             *([greeter.run(drive_stop, config.greeter_people_port, log_distances=config.greeter_log_distances)]
               if greeter is not None else []),

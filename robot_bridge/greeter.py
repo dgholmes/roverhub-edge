@@ -855,6 +855,15 @@ class Greeter:
 
     # -- running -----------------------------------------------------------
 
+    def people_distances(self, max_age_s: float = FEED_STALE_S) -> Optional[List[Optional[float]]]:
+        """Each person's distance estimate (None where there is none) in the
+        latest frame, or None when there is no frame newer than `max_age_s`.
+        For the walk's slowdown near people (nav_avoidance.PeopleSlow)."""
+        latest = self._latest
+        if latest is None or self._clock() - latest.received_at > max_age_s:
+            return None
+        return [distance_estimate(p, self._camera, depth_lookup=self._depth_lookup)[0] for p in latest.people]
+
     def nearest(self) -> Optional[Tuple[str, float, str]]:
         """(track id, metres, source) of the nearest person in the latest
         frame with a distance, or None. For measuring the camera (guide 19)."""

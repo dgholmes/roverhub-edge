@@ -526,6 +526,13 @@ class NavSupervisor:
         # Called with the reason after a refusal has stopped the drive and
         # cancelled the goal, so the operator can be told. Never affects the stop.
         self.on_refusal: Optional[Callable[[str], None]] = None
+        # Told True when a walk is armed and False when it ends, however it
+        # ends (nav_avoidance.AvoidanceHold: Dobot's own obstacle avoidance
+        # off while Nav2 walks). Synchronous; a failure never affects a walk.
+        self.on_walk: Optional[Callable[[bool], None]] = None
+        # The slowdown with people near (nav_avoidance.PeopleSlow), wired by
+        # main once perception's feed exists; None: no slowdown.
+        self.people = None
         # The walk check (NAV_WALK_CHECK): judges the relay child's reports on
         # the armed goal; the link hands it each one as it is read.
         self.walk_gate = WalkLocalisationGate(enabled=walk_check)
@@ -570,10 +577,21 @@ class NavSupervisor:
         self._tight_moves.reset()
         self._escape.reset()
         self._turnaround.reset()
+        if self.people is not None:
+            self.people.reset()
         self.refusal = None
         self.walk_gate.begin()
         self._closed_loop_goal(begin=True)
         self._walk_score(begin=True)
+        self._tell_walk(True)
+
+    def _tell_walk(self, active: bool) -> None:
+        listener = self.on_walk
+        if listener is not None:
+            try:
+                listener(active)
+            except Exception:
+                logger.exception("nav walk listener failed")
 
     def disarm(self) -> None:
         """Stop forwarding; the next tick stops any drive in progress."""
@@ -584,6 +602,7 @@ class NavSupervisor:
         self._end_walk_gate()
         self._closed_loop_goal(begin=False)
         self._walk_score(begin=False)
+        self._tell_walk(False)
 
     def _walk_score(self, begin: bool) -> None:
         """A goal's start or end for the walk scorecard; the end logs it once.
@@ -611,6 +630,9 @@ class NavSupervisor:
             if turnaround is not None:
                 logger.info("turnarounds, last nav goal: %s", turnaround)
             self._turnaround.reset()
+            people = self.people.summary() if self.people is not None else None
+            if people is not None:
+                logger.info("people, last nav goal: %s", people)
             if score is not None:
                 logger.info("walk score, last nav goal: %s", score.line())
                 listener = self.on_walk_score
@@ -813,6 +835,9 @@ class NavSupervisor:
         near = self._approach_cap()
         if near is not None:
             cap = near if cap is None else min(cap, near)
+        people = self._people_cap()
+        if people is not None:
+            cap = people if cap is None else min(cap, people)
         linear = math.hypot(vx, vy)
         if cap is not None and linear > cap:
             # One factor for all three (orchestrator's ruling 2, 2026-11-11):
@@ -854,6 +879,15 @@ class NavSupervisor:
         if report is None:
             return False
         return report.clear and self._clock() - report.captured_at <= REAR_FRESH_S
+
+    def _people_cap(self) -> Optional[float]:
+        if self.people is None:
+            return None
+        try:
+            return self.people.cap(self._clock())
+        except Exception:
+            logger.exception("people slowdown failed")
+            return None
 
     def _turn_room(self) -> bool:
         report = getattr(self._link, "last_rear", None)
@@ -936,6 +970,7 @@ class NavSupervisor:
             self._end_walk_gate()
             self._closed_loop_goal(begin=False)
             self._walk_score(begin=False)
+            self._tell_walk(False)
             try:
                 await self._link.cancel_goal()
             except Exception:
