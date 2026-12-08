@@ -15,6 +15,9 @@ parent's job; a velocity publisher here would be a second control path.
 stdin  one JSON object per line:
          {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
+         {"skip_wait": true}                           cut the tree's recovery wait
+                                                 short (tight_spot, "when the
+                                                 steering finds no move")
          {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n, "restore": true}}
                                                 place the robot (see LOCALISING);
                                                 `restore` (optional) marks the
@@ -172,6 +175,23 @@ stdout one JSON object per line:
                                                  whenever the mode changes
                                                  ("amcl": status null; "cloud"
                                                  before its first status: null)
+         {"speed_limit": {"value": float, "percentage": bool}}
+                                                 each /speed_limit message
+         {"rear": {"clear": bool}}               whether the box behind the body
+                                                 is free of lethal costmap cells
+                                                 (tight_spot.REAR_BOX), each decide
+                                                 tick it changes, else every 0.5 s
+         {"steering_failed": {"boxed_in": bool}}  controller_server logged
+                                                 "Optimizer fail to compute
+                                                 path"; boxed_in: something was
+                                                 inside the turn circle at the
+                                                 last decide tick (within 1 s)
+                                                 (nav_stack speed_cap: 40 %
+                                                 while something is in the
+                                                 body's path, 0 = no limit,
+                                                 re-sent every 1 s); the
+                                                 bridge's goal arrival reads
+                                                 it (nav_supervisor ARRIVAL)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -609,10 +629,20 @@ from tight_spot import (
     DECIDE_HZ,
     DISCOVERY_CALL_S,
     DISCOVERY_CHECK_HZ,
+    BOXED_IN_FRESH_S,
+    REAR_BOX,
+    REAR_REPEAT_S,
+    TURN_ROOM_RADIUS_M,
+    SKIP_WAIT_REPEAT_S,
+    SKIP_WAIT_TOPIC,
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
+    SkipWait,
+    is_steering_failure,
     plugin_names,
+    rear_line,
+    steering_failed_line,
 )
 
 MAP_FRAME = "map"
@@ -930,6 +960,9 @@ LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
 # A failing decide tick says so at most this often: it runs 5 times a second.
 TIGHT_ERROR_EVERY_S = 30.0
+# An odom report older than this is no measure of whether the robot walks
+# now: the tight-spot decider then counts it as not walking (unknown).
+TIGHT_ODOM_FRESH_S = 1.0
 
 
 def _xy(value) -> "tuple | None":
@@ -1121,11 +1154,13 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return ("exactly one of goal, cancel, initial_pose, locate_check, load_map, follow, "
-                "clear_costmaps, route_options per line")
+        return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
+                "follow, clear_costmaps, route_options per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
+    if key == "skip_wait":
+        return {"skip_wait": True} if value is True else "skip_wait must be true"
     if key == "goal":
         pose = _with_id(value, _pose_fields(value, need_yaw=False))
         return pose if isinstance(pose, str) else {"goal": pose}
@@ -1800,6 +1835,22 @@ def goal_state_for_status(status: int) -> str:
     if status == STATUS_CANCELED:
         return "canceled"
     return "aborted"
+
+
+# nav_stack speed_cap's topic (nav2_quad.yaml speed_cap.speed_limit_topic).
+SPEED_LIMIT_TOPIC = "/speed_limit"
+
+
+def speed_limit_line(value, percentage) -> "dict | None":
+    """The `speed_limit` line for one nav2_msgs/SpeedLimit, or None for a
+    value that is not a finite number."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return {"speed_limit": {"value": value, "percentage": bool(percentage)}}
 
 
 def goal_state_line(word: str, goal_id: "int | None") -> dict:
@@ -2919,7 +2970,9 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
+    from rcl_interfaces.msg import Log
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
     from rclpy.action import ActionClient
@@ -2932,7 +2985,7 @@ def main() -> int:
     from nav_msgs.msg import Path as NavPath
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import BatteryState, LaserScan
 
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
@@ -2957,6 +3010,8 @@ def main() -> int:
     # worker; None until then.
     # "walk_goal": (token, goal id) of the goal last begun, for the walk check.
     # "odom_wz": (wz, time.monotonic()) of the latest odom report.
+    # "odom_vx": (vx, time.monotonic()) of the same report: tight_spot's
+    # "not walking" (TIGHT_ODOM_FRESH_S).
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
     # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
     # its route_options.PlanGrid), built on first use (OTHER WAYS).
@@ -2970,7 +3025,7 @@ def main() -> int:
     # (CHOOSING THE CONTROLLER).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
-             "odom_wz": None, "initial_pose_at": None,
+             "odom_wz": None, "odom_vx": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
              "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
              "follow_token": None}
@@ -3008,6 +3063,7 @@ def main() -> int:
                 still.add(report["vx"], report["vy"], report["wz"], report["t"])
                 with state_lock:
                     state["odom_wz"] = (report["wz"], report["t"])
+                    state["odom_vx"] = (report["vx"], report["t"])
         except Exception as exc:  # noqa: BLE001
             if not odom_failed["said"]:
                 odom_failed["said"] = True
@@ -3132,6 +3188,19 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+
+    # speed_cap's answer, for the bridge's goal arrival (nav_supervisor
+    # ARRIVAL): it publishes reliable + volatile, depth 10, as controller_server
+    # subscribes, and re-sends every second.
+    def on_speed_limit(msg) -> None:
+        try:
+            line = speed_limit_line(msg.speed_limit, msg.percentage)
+            if line is not None:
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"speed limit failed: {exc!r}"})
+
+    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit, 10)
     # Its own callback group, like the scan feed: ~44 Hz in the default group
     # would queue /cmd_vel behind it. Sensor-data QoS (best effort) matches
     # odom_tf's reliable writer, and a late twist is worth nothing anyway.
@@ -4097,7 +4166,7 @@ def main() -> int:
 
     # The decide tick's view of the local costmap: the LocalGrid decoded from
     # the stored messages it was built from, rebuilt only when one is new.
-    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None}
+    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None, "robot": None}
     tight_failed = {"at": None}
 
     def turn_clearance(now: float) -> "float | None":
@@ -4124,9 +4193,63 @@ def main() -> int:
                     grid.apply_update(update.x, update.y, update.width, update.height, update.data)
             turn_grid.update(full=full, n=len(updates), last=last, grid=grid, frame=frame)
         robot = latest_pose(turn_grid["frame"], BASE_FRAME)
+        turn_grid["robot"] = robot
         if robot is None:
             return None
         return turn_grid["grid"].nearest_lethal(robot[0], robot[1], TURN_RADIUS_M)
+
+    def rear_clear() -> bool:
+        """Whether REAR_BOX is clear, by the grid and pose turn_clearance()
+        just used; no fresh costmap or no pose is not clear."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return not grid.lethal_in_box(robot[0], robot[1], robot[2], REAR_BOX)
+
+    def turn_room() -> bool:
+        """Whether nothing lethal lies within TURN_ROOM_RADIUS_M of base_link,
+        by the grid and pose turn_clearance() just used; no fresh costmap or
+        no pose is no room."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return grid.nearest_lethal(robot[0], robot[1], TURN_ROOM_RADIUS_M) is None
+
+    rear_said = {"clear": None, "room": None, "at": -math.inf}
+    # The last decide tick's answer to "is anything inside the turn circle".
+    boxed = {"in": False, "at": -math.inf}
+
+    # WHEN THE STEERING FINDS NO MOVE (tight_spot.py): controller_server's
+    # log says so, and the bridge decides what to do about it.
+    def on_rosout(msg) -> None:
+        try:
+            if not is_steering_failure(msg.name, msg.msg):
+                return
+            now = time.monotonic()
+            boxed_in = boxed["in"] and now - boxed["at"] <= BOXED_IN_FRESH_S
+            _emit(steering_failed_line(boxed_in))
+        except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+            _emit({"error": f"rosout callback failed: {exc!r}"})
+
+    # /rosout's publishers are reliable and transient local; a reliable,
+    # volatile reader matches them and hears only what is new.
+    node.create_subscription(Log, "/rosout", on_rosout, QoSProfile(
+        depth=50, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE),
+        callback_group=MutuallyExclusiveCallbackGroup())
+
+    # The skip flag: IsBatteryLow in the tree subscribes with the system
+    # default QoS (reliable, volatile), so it is repeated, not latched.
+    skip_wait = SkipWait()
+    skip_pub = node.create_publisher(BatteryState, SKIP_WAIT_TOPIC, QoSProfile(
+        depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE))
+
+    def publish_skip_wait() -> None:
+        msg = BatteryState()
+        msg.percentage = float(skip_wait.value(time.monotonic()))
+        msg.present = False
+        skip_pub.publish(msg)
+
+    node.create_timer(SKIP_WAIT_REPEAT_S, publish_skip_wait, callback_group=MutuallyExclusiveCallbackGroup())
 
     def on_decide_tick() -> None:
         try:
@@ -4135,9 +4258,25 @@ def main() -> int:
             now = time.monotonic()
             with state_lock:
                 follow_token = state["follow_token"]
+                odom_vx = state["odom_vx"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), stuck)
+            # Measured forward speed, if fresh: tight_spot's "not walking".
+            forward = None
+            if odom_vx is not None and now - odom_vx[1] <= TIGHT_ODOM_FRESH_S:
+                forward = odom_vx[0]
+            turn_grid["robot"] = None
+            clearance = turn_clearance(now)
+            boxed["in"], boxed["at"] = clearance is not None, now
+            controllers.decide(now, clearance, stuck, forward)
+            # The rear, for a backward step (tight_moves.py): on change at
+            # once, and again every REAR_REPEAT_S so the bridge can tell fresh
+            # from old.
+            clear, room = rear_clear(), turn_room()
+            if (clear != rear_said["clear"] or room != rear_said["room"]
+                    or now - rear_said["at"] >= REAR_REPEAT_S):
+                rear_said.update(clear=clear, room=room, at=now)
+                _emit(rear_line(clear, room))
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:
@@ -4176,6 +4315,9 @@ def main() -> int:
                                      name="route-options", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
+                elif "skip_wait" in command:
+                    skip_wait.request(time.monotonic())
+                    publish_skip_wait()
                 elif "load_map" in command:
                     # Its own thread: a map server slow to answer must not hold
                     # up a cancel read after it (LOADING A MAP).

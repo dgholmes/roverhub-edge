@@ -709,7 +709,18 @@ speed_cap:
     frames: [base_footprint, base_link]   # identical: a static zero transform
     points: [1.50, 0.25, 1.50, -0.25, -0.45, -0.25, -0.45, 0.25]
     min_points: 4                 # the slow zone's: more than max_points 3
-    speed_limit_percent: 40.0     # the slow zone's x0.4
+    speed_limit_percent: 40.0     # the slow zone's x0.4: now the NEAREST step
+    # GRADED (2026-12-07): 40 % only for something within full_cap_gap_m of
+    # the nose, rising in a straight line to no limit at the front of
+    # `points` (1.50 - body_front_m = 1.12 m), in step_percent steps. The flat
+    # 40 % held MPPI to 0.2 m/s on 75 % of the office walk of 2026-12-07
+    # 16:43. Every gap still leaves cap x cruise x (time_before_collision +
+    # worst stop 0.891 s) + 0.05 m inside it (tests/test_footprint_and_zones.py):
+    # 0.468 m at 0.5, 1.096 m at 1.12. The ~0.13 m the cap takes to reach the
+    # robot (below) is not inside that margin, as before.
+    body_front_m: 0.38            # the footprint's nose
+    full_cap_gap_m: 0.5
+    step_percent: 10.0
     clear_hold_s: 1.0
     source_timeout_s: 1.0         # = collision_monitor.source_timeout
     repeat_s: 1.0

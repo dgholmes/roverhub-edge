@@ -9,8 +9,9 @@ while walking, not the 0.18 it does in place: Nav2's 0.14 became 0.36-0.41,
 ~2.5x the ask, and MPPI corrected back and forth at 0.28 Hz.
 
 So while walking (a forward target) a turn under WALK_TURN_DEADBAND_RADPS is
-no turn, one under WALK_TURN_CURVE's first speed scales linearly to stick 0
-(no lift), and above it the curve; open loop, no trim. A turn in place (no
+no turn, one under WALK_TURN_CURVE's first speed scales linearly from the
+stick where the robot starts to turn (WALK_TURN_ONSET_STICK, measured
+2026-12-07; no lift to a floor), and above it the curve; open loop, no trim. A turn in place (no
 forward target) keeps TURN_CURVE's floor and the trim. Each goal's summary
 reports the walking turn response by stick band, measured WALK_TURN_LAG_S
 after the stick, to calibrate the unmeasured low end.
@@ -19,7 +20,7 @@ import math
 
 import pytest
 
-from joy_mapping import JOY_HZ, TURN_CURVE, WALK_TURN_CURVE, stick_for
+from joy_mapping import JOY_HZ, TURN_CURVE, WALK_TURN_CURVE, WALK_TURN_ONSET_STICK, stick_for
 from joy_trim import (
     WALK_TURN_BANDS,
     WALK_TURN_DEADBAND_RADPS,
@@ -52,21 +53,40 @@ def test_the_deadband_edge():
     assert walk_turn_stick(WALK_TURN_DEADBAND_RADPS) > 0.0
 
 
-def test_under_the_curve_the_stick_is_linear_to_zero_and_never_lifted():
+def test_under_the_curve_the_stick_starts_where_the_robot_starts_to_turn():
+    """2026-12-07: walking, sticks under ~0.15 turned the robot not at all, so
+    scaling from stick 0 lost every correction under ~0.2 rad/s and the robot
+    drifted up to 0.5 m off its plan."""
     floor_stick, floor_speed = WALK_TURN_CURVE[0]
-    assert walk_turn_stick(0.14) == pytest.approx(0.1135, abs=1e-3)       # 0.30 * 0.14 / 0.37
-    for wz in (0.03, 0.05, 0.1, 0.2, 0.3, 0.36):
-        assert walk_turn_stick(wz) == pytest.approx(floor_stick * wz / floor_speed)
-        assert walk_turn_stick(wz) < floor_stick
+    onset = WALK_TURN_ONSET_STICK
+    assert walk_turn_stick(0.08) == pytest.approx(onset + (floor_stick - onset) * 0.08 / floor_speed)
+    for wz in (0.03, 0.05, 0.1, 0.14, 0.15):
+        stick = walk_turn_stick(wz)
+        assert onset < stick < floor_stick
+        assert stick == pytest.approx(onset + (floor_stick - onset) * wz / floor_speed)
     loop = ClosedLoop()
     for _ in range(50):
-        _, turn = loop.sticks(0.3, 0.14, _measured(wz=0.0), DT)
-        assert turn == pytest.approx(0.30 * 0.14 / 0.37)                  # never 0.3, never trimmed
+        _, turn = loop.sticks(0.3, 0.08, _measured(wz=0.0), DT)
+        assert turn == pytest.approx(walk_turn_stick(0.08))               # never trimmed
     assert loop.turn.trim == 0.0
 
 
+def test_a_turn_is_never_lifted_past_what_it_asked():
+    # The 2026-11-23 zigzag: every small turn lifted to stick 0.3 (0.37 rad/s
+    # walking). On the measured response, the stick for an ask never produces
+    # more than the ask: under the first point the response from the onset
+    # is linear up to it.
+    floor_stick, floor_speed = WALK_TURN_CURVE[0]
+    for wz in (0.03, 0.08, 0.12, 0.159):
+        stick = walk_turn_stick(wz)
+        expected = floor_speed * (stick - WALK_TURN_ONSET_STICK) / (floor_stick - WALK_TURN_ONSET_STICK)
+        assert expected == pytest.approx(wz)
+        assert stick < WALK_TURN_CURVE[1][0]
+
+
 def test_on_the_curve_the_walking_curve_gives_the_stick():
-    assert walk_turn_stick(0.37) == pytest.approx(0.30)                   # continuous at the joint
+    assert walk_turn_stick(0.16) == pytest.approx(0.24)                   # continuous at the joint
+    assert walk_turn_stick(0.37) == pytest.approx(0.30)
     assert walk_turn_stick(0.46) == pytest.approx(0.35)
     assert walk_turn_stick(0.63) == pytest.approx(0.45)
     assert walk_turn_stick(5.0) == pytest.approx(WALK_TURN_CURVE[-1][0])  # saturates
@@ -90,7 +110,7 @@ def test_left_and_right_are_mirror_images():
 
 def test_a_turn_in_place_is_unchanged_the_turn_curve_with_its_floor_and_trim():
     loop = ClosedLoop()
-    _, turn = loop.sticks(0.0, 0.05, None, DT)
+    _, turn = loop.sticks(0.0, 0.1, None, DT)
     assert turn == TURN_CURVE[0][0]                                       # lifted to the floor
     _, turn = loop.sticks(0.0, -0.5, None, DT)
     assert turn == pytest.approx(stick_for(-0.5, TURN_CURVE))
@@ -121,10 +141,10 @@ def _counts(loop):
 
 
 def test_the_response_pairs_a_measurement_with_the_stick_sent_the_lag_before():
-    # 30 ticks asking 0.14 (stick ~0.114, band 0.1-0.2), then 20 asking 0.46
+    # 30 ticks asking 0.03 (stick ~0.167, band 0.1-0.2), then 20 asking 0.46
     # (stick 0.35, band 0.3-0.4), the robot measured turning 0.12 then 0.50.
     loop = ClosedLoop()
-    _walk(loop, 0.14, 0.12, 30)
+    _walk(loop, 0.03, 0.12, 30)
     _walk(loop, 0.46, 0.50, 20)
     # Tick k (from 1) is at time (k-1)*DT; a fresh measurement pairs with the
     # stick in force WALK_TURN_LAG_S earlier, so the first ticks -- no history
@@ -138,7 +158,7 @@ def test_the_response_pairs_a_measurement_with_the_stick_sent_the_lag_before():
     response = loop.walk_response()
     # The 0.1-0.2 band saw 26 x 0.12 and 4 x 0.50 (the old stick, measured after the switch).
     old = (26 * 0.12 + 4 * 0.50) / 30
-    assert f"stick 0.1-0.2 (mean 0.11) -> {old:.2f} rad/s (n 30)" in response
+    assert f"stick 0.1-0.2 (mean 0.17) -> {old:.2f} rad/s (n 30)" in response
     assert f"stick 0.3-0.4 (mean 0.35) -> 0.50 rad/s (n {20 - lag_ticks})" in response
     for omitted in ("0.02-0.1", "0.2-0.3", "0.4+"):
         assert omitted not in response
@@ -149,7 +169,7 @@ def test_the_pairing_also_allows_for_the_measurement_age():
     # A measurement 0.3 s old shows the robot as it was 0.3 s ago, turning
     # under the stick sent 0.45 s ago.
     loop = ClosedLoop()
-    _walk(loop, 0.14, 0.12, 30)
+    _walk(loop, 0.03, 0.12, 30)
     before = _counts(loop)
     _walk(loop, 0.46, 0.50, 6, age_s=0.3)                                 # 6 ticks = 0.27 s
     after = _counts(loop)
@@ -159,11 +179,11 @@ def test_the_pairing_also_allows_for_the_measurement_age():
 
 def test_the_response_is_signed_so_turning_as_asked_is_positive():
     loop = ClosedLoop()
-    _walk(loop, -0.14, -0.10, 30)
-    assert "stick 0.1-0.2 (mean 0.11) -> 0.10 rad/s" in loop.walk_response()
+    _walk(loop, -0.03, -0.10, 30)
+    assert "stick 0.1-0.2 (mean 0.17) -> 0.10 rad/s" in loop.walk_response()
     loop = ClosedLoop()
-    _walk(loop, -0.14, 0.05, 30)                                          # turned the wrong way
-    assert "stick 0.1-0.2 (mean 0.11) -> -0.05 rad/s" in loop.walk_response()
+    _walk(loop, -0.03, 0.05, 30)                                          # turned the wrong way
+    assert "stick 0.1-0.2 (mean 0.17) -> -0.05 rad/s" in loop.walk_response()
 
 
 def test_only_walking_ticks_with_a_fresh_measurement_and_a_turn_count():
@@ -179,7 +199,7 @@ def test_only_walking_ticks_with_a_fresh_measurement_and_a_turn_count():
 
 
 @pytest.mark.parametrize("ask, band", [
-    (0.03, "0.02-0.1"), (0.1, "0.02-0.1"), (0.14, "0.1-0.2"), (0.3, "0.2-0.3"),
+    (0.03, "0.1-0.2"), (0.1, "0.2-0.3"), (0.14, "0.2-0.3"), (0.3, "0.2-0.3"),
     (0.46, "0.3-0.4"), (0.48, "0.3-0.4"), (0.63, "0.4+"), (2.0, "0.4+"),
 ])
 def test_each_ask_lands_in_its_stick_band(ask, band):
@@ -192,10 +212,10 @@ def test_each_ask_lands_in_its_stick_band(ask, band):
 
 def test_a_reset_clears_the_history_and_a_goal_end_the_response():
     loop = ClosedLoop()
-    _walk(loop, 0.14, 0.12, 30)
+    _walk(loop, 0.03, 0.12, 30)
     counted = sum(_counts(loop))
     loop.reset()                                                          # JoyDriver's next dt is 0
-    loop.sticks(0.3, 0.14, _measured(wz=0.12), 0.0)
+    loop.sticks(0.3, 0.03, _measured(wz=0.12), 0.0)
     assert sum(_counts(loop)) == counted                                  # nothing that far back yet
     summary = loop.end_goal()
     assert "walking turn response: stick 0.1-0.2" in summary
@@ -225,9 +245,11 @@ def test_a_forward_ask_at_or_over_the_minimum_while_stepping_still_gets_at_least
 
 def test_with_its_forward_ask_dropped_a_turn_is_a_turn_in_place():
     # The approach scales both axes down together near an obstacle; what is
-    # left of the turn is turned in place, with the floor and the trim.
+    # left of the turn is turned in place, with the floor and the trim --
+    # when it is a turn: a leftover under half the floor's speed is held at 0
+    # (test_joy_trim_small_turns.py, 2026-12-04).
     loop = ClosedLoop()
-    _, turn = loop.sticks(0.02, 0.05, _measured(vx=0.0), DT)
+    _, turn = loop.sticks(0.02, 0.1, _measured(vx=0.0), DT)
     assert turn >= TURN_CURVE[0][0]
 
 
@@ -344,7 +366,7 @@ def test_a_sidestep_turns_like_a_walk_never_lifted_to_the_in_place_floor():
         assert turn == pytest.approx(walk_turn_stick(0.14))               # never 0.3, never trimmed
     assert loop.turn.trim == 0.0
     # ...but a vy in the strafe dead band is no sidestep: an in-place turn.
-    _, turn = loop.sticks(0.0, 0.05, None, DT, vy=0.03)
+    _, turn = loop.sticks(0.0, 0.1, None, DT, vy=0.03)
     assert turn == TURN_CURVE[0][0]
 
 

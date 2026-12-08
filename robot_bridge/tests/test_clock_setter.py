@@ -153,3 +153,58 @@ def test_the_unit_grants_cap_sys_time():
 
     unit = (pathlib.Path(__file__).resolve().parents[2] / "deploy" / "roverhub-bridge.service").read_text()
     assert "AmbientCapabilities=CAP_SYS_TIME" in unit
+
+
+# ---- vouching for the clock to nav_service.sh (2026-12-04) -----------------------
+
+def _vouch_rig(tmp_path, offset):
+    rig = Rig(offset=offset)
+    rig.keeper._vouch_path = tmp_path / "state" / "clock.ok"
+    return rig, rig.keeper._vouch_path
+
+
+def test_a_right_clock_is_vouched_for(tmp_path):
+    rig, path = _vouch_rig(tmp_path, 0.3)
+    assert rig.keeper.vouch() is True
+    assert path.is_file() and '"offset_s": 0.3' in path.read_text()
+
+
+@pytest.mark.parametrize("offset", [None, 5.0, -2.0, OFF])
+def test_a_wrong_or_unknown_clock_removes_the_vouch(tmp_path, offset):
+    rig, path = _vouch_rig(tmp_path, 0.0)
+    rig.keeper.vouch()
+    assert path.is_file()
+    rig.offset = offset
+    assert rig.keeper.vouch() is False
+    assert not path.exists()
+
+
+def test_a_step_vouches_at_once(tmp_path):
+    rig, path = _vouch_rig(tmp_path, OFF)
+    assert not rig.keeper.vouch() and not path.exists()
+    run(rig.keeper.sync())
+    assert path.is_file()
+
+
+def test_no_path_no_vouch():
+    assert Rig(offset=0.0).keeper.vouch() is False
+
+
+def test_run_vouch_vouches_before_its_first_sleep(tmp_path):
+    rig, path = _vouch_rig(tmp_path, 0.1)
+
+    async def stop(_):
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        run(rig.keeper.run_vouch(sleep=stop))
+    assert path.is_file()
+
+
+def test_the_default_path_is_nav_service_s(monkeypatch, tmp_path):
+    from clock_setter import default_vouch_path
+    monkeypatch.delenv("NAV_CLOCK_OK_FILE", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    assert default_vouch_path() == tmp_path / "roverhub" / "clock.ok"
+    monkeypatch.setenv("NAV_CLOCK_OK_FILE", "/x/y.ok")
+    assert str(default_vouch_path()) == "/x/y.ok"

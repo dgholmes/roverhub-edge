@@ -22,7 +22,7 @@ import pytest
 import yaml
 
 from nav_stack.speed_cap import (CLEAR_HOLD_S, DEFAULTS, NO_LIMIT, CapState, count_inside,
-                                 rectangle_from_points, scan_xy)
+                                 gaps_inside, graded_percent, rectangle_from_points, scan_xy)
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 PARAMS = NAV_STACK / "config" / "nav2_quad.yaml"
@@ -235,6 +235,85 @@ def test_an_unknown_source_is_a_bug_not_data():
                                 dict(repeat_s=0.0), dict(source_timeout_s=0.0),
                                 dict(clear_hold_s=-1.0)])
 def test_a_meaningless_setting_is_refused(kw):
+    with pytest.raises(ValueError):
+        _state(**kw)
+
+
+# ---- graded by the gap (2026-12-07) ---------------------------------------------------------
+
+NOSE = 0.38
+FREE = 1.50 - NOSE
+
+
+def _graded(**kw):
+    return _state(full_cap_gap_m=0.5, free_gap_m=FREE, step_percent=10.0, **kw)
+
+
+def _ahead(state, gap, now, n=4):
+    state.observe(SOURCES[0], [gap] * n, now)
+    state.observe(SOURCES[1], [], now)
+
+
+def test_the_gap_is_measured_from_the_nose_and_beside_the_body_is_zero():
+    pts = np.array([[1.0, 0.0], [0.2, 0.1], [-0.4, 0.0], [1.3, 0.24], [1.6, 0.0], [0.9, 0.3]])
+    assert gaps_inside(pts, RECT, NOSE, 10).tolist() == pytest.approx([0.0, 0.0, 0.62, 0.92])
+    assert gaps_inside(pts, RECT, NOSE, 2).tolist() == [0.0, 0.0]
+    assert gaps_inside(np.empty((0, 2)), RECT, NOSE, 4).size == 0
+
+
+@pytest.mark.parametrize("gap, percent", [
+    (None, NO_LIMIT), (0.0, 40.0), (0.5, 40.0), (0.6, 40.0), (0.65, 50.0), (0.81, 70.0),
+    (1.0, 80.0), (1.11, 90.0), (FREE, NO_LIMIT), (3.0, NO_LIMIT),
+])
+def test_the_ramp(gap, percent):
+    assert graded_percent(gap, 40.0, 0.5, FREE, 10.0) == percent
+
+
+def test_the_ramp_rounds_down_and_never_below_the_floor():
+    values = [graded_percent(0.5 + i * 0.001, 40.0, 0.5, FREE, 10.0) for i in range(621)]
+    assert all(v == NO_LIMIT or (40.0 <= v < 100.0 and v % 10.0 == 0.0) for v in values)
+    assert values == sorted(values, key=lambda v: 100.0 if v == NO_LIMIT else v)
+
+
+def test_the_min_points_th_nearest_sets_the_gap():
+    # Three stray returns close in do not cap; the fourth point decides.
+    s = _graded()
+    for now in (0.0, 1.0):                          # (it starts capped for the hold)
+        s.observe(SOURCES[0], [0.1, 0.1, 0.1, 1.1], now)
+        s.observe(SOURCES[1], [], now)
+    assert s.gap(1.0) == pytest.approx(1.1)
+    assert s.limit(1.0) == 90.0
+
+
+def test_a_nearer_thing_slows_at_once_and_a_further_one_waits_the_hold():
+    s = _graded()
+    _ahead(s, 1.1, 0.0)
+    _ahead(s, 1.1, 1.0)
+    assert s.limit(1.0) == 90.0
+    _ahead(s, 0.65, 1.1)
+    assert s.limit(1.1) == 50.0                     # nearer: at once
+    _ahead(s, 1.1, 1.5)
+    assert s.limit(1.5) == 50.0                     # further: held
+    _ahead(s, 1.1, 2.1)
+    assert s.limit(2.1) == 90.0                     # 1.0 s after the 50 % read
+    _ahead(s, 1.1, 2.2, n=0)                        # the path clears
+    assert s.limit(2.2) == 90.0
+    _ahead(s, 1.1, 3.15, n=0)
+    assert s.limit(3.15) == NO_LIMIT
+
+
+def test_graded_a_silent_scan_still_holds_the_full_cap():
+    s = _graded()
+    _ahead(s, 1.1, 0.0)
+    assert s.limit(1.0) == 90.0
+    s.observe(SOURCES[0], [1.1] * 4, 2.0)
+    assert s.limit(2.0) == 40.0
+
+
+@pytest.mark.parametrize("kw", [dict(full_cap_gap_m=1.0, free_gap_m=0.5),
+                                dict(full_cap_gap_m=-0.1, free_gap_m=0.5),
+                                dict(step_percent=0.0)])
+def test_a_meaningless_ramp_is_refused(kw):
     with pytest.raises(ValueError):
         _state(**kw)
 

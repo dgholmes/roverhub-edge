@@ -250,6 +250,48 @@ class ScanReport:
 
 
 @dataclass(frozen=True)
+class RearReport:
+    """The child's latest `rear` line: whether the box behind the body is
+    free of lethal local-costmap cells (tight_spot.REAR_BOX), and whether the
+    turn-room circle is (tight_spot.TURN_ROOM_RADIUS_M). Unknown is sent as
+    not clear, and a line without `turn_room` (an older relay) as no room."""
+
+    clear: bool
+    captured_at: float  # monotonic, this process's clock
+    turn_room: bool = False
+
+
+@dataclass(frozen=True)
+class SteeringFailureReport:
+    """The child's latest `steering_failed` line: MPPI found no move
+    ("Optimizer fail to compute path"), and whether the robot was boxed in
+    (something inside its turn circle). tight_spot.py, "when the steering
+    finds no move"."""
+
+    boxed_in: bool
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class SpeedLimitReport:
+    """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
+    /speed_limit -- 40 % for something within 0.5 m of the nose, rising to 0
+    (no limit) at 1.12 m (graded, 2026-12-07); a step up only after 1 s;
+    re-sent every second."""
+
+    value: float
+    percentage: bool
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def limited(self) -> bool:
+        """Whether this caps the speed at all (Nav2: 0, or 100 %, is none)."""
+        if self.value <= 0.0:
+            return False
+        return not (self.percentage and self.value >= 100.0)
+
+
+@dataclass(frozen=True)
 class ControllerReport:
     """The child's latest `controller` line (nav_relay_process.py CHOOSING THE
     CONTROLLER): the controller Nav2's tree was told to walk with, whether
@@ -813,6 +855,9 @@ class NavLink:
         # after a restart, until the fresh child has asked controller_server).
         # The walk scorecard reads it; nothing decides on it.
         self.last_controller: Optional[ControllerReport] = None
+        self.last_speed_limit: Optional[SpeedLimitReport] = None
+        self.last_rear: Optional[RearReport] = None
+        self.last_steering_failure: Optional[SteeringFailureReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -989,6 +1034,9 @@ class NavLink:
         self.goal_state = None
         # The fresh child asks controller_server again and says what it chose.
         self.last_controller = None
+        self.last_speed_limit = None
+        self.last_rear = None
+        self.last_steering_failure = None
         self.restarts += 1
         await self.start()
 
@@ -1191,6 +1239,16 @@ class NavLink:
             await self._send({"cancel": True})
         except NavLinkError as exc:
             logger.warning("nav goal cancel not sent: %s", exc)
+            return False
+        return True
+
+    async def skip_wait(self) -> bool:
+        """Ask the child to cut the tree's recovery wait short. Never raises;
+        False when it could not be sent (the wait then runs its 5 s)."""
+        try:
+            await self._send({"skip_wait": True})
+        except NavLinkError as exc:
+            logger.warning("nav skip_wait not sent: %s", exc)
             return False
         return True
 
@@ -1451,6 +1509,29 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
+        elif "rear" in msg:
+            body = msg["rear"]
+            room = body.get("turn_room", False) if isinstance(body, dict) else None
+            if not isinstance(body, dict) or type(body.get("clear")) is not bool or type(room) is not bool:
+                self._skip(raw)
+                return
+            self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock(), turn_room=room)
+        elif "steering_failed" in msg:
+            body = msg["steering_failed"]
+            if not isinstance(body, dict) or type(body.get("boxed_in")) is not bool:
+                self._skip(raw)
+                return
+            self.last_steering_failure = SteeringFailureReport(
+                boxed_in=body["boxed_in"], captured_at=self._clock())
+        elif "speed_limit" in msg:
+            body = msg["speed_limit"]
+            value = body.get("value") if isinstance(body, dict) else None
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or type(body.get("percentage")) is not bool):
+                self._skip(raw)
+                return
+            self.last_speed_limit = SpeedLimitReport(
+                value=float(value), percentage=body["percentage"], captured_at=self._clock())
         elif "controller" in msg:
             body = msg["controller"]
             if (not isinstance(body, dict) or body.get("name") not in CONTROLLER_NAMES

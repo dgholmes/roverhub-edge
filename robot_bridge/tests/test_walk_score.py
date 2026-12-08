@@ -137,3 +137,27 @@ def test_the_line_names_every_number():
     for word in ("walked", "first plan", "straight", "heading change", "turning in place",
                  "plans 1", "route changes"):
         assert word in line, word
+
+
+def test_the_score_says_how_far_from_the_goal_it_ended_and_how_long_it_spent_near_it():
+    from walk_score import NEAR_GOAL_M, WalkScorer
+    s = WalkScorer()
+    s.begin(0.0)
+    s.add_goal_distance(3.0, 0.0)
+    s.add_goal_distance(NEAR_GOAL_M - 0.1, 10.0)      # near from t=10 ...
+    s.add_goal_distance(0.4, 20.0)
+    s.add_command(0.0, 0.0, 30.0)                     # ... to the last thing heard, t=30
+    score = s.end()
+    assert score.goal_left_m == 0.4
+    assert score.near_goal_s == 20.0
+    assert f"ended 0.40 m from the goal, 20.0 s within {NEAR_GOAL_M:g} m of it" in score.line()
+    assert "goal_left_m" not in score.as_dict()      # the run log's schema is unchanged
+
+
+def test_no_goal_distance_no_goal_words():
+    from walk_score import WalkScorer
+    s = WalkScorer()
+    s.begin(0.0)
+    s.add_command(0.0, 0.0, 1.0)
+    score = s.end()
+    assert score.goal_left_m is None and "from the goal" not in score.line()

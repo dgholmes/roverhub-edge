@@ -571,6 +571,11 @@ class CommandSender:
     def attach_greeter(self, greeter) -> None:
         self._greeter = greeter
 
+    def attach_avoidance_hold(self, hold) -> None:
+        """nav_avoidance.AvoidanceHold: an operator's SET_OBSTACLE_AVOIDANCE
+        is theirs, so the hold stops owing a restore."""
+        self._avoidance_hold = hold
+
     def _end_greeting(self, reason: str, end_gesture: bool = False) -> None:
         """Synchronously: no further step of a greeting reaches the robot."""
         self._greet_generation += 1
@@ -1026,6 +1031,9 @@ class CommandSender:
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))
             await self._adapter.enable_obstacle_avoidance(enabled)
+            hold = getattr(self, "_avoidance_hold", None)
+            if hold is not None:
+                hold.operator_set(enabled)
         elif command.type == "TAKE_CONTROL":
             # A person can always take a robot away from automation (spec
             # 2026-10-29 section 6.3): a run in progress is paused first, which

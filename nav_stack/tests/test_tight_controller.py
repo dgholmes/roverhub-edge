@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from nav_stack.tight_controller import (NORMAL, RENDERED_NAME, SELECTOR_TOPIC, TIGHT,
-                                        render_tight_base, tight_wanted, write_tight_base)
+                                        render_tight_base, tight_wanted, write_tight_base, TIGHT_DROPS)
 
 NAV_STACK = Path(__file__).resolve().parents[1]
 BASE = NAV_STACK / "config" / "nav2_quad.yaml"
@@ -51,9 +51,20 @@ def test_the_base_is_followpath_copied_and_both_named():
     assert set(rendered) == {"controller_server"}
     assert set(cs) == {"controller_plugins", TIGHT}
     assert cs["controller_plugins"] == [NORMAL, TIGHT]
-    assert cs[TIGHT] == _cs(_y(MPPI))[NORMAL]
+    follow = _cs(_y(MPPI))[NORMAL]
+    # FollowPath copied, without the critics an Omni robot must not have.
+    assert {k: v for k, v in cs[TIGHT].items() if k != "critics"} == \
+        {k: v for k, v in follow.items() if k != "critics" and k not in TIGHT_DROPS}
+    assert cs[TIGHT]["critics"] == [c for c in follow["critics"] if c not in TIGHT_DROPS]
     # A copy, not the same object: the overlays edit one, not both.
-    assert cs[TIGHT] is not _cs(_y(MPPI))[NORMAL]
+    assert cs[TIGHT] is not follow
+
+
+def test_followpath_smooths_its_turning_and_the_tight_copy_does_not():
+    follow = _cs(_y(MPPI))[NORMAL]
+    assert "TwirlingCritic" in follow["critics"] and follow["TwirlingCritic"]["enabled"]
+    tight = _cs(render_tight_base(_y(MPPI)))[TIGHT]
+    assert "TwirlingCritic" not in tight["critics"] and "TwirlingCritic" not in tight
 
 
 def test_the_base_list_keeps_followpath_first_and_replaces_the_one_plugin():

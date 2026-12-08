@@ -53,7 +53,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence
 
 import numpy as np
 
@@ -128,6 +128,14 @@ MIN_RIVAL_RATIO = 1.25
 TRACK_MAX_JUMP_M = 0.5
 TRACK_MAX_JUMP_DEG = 10.0
 TRACK_MIN_FIT = 0.7
+# Tracking's bar for the structure fit (judge_points), lower than locate's
+# MIN_FIT: tracking starts from where the robot was and may move it at most
+# TRACK_MAX_JUMP_M, so the floor-only wrong place structure_fit guards
+# locate against is not reachable here. At the booth hall (2026-12-04) the
+# structure fit of right poses sat at 0.7-0.8, and holding tracking to 0.7
+# declared the robot lost every few seconds while it stood still (fit 0.75-0.85,
+# jump 0.00 m) -- each costing an 11-14 s whole-map re-locate with Nav2 stopped.
+TRACK_MIN_STRUCTURE_FIT = 0.5
 
 # --- crowds (2026-12-03) ------------------------------------------------------------------
 # At an exhibition booth visitors stand at exactly the height the 2-D slice
@@ -777,16 +785,16 @@ def locate(cmap: CloudMap, scan: np.ndarray, hint_xy: Optional[Sequence[float]] 
     # Judged without the occluders (crowds, 2026-12-03): `fit` over the kept
     # points, at least MIN_MATCHED of them on the map, and never with most of
     # the scan dropped -- a wrong place drops the static points that miss it.
-    _, fit, n, share = judge_points(cmap, scan, best, best_tilt)
+    _, fit, n, share, seen, sfit = judge_points(cmap, scan, best, best_tilt)
     dt = time.perf_counter() - t0
 
     def res(ok, reason):
         return LocateResult(ok, reason, best, fit, score, rival, cands, dt, share, n)
     if share > MAX_DYNAMIC_SHARE:
         return res(False, "crowded")
-    if n < max(MIN_MATCHED, int(math.ceil(MIN_MATCHED_SHARE * len(scan)))):
+    if n < max(MIN_MATCHED, int(math.ceil(MIN_MATCHED_SHARE * seen))):
         return res(False, "crowded" if share > 0.3 else "poor_fit")
-    if fit < MIN_FIT:
+    if fit < MIN_FIT or sfit < MIN_FIT:
         return res(False, "poor_fit")
     if rival > 0 and score < MIN_RIVAL_RATIO * rival:
         return res(False, "ambiguous")
@@ -820,18 +828,66 @@ def step_in_sensor_frame(step: Sequence[float], mount: Sequence[float]) -> tuple
     return relative(m, compose(step, m))
 
 
+def beyond_map(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
+    """Which map-frame points the map cannot contain whatever the pose: higher
+    or lower than MAP_Z_BAND above its floor, or outside its extent (the
+    likelihood field's box, the cloud's bounds plus ~0.5 m). They are not
+    evidence either way: an exhibition hall's 8 m ceiling and the hall seen
+    past the surveyed booth miss the map at the right pose too (2026-12-04:
+    on rover-jetson they held every fit under 0.35 and nothing could be
+    accepted)."""
+    if len(pts_map) == 0:
+        return np.zeros(0, dtype=bool)
+    rel = pts_map[:, 2] - cmap.floor_z
+    lo = cmap.field_origin[:2]
+    hi = lo + np.array(cmap.field.shape[:2]) * FIELD_CELL_M
+    out_xy = np.any((pts_map[:, :2] < lo) | (pts_map[:, :2] > hi), axis=1)
+    return out_xy | (rel < MAP_Z_BAND[0]) | (rel > MAP_Z_BAND[1])
+
+
+class Judged(NamedTuple):
+    keep: np.ndarray
+    fit: float
+    matched: int
+    dynamic_share: float
+    seen: int
+    structure_fit: float
+
+
+# Fewer kept points than this between RANK_BAND_M: no structure to judge by.
+MIN_STRUCTURE_POINTS = 50
+
+
 def judge_points(cmap: CloudMap, scan: np.ndarray, pose: Sequence[float],
                  tilt: Optional[np.ndarray] = None):
     """(keep, fit, matched, dynamic_share) of a scan placed at `pose`: `keep`
-    the non-occluders (`occluders`), `fit` the share of kept points on the map,
-    `matched` how many kept points that is, `dynamic_share` the share dropped."""
+    the points judged (inside the map's volume, `beyond_map`, and not
+    occluders, `occluders`), `fit` the share of them on the map, `matched` how
+    many that is, `dynamic_share` the share of the in-volume points dropped as
+    occluders, and `seen` how many points were inside the volume: callers hold
+    `matched` against MIN_MATCHED_SHARE of `seen`, not of the whole scan (65 %
+    of the scan was beyond the booth map at the right pose on 2026-12-04), and
+    against MIN_MATCHED absolute, so a pose that pushes most of the scan off
+    the map cannot pass on a handful of points.
+
+    `structure_fit` is the fit of the kept points between RANK_BAND_M above
+    the floor -- walls and furniture, not floor and ceiling, which fit at any
+    pose. Callers require it too: without the hall's misses a scan of
+    somewhere else can reach MIN_FIT on its floor alone (0.70 overall, 0.48 on
+    structure, test_locate_refuses_a_scan_of_somewhere_else). Under
+    MIN_STRUCTURE_POINTS structure points it is 0: no evidence of where."""
     q = apply(scan, pose, tilt)
-    keep = ~occluders(cmap, q)
+    inside = ~beyond_map(cmap, q)
+    keep = inside & ~occluders(cmap, q)
+    m = int(inside.sum())
     n = int(keep.sum())
     if n == 0:
-        return keep, 0.0, 0, 1.0 if len(scan) else 0.0
+        return Judged(keep, 0.0, 0, 1.0 if m else 0.0, m, 0.0)
     fit = fit_share(cmap, q[keep])
-    return keep, fit, int(round(fit * n)), 1.0 - n / len(scan)
+    rel = q[:, 2] - cmap.floor_z
+    structure = keep & (rel > RANK_BAND_M[0]) & (rel < RANK_BAND_M[1])
+    sfit = fit_share(cmap, q[structure]) if int(structure.sum()) >= MIN_STRUCTURE_POINTS else 0.0
+    return Judged(keep, fit, int(round(fit * n)), 1.0 - n / m, m, sfit)
 
 
 def constrained_directions(H: np.ndarray, ratio: float = DEGENERATE_RATIO,
@@ -912,7 +968,7 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
     t0 = time.perf_counter()
     pred = tuple(float(v) for v in predicted)
     eye = np.eye(3)
-    min_matched = max(int(min_matched), int(math.ceil(MIN_MATCHED_SHARE * len(scan))))
+    floor_matched = int(min_matched)
     # Where to judge the occluders from: the prediction can be 0.3-0.5 m out,
     # and at that distance every wall point misses the map by more than
     # DYNAMIC_NEAR_M and would be dropped -- the very evidence of the error.
@@ -922,8 +978,11 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
     p0, _ = refine(cmap, scan, pred, resolutions=[coarse], iters=10, free_tilt=False)
     if math.hypot(p0[0] - pred[0], p0[1] - pred[1]) > TRACK_MAX_JUMP_M + coarse:
         p0 = pred
-    keep0 = ~occluders(cmap, apply(scan, p0))
-    share0 = 1.0 - float(keep0.mean()) if len(scan) else 1.0
+    q0 = apply(scan, p0)
+    inside0 = ~beyond_map(cmap, q0)
+    keep0 = inside0 & ~occluders(cmap, q0)
+    share0 = 1.0 - float(keep0.sum()) / max(int(inside0.sum()), 1) if len(scan) else 1.0
+    min_matched = max(floor_matched, int(math.ceil(MIN_MATCHED_SHARE * int(inside0.sum()))))
     if share0 > MAX_DYNAMIC_SHARE:
         return _refused("crowded", pred, pred, 0.0, 0.0, 0.0, t0, eye, share0, 0)
     kept = scan[keep0]
@@ -931,11 +990,12 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
         return _refused("crowded" if share0 > 0.3 else "poor_fit", pred, pred, 0.0, 0.0, 0.0, t0, eye,
                         share0, len(kept))
     p, tilt = refine(cmap, kept, p0, resolutions=resolutions, iters=10)
-    keep, fit, n, share = judge_points(cmap, scan, p, tilt)
+    keep, fit, n, share, seen, sfit = judge_points(cmap, scan, p, tilt)
     if np.count_nonzero(keep != keep0) > 0.05 * len(scan) and np.count_nonzero(keep) >= min_matched:
         finest = min(cmap.grids) if resolutions is None else min(resolutions)
         p, tilt = refine(cmap, scan[keep], p, resolutions=[finest], iters=6)
-        keep, fit, n, share = judge_points(cmap, scan, p, tilt)
+        keep, fit, n, share, seen, sfit = judge_points(cmap, scan, p, tilt)
+    min_matched = max(floor_matched, int(math.ceil(MIN_MATCHED_SHARE * seen)))
     finest = min(cmap.grids) if resolutions is None else min(resolutions)
     q = apply(scan[keep], p, tilt)
     H, _ = _normal_equations(cmap, q, np.array(p[:3]), finest)
@@ -959,7 +1019,7 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
         reason = "crowded"
     elif n < min_matched:
         reason = "crowded" if share > 0.3 else "poor_fit"
-    elif fit < TRACK_MIN_FIT:
+    elif fit < TRACK_MIN_FIT or sfit < TRACK_MIN_STRUCTURE_FIT:
         reason = "poor_fit"
     elif jm > TRACK_MAX_JUMP_M or jd > TRACK_MAX_JUMP_DEG:
         reason = "jump"

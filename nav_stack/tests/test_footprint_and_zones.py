@@ -412,3 +412,25 @@ def test_the_footprint_is_dobots_spec_for_the_standing_robot():
     (2026-11-12). The constants above are the spec to the centimetre."""
     assert BODY_LENGTH == pytest.approx(SPEC_LENGTH, abs=0.005)
     assert BODY_WIDTH == pytest.approx(SPEC_WIDTH, abs=0.005)
+
+
+def test_the_graded_cap_stops_inside_every_gap(params):
+    # The cap is graded by the gap from the nose (2026-12-07): at every gap
+    # the capped speed's approach reach plus its worst coast, plus the
+    # margin, must fit inside that gap -- the front-margin rule above, held at
+    # each step of the ramp, not only at the rectangle's front.
+    from nav_stack.speed_cap import NO_LIMIT, graded_percent
+    cap = speed_cap(params)
+    _, front, _, _ = cap_rectangle(params)
+    assert cap["body_front_m"] == pytest.approx(NOSE)
+    free = front - cap["body_front_m"]
+    t = approach(params)["time_before_collision"]
+    for i in range(0, 121):
+        gap = i * 0.01
+        pct = graded_percent(gap, cap["speed_limit_percent"], cap["full_cap_gap_m"], free,
+                             cap["step_percent"])
+        pct = 100.0 if pct == NO_LIMIT else pct
+        speed = pct / 100.0 * cruise(params)
+        if gap < cap["full_cap_gap_m"]:
+            continue        # inside it: the approach's own stop, as before
+        assert speed * (t + WORST_STOP_S) + MIN_FRONT_MARGIN <= gap + 1e-9, gap

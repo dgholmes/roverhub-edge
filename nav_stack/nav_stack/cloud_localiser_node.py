@@ -151,6 +151,25 @@ class Update:
     log: List[str] = field(default_factory=list)
 
 
+def _whole_map_agrees(local: cl.LocateResult, whole: cl.LocateResult) -> bool:
+    """Whether a whole-map search lets a lost robot's local match stand.
+
+    It stands when the whole map found the same place, or when the whole map
+    could not decide (refused) and the best it found is the same place or
+    scores below the local match by the rival margin (MIN_RIVAL_RATIO): then
+    nothing anywhere beats it. Before 2026-12-04 a refused whole map always
+    overruled -- at the booth a local match at fit 0.93, rival ratio 3.7, was
+    thrown away because the whole map refused poor_fit, and the robot stood
+    still 29 s while the search went on. A whole map that ACCEPTS somewhere
+    else still overrules (test_picked_up_and_put_down_elsewhere...)."""
+    if whole.pose is None:
+        return not whole.accepted
+    same = not cl._is_rival(whole.pose, local.pose)
+    if whole.accepted:
+        return same
+    return same or whole.score * cl.MIN_RIVAL_RATIO <= local.score
+
+
 class LocaliserCore:
     """Every rule in the module docstring, with no ROS. Not thread-safe: the
     node calls it from its one worker thread, plus `initial_pose` from a
@@ -305,7 +324,7 @@ class LocaliserCore:
             # whole map agrees.
             whole = cl.locate(self.cmap, frame.scan)
             res.seconds += whole.seconds
-            agree = (whole.accepted and not cl._is_rival(whole.pose, res.pose))
+            agree = _whole_map_agrees(res, whole)
             confirm = " (whole map {})".format("agrees" if agree else "disagrees: {} {}".format(
                 "accepted" if whole.accepted else "refused", whole.reason or ""))
             if not agree:

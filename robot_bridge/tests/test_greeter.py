@@ -987,3 +987,13 @@ async def test_approach_mode_ignores_a_still_hand():
     """The default trigger: a held hand with no swing is not a wave."""
     rig = Rig()
     assert hand_for(rig, 5, distance=3.5) == []            # outside the walk-up distance, not facing
+
+
+def test_people_distances_for_the_walk_slowdown():
+    r = Rig()
+    assert r.greeter.people_distances() is None              # no frame yet
+    r.frame(person(distance=2.0), person("t2", distance=4.0))
+    found = r.greeter.people_distances()
+    assert len(found) == 2 and found[0] == pytest.approx(2.0, abs=0.3) and found[1] > found[0]
+    r.clock.t += 5.0                                         # old frame: no frame
+    assert r.greeter.people_distances() is None

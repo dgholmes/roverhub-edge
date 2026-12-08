@@ -17,7 +17,7 @@ from audio_clips import fetch_clip_pcm
 from bridge_state import open_bridge_state
 from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
-from clock_setter import ClockKeeper
+from clock_setter import ClockKeeper, default_vouch_path
 from cloud_loss import CloudLossPolicy
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
@@ -613,9 +613,31 @@ def build_nav_controller(
         stuck_progress_window_s=config.nav_stuck_progress_window_s,
         stuck_min_progress_m=config.nav_stuck_min_progress_m,
         stuck_decide_s=config.nav_stuck_decide_s,
+        stuck_stall_s=config.nav_stuck_stall_s,
         cruise_mps=config.nav_max_speed_mps,
         zone_check=zone_gate.check,
     )
+
+
+def attach_nav_avoidance(config: BridgeConfig, nav: Optional[NavGoalController], adapter,
+                         latest_state: _LatestState, greeter, sender: CommandSender):
+    """Wire nav_avoidance into the supervisor; the AvoidanceHold to run, or
+    None (nav off, or NAV_DOBOT_AVOIDANCE_OFF=false)."""
+    if nav is None:
+        return None
+    from nav_avoidance import AvoidanceHold, PeopleSlow, avoidance_path
+    if config.nav_people_speed_mps > 0.0:
+        feed = greeter.people_distances if greeter is not None else (lambda: None)
+        nav.supervisor.people = PeopleSlow(feed, speed_mps=config.nav_people_speed_mps,
+                                           near_m=config.nav_people_near_m)
+    if not config.nav_dobot_avoidance_off:
+        logger.info("NAV_DOBOT_AVOIDANCE_OFF=false: Dobot's obstacle avoidance stays as set during Nav2 walks")
+        return None
+    hold = AvoidanceHold(adapter.enable_obstacle_avoidance, lambda: latest_state.obstacle_avoidance,
+                         avoidance_path(config.bridge_state_dir))
+    nav.supervisor.on_walk = hold.walking
+    sender.attach_avoidance_hold(hold)
+    return hold
 
 
 def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, robot_id: str) -> None:
@@ -1342,6 +1364,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         offset=lambda: CLOCK.offset_s,
         busy=lambda: sender.clock_busy_reason(),
         restart_nav=_restart_nav_after_clock_step if config.nav_enabled else None,
+        # Tells nav_service.sh the clock is right, so it starts the lidar at
+        # once rather than waiting out NTP at an offline site.
+        vouch_path=default_vouch_path() if config.nav_enabled else None,
     )
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
@@ -1411,6 +1436,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # `sender`, so every greeting meets the same gate as a Greet press.
     greeter = build_greeter(config, sender, greeter_inputs(
         safety, lambda: executor, latest_state, latest_battery, adapter), publish_state)
+    # While Nav2 walks: Dobot's own avoidance off, and a slower walk with
+    # people near (nav_avoidance.py).
+    avoidance_hold = attach_nav_avoidance(config, nav, adapter, latest_state, greeter, sender)
     # Who holds control is part of /state (spec 7.4) and is published as soon
     # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
     # release, idle power-down's release (final review M6).
@@ -1566,6 +1594,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             CLOCK.run(config.cloud_api_url),
             # Steps the system clock after a power cut (clock_setter.py).
             clock_keeper.run(),
+            clock_keeper.run_vouch(),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
             # Low-level DDS, if it could not start with the robot's link down.
             *([low_level_retry] if low_level_retry is not None else []),
@@ -1587,6 +1616,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
+            # Dobot's avoidance off while Nav2 walks, back on after (nav_avoidance.py).
+            *([avoidance_hold.run(drive_stop)] if avoidance_hold is not None else []),
             # Greeter mode: perception's people in, greetings out (greeter.py).
             *([greeter.run(drive_stop, config.greeter_people_port, log_distances=config.greeter_log_distances)]
               if greeter is not None else []),

@@ -20,15 +20,30 @@ KeepLast(1), reliable, transient local (controller_selector_node.cpp at tag
 FollowPath node re-sends the goal when controller_id changes, so a switch
 takes effect mid-walk.
 
-THE RULE (TightSpot). Tight at once when any of:
-  * no room to turn: a LETHAL cell of the local costmap lies inside the circle
-    the body sweeps turning on the spot -- TURN_RADIUS_M from base_link, the
-    footprint's circumscribed radius hypot(0.38, 0.186) = 0.423 m plus
-    TURN_PADDING_M. The robot cannot turn where it stands, so a forward-only
-    controller can only jerk.
+THE RULE (TightSpot). Tight when either:
+  * no room to turn, while the robot is not walking: a LETHAL cell of the
+    local costmap lies inside the circle the body sweeps turning on the spot
+    -- TURN_RADIUS_M from base_link, the footprint's circumscribed radius
+    hypot(0.38, 0.186) = 0.423 m plus TURN_PADDING_M -- and the robot walks
+    forward under TIGHT_WALKING_MPS, both held for TIGHT_ENTER_S. The robot
+    cannot turn where it stands, so a forward-only controller can only jerk.
   * a stuck-recovery walk (a `follow` line: going through an opening or
-    backing out, the tight case by definition).
-Back to normal only once none has held for RELAX_S; any return restarts that.
+    backing out, the tight case by definition) -- at once.
+Back to normal only once neither has held for RELAX_S, where clear means the
+nearest lethal cell at TURN_RADIUS_M + TIGHT_EXIT_MARGIN_M or beyond (or none
+there); any return restarts that.
+
+WHY NOT AT ONCE ANY MORE (2026-12-07). Walking straight past a desk with
+under ~0.26 m beside the body puts a lethal cell inside the turn circle with
+nothing wrong: the forward walker is doing its job. In the office, with
+furniture moved, the circle read 0.41-0.44 m again and again and the relay
+flipped FollowPath <-> FollowPathTight every few seconds -- half of a clean
+8.9 m corridor leg in the tight controller, and 88-100 % of the legs that
+stalled, where it asked for reverse the robot cannot step at (Pictlab route
+6, 2026-12-07 14:55). Not turning-room alone, then, but turning-room while
+the robot has stopped making way: what a robot boxed in looks like, in any
+room. Every number here is the robot's own (its footprint, its slowest step),
+none is a site's.
 
 NOT "creeping" any more (removed 2026-11-25). Until then speed_cap's x0.4
 held 2 s also counted as tight. But speed_cap slows the robot whenever
@@ -67,6 +82,108 @@ TURN_RADIUS_M = round(max(math.hypot(x, y) for x, y in FOOTPRINT) + TURN_PADDING
 # Nav2 writes lethal (254) as 100 on its OccupancyGrid; 99 is the inscribed
 # ring and below that inflation, neither of which is a thing.
 LETHAL = 100
+
+# "Not walking": measured forward speed (foot odometry, the relay's averaged
+# report) under this. Twice joy_trim.NAV_FORWARD_RESUME_MPS, the slowest step
+# the robot takes: a robot doing less than two of its slowest steps' worth is
+# not walking past anything. Unknown (no fresh report) counts as not walking,
+# as before this existed.
+TIGHT_WALKING_MPS = 0.14
+# How long no-room-while-not-walking must hold before switching: five decide
+# ticks, so one costmap that blinks a cell into the circle does not switch.
+TIGHT_ENTER_S = 1.0
+# Clear, once tight, means this much beyond TURN_RADIUS_M: one costmap cell
+# (0.05 m), so a clearance hovering at the radius does not flip back and forth.
+TIGHT_EXIT_MARGIN_M = 0.05
+
+# THE REAR BOX (2026-12-07; tight_moves.py BACKWARD). A backward step goes to
+# the robot only while no LETHAL cell of the local costmap lies in this box
+# behind the body, in base_link: from the tail (FOOTPRINT's -0.38) back
+# REAR_CLEAR_M, and the body's half-width plus REAR_SIDE_MARGIN_M either side.
+# 0.35 m: the stop from backwards 0.30 m/s took 0.11-0.17 m (2026-11-24,
+# supervised), plus one decide tick at the 0.22 m/s step (0.044 m), plus two
+# costmap cells. What it cannot see: the local costmap's obstacles behind the
+# robot come from the back scan (74 deg, 3.5 m); something low behind and to
+# the side is not in it (nav_stack/config/reverse.yaml).
+REAR_CLEAR_M = 0.35
+REAR_SIDE_MARGIN_M = 0.05
+_TAIL_X = min(x for x, _ in FOOTPRINT)
+_HALF_WIDTH = max(abs(y) for _, y in FOOTPRINT)
+REAR_BOX = (_TAIL_X - REAR_CLEAR_M, _TAIL_X, -(_HALF_WIDTH + REAR_SIDE_MARGIN_M),
+            _HALF_WIDTH + REAR_SIDE_MARGIN_M)   # x_min, x_max, y_min, y_max
+# The relay says the rear again at least this often, changed or not.
+REAR_REPEAT_S = 0.5
+
+# TURN ROOM (2026-12-08; tight_moves.Turnaround). The bridge turns the robot on
+# the spot briskly at a turnaround only while no LETHAL cell of the local
+# costmap lies within this radius of base_link: the circle the body sweeps
+# turning (TURN_RADIUS_M) plus TURN_ROOM_MARGIN_M for the drift of a quad
+# turning on the spot -- 0.01-0.10 m/s of forward and backward slip measured
+# while turning in place (office, 2026-12-08) -- and one decide tick. With
+# nothing there, how fast it turns cannot touch anything.
+TURN_ROOM_MARGIN_M = 0.10
+TURN_ROOM_RADIUS_M = round(TURN_RADIUS_M + TURN_ROOM_MARGIN_M, 3)  # 0.548
+
+
+def rear_line(clear: bool, turn_room: bool = False) -> dict:
+    """The relay's `rear` line: whether REAR_BOX is clear, and whether the
+    circle of TURN_ROOM_RADIUS_M is (unknown is neither)."""
+    return {"rear": {"clear": bool(clear), "turn_room": bool(turn_room)}}
+
+
+# -- when the steering finds no move (2026-12-07) --------------------------------------
+#
+# MPPI reports "Optimizer fail to compute path" when every trajectory it
+# samples touches an obstacle; the follow aborts, and the tree waits 5 s
+# (MARK_LIFETIME_S) before planning again, so a person who stepped in front
+# has walked off. The office walk of 2026-12-07 17:21 did that 5 times in a
+# row with the robot 0.21 m from a desk and nothing moving: 21.6 s of a 53 s
+# leg with no command at all. So the relay reads controller_server's log for
+# that failure and tells the bridge, with whether the robot is BOXED IN
+# (something inside its turn circle, TURN_RADIUS_M). Boxed in, the bridge
+# steps back if the rear is clear (tight_moves.Escape) and then asks the relay
+# to skip the wait; with room to turn the wait stays, for the person.
+STEERING_FAILED_NODE = "controller_server"
+STEERING_FAILED_TEXT = "Optimizer fail to compute path"
+# The skip reaches the tree through Humble's IsBatteryLow condition, the one
+# built-in condition that reads a topic: SUCCESS while the latest
+# sensor_msgs/BatteryState on battery_topic has percentage <= min_battery.
+# The relay publishes 1.0 (do not skip) and, for SKIP_WAIT_PULSE_S after the
+# bridge asks, 0.0. It is not a battery; the topic name says what it is.
+SKIP_WAIT_TOPIC = "/nav_recovery/skip_wait"
+SKIP_WAIT_MIN = 0.5            # the tree's min_battery: 0.0 skips, 1.0 does not
+SKIP_WAIT_PULSE_S = 1.0
+SKIP_WAIT_REPEAT_S = 0.1
+# How old the relay's last turn-circle check may be to say "boxed in".
+BOXED_IN_FRESH_S = 1.0
+
+
+def is_steering_failure(node_name: str, text: str) -> bool:
+    """Whether a /rosout entry is controller_server's no-move failure."""
+    return node_name.lstrip("/").split(".")[-1] == STEERING_FAILED_NODE and STEERING_FAILED_TEXT in text
+
+
+def steering_failed_line(boxed_in: bool) -> dict:
+    """The relay's `steering_failed` line."""
+    return {"steering_failed": {"boxed_in": bool(boxed_in)}}
+
+
+class SkipWait:
+    """The skip flag's value over time: 0.0 (skip) for SKIP_WAIT_PULSE_S after
+    request(), else 1.0. A pulse, not a latch: a later failure of another
+    kind must find the wait in place."""
+
+    def __init__(self) -> None:
+        self._until = -math.inf
+        self.requests = 0
+
+    def request(self, now: float) -> None:
+        self._until = now + SKIP_WAIT_PULSE_S
+        self.requests += 1
+
+    def value(self, now: float) -> float:
+        return 0.0 if now < self._until else 1.0
+
 
 # How long every condition must have been clear before walking normally again.
 # The local costmap arrives every ~0.6 s on rover-jetson (2026-11-24), so 3 s
@@ -111,6 +228,39 @@ class LocalGrid:
             start = (y + r) * self.width + x
             self.cells[start:start + width] = rows[r * width:(r + 1) * width]
         return True
+
+    def lethal_in_box(self, x: float, y: float, yaw: float, box: Sequence[float]) -> bool:
+        """Whether any LETHAL cell's centre lies in `box` (x_min, x_max,
+        y_min, y_max), a rectangle in the frame of a body at (x, y, yaw) --
+        all in the grid's frame. Only the cells under the box's bounding
+        square are looked at."""
+        bx0, bx1, by0, by1 = box
+        cb, sb = math.cos(yaw), math.sin(yaw)
+        corners = [(x + px * cb - py * sb, y + px * sb + py * cb)
+                   for px in (bx0, bx1) for py in (by0, by1)]
+        ox, oy, oyaw = self.origin
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        res = self.resolution
+        gxs = [(cx - ox) * c + (cy - oy) * s for cx, cy in corners]
+        gys = [-(cx - ox) * s + (cy - oy) * c for cx, cy in corners]
+        col0 = max(0, int(math.floor(min(gxs) / res)))
+        col1 = min(self.width - 1, int(math.floor(max(gxs) / res)))
+        row0 = max(0, int(math.floor(min(gys) / res)))
+        row1 = min(self.height - 1, int(math.floor(max(gys) / res)))
+        cells, width = self.cells, self.width
+        for row in range(row0, row1 + 1):
+            base = row * width
+            for col in range(col0, col1 + 1):
+                if cells[base + col] != LETHAL:
+                    continue
+                # The cell's centre, grid frame -> the grid's parent frame -> body.
+                gx, gy = (col + 0.5) * res, (row + 0.5) * res
+                wx, wy = ox + gx * c - gy * s, oy + gx * s + gy * c
+                dx, dy = wx - x, wy - y
+                px, py = dx * cb + dy * sb, -dx * sb + dy * cb
+                if bx0 <= px <= bx1 and by0 <= py <= by1:
+                    return True
+        return False
 
     def nearest_lethal(self, x: float, y: float, radius_m: float) -> Optional[float]:
         """The distance from (x, y) -- in the grid's frame -- to the centre of
@@ -160,43 +310,67 @@ class TightSpot:
     returns the new controller's name and why when the choice changes, else
     None."""
 
-    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, relax_s: float = RELAX_S) -> None:
+    def __init__(self, turn_radius_m: float = TURN_RADIUS_M, relax_s: float = RELAX_S,
+                 enter_s: float = TIGHT_ENTER_S, walking_mps: float = TIGHT_WALKING_MPS,
+                 exit_margin_m: float = TIGHT_EXIT_MARGIN_M) -> None:
         self._turn_radius_m = turn_radius_m
         self._relax_s = relax_s
+        self._enter_s = enter_s
+        self._walking_mps = walking_mps
+        self._exit_margin_m = exit_margin_m
         self.reset()
 
     def reset(self) -> None:
         self.tight = False
         self.reason: Optional[str] = None
         self._clear_since: Optional[float] = None
+        self._boxed_since: Optional[float] = None
 
     @property
     def name(self) -> str:
         return FOLLOW_PATH_TIGHT if self.tight else FOLLOW_PATH
 
-    def why_tight(self, clearance_m: Optional[float], stuck: bool) -> Optional[str]:
-        """Why this tick is a tight spot, or None."""
+    def why_tight(self, clearance_m: Optional[float], stuck: bool,
+                  forward_mps: Optional[float] = None) -> Optional[str]:
+        """Why this tick is evidence of a tight spot, or None. No room to turn
+        counts only while the robot is not walking (TIGHT_WALKING_MPS);
+        TightSpot.update() also wants it held for TIGHT_ENTER_S."""
         if stuck:
             return "stuck-recovery walk"
         if clearance_m is not None and clearance_m < self._turn_radius_m:
+            if forward_mps is not None and forward_mps >= self._walking_mps:
+                return None
             return f"no room to turn: {clearance_m:.2f} m"
         return None
 
+    def _clear(self, clearance_m: Optional[float]) -> bool:
+        return clearance_m is None or clearance_m >= self._turn_radius_m + self._exit_margin_m
+
     def update(self, now: float, clearance_m: Optional[float],
-               stuck: bool) -> "tuple[str, str] | None":
+               stuck: bool, forward_mps: Optional[float] = None) -> "tuple[str, str] | None":
         """`clearance_m`: the nearest lethal cell's distance from base_link
         when one lies within the turn circle, else None (none there, or no
         fresh costmap: unknown walks normally, as before this existed).
-        `stuck`: a stuck-recovery walk holds."""
-        why = self.why_tight(clearance_m, stuck)
-        if why is not None:
-            self._clear_since = None
-            if self.tight:
+        `stuck`: a stuck-recovery walk holds. `forward_mps`: the robot's
+        measured forward speed, None when unknown (counts as not walking)."""
+        why = self.why_tight(clearance_m, stuck, forward_mps)
+        if self.tight:
+            if why is not None or not self._clear(clearance_m):
+                self._clear_since = None
                 return None
+        else:
+            if why is None:
+                self._boxed_since = None
+                return None
+            if not stuck:
+                if self._boxed_since is None:
+                    self._boxed_since = now
+                if now - self._boxed_since < self._enter_s - 1e-6:  # float slack
+                    return None
+            self._boxed_since = None
+            self._clear_since = None
             self.tight, self.reason = True, why
             return FOLLOW_PATH_TIGHT, why
-        if not self.tight:
-            return None
         if self._clear_since is None:
             self._clear_since = now
         if now - self._clear_since < self._relax_s:
@@ -314,13 +488,14 @@ class ControllerChoice:
                 self._emit(controller_line(FOLLOW_PATH, False, "controller_server gone"))
                 self._note("controller_server gone; controllers asked again when it is back")
 
-    def decide(self, now: float, clearance_m: Optional[float], stuck: bool) -> None:
+    def decide(self, now: float, clearance_m: Optional[float], stuck: bool,
+               forward_mps: Optional[float] = None) -> None:
         """One decide tick (DECIDE_HZ). Does nothing while the tight
         controller is not known to exist."""
         with self._lock:
             if not self.available:
                 return
-            change = self._decider.update(now, clearance_m, stuck)
+            change = self._decider.update(now, clearance_m, stuck, forward_mps)
             if change is not None:
                 self._send(*change)
 

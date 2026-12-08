@@ -233,6 +233,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from clock import utc_now
 from dobot_adapter import SdkExecutionError
 from joy_mapping import JOY_HZ
+from joy_trim import IN_PLACE_TURN_ON_RADPS, NAV_FORWARD_MIN_MPS
 import nav_stuck
 from nav_link import NavLinkError
 from nav_relay_process import IDLE_STILL_V_MPS, IDLE_STILL_W_RADPS
@@ -394,6 +395,7 @@ class NavGoalController:
         stuck_progress_window_s: float = nav_stuck.PROGRESS_WINDOW_S,
         stuck_min_progress_m: float = nav_stuck.MIN_PROGRESS_M,
         stuck_decide_s: float = nav_stuck.DECIDE_S,
+        stuck_stall_s: float = nav_stuck.STALL_S,
         cruise_mps: float = 0.5,
         zone_check: Optional[Callable[[float, float], Optional[str]]] = None,
         stuck_schema=None,
@@ -403,7 +405,8 @@ class NavGoalController:
         # NavStuck, 0.0.27): None turns stuck handling off -- a device whose
         # shared/ is older ends walks as before.
         self._stuck_schema = stuck_schema if stuck_schema is not None else nav_stuck.load_stuck_schema()
-        self._detector = nav_stuck.StuckDetector(stuck_no_route_s, stuck_progress_window_s, stuck_min_progress_m)
+        self._detector = nav_stuck.StuckDetector(stuck_no_route_s, stuck_progress_window_s, stuck_min_progress_m,
+                                                 stuck_stall_s)
         self._decide_s = stuck_decide_s
         self._cruise_mps = cruise_mps
         self._zone_check = zone_check
@@ -799,7 +802,34 @@ class NavGoalController:
                 self._detector.distance(now, nav_stuck.remaining_length(route.points, self._robot_xy()))
             else:
                 self._detector.measure(sample, self._robot_xy(), now)
-        return self._detector.reason(now)
+        self._detector.still(now, self._nothing_to_act_on(), self._robot_pose())
+        reason = self._detector.reason(now)
+        stalled = self._detector.stalled_s(now)
+        if reason == "no_progress" and self._detector.stall_s > 0 and stalled >= self._detector.stall_s:
+            logger.info("nav goal %s: the robot has stood %.1f s with nothing it can act on (Nav2 asking "
+                        "under %.3f m/s and %.2f rad/s, or nothing)", self._status.goal_id, stalled,
+                        NAV_FORWARD_MIN_MPS, IN_PLACE_TURN_ON_RADPS)
+        return reason
+
+    def _nothing_to_act_on(self) -> bool:
+        """Whether the supervisor's last drive is one the robot cannot act on:
+        none, or a crawl and a turn under the slowest the robot steps
+        (joy_trim drops those). The stall rule's input (nav_stuck)."""
+        sent = getattr(self._supervisor, "last_sent", None)
+        if sent is None:
+            return True
+        try:
+            vx, vy, wz = (float(v) for v in sent)
+        except (TypeError, ValueError):
+            return False
+        return abs(vx) < NAV_FORWARD_MIN_MPS and abs(vy) < NAV_FORWARD_MIN_MPS and abs(wz) < IN_PLACE_TURN_ON_RADPS
+
+    def _robot_pose(self) -> Optional[tuple]:
+        """(x, y, yaw in radians) from a fresh pose report, or None."""
+        pose = getattr(self._link, "last_pose", None)
+        if pose is None or self._clock() - pose.captured_at > POSE_MAX_AGE_S:
+            return None
+        return (pose.x_m, pose.y_m, pose.yaw_rad)
 
     def _begin_stuck(self, reason: str) -> None:
         """Hold the goal: disarm now, then stop, cancel, work out the options

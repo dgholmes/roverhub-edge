@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -419,16 +420,23 @@ def test_nav_down_stops_nothing_while_the_service_runs(tmp_path):
 # ---- the clock (2026-11-12: a driver started before NTP set the clock flooded
 # the stack at ~1,870 Hz and AMCL dropped every scan) -----------------------------
 
-def _lib(tmp_path, snippet, synced=None):
+def _lib(tmp_path, snippet, synced=None, clock_ok=None):
     """Run `snippet` with nav_service.sh's functions loaded. `synced` stubs
-    timedatectl's NTPSynchronized answer ("yes"/"no"); None leaves it out."""
+    timedatectl's NTPSynchronized answer ("yes"/"no"); None leaves it out.
+    `clock_ok`: the bridge's vouch file's age in seconds, None for no file."""
     d = tmp_path / "clockstubs"
     d.mkdir(exist_ok=True)
     if synced is not None:
         p = d / "timedatectl"
         p.write_bytes(f'#!/usr/bin/env bash\necho {synced}\n'.encode())
         p.chmod(0o755)
-    cmd = (f'export PATH="{_bash_path(d)}:$PATH"; NAV_SERVICE_LIB=1 source "{SERVICE.as_posix()}"\n'
+    ok = tmp_path / "clock.ok"
+    if clock_ok is not None:
+        ok.write_text("{}\n")
+        t = time.time() - clock_ok
+        os.utime(ok, (t, t))
+    cmd = (f'export PATH="{_bash_path(d)}:$PATH" NAV_CLOCK_OK_FILE="{_bash_path(ok)}"; '
+           f'NAV_SERVICE_LIB=1 source "{SERVICE.as_posix()}"\n'
            f'{snippet}')
     return subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=60)
 
@@ -451,6 +459,24 @@ def test_wait_for_clock_returns_at_once_when_synchronised(tmp_path):
 def test_wait_for_clock_gives_up_and_says_so(tmp_path):
     # An offline site never syncs: start anyway, loudly, after the limit.
     r = _lib(tmp_path, "wait_for_clock 2; echo rc=$?", synced="no")
+    assert "rc=0" in r.stdout
+    assert "waiting up to 2 s" in r.stdout
+    assert "still not synchronised" in r.stderr
+
+
+@needs_bash
+def test_wait_for_clock_takes_the_bridge_s_word_offline(tmp_path):
+    # 2026-12-04: offline, NTP never syncs; the bridge's fresh clock.ok must
+    # start the lidar at once instead of after the whole wait.
+    r = _lib(tmp_path, "wait_for_clock 30; echo rc=$?", synced="no", clock_ok=3)
+    assert "rc=0" in r.stdout
+    assert "bridge vouches" in r.stdout
+    assert "waiting" not in r.stdout
+
+
+@needs_bash
+def test_a_stale_vouch_is_not_a_synchronised_clock(tmp_path):
+    r = _lib(tmp_path, "wait_for_clock 2; echo rc=$?", synced="no", clock_ok=600)
     assert "rc=0" in r.stdout
     assert "waiting up to 2 s" in r.stdout
     assert "still not synchronised" in r.stderr

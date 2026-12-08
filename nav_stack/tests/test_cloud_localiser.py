@@ -465,6 +465,72 @@ def test_a_room_has_no_weak_direction(room):
     assert cov[0, 0] >= cl.COV_FLOOR_M ** 2 and cov[1, 1] < 4 * cl.COV_FLOOR_M ** 2
 
 
+# --- a booth in an exhibition hall (2026-12-04) ------------------------------------------
+
+
+def _booth_in_a_hall(rng):
+    """The map is a roofless booth (the room without its ceiling); the world
+    around it is a hall the survey never covered: an 8 m ceiling and stands
+    beyond the booth's extent. At the right pose most of the live scan is
+    outside the map's volume, as on rover-jetson at the booth."""
+    room = _room(rng)
+    booth = room[room[:, 2] < 2.7]
+    hall = [_plane(rng, (-12, -10, 8.0), (34, 0, 0), (0, 26, 0), 20)]
+    for lo, hi in (((-9, -6, 0), (-3, 12, 2.5)), ((14, -6, 0), (20, 12, 2.5)), ((-6, -9, 0), (16, -4, 3.0))):
+        hall.append(_box(rng, lo, hi, 60))
+    return booth, np.concatenate([booth] + hall)
+
+
+@pytest.fixture(scope="module")
+def booth_hall():
+    rng = np.random.default_rng(21)
+    booth, world = _booth_in_a_hall(rng)
+    return world, cl.build_map(booth)
+
+
+def _hall_scan(rng, world, truth):
+    return cl.prepare_scan(_scan_at(rng, world, truth, max_range=20.0, n=12000))
+
+
+def test_beyond_map_is_the_hall_not_the_booth(booth_hall):
+    world, cmap = booth_hall
+    rel = world[:, 2] - cmap.floor_z
+    out = cl.beyond_map(cmap, world)
+    booth_xy = np.all((world[:, :2] > 0.05) & (world[:, :2] < (9.95, 5.95)), axis=1)
+    assert not np.any(out[booth_xy & (rel < 2.7)])
+    assert np.all(out[rel > 7.0])                       # the hall ceiling
+    assert np.mean(out[(world[:, 0] < -3.5) | (world[:, 0] > 14.5)]) > 0.99   # the stands
+
+
+def test_locate_and_track_in_a_hall_judge_only_what_the_map_can_hold(booth_hall):
+    """Most of the scan is the hall: judged over every point the fit can never
+    reach MIN_FIT, and nothing is ever accepted (what happened on the robot)."""
+    world, cmap = booth_hall
+    rng = np.random.default_rng(22)
+    truth = (5.0, 4.0, math.radians(-30.0))
+    scan = _hall_scan(rng, world, truth)
+    placed = cl.apply(scan, (truth[0], truth[1], LIDAR_Z, truth[2]))
+    assert np.mean(cl.beyond_map(cmap, placed)) > 0.5
+    res = cl.locate(cmap, scan, hint_xy=(6.0, 3.0), radius_m=2.5)
+    assert res.accepted, (res.reason, res.fit, res.matched_points, res.rival_ratio)
+    assert _err(res.pose, truth)[0] < 0.05 and _err(res.pose, truth)[1] < 1.0
+    pred = (truth[0] + 0.12, truth[1] - 0.08, LIDAR_Z, truth[2] + math.radians(2.0))
+    tr = cl.track(cmap, scan, pred)
+    assert tr.accepted, (tr.reason, tr.fit, tr.matched_points)
+    assert _err(tr.pose, truth)[0] < 0.03
+
+
+def test_a_pose_that_pushes_the_scan_off_the_map_is_refused(booth_hall):
+    """Leaving the hall out of the judgement must not let a pose win by
+    putting the scan where the map has nothing: MIN_MATCHED still applies."""
+    world, cmap = booth_hall
+    rng = np.random.default_rng(23)
+    scan = _hall_scan(rng, world, (5.0, 4.0, 0.0))
+    for pose in ((-6.0, 3.0, LIDAR_Z, 0.0), (5.0, 20.0, LIDAR_Z, 1.0)):
+        _, fit, n, share, seen, _sf = cl.judge_points(cmap, scan, pose)
+        assert n < cl.MIN_MATCHED, (pose, fit, n, seen)
+
+
 def test_a_saved_map_loads_back_and_matches_the_same(room, tmp_path):
     surfaces, cmap = room
     path = tmp_path / "map.npz"

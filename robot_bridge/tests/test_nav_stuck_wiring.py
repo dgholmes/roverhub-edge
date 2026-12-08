@@ -107,6 +107,7 @@ def test_the_controller_gets_the_stuck_settings_and_the_zones(make_config):
     import inspect
     source = inspect.getsource(main.build_nav_controller)
     for name in ("stuck_no_route_s=config.nav_stuck_no_route_s", "stuck_decide_s=config.nav_stuck_decide_s",
+                 "stuck_stall_s=config.nav_stuck_stall_s",
                  "zone_check=zone_gate.check", "cruise_mps=config.nav_max_speed_mps"):
         assert name in source
 
@@ -178,11 +179,11 @@ def test_the_policy_is_a_setting_at_any_battery_and_from_anyone(make_config):
 
 def test_stuck_settings_from_the_environment(monkeypatch):
     for name in ("NAV_STUCK_NO_ROUTE_S", "NAV_STUCK_PROGRESS_WINDOW_S", "NAV_STUCK_MIN_PROGRESS_M",
-                 "NAV_STUCK_DECIDE_S"):
+                 "NAV_STUCK_DECIDE_S", "NAV_STUCK_STALL_S"):
         monkeypatch.delenv(name, raising=False)
     config = BridgeConfig.from_env()
     assert (config.nav_stuck_no_route_s, config.nav_stuck_progress_window_s, config.nav_stuck_min_progress_m,
-            config.nav_stuck_decide_s) == (10.0, 30.0, 0.3, 60.0)
+            config.nav_stuck_decide_s, config.nav_stuck_stall_s) == (10.0, 30.0, 0.3, 60.0, 8.0)
     monkeypatch.setenv("NAV_STUCK_NO_ROUTE_S", "0")
     monkeypatch.setenv("NAV_STUCK_DECIDE_S", "90")
     config = BridgeConfig.from_env()
@@ -190,7 +191,8 @@ def test_stuck_settings_from_the_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("name,value", [("NAV_STUCK_DECIDE_S", "1"), ("NAV_STUCK_NO_ROUTE_S", "-1"),
-                                        ("NAV_STUCK_MIN_PROGRESS_M", "nan")])
+                                        ("NAV_STUCK_MIN_PROGRESS_M", "nan"),
+                                        ("NAV_STUCK_STALL_S", "-1")])
 def test_stuck_settings_out_of_range_refuse_to_start(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):

@@ -180,7 +180,8 @@ def test_detect_stuck_samples_the_plan_each_second_from_the_robot():
     me = types.SimpleNamespace(
         _stuck_schema=object(), _accepted=True, _supervisor=types.SimpleNamespace(armed=True),
         _clock=lambda: me.t, _route=None, _link=types.SimpleNamespace(last_nav_path=plan),
-        _detector=det, _route_sampled_at=None, t=0.0, x=0.0, _robot_xy=lambda: (me.x, 0.0))
+        _detector=det, _route_sampled_at=None, t=0.0, x=0.0, _robot_xy=lambda: (me.x, 0.0),
+        _nothing_to_act_on=lambda: False, _robot_pose=lambda: None)
     reasons = set()
     for step in range(0, 801):                         # 40 s at 20 Hz, 0.15 m/s
         me.t = step * 0.05
@@ -670,3 +671,116 @@ async def test_auto_survives_its_resolve_running_in_a_task_of_its_own(make_confi
     await rig.answer("accepted")
     await until(lambda: rig.sup.armed, "armed")
     assert rig.nav.status.state == "active"
+
+
+# --- the stall rule (2026-12-08) ------------------------------------------------------------
+
+
+def _stalling(d, start, end, pose=(0.0, 0.0, 0.0), distance=3.0, acting=False, step=0.5):
+    t = start
+    while t <= end + 1e-9:
+        d.distance(t, distance)
+        d.still(t, not acting, pose)
+        t += step
+
+
+def test_standing_with_nothing_to_act_on_is_stuck_after_eight_seconds():
+    # Run 20261208-060243 leg 3: MPPI asked ~0.01 m/s for 21 s at an obstacle
+    # 0.59 m ahead and the robot stood; the 30 s window called it at 28 s.
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    _stalling(d, 0.0, 7.5)
+    assert d.reason(7.5) is None
+    _stalling(d, 8.0, 8.0)
+    assert d.reason(8.0) == "no_progress" and d.stalled_s(8.0) == 8.0
+
+
+def test_a_real_move_sent_or_the_robot_moving_starts_the_stall_over():
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    _stalling(d, 0.0, 6.0)
+    _stalling(d, 6.5, 6.5, acting=True)              # a turnaround or a step sent
+    _stalling(d, 7.0, 14.0)
+    assert d.reason(14.0) is None
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    _stalling(d, 0.0, 6.0)
+    _stalling(d, 6.5, 14.0, pose=(0.2, 0.0, 0.0))    # it crept 0.2 m after all
+    assert d.reason(14.0) is None
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    _stalling(d, 0.0, 6.0)
+    _stalling(d, 6.5, 14.0, pose=(0.0, 0.0, 0.4))    # it turned 23 degrees
+    assert d.reason(14.0) is None
+    _stalling(d, 14.5, 14.5, pose=(0.05, 0.0, 0.45))  # small wobbles do not restart it
+    assert d.stalled_s(14.5) == 8.0
+
+
+def test_the_stall_is_not_judged_at_the_goal_without_a_distance_or_a_pose_or_when_off():
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    _stalling(d, 0.0, 20.0, distance=0.4)            # turning to its heading at the goal
+    assert d.reason(20.0) is None
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 21):
+        d.still(float(t), True, (0.0, 0.0, 0.0))     # no distance to go: unknown
+    assert d.reason(20.0) is None
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    for t in range(0, 21):
+        d.distance(float(t), 3.0)
+        d.still(float(t), True, None)
+    assert d.reason(20.0) is None
+    d = nav_stuck.StuckDetector(stall_s=0)
+    d.reset(0.0)
+    _stalling(d, 0.0, 20.0)
+    assert d.reason(20.0) is None
+    d = nav_stuck.StuckDetector()
+    d.reset(0.0)
+    d.on_path(_path(failed=True), 0.0)
+    _stalling(d, 0.0, 9.5)
+    assert d.reason(9.5) is None                     # the planner failing: no_route's, at 10 s
+
+
+def test_detect_stuck_feeds_the_stall_from_what_the_supervisor_sent():
+    import types
+
+    from nav_goals import NavGoalController
+    from nav_link import PoseSample
+    plan = _path(length=10.0, points=((0.0, 0.0), (10.0, 0.0)))
+    det = nav_stuck.StuckDetector()
+    det.reset(0.0)
+    sup = types.SimpleNamespace(armed=True, last_sent=(0.3, 0.0, 0.0))
+    link = types.SimpleNamespace(last_nav_path=plan, last_pose=None)
+    me = types.SimpleNamespace(
+        _stuck_schema=object(), _accepted=True, _supervisor=sup, _clock=lambda: me.t, _route=None,
+        _link=link, _detector=det, _route_sampled_at=None, t=0.0, _robot_xy=lambda: (2.0, 0.0),
+        _status=types.SimpleNamespace(goal_id="g"))
+    me._nothing_to_act_on = lambda: NavGoalController._nothing_to_act_on(me)
+    me._robot_pose = lambda: NavGoalController._robot_pose(me)
+    reasons = []
+    for step in range(0, 161):                       # 8 s at 20 Hz, sent a real walk
+        me.t = step * 0.05
+        link.last_pose = PoseSample(2.0, 0.0, 0.0, 0.01, 0.01, me.t)
+        reasons.append(NavGoalController._detect_stuck(me))
+    assert set(reasons) == {None}
+    sup.last_sent = (0.01, 0.0, 0.02)                # MPPI's crawl, under the slowest step
+    for step in range(161, 400):
+        me.t = step * 0.05
+        link.last_pose = PoseSample(2.0, 0.0, 0.0, 0.01, 0.01, me.t)
+        reason = NavGoalController._detect_stuck(me)
+        if reason is not None:
+            break
+    assert reason == "no_progress" and me.t == pytest.approx(8.05 + 8.0, abs=0.06)
+
+
+@pytest.mark.parametrize("sent,nothing", [(None, True), ((0.0, 0.0, 0.0), True), ((0.05, 0.0, 0.08), True),
+                                          ((0.06, 0.0, 0.0), False), ((0.0, 0.0, 0.6), False),
+                                          ((-0.22, 0.0, 0.0), False), ((0.0, 0.12, 0.0), False)])
+def test_what_the_robot_cannot_act_on(sent, nothing):
+    import types
+
+    from nav_goals import NavGoalController
+    me = types.SimpleNamespace(_supervisor=types.SimpleNamespace(last_sent=sent))
+    assert NavGoalController._nothing_to_act_on(me) is nothing
