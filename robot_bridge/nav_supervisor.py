@@ -735,7 +735,9 @@ class NavSupervisor:
             if age is None or not age <= self._scan_limit_s(source):
                 return f"scan_stale: {source}"
         state = self._state
-        reason = self._joy.unusable_reason(state.gait, state.robot_type, state.sdk_state)
+        # NAV_GAIT, not the robot's gait: nav drives walk only, so a trotting
+        # robot is refused here rather than at the drive.
+        reason = self._joy.unusable_reason(NAV_GAIT, state.robot_type, state.sdk_state)
         if reason is not None:
             return f"joy_unusable: {reason}"
         return self.walk_gate.refusal(now)
