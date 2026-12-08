@@ -268,12 +268,12 @@ async def test_wheel_robot_always_drives_on_grpc_in_auto(caplog):
     assert "drive channel: grpc (wheel robot)" in caplog.text
 
 
-async def test_gait_other_than_walk_drives_on_grpc_in_auto(caplog):
+async def test_gait_and_robot_state_that_disagree_drive_on_grpc_in_auto(caplog):
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel()
     await channel.set_velocity(FORWARD, "flying_trot", sdk_state="walk")
     assert channel.channel == "grpc"
-    assert "drive channel: grpc (gait flying_trot)" in caplog.text
+    assert "drive channel: grpc (robot in walk)" in caplog.text
 
 
 async def test_robot_type_is_read_at_each_drive_start():
@@ -531,32 +531,46 @@ async def test_auto_drives_grpc_when_the_robot_state_is_unknown():
     assert channel.channel == "grpc"
 
 
-async def test_joy_mode_drives_a_trotting_robot_on_grpc_in_its_own_gait(caplog):
-    """2026-11-24, rover-jetson (DRIVE_CHANNEL=joy): after SET_GAIT flying_trot
-    every DRIVE failed "DRIVE_CHANNEL=joy but /joy is unusable: robot in
-    flying_trot". /joy is measured in walk only; trot has its own velocity
-    motion (flying_trot_velocity_seq), so it goes over gRPC -- that is not
-    /joy failing, it is a gait /joy does not drive."""
+async def test_joy_mode_drives_a_trotting_robot_on_joy(caplog):
+    """Run mode on /joy, as the handheld remote and Dobot's app drive it. Over
+    gRPC every key change cancelled the trot sequence and the robot dropped to
+    balance_stand between sequences, so each turn hitched (rover-jetson
+    2026-11-24); on /joy a key change is only a new stick value."""
     caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
     channel, grpc, joy, link, clock, _ = _channel(mode="joy")
     await channel.set_velocity(FORWARD, "flying_trot", speed_ratio=10, sdk_state="flying_trot")
     await _ticks(joy, clock, 3)
-    assert channel.channel == "grpc"
-    assert link.frames == []
-    assert grpc.setpoints == [(FORWARD, "flying_trot", 10, "flying_trot")]
-    assert "drive channel: grpc (gait flying_trot: /joy drives walk only)" in caplog.text
-
-
-async def test_joy_mode_trot_drive_stays_on_grpc_until_it_ends_then_walk_uses_joy():
-    channel, grpc, joy, link, clock, _ = _channel(mode="joy")
-    await channel.set_velocity(FORWARD, "flying_trot", sdk_state="flying_trot")
-    await channel.set_velocity(STOPPED, "flying_trot", sdk_state="flying_trot_velocity_seq")
-    assert channel.channel is None
-
-    await channel.set_velocity(FORWARD, "walk", sdk_state="walk")
-    await _ticks(joy, clock, 1)
     assert channel.channel == "joy"
-    assert len(link.frames) == 1
+    assert grpc.setpoints == []
+    assert len(link.frames) == 3
+    assert "drive channel: joy" in caplog.text
+
+
+async def test_auto_drives_a_trotting_robot_on_joy():
+    for state in ("flying_trot", "balance_stand"):
+        channel, grpc, joy, link, clock, _ = _channel()
+        await channel.set_velocity(FORWARD, "flying_trot", sdk_state=state)
+        assert channel.channel == "joy", state
+        assert grpc.setpoints == []
+
+
+async def test_a_trot_turn_change_stays_on_joy_with_no_new_start():
+    log: list = []
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy", log=log)
+    await channel.set_velocity(FORWARD, "flying_trot", sdk_state="flying_trot")
+    await channel.set_velocity((0.3, 0.0, 0.5), "flying_trot", sdk_state="flying_trot")
+    await _ticks(joy, clock, 2)
+    assert channel.channel == "joy"
+    assert grpc.setpoints == []
+    assert not any(e[0] == "set_state" for e in log)
+
+
+async def test_joy_mode_still_drives_wheel_loco_on_grpc(caplog):
+    caplog.set_level(logging.INFO, logger="robot_bridge.drive_channel")
+    channel, grpc, joy, link, clock, _ = _channel(mode="joy", robot_type="wheel")
+    await channel.set_velocity(FORWARD, "wheel_loco", sdk_state="wheel_loco")
+    assert channel.channel == "grpc"
+    assert "drive channel: grpc (gait wheel_loco: /joy drives walk and flying_trot only)" in caplog.text
 
 
 async def test_joy_mode_names_the_robot_state_it_cannot_drive_in():

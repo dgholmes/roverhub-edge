@@ -26,9 +26,11 @@ SAFETY
     publishers on one topic fight, and the human holding the remote wins.
   * A lost link (publish refused, or stalled past two periods) silences it too.
     There is nobody reading, so the router must fall back rather than drive on.
-  * /joy only walks. On the first stick from `balance_stand` the robot is
-    switched to `walk` first, and a failed switch fails the drive before any
-    frame is sent.
+  * /joy drives walk and run mode (flying_trot), the two gaits the handheld
+    remote and Dobot's app drive with the sticks. The drive's gait must be the
+    robot's own state; on the first stick from `balance_stand` the robot is
+    switched into that gait first, and a failed switch fails the drive before
+    any frame is sent. Nav2 (closed loop) drives walk only.
 
 CLOSED LOOP WHILE NAV2 DRIVES (2026-11-11)
 ------------------------------------------
@@ -79,12 +81,24 @@ Clock = Callable[[], float]
 Frame = tuple
 
 REST_S = 0.5
-# The robot states a /joy drive may start from: walk itself, or balance_stand,
-# which set_velocity switches to walk before the first stick.
-JOY_SDK_STATES = ("walk", "balance_stand")
-# The one gait /joy drives: the stick curves in joy_mapping are measured in
-# walk. Trot (flying_trot) and wheel_loco drive over gRPC (drive_channel.py).
-JOY_GAIT = "walk"
+# The gaits /joy drives: walk, and run mode (flying_trot) -- the remote and
+# Dobot's app drive trot with the sticks too (LT+RT "run"). wheel_loco drives
+# over gRPC (drive_channel.py).
+#
+# Trot on /joy (2026-12-08): over gRPC every key change cancelled the trot
+# sequence and the robot dropped to balance_stand in between, so each turn
+# hitched (rover-jetson 2026-11-24). On /joy a key change is a new stick value.
+# The stick curves in joy_mapping are walk's; manual DRIVE sends full-stick
+# velocities and the robot scales the stick by its own speed %, exactly as for
+# the remote, so trot runs at the trot speed that % gives. Trot's own
+# stick-to-speed curve is unmeasured (scripts/probe_joy_gait.py), which is why
+# Nav2's closed loop stays walk-only (NAV_GAIT).
+JOY_GAITS = ("walk", "flying_trot")
+# The gait Nav2's closed loop is measured in.
+JOY_CLOSED_LOOP_GAIT = "walk"
+# A /joy drive starts from the robot already in the drive's gait, or from
+# balance_stand, which set_velocity switches into that gait first.
+JOY_START_STATE = "balance_stand"
 WALK_SWITCH_TIMEOUT_S = 5.0
 
 PUBLISH_TIMEOUT_S = 2 / JOY_HZ
@@ -259,17 +273,17 @@ class JoyDriver:
         """Why a drive cannot start on /joy now, or None when it can.
 
         The robot's own `sdk_state` decides, not DRIVE's `gait`: the browser
-        sends no gait, so safety_manager defaults every quad DRIVE to "walk",
-        and after SET_GAIT flying_trot a gait check alone would stick-drive
-        trot on walk curves (final review C1). From `balance_stand` the start
-        switches to walk first; any other state is not /joy's to drive.
+        sends no gait, and a gait check alone once stick-drove a trotting robot
+        as a walk (final review C1). The robot must be in the drive's own gait,
+        or in `balance_stand`, which the start switches into that gait first;
+        any other state is not /joy's to drive.
         """
         if robot_type != "quad":
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
-        if sdk_state not in JOY_SDK_STATES:
-            return f"robot in {sdk_state or 'an unknown state'}"
-        if gait != JOY_GAIT:
+        if gait not in JOY_GAITS:
             return f"gait {gait}"
+        if sdk_state not in (gait, JOY_START_STATE):
+            return f"robot in {sdk_state or 'an unknown state'}"
         if not self._link.available:
             return f"link unavailable: {self._link.unavailable_reason()}"
         if self._link.readers < 1:
@@ -306,6 +320,14 @@ class JoyDriver:
         if speed_ratio is not None and not 0 < speed_ratio <= 100:
             self._refuse_mid_drive()
             raise SdkExecutionError(f"DRIVE speed_ratio {speed_ratio} outside (0, 100]")
+        if gait not in JOY_GAITS:
+            self._refuse_mid_drive()
+            raise SdkExecutionError(f"/joy does not drive gait {gait}")
+        # Nav2's trim and per-side curves are measured in walk.
+        if closed_loop and gait != JOY_CLOSED_LOOP_GAIT:
+            self._refuse_mid_drive()
+            raise SdkExecutionError(
+                f"closed-loop /joy drives {JOY_CLOSED_LOOP_GAIT} only, not {gait}")
 
         async with self._lock:
             self._last_refresh_at = self._clock()
@@ -329,17 +351,17 @@ class JoyDriver:
                 self._frame = frame
                 return changed
 
-            if sdk_state == "balance_stand":
+            if sdk_state == JOY_START_STATE:
                 epoch = self._epoch
                 self._switching = True
                 try:
-                    switched = await self._adapter.try_set_state("walk", WALK_SWITCH_TIMEOUT_S)
+                    switched = await self._adapter.try_set_state(gait, WALK_SWITCH_TIMEOUT_S)
                 finally:
                     self._switching = False
                 if not switched:
-                    self._silence("walk switch failed")
+                    self._silence(f"{gait} switch failed")
                     raise SdkExecutionError(
-                        "joy drive could not switch balance_stand → walk "
+                        f"joy drive could not switch balance_stand → {gait} "
                         f"within {WALK_SWITCH_TIMEOUT_S}s"
                     )
                 if epoch != self._epoch:
