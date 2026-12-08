@@ -447,3 +447,25 @@ async def test_an_older_shared_has_no_door_behaviour(make_config, monkeypatch):
     assert rig.nav.status.door_wait is None
 
 
+
+# --- a leg with a drawn path (0.0.42 meets 0.0.43) -----------------------------------------------
+
+
+async def test_a_drawn_path_leg_plans_its_doors_along_the_drawn_line(make_config):
+    """A leg that follows a drawn path walks that line, not Nav2's plan, so its
+    doors are the ones on the drawn line -- and the static planner is not asked.
+    The drawn line detours through y = 3, where the only door is; the straight
+    static plan (y = 0) would cross none."""
+    side_door = {"door_id": "d2", "label": "Side door", "floor": 0,
+                 "polygon": [[3.6, 2.4], [4.4, 2.4], [4.4, 3.6], [3.6, 3.6]]}
+    rig = await _door_rig(make_config, doors=(side_door,))
+    _pose(rig, 0.0, 0.0)
+    drawn = [(2.0, 3.0), (6.0, 3.0)]
+    goal = NavGotoParams(x_m=8.0, y_m=0.0, map_id=NAV_MAP, floor_id="f1", path=drawn)
+    task = asyncio.ensure_future(rig.nav.start("leg-drawn", goal, owner=OWNER, path=drawn))
+    await until(lambda: _sent(rig, "follow") or task.done(), "the drawn leg sent")
+    await rig.answer("accepted")
+    await task
+    await until(lambda: rig.nav._door_watch is not None and rig.nav._door_watch.planned, "the door plan")
+    assert [c.door.door_id for c in rig.nav._door_watch.crossings] == ["d2"]
+    assert not [s for s in _sent(rig, "route_options") if s.get("static")]

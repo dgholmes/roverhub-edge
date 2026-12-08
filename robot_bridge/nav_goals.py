@@ -1185,7 +1185,11 @@ class NavGoalController:
     async def _plan_doors_now(self, watch: "nav_doors.DoorWatch", goal: NavGotoParams) -> None:
         robot = self._robot_xy() or self._origin
         route = None
-        if robot is not None:
+        if self._route is not None and self._route.option_id == DRAWN_OPTION_ID:
+            # A leg with a drawn path (0.0.42) walks that line, not Nav2's
+            # plan, so its doors are the ones on the drawn line.
+            route = list(self._route.points)
+        elif robot is not None:
             try:
                 answer = await self._link.route_options(
                     robot, (goal.x_m, goal.y_m), block_m=0.0, inflate_m=nav_stuck.INFLATE_M,
