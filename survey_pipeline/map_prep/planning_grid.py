@@ -745,13 +745,69 @@ def thin_runs(runs: List["np.ndarray"], spacing: float) -> List["np.ndarray"]:
     return out
 
 
+# A track sample this far off the plane through the rest of the walk is on
+# stairs, a landing or the storey above, not on this floor (a stair rise is
+# ~0.17 m). The band then tightens to the floor's own scatter, so the first
+# step or two cannot tilt the plane either. roverhub-backend
+# maps/survey_math.py track_floor_samples is the same fit.
+TRACK_OFF_FLOOR_M = 0.30
+TRACK_FLOOR_BAND_MIN_M = 0.05
+TRACK_RANSAC_INLIER_M = 0.10
+TRACK_RANSAC_TRIES = 400
+TRACK_MIN_ON_FLOOR = 0.5
+
+
+def track_floor_samples(xyz: "np.ndarray", seed: int = 0) -> "np.ndarray":
+    """Which samples lie on the walk's main floor (a bool mask): the plane most
+    of the path sits on (RANSAC on triples of samples), refined by least
+    squares on the samples near it. All True when no such plane holds at least
+    TRACK_MIN_ON_FLOOR of the walk.
+
+    A plain least-squares plane through a walk that climbs a flight of stairs
+    is pulled toward the stairs: the 2026-11-29 PictSquare 2F survey's 4 m
+    climb tilted it 5.1 deg on a floor levelled to 0.04 deg."""
+    n = len(xyz)
+    everything = np.ones(n, dtype=bool)
+    if n < 3:
+        return everything
+    centred = xyz - xyz.mean(axis=0)
+    A = np.column_stack([centred[:, 0], centred[:, 1], np.ones(n)])
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, n, size=(TRACK_RANSAC_TRIES, 3))
+    picks = picks[np.abs(np.linalg.det(A[picks])) > 1e-6]
+    if picks.size == 0:
+        return everything
+    planes = np.linalg.solve(A[picks], centred[picks][:, :, 2][..., None])[..., 0]
+    scores = (np.abs(centred[:, 2][None, :] - planes @ A.T) < TRACK_RANSAC_INLIER_M).sum(axis=1)
+    plane = planes[int(np.argmax(scores))]
+    inliers = None
+    band = TRACK_OFF_FLOOR_M
+    for _ in range(20):
+        residual = centred[:, 2] - A @ plane
+        found = np.abs(residual) < band
+        if found.sum() < 3 or np.linalg.matrix_rank(A[found], tol=1e-6) < 3:
+            return everything
+        if inliers is not None and np.array_equal(found, inliers):
+            break
+        inliers = found
+        plane, *_ = np.linalg.lstsq(A[inliers], centred[inliers, 2], rcond=None)
+        mad = float(np.median(np.abs(residual[inliers] - np.median(residual[inliers]))))
+        band = min(TRACK_OFF_FLOOR_M, max(TRACK_FLOOR_BAND_MIN_M, 4 * 1.4826 * mad))
+    if inliers.mean() < TRACK_MIN_ON_FLOOR:
+        return everything
+    return inliers
+
+
 def track_tilt_deg(xyz: "np.ndarray") -> float:
-    """Slope of the plane best fitting the sensor's path. On a flat floor in a
-    levelled frame it is ~0; a track left in FAST-LIO2's raw frame shows the
-    mount pitch. Centred so a straight-line path fits without a fake slope."""
+    """Slope of the plane best fitting the sensor's path on its main floor
+    (track_floor_samples: stairs climbed during the survey are left out). On a
+    flat floor in a levelled frame it is ~0; a track left in FAST-LIO2's raw
+    frame shows the mount pitch. Centred so a straight-line path fits without
+    a fake slope."""
     if len(xyz) < 3:
         return 0.0
-    centred = xyz - xyz.mean(axis=0)
+    floor = xyz[track_floor_samples(xyz)]
+    centred = floor - floor.mean(axis=0)
     (a, b), *_ = np.linalg.lstsq(centred[:, :2], centred[:, 2], rcond=None)
     return math.degrees(math.atan(math.hypot(a, b)))
 

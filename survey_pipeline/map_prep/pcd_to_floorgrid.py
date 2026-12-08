@@ -403,24 +403,57 @@ def write_nav2_yaml(path: Path, pgm_name: str, grid: Grid) -> None:
         encoding="utf-8")
 
 
-def write_web_cloud(path: Path, xyz: "np.ndarray", limit: int,
-                    rng: "np.random.Generator") -> int:
-    """Writes a uniform random sample of at most `limit` points as float32 x,y,z.
+# The 3D view's thinning: one point per cube of space, the cube grown from
+# WEB_VOXEL_START_M until the cloud fits the budget.
+WEB_VOXEL_START_M = 0.03
+WEB_VOXEL_MAX_TRIES = 12
+
+
+def voxel_sample(xyz: "np.ndarray", limit: int) -> Tuple["np.ndarray", Optional[float]]:
+    """(points, voxel side in m): at most `limit` points, one per voxel, with
+    the voxel the smallest tried that fits. (xyz, None) when it fits already.
+
+    Not a uniform random sample, which is what this used to be. A lidar's
+    returns are densest beside the robot's path, so a random 200k of the
+    2026-11-29 PictSquare survey's 7.5 M kept the walls at full weight and
+    thinned its staircase to scattered dots; one point per voxel gives every
+    surface the same density. Deterministic (the first point in scan order
+    wins), so packing the same survey twice gives the same bundle.
+    roverhub-backend maps/survey_math.py voxel_sample is a copy."""
+    if len(xyz) <= limit:
+        return xyz, None
+    voxel = WEB_VOXEL_START_M
+    first = np.arange(len(xyz))
+    for _ in range(WEB_VOXEL_MAX_TRIES):
+        cells = np.floor((xyz - xyz.min(axis=0)) / voxel).astype(np.int64)
+        span = cells.max(axis=0) + 1
+        key = (cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2]
+        _, first = np.unique(key, return_index=True)
+        first = np.sort(first)
+        if len(first) <= limit:
+            return xyz[first], voxel
+        # Surfaces: the count falls with the voxel's area. Overshoot a little
+        # so the next try usually fits.
+        voxel *= max(1.05, math.sqrt(len(first) / limit) * 1.02)
+    rng = np.random.default_rng(0)
+    first = np.sort(rng.choice(first, size=limit, replace=False))
+    return xyz[first], voxel
+
+
+def write_web_cloud(path: Path, xyz: "np.ndarray", limit: int) -> int:
+    """Writes at most `limit` points (voxel_sample) as float32 x,y,z.
 
     The source cloud is 110 MB for one building and a browser cannot be handed
-    that, so the console gets a sample. It is uniform, not the first N rows: a
-    .pcd is in scan order, so its head is wherever the survey began and
-    truncating would draw one corner of the building. A uniform sample of 200k
-    of 3.4M points still draws every wall, which is all the 3D panel is for.
+    that, so the console gets a thinned copy that still draws every wall,
+    step and doorway -- which is all the 3D panel is for.
 
     Little-endian float32 triples with no header, because that is what a
     three.js BufferAttribute reads straight off an ArrayBuffer. Returns the
     number of points written.
     """
-    take = min(limit, len(xyz))
-    chosen = xyz if take == len(xyz) else xyz[rng.choice(len(xyz), size=take, replace=False)]
+    chosen, _ = voxel_sample(xyz, limit)
     path.write_bytes(np.ascontiguousarray(chosen, dtype="<f4").tobytes())
-    return take
+    return int(len(chosen))
 
 
 # --------------------------------------------------------------------------
@@ -506,9 +539,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="minimum gap between detected floors (default 2.0)")
     parser.add_argument("--floor-min-share", type=float, default=0.02, metavar="F",
                         help="a floor peak must hold this share of all points (default 0.02)")
-    parser.add_argument("--web-cloud-points", type=positive_int, default=200000, metavar="N",
+    parser.add_argument("--web-cloud-points", type=positive_int, default=400000, metavar="N",
                         help="most points per floor written to <base>_cloud.bin for the "
-                             "console's 3D view (default 200000, about 2.4 MB)")
+                             "console's 3D view, one per voxel (default 400000, about 4.8 MB)")
     parser.add_argument("--site-id", default="site-dev")
     parser.add_argument("--map-name", default=None, help="defaults to the .pcd's stem")
     return parser.parse_args(argv)
@@ -612,9 +645,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     name = args.map_name or args.pcd.stem
     stem = slug(name)
     floors_meta = []
-    # Fixed seed: packing the same survey twice must give the same bundle, or a
-    # re-upload looks like a changed map.
-    sample_rng = np.random.default_rng(0)
 
     for index, level in enumerate(levels):
         ob_low, ob_high = obstacle_band
@@ -635,7 +665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # bounds its obstacles, so a storey's cloud does not carry the one above.
         in_floor = xyz[(z >= level + gr_low) & (z <= level + floor_span)]
         cloud_points = write_web_cloud(args.out / (base + "_cloud.bin"), in_floor,
-                                       args.web_cloud_points, sample_rng)
+                                       args.web_cloud_points)
 
         cells = grid.image.size
         free = int((grid.image == PGM_FREE).sum())
