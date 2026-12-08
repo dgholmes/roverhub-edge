@@ -247,6 +247,8 @@ SPIN_ASK_MIN_WZ = 0.05
 SPIN_KEEP_MIN_WZ = 0.02
 SPIN_WALK_VX = 0.25
 PATH_LOOKAHEAD_M = 0.6
+# Ticks further apart than this are separate declined spells.
+DECLINE_GAP_S = 0.5
 PATH_MIN_AHEAD_M = 0.4
 
 
@@ -294,6 +296,12 @@ class Turnaround:
         self._last_at: Optional[float] = None
         self.turns = 0
         self.seconds = 0.0
+        # Declined turnarounds (2026-12-08, leg 4 of the 15:21 walk: Nav2
+        # turned 175 degrees at 0.1-0.17 rad/s for 11 s and nothing said why
+        # the bridge did not take over). Seconds per reason, for the goal's
+        # line, so every site's case can be read from the log.
+        self.declined: dict = {}
+        self._declined_at: Optional[float] = None
 
     @property
     def turning(self) -> bool:
@@ -310,8 +318,15 @@ class Turnaround:
     def update(self, vx: float, wz: float, error: Optional[float], turn_room: bool,
                tight: bool, now: float) -> Optional[float]:
         if tight or not turn_room or error is None:
+            if (self._sign == 0 and abs(vx) < SPIN_ASK_MAX_VX and abs(wz) >= SPIN_ASK_MIN_WZ
+                    and (error is None or abs(error) >= SPIN_ENTER_RAD)):
+                self._decline("tight controller" if tight else "no room to turn" if not turn_room
+                              else "route ahead unknown", now)
+            else:
+                self._declined_at = None
             self.stop()
             return None
+        self._declined_at = None
         if self._sign == 0:
             sign = _sign(wz)
             if not (abs(vx) < SPIN_ASK_MAX_VX and abs(wz) >= SPIN_ASK_MIN_WZ
@@ -332,8 +347,20 @@ class Turnaround:
         self._last_at = now
         return self._sign * SPIN_RADPS
 
+    def _decline(self, reason: str, now: float) -> None:
+        if self._declined_at is not None and 0.0 < now - self._declined_at <= DECLINE_GAP_S:
+            self.declined[reason] = self.declined.get(reason, 0.0) + now - self._declined_at
+        else:
+            self.declined.setdefault(reason, 0.0)
+        self._declined_at = now
+
     def summary(self) -> Optional[str]:
-        if not self.turns:
-            return None
-        return (f"turned round on the spot at {SPIN_RADPS:.2f} rad/s {self.turns} time(s), "
-                f"{self.seconds:.1f} s")
+        parts = []
+        if self.turns:
+            parts.append(f"turned round on the spot at {SPIN_RADPS:.2f} rad/s {self.turns} time(s), "
+                         f"{self.seconds:.1f} s")
+        if self.declined:
+            why = ", ".join(f"{reason} {secs:.1f} s" for reason, secs in
+                            sorted(self.declined.items(), key=lambda kv: -kv[1]))
+            parts.append(f"left Nav2 turning on the spot by itself: {why}")
+        return "; ".join(parts) if parts else None

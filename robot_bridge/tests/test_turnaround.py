@@ -74,6 +74,31 @@ def test_a_turn_on_the_spot_at_a_turnaround_goes_at_the_robots_pace():
 def test_otherwise_nav2_turns_as_it_asks(vx, wz, error, room, tight):
     t = Turnaround()
     assert set(_run(t, vx, wz, error, 0.5, room, tight)) == {None}
+    declined = not room or tight or error is None
+    assert (t.summary() is None) is not declined
+
+
+@pytest.mark.parametrize("room,tight,error,reason", [
+    (False, False, -math.radians(175), "no room to turn"),
+    (True, True, -math.radians(175), "tight controller"),
+    (True, False, None, "route ahead unknown"),
+])
+def test_a_declined_turnaround_says_why_and_for_how_long(room, tight, error, reason):
+    # The 15:21 walk, leg 4: a 175 degree turn left to Nav2 for 11 s, unexplained.
+    t = Turnaround()
+    _run(t, 0.0, 0.12, error, 2.0, room, tight)
+    assert t.declined == {reason: pytest.approx(2.0 - DT, abs=1e-6)}
+    assert t.summary() == f"left Nav2 turning on the spot by itself: {reason} {t.declined[reason]:.1f} s"
+    _run(t, 0.3, 0.0, error, 1.0, room, tight, t0=2.0)   # walking: no spell
+    _run(t, 0.0, 0.12, error, 1.0, room, tight, t0=3.0)  # a second spell adds, the gap not counted
+    assert t.declined[reason] == pytest.approx(3.0 - 2 * DT, abs=1e-6)
+    t.reset()
+    assert t.summary() is None
+
+
+def test_a_small_turn_is_not_a_declined_turnaround():
+    t = Turnaround()
+    _run(t, 0.0, 0.12, -math.radians(40), 2.0, False, False)
     assert t.summary() is None
 
 
