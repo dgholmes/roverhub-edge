@@ -613,6 +613,7 @@ def build_nav_controller(
         stuck_progress_window_s=config.nav_stuck_progress_window_s,
         stuck_min_progress_m=config.nav_stuck_min_progress_m,
         stuck_decide_s=config.nav_stuck_decide_s,
+        stuck_stall_s=config.nav_stuck_stall_s,
         cruise_mps=config.nav_max_speed_mps,
         zone_check=zone_gate.check,
     )
