@@ -244,8 +244,14 @@ goals, with no doors, with NAV_DOOR_WAIT_S 0, and on a shared/ older than
     door and left it on the far side, or has DOOR_THANKS_PROGRESS_M less to go,
     within DOOR_THANKS_WINDOW_S.
   * Every end (`_end`: E-Stop, a take-over, Release, Stop mission, the cloud-
-    loss policy, a new goal) ends the wait, clears `door_wait` and stops the
-    line being said -- only that line (VoiceLines.stop). Nothing is resent.
+    loss policy, a new goal) ends the wait and stops the line being said --
+    only that line (VoiceLines.stop). Nothing is resent. `door_wait` stays on
+    the terminal status, as `stuck` does; only walking on clears it. An
+    E-Stop also stops a door line still playing after its leg ended
+    (command_sender).
+  * During a wait only "clear" counts towards resuming; "unknown" neither
+    counts nor breaks the run. On the approach, "unknown" walks on. A detour
+    starts a wait only for the door within the lookahead (next_due).
   * `on_door_event(kind, label)`: "asked", "through", "gave_up", for the run
     log (MissionExecutor.door_event).
 
@@ -766,7 +772,7 @@ class NavGoalController:
             raise SdkExecutionError(self._why_not_started(goal_id))
         self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, None))
         if not resuming:
-            self._plan_doors(gen, goal)
+            self._plan_doors(goal)
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
         """Send the goal -- or the chosen `route` (a NavRouteOption), walked
@@ -1090,17 +1096,17 @@ class NavGoalController:
         self._door_tasks.add(task)
         task.add_done_callback(self._door_tasks.discard)
 
-    def _plan_doors(self, gen: int, goal: NavGotoParams) -> None:
+    def _plan_doors(self, goal: NavGotoParams) -> None:
         """At a leg's start: its static plan, and the doors on it."""
         if not self._doors_on():
             return
         watch = nav_doors.DoorWatch(self._run_doors, lookahead_m=self._door_lookahead_m)
         self._door_watch = watch
-        task = asyncio.ensure_future(self._plan_doors_now(gen, watch, goal))
+        task = asyncio.ensure_future(self._plan_doors_now(watch, goal))
         self._door_tasks.add(task)
         task.add_done_callback(self._door_tasks.discard)
 
-    async def _plan_doors_now(self, gen: int, watch: "nav_doors.DoorWatch", goal: NavGotoParams) -> None:
+    async def _plan_doors_now(self, watch: "nav_doors.DoorWatch", goal: NavGotoParams) -> None:
         robot = self._robot_xy() or self._origin
         route = None
         if robot is not None:
@@ -1113,7 +1119,10 @@ class NavGoalController:
             except NavLinkError as exc:
                 logger.info("nav goal %s: no static plan for its doors (%s)",
                             self._status.goal_id if self._status else "?", exc)
-        if self._door_watch is not watch or gen != self._gen:
+        # Keyed on the watch, not the generation: a door wait's resume moves
+        # _gen within the same leg, and the leg still needs its plan. A new
+        # leg, or the leg's end, replaces or drops the watch.
+        if self._door_watch is not watch:
             return
         watch.plan(route)
         if watch.crossings:
@@ -1149,20 +1158,19 @@ class NavGoalController:
                 or self._route is not None or self._door is not None or not self._doors_on()):
             return False
         robot = self._robot_xy()
-        ahead = watch.first_ahead(robot)
-        if ahead is None:
+        # Only the door within the lookahead: a detour round one farther off
+        # is looked at again as the robot comes up to it.
+        due = watch.next_due(robot)
+        if due is None:
             return False
         sample = self._link.last_nav_path
         if sample is not None and not sample.planning_failed and len(sample.points) >= 2:
             static_left = watch.remaining(tuple(sample.points[0]))
-            if watch.detour(sample.points, sample.length_m, ahead, static_left):
+            if watch.detour(sample.points, sample.length_m, due, static_left):
                 logger.warning("nav goal %s: Nav2 planned round %s (%.1f m against %.1f m through it)",
-                               self._status.goal_id, ahead.label, sample.length_m or 0.0, static_left or 0.0)
-                self._begin_door_wait(ahead, "detour")
+                               self._status.goal_id, due.label, sample.length_m or 0.0, static_left or 0.0)
+                self._begin_door_wait(due, "detour")
                 return True
-        due = watch.next_due(robot)
-        if due is None:
-            return False
         state = self._take_doorway(due, 0.0)
         if state == "blocked":
             self._begin_door_wait(due, "blocked")
@@ -1296,6 +1304,8 @@ class NavGoalController:
         task.add_done_callback(self._door_tasks.discard)
 
     async def _door_hand_over(self, gen: int, settled: asyncio.Event) -> None:
+        if gen != self._gen:
+            return  # ended (an E-Stop, a take-over) before this task first ran
         try:
             await self._hand_over(gen, self._goal, settled)
         except SdkExecutionError as exc:
@@ -1799,9 +1809,9 @@ class NavGoalController:
         # "thank you" said on the way in plays out).
         self._clear_doors(stop_speech=state != "succeeded")
         owner = self._acquired  # only a hold this goal took itself is released
+        # `door_wait` stays on the terminal status, as `stuck` does (spec
+        # 4.5): it says the walk ended while it waited at that door.
         update = {"state": state, "reason": reason, "updated_at": self._wall_clock()}
-        if getattr(self._status, "door_wait", None) is not None:
-            update["door_wait"] = None
         self._status = self._status.model_copy(update=update)
         if self._settled is not None:
             self._settled.set()

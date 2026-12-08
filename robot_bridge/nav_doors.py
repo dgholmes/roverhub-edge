@@ -390,7 +390,13 @@ class DoorWait:
             self.asks = 1
             return "ask"
         if doorway is not None:
-            self.clear_run = self.clear_run + 1 if doorway in ("clear", "unknown") else 0
+            # Only "clear" counts. "unknown" (no live costmap, a slow relay)
+            # neither counts nor breaks the run: a wait never ends on a guess.
+            # On the approach, unknown still walks on (nav_goals._watch_doors).
+            if doorway == "clear":
+                self.clear_run += 1
+            elif doorway == "blocked":
+                self.clear_run = 0
             if self.clear_run >= self.clear_reads:
                 self.over = True
                 return "resume"

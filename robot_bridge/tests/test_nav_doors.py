@@ -171,7 +171,16 @@ def test_two_clear_reads_in_a_row_resume():
     assert wait.tick(1.0, "clear") is None
     assert wait.tick(2.0, "blocked") is None             # the run broken
     assert wait.tick(3.0, "clear") is None
-    assert wait.tick(4.0, "unknown") == "resume"         # unknown counts as clear
+    assert wait.tick(4.0, "unknown") is None             # neither counts nor breaks the run
+    assert wait.tick(5.0, "clear") == "resume"
+
+
+def test_unknown_answers_never_resume_a_wait():
+    wait = DoorWait(0.0)
+    wait.tick(0.0, None)
+    for t in range(1, 45):
+        assert wait.tick(float(t), "unknown") in (None, "reask")
+    assert wait.tick(45.0, "unknown") == "give_up"
 
 
 def test_the_wait_uses_its_settings():

@@ -28,10 +28,14 @@ class FakeVoice:
 
     async def say(self, key, *, wait_s=0.0):
         self.said.append((key, wait_s))
+        self.playing = key
         return True
+
+    playing = None
 
     def stop(self):
         self.stops += 1
+        self.playing = None
 
 
 class _Executor:  # the run is active and not paused
@@ -49,8 +53,11 @@ class _Executor:  # the run is active and not paused
         self.paused = True
 
 
-async def _door_rig(make_config, doorway="clear", doors=(DOOR,), **kwargs):
+async def _door_rig(make_config, doorway="clear", doors=(DOOR,), static=STATIC, **kwargs):
     rig = await _rig(make_config, policy="ask", **kwargs)
+    rig.static = static
+    rig.hold_static = False     # True: the static plan waits for release_static()
+    rig.static_pending = []
     rig.voice = FakeVoice()
     rig.nav.set_voice(rig.voice)
     rig.nav.set_run_doors(parse_doors(list(doors)))
@@ -69,9 +76,10 @@ async def _door_rig(make_config, doorway="clear", doors=(DOOR,), **kwargs):
                 inner(data)
             finally:
                 rig.options_answer = saved
-            rig.proc.say({"route_options_result": {"id": sent["route_options"]["id"], "routes": [STATIC],
-                                                   "nearest": None, "back": None, "reason": None,
-                                                   "notes": [], "ms": 3}})
+            if rig.hold_static:
+                rig.static_pending.append(sent["route_options"]["id"])
+            else:
+                _answer_static(rig, sent["route_options"]["id"])
         elif "doorway" in sent:
             inner(data)
             rig.proc.say({"doorway_result": {"id": sent["doorway"]["id"], "state": rig.doorway, "reason": None}})
@@ -82,14 +90,21 @@ async def _door_rig(make_config, doorway="clear", doors=(DOOR,), **kwargs):
     return rig
 
 
-async def _leg(rig, goal_id="leg-1"):
+def _answer_static(rig, request_id):
+    rig.proc.say({"route_options_result": {"id": request_id, "routes": [rig.static],
+                                           "nearest": None, "back": None, "reason": None,
+                                           "notes": [], "ms": 3}})
+
+
+async def _leg(rig, goal_id="leg-1", x=8.0, wait_plan=True):
     before = len(rig.goals())
-    goal = NavGotoParams(x_m=8.0, y_m=0.0, map_id=NAV_MAP, floor_id="f1")
+    goal = NavGotoParams(x_m=x, y_m=0.0, map_id=NAV_MAP, floor_id="f1")
     task = asyncio.ensure_future(rig.nav.start(goal_id, goal, owner=OWNER))
     await until(lambda: len(rig.goals()) > before or task.done(), "the leg sent")
     await rig.answer("accepted")
     await task
-    await until(lambda: rig.nav._door_watch is None or rig.nav._door_watch.planned, "the door plan")
+    if wait_plan:
+        await until(lambda: rig.nav._door_watch is None or rig.nav._door_watch.planned, "the door plan")
 
 
 async def _at(rig, x, seconds=0.0):
@@ -250,7 +265,8 @@ async def test_e_stop_during_the_wait_stops_speech_and_resends_nothing(make_conf
     await rig.send("ESTOP", "operator-1", None, "estop-1")
     assert not rig.nav.door_waiting
     assert rig.voice.stops > stops
-    assert rig.nav.status.door_wait is None and rig.nav.status.state == "canceled"
+    # Kept on the terminal status, as `stuck` is (spec 4.5).
+    assert rig.nav.status.state == "canceled" and rig.nav.status.door_wait.door_id == "d1"
     rig.doorway = "clear"
     for _ in range(4):
         await _at(rig, 2.3, 1.0)
@@ -262,7 +278,7 @@ async def test_taking_control_during_the_wait_ends_it(make_config):
     await _hold_at_door(rig)
     tail = rig.nav.halt("canceled", "operator_took_control")
     await tail
-    assert not rig.nav.door_waiting and rig.nav.status.door_wait is None
+    assert not rig.nav.door_waiting and rig.nav.status.door_wait.door_id == "d1"
     rig.doorway = "clear"
     for _ in range(4):
         await _at(rig, 2.3, 1.0)
@@ -280,7 +296,7 @@ async def test_cloud_loss_during_the_wait_ends_it(make_config):
         stop_speech=lambda: stopped_speech.append(1))
     await policy.check_once()
     assert not rig.nav.door_waiting
-    assert rig.nav.status.state == "canceled" and rig.nav.status.door_wait is None
+    assert rig.nav.status.state == "canceled" and rig.nav.status.door_wait.door_id == "d1"
     assert stopped_speech == [1] and rig.voice.stops >= 1
     rig.doorway = "clear"
     for _ in range(4):
@@ -297,8 +313,107 @@ async def test_a_plan_round_the_door_counts_as_blocked(make_config):
     seq = rig.link.goal_seq
     rig.proc.say({"nav_path": {"goal": seq, "t": 1.0, "points": [[0, 0], [3, 0], [3, 3], [5, 3], [5, 0], [8, 0]],
                                "length_m": 14.0, "failed": False}})
-    await _at(rig, 0.0)
+    await _at(rig, 0.0)                       # 3.6 m short: walks on
+    assert not rig.nav.door_waiting
+    await _at(rig, 2.3, 1.0)                  # inside the lookahead
     assert rig.nav.door_waiting and rig.nav.status.door_wait.door_id == "d1"
+
+
+DOOR_FAR = {"door_id": "d9", "label": "Far door", "floor": 0,
+            "polygon": [[20.0, -0.6], [20.8, -0.6], [20.8, 0.6], [20.0, 0.6]]}
+STATIC_LONG = {"id": "A", "points": [[0.0, 0.0], [30.0, 0.0]], "length_m": 30.0, "end": [30.0, 0.0]}
+
+
+async def test_a_detour_round_a_door_20_m_away_asks_only_on_reaching_it(make_config):
+    rig = await _door_rig(make_config, doorway="clear", doors=(DOOR_FAR,), static=STATIC_LONG)
+    await _leg(rig, x=30.0)
+    seq = rig.link.goal_seq
+    rig.proc.say({"nav_path": {"goal": seq, "t": 1.0,
+                               "points": [[0, 0], [19, 0], [19, 4], [22, 4], [22, 0], [30, 0]],
+                               "length_m": 38.0, "failed": False}})
+    await _at(rig, 0.0)
+    assert not rig.nav.door_waiting and rig.voice.said == []
+    await _at(rig, 18.0, 5.0)                 # 2 m short: still walking
+    assert not rig.nav.door_waiting and rig.voice.said == []
+    await _at(rig, 18.7, 1.0)                 # 1.3 m short: asks
+    assert rig.nav.door_waiting and rig.nav.status.door_wait.door_id == "d9"
+    assert [k for k, _ in rig.voice.said] == ["door_ask"]
+
+
+async def test_unknown_answers_during_a_wait_never_resume_it(make_config):
+    rig = await _door_rig(make_config, doorway="blocked")
+    await _hold_at_door(rig)
+    rig.doorway = "unknown"
+    for _ in range(44):
+        await _at(rig, 2.3, 1.0)
+        assert rig.nav.door_waiting
+    await _at(rig, 2.3, 1.0)                  # 45 s
+    assert not rig.nav.door_waiting
+    assert rig.events[-1] == ("gave_up", "Lab door")
+    assert len(rig.goals()) == 1
+
+
+async def test_e_stop_after_an_arrival_stops_the_thanks(make_config):
+    rig = await _door_rig(make_config, doorway="blocked")
+    rig.sender.voice_lines = rig.voice
+    await _hold_at_door(rig)
+    rig.doorway = "clear"
+    for _ in range(3):
+        await _at(rig, 2.3, 1.0)
+    await rig.answer("accepted")
+    await until(lambda: rig.sup.armed, "armed again")
+    await _at(rig, 3.5, 1.0)
+    await rig.answer("succeeded")
+    assert rig.nav.status.state == "succeeded" and rig.voice.playing == "door_thanks"
+    await rig.send("ESTOP", "operator-1", None, "estop-1")
+    assert rig.voice.playing is None
+
+
+async def test_an_e_stop_before_the_resume_hands_over_sends_nothing(make_config):
+    rig = await _door_rig(make_config, doorway="blocked")
+    await _hold_at_door(rig)
+    original = rig.nav._door_resume
+
+    def resume_then_estop(hold):
+        original(hold)
+        # What command_sender's ESTOP does before its first await.
+        rig.safety.trigger_estop()
+        rig.nav.halt("canceled", "estop", cancel=False)
+
+    rig.nav._door_resume = resume_then_estop
+    rig.doorway = "clear"
+    for _ in range(3):
+        await _at(rig, 2.3, 1.0)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert rig.nav.status.state == "canceled"
+    assert len(rig.goals()) == 1
+
+
+DOOR_2 = {"door_id": "d2", "label": "Store door", "floor": 0,
+          "polygon": [[6.0, -0.6], [6.8, -0.6], [6.8, 0.6], [6.0, 0.6]]}
+
+
+async def test_a_static_plan_landing_after_a_backstop_resume_is_still_used(make_config):
+    rig = await _door_rig(make_config, doorway="clear", doors=(DOOR, DOOR_2))
+    rig.hold_static = True
+    await _leg(rig, wait_plan=False)
+    await until(lambda: rig.static_pending, "the static plan asked")
+    _pose(rig, 3.2, 0.0)
+    await rig.answer("aborted")               # stuck at the door, no plan yet
+    await until(lambda: rig.nav.door_waiting, "the door wait")
+    for _ in range(3):
+        await _at(rig, 3.2, 1.0)              # ask, clear, clear: resume
+    assert not rig.nav.door_waiting
+    await rig.answer("accepted")
+    _answer_static(rig, rig.static_pending[0])
+    await until(lambda: rig.nav._door_watch.planned, "the plan applied")
+    assert [c.door.door_id for c in rig.nav._door_watch.crossings] == ["d1", "d2"]
+    await until(lambda: rig.sup.armed, "armed again")
+    rig.doorway = "blocked"
+    await _at(rig, 5.0, 1.0)                  # 1 m short of the store door: asked
+    await _at(rig, 5.0, 0.1)
+    assert rig.nav.door_waiting and rig.nav.status.door_wait.door_id == "d2"
 
 
 async def test_a_wait_of_zero_turns_door_prompts_off(make_config):

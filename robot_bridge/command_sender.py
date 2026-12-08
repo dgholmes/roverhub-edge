@@ -680,6 +680,9 @@ class CommandSender:
             self._safety.trigger_estop()
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
+            # Nor a door-prompt line (0.0.43): one can still be playing after
+            # its leg ended -- a "thank you" -- with no goal active to stop it.
+            self.voice_lines.stop()
             # With the latch set this early, a mission step dispatched while
             # the robot is slow to answer is refused REJECTED_ESTOP; pausing
             # the run first makes that refusal a step to redo, never a failed
