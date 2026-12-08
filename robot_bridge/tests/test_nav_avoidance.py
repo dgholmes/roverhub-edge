@@ -243,3 +243,7 @@ async def test_the_supervisor_caps_the_walk_with_people_near(rig):  # noqa: F811
 def test_the_settings_are_checked(make_config, field, value):
     with pytest.raises(ValueError):
         make_config(**{field: value})
+
+
+def test_the_people_slowdown_is_off_by_default(make_config):
+    assert make_config().nav_people_speed_mps == 0.0

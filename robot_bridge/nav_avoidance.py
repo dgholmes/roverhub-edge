@@ -23,7 +23,8 @@ a file under the bridge's state directory. An operator's SET_OBSTACLE_AVOIDANCE
 is their choice: the hold forgets what it owed, and leaves the setting alone
 until the next walk starts. Failed calls are retried every RETRY_S.
 
-PEOPLE NEAR. What none of that can do is stop in less than the legs need:
+PEOPLE NEAR (OFF by default since 2026-12-08 14:07: NAV_PEOPLE_SPEED_MPS
+defaults to 0; config.py says why). What none of that can do is stop in less than the legs need:
 from 0.5-0.57 m/s it took 1.0-1.2 s and 0.27-0.36 m (13:12, someone stepping
 in 0.19-0.26 m ahead of the nose); from 0.38 m/s 0.12 m. So with a person seen
 within PEOPLE_NEAR_M on the front camera (perception's people feed, the one
