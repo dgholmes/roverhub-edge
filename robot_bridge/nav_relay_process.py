@@ -41,7 +41,12 @@ stdin  one JSON object per line:
                             "start": [x, y] | null, "stuck_at": [x, y] | null,
                             "block_m": f, "inflate_m": f, "budget_s": f}}
                                                 other ways to the goal on the
-                                                planning grid (see OTHER WAYS)
+                                                planning grid (see OTHER WAYS);
+                                                with "static": true (0.0.43) the
+                                                grid alone, no live obstacles
+                                                (a leg's door plan)
+         {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
+                      "inflate_m": f}}         is a door open? (THE DOORWAY)
        Goals and poses are in the `map` frame. A null goal yaw means "arrive
        facing the way the path arrives": planner_server is asked for the path
        first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
@@ -154,6 +159,10 @@ stdout one JSON object per line:
                                                  "narrowest_at", "turn_at_start",
                                                  "turn_at_narrowest"}; notes[0]
                                                  sums both up for the log
+         {"doorway_result": {"id": n, "state": "clear" | "blocked"
+                                               | "unknown",
+                             "reason": str | null}}
+                                                 one per doorway (THE DOORWAY)
          {"controller": {"name": "FollowPath" | "FollowPathTight",
                          "available": bool, "why": str | null}}
                                                  on each /controller_selector
@@ -556,6 +565,20 @@ is stuck (nav_stuck.py) and asks this child three things.
   CLEARING THE COSTMAPS. A clear_costmaps line calls both
   ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
   a stuck walk's "retry", for when the box has just been moved.
+
+THE DOORWAY (door prompts, 2026-12-08, schema 0.0.43). On a mission leg the
+bridge holds short of a door drawn on the map when it is shut, and asks for
+it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
+  * a route_options line with "static": true -- the planning grid alone, no
+    live obstacles and no stuck spot -- for the leg's static plan, the line
+    the doors on the leg are read off (Nav2's own plan would already go round
+    a door its global costmap has seen shut);
+  * a doorway line: is there a way through the door polygon, from its side
+    nearer the robot to the far side, with clearance over `inflate_m` from
+    the local costmap's lethal cells (THE LOCAL COSTMAP, THE OPENING's rule;
+    route_options.doorway_state)? "clear", "blocked", or "unknown" with no
+    fresh local costmap or a door not wholly in its window. On its own short
+    thread, like OTHER WAYS, and always answered.
 
 CHOOSING THE CONTROLLER (2026-11-24; tight_spot.py has the why and the
 rule). With reverse or sideways steps on, controller_server has two
@@ -997,6 +1020,11 @@ def _parse_route_options(value) -> "dict | str":
         if not _finite(number) or not low <= number <= high:
             return f"route_options {key} must be a number in {low:g}..{high:g}"
         out[key] = float(number)
+    static = value.get("static", False)
+    if type(static) is not bool:
+        return "route_options static must be true or false"
+    if static:
+        out["static"] = True
     return {"route_options": out}
 
 
@@ -1065,6 +1093,10 @@ def route_options_job(request: dict, grid, live=None, no_live_reason: "str | Non
     the disc and why there is none."""
     import route_options
 
+    if request.get("static"):
+        # A leg's door plan (0.0.43): the planning grid as the map has it --
+        # no live obstacles, no stuck spot -- so a shut door is still "on" it.
+        live, no_live_reason = None, None
     result = route_options.compute_options(
         grid, request["robot"], request["goal"], start=request["start"], stuck_at=request["stuck_at"],
         block_m=request["block_m"], inflate_m=request["inflate_m"], budget_s=request["budget_s"],
@@ -1081,6 +1113,43 @@ def local_costmap_age(arrived_at: "float | None", now: float) -> "tuple[float | 
     if age > LOCAL_COSTMAP_MAX_AGE_S:
         return age, f"local costmap {age:.1f} s old"
     return age, None
+
+
+DOORWAY_MAX_POINTS = 64
+
+
+def _parse_doorway(value) -> "dict | str":
+    """THE DOORWAY (door prompts, 0.0.43)."""
+    if not isinstance(value, dict):
+        return "doorway must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "doorway needs an id"
+    polygon = value.get("polygon")
+    if not isinstance(polygon, list) or not 3 <= len(polygon) <= DOORWAY_MAX_POINTS:
+        return f"doorway polygon must be 3..{DOORWAY_MAX_POINTS} [x, y] points"
+    points = [_xy(p) for p in polygon]
+    if any(p is None for p in points):
+        return "doorway polygon must be [x, y] points"
+    robot = _xy(value.get("robot"))
+    if robot is None:
+        return "doorway robot must be [x, y]"
+    inflate = value.get("inflate_m")
+    if not _finite(inflate) or not 0.0 <= inflate <= 1.0:
+        return "doorway inflate_m must be a number in 0..1"
+    return {"doorway": {"id": rid, "polygon": points, "robot": robot, "inflate_m": float(inflate)}}
+
+
+def doorway_job(request: dict, live=None, no_live_reason: "str | None" = None) -> dict:
+    """THE DOORWAY: whether the door polygon has a way through it, from the
+    local costmap's lethal cells (route_options.doorway_state)."""
+    import route_options  # numpy: never at module level (the bridge imports this file)
+
+    state, reason = route_options.doorway_state(live, request["polygon"], request["robot"],
+                                                request["inflate_m"], no_live_reason)
+    return {"doorway_result": {"id": request["id"], "state": state, "reason": reason}}
 
 
 def _parse_load_map(value) -> "dict | str":
@@ -1154,6 +1223,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_clear_costmaps(value)
     if key == "route_options":
         return _parse_route_options(value)
+    if key == "doorway":
+        return _parse_doorway(value)
     return f"unknown command {key!r}"
 
 
@@ -3996,6 +4067,18 @@ def main() -> int:
                                             "back": None, "reason": "failed", "notes": [repr(exc)],
                                             "ms": 0}})
 
+    def run_doorway(request: dict) -> None:
+        """THE DOORWAY: always answered, "unknown" when it cannot be read."""
+        try:
+            try:
+                live, no_live = live_obstacles()
+            except Exception as exc:  # noqa: BLE001 -- unknown, never silence
+                live, no_live = None, f"local costmap unreadable: {exc!r}"
+            _emit(doorway_job(request, live, no_live))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"doorway failed: {exc!r}"})
+            _emit({"doorway_result": {"id": request["id"], "state": "unknown", "reason": repr(exc)}})
+
     clear_group = MutuallyExclusiveCallbackGroup()
     clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)
                      for service in CLEAR_COSTMAP_SERVICES}
@@ -4187,6 +4270,11 @@ def main() -> int:
                     # Which localiser answers is decided when the job runs, not
                     # here: the mode may be learnt while it waits its turn.
                     worker.submit("initial_pose", place_pose, command["initial_pose"])
+                elif "doorway" in command:
+                    # Its own thread, like route_options: decoding the local
+                    # costmap must not hold up a cancel read after it.
+                    threading.Thread(target=run_doorway, args=(command["doorway"],),
+                                     name="doorway", daemon=True).start()
                 else:
                     worker.submit("locate_check", check_pose, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child

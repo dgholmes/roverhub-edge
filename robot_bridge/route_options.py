@@ -772,6 +772,89 @@ def compute_options(
     return done()
 
 
+# THE DOORWAY (door prompts, 0.0.43). The local costmap is 6 x 6 m round the
+# robot: a door polygon reaching further than this from it is not all in view.
+DOORWAY_WINDOW_M = 3.0
+DOORWAY_RES_M = 0.05
+
+
+def _inside_mask(gx: np.ndarray, gy: np.ndarray, polygon: Sequence[Point]) -> np.ndarray:
+    """Ray casting over arrays of cell centres."""
+    hit = np.zeros(gx.shape, dtype=bool)
+    n = len(polygon)
+    for i in range(n):
+        (x1, y1), (x2, y2) = polygon[i], polygon[(i + 1) % n]
+        if y1 == y2:
+            continue
+        crosses = (y1 > gy) != (y2 > gy)
+        x_at = x1 + (gy - y1) * (x2 - x1) / (y2 - y1)
+        hit ^= crosses & (gx < x_at)
+    return hit
+
+
+def doorway_state(live: Optional[LiveObstacles], polygon: Sequence[Point], robot: Point,
+                  inflate_m: float = INFLATE_M, no_live_reason: Optional[str] = None,
+                  resolution: float = DOORWAY_RES_M) -> Tuple[str, Optional[str]]:
+    """("clear" | "blocked" | "unknown", why): is there a way through the door
+    polygon, from its side nearer the robot to the far side, keeping the
+    robot's centre more than `inflate_m` from every lethal cell of the local
+    costmap (THE OPENING's rule, lethal cells only)? "unknown" without a fresh
+    local costmap, or for a door not wholly inside its window.
+
+    The sides are along robot -> the polygon's centre: the quarter of the
+    polygon nearest the robot along that line, and the quarter furthest."""
+    if live is None:
+        return "unknown", no_live_reason or "no local costmap"
+    poly = [(float(x), float(y)) for x, y in polygon]
+    if len(poly) < 3:
+        return "unknown", "not a polygon"
+    if max(max(abs(x - robot[0]), abs(y - robot[1])) for x, y in poly) > DOORWAY_WINDOW_M:
+        return "unknown", "the door is not all inside the local costmap"
+    r = resolution
+    margin = inflate_m + 2 * r
+    x0 = min(x for x, _ in poly) - margin
+    y0 = min(y for _, y in poly) - margin
+    w = int(math.ceil((max(x for x, _ in poly) + margin - x0) / r))
+    h = int(math.ceil((max(y for _, y in poly) + margin - y0) / r))
+    hard = np.zeros((h, w), dtype=bool)
+    if len(live.points):
+        cols = np.floor((live.points[:, 0] - x0) / r).astype(np.int64)
+        rows = np.floor((live.points[:, 1] - y0) / r).astype(np.int64)
+        keep = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        hard[rows[keep], cols[keep]] = True
+    dist = distance_field(hard, r, cap_m=inflate_m + r)
+    gx, gy = np.meshgrid(x0 + (np.arange(w) + 0.5) * r, y0 + (np.arange(h) + 0.5) * r)
+    door = _inside_mask(gx, gy, poly)
+    if not door.any():
+        return "unknown", "the door polygon covers no cell"
+    passable = door & ~hard & (dist > inflate_m)
+    cx = sum(x for x, _ in poly) / len(poly)
+    cy = sum(y for _, y in poly) / len(poly)
+    dx, dy = cx - robot[0], cy - robot[1]
+    n = math.hypot(dx, dy)
+    ux, uy = (dx / n, dy / n) if n > 1e-6 else (1.0, 0.0)
+    t = gx * ux + gy * uy
+    tmin, tmax = float(t[door].min()), float(t[door].max())
+    band = max(2 * r, 0.25 * (tmax - tmin))
+    near = passable & (t <= tmin + band)
+    far = passable & (t >= tmax - band)
+    if not near.any() or not far.any():
+        return "blocked", "no room for the robot on one side of the door"
+    reach = near
+    while True:
+        grown = reach.copy()
+        grown[1:, :] |= reach[:-1, :]
+        grown[:-1, :] |= reach[1:, :]
+        grown[:, 1:] |= reach[:, :-1]
+        grown[:, :-1] |= reach[:, 1:]
+        grown &= passable
+        if (grown & far).any():
+            return "clear", None
+        if (grown == reach).all():
+            return "blocked", f"no way through with more than {inflate_m:g} m clearance"
+        reach = grown
+
+
 def option_body(option: Optional[RouteOption]) -> Optional[dict]:
     """A RouteOption as the relay's `route_options_result` line carries it."""
     if option is None:
@@ -792,4 +875,4 @@ def opening_body(opening: Optional[Opening]) -> Optional[dict]:
 
 
 __all__ = ["BLOCK_M", "INFLATE_M", "LiveObstacles", "Opening", "OptionsResult", "PlanGrid", "RouteOption",
-           "TURN_RADIUS_M", "compute_options", "opening_body", "option_body", "summary"]
+           "TURN_RADIUS_M", "compute_options", "doorway_state", "opening_body", "option_body", "summary"]

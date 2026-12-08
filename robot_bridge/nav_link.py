@@ -181,6 +181,10 @@ CLOUD_STATUS_LOG_EVERY_S = 60.0
 # on each of the two costmaps.
 ROUTE_OPTIONS_TIMEOUT_S = 10.0
 CLEAR_COSTMAPS_TIMEOUT_S = 16.0
+# A doorway answer (door prompts, 0.0.43) is asked for once a second while a
+# leg approaches or waits at a door: one that takes longer is "unknown".
+DOORWAY_TIMEOUT_S = 1.5
+DOORWAY_STATES = ("clear", "blocked", "unknown")
 # Most points a route option may carry (shared.schemas.nav_path's bound).
 MAX_OPTION_POINTS = 400
 
@@ -1057,21 +1061,40 @@ class NavLink:
 
     async def route_options(
         self, robot, goal, *, start=None, stuck_at=None, block_m: float, inflate_m: float,
-        budget_s: float, timeout_s: float = ROUTE_OPTIONS_TIMEOUT_S,
+        budget_s: float, timeout_s: float = ROUTE_OPTIONS_TIMEOUT_S, static: bool = False,
     ) -> RouteOptions:
         """Other ways to `goal` from `robot` on the planning grid (nav_relay_
-        process OTHER WAYS). Raises NavLinkError when it cannot be sent or is
-        not answered in time."""
+        process OTHER WAYS). `static` (door prompts, 0.0.43): the grid alone,
+        no live obstacles -- a leg's static plan. Raises NavLinkError when it
+        cannot be sent or is not answered in time."""
         def xy(p):
             return None if p is None else [float(p[0]), float(p[1])]
 
-        answer = await self._request(
-            "route_options",
-            {"robot": xy(robot), "goal": xy(goal), "start": xy(start), "stuck_at": xy(stuck_at),
-             "block_m": block_m, "inflate_m": inflate_m, "budget_s": budget_s},
-            "route_options_result", timeout_s=timeout_s)
+        body = {"robot": xy(robot), "goal": xy(goal), "start": xy(start), "stuck_at": xy(stuck_at),
+                "block_m": block_m, "inflate_m": inflate_m, "budget_s": budget_s}
+        if static:
+            body["static"] = True
+        answer = await self._request("route_options", body, "route_options_result", timeout_s=timeout_s)
         if isinstance(answer, NavLinkError):
             raise answer
+        return answer
+
+    async def doorway(self, polygon, robot, inflate_m: float = 0.21,
+                      timeout_s: float = DOORWAY_TIMEOUT_S) -> str:
+        """Is the door polygon open? (nav_relay_process THE DOORWAY): "clear",
+        "blocked", or "unknown" -- also for no answer in time, a malformed one,
+        or a link that is down. Never raises: an unknown doorway walks on."""
+        try:
+            answer = await self._request(
+                "doorway", {"polygon": [[float(x), float(y)] for x, y in polygon],
+                            "robot": [float(robot[0]), float(robot[1])], "inflate_m": float(inflate_m)},
+                "doorway_result", timeout_s=timeout_s)
+        except NavLinkError as exc:
+            logger.debug("doorway not asked: %s", exc)
+            return "unknown"
+        if isinstance(answer, NavLinkError):
+            logger.debug("doorway: %s", answer)
+            return "unknown"
         return answer
 
     async def clear_costmaps(self, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
@@ -1593,6 +1616,19 @@ class NavLink:
                     self._calibration_failures += 1
                     if self._calibration_failures == 1:
                         logger.exception("nav calibration listener failed")
+        elif "doorway_result" in msg:
+            body = msg["doorway_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            if type(seq) is not int:
+                self._skip(raw)
+                return
+            state = body.get("state")
+            if state not in DOORWAY_STATES:
+                self._skip(raw)
+                state = "unknown"
+            future = self._pending.get(("doorway_result", seq))
+            if future is not None and not future.done():
+                future.set_result(state)
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:
