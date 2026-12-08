@@ -125,7 +125,9 @@ PARTS = ("planning", "localisation", "zones")
 ZONES_FILE_VERSION = 1
 # Backups kept per replaced file, newest first.
 BACKUPS_KEPT = 3
-# One download. A floor's grid is a few MB; anything this size is not a map.
+# One download. A floor's grid is a few MB. The device's map budget sets it
+# (map_budget.py: RAM / 16 within 64 MiB .. 1 GiB, MAP_MAX_DOWNLOAD_BYTES in
+# .env); 64 MiB is what a host that cannot read its RAM gets.
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 HTTP_TIMEOUT_S = 30.0
 # The whole sync ends inside the schema's SYNC_MAP_BUDGET_S (240 s), which the
@@ -181,6 +183,26 @@ def http_fetch(cloud_api_url: str, api_key: str = "", timeout_s: float = HTTP_TI
         return data
 
     return fetch
+
+
+def grid_too_large(floor: dict, budget: Optional[dict]) -> Optional[str]:
+    """Why floor `floor` (a MapFloor dict) is too large for this device, or
+    None. Checked on the cloud's figures before anything is downloaded."""
+    if not budget:
+        return None
+    limit = budget.get("max_grid_cells")
+    size = floor.get("size_cells")
+    if not isinstance(limit, int) or not isinstance(size, list) or len(size) != 2:
+        return None
+    try:
+        cells = int(size[0]) * int(size[1])
+    except (TypeError, ValueError):
+        return None
+    if cells <= limit:
+        return None
+    return (f"floor {floor.get('index')} is {size[0]} x {size[1]} = {cells:,} cells, more than this device "
+            f"holds ({limit:,} cells, its map budget); use a coarser grid or raise MAP_BUDGET_GRID_CELLS "
+            f"after measuring the device")
 
 
 # --- the device's files ---------------------------------------------------------
@@ -696,8 +718,11 @@ class MapSync:
     def __init__(self, *, map_id: str, zones_file: str, nav_env_file: str, fetch: Callable[[str], bytes],
                  link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None],
                  on_switch: Optional[Callable[[str, str, DeviceMapHash], None]] = None,
-                 system: Optional[NavServiceSystem] = None, maps_root: str = "") -> None:
+                 system: Optional[NavServiceSystem] = None, maps_root: str = "",
+                 budget: Optional[dict] = None) -> None:
         self._map_id = map_id
+        # map_budget.py's dict, or None: no limit beyond the download cap.
+        self._budget = budget
         self._zones_file = zones_file
         self._nav_env_file = nav_env_file
         self._fetch = fetch
@@ -811,6 +836,9 @@ class MapSync:
         floor = next((f for f in site_map.get("floors") or [] if f.get("index") == floor_index), None)
         if floor is None:
             raise MapSyncError(f"map {map_id!r} has no floor {floor_index} in the cloud")
+        too_large = grid_too_large(floor, self._budget)
+        if too_large is not None:
+            raise MapSyncRefused(f"REJECTED_MAP_TOO_LARGE: {too_large}")
         cloud_hash = floor.get("content_hash")
         if cloud_hash is not None and cloud_hash != map_hash:
             raise MapSyncError(
@@ -1269,10 +1297,13 @@ def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bo
     if not hasattr(schema, "SyncMapParams"):
         logger.info("Send to robot is off: this device's shared/ is older than 0.0.26")
         return None
+    from map_budget import device_budget
+
+    budget = device_budget()
     return MapSync(
         map_id=config.nav_map_id, zones_file=config.nav_zones_file, nav_env_file=config.nav_env_file,
-        fetch=http_fetch(config.cloud_api_url, config.cloud_api_key), link=link, zone_gate=zone_gate,
-        on_hash=on_hash, on_switch=on_switch,
+        fetch=http_fetch(config.cloud_api_url, config.cloud_api_key, max_bytes=budget["max_download_bytes"]),
+        link=link, zone_gate=zone_gate, on_hash=on_hash, on_switch=on_switch, budget=budget,
     )
 
 
