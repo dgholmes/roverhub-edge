@@ -3,19 +3,21 @@
 WHY
 ---
 `joy_driver.py` drives through the robot's own /joy input with no RPC settles,
-but only on a quad whose own state is `walk` (or `balance_stand`, switched to
-walk first), only while the joy publisher child is up and the robot
-is reading it, and never while the handheld remote is live. `velocity_driver.py`
+but only on a quad whose own state is the drive's gait -- `walk` or run mode
+`flying_trot` -- (or `balance_stand`, switched into that gait first), only
+while the joy publisher child is up and the robot is reading it, and never
+while the handheld remote is live. `velocity_driver.py`
 drives everywhere. DRIVE_CHANNEL picks the policy: `grpc` (never /joy), `joy`
-(/joy for every walk drive -- one that cannot use it fails loudly), or `auto`
+(/joy for every walk or trot drive -- one that cannot use it fails loudly), or `auto`
 (/joy when usable, else gRPC).
 
-/joy drives walk only. A drive in another gait -- flying_trot, which DRIVE
-follows from the robot's own state since 2026-11-24 (safety_manager), or
-wheel_loco -- goes over gRPC in either mode, on that gait's own velocity
-motion. Under `joy` that is not /joy failing: it was never /joy's to drive.
-Before this, a bridge on `joy` refused every DRIVE once the operator picked
-Flying trot ("/joy is unusable: robot in flying_trot", rover-jetson).
+/joy drives walk and flying_trot (run mode), as the handheld remote and
+Dobot's app do; DRIVE follows the robot's own gait (safety_manager). Until
+2026-12-08 trot went over gRPC, where every key change cancelled the sequence
+and the robot dropped to balance_stand in between, so each turn hitched. A
+drive in a gait /joy never drives -- wheel_loco -- goes over gRPC in either
+mode, on that gait's own velocity motion. Under `joy` that is not /joy
+failing: it was never /joy's to drive.
 
 THE CHOICE IS PER DRIVE
 -----------------------
@@ -48,7 +50,7 @@ import time
 from typing import Callable, Optional
 
 from dobot_adapter import SdkExecutionError
-from joy_driver import JOY_GAIT, REST_S
+from joy_driver import JOY_GAITS, REST_S
 from joy_mapping import JOY_HZ
 from velocity_driver import STOPPED, Velocity
 
@@ -116,9 +118,10 @@ class DriveChannel:
             logger.info("drive channel: joy")
             return "joy"
         if self.mode == "joy":
-            if gait != JOY_GAIT:
+            if gait not in JOY_GAITS:
                 # Not /joy failing: a gait it never drives (module docstring).
-                logger.info("drive channel: grpc (gait %s: /joy drives %s only)", gait, JOY_GAIT)
+                logger.info("drive channel: grpc (gait %s: /joy drives %s only)",
+                            gait, " and ".join(JOY_GAITS))
                 return "grpc"
             raise SdkExecutionError(f"DRIVE_CHANNEL=joy but /joy is unusable: {reason}")
         logger.info("drive channel: grpc (%s)", reason)
