@@ -243,6 +243,13 @@ class _PendingStart:
     taken_over: bool = False
 
 
+_DOOR_EVENT_MESSAGES = {
+    "asked": "Asked at {label}",
+    "through": "Through {label}",
+    "gave_up": "{label} stayed shut, rerouting",
+}
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -274,6 +281,8 @@ class _Run:
     # The waypoint the run walked to last: its actions report it too.
     current_waypoint: Optional[str] = None
     background: Set[asyncio.Task] = field(default_factory=set)
+    # The host was given the run's door prompts (run_extras): end_run_extras at the end.
+    has_extras: bool = False
 
 
 class _Effects:
@@ -487,7 +496,12 @@ class MissionExecutor:
             self._on_change()
 
     # --- start ---------------------------------------------------------------
-    async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float]) -> None:
+    async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float],
+                    doors=(), voice_lines=None) -> None:
+        """`doors` (nav_doors.Door, parsed) and `voice_lines` ({key: clip_id})
+        are the run's door prompts (0.0.43): handed to the host's run_extras
+        once the run holds control, let go by end_run_extras at its end. A host
+        without them (tests, older fakes) runs the program without prompts."""
         if self._run is not None or self._pending is not None:
             raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
         if not steps:
@@ -550,6 +564,14 @@ class MissionExecutor:
         try:
             self._run = run
             reporter.emit("run_started")
+            extras = getattr(self._host, "run_extras", None)
+            if extras is not None:
+                run.has_extras = True
+                try:
+                    extras(tuple(doors or ()), voice_lines)
+                except Exception:
+                    # Door prompts are never a reason not to run the program.
+                    logger.exception("mission run %s: its door prompts could not be set up", run_id)
             run.task = asyncio.create_task(self._execute(run, steps))
             self._last_task = run.task
             if max_duration_s is not None:
@@ -596,6 +618,12 @@ class MissionExecutor:
             if t is not None and not t.done():
                 t.cancel()
         run.reporter.emit("run_ended", result=result, reason=reason)
+        end_extras = getattr(self._host, "end_run_extras", None)
+        if run.has_extras and end_extras is not None:
+            try:
+                end_extras()
+            except Exception:
+                logger.exception("mission run %s: letting go of its door prompts failed", run.run_id)
         # Only our own hold: if an operator took over (paused, then stopped),
         # the robot stays theirs.
         if self._host.control_owner() == run.owner:
@@ -606,6 +634,18 @@ class MissionExecutor:
         # Let the flush loop drain and stop. It is not awaited: with the cloud
         # down it keeps retrying until run_ended is delivered.
         run.flush_stop.set()
+
+    # --- door prompts (0.0.43) -------------------------------------------------
+    def door_event(self, kind: str, label: str) -> None:
+        """NavGoalController.on_door_event: a line in the run's log. Outside a
+        run (a tap-to-walk goal) there is no log, and nothing is written."""
+        run = self._run
+        if run is None:
+            return
+        message = _DOOR_EVENT_MESSAGES.get(kind)
+        if message is None:
+            return
+        run.reporter.emit("alert", message=message.format(label=label))
 
     async def _watchdog(self, run: _Run, max_duration_s: float) -> None:
         while run.gate.stopped is None:
@@ -1162,6 +1202,25 @@ class BridgeExecutorHost(ExecutorHost):
                            command.command_id, type, command.current_stage, command.failure_reason)
         snapshot_id = (command.result or {}).get("snapshot_id")
         return SendResult(outcome, snapshot_id)
+
+    def run_extras(self, doors, voice_lines) -> None:
+        """The run's door prompts (0.0.43): the doors to the nav controller's
+        door watch, the line clips fetched in the background."""
+        if self._nav is not None and hasattr(self._nav, "set_run_doors"):
+            self._nav.set_run_doors(doors)
+        voice = getattr(self._sender, "voice_lines", None)
+        if voice is not None:
+            voice.prefetch(voice_lines)
+
+    def end_run_extras(self) -> None:
+        """The run is over: no doors for later goals, the door line being said
+        (only that one) stopped, and the run's clips dropped."""
+        if self._nav is not None and hasattr(self._nav, "set_run_doors"):
+            self._nav.set_run_doors(())
+        voice = getattr(self._sender, "voice_lines", None)
+        if voice is not None:
+            voice.stop()
+            voice.clear()
 
     async def warm_up(self) -> None:
         # As handle_command does: a robot type that cannot be read falls back to

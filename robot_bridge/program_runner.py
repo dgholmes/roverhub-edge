@@ -216,6 +216,12 @@ LEG_DISPOSITION: Dict[str, Tuple[LegAction, Optional[str]]] = {
     "no_progress": ("retry", None),
     "reached_nearest": ("retry", None),
     "stuck_checking": ("retry", None),
+    # A door wait (0.0.43, nav_doors.py). The door opened but the walk could
+    # not go on (the link, the supervisor): worth another try. The wait ended
+    # by an E-Stop or a take-over: the runner reads that stop first; on its
+    # own, only a person knows why.
+    "door_resume": ("retry", None),
+    "door_wait_ended": ("block", None),
     # Never a leg's ("ask" and "back" are a person's), listed for the table.
     "stuck_timeout": ("block", None),
     "returned_to_start": ("block", None),

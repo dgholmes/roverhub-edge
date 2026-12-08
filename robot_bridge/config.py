@@ -306,6 +306,13 @@ class BridgeConfig:
     nav_stuck_progress_window_s: float = 30.0
     nav_stuck_min_progress_m: float = 0.3
     nav_stuck_decide_s: float = 60.0
+    # Door prompts (nav_doors.py, schema 0.0.43): how long a leg holds at a
+    # shut door before it gives up into the stuck path (0 turns door prompts
+    # off, "excuse me" included), when it asks again (0: never), and how far
+    # ahead of a door it asks whether the doorway is clear.
+    nav_door_wait_s: float = 45.0
+    nav_door_reask_s: float = 20.0
+    nav_door_lookahead_m: float = 1.5
     # The lidar scan feed (scan_feed.py): how often the relay child sends the
     # newest /scan in the map frame, for the console to draw on the map --
     # points on the walls mean the position is right. 0 turns it off. Only
@@ -588,7 +595,10 @@ class BridgeConfig:
                 ("nav_stuck_no_route_s", "NAV_STUCK_NO_ROUTE_S", 0.0, 120.0),
                 ("nav_stuck_progress_window_s", "NAV_STUCK_PROGRESS_WINDOW_S", 0.0, 300.0),
                 ("nav_stuck_min_progress_m", "NAV_STUCK_MIN_PROGRESS_M", 0.0, 5.0),
-                ("nav_stuck_decide_s", "NAV_STUCK_DECIDE_S", 5.0, 600.0)):
+                ("nav_stuck_decide_s", "NAV_STUCK_DECIDE_S", 5.0, 600.0),
+                ("nav_door_wait_s", "NAV_DOOR_WAIT_S", 0.0, 300.0),
+                ("nav_door_reask_s", "NAV_DOOR_REASK_S", 0.0, 120.0),
+                ("nav_door_lookahead_m", "NAV_DOOR_LOOKAHEAD_M", 0.5, 5.0)):
             value = getattr(self, name)
             if type(value) not in (int, float) or not (math.isfinite(value) and low <= value <= high):
                 raise ValueError(f"{name} ({env}) must be a finite number in {low:g}..{high:g}, got {value!r}")
@@ -681,6 +691,9 @@ class BridgeConfig:
             nav_stuck_progress_window_s=float(os.environ.get("NAV_STUCK_PROGRESS_WINDOW_S", "30")),
             nav_stuck_min_progress_m=float(os.environ.get("NAV_STUCK_MIN_PROGRESS_M", "0.3")),
             nav_stuck_decide_s=float(os.environ.get("NAV_STUCK_DECIDE_S", "60")),
+            nav_door_wait_s=float(os.environ.get("NAV_DOOR_WAIT_S", "45")),
+            nav_door_reask_s=float(os.environ.get("NAV_DOOR_REASK_S", "20")),
+            nav_door_lookahead_m=float(os.environ.get("NAV_DOOR_LOOKAHEAD_M", "1.5")),
             nav_scan_hz=float(os.environ.get("NAV_SCAN_HZ", "2.0")),
             nav_speed_ratio=int(os.environ.get("NAV_SPEED_RATIO", "80")),
             nav_restore_pose=os.environ.get("NAV_RESTORE_POSE", "true").strip().lower() != "false",
