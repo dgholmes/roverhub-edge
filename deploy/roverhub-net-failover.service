@@ -1,0 +1,24 @@
+[Unit]
+Description=RoverHub WiFi-first, LTE-standby route switch
+Documentation=https://github.com/dgholmes/roverhub-edge/blob/master/docs/guides/21-lte-backup-and-failover.md
+After=network-online.target NetworkManager.service ModemManager.service
+Wants=network-online.target
+# Losing this is losing failover, not the robot: keep retrying forever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Root: it changes the main routing table (one route, metric PREFERRED_METRIC).
+EnvironmentFile=-/etc/roverhub-net-failover.conf
+ExecStart=/usr/bin/python3 /usr/local/sbin/roverhub-net-failover
+# The script removes its own route on a clean stop. This covers a crash or a
+# SIGKILL, so a dead watchdog never leaves traffic pinned to one link.
+ExecStopPost=-/bin/sh -c 'ip -4 route del default metric "$${PREFERRED_METRIC:-10}" 2>/dev/null'
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=roverhub-net-failover
+
+[Install]
+WantedBy=multi-user.target

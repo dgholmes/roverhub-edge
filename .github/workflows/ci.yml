@@ -89,6 +89,11 @@ jobs:
         run: |
           pip install -r video_stab/requirements.txt
           pytest -q video_stab/tests
+      # The WiFi-first, LTE-standby route switch (net_failover/, guide 21):
+      # route parsing, interface detection and the hysteresis. Stdlib only.
+      - name: Test net_failover
+        working-directory: roverhub-edge
+        run: pytest -q net_failover/tests
       - name: Test survey_pipeline
         working-directory: roverhub-edge/survey_pipeline
         run: pytest -q
