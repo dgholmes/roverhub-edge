@@ -1,0 +1,30 @@
+# /etc/roverhub-net-failover.conf -- settings for roverhub-net-failover (guide 21).
+# Every line is optional; the values shown are the defaults. Restart after editing:
+#   sudo systemctl restart roverhub-net-failover
+
+# Interfaces. Empty = detect: the WiFi from /sys/class/net, the LTE as the
+# other interface with a default route (modem names first: wwan*, usb*, enx*).
+# Set them once `roverhub-net-failover --check` shows what the device has.
+#WIFI_IFACE=wlP1p1s0
+#LTE_IFACE=wwan0
+
+# What each link must reach to count as working. `gateway` = the WiFi's own
+# router. Add the office server's LAN address to also catch a WiFi whose
+# router answers but nothing behind it does.
+#WIFI_PROBE_TARGETS="gateway"
+#LTE_PROBE_TARGETS="1.1.1.1 8.8.8.8"
+
+# Timing. Switch to LTE after FAIL_AFTER failed WiFi rounds, back after
+# RECOVER_AFTER good ones. With 1 s rounds: ~3 s to fail over, which keeps the
+# whole switch inside the bridge's 10 s cloud-loss grace.
+#PROBE_INTERVAL_S=1
+#PROBE_TIMEOUT_S=1
+#FAIL_AFTER=3
+#RECOVER_AFTER=10
+
+# The metric of the one route this owns. Must be below every system default
+# route (NetworkManager: 100 ethernet/tethering, 600 WiFi, 700 modem).
+#PREFERRED_METRIC=10
+
+# Never taken for LTE: the robot link and the Jetson's lidar link.
+#ROBOT_SUBNETS="192.168.5.0/24 192.168.1.0/24"
