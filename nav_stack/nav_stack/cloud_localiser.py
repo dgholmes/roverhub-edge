@@ -53,7 +53,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence
 
 import numpy as np
 
@@ -114,13 +114,72 @@ RIVAL_YAW_DEG = 20.0
 # answers had rival ratios >= 1.22 (p5 >= 1.52) and fit >= 0.71; the only
 # wrong best answer with its true square among the candidates had ratio 1.05.
 # fit alone does not separate right from wrong; the ratio does.
-MIN_FIT = 0.6
+# Since 2026-12-03 `fit` is judged over the scan WITHOUT its occluders
+# (`judge_points`), which raises it for right answers (a moved chair or a person
+# no longer counts against them). Right answers on the office recordings had
+# fit >= 0.71 over every point (README), so 0.7 over the kept points refuses
+# none of them; on the synthetic room, tracks that converged to a wrong pose
+# from 0.4 m / 8 deg out had kept-point fits 0.46-0.67 and right ones 0.84-1.0.
+# To be measured on the booth's recording.
+MIN_FIT = 0.7
 MIN_RIVAL_RATIO = 1.25
 # Tracking: a match that moves the odometry prediction further than this is
 # not believed (it is reported, and the caller keeps the prediction).
 TRACK_MAX_JUMP_M = 0.5
 TRACK_MAX_JUMP_DEG = 10.0
-TRACK_MIN_FIT = 0.5
+TRACK_MIN_FIT = 0.7
+# Tracking's bar for the structure fit (judge_points), lower than locate's
+# MIN_FIT: tracking starts from where the robot was and may move it at most
+# TRACK_MAX_JUMP_M, so the floor-only wrong place structure_fit guards
+# locate against is not reachable here. At the booth hall (2026-12-04) the
+# structure fit of right poses sat at 0.7-0.8, and holding tracking to 0.7
+# declared the robot lost every few seconds while it stood still (fit 0.75-0.85,
+# jump 0.00 m) -- each costing an 11-14 s whole-map re-locate with Nav2 stopped.
+TRACK_MIN_STRUCTURE_FIT = 0.5
+
+# --- crowds (2026-12-03) ------------------------------------------------------------------
+# At an exhibition booth visitors stand at exactly the height the 2-D slice
+# looks at, and AMCL lost the robot whenever they hid the one wall. People are
+# not on the map, so they lower `fit` for a reason that says nothing about the
+# pose. A scan point between these heights above the floor with no map point
+# within about DYNAMIC_NEAR_M is an OCCLUDER (a person, a moved chair): it is
+# dropped before the match and `fit` is judged on what is left.
+DYNAMIC_BAND_M = (0.15, 2.1)
+DYNAMIC_NEAR_M = 0.3
+# The near test's cell: a point is "near the map" if a map point lies in a
+# NEAR_CELL_M cell within round(DYNAMIC_NEAR_M / NEAR_CELL_M) cells (a ball),
+# i.e. within ~0.2-0.45 m. A dense boolean grid over the map's band: 1 byte
+# per 0.1 m cell (a 30 x 20 x 3 m site is 1.8 MB).
+NEAR_CELL_M = 0.1
+# Map points that count for the near test: the band, widened by the reach --
+# but never the floor itself (a person's feet would be "near" it).
+NEAR_MAP_BAND_M = (0.1, DYNAMIC_BAND_M[1] + DYNAMIC_NEAR_M)
+# A match must rest on at least this many scan points that land on the map
+# (SCAN_MAX_POINTS is 2000; a clear office frame matches ~1,400-1,900).
+# A START, to be measured on the booth's recordings.
+MIN_MATCHED = 300
+# ... and never fewer than this share of the whole scan. With 70 % of a frame
+# people, at most 30 % of it can land on the map: the match then rests on what
+# a wrong pose could also explain, and tracking holds odometry ("crowded")
+# rather than trust it. At 50 % people, a right match keeps ~45 % of the frame.
+MIN_MATCHED_SHARE = 0.35
+# More than this share of the scan dropped as occluders: the view is mostly
+# people, and what is left cannot be told from a wrong pose whose static points
+# were dropped for missing the map. Tracking holds odometry ("crowded").
+MAX_DYNAMIC_SHARE = 0.6
+# Degeneracy: a direction whose information (from the NDT Hessian at the
+# finest level) is below this share of the best-constrained translation
+# direction's is WEAK -- along the only wall in view, for instance. The match
+# is applied only in the strong directions; odometry is kept in the weak one,
+# instead of sliding along the wall or refusing the whole update.
+# A plane is never quite zero along itself in NDT: each cell pulls points
+# towards its mean, worth ~5 % of the across-plane information (measured on a
+# synthetic floor + single wall, 20 m and 60 m long, 1-4 m from it: 0.053-
+# 0.058). The furnished synthetic room's weakest direction was 0.45 of its
+# strongest over 15 poses. 0.15 sits between.
+DEGENERATE_RATIO = 0.15
+# Yaw's information is compared with translation's at this lever arm (m).
+YAW_LEVER_M = 1.0
 
 _KEY_BITS = 21
 _KEY_OFF = 1 << (_KEY_BITS - 1)
@@ -235,6 +294,8 @@ class CloudMap:
     field_origin: np.ndarray                # (3,) map coordinates of field[0, 0, 0]
     floor_z: float                          # the map's floor height
     walkable_xy: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
+    near: np.ndarray = field(default_factory=lambda: np.zeros((0, 0, 0), dtype=bool))
+    near_origin: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
     @property
     def bounds(self):
@@ -361,7 +422,93 @@ def build_map(points: np.ndarray, resolutions: Sequence[float] = NDT_RESOLUTIONS
         if floor_z is None:
             floor_z = float(pts[:, 2].min())
     walk = walkable_cells(pts, floor_z) if walkable_xy is None else np.asarray(walkable_xy, dtype=np.float64)
-    return CloudMap(pts, grids, fit_keys, fld, lo, float(floor_z), walk)
+    near, near_lo = _near_grid(pts, float(floor_z))
+    return CloudMap(pts, grids, fit_keys, fld, lo, float(floor_z), walk, near, near_lo)
+
+
+def _ball(k: int) -> np.ndarray:
+    r = np.arange(-k, k + 1)
+    off = np.array([(a, b, c) for a in r for b in r for c in r])
+    return off[np.sum(off * off, axis=1) <= k * k]
+
+
+def _near_grid(pts: np.ndarray, floor_z: float):
+    """A boolean grid of NEAR_CELL_M cells: True within ~DYNAMIC_NEAR_M of a
+    map point in NEAR_MAP_BAND_M. See `occluders`."""
+    k = max(int(round(DYNAMIC_NEAR_M / NEAR_CELL_M)), 1)
+    rel = pts[:, 2] - floor_z
+    band = pts[(rel >= NEAR_MAP_BAND_M[0]) & (rel <= NEAR_MAP_BAND_M[1])]
+    if len(band) == 0:
+        return np.zeros((1, 1, 1), dtype=bool), np.zeros(3)
+    lo = band.min(axis=0) - (k + 1) * NEAR_CELL_M
+    ii = np.floor((band - lo) / NEAR_CELL_M).astype(np.int64)
+    shape = tuple(int(v) for v in ii.max(axis=0) + k + 2)
+    occ = np.zeros(shape, dtype=bool)
+    occ[ii[:, 0], ii[:, 1], ii[:, 2]] = True
+    out = occ.copy()
+    X, Y, Z = shape
+    for a, b, c in _ball(k):
+        # out[i + a] |= occ[i] for every i that stays inside
+        out[max(a, 0):X + min(a, 0), max(b, 0):Y + min(b, 0), max(c, 0):Z + min(c, 0)] |= \
+            occ[max(-a, 0):X - max(a, 0), max(-b, 0):Y - max(b, 0), max(-c, 0):Z - max(c, 0)]
+    return out, lo
+
+
+def occluders(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
+    """Which map-frame scan points are occluders: between DYNAMIC_BAND_M above
+    the floor with no map point within ~DYNAMIC_NEAR_M. A map built without
+    the near grid (an old cache) reports none."""
+    out = np.zeros(len(pts_map), dtype=bool)
+    if cmap.near.size == 0 or len(pts_map) == 0:
+        return out
+    rel = pts_map[:, 2] - cmap.floor_z
+    band = (rel > DYNAMIC_BAND_M[0]) & (rel < DYNAMIC_BAND_M[1])
+    ii = np.floor((pts_map - cmap.near_origin) / NEAR_CELL_M).astype(np.int64)
+    inside = np.all((ii >= 0) & (ii < np.array(cmap.near.shape)), axis=1)
+    near = np.zeros(len(pts_map), dtype=bool)
+    j = ii[inside]
+    near[inside] = cmap.near[j[:, 0], j[:, 1], j[:, 2]]
+    out[band] = ~near[band]
+    return out
+
+
+# --- caching a prepared map ---------------------------------------------------------------
+
+MAP_FORMAT = 2  # bump when CloudMap or how it is built changes
+
+
+def save_map(cmap: CloudMap, path) -> None:
+    """Everything `load_map` needs, as one .npz (uncompressed: loading is
+    what a restart waits for)."""
+    arrays = {"format": np.array(MAP_FORMAT), "points": cmap.points, "fit_keys": cmap.fit_keys,
+              "field": cmap.field, "field_origin": cmap.field_origin, "floor_z": np.array(cmap.floor_z),
+              "walkable_xy": cmap.walkable_xy, "near": cmap.near, "near_origin": cmap.near_origin,
+              "resolutions": np.array(sorted(cmap.grids))}
+    for res, gs in cmap.grids.items():
+        for k, g in enumerate(gs):
+            tag = "g{}_{}".format(repr(float(res)), k)
+            arrays[tag + "_offset"] = np.array(g.offset)
+            arrays[tag + "_keys"], arrays[tag + "_means"], arrays[tag + "_icovs"] = g.keys, g.means, g.icovs
+    with open(path, "wb") as f:
+        np.savez(f, **arrays)
+
+
+def load_map(path) -> CloudMap:
+    """A map `save_map` wrote. ValueError if it is another format."""
+    with np.load(path) as z:
+        if int(z["format"]) != MAP_FORMAT:
+            raise ValueError("map cache format {} is not {}".format(int(z["format"]), MAP_FORMAT))
+        grids = {}
+        for res in z["resolutions"]:
+            gs, k = [], 0
+            while "g{}_{}_keys".format(repr(float(res)), k) in z.files:
+                tag = "g{}_{}".format(repr(float(res)), k)
+                gs.append(_NdtGrid(float(res), float(z[tag + "_offset"]), z[tag + "_keys"],
+                                   z[tag + "_means"], z[tag + "_icovs"]))
+                k += 1
+            grids[float(res)] = gs
+        return CloudMap(z["points"], grids, z["fit_keys"], z["field"], z["field_origin"],
+                        float(z["floor_z"]), z["walkable_xy"], z["near"], z["near_origin"])
 
 
 # --- the scan -----------------------------------------------------------------------
@@ -432,6 +579,39 @@ def ndt_score(cmap: CloudMap, scan: np.ndarray, pose: Sequence[float], res: Opti
     return total / (len(scan) * len(cmap.grids[res]))
 
 
+def _normal_equations(cmap: CloudMap, q: np.ndarray, t: np.ndarray, res: float):
+    """The Gauss-Newton system (H, b) of the NDT cost at resolution `res` for
+    map-frame points `q` of a scan whose sensor sits at `t`: parameters
+    (tx, ty, tz, wx, wy, wz), a translation and a rotation vector about the
+    sensor. H is also the information the match carries per direction
+    (`constrained_directions`)."""
+    H = np.zeros((6, 6))
+    b = np.zeros(6)
+    for g in cmap.grids[res]:
+        idx, ok = g.lookup(q)
+        if not np.any(ok):
+            continue
+        qo = q[ok]
+        r = qo - g.means[idx[ok]]
+        ic = g.icovs[idx[ok]]
+        icr = np.matmul(ic, r[:, :, None])[:, :, 0]
+        m2 = np.sum(r * icr, axis=1)
+        w = np.exp(-0.5 * np.minimum(m2, 50.0))
+        d = qo - t
+        J = np.zeros((len(qo), 3, 6))
+        J[:, 0, 0] = J[:, 1, 1] = J[:, 2, 2] = 1.0
+        # d(q)/d(w) = -[d]x : columns for wx, wy, wz
+        J[:, 1, 3], J[:, 2, 3] = -d[:, 2], d[:, 1]
+        J[:, 0, 4], J[:, 2, 4] = d[:, 2], -d[:, 0]
+        J[:, 0, 5], J[:, 1, 5] = -d[:, 1], d[:, 0]
+        # Plain matmuls (BLAS), not einsum: 30x faster here, and numpy 1.21's
+        # einsum has no better path.
+        Jw = (J * w[:, None, None]).reshape(-1, 6)
+        H += Jw.T @ np.matmul(ic, J).reshape(-1, 6)
+        b += Jw.T @ icr.reshape(-1)
+    return H, b
+
+
 def _refine_at(cmap: CloudMap, scan: np.ndarray, R: np.ndarray, t: np.ndarray, res: float,
                iters: int, free_tilt: bool, z_fixed: bool):
     """Gauss-Newton on (tx, ty, tz, wx, wy, wz): a translation and a rotation
@@ -441,31 +621,7 @@ def _refine_at(cmap: CloudMap, scan: np.ndarray, R: np.ndarray, t: np.ndarray, r
     lam = 1e-3
     active = np.array([True, True, not z_fixed, free_tilt, free_tilt, True])
     for _ in range(iters):
-        q = scan @ R.T + t
-        H = np.zeros((6, 6))
-        b = np.zeros(6)
-        for g in cmap.grids[res]:
-            idx, ok = g.lookup(q)
-            if not np.any(ok):
-                continue
-            qo = q[ok]
-            r = qo - g.means[idx[ok]]
-            ic = g.icovs[idx[ok]]
-            icr = np.matmul(ic, r[:, :, None])[:, :, 0]
-            m2 = np.sum(r * icr, axis=1)
-            w = np.exp(-0.5 * np.minimum(m2, 50.0))
-            d = qo - t
-            J = np.zeros((len(qo), 3, 6))
-            J[:, 0, 0] = J[:, 1, 1] = J[:, 2, 2] = 1.0
-            # d(q)/d(w) = -[d]x : columns for wx, wy, wz
-            J[:, 1, 3], J[:, 2, 3] = -d[:, 2], d[:, 1]
-            J[:, 0, 4], J[:, 2, 4] = d[:, 2], -d[:, 0]
-            J[:, 0, 5], J[:, 1, 5] = -d[:, 1], d[:, 0]
-            # Plain matmuls (BLAS), not einsum: 30x faster here, and numpy 1.21's
-            # einsum has no better path.
-            Jw = (J * w[:, None, None]).reshape(-1, 6)
-            H += Jw.T @ np.matmul(ic, J).reshape(-1, 6)
-            b += Jw.T @ icr.reshape(-1)
+        H, b = _normal_equations(cmap, scan @ R.T + t, t, res)
         if not np.any(H):
             break
         H = H[np.ix_(active, active)]
@@ -527,7 +683,7 @@ def refine(cmap: CloudMap, scan: np.ndarray, pose: Sequence[float],
 @dataclass
 class LocateResult:
     """`accepted` with the pose, or the reason not: "no_scan", "poor_fit",
-    "ambiguous". `rival_ratio` is score / best rival's score (inf: no rival)."""
+    "ambiguous", "crowded" (most of the scan is occluders, `occluders`). `rival_ratio` is score / best rival's score (inf: no rival)."""
 
     accepted: bool
     reason: Optional[str]
@@ -537,6 +693,8 @@ class LocateResult:
     rival_score: float
     candidates: list
     seconds: float
+    dynamic_share: float = 0.0
+    matched_points: int = 0
 
     @property
     def rival_ratio(self) -> float:
@@ -624,13 +782,23 @@ def locate(cmap: CloudMap, scan: np.ndarray, hint_xy: Optional[Sequence[float]] 
     cands.sort(key=lambda c: -c[1])
     best, score, best_tilt = cands[0]
     rival = max((s for p, s, _ in cands[1:] if _is_rival(p, best)), default=0.0)
-    fit = fit_share(cmap, apply(scan, best, best_tilt))
+    # Judged without the occluders (crowds, 2026-12-03): `fit` over the kept
+    # points, at least MIN_MATCHED of them on the map, and never with most of
+    # the scan dropped -- a wrong place drops the static points that miss it.
+    _, fit, n, share, seen, sfit = judge_points(cmap, scan, best, best_tilt)
     dt = time.perf_counter() - t0
-    if fit < MIN_FIT:
-        return LocateResult(False, "poor_fit", best, fit, score, rival, cands, dt)
+
+    def res(ok, reason):
+        return LocateResult(ok, reason, best, fit, score, rival, cands, dt, share, n)
+    if share > MAX_DYNAMIC_SHARE:
+        return res(False, "crowded")
+    if n < max(MIN_MATCHED, int(math.ceil(MIN_MATCHED_SHARE * seen))):
+        return res(False, "crowded" if share > 0.3 else "poor_fit")
+    if fit < MIN_FIT or sfit < MIN_FIT:
+        return res(False, "poor_fit")
     if rival > 0 and score < MIN_RIVAL_RATIO * rival:
-        return LocateResult(False, "ambiguous", best, fit, score, rival, cands, dt)
-    return LocateResult(True, None, best, fit, score, rival, cands, dt)
+        return res(False, "ambiguous")
+    return res(True, None)
 
 
 # --- tracking ---------------------------------------------------------------------------
@@ -660,29 +828,235 @@ def step_in_sensor_frame(step: Sequence[float], mount: Sequence[float]) -> tuple
     return relative(m, compose(step, m))
 
 
+def beyond_map(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
+    """Which map-frame points the map cannot contain whatever the pose: higher
+    or lower than MAP_Z_BAND above its floor, or outside its extent (the
+    likelihood field's box, the cloud's bounds plus ~0.5 m). They are not
+    evidence either way: an exhibition hall's 8 m ceiling and the hall seen
+    past the surveyed booth miss the map at the right pose too (2026-12-04:
+    on rover-jetson they held every fit under 0.35 and nothing could be
+    accepted)."""
+    if len(pts_map) == 0:
+        return np.zeros(0, dtype=bool)
+    rel = pts_map[:, 2] - cmap.floor_z
+    lo = cmap.field_origin[:2]
+    hi = lo + np.array(cmap.field.shape[:2]) * FIELD_CELL_M
+    out_xy = np.any((pts_map[:, :2] < lo) | (pts_map[:, :2] > hi), axis=1)
+    return out_xy | (rel < MAP_Z_BAND[0]) | (rel > MAP_Z_BAND[1])
+
+
+class Judged(NamedTuple):
+    keep: np.ndarray
+    fit: float
+    matched: int
+    dynamic_share: float
+    seen: int
+    structure_fit: float
+
+
+# Fewer kept points than this between RANK_BAND_M: no structure to judge by.
+MIN_STRUCTURE_POINTS = 50
+
+
+def judge_points(cmap: CloudMap, scan: np.ndarray, pose: Sequence[float],
+                 tilt: Optional[np.ndarray] = None):
+    """(keep, fit, matched, dynamic_share) of a scan placed at `pose`: `keep`
+    the points judged (inside the map's volume, `beyond_map`, and not
+    occluders, `occluders`), `fit` the share of them on the map, `matched` how
+    many that is, `dynamic_share` the share of the in-volume points dropped as
+    occluders, and `seen` how many points were inside the volume: callers hold
+    `matched` against MIN_MATCHED_SHARE of `seen`, not of the whole scan (65 %
+    of the scan was beyond the booth map at the right pose on 2026-12-04), and
+    against MIN_MATCHED absolute, so a pose that pushes most of the scan off
+    the map cannot pass on a handful of points.
+
+    `structure_fit` is the fit of the kept points between RANK_BAND_M above
+    the floor -- walls and furniture, not floor and ceiling, which fit at any
+    pose. Callers require it too: without the hall's misses a scan of
+    somewhere else can reach MIN_FIT on its floor alone (0.70 overall, 0.48 on
+    structure, test_locate_refuses_a_scan_of_somewhere_else). Under
+    MIN_STRUCTURE_POINTS structure points it is 0: no evidence of where."""
+    q = apply(scan, pose, tilt)
+    inside = ~beyond_map(cmap, q)
+    keep = inside & ~occluders(cmap, q)
+    m = int(inside.sum())
+    n = int(keep.sum())
+    if n == 0:
+        return Judged(keep, 0.0, 0, 1.0 if m else 0.0, m, 0.0)
+    fit = fit_share(cmap, q[keep])
+    rel = q[:, 2] - cmap.floor_z
+    structure = keep & (rel > RANK_BAND_M[0]) & (rel < RANK_BAND_M[1])
+    sfit = fit_share(cmap, q[structure]) if int(structure.sum()) >= MIN_STRUCTURE_POINTS else 0.0
+    return Judged(keep, fit, int(round(fit * n)), 1.0 - n / m, m, sfit)
+
+
+def constrained_directions(H: np.ndarray, ratio: float = DEGENERATE_RATIO,
+                           lever_m: float = YAW_LEVER_M):
+    """From the 6x6 NDT information H (tx, ty, tz, wx, wy, wz): the x/y/yaw
+    marginal covariance C (3x3), the unit x/y directions (2x2, columns, as
+    from eigh), which of them are strong, and whether yaw is.
+
+    A translation direction is weak when its information is below `ratio` of
+    the best-constrained one's -- along a single wall the scan carries none.
+    Yaw is weak when its information times lever_m^2 is."""
+    H = np.asarray(H, dtype=np.float64)
+    scale = max(float(np.trace(H)), 1e-12)
+    C6 = np.linalg.inv(H + np.eye(6) * scale * 1e-9)
+    C = C6[np.ix_([0, 1, 5], [0, 1, 5])]
+    info_xy = np.linalg.inv(C[:2, :2] + np.eye(2) * 1e-15)
+    w, V = np.linalg.eigh(info_xy)
+    top = max(float(w[-1]), 1e-12)
+    strong = w >= ratio * top
+    yaw_info = 1.0 / max(float(C[2, 2]), 1e-15)
+    yaw_strong = yaw_info * lever_m * lever_m >= ratio * top
+    return C, V, strong, bool(yaw_strong)
+
+
 @dataclass
 class TrackResult:
+    """`accepted` with the pose to use, or `reason` (crowded, poor_fit, jump)
+    and the prediction. `matched` is the raw match, before the weak directions
+    were put back to the prediction; `weak` names them ("along" a unit vector,
+    "yaw")."""
+
     accepted: bool
-    pose: tuple            # the match if accepted, else the prediction
+    pose: tuple            # the match (strong directions) if accepted, else the prediction
     predicted: tuple
     matched: tuple
-    fit: float
+    fit: float             # over the kept points
     jump_m: float
     jump_deg: float
     seconds: float
     tilt: np.ndarray = field(default_factory=lambda: np.eye(3))
+    reason: Optional[str] = None
+    dynamic_share: float = 0.0
+    matched_points: int = 0
+    weak: list = field(default_factory=list)
+    cov: Optional[np.ndarray] = None   # x, y, yaw marginal (unitless NDT scale; see pose_covariance)
+    axes: Optional[np.ndarray] = None  # (2, 2) unit x/y directions, columns
+    strong: tuple = (True, True, True)  # per axis, and yaw
+
+
+def _refused(reason, pred, matched, fit, jm, jd, t0, tilt, share, n, weak=None, cov=None):
+    return TrackResult(False, pred, pred, matched, fit, jm, jd, time.perf_counter() - t0, tilt,
+                       reason, share, n, weak or [], cov)
+
+
+def _with_axes(tr: TrackResult, V, strong, yaw_strong) -> TrackResult:
+    tr.axes = V
+    tr.strong = (bool(strong[0]), bool(strong[1]), bool(yaw_strong))
+    return tr
 
 
 def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
-          resolutions: Optional[Sequence[float]] = None) -> TrackResult:
-    """Refine the odometry prediction against the map. Refused (and the
-    prediction kept) when the fit is poor or the match jumps implausibly far:
-    a tracker that follows a wrong peak is how AMCL ends up confidently wrong."""
+          resolutions: Optional[Sequence[float]] = None, min_matched: int = MIN_MATCHED) -> TrackResult:
+    """Refine the odometry prediction against the map, without the occluders.
+
+    1. Occluders are found where the prediction puts the scan, and dropped;
+       more than MAX_DYNAMIC_SHARE of them -> "crowded", prediction kept.
+    2. The rest is refined; the occluders are judged again where the match
+       puts the scan, and if that changed more than a few points, the finest
+       level is refined again on the new set.
+    3. Judged on the kept points: fewer than `min_matched` on the map ->
+       "crowded" (or "poor_fit" when the scan is not mostly occluders), a fit
+       below TRACK_MIN_FIT -> "poor_fit".
+    4. Weak directions (`constrained_directions`) keep the prediction; the
+       strong ones take the match. A correction that then moves the
+       prediction more than TRACK_MAX_JUMP_M / _DEG -> "jump".
+    A tracker that follows a wrong peak is how AMCL ends up confidently wrong,
+    so every refusal keeps the prediction and says why."""
     t0 = time.perf_counter()
     pred = tuple(float(v) for v in predicted)
-    p, tilt = refine(cmap, scan, pred, resolutions=resolutions, iters=10)
-    fit = fit_share(cmap, apply(scan, p, tilt))
-    jm = math.hypot(p[0] - pred[0], p[1] - pred[1])
-    jd = abs(math.degrees(_wrap(p[3] - pred[3])))
-    ok = fit >= TRACK_MIN_FIT and jm <= TRACK_MAX_JUMP_M and jd <= TRACK_MAX_JUMP_DEG
-    return TrackResult(ok, p if ok else pred, pred, p, fit, jm, jd, time.perf_counter() - t0, tilt)
+    eye = np.eye(3)
+    floor_matched = int(min_matched)
+    # Where to judge the occluders from: the prediction can be 0.3-0.5 m out,
+    # and at that distance every wall point misses the map by more than
+    # DYNAMIC_NEAR_M and would be dropped -- the very evidence of the error.
+    # So one coarse pass on every point first (the 1 m cells and the robust
+    # weights already shrug off most people), and the occluders from there.
+    coarse = max(cmap.grids) if resolutions is None else max(resolutions)
+    p0, _ = refine(cmap, scan, pred, resolutions=[coarse], iters=10, free_tilt=False)
+    if math.hypot(p0[0] - pred[0], p0[1] - pred[1]) > TRACK_MAX_JUMP_M + coarse:
+        p0 = pred
+    q0 = apply(scan, p0)
+    inside0 = ~beyond_map(cmap, q0)
+    keep0 = inside0 & ~occluders(cmap, q0)
+    share0 = 1.0 - float(keep0.sum()) / max(int(inside0.sum()), 1) if len(scan) else 1.0
+    min_matched = max(floor_matched, int(math.ceil(MIN_MATCHED_SHARE * int(inside0.sum()))))
+    if share0 > MAX_DYNAMIC_SHARE:
+        return _refused("crowded", pred, pred, 0.0, 0.0, 0.0, t0, eye, share0, 0)
+    kept = scan[keep0]
+    if len(kept) < min_matched:
+        return _refused("crowded" if share0 > 0.3 else "poor_fit", pred, pred, 0.0, 0.0, 0.0, t0, eye,
+                        share0, len(kept))
+    p, tilt = refine(cmap, kept, p0, resolutions=resolutions, iters=10)
+    keep, fit, n, share, seen, sfit = judge_points(cmap, scan, p, tilt)
+    if np.count_nonzero(keep != keep0) > 0.05 * len(scan) and np.count_nonzero(keep) >= min_matched:
+        finest = min(cmap.grids) if resolutions is None else min(resolutions)
+        p, tilt = refine(cmap, scan[keep], p, resolutions=[finest], iters=6)
+        keep, fit, n, share, seen, sfit = judge_points(cmap, scan, p, tilt)
+    min_matched = max(floor_matched, int(math.ceil(MIN_MATCHED_SHARE * seen)))
+    finest = min(cmap.grids) if resolutions is None else min(resolutions)
+    q = apply(scan[keep], p, tilt)
+    H, _ = _normal_equations(cmap, q, np.array(p[:3]), finest)
+    if not np.any(H):
+        return _refused("poor_fit", pred, p, fit, 0.0, 0.0, t0, tilt, share, n)
+    C, V, strong, yaw_strong = constrained_directions(H)
+    weak = ["along({:.2f},{:.2f})".format(V[0, k], V[1, k]) for k in range(2) if not strong[k]]
+    if not yaw_strong:
+        weak.append("yaw")
+    d = np.array([p[0] - pred[0], p[1] - pred[1]])
+    c = V.T @ d
+    c[~strong] = 0.0
+    d = V @ c
+    dyaw = _wrap(p[3] - pred[3]) if yaw_strong else 0.0
+    applied = (pred[0] + float(d[0]), pred[1] + float(d[1]), float(p[2]), _wrap(pred[3] + dyaw))
+    jm = math.hypot(d[0], d[1])
+    jd = abs(math.degrees(dyaw))
+    share = float(share)
+    reason = None
+    if share > MAX_DYNAMIC_SHARE:
+        reason = "crowded"
+    elif n < min_matched:
+        reason = "crowded" if share > 0.3 else "poor_fit"
+    elif fit < TRACK_MIN_FIT or sfit < TRACK_MIN_STRUCTURE_FIT:
+        reason = "poor_fit"
+    elif jm > TRACK_MAX_JUMP_M or jd > TRACK_MAX_JUMP_DEG:
+        reason = "jump"
+    if reason is not None:
+        tr = _refused(reason, pred, p, fit, jm, jd, t0, tilt, share, n, weak, C)
+    else:
+        tr = TrackResult(True, applied, pred, p, fit, jm, jd, time.perf_counter() - t0, tilt,
+                         None, share, n, weak, C)
+    return _with_axes(tr, V, strong, yaw_strong)
+
+
+# What the published covariance may never go below (the accuracy measured on
+# the office recordings, README: xy p95 3.9 cm, yaw p95 0.67 deg), and what a
+# weak direction is given (odometry alone drifts ~0.5 m over a walk).
+COV_FLOOR_M = 0.03
+COV_FLOOR_DEG = 0.7
+COV_WEAK_M = 0.5
+COV_WEAK_DEG = 10.0
+
+
+def pose_covariance(tr: TrackResult) -> np.ndarray:
+    """x/y/yaw covariance (m^2, rad^2) to publish with an accepted track: the
+    NDT marginal's shape along its axes (the information is unitless -- unit
+    residual noise -- so the best axis is put at COV_FLOOR_M and the other
+    scaled from it), floored at the measured accuracy, inflated as 1/fit^2 as
+    `fit` drops, and COV_WEAK_* along a weak axis or yaw."""
+    floor_xy, floor_yaw = COV_FLOOR_M ** 2, math.radians(COV_FLOOR_DEG) ** 2
+    inflate = 1.0 / max(tr.fit, 0.2) ** 2
+    big_xy, big_yaw = COV_WEAK_M ** 2, math.radians(COV_WEAK_DEG) ** 2
+    if tr.cov is None or tr.axes is None:
+        return np.diag([floor_xy * inflate, floor_xy * inflate, floor_yaw * inflate])
+    C, V = np.asarray(tr.cov), np.asarray(tr.axes)
+    var = np.array([float(V[:, k] @ C[:2, :2] @ V[:, k]) for k in range(2)])
+    strong = np.array(tr.strong[:2])
+    best = float(var[strong].min()) if np.any(strong) else 1.0
+    out_v = np.where(strong, np.clip(var / max(best, 1e-30) * floor_xy, floor_xy, big_xy) * inflate, big_xy)
+    out = np.zeros((3, 3))
+    out[:2, :2] = V @ np.diag(out_v) @ V.T
+    out[2, 2] = floor_yaw * inflate if tr.strong[2] else big_yaw
+    return out

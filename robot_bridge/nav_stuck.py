@@ -16,6 +16,17 @@ STUCK, while its goal is accepted and the supervisor armed, when:
                 chosen route, what is left of that route from the robot. Not
                 judged within NEAR_GOAL_M of the goal, where the controller
                 turns to its heading and the distance cannot shrink;
+                ALSO no_progress, sooner: for NAV_STUCK_STALL_S (8 s) the
+                bridge has sent nothing the robot can act on -- Nav2 asking a
+                crawl under the slowest step and a turn under the slowest turn
+                in place (joy_trim.NAV_FORWARD_MIN_MPS, IN_PLACE_TURN_ON_RADPS),
+                or nothing at all -- and the robot has not moved STALL_MOVE_M
+                nor turned STALL_TURN_DEG. 2026-12-08, leg 3: MPPI met an
+                obstacle 0.59 m ahead and asked ~0.01 m/s for 21 s; the robot
+                stood, Nav2's progress checker gave up at 20 s, waited 5 s, and
+                the 30 s window called it stuck at 28 s. Option A through the
+                opening then took 10 s. Not judged within NEAR_GOAL_M either,
+                nor while the planner is failing (that is no_route's);
   nav2_aborted  Nav2 itself gave up on the goal (until 0.0.27 that ended it,
                 aborted / nav2_aborted).
 
@@ -65,6 +76,10 @@ NO_ROUTE_S = 10.0
 PROGRESS_WINDOW_S = 30.0
 MIN_PROGRESS_M = 0.3
 DECIDE_S = 60.0
+# The stall rule (module doc, no_progress sooner).
+STALL_S = 8.0
+STALL_MOVE_M = 0.15
+STALL_TURN_DEG = 15.0
 
 NEAR_GOAL_M = 0.5
 STUCK_AHEAD_M = 0.7
@@ -98,10 +113,11 @@ class StuckDetector:
     with this side's clock; ask reason(now)."""
 
     def __init__(self, no_route_s: float = NO_ROUTE_S, window_s: float = PROGRESS_WINDOW_S,
-                 min_progress_m: float = MIN_PROGRESS_M) -> None:
+                 min_progress_m: float = MIN_PROGRESS_M, stall_s: float = STALL_S) -> None:
         self.no_route_s = no_route_s
         self.window_s = window_s
         self.min_progress_m = min_progress_m
+        self.stall_s = stall_s
         self.reset(0.0)
 
     def reset(self, now: float) -> None:
@@ -109,6 +125,27 @@ class StuckDetector:
         self._failing_since: Optional[float] = None
         self._samples: deque = deque()
         self._last_path = None
+        self._still_since: Optional[float] = None
+        self._still_at = None
+
+    def still(self, now: float, nothing_to_act_on: bool, pose) -> None:
+        """The stall rule's feed, each tick: whether what the bridge sent the
+        robot this tick is nothing it can act on, and the pose (x, y, yaw in
+        radians) or None. Moving past STALL_MOVE_M or STALL_TURN_DEG from where
+        the stall began, any real move sent, or no pose starts it over."""
+        if not nothing_to_act_on or pose is None or not all(math.isfinite(v) for v in pose):
+            self._still_since = None
+            return
+        at = self._still_at
+        if self._still_since is not None and at is not None:
+            turned = abs((math.degrees(pose[2] - at[2]) + 180.0) % 360.0 - 180.0)
+            if math.hypot(pose[0] - at[0], pose[1] - at[1]) < STALL_MOVE_M and turned < STALL_TURN_DEG:
+                return
+        self._still_since, self._still_at = now, tuple(pose)
+
+    def stalled_s(self, now: float) -> float:
+        """How long the robot has stood with nothing it can act on (0 if not)."""
+        return 0.0 if self._still_since is None else now - self._still_since
 
     def on_path(self, sample, now: float) -> None:
         """A planned-path line (NavLink.last_nav_path); the same object twice
@@ -146,6 +183,10 @@ class StuckDetector:
     def reason(self, now: float) -> Optional[str]:
         if self.no_route_s > 0 and self._failing_since is not None and now - self._failing_since >= self.no_route_s:
             return "no_route"
+        # While the planner fails, standing is no_route's to judge.
+        if (self.stall_s > 0 and self._still_since is not None and now - self._still_since >= self.stall_s
+                and self._failing_since is None and self._samples and self._samples[-1][1] > NEAR_GOAL_M):
+            return "no_progress"
         if self.window_s > 0 and now - self._started >= self.window_s:
             start = now - self.window_s
             ref = None

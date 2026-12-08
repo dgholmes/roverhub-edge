@@ -48,7 +48,11 @@ stopped by then -- see fastlio.py):
      cloud -- moved things stay obstacles until someone removes them in the map
      editor, whose cloud edits re-rasterise the grid under them. Then PUT
      .../planning. A refused grid (the path is split, say) is a warning: the
-     draft map exists, and the editor's brush can make one;
+     draft map exists, and the editor's brush can make one. The same levelled
+     cloud (localisation_cloud.levelled_cloud, the one levelling on the
+     device) is also kept for the 3-D cloud localiser, thinned and cut as it
+     keeps a map: pipeline/localisation_cloud.pcd and .json (2026-12-03). Not
+     kept is a warning, never a failure;
   7. tidy old recordings (retention.py).
 
 Why the server levels, not the device: the backend already levels every survey
@@ -91,6 +95,7 @@ from .common import (FIND_MOVING_PLAN, PROCESS_PLAN, SKIP_MOVING_FILE, STAGE_CHE
                      STAGE_UPLOAD_PLANNING, PipelineError, PipelineResult, Progress, Report)
 from .config import PipelineConfig
 from .map_prep import load
+from . import localisation_cloud
 from . import moving
 from . import replay
 from . import retention
@@ -441,7 +446,8 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     # 6. the planning grid
     progress(STAGE_PLANNING)
     try:
-        result.planning = _planning(client, result.map_id, floor, raw, work, config, progress)
+        result.planning = _planning(client, result.map_id, floor, raw, work, config, progress,
+                                    result.warnings)
     except (PipelineError, BackendError) as error:
         result.planning = False
         result.warnings.append("no planning grid was made ({}); the draft map is there, and "
@@ -674,8 +680,11 @@ def _write_like(work: Path, floor: dict, grid: bytes) -> Path:
 
 
 def _planning(client: BackendClient, map_id: str, floor_index: int, raw: "np.ndarray",
-              work: Path, config: PipelineConfig, progress: Progress) -> bool:
-    """The planning grid on the stored grid's cells; True when it was stored."""
+              work: Path, config: PipelineConfig, progress: Progress,
+              warnings: Optional[List[str]] = None) -> bool:
+    """The planning grid on the stored grid's cells; True when it was stored.
+    Also keeps the 3-D localisation cloud (localisation_cloud.py) from the same
+    levelled cloud; a failure there goes into `warnings`."""
     mods = load()
     site_map = client.get_map(map_id)
     if site_map is None:
@@ -684,7 +693,7 @@ def _planning(client: BackendClient, map_id: str, floor_index: int, raw: "np.nda
     if floor is None:
         raise PipelineError("map {} has no floor {}".format(map_id, floor_index))
     survey_doc = json.loads(client.get_artifact(map_id, floor_index, "survey").decode("utf-8"))
-    rotation, angle = moving.levelling_of(survey_doc)
+    levelled, rotation, angle = localisation_cloud.levelled_cloud(raw, survey_doc)
     progress(STAGE_PLANNING, 0.15)
     out = work / "planning"
     if out.exists():
@@ -696,8 +705,19 @@ def _planning(client: BackendClient, map_id: str, floor_index: int, raw: "np.nda
     # the map's zones.
     _write_json(out / "map.json", {"map_id": map_id, "floors": [floor],
                                    "zones": site_map.get("zones", [])})
-    levelled = raw @ np.asarray(rotation, dtype=np.float64).T if rotation is not None else raw
     mods["tf"].write_pcd(out / "levelled.pcd", levelled)
+    # The 3-D localiser's map (localisation_cloud.py): the same levelled cloud,
+    # thinned and cut as the localiser keeps it, beside the survey's other
+    # results. Its failure costs the cloud localiser this map, never the grid.
+    try:
+        kept = localisation_cloud.keep(work, levelled, rotation, angle, map_id, floor_index,
+                                       mods["tf"].write_pcd, "survey pipeline step 6")
+        _log("localisation cloud kept: {:,} points, floor at {:.2f} m".format(
+            kept["points"], kept["floor_z_m"]))
+    except (PipelineError, ValueError, OSError, MemoryError) as error:
+        if warnings is not None:
+            warnings.append("the 3-D localisation cloud was not kept ({}); "
+                            "scripts/make_localisation_cloud.py can make it later".format(error))
     del levelled
     progress(STAGE_PLANNING, 0.35)
     options = config.planning

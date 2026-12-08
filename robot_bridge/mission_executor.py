@@ -95,6 +95,7 @@ from program_runner import (
     SendResult,
     StepOutcome,
     guard_failure,
+    leg_reason_key,
     run_program,
 )
 from run_reporter import RunReporter
@@ -144,6 +145,43 @@ _RESUME_GUARD_REFUSALS: Dict[str, Tuple[str, str]] = {
     "fallen": ("REJECTED_ROBOT_FALLEN", "the robot has fallen"),
     "unreachable": ("REJECTED_NO_CONNECTION", "the robot is not answering"),
 }
+
+# -- arriving inside the leg's own tolerance (2026-12-07) ---------------------
+# A leg is done within its waypoint's `toleranceM` (0.5 m unless the author
+# set another), but Nav2 only reports success inside its own goal checker's
+# xy_goal_tolerance, 0.25 m. Where the robot cannot get that close -- a
+# waypoint beside new furniture, a spot too tight to turn -- it stood inside the
+# author's tolerance until the leg timed out: 2026-12-07, Pictlab route 6,
+# waypoint 2, 84 s then 55 s at 0.42-0.46 m, walking 0.0 m, then the run
+# blocked. So a leg whose waypoint asks no heading counts as arrived once the
+# robot has stood inside `toleranceM` for ARRIVAL_SETTLE_S without getting
+# ARRIVAL_PROGRESS_M closer; and a leg that ends for want of progress (one of
+# ARRIVAL_STALL_REASONS) with the robot inside it counts as arrived too.
+# Nothing here is site-specific: the tolerance is the mission author's, and
+# the settle only asks whether the robot is still closing in. Never for a
+# safety ending (E-Stop, control lost, localisation, scans): those stay what
+# they are, and the leg's own retry/block policy answers them.
+#   A waypoint with a heading is left to Nav2, whose goal checker also holds
+#   the yaw: the author asked the robot to face somewhere.
+ARRIVAL_SETTLE_S = 5.0
+ARRIVAL_PROGRESS_M = 0.05
+ARRIVAL_POLL_S = 0.25
+ARRIVAL_STALL_REASONS = frozenset({"leg_timeout", "nav2_aborted", "no_progress", "no_route", "reached_nearest"})
+
+# -- a leg's drawn path (0.0.42) -----------------------------------------------
+# The leg reasons (program_runner.leg_reason_key) that mean the drawn line
+# could not be walked -- Nav2 gave up on it or refused it, the walk got stuck
+# and found no other way, or it ended away from the waypoint -- after which the
+# leg is walked again by a planned route. Never a safety ending, a stop or a
+# refusal of the leg itself: those answer the attempt as they would a planned
+# leg.
+FOLLOW_FALLBACK_REASONS = frozenset({
+    "nav2_aborted", "nav2_rejected", "REJECTED_NAV2_REJECTED", "nav2_unexpected_",
+    "no_route", "no_progress", "reached_nearest", "stuck_checking", "off_target",
+})
+# A fallback needs at least this much of the leg's time left to be worth sending.
+FOLLOW_FALLBACK_MIN_S = 10.0
+
 
 _LOG_TO_EVENT = {
     "started": "step_started",
@@ -243,6 +281,13 @@ class _PendingStart:
     taken_over: bool = False
 
 
+_DOOR_EVENT_MESSAGES = {
+    "asked": "Asked at {label}",
+    "through": "Through {label}",
+    "gave_up": "{label} stayed shut, rerouting",
+}
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -274,6 +319,8 @@ class _Run:
     # The waypoint the run walked to last: its actions report it too.
     current_waypoint: Optional[str] = None
     background: Set[asyncio.Task] = field(default_factory=set)
+    # The host was given the run's door prompts (run_extras): end_run_extras at the end.
+    has_extras: bool = False
 
 
 class _Effects:
@@ -487,7 +534,12 @@ class MissionExecutor:
             self._on_change()
 
     # --- start ---------------------------------------------------------------
-    async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float]) -> None:
+    async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float],
+                    doors=(), voice_lines=None) -> None:
+        """`doors` (nav_doors.Door, parsed) and `voice_lines` ({key: clip_id})
+        are the run's door prompts (0.0.43): handed to the host's run_extras
+        once the run holds control, let go by end_run_extras at its end. A host
+        without them (tests, older fakes) runs the program without prompts."""
         if self._run is not None or self._pending is not None:
             raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
         if not steps:
@@ -550,6 +602,14 @@ class MissionExecutor:
         try:
             self._run = run
             reporter.emit("run_started")
+            extras = getattr(self._host, "run_extras", None)
+            if extras is not None:
+                run.has_extras = True
+                try:
+                    extras(tuple(doors or ()), voice_lines)
+                except Exception:
+                    # Door prompts are never a reason not to run the program.
+                    logger.exception("mission run %s: its door prompts could not be set up", run_id)
             run.task = asyncio.create_task(self._execute(run, steps))
             self._last_task = run.task
             if max_duration_s is not None:
@@ -596,6 +656,12 @@ class MissionExecutor:
             if t is not None and not t.done():
                 t.cancel()
         run.reporter.emit("run_ended", result=result, reason=reason)
+        end_extras = getattr(self._host, "end_run_extras", None)
+        if run.has_extras and end_extras is not None:
+            try:
+                end_extras()
+            except Exception:
+                logger.exception("mission run %s: letting go of its door prompts failed", run.run_id)
         # Only our own hold: if an operator took over (paused, then stopped),
         # the robot stays theirs.
         if self._host.control_owner() == run.owner:
@@ -606,6 +672,18 @@ class MissionExecutor:
         # Let the flush loop drain and stop. It is not awaited: with the cloud
         # down it keeps retrying until run_ended is delivered.
         run.flush_stop.set()
+
+    # --- door prompts (0.0.43) -------------------------------------------------
+    def door_event(self, kind: str, label: str) -> None:
+        """NavGoalController.on_door_event: a line in the run's log. Outside a
+        run (a tap-to-walk goal) there is no log, and nothing is written."""
+        run = self._run
+        if run is None:
+            return
+        message = _DOOR_EVENT_MESSAGES.get(kind)
+        if message is None:
+            return
+        run.reporter.emit("alert", message=message.format(label=label))
 
     async def _watchdog(self, run: _Run, max_duration_s: float) -> None:
         while run.gate.stopped is None:
@@ -1121,8 +1199,12 @@ class BridgeExecutorHost(ExecutorHost):
         position=None,
         zone_gate=None,
         stairs_traversal: Optional[StairsTraversal] = None,
+        arrival_settle_s: float = ARRIVAL_SETTLE_S,
     ) -> None:
         self._sender = sender
+        # How long a heading-free leg stands inside its tolerance, not closing
+        # in, before it counts as arrived (ARRIVAL_SETTLE_S; tests shorten it).
+        self._arrival_settle_s = arrival_settle_s
         self._safety = safety
         self._robot_view = robot_view
         self._adapter = adapter
@@ -1162,6 +1244,25 @@ class BridgeExecutorHost(ExecutorHost):
                            command.command_id, type, command.current_stage, command.failure_reason)
         snapshot_id = (command.result or {}).get("snapshot_id")
         return SendResult(outcome, snapshot_id)
+
+    def run_extras(self, doors, voice_lines) -> None:
+        """The run's door prompts (0.0.43): the doors to the nav controller's
+        door watch, the line clips fetched in the background."""
+        if self._nav is not None and hasattr(self._nav, "set_run_doors"):
+            self._nav.set_run_doors(doors)
+        voice = getattr(self._sender, "voice_lines", None)
+        if voice is not None:
+            voice.prefetch(voice_lines)
+
+    def end_run_extras(self) -> None:
+        """The run is over: no doors for later goals, the door line being said
+        (only that one) stopped, and the run's clips dropped."""
+        if self._nav is not None and hasattr(self._nav, "set_run_doors"):
+            self._nav.set_run_doors(())
+        voice = getattr(self._sender, "voice_lines", None)
+        if voice is not None:
+            voice.stop()
+            voice.clear()
 
     async def warm_up(self) -> None:
         # As handle_command does: a robot type that cannot be read falls back to
@@ -1221,7 +1322,42 @@ class BridgeExecutorHost(ExecutorHost):
         return self._safety.estop_active
 
     async def navigate(self, step: NavStep, owner: str) -> LegResult:
-        """One attempt at a route leg: the leg's NAV_GOTO through the sender's
+        """One attempt at a route leg. A leg with a drawn path (0.0.42,
+        `step.goal.path`) follows it first; if that walk fails because the
+        drawn line is blocked (FOLLOW_FALLBACK_REASONS), the same attempt goes
+        on as a planned walk to the waypoint for what is left of the leg's
+        `maxSeconds`, and says so in the log. Everything else a follow ends
+        with -- a stop, a refusal, a safety ending -- is the attempt's answer,
+        exactly as for a planned leg."""
+        path = getattr(step.goal, "path", None)
+        if not path:
+            return await self._walk_leg(step, owner)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        leg = LegResult(*await self._walk_leg(step, owner))
+        if leg.outcome == "arrived" or leg_reason_key(leg.reason) not in FOLLOW_FALLBACK_REASONS:
+            return leg
+        left = step.maxSeconds - (loop.time() - started)
+        if left < FOLLOW_FALLBACK_MIN_S:
+            logger.warning("leg %s: the drawn path was blocked (%s) and too little of the leg's time is "
+                           "left to plan around it", step.waypointId, leg.reason)
+            return leg
+        if not self._may_fall_back(owner):
+            return leg
+        logger.warning("leg %s: the drawn path was blocked (%s); walking to the waypoint by a planned "
+                       "route instead", step.waypointId, leg.reason)
+        planned = step.model_copy(update={
+            "goal": step.goal.model_copy(update={"path": None}), "maxSeconds": left})
+        return await self._walk_leg(planned, owner)
+
+    def _may_fall_back(self, owner: str) -> bool:
+        """Whether a leg's fallback may still be sent as `owner`: the mission
+        holds control and the E-Stop is not latched. The sender's gate checks
+        it all again; this only keeps a stopped leg from trying."""
+        return self._safety.control_owner == owner and not self._safety.estop_active
+
+    async def _walk_leg(self, step: NavStep, owner: str) -> LegResult:
+        """One walk of a route leg: the leg's NAV_GOTO through the sender's
         own handler (so it meets the gate, the map and zone checks and the
         supervisor exactly as a tapped goal does), then wait for the goal's
         end. `maxSeconds` bounds the attempt, from the send: past it the goal
@@ -1253,17 +1389,39 @@ class BridgeExecutorHost(ExecutorHost):
             if reason.startswith("REJECTED_NOT_LOCALISED"):
                 self._not_localised_at = self._nav.now()
             return LegResult("failed", reason)
+        end = asyncio.ensure_future(self._nav.wait_for_end(command.command_id))
+        settle = _Settle(step, self._arrival_settle_s)
         try:
-            status = await asyncio.wait_for(
-                self._nav.wait_for_end(command.command_id), max(0.0, deadline - loop.time()))
-        except asyncio.TimeoutError:
-            await self._nav.stop("canceled", "leg_timeout")
-            return LegResult("failed", "leg_timeout", self._where())
+            while not end.done():
+                left = deadline - loop.time()
+                if left <= 0:
+                    await self._nav.stop("canceled", "leg_timeout")
+                    position = self._where()
+                    if settle.inside(position):
+                        _log_arrival(step, position, "leg_timeout")
+                        return LegResult("arrived", None, position)
+                    return LegResult("failed", "leg_timeout", position)
+                await asyncio.wait({end}, timeout=min(ARRIVAL_POLL_S, left))
+                if end.done():
+                    break
+                position = self._where()
+                if settle.settled(position, loop.time()):
+                    await self._nav.stop("canceled", "within_tolerance")
+                    _log_arrival(step, position, "settled")
+                    return LegResult("arrived", None, position)
+            status = end.result()
         except LookupError:
             return LegResult("failed", "nav_goal_unknown")
+        finally:
+            if not end.done():
+                end.cancel()
         position = self._where()
         if status.state != "succeeded":
-            return LegResult("failed", status.reason or status.state, position)
+            reason = status.reason or status.state
+            if reason in ARRIVAL_STALL_REASONS and settle.inside(position):
+                _log_arrival(step, position, reason)
+                return LegResult("arrived", None, position)
+            return LegResult("failed", reason, position)
         if not _within(position, step.goal.x_m, step.goal.y_m, step.toleranceM):
             return LegResult("failed", "off_target", position)
         return LegResult("arrived", None, position)
@@ -1343,6 +1501,56 @@ class BridgeExecutorHost(ExecutorHost):
         finally:
             if self._safety.control_owner == owner:
                 self._safety.release_control()
+
+
+def _distance(position, x: float, y: float) -> Optional[float]:
+    """How far `position` (a RobotPosition) is from (x, y), or None for a
+    lost, missing or non-finite fix."""
+    if position is None or getattr(position, "quality", "lost") == "lost":
+        return None
+    px, py = getattr(position, "x_m", None), getattr(position, "y_m", None)
+    if type(px) not in (int, float) or type(py) not in (int, float):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    return math.hypot(px - x, py - y)
+
+
+class _Settle:
+    """Whether a heading-free leg has stood inside its tolerance, no longer
+    closing in, for `settle_s` (see ARRIVAL_SETTLE_S). A leg with a heading
+    never settles here: inside() and settled() are always False for it."""
+
+    def __init__(self, step: NavStep, settle_s: float) -> None:
+        self._step = step
+        self._settle_s = settle_s
+        self._eligible = step.goal.yaw_rad is None
+        self._best: Optional[float] = None
+        self._since: Optional[float] = None
+
+    def inside(self, position) -> bool:
+        if not self._eligible:
+            return False
+        d = _distance(position, self._step.goal.x_m, self._step.goal.y_m)
+        return d is not None and d <= self._step.toleranceM
+
+    def settled(self, position, now: float) -> bool:
+        if not self.inside(position):
+            self._best = self._since = None
+            return False
+        d = _distance(position, self._step.goal.x_m, self._step.goal.y_m)
+        if self._best is None or d < self._best - ARRIVAL_PROGRESS_M:
+            # Still closing in: the settle clock starts again from here.
+            self._best, self._since = d, now
+            return False
+        return now - self._since >= self._settle_s
+
+
+def _log_arrival(step: NavStep, position, why: str) -> None:
+    d = _distance(position, step.goal.x_m, step.goal.y_m)
+    logger.info("leg %s: arrived %.2f m from the waypoint, inside its %.2f m tolerance "
+                "though Nav2 did not call it reached (%s)", step.waypointId,
+                d if d is not None else float("nan"), step.toleranceM, why)
 
 
 def _within(position, x: float, y: float, tolerance_m: float) -> bool:

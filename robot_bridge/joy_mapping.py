@@ -41,9 +41,28 @@ TURN_CURVE = ((0.3, 0.18), (0.4, 0.27), (0.5, 0.63), (0.6, 0.78), (0.8, 1.04))
 # 10:36 on rover-jetson: walking 0.2-0.5 m/s, steady sticks, /odom yaw rate
 # 0.15 s after the stick -- 0.30 -> 0.37 rad/s (n 135), 0.35 -> 0.46, 0.40 ->
 # 0.49, 0.45 -> 0.63. The top two points are TURN_CURVE's, unmeasured while
-# walking. Under 0.3 is unmeasured too: the bridge had never sent it walking.
-# joy_trim scales linearly to 0 below the first point instead of lifting.
-WALK_TURN_CURVE = ((0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6, 0.78), (0.8, 1.04))
+# walking.
+# The low end, measured 2026-12-07 on rover-jetson from the bridge's own
+# per-goal walking turn response (two office missions and the walks between,
+# ~2,800 samples): stick 0.02-0.1 (mean 0.06) -> -0.015 rad/s, 0.1-0.2 (mean
+# 0.14) -> -0.002, 0.2-0.3 (mean 0.24) -> 0.16, 0.3-0.4 (mean 0.32) -> 0.37.
+# So walking, a turn stick under ~0.15 turns the robot not at all, and the
+# 0.24 point is the curve's first. Until then joy_trim scaled every ask under
+# 0.37 rad/s linearly from stick 0, so a 0.15 rad/s correction went out as
+# stick 0.12 and did nothing: the robot drifted up to 0.5 m off its plan
+# until the error grew a turn it could do. joy_trim now starts that scale at
+# WALK_TURN_ONSET_STICK (see walk_turn_stick).
+WALK_TURN_CURVE = ((0.24, 0.16), (0.30, 0.37), (0.35, 0.46), (0.40, 0.49), (0.45, 0.63), (0.6, 0.78),
+                   (0.8, 1.04))
+# Backwards, the robot's slowest real step (2026-12-07, every trace on
+# rover-jetson): stick 0.3 backwards moved it in a third of samples at
+# -0.009 m/s mean; stick ~0.4 every time, at 0.21-0.23 m/s. Nav2's backward
+# asks go out only as this step (tight_moves.py decides when), open loop.
+REVERSE_STEP_STICK = 0.4
+# The walking turn stick at which the robot starts to turn: the 0.1-0.2 band
+# (mean 0.14) gave no turn, the 0.2-0.3 band (mean 0.24) 0.16 rad/s. Above
+# it the response is taken as linear up to WALK_TURN_CURVE's first point.
+WALK_TURN_ONSET_STICK = 0.15
 # Sideways. From 0.7 up, the 2026-10-30 points, kept so the console's full
 # stick (FULL_STICK_STRAFE_MPS 0.32) still reaches 1.0. They are NOT the robot's
 # speeds at Nav2's 80 %: the 2026-11-24 sweep measured 0.7 -> 0.30 / 0.25 m/s

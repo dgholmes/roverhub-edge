@@ -244,6 +244,43 @@ async def test_balance_stand_switches_to_walk_before_the_first_stick():
     assert len(adapter.calls) == 1
 
 
+async def test_balance_stand_switches_to_flying_trot_when_the_gait_is_trot():
+    """A trot drive from balance_stand (DriveGait remembers trot through it)
+    switches to flying_trot, never walk, before the first stick."""
+    log: list = []
+    driver, link, adapter, clock, _ = _driver(link=FakeLink(log), adapter=FakeAdapter(log))
+    await driver.set_velocity((0.3, 0.0, 0.0), "flying_trot", sdk_state="balance_stand")
+    await _ticks(driver, clock, 2)
+    assert adapter.calls == [("flying_trot", WALK_SWITCH_TIMEOUT_S)]
+    assert link.frames
+
+
+async def test_already_in_flying_trot_needs_no_switch_and_sends_sticks():
+    driver, link, adapter, clock, _ = _driver()
+    await driver.set_velocity((0.3, 0.0, 0.0), "flying_trot", sdk_state="flying_trot")
+    await _ticks(driver, clock, 2)
+    assert adapter.calls == []
+    assert link.frames
+    assert driver.active
+
+
+async def test_failed_trot_switch_names_the_gait():
+    log: list = []
+    driver, link, adapter, clock, _ = _driver(link=FakeLink(log), adapter=FakeAdapter(log, result=False))
+    with pytest.raises(SdkExecutionError, match="could not switch balance_stand → flying_trot"):
+        await driver.set_velocity((0.3, 0.0, 0.0), "flying_trot", sdk_state="balance_stand")
+    assert link.frames == []
+
+
+async def test_closed_loop_is_walk_only():
+    """Nav2's trim and curves are measured in walk; it never sticks a trot."""
+    driver, link, _, _, _ = _driver()
+    with pytest.raises(SdkExecutionError, match="walk"):
+        await driver.set_velocity(
+            (0.3, 0.0, 0.0), "flying_trot", sdk_state="flying_trot", closed_loop=True)
+    assert not driver.active
+
+
 async def test_already_in_walk_needs_no_switch():
     driver, _, adapter, _, _ = _driver()
     await driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="walk")
@@ -539,7 +576,13 @@ async def test_usable_needs_link_reader_quad_walk_and_no_remote():
     assert driver.usable("walk", "quad", "walk")
     assert driver.usable("walk", "quad", "balance_stand")
 
+    # Run mode drives on /joy too, as the handheld remote does (LT+RT, sticks).
+    assert driver.usable("flying_trot", "quad", "flying_trot")
+    assert driver.usable("flying_trot", "quad", "balance_stand")
+    # The gait must be the one the robot is in: never sticks on the wrong one.
     assert not driver.usable("flying_trot", "quad", "walk")
+    assert not driver.usable("walk", "quad", "flying_trot")
+    assert not driver.usable("wheel_loco", "quad", "wheel_loco")
     assert not driver.usable("walk", "wheel", "walk")
     assert not driver.usable("walk", None, "walk")
 
@@ -555,7 +598,8 @@ async def test_usable_needs_link_reader_quad_walk_and_no_remote():
     assert not driver.usable("walk", "quad", "walk")
 
 
-@pytest.mark.parametrize("state", ["flying_trot", "stand_down", "ready", "wave", None])
+@pytest.mark.parametrize(
+    "state", ["flying_trot", "flying_trot_velocity_seq", "stand_down", "ready", "wave", None])
 async def test_usable_only_from_the_robots_own_walk_or_balance_stand(state):
     """The gait argument defaults to "walk" whatever the robot is doing; the
     robot's state is what /joy will actually drive (final review C1)."""

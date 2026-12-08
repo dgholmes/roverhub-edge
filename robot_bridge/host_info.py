@@ -135,8 +135,20 @@ class HostInfoCollector:
                 ),
                 "booted_at": self._booted_at(),
                 "bridge_started_at": _iso(self._started_at),
+                # 0.0.41: how much map this device holds (map_budget.py). Taken
+                # once, like the rest; free disk is as it was at start-up.
+                "map_budget": self._map_budget(),
             }
         return dict(self._static)
+
+    def _map_budget(self) -> Optional[dict]:
+        try:
+            from map_budget import derive, disk_free_bytes, ram_total_bytes
+
+            return derive(ram_total_bytes(self._proc), disk_free_bytes(self._repo_dir))
+        except Exception:  # noqa: BLE001 -- a budget it cannot work out is "not reported"
+            logger.exception("could not work out this device's map budget")
+            return None
 
     @staticmethod
     def _safe(fn) -> Optional[str]:

@@ -312,6 +312,238 @@ def test_track_keeps_the_prediction_when_the_match_jumps(room, monkeypatch):
     assert _err(tr.matched, truth)[0] < 0.05      # the match itself was right; the rule refused it
 
 
+# --- crowds and a single wall (2026-12-03) ---------------------------------------------
+#
+# The exhibition booth: visitors stand at exactly the height the 2-D slice
+# looks at, and the only fixed thing in that slice is one back wall.
+
+
+def _people(rng, centre_xy, count, room_wh=(10.0, 6.0), near=(1.0, 3.5), cmap=None):
+    """Points on `count` standing people (cylinders 0.4 m wide, 1.6-1.9 m tall,
+    with a head-top), map frame, scattered `near` metres round centre_xy. With
+    `cmap`, only in the open: between the robot and the map, not against it."""
+    out = []
+    while len(out) < count:
+        r, a = rng.uniform(*near), rng.uniform(0, 2 * math.pi)
+        cx, cy = centre_xy[0] + r * math.cos(a), centre_xy[1] + r * math.sin(a)
+        if not (0.4 < cx < room_wh[0] - 0.4 and 0.4 < cy < room_wh[1] - 0.4):
+            continue
+        if cmap is not None:
+            ring = np.array([[cx + 0.2 * math.cos(t), cy + 0.2 * math.sin(t), z]
+                             for t in np.linspace(0, 2 * math.pi, 8, endpoint=False) for z in (0.5, 1.2)])
+            if not np.all(cl.occluders(cmap, ring)):
+                continue
+        h = rng.uniform(1.6, 1.9)
+        th, z = rng.uniform(0, 2 * math.pi, 900), rng.uniform(0.0, h, 900)
+        side = np.column_stack([cx + 0.2 * np.cos(th), cy + 0.2 * np.sin(th), z])
+        rr, tt = 0.2 * np.sqrt(rng.random(100)), rng.uniform(0, 2 * math.pi, 100)
+        top = np.column_stack([cx + rr * np.cos(tt), cy + rr * np.sin(tt), np.full(100, h)])
+        out.append(np.concatenate([side, top]))
+    return np.concatenate(out)
+
+
+def _crowded_scan(rng, surfaces, cmap, truth, share, total=cl.SCAN_MAX_POINTS):
+    """A prepared scan of `truth` in which `share` of the points are people
+    standing between the robot and the map (the rest the room, subsampled)."""
+    static = cl.prepare_scan(_scan_at(rng, surfaces, truth, n=12000), most=10 ** 6)
+    people_map = _people(rng, truth[:2], 40, cmap=cmap)
+    people = (people_map - np.array([truth[0], truth[1], LIDAR_Z])) @ cl.rot_z(truth[2])
+    people = cl.voxel_downsample(people + rng.normal(0, 0.01, people.shape), cl.SCAN_VOXEL_M)
+    k = int(round(share * total))
+    assert len(people) >= k and len(static) >= total - k
+    return np.concatenate([static[rng.choice(len(static), total - k, replace=False)],
+                           people[rng.choice(len(people), k, replace=False)]])
+
+
+def test_occluders_are_people_not_the_room(room):
+    surfaces, cmap = room
+    rng = np.random.default_rng(20)
+    truth = (5.0, 3.0, 0.4)
+    room_pts = cl.apply(cl.prepare_scan(_scan_at(rng, surfaces, truth)), (truth[0], truth[1], LIDAR_Z, truth[2]))
+    people = _people(rng, truth[:2], 10)
+    assert np.mean(cl.occluders(cmap, room_pts)) < 0.02
+    assert np.mean(cl.occluders(cmap, people[people[:, 2] > 0.4])) > 0.9
+
+
+@pytest.mark.parametrize("share", [0.3, 0.5])
+def test_track_stays_accepted_in_a_crowd(room, share):
+    surfaces, cmap = room
+    rng = np.random.default_rng(int(share * 100))
+    truth = (4.5, 3.0, math.radians(20.0))
+    scan = _crowded_scan(rng, surfaces, cmap, truth, share)
+    pred = (truth[0] + 0.12, truth[1] - 0.08, LIDAR_Z, truth[2] + math.radians(2.0))
+    # Without rejecting the people, this many off-map points is a refusal.
+    assert cl.fit_share(cmap, cl.apply(scan, (truth[0], truth[1], LIDAR_Z, truth[2]))) < 1 - share + 0.05
+    tr = cl.track(cmap, scan, pred)
+    assert tr.accepted, (tr.reason, tr.fit, tr.dynamic_share, tr.matched_points)
+    assert tr.dynamic_share == pytest.approx(share, abs=0.1)
+    e_m, e_deg = _err(tr.pose, truth)
+    assert e_m < 0.03 and e_deg < 0.5
+
+
+def test_track_holds_odometry_when_the_view_is_mostly_people(room):
+    surfaces, cmap = room
+    rng = np.random.default_rng(70)
+    truth = (4.5, 3.0, math.radians(20.0))
+    scan = _crowded_scan(rng, surfaces, cmap, truth, 0.7)
+    pred = (truth[0] + 0.12, truth[1] - 0.08, LIDAR_Z, truth[2] + math.radians(2.0))
+    tr = cl.track(cmap, scan, pred)
+    assert not tr.accepted and tr.reason == "crowded", (tr.reason, tr.dynamic_share)
+    assert tr.pose == tr.predicted
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_a_crowd_never_gets_a_wrong_pose_accepted(room, seed):
+    """From a prediction 0.4 m / 8 deg off (the edge of the refinement's basin
+    on this room: it converges fully from 0.25 m / 5 deg every time, from here
+    ~70 %), at every crowd size: either the answer is right -- the README's
+    "correct", within 0.3 m and 5 deg, and no further than the prediction was --
+    or it is refused and the prediction kept."""
+    surfaces, cmap = room
+    rng = np.random.default_rng(100 + seed)
+    truth = (rng.uniform(2.0, 8.0), rng.uniform(1.5, 4.5), rng.uniform(-math.pi, math.pi))
+    share = (0.3, 0.5, 0.7)[seed % 3]
+    scan = _crowded_scan(rng, surfaces, cmap, truth, share)
+    a = rng.uniform(0, 2 * math.pi)
+    pred = (truth[0] + 0.4 * math.cos(a), truth[1] + 0.4 * math.sin(a), LIDAR_Z,
+            truth[2] + math.radians(8.0))
+    tr = cl.track(cmap, scan, pred)
+    if tr.accepted:
+        e_m, e_deg = _err(tr.pose, truth)
+        assert e_m < 0.3 and e_deg < 5.0, (share, e_m, e_deg)
+        assert e_m < 0.4 * 0.5 and e_deg < 8.0 * 0.5, (share, e_m, e_deg)
+    else:
+        assert tr.pose == tr.predicted
+
+
+def test_locate_finds_the_robot_in_a_crowd(room):
+    surfaces, cmap = room
+    rng = np.random.default_rng(33)
+    truth = (3.0, 2.5, math.radians(-60.0))
+    scan = _crowded_scan(rng, surfaces, cmap, truth, 0.3)
+    res = cl.locate(cmap, scan, hint_xy=(truth[0] + 1.0, truth[1] + 0.5), radius_m=2.5)
+    assert res.accepted, (res.reason, res.fit, res.dynamic_share, res.rival_ratio)
+    assert _err(res.pose, truth)[0] < 0.05
+
+
+def _one_wall(rng):
+    """A floor and ONE wall (along x at y = 0), nothing else: distance from the
+    wall and heading are fixed, position along it is not."""
+    floor = _plane(rng, (-10, 0, 0), (20, 0, 0), (0, 6, 0), 150)
+    wall = _plane(rng, (-10, 0, 0), (20, 0, 0), (0, 0, 2.5), 400)
+    return np.concatenate([floor, wall])
+
+
+def test_track_along_a_single_wall_keeps_odometry_along_it():
+    rng = np.random.default_rng(40)
+    surfaces = _one_wall(rng)
+    cmap = cl.build_map(surfaces, floor_z=0.0)
+    truth = (0.0, 2.0, math.radians(15.0))
+    scan = cl.prepare_scan(_scan_at(rng, surfaces, truth))
+    along, across = 0.25, 0.12
+    pred = (truth[0] + along, truth[1] + across, LIDAR_Z, truth[2] + math.radians(3.0))
+    tr = cl.track(cmap, scan, pred)
+    assert tr.accepted, tr.reason
+    assert any(w.startswith("along") for w in tr.weak) and "yaw" not in tr.weak
+    # across the wall and heading: corrected to the truth
+    assert abs(tr.pose[1] - truth[1]) < 0.03
+    assert abs(math.degrees(cl._wrap(tr.pose[3] - truth[2]))) < 0.5
+    # along it: exactly odometry's error, no slide either way
+    assert abs(tr.pose[0] - pred[0]) < 0.03
+    cov = cl.pose_covariance(tr)
+    assert cov[0, 0] > 25 * cov[1, 1]          # x (along) is the uncertain one
+
+
+def test_a_room_has_no_weak_direction(room):
+    surfaces, cmap = room
+    rng = np.random.default_rng(41)
+    truth = (5.0, 3.0, 0.3)
+    tr = cl.track(cmap, cl.prepare_scan(_scan_at(rng, surfaces, truth)),
+                  (truth[0] + 0.1, truth[1], LIDAR_Z, truth[2]))
+    assert tr.accepted and tr.weak == []
+    cov = cl.pose_covariance(tr)
+    assert cov[0, 0] >= cl.COV_FLOOR_M ** 2 and cov[1, 1] < 4 * cl.COV_FLOOR_M ** 2
+
+
+# --- a booth in an exhibition hall (2026-12-04) ------------------------------------------
+
+
+def _booth_in_a_hall(rng):
+    """The map is a roofless booth (the room without its ceiling); the world
+    around it is a hall the survey never covered: an 8 m ceiling and stands
+    beyond the booth's extent. At the right pose most of the live scan is
+    outside the map's volume, as on rover-jetson at the booth."""
+    room = _room(rng)
+    booth = room[room[:, 2] < 2.7]
+    hall = [_plane(rng, (-12, -10, 8.0), (34, 0, 0), (0, 26, 0), 20)]
+    for lo, hi in (((-9, -6, 0), (-3, 12, 2.5)), ((14, -6, 0), (20, 12, 2.5)), ((-6, -9, 0), (16, -4, 3.0))):
+        hall.append(_box(rng, lo, hi, 60))
+    return booth, np.concatenate([booth] + hall)
+
+
+@pytest.fixture(scope="module")
+def booth_hall():
+    rng = np.random.default_rng(21)
+    booth, world = _booth_in_a_hall(rng)
+    return world, cl.build_map(booth)
+
+
+def _hall_scan(rng, world, truth):
+    return cl.prepare_scan(_scan_at(rng, world, truth, max_range=20.0, n=12000))
+
+
+def test_beyond_map_is_the_hall_not_the_booth(booth_hall):
+    world, cmap = booth_hall
+    rel = world[:, 2] - cmap.floor_z
+    out = cl.beyond_map(cmap, world)
+    booth_xy = np.all((world[:, :2] > 0.05) & (world[:, :2] < (9.95, 5.95)), axis=1)
+    assert not np.any(out[booth_xy & (rel < 2.7)])
+    assert np.all(out[rel > 7.0])                       # the hall ceiling
+    assert np.mean(out[(world[:, 0] < -3.5) | (world[:, 0] > 14.5)]) > 0.99   # the stands
+
+
+def test_locate_and_track_in_a_hall_judge_only_what_the_map_can_hold(booth_hall):
+    """Most of the scan is the hall: judged over every point the fit can never
+    reach MIN_FIT, and nothing is ever accepted (what happened on the robot)."""
+    world, cmap = booth_hall
+    rng = np.random.default_rng(22)
+    truth = (5.0, 4.0, math.radians(-30.0))
+    scan = _hall_scan(rng, world, truth)
+    placed = cl.apply(scan, (truth[0], truth[1], LIDAR_Z, truth[2]))
+    assert np.mean(cl.beyond_map(cmap, placed)) > 0.5
+    res = cl.locate(cmap, scan, hint_xy=(6.0, 3.0), radius_m=2.5)
+    assert res.accepted, (res.reason, res.fit, res.matched_points, res.rival_ratio)
+    assert _err(res.pose, truth)[0] < 0.05 and _err(res.pose, truth)[1] < 1.0
+    pred = (truth[0] + 0.12, truth[1] - 0.08, LIDAR_Z, truth[2] + math.radians(2.0))
+    tr = cl.track(cmap, scan, pred)
+    assert tr.accepted, (tr.reason, tr.fit, tr.matched_points)
+    assert _err(tr.pose, truth)[0] < 0.03
+
+
+def test_a_pose_that_pushes_the_scan_off_the_map_is_refused(booth_hall):
+    """Leaving the hall out of the judgement must not let a pose win by
+    putting the scan where the map has nothing: MIN_MATCHED still applies."""
+    world, cmap = booth_hall
+    rng = np.random.default_rng(23)
+    scan = _hall_scan(rng, world, (5.0, 4.0, 0.0))
+    for pose in ((-6.0, 3.0, LIDAR_Z, 0.0), (5.0, 20.0, LIDAR_Z, 1.0)):
+        _, fit, n, share, seen, _sf = cl.judge_points(cmap, scan, pose)
+        assert n < cl.MIN_MATCHED, (pose, fit, n, seen)
+
+
+def test_a_saved_map_loads_back_and_matches_the_same(room, tmp_path):
+    surfaces, cmap = room
+    path = tmp_path / "map.npz"
+    cl.save_map(cmap, path)
+    back = cl.load_map(path)
+    assert np.array_equal(back.near, cmap.near) and back.floor_z == cmap.floor_z
+    rng = np.random.default_rng(42)
+    truth = (5.0, 4.5, 1.0)
+    scan = cl.prepare_scan(_scan_at(rng, surfaces, truth))
+    pred = (truth[0] + 0.1, truth[1] - 0.1, LIDAR_Z, truth[2])
+    assert cl.track(back, scan, pred).pose == cl.track(cmap, scan, pred).pose
+
+
 # --- bag decoding --------------------------------------------------------------------------
 
 

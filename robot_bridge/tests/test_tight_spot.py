@@ -13,6 +13,7 @@ import pytest
 import nav_relay_process as relay
 import route_options
 import tight_spot
+from joy_trim import NAV_FORWARD_RESUME_MPS
 from nav_link import ControllerReport
 from test_nav_link import Clock, make, settle
 from test_nav_supervisor import rig  # noqa: F401 -- the fixture
@@ -21,6 +22,9 @@ from tight_spot import (
     FOLLOW_PATH_TIGHT,
     LETHAL,
     RELAX_S,
+    TIGHT_ENTER_S,
+    TIGHT_EXIT_MARGIN_M,
+    TIGHT_WALKING_MPS,
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
@@ -99,12 +103,51 @@ def test_updates_overwrite_their_rectangle_and_one_that_does_not_fit_is_skipped(
 # --- the decider -----------------------------------------------------------------------
 
 
-def test_lethal_at_040_is_tight_at_once_and_050_is_not():
+def _boxed_in(d, t=0.0, clearance=0.30):
+    """No room to turn, not walking, held long enough: tight."""
+    d.update(t, clearance, False)
+    return d.update(t + TIGHT_ENTER_S, clearance, False)
+
+
+def test_lethal_at_040_held_while_standing_is_tight_and_050_is_not():
     d = TightSpot()
     assert d.update(0.0, 0.50, False) is None
     assert not d.tight
-    assert d.update(0.2, 0.40, False) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.40 m")
+    assert d.update(0.2, 0.40, False) is None                 # not held yet
+    assert d.update(0.2 + TIGHT_ENTER_S - 0.01, 0.40, False) is None
+    assert d.update(0.2 + TIGHT_ENTER_S, 0.40, False) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.40 m")
     assert d.tight and d.name == FOLLOW_PATH_TIGHT
+
+
+def test_walking_past_an_obstacle_is_not_a_tight_spot():
+    """2026-12-07, Pictlab route 6: the circle read 0.41-0.44 m along a desk
+    while the robot walked a clean 8.9 m leg, and the relay flipped to the
+    tight controller for half of it."""
+    d = TightSpot()
+    for i in range(30):                                      # 6 s walking at 0.25 m/s
+        assert d.update(i * 0.2, 0.42, False, forward_mps=0.25) is None
+    assert not d.tight
+    assert TIGHT_WALKING_MPS == pytest.approx(2 * NAV_FORWARD_RESUME_MPS)
+
+
+def test_slowing_to_a_stop_boxed_in_is_tight():
+    d = TightSpot()
+    assert d.update(0.0, 0.42, False, forward_mps=0.3) is None
+    assert d.update(0.2, 0.42, False, forward_mps=0.05) is None     # stopped: clock starts
+    assert d.update(1.2, 0.42, False, forward_mps=0.0) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.42 m")
+
+
+def test_an_unknown_speed_counts_as_not_walking():
+    d = TightSpot()
+    assert _boxed_in(d) == (FOLLOW_PATH_TIGHT, "no room to turn: 0.30 m")
+
+
+def test_a_blink_into_the_circle_does_not_switch():
+    d = TightSpot()
+    d.update(0.0, 0.40, False)
+    d.update(0.2, None, False)                               # the blink ends: the clock resets
+    assert d.update(0.2 + TIGHT_ENTER_S, 0.40, False) is None
+    assert not d.tight
 
 
 def test_a_clearance_at_the_radius_or_beyond_is_room_to_turn():
@@ -133,7 +176,7 @@ def test_a_stuck_walk_is_tight_at_once():
 
 def test_relax_only_after_3_s_clear():
     d = TightSpot()
-    d.update(0.0, 0.30, False)
+    _boxed_in(d, t=-1.0)
     assert d.update(0.2, None, False) is None     # clear from 0.2 s
     assert d.update(3.0, None, False) is None     # 2.8 s
     assert d.update(3.2, None, False) == (FOLLOW_PATH, "clear for 3 s")
@@ -141,9 +184,26 @@ def test_relax_only_after_3_s_clear():
     assert RELAX_S == 3.0
 
 
+def test_hovering_at_the_radius_is_not_clear():
+    d = TightSpot()
+    _boxed_in(d)
+    for i in range(30):                                      # 6 s at the radius itself
+        assert d.update(2.0 + i * 0.2, TURN_RADIUS_M + 0.01, False) is None
+    assert d.tight
+    assert d.update(9.0, TURN_RADIUS_M + TIGHT_EXIT_MARGIN_M, False) is None
+    assert d.update(9.0 + RELAX_S, TURN_RADIUS_M + TIGHT_EXIT_MARGIN_M, False) == (FOLLOW_PATH, "clear for 3 s")
+
+
+def test_once_tight_walking_through_keeps_it_until_clear():
+    d = TightSpot()
+    _boxed_in(d)
+    assert d.update(2.0, 0.40, False, forward_mps=0.3) is None
+    assert d.tight
+
+
 def test_a_flicker_restarts_the_relax_timer():
     d = TightSpot()
-    d.update(0.0, 0.30, False)
+    _boxed_in(d, t=-1.0)
     d.update(0.2, None, False)                     # clear from 0.2
     d.update(2.8, 0.40, False)                     # back inside the circle
     assert d.update(3.4, None, False) is None      # clear from 3.4
@@ -153,7 +213,7 @@ def test_a_flicker_restarts_the_relax_timer():
 
 def test_reset_walks_normally_again():
     d = TightSpot()
-    d.update(0.0, 0.30, False)
+    _boxed_in(d)
     d.reset()
     assert not d.tight and d.name == FOLLOW_PATH
 
@@ -199,12 +259,14 @@ def test_discovery_publishes_once_then_on_change_only():
     assert c.published == [FOLLOW_PATH]
     c.choice.decide(0.4, 0.31, False)
     c.choice.decide(0.6, 0.30, False)
+    assert c.published == [FOLLOW_PATH]                   # not held yet
+    c.choice.decide(0.4 + TIGHT_ENTER_S, 0.31, False)
     assert c.published == [FOLLOW_PATH, FOLLOW_PATH_TIGHT]
     assert c.lines[-1] == {"controller": {"name": FOLLOW_PATH_TIGHT, "available": True,
                                           "why": "no room to turn: 0.31 m"}}
     assert c.notes[-1] == "controller FollowPathTight (no room to turn: 0.31 m)"
     for i in range(20):
-        c.choice.decide(0.8 + i * 0.2, None, False)
+        c.choice.decide(1.6 + i * 0.2, None, False)
     assert c.published == [FOLLOW_PATH, FOLLOW_PATH_TIGHT, FOLLOW_PATH]
     assert c.notes[-1] == "controller FollowPath (clear for 3 s)"
 
@@ -222,6 +284,7 @@ def test_a_nav_stack_restart_latches_followpath_then_asks_again():
     c = Choice()
     c.choice.should_ask(0.0, True)
     c.choice.plugins([FOLLOW_PATH, FOLLOW_PATH_TIGHT])
+    c.choice.decide(0.0, 0.3, False)
     c.choice.decide(1.0, 0.3, False)
     assert c.published[-1] == FOLLOW_PATH_TIGHT
     # controller_server goes: FollowPath is latched before a new navigator starts
@@ -298,9 +361,10 @@ def test_the_relay_discovers_by_controller_servers_parameter_service():
     assert tight_spot.CONTROLLER_PLUGINS_PARAM == "controller_plugins"
     assert "node.create_client(GetParameters, CONTROLLER_PARAMS_SERVICE" in SOURCE
     assert "controllers.should_ask(now, params_client.service_is_ready())" in SOURCE
-    # No /speed_limit reader any more (2026-11-25): the cap is not a trigger.
-    assert not hasattr(relay, "SPEED_LIMIT_TOPIC")
-    assert "SpeedLimit" not in SOURCE
+    # The cap is not a tight-spot trigger (2026-11-25). The relay reads
+    # /speed_limit again since 2026-12-07, but only for the supervisor's
+    # arrival rule: nothing in tight_spot looks at it.
+    assert "speed_limit" not in pathlib.Path(tight_spot.__file__).read_text()
     # The decide tick does nothing at all without a tight controller.
     assert "if not controllers.available:\n                return" in SOURCE
     assert "controllers.release()" in SOURCE

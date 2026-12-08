@@ -21,6 +21,7 @@ from greet import IN_PROGRESS as GREETING_IN_PROGRESS
 from greeter import GREETER_INITIATOR, SETTINGS_ONLY_COMMANDS
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
+from nav_doors import parse_doors
 from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
@@ -37,6 +38,7 @@ from shared.schemas.commands import (
 from shared.schemas import commands as _commands_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
+from voice_lines import VoiceLines
 from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait
 
 logger = logging.getLogger("robot_bridge.command_sender")
@@ -435,12 +437,21 @@ class CommandSender:
         detection_setting_file: Optional[str] = None,
         greeter_setting_file: Optional[str] = None,
         greeter=None,
+        clock_keeper=None,
     ):
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
         self._greeter_setting_file = greeter_setting_file
+        # Setting the device's system clock (clock_setter.ClockKeeper, 0.0.40):
+        # SYNC_CLOCK. None and SYNC_CLOCK is refused REJECTED_CLOCK_UNAVAILABLE.
+        self._clock_keeper = clock_keeper
         self._clips = ClipStore(clip_fetcher, greeter_setting_file)
+        # The door prompts' lines (0.0.43, voice_lines.py): a run's clips,
+        # else the built-ins. Shared with the nav controller, which speaks them.
+        self.voice_lines = VoiceLines(
+            adapter, clip_fetcher, estop_active=lambda: safety.estop_active,
+            volume=lambda: getattr(adapter, "speak_volume", 1.0))
         self.greeting = GreetRoutine(adapter, self._clips, estop_active=lambda: safety.estop_active)
         # Bumped by every command that ends a greeting, so a GREET approved a
         # moment before one never starts after it (checked at dispatch).
@@ -521,6 +532,8 @@ class CommandSender:
         # refused with a reason; `nav_unavailable_reason` says why when nav is
         # on but could not be built (it needs DRIVE_CHANNEL=joy).
         self._nav = nav
+        if nav is not None and hasattr(nav, "set_voice"):
+            nav.set_voice(self.voice_lines)
         self._nav_unavailable_reason = nav_unavailable_reason
         # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
         # RESET_POSITION names the map it was picked on, and is refused when
@@ -563,9 +576,17 @@ class CommandSender:
 
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
+        # A door wait's lines in the run's log (0.0.43).
+        if self._nav is not None and hasattr(executor, "door_event"):
+            self._nav.on_door_event = executor.door_event
 
     def attach_greeter(self, greeter) -> None:
         self._greeter = greeter
+
+    def attach_avoidance_hold(self, hold) -> None:
+        """nav_avoidance.AvoidanceHold: an operator's SET_OBSTACLE_AVOIDANCE
+        is theirs, so the hold stops owing a restore."""
+        self._avoidance_hold = hold
 
     def _end_greeting(self, reason: str, end_gesture: bool = False) -> None:
         """Synchronously: no further step of a greeting reaches the robot."""
@@ -664,6 +685,9 @@ class CommandSender:
             self._safety.trigger_estop()
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
+            # Nor a door-prompt line (0.0.43): one can still be playing after
+            # its leg ended -- a "thank you" -- with no goal active to stop it.
+            self.voice_lines.stop()
             # With the latch set this early, a mission step dispatched while
             # the robot is slow to answer is refused REJECTED_ESTOP; pausing
             # the run first makes that refusal a step to redo, never a failed
@@ -1022,6 +1046,9 @@ class CommandSender:
         elif command.type == "SET_OBSTACLE_AVOIDANCE":
             enabled = bool(params.get("enabled", True))
             await self._adapter.enable_obstacle_avoidance(enabled)
+            hold = getattr(self, "_avoidance_hold", None)
+            if hold is not None:
+                hold.operator_set(enabled)
         elif command.type == "TAKE_CONTROL":
             # A person can always take a robot away from automation (spec
             # 2026-10-29 section 6.3): a run in progress is paused first, which
@@ -1310,6 +1337,8 @@ class CommandSender:
             command.result = await self._greet(params, sdk_state, caps, dispatch_epoch, greet_generation)
         elif command.type == "SET_GREETER":
             command.result = await self._set_greeter(params)
+        elif command.type == "SYNC_CLOCK":
+            command.result = await self._sync_clock()
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1545,6 +1574,37 @@ class CommandSender:
             raise SdkExecutionError(str(exc)) from None
         except MapSyncError as exc:
             raise SdkExecutionError(f"using the map failed: {exc}") from None
+
+    # -- the device's system clock (0.0.40) ----------------------------------
+
+    def clock_busy_reason(self) -> Optional[str]:
+        """Why the system clock may not be stepped now, or None. A step
+        restarts the nav stack (clock_setter.py), so anything that uses it --
+        a run, a walk, a survey, a map change -- must be over first."""
+        executor = self._mission_executor
+        if executor is not None and executor.active_run is not None:
+            return "a mission run is active"
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            return "the robot is walking to a point"
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            return "a survey is recording or being processed"
+        sync = self._map_sync
+        if sync is not None and getattr(sync, "active", False):
+            return "the robot's map is being changed"
+        return None
+
+    async def _sync_clock(self) -> dict:
+        keeper = self._clock_keeper
+        if keeper is None:
+            raise SdkExecutionError("REJECTED_CLOCK_UNAVAILABLE: this bridge cannot set the device's clock")
+        from clock_setter import ClockRefused
+
+        try:
+            return await keeper.sync()
+        except ClockRefused as exc:
+            raise SdkExecutionError(str(exc)) from None
 
     # -- AI detection (0.0.31) -----------------------------------------------
 
@@ -1838,8 +1898,20 @@ class CommandSender:
                 raise SdkExecutionError(
                     f"REJECTED_INVALID_PROGRAM: max_duration_s is not a number ({max_duration_s!r})"
                 ) from None
+        # Door prompts (0.0.43). Bad ones are logged and left out: the run
+        # starts without them rather than not at all. Sent only when there are
+        # any, so an executor from before them is called as it always was.
+        extras = {}
+        if params.get("doors") is not None:
+            floor = await asyncio.to_thread(_chosen_floor, self._nav_map_id) if self._nav_map_id else None
+            doors = parse_doors(params.get("doors"), floor)
+            if doors:
+                extras["doors"] = doors
+        voice_lines = params.get("voice_lines")
+        if isinstance(voice_lines, dict) and voice_lines:
+            extras["voice_lines"] = voice_lines
         try:
-            await executor.start(run_id, steps, max_duration_s)
+            await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
 
@@ -1900,6 +1972,15 @@ class CommandSender:
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)
+        # A route leg's drawn path (0.0.42): every point meets the goal's own
+        # zone check, so a line through a no-go zone or onto stairs is refused
+        # here rather than walked. getattr: a shared/ older than 0.0.42 has no
+        # such field, and the leg then plans freely as before.
+        path = getattr(goal, "path", None) or None
+        for x, y in path or ():
+            zone_rejection = goal_zone_rejection(self._nav_zone_gate, x, y)
+            if zone_rejection is not None:
+                raise SdkExecutionError(f"{zone_rejection} (a point of the drawn path)")
         if self._nav_locate_check:
             # Before may_start below, never after it: the check awaits the
             # relay child for up to seconds, and a stop (E-Stop, release, a
@@ -1939,8 +2020,11 @@ class CommandSender:
         # already clamped Nav2's linear speed to NAV_MAX_SPEED_MPS before the
         # supervisor applies this cap, so the smaller of the two always wins.
         mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
+        # A drawn path is a route leg's only (the backend sets it from the
+        # mission's segment); a tapped goal never carries one.
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
-                        initiated_by=initiated_by, purpose=purpose)
+                        initiated_by=initiated_by, purpose=purpose,
+                        **({"path": path} if path else {}))
 
     async def resend_nav_goal(
         self, goal_id: str, goal: NavGotoParams, initiated_by: Optional[str], *, robot_id: str = "",

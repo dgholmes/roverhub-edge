@@ -116,6 +116,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 from nav_relay_process import (
     CANCEL_WAIT_S,
+    CLOUD_PLACE_WAIT_S,
+    CLOUD_TIMEOUT_REASON,
     IDLE_OUTCOMES,
     LOCATE_OUTCOMES,
     SCAN_FEED_HZ,
@@ -123,6 +125,7 @@ from nav_relay_process import (
     WALK_OUTCOMES,
     WALK_POSE_SOURCES,
     WALK_REASONS,
+    parse_cloud_status,
 )
 from tight_spot import CONTROLLER_NAMES, FOLLOW_PATH_TIGHT
 
@@ -156,7 +159,21 @@ MAP_KINDS = frozenset({"planning", "localisation"})
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
 # Why a placement was not matched (nav_relay_process.Localiser.place).
-PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable"})
+# "crowded" and "timeout" come only from the cloud localiser (nav_relay_process
+# THE CLOUD LOCALISER). The console's LocateReason (navLocate.ts) does not know
+# them yet and reads them as the plain "could not confirm" -- nothing in
+# shared/ types the reason (the ack's `result` is a free dict), so no schema
+# refuses them. TODO(frontend): wording for "crowded" and "timeout".
+PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavailable",
+                           "crowded", CLOUD_TIMEOUT_REASON})
+# Under the cloud localiser a placement waits for the node's own locate (the
+# child's CLOUD_PLACE_WAIT_S) before it is answered; this is that plus a margin.
+CLOUD_RESULT_TIMEOUT_S = CLOUD_PLACE_WAIT_S + 3.0
+LOCALISER_MODES = frozenset({"cloud", "amcl"})
+# The cloud localiser's fit and dynamic share are logged at most this often:
+# nothing in shared/ carries them yet (TODO(shared): a place on the robot's
+# state for `localiser`, `fit` and `dynamic_share`).
+CLOUD_STATUS_LOG_EVERY_S = 60.0
 
 # A stuck walk's other ways: the child's own budget (at most
 # nav_relay_process.ROUTE_OPTIONS_MAX_BUDGET_S) plus building the grid from a
@@ -164,6 +181,10 @@ PLACE_REASONS = frozenset({"no_scan", "no_map", "poor_fit", "ambiguous", "unavai
 # on each of the two costmaps.
 ROUTE_OPTIONS_TIMEOUT_S = 10.0
 CLEAR_COSTMAPS_TIMEOUT_S = 16.0
+# A doorway answer (door prompts, 0.0.43) is asked for once a second while a
+# leg approaches or waits at a door: one that takes longer is "unknown".
+DOORWAY_TIMEOUT_S = 1.5
+DOORWAY_STATES = ("clear", "blocked", "unknown")
 # Most points a route option may carry (shared.schemas.nav_path's bound).
 MAX_OPTION_POINTS = 400
 
@@ -230,6 +251,48 @@ class ScanReport:
 
     ages: dict[str, Optional[float]]
     captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class RearReport:
+    """The child's latest `rear` line: whether the box behind the body is
+    free of lethal local-costmap cells (tight_spot.REAR_BOX), and whether the
+    turn-room circle is (tight_spot.TURN_ROOM_RADIUS_M). Unknown is sent as
+    not clear, and a line without `turn_room` (an older relay) as no room."""
+
+    clear: bool
+    captured_at: float  # monotonic, this process's clock
+    turn_room: bool = False
+
+
+@dataclass(frozen=True)
+class SteeringFailureReport:
+    """The child's latest `steering_failed` line: MPPI found no move
+    ("Optimizer fail to compute path"), and whether the robot was boxed in
+    (something inside its turn circle). tight_spot.py, "when the steering
+    finds no move"."""
+
+    boxed_in: bool
+    captured_at: float  # monotonic, this process's clock
+
+
+@dataclass(frozen=True)
+class SpeedLimitReport:
+    """The child's latest `speed_limit` line: nav_stack speed_cap's answer on
+    /speed_limit -- 40 % for something within 0.5 m of the nose, rising to 0
+    (no limit) at 1.12 m (graded, 2026-12-07); a step up only after 1 s;
+    re-sent every second."""
+
+    value: float
+    percentage: bool
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def limited(self) -> bool:
+        """Whether this caps the speed at all (Nav2: 0, or 100 %, is none)."""
+        if self.value <= 0.0:
+            return False
+        return not (self.percentage and self.value >= 100.0)
 
 
 @dataclass(frozen=True)
@@ -323,6 +386,44 @@ class PlacedPose:
     # map, no lidar transform): AMCL was left without a pose. The pose is
     # then the saved one it did not publish.
     published: bool = True
+
+
+@dataclass(frozen=True)
+class CloudLocate:
+    """The cloud localiser's latest finished locate (its status's `locate`).
+    Poses are (x_m, y_m, yaw_rad) of base_link in map, or None."""
+
+    seq: int
+    source: str
+    accepted: bool
+    reason: Optional[str]
+    fit: Optional[float]
+    rival_ratio: Optional[float]
+    seconds: Optional[float]
+    pose: Optional[tuple[float, float, float]]
+    hint: Optional[tuple[float, float, float]]
+
+
+@dataclass(frozen=True)
+class CloudLocaliserStatus:
+    """One /cloud_localiser/status, as the relay forwarded it (nav_relay_process
+    THE CLOUD LOCALISER). `state` is "starting" | "localised" |
+    "not_localised" | "locating"; `reason` the node's why, None when
+    localised. `t` is the node's ROS time."""
+
+    state: str
+    reason: Optional[str]
+    fit: Optional[float]
+    dynamic_share: Optional[float]
+    matched: Optional[int]
+    pose: Optional[tuple[float, float, float]]
+    t: float
+    locate: Optional[CloudLocate]
+    captured_at: float  # monotonic, this process's clock
+
+    @property
+    def localised(self) -> bool:
+        return self.state == "localised"
 
 
 @dataclass(frozen=True)
@@ -485,6 +586,37 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     if obj["outcome"] in ("ok", "reseeded") and pose is None:
         return None  # a check that passed must say where the robot is
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
+
+
+def _xyz_or_none(pose) -> Optional[tuple[float, float, float]]:
+    return None if pose is None else (pose["x"], pose["y"], pose["yaw"])
+
+
+def _localiser_line(obj, captured_at: float) -> Optional[tuple[str, Optional[CloudLocaliserStatus]]]:
+    """A `localiser` body as (mode, status), or None if it is malformed. The
+    status is checked again with the child's own parser, so the two cannot
+    disagree about the contract."""
+    if not isinstance(obj, dict) or obj.get("mode") not in LOCALISER_MODES:
+        return None
+    raw = obj.get("status")
+    if raw is None:
+        return obj["mode"], None
+    if obj["mode"] != "cloud":
+        return None  # only the cloud localiser has a status
+    try:
+        status = parse_cloud_status(json.dumps(raw, allow_nan=False))
+    except ValueError:
+        return None
+    if isinstance(status, str):
+        return None
+    locate = status["locate"]
+    if locate is not None:
+        locate = CloudLocate(locate["seq"], locate["source"], locate["accepted"], locate["reason"],
+                             locate["fit"], locate["rival_ratio"], locate["seconds"],
+                             _xyz_or_none(locate["pose"]), _xyz_or_none(locate["hint"]))
+    return "cloud", CloudLocaliserStatus(
+        status["state"], status["reason"], status["fit"], status["dynamic_share"], status["matched"],
+        _xyz_or_none(status["pose"]), status["t"], locate, captured_at)
 
 
 def _map_load(obj) -> Optional[MapLoad]:
@@ -727,6 +859,9 @@ class NavLink:
         # after a restart, until the fresh child has asked controller_server).
         # The walk scorecard reads it; nothing decides on it.
         self.last_controller: Optional[ControllerReport] = None
+        self.last_speed_limit: Optional[SpeedLimitReport] = None
+        self.last_rear: Optional[RearReport] = None
+        self.last_steering_failure: Optional[SteeringFailureReport] = None
         # The number of the latest goal sent (0: none yet). The child echoes
         # it, and a goal_state line naming any other number is dropped.
         self.goal_seq = 0
@@ -784,6 +919,17 @@ class NavLink:
         # never affects the link.
         self.on_calibration: Optional[Callable[[str, dict], None]] = None
         self._calibration_failures = 0
+        # Which localiser the nav stack runs ("cloud" | "amcl"), from the
+        # child's `localiser` lines; None until the first. Kept across a
+        # restart: the fresh child says it again.
+        self.localiser_mode: Optional[str] = None
+        # The cloud localiser's latest status (None under AMCL), and the
+        # listener told (mode, status) on every `localiser` line --
+        # nav_localised.NavLocalised.localiser. A failure in it never affects
+        # the link.
+        self.last_localiser: Optional[CloudLocaliserStatus] = None
+        self.on_localiser: Optional[Callable[[str, Optional[CloudLocaliserStatus]], None]] = None
+        self._cloud_logged_at: Optional[float] = None
 
     @property
     def available(self) -> bool:
@@ -892,6 +1038,9 @@ class NavLink:
         self.goal_state = None
         # The fresh child asks controller_server again and says what it chose.
         self.last_controller = None
+        self.last_speed_limit = None
+        self.last_rear = None
+        self.last_steering_failure = None
         self.restarts += 1
         await self.start()
 
@@ -960,21 +1109,40 @@ class NavLink:
 
     async def route_options(
         self, robot, goal, *, start=None, stuck_at=None, block_m: float, inflate_m: float,
-        budget_s: float, timeout_s: float = ROUTE_OPTIONS_TIMEOUT_S,
+        budget_s: float, timeout_s: float = ROUTE_OPTIONS_TIMEOUT_S, static: bool = False,
     ) -> RouteOptions:
         """Other ways to `goal` from `robot` on the planning grid (nav_relay_
-        process OTHER WAYS). Raises NavLinkError when it cannot be sent or is
-        not answered in time."""
+        process OTHER WAYS). `static` (door prompts, 0.0.43): the grid alone,
+        no live obstacles -- a leg's static plan. Raises NavLinkError when it
+        cannot be sent or is not answered in time."""
         def xy(p):
             return None if p is None else [float(p[0]), float(p[1])]
 
-        answer = await self._request(
-            "route_options",
-            {"robot": xy(robot), "goal": xy(goal), "start": xy(start), "stuck_at": xy(stuck_at),
-             "block_m": block_m, "inflate_m": inflate_m, "budget_s": budget_s},
-            "route_options_result", timeout_s=timeout_s)
+        body = {"robot": xy(robot), "goal": xy(goal), "start": xy(start), "stuck_at": xy(stuck_at),
+                "block_m": block_m, "inflate_m": inflate_m, "budget_s": budget_s}
+        if static:
+            body["static"] = True
+        answer = await self._request("route_options", body, "route_options_result", timeout_s=timeout_s)
         if isinstance(answer, NavLinkError):
             raise answer
+        return answer
+
+    async def doorway(self, polygon, robot, inflate_m: float = 0.21,
+                      timeout_s: float = DOORWAY_TIMEOUT_S) -> str:
+        """Is the door polygon open? (nav_relay_process THE DOORWAY): "clear",
+        "blocked", or "unknown" -- also for no answer in time, a malformed one,
+        or a link that is down. Never raises: an unknown doorway walks on."""
+        try:
+            answer = await self._request(
+                "doorway", {"polygon": [[float(x), float(y)] for x, y in polygon],
+                            "robot": [float(robot[0]), float(robot[1])], "inflate_m": float(inflate_m)},
+                "doorway_result", timeout_s=timeout_s)
+        except NavLinkError as exc:
+            logger.debug("doorway not asked: %s", exc)
+            return "unknown"
+        if isinstance(answer, NavLinkError):
+            logger.debug("doorway: %s", answer)
+            return "unknown"
         return answer
 
     async def clear_costmaps(self, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
@@ -997,7 +1165,7 @@ class NavLink:
         # placement in flight, not only for one that has been answered.
         self.placements += 1
         answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw},
-                                     "initial_pose_result")
+                                     "initial_pose_result", timeout_s=self._placement_timeout_s())
         if isinstance(answer, NavLinkError):
             logger.warning("initial pose sent, but %s", answer)
             return None
@@ -1012,11 +1180,19 @@ class NavLink:
         in time (the pose may have been published). Raises NavLinkError if it
         cannot be handed over. Not counted in `placements`."""
         answer = await self._request("initial_pose", {"x": x, "y": y, "yaw": yaw, "restore": True},
-                                     "initial_pose_result", restore=True)
+                                     "initial_pose_result", restore=True,
+                                     timeout_s=self._placement_timeout_s())
         if isinstance(answer, NavLinkError):
             logger.warning("saved pose sent for restoring, but %s", answer)
             return None
         return answer
+
+    def _placement_timeout_s(self) -> Optional[float]:
+        """None (the link's own) under AMCL; under the cloud localiser long
+        enough for the child to wait out the node's locate."""
+        if self.localiser_mode == "cloud":
+            return max(self._result_timeout_s, CLOUD_RESULT_TIMEOUT_S)
+        return None
 
     async def check_localisation(self) -> LocalisationCheck:
         """Ask the child whether the scan agrees with AMCL's pose, letting it
@@ -1086,6 +1262,16 @@ class NavLink:
             await self._send({"cancel": True})
         except NavLinkError as exc:
             logger.warning("nav goal cancel not sent: %s", exc)
+            return False
+        return True
+
+    async def skip_wait(self) -> bool:
+        """Ask the child to cut the tree's recovery wait short. Never raises;
+        False when it could not be sent (the wait then runs its 5 s)."""
+        try:
+            await self._send({"skip_wait": True})
+        except NavLinkError as exc:
+            logger.warning("nav skip_wait not sent: %s", exc)
             return False
         return True
 
@@ -1206,6 +1392,49 @@ class NavLink:
             # "unavailable" (too few scan points) are routine.
             logger.debug("idle re-localisation %s (%s)", sample.outcome, sample.reason)
 
+    def _on_localiser(self, mode: str, status: Optional[CloudLocaliserStatus]) -> None:
+        """Keep and log a `localiser` line, and tell the listener."""
+        previous_mode, previous = self.localiser_mode, self.last_localiser
+        self.localiser_mode = mode
+        self.last_localiser = status
+        if mode != previous_mode:
+            logger.info("nav localiser: %s", "the cloud localiser (3D)" if mode == "cloud" else "AMCL")
+        if status is not None:
+            changed = previous is None or (previous.state, previous.reason) != (status.state, status.reason)
+            if changed:
+                # The lidar's word on the pose, as a placement's is
+                # (LocalisationVerdict): pose_memory saves only while it is good.
+                if status.localised:
+                    self._verdict(True, "the cloud localiser is localised")
+                elif status.state == "not_localised":
+                    self._verdict(False, f"the cloud localiser is not localised ({status.reason})")
+            now = status.captured_at
+            if changed or self._cloud_logged_at is None or now - self._cloud_logged_at >= CLOUD_STATUS_LOG_EVERY_S:
+                self._cloud_logged_at = now
+
+                def num(value: Optional[float]) -> str:
+                    return "?" if value is None else f"{value:.2f}"
+
+                (logger.info if status.localised or not changed else logger.warning)(
+                    "cloud localiser %s%s (fit %s, dynamic %s, matched %s)", status.state,
+                    f" ({status.reason})" if status.reason else "", num(status.fit),
+                    num(status.dynamic_share), "?" if status.matched is None else status.matched)
+            if previous is not None and status.locate is not None and (
+                    previous.locate is None or previous.locate.seq != status.locate.seq):
+                loc = status.locate
+                (logger.info if loc.accepted else logger.warning)(
+                    "cloud localiser locate %d (%s): %s in %s s (fit %s, rival ratio %s)", loc.seq, loc.source,
+                    "accepted" if loc.accepted else f"refused, {loc.reason}",
+                    "?" if loc.seconds is None else f"{loc.seconds:.1f}",
+                    "?" if loc.fit is None else f"{loc.fit:.2f}",
+                    "?" if loc.rival_ratio is None else f"{loc.rival_ratio:.2f}")
+        listener = self.on_localiser
+        if listener is not None:
+            try:
+                listener(mode, status)
+            except Exception:
+                logger.exception("nav localiser listener failed")
+
     def _verdict(self, good: bool, what: str) -> None:
         self.last_localisation = LocalisationVerdict(good, what, self._clock())
 
@@ -1303,6 +1532,29 @@ class NavLink:
                 self._skip(raw)
                 return
             self.last_scans = ScanReport(ages=ages, captured_at=self._clock())
+        elif "rear" in msg:
+            body = msg["rear"]
+            room = body.get("turn_room", False) if isinstance(body, dict) else None
+            if not isinstance(body, dict) or type(body.get("clear")) is not bool or type(room) is not bool:
+                self._skip(raw)
+                return
+            self.last_rear = RearReport(clear=body["clear"], captured_at=self._clock(), turn_room=room)
+        elif "steering_failed" in msg:
+            body = msg["steering_failed"]
+            if not isinstance(body, dict) or type(body.get("boxed_in")) is not bool:
+                self._skip(raw)
+                return
+            self.last_steering_failure = SteeringFailureReport(
+                boxed_in=body["boxed_in"], captured_at=self._clock())
+        elif "speed_limit" in msg:
+            body = msg["speed_limit"]
+            value = body.get("value") if isinstance(body, dict) else None
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or type(body.get("percentage")) is not bool):
+                self._skip(raw)
+                return
+            self.last_speed_limit = SpeedLimitReport(
+                value=float(value), percentage=body["percentage"], captured_at=self._clock())
         elif "controller" in msg:
             body = msg["controller"]
             if (not isinstance(body, dict) or body.get("name") not in CONTROLLER_NAMES
@@ -1425,6 +1677,12 @@ class NavLink:
                     listener(sample)
                 except Exception:
                     logger.exception("nav walk check listener failed")
+        elif "localiser" in msg:
+            parsed = _localiser_line(msg["localiser"], self._clock())
+            if parsed is None:
+                self._skip(raw)
+                return
+            self._on_localiser(*parsed)
         elif "calib_turn" in msg or "calib_tilt" in msg:
             key = "calib_turn" if "calib_turn" in msg else "calib_tilt"
             body = msg[key]
@@ -1439,6 +1697,19 @@ class NavLink:
                     self._calibration_failures += 1
                     if self._calibration_failures == 1:
                         logger.exception("nav calibration listener failed")
+        elif "doorway_result" in msg:
+            body = msg["doorway_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            if type(seq) is not int:
+                self._skip(raw)
+                return
+            state = body.get("state")
+            if state not in DOORWAY_STATES:
+                self._skip(raw)
+                state = "unknown"
+            future = self._pending.get(("doorway_result", seq))
+            if future is not None and not future.done():
+                future.set_result(state)
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:

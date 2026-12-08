@@ -31,6 +31,13 @@ ExecStart=/home/rover/roverhub/roverhub-edge/scripts/start_bridge.sh
 Restart=always
 RestartSec=5
 
+# Setting the system clock (clock_setter.py, 2026-12-02). The Jetson has no RTC
+# battery, and at a site with no internet NTP never corrects it after a power
+# cut, so the bridge steps the clock to the backend's time. This one capability
+# is all it needs: no sudo, no polkit, and NTP stays on for sites that have it.
+# A device installed before this needs scripts/install_clock_sync.sh once.
+AmbientCapabilities=CAP_SYS_TIME
+
 # How long a start may take before READY=1. A healthy start is seconds: the
 # clock sync (3 s at most), at most ROBOT_CONNECT_TIMEOUT_S (10 s) trying the
 # robot once, the broker, the DDS subscriptions. 90 s is several times that, so

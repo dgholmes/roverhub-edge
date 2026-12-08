@@ -3,7 +3,8 @@ scorecard can never change what the supervisor does. Same rig as
 test_nav_supervisor.py."""
 import logging
 
-from nav_link import CmdVel, NavPathSample
+from nav_link import CmdVel, ControllerReport, NavPathSample
+from tight_spot import FOLLOW_PATH_TIGHT
 from test_nav_supervisor import rig  # noqa: F401 -- the fixture
 
 LOGGER = "robot_bridge.nav_supervisor"
@@ -118,6 +119,7 @@ async def test_a_sidestep_that_turns_is_walking_not_turning_in_place(rig, caplog
     for i in range(31):
         r.clock.t = 1.0 + i * 0.1
         r.state.mark_refreshed(r.clock())
+        r.link.last_controller = ControllerReport(FOLLOW_PATH_TIGHT, True, None, r.clock())
         r.link.last_cmd_vel = CmdVel(vx=0.0, vy=0.2, wz=0.3, captured_at=r.clock())
         await r.sup.tick()
     assert r.drive.sets[-1][0] == (0.0, 0.2, 0.3)                        # sent unchanged

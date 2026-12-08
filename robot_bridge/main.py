@@ -17,6 +17,7 @@ from audio_clips import fetch_clip_pcm
 from bridge_state import open_bridge_state
 from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
+from clock_setter import ClockKeeper, default_vouch_path
 from cloud_loss import CloudLossPolicy
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
@@ -32,7 +33,7 @@ from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
-from map_sync import NavServiceSystem, build_map_sync
+from map_sync import NavServiceSystem, build_map_sync, sigint_nav_unit
 from nav_localised import NavLocalised
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
@@ -83,6 +84,13 @@ SHUTDOWN_RUN_TIMEOUT_S = 5.0
 # both read it. Two clocks would make every sample look fresh or every sample
 # look stale (Task 5 review).
 NAV_CLOCK = time.monotonic
+
+
+async def _restart_nav_after_clock_step(why: str) -> None:
+    """Nav2 and AMCL run on the system clock; after a step their TF buffers
+    hold stamps from the old time. Restart the nav unit without sudo, as
+    "Use this map" does (map_sync.sigint_nav_unit)."""
+    await asyncio.to_thread(sigint_nav_unit, NavServiceSystem(), why)
 
 
 def _utc_now_iso() -> str:
@@ -605,9 +613,35 @@ def build_nav_controller(
         stuck_progress_window_s=config.nav_stuck_progress_window_s,
         stuck_min_progress_m=config.nav_stuck_min_progress_m,
         stuck_decide_s=config.nav_stuck_decide_s,
+        stuck_stall_s=config.nav_stuck_stall_s,
+        # Door prompts (nav_doors.py, 0.0.43).
+        door_wait_s=config.nav_door_wait_s,
+        door_reask_s=config.nav_door_reask_s,
+        door_lookahead_m=config.nav_door_lookahead_m,
         cruise_mps=config.nav_max_speed_mps,
         zone_check=zone_gate.check,
     )
+
+
+def attach_nav_avoidance(config: BridgeConfig, nav: Optional[NavGoalController], adapter,
+                         latest_state: _LatestState, greeter, sender: CommandSender):
+    """Wire nav_avoidance into the supervisor; the AvoidanceHold to run, or
+    None (nav off, or NAV_DOBOT_AVOIDANCE_OFF=false)."""
+    if nav is None:
+        return None
+    from nav_avoidance import AvoidanceHold, PeopleSlow, avoidance_path
+    if config.nav_people_speed_mps > 0.0:
+        feed = greeter.people_distances if greeter is not None else (lambda: None)
+        nav.supervisor.people = PeopleSlow(feed, speed_mps=config.nav_people_speed_mps,
+                                           near_m=config.nav_people_near_m)
+    if not config.nav_dobot_avoidance_off:
+        logger.info("NAV_DOBOT_AVOIDANCE_OFF=false: Dobot's obstacle avoidance stays as set during Nav2 walks")
+        return None
+    hold = AvoidanceHold(adapter.enable_obstacle_avoidance, lambda: latest_state.obstacle_avoidance,
+                         avoidance_path(config.bridge_state_dir))
+    nav.supervisor.on_walk = hold.walking
+    sender.attach_avoidance_hold(hold)
+    return hold
 
 
 def attach_nav_resume(nav: Optional[NavGoalController], sender: CommandSender, robot_id: str) -> None:
@@ -745,6 +779,8 @@ def build_cloud_loss_policy(config: BridgeConfig, connection, safety, executor, 
         safety=safety, executor=executor, nav=nav,
         stop_all_motion=sender.stop_all_motion, adapter=adapter,
         remote_active=joy.remote_active if joy is not None else (lambda: False),
+        # Only the door line being said (VoiceLines.stop), never a SPEAK step.
+        stop_speech=getattr(getattr(sender, "voice_lines", None), "stop", None),
     )
 
 
@@ -1049,6 +1085,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # bridge is unchanged). The link is built unstarted; run() starts it
     # inside the try whose finally closes it.
     nav_link, nav_off_reason = build_nav_link(config)
+    if nav_link is not None:
+        # Under the cloud localiser its status says whether the robot is
+        # placed (nav_localised.py); under AMCL the lines only say "amcl".
+        nav_link.on_localiser = nav_localised.localiser
     # The lidar on the console's map (scan_feed.py): each scan line the relay
     # sends goes straight out as a ScanFrame. Nothing when nav is off,
     # NAV_SCAN_HZ is 0 or no map is named.
@@ -1298,7 +1338,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # files, recorded the choice and restarted the nav stack; everything in
     # this process that names the map moves to it here, without a restart.
     def on_map_switched(map_id: str, zones_file: str, device) -> None:
-        sender.set_nav_map(map_id, device)        # also: not localised
+        # Not localised on the new map. Said here, before the sender says it
+        # too: the sender's word goes through NavLocalised.placement, which
+        # under the cloud localiser a False does not move.
+        nav_localised.set(False, f"Use this map switched to {map_id}")
+        sender.set_nav_map(map_id, device)
         connection.nav_map_id = map_id
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
@@ -1319,6 +1363,17 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     site_restart = SiteRestart(connection.disconnect)
     # One gait for DRIVE and the published state (state_machine.DriveGait).
     drive_gait = DriveGait()
+    # Setting the device's system clock from the backend's (clock_setter.py,
+    # 0.0.40): on its own after a power cut, and on the console's Sync clock.
+    # `busy` reads `sender`, assigned just below and before anything calls it.
+    clock_keeper = ClockKeeper(
+        offset=lambda: CLOCK.offset_s,
+        busy=lambda: sender.clock_busy_reason(),
+        restart_nav=_restart_nav_after_clock_step if config.nav_enabled else None,
+        # Tells nav_service.sh the clock is right, so it starts the lidar at
+        # once rather than waiting out NTP at an offline site.
+        vouch_path=default_vouch_path() if config.nav_enabled else None,
+    )
     sender = CommandSender(
         adapter, safety, on_ack=connection.publish_ack,
         battery_percent_provider=latest_battery.read,
@@ -1342,12 +1397,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         map_sync=map_sync,
         nav_stuck_policy=state_persister if nav is not None else None,
         recordings_changed=recordings_watcher.poke if recordings_watcher is not None else None,
-        nav_localised_changed=nav_localised.set,
+        nav_localised_changed=nav_localised.placement,
         site_id=config.site_id,
         restart_bridge=site_restart_seam(site_restart),
         drive_gait=drive_gait,
         detection_setting_file=config.detection_setting_file,
         greeter_setting_file=config.greeter_setting_file,
+        clock_keeper=clock_keeper,
     )
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
@@ -1386,6 +1442,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # `sender`, so every greeting meets the same gate as a Greet press.
     greeter = build_greeter(config, sender, greeter_inputs(
         safety, lambda: executor, latest_state, latest_battery, adapter), publish_state)
+    # While Nav2 walks: Dobot's own avoidance off, and a slower walk with
+    # people near (nav_avoidance.py).
+    avoidance_hold = attach_nav_avoidance(config, nav, adapter, latest_state, greeter, sender)
     # Who holds control is part of /state (spec 7.4) and is published as soon
     # as it changes: TAKE_CONTROL / RELEASE_CONTROL, a mission's own claim and
     # release, idle power-down's release (final review M6).
@@ -1464,7 +1523,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # the bridge and nav units, live and on request. None -- and one warning --
     # on a device whose shared/ predates 0.0.22, which then runs without it.
     # Without journalctl it only answers requests, with an error saying so.
-    log_feed = build_log_feed(config, connection.publish_logs)
+    log_feed = build_log_feed(config, connection.publish_logs,
+                              offset=lambda: CLOCK.offset_s or 0.0)  # journald stamps with the system clock
     if log_feed is not None:
         log_feed.bind_loop(loop)
         connection.subscribe_log_requests(log_feed.on_request_bytes)
@@ -1480,6 +1540,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         adapter, config, on_heartbeat, host_metrics_provider=host_info.sample_metrics,
         mission_active_provider=lambda: executor.executing,
         cloud_connected_provider=lambda: connection.cloud_connected,
+        clock_provider=clock_keeper.status,
     )
 
     # Restarts a dead /joy publisher or nav relay with backoff (child_supervisor).
@@ -1537,6 +1598,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # Watches the broker link and acts on a long outage (cloud_loss.py).
             cloud_loss.run(drive_stop),
             CLOCK.run(config.cloud_api_url),
+            # Steps the system clock after a power cut (clock_setter.py).
+            clock_keeper.run(),
+            clock_keeper.run_vouch(),
             *([video_keeper.run_forever()] if video_keeper is not None else []),
             # Low-level DDS, if it could not start with the robot's link down.
             *([low_level_retry] if low_level_retry is not None else []),
@@ -1558,6 +1622,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),
             # The lidar's own calibration (lidar_calibration.py).
             *([calibration.run(drive_stop)] if calibration is not None else []),
+            # Dobot's avoidance off while Nav2 walks, back on after (nav_avoidance.py).
+            *([avoidance_hold.run(drive_stop)] if avoidance_hold is not None else []),
             # Greeter mode: perception's people in, greetings out (greeter.py).
             *([greeter.run(drive_stop, config.greeter_people_port, log_distances=config.greeter_log_distances)]
               if greeter is not None else []),

@@ -21,6 +21,22 @@ lost the pose:
 
 None without nav: the registration then says nothing either way.
 
+Under the cloud localiser (2026-12-03, nav_relay_process THE CLOUD
+LOCALISER) its own status decides instead of RESET_POSITION's outcome,
+through `localiser` (NavLink.on_localiser):
+
+  True    the status turns "localised" -- from any other state, at the
+          first status heard, or with a locate it newly accepted. Never
+          because the same "localised" is said again: the node repeats its
+          status every second, and a repeat must not undo a False below;
+  False   any other state ("not_localised", "locating", "starting"), with
+          its reason in the log; and the cloud localiser going away.
+
+The other False rules -- a nav restart, a survey, "Use this map" -- stand
+as before. A Set position the node refused is not one: a refused locate is
+never applied, and the node keeps the pose it vouched for (`placement`).
+Under AMCL nothing changes.
+
 Stdlib only.
 """
 from __future__ import annotations
@@ -49,6 +65,11 @@ class NavLocalised:
         self._on_change = on_change
         self._survey_held = False
         self._pid: Optional[int] = None
+        # The cloud localiser: whether it runs, and its last state and
+        # accepted locate's seq, for the edge rule above.
+        self._cloud = False
+        self._cloud_state: Optional[str] = None
+        self._cloud_seq: Optional[int] = None
 
     def set(self, localised: bool, why: str = "") -> None:
         if self.value is None or self.value == bool(localised):
@@ -59,6 +80,42 @@ class NavLocalised:
             self._on_change(self.value)
         except Exception:  # noqa: BLE001 -- telling must never break the caller
             logger.exception("publishing nav_localised failed")
+
+    def placement(self, localised: bool) -> None:
+        """A RESET_POSITION's outcome (command_sender): True when the lidar
+        vouched for it. Under the cloud localiser a refusal changes nothing:
+        the node applied nothing and its status says where it stands."""
+        if self._cloud and not localised:
+            logger.info("Set position was not confirmed by the cloud localiser; it keeps its own pose, "
+                        "and its status says whether the robot is placed")
+            return
+        self.set(localised, "Set position" + (" (cloud localiser)" if self._cloud else ""))
+
+    def localiser(self, mode: str, status) -> None:
+        """One `localiser` line: `mode` "cloud" | "amcl", `status` a
+        nav_link.CloudLocaliserStatus or None."""
+        if mode != "cloud":
+            if self._cloud:
+                self._cloud, self._cloud_state, self._cloud_seq = False, None, None
+                self.set(False, "the cloud localiser stopped")
+            return
+        self._cloud = True
+        if status is None:
+            return
+        previous, self._cloud_state = self._cloud_state, status.state
+        locate = status.locate
+        new_accept = (locate is not None and locate.accepted and locate.seq != self._cloud_seq)
+        if locate is not None:
+            self._cloud_seq = locate.seq
+        if status.state == "localised":
+            if previous != "localised" or new_accept:
+                if self._survey_held:
+                    return  # the stack is lent to a survey; nothing it says now counts
+                self.set(True, "the cloud localiser is localised" + (
+                    f" (locate {locate.seq} from {locate.source})" if new_accept else ""))
+        else:
+            self.set(False, f"the cloud localiser is {status.state}"
+                            + (f" ({status.reason})" if status.reason else ""))
 
     def survey_state(self, state: str) -> None:
         """Each survey/status state: taking the lidar and giving it back both

@@ -15,6 +15,9 @@ parent's job; a velocity publisher here would be a second control path.
 stdin  one JSON object per line:
          {"goal": {"x": f, "y": f, "yaw": f | null, "id": n}}  send a NavigateToPose goal
          {"cancel": true}                              cancel the active goal
+         {"skip_wait": true}                           cut the tree's recovery wait
+                                                 short (tight_spot, "when the
+                                                 steering finds no move")
          {"initial_pose": {"x": f, "y": f, "yaw": f, "id": n, "restore": true}}
                                                 place the robot (see LOCALISING);
                                                 `restore` (optional) marks the
@@ -41,7 +44,12 @@ stdin  one JSON object per line:
                             "start": [x, y] | null, "stuck_at": [x, y] | null,
                             "block_m": f, "inflate_m": f, "budget_s": f}}
                                                 other ways to the goal on the
-                                                planning grid (see OTHER WAYS)
+                                                planning grid (see OTHER WAYS);
+                                                with "static": true (0.0.43) the
+                                                grid alone, no live obstacles
+                                                (a leg's door plan)
+         {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
+                      "inflate_m": f}}         is a door open? (THE DOORWAY)
        Goals and poses are in the `map` frame. A null goal yaw means "arrive
        facing the way the path arrives": planner_server is asked for the path
        first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
@@ -68,11 +76,17 @@ stdout one JSON object per line:
                     "back": age | null, "t"}}    at SCAN_REPORT_HZ
          {"initial_pose_result": {"id": n | null, "matched": bool,
                                   "reason": null | "no_scan" | "no_map"
-                                            | "poor_fit" | "ambiguous",
+                                            | "poor_fit" | "ambiguous"
+                                            | "crowded" | "timeout",
                                   "x", "y", "yaw", "fit": f | null,
                                   "scans": n, "published": false}}
                                                  one per initial_pose; x/y/yaw
-                                                 is the pose published.
+                                                 is the pose published (under
+                                                 the cloud localiser: the pose
+                                                 its locate found, or the
+                                                 operator's hint when refused;
+                                                 crowded and timeout are its
+                                                 alone).
                                                  `published` appears only on a
                                                  restore that published nothing
          {"locate_result": {"id": n, "outcome": "ok" | "reseeded" | "lost"
@@ -148,12 +162,45 @@ stdout one JSON object per line:
                                                  "narrowest_at", "turn_at_start",
                                                  "turn_at_narrowest"}; notes[0]
                                                  sums both up for the log
+         {"doorway_result": {"id": n, "state": "clear" | "blocked"
+                                               | "unknown",
+                             "reason": str | null}}
+                                                 one per doorway (THE DOORWAY)
          {"controller": {"name": "FollowPath" | "FollowPathTight",
                          "available": bool, "why": str | null}}
                                                  on each /controller_selector
                                                  publish, and when the tight
                                                  controller appears or goes
                                                  (CHOOSING THE CONTROLLER)
+         {"localiser": {"mode": "cloud" | "amcl",
+                        "status": {...} | null}}
+                                                 which localiser runs (THE CLOUD
+                                                 LOCALISER): one per
+                                                 /cloud_localiser/status (mode
+                                                 "cloud", `status` the node's
+                                                 own JSON, checked and
+                                                 normalised by
+                                                 parse_cloud_status), and one
+                                                 whenever the mode changes
+                                                 ("amcl": status null; "cloud"
+                                                 before its first status: null)
+         {"speed_limit": {"value": float, "percentage": bool}}
+                                                 each /speed_limit message
+         {"rear": {"clear": bool}}               whether the box behind the body
+                                                 is free of lethal costmap cells
+                                                 (tight_spot.REAR_BOX), each decide
+                                                 tick it changes, else every 0.5 s
+         {"steering_failed": {"boxed_in": bool}}  controller_server logged
+                                                 "Optimizer fail to compute
+                                                 path"; boxed_in: something was
+                                                 inside the turn circle at the
+                                                 last decide tick (within 1 s)
+                                                 (nav_stack speed_cap: 40 %
+                                                 while something is in the
+                                                 body's path, 0 = no limit,
+                                                 re-sent every 1 s); the
+                                                 bridge's goal arrival reads
+                                                 it (nav_supervisor ARRIVAL)
          {"error": "<text>"}
        `t` is time.monotonic() in this process. cov_xy is the larger of AMCL's
        x and y variances, cov_yaw its yaw variance. A scan `age` is seconds
@@ -278,7 +325,8 @@ and the tick is skipped instead. Just before publishing it confirms, under the
 lock a goal takes to begin, that no goal has begun, the same still spell is
 still going, and no other job has been queued; otherwise the result is
 dropped. "lost" publishes nothing, exactly as the pre-walk check. Turned off
-by --no-idle-relocalise (the bridge's NAV_IDLE_RELOCALISE=false).
+by --no-idle-relocalise (the bridge's NAV_IDLE_RELOCALISE=false), and off
+under the cloud localiser (THE CLOUD LOCALISER).
 
 COMBINING SCANS (2026-11-11). One scan was not always enough: lying still at
 one spot, a scan matched at 85 % with its rivals far behind, and a scan from
@@ -427,6 +475,43 @@ the parent counts a word only for the goal it last sent.
 `--no-idle-relocalise` turns off IDLE RE-LOCALISING (default on).
 `--no-walk-check` turns off the WALK CHECK (default on).
 
+THE CLOUD LOCALISER (2026-12-03). AMCL localises on a 2D slice of the lidar
+and loses the robot at an exhibition booth: one wall in the slice, and
+visitors standing in front of it. nav_stack's cloud_localiser node replaces
+AMCL when nav.env says NAV_LOCALISER=cloud. It publishes the same map -> odom
+and the same /amcl_pose, so the pose lines, the TF pose and the walk check
+carry on untouched, and it takes /initialpose as a hint: a 3D search within
+3 m of it (a "locate"), whose refusals are reported and never applied.
+
+Which one runs is learnt from the node's own status topic, never from
+nav.env: the file says what the stack will run after its next restart, the
+topic what runs now. LocaliserWatch says "cloud" while
+/cloud_localiser/status has a publisher (counted at LOCALISER_CHECK_HZ) or a
+status arrived within CLOUD_STATUS_STALE_S, "amcl" otherwise. Every status is
+forwarded as a `localiser` line, and the mode on each change; the bridge
+(nav_localised.py) takes "robot placed" from them. Under the cloud localiser:
+
+  * Set position (initial_pose) publishes the operator's pose -- not the 2D
+    match: the node only centres its search on it, and the 2D slice is what
+    gets lost -- and waits up to CLOUD_PLACE_WAIT_S for a status whose
+    locate is newer than the last and came from "initialpose" (CloudPlacer).
+    It answers with the usual initial_pose_result: accepted, matched at the
+    found pose; refused, unmatched with the node's reason ("poor_fit",
+    "ambiguous", "no_scan", "crowded"), the node keeping its pose; nothing
+    in time, unmatched, reason "timeout". A restore that was not answered,
+    or found no scan, says `"published": false`, as a restore always has
+    when nothing was placed.
+  * The pre-walk check (locate_check) publishes nothing and answers from the
+    latest status: "ok" while it says localised, "lost" with its reason (or
+    its state: "locating", "starting") otherwise, "unavailable" with no
+    status ("no_status") or a stale one ("status_stale").
+  * IDLE RE-LOCALISING stands down: its reseed would start a 3D locate, and
+    the node tracks by itself.
+  * The WALK CHECK carries on: it reads TF and /scan, which both still mean
+    what they did.
+
+Under AMCL nothing here changes.
+
 LIDAR CALIBRATION (2026-11-16). The bridge keeps measuring where the lidar
 sits (lidar_calibration.py, guide 16 §7), from two things only this child
 sees. Every new /scan, at CALIB_TICK_HZ, goes to calib_relay.TurnDetector
@@ -501,6 +586,20 @@ is stuck (nav_stuck.py) and asks this child three things.
   ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
   a stuck walk's "retry", for when the box has just been moved.
 
+THE DOORWAY (door prompts, 2026-12-08, schema 0.0.43). On a mission leg the
+bridge holds short of a door drawn on the map when it is shut, and asks for
+it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
+  * a route_options line with "static": true -- the planning grid alone, no
+    live obstacles and no stuck spot -- for the leg's static plan, the line
+    the doors on the leg are read off (Nav2's own plan would already go round
+    a door its global costmap has seen shut);
+  * a doorway line: is there a way through the door polygon, from its side
+    nearer the robot to the far side, with clearance over `inflate_m` from
+    the local costmap's lethal cells (THE LOCAL COSTMAP, THE OPENING's rule;
+    route_options.doorway_state)? "clear", "blocked", or "unknown" with no
+    fresh local costmap or a door not wholly in its window. On its own short
+    thread, like OTHER WAYS, and always answered.
+
 CHOOSING THE CONTROLLER (2026-11-24; tight_spot.py has the why and the
 rule). With reverse or sideways steps on, controller_server has two
 controllers: FollowPath, forward-only, and FollowPathTight, which may step
@@ -553,10 +652,20 @@ from tight_spot import (
     DECIDE_HZ,
     DISCOVERY_CALL_S,
     DISCOVERY_CHECK_HZ,
+    BOXED_IN_FRESH_S,
+    REAR_BOX,
+    REAR_REPEAT_S,
+    TURN_ROOM_RADIUS_M,
+    SKIP_WAIT_REPEAT_S,
+    SKIP_WAIT_TOPIC,
     TURN_RADIUS_M,
     ControllerChoice,
     LocalGrid,
+    SkipWait,
+    is_steering_failure,
     plugin_names,
+    rear_line,
+    steering_failed_line,
 )
 
 MAP_FRAME = "map"
@@ -760,6 +869,31 @@ WALK_LATEST_MAX_SKEW_S = 0.15
 # Where a walk check's pose came from (WalkScan.source, the line's `pose_from`).
 WALK_POSE_SOURCES = ("stamped", "latest")
 
+# The cloud localiser (THE CLOUD LOCALISER in the module doc). The node's
+# status topic and its contract's words, exactly as it publishes them.
+CLOUD_STATUS_TOPIC = "/cloud_localiser/status"
+CLOUD_STATES = ("starting", "localised", "not_localised", "locating")
+CLOUD_REASONS = ("no_pose", "building_map", "poor_fit", "ambiguous", "crowded", "lost",
+                 "no_scan", "no_imu", "no_tf")
+CLOUD_LOCATE_SOURCES = ("initialpose", "startup", "lost")
+CLOUD_LOCATE_REASONS = ("poor_fit", "ambiguous", "no_scan", "crowded")
+# The locate a Set position starts has this source.
+CLOUD_HINT_SOURCE = "initialpose"
+# The node publishes at least once a second: a status older than this, or a
+# topic with no publisher for this long, is a node that is not there.
+CLOUD_STATUS_STALE_S = 3.0
+# How often the status topic's publishers are counted.
+LOCALISER_CHECK_HZ = 1.0
+# How long Set position waits for the node's locate. Estimated on the Orin:
+# 1.5-2 s within 3 m of the hint, 6-8 s over the whole map. Under the
+# console's 15 s ack deadline for RESET_POSITION (commandDeadline.ts), with
+# room for the worker finishing another job first.
+CLOUD_PLACE_WAIT_S = 12.0
+# The initial_pose_result reason when no locate answered in that time.
+CLOUD_TIMEOUT_REASON = "timeout"
+# A malformed status says so at most this often.
+CLOUD_STATUS_ERROR_EVERY_S = 30.0
+
 
 def _finite(value) -> bool:
     # bool is an int subclass; a true/false where a number belongs is a bug.
@@ -849,6 +983,9 @@ LOCAL_COSTMAP_MAX_AGE_S = 1.5
 LOCAL_COSTMAP_UPDATES_KEEP = 8
 # A failing decide tick says so at most this often: it runs 5 times a second.
 TIGHT_ERROR_EVERY_S = 30.0
+# An odom report older than this is no measure of whether the robot walks
+# now: the tight-spot decider then counts it as not walking (unknown).
+TIGHT_ODOM_FRESH_S = 1.0
 
 
 def _xy(value) -> "tuple | None":
@@ -916,6 +1053,11 @@ def _parse_route_options(value) -> "dict | str":
         if not _finite(number) or not low <= number <= high:
             return f"route_options {key} must be a number in {low:g}..{high:g}"
         out[key] = float(number)
+    static = value.get("static", False)
+    if type(static) is not bool:
+        return "route_options static must be true or false"
+    if static:
+        out["static"] = True
     return {"route_options": out}
 
 
@@ -984,6 +1126,10 @@ def route_options_job(request: dict, grid, live=None, no_live_reason: "str | Non
     the disc and why there is none."""
     import route_options
 
+    if request.get("static"):
+        # A leg's door plan (0.0.43): the planning grid as the map has it --
+        # no live obstacles, no stuck spot -- so a shut door is still "on" it.
+        live, no_live_reason = None, None
     result = route_options.compute_options(
         grid, request["robot"], request["goal"], start=request["start"], stuck_at=request["stuck_at"],
         block_m=request["block_m"], inflate_m=request["inflate_m"], budget_s=request["budget_s"],
@@ -1000,6 +1146,43 @@ def local_costmap_age(arrived_at: "float | None", now: float) -> "tuple[float | 
     if age > LOCAL_COSTMAP_MAX_AGE_S:
         return age, f"local costmap {age:.1f} s old"
     return age, None
+
+
+DOORWAY_MAX_POINTS = 64
+
+
+def _parse_doorway(value) -> "dict | str":
+    """THE DOORWAY (door prompts, 0.0.43)."""
+    if not isinstance(value, dict):
+        return "doorway must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "doorway needs an id"
+    polygon = value.get("polygon")
+    if not isinstance(polygon, list) or not 3 <= len(polygon) <= DOORWAY_MAX_POINTS:
+        return f"doorway polygon must be 3..{DOORWAY_MAX_POINTS} [x, y] points"
+    points = [_xy(p) for p in polygon]
+    if any(p is None for p in points):
+        return "doorway polygon must be [x, y] points"
+    robot = _xy(value.get("robot"))
+    if robot is None:
+        return "doorway robot must be [x, y]"
+    inflate = value.get("inflate_m")
+    if not _finite(inflate) or not 0.0 <= inflate <= 1.0:
+        return "doorway inflate_m must be a number in 0..1"
+    return {"doorway": {"id": rid, "polygon": points, "robot": robot, "inflate_m": float(inflate)}}
+
+
+def doorway_job(request: dict, live=None, no_live_reason: "str | None" = None) -> dict:
+    """THE DOORWAY: whether the door polygon has a way through it, from the
+    local costmap's lethal cells (route_options.doorway_state)."""
+    import route_options  # numpy: never at module level (the bridge imports this file)
+
+    state, reason = route_options.doorway_state(live, request["polygon"], request["robot"],
+                                                request["inflate_m"], no_live_reason)
+    return {"doorway_result": {"id": request["id"], "state": state, "reason": reason}}
 
 
 def _parse_load_map(value) -> "dict | str":
@@ -1040,11 +1223,13 @@ def parse_command_line(line: str) -> "dict | str":
     if not isinstance(obj, dict):
         return "not an object"
     if len(obj) != 1:
-        return ("exactly one of goal, cancel, initial_pose, locate_check, load_map, follow, "
-                "clear_costmaps, route_options per line")
+        return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
+                "follow, clear_costmaps, route_options per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
+    if key == "skip_wait":
+        return {"skip_wait": True} if value is True else "skip_wait must be true"
     if key == "goal":
         pose = _with_id(value, _pose_fields(value, need_yaw=False))
         return pose if isinstance(pose, str) else {"goal": pose}
@@ -1073,6 +1258,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_clear_costmaps(value)
     if key == "route_options":
         return _parse_route_options(value)
+    if key == "doorway":
+        return _parse_doorway(value)
     return f"unknown command {key!r}"
 
 
@@ -1719,6 +1906,22 @@ def goal_state_for_status(status: int) -> str:
     if status == STATUS_CANCELED:
         return "canceled"
     return "aborted"
+
+
+# nav_stack speed_cap's topic (nav2_quad.yaml speed_cap.speed_limit_topic).
+SPEED_LIMIT_TOPIC = "/speed_limit"
+
+
+def speed_limit_line(value, percentage) -> "dict | None":
+    """The `speed_limit` line for one nav2_msgs/SpeedLimit, or None for a
+    value that is not a finite number."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return {"speed_limit": {"value": value, "percentage": bool(percentage)}}
 
 
 def goal_state_line(word: str, goal_id: "int | None") -> dict:
@@ -2539,6 +2742,259 @@ class JobQueue:
                     self._running = False
 
 
+# --- the cloud localiser (THE CLOUD LOCALISER in the module doc) -----------------
+
+
+def _cloud_number(value) -> "float | None | str":
+    if value is None:
+        return None
+    return float(value) if _finite(value) else "not a finite number"
+
+
+def _cloud_pose(value) -> "dict | None | str":
+    if value is None:
+        return None
+    pose = _pose_fields(value, need_yaw=True)
+    return pose
+
+
+def parse_cloud_status(data) -> "dict | str":
+    """One /cloud_localiser/status `data` (the node's JSON), checked against
+    the status contract and normalised: numbers as floats, poses as
+    {"x", "y", "yaw"}. A string is why it was refused; a refused status is
+    never forwarded or acted on."""
+    try:
+        obj = json.loads(data)
+    except (TypeError, ValueError):
+        return "not JSON"
+    if not isinstance(obj, dict):
+        return "not an object"
+    if obj.get("localiser") != "cloud":
+        return "localiser is not \"cloud\""
+    state = obj.get("state")
+    if state not in CLOUD_STATES:
+        return f"unknown state {state!r}"
+    reason = obj.get("reason")
+    if reason is not None and reason not in CLOUD_REASONS:
+        return f"unknown reason {reason!r}"
+    out = {"localiser": "cloud", "state": state, "reason": reason}
+    for name in ("fit", "dynamic_share"):
+        value = _cloud_number(obj.get(name))
+        if isinstance(value, str):
+            return f"{name}: {value}"
+        out[name] = value
+    matched = obj.get("matched")
+    if matched is not None and (type(matched) is not int or matched < 0):
+        return "matched must be a natural number or null"
+    out["matched"] = matched
+    pose = _cloud_pose(obj.get("pose"))
+    if isinstance(pose, str):
+        return f"pose: {pose}"
+    out["pose"] = pose
+    t = obj.get("t")
+    if not _finite(t):
+        return "t must be a finite number"
+    out["t"] = float(t)
+    locate = obj.get("locate")
+    if locate is None:
+        out["locate"] = None
+        return out
+    if not isinstance(locate, dict):
+        return "locate must be an object or null"
+    seq = locate.get("seq")
+    if type(seq) is not int or seq < 0:
+        return "locate.seq must be a natural number"
+    if locate.get("source") not in CLOUD_LOCATE_SOURCES:
+        return f"unknown locate.source {locate.get('source')!r}"
+    if type(locate.get("accepted")) is not bool:
+        return "locate.accepted must be true or false"
+    lreason = locate.get("reason")
+    if lreason is not None and lreason not in CLOUD_LOCATE_REASONS:
+        return f"unknown locate.reason {lreason!r}"
+    body = {"seq": seq, "source": locate["source"], "accepted": locate["accepted"], "reason": lreason}
+    for name in ("fit", "rival_ratio", "seconds", "t"):
+        value = _cloud_number(locate.get(name))
+        if isinstance(value, str):
+            return f"locate.{name}: {value}"
+        body[name] = value
+    for name in ("pose", "hint"):
+        value = _cloud_pose(locate.get(name))
+        if isinstance(value, str):
+            return f"locate.{name}: {value}"
+        body[name] = value
+    if body["accepted"] and body["pose"] is None:
+        return "an accepted locate must carry its pose"
+    out["locate"] = body
+    return out
+
+
+def localiser_line(mode: str, status: "dict | None") -> dict:
+    """The `localiser` line: which localiser runs and, under the cloud one,
+    its latest status (parse_cloud_status's)."""
+    return {"localiser": {"mode": mode, "status": status}}
+
+
+class LocaliserWatch:
+    """Which localiser the nav stack runs, from the status topic itself
+    (THE CLOUD LOCALISER): "cloud" while /cloud_localiser/status has a
+    publisher or a status arrived within CLOUD_STATUS_STALE_S, "amcl"
+    otherwise, None until the first decision. Fed by the status callback and
+    the publisher check, read by the stdin thread, the idle tick and the
+    worker: thread-safe. Each feed returns the lines to send (a `localiser`
+    line per status, and one whenever the mode changes)."""
+
+    def __init__(self, stale_s: float = CLOUD_STATUS_STALE_S) -> None:
+        self._cond = threading.Condition()
+        self._stale_s = stale_s
+        self._mode: "str | None" = None
+        self._status: "dict | None" = None
+        self._at: "float | None" = None  # time.monotonic() of the latest status
+        self._publishers = 0
+
+    def _decide(self, now: float) -> "str":
+        fresh = self._at is not None and now - self._at <= self._stale_s
+        return "cloud" if self._publishers > 0 or fresh else "amcl"
+
+    def add_status(self, status: dict, now: float) -> list:
+        with self._cond:
+            self._status, self._at = status, now
+            self._mode = "cloud"
+            self._cond.notify_all()
+            return [localiser_line("cloud", status)]
+
+    def publishers(self, count: int, now: float) -> list:
+        """One reading of the status topic's publisher count."""
+        with self._cond:
+            self._publishers = max(0, int(count))
+            mode = self._decide(now)
+            if mode == self._mode:
+                return []
+            self._mode = mode
+            if mode == "amcl":
+                self._status = self._at = None
+            self._cond.notify_all()
+            return [localiser_line(mode, self._status if mode == "cloud" else None)]
+
+    def mode(self) -> "str | None":
+        with self._cond:
+            return self._mode
+
+    def is_cloud(self) -> bool:
+        return self.mode() == "cloud"
+
+    def latest(self, now: float) -> "tuple[dict | None, float | None]":
+        """(the latest status, its age in seconds), (None, None) if none."""
+        with self._cond:
+            if self._status is None:
+                return None, None
+            return self._status, now - self._at
+
+    def locate_seq(self) -> int:
+        """The latest finished locate's seq; -1 before any."""
+        with self._cond:
+            locate = None if self._status is None else self._status.get("locate")
+            return -1 if locate is None else locate["seq"]
+
+    def wait_locate(self, after_seq: int, source: str, timeout_s: float,
+                    clock=time.monotonic) -> "dict | None":
+        """The first locate newer than `after_seq` from `source`, waiting up to
+        `timeout_s`; None when none came (or the cloud localiser went away)."""
+        deadline = clock() + timeout_s
+        with self._cond:
+            while True:
+                locate = None if self._status is None else self._status.get("locate")
+                if locate is not None and locate["seq"] > after_seq and locate["source"] == source:
+                    return locate
+                if self._mode == "amcl":
+                    return None
+                left = deadline - clock()
+                if left <= 0:
+                    return None
+                self._cond.wait(left)
+
+
+def _share_or_none(value) -> "float | None":
+    """A fit for the bridge's lines, which take shares in [0, 1] only."""
+    return value if value is not None and 0.0 <= value <= 1.0 else None
+
+
+class CloudPlacer:
+    """Set position and the pre-walk check under the cloud localiser, without
+    ROS (THE CLOUD LOCALISER). It answers in the same lines Localiser does, so
+    the bridge reads them unchanged.
+
+      watch           LocaliserWatch
+      publish(pose, covariance)   /initialpose, a base_link pose
+      believed()      -> the TF pose of base_link in map, None if none
+      emit(line)
+    """
+
+    def __init__(self, watch: LocaliserWatch, publish, believed, emit, wait_s: float = CLOUD_PLACE_WAIT_S,
+                 clock=time.monotonic) -> None:
+        self._watch = watch
+        self._publish = publish
+        self._believed = believed
+        self._emit = emit
+        self._wait_s = wait_s
+        self._clock = clock
+
+    def place(self, request: dict) -> None:
+        """initial_pose: hand the operator's pose to the node as its hint and
+        answer with the locate it runs from it. Accepted: matched, at the
+        found pose. Refused: unmatched with the node's reason; nothing was
+        applied, the node keeps its pose. No answer in time: "timeout"."""
+        operator = (request["x"], request["y"], request["yaw"])
+        restore = request.get("restore") is True
+        before = self._watch.locate_seq()
+        # The operator's pose, not a 2D match: the node only takes it as the
+        # centre of its own 3D search (within 3 m), and the 2D slice is what
+        # loses the robot at a booth in the first place.
+        self._publish(operator, OPERATOR_COV)
+        locate = self._watch.wait_locate(before, CLOUD_HINT_SOURCE, self._wait_s, self._clock)
+        rid = request.get("id")
+        if locate is None:
+            # A restore the node never answered placed nothing: say so, and
+            # pose_memory tries again (RESTORING A SAVED POSE).
+            self._emit(initial_pose_result_line(rid, False, CLOUD_TIMEOUT_REASON, operator, None,
+                                                published=not restore))
+            return
+        fit = _share_or_none(locate["fit"])
+        if locate["accepted"]:
+            pose = locate["pose"]
+            self._emit(initial_pose_result_line(rid, True, None, (pose["x"], pose["y"], pose["yaw"]), fit))
+            return
+        reason = locate["reason"] or "poor_fit"
+        self._emit(initial_pose_result_line(rid, False, reason, operator, fit,
+                                            published=not (restore and reason in RESTORE_NO_EVIDENCE)))
+
+    def check(self, request: dict) -> None:
+        """locate_check: the pre-walk check, answered from the node's status.
+        Nothing is published -- the node tracks by itself, and an
+        /initialpose would start a 3D locate. "ok" while it says localised,
+        "lost" (its reason, or its state) otherwise, "unavailable" with no
+        fresh status."""
+        rid = request["id"]
+        status, age = self._watch.latest(self._clock())
+        believed = self._believed()
+        if status is None:
+            self._emit(locate_result_line(rid, "unavailable", "no_status", believed, believed, None))
+            return
+        if age > CLOUD_STATUS_STALE_S:
+            self._emit(locate_result_line(rid, "unavailable", "status_stale", believed, believed, None))
+            return
+        fit = _share_or_none(status["fit"])
+        if status["state"] != "localised":
+            self._emit(locate_result_line(rid, "lost", status["reason"] or status["state"], believed,
+                                          believed, fit))
+            return
+        pose = status["pose"]
+        pose = believed if pose is None else (pose["x"], pose["y"], pose["yaw"])
+        if pose is None:
+            self._emit(locate_result_line(rid, "unavailable", "no_pose", None, None, None))
+            return
+        self._emit(locate_result_line(rid, "ok", None, pose, pose, fit))
+
+
 EMIT_LOCK = threading.Lock()
 
 
@@ -2585,7 +3041,9 @@ def main() -> int:
     import rclpy
     from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+    from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
+    from rcl_interfaces.msg import Log
     from rcl_interfaces.srv import GetParameters
     from std_msgs.msg import String
     from rclpy.action import ActionClient
@@ -2598,7 +3056,7 @@ def main() -> int:
     from nav_msgs.msg import Path as NavPath
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import BatteryState, LaserScan
 
     from rclpy.signals import SignalHandlerOptions
     from rclpy.time import Time
@@ -2623,6 +3081,8 @@ def main() -> int:
     # worker; None until then.
     # "walk_goal": (token, goal id) of the goal last begun, for the walk check.
     # "odom_wz": (wz, time.monotonic()) of the latest odom report.
+    # "odom_vx": (vx, time.monotonic()) of the same report: tight_spot's
+    # "not walking" (TIGHT_ODOM_FRESH_S).
     # "initial_pose_at": time.monotonic() of the last /initialpose published.
     # "planning_map": the newest /planning_map, and "plan_grid": (that msg,
     # its route_options.PlanGrid), built on first use (OTHER WAYS).
@@ -2636,7 +3096,7 @@ def main() -> int:
     # (CHOOSING THE CONTROLLER).
     state = {"pose": None, "handle": None, "cov": None, "scans": {},
              "lidar_raw": None, "locate_map": None, "walk_goal": None,
-             "odom_wz": None, "initial_pose_at": None,
+             "odom_wz": None, "odom_vx": None, "initial_pose_at": None,
              "planning_map": None, "plan_grid": None, "preplan": None,
              "local_costmap": None, "local_costmap_updates": [], "local_costmap_at": None,
              "follow_token": None}
@@ -2674,6 +3134,7 @@ def main() -> int:
                 still.add(report["vx"], report["vy"], report["wz"], report["t"])
                 with state_lock:
                     state["odom_wz"] = (report["wz"], report["t"])
+                    state["odom_vx"] = (report["vx"], report["t"])
         except Exception as exc:  # noqa: BLE001
             if not odom_failed["said"]:
                 odom_failed["said"] = True
@@ -2798,6 +3259,19 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+
+    # speed_cap's answer, for the bridge's goal arrival (nav_supervisor
+    # ARRIVAL): it publishes reliable + volatile, depth 10, as controller_server
+    # subscribes, and re-sends every second.
+    def on_speed_limit(msg) -> None:
+        try:
+            line = speed_limit_line(msg.speed_limit, msg.percentage)
+            if line is not None:
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"speed limit failed: {exc!r}"})
+
+    node.create_subscription(SpeedLimit, SPEED_LIMIT_TOPIC, on_speed_limit, 10)
     # Its own callback group, like the scan feed: ~44 Hz in the default group
     # would queue /cmd_vel behind it. Sensor-data QoS (best effort) matches
     # odom_tf's reliable writer, and a late twist is worth nothing anyway.
@@ -3296,9 +3770,55 @@ def main() -> int:
     worker = JobQueue(_emit)
     localiser = Localiser(scan_locate, scan_since_stopped, current_locate_map, believed_pose,
                           publish_initial_pose, goal_active, wait_settled, _emit)
+
+    # THE CLOUD LOCALISER: which localiser runs, from its status topic. Under
+    # it, Set position and the pre-walk check go to cloud_placer, and the idle
+    # re-check stands down.
+    localiser_watch = LocaliserWatch()
+    cloud_placer = CloudPlacer(localiser_watch, publish_initial_pose, believed_pose, _emit)
+    cloud_failed = {"at": None}
+
+    def cloud_error(text: str) -> None:
+        now = time.monotonic()
+        if cloud_failed["at"] is None or now - cloud_failed["at"] >= CLOUD_STATUS_ERROR_EVERY_S:
+            cloud_failed["at"] = now
+            _emit({"error": text})
+
+    def on_cloud_status(msg: "String") -> None:
+        # Never let an exception out: it would end the executor's spin.
+        try:
+            status = parse_cloud_status(msg.data)
+            if isinstance(status, str):
+                cloud_error(f"cloud localiser status refused: {status}")
+                return
+            for line in localiser_watch.add_status(status, time.monotonic()):
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            cloud_error(f"cloud localiser status failed: {exc!r}")
+
+    def check_localiser() -> None:
+        try:
+            count = node.count_publishers(CLOUD_STATUS_TOPIC)
+            for line in localiser_watch.publishers(count, time.monotonic()):
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            cloud_error(f"cloud localiser check failed: {exc!r}")
+
+    # The node publishes RELIABLE + TRANSIENT_LOCAL, depth 1 (as /amcl_pose):
+    # the latest status reaches this child however late it starts.
+    node.create_subscription(String, CLOUD_STATUS_TOPIC, on_cloud_status, amcl_qos,
+                             callback_group=MutuallyExclusiveCallbackGroup())
+    node.create_timer(1.0 / LOCALISER_CHECK_HZ, check_localiser,
+                      callback_group=MutuallyExclusiveCallbackGroup())
     # IDLE RE-LOCALISING. Its last confirmation and publish hold state_lock,
     # the lock supersede_previous_goal begins a goal's token under, so a goal
     # line cannot slip between "no goal" and /initialpose.
+    def place_pose(request: dict) -> None:
+        (cloud_placer if localiser_watch.is_cloud() else localiser).place(request)
+
+    def check_pose(request: dict) -> None:
+        (cloud_placer if localiser_watch.is_cloud() else localiser).check(request)
+
     idle_relocaliser = IdleRelocaliser(
         scan_locate, scan_set, newest_scan_arrived, current_locate_map, believed_pose,
         publish_initial_pose, goal_active, still.since, worker.waiting, state_lock, _emit)
@@ -3307,6 +3827,13 @@ def main() -> int:
     def on_idle_tick() -> None:
         # Never let an exception out of a timer: it would end the spin.
         try:
+            # Under the cloud localiser an /initialpose would start a 3D
+            # locate, and the node tracks by itself: no idle re-check. The
+            # publishers are counted afresh, so a node that has just come up
+            # is never reseeded before the 1 Hz check has seen it.
+            check_localiser()
+            if localiser_watch.mode() != "amcl":
+                return
             idle_relocaliser.tick(worker.submit_if_idle)
         except Exception as exc:  # noqa: BLE001
             now = time.monotonic()
@@ -3609,6 +4136,18 @@ def main() -> int:
                                             "back": None, "reason": "failed", "notes": [repr(exc)],
                                             "ms": 0}})
 
+    def run_doorway(request: dict) -> None:
+        """THE DOORWAY: always answered, "unknown" when it cannot be read."""
+        try:
+            try:
+                live, no_live = live_obstacles()
+            except Exception as exc:  # noqa: BLE001 -- unknown, never silence
+                live, no_live = None, f"local costmap unreadable: {exc!r}"
+            _emit(doorway_job(request, live, no_live))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"doorway failed: {exc!r}"})
+            _emit({"doorway_result": {"id": request["id"], "state": "unknown", "reason": repr(exc)}})
+
     clear_group = MutuallyExclusiveCallbackGroup()
     clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)
                      for service in CLEAR_COSTMAP_SERVICES}
@@ -3710,7 +4249,7 @@ def main() -> int:
 
     # The decide tick's view of the local costmap: the LocalGrid decoded from
     # the stored messages it was built from, rebuilt only when one is new.
-    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None}
+    turn_grid = {"full": None, "n": 0, "last": None, "grid": None, "frame": None, "robot": None}
     tight_failed = {"at": None}
 
     def turn_clearance(now: float) -> "float | None":
@@ -3737,9 +4276,63 @@ def main() -> int:
                     grid.apply_update(update.x, update.y, update.width, update.height, update.data)
             turn_grid.update(full=full, n=len(updates), last=last, grid=grid, frame=frame)
         robot = latest_pose(turn_grid["frame"], BASE_FRAME)
+        turn_grid["robot"] = robot
         if robot is None:
             return None
         return turn_grid["grid"].nearest_lethal(robot[0], robot[1], TURN_RADIUS_M)
+
+    def rear_clear() -> bool:
+        """Whether REAR_BOX is clear, by the grid and pose turn_clearance()
+        just used; no fresh costmap or no pose is not clear."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return not grid.lethal_in_box(robot[0], robot[1], robot[2], REAR_BOX)
+
+    def turn_room() -> bool:
+        """Whether nothing lethal lies within TURN_ROOM_RADIUS_M of base_link,
+        by the grid and pose turn_clearance() just used; no fresh costmap or
+        no pose is no room."""
+        grid, robot = turn_grid.get("grid"), turn_grid.get("robot")
+        if grid is None or robot is None:
+            return False
+        return grid.nearest_lethal(robot[0], robot[1], TURN_ROOM_RADIUS_M) is None
+
+    rear_said = {"clear": None, "room": None, "at": -math.inf}
+    # The last decide tick's answer to "is anything inside the turn circle".
+    boxed = {"in": False, "at": -math.inf}
+
+    # WHEN THE STEERING FINDS NO MOVE (tight_spot.py): controller_server's
+    # log says so, and the bridge decides what to do about it.
+    def on_rosout(msg) -> None:
+        try:
+            if not is_steering_failure(msg.name, msg.msg):
+                return
+            now = time.monotonic()
+            boxed_in = boxed["in"] and now - boxed["at"] <= BOXED_IN_FRESH_S
+            _emit(steering_failed_line(boxed_in))
+        except Exception as exc:  # noqa: BLE001 -- never out of an executor callback
+            _emit({"error": f"rosout callback failed: {exc!r}"})
+
+    # /rosout's publishers are reliable and transient local; a reliable,
+    # volatile reader matches them and hears only what is new.
+    node.create_subscription(Log, "/rosout", on_rosout, QoSProfile(
+        depth=50, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE),
+        callback_group=MutuallyExclusiveCallbackGroup())
+
+    # The skip flag: IsBatteryLow in the tree subscribes with the system
+    # default QoS (reliable, volatile), so it is repeated, not latched.
+    skip_wait = SkipWait()
+    skip_pub = node.create_publisher(BatteryState, SKIP_WAIT_TOPIC, QoSProfile(
+        depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE))
+
+    def publish_skip_wait() -> None:
+        msg = BatteryState()
+        msg.percentage = float(skip_wait.value(time.monotonic()))
+        msg.present = False
+        skip_pub.publish(msg)
+
+    node.create_timer(SKIP_WAIT_REPEAT_S, publish_skip_wait, callback_group=MutuallyExclusiveCallbackGroup())
 
     def on_decide_tick() -> None:
         try:
@@ -3748,9 +4341,25 @@ def main() -> int:
             now = time.monotonic()
             with state_lock:
                 follow_token = state["follow_token"]
+                odom_vx = state["odom_vx"]
             active = tracker.active()
             stuck = active is not None and active == follow_token
-            controllers.decide(now, turn_clearance(now), stuck)
+            # Measured forward speed, if fresh: tight_spot's "not walking".
+            forward = None
+            if odom_vx is not None and now - odom_vx[1] <= TIGHT_ODOM_FRESH_S:
+                forward = odom_vx[0]
+            turn_grid["robot"] = None
+            clearance = turn_clearance(now)
+            boxed["in"], boxed["at"] = clearance is not None, now
+            controllers.decide(now, clearance, stuck, forward)
+            # The rear, for a backward step (tight_moves.py): on change at
+            # once, and again every REAR_REPEAT_S so the bridge can tell fresh
+            # from old.
+            clear, room = rear_clear(), turn_room()
+            if (clear != rear_said["clear"] or room != rear_said["room"]
+                    or now - rear_said["at"] >= REAR_REPEAT_S):
+                rear_said.update(clear=clear, room=room, at=now)
+                _emit(rear_line(clear, room))
         except Exception as exc:  # noqa: BLE001 -- a timer's exception would end the spin
             now = time.monotonic()
             if tight_failed["at"] is None or now - tight_failed["at"] >= TIGHT_ERROR_EVERY_S:
@@ -3789,6 +4398,9 @@ def main() -> int:
                                      name="route-options", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
+                elif "skip_wait" in command:
+                    skip_wait.request(time.monotonic())
+                    publish_skip_wait()
                 elif "load_map" in command:
                     # Its own thread: a map server slow to answer must not hold
                     # up a cancel read after it (LOADING A MAP).
@@ -3797,9 +4409,16 @@ def main() -> int:
                 elif "initial_pose" in command:
                     # Queued, not run here: a match can take seconds, and a
                     # cancel behind it on this thread would wait that long.
-                    worker.submit("initial_pose", localiser.place, command["initial_pose"])
+                    # Which localiser answers is decided when the job runs, not
+                    # here: the mode may be learnt while it waits its turn.
+                    worker.submit("initial_pose", place_pose, command["initial_pose"])
+                elif "doorway" in command:
+                    # Its own thread, like route_options: decoding the local
+                    # costmap must not hold up a cancel read after it.
+                    threading.Thread(target=run_doorway, args=(command["doorway"],),
+                                     name="doorway", daemon=True).start()
                 else:
-                    worker.submit("locate_check", localiser.check, command["locate_check"])
+                    worker.submit("locate_check", check_pose, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child
                 _emit({"error": f"{next(iter(command))} failed: {exc!r}"})
     finally:

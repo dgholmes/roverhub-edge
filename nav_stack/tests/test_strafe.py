@@ -280,11 +280,13 @@ def test_the_route_is_faced_beyond_the_steepest_half_sideways_diagonal(follow):
 
 
 def test_no_critic_that_trades_turning_for_crabbing(follow):
-    critics = _ros(_y(MPPI), "controller_server")["FollowPath"]["critics"]
+    from nav_stack.tight_controller import render_tight_base
+    critics = _ros(render_tight_base(_y(MPPI)), "controller_server")["FollowPathTight"]["critics"]
     # strafe.yaml does not replace the list ...
     assert "critics" not in follow
-    # ... and the list has no TwirlingCritic, which scores |wz| and would make
-    # an Omni robot crab instead of turning to face the route.
+    # ... and FollowPathTight's has no TwirlingCritic (FollowPath's has, since
+    # 2026-12-04), which scores |wz| and would make an Omni robot crab instead
+    # of turning to face the route.
     assert "TwirlingCritic" not in critics
     assert "PathAngleCritic" in critics and "PreferForwardCritic" in critics
 

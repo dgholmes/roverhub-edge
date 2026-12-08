@@ -286,6 +286,45 @@ def planning_map_to_serve(nav2: str, obstacle_cloud: str, planning_map: str,
     return path
 
 
+
+# The localiser (2026-12-03). amcl: AMCL on the 2-D localisation map, exactly
+# the stack as it was. cloud: nav_stack's cloud_localiser_node instead, NDT on
+# the survey's 3-D cloud (cloud_localiser.py); map_server stays, for /map.
+LOCALISERS = ("amcl", "cloud")
+CLOUD_TOOL = "scripts/make_localisation_cloud.py"
+
+
+def localiser_choice(value: str) -> str:
+    """localiser:=<value> as amcl or cloud, any case. Anything else is refused:
+    the launch's conditions compare the exact string, so an unrecognised one
+    would start NO localiser -- a stack with no map -> odom, which cannot place
+    the robot and says nothing about why."""
+    v = value.strip().lower()
+    if v not in LOCALISERS:
+        raise ValueError(f"localiser:={value!r} -- use amcl or cloud")
+    return v
+
+
+def localiser_problem(localiser: str, cloud_pcd: str,
+                      isfile: Callable[[str], bool] = os.path.isfile) -> str | None:
+    """Why this launch must not start with this localiser, or None if it may.
+
+    localiser:=cloud needs the survey's localisation cloud: without it the node
+    would have no map to match against and nothing would publish map -> odom.
+    Refused, never replaced by AMCL: someone chose the cloud localiser for a
+    place AMCL cannot hold, and a quiet fallback would hide exactly that.
+    `localiser` is localiser_choice's answer."""
+    if localiser != "cloud":
+        return None
+    path = cloud_pcd.strip()
+    if not path:
+        return ("localiser:=cloud needs cloud_pcd:=<survey>/pipeline/localisation_cloud.pcd "
+                f"(the survey pipeline writes it; {CLOUD_TOOL} makes one for an older survey). "
+                "For AMCL, localiser:=amcl.")
+    if not isfile(path):
+        return f"cloud_pcd:={path} does not exist. Make it with {CLOUD_TOOL}."
+    return None
+
 # ⚠️ tf2 0.25.23 (Humble) deadlocks any costmap with an obstacle layer.
 # BufferCore::testTransformableRequests (the TF listener thread) holds
 # transformable_requests_mutex_ while calling tf2_ros::Buffer's waitForTransform

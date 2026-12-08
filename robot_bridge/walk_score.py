@@ -65,6 +65,9 @@ IN_PLACE_WZ = 0.05
 # the previous plan. 0.5 m is more than a bend round a chair beside the path
 # (~0.3 m) and less than taking the next aisle (~1.5 m in the office).
 ROUTE_CHANGE_M = 0.5
+# "Near the goal" for the time-near-it count: nav_supervisor's APPROACH_DIST_M,
+# where the approach cap starts slowing the robot.
+NEAR_GOAL_M = 1.0
 # Plans are compared at this spacing (the relay thins them to 3 cm).
 PLAN_STEP_M = 0.25
 
@@ -130,6 +133,12 @@ class WalkScore:
     route_changes: int
     # Seconds on the tight controller; None when there was none to choose.
     tight_s: Optional[float] = None
+    # How far from the goal the walk ended, and the seconds spent within
+    # NEAR_GOAL_M of it (2026-12-04: a robot twitching short of its goal
+    # reads as time near it with the goal never reached). None: no goal or
+    # no pose. Log line only -- not in as_dict, the run log's schema.
+    goal_left_m: Optional[float] = None
+    near_goal_s: Optional[float] = None
 
     @property
     def plan_ratio(self) -> Optional[float]:
@@ -179,6 +188,9 @@ class WalkScore:
         parts.append(f"turning in place {self.turn_in_place_s:.1f} s"
                      + (f" ({100 * share:.0f} %)" if share is not None else ""))
         parts.append(f"plans {self.plans}, route changes over {ROUTE_CHANGE_M} m {self.route_changes}")
+        if self.goal_left_m is not None:
+            parts.append(f"ended {self.goal_left_m:.2f} m from the goal, "
+                         f"{self.near_goal_s or 0.0:.1f} s within {NEAR_GOAL_M:g} m of it")
         if self.tight_s is not None:
             parts.append(f"tight controller {self.tight_s:.1f} s"
                          + (f" ({100 * self.tight_s / self.duration_s:.0f} %)" if self.duration_s > 0 else ""))
@@ -210,6 +222,8 @@ class WalkScorer:
         self._controller: Optional[tuple[float, bool]] = None  # t, tight
         self._tight = 0.0
         self._tight_known = False
+        self._goal: Optional[tuple[float, float]] = None  # t, distance
+        self._near_goal = 0.0
 
     @property
     def active(self) -> bool:
@@ -268,6 +282,16 @@ class WalkScorer:
             self._tight_known = True
         self._controller = (t, bool(tight))
 
+    def add_goal_distance(self, distance_m: float, t: float) -> None:
+        """The robot's distance from the goal at `t`."""
+        if not self._active or not (math.isfinite(distance_m) and math.isfinite(t)):
+            return
+        self._touch(t)
+        prev = self._goal
+        if prev is not None and t > prev[0] and prev[1] < NEAR_GOAL_M:
+            self._near_goal += t - prev[0]
+        self._goal = (t, distance_m)
+
     def add_plan(self, points: Sequence[Point], t: float) -> None:
         """A new plan from the planner (a successful one: a failed attempt
         carries the previous plan, and is not passed in)."""
@@ -299,6 +323,10 @@ class WalkScorer:
         if (self._controller is not None and self._controller[1] and self._t_last is not None
                 and self._t_last > self._controller[0]):
             self._tight += self._t_last - self._controller[0]
+        # ...and the last distance from the goal.
+        if (self._goal is not None and self._t_last is not None and self._t_last > self._goal[0]
+                and self._goal[1] < NEAR_GOAL_M):
+            self._near_goal += self._t_last - self._goal[0]
         first = self._first_plan
         straight = None
         if first is not None:
@@ -315,6 +343,8 @@ class WalkScorer:
             plans=self._plans,
             route_changes=self._route_changes,
             tight_s=self._tight if self._tight_known else None,
+            goal_left_m=self._goal[1] if self._goal is not None else None,
+            near_goal_s=self._near_goal if self._goal is not None else None,
         )
         self._reset()
         return score

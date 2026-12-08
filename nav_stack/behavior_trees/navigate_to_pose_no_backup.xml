@@ -59,6 +59,19 @@
      once), and subscribes KeepLast(1) RELIABLE TRANSIENT_LOCAL: a publisher
      must match that, or it is never heard.
 
+  7. The wait can be skipped (2026-12-07). When MPPI finds no move at all
+     ("Optimizer fail to compute path") with the robot boxed in, waiting for
+     marks to expire changes nothing: the office walk of 2026-12-07 17:21
+     failed 5 times in a row in one spot, 21.6 s with no command. The bridge
+     then steps back if the rear is clear and asks the relay to skip; the
+     relay publishes 0.0 on /nav_recovery/skip_wait for 1 s, and
+     IsBatteryLow (Humble's one condition that reads a topic, here NOT a
+     battery: SUCCESS while percentage <= min_battery) ends the fallback.
+     ReactiveFallback re-ticks it on every cycle, so a skip that arrives
+     during the wait cuts it short. With nothing published it reads FAILURE
+     (is_battery_low_ starts false): the 5 s wait as before.
+     (robot_bridge/tight_spot.py, "when the steering finds no move")
+
   tests/test_behavior_trees.py pins all of it.
 -->
 <root main_tree_to_execute="MainTree">
@@ -83,6 +96,8 @@
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
         <GoalUpdated/>
+        <IsBatteryLow name="SkipWaitAfterSteeringFailure" battery_topic="/nav_recovery/skip_wait"
+                      min_battery="0.5" is_voltage="false"/>
         <Wait wait_duration="5"/>
       </ReactiveFallback>
     </RecoveryNode>

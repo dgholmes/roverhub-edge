@@ -273,11 +273,16 @@ def test_matching_runs_on_the_worker_never_on_stdin_or_the_executor():
     """A match takes seconds on the Jetson: on the stdin thread it would hold
     up a cancel, on the executor's it would hold up /cmd_vel."""
     body = _main_body()
-    assert 'worker.submit("initial_pose", localiser.place' in body
-    assert 'worker.submit("locate_check", localiser.check' in body
+    # place_pose / check_pose pick AMCL's Localiser or the CloudPlacer when
+    # the job runs (THE CLOUD LOCALISER); both run on the worker.
+    assert 'worker.submit("initial_pose", place_pose' in body
+    assert 'worker.submit("locate_check", check_pose' in body
+    assert "(cloud_placer if localiser_watch.is_cloud() else localiser).place(request)" in body
+    assert "(cloud_placer if localiser_watch.is_cloud() else localiser).check(request)" in body
     on_map = body[body.index("def on_map("):body.index("map_qos = ")]
     assert 'worker.submit("map", build_locate_map' in on_map
-    assert "localiser.place(" not in body and "localiser.check(" not in body
+    stdin = body[body.index("for raw in sys.stdin:"):]
+    assert ".place(" not in stdin and ".check(" not in stdin
 
 
 def test_the_scan_is_still_taken_raw_and_only_deserialised_on_demand():

@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""WiFi first, LTE as a hot standby: switch the device's internet route fast.
+
+Installed on an edge device as /usr/local/sbin/roverhub-net-failover and run by
+roverhub-net-failover.service (scripts/install_net_failover.sh; guide 21).
+
+WHY. The bridge's cloud-loss policy (robot_bridge/cloud_loss.py) ends a running
+mission 10 s after it notices the broker link is gone. In a stairwell or an
+elevator the WiFi stays *associated* while passing almost nothing, so
+NetworkManager never fails over, and the bridge itself only notices a silent
+link after up to ~2x MQTT_KEEPALIVE_S. Something has to notice within seconds
+and move the traffic to LTE, then move it back once the WiFi is good again.
+
+HOW. Every PROBE_INTERVAL_S it pings, at the same time:
+  * through the WiFi interface (`ping -I`): WIFI_PROBE_TARGETS, where the word
+    `gateway` means the WiFi's own default gateway;
+  * through the LTE interface: LTE_PROBE_TARGETS (public addresses).
+It owns ONE route, `default ... metric PREFERRED_METRIC` (10), above every
+route NetworkManager / networkd installs (600 WiFi, 100 USB tethering, 700
+modem), and points it at whichever link should carry traffic now:
+
+  on WiFi -> LTE  when WiFi has failed FAIL_AFTER probes in a row and LTE is
+                  answering (no point moving onto a link that is also dead)
+  on LTE -> WiFi  when WiFi has answered RECOVER_AFTER probes in a row, or
+                  sooner if WiFi answers while LTE has failed FAIL_AFTER in a row
+
+Probing both always costs ~15 MB a day of LTE data; it is what lets it refuse a
+dead standby and come back early from one.
+
+The robot's own links (ROBOT_SUBNETS: the robot at 192.168.5.x, the Jetson's
+lidar at 192.168.1.x) are never touched: they have no default route, and an
+interface with an address there is never taken for LTE.
+
+It never touches NetworkManager or netplan, so it works the same on the Jetson
+(NetworkManager) and the Pi (networkd). Stopping the service removes its route,
+which hands routing straight back to the system's own defaults.
+
+  roverhub-net-failover            run (as root, from the unit)
+  roverhub-net-failover --check    detect, probe once, print what it would do;
+                                   changes nothing, needs no root except ping
+  roverhub-net-failover --status   print the running service's last state
+
+Settings come from the environment (the unit's EnvironmentFile,
+/etc/roverhub-net-failover.conf); see deploy/net-failover.conf.example.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+logger = logging.getLogger("roverhub-net-failover")
+
+WIFI = "wifi"
+LTE = "lte"
+
+# Interfaces that are never the LTE link, whatever routes they carry.
+_NEVER_LTE_PREFIXES = ("lo", "tailscale", "wg", "docker", "br-", "veth", "virbr", "zt", "can", "dummy")
+
+
+# --------------------------------------------------------------------------- config
+
+@dataclass
+class Settings:
+    wifi_iface: str = ""            # "" = detect
+    lte_iface: str = ""             # "" = detect
+    wifi_probe_targets: List[str] = field(default_factory=lambda: ["gateway"])
+    lte_probe_targets: List[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])
+    probe_interval_s: float = 1.0
+    probe_timeout_s: int = 1
+    fail_after: int = 3
+    recover_after: int = 10
+    preferred_metric: int = 10
+    robot_subnets: List[str] = field(default_factory=lambda: ["192.168.5.0/24", "192.168.1.0/24"])
+    state_file: str = "/run/roverhub-net-failover.json"
+
+    @classmethod
+    def from_env(cls, env: Optional[Dict[str, str]] = None) -> "Settings":
+        env = dict(os.environ if env is None else env)
+        s = cls()
+
+        def words(name: str, default: List[str]) -> List[str]:
+            raw = env.get(name)
+            return default if raw is None or not raw.strip() else raw.split()
+
+        def number(name: str, default, kind, low, high):
+            raw = env.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                value = kind(raw)
+            except ValueError:
+                raise ValueError(f"{name} must be a number, got {raw!r}") from None
+            if not low <= value <= high:
+                raise ValueError(f"{name} must be in {low}..{high}, got {value}")
+            return value
+
+        s.wifi_iface = env.get("WIFI_IFACE", "").strip()
+        s.lte_iface = env.get("LTE_IFACE", "").strip()
+        s.wifi_probe_targets = words("WIFI_PROBE_TARGETS", s.wifi_probe_targets)
+        s.lte_probe_targets = words("LTE_PROBE_TARGETS", s.lte_probe_targets)
+        s.probe_interval_s = number("PROBE_INTERVAL_S", s.probe_interval_s, float, 0.2, 10)
+        s.probe_timeout_s = number("PROBE_TIMEOUT_S", s.probe_timeout_s, int, 1, 5)
+        s.fail_after = number("FAIL_AFTER", s.fail_after, int, 1, 30)
+        s.recover_after = number("RECOVER_AFTER", s.recover_after, int, 1, 300)
+        s.preferred_metric = number("PREFERRED_METRIC", s.preferred_metric, int, 1, 99)
+        s.robot_subnets = words("ROBOT_SUBNETS", s.robot_subnets)
+        for net in s.robot_subnets:
+            try:
+                ipaddress.ip_network(net, strict=False)
+            except ValueError:
+                raise ValueError(f"ROBOT_SUBNETS: {net!r} is not a network") from None
+        s.state_file = env.get("STATE_FILE", s.state_file).strip() or s.state_file
+        return s
+
+
+# --------------------------------------------------------------------------- routes
+
+@dataclass(frozen=True)
+class Route:
+    dev: str
+    via: Optional[str]
+    metric: int
+
+
+def parse_default_routes(text: str) -> List[Route]:
+    """`ip -4 route show default` output -> routes. A missing metric is 0."""
+    routes = []
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "default":
+            continue
+        fields = {}
+        for key in ("via", "dev", "metric"):
+            if key in parts:
+                i = parts.index(key)
+                if i + 1 < len(parts):
+                    fields[key] = parts[i + 1]
+        if "dev" not in fields:
+            continue
+        try:
+            metric = int(fields.get("metric", "0"))
+        except ValueError:
+            continue
+        routes.append(Route(dev=fields["dev"], via=fields.get("via"), metric=metric))
+    return routes
+
+
+def parse_iface_addrs(text: str) -> Dict[str, List[str]]:
+    """`ip -4 -o addr show` output -> {iface: ["10.0.12.4", ...]}."""
+    addrs: Dict[str, List[str]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "inet":
+            addrs.setdefault(parts[1], []).append(parts[3].split("/")[0])
+    return addrs
+
+
+def system_routes(routes: Sequence[Route], ours: int) -> List[Route]:
+    """The routes the system put there, i.e. everything except our own metric."""
+    return [r for r in routes if r.metric != ours]
+
+
+def route_for(routes: Sequence[Route], dev: str) -> Optional[Route]:
+    """The system's best default route through `dev`, if it has one."""
+    mine = sorted((r for r in routes if r.dev == dev), key=lambda r: r.metric)
+    return mine[0] if mine else None
+
+
+def in_subnets(addr: str, subnets: Sequence[str]) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip in ipaddress.ip_network(n, strict=False) for n in subnets)
+
+
+def detect_lte(routes: Sequence[Route], addrs: Dict[str, List[str]], wifi: str,
+               robot_subnets: Sequence[str]) -> Optional[str]:
+    """The interface that is the LTE link: one with a default route that is not
+    the WiFi, not a tunnel/bridge, and not on a robot subnet. Modem-looking
+    names win (wwan*, usb*, enx*, ww*), then the lowest metric."""
+    candidates = []
+    for r in routes:
+        if r.dev == wifi or r.dev.startswith(_NEVER_LTE_PREFIXES):
+            continue
+        if any(in_subnets(a, robot_subnets) for a in addrs.get(r.dev, [])):
+            continue
+        modem_like = r.dev.startswith(("wwan", "ww", "usb", "enx", "rmnet", "mbim", "qmi"))
+        candidates.append((0 if modem_like else 1, r.metric, r.dev))
+    return sorted(candidates)[0][2] if candidates else None
+
+
+def detect_wifi(sys_class_net: Path = Path("/sys/class/net")) -> Optional[str]:
+    try:
+        names = sorted(p.name for p in sys_class_net.iterdir())
+    except OSError:
+        return None
+    for name in names:
+        if (sys_class_net / name / "wireless").exists() or (sys_class_net / name / "phy80211").exists():
+            return name
+    return None
+
+
+# --------------------------------------------------------------------------- decision
+
+class Decider:
+    """The hysteresis, and nothing else: fed one (wifi_ok, lte_ok) per probe
+    round, answers which link should carry traffic. Starts on WiFi."""
+
+    def __init__(self, fail_after: int, recover_after: int) -> None:
+        self.fail_after = fail_after
+        self.recover_after = recover_after
+        self.mode = WIFI
+        self.wifi_fails = 0
+        self.wifi_goods = 0
+        self.lte_fails = 0
+        self.reason = "start"
+
+    def update(self, wifi_ok: bool, lte_ok: bool) -> str:
+        if wifi_ok:
+            self.wifi_goods += 1
+            self.wifi_fails = 0
+        else:
+            self.wifi_fails += 1
+            self.wifi_goods = 0
+        self.lte_fails = 0 if lte_ok else self.lte_fails + 1
+
+        if self.mode == WIFI:
+            if self.wifi_fails >= self.fail_after and lte_ok:
+                self.mode = LTE
+                self.reason = f"WiFi failed {self.wifi_fails} probes in a row, LTE answering"
+        else:
+            if self.wifi_goods >= self.recover_after:
+                self.mode = WIFI
+                self.reason = f"WiFi answered {self.wifi_goods} probes in a row"
+            elif wifi_ok and self.lte_fails >= self.fail_after:
+                self.mode = WIFI
+                self.reason = f"LTE failed {self.lte_fails} probes in a row, WiFi answering"
+        return self.mode
+
+
+@dataclass(frozen=True)
+class Want:
+    """The route we want to own: through `dev` (via `via`), or none at all."""
+    dev: Optional[str]
+    via: Optional[str] = None
+
+
+def want_route(mode: str, wifi_route: Optional[Route], lte_route: Optional[Route]) -> Want:
+    """Our route for this mode. A link with no system route of its own cannot
+    carry traffic, so fall to the other; with neither, own nothing."""
+    first, second = (lte_route, wifi_route) if mode == LTE else (wifi_route, lte_route)
+    for r in (first, second):
+        if r is not None:
+            return Want(r.dev, r.via)
+    return Want(None)
+
+
+def current_ours(routes: Sequence[Route], metric: int) -> Want:
+    for r in routes:
+        if r.metric == metric:
+            return Want(r.dev, r.via)
+    return Want(None)
+
+
+def route_commands(want: Want, have: Want, metric: int) -> List[List[str]]:
+    """The `ip` commands that make our route `want`, given it is `have`.
+    Nothing when they already match, so a steady state makes no route churn
+    (every route change wakes Tailscale's link monitor)."""
+    if want == have:
+        return []
+    if want.dev is None:
+        return [["ip", "-4", "route", "del", "default", "metric", str(metric)]]
+    cmd = ["ip", "-4", "route", "replace", "default"]
+    if want.via:
+        cmd += ["via", want.via]
+    cmd += ["dev", want.dev, "metric", str(metric)]
+    return [cmd]
+
+
+# --------------------------------------------------------------------------- the system
+
+def run(cmd: Sequence[str], timeout: float = 5) -> subprocess.CompletedProcess:
+    return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
+
+
+def read_routes() -> List[Route]:
+    return parse_default_routes(run(["ip", "-4", "route", "show", "default"]).stdout)
+
+
+def read_addrs() -> Dict[str, List[str]]:
+    return parse_iface_addrs(run(["ip", "-4", "-o", "addr", "show"]).stdout)
+
+
+def probe_many(jobs: Dict[str, List[List[str]]], timeout_s: int) -> Dict[str, bool]:
+    """Run every ping at once; a group is ok if any of its pings answered.
+    All at once so a round costs one timeout, not one per target."""
+    procs = []
+    for group, cmds in jobs.items():
+        for cmd in cmds:
+            try:
+                procs.append((group, subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+            except OSError:
+                pass
+    ok = {group: False for group in jobs}
+    deadline = time.monotonic() + timeout_s + 1
+    for group, proc in procs:
+        try:
+            if proc.wait(timeout=max(0.1, deadline - time.monotonic())) == 0:
+                ok[group] = True
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    return ok
+
+
+def ping_cmd(iface: str, target: str, timeout_s: int) -> List[str]:
+    return ["ping", "-n", "-q", "-c", "1", "-W", str(timeout_s), "-I", iface, target]
+
+
+def targets_for(targets: Sequence[str], gateway: Optional[str]) -> List[str]:
+    out = []
+    for t in targets:
+        if t == "gateway":
+            if gateway:
+                out.append(gateway)
+        else:
+            out.append(t)
+    return out
+
+
+@dataclass
+class Snapshot:
+    wifi: Optional[str]
+    lte: Optional[str]
+    wifi_route: Optional[Route]
+    lte_route: Optional[Route]
+    routes: List[Route]
+
+
+def look(settings: Settings) -> Snapshot:
+    routes = read_routes()
+    sys_routes = system_routes(routes, settings.preferred_metric)
+    wifi = settings.wifi_iface or detect_wifi()
+    lte = settings.lte_iface or detect_lte(sys_routes, read_addrs(), wifi or "", settings.robot_subnets)
+    return Snapshot(
+        wifi=wifi,
+        lte=lte,
+        wifi_route=route_for(sys_routes, wifi) if wifi else None,
+        lte_route=route_for(sys_routes, lte) if lte else None,
+        routes=routes,
+    )
+
+
+def probe(settings: Settings, snap: Snapshot) -> Dict[str, bool]:
+    jobs: Dict[str, List[List[str]]] = {WIFI: [], LTE: []}
+    if snap.wifi and snap.wifi_route:
+        for t in targets_for(settings.wifi_probe_targets, snap.wifi_route.via):
+            jobs[WIFI].append(ping_cmd(snap.wifi, t, settings.probe_timeout_s))
+    if snap.lte and snap.lte_route:
+        for t in targets_for(settings.lte_probe_targets, snap.lte_route.via):
+            jobs[LTE].append(ping_cmd(snap.lte, t, settings.probe_timeout_s))
+    return probe_many(jobs, settings.probe_timeout_s)
+
+
+def rp_filter(iface: str, proc: Path = Path("/proc/sys/net/ipv4/conf")) -> Optional[int]:
+    """The effective reverse-path filter for `iface`: the higher of `all` and
+    the interface's own. 1 (strict) drops the standby link's probe replies,
+    because the best route back to the target goes out the OTHER link."""
+    values = []
+    for name in ("all", iface):
+        try:
+            values.append(int((proc / name / "rp_filter").read_text().strip()))
+        except (OSError, ValueError):
+            pass
+    return max(values) if values else None
+
+
+def strict_rp_ifaces(snap: "Snapshot") -> List[str]:
+    return [i for i in (snap.wifi, snap.lte) if i and rp_filter(i) == 1]
+
+
+def write_state(path: str, state: dict) -> None:
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except OSError:
+        logger.debug("could not write %s", path, exc_info=True)
+
+
+def describe(want: Want) -> str:
+    if want.dev is None:
+        return "none (system default routes)"
+    return f"{want.dev}" + (f" via {want.via}" if want.via else "")
+
+
+# --------------------------------------------------------------------------- modes
+
+def check(settings: Settings) -> int:
+    snap = look(settings)
+    print(f"WiFi interface : {snap.wifi or 'NOT FOUND'}"
+          f"{'' if settings.wifi_iface else ' (detected)'}")
+    print(f"  default route: {snap.wifi_route or 'none'}")
+    print(f"LTE interface  : {snap.lte or 'NOT FOUND (no modem / tethered phone with a default route)'}"
+          f"{'' if settings.lte_iface or not snap.lte else ' (detected)'}")
+    print(f"  default route: {snap.lte_route or 'none'}")
+    ok = probe(settings, snap)
+    print(f"WiFi probe     : {'answering' if ok[WIFI] else 'NOT answering'} "
+          f"({' '.join(targets_for(settings.wifi_probe_targets, snap.wifi_route.via if snap.wifi_route else None)) or 'no targets'})")
+    print(f"LTE probe      : {'answering' if ok[LTE] else 'NOT answering'} "
+          f"({' '.join(settings.lte_probe_targets)})")
+    have = current_ours(snap.routes, settings.preferred_metric)
+    mode = WIFI if ok[WIFI] or not ok[LTE] else LTE
+    want = want_route(mode, snap.wifi_route, snap.lte_route)
+    print(f"Our route now  : {describe(have)}")
+    print(f"Would use      : {describe(want)}")
+    print("All default routes:")
+    for r in snap.routes:
+        print(f"  {r.dev:<12} via {r.via or '-':<15} metric {r.metric}")
+    strict = strict_rp_ifaces(snap)
+    if strict:
+        print(f"WARNING: strict rp_filter on {', '.join(strict)}: the standby link's probes will look dead. "
+              "Set net.ipv4.conf.all.rp_filter=2 and net.ipv4.conf.<iface>.rp_filter=2 (guide 21).")
+    return 0 if snap.wifi and snap.lte and not strict else 1
+
+
+def status(settings: Settings) -> int:
+    try:
+        state = json.loads(Path(settings.state_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"no state at {settings.state_file}: is roverhub-net-failover running?")
+        return 1
+    age = time.time() - state.get("time", 0)
+    print(json.dumps(state, indent=2))
+    print(f"(written {age:.0f} s ago)")
+    return 0 if age < 30 else 1
+
+
+class Service:
+    def __init__(self, settings: Settings) -> None:
+        self.s = settings
+        self.decider = Decider(settings.fail_after, settings.recover_after)
+        self.stopping = False
+        self.last_mode: Optional[str] = None
+        self.last_ifaces: Optional[tuple] = None
+
+    def tick(self) -> None:
+        snap = look(self.s)
+        if (snap.wifi, snap.lte) != self.last_ifaces:
+            logger.info("interfaces: WiFi %s, LTE %s", snap.wifi or "none", snap.lte or "none")
+            self.last_ifaces = (snap.wifi, snap.lte)
+            strict = strict_rp_ifaces(snap)
+            if strict:
+                logger.warning("strict rp_filter on %s: the standby link's probes will look dead (guide 21)",
+                               ", ".join(strict))
+        ok = probe(self.s, snap)
+        mode = self.decider.update(ok[WIFI], ok[LTE])
+        want = want_route(mode, snap.wifi_route, snap.lte_route)
+        have = current_ours(snap.routes, self.s.preferred_metric)
+        if mode != self.last_mode:
+            if self.last_mode is not None:
+                logger.warning("switching to %s: %s", mode.upper(), self.decider.reason)
+            self.last_mode = mode
+        for cmd in route_commands(want, have, self.s.preferred_metric):
+            result = run(cmd)
+            if result.returncode == 0:
+                logger.info("route: %s -> %s", describe(have), describe(want))
+            else:
+                logger.error("route change failed (%s): %s", " ".join(cmd), result.stderr.strip())
+        write_state(self.s.state_file, {
+            "time": time.time(), "mode": mode, "reason": self.decider.reason,
+            "wifi": snap.wifi, "lte": snap.lte, "wifi_ok": ok[WIFI], "lte_ok": ok[LTE],
+            "route": describe(want),
+        })
+
+    def cleanup(self) -> None:
+        have = current_ours(read_routes(), self.s.preferred_metric)
+        for cmd in route_commands(Want(None), have, self.s.preferred_metric):
+            run(cmd)
+        logger.info("stopped: our route removed, the system's own defaults apply")
+
+    def run_forever(self) -> int:
+        def stop(*_):
+            self.stopping = True
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        logger.info("started: fail over after %d failed WiFi probes, back after %d good ones, every %.1f s",
+                    self.s.fail_after, self.s.recover_after, self.s.probe_interval_s)
+        try:
+            while not self.stopping:
+                started = time.monotonic()
+                try:
+                    self.tick()
+                except Exception:
+                    logger.exception("probe round failed")
+                time.sleep(max(0.0, self.s.probe_interval_s - (time.monotonic() - started)))
+        finally:
+            self.cleanup()
+        return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="WiFi-first, LTE-standby route switcher for an edge device.")
+    parser.add_argument("--check", action="store_true", help="probe once and print what it would do; change nothing")
+    parser.add_argument("--status", action="store_true", help="print the running service's last state")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout)
+    try:
+        settings = Settings.from_env()
+    except ValueError as e:
+        print(f"roverhub-net-failover: {e}", file=sys.stderr)
+        return 2
+    if args.status:
+        return status(settings)
+    if args.check:
+        return check(settings)
+    if os.geteuid() != 0:
+        print("roverhub-net-failover: must run as root (it changes routes); try --check", file=sys.stderr)
+        return 2
+    return Service(settings).run_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

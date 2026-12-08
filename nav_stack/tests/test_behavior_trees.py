@@ -139,6 +139,10 @@ KNOWN_TAGS = {
     "GoalUpdatedController", "GlobalUpdatedGoal", "GoalUpdated", "ComputePathToPose",
     "ComputePathThroughPoses", "RemovePassedGoals", "SmoothPath", "FollowPath",
     "ClearEntireCostmap", "Wait",
+    # nav2_is_battery_low_condition_bt_node: in the same default list, and
+    # /opt/ros/humble/lib/libnav2_is_battery_low_condition_bt_node.so is
+    # installed (rover-jetson, 2026-12-07). Used as the wait's skip flag.
+    "IsBatteryLow",
     # nav2_controller_selector_bt_node: in bt_navigator's default
     # plugin_lib_names on rover-jetson (ros2 param get, 2026-11-24), and
     # /opt/ros/humble/lib/libnav2_controller_selector_bt_node.so is installed.
@@ -216,8 +220,8 @@ def test_recovery_waits_for_marks_to_expire_and_clears_nothing():
 
     root = ET.parse(TO_POSE).getroot()
     recovery = root.find(".//ReactiveFallback[@name='RecoveryFallback']")
-    assert [c.tag for c in recovery] == ["GoalUpdated", "Wait"]
-    assert float(recovery[1].attrib["wait_duration"]) == MARK_LIFETIME_S["local_costmap"]
+    assert [c.tag for c in recovery] == ["GoalUpdated", "IsBatteryLow", "Wait"]
+    assert float(recovery[2].attrib["wait_duration"]) == MARK_LIFETIME_S["local_costmap"]
     # Only a failed PLAN clears (the global costmap, once); a clear in the
     # follow path would erase the obstacle the robot just stopped for.
     clears = list(root.iter("ClearEntireCostmap"))
@@ -225,6 +229,37 @@ def test_recovery_waits_for_marks_to_expire_and_clears_nothing():
         ["global_costmap/clear_entirely_global_costmap"]
     parent = _parents(root)
     assert parent[clears[0]].attrib.get("name") == "ComputePathToPose"
+
+
+def test_the_wait_is_skipped_only_on_the_relays_flag():
+    """2026-12-07: the relay publishes 0.0 on SKIP_WAIT_TOPIC for a pulse
+    when the bridge asks (after a steering failure with the robot boxed in),
+    1.0 otherwise. IsBatteryLow is SUCCESS while percentage <= min_battery,
+    so 0.0 skips and 1.0 does not; before anything is published it is
+    FAILURE, and the wait runs as it always did."""
+    import sys
+    sys.path.insert(0, str(BT_DIR.parent.parent / "robot_bridge"))
+    from tight_spot import SKIP_WAIT_MIN, SKIP_WAIT_TOPIC
+
+    root = ET.parse(TO_POSE).getroot()
+    (flag,) = root.iter("IsBatteryLow")
+    assert flag.attrib["battery_topic"] == SKIP_WAIT_TOPIC
+    assert float(flag.attrib["min_battery"]) == SKIP_WAIT_MIN
+    assert 0.0 <= SKIP_WAIT_MIN < 1.0
+    assert flag.attrib["is_voltage"] == "false"
+    # Before the wait in the same ReactiveFallback, so it is re-ticked on
+    # every cycle while the wait runs and can cut it short.
+    parent = _parents(root)
+    fallback = parent[flag]
+    assert fallback.tag == "ReactiveFallback"
+    tags = [c.tag for c in fallback]
+    assert tags.index("IsBatteryLow") < tags.index("Wait")
+
+
+def test_bt_navigator_loads_the_skip_flags_node(params):
+    bt = params["bt_navigator"]["ros__parameters"]
+    if "plugin_lib_names" in bt:
+        assert "nav2_is_battery_low_condition_bt_node" in bt["plugin_lib_names"]
 
 
 # ---- 2026-11-24: the controller is chosen live, by the bridge ------------------------------
