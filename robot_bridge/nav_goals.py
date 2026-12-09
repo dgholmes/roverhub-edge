@@ -12,7 +12,8 @@ STARTING
 --------
 `start()` is NAV_GOTO's body. Synchronously -- no await between the checks and
 the registration, so no stop can land in between -- it refuses a goal the
-supervisor would refuse (`may_drive()`: E-Stop, an operator holding control,
+supervisor would refuse (`may_drive()`: E-Stop, an operator holding control
+-- unless it is the sender's own hold, WALK TAKES OVER below --
 the drive floor, localisation lost, the robot in a no-go zone or outside the
 site boundary or the zones not loaded, a scan stale or never heard, /joy
 unusable or the remote live) or that the caller's own check refuses; then
@@ -29,6 +30,19 @@ supervisor is disarmed at once, because until Nav2 accepts the new goal its
 /cmd_vel still steers toward the OLD one; it re-arms on the new goal's
 acceptance. The old goal is published `canceled` ("superseded") and then the
 new one `active`, so the new goal is what stays on the wire.
+
+WALK TAKES OVER (2026-12-09). A tap goal (no mission `owner`) from the person
+who holds control is not refused as "operator_has_control": the caller names
+that person as `takes_over_from`, may_drive() judges the goal as theirs, and
+the same synchronous `acquire_control(nav:<goal_id>)` replaces their hold. So
+every check still runs while the person holds the robot, and a refused walk
+leaves them holding it. The caller (CommandSender._nav_goto) decides when it
+applies -- the holder is the sender, a person, and no mission run exists --
+and has already cut the person's drive. If Nav2 itself then refuses the goal
+(nav2_rejected, no answer, the link failing), nothing has moved and the hold
+goes back to that person rather than to nobody. Once the walk runs it is an
+ordinary tap goal: it ends with control held by nobody, and Take control
+cancels it.
 
 RETURN (Return home, 0.0.33) is the same goal with `purpose="return"`, which
 NavGoalStatus carries so the console can say "Returning home" and "Home".
@@ -284,7 +298,7 @@ import nav_stuck
 from nav_link import NavLinkError
 from nav_relay_process import IDLE_STILL_V_MPS, IDLE_STILL_W_RADPS
 from safety_manager import NAV_OWNER_PREFIX
-from shared.schemas.commands import NavGotoParams
+from shared.schemas.commands import MISSION_OWNER_PREFIX, NavGotoParams
 from shared.schemas.robot_state import NavGoalState, NavGoalStatus
 
 if TYPE_CHECKING:
@@ -702,6 +716,7 @@ class NavGoalController:
         self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
         owner: Optional[str] = None, speed_cap: Optional[float] = None,
         initiated_by: Optional[str] = None, purpose: str = "goto", path=None,
+        takes_over_from: Optional[str] = None,
     ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
@@ -719,6 +734,9 @@ class NavGoalController:
         goal; the walk follows them with FollowPath (drawn_route) instead of
         letting Nav2 plan, and a stuck walk is handled exactly as a planned
         one -- its other ways are worked out to the goal.
+        `takes_over_from` (a tap goal only): the person holding control who
+        sent it, whose hold the walk takes (WALK TAKES OVER in the module
+        doc). Applies only if they still hold control at the checks.
 
         The resend of a goal waiting for its position (is_resend) takes the
         goal back up under the same id and hold, with no `superseded` in
@@ -742,7 +760,14 @@ class NavGoalController:
             raise SdkExecutionError(
                 f"REJECTED_NOT_CONTROL_OWNER: the leg runs under {owner}, but control is held by "
                 f"{self._safety.control_owner or 'nobody'}")
-        refusal = self._supervisor.may_drive(owner)
+        handover = None
+        if (owner is None and takes_over_from is not None
+                and not takes_over_from.startswith((NAV_OWNER_PREFIX, MISSION_OWNER_PREFIX))
+                and self._safety.control_owner == takes_over_from):
+            handover = takes_over_from
+        # A hand-over is judged as the person's own goal: their hold is no
+        # rival. Every other rule still applies, before they lose it.
+        refusal = self._supervisor.may_drive(owner if owner is not None else handover)
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
@@ -791,6 +816,10 @@ class NavGoalController:
             self._end_futures.popitem(last=False)
         if owner is None:
             self._owner = self._acquired = NAV_OWNER_PREFIX + goal_id
+            if handover is not None:
+                logger.info("nav goal %s: the walk takes control from %s", goal_id, handover)
+            # Replaces a hand-over's person in the same step: no moment with
+            # nobody holding the robot.
             self._safety.acquire_control(self._acquired)
             self._tap = (goal, initiated_by)
         else:
@@ -816,12 +845,39 @@ class NavGoalController:
             # Nav2, with nobody waiting on it.
             self._end(gen, "refused", "nav_start_cancelled", stop=True, cancel=True)
             raise
+        except SdkExecutionError:
+            self._give_back(handover, goal_id)
+            raise
         # No await between this check and arming: a stop cannot slip in.
         if gen != self._gen or not self._accepted:
+            self._give_back(handover, goal_id)
             raise SdkExecutionError(self._why_not_started(goal_id))
         self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, self._route))
         if not resuming:
             self._plan_doors(goal)
+
+    # Nav2's own refusals of a goal that never moved the robot (_hand_over).
+    _NAV2_REFUSALS = ("nav2_rejected", "nav2_no_response")
+
+    def _give_back(self, handover: Optional[str], goal_id: str) -> None:
+        """A hand-over (WALK TAKES OVER) that Nav2 refused: the person gets
+        their hold back. Only for Nav2's own refusal of THIS goal (rejected,
+        no answer, the link failing) -- never after a stop, a newer goal or
+        anyone else taking control -- and only while our own hold, or nobody,
+        has the robot. The goal's tail, if still to run, then leaves the hold
+        alone (it releases only its own)."""
+        if handover is None or self._safety.estop_active:
+            return
+        status = self._status
+        if status is None or status.goal_id != goal_id or status.state != "refused":
+            return
+        reason = status.reason or ""
+        if reason not in self._NAV2_REFUSALS and not reason.startswith("nav_link: "):
+            return
+        if self._safety.control_owner not in (None, NAV_OWNER_PREFIX + goal_id):
+            return
+        logger.info("nav goal %s: Nav2 refused it (%s); control goes back to %s", goal_id, reason, handover)
+        self._safety.acquire_control(handover)
 
     async def _hand_over(self, gen: int, goal: NavGotoParams, settled: asyncio.Event, route=None) -> None:
         """Send the goal -- or the chosen `route` (a NavRouteOption), walked

@@ -697,7 +697,10 @@ class NavSupervisor:
 
         Control: nobody, a `nav:` goal, or the goal's own owner -- `owner`
         when given (NavGoalController.start checks before it arms), else the
-        owner it was armed with. Anyone else is a rival."""
+        owner it was armed with. Anyone else is a rival. A tap goal taking
+        over from the person who holds control passes that person as `owner`
+        (nav_goals WALK TAKES OVER); it is armed with no owner, under its own
+        `nav:` hold."""
         if self._safety.estop_active:
             return "estop"
         holder = self._safety.control_owner

@@ -784,6 +784,10 @@ class CommandSender:
                 command.failure_reason = f"{check.rejection_code}: {GREET_REFUSAL_MESSAGES[check.rejection_code]}"
             self._advance(command, "execution_failed", ack)
             return command
+        # A take-over that ends a greeting sends the whole stand-up chain: a
+        # gesture of the greeting may be on its way to the robot and not yet
+        # read back, so the state read now says nothing (warm_up_chain).
+        full_warm_up = command.type == "TAKE_CONTROL" and self.greeting.active
         if command.type in GREET_ENDED_BY_STATE_COMMAND:
             # Approved, and about to send a state of its own, which ends the
             # gesture: the greeting sends nothing more (greet.py). Here, with no
@@ -850,7 +854,7 @@ class CommandSender:
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
                     dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
-                    greet_generation=greet_generation,
+                    greet_generation=greet_generation, full_warm_up=full_warm_up,
                 ),
                 timeout=budget_s,
             )
@@ -929,7 +933,7 @@ class CommandSender:
         self, command: Command, sdk_state: Optional[str], clamped_speed_ratio: Optional[int],
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
-        greet_generation: Optional[int] = None,
+        greet_generation: Optional[int] = None, full_warm_up: bool = False,
     ) -> None:
         params = command.params or {}
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
@@ -1080,8 +1084,20 @@ class CommandSender:
                 # A drive held from another tab of the same operator is cut
                 # before the stand-up chain, as for SET_STATE below.
                 await self._stop_drive()
+                # Read again, after the stops above: the warm-up sends only the
+                # steps the robot is not already past (warm_up_chain), so a
+                # walking robot is taken at once rather than stood into
+                # balance_stand and set walking again (>= 4 s; 2026-12-09). A
+                # read that fails sends the whole chain, as before, and so
+                # does a take-over that ended a greeting (full_warm_up).
+                current = None
+                if not full_warm_up:
+                    try:
+                        current = await self._adapter.get_sdk_state()
+                    except Exception:
+                        current = None
                 try:
-                    await self.warm_up(robot_type)
+                    await self.warm_up(robot_type, current)
                 except BaseException:
                     # The run paused for an operator who never got control, so
                     # nobody will release to resume it: end it rather than leave
@@ -1796,9 +1812,40 @@ class CommandSender:
                        nav_map_choice.choice_path())
         return {"site_id": request.site_id, "restarting": True}
 
-    async def warm_up(self, robot_type: Optional[str]) -> None:
+    @staticmethod
+    def warm_up_chain(robot_type: Optional[str], sdk_state: Optional[str] = None) -> tuple:
+        """The states warm_up sends, in order. With `sdk_state` (TAKE_CONTROL's
+        alone, read just before), the steps the robot is already past are
+        left out: already in one of its velocity gaits (walk or flying_trot on
+        quad, wheel_loco on wheel) -> nothing, and the operator's gait is
+        kept; at the stand state -> only the gait. Each step sent costs its
+        transition plus DEFAULT_STATE_SETTLE_S (2 s), and re-sending
+        balance_stand to a walking robot stopped it into a stand first
+        (operator, 2026-12-09). Any other state, or None (unknown, or the
+        mission executor's warm-up), gets the whole chain as before."""
+        caps = capabilities_for(robot_type)
+        if robot_type == "wheel":
+            # wheel_loco is wheel mode's equivalent of balance_stand, and is
+            # simultaneously its drive state -- there is no separate gait to
+            # engage afterwards.
+            chain = (caps.stand_state,)
+        else:
+            chain = (caps.stand_state, caps.default_gait)
+        if sdk_state is None:
+            return chain
+        if sdk_state in caps.velocity_gaits or sdk_state == chain[-1]:
+            return ()
+        if sdk_state in chain:
+            return chain[chain.index(sdk_state) + 1:]
+        return chain
+
+    async def warm_up(self, robot_type: Optional[str], sdk_state: Optional[str] = None) -> None:
         """Stand the robot up ready to drive: TAKE_CONTROL's chain, shared with
         the mission executor's start and resume (BridgeExecutorHost.warm_up).
+        `sdk_state` skips the steps the robot is already past
+        (warm_up_chain); only TAKE_CONTROL passes it -- a mission's start and
+        resume always send the whole chain, because a route leg needs `walk`
+        and a robot trotting under an operator must not keep flying_trot.
 
         commandPolicy.ts allows TAKE_CONTROL from STAND (balance_stand)
         or PASSIVE (stand_down) -- the operator shouldn't have to
@@ -1819,14 +1866,11 @@ class CommandSender:
         to insert `ready` first for that case; that step hung for the
         whole command budget every time it ran (2026-10-26).
         """
-        caps = capabilities_for(robot_type)
-        if robot_type == "wheel":
-            # wheel_loco is wheel mode's equivalent of balance_stand, and is
-            # simultaneously its drive state -- there is no separate gait to
-            # engage afterwards.
-            chain = (caps.stand_state,)
-        else:
-            chain = (caps.stand_state, caps.default_gait)
+        chain = self.warm_up_chain(robot_type, sdk_state)
+        if not chain and self._safety.estop_active:
+            # Nothing to send, but an E-Stop that landed since the gate still
+            # ends the take-over: nobody is handed a stopped robot.
+            raise SdkExecutionError("REJECTED_ESTOP: E-Stop was pressed before control was taken")
         for target in chain:
             # An E-Stop that lands mid-chain must end it: nothing serialises
             # commands, so without this a mission start's (or resume's)
@@ -1949,13 +1993,23 @@ class CommandSender:
     ) -> None:
         """NAV_GOTO: walk to a map point. New work (battery tier 3, checked by
         the gate); refused if the supervisor would refuse it, so the remote,
-        an operator holding control, localisation and /joy all count. Returns
+        another operator holding control, localisation and /joy all count. Returns
         once Nav2 accepts the goal; the walk's outcome is StateUpdate.nav_goal.
 
         RETURN (`purpose="return"`, 0.0.33): the same walk to the pose its
         ReturnParams carry -- the floor's home, which the backend checked
         against the stored one -- with every check here, and refused
-        REJECTED_RUN_ACTIVE while a mission run exists."""
+        REJECTED_RUN_ACTIVE while a mission run exists.
+
+        Walk takes over (2026-12-09, both NAV_GOTO and RETURN): sent by the
+        person who holds control, with no mission run (running or paused),
+        the walk takes their hold instead of being refused
+        "operator_has_control" (_walk_takes_over_from; nav_goals WALK TAKES
+        OVER). Their held drive is cut first -- no state change, no stand-up
+        chain, unlike Release -- and every check below and in nav.start runs
+        while they still hold the robot, so a refused walk leaves it theirs
+        (with the drive cut). An operator who drives again before the walk
+        starts keeps control and the walk is refused."""
         nav = self._require_nav()
         if purpose == "return":
             if _ReturnParams is None:
@@ -1981,13 +2035,19 @@ class CommandSender:
             zone_rejection = goal_zone_rejection(self._nav_zone_gate, x, y)
             if zone_rejection is not None:
                 raise SdkExecutionError(f"{zone_rejection} (a point of the drawn path)")
+        handover = self._walk_takes_over_from(initiated_by)
+        if handover is not None:
+            # The operator's held drive ends before the walk can drive, and
+            # before the localisation check, which wants a robot standing
+            # still. Only the drive: the robot stays in its gait.
+            await self._stop_drive()
         if self._nav_locate_check:
             # Before may_start below, never after it: the check awaits the
             # relay child for up to seconds, and a stop (E-Stop, release, a
             # take-over) landing meanwhile moves the motion epoch or the
             # take-over count, which may_start then refuses on. Nothing it
             # does between here and the hand-over can be skipped by a stop.
-            await self._localisation_gate(nav)
+            await self._localisation_gate(nav, handover)
         if self._nav_speed_ratio is not None:
             # The walk's own speed %, not whatever manual driving last set: on
             # 2026-11-11 the robot sat at 10 % from the console's slider, a
@@ -2010,6 +2070,15 @@ class CommandSender:
             # control yet, so nothing else here would see it).
             if purpose == "return" and self._mission_run_exists():
                 return RETURN_RUN_ACTIVE_REFUSAL
+            if handover is not None:
+                # Across the awaits above: a run started (the person's hold
+                # must not be passed on while one exists), or the person
+                # drove again after their drive was cut.
+                if self._mission_run_exists():
+                    return "REJECTED_NAV_REFUSED: operator_has_control (a mission run exists)"
+                if self._driving():
+                    return ("REJECTED_NAV_CANCELLED: the robot was driven after the goal was sent "
+                            "-- tap the goal again to hand control to the walk")
             return None
 
         # A route leg (0.0.16) runs under its mission's hold. Its top speed is
@@ -2024,7 +2093,33 @@ class CommandSender:
         # mission's segment); a tapped goal never carries one.
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
                         initiated_by=initiated_by, purpose=purpose,
-                        **({"path": path} if path else {}))
+                        **({"path": path} if path else {}),
+                        **({"takes_over_from": handover} if handover is not None else {}))
+
+    def _walk_takes_over_from(self, initiated_by: Optional[str]) -> Optional[str]:
+        """The person a tap walk (NAV_GOTO, RETURN) takes control from, or
+        None: only its sender, only while they hold control, only a person
+        (not a `nav:` or `mission:` hold), and never while a mission run
+        exists, running or paused -- a run paused by their take-over is
+        resumed or stopped, not walked away from. nav.start checks the hold
+        again at its synchronous checks."""
+        holder = self._safety.control_owner
+        if (holder is None or holder != initiated_by
+                or holder.startswith((NAV_OWNER_PREFIX, MISSION_OWNER_PREFIX))):
+            return None
+        if self._mission_run_exists():
+            return None
+        return holder
+
+    def _driving(self) -> bool:
+        """A manual drive is held (DriveChannel.channel, or a bare
+        VelocityDriver's `active`)."""
+        driver = self._velocity_driver
+        if driver is None:
+            return False
+        if hasattr(driver, "channel"):
+            return driver.channel is not None
+        return bool(getattr(driver, "active", False))
 
     async def resend_nav_goal(
         self, goal_id: str, goal: NavGotoParams, initiated_by: Optional[str], *, robot_id: str = "",
@@ -2047,7 +2142,7 @@ class CommandSender:
             return None
         return result.failure_reason or result.current_stage
 
-    async def _localisation_gate(self, nav) -> None:
+    async def _localisation_gate(self, nav, handover: Optional[str] = None) -> None:
         """NAV_GOTO's pre-walk check (NAV_LOCATE_CHECK): the lidar scan must
         match the map where AMCL believes the robot is, or the walk is refused.
 
@@ -2074,7 +2169,9 @@ class CommandSender:
         A goal stopped by the walk check and waiting for its position reads
         active but is standing still: its resend is checked like a new goal.
         So is a goal held stuck (0.0.27): a route or a retry walks from where
-        it stands, and is checked first.
+        it stands, and is checked first. So is a walk taking over from the
+        person holding control (`handover`): their drive has been cut, and
+        the walk will start from this position.
         """
         if nav.active and not nav.rechecking and not nav.stuck:
             logger.info("localisation check skipped: a nav goal is walking, and this one replaces it")
@@ -2085,7 +2182,8 @@ class CommandSender:
         # legs the robot stands at its waypoint (programs cannot drive), and an
         # unattended leg is the walk this check matters for most.
         if (nav.link_unavailable_reason() is not None or self._safety.estop_active or self._takeovers
-                or (owner is not None and not owner.startswith((NAV_OWNER_PREFIX, MISSION_OWNER_PREFIX)))):
+                or (owner is not None and owner != handover
+                    and not owner.startswith((NAV_OWNER_PREFIX, MISSION_OWNER_PREFIX)))):
             return
         try:
             check = await nav.check_localisation()

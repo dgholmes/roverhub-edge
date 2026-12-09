@@ -246,7 +246,8 @@ async def test_take_control_transitions_quad_through_balance_stand_to_walk(make_
     own documented warm-up chain (balance_stand() then walk(), high_level.md
     E9) rather than assuming the robot is already standing -- commandPolicy.ts
     now allows TAKE_CONTROL from PASSIVE (stand_down) too, not just STAND, so
-    the operator doesn't have to separately click Stand first."""
+    the operator doesn't have to separately click Stand first. Already at
+    balance_stand, only `walk` is sent (warm_up_chain, 2026-12-09)."""
     acks = []
     adapter = _StubAdapter(sdk_state="balance_stand")
     safety = SafetyManager(make_config())
@@ -255,7 +256,7 @@ async def test_take_control_transitions_quad_through_balance_stand_to_walk(make_
     await sender.handle_command(_command("TAKE_CONTROL"))
 
     assert acks[-1].current_stage == "execution_completed"
-    assert adapter.set_state_calls == ["balance_stand", "walk"]
+    assert adapter.set_state_calls == ["walk"]
 
 
 @pytest.mark.asyncio
@@ -2111,7 +2112,8 @@ async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
     chain; a /joy stick held from the first tab must not ride through it
     (parked after the joy driver's final review)."""
     acks = []
-    adapter = _StubAdapter(sdk_state="walk")
+    # From stand_down: the chain runs (from walk nothing is sent at all).
+    adapter = _StubAdapter(sdk_state="stand_down")
     driver = _LoggingVelocityDriver(adapter.call_log)
     sender = CommandSender(
         adapter, SafetyManager(make_config()), acks.append,
@@ -2369,7 +2371,10 @@ async def test_nav_goto_arms_the_supervisor_only_once_nav2_has_accepted(make_con
     (lambda r: setattr(r.position, "quality", "lost"), "localization_lost"),
     (lambda r: setattr(r.joy_link, "remote", True), "joy_unusable: remote active"),
     (lambda r: r.state.update("stand_down", "STAND", "walk", "quad"), "joy_unusable: robot in stand_down"),
-    (lambda r: r.safety.acquire_control("operator-1"), "operator_has_control"),
+    # The sender's own hold while a run exists (without a run it is handed
+    # over; another person's hold is refused by the gate first).
+    (lambda r: (r.sender.attach_mission_executor(_RunExecutor("paused")),
+                r.safety.acquire_control("operator-1")), "operator_has_control"),
 ])
 async def test_nav_goto_is_refused_when_the_supervisor_refuses(make_config, setup, reason):
     rig = await nav_rig(make_config)
@@ -2901,7 +2906,8 @@ async def test_take_control_cancels_an_active_goal(make_config):
     assert cmd.current_stage == "execution_completed"
     assert rig.safety.control_owner == "operator-2"
     assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "operator_took_control")
-    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL) < rig.log.index(("set_state", "balance_stand"))
+    # The rig's robot is at balance_stand, so only the gait is sent.
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(CANCEL) < rig.log.index(("set_state", "walk"))
     assert not rig.sup.armed
     # The operator now drives: DRIVE is theirs.
     drive = await rig.send("DRIVE", "operator-2", {"vx": 0.3})
@@ -3446,7 +3452,9 @@ async def test_a_stop_landing_during_the_check_is_honoured(make_config):
 
 
 @pytest.mark.parametrize("setup", [
-    lambda r: r.safety.acquire_control("operator-1"),
+    # Not the sender: their own hold is handed over, and checked
+    # (test_the_holders_tap_goal_takes_control_from_them).
+    lambda r: r.safety.acquire_control("operator-2"),
     lambda r: r.safety.trigger_estop(),
 ])
 async def test_no_check_runs_while_someone_else_has_the_robot(make_config, setup):
@@ -3725,3 +3733,198 @@ def test_return_ends_a_goal_waiting_for_its_position_like_nav_goto():
     from command_sender import RECHECK_ENDED_BY, SITE_MOVE_LOCKED_COMMAND_TYPES
     assert RECHECK_ENDED_BY["RETURN"] == RECHECK_ENDED_BY["NAV_GOTO"]
     assert "RETURN" in SITE_MOVE_LOCKED_COMMAND_TYPES
+
+
+# =============================================================================
+# Walk takes over (2026-12-09): a tap goal or Return home from the person who
+# holds control takes their hold (nav:<goal_id>) instead of being refused
+# operator_has_control. Their drive is cut first, every check runs while they
+# still hold the robot, and a refused walk leaves it theirs.
+# =============================================================================
+
+
+async def test_the_holders_tap_goal_takes_control_from_them(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    rig.log.clear()
+    cmd = await rig.goto(who="operator-1")
+
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.safety.control_owner == "nav:goal-1" and rig.sup.armed
+    # The operator's drive was cut before anything reached Nav2 -- and before
+    # the localisation check -- with no state change (no stand-up, no Release).
+    first_child_write = next(i for i, e in enumerate(rig.log) if e[0] == "write")
+    assert rig.log.index(DRIVE_STOP) < first_child_write
+    assert rig.adapter.set_state_calls == []
+    assert len(rig.checks()) == 1
+
+    # Ends like any tap walk: control is nobody's.
+    await rig.answer("succeeded")
+    await rig.nav._drain_tails()
+    assert rig.safety.control_owner is None
+
+
+async def test_the_holders_return_home_takes_control_from_them(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    rig.log.clear()
+    cmd = await _return(rig)
+
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.safety.control_owner == "nav:ret-1"
+    assert rig.nav.status.purpose == "return"
+    assert DRIVE_STOP in rig.log and rig.adapter.set_state_calls == []
+
+
+@pytest.mark.parametrize("setup,reason", [
+    (lambda r: setattr(r.position, "quality", "lost"), "REJECTED_NAV_REFUSED: localization_lost"),
+    (lambda r: setattr(r.joy_link, "remote", True), "REJECTED_NAV_REFUSED: joy_unusable: remote active"),
+    (lambda r: setattr(r, "check_answer", lambda req: {"outcome": "lost", "reason": None}),
+     "REJECTED_NOT_LOCALISED"),
+    (lambda r: setattr(r, "battery", 10.0), "REJECTED_LOW_BATTERY"),
+])
+async def test_a_refused_hand_over_leaves_the_holder_in_control(make_config, setup, reason):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    setup(rig)
+    cmd = await rig.goto(who="operator-1", accept=False)
+
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason.startswith(reason), cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1"
+    assert rig.goals() == [] and not rig.sup.armed and rig.statuses == []
+
+
+async def test_a_hand_over_nav2_rejects_gives_control_back(make_config):
+    """Nothing moved: the person gets their hold back, not nobody."""
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    task = rig.goto_task(who="operator-1")
+    await rig.until_goal_sent(1, task)
+    assert rig.safety.control_owner == "nav:goal-1"
+    await rig.answer("rejected")
+    cmd = await task
+    await rig.nav._drain_tails()
+
+    assert cmd.failure_reason.startswith("REJECTED_NAV2_REJECTED"), cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1"
+
+
+async def test_another_persons_hold_still_refuses_the_walk(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-2")
+    cmd = await rig.goto(who="operator-1", accept=False)
+
+    # The gate's owner check refuses it before nav is asked anything.
+    assert cmd.failure_reason == "REJECTED_NOT_CONTROL_OWNER"
+    assert rig.safety.control_owner == "operator-2"
+    assert DRIVE_STOP not in rig.log and rig.goals() == []
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+async def test_no_hand_over_while_a_run_exists(make_config, status):
+    """An operator who took over a run holds it paused: a tap walk does not
+    walk away from it (the run is resumed or stopped)."""
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.sender.attach_mission_executor(_RunExecutor(status))
+    rig.safety.acquire_control("operator-1")
+    cmd = await rig.goto(who="operator-1", accept=False)
+
+    assert cmd.failure_reason == "REJECTED_NAV_REFUSED: operator_has_control", cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1"
+    assert DRIVE_STOP not in rig.log and rig.goals() == []
+
+
+async def test_a_run_started_during_the_hand_over_refuses_it(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    executor = _RunExecutor("running")
+    executor.has_run = False
+    rig.sender.attach_mission_executor(executor)
+    rig.safety.acquire_control("operator-1")
+    real_check = rig.check_answer
+
+    def check_then_start(request):
+        executor.has_run = True
+        return real_check(request)
+
+    rig.check_answer = check_then_start
+    cmd = await rig.goto(who="operator-1", accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_NAV_REFUSED: operator_has_control"), cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1" and rig.goals() == []
+
+
+async def test_driving_again_before_the_walk_starts_refuses_the_hand_over(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    rig.drive.channel = "joy"  # a drive is held (the fake's stop leaves it set)
+    cmd = await rig.goto(who="operator-1", accept=False)
+    assert cmd.failure_reason.startswith("REJECTED_NAV_CANCELLED"), cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1" and rig.goals() == []
+
+
+async def test_take_control_cancels_a_handed_over_walk(make_config):
+    rig = await nav_rig(make_config, sdk_state="walk")
+    rig.safety.acquire_control("operator-1")
+    await rig.goto(who="operator-1")
+    assert rig.safety.control_owner == "nav:goal-1"
+
+    cmd = await rig.send("TAKE_CONTROL", "operator-1")
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.safety.control_owner == "operator-1"
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "operator_took_control")
+    assert not rig.sup.armed
+
+
+# =============================================================================
+# Take control sends only the warm-up steps the robot is not already past
+# (CommandSender.warm_up_chain, 2026-12-09).
+# =============================================================================
+
+
+@pytest.mark.parametrize("robot_type,sdk_state,sent", [
+    ("quad", "walk", []),
+    ("quad", "flying_trot", []),  # the operator's gait is kept
+    ("quad", "balance_stand", ["walk"]),
+    ("quad", "stand_down", ["balance_stand", "walk"]),
+    ("quad", "ready", ["balance_stand", "walk"]),
+    ("wheel", "wheel_loco", []),
+    ("wheel", "ready", ["wheel_loco"]),
+])
+async def test_take_control_skips_steps_the_robot_is_past(make_config, robot_type, sdk_state, sent):
+    acks = []
+    adapter = _StubAdapter(sdk_state=sdk_state)
+    adapter.robot_type = robot_type
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, acks.append, battery_percent_provider=lambda: 80.0)
+
+    await sender.handle_command(_command("TAKE_CONTROL"))
+
+    assert acks[-1].current_stage == "execution_completed", acks[-1].failure_reason
+    assert adapter.set_state_calls == sent
+    assert safety.control_owner is not None
+
+
+def test_the_mission_warm_up_still_sends_the_whole_chain():
+    assert CommandSender.warm_up_chain("quad") == ("balance_stand", "walk")
+    assert CommandSender.warm_up_chain("wheel") == ("wheel_loco",)
+
+
+async def test_take_control_of_a_walking_robot_under_a_new_estop_is_refused(make_config):
+    """Nothing to send, but an E-Stop that landed after the gate still wins."""
+    adapter = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(adapter, safety, lambda c: None, battery_percent_provider=lambda: 80.0)
+    real = adapter.get_sdk_state
+    reads = []
+
+    async def read_then_estop():
+        reads.append(1)
+        if len(reads) == 2:  # the handler's re-read, after the gate
+            safety.trigger_estop()
+        return await real()
+
+    adapter.get_sdk_state = read_then_estop
+    cmd = await sender.handle_command(_command("TAKE_CONTROL"))
+    assert cmd.current_stage == "execution_failed"
+    assert cmd.failure_reason.startswith("REJECTED_ESTOP"), cmd.failure_reason
+    assert safety.control_owner is None and adapter.set_state_calls == []
