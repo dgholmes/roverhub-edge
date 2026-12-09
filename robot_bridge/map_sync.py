@@ -87,11 +87,18 @@ replaced and the previous choice; once the signal is sent the choice stands
 (it is what the stack loads). The restart counts only as a new MainPID with
 the unit active, still the same process NAV_RESTART_STABLE_S later; a stack
 that does not come back so within NAV_RESTART_WAIT_S fails the command
-REJECTED_NAV_NOT_RUNNING and leaves the zone gate refusing every goal. The
-choice write and the SIGINT run together in one worker thread, shielded, and
-a cancellation waits for them before deciding whether to undo; only the
-download and the build are under PREPARE_BUDGET_S, never the install. A PID
-of 1 or below is never signalled (signalable).
+REJECTED_NAV_NOT_RUNNING and leaves the zone gate refusing every goal. When
+that slow restart is the only problem (the zones loaded, the files hash to the
+console's version), the bridge keeps watching the unit by the same rule for up
+to NAV_RECOVERY_WAIT_S (`_recover_after_slow_restart`): once it is back, and
+the bridge still runs that map and the gate still refuses for exactly that
+reason, the zones are reloaded and goals are accepted again -- no bridge
+restart (rover-jetson 2026-12-09: the old stack took 3.5 min to stop). Zones
+that did not load or a hash that differs stay refused until a restart, as
+before. The choice write and the SIGINT run together in one worker thread,
+shielded, and a cancellation waits for them before deciding whether to undo;
+only the download and the build are under PREPARE_BUDGET_S, never the
+install. A PID of 1 or below is never signalled (signalable).
 
 Stdlib only (urllib, like snapshots.py and audio_clips.py), and no numpy: the
 bridge never imports it. map_hash is imported lazily, like map_integrity does.
@@ -616,6 +623,9 @@ NAV_RESTART_POLL_S = 1.0
 # ...and is still the same process, the unit still active, this long after it
 # is first seen: a stack that exits at once on a bad map shows a new PID too.
 NAV_RESTART_STABLE_S = 5.0
+# A stack slower than NAV_RESTART_WAIT_S fails the command, but is watched for
+# this much longer; when it comes back the zone gate's refusal is lifted.
+NAV_RECOVERY_WAIT_S = 600.0
 SYSTEMCTL_TIMEOUT_S = 10.0
 
 
@@ -740,6 +750,10 @@ class MapSync:
         self._system = system if system is not None else NavServiceSystem()
         self._maps_root = maps_root or DEFAULT_MAPS_ROOT
         self.active = False
+        # The watcher a slow nav restart leaves (_recover_after_slow_restart),
+        # or None. Cancelled by the next "Use this map" once its signal has
+        # gone; asyncio.run cancels it when the bridge stops.
+        self._recovery: Optional["asyncio.Task"] = None
 
     @property
     def map_id(self) -> str:
@@ -1214,6 +1228,11 @@ class MapSync:
             raise
         except Exception as exc:  # noqa: BLE001 -- nothing was signalled: put everything back
             raise MapSyncError(undo(f"the nav stack could not be restarted onto the new map ({exc})")) from None
+        switched_at = asyncio.get_running_loop().time()
+        # An earlier switch's watcher must never lift a refusal from here on:
+        # this switch decides the gate now. cancel() is enough -- the watcher's
+        # check-and-reload has no await, so it cannot run after this line.
+        self._stop_recovery()
 
         # From here the choice stands: it is what the stack loads now. So a
         # hold a failed site move left (nav_map_choice) is lifted: Nav2 and the
@@ -1244,11 +1263,19 @@ class MapSync:
                                f"{system.unit})")
         if problems:
             reason = "; ".join(problems)
+            # Only slow: the files and zones are right, so the bridge recovers
+            # by itself once the stack is back (_recover_after_slow_restart).
+            only_slow = new_pid is None and len(problems) == 1
+            refusal = (f"this robot was switched to map {map_id!r} but {reason} -- "
+                       + ("nav goals are refused until the nav stack is back" if only_slow
+                          else "restart the nav stack and the bridge"))
             refuse = getattr(self._zone_gate, "refuse_all", None)
             if refuse is not None:
-                refuse(f"this robot was switched to map {map_id!r} but {reason} -- restart the nav stack and the "
-                       "bridge")
-            words = f"this robot now runs map {map_id!r}, but {reason}; nav goals are refused until that is put right"
+                refuse(refusal)
+                if only_slow:
+                    self._start_recovery(map_id, choice.zones_file, pid, refusal, switched_at)
+            words = (f"this robot now runs map {map_id!r}, but {reason}; nav goals are refused until "
+                     + ("the nav stack is back" if only_slow else "that is put right"))
             if new_pid is None:
                 raise MapSyncRefused(f"REJECTED_NAV_NOT_RUNNING: {words}")
             raise MapSyncError(words)
@@ -1256,15 +1283,15 @@ class MapSync:
                     "its position must be set", map_id, floor_index, map_hash[:12], new_pid)
         return {"map_id": map_id, "floor_index": floor_index, "map_hash": map_hash, "relocalise": True}
 
-    async def _await_restart(self, old_pid: int) -> Optional[int]:
+    async def _await_restart(self, old_pid: int, wait_s: Optional[float] = None) -> Optional[int]:
         """The unit's new MainPID once it has really come back: a main
         process that is not `old_pid`, the unit `active`, and the same
         process, still active, NAV_RESTART_STABLE_S later (a stack that dies
         at once -- a bad map, a crash loop -- shows a new PID too). None after
-        NAV_RESTART_WAIT_S."""
+        `wait_s` (default NAV_RESTART_WAIT_S)."""
         system = self._system
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + NAV_RESTART_WAIT_S
+        deadline = loop.time() + (NAV_RESTART_WAIT_S if wait_s is None else wait_s)
         while True:
             pid = await asyncio.to_thread(system.main_pid)
             if signalable(pid) and pid != old_pid and await asyncio.to_thread(system.active_state) == "active":
@@ -1277,6 +1304,60 @@ class MapSync:
             if loop.time() >= deadline:
                 return None
             await asyncio.sleep(NAV_RESTART_POLL_S)
+
+    def _start_recovery(self, map_id: str, zones_file: str, old_pid: int, refusal: str,
+                        switched_at: float) -> None:
+        self._stop_recovery()
+        task = asyncio.ensure_future(
+            self._recover_after_slow_restart(map_id, zones_file, old_pid, refusal, switched_at))
+        task.add_done_callback(_log_recovery_failure)
+        self._recovery = task
+
+    def _stop_recovery(self) -> None:
+        task, self._recovery = self._recovery, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _recover_after_slow_restart(self, map_id: str, zones_file: str, old_pid: int, refusal: str,
+                                          switched_at: float) -> None:
+        """After a "Use this map" whose only problem was a nav stack slower
+        than NAV_RESTART_WAIT_S: keep watching the unit by _await_restart's
+        rule for NAV_RECOVERY_WAIT_S more. Once it is back, lift the gate's
+        refusal by reloading the zones -- but only while the bridge still runs
+        `map_id` from `zones_file` and the gate still refuses with exactly
+        `refusal`, so a refusal set for any other reason is never cleared. A
+        reload that fails leaves the gate refusing with the reload's reason.
+
+        Nothing is republished: the switch (on_switch) already told the
+        console the new map and hash and made the robot not localised, and
+        the stack that came back is the one that loads them -- the robot's
+        position must be set, as after any switch."""
+        logger.warning("use map: still watching %s for up to %gs; nav goals are accepted again once it is back",
+                       self._system.unit, NAV_RECOVERY_WAIT_S)
+        new_pid = await self._await_restart(old_pid, NAV_RECOVERY_WAIT_S)
+        loop = asyncio.get_running_loop()
+        if new_pid is None:
+            logger.error("use map: the nav stack (%s) has still not come back %.0fs after the switch to map %s; "
+                         "every nav goal stays refused -- restart the nav stack and the bridge (journalctl -u %s)",
+                         self._system.unit, loop.time() - switched_at, map_id, self._system.unit)
+            return
+        # No await from here: nothing can change the map or the gate between
+        # these checks and the reload.
+        if self._map_id != map_id or self._zones_file != zones_file:
+            logger.info("use map: the nav stack came back (MainPID %d), but this robot has moved to map %s since; "
+                        "the zone gate is left as it is", new_pid, self._map_id or "none")
+            return
+        if getattr(self._zone_gate, "problem", None) != refusal:
+            logger.info("use map: the nav stack came back (MainPID %d), but the zone gate's state changed since "
+                        "the switch; it is left as it is", new_pid)
+            return
+        problem = self._zone_gate.reload(zones_file, map_id)
+        if problem is not None:
+            logger.error("use map: the nav stack came back (MainPID %d), but map %s's zones did not load (%s); "
+                         "every nav goal stays refused", new_pid, map_id, problem)
+            return
+        logger.info("use map: the nav stack came back (MainPID %d) %.0fs after the switch; nav goals are accepted "
+                    "again; set the robot's position", new_pid, loop.time() - switched_at)
 
     def _tell(self, device: DeviceMapHash, relocalise: bool) -> None:
         try:
@@ -1315,3 +1396,14 @@ def _log_unretrieved(task: "asyncio.Task") -> None:
     exc = task.exception()
     if exc is not None:
         logger.info("map sync ended: %s", exc)
+
+
+def _log_recovery_failure(task: "asyncio.Task") -> None:
+    """The slow-restart watcher is never awaited; an error in it is logged
+    here rather than lost (the gate then keeps refusing: fail closed)."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("use map: watching for the nav stack failed (%r); nav goals stay refused until the bridge "
+                     "restarts", exc)
