@@ -190,6 +190,11 @@ def device(tmp_path):
                        ("timedatectl", "#!/usr/bin/env bash\necho yes\n")):
         (stubs / name).write_text(body)
         (stubs / name).chmod(0o755)
+    # the driver runs as the node binary itself, not through `ros2 run`
+    node = home / "livox_ws/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node"
+    node.parent.mkdir(parents=True, exist_ok=True)
+    node.write_text(FAKE_ROS2)
+    node.chmod(0o755)
     (tmp_path / "boot_id").write_text("this-boot\n")
     env = dict(os.environ, HOME=str(home), PATH=f"{stubs}:{os.environ['PATH']}", NAV_ENV_FILE=str(env_file),
                ROS_SETUP=str(tmp_path / "ros_setup.bash"), NAV_PAUSE_FILE=str(tmp_path / "nav.pause"),
@@ -308,6 +313,79 @@ def test_a_pause_from_before_a_reboot_does_not_keep_nav_off(device):
     try:
         svc.expect("up (driver")
         os.kill(svc.proc.pid, signal.SIGINT)
+        assert svc.proc.wait(timeout=20) == 0
+    finally:
+        svc.kill()
+
+
+# ---- stopping always ends (2026-12-09) ------------------------------------------------
+# A `Use this map` restart hung: the driver's `ros2 run` wrapper took a second
+# SIGINT while reaping the driver, deadlocked, and the script waited on it for
+# ever. Now each child is interrupted once, and SIGTERM then SIGKILL follow.
+
+@needs_bash
+def test_each_child_is_interrupted_once(tmp_path):
+    r = _lib(tmp_path, 'kill() { echo "kill $*"; }; DRIVER_PID=101; STACK_PID=202; '
+                       'on_stop; on_stop; STACK_PID=303; on_stop')
+    kills = [line for line in r.stdout.splitlines() if line.startswith("kill -INT")]
+    assert kills == ["kill -INT -- -101", "kill -INT -- -202", "kill -INT -- -303"], r.stdout
+
+
+def test_no_stop_waits_unbounded():
+    code = _code()
+    assert 'while kill -0 "$DRIVER_PID"' not in code
+    for fn in ("stop_for_survey() {", "run_stack() {"):
+        assert "reap_children" in code[code.index(fn):]
+    assert "ros2 run" not in code
+
+
+FAKE_WEDGED = """#!/usr/bin/env bash
+echo "start wedged" >> "$FAKE_LOG"
+trap 'echo "int wedged" >> "$FAKE_LOG"' INT
+trap 'echo "term wedged" >> "$FAKE_LOG"; exit 0' TERM
+while :; do sleep 0.2; done
+"""
+
+
+@needs_linux
+def test_a_driver_that_ignores_sigint_is_terminated(device):
+    tmp, env = device
+    node = tmp / "home/livox_ws/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node"
+    node.write_text(FAKE_WEDGED)
+    svc = Service(dict(env, NAV_STOP_GRACE_S="2"))
+    try:
+        svc.expect("up (driver")
+        log = tmp / "ros2.log"
+        assert _count(log, "start ", 2) == 2
+        os.kill(svc.proc.pid, signal.SIGINT)
+        svc.expect("sending SIGTERM")
+        svc.expect("stopped")
+        assert svc.proc.wait(timeout=20) == 0
+        text = log.read_text()
+        assert text.count("int wedged") == 1, text      # one SIGINT, never two
+        assert "term wedged" in text
+    finally:
+        svc.kill()
+
+
+FAKE_DEAF = """#!/usr/bin/env bash
+echo "start deaf" >> "$FAKE_LOG"
+trap '' INT TERM
+while :; do sleep 0.2; done
+"""
+
+
+@needs_linux
+def test_a_driver_that_ignores_sigterm_too_is_killed(device):
+    tmp, env = device
+    node = tmp / "home/livox_ws/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node"
+    node.write_text(FAKE_DEAF)
+    svc = Service(dict(env, NAV_STOP_GRACE_S="1"))
+    try:
+        svc.expect("up (driver")
+        os.kill(svc.proc.pid, signal.SIGINT)
+        svc.expect("sending SIGKILL")
+        svc.expect("stopped")
         assert svc.proc.wait(timeout=20) == 0
     finally:
         svc.kill()

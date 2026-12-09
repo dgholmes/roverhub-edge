@@ -214,7 +214,9 @@ def _launch_args(stdout, marker):
 def test_dry_run_prints_both_commands_and_starts_nothing(tmp_path, stubs, maps):
     r = _service(tmp_path, stubs, _env(maps), "--dry-run")
     assert r.returncode == 0, r.stderr
-    assert "would run: ros2 run livox_ros_driver2 livox_ros_driver2_node" in r.stdout
+    # the driver node itself, not `ros2 run`, whose wrapper hung a stop on 2026-12-09
+    assert "livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node --ros-args" in r.stdout
+    assert "ros2 run" not in r.stdout
     args = _launch_args(r.stdout, "then after 6 s")
     assert "nav2:=true" in args
     assert any(a.startswith("planning_map:=") for a in args)
@@ -353,7 +355,7 @@ def test_driver_parameters_match_nav_up():
     block = up[up.index("livox_ros_driver2_node --ros-args"):]
     block = block[:block.index(">")]
     svc = SERVICE.read_text(encoding="utf-8")
-    sblock = svc[svc.index("DRIVER_ARGS=(livox_ros_driver2"):]
+    sblock = svc[svc.index("DRIVER_ARGS=(--ros-args"):]
     sblock = sblock[:sblock.index(")")]
     want, got = _driver_params(block), _driver_params(sblock)
     assert want and got == want

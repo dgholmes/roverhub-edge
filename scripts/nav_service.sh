@@ -78,6 +78,17 @@
 # `kill -INT <MainPID>` -- is forwarded to both children, which shut down in
 # order; the script then exits 0 and Restart=always starts it again.
 #
+# Each child gets that SIGINT once. A child still alive NAV_STOP_GRACE_S
+# (15 s) later gets SIGTERM, and 5 s after that SIGKILL, so a stop always ends.
+# On 2026-12-09 a `Use this map` restart hung for good: the driver then ran
+# under `ros2 run`, whose Python wrapper took a second SIGINT while reaping
+# the driver, deadlocked on subprocess's waitpid lock and never exited. This
+# script waited on it, the unit stayed active with the same main process, and
+# the bridge refused every nav goal (docs/research-notes/_inbox/
+# 2026-12-09-use-this-map-nav-restart-hung-on-ros2-run.log). So the driver
+# is now the node binary itself, with no wrapper, and a second stop signals
+# only a child the first one missed.
+#
 # For tests: NAV_SERVICE_LIB=1 source scripts/nav_service.sh  loads the
 # functions and returns without doing anything.
 set -o pipefail
@@ -89,6 +100,13 @@ LIVOX_SETUP="$HOME/livox_ws/install/setup.bash"
 NAV_WS_SETUP="$HOME/roverhub/nav_ws/install/setup.bash"
 DDS_XML="$HOME/.config/roverhub/cyclonedds.xml"
 CFG="$HOME/livox_ws/install/livox_ros_driver2/share/livox_ros_driver2/config/MID360s_config.json"
+# The node `ros2 run livox_ros_driver2 livox_ros_driver2_node` would start,
+# run directly (header: "Stopping").
+DRIVER_NODE="$HOME/livox_ws/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node"
+# Stopping: seconds from SIGINT to SIGTERM, then to SIGKILL (header). From the
+# process environment, so a test can shorten it; not an env-file key.
+STOP_GRACE_S="${NAV_STOP_GRACE_S:-15}"
+STOP_TERM_S=5
 
 # Every key the env file may set. deploy/nav.env.example names exactly these
 # (tests/test_nav_service.py).
@@ -412,7 +430,7 @@ build_commands() {
     [[ "$CLOCK_WAIT" =~ ^[0-9]+$ ]] || refuse "NAV_CLOCK_WAIT_S must be whole seconds, not '$CLOCK_WAIT'"
 
     # xfer_format 0 = PointCloud2, which cloud_to_scan reads (nav_up.sh).
-    DRIVER_ARGS=(livox_ros_driver2 livox_ros_driver2_node --ros-args
+    DRIVER_ARGS=(--ros-args
         -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 -p publish_freq:=10.0
         -p output_data_type:=0 -p frame_id:=livox_frame -p user_config_path:="$CFG"
         -p cmdline_input_bd_code:=livox0000000001)
@@ -574,15 +592,59 @@ STACK_PID=""
 WATCH_PID=""
 PAUSE_PID=""
 STOPPING=false
+# The children already sent their SIGINT, " pid pid ": each gets one (header).
+INTERRUPTED=" "
+
+# SIGINT to the driver's and the stack's process groups, each once.
+interrupt_children() {
+    local p
+    for p in $DRIVER_PID $STACK_PID; do
+        case "$INTERRUPTED" in *" $p "*) continue ;; esac
+        INTERRUPTED="$INTERRUPTED$p "
+        kill -INT -- "-$p" 2>/dev/null
+    done
+}
 
 on_stop() {
     STOPPING=true
-    local p
-    for p in $DRIVER_PID $STACK_PID; do
-        kill -INT -- "-$p" 2>/dev/null
-    done
+    interrupt_children
     [ -n "$WATCH_PID" ] && kill -TERM -- "-$WATCH_PID" 2>/dev/null
     [ -n "$PAUSE_PID" ] && kill -TERM -- "-$PAUSE_PID" 2>/dev/null
+}
+
+children_alive() {
+    { [ -n "$DRIVER_PID" ] && kill -0 "$DRIVER_PID" 2>/dev/null; } ||
+        { [ -n "$STACK_PID" ] && kill -0 "$STACK_PID" 2>/dev/null; }
+}
+
+# After interrupt_children: wait for the driver and the stack to exit, giving
+# them STOP_GRACE_S, then SIGTERM to whatever is left, then SIGKILL (header).
+# Polls rather than a bare `wait`, which waits for ever on a child that never
+# exits -- the 2026-12-09 hang.
+reap_children() {
+    local waited=0 limit="$STOP_GRACE_S" sig p
+    for sig in TERM KILL; do
+        while children_alive && [ "$waited" -lt "$limit" ]; do
+            sleep 1 &
+            wait $! 2>/dev/null
+            waited=$((waited + 1))
+        done
+        children_alive || return 0
+        for p in $DRIVER_PID $STACK_PID; do
+            kill -0 "$p" 2>/dev/null || continue
+            echo "nav_service: pid $p still running ${waited} s after the stop; sending SIG$sig" >&2
+            kill "-$sig" -- "-$p" 2>/dev/null
+        done
+        limit=$((waited + STOP_TERM_S))
+    done
+    while children_alive && [ "$waited" -lt "$limit" ]; do
+        sleep 1 &
+        wait $! 2>/dev/null
+        waited=$((waited + 1))
+    done
+    if children_alive; then
+        echo "nav_service: a child survived SIGKILL; leaving it to systemd" >&2
+    fi
 }
 
 # A survey asked for the lidar: SIGINT to the driver and the stack, as a stop
@@ -590,15 +652,12 @@ on_stop() {
 # stays up; main() waits in yield_lidar and starts both again afterwards.
 stop_for_survey() {
     local p
-    for p in $DRIVER_PID $STACK_PID; do
-        kill -INT -- "-$p" 2>/dev/null
-    done
+    interrupt_children
     for p in $WATCH_PID $PAUSE_PID; do
         kill -TERM -- "-$p" 2>/dev/null
     done
-    while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
-        wait
-    done
+    reap_children
+    INTERRUPTED=" "
     DRIVER_PID=""
     STACK_PID=""
     WATCH_PID=""
@@ -644,7 +703,7 @@ main() {
 
     if [ "$dry_run" = true ]; then
         say "env file $NAV_ENV_FILE"
-        say "would run: ros2 run ${DRIVER_ARGS[*]}"
+        say "would run: $DRIVER_NODE ${DRIVER_ARGS[*]}"
         say "then after ${SETTLE} s: ros2 launch nav_stack nav.launch.py ${LAUNCH_ARGS[*]}"
         say "first waiting up to ${CLOCK_WAIT} s for a synchronised clock; restarting if it is set by more than ${CLOCK_JUMP_S} s"
         say "lending the lidar to a survey while $NAV_PAUSE_FILE exists"
@@ -664,6 +723,7 @@ main() {
         [ -f "$f" ] || refuse "no $f -- ROS 2, the Livox workspace and nav_ws must be built first (guide 15 §2)"
     done
     [ -f "$CFG" ] || refuse "no Mid-360S config at $CFG (guide 11)"
+    [ -x "$DRIVER_NODE" ] || refuse "no Mid-360S driver at $DRIVER_NODE -- build livox_ws first (guide 11)"
 
     # setup.bash reads unset variables, so no `set -u` in this script.
     # shellcheck disable=SC1090
@@ -706,7 +766,7 @@ main() {
 # jump, or a survey asking for the lidar (the one case that returns).
 run_stack() {
     say "starting the lidar driver"
-    start_logged driver.log ros2 run "${DRIVER_ARGS[@]}"
+    start_logged driver.log "$DRIVER_NODE" "${DRIVER_ARGS[@]}"
     DRIVER_PID=$!
     watch_pause &
     PAUSE_PID=$!
@@ -716,7 +776,7 @@ run_stack() {
     sleep "$SETTLE" &
     wait $! 2>/dev/null
     if [ "$STOPPING" = true ]; then
-        wait
+        reap_children
         exit 0
     fi
     if ! kill -0 "$PAUSE_PID" 2>/dev/null; then
@@ -743,12 +803,10 @@ run_stack() {
         rc=$?
         if [ "$STOPPING" = true ]; then
             # Both children have the SIGINT; wait for them to finish in order.
-            # Once more first: a stop that landed while a watcher was being
-            # started missed it, and `wait` would then wait on it for ever.
+            # Once more first: a stop that landed while a child or a watcher
+            # was being started missed it. on_stop signals only what it missed.
             on_stop
-            while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
-                wait
-            done
+            reap_children
             say "stopped"
             exit 0
         fi
@@ -760,9 +818,7 @@ run_stack() {
         if ! kill -0 "$WATCH_PID" 2>/dev/null; then
             echo "nav_service: stopping the stack so the lidar driver starts again on the corrected clock; systemd restarts the unit" >&2
             on_stop
-            while kill -0 "$DRIVER_PID" 2>/dev/null || kill -0 "$STACK_PID" 2>/dev/null; do
-                wait
-            done
+            reap_children
             exit 1
         fi
         if ! kill -0 "$DRIVER_PID" 2>/dev/null; then
