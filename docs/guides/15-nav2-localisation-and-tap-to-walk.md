@@ -1952,6 +1952,84 @@ send a pending run sooner, restart the bridge; to take one off the device,
 `scp -r` the folder. Never delete a folder while its run is being recorded.
 
 
+### 7.11 Multi-floor maps and SET_FLOOR (2026-12-10, schema 0.0.45)
+
+A map can have several floors (spec
+`docs/superpowers/specs/2026-12-10-multi-floor-maps-and-stair-missions-design.md`).
+The robot holds **every** floor, and changes floor in place: the nav stack is
+not restarted.
+
+**What the device holds.** "Use this map" downloads every floor into the map's
+directory. A floor that cannot be had is skipped, and the ack names it in
+`floors_skipped`. A floor whose hash disagrees with the cloud, or which is too
+large for the device, is one of those. The directory holds:
+
+```
+~/maps/<map_id>/floor<N>_localisation.{yaml,pgm}   every floor
+~/maps/<map_id>/floor<N>_planning.{yaml,pgm}       with Nav2
+~/maps/<map_id>/floor<N>_localisation_cloud.{pcd,json}  where the backend has one
+~/maps/<map_id>/zones.json        every floor's zones (each zone names its `floor`)
+~/maps/<map_id>/staircases.json   the staircases between floors
+~/maps/<map_id>/building.json     each floor's content hash and placement, building_hash
+```
+
+A single-floor map with no staircases writes neither `building.json` nor
+`staircases.json`, and hashes exactly as before. "Send to robot" may update
+any floor the device holds; a floor it does not hold is refused
+`REJECTED_FLOOR_NOT_HELD`. The registration and `/state` carry
+`nav_floor_index`, `nav_floor_hashes` and `building_hash`.
+
+**The zone gate** loads every floor's zones but enforces only the active
+floor's. A stairs zone, or a staircase, is found on any floor.
+
+**SET_FLOOR** `{map_id, floor_index, pose?}` (`robot_bridge/floor_switch.py`)
+works in two phases.
+
+1. **Swap.** Both map servers load the floor's yamls, the zone gate switches,
+   and the cloud localiser loads the floor's cloud (`/cloud_localiser/floor`).
+   The 3-D finder needs no swap: each request names its floor. The choice
+   file then records the floor, so a restart comes back on it. All of this
+   happens or none of it: a failure puts the old floor back.
+2. **Relocalise.** `/initialpose` goes out at `pose`. Without a pose, the
+   current pose is carried through both floors' placements. That needs a
+   **confirmed** placement on both floors, or the command is refused
+   `REJECTED_FLOOR_NOT_PLACED`. It also needs a localised robot, or it is
+   refused `REJECTED_FLOOR_NOT_LOCALISED`.
+3. **Confirmation.** The new floor's 3-D cloud must confirm the pose within
+   10 s, with a search of at most 3 m. That is the cloud localiser's own
+   locate, or the finder beside AMCL. A 2-D scan match alone does not count.
+   If nothing confirms it, the command fails `floor_relocalise_failed`, and
+   the robot stays on the new floor, not localised: set its position.
+
+SET_FLOOR is refused:
+- while a walk or survey is active;
+- under E-Stop;
+- while a map is being sent;
+- during a mission run, except when the bridge's own stairs step calls
+  `switch_floor(floor_index, pose=None, *, internal=True)`.
+
+**Check it on the device:**
+
+```bash
+ssh rover@<jetson> 'cat ~/.local/state/roverhub/nav_map.json'     # floor_index after a swap
+ssh rover@<jetson> 'ls ~/maps/<map_id>/'
+ssh rover@<jetson> 'journalctl -u roverhub-bridge --since -10m | grep "floor swap"'
+```
+
+⚠️ **Unverified on hardware.** All of this is tested against fakes only. None
+of the following has been run on a robot:
+- the 15 s swap budget, and how long the map servers and the cloud
+  localiser take to load a floor on the Orin;
+- the rclpy side of the floor selection and of the finder's per-floor maps;
+- the placement maths against a real two-floor building.
+
+Expect to tune `SWAP_LOAD_BUDGET_S` and `CLOUD_SELECT_WAIT_S` in
+`floor_switch.py` from the first measurements. When the finder or the cloud
+localiser starts, it builds the prepared cloud of any floor that has none
+cached, in the background. Until that is done, a swap under the cloud
+localiser fails and the old floor is put back.
+
+
 ## 8. When something's wrong
 
 | Symptom | Cause |
