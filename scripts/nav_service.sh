@@ -288,11 +288,16 @@ print("%s %s" % (d.get("map_id"), d.get("floor_index")))
 #     from the console -- the .json beside it names that map and floor
 #     (check_cloud_map's rule, but warned about here, never refused, and a
 #     cloud with no .json is not used: nothing says which map it is);
-#   * otherwise, with a map chosen from the console: the newest
-#     $NAV_SURVEYS_DIR/*/pipeline/localisation_cloud.pcd whose .json names that
-#     map and floor (NAV_SURVEYS_DIR from the process environment, default
-#     ~/surveys, where the survey pipeline and make_localisation_cloud.py
-#     write it). A Use this map then brings its own cloud with it.
+#   * otherwise, with a map chosen from the console: the map's own cloud,
+#     floor<N>_localisation_cloud.pcd beside its localisation yaml, when its
+#     .json names that map and floor -- what "Use this map" and "Send to
+#     robot" bring from the backend for a map made from a scan
+#     (robot_bridge/map_sync.py THE LOCALISATION CLOUD, 2026-12-10);
+#   * otherwise the newest $NAV_SURVEYS_DIR/*/pipeline/localisation_cloud.pcd
+#     whose .json names that map and floor (NAV_SURVEYS_DIR from the process
+#     environment, default ~/surveys, where the survey pipeline and
+#     make_localisation_cloud.py write it). A Use this map then brings its own
+#     cloud with it.
 FINDER_PCD=""
 
 # The newest of the .pcd paths given ($3...) whose .json names map $1 floor
@@ -318,7 +323,7 @@ print(best[1] if best else "")
 }
 
 find_finder_cloud() {
-    local found surveys
+    local found surveys own
     FINDER_PCD=""
     if [ -n "${NAV_CLOUD_PCD:-}" ]; then
         if [ ! -f "$NAV_CLOUD_PCD" ]; then
@@ -341,11 +346,22 @@ find_finder_cloud() {
         say "no 3-D finder: NAV_CLOUD_PCD is empty, and the maps are the env file's (no console choice names a map to look one up for) -- AMCL alone."
         return 0
     fi
+    own="$(dirname "$NAV_MAP_YAML")/floor${CHOICE_FLOOR}_localisation_cloud.pcd"
+    if [ -f "$own" ]; then
+        found="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$own" 2>/dev/null)"
+        found="${found//$'\r'/}"
+        if [ -n "$found" ]; then
+            FINDER_PCD="$(readlink -f "$found")"
+            say "3-D finder on map $CHOICE_MAP_ID floor $CHOICE_FLOOR's own localisation cloud (sent with the map): $FINDER_PCD"
+            return 0
+        fi
+        say "WARNING: $own is not recorded as map $CHOICE_MAP_ID floor $CHOICE_FLOOR (its .json); not used for the 3-D finder" >&2
+    fi
     surveys="${NAV_SURVEYS_DIR:-$HOME/surveys}"
     found="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$surveys"/*/pipeline/localisation_cloud.pcd 2>/dev/null)"
     found="${found//$'\r'/}"
     if [ -z "$found" ]; then
-        say "no 3-D finder: no localisation cloud for map $CHOICE_MAP_ID floor $CHOICE_FLOOR under $surveys -- AMCL alone. scripts/make_localisation_cloud.py makes one from the survey."
+        say "no 3-D finder: no localisation cloud for map $CHOICE_MAP_ID floor $CHOICE_FLOOR beside its map or under $surveys -- AMCL alone. scripts/make_localisation_cloud.py makes one from the survey; a map made from a scan gets one from the backend with Use this map."
         return 0
     fi
     FINDER_PCD="$(readlink -f "$found")"

@@ -132,7 +132,7 @@ def build(device, cloud, link=None, gate=None):
     gate = gate or build_zone_gate(str(device.zones), MAP, 0.4)
     sync = MapSync(map_id=MAP, zones_file=str(device.zones), nav_env_file=str(device.env), fetch=cloud.fetch,
                    link=link if link is not None else FakeLink(), zone_gate=gate,
-                   on_hash=lambda dev, relocalise: told.append((dev, relocalise)))
+                   on_hash=lambda dev, relocalise, *rest: told.append((dev, relocalise)))
     return sync, gate, told
 
 

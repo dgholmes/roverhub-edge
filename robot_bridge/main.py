@@ -1327,18 +1327,20 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # "Send to robot" (map_sync.py, SYNC_MAP, 0.0.26): replaces the map files
     # the nav stack and the zone gate run on, reloads them in place, and hands
     # the device's new map hash to everything that checks or publishes it.
-    def on_map_hash(device, relocalise: bool) -> None:
+    # `frame_moved` (map_sync THE FRAME): only a moved frame clears the saved
+    # pose; an edit in the same frame keeps it for the lidar to confirm.
+    def on_map_hash(device, relocalise: bool, frame_moved: bool = True) -> None:
         sender.set_nav_map_hash(device)
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
         if pose_memory is not None:
-            pose_memory.map_changed(device.hash, device.problem, relocalise)
+            pose_memory.map_changed(device.hash, device.problem, relocalise, frame_moved=frame_moved)
         publish_registration()
 
     # "Use this map" (USE_NAV_MAP, 0.0.29): map_sync has built the new map's
     # files, recorded the choice and restarted the nav stack; everything in
     # this process that names the map moves to it here, without a restart.
-    def on_map_switched(map_id: str, zones_file: str, device) -> None:
+    def on_map_switched(map_id: str, zones_file: str, device, frame_moved: bool = True) -> None:
         # Not localised on the new map. Said here, before the sender says it
         # too: the sender's word goes through NavLocalised.placement, which
         # under the cloud localiser a False does not move.
@@ -1348,7 +1350,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
         if pose_memory is not None:
-            pose_memory.map_switched(map_id, device.hash, device.problem)
+            pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)
         else:
             logger.info("this bridge started with no map, so the robot's position is not saved or restored "
                         "until the bridge restarts")

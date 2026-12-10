@@ -27,7 +27,9 @@ these hold:
   * during a walk, the latest walk check does not put the scan's best fit
     beyond nav_supervisor's limits (WALK_MIN_FIT, WALK_MAX_OFFSET_*);
   * the device has a map hash (map_integrity): a pose is only ever put back
-    on the very map files it was saved on.
+    on the very map files it was saved on -- or, since 2026-12-10, on an
+    edit of them that kept the map frame, re-keyed and marked for the lidar
+    to confirm (A MAP EDIT THAT KEEPS THE FRAME KEEPS IT).
 
 ...and it moved SAVE_MIN_MOVE_M / SAVE_MIN_TURN_DEG from the pose last saved,
 or the last save is SAVE_REFRESH_S old (so a robot that stands for days is
@@ -70,10 +72,10 @@ Nothing new goes on the wire: the robot's marker simply appears.
 
 WHEN IT CANNOT (2026-12-10, "2D tracks, 3D finds"). A restore the lidar
 could not confirm, and an episode with no usable saved pose at all (none,
-another map, too old, cleared by a survey or Use this map), ask the 3-D
-finder (cloud_find.py) to find the robot on the survey's cloud: near the
-saved pose then the whole map, or the whole map. On a device whose map has
-no localisation cloud nothing changes.
+another map, too old, cleared by a survey or by Use this map of another
+map), ask the 3-D finder (cloud_find.py) to find the robot on the map's
+localisation cloud: near the saved pose then the whole map, or the whole map.
+On a device whose map has no localisation cloud nothing changes.
 
 A SURVEY CLEARS IT (2026-11-16)
 -------------------------------
@@ -89,6 +91,29 @@ pose is saved again until an operator placement newer than the invalidation
 vouches for AMCL's pose as usual; until then AMCL's last pre-survey pose,
 still fresh while Nav2 is being stopped, cannot be written back.
 
+A MAP EDIT THAT KEEPS THE FRAME KEEPS IT (2026-12-10, operator)
+---------------------------------------------------------------
+Until 2026-12-10 any new localisation grid from "Send to robot" cleared the
+saved pose like a survey does. But most map edits never move the map frame:
+Clean 3D, a grid or planning edit and a zone change all rebuild or repaint
+cells on the same grid. On rover-jetson a Clean 3D save at 14:52 cleared the
+pose, the battery swap at 15:41 rebooted the Jetson, and nothing could place
+the robot again. So the map's FRAME decides now, not its content
+(map_sync.frame_moved: the localisation grid's width, height, resolution and
+origin, the same numbers map_hash keeps beside the pixels):
+
+  * same map id, frame unchanged (map_changed / map_switched with
+    frame_moved False): the saved pose is KEPT and re-keyed to the new map
+    hash, so a restart restores it. When the localisation grid's pixels
+    changed it is also marked `confirm` (the reason): it is a pose on an
+    older picture of the same frame. Nothing trusts it more than any saved
+    pose -- the restore still hands it to the lidar match (RESTORING), and an
+    unconfirmed match asks the 3-D finder and stops saving until the lidar
+    agrees. The mark goes with the next pose the lidar vouches for;
+  * another map id, a frame that moved or changed size, or a frame nobody
+    could read (frame_moved True, the default): cleared, as before;
+  * a survey (A SURVEY CLEARS IT) and an operator's explicit reset still clear.
+
 AN UNCONFIRMED RESTORE
 ----------------------
 is placed (the brief: keep the saved pose with modest variance), but nothing
@@ -102,7 +127,7 @@ import asyncio
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
@@ -171,6 +196,9 @@ class SavedPose:
     map_id: str
     map_hash: str
     robot_id: str
+    # Why this pose needs the lidar's word before it is trusted again (A MAP
+    # EDIT THAT KEEPS THE FRAME KEEPS IT), or None for a pose saved as usual.
+    confirm: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -197,8 +225,11 @@ def parse_saved(data: dict) -> SavedPose:
     for name in ("map_id", "map_hash", "robot_id"):
         if not isinstance(data.get(name), str) or not data[name]:
             raise StateFileError(f"{name} is {data.get(name)!r}")
+    confirm = data.get("confirm")
+    if confirm is not None and not isinstance(confirm, str):
+        raise StateFileError(f"confirm is {confirm!r}")
     return SavedPose(float(data["x"]), float(data["y"]), float(data["yaw"]), float(data["saved_at"]),
-                     data["map_id"], data["map_hash"], data["robot_id"])
+                     data["map_id"], data["map_hash"], data["robot_id"], confirm or None)
 
 
 def load_saved(path: Path) -> Optional[SavedPose]:
@@ -399,32 +430,83 @@ class PoseMemory:
         except Exception:  # noqa: BLE001
             logger.exception("clearing the robot's saved position failed")
 
-    def map_changed(self, map_hash: Optional[str], problem: Optional[str], relocalise: bool) -> None:
+    def _keep(self, previous_hash: Optional[str], map_hash: str, confirm: Optional[str]) -> None:
+        """Keep the saved pose across a map change that did not move the frame:
+        re-key it to `map_hash` on disk and here, marked `confirm` (or keeping
+        an earlier mark), with its own time -- it is no newer for being kept
+        (A MAP EDIT THAT KEEPS THE FRAME KEEPS IT). Only a pose saved on the
+        files the frame was compared against (`previous_hash`, this device's
+        hash before the change): one saved on older files was not restorable
+        before and is not made so. Nothing to keep: nothing written."""
+        saved = self.saved
+        self._last_written = None
+        self._last_write_at = None
+        if (saved is None or saved.map_id != self._map_id or saved.robot_id != self._robot_id
+                or previous_hash is None or saved.map_hash != previous_hash):
+            return
+        old_hash = saved.map_hash
+        kept = replace(saved, map_hash=map_hash, confirm=confirm or saved.confirm)
+        record = {
+            "version": POSE_VERSION, "robot_id": kept.robot_id,
+            "map_id": kept.map_id, "map_hash": kept.map_hash,
+            "x": kept.x_m, "y": kept.y_m, "yaw": kept.yaw_rad,
+            "saved_at": kept.saved_at, "saved_at_text": describe_time(kept.saved_at),
+            "kept_from_map_hash": old_hash,
+        }
+        if kept.confirm:
+            record["confirm"] = kept.confirm
+        self._writer.submit(record)
+        self.saved = kept
+        logger.info("kept the robot's saved position from %s across a map change (version %s, now %s)%s",
+                    describe_time(kept.saved_at), old_hash[:12], map_hash[:12],
+                    f": {kept.confirm} -- the lidar confirms it before it is used" if kept.confirm else "")
+
+    def map_changed(self, map_hash: Optional[str], problem: Optional[str], relocalise: bool,
+                    frame_moved: bool = True) -> None:
         """The map files were replaced while the bridge runs ("Send to robot",
-        map_sync.py): poses are saved under the new hash from now on. A new
-        localisation grid (`relocalise`) makes the saved pose meaningless --
-        AMCL starts over on it -- so it is cleared like a survey clears it.
-        Otherwise the pose still stands and is saved again at the next tick,
-        under the new hash. Never raises."""
+        map_sync.py): poses are saved under the new hash from now on.
+
+        A new localisation grid (`relocalise`) whose FRAME moved
+        (`frame_moved`: map_sync.frame_moved -- another size, resolution or
+        origin, or one nobody could read) makes the saved pose meaningless, so
+        it is cleared like a survey clears it. Otherwise (A MAP EDIT THAT KEEPS
+        THE FRAME KEEPS IT, 2026-12-10) the saved pose is kept and re-keyed to
+        the new hash -- marked for the lidar to confirm when the localisation
+        grid's pixels changed -- and saved again at the next tick the lidar
+        vouches for AMCL's pose. `frame_moved` defaults to True: a caller that
+        cannot say keeps the old behaviour. Never raises."""
         try:
+            previous = self._map_hash
             self._map_hash, self._map_problem = map_hash, problem
-            if relocalise:
+            if relocalise and frame_moved:
                 self.invalidate("the robot's map was replaced")
-            else:
+            elif map_hash is None:
+                # Nothing to key it to: it is not restored on a device with
+                # no hash anyway (decide_restore).
                 self._last_written = None
                 self._last_write_at = None
+            else:
+                self._keep(previous, map_hash,
+                           "the localisation grid was edited in the same frame" if relocalise else None)
         except Exception:  # noqa: BLE001
             logger.exception("updating the saved position for a new map failed")
 
-    def map_switched(self, map_id: str, map_hash: Optional[str], problem: Optional[str]) -> None:
+    def map_switched(self, map_id: str, map_hash: Optional[str], problem: Optional[str],
+                     frame_moved: bool = True) -> None:
         """This robot now runs another map ("Use this map", USE_NAV_MAP,
         0.0.29): a pose saved on the old one is in another frame and must
         never be put back, so it is cleared, and poses are saved under the new
-        map from the next placement on. Never raises."""
+        map from the next placement on. The same map used again with its frame
+        unchanged (`frame_moved` False: map_sync compared the grids) keeps the
+        pose, re-keyed and marked for the lidar to confirm, as map_changed
+        does. Never raises."""
         try:
-            old = self._map_id
+            old, previous = self._map_id, self._map_hash
             self._map_id, self._map_hash, self._map_problem = map_id, map_hash, problem
-            self.invalidate(f"the robot was switched from map {old or 'none'} to map {map_id}")
+            if old and map_id == old and not frame_moved and map_hash is not None:
+                self._keep(previous, map_hash, f"map {map_id} was used again with its frame unchanged")
+            else:
+                self.invalidate(f"the robot was switched from map {old or 'none'} to map {map_id}")
         except Exception:  # noqa: BLE001
             logger.exception("updating the saved position for a new map failed")
 
@@ -518,6 +600,10 @@ class PoseMemory:
         """Hand `saved` to the relay and log what became of it. Never raises."""
         now = self._clock() if now is None else now
         when = describe_time(saved.saved_at)
+        if saved.confirm:
+            # A pose kept across a map edit (A MAP EDIT THAT KEEPS THE FRAME
+            # KEEPS IT): the same lidar match as any restore decides.
+            when = f"{when} (kept across a map change: {saved.confirm})"
         try:
             placed = await self._link.restore_pose(saved.x_m, saved.y_m, saved.yaw_rad)
         except NavLinkError as exc:

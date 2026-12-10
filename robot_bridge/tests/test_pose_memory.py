@@ -974,3 +974,123 @@ def test_an_operator_placement_meanwhile_asks_nothing(tmp_path):
     link.placements += 1
     assert _tick_until(memory, 1.0, 60.0) == (None, None)
     assert finder.wants == []
+
+
+# ---- a map edit that keeps the frame keeps the pose (2026-12-10, operator) ---------------
+#
+# rover-jetson 2026-12-10: a Clean 3D save at 14:52 sent a new localisation grid
+# in the same frame; the saved pose was cleared, the Jetson rebooted at 15:41
+# and nothing could place the robot. Only a moved frame or another map clears
+# it now.
+
+NEW_HASH = "c" * 64
+
+
+def test_a_content_only_change_keeps_the_saved_pose_rekeyed_and_marked(tmp_path):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
+    record, = memory._writer.submitted
+    assert "invalidated" not in record
+    assert (record["x"], record["y"], record["yaw"], record["map_id"], record["map_hash"]) == (
+        1.0, 2.0, 0.5, MAP, NEW_HASH)
+    assert record["kept_from_map_hash"] == HASH and record["confirm"]
+    # its own time: a kept pose is no newer for being kept
+    assert record["saved_at"] == _record()["saved_at"]
+    assert memory.saved is not None and memory.saved.map_hash == NEW_HASH and memory.saved.confirm
+    # the file it wrote loads back as the same pose, and a restart restores it
+    write_state_file(tmp_path / "kept.json", record)
+    loaded = load_saved(tmp_path / "kept.json")
+    assert loaded == memory.saved
+    (tmp_path / "restart").mkdir()
+    again, _, _ = _memory(tmp_path / "restart", saved=record, map_hash=NEW_HASH)
+    pose, _ = _tick_until(again, 0.0, 30.0)
+    assert pose is not None and (pose.x_m, pose.y_m, pose.map_hash) == (1.0, 2.0, NEW_HASH)
+
+
+def test_a_planning_or_zones_change_keeps_the_pose_rekeyed_without_a_mark(tmp_path):
+    memory, _, _ = _memory(tmp_path, saved=_record())
+    memory.map_changed(NEW_HASH, None, relocalise=False, frame_moved=False)
+    record, = memory._writer.submitted
+    assert record["map_hash"] == NEW_HASH and "confirm" not in record and "invalidated" not in record
+
+
+@pytest.mark.parametrize("frame_moved", [True, None])
+def test_a_moved_frame_still_clears_the_pose(tmp_path, frame_moved):
+    """None: a caller that does not say (the default) -- as before 2026-12-10."""
+    memory, _, _ = _memory(tmp_path, saved=_record())
+    if frame_moved is None:
+        memory.map_changed(NEW_HASH, None, relocalise=True)
+    else:
+        memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=frame_moved)
+    record, = memory._writer.submitted
+    assert record["invalidated"] == "the robot's map was replaced"
+    assert memory.saved is None
+
+
+def test_another_map_id_still_clears_the_pose_even_with_the_same_frame(tmp_path):
+    memory, _, _ = _memory(tmp_path, saved=_record())
+    memory.map_switched("map-other", NEW_HASH, None, frame_moved=False)
+    record, = memory._writer.submitted
+    assert "switched" in record["invalidated"] and memory.saved is None
+
+
+def test_the_same_map_used_again_in_the_same_frame_keeps_the_pose(tmp_path):
+    memory, _, _ = _memory(tmp_path, saved=_record())
+    memory.map_switched(MAP, NEW_HASH, None, frame_moved=False)
+    record, = memory._writer.submitted
+    assert record["map_hash"] == NEW_HASH and record["confirm"] and "invalidated" not in record
+    memory._writer.submitted.clear()
+    memory.map_switched(MAP, "d" * 64, None)                 # frame moved (the default)
+    assert memory._writer.submitted[-1]["invalidated"] and memory.saved is None
+
+
+def test_a_cleared_pose_stays_cleared_across_a_content_only_change(tmp_path):
+    """A survey cleared it: an edit afterwards has nothing to keep, and the
+    survey's rule (no save until an operator placement) still holds."""
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.invalidate("survey sv-1")
+    memory._writer.submitted.clear()
+    memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
+    assert memory._writer.submitted == [] and memory.saved is None
+    link.pose(3.0, 4.0, 0.1, at=100.0)
+    assert not memory.save_tick(100.0)
+
+
+async def test_a_kept_pose_still_goes_through_the_lidar_match_and_unconfirmed_asks_the_finder(tmp_path, caplog):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
+    memory.finder = finder = WantRecorder()
+    link.answer = lambda x, y, yaw: PlacedPose(False, "poor_fit", x, y, yaw, 0.2)
+    pose, at = _tick_until(memory, 0.0, 30.0)
+    assert pose is not None and pose.confirm
+    with caplog.at_level(logging.INFO, logger="robot_bridge.pose_memory"):
+        await memory.restore(pose, at)
+    # handed to the relay's lidar match like any restore, never placed blindly
+    assert link.restored == [(1.0, 2.0, 0.5)]
+    assert "kept across a map change" in caplog.text and "NOT confirmed by the lidar" in caplog.text
+    assert [(s, h) for s, h, _ in finder.wants] == [("restore", (1.0, 2.0, 0.5))]
+    # nothing saved back while the lidar is against it
+    link.last_localisation = LocalisationVerdict(False, "an unconfirmed restore", at)
+    link.pose(1.0, 2.0, 0.5, at=at + 10.0)
+    assert not memory.save_tick(at + 10.0)
+
+
+def test_the_next_pose_the_lidar_vouches_for_drops_the_mark(tmp_path):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
+    memory._writer.submitted.clear()
+    link.last_localisation = LocalisationVerdict(True, "a matched placement", 99.0)
+    link.pose(1.0, 2.0, 0.5, at=100.0)
+    assert memory.save_tick(100.0)
+    record, = memory._writer.submitted
+    assert record["map_hash"] == NEW_HASH and "confirm" not in record
+    assert memory.saved.confirm is None
+
+
+def test_a_pose_saved_on_older_files_is_not_made_restorable_by_a_later_edit(tmp_path):
+    """Saved on version A, the device already on B (not restorable): an edit
+    B -> C in the same frame must not re-key it to C."""
+    memory, _, _ = _memory(tmp_path, saved=_record(map_hash="e" * 64))
+    memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
+    assert memory._writer.submitted == []
+    assert memory.saved is not None and memory.saved.map_hash == "e" * 64

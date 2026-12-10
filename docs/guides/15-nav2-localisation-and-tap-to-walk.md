@@ -797,6 +797,18 @@ robot**):
 * **It is never trusted blindly.** A restore the lidar could not confirm is
   logged as a WARNING, and the check before every walk (§6.2) matches the scan
   against it: if nothing fits, the walk is refused `REJECTED_NOT_LOCALISED`.
+* **A map edit keeps it (2026-12-10, edge branch `feat/auto-place`).** Send to
+  robot or Use this map of the map the robot already runs, after a Clean 3D,
+  a grid or planning edit or a zone change, no longer clears the saved
+  position when the localisation grid's **frame** is unchanged (the same
+  width, height, resolution and origin; only its pixels changed). The
+  position is kept, re-keyed to the new map hash (`kept_from_map_hash` in the
+  file) and, when the localisation grid's pixels changed, marked `confirm`:
+  the next restore goes through the lidar match like any other, and an
+  unconfirmed one asks the 3-D finder (§6.4). Another map, a frame that moved
+  or changed size (a trim, a re-survey), and a survey still clear it. Before
+  this, a Clean 3D at 14:52 on rover-jetson cleared it, the Jetson rebooted at
+  15:41 and nothing could place the robot.
 
 The outcome is in the bridge's log (Systems › Logs, or `journalctl -u
 roverhub-bridge`), in Set position's words:
@@ -853,7 +865,7 @@ is never applied.
 | Case | Search |
 |---|---|
 | After start, the restore was not confirmed | 3 m round the saved position, then the whole map |
-| After start, no usable saved position (none, other map, too old, cleared by a survey or Use this map) | the whole map |
+| After start, no usable saved position (none, other map, too old, cleared by a survey, a moved map frame or Use this map of another map) | the whole map |
 | Set position whose scan match is *unconfirmed* | 3 m round the operator's drag only, inside the 15 s ack deadline. A *confirmed* or *corrected* match is never searched again |
 | The pre-walk check or the idle check finds the robot lost | 3 m round AMCL's pose, then the whole map |
 
@@ -865,14 +877,33 @@ automatic ones at most once per 30 s, doubling after each refusal up to
 
 **Which cloud.** `nav_service.sh`, under AMCL: `NAV_CLOUD_PCD` if set and
 recorded (its `.json`) as the map chosen from the console; otherwise the
-newest `~/surveys/*/pipeline/localisation_cloud.pcd` recorded as that map and
-floor. None: no finder, and everything is exactly as before. A cloud of
-another map is warned about and not used; it never stops the stack. The
-dry run says which:
+map's own cloud beside its files, `~/maps/<map_id>/floor<i>_localisation_cloud.pcd`
+(below), when its `.json` names that map and floor; otherwise the newest
+`~/surveys/*/pipeline/localisation_cloud.pcd` recorded as that map and floor.
+None: no finder, and everything is exactly as before. A cloud of another map
+is warned about and not used; it never stops the stack. The dry run says
+which:
 
 ```bash
 ~/roverhub/roverhub-edge/scripts/nav_service.sh --dry-run | grep -i "finder"
 ```
+
+**Maps made from a scan bring their own cloud (2026-12-10, edge and backend
+branches `feat/auto-place`).** A scan map has no survey on the device, so
+until now it had no finder. The backend now keeps a localisation cloud for
+every floor built from a scan (`maps/localisation_cloud.py`: the cleaned scan
+points in the map frame, one per 5 cm voxel, from 0.5 m below to 4.2 m above the floor;
+PICT 2F: 500k points, 6 MB), rebuilds it on every Clean 3D save, and makes it
+on first request for a scan map saved before this. The bridge fetches it
+with the map (`robot_bridge/map_sync.py` THE LOCALISATION CLOUD): Use this map
+fetches it before the nav restart, so the finder starts on it; Send to robot
+fetches it after its ack, and a running finder loads it at its next request
+(one that was not running starts at the next nav start). It is written as
+`floor<i>_localisation_cloud.pcd` + `.json` beside the map's other files,
+checked against the record's sha256, map and floor; the finder's old `.npz`
+cache beside it is removed. A backend without it, a robot survey's map or a
+failed download change nothing (logged). It is not part of the map hash and
+never makes the console ask for Set position.
 
 **Cost.** Idle, the finder holds no map and subscribes to nothing. A request
 loads the prepared map from the cloud localiser's `.npz` cache (built once, at
