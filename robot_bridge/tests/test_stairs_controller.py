@@ -231,7 +231,12 @@ async def test_climbs_a_two_flight_switchback_and_switches_floor():
     await run(rig)
     # At the top of flight 2 (x < 0, y ~ 1.2), on the upper floor's map.
     assert rig.world.x < 0.0 and abs(rig.world.y - 1.2) < 0.25
-    assert rig.switched == [(1, None, True)]
+    [(floor, pose, internal)] = rig.switched
+    assert (floor, internal) == (1, True)
+    # Placed on the upper floor from odometry: exit_pose plus the offset from
+    # the top of flight 2 (its end at x=0, the robot a little past it).
+    assert pose[0] == pytest.approx(10.0 + rig.world.x, abs=0.05)
+    assert pose[1] == pytest.approx(10.0 + (rig.world.y - 1.2), abs=0.05)
     assert rig.phases()[0] == "entering"
     assert {"flight", "landing", "exiting"} <= set(rig.phases())
     assert rig.persisted[-1] is None and rig.controller.engaged is False
@@ -253,7 +258,9 @@ async def test_descends_the_same_staircase_reversed():
     await run(rig, "down")
     # Bottom of flight 1 (x < 0, y ~ 0), on the lower floor.
     assert rig.world.x < 0.0 and abs(rig.world.y) < 0.25
-    assert rig.switched == [(0, None, True)]
+    [(floor, pose, _internal)] = rig.switched
+    # Down, the geometry frame is the lower floor's: the pose is where it is.
+    assert floor == 0 and pose[:2] == pytest.approx((rig.world.x, rig.world.y), abs=0.05)
     assert all(vx > 0 for vx, _ in flight_samples(rig))
 
 
@@ -375,7 +382,7 @@ async def test_stop_mission_on_the_last_flight_completes_the_staircase():
 
     rig.at(15.0, on_flight_two)
     await run(rig)   # done: at the end floor, the floor switched
-    assert rig.switched == [(1, None, True)]
+    assert [s[0] for s in rig.switched] == [1]
     assert rig.world.x < 0.0
 
 
@@ -502,7 +509,7 @@ async def test_an_obstacle_on_a_flight_waits_says_excuse_me_and_goes_on():
     await run(rig)
     assert any(k == "excuse_me" for _t, k, _i in rig.voice.said)
     assert "holding" in rig.phases()
-    assert rig.switched == [(1, None, True)]
+    assert [s[0] for s in rig.switched] == [1]
 
 
 async def test_an_obstacle_that_stays_is_a_safe_stop_after_a_minute():
@@ -699,3 +706,68 @@ async def test_a_restart_under_the_latch_commands_nothing():
     rig.controller.request_stop("take_control")
     for _ in range(3):
         await rig.controller._sleep(1.0)
+
+
+async def test_an_estop_pressed_and_released_on_the_last_flight_still_ends_the_run():
+    rig = Rig()
+
+    def press():
+        rig.estop = True
+        rig.controller.request_stop("estop")
+        rig.at(rig.clock.t + 1.0, release)
+
+    def release():
+        rig.estop = False
+
+    when(rig, lambda: rig.controller._index == 2 and rig.controller.on_flight, press)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.trigger == "estop"
+    assert [s[0] for s in rig.switched] == [1]       # the staircase is done, the floor switched
+    assert "emergency" not in rig.adapter.states
+
+
+async def test_the_guard_after_a_release_wants_level_for_a_while_and_a_move():
+    rig = Rig()
+
+    def take():
+        rig.world.slow = 0.12
+        rig.controller.request_stop("take_control")
+
+    rig.at(6.0, take)
+    with pytest.raises(StairsStopped):
+        await run(rig)
+    assert rig.controller.left_on_flight
+    # balance_stand levels the body where it stands: not enough.
+    rig.world.on_flight_xy = lambda: False
+    for _ in range(20):
+        await rig.controller._sleep(0.1)
+        assert rig.controller.left_on_flight
+    # Walked off: level and moved.
+    rig.world.x += 1.0
+    await rig.controller._sleep(0.6)
+    assert not rig.controller.left_on_flight
+    assert rig.controller.state_refusal("ready") is None
+
+
+async def test_a_lazy_switch_floor_finds_the_switcher_when_used():
+    from stairs_wiring import resolve_switch_floor
+
+    sender = SimpleNamespace(floor_switcher=None)
+    lazy = resolve_switch_floor(sender, None)
+    assert not lazy.available()
+    rig = Rig()
+    rig.controller._switch_floor = lazy
+    with pytest.raises(RuntimeError, match="switch floor"):
+        await run(rig)
+    calls = []
+
+    async def switch_floor(floor, pose=None, *, internal=True):
+        calls.append((floor, internal))
+        return {"switched": True}
+
+    sender.floor_switcher = SimpleNamespace(switch_floor=switch_floor)
+    rig2 = Rig()
+    rig2.controller._switch_floor = lazy
+    await run(rig2)
+    assert calls == [(1, True)]

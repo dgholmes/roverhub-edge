@@ -117,6 +117,9 @@ FLIGHT_DONE_FRACTION = 0.8       # ... and >= 80 % of the run covered
 CLIMB_PITCH_DEG = 10.0
 CLIMB_CHECK_M = 1.0
 CLIMB_CHECK_FRACTION = 0.6
+# A robot left on a flight after a hold is off it once level for LEVEL_HOLD_S
+# and this far from where it was held.
+LEFT_MOVED_M = 0.5
 DEADLINE_FACTOR = 2.0            # remaining / climb speed x 2 + 5 s
 DEADLINE_MARGIN_S = 5.0
 HELP_EVERY_S = 30.0
@@ -305,6 +308,8 @@ class StairsController:
         self._stop_at_end = False
         self._holding_on_flight_after = False
         self._left_on_flight_carry = getattr(self, "_left_on_flight_carry", False)
+        self._left_level_since: Optional[float] = getattr(self, "_left_level_since", None)
+        self._left_at: Optional[Tuple[float, float]] = getattr(self, "_left_at", None)
         self._hold_started = asyncio.Event()
         self._release_pending: Optional[str] = None   # a take-over / stop waiting when a hold begins
         self._sent_estop = False                      # this controller sent `emergency`: send nothing after
@@ -327,7 +332,8 @@ class StairsController:
             raise RuntimeError("the staircase has no flight")
         needs_switch = (plan.start_floor is not None and plan.end_floor is not None
                         and plan.start_floor != plan.end_floor and plan.path)
-        if needs_switch and self._switch_floor is None:
+        available = getattr(self._switch_floor, "available", None)
+        if needs_switch and (self._switch_floor is None or (callable(available) and not available())):
             raise RuntimeError("this bridge cannot switch floor (SET_FLOOR is not available)")
         floor_now = self._floor_now()
         if floor_now is not None and plan.start_floor is not None and floor_now != plan.start_floor:
@@ -379,6 +385,10 @@ class StairsController:
                 raise StairsStopped("estop", "landing", "E-Stop at the end of the staircase; floor not switched")
             if needs_switch:
                 await self._switch_to(plan.end_floor)
+            if trigger == "estop":
+                # Pressed and released before the top: the staircase is done
+                # and the floor switched, but the run still ends estop.
+                raise StairsStopped("estop", "landing", "E-Stop during the staircase (released before the top)")
         except _PendingLevelStop:
             await self._level_stop_actions()
             raise StairsStopped(self._request or "stop", self._where_level()) from None
@@ -444,7 +454,17 @@ class StairsController:
         if not self._left_on_flight_carry or self._engaged:
             return False
         odom = self._fresh_odometry()
-        if odom is not None and abs(math.degrees(odom.pitch)) <= LEVEL_PITCH_DEG:
+        now = self._clock()
+        if odom is None or abs(math.degrees(odom.pitch)) > LEVEL_PITCH_DEG:
+            self._left_level_since = None
+            return True
+        # Level, and held level for LEVEL_HOLD_S having moved off where it
+        # was held (balance_stand can level the body on a slope in place).
+        if self._left_level_since is None:
+            self._left_level_since = now
+        moved = (self._left_at is None
+                 or math.hypot(odom.x - self._left_at[0], odom.y - self._left_at[1]) >= LEFT_MOVED_M)
+        if moved and now - self._left_level_since >= LEVEL_HOLD_S:
             self._left_on_flight_carry = False
             return False
         return True
@@ -776,6 +796,34 @@ class StairsController:
         except Exception:  # noqa: BLE001 -- the latch stands; say so loudly
             logger.exception("stairs: the deferred E-Stop's `emergency` failed")
 
+    def _end_pose(self) -> Optional[Tuple[float, float, float]]:
+        """Where the robot stands, in the END floor's frame, from odometry --
+        so the switch need not localise from scratch (floor_switch refuses
+        pose=None unless the robot is localised and both placements are
+        confirmed). Down: the geometry frame is the lower floor's. Up: the
+        offset from the last flight's top, carried onto exit_pose (assumed to
+        stand at that top, facing along the flight). None: no reading."""
+        odom = self._fresh_odometry()
+        plan = self._plan
+        if odom is None or plan is None or not plan.path:
+            return None
+        x, y, yaw = self._geometry_pose(odom)
+        if plan.direction == "down":
+            return (x, y, yaw)
+        if plan.exit_pose is None:
+            return None
+        last = next((s for s in reversed(self._segs) if s.kind == "flight"), None)
+        if last is None:
+            return None
+        h = last.heading
+        dx, dy = x - last.end[0], y - last.end[1]
+        fx = math.cos(-h) * dx - math.sin(-h) * dy
+        fy = math.sin(-h) * dx + math.cos(-h) * dy
+        ex, ey, eyaw = plan.exit_pose
+        return (ex + math.cos(eyaw) * fx - math.sin(eyaw) * fy,
+                ey + math.sin(eyaw) * fx + math.cos(eyaw) * fy,
+                _wrap(eyaw + _wrap(yaw - h)))
+
     def _floor_now(self) -> Optional[int]:
         if self._active_floor is None:
             return None
@@ -789,7 +837,7 @@ class StairsController:
         if self._switch_floor is None or floor is None:
             return
         try:
-            ok = self._switch_floor(floor, None, internal=True)
+            ok = self._switch_floor(floor, self._end_pose(), internal=True)
             if inspect.isawaitable(ok):
                 ok = await ok
         except Exception as exc:  # noqa: BLE001
@@ -1074,6 +1122,9 @@ class StairsController:
     def _finish(self, keep_persisted: bool = False) -> None:
         self._holding_on_flight_after = self._phase == "safe_stopped" and self._on_flight
         self._left_on_flight_carry = self._holding_on_flight_after
+        self._left_level_since = None
+        odom = self._fresh_odometry() if self._holding_on_flight_after else None
+        self._left_at = (odom.x, odom.y) if odom is not None else None
         self._engaged = False
         self._on_flight = False
         self._phase = None

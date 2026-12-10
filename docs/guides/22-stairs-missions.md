@@ -67,6 +67,11 @@ it leaves the spot:
   names the staircase while the robot stands away from its entry. It must be
   refused `notAtStairsEntry` with nothing moving. Then try a wheel robot or
   a non-climbable staircase, if you have one: also refused before moving.
+- **Pitch source.** Standing still, send a STATIC_POSE with pitch 10°, then
+  read the bridge log's stairs odometry pitch (or `rpy` on `lower_state`). It
+  must read about 10° with the right freshness. Every flight-end and
+  "no climb" decision rests on this reading: a flat or stale pitch makes the
+  robot think it is on level ground.
 - **The help call.** Run `python -c` against `VoiceLines.say("stairs_help",
   ignore_estop=True)` on the device, or leave a deadline test (H4) for it.
   Listen to the clip once.
@@ -119,6 +124,20 @@ one-flight staircase). Record:
 - **No LiveOps alarm or incident** is raised on a safe stop beyond StairsState
   on /state and the voice call. The step's `speedRatio` is ignored; the climb
   uses `STAIRS_SPEED_RATIO`.
+- **The floor switch's pose.** The bridge passes the robot's pose on the
+  end floor, worked out from odometry. Going up, it is `exit_pose` plus the
+  offset from the top of the last flight, which assumes `exit_pose` stands at
+  that top facing along the flight. The floor switcher still confirms it in
+  3-D. It is unverified whether it accepts the pose after a climb, and whether
+  its `busy` check stays quiet during a stairs step.
+- **The start-floor check is inert.** The controller refuses a staircase from
+  any floor but its start floor, but only when it is given the active floor.
+  `main.py` passes none yet, because the floors work has no public reader. The
+  "no climb" rule catches it instead: a flight that stays level for 1 m stops
+  on level ground. That rule trusts the pitch reading.
+- **The guard after a released hold** clears once the robot reads level for
+  0.5 s **and** is 0.5 m from where it was held. Check on the stairs that
+  `balance_stand` on a flight never reads level.
 - **Resume after a stop mid-staircase is not supported.** A stop on an
   intermediate landing ends the run.
 - **The built-in help clip** (`robot_bridge/voice_lines/stairs_help.pcm`) was

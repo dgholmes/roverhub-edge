@@ -99,8 +99,11 @@ STAIRS_TRIGGER_FOR_REASON = {
     "E-Stop": "estop",
     "operator took control": "take_control",
     "release of control": "take_control",
+    # Only a person's stop ends a safe-stop hold: an operator's Stop mission
+    # or a take-over. The running-time cap and anything unnamed are faults:
+    # finish to level ground, or hold and keep calling.
     "Stop mission": "stop_mission",
-    "time limit": "stop_mission",
+    "time limit": "fault",
     "low battery": "low_battery",
     "battery unknown": "battery_unknown",
     "unreachable": "fault",
@@ -111,7 +114,7 @@ STAIRS_TRIGGER_FOR_REASON = {
 
 
 def stairs_trigger_for(reason: str) -> str:
-    return STAIRS_TRIGGER_FOR_REASON.get(reason, "stop_mission")
+    return STAIRS_TRIGGER_FOR_REASON.get(reason, "fault")
 
 
 def _no_ack(_command: Command) -> None:
@@ -798,11 +801,14 @@ class CommandSender:
             command.failure_reason = RETURN_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
-        if command.type == "ESTOP" and estop_deferral is None:
+        if command.type == "ESTOP":
             # Every motion cut that needs no answer from the robot, before it is
             # asked anything: tracked motions first (a LINE_WALK kept walking
             # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive,
-            # then a stairs stream on level ground (deferred on a flight: none).
+            # then a stairs stream on level ground. On a flight too: only the
+            # `emergency` is deferred, and the stairs stream is not cut here
+            # (cut() leaves a flight to the controller); an operator's DRIVE
+            # or LINE_WALK after a released hold is cut like any other.
             for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs):
                 try:
                     await cut()
@@ -1090,6 +1096,11 @@ class CommandSender:
                     # On a flight: latched (above), the motor cut is the stairs
                     # controller's, on level ground. The ack says so.
                     command.result = estop_deferral.result()
+                    if self._stairs is not None and not self._stairs.engaged:
+                        # Left standing on a flight after a hold was released:
+                        # whatever the person started is cut; only the
+                        # `emergency` is not sent there.
+                        await self.stop_all_motion("E-Stop", nav_reason="estop")
                 else:
                     await self.stop_all_motion("E-Stop", nav_reason="estop")
                     await self._adapter.set_state(ESTOP_TARGET_STATE)

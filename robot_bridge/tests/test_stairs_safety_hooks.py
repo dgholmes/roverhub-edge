@@ -116,7 +116,8 @@ async def test_estop_on_a_flight_latches_acks_deferred_and_leaves_the_motors_to_
     assert done.result == {"deferred_until_level": True, "deadline_s": 12.0}
     assert b.rig.safety.estop_active                       # latched at once
     assert "emergency" not in adapter.set_state_calls      # motors not cut on the flight
-    assert len(adapter.cancel_motions_calls) == before_cancels
+    # Tracked motions are still cancelled (the stairs stream is not tracked).
+    assert len(adapter.cancel_motions_calls) == before_cancels + 1
     assert traversal.requests[0] == "estop"
     # Everything else is refused under the latch.
     refused = await b.rig.sender.handle_command(command("TAKE_CONTROL"))
@@ -184,7 +185,8 @@ def test_stop_reasons_map_to_the_controllers_triggers():
     assert stairs_trigger_for("operator took control") == "take_control"
     assert stairs_trigger_for("low battery") == "low_battery"
     assert stairs_trigger_for("battery unknown") == "battery_unknown"
-    assert stairs_trigger_for("time limit") == "stop_mission"
+    assert stairs_trigger_for("time limit") == "fault"
+    assert stairs_trigger_for("something new") == "fault"
     assert stairs_trigger_for("cloud lost") == "pause"
     assert stairs_trigger_for("fallen") == "fault"
 
@@ -444,7 +446,7 @@ async def test_real_controller_estop_through_the_sender_is_deferred_then_cut_on_
     rig.controller._estop_active = lambda: safety.estop_active
     done = await sender.handle_command(command("ESTOP"))
     assert done.result["deferred_until_level"] is True
-    assert "emergency" not in stub.set_state_calls and stub.cancel_motions_calls == []
+    assert "emergency" not in stub.set_state_calls
     with pytest.raises(StairsStopped):
         await climb
     assert rig.adapter.states[-1] == "emergency" and rig.world.x >= 2.7
@@ -469,6 +471,50 @@ async def test_real_controller_stop_all_motion_returns_at_the_hold_and_nothing_l
     await sender.stop_all_motion("low battery")
     assert rig.controller.engaged and sender.stairs_on_flight()
     assert rig.adapter.states == ["walk", "balance_stand"]
+    rig.controller.request_stop("stop_mission")
+    with pytest.raises(StairsStopped):
+        await climb
+
+
+async def test_an_estop_after_a_released_hold_cuts_the_persons_motions_but_not_the_motors(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.world.slow = 0.12
+    take = asyncio.ensure_future(sender.handle_command(command("TAKE_CONTROL")))
+    with pytest.raises(StairsStopped):
+        await climb
+    await take
+    assert rig.controller.left_on_flight
+    before = len(stub.cancel_motions_calls)
+    done = await sender.handle_command(command("ESTOP"))
+    assert done.current_stage == "execution_completed", done.failure_reason
+    assert done.result == {"deferred_until_level": True, "deadline_s": None, "holding_on_flight": True}
+    assert safety.estop_active
+    assert len(stub.cancel_motions_calls) > before      # the operator's motions are cut
+    assert "emergency" not in stub.set_state_calls
+
+
+async def test_an_estop_during_a_hold_through_the_sender_keeps_it_standing(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.world.slow = 0.12
+    await sender.stop_all_motion("low battery")          # returns as the hold begins
+    done = await sender.handle_command(command("ESTOP"))
+    assert done.result["holding_on_flight"] is True
+    assert "emergency" not in stub.set_state_calls and "emergency" not in rig.adapter.states
+    # The latch refuses Take control; Stop mission is the release then.
+    rig.controller.request_stop("stop_mission")
+    with pytest.raises(StairsStopped):
+        await climb
+
+
+async def test_the_time_cap_does_not_silence_the_call(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.world.slow = 0.12
+    await sender.stop_all_motion("time limit")
+    for _ in range(80):
+        await rig.controller._sleep(1.0)
+    assert rig.controller.engaged
+    helps = [k for _t, k, _i in rig.voice.said if k == "stairs_help"]
+    assert len(helps) >= 2
     rig.controller.request_stop("stop_mission")
     with pytest.raises(StairsStopped):
         await climb

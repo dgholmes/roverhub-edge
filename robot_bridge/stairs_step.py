@@ -209,6 +209,9 @@ class StairsPlan:
     # that is not the frame it is localised in -- a descent starts on the
     # upper floor. None: the robot's own map frame is the geometry frame.
     entry_in_geometry: Optional[Tuple[float, float, float]] = None
+    # Going up: the staircase's exit_pose (UPPER floor frame), where the
+    # robot is placed on the upper floor's map after the last flight.
+    exit_pose: Optional[Tuple[float, float, float]] = None
 
     @property
     def start_floor(self) -> Optional[int]:
@@ -265,10 +268,12 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
         entry = _pose(staircase.entry_pose)
         path = tuple(segments)
         geometry_entry = None
+        upper_exit = _pose(staircase.exit_pose)
     else:
         exit_pose = _pose(staircase.exit_pose)
         entry = (exit_pose[0], exit_pose[1], _reverse(exit_pose[2]))
         path = tuple((kind, end, start) for kind, start, end in reversed(segments))
+        upper_exit = None
         first = path[0]
         geometry_entry = (first[1][0], first[1][1],
                           math.atan2(first[2][1] - first[1][1], first[2][0] - first[1][0]))
@@ -280,6 +285,7 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
         speed_ratio=int(getattr(step, "speedRatio", 30) or 30),
         lower_floor=getattr(staircase, "lower_floor", None), upper_floor=getattr(staircase, "upper_floor", None),
         path=path, staircase_id=staircase.staircase_id, entry_in_geometry=geometry_entry,
+        exit_pose=upper_exit,
     )
 
 

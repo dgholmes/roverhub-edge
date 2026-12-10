@@ -63,14 +63,40 @@ def make_odometry(snapshot: Callable[[], Any], refreshed_at: Callable[[], Option
     return read
 
 
+class LazySwitchFloor:
+    """SET_FLOOR's internal path (multi-floor map work), looked up when used:
+    `owner.floor_switcher.switch_floor(floor_index, pose=None, *, internal=True)`
+    (floor_switch.FloorSwitcher, which main builds after the sender) or an
+    owner's own `switch_floor`. `available()`: one exists now."""
+
+    def __init__(self, *owners: Any) -> None:
+        self._owners = owners
+
+    def _find(self) -> Optional[Callable]:
+        for owner in self._owners:
+            if owner is None:
+                continue
+            switcher = getattr(owner, "floor_switcher", None)
+            fn = getattr(switcher, "switch_floor", None) if switcher is not None else None
+            if not callable(fn):
+                fn = getattr(owner, "switch_floor", None)
+            if callable(fn):
+                return fn
+        return None
+
+    def available(self) -> bool:
+        return self._find() is not None
+
+    def __call__(self, floor_index: int, pose=None, *, internal: bool = True):
+        fn = self._find()
+        if fn is None:
+            raise RuntimeError("this bridge cannot switch floor (no floor switcher)")
+        return fn(floor_index, pose, internal=internal)
+
+
 def resolve_switch_floor(*owners: Any) -> Optional[Callable]:
-    """SET_FLOOR's internal path (multi-floor map work): the first owner that
-    has `switch_floor(floor_index, pose=None, *, internal=True)`."""
-    for owner in owners:
-        fn = getattr(owner, "switch_floor", None)
-        if callable(fn):
-            return fn
-    return None
+    """The stairs controller's switch_floor: a LazySwitchFloor over `owners`."""
+    return LazySwitchFloor(*owners)
 
 
 def build_stairs_controller(
