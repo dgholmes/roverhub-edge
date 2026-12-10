@@ -54,6 +54,16 @@ WHAT IT DOES
 
 Every refusal has a reason in the status; nothing is applied silently.
 
+FLOORS (multi-floor maps, 0.0.45). Given `floor_dir`, `map_id` and `floor`
+(nav.launch.py, from the console's map choice), the status names the floor it
+runs on (`"floor": n`), and /cloud_localiser/floor (floor_clouds.py) swaps it
+in place: the new floor's prepared map is loaded from its cache (built if
+there is none -- slow, which the bridge's swap then refuses for), and a fresh
+LocaliserCore starts on it holding its start-up search for SWAP_STARTUP_HOLD_S,
+because the bridge's /initialpose on the new floor follows at once. Until the
+new map is ready the old floor's core keeps running, and the status keeps
+naming the old floor. Without `floor_dir` nothing here changes.
+
 The decisions are `LocaliserCore`'s, which imports no ROS: the tests and the
 bag replay (localiser/replay_node.py) drive it directly. `main` is the rclpy
 shell round it.
@@ -80,6 +90,7 @@ from typing import Callable, List, Optional, Sequence, Tuple  # noqa: E402
 import numpy as np  # noqa: E402
 
 from nav_stack import cloud_localiser as cl  # noqa: E402
+from nav_stack import floor_clouds  # noqa: E402
 
 Pose3 = Tuple[float, float, float]           # x, y, yaw (planar)
 
@@ -94,6 +105,9 @@ CROWD_LOST_M = 2.0
 IMU_WINDOW_S = 1.0
 IMU_STALE_S = 2.0
 STATUS_EVERY_S = 1.0
+# After a floor swap the bridge publishes /initialpose on the new floor at once;
+# a whole-map start-up search meanwhile would only hold that up.
+SWAP_STARTUP_HOLD_S = 15.0
 
 
 # --- planar poses ---------------------------------------------------------------------
@@ -175,7 +189,8 @@ class LocaliserCore:
     node calls it from its one worker thread, plus `initial_pose` from a
     callback, which only sets a field under the GIL."""
 
-    def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic,
+                 startup_hold_s: float = 0.0):
         self.cmap = cmap
         self.clock = clock
         self.state = "starting"
@@ -195,7 +210,8 @@ class LocaliserCore:
         self._crowd_since: Optional[float] = None
         self._crowd_from: Optional[Pose3] = None
         self._lost_tries = 0
-        self._next_startup = 0.0
+        # A floor swap's core waits startup_hold_s for /initialpose first.
+        self._next_startup = clock() + startup_hold_s if startup_hold_s > 0 else 0.0
         self.track_seconds: List[float] = []
         self.locate_seconds: List[float] = []
 
@@ -581,8 +597,11 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
         ("transform_tolerance", 1.0),        # AMCL's default: map -> odom is stamped this far ahead
         ("tf_rate_hz", 20.0),
         ("floor_slope_x", 0.1035), ("floor_slope_y", 0.0),   # nav2_quad.yaml's, while no IMU
+        # FLOORS: every floor's cloud beside the map; empty = cloud_pcd alone.
+        ("floor_dir", ""), ("map_id", ""), ("floor", 0),
     ])}
     log = node.get_logger()
+    floors_on = bool(str(p["floor_dir"]) and str(p["map_id"]))
     latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
     status_pub = node.create_publisher(String, "/cloud_localiser/status", latched)
@@ -593,7 +612,8 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
     level = ImuLevel(level_rotation(float(p["floor_slope_x"]), float(p["floor_slope_y"])))
 
     shared = {"core": None, "busy": False, "frames": 0, "status_t": 0.0, "status": None,
-              "cpu": (time.process_time(), time.monotonic()), "cpu_share": None, "level": "fixed"}
+              "cpu": (time.process_time(), time.monotonic()), "cpu_share": None, "level": "fixed",
+              "floor": int(p["floor"]), "swapping": None, "wanted": int(p["floor"])}
     lock = threading.Lock()
 
     def ros_now() -> float:
@@ -614,10 +634,29 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
             shared["cpu"] = (c1, w1)
         data["cpu_share"] = shared["cpu_share"]     # of one core, the whole process
         data["levelling"] = shared["level"]
-        key = json.dumps({k: data.get(k) for k in ("state", "reason", "locate")}, sort_keys=True)
+        if floors_on:
+            data["floor"] = shared["floor"]     # FLOORS: the floor whose cloud it runs on
+        key = json.dumps({k: data.get(k) for k in ("state", "reason", "locate", "floor")}, sort_keys=True)
         if force or key != shared["status"] or now - shared["status_t"] >= STATUS_EVERY_S:
             shared["status"], shared["status_t"] = key, now
             status_pub.publish(String(data=json.dumps(data)))
+
+    def prepare_floors() -> None:
+        """Every other floor's prepared map cached once, at the lowest
+        priority, so a swap only has to load it (FLOORS)."""
+        try:
+            os.nice(19)    # this thread only, on Linux: tracking comes first
+        except (AttributeError, OSError):
+            pass
+        for index, fc in sorted(floor_clouds.floor_clouds(str(p["floor_dir"]), str(p["map_id"])).items()):
+            if index == int(p["floor"]):
+                continue
+            try:
+                if not cache_path_for(fc.pcd, fc.planning_yaml).is_file():
+                    log.info("floor {}: preparing its map once, in the background".format(index))
+                    load_or_build_map(fc.pcd, fc.planning_yaml, log.info)
+            except Exception as error:  # noqa: BLE001 -- a swap will try (and say) again
+                log.error("floor {}: preparing its map failed: {}".format(index, error))
 
     def build() -> None:
         try:
@@ -628,11 +667,66 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
             with lock:
                 shared["core"] = LocaliserCore(cmap)
             log.info("ready: {:,} map points, waiting for a frame".format(len(cmap.points)))
+            if floors_on:
+                threading.Thread(target=prepare_floors, name="cloud_localiser_floors", daemon=True).start()
         except Exception as error:  # noqa: BLE001 -- say why, then exit for respawn
             log.fatal("cannot prepare the map: {}".format(error))
             os._exit(1)
 
     threading.Thread(target=build, name="cloud_localiser_build", daemon=True).start()
+
+    def swap_floor(floor: int) -> None:
+        """Load floor `floor`'s map, then run on it (FLOORS)."""
+        try:
+            fc = floor_clouds.floor_cloud(str(p["floor_dir"]), str(p["map_id"]), floor)
+            if fc is None:
+                log.error("floor {}: no localisation cloud of map {} in {}; staying on floor {}".format(
+                    floor, p["map_id"], p["floor_dir"], shared["floor"]))
+                return
+            cmap = load_or_build_map(fc.pcd, fc.planning_yaml, log.info)
+            with lock:
+                if shared["wanted"] != floor:
+                    # The bridge gave up meanwhile and put another floor back
+                    # (floor_switch.py restore): never swap under it.
+                    log.warn("floor {} loaded, but floor {} is wanted now: not swapped".format(
+                        floor, shared["wanted"]))
+                    return
+                shared["core"] = LocaliserCore(cmap, startup_hold_s=SWAP_STARTUP_HOLD_S)
+                shared["floor"] = floor
+            log.info("floor {}: running on {} ({:,} map points)".format(floor, fc.pcd, len(cmap.points)))
+            publish_status(force=True)
+        except Exception as error:  # noqa: BLE001 -- the old floor keeps running; the bridge times out
+            log.error("floor {}: cannot prepare its map ({}); staying on floor {}".format(
+                floor, error, shared["floor"]))
+        finally:
+            with lock:
+                shared["swapping"] = None
+                again = shared["wanted"] if shared["wanted"] not in (shared["floor"], floor) else None
+                if again is not None:
+                    shared["swapping"] = again
+            if again is not None:
+                threading.Thread(target=swap_floor, args=(again,), name="cloud_localiser_floor",
+                                 daemon=True).start()
+
+    def on_floor_select(msg) -> None:
+        if not floors_on:
+            return
+        floor = floor_clouds.parse_floor_select(msg.data, str(p["map_id"]))
+        if isinstance(floor, str):
+            log.warn("floor selection ignored: {}".format(floor))
+            return
+        with lock:
+            shared["wanted"] = floor
+            if floor == shared["floor"] or shared["swapping"] is not None:
+                # Already there, or a load is under way: swap_floor reads
+                # `wanted` when it ends and swaps (or not) to it then.
+                start = False
+            else:
+                shared["swapping"], start = floor, True
+        if not start:
+            publish_status(force=True)
+            return
+        threading.Thread(target=swap_floor, args=(floor,), name="cloud_localiser_floor", daemon=True).start()
 
     def lookup(target: str, source: str, stamp: Optional[Time]):
         try:
@@ -736,6 +830,9 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
         callback_group=sensors)
     node.create_subscription(PoseWithCovarianceStamped, "/initialpose", on_initialpose, 10,
                              callback_group=sensors)
+    node.create_subscription(String, floor_clouds.FLOOR_SELECT_TOPIC, on_floor_select, QoSProfile(
+        history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.VOLATILE), callback_group=timers)
     node.create_timer(1.0 / float(p["tf_rate_hz"]), on_tf_timer, callback_group=timers)
     node.create_timer(STATUS_EVERY_S, publish_status, callback_group=timers)
     executor = MultiThreadedExecutor(num_threads=3)

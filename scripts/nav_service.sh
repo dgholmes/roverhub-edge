@@ -486,11 +486,34 @@ build_commands() {
                 refuse "NAV_LOCALISER=cloud needs NAV_CLOUD_PCD, a survey's localisation_cloud.pcd (no file at '${NAV_CLOUD_PCD:-}'). Make one with scripts/make_localisation_cloud.py, or set NAV_LOCALISER=amcl."
             fi
             NAV_CLOUD_PCD="$(readlink -f "$NAV_CLOUD_PCD")"
+            # FLOORS (0.0.45): after SET_FLOOR the choice names another floor
+            # of the map; its own cloud beside the map stands in for a
+            # NAV_CLOUD_PCD recorded as another floor (which would refuse).
+            if [ -n "${CHOICE_MAP_ID:-}" ]; then
+                local mine own
+                mine="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$NAV_CLOUD_PCD" 2>/dev/null)"
+                if [ -z "${mine//$'\r'/}" ]; then
+                    own="$(dirname "$NAV_MAP_YAML")/floor${CHOICE_FLOOR}_localisation_cloud.pcd"
+                    mine="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$own" 2>/dev/null)"
+                    mine="${mine//$'\r'/}"
+                    if [ -n "$mine" ]; then
+                        say "cloud localiser on map $CHOICE_MAP_ID floor $CHOICE_FLOOR's own cloud ($mine): NAV_CLOUD_PCD is another floor's"
+                        NAV_CLOUD_PCD="$(readlink -f "$mine")"
+                    fi
+                fi
+            fi
             check_cloud_map
             LAUNCH_ARGS+=(localiser:=cloud cloud_pcd:="$NAV_CLOUD_PCD")
             ;;
         *) refuse "NAV_LOCALISER must be amcl or cloud, not '$NAV_LOCALISER'" ;;
     esac
+    # FLOORS (0.0.45): every floor of the chosen map sits beside its yaml; the
+    # 3-D nodes swap floor in place on SET_FLOOR. Nothing is added without a
+    # console choice, so such a stack is exactly as before.
+    if [ -n "${CHOICE_MAP_ID:-}" ]; then
+        LAUNCH_ARGS+=(floor_dir:="$(dirname "$NAV_MAP_YAML")" floor_map_id:="$CHOICE_MAP_ID"
+                      floor_index:="$CHOICE_FLOOR")
+    fi
     # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
     # Empty = the launch file's default: x and y measured, z a placeholder.
     if [ -n "${NAV_LIDAR_X:-}" ]; then

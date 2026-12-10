@@ -51,10 +51,15 @@ stdin  one JSON object per line:
          {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
                       "inflate_m": f}}         is a door open? (THE DOORWAY)
          {"find": {"id": n, "hint": {"x", "y", "yaw"} | null,
-                   "radius_m": f | null, "whole_map": bool, "wait_s": f}}
-                                                have the 3-D finder find the
+                   "radius_m": f | null, "whole_map": bool, "wait_s": f,
+                   "floor": n}}                 have the 3-D finder find the
                                                 robot, and seed AMCL with an
-                                                accepted answer (THE 3-D FINDER)
+                                                accepted answer (THE 3-D FINDER);
+                                                `floor` (optional, 0.0.45) is
+                                                the floor whose cloud to search
+         {"set_floor": {"id": n, "floor": n, "map_id": str,
+                        "wait_s": f}}           make floor `floor`'s cloud the
+                                                cloud localiser's (FLOORS)
        Goals and poses are in the `map` frame. A null goal yaw means "arrive
        facing the way the path arrives": planner_server is asked for the path
        first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
@@ -200,6 +205,9 @@ stdout one JSON object per line:
                           "whole_map": "agrees" | "disagrees" | null,
                           "settled": bool}}
                                                  one per find
+         {"set_floor_result": {"id": n, "floor": n, "ok": bool,
+                               "reason": str | null}}
+                                                 one per set_floor (FLOORS)
          {"speed_limit": {"value": float, "percentage": bool}}
                                                  each /speed_limit message
          {"rear": {"clear": bool}}               whether the box behind the body
@@ -554,6 +562,26 @@ Every find runs on its own thread, never the worker's: a whole-map search
 takes 10 s or more on the Jetson, and must hold up neither a placement nor a
 pre-walk check. Whether a finder is up is counted once a second with the
 localiser and sent as a `finder` line on each change.
+
+FLOORS (0.0.45, multi-floor maps; robot_bridge/floor_switch.py). The device
+holds every floor of its map, and SET_FLOOR swaps floor in place: the map
+servers reload by load_map, and the 3-D clouds follow here.
+
+  * A find line may name `floor`. The request to the finder then carries it,
+    and the finder (nav_stack cloud_finder_node.py) searches that floor's
+    cloud and echoes the floor it searched. An answer that does not echo the
+    floor asked for -- a finder older than floors, which searched whatever it
+    was started on -- is never applied: "refused", reason "no_map".
+  * A set_floor line publishes {"map_id", "floor"} on FLOOR_SELECT_TOPIC
+    (RELIABLE, VOLATILE: a localiser that starts later takes its floor from
+    its launch, which reads the choice file, never from an old selection; it
+    ignores another map's). Under the cloud localiser it then waits up to
+    `wait_s` (SET_FLOOR_WAIT_S by default) for a
+    status naming that floor -- the node loads the floor's cloud and starts
+    over on it -- and answers ok only then; a localiser that never names its
+    floor (older than floors) answers not ok, and the bridge refuses the
+    swap rather than track on the old floor's cloud. Under AMCL it answers ok
+    at once: AMCL's map is the localisation grid load_map has swapped.
 
 LIDAR CALIBRATION (2026-11-16). The bridge keeps measuring where the lidar
 sits (lidar_calibration.py, guide 16 §7), from two things only this child
@@ -940,6 +968,14 @@ CLOUD_STATUS_ERROR_EVERY_S = 30.0
 # The 3-D finder beside AMCL (THE 3-D FINDER in the module doc): nav_stack's
 # cloud_finder_node, and its contract's words exactly as it publishes them.
 FINDER_REQUEST_TOPIC = "/cloud_finder/request"
+# FLOORS: which floor's cloud the cloud localiser runs on (cloud_localiser_node).
+FLOOR_SELECT_TOPIC = "/cloud_localiser/floor"
+# How long a set_floor waits for the cloud localiser to name the new floor
+# (the bridge sends its own wait_s, within SET_FLOOR_WAIT_MAX_S): loading a
+# floor's prepared map from its cache is expected at ~1 s on the Orin
+# (unmeasured).
+SET_FLOOR_WAIT_S = 4.0
+SET_FLOOR_WAIT_MAX_S = 10.0
 FINDER_RESULT_TOPIC = "/cloud_finder/result"
 FIND_SEARCHES = ("near", "whole_map", "near+whole_map")
 FINDER_REASONS = ("ambiguous", "poor_fit", "crowded", "no_scan", "no_map", "no_tf", "busy", "error")
@@ -1286,7 +1322,7 @@ def parse_command_line(line: str) -> "dict | str":
         return "not an object"
     if len(obj) != 1:
         return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
-                "follow, clear_costmaps, route_options, doorway, find per line")
+                "follow, clear_costmaps, route_options, doorway, find, set_floor per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -1324,6 +1360,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_doorway(value)
     if key == "find":
         return _parse_find(value)
+    if key == "set_floor":
+        return _parse_set_floor(value)
     return f"unknown command {key!r}"
 
 
@@ -2859,6 +2897,10 @@ def parse_cloud_status(data) -> "dict | str":
     if not _finite(t):
         return "t must be a finite number"
     out["t"] = float(t)
+    # FLOORS: the floor whose cloud it runs on; absent from a node older than floors.
+    floor = obj.get("floor")
+    if type(floor) is int and floor >= 0:
+        out["floor"] = floor
     locate = obj.get("locate")
     if locate is None:
         out["locate"] = None
@@ -2952,6 +2994,21 @@ class LocaliserWatch:
             if self._status is None:
                 return None, None
             return self._status, now - self._at
+
+    def wait_floor(self, floor: int, timeout_s: float, clock=time.monotonic) -> bool:
+        """Wait until the latest status names `floor` (FLOORS). False after
+        `timeout_s`, or once the localiser is no longer the cloud one."""
+        deadline = clock() + timeout_s
+        with self._cond:
+            while True:
+                if self._mode != "cloud":
+                    return False
+                if self._status is not None and self._status.get("floor") == floor:
+                    return True
+                left = deadline - clock()
+                if left <= 0:
+                    return False
+                self._cond.wait(left)
 
     def locate_seq(self) -> int:
         """The latest finished locate's seq; -1 before any."""
@@ -3084,8 +3141,68 @@ def _parse_find(value) -> "dict | str":
     wait = value.get("wait_s", FIND_DEFAULT_WAIT_S)
     if not _finite(wait) or not 0 < wait <= FIND_WAIT_MAX_S:
         return f"find wait_s must be a number of seconds in (0, {FIND_WAIT_MAX_S:g}]"
-    return {"find": {"id": rid, "hint": hint, "radius_m": None if radius is None else float(radius),
-                     "whole_map": whole, "wait_s": float(wait)}}
+    floor = value.get("floor")
+    if floor is not None and not (type(floor) is int and floor >= 0):
+        return "find floor must be a floor index or null"
+    out = {"id": rid, "hint": hint, "radius_m": None if radius is None else float(radius),
+           "whole_map": whole, "wait_s": float(wait)}
+    if floor is not None:
+        out["floor"] = floor  # FLOORS; absent on a single-floor find, as before
+    return {"find": out}
+
+
+def _parse_set_floor(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "set_floor must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "set_floor needs an id"
+    floor = value.get("floor")
+    if not (type(floor) is int and floor >= 0):
+        return "set_floor floor must be a floor index"
+    map_id = value.get("map_id")
+    if not (isinstance(map_id, str) and map_id):
+        return "set_floor needs the map_id"
+    wait = value.get("wait_s", SET_FLOOR_WAIT_S)
+    if not _finite(wait) or not 0 < wait <= SET_FLOOR_WAIT_MAX_S:
+        return f"set_floor wait_s must be a number of seconds in (0, {SET_FLOOR_WAIT_MAX_S:g}]"
+    return {"set_floor": {"id": rid, "floor": floor, "map_id": map_id, "wait_s": float(wait)}}
+
+
+def floor_select_message(map_id: str, floor: int) -> str:
+    """FLOOR_SELECT_TOPIC's data: the localiser ignores another map's."""
+    return json.dumps({"map_id": map_id, "floor": int(floor)})
+
+
+def set_floor_result_line(request_id: int, floor: int, ok: bool, reason: "str | None") -> dict:
+    return {"set_floor_result": {"id": request_id, "floor": floor, "ok": bool(ok), "reason": reason}}
+
+
+class SetFloor:
+    """One set_floor (FLOORS), without ROS: `publish(floor)` sends the
+    selection on FLOOR_SELECT_TOPIC; `watch` is the LocaliserWatch."""
+
+    def __init__(self, watch: "LocaliserWatch", publish, emit, wait_s: float = SET_FLOOR_WAIT_S) -> None:
+        self._watch = watch
+        self._publish = publish
+        self._emit = emit
+        self._wait_s = wait_s
+
+    def run(self, request: dict) -> None:
+        rid, floor = request["id"], request["floor"]
+        wait_s = request.get("wait_s", self._wait_s)
+        self._publish(request["map_id"], floor)
+        if not self._watch.is_cloud():
+            self._emit(set_floor_result_line(rid, floor, True, None))
+            return
+        if self._watch.wait_floor(floor, wait_s):
+            self._emit(set_floor_result_line(rid, floor, True, None))
+            return
+        self._emit(set_floor_result_line(
+            rid, floor, False, f"the cloud localiser did not start on floor {floor}'s cloud within "
+            f"{wait_s:g}s (no cloud for that floor, or a localiser older than floors)"))
 
 
 def find_searched(hint, whole_map: bool) -> str:
@@ -3132,6 +3249,9 @@ def parse_finder_result(data) -> "dict | str":
     if obj.get("whole_map") not in (None, "agrees", "disagrees"):
         return f"unknown whole_map {obj.get('whole_map')!r}"
     out["searched"], out["whole_map"] = obj["searched"], obj.get("whole_map")
+    floor = obj.get("floor")
+    if type(floor) is int and floor >= 0:
+        out["floor"] = floor  # FLOORS: the floor it searched; absent from a finder older than floors
     return out
 
 
@@ -3268,10 +3388,16 @@ class CloudFind:
             body = {"token": token, "hint": hint, "whole_map": request["whole_map"]}
             if request["radius_m"] is not None:
                 body["radius_m"] = request["radius_m"]
+            floor = request.get("floor")
+            if floor is not None:
+                body["floor"] = floor
             self._send(body)
             answer = self._wait(token, deadline)
             if answer is None:
                 return say("unavailable", "timeout")
+            if floor is not None and answer.get("floor") != floor:
+                # FLOORS: a finder that did not search the floor asked for.
+                return say("refused", "no_map", dict(answer, accepted=False, reason="no_map"))
             if not answer["accepted"]:
                 return say("refused", answer["reason"], answer)
             pose = pose_tuple(answer["pose"])
@@ -4251,6 +4377,22 @@ def main() -> int:
 
     node.create_subscription(String, FINDER_RESULT_TOPIC, on_finder_result, finder_qos,
                              callback_group=MutuallyExclusiveCallbackGroup())
+
+    # FLOORS: the cloud localiser's floor. VOLATILE, never latched: the relay
+    # outlives nav restarts, and a localiser that starts later must take its
+    # floor from its launch (the choice file), never from an old selection.
+    floor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.VOLATILE)
+    floor_pub = node.create_publisher(String, FLOOR_SELECT_TOPIC, floor_qos)
+    set_floor = SetFloor(
+        localiser_watch,
+        lambda map_id, floor: floor_pub.publish(String(data=floor_select_message(map_id, floor))), _emit)
+
+    def run_set_floor(request: dict) -> None:
+        try:
+            set_floor.run(request)
+        except Exception as exc:  # noqa: BLE001 -- the bridge then hears no answer and says so
+            _emit({"error": f"set_floor failed: {exc!r}"})
     node.create_timer(1.0 / LOCALISER_CHECK_HZ, check_finder, callback_group=MutuallyExclusiveCallbackGroup())
 
     walk_monitor = WalkMonitor(
@@ -4762,6 +4904,10 @@ def main() -> int:
                     # seconds, and must hold up neither a cancel nor the worker.
                     threading.Thread(target=run_find, args=(command["find"],),
                                      name="cloud-find", daemon=True).start()
+                elif "set_floor" in command:
+                    # Its own thread (FLOORS): it may wait for the localiser.
+                    threading.Thread(target=run_set_floor, args=(command["set_floor"],),
+                                     name="set-floor", daemon=True).start()
                 else:
                     worker.submit("locate_check", check_pose, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child

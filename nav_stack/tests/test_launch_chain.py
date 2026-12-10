@@ -234,7 +234,11 @@ def test_the_cloud_localiser_is_given_its_cloud_the_planning_grid_and_the_frames
         "cloud_pcd": "ParameterValue(LaunchConfiguration('cloud_pcd'), value_type=str)",
         "planning_yaml": "ParameterValue(LaunchConfiguration('planning_map'), value_type=str)",
         "base_frame": "'base_link'", "odom_frame": "'odom'", "map_frame": "'map'",
-        "lidar_frame": "'livox_level'"}
+        "lidar_frame": "'livox_level'",
+        # FLOORS (0.0.45): every floor's cloud beside the map, swapped in place.
+        "floor_dir": "ParameterValue(LaunchConfiguration('floor_dir'), value_type=str)",
+        "map_id": "ParameterValue(LaunchConfiguration('floor_map_id'), value_type=str)",
+        "floor": "ParameterValue(LaunchConfiguration('floor_index'), value_type=int)",}
 
 
 def test_the_localiser_arguments_default_to_amcl_and_no_cloud():
@@ -323,7 +327,19 @@ def test_the_finder_is_given_its_cloud_the_planning_grid_and_the_frames():
         "cloud_pcd": "ParameterValue(LaunchConfiguration('finder_pcd'), value_type=str)",
         # the cloud localiser's planning_yaml too: one prepared-map cache for both
         "planning_yaml": "ParameterValue(LaunchConfiguration('planning_map'), value_type=str)",
-        "base_frame": "'base_link'", "odom_frame": "'odom'", "lidar_frame": "'livox_level'"}
+        "base_frame": "'base_link'", "odom_frame": "'odom'", "lidar_frame": "'livox_level'",
+        # FLOORS (0.0.45): every floor's cloud beside the map, swapped in place.
+        "floor_dir": "ParameterValue(LaunchConfiguration('floor_dir'), value_type=str)",
+        "map_id": "ParameterValue(LaunchConfiguration('floor_map_id'), value_type=str)",
+        "floor": "ParameterValue(LaunchConfiguration('floor_index'), value_type=int)",}
+
+
+def test_the_floor_arguments_default_to_one_cloud():
+    decls = {ast.literal_eval(c.args[0]): c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+             and getattr(c.func, "id", None) == "DeclareLaunchArgument"}
+    default = lambda name: next(ast.unparse(kw.value) for kw in decls[name].keywords
+                                if kw.arg == "default_value")
+    assert (default("floor_dir"), default("floor_map_id"), default("floor_index")) == ("''", "''", "'0'")
 
 
 def test_finder_pcd_defaults_to_none():

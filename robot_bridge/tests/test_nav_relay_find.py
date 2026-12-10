@@ -194,3 +194,30 @@ def test_the_finder_watch_says_each_change_once():
 def test_a_result_line_without_an_answer_has_null_numbers():
     out = find_result_line(1, "unavailable", "no_finder", "whole_map")["find_result"]
     assert out["x"] is None and out["fit"] is None and out["whole_map"] is None and out["settled"] is False
+
+
+# ---- floors (0.0.45, nav_relay_process FLOORS) --------------------------------------------
+
+
+def test_a_find_for_a_floor_asks_the_finder_for_it():
+    assert _line(floor=1)["find"]["floor"] == 1
+    assert "floor" not in _line()["find"]                       # single-floor: as before
+    assert isinstance(_line(floor=-1), str) and isinstance(_line(floor="1"), str)
+    rig = Rig(reply=lambda body: _answer(floor=body.get("floor")))
+    out = rig.run(floor=1)
+    assert rig.sent[0]["floor"] == 1 and out["outcome"] == "placed"
+
+
+def test_an_answer_that_does_not_echo_the_floor_is_never_applied():
+    """A finder older than floors searched whatever it was started on."""
+    rig = Rig(reply=lambda body: _answer())
+    out = rig.run(floor=2)
+    assert out["outcome"] == "refused" and out["reason"] == "no_map"
+    assert rig.published == []
+    rig = Rig(reply=lambda body: _answer(floor=0))
+    assert rig.run(floor=2)["outcome"] == "refused" and rig.published == []
+
+
+def test_a_result_without_a_floor_parses_as_before():
+    assert "floor" not in parse_finder_result(_answer())
+    assert parse_finder_result(_answer(floor=3))["floor"] == 3

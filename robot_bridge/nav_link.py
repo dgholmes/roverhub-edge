@@ -161,6 +161,10 @@ RESULT_TIMEOUT_S = 8.0
 # the child's own bounds on the map server (LOAD_MAP_WAIT_S + LOAD_MAP_CALL_S,
 # 20 s), plus serving the planning grid with unknown as occupied, plus a margin.
 LOAD_MAP_TIMEOUT_S = 30.0
+# A set_floor (nav_relay_process FLOORS): how long the child waits for the
+# cloud localiser, and how much longer the bridge waits for its answer.
+SET_FLOOR_WAIT_S = 4.0
+SET_FLOOR_ANSWER_MARGIN_S = 0.5
 MAP_KINDS = frozenset({"planning", "localisation"})
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
@@ -1280,7 +1284,8 @@ class NavLink:
         return answer
 
     async def find(self, hint: Optional[tuple[float, float, float]], *, radius_m: Optional[float] = None,
-                   whole_map: bool = False, wait_s: float = FIND_DEFAULT_WAIT_S) -> Optional[FindResult]:
+                   whole_map: bool = False, wait_s: float = FIND_DEFAULT_WAIT_S,
+                   floor: Optional[int] = None) -> Optional[FindResult]:
         """Have the 3-D finder find the robot (nav_relay_process THE 3-D
         FINDER): near `hint` (base_link's x, y, yaw in map; within `radius_m`,
         the finder's default when None), then the whole map when `whole_map`;
@@ -1291,10 +1296,25 @@ class NavLink:
         if it cannot be sent."""
         body = {"hint": None if hint is None else {"x": hint[0], "y": hint[1], "yaw": hint[2]},
                 "radius_m": radius_m, "whole_map": whole_map, "wait_s": wait_s}
+        if floor is not None:
+            # FLOORS: search that floor's cloud; the child refuses an answer
+            # that did not (nav_relay_process FLOORS).
+            body["floor"] = int(floor)
         answer = await self._request("find", body, "find_result", timeout_s=wait_s + FIND_ANSWER_MARGIN_S)
         if isinstance(answer, NavLinkError):
             logger.warning("3-D find sent, but %s", answer)
             return None
+        return answer
+
+    async def set_floor(self, map_id: str, floor: int, wait_s: float = SET_FLOOR_WAIT_S) -> Optional[str]:
+        """Make floor `floor` of `map_id` the cloud localiser's (nav_relay_process
+        FLOORS); the child waits up to `wait_s` for it. Returns None once the
+        child says it is done, else why not. Raises NavLinkError when it cannot
+        be sent or is not answered in time."""
+        answer = await self._request("set_floor", {"floor": int(floor), "map_id": map_id, "wait_s": wait_s},
+                                     "set_floor_result", timeout_s=wait_s + SET_FLOOR_ANSWER_MARGIN_S)
+        if isinstance(answer, NavLinkError):
+            raise answer
         return answer
 
     async def load_map(self, kind: str, yaml_path: str, nav2: str = "", obstacle_cloud: str = "",
@@ -1714,6 +1734,19 @@ class NavLink:
                 logger.info("nav relay load_map_result for request %d ignored: nothing is waiting for it", seq)
                 return
             future.set_result(answer)
+        elif "set_floor_result" in msg:
+            body = msg["set_floor_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            ok = body.get("ok") if isinstance(body, dict) else None
+            reason = body.get("reason") if isinstance(body, dict) else None
+            if type(seq) is not int or type(ok) is not bool or (reason is not None and not isinstance(reason, str)):
+                self._skip(raw)
+                return
+            answer = None if ok else (reason or "the floor was not selected")
+            (logger.info if ok else logger.warning)("nav relay set_floor %d: %s", seq, "done" if ok else answer)
+            future = self._pending.get(("set_floor_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
         elif "clear_costmaps_result" in msg:
             body = msg["clear_costmaps_result"]
             seq = body.get("id") if isinstance(body, dict) else None
