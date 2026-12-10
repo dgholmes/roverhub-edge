@@ -40,6 +40,10 @@ stdin  one JSON object per line:
                                                 is answered by goal_state lines
          {"clear_costmaps": {"id": n}}         clear both costmaps (a stuck
                                                 walk's "retry")
+         {"plan_length": {"id": n, "goal": [x, y], "start": [x, y] | null}}
+                                                how far it is to walk from
+                                                `start` (the robot when null)
+                                                to `goal` (see PLAN LENGTH)
          {"route_options": {"id": n, "robot": [x, y], "goal": [x, y],
                             "start": [x, y] | null, "stuck_at": [x, y] | null,
                             "block_m": f, "inflate_m": f, "budget_s": f}}
@@ -172,6 +176,12 @@ stdout one JSON object per line:
                                                  "narrowest_at", "turn_at_start",
                                                  "turn_at_narrowest"}; notes[0]
                                                  sums both up for the log
+         {"plan_length_result": {"id": n, "length_m": f | null,
+                                 "source": "planner" | "grid" | null,
+                                 "reason": str | null}}
+                                                 one per plan_length; reason
+                                                 "no_route" when neither the
+                                                 planner nor the grid has a way
          {"doorway_result": {"id": n, "state": "clear" | "blocked"
                                                | "unknown",
                              "reason": str | null}}
@@ -671,6 +681,18 @@ it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
     fresh local costmap or a door not wholly in its window. On its own short
     thread, like OTHER WAYS, and always answered.
 
+PLAN LENGTH (battery return, schema 0.0.46). The mission's battery check asks
+how far it is to walk home, or along the next leg, with a plan_length line,
+answered on its own short thread like OTHER WAYS. First planner_server
+(ComputePathToPose on PREPLAN_ACTION, `use_start` when a start is given),
+summing the plan's length in the map frame -- but only while NO walk goal is
+active: planner_server takes one goal at a time, and a request of ours would
+preempt the navigator's own replanning mid-walk. Then, or instead, the
+planning grid's static A* (route_options, no live obstacles) from the start,
+or from the robot. "no_route" means neither found a way; any other reason
+(no planning grid yet, a point off the map, a search out of time) means the
+length is not known.
+
 CHOOSING THE CONTROLLER (2026-11-24; tight_spot.py has the why and the
 rule). With reverse or sideways steps on, controller_server has two
 controllers: FollowPath, forward-only, and FollowPathTight, which may step
@@ -882,6 +904,10 @@ NAV_PATH_KEEPALIVE_S = 2.0
 # own action and the id nav2_quad.yaml's planner_server and the trees use.
 PREPLAN_ACTION = "compute_path_to_pose"
 PREPLAN_PLANNER_ID = "GridBased"
+# PLAN LENGTH: how long planner_server may take before the grid answers, and
+# the grid search's own budget. The bridge waits 2 s for the whole answer.
+PLAN_LENGTH_PLANNER_S = 1.0
+PLAN_LENGTH_GRID_BUDGET_S = 0.6
 # The longest a goal waits for its pre-plan before it is sent with the bearing.
 # NavFn on the site maps answers in tens of milliseconds; a planner that has
 # not answered in this long is busy, gone or preempted.
@@ -1283,6 +1309,55 @@ def doorway_job(request: dict, live=None, no_live_reason: "str | None" = None) -
     return {"doorway_result": {"id": request["id"], "state": state, "reason": reason}}
 
 
+def _parse_plan_length(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "plan_length must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "plan_length needs an id"
+    goal = _xy(value.get("goal"))
+    if goal is None:
+        return "plan_length goal must be [x, y]"
+    start = value.get("start")
+    if start is not None:
+        start = _xy(start)
+        if start is None:
+            return "plan_length start must be [x, y] or null"
+    return {"plan_length": {"id": rid, "goal": goal, "start": start}}
+
+
+def plan_length_result_line(request_id: int, length_m: "float | None", source: "str | None",
+                            reason: "str | None") -> dict:
+    """The line answering one plan_length (PLAN LENGTH)."""
+    return {"plan_length_result": {
+        "id": request_id, "length_m": None if length_m is None else round(float(length_m), 2),
+        "source": source if length_m is not None else None, "reason": None if length_m is not None else reason}}
+
+
+def path_length_m(points) -> "float | None":
+    """The length of a polyline of (x, y), or None for fewer than one point."""
+    if not points:
+        return None
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
+
+
+def plan_length_grid_job(request: dict, grid, robot: "tuple | None") -> dict:
+    """PLAN LENGTH's static fallback: the planning grid's A* from the
+    request's start, or from `robot`, to its goal."""
+    import route_options  # numpy: never at module level (the bridge imports this file)
+
+    origin = request.get("start") or robot
+    if origin is None:
+        return plan_length_result_line(request["id"], None, None, "no_pose")
+    result = route_options.compute_options(grid, origin, request["goal"], block_m=0.0,
+                                           budget_s=PLAN_LENGTH_GRID_BUDGET_S)
+    if result.routes:
+        return plan_length_result_line(request["id"], result.routes[0].length_m, "grid", None)
+    return plan_length_result_line(request["id"], None, None, result.reason or "no_route")
+
+
 def _parse_load_map(value) -> "dict | str":
     if not isinstance(value, dict):
         return "load_map must be an object"
@@ -1356,6 +1431,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_clear_costmaps(value)
     if key == "route_options":
         return _parse_route_options(value)
+    if key == "plan_length":
+        return _parse_plan_length(value)
     if key == "doorway":
         return _parse_doorway(value)
     if key == "find":
@@ -4605,6 +4682,71 @@ def main() -> int:
             _emit({"error": f"route options: {live.skipped_updates} local costmap update(s) did not fit its grid"})
         return live, None
 
+    def planner_length(request: dict) -> "float | None":
+        """PLAN LENGTH's first answer: planner_server's plan length, or None
+        (no server, a walk goal active, refused, failed, out of time)."""
+        if tracker.active() is not None:
+            return None  # never preempt the navigator's own planning
+        if not planner_client.wait_for_server(timeout_sec=PREPLAN_SERVER_WAIT_S):
+            return None
+        done = threading.Event()
+        out: dict = {"length": None, "handle": None}
+
+        def on_result(future) -> None:
+            try:
+                response = future.result()
+                if response.status == STATUS_SUCCEEDED:
+                    out["length"] = path_length_m(plan_in_map(response.result.path))
+            except Exception:  # noqa: BLE001 -- the grid answers instead
+                pass
+            done.set()
+
+        def on_response(future) -> None:
+            try:
+                handle = future.result()
+                if not handle.accepted:
+                    done.set()
+                    return
+                out["handle"] = handle
+                handle.get_result_async().add_done_callback(on_result)
+            except Exception:  # noqa: BLE001
+                done.set()
+
+        key = uuid.uuid4().bytes
+        path_feed.ignore(key)  # not one of a goal's own attempts
+        goal = ComputePathToPose.Goal()
+        gx, gy = request["goal"]
+        goal.goal = stamped(gx, gy, 0.0)
+        goal.planner_id = PREPLAN_PLANNER_ID
+        start = request.get("start")
+        if start is not None:
+            goal.start = stamped(start[0], start[1], 0.0)
+            goal.use_start = True
+        else:
+            goal.use_start = False
+        planner_client.send_goal_async(goal, goal_uuid=UUID(uuid=list(key))).add_done_callback(on_response)
+        if not done.wait(PLAN_LENGTH_PLANNER_S) and out["handle"] is not None:
+            out["handle"].cancel_goal_async()
+        return out["length"]
+
+    def run_plan_length(request: dict) -> None:
+        """PLAN LENGTH: always answered."""
+        try:
+            try:
+                length = planner_length(request)
+            except Exception as exc:  # noqa: BLE001 -- the grid still answers
+                _emit({"error": f"plan length: planner failed: {exc!r}"})
+                length = None
+            if length is not None:
+                _emit(plan_length_result_line(request["id"], length, "planner", None))
+                return
+            with state_lock:
+                pose = state["pose"]
+            _emit(plan_length_grid_job(request, plan_grid(), pose))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"plan length failed: {exc!r}"})
+            _emit(plan_length_result_line(request["id"], None, None, "failed"))
+
     def run_route_options(request: dict) -> None:
         try:
             try:
@@ -4878,6 +5020,11 @@ def main() -> int:
                     # a cancel read after it (OTHER WAYS).
                     threading.Thread(target=run_route_options, args=(command["route_options"],),
                                      name="route-options", daemon=True).start()
+                elif "plan_length" in command:
+                    # Its own thread (PLAN LENGTH): up to a second for the
+                    # planner, then the grid, must not hold up a cancel.
+                    threading.Thread(target=run_plan_length, args=(command["plan_length"],),
+                                     name="plan-length", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
                 elif "skip_wait" in command:

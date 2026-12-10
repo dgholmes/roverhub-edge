@@ -194,6 +194,9 @@ CLEAR_COSTMAPS_TIMEOUT_S = 16.0
 # A doorway answer (door prompts, 0.0.43) is asked for once a second while a
 # leg approaches or waits at a door: one that takes longer is "unknown".
 DOORWAY_TIMEOUT_S = 1.5
+# PLAN LENGTH (battery return, 0.0.46): the mission's battery check waits this
+# long for a path length, then falls back to the straight line.
+PLAN_LENGTH_TIMEOUT_S = 2.0
 DOORWAY_STATES = ("clear", "blocked", "unknown")
 # A find's answer may come this long after its own wait (the child waits up to
 # wait_s, then up to RESEED_SETTLE_S for TF).
@@ -368,6 +371,22 @@ class RouteOptionLine:
     points: tuple[tuple[float, float], ...]
     length_m: float
     end: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class PlanLength:
+    """The child's answer to plan_length (nav_relay_process PLAN LENGTH):
+    `length_m` and where it came from ("planner" or "grid"), or None and
+    why -- "no_route" when neither found a way, anything else when the
+    length is simply not known."""
+
+    length_m: Optional[float]
+    source: Optional[str]
+    reason: Optional[str]
+
+    @property
+    def unreachable(self) -> bool:
+        return self.length_m is None and self.reason == "no_route"
 
 
 @dataclass(frozen=True)
@@ -735,6 +754,20 @@ def _route_option(obj) -> Optional[RouteOptionLine] | bool:
     if any(p is None for p in parsed):
         return False
     return RouteOptionLine(oid, tuple(parsed), float(length), end)
+
+
+def _plan_length(body) -> Optional[PlanLength]:
+    """A plan_length_result body, or None if it is malformed."""
+    if not isinstance(body, dict):
+        return None
+    length, source, reason = body.get("length_m"), body.get("source"), body.get("reason")
+    if length is not None:
+        if type(length) not in (int, float) or not math.isfinite(length) or length < 0:
+            return None
+        if source not in ("planner", "grid"):
+            return None
+        return PlanLength(float(length), source, None)
+    return PlanLength(None, None, reason if isinstance(reason, str) else None)
 
 
 def _route_options(obj) -> Optional[RouteOptions]:
@@ -1207,6 +1240,17 @@ class NavLink:
         if static:
             body["static"] = True
         answer = await self._request("route_options", body, "route_options_result", timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            raise answer
+        return answer
+
+    async def plan_length(self, goal, *, start=None, timeout_s: float = PLAN_LENGTH_TIMEOUT_S) -> PlanLength:
+        """How far it is to walk to `goal` (x, y), from `start` or the robot
+        (nav_relay_process PLAN LENGTH; battery return, 0.0.46). Raises
+        NavLinkError when it cannot be sent or is not answered in time."""
+        body = {"goal": [float(goal[0]), float(goal[1])],
+                "start": None if start is None else [float(start[0]), float(start[1])]}
+        answer = await self._request("plan_length", body, "plan_length_result", timeout_s=timeout_s)
         if isinstance(answer, NavLinkError):
             raise answer
         return answer
@@ -1856,6 +1900,16 @@ class NavLink:
             if body["available"] != self.finder_available:
                 logger.info("nav 3-D finder: %s", "up (beside AMCL)" if body["available"] else "not running")
             self.finder_available = body["available"]
+        elif "plan_length_result" in msg:
+            body = msg["plan_length_result"]
+            answer = _plan_length(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                self._skip(raw)  # the waiter times out: the length is not known
+                return
+            future = self._pending.get(("plan_length_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
         elif "doorway_result" in msg:
             body = msg["doorway_result"]
             seq = body.get("id") if isinstance(body, dict) else None

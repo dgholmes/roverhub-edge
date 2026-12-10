@@ -47,6 +47,10 @@ cancels it.
 RETURN (Return home, 0.0.33) is the same goal with `purpose="return"`, which
 NavGoalStatus carries so the console can say "Returning home" and "Home".
 Nothing else differs; the later tag alignment hooks into `_arrived()`.
+Battery return (0.0.46) adds two more, both a mission's own goals under its
+hold: "battery_return" (the walk home for a battery swap, sent as the
+mission's RETURN) and "approach" (a continued part's walk back to where the
+patrol stopped, sent as the mission's NAV_GOTO). Only the label differs.
 
 ENDING
 ------
@@ -578,7 +582,9 @@ class NavGoalController:
         self._arm_owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
         # What the goal is for (NavGoalStatus.purpose, 0.0.33): "return" for a
-        # RETURN (Return home), "goto" otherwise. Kept across a resend.
+        # RETURN (Return home), "battery_return" / "approach" for a mission's
+        # battery return and walk back (0.0.46), "goto" otherwise. Kept across
+        # a resend.
         self._purpose = "goto"
         # The option being walked (NavRouteOption), None for the goal itself;
         # how many options this goal has taken.
@@ -1529,6 +1535,13 @@ class NavGoalController:
         """The pre-walk check (NavLink.check_localisation). Raises NavLinkError
         when it cannot run. The caller never asks while a goal walks."""
         return await self._link.check_localisation()
+
+    async def plan_length(self, goal, start=None, timeout_s: Optional[float] = None):
+        """How far it is to walk to `goal` (x, y) from `start` or the robot
+        (NavLink.plan_length; battery return, 0.0.46). Raises NavLinkError
+        when the relay does not answer in time."""
+        kwargs = {} if timeout_s is None else {"timeout_s": timeout_s}
+        return await self._link.plan_length(goal, start=start, **kwargs)
 
     def now(self) -> float:
         """This controller's clock: the one NavLink stamps its samples with."""
