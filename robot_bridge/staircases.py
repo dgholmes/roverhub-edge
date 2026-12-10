@@ -82,6 +82,26 @@ class StaircaseFile:
         return self._by_id.get(staircase_id)
 
 
+def parse_staircases(entries: Any) -> Dict[str, Any]:
+    """START_MISSION's `staircases` (the SiteMap.staircases entries the route
+    uses, sent by the backend with the run) by id. Raises ValueError on a
+    malformed list or entry: a run is not started on a staircase it cannot read."""
+    if entries is None:
+        return {}
+    if not isinstance(entries, list):
+        raise ValueError("staircases is not a list")
+    by_id: Dict[str, Any] = {}
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"staircases[{i}] is not an object")
+        try:
+            staircase = _parse(entry)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"staircases[{i}] is not a staircase: {exc}") from None
+        by_id[staircase.staircase_id] = staircase
+    return by_id
+
+
 def staircase_file_for(zones_file: Optional[str]) -> Optional[StaircaseFile]:
     """The staircases file beside the map's zones file, or None without one."""
     if not zones_file:
@@ -89,4 +109,4 @@ def staircase_file_for(zones_file: Optional[str]) -> Optional[StaircaseFile]:
     return StaircaseFile(os.path.join(os.path.dirname(os.path.abspath(zones_file)), FILE_NAME))
 
 
-__all__ = ["FILE_NAME", "StaircaseFile", "staircase_file_for"]
+__all__ = ["FILE_NAME", "StaircaseFile", "parse_staircases", "staircase_file_for"]

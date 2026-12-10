@@ -478,6 +478,11 @@ class CommandSender:
         # This bridge's staircases (staircases.StaircaseFile.lookup), for
         # START_MISSION's check of a Stairs step naming a staircaseId.
         self.staircase_lookup = None
+        # The staircases the current run's route uses, as START_MISSION carried
+        # them (params `staircases`, the backend's contract); read before the
+        # file. Replaced by each START_MISSION.
+        self._run_staircases: dict = {}
+        self.run_building_hash: Optional[str] = None
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
@@ -632,6 +637,14 @@ class CommandSender:
         self._stairs = stairs
         if staircase_lookup is not None:
             self.staircase_lookup = staircase_lookup
+
+    def lookup_staircase(self, staircase_id: str):
+        """A Stairs step's staircase: the one START_MISSION carried, else this
+        bridge's staircases.json (staircase_lookup), else None."""
+        staircase = self._run_staircases.get(staircase_id)
+        if staircase is None and self.staircase_lookup is not None:
+            staircase = self.staircase_lookup(staircase_id)
+        return staircase
 
     def stairs_on_flight(self) -> bool:
         """The robot is on a flight of stairs (moving, finishing or holding),
@@ -2017,6 +2030,15 @@ class CommandSender:
                 f"REJECTED_INVALID_PROGRAM: the program's steps are not valid "
                 f"({exc.error_count()} error(s); first at {where}: {first['msg']})"
             ) from None
+        # The staircases the route climbs (0.0.45): carried with the run.
+        try:
+            from staircases import parse_staircases
+            run_staircases = parse_staircases(params.get("staircases"))
+        except ValueError as exc:
+            raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
+        self._run_staircases = run_staircases
+        building_hash = params.get("building_hash")
+        self.run_building_hash = building_hash if isinstance(building_hash, str) else None
         # Refused whole, before anything moves, rather than failing at the step:
         # a program that carries the control plane is not one to half-run.
         # safety_manager refuses the same steps again at the gate.
@@ -2028,7 +2050,7 @@ class CommandSender:
             problem = start_problem(
                 steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav,
                 stairs_unsupported=lambda: executor.stairs_unsupported_reason(robot_type),
-                staircase_lookup=self.staircase_lookup,
+                staircase_lookup=self.lookup_staircase,
             )
         except UnknownStepKind as exc:
             raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None

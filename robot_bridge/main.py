@@ -1482,7 +1482,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
             stairs_traversal=stairs_controller,
-            staircase_lookup=staircase_lookup,
+            staircase_lookup=sender.lookup_staircase,
         ),
         make_reporter_factory(config, connection,
                               on_event=run_tracer.on_event if run_tracer is not None else None),

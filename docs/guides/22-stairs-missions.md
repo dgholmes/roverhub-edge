@@ -41,7 +41,8 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_CLIMB_SPEED_MPS` | `0.2` | Ground speed, **for the finishing deadline only**. An estimate from 11-29 |
 | `STAIRS_YAW_SIGN` | `1` | Which way a positive yaw rate turns the robot on the raw stream |
 
-The staircase comes from `staircases.json` beside the map's `zones.json`, which
+The staircase comes from START_MISSION's `staircases` param (the backend sends the
+entries the route uses), else from `staircases.json` beside the map's `zones.json`, which
 the multi-floor map work writes when the map is sent to the robot.
 
 ## 3. Before any session

@@ -11,6 +11,7 @@ flight ends only when the test lets it, so every step of the hand-off is seen.
 """
 import asyncio
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -518,3 +519,62 @@ async def test_the_time_cap_does_not_silence_the_call(make_config):
     rig.controller.request_stop("stop_mission")
     with pytest.raises(StairsStopped):
         await climb
+
+
+# --- the backend's contract: START_MISSION carries the staircases; where a leg ends ---------------
+
+
+async def _staircase_bridge(make_config, x, y, heading_deg, direction):
+    from test_stairs_missions import FakeTraversal
+
+    traversal = FakeTraversal()
+    b = await bridge(make_config, traversal)
+    b.host._staircase_lookup = b.rig.sender.lookup_staircase
+    b.rig.position.x_m, b.rig.position.y_m = x, y
+    original = b.rig.position.get_position
+    b.rig.position.get_position = lambda: original().model_copy(update={"heading_deg": heading_deg})
+    step = {"kind": "stairs", "blockId": "st", "label": "Stairs", "staircaseId": "sc-1", "direction": direction}
+    command_ = Command(command_id="start-sc", robot_id="robot-dev-01", type="START_MISSION", label="start",
+                       initiated_by="operator-1",
+                       params={"run_id": RUN, "steps": [step], "max_duration_s": None,
+                               "staircases": STAIRCASE_JSON["staircases"], "building_hash": "bh-1"})
+    started = await b.rig.sender.handle_command(command_)
+    await settle()
+    return b, traversal, started
+
+
+async def test_an_ascent_starts_where_the_route_leg_ends_at_entry_pose_facing_its_yaw(make_config):
+    b, traversal, started = await _staircase_bridge(make_config, -0.2, 0.0, 0.0, "up")
+    assert started.current_stage == "execution_completed", started.failure_reason
+    assert await b.ended() == ("completed", None)
+    assert [(p.staircase_id, p.direction) for p in traversal.walked] == [("sc-1", "up")]
+    assert b.rig.sender.run_building_hash == "bh-1"
+
+
+async def test_a_descent_starts_at_exit_pose_facing_down_the_stairs(make_config):
+    # exit_pose (10, 10, ~pi): the leg ends there facing yaw + pi, i.e. ~0 rad.
+    b, traversal, started = await _staircase_bridge(make_config, 10.0, 10.0, 0.0, "down")
+    assert started.current_stage == "execution_completed", started.failure_reason
+    assert await b.ended() == ("completed", None)
+    [plan] = traversal.walked
+    assert plan.direction == "down" and plan.entry_xy == (10.0, 10.0)
+    assert abs(math.remainder(plan.heading_rad - (3.14159 + math.pi), 2 * math.pi)) < 1e-6
+    # Walked top -> bottom: flight 2 first, from its top.
+    assert plan.path[0] == ("flight", (0.0, 1.2, 3.6), (2.7, 1.2, 1.8))
+
+
+async def test_a_descent_facing_exit_pose_s_own_yaw_is_not_at_the_entry(make_config):
+    b, traversal, started = await _staircase_bridge(make_config, 10.0, 10.0, 180.0, "down")
+    assert await b.ended() == ("failed", "notAtStairsEntry")
+    assert traversal.walked == []
+
+
+async def test_a_staircase_neither_carried_nor_held_is_refused_and_a_bad_one_refuses_the_start(make_config):
+    b, traversal, started = await _staircase_bridge(make_config, -0.2, 0.0, 0.0, "up")
+    await b.ended()
+    assert b.rig.sender.lookup_staircase("sc-9") is None
+    bad = Command(command_id="start-bad", robot_id="robot-dev-01", type="START_MISSION", label="start",
+                  initiated_by="operator-1",
+                  params={"run_id": "r2", "steps": [], "staircases": [{"staircase_id": "x"}]})
+    refused = await b.rig.sender.handle_command(bad)
+    assert refused.failure_reason.startswith("REJECTED_INVALID_PROGRAM: staircases[0]"), refused.failure_reason
