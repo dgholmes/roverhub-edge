@@ -27,6 +27,7 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
+import estop_marks
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
@@ -1539,6 +1540,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # whether the command never arrived, arrived and was starved, or arrived
         # and executed.
         logger.info("command received: %s (%s)", command.type, command.command_id)
+        if command.type == "ESTOP":
+            # On CLOCK_MONOTONIC, for scripts/estop_stop_time.py (estop_marks.py).
+            estop_marks.mark(logger, estop_marks.RECEIVED, command.command_id)
         # Re-arm the idle timer on any well-formed command, before the safety
         # check runs -- an operator issuing commands is present whether or not
         # each one is approved.
