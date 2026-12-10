@@ -2916,8 +2916,10 @@ async def test_estop_sends_the_nav2_cancel_right_after_emergency_not_after_the_s
     caplog.set_level(_logging.INFO)
 
     estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
-    for _ in range(200):
-        if CANCEL in rig.log:
+    # Wait for the cancel to have gone out AND finished (its done mark): on
+    # Python 3.10 the mark lands a loop turn after the cancel is logged.
+    for _ in range(2000):
+        if CANCEL in rig.log and estop_marks.NAV2_CANCEL_DONE in _marks(caplog):
             break
         await asyncio.sleep(0.001)
     # The cancel is out while the settle has not ended.
