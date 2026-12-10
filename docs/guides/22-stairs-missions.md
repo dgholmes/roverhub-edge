@@ -217,6 +217,11 @@ one-flight staircase). Record:
   robot still calls shows both; once the stop is released, only the bell
   entries already raised in a console remain there. The
   step's `speedRatio` is ignored; the climb uses `STAIRS_SPEED_RATIO`.
+- **Two consoles pressing E-Stop at once.** The bridge takes any ESTOP with a
+  new `command_id` that arrives while one is deferred as the second press.
+  Two operators who both press before either console shows the deferral
+  therefore cut the motors without a confirm. Only the console's own
+  surfaces ask for one; the bridge cannot tell.
 - **A console E-Stop after a released safe stop** (someone took control and is
   walking the robot off the flight) latches but never cuts the motors there,
   however many times it is pressed: StairsState is gone then, so the console
