@@ -11,8 +11,30 @@ unverified. Do not turn it on outside these sessions.
 - Gait `walk`, speed ratio `STAIRS_SPEED_RATIO` (10), forward command
   `STAIRS_VX` (0.64): what the operator used by hand on 2026-11-29.
 - One held velocity sequence per flight, heading held on the robot's yaw,
-  progress from odometry. A flight ends when pitch is within 4° of level for
-  0.5 s **and** 80 % of the run is covered.
+  progress from odometry.
+- **Level is relative to a baseline, not to 0°.** Before it sends anything,
+  the controller stands at the entry (the bottom going up, the top going
+  down) for 1 s and takes the median pitch as the baseline. On 2026-11-29
+  level floor read −2.5° and the landing going down −3 to −4.5°, so an
+  absolute 4° rule flickered there. "Level" is |pitch − baseline| ≤
+  `STAIRS_LEVEL_PITCH_DEG` (4°). The climb is **refused before anything is
+  sent** (`stairs_failed: no level baseline …`) when it gets fewer than 5
+  fresh pitch readings in that second (no IMU or attitude), when the median
+  is more than 8° from 0 (not level ground), or when the readings spread more
+  than the threshold (not standing still). It never climbs blind. A stop
+  during that second is a stop at the entry.
+- **A flight ends** when pitch has been level **continuously** for
+  `STAIRS_LEVEL_HOLD_S` (0.5 s) **and** 80 % of the run is covered. One
+  reading out of level restarts the hold. Then the robot **walks on**
+  `STAIRS_CLEAR_TOP_M` (0.4 m) at flight speed, still level throughout; a
+  reading out of level restarts the whole rule. Going up on 11-29, the body
+  read +13° for ~45 s straddling the top, and level only ~10 s after the
+  height stopped rising, with the hind legs still on the stairs. The walk-on
+  gets them off the last step before a landing's turn in place, the floor
+  swap, or a deferred E-Stop's motor cut. Until it is done the robot counts
+  as on the flight, so the E-Stop stays deferred and the state guard stays
+  up. The finishing deadline includes it. It runs after every flight, up and
+  down.
 - Landings: walk to the turn point, turn in place, re-align. It never turns or
   reverses on a flight.
 - At the end it switches floor (`SET_FLOOR`'s internal path).
@@ -57,6 +79,9 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_VX` | `0.64` | Forward command on a flight; landings use 60 % of it |
 | `STAIRS_CLIMB_SPEED_MPS` | `0.2` | Ground speed, **for the finishing deadline only**. An estimate from 11-29 |
 | `STAIRS_YAW_SIGN` | `1` | Which way a positive yaw rate turns the robot on the raw stream |
+| `STAIRS_LEVEL_PITCH_DEG` | `4` | Level = pitch within this of the baseline taken at the entry (1–9) |
+| `STAIRS_LEVEL_HOLD_S` | `0.5` | How long pitch must stay level, without a break, to end a flight |
+| `STAIRS_CLEAR_TOP_M` | `0.4` | Walk-on past the level point, still level, before turning or swapping floor (0 turns it off) |
 
 The staircase comes from START_MISSION's `staircases` param (the backend sends the
 entries the route uses), else from `staircases.json` beside the map's `zones.json`, which
@@ -100,7 +125,8 @@ one-flight staircase). Record:
 
 - time per flight and the robot's measured ground speed (sets
   `STAIRS_CLIMB_SPEED_MPS`);
-- the pitch trace and when the flight was judged done;
+- the pitch trace, the baseline the log reports (`level baseline … deg`),
+  when the flight was judged level and where the walk-on ended;
 - lateral drift at the top;
 - how many sequences it opened (`velocity_driver` rpc count in the log).
 
@@ -139,8 +165,21 @@ one-flight staircase). Record:
   whether it stops the robot at the first riser; if it does, it must be held
   off for the flight as `nav_avoidance` does for Nav2 walks.
 - **After a hold is released on a flight**, the bridge refuses every lie-down or
-  E-Stop motor cut until the robot reads level again (pitch within 4°). The
-  person who took over walks it off; nothing automatic does.
+  E-Stop motor cut until the robot reads level again (within 4° of the last
+  climb's baseline). The person who took over walks it off; nothing automatic
+  does. After a bridge restart there is no baseline, so this falls back to
+  absolute 0°, and a −2.5° bias leaves only 1.5° of margin.
+- **The baseline belongs to one pitch source.** The pitch comes from the DDS
+  IMU while it is fresh (0.3 s) and from gRPC `ori_body` otherwise
+  (`stairs_wiring.make_odometry`). If the two read different biases and the
+  source changes mid-climb, the level rule is off by the difference. A
+  gRPC-only host still gets a baseline from `ori_body`, so "no IMU" refuses
+  only when there is no fresh pitch at all. Check in H2.0 that both sources
+  read the same on level floor.
+- **The walk-on distance is a guess.** 0.4 m is about the body length, chosen
+  from 11-29's log. Measure it on the stairs: the hind feet must be on level
+  ground when the landing turn starts. It assumes the landing is at least
+  that deep past where pitch reads level.
 - **No LiveOps alarm or incident** is raised on a safe stop beyond StairsState
   on /state and the voice call. The step's `speedRatio` is ignored; the climb
   uses `STAIRS_SPEED_RATIO`.

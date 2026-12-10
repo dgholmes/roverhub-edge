@@ -23,9 +23,24 @@ the heading was corrected by eye (~170 yaw corrections over 4 minutes). So:
     live, localised fix. On the way up a fresh localised fix re-anchors it
     (lateral correction); on the way down the robot is localised on the upper
     floor, a different frame, so it steers on odometry alone until the end.
-  * a flight ENDS when pitch is within LEVEL_PITCH_DEG (4 deg) of level for
-    LEVEL_HOLD_S (0.5 s) AND the robot has covered FLIGHT_DONE_FRACTION (80 %)
-    of its run.
+  * LEVEL is relative, never absolute 0: standing still at the entry (the
+    bottom going up, the top going down) the controller takes the median
+    pitch over BASELINE_S (1 s) as the BASELINE, and "level" is
+    |pitch - baseline| <= STAIRS_LEVEL_PITCH_DEG (4 deg). On 2026-11-29 level
+    floor read -2.5 deg and the landing going down -3 to -4.5 deg: an absolute
+    4 deg flickered there. No baseline (too few fresh pitch readings, or one
+    that is not level ground) -> the climb is refused before anything moves:
+    it never climbs blind.
+  * a flight ENDS when pitch is level for STAIRS_LEVEL_HOLD_S (0.5 s,
+    continuously: any reading out of level restarts the hold) AND the robot
+    has covered FLIGHT_DONE_FRACTION (80 %) of its run, and then walks on
+    STAIRS_CLEAR_TOP_M (0.4 m) further at flight speed, still level throughout
+    (a reading out of level restarts the whole rule). On 11-29 the body read
+    +13 deg for ~45 s straddling the top and level only ~10 s after the height
+    stopped rising, hind legs still on the stairs: the walk-on gets them off
+    the last step before a landing's turn in place, the floor swap or a
+    deferred E-Stop's motor cut. The robot counts as on the flight (E-Stop
+    deferred, state guard up) until the walk-on is done.
   * a LANDING: walk straight to the turn point (APPROACH_M before the next
     flight's first riser, on its axis), turn in place to the next flight's
     heading, re-align (one correction if the lateral offset is still over
@@ -86,6 +101,7 @@ import asyncio
 import inspect
 import logging
 import math
+import statistics
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -108,9 +124,17 @@ PHASES = ("entering", "flight", "landing", "exiting", "finishing", "holding", "s
 
 # --- the operator's numbers and the calls (section 7, section 12) -----------------
 ENTRY_LEVEL_M = 0.3              # (op) still within 0.3 m of the entry = level already
-LEVEL_PITCH_DEG = 4.0            # flight end: pitch within 4 deg of level ...
-LEVEL_HOLD_S = 0.5               # ... for 0.5 s ...
-FLIGHT_DONE_FRACTION = 0.8       # ... and >= 80 % of the run covered
+LEVEL_PITCH_DEG = 4.0            # flight end: pitch within 4 deg of the baseline ...
+LEVEL_HOLD_S = 0.5               # ... for 0.5 s, continuously ...
+FLIGHT_DONE_FRACTION = 0.8       # ... and >= 80 % of the run covered ...
+CLEAR_TOP_M = 0.4                # ... then this far on, still level (hind legs off the step)
+# The level baseline: the median pitch over BASELINE_S standing at the entry.
+# Fewer than BASELINE_MIN_SAMPLES fresh readings, a median further than
+# BASELINE_MAX_DEG from 0 (that is not level ground) or a spread wider than the
+# level threshold (the robot is not standing still) refuses the climb.
+BASELINE_S = 1.0
+BASELINE_MIN_SAMPLES = 5
+BASELINE_MAX_DEG = 8.0
 # The robot must be seen to climb: pitch past CLIMB_PITCH_DEG within the first
 # CLIMB_CHECK_M of a flight (or CLIMB_CHECK_FRACTION of a short one), or it is
 # not on these stairs (wrong floor, misplaced entry) and stops on level ground.
@@ -169,6 +193,11 @@ class StairsConfig:
     # +1: a positive vyaw turns the robot anticlockwise (yaw increases).
     # Verify standing still on level ground before any climb (guide 22 H2.0).
     yaw_sign: float = 1.0
+    # Level = |pitch - baseline| <= level_pitch_deg, held level_hold_s.
+    level_pitch_deg: float = LEVEL_PITCH_DEG
+    level_hold_s: float = LEVEL_HOLD_S
+    # The walk-on past a flight's level point, at flight speed, still level.
+    clear_top_m: float = CLEAR_TOP_M
 
 
 @dataclass(frozen=True)
@@ -314,6 +343,9 @@ class StairsController:
         self._hold_started = asyncio.Event()
         self._release_pending: Optional[str] = None   # a take-over / stop waiting when a hold begins
         self._sent_estop = False                      # this controller sent `emergency`: send nothing after
+        # The level baseline (deg), kept past the climb for left_on_flight;
+        # None after a restart (absolute 0 is then all there is).
+        self._baseline_deg: Optional[float] = getattr(self, "_baseline_deg", None)
 
     # --- the StairsTraversal hook -----------------------------------------------
 
@@ -356,6 +388,8 @@ class StairsController:
             if self._suspend_nav is not None:
                 restore_nav = self._suspend_nav()
             self._set_phase("entering", 0)
+            # Before anything is sent: a refusal leaves the robot as it was.
+            self._baseline_deg = await self._capture_baseline()
             previous_ratio = await self._speed_ratio_now()
             await self._adapter.set_speed_ratio(int(self.config.speed_ratio))
             sdk_state = None
@@ -467,16 +501,16 @@ class StairsController:
             return False
         odom = self._fresh_odometry()
         now = self._clock()
-        if odom is None or abs(math.degrees(odom.pitch)) > LEVEL_PITCH_DEG:
+        if odom is None or not self._is_level(odom):
             self._left_level_since = None
             return True
-        # Level, and held level for LEVEL_HOLD_S having moved off where it
+        # Level, and held level for the hold having moved off where it
         # was held (balance_stand can level the body on a slope in place).
         if self._left_level_since is None:
             self._left_level_since = now
         moved = (self._left_at is None
                  or math.hypot(odom.x - self._left_at[0], odom.y - self._left_at[1]) >= LEFT_MOVED_M)
-        if moved and now - self._left_level_since >= LEVEL_HOLD_S:
+        if moved and now - self._left_level_since >= self.config.level_hold_s:
             self._left_on_flight_carry = False
             return False
         return True
@@ -585,6 +619,7 @@ class StairsController:
         if self._deadline is not None:
             return max(0.0, self._deadline - self._clock()) + 2.0
         longest = max((s.run_m for s in self._segs if s.kind == "flight"), default=0.0)
+        longest += max(0.0, self.config.clear_top_m)
         return longest / max(self.config.climb_speed_mps, 0.05) * DEADLINE_FACTOR + DEADLINE_MARGIN_S + 2.0
 
     def state_dict(self) -> Optional[dict]:
@@ -661,6 +696,42 @@ class StairsController:
             self._finish(keep_persisted=cancelled)
 
     # --- internals: frames and readings -------------------------------------------
+
+    def _rel_pitch_deg(self, odom: Odometry) -> float:
+        """Pitch relative to the level baseline, in degrees."""
+        return math.degrees(odom.pitch) - (self._baseline_deg or 0.0)
+
+    def _is_level(self, odom: Odometry) -> bool:
+        return abs(self._rel_pitch_deg(odom)) <= self.config.level_pitch_deg
+
+    async def _capture_baseline(self) -> float:
+        """The median pitch (deg) over BASELINE_S, standing at the entry.
+        A stop meanwhile is a stop at the entry; no baseline is a refusal."""
+        samples: List[float] = []
+        end = self._clock() + BASELINE_S
+        while True:
+            if self._request is not None:
+                await self._stop_on_level("entry")
+            odom = self._fresh_odometry()
+            if odom is not None:
+                samples.append(math.degrees(odom.pitch))
+            if self._clock() >= end - 1e-9:
+                break
+            await self._tick()
+        if len(samples) < BASELINE_MIN_SAMPLES:
+            raise RuntimeError(
+                f"no level baseline: {len(samples)} fresh pitch readings in {BASELINE_S:g} s at the entry "
+                f"(need {BASELINE_MIN_SAMPLES}; no IMU/attitude?) -- not climbing blind")
+        baseline = statistics.median(samples)
+        spread = max(samples) - min(samples)
+        if abs(baseline) > BASELINE_MAX_DEG:
+            raise RuntimeError(f"no level baseline: the entry reads {baseline:.1f} deg of pitch, not level ground "
+                               f"(over {BASELINE_MAX_DEG:g}) -- not climbing")
+        if spread > self.config.level_pitch_deg:
+            raise RuntimeError(f"no level baseline: pitch moved {spread:.1f} deg in {BASELINE_S:g} s at the entry "
+                               "(the robot is not standing still) -- not climbing")
+        logger.info("stairs: level baseline %.2f deg (%d readings, spread %.2f)", baseline, len(samples), spread)
+        return baseline
 
     def _fresh_odometry(self) -> Optional[Odometry]:
         try:
@@ -773,6 +844,8 @@ class StairsController:
             x, y, _ = self._geometry_pose(odom)
             along = (x - seg.start[0]) * math.cos(seg.heading) + (y - seg.start[1]) * math.sin(seg.heading)
             remaining = max(0.0, seg.run_m - along)
+        if seg.kind == "flight":
+            remaining += max(0.0, self.config.clear_top_m)   # the walk-on is part of the flight
         speed = max(self.config.climb_speed_mps, 0.05)
         self._deadline = self._clock() + remaining / speed * DEADLINE_FACTOR + DEADLINE_MARGIN_S
         self._finishing_reason = trigger
@@ -923,6 +996,8 @@ class StairsController:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
         level_since: Optional[float] = None
+        clear_from: Optional[Tuple[float, float]] = None   # where the walk-on began
+        clear_m = max(0.0, self.config.clear_top_m)
         climbed = False
         climb_check_m = min(CLIMB_CHECK_M, CLIMB_CHECK_FRACTION * seg.run_m)
         best_along = -math.inf
@@ -949,7 +1024,7 @@ class StairsController:
                 raise _SafeStop(f"deadline: {self._request} did not reach level ground in time")
             along = (x - seg.start[0]) * ux + (y - seg.start[1]) * uy
             lateral = -(x - seg.start[0]) * uy + (y - seg.start[1]) * ux
-            pitch_deg = abs(math.degrees(odom.pitch))  # type: ignore[union-attr]
+            pitch_deg = abs(self._rel_pitch_deg(odom))  # type: ignore[arg-type]
             if pitch_deg >= CLIMB_PITCH_DEG:
                 climbed = True
             elif not climbed and travelled >= climb_check_m:
@@ -958,12 +1033,19 @@ class StairsController:
                 self._on_flight = False
                 raise RuntimeError(f"no climb: still level {travelled:.2f} m into the flight "
                                    "(wrong floor or a misplaced entry?)")
-            if pitch_deg <= LEVEL_PITCH_DEG:
+            if pitch_deg <= self.config.level_pitch_deg:
                 level_since = now if level_since is None else level_since
             else:
+                # Continuous only: a reading out of level restarts the hold
+                # AND the walk-on (a flicker never counts).
                 level_since = None
-            if (climbed and level_since is not None and now - level_since >= LEVEL_HOLD_S
+                clear_from = None
+            if (clear_from is None and climbed and level_since is not None
+                    and now - level_since >= self.config.level_hold_s
                     and along >= FLIGHT_DONE_FRACTION * seg.run_m):
+                # Level: now walk on, so the hind legs leave the last step.
+                clear_from = (x, y)
+            if clear_from is not None and math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m:
                 # A level point: the flight is done.
                 if self._request is not None:
                     if not any(s.kind == "flight" for s in self._segs[i + 1:]):
@@ -976,7 +1058,7 @@ class StairsController:
                     await self._stop_on_level("landing")
                 self._on_flight = False
                 return
-            if along > seg.run_m + FLIGHT_OVERRUN_M:
+            if along > seg.run_m + FLIGHT_OVERRUN_M + clear_m:
                 raise _SafeStop(f"overrun: {along:.2f} m along a {seg.run_m:.2f} m flight, not level")
             if along > best_along + NO_PROGRESS_M:
                 best_along, best_at = along, now

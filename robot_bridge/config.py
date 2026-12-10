@@ -489,6 +489,14 @@ class BridgeConfig:
     # +1 or -1: which way a positive yaw rate turns the robot on the raw
     # velocity stream. Verified standing still before any climb (guide 22).
     stairs_yaw_sign: float = 1.0
+    # Flight end: pitch within this of the level baseline taken standing at
+    # the entry (11-29: level floor read -2.5, a descending landing -3..-4.5),
+    # held continuously for STAIRS_LEVEL_HOLD_S ...
+    stairs_level_pitch_deg: float = 4.0
+    stairs_level_hold_s: float = 0.5
+    # ... then this far on at flight speed, still level, so the hind legs are
+    # off the last step before a turn, the floor swap or an E-Stop's cut.
+    stairs_clear_top_m: float = 0.4
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -527,6 +535,9 @@ class BridgeConfig:
         for name, value, lo, hi in (
             ("STAIRS_VX", self.stairs_vx, 0.05, 1.0),
             ("STAIRS_CLIMB_SPEED_MPS", self.stairs_climb_speed_mps, 0.05, 1.0),
+            ("STAIRS_LEVEL_PITCH_DEG", self.stairs_level_pitch_deg, 1.0, 9.0),
+            ("STAIRS_LEVEL_HOLD_S", self.stairs_level_hold_s, 0.2, 5.0),
+            ("STAIRS_CLEAR_TOP_M", self.stairs_clear_top_m, 0.0, 1.5),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
                 raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
@@ -804,4 +815,7 @@ class BridgeConfig:
             stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
             stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),
             stairs_yaw_sign=float(os.environ.get("STAIRS_YAW_SIGN", "1")),
+            stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),
+            stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
+            stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
         )

@@ -139,15 +139,21 @@ def build_stairs_controller(
     controller = StairsController(
         adapter,
         StairsConfig(enabled=True, speed_ratio=config.stairs_speed_ratio, vx=config.stairs_vx,
-                     climb_speed_mps=config.stairs_climb_speed_mps, yaw_sign=config.stairs_yaw_sign),
+                     climb_speed_mps=config.stairs_climb_speed_mps, yaw_sign=config.stairs_yaw_sign,
+                     level_pitch_deg=getattr(config, "stairs_level_pitch_deg", 4.0),
+                     level_hold_s=getattr(config, "stairs_level_hold_s", 0.5),
+                     clear_top_m=getattr(config, "stairs_clear_top_m", 0.4)),
         odometry=odometry, position=lambda: position.get_position() if position is not None else None,
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
         publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,
         obstacle_ahead=obstacle_ahead, suspend_nav=suspend_nav, active_floor=active_floor,
     )
     adapter.state_guard = controller.state_refusal
-    logger.warning("STAIRS_ENABLED: the stairs controller is on (speed ratio %s, vx %s, yaw sign %+g)",
-                   config.stairs_speed_ratio, config.stairs_vx, config.stairs_yaw_sign)
+    logger.warning("STAIRS_ENABLED: the stairs controller is on (speed ratio %s, vx %s, yaw sign %+g, "
+                   "level %s deg of the entry baseline for %s s, walk-on %s m)",
+                   config.stairs_speed_ratio, config.stairs_vx, config.stairs_yaw_sign,
+                   controller.config.level_pitch_deg, controller.config.level_hold_s,
+                   controller.config.clear_top_m)
     return controller
 
 

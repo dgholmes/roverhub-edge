@@ -65,6 +65,8 @@ class World:
         self.events = []               # (time, fn), run once when the clock passes
         self.log = []                  # (t, on_stairs, vx, vyaw)
         self.upper_pose = upper_pose   # what the localiser says on the upper floor
+        self.pitch_fn = None           # degrees from the world, replacing 30 / 0
+        self.track = []                # (x, y, vx, vyaw) per step
 
     def on_flight_xy(self):
         for (s, e) in (FLIGHT1, FLIGHT2):
@@ -84,6 +86,7 @@ class World:
         self.x += speed * math.cos(self.yaw) * dt
         self.y += speed * math.sin(self.yaw) * dt
         self.log.append((self.clock.t, self.on_flight_xy(), vx, vyaw))
+        self.track.append((self.x, self.y, vx, vyaw))
 
     def odometry(self):
         if self.stale:
@@ -91,7 +94,10 @@ class World:
         c, s = math.cos(ODOM_ROT), math.sin(ODOM_ROT)
         ox = ODOM_SHIFT[0] + c * self.x - s * self.y
         oy = ODOM_SHIFT[1] + s * self.x + c * self.y
-        pitch = 30 * DEG if self.on_flight_xy() else 0.0
+        if self.pitch_fn is not None:
+            pitch = self.pitch_fn(self) * DEG
+        else:
+            pitch = 30 * DEG if self.on_flight_xy() else 0.0
         return Odometry(x=ox, y=oy, z=0.0, pitch=pitch, yaw=self.yaw + ODOM_ROT, age_s=0.05)
 
     def position(self):
@@ -330,7 +336,8 @@ async def test_estop_released_while_finishing_sends_no_passive():
 async def test_estop_near_the_entry_is_not_deferred():
     rig = Rig()
     decisions = []
-    rig.at(0.6, lambda: decisions.append(rig.controller.request_stop("estop")))
+    # 0.6 s into the walk, after the 1 s level baseline at the entry.
+    rig.at(sc.BASELINE_S + 0.6, lambda: decisions.append(rig.controller.request_stop("estop")))
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert decisions[0].deferred is False
@@ -569,6 +576,8 @@ async def test_every_phase_change_is_persisted_with_the_segment():
 
 def test_constants_follow_the_operator():
     assert sc.ENTRY_LEVEL_M == 0.3 and sc.LEVEL_PITCH_DEG == 4.0 and sc.LEVEL_HOLD_S == 0.5
+    assert sc.CLEAR_TOP_M == 0.4 and sc.BASELINE_S == 1.0
+    assert (StairsConfig().level_pitch_deg, StairsConfig().level_hold_s, StairsConfig().clear_top_m) == (4.0, 0.5, 0.4)
     assert sc.FLIGHT_DONE_FRACTION == 0.8 and sc.HELP_EVERY_S == 30.0 and sc.OBSTACLE_WAIT_S == 60.0
     assert StairsConfig().speed_ratio == 10 and StairsConfig().vx == 0.64 and StairsConfig().enabled is False
 
@@ -799,3 +808,210 @@ async def test_a_lazy_switch_floor_finds_the_switcher_when_used():
     rig2.controller._switch_floor = lazy
     await run(rig2)
     assert calls == [(1, True)]
+
+
+# --- the level rule against the robot's 2026-11-29 climb ------------------------------------
+#
+# Body pitch from /Odometry that day: flights 20..32 deg nose-up going up and
+# -25..-35 going down; level floor -2.5 (a bias); the landing going down -3 to
+# -4.5; going up, +13 while straddling the top (hind legs still on the stairs).
+
+BIAS = -2.5
+STRADDLE_M = 0.5                       # +13 deg for this far past a flight's top, going up
+LANDING_DOWN = (-3.0, -4.5, -3.5, -4.2)  # one reading per 0.1 s past a flight's foot, going down
+LANDING_DOWN_M = 2.0
+CLEAR_M = 0.4                          # the walk-on default, literal: a changed default must fail here
+
+
+def pitch_1129(direction, dip=None):
+    """World pitch (deg) for a climb `direction`; `dip` = (along_from, along_to)
+    on flight 1 where the body briefly reads level."""
+    def pitch(world):
+        t = world.clock.t
+        for n, (s, e) in enumerate((FLIGHT1, FLIGHT2)):
+            hx, hy = e[0] - s[0], e[1] - s[1]
+            run = math.hypot(hx, hy)
+            ux, uy = hx / run, hy / run
+            along = (world.x - s[0]) * ux + (world.y - s[1]) * uy
+            lateral = -(world.x - s[0]) * uy + (world.y - s[1]) * ux
+            if abs(lateral) >= 0.7:
+                continue
+            if 0.0 <= along < run:
+                if dip is not None and n == 0 and dip[0] <= along < dip[1]:
+                    return BIAS
+                return 26.0 + 6.0 * math.sin(3 * t) if direction == "up" else -30.0 + 5.0 * math.sin(3 * t)
+            if direction == "up" and run <= along < run + STRADDLE_M:
+                return 13.0
+            if direction == "down" and -LANDING_DOWN_M < along < 0.0:
+                return LANDING_DOWN[int(round(t / 0.1)) % len(LANDING_DOWN)]
+        return BIAS + 0.3 * math.sin(5 * t)
+    return pitch
+
+
+def mark_phases(rig):
+    """(phase, segment_index, x, y, t) at every persisted phase change."""
+    marks = []
+    persist = rig.controller._persist
+
+    def recording(state):
+        if state is not None:
+            marks.append((state["phase"], state["segment_index"], rig.world.x, rig.world.y, rig.clock.t))
+        persist(state)
+    rig.controller._persist = recording
+    return marks
+
+
+def first(marks, phase):
+    return next(m for m in marks if m[0] == phase)
+
+
+def release_any_hold(rig):
+    """A safe stop calls for help until released: release it, so a test
+    whose climb goes wrong fails instead of waiting forever."""
+    when(rig, lambda: rig.controller._phase == "safe_stopped",
+         lambda: rig.controller.request_stop("take_control"))
+
+
+async def test_up_with_the_bias_and_the_straddle_walks_on_before_turning_and_swapping():
+    rig = Rig()
+    rig.world.pitch_fn = pitch_1129("up")
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    assert rig.controller._baseline_deg == pytest.approx(BIAS, abs=0.4)
+    # Flight 1 (+x, top at x=2.7): level only past the straddle, then 0.4 m
+    # on before the landing's first turn.
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert x_landing >= 2.7 + STRADDLE_M + CLEAR_M - 0.05
+    # Flight 2 (-x, top at x=0): the same before the floor swap.
+    _p, _i, x_exit, _y, _t = first(marks, "exiting")
+    assert x_exit <= -(STRADDLE_M + CLEAR_M) + 0.05
+    assert [s[0] for s in rig.switched] == [1]
+    # Nothing turned in place within the straddle or the walk-on.
+    walked_on = [vx for x, y, vx, _vyaw in rig.world.track if 2.7 <= x < x_landing - 0.05 and abs(y) < 0.3]
+    assert walked_on and all(vx > 0 for vx in walked_on)
+
+
+async def test_down_with_the_bias_the_flickering_landing_ends_the_flight():
+    rig = Rig("down")
+    rig.world.pitch_fn = pitch_1129("down")
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig, "down")
+    assert rig.controller._baseline_deg == pytest.approx(BIAS, abs=0.4)
+    # Flight 2 down (+x, foot at x=2.7): ends on the landing, after the hold
+    # and the walk-on, well before the flicker zone would run it out.
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert 2.7 + CLEAR_M - 0.05 <= x_landing <= 2.7 + 1.0
+    assert [s[0] for s in rig.switched] == [0]
+
+
+async def test_the_old_absolute_rule_reproduces_the_flicker():
+    # Baseline 0 (the old rule): -4.2 and -4.5 break every hold on the
+    # landing, the flight never ends, and it overruns into a safe stop.
+    rig = Rig("down")
+    rig.world.pitch_fn = pitch_1129("down")
+
+    async def absolute():
+        return 0.0
+    rig.controller._capture_baseline = absolute
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig, "down")
+    assert stopped.value.where == "flight" and "overrun" in stopped.value.detail
+
+
+async def test_a_level_dip_shorter_than_the_hold_does_not_end_the_flight():
+    # Flight 1 reads level for 0.08 m (~0.4 s at 0.2 m/s) at 85 % of its run.
+    # No walk-on here, so only the continuous hold stands between the dip and
+    # a flight ended 0.4 m short of its top.
+    rig = Rig()
+    rig.controller.config = StairsConfig(enabled=True, clear_top_m=0.0)
+    rig.world.pitch_fn = pitch_1129("up", dip=(2.30, 2.38))
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert x_landing >= 2.7 + STRADDLE_M - 0.05
+
+
+async def test_an_estop_on_the_last_flight_cuts_only_after_the_walk_on():
+    rig = Rig()
+    rig.world.pitch_fn = pitch_1129("up")
+    rig.estop = False
+    cut_at = []
+    set_state = rig.adapter.set_state
+
+    async def recording(target):
+        if target == "emergency":
+            cut_at.append((rig.world.x, len(rig.switched)))
+        await set_state(target)
+    rig.adapter.set_state = recording
+
+    def press():
+        rig.estop = True
+        rig.controller.request_stop("estop")
+
+    when(rig, lambda: rig.controller._index == 2 and rig.controller.on_flight, press)
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.trigger == "estop"
+    [(x, switched_before)] = cut_at
+    assert x <= -(STRADDLE_M + CLEAR_M) + 0.05   # hind legs off the top step
+    assert switched_before == 0 and [s[0] for s in rig.switched] == [1]
+
+
+async def test_no_attitude_at_the_entry_refuses_the_climb_with_nothing_sent():
+    rig = Rig()
+    reads = []
+    fresh = rig.world.odometry
+
+    def first_only():
+        reads.append(1)
+        odom = fresh()
+        return odom if len(reads) == 1 else Odometry(odom.x, odom.y, 0.0, odom.pitch, odom.yaw, age_s=5.0)
+    rig.controller._odometry = first_only
+    with pytest.raises(RuntimeError, match="no level baseline"):
+        await run(rig)
+    assert rig.adapter.streams == [] and rig.adapter.states == [] and rig.adapter.ratios == []
+    assert rig.controller.engaged is False and rig.persisted[-1] is None
+
+
+async def test_an_entry_that_is_not_level_ground_refuses_the_climb():
+    rig = Rig()
+    rig.world.pitch_fn = lambda _w: 15.0     # standing on a step
+    with pytest.raises(RuntimeError, match="not level ground"):
+        await run(rig)
+    assert rig.adapter.streams == [] and rig.adapter.states == []
+
+
+async def test_a_stop_while_the_baseline_is_taken_is_a_stop_at_the_entry():
+    rig = Rig()
+    rig.at(0.4, lambda: rig.controller.request_stop("estop"))
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "entry"
+    assert rig.adapter.streams == [] and rig.adapter.states == []
+
+
+async def test_the_guard_after_a_release_reads_level_against_the_baseline():
+    # Held on flight 1, then walked off onto floor that reads -4.5 (the bias
+    # plus 2): level against the baseline, so the guard clears.
+    rig = Rig()
+    rig.world.pitch_fn = pitch_1129("up")
+
+    def take():
+        rig.world.slow = 0.12
+        rig.controller.request_stop("take_control")
+
+    rig.at(6.0, take)
+    with pytest.raises(StairsStopped):
+        await run(rig)
+    assert rig.controller.left_on_flight
+    rig.world.pitch_fn = lambda _w: -4.5
+    rig.world.x += 1.0
+    for _ in range(8):
+        await rig.controller._sleep(0.1)
+        _ = rig.controller.left_on_flight   # reading it runs the guard's level timer
+    assert not rig.controller.left_on_flight

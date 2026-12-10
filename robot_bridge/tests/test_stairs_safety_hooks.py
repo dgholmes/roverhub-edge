@@ -370,6 +370,20 @@ def test_bad_stairs_settings_fail_the_start(make_config):
         make_config(stairs_speed_ratio=5)
     with pytest.raises(ValueError, match="STAIRS_YAW_SIGN"):
         make_config(stairs_yaw_sign=0.5)
+    with pytest.raises(ValueError, match="STAIRS_LEVEL_PITCH_DEG"):
+        make_config(stairs_level_pitch_deg=0.0)
+    with pytest.raises(ValueError, match="STAIRS_CLEAR_TOP_M"):
+        make_config(stairs_clear_top_m=-0.1)
+
+
+def test_the_level_rule_settings_reach_the_controller(make_config):
+    config = make_config(stairs_enabled=True, stairs_level_pitch_deg=5.0, stairs_level_hold_s=0.8,
+                         stairs_clear_top_m=0.6)
+    built = build_stairs_controller(
+        config, _StubAdapter(), sender=None, safety=SimpleNamespace(estop_active=False),
+        state_persister=SimpleNamespace(set_stairs_state=lambda _s: None), publish_state=lambda: None,
+        odometry=lambda: None, position=None, posture=lambda: "upright", clip_fetcher=None, switch_floor=None)
+    assert (built.config.level_pitch_deg, built.config.level_hold_s, built.config.clear_top_m) == (5.0, 0.8, 0.6)
 
 
 async def test_a_sender_without_stairs_behaves_as_before(make_config):
