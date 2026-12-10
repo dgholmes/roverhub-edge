@@ -48,7 +48,7 @@ UNIT="roverhub-nav.service"
 NAMES=(livox_ros_drive amcl map_server lifecycle_manag cloud_to_scan scan_restamp odom_tf lidar_mount_tf
        static_transfor controller_serv planner_server behavior_server bt_navigator
        smoother_server velocity_smooth collision_monit waypoint_follow speed_cap
-       cloud_localiser)
+       cloud_localiser cloud_finder_no)
 PATTERN="$(IFS='|'; echo "${NAMES[*]}")"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$UNIT" 2>/dev/null; then
@@ -149,7 +149,7 @@ if [ "$killed" = true ]; then
     done
 fi
 
-left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|lidar_mount_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow|speed_cap|cloud_localiser' || true)
+left=$(pgrep -c -x 'livox_ros_drive|amcl|map_server|lifecycle_manag|cloud_to_scan|scan_restamp|odom_tf|lidar_mount_tf|static_transfor|controller_serv|planner_server|behavior_server|bt_navigator|smoother_server|velocity_smooth|collision_monit|waypoint_follow|speed_cap|cloud_localiser|cloud_finder_no' || true)
 if [ "${left:-0}" != 0 ]; then
     survivors="$(live_nav_pids)"
     if [ -n "$survivors" ]; then

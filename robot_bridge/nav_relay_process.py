@@ -4243,6 +4243,12 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             cloud_error(f"3-D finder check failed: {exc!r}")
 
+    def run_find(request: dict) -> None:
+        try:
+            cloud_find.run(request)
+        except Exception as exc:  # noqa: BLE001 -- the bridge then hears no answer and says so
+            _emit({"error": f"find failed: {exc!r}"})
+
     node.create_subscription(String, FINDER_RESULT_TOPIC, on_finder_result, finder_qos,
                              callback_group=MutuallyExclusiveCallbackGroup())
     node.create_timer(1.0 / LOCALISER_CHECK_HZ, check_finder, callback_group=MutuallyExclusiveCallbackGroup())
@@ -4754,7 +4760,7 @@ def main() -> int:
                 elif "find" in command:
                     # Its own thread (THE 3-D FINDER): a whole-map search takes
                     # seconds, and must hold up neither a cancel nor the worker.
-                    threading.Thread(target=cloud_find.run, args=(command["find"],),
+                    threading.Thread(target=run_find, args=(command["find"],),
                                      name="cloud-find", daemon=True).start()
                 else:
                     worker.submit("locate_check", check_pose, command["locate_check"])
