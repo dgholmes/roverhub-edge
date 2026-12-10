@@ -9,13 +9,17 @@
 #LTE_IFACE=wwan0
 
 # What each link must reach to count as working. `gateway` = the WiFi's own
-# router. Add the office server's LAN address to also catch a WiFi whose
-# router answers but nothing behind it does.
+# router. A link passes when ANY of its targets answers, so adding a target
+# widens what counts as working; it never adds a requirement. To catch a WiFi
+# whose router answers but nothing behind it does, replace `gateway` with
+# something behind the router, don't add to it.
 #WIFI_PROBE_TARGETS="gateway"
-# In cloud mode (scripts/install_cloud_mode.sh) probe the server too: a WiFi
+# In cloud mode (scripts/install_cloud_mode.sh) probe the server alone: a WiFi
 # that reaches its router but not the server has lost the broker and the video
-# tunnel, so it counts as failed and the device moves to LTE.
-#WIFI_PROBE_TARGETS="gateway <VM public IP>"
+# tunnel, and must count as failed so the device moves to LTE. The server must
+# answer ICMP echo (ping) -- its NCLOUD ACG has to allow inbound ICMP echo --
+# or the WiFi always reads failed.
+#WIFI_PROBE_TARGETS="<VM public IP>"
 #LTE_PROBE_TARGETS="1.1.1.1 8.8.8.8"
 
 # Timing. Switch to LTE after FAIL_AFTER failed WiFi rounds, back after

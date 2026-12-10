@@ -104,6 +104,10 @@ install -m 644 /dev/stdin /etc/systemd/system/$FW_UNIT <<'UNIT'
 Description=RoverHub cloud mode firewall (video and relay ports: tunnel and loopback only)
 Documentation=https://github.com/dgholmes/roverhub-edge
 Before=roverhub-go2rtc.service roverhub-bridge.service
+# nftables.service's restart runs "flush ruleset", which drops this table too:
+# follow it, so the table is re-applied (and go2rtc, which Requires= it, cycles).
+After=nftables.service
+PartOf=nftables.service
 
 [Service]
 Type=oneshot
@@ -147,8 +151,11 @@ finish() {
     echo
     env_lines
     echo
-    echo "And for the network failover (guide 21), in /etc/roverhub-net-failover.conf:"
-    echo "  WIFI_PROBE_TARGETS=\"gateway $VM_IP\""
+    echo "And for the network failover (guide 21), in /etc/roverhub-net-failover.conf"
+    echo "(the server alone: a link passes if ANY target answers, so adding the"
+    echo "gateway would hide a WiFi that reaches its router but not the server;"
+    echo "the server's ACG must allow inbound ICMP echo):"
+    echo "  WIFI_PROBE_TARGETS=\"$VM_IP\""
     echo
 }
 
@@ -177,11 +184,13 @@ for one. Either re-run it in a terminal on the device as
 
   sudo $0 $VM_PUBKEY $VM_IP
 
-or run these commands as root (sudo -i, then paste):
+or paste this whole block into a terminal on the device:
 
+sudo bash <<'ROVERHUB_CLOUD_MODE'
 EOF
     steps
     cat <<EOF
+ROVERHUB_CLOUD_MODE
 
 Then give the server this device's PUBLIC key:
 

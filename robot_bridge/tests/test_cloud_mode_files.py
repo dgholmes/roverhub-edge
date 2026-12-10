@@ -147,9 +147,40 @@ def test_wg_example_is_the_device_side_of_the_tunnel():
     assert not re.search(r"^PrivateKey", text, re.M)
 
 
-def test_failover_example_documents_the_server_as_a_wifi_probe():
+def test_failover_example_documents_the_server_alone_as_the_wifi_probe():
+    """net_failover passes a link if ANY target answers, so `gateway` next to
+    the server would hide a WiFi that reaches its router but not the server."""
     text = FAILOVER.read_text(encoding="utf-8")
-    assert 'WIFI_PROBE_TARGETS="gateway <VM public IP>"' in text
+    assert '#WIFI_PROBE_TARGETS="<VM public IP>"' in text
+    assert "gateway <VM public IP>" not in text
+    assert "ICMP echo" in text
+
+
+def test_installer_suggests_the_server_alone_as_the_wifi_probe():
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert 'WIFI_PROBE_TARGETS=\\"$VM_IP\\"' in src
+    assert "gateway $VM_IP" not in src
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="no git")
+def test_installer_is_executable_in_git():
+    r = subprocess.run(["git", "ls-files", "-s", "scripts/install_cloud_mode.sh"],
+                       cwd=EDGE, capture_output=True, text=True)
+    assert r.stdout.startswith("100755 "), r.stdout
+
+
+def test_firewall_unit_follows_nftables_restarts():
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert "After=nftables.service" in src
+    assert "PartOf=nftables.service" in src
+
+
+def test_no_paste_as_root_instructions():
+    """Printed steps come wrapped in one `sudo bash <<'...'` block, not as lines
+    to paste into a root shell."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert "sudo -i" not in src
+    assert "sudo bash <<'ROVERHUB_CLOUD_MODE'" in src
 
 
 # --- installer ----------------------------------------------------------------
@@ -204,6 +235,11 @@ def test_installer_dry_run_prints_steps_without_running_them():
     assert "PublicKey = " + "A" * 43 + "=" in out
     assert "apt-get install -y wireguard-tools nftables" in out
     assert "CLOUD_MQTT_URL=mqtt://10.66.0.1:1883" in out
+    # The steps are an unquoted heredoc: a backtick or $() in them would run
+    # here and cut the printed script short, silently but for stderr.
+    assert r.stderr == "", r.stderr
+    assert "PartOf=nftables.service" in out
+    assert out.rstrip().find("systemctl try-restart roverhub-go2rtc.service") > 0
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
