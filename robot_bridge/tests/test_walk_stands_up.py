@@ -173,8 +173,8 @@ async def test_a_nav_cancel_during_the_stand_up_ends_the_walk(make_config):
     holder = {}
 
     async def cancel_after_balance_stand(target):
-        if target == "balance_stand":
-            await holder["rig"].send("NAV_CANCEL", command_id="cancel-1")
+        if target == "balance_stand" and "cancel" not in holder:
+            holder["cancel"] = await holder["rig"].send("NAV_CANCEL", command_id="cancel-1")
 
     rig = await lying_rig(make_config, on_set=cancel_after_balance_stand)
     holder["rig"] = rig
@@ -192,8 +192,8 @@ async def test_a_nav_cancel_on_the_last_step_still_ends_the_walk(make_config):
     holder = {}
 
     async def cancel_after_walk(target):
-        if target == "walk":
-            await holder["rig"].send("NAV_CANCEL", command_id="cancel-1")
+        if target == "walk" and "cancel" not in holder:
+            holder["cancel"] = await holder["rig"].send("NAV_CANCEL", command_id="cancel-1")
 
     rig = await lying_rig(make_config, on_set=cancel_after_walk)
     holder["rig"] = rig
@@ -204,12 +204,21 @@ async def test_a_nav_cancel_on_the_last_step_still_ends_the_walk(make_config):
 
 
 async def test_a_release_of_control_during_the_stand_up_ends_the_walk(make_config):
-    """RELEASE_CONTROL cuts every motion, which moves the motion epoch."""
-    holder = {}
+    """RELEASE_CONTROL cuts every motion, which moves the motion epoch.
+
+    The release is sent ONCE. Its own handler sends `balance_stand` (the
+    recovery state) through the same set_state hook, so an unguarded hook
+    re-sent a release from inside every release, without end: on Python 3.13
+    the chain stopped at the recursion limit (wait_for runs its coroutine
+    inline), on 3.10 every level is a new task under wait_for and the test
+    hung forever on the Jetson (2026-12-10). The bridge itself never re-enters
+    like that."""
+    holder = {"releases": []}
 
     async def release_after_balance_stand(target):
-        if target == "balance_stand":
-            await holder["rig"].send("RELEASE_CONTROL", command_id="release-1")
+        if target == "balance_stand" and not holder["releases"]:
+            holder["releases"].append(None)
+            holder["releases"][0] = await holder["rig"].send("RELEASE_CONTROL", command_id="release-1")
 
     rig = await lying_rig(make_config, on_set=release_after_balance_stand)
     holder["rig"] = rig
@@ -217,6 +226,11 @@ async def test_a_release_of_control_during_the_stand_up_ends_the_walk(make_confi
 
     assert cmd.failure_reason.startswith("REJECTED_NAV_CANCELLED: a stop request landed during the stand-up")
     assert rig.goals() == []
+    # The release itself went through, sending its recovery state once, and the
+    # walk's `walk` step was never sent.
+    [release] = holder["releases"]
+    assert release.current_stage == "execution_completed", release.failure_reason
+    assert rig.adapter.set_state_calls == ["balance_stand", "balance_stand"]
 
 
 async def test_a_stand_up_that_fails_fails_the_walk_with_its_reason(make_config):
