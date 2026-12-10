@@ -52,6 +52,7 @@ def start_problem(
     zone_gate,
     require_nav: Callable[[], object],
     stairs_unsupported: Optional[Callable[[], Optional[str]]] = None,
+    staircase_lookup: Optional[Callable[[str], object]] = None,
 ) -> Optional[str]:
     """The "<CODE>: <why>" START_MISSION must be refused with, or None.
 
@@ -61,7 +62,7 @@ def start_problem(
     bridge cannot walk a flight (None: it can); without it, it cannot. Raises
     UnknownStepKind (via iter_steps) for a kind this bridge cannot run."""
     every = list(iter_steps(steps))
-    problem = _stairs_problem(every, zone_gate, stairs_unsupported)
+    problem = _stairs_problem(every, zone_gate, stairs_unsupported, staircase_lookup)
     if problem is not None:
         return problem
     if nav is not None:
@@ -89,11 +90,19 @@ def start_problem(
     return None
 
 
-def _stairs_problem(every, zone_gate, stairs_unsupported) -> Optional[str]:
+def _stairs_problem(every, zone_gate, stairs_unsupported, staircase_lookup=None) -> Optional[str]:
     flights = [step for step in every if getattr(step, "kind", None) == "stairs"]
     if not flights:
         return None
     for flight in flights:
+        staircase_id = getattr(flight, "staircaseId", None)
+        if staircase_id:
+            # A whole staircase (0.0.45): this bridge's own staircases file.
+            if staircase_lookup is None or staircase_lookup(staircase_id) is None:
+                return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: staircase {staircase_id!r} "
+                        f"(block {flight.blockId}): this robot does not hold it -- send the map to "
+                        "the robot again")
+            continue
         if zone_gate is None:
             return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: this bridge has no zones file, so it "
                     f"cannot know where the stairs {flight.zoneId!r} are (block {flight.blockId})")
