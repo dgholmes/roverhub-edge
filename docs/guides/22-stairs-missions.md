@@ -180,6 +180,14 @@ one-flight staircase). Record:
   from 11-29's log. Measure it on the stairs: the hind feet must be on level
   ground when the landing turn starts. It assumes the landing is at least
   that deep past where pitch reads level.
+- **A long straddle at the top may end in a safe stop.** On 11-29 the body
+  read +13° for ~45 s at the top and level only ~10 s after the height
+  stopped rising. If the robot keeps walking at flight speed (~0.2 m/s) for
+  those 10 s, it passes the flight's end + 1.0 m (`FLIGHT_OVERRUN_M`) + the
+  walk-on while still reading +13°, and holds standing and calls for help.
+  If it creeps there, as the 11-29 timing suggests, it finishes and walks on.
+  Both cases are tested on fakes; the ground speed at the top is for H2.1 to
+  measure before the overrun limit is changed.
 - **No LiveOps alarm or incident** is raised on a safe stop beyond StairsState
   on /state and the voice call. The step's `speedRatio` is ignored; the climb
   uses `STAIRS_SPEED_RATIO`.

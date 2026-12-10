@@ -1015,3 +1015,49 @@ async def test_the_guard_after_a_release_reads_level_against_the_baseline():
         await rig.controller._sleep(0.1)
         _ = rig.controller.left_on_flight   # reading it runs the guard's level timer
     assert not rig.controller.left_on_flight
+
+
+def straddle_by_time(seconds):
+    """11-29 in time, not distance: +13 deg for `seconds` after the body
+    first passes flight 1's top, then the biased level floor."""
+    base = pitch_1129("up")
+    top = {}
+
+    def pitch(world):
+        if world.x >= 2.7 and abs(world.y) < 0.7:
+            top.setdefault("t", world.clock.t)
+            if world.clock.t - top["t"] < seconds:
+                return 13.0
+        return base(world)
+    return pitch
+
+
+async def test_a_ten_second_straddle_at_flight_speed_overruns_into_a_safe_stop():
+    # At 0.2 m/s, 10 s of +13 is 2 m past the top: past run + 1.0 + the
+    # walk-on, so it holds and calls for help. FLIGHT_OVERRUN_M is the
+    # operator's call; the ground speed at the top is measured in H2.1.
+    rig = Rig()
+    rig.world.pitch_fn = straddle_by_time(10.0)
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and "overrun" in stopped.value.detail
+
+
+async def test_a_ten_second_straddle_while_creeping_finishes_and_walks_on():
+    # The robot barely advancing while its hind legs climb the last steps.
+    rig = Rig()
+    rig.world.pitch_fn = straddle_by_time(10.0)
+
+    def creep():
+        if rig.world.x >= 2.7:
+            rig.world.slow = 0.3
+            rig.at(rig.clock.t + 10.0, lambda: setattr(rig.world, "slow", 1.0))
+        else:
+            rig.at(rig.clock.t + 0.1, creep)
+    rig.at(1.0, creep)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, t_landing = first(marks, "landing")
+    assert x_landing >= 2.7 + 0.6 + CLEAR_M - 0.1
