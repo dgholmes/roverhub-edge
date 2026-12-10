@@ -59,3 +59,23 @@ async def test_finder_lines_set_availability():
     proc.say({"finder": {"available": False}})
     await settle()
     assert link.finder_available is False
+
+
+async def test_after_a_floor_swap_every_find_searches_the_active_floor():
+    """Multi-floor (0.0.45): Set position's check and the auto-find name no
+    floor; after SET_FLOOR they must search the new floor's cloud, not the one
+    the stack started on. Before any swap nothing names a floor, as before."""
+    link, proc = await make()
+    asking = asyncio.create_task(link.find((1.0, 2.0, 0.5), wait_s=5.0))
+    await settle()
+    line, parsed = _last_sent(proc)
+    assert "floor" not in parsed["find"] and "floor" not in line["find"]
+    proc.say(_result(line["find"]["id"]))
+    await asking
+    link.active_floor = 2
+    asking = asyncio.create_task(link.find((1.0, 2.0, 0.5), wait_s=5.0))
+    await settle()
+    line, parsed = _last_sent(proc)
+    assert parsed["find"]["floor"] == 2
+    proc.say(_result(line["find"]["id"], floor=2))
+    await asking

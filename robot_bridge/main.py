@@ -1361,8 +1361,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         latest_state.building_hash = building
         connection.nav_floor_index, connection.nav_floor_hashes = index, hashes
         connection.building_hash = building
-        publish_registration()
-        publish_state()
+        try:
+            publish_registration()
+            publish_state()
+        except Exception:  # noqa: BLE001 -- the next publish carries them
+            logger.exception("publishing the floors this robot holds failed")
 
     def floors_changed() -> None:
         asyncio.ensure_future(refresh_floors())
@@ -1386,6 +1389,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # under the cloud localiser a False does not move.
         nav_localised.set(False, f"Use this map switched to {map_id}")
         nav_files.update(map_id=map_id, zones_file=zones_file, device=device)
+        if nav_link is not None:
+            nav_link.active_floor = None   # the restarted stack starts on the chosen floor
         floors_changed()
         sender.set_nav_map(map_id, device)
         connection.nav_map_id = map_id

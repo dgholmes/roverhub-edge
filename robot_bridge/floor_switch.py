@@ -234,6 +234,8 @@ class FloorSwitcher:
         if floor_index != current:
             before = _Before(current, choice.map_yaml, choice.planning_yaml, choice_bytes)
             await self._phase_a(map_id, floor_index, loc, planning_yaml, zones_file, before)
+            # Every later find (Set position, the auto-find) searches this floor.
+            self._link.active_floor = floor_index
             device = await asyncio.to_thread(self._device_hash, map_id, zones_file)
             self._tell(self._on_switched, device, floor_index)
             logger.info("floor swap: map %s now runs floor %d (was %d), %.1fs in", map_id, floor_index, current,

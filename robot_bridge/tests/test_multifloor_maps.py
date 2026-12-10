@@ -386,3 +386,24 @@ async def test_a_placement_change_alone_rewrites_the_building_record(tmp_path):
     assert result["changed"] == []
     building = read_building(os.path.dirname(choice.map_yaml), LOBBY)
     assert building.placements[1].dx_m == 2.5
+
+
+
+async def test_a_device_with_no_choice_syncs_whatever_floor_it_names(tmp_path, monkeypatch):
+    """No console choice: the env file names the maps, and a sync of floor 2
+    goes to them as before floors -- never the held-floor path."""
+    FreshDevice(tmp_path)
+    sync, _, _ = _use(tmp_path, Building())
+    sync._map_id = LOBBY
+    assert sync._active_floor() is None
+
+    async def held(*a):
+        raise AssertionError("the held-floor path")
+
+    async def prepare(map_hash, floor_index):
+        raise MapSyncError(f"prepared floor {floor_index}")
+
+    monkeypatch.setattr(sync, "_run_held_floor", held)
+    monkeypatch.setattr(sync, "_prepare", prepare)
+    with pytest.raises(MapSyncError, match="prepared floor 2"):
+        await sync.run("ab" * 32, 2)

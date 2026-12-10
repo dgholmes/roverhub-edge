@@ -1016,7 +1016,7 @@ class MapSync:
         logger.info("map sync: sending map %s floor %d version %s to this robot", map_id, floor_index,
                     map_hash[:12])
         active = await asyncio.to_thread(self._active_floor)
-        if floor_index != active:
+        if active is not None and floor_index != active:
             # FLOORS: another floor this device holds -- its files only, no
             # map server reloaded (the nav stack does not run on it).
             return await self._run_held_floor(map_hash, floor_index, active)
@@ -1039,15 +1039,19 @@ class MapSync:
         self._cloud_after(map_id, floor_index, os.path.dirname(files.map_yaml))
         return result
 
-    def _active_floor(self) -> int:
-        """The floor the nav stack runs on (the choice's; 0 without one).
-        Blocking."""
-        from map_integrity import chosen_floor
+    def _active_floor(self) -> Optional[int]:
+        """The floor the nav stack runs on: the choice's, or None on a device
+        with no choice for this map (its env file names the maps, and a sync
+        goes to them whatever floor it names, as before floors). Blocking."""
+        import nav_map_choice
 
         try:
-            return chosen_floor(self._map_id)
+            choice = nav_map_choice.read()
         except (OSError, ValueError) as exc:
             raise MapSyncError(f"cannot read the map choice: {exc}") from None
+        if choice is None or choice.map_id != self._map_id:
+            return None
+        return choice.floor_index
 
     async def _write_extras(self, plan: "Plan") -> None:
         """building.json and staircases.json, after the files verified. A

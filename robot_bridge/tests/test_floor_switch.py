@@ -35,6 +35,7 @@ class FakeLink:
         self.calls = []
         self.load_ok, self.select, self.found, self.matched = load_ok, select, found, matched
         self.load_delay = load_delay
+        self.active_floor = None
         self.last_pose = None if pose is None else PoseSample(*pose, 0.01, 0.01, captured_at=0.0)
 
     async def load_map(self, kind, yaml_path, nav2="", obstacle_cloud="", timeout_s=30.0):
@@ -111,6 +112,7 @@ async def test_the_pose_is_carried_through_both_placements(tmp_path):
     assert choice.floor_index == 1 and choice.map_yaml.endswith("floor1_localisation.yaml")
     assert gate.floor == 1 and gate.check(5.5, 5.5).startswith("in_no_go_zone")
     assert told["switched"] == [(cloud.hashes[1], 1, 1)] and told["localised"] == [True]
+    assert link.active_floor == 1      # later finds (Set position, auto-find) search floor 1
     assert not switcher.active and not sync.active
 
 

@@ -190,7 +190,7 @@ class LocaliserCore:
     callback, which only sets a field under the GIL."""
 
     def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic,
-                 startup_hold_s: float = 0.0):
+                 startup_hold_s: float = 0.0, seq: int = 0):
         self.cmap = cmap
         self.clock = clock
         self.state = "starting"
@@ -203,7 +203,9 @@ class LocaliserCore:
         self.weak: list = []
         self.last_pose: Optional[Pose3] = None
         self.locate_info: Optional[dict] = None
-        self._seq = 0
+        # A floor swap's core carries the old one's seq on: the bridge waits
+        # for a locate NEWER than the last it saw (nav_relay_process).
+        self._seq = int(seq)
         self._hint: Optional[Tuple[Pose3, float]] = None   # (base pose, when)
         self._refusals = 0
         self._low_fit_since: Optional[float] = None
@@ -691,7 +693,9 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
                     log.warn("floor {} loaded, but floor {} is wanted now: not swapped".format(
                         floor, shared["wanted"]))
                     return
-                shared["core"] = LocaliserCore(cmap, startup_hold_s=SWAP_STARTUP_HOLD_S)
+                old = shared["core"]
+                shared["core"] = LocaliserCore(cmap, startup_hold_s=SWAP_STARTUP_HOLD_S,
+                                               seq=old._seq if old is not None else 0)
                 shared["floor"] = floor
             log.info("floor {}: running on {} ({:,} map points)".format(floor, fc.pcd, len(cmap.points)))
             publish_status(force=True)

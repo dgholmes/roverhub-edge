@@ -75,3 +75,5 @@ def test_a_swapped_core_waits_for_the_new_floors_pose():
     held = cn.LocaliserCore(cmap=object(), clock=lambda: now[0], startup_hold_s=cn.SWAP_STARTUP_HOLD_S)
     assert fresh._next_startup == 0.0                           # a start-up searches at once, as before
     assert held._next_startup == 100.0 + cn.SWAP_STARTUP_HOLD_S
+    # its locates go on counting from the old core's: the bridge waits for a newer seq
+    assert cn.LocaliserCore(cmap=object(), seq=7)._seq == 7 and fresh._seq == 0

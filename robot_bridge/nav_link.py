@@ -1009,6 +1009,11 @@ class NavLink:
         # Whether the child sees a 3-D finder (its `finder` lines); None until
         # the first. Kept across a restart: the fresh child says it again.
         self.finder_available: Optional[bool] = None
+        # The floor a SET_FLOOR made active (floor_switch.py), or None: the
+        # floor the nav stack started on. A find that names no floor searches
+        # this one, so Set position and the auto-find follow a swap; None keeps
+        # every single-floor request as before.
+        self.active_floor: Optional[int] = None
 
     @property
     def available(self) -> bool:
@@ -1296,6 +1301,8 @@ class NavLink:
         if it cannot be sent."""
         body = {"hint": None if hint is None else {"x": hint[0], "y": hint[1], "yaw": hint[2]},
                 "radius_m": radius_m, "whole_map": whole_map, "wait_s": wait_s}
+        if floor is None:
+            floor = self.active_floor
         if floor is not None:
             # FLOORS: search that floor's cloud; the child refuses an answer
             # that did not (nav_relay_process FLOORS).

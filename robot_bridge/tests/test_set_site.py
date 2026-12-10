@@ -338,7 +338,13 @@ def _other(kind, by="engineer-1"):
 async def test_while_the_files_move_new_work_is_refused(make_config, monkeypatch):
     sender, _, task, release, _ = await _moving(make_config, monkeypatch)
     try:
-        for kind in sorted(command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES):
+        from typing import get_args
+
+        from shared.schemas.commands import CommandType
+
+        known = set(get_args(CommandType))
+        # SET_FLOOR (0.0.45) is not a command type on an older shared/.
+        for kind in sorted(command_sender.SITE_MOVE_LOCKED_COMMAND_TYPES & known):
             result = await sender.handle_command(_other(kind))
             assert result.current_stage == "execution_failed", kind
             assert result.failure_reason.startswith("REJECTED_SITE_MOVING"), (kind, result.failure_reason)
