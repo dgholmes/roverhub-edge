@@ -27,9 +27,13 @@ RECEIVED = "received"                    # main.py, MQTT thread, on receipt
 HANDLED = "handled"                      # command_sender, event loop picked it up
 EARLY_CUTS_DONE = "early_cuts_done"      # tracked motions cancelled + drive stopped
 SDK_EMERGENCY_SENT = "sdk_emergency_sent"          # adapter, just before set_target_state
+# Since 2026-12-10 the Nav2 cancel starts once `emergency` has been handed to
+# the stop executor, so nav2_cancel_done normally lands a few ms after
+# sdk_emergency_sent and before sdk_emergency_returned (it used to wait for
+# set_state's 2 s settle). Never before sdk_emergency_sent.
+NAV2_CANCEL_DONE = "nav2_cancel_done"    # the Nav2 goal cancel went to the relay
 SDK_EMERGENCY_RETURNED = "sdk_emergency_returned"  # the robot reported the state reached
 SDK_EMERGENCY_FAILED = "sdk_emergency_failed"      # the call raised or reported failure
-NAV2_CANCEL_DONE = "nav2_cancel_done"    # the Nav2 goal cancel went to the relay
 
 
 def mark(logger: logging.Logger, name: str, command_id: str = "-") -> None:

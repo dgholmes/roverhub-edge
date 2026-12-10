@@ -1,10 +1,9 @@
-# 22 — E-Stop stop time (M1.3) and the E-Stop operator procedure (OD-9 draft)
+# 22 — E-Stop stop time (M1.3) and the E-Stop operator procedure (OD-9)
 
-**Goal:** measure how long the console's E-Stop takes to make the robot *physically* still, per
-motion class, on one clock, with the raw series kept. Until that number exists and is ≤ 1 s,
-scheduled (unattended) runs stay off (`UNATTENDED_RUNS_ENABLED=false`): a run with nobody
-watching cannot rely on an untimed stop. §9 is a draft of the OD-9 operator procedure, which
-the results finish.
+**Goal:** measure how long the console's E-Stop takes to stop the robot, per motion class, on one
+clock, with the raw series kept. **The target, as the operator accepted it on 2026-12-10: the robot
+stops driving its legs within 1 s and is down within 1 s.** The time until the body is at rest is
+reported beside it, not judged. §9 is the operator procedure (OD-9), v1.
 
 **Where things run:**
 
@@ -15,12 +14,9 @@ the results finish.
 | Recovery | The console (Release E-Stop), the remote as fallback |
 | Summary | On the edge device; copy the trial folder off afterwards (§8) |
 
-**Status 2026-12-10:** the tool and this procedure are written; **no trial has run yet**.
-Measured the same day, read-only, on rover-jetson: `rt/lower/state` arrives at **~993 Hz**
-(`probe_lower_state.py`, 9934 samples in 10 s), so the stop time resolves to ~1 ms plus a 20 ms
-median filter. A dry run of `record` (armed, no E-Stop, timed out) held **~994 Hz** with its own
-heavier callback and received `/foot_odom/data` at **~160 Hz**, and exited cleanly. Re-check this
-paragraph after the first session.
+**Status 2026-12-10:** four trials on rover-jetson's robot (§9.5), all inside the target. The
+turning trial was lost to a Jetson power cut; mission-walk and remote trials, and a measured
+distance, are still owed. `rt/lower/state` arrives at **~993 Hz**, so times resolve to ~1 ms.
 
 ---
 
@@ -37,7 +33,7 @@ sample the same way.
 | `t_recv` | the bridge received the ESTOP | bridge mark `received` (MQTT thread). A bridge without the marks: journald's monotonic stamp of `command received: ESTOP`, a few ms late |
 | `handled`, `early_cuts_done` | the event loop picked it up; tracked motions cancelled and the drive stopped | bridge marks |
 | `t_sdk` | `emergency` sent to the robot (`set_target_state`) | bridge mark `sdk_emergency_sent`; `sdk_emergency_returned` when the robot reported the state reached |
-| `nav2_cancel_done` | the Nav2 goal cancel went out (it follows `emergency`, by design) | bridge mark |
+| `nav2_cancel_done` | the Nav2 goal cancel went out: right after `emergency` is sent, never before it (until 2026-12-10 it waited for set_state's 2 s settle) | bridge mark |
 | `t_off` | the 12 leg motors changed mode — the robot de-energising | `rt/lower/state` |
 | `t_still` | every leg joint `|dq|` < 0.25 rad/s, gyro < 0.05 rad/s and the accelerometer within 0.5 m/s² of its resting vector, **held 0.5 s**; `t_still` is the start of that hold | `rt/lower/state` at its full rate |
 | body stopped, distance | planar speed < 0.05 m/s (held 0.5 s); displacement and path from `t_recv` to `t_still` | `/foot_odom/data` (the robot's own leg odometry, ROS 2), optional |
@@ -66,10 +62,9 @@ the controlled lie-down is `ready` (缓慢趴下，安全停止), which is what 
 2026-08-12 direction audit recorded the consequence: *a robot standing when E-Stop is pressed
 will drop rather than stop upright.*
 
-We have **not** characterised the drop: E-Stop was fired at a walking robot on 2026-11-26
-(rover-jetson, twice) and recovered, but nothing recorded how it went down. So for every trial
-assume the robot **collapses from standing height mid-stride**, possibly onto its side, and
-possibly with a leg sliding out after it lands. That shapes the setup:
+The first trials (2026-12-10, §9.5) saw it go down within ~0.9 s and come to rest by ~1.8 s,
+moving up to ~0.3 m by its own odometry. Still assume it **collapses from standing height
+mid-stride**, possibly onto its side, with a leg sliding out after it lands. That shapes the setup:
 
 - A soft, clear floor (mats or carpet) over the whole stopping zone, plus the trial's expected
   travel.
@@ -211,10 +206,11 @@ Each trial is two files in `~/estop-trials/<date>/`:
 - `trial-<n>.csv` — the raw `rt/lower/state` series: time from the trigger, monotonic time, the
   12 leg joints' `dq`, gyro, accelerometer, the motor modes, and `q`/`tau` for the record.
 
-**Acceptance (M1.3):** in every class that operation uses, **every** valid trial — the maximum,
-not the median — stops in **≤ 1.0 s** (`TARGET_STOP_S`), with at least the trial counts of §6. A
-class with a FAIL is not signed off however good its median is; record it, and decide with the
-numbers whether the claim, the class or the code changes.
+**Acceptance (M1.3), as accepted 2026-12-10:** in every class that operation uses, every valid
+trial — the maximum, not the median — **stops driving within 1 s and is down within 1 s**. The
+script's own verdict (`TARGET_STOP_S`: every joint still for 0.5 s) measures the limp legs sagging
+after the motors cut, and fails every class; read it as body-at-rest information only. Both
+times are read from the CSV and the video for now (§9.5).
 
 ## 8. Evidence
 
@@ -231,75 +227,109 @@ ssh rover@10.0.12.116 "journalctl -u roverhub-bridge --since '2026-12-11 10:00' 
 A phone video of each walking trial, started before the trigger, is worth more than any
 description of how the robot went down.
 
-## 9. DRAFT — E-Stop operator procedure (OD-9)
+## 9. E-Stop operator procedure (OD-9) — v1, 2026-12-10
 
-> **Draft, 2026-12-10.** Written from the code and the 2026-10-28 / 2026-11-26 hardware
-> findings, before any stop time was measured. §9.5 is filled in from §7's results; until then
-> the distances and times here are placeholders. Not yet reviewed by the operator.
+> From the code, the 2026-10-28 / 2026-11-26 hardware findings and the 2026-12-10 trials (§9.5).
+> v1: the operator accepted the target and unattended runs on 2026-12-10. The gaps are in §9.7.
 
-### 9.1 When to press it
+### 9.1 What E-Stop does: the robot drops
 
-Press E-Stop when the robot is about to hit a person, an object or a drop, or is doing something
-nobody commanded — **and accept that it will fall** (§2). For anything less urgent use the
-controlled stops, which keep it upright or lower it gently:
+E-Stop sends `emergency`, which is `passive`: **the motors switch off**. The robot does not sit or
+lie down; it **collapses where it stands**, and its legs then sag limp for 0.5–2 s more. Measured:
+the legs stop driving ~0.2 s after the bridge gets the E-Stop, the body is on the floor by ~0.9 s,
+and it is at rest by ~1.8 s (§9.5).
+
+So press it when the robot is about to hit a person, an object or a drop, or is doing something
+nobody commanded — and accept the fall. For anything less urgent:
 
 | Need | Use | What the robot does |
 |---|---|---|
 | Stop a mission, robot keeps standing | **Stop mission** / Take control | stops walking, stays standing |
-| Stop and lie down gently | **Safe stop** (`ready`) | slow controlled lie-down |
+| Stop and lie down gently | **Safe stop** (`ready`) | slow controlled lie-down, motors on |
 | Stop *now*, whatever it costs | **E-Stop** | motors off at once — it drops |
 
 ### 9.2 Stopping
 
-1. **Console E-Stop** (LiveOps, always visible). It is never refused: not by control ownership,
-   battery, a running mission, or the robot being unreachable for a moment. The bridge latches
-   E-Stop first, cuts every motion in flight and the nav goal, then sends `emergency`; a running
-   mission is **paused** (`paused_for: estop`), not ended — except during a Stairs step, which
-   ends the run.
-2. **No ack within 1 s, or the console unreachable** (browser, WiFi or broker down): **the
-   remote, `LB+B`**. It goes to the robot directly and needs neither the bridge nor the network.
-   This is why the remote stays charged and within reach whenever the robot moves, and why
-   someone holds it during every walking trial and every attended run.
-3. **Neither works**: keep people clear and do not grab a walking robot. The bridge's cloud-loss
-   policy ends a running mission 10 s after it loses the broker and lies the robot down at 30 s
-   (guide 21 §1) — a slow fallback, not an E-Stop.
+1. **Console E-Stop** (LiveOps, always visible). It is never refused — not by who holds control,
+   the battery, a running mission, or a robot that is briefly unreachable. The bridge latches the
+   E-Stop, stops the walk and every motion in flight, sends `emergency` (~15 ms after it got the
+   command) and cancels any nav goal. A running mission is **paused**, not ended (a Stairs step
+   ends it).
+2. **No ack within 1 s, or the console is unreachable**: **the remote, `LB+B`**. It goes to the
+   robot directly, without the bridge or the network. Keep the remote charged and within reach
+   whenever someone is with a moving robot.
+3. **Neither works**: keep people clear; do not grab a walking robot. If the bridge loses the
+   cloud, it ends a running mission after 10 s and lies the robot down after 30 s (guide 21 §1) —
+   a slow fallback, not an E-Stop.
 
 ### 9.3 Recovering — the console
 
-1. **Check the area** and the robot: nobody near it, nothing under it, the backpack fastened.
-2. **Release E-Stop.** The bridge clears its latch, re-sends `passive` (this is what clears the
-   robot's own E-Stop lock), then sends `ready`: the robot is **lying down, energised**. Each
-   step is bounded at 10 s; the console waits up to 35 s. Release never stands the robot up.
-3. Then, as needed:
-   - **Stand**, or **Take control** to drive it;
-   - a mission paused by the E-Stop: **Resume** stands the robot up and redoes the interrupted
-     step. A refused Resume never ends the run; **Stop mission** does.
+1. **Look first**: nobody near the robot, nothing under it, the backpack fastened, no leg folded
+   under the body.
+2. **Release E-Stop.** The robot ends up **lying down, motors on** (`ready`). It never stands up
+   by itself. Each step is bounded at 10 s; the console waits up to 35 s.
+3. Then, if wanted: **Stand** (or **Take control** to drive), or, for a paused mission,
+   **Resume** — it stands the robot up and redoes the interrupted step — or **Stop mission**.
+   A refused Resume never ends the run.
 
 ### 9.4 When Release times out — the remote
 
-The failure says which step timed out. The robot is then still latched in `passive`, and the
-console cannot leave it:
+The robot is still latched in `passive` and the console cannot bring it out.
 
-1. Do **not** restart the bridge to clear it — that changes nothing on the robot's latch. (Note
-   that the unit stops the bridge with SIGINT on purpose, so `systemctl restart` also asks the
-   robot to lie down on the way out — `deploy/roverhub-bridge.service`.)
-2. Use the handheld remote: `LT+B` (ready), then `RT+Y` (get up) — the Dobot app's controller
-   guide combinations. Once the remote has brought it back, console commands work again.
-3. Switch the remote **off** again before driving from the console or running a mission (§3.4).
-4. Note it: the trial or run, the step that timed out, and the robot. A timeout here is a finding
-   (2026-10-26 saw it on both robots before the re-assert fix).
+1. Do **not** restart the bridge for this: it does not clear the robot's latch.
+2. Use the remote: `LT+B` (lie down, motors on), then `RT+Y` (stand up), from the Dobot
+   controller guide. **Not yet tried on our robots** — if it does not work, power-cycle the robot.
+3. Switch the remote **off** again before driving from the console or running a mission: with
+   it on, the bridge's `/joy` drive is silenced.
+4. Write it down: robot, time, which step timed out.
 
-### 9.5 What the measurements set *(from §7 — to fill in)*
+### 9.5 Measured (rover-jetson's robot, 2026-12-10)
 
-- Worst measured stop time per class, and the margin to 1 s: ____
-- Distance the robot travels after E-Stop at walking speed (max): ____ m → the clear zone an
-  attended run keeps around the robot, and what an unattended route must keep from people.
-- Remote power-on to live (round C): ____ s → whether a switched-off remote is an acceptable
-  backstop for mission runs.
-- Release E-Stop recoveries: ___ of ___ without the remote, per robot.
+Console E-Stop, bridge 59ed803 / `estop_stop_time.py` at ~994 Hz. Times from the bridge receiving
+the E-Stop.
 
-With those filled in, and the scheduler's "occurrence written `running` unconditionally" issue
-closed, M1.3 and M1.4 can be signed off and `UNATTENDED_RUNS_ENABLED` considered.
+| Trial | Motion | Stops driving | Down | Body at rest | Legs still | Moved* | Target |
+|---|---|---|---|---|---|---|---|
+| 1 | standing | n/a | ~0.7 s | 1.79 s | 3.65 s† | 0.07 m | pass |
+| 2 | stepping in place | ~0.2 s | 0.6–0.8 s | 1.61 s | ~1.8 s | 0.10 m | pass |
+| 3 | fast walk | 0.2 s | 0.8–0.9 s | 1.27 s | ~2.6 s | 0.06 m | pass |
+| 4 | slow walk | 0.2 s | ~0.8 s | 1.57 s | ~2.0 s | 0.30 m | pass |
+| 5 | turning | — | — | — | — | — | not recorded (Jetson power cut) |
+
+\* foot odometry, unreliable while the robot falls. † Release pressed at ~3 s.
+
+Bridge side (trial 5, the first with every mark): received → handled +5 ms → motions cut +11 ms →
+`emergency` sent +15 ms → robot reports `passive` +277 ms. The Nav2 cancel then came at +2.28 s,
+after set_state's settle; since 2026-12-10 it goes right after `emergency` (nothing Nav2 sends
+reaches the robot once nav is disarmed at +5 ms, so this changed no stop time).
+
+**Clear zone:** until a distance is measured, use the trials' own rule (§3): nobody within
+**1.5 m** of a walking robot's path — for attended runs, and for where an unattended route goes.
+
+### 9.6 An unattended (scheduled) run and E-Stop
+
+What happens if someone presses E-Stop — in the console, or `LB+B` — during a scheduled run:
+
+- The run **pauses** (`paused_for: estop`); the robot lies where it dropped, motors off.
+- **Nothing resumes it or wakes the robot by itself** — not the scheduler, not the cloud, not the
+  running-time cap (it counts running time only). Only a person: Release E-Stop, then Resume.
+- The calendar shows the occurrence still running with "Paused by E-Stop…". Later patrols of that
+  robot are skipped as robot busy, and while the E-Stop is latched the robot refuses any start.
+- **It ends** when a person presses Stop mission, or when the robot's idle timeout passes
+  (`IDLE_PASSIVE_TIMEOUT_S`, 300 s by default, counted from the E-Stop): ended `estop` with the
+  E-Stop still latched and nothing sent to the robot. Low battery or a lost cloud end it too. The
+  occurrence then shows **failed** with the reason.
+- ⚠️ **rover-jetson runs with `IDLE_PASSIVE_TIMEOUT_S=0`** (guide 18): there an E-Stopped
+  scheduled run stays paused until a person comes.
+
+### 9.7 Still unmeasured
+
+- **Distance** travelled after E-Stop, measured by lidar or camera (foot odometry is not good
+  enough while falling).
+- **Turning** (trial 5 lost), a **mission walk** on Nav2 with the remote off, `flying-trot`, and
+  the remote's own E-Stop (`--trigger motor-mode`).
+- The §6 trial counts: one trial per class so far.
+- Release E-Stop on rover-pi's robot since its firmware update; the remote recovery (§9.4).
 
 ## 10. Troubleshooting
 

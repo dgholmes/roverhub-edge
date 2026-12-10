@@ -741,3 +741,43 @@ async def test_take_control_is_refused_while_the_low_battery_lie_down_runs(make_
     # Once it is down, the operator can take over (10%: drive-home tier).
     again = await b.send("TAKE_CONTROL")
     assert again.current_stage == "execution_completed"
+
+
+async def test_an_unattended_run_estopped_and_never_released_is_ended_estop_by_idle(make_config):
+    """2026-12-10: a scheduled run E-Stopped with nobody there. The robot is
+    left in `passive` (motors off) -- nothing stands it up, nothing resumes
+    the run -- and once the idle timeout passes, the bridge ends the run
+    aborted/estop while the latch is still set, sending the robot nothing.
+    Before, idle did nothing under the latch and the run stayed paused for
+    good, holding the robot busy for every later patrol."""
+    from idle_monitor import IdleMonitor
+    from main import make_idle_mission_active, make_idle_release, make_idle_while_down
+
+    b = Bridge(make_config)
+    now = [1000.0]
+    idle = IdleMonitor(
+        b.adapter, make_config(idle_passive_timeout_s=300.0), clock=lambda: now[0],
+        estop_active_provider=lambda: b.safety.estop_active,
+        mission_active_provider=make_idle_mission_active(b.safety, b.executor),
+        on_release_control=make_idle_release(b.safety, b.executor),
+        on_idle_while_down=make_idle_while_down(b.executor),
+    )
+    await b.start(walk("a"), walk("b"))
+    await b.send("ESTOP", initiated_by="operator-remote")
+    idle.record_command()  # the ESTOP, as main.py records every command
+    b.adapter._sdk_state = "passive"
+    after_estop = list(b.adapter.set_state_calls)
+    assert after_estop[-1] == "emergency"
+    assert b.executor.active_run.paused_for == "estop"
+
+    now[0] += 299.0
+    await idle.check_once()
+    assert b.executor.active_run is not None and "run_ended" not in b.kinds()
+
+    now[0] += 2.0
+    await idle.check_once()
+    await b.executor.wait_idle()
+    assert b.ended() == ("aborted", "estop")
+    assert b.safety.estop_active           # still latched: only a person releases it
+    assert b.adapter.set_state_calls == after_estop  # nothing sent to the robot
+    assert len(b.adapter.line_walk_calls) == 1 and "resumed" not in b.kinds()

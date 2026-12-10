@@ -1008,30 +1008,44 @@ class CommandSender:
             # difference between an E-Stop and a key release.
             # A nav goal is ended first, synchronously -- disarmed, so not one
             # more /cmd_vel sample is forwarded -- and its drive is stopped
-            # with every other motion below. But its Nav2 cancel is a pipe
-            # write to the relay child, which a wedged child can hold for
-            # WRITE_TIMEOUT_S: `emergency` never waits on it. The cancel goes
-            # after, in a finally so it still happens (fix round 1, Task 8).
+            # with every other motion below. That is what stops a walk: Nav2's
+            # /cmd_vel reaches the robot only through the nav relay and this
+            # bridge's supervisor (nav_stack/README.md; on rover-jetson
+            # `ros2 topic info -v /cmd_vel` lists collision_monitor and
+            # roverhub_nav_relay and nothing else, 2026-12-10), so from the
+            # disarm at `handled` nothing Nav2 computes moves the robot.
             # (stop_all_motion's own nav halt is then a no-op.) The halt
             # normally happened already, before handle_command asked the robot
-            # anything; its tail is carried here so the cancel still follows
-            # `emergency`. A goal registered since then is halted now.
+            # anything; its tail is carried here. A goal registered since then
+            # is halted now.
+            #
+            # The Nav2 goal cancel itself is a pipe write to the relay child,
+            # which a wedged child can hold for WRITE_TIMEOUT_S: `emergency`
+            # never waits on it, and it never goes before `emergency`. It is
+            # started just before set_state and first runs at set_state's
+            # first await, which is after the `emergency` call was handed to
+            # the stop executor -- so it goes out within milliseconds of the
+            # emergency instead of after set_state's 2 s settle (until
+            # 2026-12-10 it waited for that: nav2_cancel_done at +2.28 s on
+            # rover-jetson, 20:21:42). Awaited in the finally, so it still
+            # happens if anything before it raised (fix round 1, Task 8).
             nav_tails = [estop_nav_tail]
             if self._nav is not None:
                 nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
             nav_tails = [tail for tail in nav_tails if tail is not None]
+            nav2_cancel: Optional[asyncio.Future] = None
             try:
                 await self.stop_all_motion("E-Stop", nav_reason="estop")
+                if self._nav is not None:
+                    nav2_cancel = asyncio.ensure_future(self._estop_nav2_cancel(command.command_id))
                 await self._adapter.set_state(ESTOP_TARGET_STATE)
             finally:
                 if self._nav is not None:
                     for tail in nav_tails:
                         await tail
-                    # Always, goal or no goal (final review M2), as NAV_CANCEL
-                    # does: the child can hold a Nav2 goal this side has
-                    # already let go of. Never raises.
-                    await self._nav.cancel_nav2_goal()
-                    estop_marks.mark(logger, estop_marks.NAV2_CANCEL_DONE, command.command_id)
+                    if nav2_cancel is None:
+                        nav2_cancel = asyncio.ensure_future(self._estop_nav2_cancel(command.command_id))
+                    await nav2_cancel
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
             # motors back to `ready` (lying down, energised). It never stands
@@ -2496,6 +2510,16 @@ class CommandSender:
         finally:
             if nav_tail is not None:
                 await nav_tail
+
+    async def _estop_nav2_cancel(self, command_id: str) -> None:
+        """E-Stop's Nav2 goal cancel: always, goal or no goal (final review
+        M2), as NAV_CANCEL does -- the child can hold a Nav2 goal this side has
+        already let go of. Never raises."""
+        try:
+            await self._nav.cancel_nav2_goal()
+        except Exception:  # noqa: BLE001 -- cancel_nav2_goal never raises; belt and braces
+            logger.exception("E-Stop's Nav2 goal cancel failed")
+        estop_marks.mark(logger, estop_marks.NAV2_CANCEL_DONE, command_id)
 
     async def _stop_drive(self) -> None:
         """Cut any held DRIVE sequence immediately, with no braking ramp.
