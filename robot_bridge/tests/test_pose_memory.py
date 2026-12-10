@@ -914,3 +914,63 @@ def test_a_new_planning_grid_keeps_the_pose_and_saves_it_again_at_once_under_the
     assert memory.save_tick(100.1)
     assert memory._writer.submitted[-1]["map_hash"] == new_hash
     assert not any("invalidated" in r for r in memory._writer.submitted)
+
+
+# ---- when it cannot: the 3-D finder (cloud_find.py, 2026-12-10) -----------------------
+
+
+class WantRecorder:
+    def __init__(self):
+        self.wants = []
+
+    def want(self, source, hint, why, now=None):
+        self.wants.append((source, hint, why))
+
+
+async def test_an_unconfirmed_restore_asks_the_3d_finder_near_the_saved_pose(tmp_path):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.finder = finder = WantRecorder()
+    link.answer = lambda x, y, yaw: PlacedPose(False, "poor_fit", x, y, yaw, 0.21)
+    pose, at = _tick_until(memory, 0.0, 30.0)
+    await memory.restore(pose, at)
+    assert [(s, h) for s, h, _ in finder.wants] == [("restore", (1.0, 2.0, 0.5))]
+
+
+@pytest.mark.parametrize("answer", [
+    lambda x, y, yaw: PlacedPose(True, None, x, y, yaw, 0.85),          # confirmed
+    lambda x, y, yaw: PlacedPose(True, None, x + 2.0, y, yaw, 0.81),    # corrected
+])
+async def test_a_restore_the_lidar_vouched_for_asks_nothing(tmp_path, answer):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.finder = finder = WantRecorder()
+    link.answer = answer
+    pose, at = _tick_until(memory, 0.0, 30.0)
+    await memory.restore(pose, at)
+    assert finder.wants == []
+
+
+@pytest.mark.parametrize("saved", [None, "another_map", "too_old"])
+def test_no_usable_saved_pose_asks_for_the_whole_map(tmp_path, saved):
+    record = {None: None, "another_map": _record(map_id="map-other"),
+              "too_old": _record(saved_at=1_800_000_000.0 - 100 * H)}[saved]
+    memory, link, _ = _memory(tmp_path, saved=record)
+    memory.finder = finder = WantRecorder()
+    assert _tick_until(memory, 0.0, 60.0) == (None, None)
+    assert len(finder.wants) == 1 and finder.wants[0][:2] == ("no_saved_pose", None)
+
+
+def test_a_cleared_pose_asks_for_the_whole_map(tmp_path):
+    memory, link, _ = _memory(tmp_path, saved=_record())
+    memory.finder = finder = WantRecorder()
+    memory.invalidate("survey sv-1")
+    assert _tick_until(memory, 0.0, 60.0) == (None, None)
+    assert [w[:2] for w in finder.wants] == [("no_saved_pose", None)]
+
+
+def test_an_operator_placement_meanwhile_asks_nothing(tmp_path):
+    memory, link, _ = _memory(tmp_path, saved=None)
+    memory.finder = finder = WantRecorder()
+    memory.restore_due(0.0)
+    link.placements += 1
+    assert _tick_until(memory, 1.0, 60.0) == (None, None)
+    assert finder.wants == []

@@ -118,6 +118,12 @@ from nav_relay_process import (
     CANCEL_WAIT_S,
     CLOUD_PLACE_WAIT_S,
     CLOUD_TIMEOUT_REASON,
+    FIND_DEFAULT_WAIT_S,
+    FIND_DROPPED_REASONS,
+    FIND_OUTCOMES,
+    FIND_SEARCHES,
+    FIND_UNAVAILABLE_REASONS,
+    FINDER_REASONS,
     IDLE_OUTCOMES,
     LOCATE_OUTCOMES,
     SCAN_FEED_HZ,
@@ -185,6 +191,9 @@ CLEAR_COSTMAPS_TIMEOUT_S = 16.0
 # leg approaches or waits at a door: one that takes longer is "unknown".
 DOORWAY_TIMEOUT_S = 1.5
 DOORWAY_STATES = ("clear", "blocked", "unknown")
+# A find's answer may come this long after its own wait (the child waits up to
+# wait_s, then up to RESEED_SETTLE_S for TF).
+FIND_ANSWER_MARGIN_S = 3.0
 # Most points a route option may carry (shared.schemas.nav_path's bound).
 MAX_OPTION_POINTS = 400
 
@@ -453,6 +462,36 @@ class LocalisationVerdict:
     good: bool
     what: str
     captured_at: float  # monotonic, this process's clock
+    # Which kind of judgement it was: "placement", "restore", "check" (the
+    # pre-walk check), "idle", "cloud" (the cloud localiser's status) or
+    # "find" (the 3-D finder). cloud_find.py acts on "check" and "idle".
+    source: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class FindResult:
+    """The child's answer to a find (nav_relay_process THE 3-D FINDER).
+    `outcome` is FIND_OUTCOMES': "placed" (seeded AMCL at `pose`), "refused"
+    (the finder's own reason, FINDER_REASONS), "dropped" (found, but not
+    applied: FIND_DROPPED_REASONS) or "unavailable" (nothing searched, or no
+    answer: FIND_UNAVAILABLE_REASONS). `pose` is base_link's (x_m, y_m,
+    yaw_rad): the one placed, or the best candidate that was not; None
+    without an answer. `whole_map` says whether the whole map agreed with a
+    local answer ("agrees" | "disagrees"), None when it was not asked."""
+
+    outcome: str
+    reason: Optional[str]
+    searched: str
+    pose: Optional[tuple[float, float, float]]
+    fit: Optional[float]
+    rival_ratio: Optional[float]
+    seconds: Optional[float]
+    whole_map: Optional[str]
+    settled: bool
+
+    @property
+    def placed(self) -> bool:
+        return self.outcome == "placed"
 
 
 @dataclass(frozen=True)
@@ -586,6 +625,39 @@ def _localisation_check(obj) -> Optional[LocalisationCheck]:
     if obj["outcome"] in ("ok", "reseeded") and pose is None:
         return None  # a check that passed must say where the robot is
     return LocalisationCheck(obj["outcome"], reason, pose, previous, fit, obj["settled"])
+
+
+_FIND_REASONS = {
+    "placed": (None,),
+    "refused": FINDER_REASONS,
+    "dropped": FIND_DROPPED_REASONS,
+    "unavailable": FIND_UNAVAILABLE_REASONS,
+}
+
+
+def _find_result(obj) -> Optional[FindResult]:
+    """A find_result body, or None if it is malformed."""
+    if not isinstance(obj, dict) or obj.get("outcome") not in FIND_OUTCOMES:
+        return None
+    outcome = obj["outcome"]
+    if obj.get("reason") not in _FIND_REASONS[outcome] or obj.get("searched") not in FIND_SEARCHES:
+        return None
+    if all(obj.get(name) is None for name in ("x", "y", "yaw")):
+        pose = None
+    else:
+        pose = _optional_pose({name: obj.get(name) for name in ("x", "y", "yaw")})
+        if pose is False:
+            return None
+    if outcome == "placed" and pose is None:
+        return None
+    fit = _share(obj.get("fit"))
+    numbers = [_optional_number(obj.get(name)) for name in ("rival_ratio", "seconds")]
+    if fit is False or any(n is False for n in numbers):
+        return None
+    if obj.get("whole_map") not in (None, "agrees", "disagrees") or type(obj.get("settled")) is not bool:
+        return None
+    return FindResult(outcome, obj.get("reason"), obj["searched"], pose, fit, *numbers,
+                      whole_map=obj.get("whole_map"), settled=obj["settled"])
 
 
 def _xyz_or_none(pose) -> Optional[tuple[float, float, float]]:
@@ -930,6 +1002,9 @@ class NavLink:
         self.last_localiser: Optional[CloudLocaliserStatus] = None
         self.on_localiser: Optional[Callable[[str, Optional[CloudLocaliserStatus]], None]] = None
         self._cloud_logged_at: Optional[float] = None
+        # Whether the child sees a 3-D finder (its `finder` lines); None until
+        # the first. Kept across a restart: the fresh child says it again.
+        self.finder_available: Optional[bool] = None
 
     @property
     def available(self) -> bool:
@@ -1204,6 +1279,24 @@ class NavLink:
             raise answer
         return answer
 
+    async def find(self, hint: Optional[tuple[float, float, float]], *, radius_m: Optional[float] = None,
+                   whole_map: bool = False, wait_s: float = FIND_DEFAULT_WAIT_S) -> Optional[FindResult]:
+        """Have the 3-D finder find the robot (nav_relay_process THE 3-D
+        FINDER): near `hint` (base_link's x, y, yaw in map; within `radius_m`,
+        the finder's default when None), then the whole map when `whole_map`;
+        the whole map alone with no hint. An accepted answer is published as
+        /initialpose by the child. Returns the child's answer, or None when
+        none came within `wait_s` plus a margin (it may still have placed the
+        robot; the child never does after `wait_s`). Raises NavLinkError only
+        if it cannot be sent."""
+        body = {"hint": None if hint is None else {"x": hint[0], "y": hint[1], "yaw": hint[2]},
+                "radius_m": radius_m, "whole_map": whole_map, "wait_s": wait_s}
+        answer = await self._request("find", body, "find_result", timeout_s=wait_s + FIND_ANSWER_MARGIN_S)
+        if isinstance(answer, NavLinkError):
+            logger.warning("3-D find sent, but %s", answer)
+            return None
+        return answer
+
     async def load_map(self, kind: str, yaml_path: str, nav2: str = "", obstacle_cloud: str = "",
                        timeout_s: float = LOAD_MAP_TIMEOUT_S) -> MapLoad:
         """Have a map server reload its map from `yaml_path` (nav_relay_process
@@ -1405,9 +1498,9 @@ class NavLink:
                 # The lidar's word on the pose, as a placement's is
                 # (LocalisationVerdict): pose_memory saves only while it is good.
                 if status.localised:
-                    self._verdict(True, "the cloud localiser is localised")
+                    self._verdict(True, "the cloud localiser is localised", "cloud")
                 elif status.state == "not_localised":
-                    self._verdict(False, f"the cloud localiser is not localised ({status.reason})")
+                    self._verdict(False, f"the cloud localiser is not localised ({status.reason})", "cloud")
             now = status.captured_at
             if changed or self._cloud_logged_at is None or now - self._cloud_logged_at >= CLOUD_STATUS_LOG_EVERY_S:
                 self._cloud_logged_at = now
@@ -1435,24 +1528,26 @@ class NavLink:
             except Exception:
                 logger.exception("nav localiser listener failed")
 
-    def _verdict(self, good: bool, what: str) -> None:
-        self.last_localisation = LocalisationVerdict(good, what, self._clock())
+    def _verdict(self, good: bool, what: str, source: Optional[str] = None) -> None:
+        self.last_localisation = LocalisationVerdict(good, what, self._clock(), source)
 
     def _note_verdict(self, answer, restore: bool) -> None:
         """Keep what a placement, restore or pre-walk check said about the
         pose AMCL now has (LocalisationVerdict)."""
         if isinstance(answer, PlacedPose):
             name = "the restored pose" if restore else "a placement"
+            source = "restore" if restore else "placement"
             if not answer.published:
                 return  # AMCL was given nothing: nothing was judged
             if answer.matched:
-                self._verdict(True, f"the lidar matched {name}")
+                self._verdict(True, f"the lidar matched {name}", source)
             else:
-                self._verdict(False, f"the lidar could not confirm {name} ({answer.reason})")
+                self._verdict(False, f"the lidar could not confirm {name} ({answer.reason})", source)
         elif answer.outcome in ("ok", "reseeded"):
-            self._verdict(True, f"the pre-walk check {'passed' if answer.outcome == 'ok' else 'corrected it'}")
+            self._verdict(True, f"the pre-walk check {'passed' if answer.outcome == 'ok' else 'corrected it'}",
+                          "check")
         elif answer.outcome == "lost":
-            self._verdict(False, f"the pre-walk check found it lost ({answer.reason})")
+            self._verdict(False, f"the pre-walk check found it lost ({answer.reason})", "check")
 
     def _skip(self, raw) -> None:
         self._skipped_lines += 1
@@ -1658,9 +1753,9 @@ class NavLink:
             self.idle_relocalise_oks += sample.oks
             self._log_idle_relocalisation(sample)
             if sample.outcome == "reseeded":
-                self._verdict(True, "an idle check corrected it")
+                self._verdict(True, "an idle check corrected it", "idle")
             elif sample.outcome == "lost":
-                self._verdict(False, f"an idle check found it lost ({sample.reason})")
+                self._verdict(False, f"an idle check found it lost ({sample.reason})", "idle")
         elif "walk_check" in msg:
             sample = _walk_check(msg["walk_check"], self._clock())
             if sample is None:
@@ -1697,6 +1792,30 @@ class NavLink:
                     self._calibration_failures += 1
                     if self._calibration_failures == 1:
                         logger.exception("nav calibration listener failed")
+        elif "find_result" in msg:
+            body = msg["find_result"]
+            answer = _find_result(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                # Skipped: the waiter times out, and nothing is said placed.
+                self._skip(raw)
+                return
+            if answer.placed:
+                # Kept whether or not anyone still waits, as a placement's is.
+                self._verdict(True, "the 3-D map found it", "find")
+            future = self._pending.get(("find_result", seq))
+            if future is None or future.done():
+                logger.info("nav relay find_result for request %d ignored: nothing is waiting for it", seq)
+                return
+            future.set_result(answer)
+        elif "finder" in msg:
+            body = msg["finder"]
+            if not isinstance(body, dict) or type(body.get("available")) is not bool:
+                self._skip(raw)
+                return
+            if body["available"] != self.finder_available:
+                logger.info("nav 3-D finder: %s", "up (beside AMCL)" if body["available"] else "not running")
+            self.finder_available = body["available"]
         elif "doorway_result" in msg:
             body = msg["doorway_result"]
             seq = body.get("id") if isinstance(body, dict) else None

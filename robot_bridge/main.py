@@ -18,6 +18,7 @@ from bridge_state import open_bridge_state
 from child_supervisor import ChildSupervisor
 from clock import CLOCK, utc_now
 from clock_setter import ClockKeeper, default_vouch_path
+from cloud_find import build_cloud_finder
 from cloud_loss import CloudLossPolicy
 from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
@@ -1405,6 +1406,19 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         greeter_setting_file=config.greeter_setting_file,
         clock_keeper=clock_keeper,
     )
+    # "2D tracks, 3D finds" (cloud_find.py): the 3-D finder beside AMCL is
+    # asked to find the robot when the 2-D side cannot place it -- by
+    # pose_memory after start, by Set position, and on its own when a check
+    # finds the robot lost. None with nav off or NAV_CLOUD_FIND=false; idle on
+    # a device that started no finder.
+    cloud_finder = build_cloud_finder(
+        config, nav_link, goal_active=lambda: nav is not None and nav.active,
+        survey_busy=lambda: survey is not None and survey.lidar_held,
+        on_found=lambda result, source: nav_localised.found(f"the 3-D map found it ({source})"))
+    if cloud_finder is not None:
+        sender.cloud_finder = cloud_finder
+        if pose_memory is not None:
+            pose_memory.finder = cloud_finder
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
 
@@ -1610,6 +1624,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *nav_coroutines(nav, nav_link, drive_stop),
             # Saves the localised pose; restores it when AMCL has none.
             *([pose_memory.run(drive_stop)] if pose_memory is not None else []),
+            # Finds the robot on the survey's 3-D cloud when asked (cloud_find.py).
+            *([cloud_finder.run(drive_stop)] if cloud_finder is not None else []),
             *[supervisor.run(drive_stop) for supervisor in child_supervisors],
             # The journal follower and its ~1 s publisher (log_feed.py).
             *([log_feed.run(drive_stop)] if log_feed is not None else []),

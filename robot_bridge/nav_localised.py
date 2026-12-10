@@ -91,6 +91,15 @@ class NavLocalised:
             return
         self.set(localised, "Set position" + (" (cloud localiser)" if self._cloud else ""))
 
+    def found(self, why: str) -> None:
+        """The 3-D finder placed the robot (cloud_find.py): the survey's
+        cloud vouched for the pose AMCL was seeded with, as the lidar does
+        for a confirmed Set position. Never under the cloud localiser (the
+        finder does not run then)."""
+        if self._cloud:
+            return
+        self.set(True, why)
+
     def localiser(self, mode: str, status) -> None:
         """One `localiser` line: `mode` "cloud" | "amcl", `status` a
         nav_link.CloudLocaliserStatus or None."""

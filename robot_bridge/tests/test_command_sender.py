@@ -3928,3 +3928,84 @@ async def test_take_control_of_a_walking_robot_under_a_new_estop_is_refused(make
     assert cmd.current_stage == "execution_failed"
     assert cmd.failure_reason.startswith("REJECTED_ESTOP"), cmd.failure_reason
     assert safety.control_owner is None and adapter.set_state_calls == []
+
+
+# --- Set position the 2-D match could not confirm: the 3-D finder (2026-12-10) ------
+
+
+class _FakeCloudFinder:
+    def __init__(self, answer):
+        self.answer = answer
+        self.asked = []
+
+    async def place_near(self, x, y, yaw, wait_s=7.0):
+        self.asked.append((x, y, round(math.degrees(yaw), 3), wait_s))
+        return self.answer
+
+
+def _find(outcome="placed", reason=None, pose=(3.2, 4.1, 1.3963), fit=0.66):
+    from nav_link import FindResult
+    return FindResult(outcome, reason, "near", pose, fit, 0.3, 1.8, None, True)
+
+
+def _unmatched(reason="ambiguous"):
+    return lambda r: {"matched": False, "reason": reason, "x": r["x"], "y": r["y"], "yaw": r["yaw"],
+                      "fit": 0.31}
+
+
+async def test_an_unconfirmed_set_position_is_confirmed_by_the_3d_map(make_config):
+    rig = await nav_rig(make_config)
+    rig.place_answer = _unmatched()
+    rig.sender.cloud_finder = finder = _FakeCloudFinder(_find())
+    told = []
+    rig.sender._nav_localised_changed = told.append
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=90.0))
+    assert cmd.current_stage == "execution_completed"
+    assert cmd.result["locate"]["outcome"] == "confirmed"
+    assert (cmd.result["locate"]["x_m"], cmd.result["locate"]["y_m"]) == (3.2, 4.1)
+    assert cmd.result["locate"]["fit"] == 0.66
+    x, y, heading, wait_s = finder.asked[0]
+    assert (x, y, heading) == (3.0, 4.0, 90.0) and 2.5 <= wait_s <= 11.0
+    assert told == [True]
+
+
+async def test_a_far_3d_answer_is_a_correction(make_config):
+    rig = await nav_rig(make_config)
+    rig.place_answer = _unmatched()
+    rig.sender.cloud_finder = _FakeCloudFinder(_find(pose=(5.0, 4.0, math.radians(90.0))))
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=90.0))
+    assert cmd.result["locate"]["outcome"] == "corrected" and cmd.result["locate"]["moved_m"] == 2.0
+
+
+@pytest.mark.parametrize("answer", [None, "refused", "dropped", "unavailable"])
+async def test_when_the_3d_map_cannot_either_it_is_reported_as_before(make_config, answer):
+    rig = await nav_rig(make_config)
+    rig.place_answer = _unmatched("poor_fit")
+    reasons = {"refused": "ambiguous", "dropped": "superseded", "unavailable": "timeout"}
+    rig.sender.cloud_finder = _FakeCloudFinder(None if answer is None else _find(answer, reasons[answer]))
+    told = []
+    rig.sender._nav_localised_changed = told.append
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(heading_deg=270.0))
+    assert cmd.result == {"locate": {"outcome": "unconfirmed", "reason": "poor_fit", "x_m": 3.0, "y_m": 4.0,
+                                     "heading_deg": -90.0, "moved_m": 0.0, "turned_deg": 0.0, "fit": 0.31}}
+    assert told == [False]
+
+
+async def test_a_confirmed_or_corrected_2d_match_is_never_searched_again(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.cloud_finder = finder = _FakeCloudFinder(_find(pose=(9.0, 9.0, 0.0)))
+    rig.place_answer = _matched(3.1, 3.95, 95.0, 0.9)
+    assert (await rig.send("RESET_POSITION", params=_reset_params(heading_deg=90.0))
+            ).result["locate"]["outcome"] == "confirmed"
+    rig.place_answer = _matched(1.4312, -0.7896, -52.47, 0.8512)
+    cmd = await rig.send("RESET_POSITION", params=_reset_params(x_m=-0.37, y_m=-0.79, heading_deg=23.1))
+    assert cmd.result == CONSOLE_EXAMPLE
+    assert finder.asked == []
+
+
+async def test_a_placement_the_relay_never_answered_is_not_searched(make_config):
+    rig = await nav_rig(make_config, result_timeout_s=0.05)
+    rig.place_answer = lambda request: None
+    rig.sender.cloud_finder = finder = _FakeCloudFinder(_find())
+    cmd = await rig.send("RESET_POSITION", params=_reset_params())
+    assert cmd.result["locate"]["reason"] == "unavailable" and finder.asked == []

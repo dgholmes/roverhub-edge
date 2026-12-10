@@ -835,6 +835,83 @@ turns restoring off; saving carries on, harmlessly.
 
 <!-- First-walk results go in §7 once they are measured. -->
 
+### 6.4 2D tracks, 3D finds (2026-12-10)
+
+AMCL keeps tracking the robot exactly as before. What it cannot do is *find*
+it: Set position's scan match and the restore (§6.3) only search near a guess,
+on a slice of the scan, and fail when the robot was carried, after a survey or
+Use this map, or where the slice sees little fixed structure (the booth). Now,
+when the map has a **localisation cloud** on the device, a 3-D finder runs
+beside AMCL (`nav_stack/cloud_finder_node.py`, edge branch
+`feat/cloud-finder`, **not yet run on the robot**). It searches the survey's
+cloud with the cloud localiser's own search, once per request; an answer it
+accepts seeds AMCL as an `/initialpose`, and AMCL tracks from there. A refusal
+is never applied.
+
+**When it is asked** (`robot_bridge/cloud_find.py`):
+
+| Case | Search |
+|---|---|
+| After start, the restore was not confirmed | 3 m round the saved position, then the whole map |
+| After start, no usable saved position (none, other map, too old, cleared by a survey or Use this map) | the whole map |
+| Set position whose scan match is *unconfirmed* | 3 m round the operator's drag only, inside the 15 s ack deadline. A *confirmed* or *corrected* match is never searched again |
+| The pre-walk check or the idle check finds the robot lost | 3 m round AMCL's pose, then the whole map |
+
+A local answer from "near then whole map" stands only if the whole map agrees.
+Never while a walk runs or a survey holds the lidar, never under
+`NAV_LOCALISER=cloud` (that localiser finds the robot itself), and the
+automatic ones at most once per 30 s, doubling after each refusal up to
+10 min. A Set position meanwhile cancels a pending one.
+
+**Which cloud.** `nav_service.sh`, under AMCL: `NAV_CLOUD_PCD` if set and
+recorded (its `.json`) as the map chosen from the console; otherwise the
+newest `~/surveys/*/pipeline/localisation_cloud.pcd` recorded as that map and
+floor. None: no finder, and everything is exactly as before. A cloud of
+another map is warned about and not used; it never stops the stack. The
+dry run says which:
+
+```bash
+~/roverhub/roverhub-edge/scripts/nav_service.sh --dry-run | grep -i "finder"
+```
+
+**Cost.** Idle, the finder holds no map and subscribes to nothing. A request
+loads the prepared map from the cloud localiser's `.npz` cache (built once, at
+start-up, after 30 s and at the lowest CPU priority, if missing), listens to
+the lidar for a second, searches, and drops the map 2 min after the last
+request. Measured on the booth's cloud (526k points, a 145 × 146 m hall) on
+the development PC: map in memory ~160 MB (process ~195 MB, ~220 MB
+searching), loaded in 0.1 s; whole map ~1.9 s, 3 m round a hint ~0.4 s.
+Building the cache peaks at ~1.1 GB for ~5 s. On the Jetson expect 4-6×
+the times (a whole-map search at the booth took 11-14 s there).
+
+**The log** (Systems › Logs, `journalctl -u roverhub-bridge`):
+
+```
+found the robot with the 3-D map at (12.40, -3.10) facing 88.0 deg (fit 0.71, rival ratio 0.42, near then whole_map, 6.2 s, whole map agrees) -- the restored position from ... was not confirmed
+the 3-D map could not find the robot: more than one place on the map fits the scan about as well (...) -- ...; it stays unplaced. Set its position by hand
+the 3-D map found the robot at (...) but it was not applied: the robot was placed meanwhile (...)
+```
+
+A Set position the finder confirmed reports *confirmed* or *corrected* on the
+console as usual, and counts as placed. `NAV_CLOUD_FIND=false` in
+`robot_bridge/.env` turns the bridge's side off; the finder node then just
+idles.
+
+**Try it on rover-jetson** (lidar on, robot tethered, remote off), once the
+branch is deployed and `colcon build --packages-select nav_stack` has run:
+
+1. `nav_service.sh --dry-run` shows `finder_pcd:=…` (point `NAV_CLOUD_PCD` at
+   the map's `localisation_cloud.pcd`, or Use this map on a map whose survey
+   is on the device). Restart `roverhub-nav`; `ros2 node list` shows
+   `/cloud_finder`; the bridge log says `nav 3-D finder: up (beside AMCL)`.
+2. Delete `~/.local/state/roverhub/last-pose.json`, restart the bridge: within
+   ~1 min, `found the robot with the 3-D map …` and the marker appears.
+3. Carry the robot > 3 m with the stack stopped, start it: the restore is
+   `NOT confirmed`, then the 3-D map finds it.
+4. Set position about 1-2 m off where it stands, where the 2-D match fails:
+   the ack says *corrected*.
+5. Watch `free -m` and `top -p $(pgrep -f cloud_finder_node)` during a find.
+
 ## 7. First walk
 
 *To be written from the first supervised walk: the 1 m goal, the E-Stop

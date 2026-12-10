@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -101,6 +102,14 @@ def _wrap_deg(angle_deg: float) -> float:
     """Degrees wrapped to (-180, 180]."""
     wrapped = math.degrees(math.atan2(math.sin(math.radians(angle_deg)), math.cos(math.radians(angle_deg))))
     return 180.0 if wrapped <= -180.0 else wrapped
+
+
+# Set position's 3-D check (_place_with_cloud): it ends within this long of
+# the command's start -- the 2-D match, the find, and RESEED_SETTLE_S for TF --
+# inside the console's 15 s ack deadline for RESET_POSITION
+# (commandDeadline.ts). With less than PLACE_FIND_MIN_S left it is skipped.
+PLACE_FIND_BUDGET_S = 11.0
+PLACE_FIND_MIN_S = 2.5
 
 
 def placement_result(x_m: float, y_m: float, heading_deg: float, placed: Optional[PlacedPose]) -> dict:
@@ -535,6 +544,10 @@ class CommandSender:
         if nav is not None and hasattr(nav, "set_voice"):
             nav.set_voice(self.voice_lines)
         self._nav_unavailable_reason = nav_unavailable_reason
+        # The 3-D finder (cloud_find.CloudFinder), when this device has one:
+        # Set position the 2-D match could not confirm is searched for on the
+        # survey's cloud near the operator's pose. Set by main; None as before.
+        self.cloud_finder = None
         # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
         # RESET_POSITION names the map it was picked on, and is refused when
         # it differs; with nav on and none configured, both are refused.
@@ -2311,7 +2324,9 @@ class CommandSender:
         if self._nav is not None:
             self._check_map(place.map_id, place_hash, "the position")
             epoch = self._nav_map_epoch
+            started = time.monotonic()
             placed = await self._nav.set_initial_pose(place.x_m, place.y_m, place.heading_deg)
+            placed = await self._place_with_cloud(place, placed, started)
             result = placement_result(place.x_m, place.y_m, place.heading_deg, placed)
             # Localised (0.0.29) only when the lidar vouched for it, on the map
             # this robot still runs: a switch meanwhile restarted AMCL.
@@ -2330,6 +2345,28 @@ class CommandSender:
             raise SdkExecutionError(
                 "REJECTED_NO_ODOMETRY: no odometry has arrived from the robot yet, so there is "
                 "no pose to place -- try again once telemetry is flowing")
+
+    async def _place_with_cloud(self, place, placed: Optional[PlacedPose], started: float) -> Optional[PlacedPose]:
+        """Set position the 2-D match could not confirm (published, not
+        matched): the 3-D finder searches within cloud_find.PLACE_RADIUS_M of
+        the operator's pose, in what is left of PLACE_FIND_BUDGET_S. Its
+        accepted answer -- already published to AMCL by the relay -- becomes
+        the placement, so the ack says confirmed or corrected; otherwise the
+        2-D answer is reported exactly as before. A confirmed or corrected 2-D
+        match is never searched again."""
+        finder = self.cloud_finder
+        if finder is None or placed is None or placed.matched or not placed.published:
+            return placed
+        wait_s = PLACE_FIND_BUDGET_S - (time.monotonic() - started)
+        if wait_s < PLACE_FIND_MIN_S:
+            logger.info("Set position: no time left to check it on the 3-D map (%.1f s)", wait_s)
+            return placed
+        found = await finder.place_near(place.x_m, place.y_m, math.radians(place.heading_deg),
+                                        wait_s=wait_s)
+        if found is None or not found.placed:
+            return placed
+        x, y, yaw = found.pose
+        return PlacedPose(matched=True, reason=None, x_m=x, y_m=y, yaw_rad=yaw, fit=found.fit)
 
     async def stop_all_motion(self, reason: str, nav_reason: Optional[str] = None) -> None:
         """Cut every motion in flight: discrete ones (via the adapter), the

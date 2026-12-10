@@ -50,6 +50,11 @@ stdin  one JSON object per line:
                                                 (a leg's door plan)
          {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
                       "inflate_m": f}}         is a door open? (THE DOORWAY)
+         {"find": {"id": n, "hint": {"x", "y", "yaw"} | null,
+                   "radius_m": f | null, "whole_map": bool, "wait_s": f}}
+                                                have the 3-D finder find the
+                                                robot, and seed AMCL with an
+                                                accepted answer (THE 3-D FINDER)
        Goals and poses are in the `map` frame. A null goal yaw means "arrive
        facing the way the path arrives": planner_server is asked for the path
        first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
@@ -184,6 +189,17 @@ stdout one JSON object per line:
                                                  whenever the mode changes
                                                  ("amcl": status null; "cloud"
                                                  before its first status: null)
+         {"finder": {"available": bool}}         whether a 3-D finder is up,
+                                                 on each change (THE 3-D FINDER)
+         {"find_result": {"id": n, "outcome": "placed" | "refused"
+                                              | "dropped" | "unavailable",
+                          "reason": str | null, "searched": "near"
+                                    | "whole_map" | "near+whole_map",
+                          "x", "y", "yaw" (null without an answer),
+                          "fit", "rival_ratio", "seconds": f | null,
+                          "whole_map": "agrees" | "disagrees" | null,
+                          "settled": bool}}
+                                                 one per find
          {"speed_limit": {"value": float, "percentage": bool}}
                                                  each /speed_limit message
          {"rear": {"clear": bool}}               whether the box behind the body
@@ -511,6 +527,33 @@ forwarded as a `localiser` line, and the mode on each change; the bridge
     what they did.
 
 Under AMCL nothing here changes.
+
+THE 3-D FINDER (2026-12-10, "2D tracks, 3D finds"). Under AMCL the survey's
+3-D cloud can still FIND the robot: nav_stack's cloud_finder_node, started
+beside AMCL when the map has a localisation cloud, runs the cloud localiser's
+own search once per request and is idle otherwise. The bridge decides when
+(robot_bridge/cloud_find.py); a find line asks, and this child:
+
+  * answers "unavailable" at once, searching nothing, under the cloud
+    localiser ("cloud_localiser": it finds the robot itself), with no finder
+    up ("no_finder": its request topic has no subscriber), while it holds a
+    goal ("goal_active") or while another find runs ("busy");
+  * otherwise sends {"token", "hint", "radius_m", "whole_map"} on
+    FINDER_REQUEST_TOPIC and waits up to `wait_s` for the answer with that
+    token on FINDER_RESULT_TOPIC (none: "unavailable", "timeout");
+  * passes a refusal on as "refused" with the finder's reason
+    (FINDER_REASONS) and publishes nothing;
+  * publishes an accepted answer as /initialpose with MATCHED_COV -- AMCL
+    then tracks from it -- under the lock a goal begins under, unless a goal
+    began, another /initialpose went out (Set position, a restore, an idle
+    correction) or `wait_s` passed while it searched: then "dropped", and
+    nothing is published. A published one waits up to RESEED_SETTLE_S for TF
+    to show it (`settled`).
+
+Every find runs on its own thread, never the worker's: a whole-map search
+takes 10 s or more on the Jetson, and must hold up neither a placement nor a
+pre-walk check. Whether a finder is up is counted once a second with the
+localiser and sent as a `finder` line on each change.
 
 LIDAR CALIBRATION (2026-11-16). The bridge keeps measuring where the lidar
 sits (lidar_calibration.py, guide 16 §7), from two things only this child
@@ -894,6 +937,25 @@ CLOUD_TIMEOUT_REASON = "timeout"
 # A malformed status says so at most this often.
 CLOUD_STATUS_ERROR_EVERY_S = 30.0
 
+# The 3-D finder beside AMCL (THE 3-D FINDER in the module doc): nav_stack's
+# cloud_finder_node, and its contract's words exactly as it publishes them.
+FINDER_REQUEST_TOPIC = "/cloud_finder/request"
+FINDER_RESULT_TOPIC = "/cloud_finder/result"
+FIND_SEARCHES = ("near", "whole_map", "near+whole_map")
+FINDER_REASONS = ("ambiguous", "poor_fit", "crowded", "no_scan", "no_map", "no_tf", "busy", "error")
+# A find_result's outcome: "placed" (published as /initialpose), "refused"
+# (the finder's own refusal, FINDER_REASONS), "dropped" (accepted, but a goal
+# began or another /initialpose went out meanwhile, or it came too late) and
+# "unavailable" (FIND_UNAVAILABLE_REASONS: nothing was searched or no answer).
+FIND_OUTCOMES = ("placed", "refused", "dropped", "unavailable")
+FIND_UNAVAILABLE_REASONS = ("no_finder", "cloud_localiser", "goal_active", "busy", "timeout")
+FIND_DROPPED_REASONS = ("goal_active", "superseded", "timeout")
+# How long a find may wait for the finder by default, and at most: a whole-map
+# search took 11-14 s on rover-jetson at the booth (cloud_localiser.py), plus
+# loading the prepared map (~1 s) and a second of lidar.
+FIND_DEFAULT_WAIT_S = 40.0
+FIND_WAIT_MAX_S = 90.0
+
 
 def _finite(value) -> bool:
     # bool is an int subclass; a true/false where a number belongs is a bug.
@@ -1224,7 +1286,7 @@ def parse_command_line(line: str) -> "dict | str":
         return "not an object"
     if len(obj) != 1:
         return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
-                "follow, clear_costmaps, route_options per line")
+                "follow, clear_costmaps, route_options, doorway, find per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -1260,6 +1322,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_route_options(value)
     if key == "doorway":
         return _parse_doorway(value)
+    if key == "find":
+        return _parse_find(value)
     return f"unknown command {key!r}"
 
 
@@ -2995,6 +3059,245 @@ class CloudPlacer:
         self._emit(locate_result_line(rid, "ok", None, pose, pose, fit))
 
 
+# --- the 3-D finder (THE 3-D FINDER in the module doc) ----------------------------
+
+
+def _parse_find(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "find must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "find needs an id"
+    hint = value.get("hint")
+    if hint is not None:
+        hint = _pose_fields(hint, need_yaw=True)
+        if isinstance(hint, str):
+            return f"find hint: {hint}"
+    radius = value.get("radius_m")
+    if radius is not None and (not _finite(radius) or radius <= 0):
+        return "find radius_m must be a positive number or null"
+    whole = value.get("whole_map", False)
+    if type(whole) is not bool:
+        return "find whole_map must be true or false"
+    wait = value.get("wait_s", FIND_DEFAULT_WAIT_S)
+    if not _finite(wait) or not 0 < wait <= FIND_WAIT_MAX_S:
+        return f"find wait_s must be a number of seconds in (0, {FIND_WAIT_MAX_S:g}]"
+    return {"find": {"id": rid, "hint": hint, "radius_m": None if radius is None else float(radius),
+                     "whole_map": whole, "wait_s": float(wait)}}
+
+
+def find_searched(hint, whole_map: bool) -> str:
+    """What a find request searches (the finder's own words)."""
+    if hint is None:
+        return "whole_map"
+    return "near+whole_map" if whole_map else "near"
+
+
+def parse_finder_result(data) -> "dict | str":
+    """One /cloud_finder/result `data` (the node's JSON), checked against its
+    contract (nav_stack cloud_finder_node.py). A string is why it is refused;
+    a refused answer is never applied."""
+    try:
+        obj = json.loads(data)
+    except (TypeError, ValueError):
+        return "not JSON"
+    if not isinstance(obj, dict):
+        return "not an object"
+    token = obj.get("token")
+    if not isinstance(token, str) or not token:
+        return "token must be a non-empty string"
+    accepted = obj.get("accepted")
+    if type(accepted) is not bool:
+        return "accepted must be true or false"
+    reason = obj.get("reason")
+    if accepted and reason is not None:
+        return "an accepted answer has no reason"
+    if not accepted and reason not in FINDER_REASONS:
+        return f"unknown reason {reason!r}"
+    pose = _cloud_pose(obj.get("pose"))
+    if isinstance(pose, str):
+        return f"pose: {pose}"
+    if accepted and pose is None:
+        return "an accepted answer must carry its pose"
+    out = {"token": token, "accepted": accepted, "reason": reason, "pose": pose}
+    for name in ("fit", "rival_ratio", "seconds"):
+        number = _cloud_number(obj.get(name))
+        if isinstance(number, str):
+            return f"{name}: {number}"
+        out[name] = number
+    if obj.get("searched") not in FIND_SEARCHES:
+        return f"unknown searched {obj.get('searched')!r}"
+    if obj.get("whole_map") not in (None, "agrees", "disagrees"):
+        return f"unknown whole_map {obj.get('whole_map')!r}"
+    out["searched"], out["whole_map"] = obj["searched"], obj.get("whole_map")
+    return out
+
+
+def find_result_line(request_id: int, outcome: str, reason: "str | None", searched: str,
+                     answer: "dict | None" = None, settled: bool = False) -> dict:
+    """The line answering one find (FIND_OUTCOMES). `answer` is the finder's
+    (parse_finder_result), None when it never answered: then the pose and the
+    numbers are null. The pose is base_link's: the one published when
+    "placed", the one that was not applied otherwise."""
+    pose = None if answer is None else answer["pose"]
+    body = {"id": request_id, "outcome": outcome, "reason": reason, "searched": searched}
+    body.update(_xyz(pose_tuple(pose)) if pose is not None else {"x": None, "y": None, "yaw": None})
+    for name in ("fit", "rival_ratio", "seconds"):
+        body[name] = None if answer is None else answer[name]
+    body["fit"] = _share_or_none(body["fit"])
+    body["whole_map"] = None if answer is None else answer["whole_map"]
+    body["settled"] = bool(settled)
+    return {"find_result": body}
+
+
+def pose_tuple(pose: dict) -> tuple:
+    return (pose["x"], pose["y"], pose["yaw"])
+
+
+def finder_line(available: bool) -> dict:
+    return {"finder": {"available": bool(available)}}
+
+
+class FinderWatch:
+    """Whether a 3-D finder is up, from its request topic's subscriber count
+    (counted at LOCALISER_CHECK_HZ). `count` returns the `finder` line to send
+    when it changes, and the first time."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._available: "bool | None" = None
+
+    def count(self, subscribers: int) -> list:
+        available = subscribers > 0
+        with self._lock:
+            if available == self._available:
+                return []
+            self._available = available
+        return [finder_line(available)]
+
+    def available(self) -> bool:
+        with self._lock:
+            return bool(self._available)
+
+
+class CloudFind:
+    """One 3-D find at a time, without ROS (THE 3-D FINDER). Its `run` is
+    started on its own thread per request -- never the worker's, so a whole-
+    map search does not hold up a placement or a pre-walk check -- and
+    `deliver` is the result subscription's callback.
+
+      is_cloud()          -> whether the cloud localiser runs (LocaliserWatch)
+      available()         -> whether a finder is up (FinderWatch)
+      send(body)          publish one request on FINDER_REQUEST_TOPIC
+      publish(pose, cov)  /initialpose, a base_link pose
+      goal_active()       -> whether this child holds a Nav2 goal
+      settled(pose)       -> waits (bounded) for TF to show base_link at `pose`
+      initial_pose_at()   -> time.monotonic() of the last /initialpose, or None
+      commit_lock         the lock a goal's token is taken under (state_lock)
+      emit(line)
+    """
+
+    def __init__(self, is_cloud, available, send, publish, goal_active, settled, initial_pose_at,
+                 commit_lock, emit, clock=time.monotonic, token=None) -> None:
+        self._is_cloud = is_cloud
+        self._available = available
+        self._send = send
+        self._publish = publish
+        self._goal_active = goal_active
+        self._settled = settled
+        self._initial_pose_at = initial_pose_at
+        self._commit_lock = commit_lock
+        self._emit = emit
+        self._clock = clock
+        self._token = token or (lambda: uuid.uuid4().hex)
+        self._cond = threading.Condition()
+        self._running = False
+        self._waiting: "str | None" = None
+        self._answer: "dict | None" = None
+
+    def deliver(self, data) -> "str | None":
+        """One result message. Returns why it was dropped, or None if it
+        answered the request waiting for it."""
+        answer = parse_finder_result(data)
+        if isinstance(answer, str):
+            return answer
+        with self._cond:
+            if answer["token"] != self._waiting:
+                return "nothing is waiting for it"
+            self._answer = answer
+            self._cond.notify_all()
+        return None
+
+    def _wait(self, token: str, deadline: float) -> "dict | None":
+        with self._cond:
+            while self._answer is None:
+                left = deadline - self._clock()
+                if left <= 0:
+                    return None
+                self._cond.wait(left)
+            answer, self._answer, self._waiting = self._answer, None, None
+            return answer if answer["token"] == token else None
+
+    def run(self, request: dict) -> None:
+        rid, hint = request["id"], request["hint"]
+        searched = find_searched(hint, request["whole_map"])
+
+        def say(outcome, reason, answer=None, settled=False):
+            self._emit(find_result_line(rid, outcome, reason, searched, answer, settled))
+
+        if self._is_cloud():
+            return say("unavailable", "cloud_localiser")
+        if not self._available():
+            return say("unavailable", "no_finder")
+        if self._goal_active():
+            return say("unavailable", "goal_active")
+        with self._cond:
+            if self._running:
+                busy = True
+            else:
+                busy, self._running = False, True
+                token = self._token()
+                self._waiting, self._answer = token, None
+        if busy:
+            return say("unavailable", "busy")
+        try:
+            before = self._initial_pose_at()
+            deadline = self._clock() + request["wait_s"]
+            body = {"token": token, "hint": hint, "whole_map": request["whole_map"]}
+            if request["radius_m"] is not None:
+                body["radius_m"] = request["radius_m"]
+            self._send(body)
+            answer = self._wait(token, deadline)
+            if answer is None:
+                return say("unavailable", "timeout")
+            if not answer["accepted"]:
+                return say("refused", answer["reason"], answer)
+            pose = pose_tuple(answer["pose"])
+            with self._commit_lock:
+                # A walk begun, or anyone else's /initialpose (Set position, a
+                # restore, an idle correction) while the search ran: the
+                # answer describes a moment that is over (IDLE RE-LOCALISING's
+                # rule). Never applied after `wait_s` either: past it the
+                # bridge has stopped waiting, and must never be overtaken.
+                if self._goal_active():
+                    why = "goal_active"
+                elif self._initial_pose_at() != before:
+                    why = "superseded"
+                elif self._clock() > deadline:
+                    why = "timeout"
+                else:
+                    why = None
+                    self._publish(pose, MATCHED_COV)
+            if why is not None:
+                return say("dropped", why, answer)
+            say("placed", None, answer, self._settled(pose))
+        finally:
+            with self._cond:
+                self._running, self._waiting, self._answer = False, None, None
+
+
 EMIT_LOCK = threading.Lock()
 
 
@@ -3913,6 +4216,37 @@ def main() -> int:
         with state_lock:
             return state["initial_pose_at"]
 
+    # THE 3-D FINDER: requests to nav_stack's cloud_finder_node, answers on
+    # its result topic, each find on its own thread (CloudFind.run). Whether
+    # one is up is counted with the localiser, once a second.
+    finder_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE,
+                            durability=DurabilityPolicy.VOLATILE)
+    finder_pub = node.create_publisher(String, FINDER_REQUEST_TOPIC, finder_qos)
+    finder_watch = FinderWatch()
+    cloud_find = CloudFind(
+        localiser_watch.is_cloud, finder_watch.available,
+        lambda body: finder_pub.publish(String(data=json.dumps(body))),
+        publish_initial_pose, goal_active, wait_settled, last_initial_pose_at, state_lock, _emit)
+
+    def on_finder_result(msg: "String") -> None:
+        try:
+            dropped = cloud_find.deliver(msg.data)
+            if dropped is not None and dropped != "nothing is waiting for it":
+                cloud_error(f"3-D finder answer refused: {dropped}")
+        except Exception as exc:  # noqa: BLE001 -- it would end the executor's spin
+            cloud_error(f"3-D finder answer failed: {exc!r}")
+
+    def check_finder() -> None:
+        try:
+            for line in finder_watch.count(node.count_subscribers(FINDER_REQUEST_TOPIC)):
+                _emit(line)
+        except Exception as exc:  # noqa: BLE001
+            cloud_error(f"3-D finder check failed: {exc!r}")
+
+    node.create_subscription(String, FINDER_RESULT_TOPIC, on_finder_result, finder_qos,
+                             callback_group=MutuallyExclusiveCallbackGroup())
+    node.create_timer(1.0 / LOCALISER_CHECK_HZ, check_finder, callback_group=MutuallyExclusiveCallbackGroup())
+
     walk_monitor = WalkMonitor(
         scan_locate, current_walk_goal, newest_walk_scan, current_locate_map,
         lambda: latest_pose(MAP_FRAME, ODOM_FRAME), lambda: latest_pose(ODOM_FRAME, BASE_FRAME),
@@ -4417,6 +4751,11 @@ def main() -> int:
                     # costmap must not hold up a cancel read after it.
                     threading.Thread(target=run_doorway, args=(command["doorway"],),
                                      name="doorway", daemon=True).start()
+                elif "find" in command:
+                    # Its own thread (THE 3-D FINDER): a whole-map search takes
+                    # seconds, and must hold up neither a cancel nor the worker.
+                    threading.Thread(target=cloud_find.run, args=(command["find"],),
+                                     name="cloud-find", daemon=True).start()
                 else:
                     worker.submit("locate_check", check_pose, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child

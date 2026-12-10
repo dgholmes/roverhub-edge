@@ -576,16 +576,22 @@ def test_the_child_has_no_robot_bound_publisher():
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "create_publisher"
     ]
-    assert len(publishers) == 3
-    assert publishers[0].args[1].value == "/initialpose"
-    assert publishers[1].args[0].id == "String"
-    assert publishers[1].args[1].id == "CONTROLLER_SELECTOR_TOPIC"
+    def named(arg):
+        return arg.value if isinstance(arg, ast.Constant) else arg.id
+    assert {(named(p.args[0]), named(p.args[1])) for p in publishers} == {
+        ("PoseWithCovarianceStamped", "/initialpose"),
+        ("String", "CONTROLLER_SELECTOR_TOPIC"),
+        # 2026-12-07: the tree's skip flag (tight_spot.SKIP_WAIT_TOPIC), read
+        # only by its IsBatteryLow condition; it moves nothing either.
+        ("BatteryState", "SKIP_WAIT_TOPIC"),
+        # 2026-12-10: requests to the 3-D finder (nav_stack cloud_finder_node),
+        # which only searches the survey's cloud; it moves nothing either.
+        ("String", "FINDER_REQUEST_TOPIC"),
+    }
+    assert len(publishers) == 4
     assert nav_relay_process.CONTROLLER_SELECTOR_TOPIC == "/controller_selector"
-    # 2026-12-07: the tree's skip flag (tight_spot.SKIP_WAIT_TOPIC), read
-    # only by its IsBatteryLow condition; it moves nothing either.
-    assert publishers[2].args[0].id == "BatteryState"
-    assert publishers[2].args[1].id == "SKIP_WAIT_TOPIC"
     assert nav_relay_process.SKIP_WAIT_TOPIC == "/nav_recovery/skip_wait"
+    assert nav_relay_process.FINDER_REQUEST_TOPIC == "/cloud_finder/request"
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

@@ -68,6 +68,13 @@ reason), at INFO -- "restored the robot's position from <time>: ..." -- or at
 WARNING when the lidar could not confirm it; the log reaches Systems > Logs.
 Nothing new goes on the wire: the robot's marker simply appears.
 
+WHEN IT CANNOT (2026-12-10, "2D tracks, 3D finds"). A restore the lidar
+could not confirm, and an episode with no usable saved pose at all (none,
+another map, too old, cleared by a survey or Use this map), ask the 3-D
+finder (cloud_find.py) to find the robot on the survey's cloud: near the
+saved pose then the whole map, or the whole map. On a device whose map has
+no localisation cloud nothing changes.
+
 A SURVEY CLEARS IT (2026-11-16)
 -------------------------------
 A survey from the console (survey_controller.py) takes the lidar from Nav2
@@ -107,6 +114,7 @@ from nav_link import NavLinkError
 from nav_supervisor import WALK_MAX_OFFSET_DEG, WALK_MAX_OFFSET_M, WALK_MIN_FIT
 
 if TYPE_CHECKING:
+    from cloud_find import CloudFinder
     from nav_link import NavLink
 
 logger = logging.getLogger("robot_bridge.pose_memory")
@@ -298,6 +306,9 @@ class PoseMemory:
         # Restoring: the current episode (module doc).
         self._no_pose_since: Optional[float] = None
         self._scan_since: Optional[float] = None
+        # The 3-D finder (cloud_find.py), when this device has one: asked to
+        # find the robot when the saved pose cannot place it. Set by main.
+        self.finder: Optional["CloudFinder"] = None
         self._placements_at = 0
         self._done = False
         self._retry_at: Optional[float] = None
@@ -494,6 +505,9 @@ class PoseMemory:
         if decision.pose is None:
             if not decision.wait:
                 self._done = True
+                if self.finder is not None:
+                    # No usable saved pose (THE 3-D FINDER): the whole map.
+                    self.finder.want("no_saved_pose", None, f"no saved position to restore ({decision.why})")
             self._say_once(f"refused:{decision.why}", logging.INFO,
                            "not restoring the robot's saved position: %s -- set its position by hand",
                            decision.why)
@@ -539,6 +553,10 @@ class PoseMemory:
                 "restored the robot's position from %s: NOT confirmed by the lidar (%s, fit %s) -- placed at "
                 "the saved position %s; the pre-walk check will refuse a walk if the scan disagrees. "
                 "Check the robot's marker, or set its position", when, result["reason"], fit, where)
+            if self.finder is not None:
+                # THE 3-D FINDER: near the saved pose, then the whole map.
+                self.finder.want("restore", (saved.x_m, saved.y_m, saved.yaw_rad),
+                                 f"the restored position from {when} was not confirmed")
 
     # -- the loop --------------------------------------------------------------
 
