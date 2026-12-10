@@ -15,6 +15,7 @@ THE FILE (untrusted: written by another program, read at startup)
     {"version": 1, "map_id": "<id> | null",
      "zones": [{"zone_id": "...", "kind": "no_go" | "geofence" | "stairs",
                 "label": "...", "polygon": [[x, y], ...],
+                "floor": n,                                    # 0.0.45, absent = 0
                 "stairs": {"bottom_xy_m": [x, y], "top_xy_m": [x, y],     # stairs only
                            "length_m": n | null, "lower_floor": n | null,
                            "upper_floor": n | null}}]}
@@ -23,6 +24,24 @@ Polygons are in map-frame metres, >= 3 points, open or closed, either winding,
 possibly concave. An empty `zones` list means the map has no zones. Loading is
 strict and all-or-nothing: one bad zone refuses the whole file, because a file
 that loads partly could drop exactly the zone that matters.
+
+FLOORS (0.0.45, multi-floor maps). A device holds every floor of its map
+(map_sync.py), and zones.json carries every floor's zones, each naming its
+`floor` (absent: floor 0, so every file written before floors reads as it
+did). The gate loads them all and enforces only the ACTIVE floor's: a zone
+drawn on floor 1 is in floor 1's frame, and must never refuse a point on
+floor 0. SET_FLOOR (floor_switch.py) moves the active floor with
+`set_floor`, without reading the file again; `reload` keeps the floor it
+had unless told another. `stairs_zone` and `staircase` look an id up on
+every floor: a Stairs step names a flight that joins two floors. A zone id
+used twice, on any floors, refuses the whole file.
+
+The staircases (0.0.45, SiteMap.staircases) are a second file beside it,
+staircases.json ({"version": 1, "map_id", "staircases": [...]}), each entry
+the backend's Staircase as JSON. Read at every load; no file is no
+staircases. A file that cannot be used never refuses a point -- a staircase
+is only ever walked by a Stairs step, which then finds none and refuses --
+and says why in `staircases_problem`.
 
 A `stairs` zone (schema 0.0.21) is a flight of stairs: for walking it is a
 no-go zone with its own reason, because only a Stairs mission step may cross
@@ -175,6 +194,8 @@ class Zone:
     polygon: tuple[Point, ...]
     # STAIRS only.
     stairs: Optional[StairsLandings] = None
+    # The floor whose frame the polygon is in (0.0.45; absent in the file: 0).
+    floor: int = 0
 
     @property
     def name(self) -> str:
@@ -218,6 +239,20 @@ class ZoneSet:
         """The stairs zone with this id, or None (unknown, or another kind)."""
         return next((zone for zone in self.stairs if zone.zone_id == zone_id
                      and zone.kind == STAIRS and zone.stairs is not None), None)
+
+    @property
+    def floors(self) -> tuple[int, ...]:
+        """The floors that have at least one zone, ascending."""
+        return tuple(sorted({zone.floor for zone in (*self.no_go, *self.geofences, *self.stairs)}))
+
+    def on_floor(self, floor: int) -> "ZoneSet":
+        """Only floor `floor`'s zones (FLOORS): what the gate enforces."""
+        return ZoneSet(
+            map_id=self.map_id,
+            no_go=tuple(z for z in self.no_go if z.floor == floor),
+            geofences=tuple(z for z in self.geofences if z.floor == floor),
+            stairs=tuple(z for z in self.stairs if z.floor == floor),
+        )
 
     @staticmethod
     def _well_inside(zone: Zone, x: float, y: float, margin_m: float) -> bool:
@@ -270,7 +305,12 @@ def _parse_zone(index: int, raw) -> Zone:
         stairs = _parse_stairs(where, raw.get("stairs"), tuple(polygon))
     elif raw.get("stairs") is not None:
         raise NavZonesError(f"{where}: a {kind} zone may not carry stairs landings")
-    return Zone(zone_id=zone_id, kind=kind, label=label, polygon=tuple(polygon), stairs=stairs)
+    floor = raw.get("floor", 0)
+    if floor is None:
+        floor = 0
+    if not (type(floor) is int and floor >= 0):
+        raise NavZonesError(f"{where}: floor must be a floor index (0, 1, ...), got {floor!r}")
+    return Zone(zone_id=zone_id, kind=kind, label=label, polygon=tuple(polygon), stairs=stairs, floor=floor)
 
 
 def _parse_stairs(where: str, raw, polygon: tuple[Point, ...]) -> StairsLandings:
@@ -326,6 +366,12 @@ def parse_zones(document) -> ZoneSet:
     if not isinstance(raw_zones, list):
         raise NavZonesError("zones must be a list")
     zones = [_parse_zone(i, raw) for i, raw in enumerate(raw_zones, start=1)]
+    seen: set[str] = set()
+    for zone in zones:
+        if zone.zone_id in seen:
+            # One id on two floors would make stairs_zone() pick either.
+            raise NavZonesError(f"zone id {zone.zone_id!r} is used twice")
+        seen.add(zone.zone_id)
     return ZoneSet(
         map_id=map_id,
         no_go=tuple(z for z in zones if z.kind == NO_GO),
@@ -346,6 +392,69 @@ def load_zones(path: str) -> ZoneSet:
     return parse_zones(document)
 
 
+# --- the staircases (FLOORS) -----------------------------------------------------
+
+STAIRCASES_FILE = "staircases.json"
+STAIRCASES_FILE_VERSION = 1
+
+
+def staircases_path(zones_file: str) -> str:
+    """staircases.json beside the zones file."""
+    import os
+
+    return os.path.join(os.path.dirname(zones_file) or ".", STAIRCASES_FILE)
+
+
+def parse_staircases(document, expected_map_id: str) -> dict[str, dict]:
+    """{staircase_id: the entry as written}, or NavZonesError. Only what a
+    lookup needs is checked here -- the id, both floors, and that the file is
+    this map's; the geometry is the stairs step's to judge."""
+    if not isinstance(document, dict):
+        raise NavZonesError("the staircases file is not a JSON object")
+    if document.get("version") != STAIRCASES_FILE_VERSION:
+        raise NavZonesError(f"staircases version must be {STAIRCASES_FILE_VERSION}, got {document.get('version')!r}")
+    if document.get("map_id") != expected_map_id:
+        raise NavZonesError(f"the staircases are for map {document.get('map_id')!r}, not {expected_map_id!r}")
+    raw = document.get("staircases")
+    if not isinstance(raw, list):
+        raise NavZonesError("staircases must be a list")
+    out: dict[str, dict] = {}
+    for n, entry in enumerate(raw, start=1):
+        if not isinstance(entry, dict):
+            raise NavZonesError(f"staircase #{n}: not an object")
+        sid = entry.get("staircase_id")
+        if not isinstance(sid, str) or not sid:
+            raise NavZonesError(f"staircase #{n}: staircase_id must be a non-empty string")
+        if sid in out:
+            raise NavZonesError(f"staircase id {sid!r} is used twice")
+        lower, upper = entry.get("lower_floor"), entry.get("upper_floor")
+        if not (type(lower) is int and type(upper) is int and 0 <= lower < upper):
+            raise NavZonesError(f"staircase {sid!r}: lower_floor and upper_floor must be floor indices, "
+                                f"lower below upper, got {lower!r} and {upper!r}")
+        out[sid] = entry
+    return out
+
+
+def load_staircases(zones_file: str, expected_map_id: str) -> tuple[dict[str, dict], Optional[str]]:
+    """(staircases, None), or ({}, why not). No file: ({}, None). Never raises."""
+    path = staircases_path(zones_file) if zones_file else ""
+    if not path:
+        return {}, None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as exc:
+        return {}, f"cannot read {path}: {exc.strerror or exc}"
+    try:
+        return parse_staircases(json.loads(text), expected_map_id), None
+    except (ValueError, RecursionError) as exc:  # NavZonesError is a ValueError
+        return {}, f"{path}: {exc}"
+    except Exception as exc:  # noqa: BLE001 -- untrusted input must never stop the bridge
+        return {}, f"{path}: {exc!r}"
+
+
 # --- the gate ------------------------------------------------------------------
 
 
@@ -354,42 +463,72 @@ class NavZoneGate:
     goal_zone_rejection() for NAV_GOTO. With `problem` set, every point is
     refused "zones_not_loaded: <problem>"."""
 
-    def __init__(self, zones: Optional[ZoneSet], margin_m: float, problem: Optional[str] = None) -> None:
+    def __init__(self, zones: Optional[ZoneSet], margin_m: float, problem: Optional[str] = None,
+                 floor: int = 0, staircases: Optional[dict] = None,
+                 staircases_problem: Optional[str] = None) -> None:
         if problem is None and zones is None:
             problem = "no zones were given"
         if problem is None and not (_finite(margin_m) and 0 <= margin_m):
             problem = f"zone margin must be a finite number >= 0, got {margin_m!r}"
-        self.zones = zones if problem is None else None
+        # Every floor's zones (FLOORS); `zones` is the active floor's only.
+        self.all_zones = zones if problem is None else None
+        self.floor = int(floor)
+        self.zones = self.all_zones.on_floor(self.floor) if self.all_zones is not None else None
         self.margin_m = margin_m
         self.problem = problem
+        self.staircases: dict[str, dict] = dict(staircases or {})
+        self.staircases_problem = staircases_problem
 
     @property
     def loaded(self) -> bool:
         return self.problem is None
 
-    def reload(self, path: str, expected_map_id: str) -> Optional[str]:
+    def reload(self, path: str, expected_map_id: str, floor: Optional[int] = None) -> Optional[str]:
         """Read the zones file again, in place ("Send to robot", map_sync.py):
         everything holding this gate -- the supervisor's zone_check, NAV_GOTO,
         route checks, a Stairs step -- reads the new zones from its next check.
         Never raises. Returns the problem, or None once loaded. A file that
         fails leaves every point refused, the same fail-closed shape as at
         start. Synchronous: on the loop thread nothing checks a point between
-        the two assignments."""
+        the two assignments. `floor` None keeps the active floor (FLOORS)."""
         zones, problem = _load_for_map(path, expected_map_id)
         if problem is None and not (_finite(self.margin_m) and 0 <= self.margin_m):
             problem = f"zone margin must be a finite number >= 0, got {self.margin_m!r}"
+        if floor is not None:
+            self.floor = int(floor)
+        self.staircases, self.staircases_problem = load_staircases(path, expected_map_id)
+        if self.staircases_problem is not None:
+            logger.warning("nav staircases not loaded (a Stairs step on a staircase will be refused): %s",
+                           self.staircases_problem)
         if problem is None:
-            self.zones, self.problem = zones, None
+            self.all_zones, self.zones, self.problem = zones, zones.on_floor(self.floor), None
             logger.info("nav zones reloaded: %s", self.summary)
         else:
-            self.problem, self.zones = problem, None
+            self.problem, self.zones, self.all_zones = problem, None, None
             logger.warning("nav zones reload failed, every nav goal will be refused: %s", problem)
         return problem
+
+    def reload_staircases(self, zones_file: str, expected_map_id: str) -> Optional[str]:
+        """Read staircases.json again (a sync rewrote it), leaving the zones
+        as they are. Returns its problem, or None. Never raises."""
+        self.staircases, self.staircases_problem = load_staircases(zones_file, expected_map_id)
+        if self.staircases_problem is not None:
+            logger.warning("nav staircases not loaded: %s", self.staircases_problem)
+        return self.staircases_problem
+
+    def set_floor(self, floor: int) -> None:
+        """Enforce floor `floor`'s zones from the next check (SET_FLOOR). No
+        I/O: every floor's zones are already loaded. A gate that refuses
+        every point keeps refusing."""
+        self.floor = int(floor)
+        if self.all_zones is not None and self.problem is None:
+            self.zones = self.all_zones.on_floor(self.floor)
+        logger.info("nav zones: floor %d is active -- %s", self.floor, self.summary)
 
     def refuse_all(self, problem: str) -> None:
         """Refuse every point from now on, with `problem` as the reason, until
         a reload succeeds: what a failed restore of the map files leaves."""
-        self.problem, self.zones = problem, None
+        self.problem, self.zones, self.all_zones = problem, None, None
         logger.error("nav zones: every nav goal is refused: %s", problem)
 
     def check(self, x, y) -> Optional[str]:
@@ -403,23 +542,38 @@ class NavZoneGate:
         if self.problem is not None:
             return f"zones not loaded: {self.problem}"
         zones = self.zones
-        return (f"zones for map {zones.map_id}: {len(zones.no_go)} no-go, "
+        floors = self.all_zones.floors if self.all_zones is not None else ()
+        where = f" on floor {self.floor}" if len(floors) > 1 or self.floor != 0 else ""
+        return (f"zones for map {zones.map_id}{where}: {len(zones.no_go)} no-go, "
                 f"{len(zones.geofences)} geofence, {len(zones.stairs)} stairs, margin {self.margin_m:g} m")
 
     def stairs_zone(self, zone_id: str) -> Optional[Zone]:
-        """The loaded stairs zone with this id, or None: not loaded, unknown,
-        or a zone of another kind. A Stairs step trusts only this answer."""
+        """The loaded stairs zone with this id, on any floor (FLOORS), or
+        None: not loaded, unknown, or a zone of another kind. A Stairs step
+        trusts only this answer."""
+        if self.problem is not None or self.all_zones is None:
+            return None
+        return self.all_zones.stairs_zone(zone_id)
+
+    def staircase(self, staircase_id: str) -> Optional[dict]:
+        """The staircase with this id as staircases.json has it (FLOORS), or
+        None: the zones are not loaded, it is unknown, or the file could not
+        be used."""
         if self.problem is not None:
             return None
-        return self.zones.stairs_zone(zone_id)
+        return self.staircases.get(staircase_id)
 
 
-def build_zone_gate(path: str, expected_map_id: str, margin_m: float) -> NavZoneGate:
+def build_zone_gate(path: str, expected_map_id: str, margin_m: float, floor: int = 0) -> NavZoneGate:
     """The gate for NAV_ZONES_FILE on the map NAV_MAP_ID names. Never raises:
     whatever goes wrong becomes the gate's `problem`, and every point is then
     refused. Logs the outcome once."""
     zones, problem = _load_for_map(path, expected_map_id)
-    gate = NavZoneGate(zones, margin_m, problem)
+    staircases, staircases_problem = load_staircases(path, expected_map_id) if problem is None else ({}, None)
+    gate = NavZoneGate(zones, margin_m, problem, floor=floor, staircases=staircases,
+                       staircases_problem=staircases_problem)
+    if staircases_problem is not None:
+        logger.warning("nav staircases not loaded: %s", staircases_problem)
     if gate.loaded:
         logger.info("nav %s", gate.summary)
     else:

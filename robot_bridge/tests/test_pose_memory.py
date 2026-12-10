@@ -456,7 +456,7 @@ def test_the_file_is_written_atomically_by_bridge_states_writer(tmp_path):
     link.pose(1.0, 2.0, 0.5, at=100.0)
     memory.save_tick(100.0)
     memory.close()
-    assert load_saved(path) == SavedPose(1.0, 2.0, 0.5, Wall().t, MAP, HASH, ROBOT)
+    assert load_saved(path) == SavedPose(1.0, 2.0, 0.5, Wall().t, MAP, HASH, ROBOT, floor_index=0)
     assert sorted(p.name for p in path.parent.iterdir()) == ["last-pose.json"]   # no temp file left
 
 

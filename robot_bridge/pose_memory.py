@@ -199,6 +199,10 @@ class SavedPose:
     # Why this pose needs the lidar's word before it is trusted again (A MAP
     # EDIT THAT KEEPS THE FRAME KEEPS IT), or None for a pose saved as usual.
     confirm: Optional[str] = None
+    # The floor it was saved on (0.0.45, multi-floor maps): a pose is keyed by
+    # (map, floor). None for a file written before floors -- then the map hash
+    # (which is per floor) decides alone.
+    floor_index: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -228,8 +232,11 @@ def parse_saved(data: dict) -> SavedPose:
     confirm = data.get("confirm")
     if confirm is not None and not isinstance(confirm, str):
         raise StateFileError(f"confirm is {confirm!r}")
+    floor = data.get("floor_index")
+    if floor is not None and not (type(floor) is int and floor >= 0):
+        raise StateFileError(f"floor_index is {floor!r}")
     return SavedPose(float(data["x"]), float(data["y"]), float(data["yaw"]), float(data["saved_at"]),
-                     data["map_id"], data["map_hash"], data["robot_id"], confirm or None)
+                     data["map_id"], data["map_hash"], data["robot_id"], confirm or None, floor)
 
 
 def load_saved(path: Path) -> Optional[SavedPose]:
@@ -268,14 +275,18 @@ def _age(seconds: float) -> str:
 
 def decide_restore(saved: Optional[SavedPose], *, robot_id: str, map_id: str, map_hash: Optional[str],
                    map_problem: Optional[str], now_wall: float, max_age_s: float,
-                   synced: bool) -> RestoreDecision:
-    """Whether `saved` may be put back now. Pure."""
+                   synced: bool, floor_index: Optional[int] = None) -> RestoreDecision:
+    """Whether `saved` may be put back now. Pure. `floor_index` is the floor
+    the robot runs on; a pose saved on another floor is never put back."""
     if saved is None:
         return RestoreDecision(None, "no position has been saved yet")
     if saved.robot_id != robot_id:
         return RestoreDecision(None, f"it was saved by robot {saved.robot_id!r}, this is {robot_id!r}")
     if saved.map_id != map_id:
         return RestoreDecision(None, f"it was saved on map {saved.map_id!r}, this robot runs {map_id!r}")
+    if saved.floor_index is not None and floor_index is not None and saved.floor_index != floor_index:
+        return RestoreDecision(None, f"it was saved on floor {saved.floor_index}, this robot is on floor "
+                                     f"{floor_index}")
     if map_hash is None:
         return RestoreDecision(None, f"this device has no map hash ({map_problem or 'not computed'}), "
                                      "so it cannot tell whether the map files are the ones it was saved on")
@@ -308,9 +319,15 @@ class PoseMemory:
         wall: Callable[[], float] = lambda: utc_now().timestamp(),
         synced: Callable[[], bool] = clock_synced,
         writer: Optional[StateWriter] = None,
+        floor_index: int = 0,
     ) -> None:
         self._link = link
         self.path = path
+        # The floor poses are saved on (0.0.45); SET_FLOOR moves it (floor_switched).
+        self._floor = floor_index
+        # Monotonic time of the last floor switch: a pose sample or a verdict
+        # from before it describes the old floor's frame and is never saved.
+        self._floor_switched_at: Optional[float] = None
         self._robot_id = robot_id
         self._map_id = map_id
         self._map_hash = map_hash
@@ -327,7 +344,8 @@ class PoseMemory:
         # Saving: the pose last written (or loaded, if on this very map) and
         # when -- monotonic, for the throttle.
         on_this_map = (self.saved is not None and self.saved.map_id == map_id
-                       and self.saved.map_hash == map_hash)
+                       and self.saved.map_hash == map_hash
+                       and self.saved.floor_index in (None, floor_index))
         self._last_written: Optional[SavedPose] = self.saved if on_this_map else None
         self._last_write_at: Optional[float] = None
         self.writes = 0
@@ -364,8 +382,14 @@ class PoseMemory:
         sample = self._link.last_pose
         if sample is None or now - sample.captured_at > SAVE_FRESH_S or sample.cov_xy > SAVE_COV_XY_LIMIT:
             return None
+        switched = self._floor_switched_at
+        if switched is not None and sample.captured_at <= switched:
+            return None
         verdict = self._link.last_localisation
         if verdict is not None and not verdict.good:
+            return None
+        if switched is not None and (verdict is None or verdict.captured_at <= switched):
+            # Only the lidar's word on the NEW floor lets a pose be saved there.
             return None
         check = self._link.last_walk_check
         if (check is not None and check.outcome == "checked" and self._goal_active()
@@ -398,10 +422,10 @@ class PoseMemory:
         if not force and not self._changed(sample, wall_now):
             return False
         saved = SavedPose(sample.x_m, sample.y_m, sample.yaw_rad, wall_now, self._map_id,
-                          self._map_hash, self._robot_id)
+                          self._map_hash, self._robot_id, floor_index=self._floor)
         self._writer.submit({
             "version": POSE_VERSION, "robot_id": self._robot_id,
-            "map_id": self._map_id, "map_hash": self._map_hash,
+            "map_id": self._map_id, "map_hash": self._map_hash, "floor_index": self._floor,
             "x": saved.x_m, "y": saved.y_m, "yaw": saved.yaw_rad, "cov_xy": sample.cov_xy,
             "saved_at": wall_now, "saved_at_text": describe_time(wall_now),
         })
@@ -449,6 +473,7 @@ class PoseMemory:
         record = {
             "version": POSE_VERSION, "robot_id": kept.robot_id,
             "map_id": kept.map_id, "map_hash": kept.map_hash,
+            **({"floor_index": kept.floor_index} if kept.floor_index is not None else {}),
             "x": kept.x_m, "y": kept.y_m, "yaw": kept.yaw_rad,
             "saved_at": kept.saved_at, "saved_at_text": describe_time(kept.saved_at),
             "kept_from_map_hash": old_hash,
@@ -492,7 +517,7 @@ class PoseMemory:
             logger.exception("updating the saved position for a new map failed")
 
     def map_switched(self, map_id: str, map_hash: Optional[str], problem: Optional[str],
-                     frame_moved: bool = True) -> None:
+                     frame_moved: bool = True, floor_index: Optional[int] = None) -> None:
         """This robot now runs another map ("Use this map", USE_NAV_MAP,
         0.0.29): a pose saved on the old one is in another frame and must
         never be put back, so it is cleared, and poses are saved under the new
@@ -503,12 +528,34 @@ class PoseMemory:
         try:
             old, previous = self._map_id, self._map_hash
             self._map_id, self._map_hash, self._map_problem = map_id, map_hash, problem
+            if floor_index is not None:
+                if floor_index != self._floor:
+                    frame_moved = True  # another floor is another frame
+                self._floor = int(floor_index)
+            self._floor_switched_at = None
             if old and map_id == old and not frame_moved and map_hash is not None:
                 self._keep(previous, map_hash, f"map {map_id} was used again with its frame unchanged")
             else:
                 self.invalidate(f"the robot was switched from map {old or 'none'} to map {map_id}")
         except Exception:  # noqa: BLE001
             logger.exception("updating the saved position for a new map failed")
+
+    def floor_switched(self, floor_index: int, map_hash: Optional[str], problem: Optional[str]) -> None:
+        """SET_FLOOR (floor_switch.py) made floor `floor_index` the active one:
+        poses are saved under it, and its hash, from the first one the lidar
+        vouches for after now. The saved pose of the floor left stays on disk
+        until then, keyed to that floor, so it is never put back here.
+        Never raises."""
+        try:
+            self._floor = int(floor_index)
+            self._map_hash, self._map_problem = map_hash, problem
+            self._last_written = None
+            self._last_write_at = None
+            self._floor_switched_at = self._clock()
+            logger.info("saving the robot's position on floor %d of map %s from the lidar's next confirmation",
+                        self._floor, self._map_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("updating the saved position for a floor change failed")
 
     def close(self) -> None:
         """A last save on the way out, then wait (bounded) for the disk.
@@ -583,7 +630,7 @@ class PoseMemory:
         decision = decide_restore(
             self.saved, robot_id=self._robot_id, map_id=self._map_id, map_hash=self._map_hash,
             map_problem=self._map_problem, now_wall=self._wall(), max_age_s=self._max_age_s,
-            synced=self._synced())
+            synced=self._synced(), floor_index=self._floor)
         if decision.pose is None:
             if not decision.wait:
                 self._done = True
@@ -678,4 +725,4 @@ def build_pose_memory(config, link: Optional["NavLink"], map_hash, goal_active: 
         map_hash=None if map_hash is None else map_hash.hash,
         map_problem=None if map_hash is None else map_hash.problem,
         restore=config.nav_restore_pose, max_age_s=config.nav_restore_pose_max_age_h * 3600.0,
-        goal_active=goal_active)
+        goal_active=goal_active, floor_index=getattr(map_hash, "floor_index", 0) or 0)

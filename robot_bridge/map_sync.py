@@ -468,6 +468,11 @@ def zones_document(map_id: str, zones: List[dict]) -> bytes:
                 "length_m": stairs.get("length_m"), "lower_floor": stairs.get("lower_floor"),
                 "upper_floor": stairs.get("upper_floor"),
             }
+        floor = zone.get("floor")
+        if isinstance(floor, int) and not isinstance(floor, bool) and floor != 0:
+            # FLOORS (0.0.45): only when not floor 0, so a single-floor map's
+            # zones.json is byte for byte what it was.
+            entry["floor"] = floor
         out.append(entry)
     doc = {"version": ZONES_FILE_VERSION, "map_id": map_id, "zones": out}
     return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
@@ -484,6 +489,9 @@ class Plan:
     changed: List[str]
     writes: Dict[str, Dict[str, bytes]] = field(default_factory=dict)
     frame_moved: bool = False
+    # building.json and staircases.json (FLOORS): written after the files
+    # verify, outside the hash. Path -> bytes.
+    extras: Dict[str, bytes] = field(default_factory=dict)
 
 
 # map_hash's grid entry, less its pixels: what places the grid in the map frame.
@@ -529,15 +537,20 @@ def _read(path: str) -> Optional[bytes]:
 
 def _part_entry(kind: str, path: Optional[str], map_id: str):
     """map_hash's entry for one part of the files at `path` (None: no such
-    part), or the string "unreadable" when they cannot be hashed."""
+    part), or the string "unreadable" when they cannot be hashed. The zones'
+    entry is every floor's, with the floor each zone is on (FLOORS): moving a
+    zone to another floor changes the file."""
     from shared.schemas.map_hash import MapHashError, grid_entry_from_yaml, zone_entries, zones_from_file
+
+    from floors import zone_floor
 
     if path is None:
         return None
     try:
         if kind == "zones":
             file_map, zones = zones_from_file(path)
-            return (file_map == map_id, zone_entries(zones))
+            floors = sorted((str(zone.get("zone_id")), zone_floor(zone)) for zone in zones if isinstance(zone, dict))
+            return (file_map == map_id, zone_entries(zones), floors)
         return grid_entry_from_yaml(path)
     except (MapHashError, OSError, ValueError, TypeError) as exc:
         logger.info("map sync: this robot's current %s cannot be hashed (%s); it will be replaced", kind, exc)
@@ -549,8 +562,12 @@ def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
     """Stage the new files in `staging_dir`, hash them, and say what changed.
     Raises MapSyncError naming the problem; touches nothing outside the
     staging directory. `new_yaml` (USE_NAV_MAP): a yaml that does not exist
-    yet is written whole (nav2_yaml_text) instead of being an error."""
-    from shared.schemas.map_hash import MapHashError, hash_device_files
+    yet is written whole (nav2_yaml_text) instead of being an error. The
+    staged hash is floor `floor_index`'s: its grids and only its zones
+    (floors.floor_content_hash), while zones.json carries every floor's."""
+    from shared.schemas.map_hash import MapHashError
+
+    from floors import floor_content_hash
 
     floor = next((f for f in site_map.get("floors") or [] if f.get("index") == floor_index), None)
     if floor is None:
@@ -602,8 +619,8 @@ def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
         raise MapSyncError(f"the map's zones would not load on this robot: {exc}") from None
 
     try:
-        staged_hash = hash_device_files(map_id, staged_yaml["localisation"], staged_yaml.get("planning"),
-                                        staged_zones)
+        staged_hash = floor_content_hash(map_id, staged_yaml["localisation"], staged_yaml.get("planning"),
+                                         staged_zones, floor_index)
     except MapHashError as exc:
         raise MapSyncError(f"the files built from the cloud's map cannot be hashed: {exc}") from None
 
@@ -626,6 +643,54 @@ def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
         # Within a part, only the files whose bytes differ.
         writes[kind] = {path: data for path, data in final[kind].items() if _read(path) != data}
     return Plan(staged_hash, changed, writes, moved)
+
+
+# --- the building (FLOORS) -------------------------------------------------------
+
+
+def building_hash_of(site_map: dict) -> Optional[str]:
+    """shared's building hash of the cloud's map (placements and staircases),
+    or None on a shared/ older than 0.0.45. Raises MapSyncError when the map
+    cannot be hashed."""
+    try:
+        from shared.schemas.map_hash import MapHashError, building_hash
+    except ImportError:
+        return None
+    try:
+        return building_hash(site_map)
+    except (MapHashError, TypeError, ValueError) as exc:
+        raise MapSyncError(f"the map's floor placements or staircases cannot be read: {exc}") from None
+
+
+def building_files(map_id: str, site_map: dict, map_dir: str) -> Dict[str, bytes]:
+    """building.json and staircases.json for `map_dir` (floors.py THE FILES).
+    The building hash is the cloud's when it sends one, else computed here;
+    both, and different, is a map that changed under the download: refused.
+    A single-floor map with no staircases writes neither (returns {}) unless
+    they are there already, so its directory is exactly as before 0.0.45."""
+    from floors import BUILDING_FILE, STAIRCASES_FILE, building_document, encode, staircases_document
+
+    paths = (os.path.join(map_dir, BUILDING_FILE), os.path.join(map_dir, STAIRCASES_FILE))
+    single = len(site_map.get("floors") or []) <= 1 and not site_map.get("staircases")
+    if single and not any(os.path.exists(path) for path in paths):
+        return {}
+    doc = building_document(map_id, site_map)
+    computed = building_hash_of(site_map)
+    sent = doc["building_hash"]
+    if sent is not None and computed is not None and sent != computed:
+        raise MapSyncError(f"the cloud's building record says version {sent[:12]}, but its placements and "
+                           f"staircases hash to {computed[:12]} -- reload Maps and send it again")
+    doc["building_hash"] = sent or computed
+    return {paths[0]: encode(doc), paths[1]: encode(staircases_document(map_id, site_map))}
+
+
+def write_building_files(extras: Dict[str, bytes]) -> None:
+    """Write building.json and staircases.json, each atomically, when they
+    differ. Raises OSError. Blocking."""
+    for path, data in sorted(extras.items()):
+        if _read(path) != data:
+            _install_atomically(path, data)
+            logger.info("map sync: wrote %s", path)
 
 
 # --- the localisation cloud (THE LOCALISATION CLOUD) -------------------------------
@@ -882,8 +947,12 @@ class MapSync:
                  link, zone_gate, on_hash: Callable[[DeviceMapHash, bool, bool], None],
                  on_switch: Optional[Callable[..., None]] = None,
                  system: Optional[NavServiceSystem] = None, maps_root: str = "",
-                 budget: Optional[dict] = None) -> None:
+                 budget: Optional[dict] = None, on_floors: Optional[Callable[[], None]] = None) -> None:
         self._map_id = map_id
+        # Told (no arguments) whenever the floors this device holds, or their
+        # building record, may have changed (FLOORS): main recomputes
+        # nav_floor_hashes and building_hash and registers again.
+        self._on_floors = on_floors
         # map_budget.py's dict, or None: no limit beyond the download cap.
         self._budget = budget
         self._zones_file = zones_file
@@ -946,6 +1015,11 @@ class MapSync:
         map_id = self._map_id
         logger.info("map sync: sending map %s floor %d version %s to this robot", map_id, floor_index,
                     map_hash[:12])
+        active = await asyncio.to_thread(self._active_floor)
+        if floor_index != active:
+            # FLOORS: another floor this device holds -- its files only, no
+            # map server reloaded (the nav stack does not run on it).
+            return await self._run_held_floor(map_hash, floor_index, active)
         try:
             files, plan = await asyncio.wait_for(self._prepare(map_hash, floor_index), PREPARE_BUDGET_S)
         except asyncio.TimeoutError:
@@ -954,13 +1028,121 @@ class MapSync:
         if not plan.changed:
             device = await asyncio.to_thread(device_map_hash, map_id, self._zones_file, self._nav_env_file)
             self._tell(device, False, frame_moved=False)
+            # A placement or a staircase changes no floor's hash (FLOORS).
+            await self._write_extras(plan)
             self._cloud_after(map_id, floor_index, os.path.dirname(files.map_yaml))
             return {"map_hash": map_hash, "changed": [], "relocalise": False}
 
         # 4-6. Replace, make live, verify; restore on any failure.
         result = await self._apply(files, plan, map_hash)
+        await self._write_extras(plan)
         self._cloud_after(map_id, floor_index, os.path.dirname(files.map_yaml))
         return result
+
+    def _active_floor(self) -> int:
+        """The floor the nav stack runs on (the choice's; 0 without one).
+        Blocking."""
+        from map_integrity import chosen_floor
+
+        try:
+            return chosen_floor(self._map_id)
+        except (OSError, ValueError) as exc:
+            raise MapSyncError(f"cannot read the map choice: {exc}") from None
+
+    async def _write_extras(self, plan: "Plan") -> None:
+        """building.json and staircases.json, after the files verified. A
+        failure is logged, never the sync's: a stale building record makes
+        SET_FLOOR refuse (floor_switch.py), which is the safe side."""
+        if plan.extras:
+            try:
+                await asyncio.to_thread(write_building_files, plan.extras)
+                reload = getattr(self._zone_gate, "reload_staircases", None)
+                if reload is not None:
+                    reload(self._zones_file, self._map_id)
+            except OSError as exc:
+                logger.error("map sync: could not write the building record (%s); floor swaps are refused until "
+                             "the map is sent again", exc)
+        self._floors_changed()
+
+    def _floors_changed(self) -> None:
+        if self._on_floors is None:
+            return
+        try:
+            self._on_floors()
+        except Exception:  # noqa: BLE001 -- telling must not undo a sync
+            logger.exception("map sync: telling the bridge the floors changed failed")
+
+    async def _run_held_floor(self, map_hash: str, floor_index: int, active: int) -> dict:
+        """SYNC_MAP of a floor this device holds but does not run on (FLOORS):
+        the same build, hash check, backups and restore as a sync of the
+        active floor, but no map server is reloaded and nothing is
+        relocalised. zones.json carries every floor's zones, so the zone gate
+        reloads them (it keeps enforcing the active floor) and, when the
+        active floor's own zones changed, its new hash is told as a sync
+        would. Refused REJECTED_FLOOR_NOT_HELD for a floor not held here."""
+        from floors import floor_content_hash, floor_paths
+
+        map_id = self._map_id
+        active_files = await asyncio.to_thread(resolve_nav_files, self._zones_file, self._nav_env_file)
+        map_dir = os.path.dirname(active_files.map_yaml)
+        loc, planning_yaml = floor_paths(map_dir, floor_index)
+        if not await asyncio.to_thread(os.path.isfile, loc):
+            raise MapSyncRefused(
+                f"REJECTED_FLOOR_NOT_HELD: this robot holds no floor {floor_index} of map {map_id!r} (it runs "
+                f"floor {active}) -- use \"Use this map\" to send it every floor")
+        has_planning_file = await asyncio.to_thread(os.path.isfile, planning_yaml)
+        files = NavFiles(
+            map_yaml=loc, map_pgm=await asyncio.to_thread(_image_of, loc),
+            planning_yaml=planning_yaml if has_planning_file else None,
+            planning_pgm=(await asyncio.to_thread(_image_of, planning_yaml)) if has_planning_file else None,
+            zones_file=active_files.zones_file, nav2=active_files.nav2,
+            obstacle_cloud=active_files.obstacle_cloud)
+
+        async def prepare() -> "Plan":
+            site_map, has_planning = await self._floor_doc(map_id, floor_index, map_hash)
+            if files.planning_yaml is not None and not has_planning:
+                raise MapSyncError(f"map {map_id!r} floor {floor_index} has no planning grid, and this robot "
+                                   "holds one for it -- make it in Missions > Maps first")
+            if files.planning_yaml is None and has_planning:
+                raise MapSyncError(f"this robot holds floor {floor_index} without a planning grid -- use \"Use "
+                                   "this map\" to send every floor again")
+            grid, planning = await self._grids(map_id, floor_index, has_planning, site_map)
+            staging = await asyncio.to_thread(tempfile.mkdtemp, prefix=".map-sync-", dir=map_dir)
+            try:
+                built = await asyncio.to_thread(build_plan, files, map_id, site_map, floor_index, grid, planning,
+                                                staging)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+            if built.staged_hash != map_hash:
+                raise MapSyncError(
+                    f"the files built from the cloud's map hash to {built.staged_hash[:12]}, not the version the "
+                    f"console sent ({map_hash[:12]}); nothing was changed")
+            built.extras = await asyncio.to_thread(building_files, map_id, site_map,
+                                                   os.path.dirname(active_files.zones_file))
+            return built
+
+        try:
+            plan = await asyncio.wait_for(prepare(), PREPARE_BUDGET_S)
+        except asyncio.TimeoutError:
+            raise MapSyncError(f"getting the map ready took longer than {PREPARE_BUDGET_S:g}s (is the cloud slow "
+                               "or unreachable?); nothing was changed") from None
+        before = await asyncio.to_thread(device_map_hash, map_id, self._zones_file, self._nav_env_file)
+
+        def verify() -> Optional[str]:
+            try:
+                got = floor_content_hash(map_id, files.map_yaml, files.planning_yaml, files.zones_file,
+                                         floor_index)
+            except Exception as exc:  # noqa: BLE001
+                return f"floor {floor_index} cannot be hashed after the swap ({exc})"
+            return None if got == map_hash else f"floor {floor_index} hashes to {got[:12]}, not {map_hash[:12]}"
+
+        if plan.changed:
+            await self._apply(files, plan, map_hash, live=False, verify=verify, before=before)
+        await self._write_extras(plan)
+        self._cloud_after(map_id, floor_index, map_dir)
+        logger.info("map sync: floor %d of map %s (not the one this robot runs, floor %d) is version %s (%s)",
+                    floor_index, map_id, active, map_hash[:12], ", ".join(plan.changed) or "unchanged")
+        return {"map_hash": map_hash, "changed": list(plan.changed), "relocalise": False}
 
     def _cloud_after(self, map_id: str, floor_index: int, map_dir: str) -> None:
         """Fetch the localisation cloud in the background, after the ack (THE
@@ -1050,6 +1232,8 @@ class MapSync:
             raise MapSyncError(
                 f"the files built from the cloud's map hash to {plan.staged_hash[:12]}, not the version the "
                 f"console sent ({map_hash[:12]}); nothing was changed")
+        plan.extras = await asyncio.to_thread(building_files, map_id, site_map,
+                                              os.path.dirname(files.zones_file))
         logger.info("map sync: the built files hash to %s, as asked; changed: %s", map_hash[:12],
                     ", ".join(plan.changed) or "nothing")
         return files, plan
@@ -1086,7 +1270,14 @@ class MapSync:
                     len(site_map.get("zones") or []))
         return grid, planning
 
-    async def _apply(self, files: NavFiles, plan: Plan, map_hash: str) -> dict:
+    async def _apply(self, files: NavFiles, plan: Plan, map_hash: str, live: bool = True,
+                     verify: Optional[Callable[[], Optional[str]]] = None,
+                     before: Optional[DeviceMapHash] = None) -> dict:
+        """Steps 4-6. `live` False (FLOORS: a floor held but not run on): no
+        map server is reloaded, only the zones (every floor's are in one
+        file); `verify()` says why the files are wrong, or None, in place of
+        the device hash check; and the active floor's hash is told only when
+        it moved from `before`."""
         stamp = _stamp()
         replaced: Dict[str, List[Replaced]] = {}
         loaded: List[str] = []
@@ -1097,12 +1288,16 @@ class MapSync:
                     done = await asyncio.to_thread(install, path, data, stamp)
                     replaced.setdefault(kind, []).append(done)
                     logger.info("map sync: replaced %s (backup %s)", path, done.backup or "none: it is new")
-            await self._activate(files, plan.changed, loaded)
+            await self._activate(files, [part for part in plan.changed if live or part == "zones"], loaded)
             device = await asyncio.to_thread(device_map_hash, self._map_id, self._zones_file, self._nav_env_file)
-            if device.hash != map_hash:
+            if live and device.hash != map_hash:
                 raise MapSyncError(
                     f"after the swap this robot hashes to {device.hash[:12] if device.hash else 'nothing'} "
                     f"({device.problem or 'different files'}), not {map_hash[:12]}")
+            if not live and verify is not None:
+                problem = await asyncio.to_thread(verify)
+                if problem is not None:
+                    raise MapSyncError(f"after the swap {problem}")
         except asyncio.CancelledError:
             # Only the bridge shutting down cancels a sync (the command's
             # timeout cannot: it is shielded). Put the files back at once,
@@ -1120,6 +1315,10 @@ class MapSync:
             for items in replaced.values():
                 for item in items:
                     await asyncio.to_thread(prune_backups, item.path)
+        if not live:
+            if before is None or device.hash != before.hash:
+                self._tell(device, False, frame_moved=False)
+            return {"map_hash": map_hash, "changed": list(plan.changed), "relocalise": False}
         relocalise = "localisation" in plan.changed
         self._tell(device, relocalise, frame_moved=plan.frame_moved)
         logger.info("map sync: done -- this robot now runs map %s version %s (%s)%s", self._map_id,
@@ -1265,10 +1464,12 @@ class MapSync:
             raise MapSyncError(f"cannot read the nav stack's env file {env_file}: {exc}") from None
         return _nav2_setting(env.get("NAV_NAV2", ""))
 
-    async def _build_new_map(self, map_id: str, floor_index: int, map_hash: str) -> "Tuple[NavFiles, Plan]":
+    async def _build_new_map(self, map_id: str, floor_index: int, map_hash: str):
         """Download the floor and build it for MAPS_ROOT/<map_id>/ in a
-        staging directory outside it, and check the hash. Touches nothing on
-        the device, so abandoning it at PREPARE_BUDGET_S is safe."""
+        staging directory outside it, and check the hash; then every other
+        floor of the map the same way (FLOORS, _build_other_floors). Touches
+        nothing on the device, so abandoning it at PREPARE_BUDGET_S is safe.
+        Returns (files, plan, [(floor, files, plan)], {floor: why skipped})."""
         nav2 = await asyncio.to_thread(self._nav2)
         site_map, has_planning = await self._floor_doc(map_id, floor_index, map_hash)
         if nav2 == "true" and not has_planning:
@@ -1289,7 +1490,51 @@ class MapSync:
             raise MapSyncError(
                 f"the files built from the cloud's map hash to {plan.staged_hash[:12]}, not the version the "
                 f"console sent ({map_hash[:12]}); nothing was changed")
-        return files, plan
+        plan.extras = await asyncio.to_thread(building_files, map_id, site_map, os.path.dirname(files.zones_file))
+        others, skipped = await self._build_other_floors(map_id, site_map, floor_index, nav2)
+        return files, plan, others, skipped
+
+    async def _build_other_floors(self, map_id: str, site_map: dict, chosen: int, nav2: str):
+        """Every floor of the map but the chosen one (FLOORS, spec 8.1),
+        built and checked against the cloud's own version of it
+        (MapFloor.content_hash). A floor that cannot be had -- too large for
+        this device, no planning grid where the nav stack plans, no version
+        from the cloud, a download or a hash that fails -- is SKIPPED, said
+        in the log and the ack, and not held: SET_FLOOR to it is refused. The
+        chosen floor alone decides whether the command succeeds."""
+        others: List[Tuple[int, NavFiles, Plan]] = []
+        skipped: Dict[int, str] = {}
+        floors = sorted((f for f in site_map.get("floors") or []
+                         if isinstance(f, dict) and type(f.get("index")) is int and f.get("index") != chosen),
+                        key=lambda f: f["index"])
+        for floor in floors:
+            index = floor["index"]
+            try:
+                too_large = grid_too_large(floor, self._budget)
+                if too_large is not None:
+                    raise MapSyncError(too_large)
+                has_planning = floor.get("planning") is not None
+                if nav2 == "true" and not has_planning:
+                    raise MapSyncError("it has no planning grid, and this robot's nav stack plans")
+                expected = floor.get("content_hash")
+                if not isinstance(expected, str):
+                    raise MapSyncError("the cloud gives no version for it, so it cannot be checked")
+                grid, planning = await self._grids(map_id, index, has_planning, site_map)
+                files = self._target_files(map_id, index, has_planning, nav2)
+                staging = await asyncio.to_thread(tempfile.mkdtemp, prefix=".use-map-")
+                try:
+                    plan = await asyncio.to_thread(build_plan, files, map_id, site_map, index, grid, planning,
+                                                   staging, True)
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+                if plan.staged_hash != expected:
+                    raise MapSyncError(f"its files hash to {plan.staged_hash[:12]}, not the cloud's version "
+                                       f"{expected[:12]}")
+                others.append((index, files, plan))
+            except MapSyncError as exc:
+                skipped[index] = str(exc)
+                logger.warning("use map: floor %d of map %s is not sent to this robot: %s", index, map_id, exc)
+        return others, skipped
 
     async def install_new_map(self, map_id: str, floor_index: int, map_hash: str):
         """Download and build the floor (_build_new_map, bounded by
@@ -1300,22 +1545,34 @@ class MapSync:
 
         Only the download and the build are under the budget: a timeout that
         landed during the install would cancel it between a file and its
-        restore. The install is a few local writes, and is never abandoned."""
+        restore. The install is a few local writes, and is never abandoned.
+
+        FLOORS: every other floor that could be had is installed with it,
+        and building.json / staircases.json beside them; the fourth item
+        returned is {"held": [floors], "skipped": {floor: why}}."""
         from nav_map_choice import NavMapChoice
 
         try:
-            files, plan = await asyncio.wait_for(self._build_new_map(map_id, floor_index, map_hash),
-                                                 PREPARE_BUDGET_S)
+            files, plan, others, skipped = await asyncio.wait_for(
+                self._build_new_map(map_id, floor_index, map_hash), PREPARE_BUDGET_S)
         except asyncio.TimeoutError:
             raise MapSyncError(f"getting the map ready took longer than {PREPARE_BUDGET_S:g}s (is the cloud slow "
                                "or unreachable?); nothing was changed") from None
         stamp = _stamp()
         replaced: List[Replaced] = []
+        writes: Dict[str, Dict[str, bytes]] = {}
+        for each in [plan] + [other for _, _, other in others]:
+            for kind, items in each.writes.items():
+                writes.setdefault(kind, {}).update(items)
         try:
             await asyncio.to_thread(os.makedirs, os.path.dirname(files.map_yaml), exist_ok=True)
             for kind in PARTS:
                 # Pixels before the yaml that names them.
-                for path, data in sorted(plan.writes.get(kind, {}).items(), key=lambda kv: kv[0].endswith(".yaml")):
+                for path, data in sorted(writes.get(kind, {}).items(), key=lambda kv: kv[0].endswith(".yaml")):
+                    replaced.append(await asyncio.to_thread(install, path, data, stamp))
+                    logger.info("use map: wrote %s", path)
+            for path, data in sorted(plan.extras.items()):
+                if await asyncio.to_thread(_read, path) != data:
                     replaced.append(await asyncio.to_thread(install, path, data, stamp))
                     logger.info("use map: wrote %s", path)
         except BaseException as exc:
@@ -1330,7 +1587,8 @@ class MapSync:
                 await asyncio.to_thread(prune_backups, item.path)
         choice = NavMapChoice(map_id=map_id, floor_index=floor_index, map_yaml=files.map_yaml,
                               planning_yaml=files.planning_yaml, zones_file=files.zones_file)
-        return choice, replaced, stamp
+        held = sorted([floor_index] + [index for index, _, _ in others])
+        return choice, replaced, stamp, {"held": held, "skipped": skipped}
 
     def _commit_and_restart(self, choice) -> int:
         """In a worker thread, all of it, so nothing on the loop can land
@@ -1418,15 +1676,21 @@ class MapSync:
         # The same map again (THE FRAME): its grid as the nav stack runs it
         # now, to tell whether the frame moved. Another map always moves it.
         before = await asyncio.to_thread(self._running_grid) if map_id == self._map_id else None
-        choice, replaced, stamp = await self.install_new_map(map_id, floor_index, map_hash)
-        # Before the restart, so nav_service.sh finds the map's own cloud for
-        # the 3-D finder when it starts (THE LOCALISATION CLOUD).
+        choice, replaced, stamp, floors = await self.install_new_map(map_id, floor_index, map_hash)
+        # Before the restart, so nav_service.sh finds the map's own clouds for
+        # the 3-D finder when it starts (THE LOCALISATION CLOUD): the chosen
+        # floor's first, then every other floor held (FLOORS), all inside
+        # CLOUD_BUDGET_S.
+
+        async def clouds() -> None:
+            for index in [floor_index] + [i for i in floors["held"] if i != floor_index]:
+                await self.sync_cloud(map_id, index, os.path.dirname(choice.map_yaml))
+
         try:
-            await asyncio.wait_for(self.sync_cloud(map_id, floor_index, os.path.dirname(choice.map_yaml)),
-                                   CLOUD_BUDGET_S)
+            await asyncio.wait_for(clouds(), CLOUD_BUDGET_S)
         except asyncio.TimeoutError:
-            logger.warning("use map: the localisation cloud took longer than %gs; going on without it (the 3-D "
-                           "finder uses whatever this device already has)", CLOUD_BUDGET_S)
+            logger.warning("use map: the localisation clouds took longer than %gs; going on without the rest (the "
+                           "3-D finder uses whatever this device already has)", CLOUD_BUDGET_S)
         previous = await asyncio.to_thread(nav_map_choice.read_bytes)
 
         def undo(why: str) -> str:
@@ -1475,6 +1739,9 @@ class MapSync:
         moved = True if before is None else frame_moved(before, await asyncio.to_thread(yaml_grid_entry,
                                                                                          choice.map_yaml))
         self._map_id, self._zones_file = map_id, choice.zones_file
+        set_floor = getattr(self._zone_gate, "set_floor", None)
+        if set_floor is not None:
+            set_floor(floor_index)     # the chosen floor's zones (FLOORS); reload keeps it
         zone_problem = self._zone_gate.reload(choice.zones_file, map_id)
         try:
             if self._on_switch is not None:
@@ -1511,8 +1778,17 @@ class MapSync:
                 raise MapSyncRefused(f"REJECTED_NAV_NOT_RUNNING: {words}")
             raise MapSyncError(words)
         logger.info("use map: done -- this robot runs map %s floor %d version %s; nav restarted (MainPID %d); "
-                    "its position must be set", map_id, floor_index, map_hash[:12], new_pid)
-        return {"map_id": map_id, "floor_index": floor_index, "map_hash": map_hash, "relocalise": True}
+                    "its position must be set; floors held: %s", map_id, floor_index, map_hash[:12], new_pid,
+                    ", ".join(str(i) for i in floors["held"]))
+        self._floors_changed()
+        result = {"map_id": map_id, "floor_index": floor_index, "map_hash": map_hash, "relocalise": True}
+        if len(floors["held"]) > 1 or floors["skipped"]:
+            # FLOORS: only for a map with more than one floor, so a
+            # single-floor ack is exactly as before.
+            result["floors_held"] = floors["held"]
+            if floors["skipped"]:
+                result["floors_skipped"] = {str(i): why for i, why in sorted(floors["skipped"].items())}
+        return result
 
     async def _await_restart(self, old_pid: int, wait_s: Optional[float] = None) -> Optional[int]:
         """The unit's new MainPID once it has really come back: a main

@@ -53,7 +53,10 @@ class Cloud:
 
     def __init__(self, map_id=LOBBY, floor=0, grid=NEW_GRID, planning=NEW_PLANNING, zones=(FENCE,)):
         self.map_id, self.floor = map_id, floor
-        self.grid, self.planning, self.zones = grid, planning, [dict(z, map_id=map_id) for z in zones]
+        # A zone on a floor other than 0 names it (0.0.45: a zone with no
+        # floor is on floor 0, and a floor's hash covers only its own zones).
+        self.grid, self.planning, self.zones = grid, planning, [
+            dict(z, map_id=map_id, **({"floor": floor} if floor else {})) for z in zones]
         self.hash = content_hash(map_id, grid_entry(grid, RES, ORIGIN),
                                  None if planning is None else grid_entry(planning, RES, ORIGIN),
                                  zone_entries(self.zones))

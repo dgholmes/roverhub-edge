@@ -24,6 +24,13 @@ copy would otherwise vouch for files no longer on disk. "Send to robot"
 (map_sync.py, SYNC_MAP, 0.0.26) replaces the files from the console instead,
 reloads them in place and hashes them again, so it needs no restart.
 
+FLOORS (0.0.45). zones.json may carry every floor's zones; a floor's hash
+covers only its own (floors.floor_content_hash), so the hash here is the
+ACTIVE floor's -- the console's choice (nav_map_choice.py, which SET_FLOOR
+moves), floor 0 without one. A file with no `floor` on any zone hashes
+exactly as before. `nav_floor_hashes` (floors.floor_hashes) has every floor
+the device holds.
+
 Never raises, and imports map_hash lazily: a device whose shared/ predates
 0.0.20 reports "no hash" instead of failing at import.
 """
@@ -53,6 +60,8 @@ class DeviceMapHash:
     map_yaml: Optional[str] = None
     planning_yaml: Optional[str] = None
     zones_file: Optional[str] = None
+    # The floor hashed (FLOORS): the choice's, 0 without one.
+    floor_index: int = 0
 
 
 def read_nav_env(path: str) -> Dict[str, str]:
@@ -109,28 +118,60 @@ def device_map_hash(map_id: str, zones_file: str, nav_env_file: str = "") -> Dev
     if not zones_file:
         return DeviceMapHash(None, "NAV_ZONES_FILE is not set")
     try:
-        from shared.schemas.map_hash import MapHashError, hash_device_files
+        from shared.schemas.map_hash import MapHashError
     except ImportError:
         return DeviceMapHash(None, "this device's shared/ is older than 0.0.20 and cannot hash a map",
                              zones_file=zones_file)
     env_file = os.path.expanduser(nav_env_file or DEFAULT_NAV_ENV_FILE)
     try:
         env = read_nav_env_with_choice(env_file)
+        floor = chosen_floor(map_id)
     except (OSError, ValueError) as exc:
         return DeviceMapHash(None, f"cannot read the nav stack's env file {env_file} or the map choice: {exc}",
                              zones_file=zones_file)
     map_yaml = env.get("NAV_MAP_YAML") or None
     planning_yaml = env.get("NAV_PLANNING_YAML") or None
     if map_yaml is None:
-        return DeviceMapHash(None, f"{env_file} sets no NAV_MAP_YAML", None, planning_yaml, zones_file)
+        return DeviceMapHash(None, f"{env_file} sets no NAV_MAP_YAML", None, planning_yaml, zones_file, floor)
     try:
-        value = hash_device_files(map_id, map_yaml, planning_yaml, zones_file)
+        from floors import floor_content_hash
+
+        value = floor_content_hash(map_id, map_yaml, planning_yaml, zones_file, floor)
     except MapHashError as exc:
-        return DeviceMapHash(None, str(exc), map_yaml, planning_yaml, zones_file)
+        return DeviceMapHash(None, str(exc), map_yaml, planning_yaml, zones_file, floor)
     except Exception as exc:  # a start-up check must never stop the bridge
         logger.exception("hashing the map files failed")
-        return DeviceMapHash(None, f"hashing the map files failed: {exc}", map_yaml, planning_yaml, zones_file)
-    return DeviceMapHash(value, None, map_yaml, planning_yaml, zones_file)
+        return DeviceMapHash(None, f"hashing the map files failed: {exc}", map_yaml, planning_yaml, zones_file,
+                             floor)
+    return DeviceMapHash(value, None, map_yaml, planning_yaml, zones_file, floor)
+
+
+def chosen_floor(map_id: str) -> int:
+    """The active floor (FLOORS): the console's choice when it names
+    `map_id`, else 0. Raises nav_map_choice.NavMapChoiceError (a ValueError)
+    for a choice file that cannot be read."""
+    import nav_map_choice
+
+    choice = nav_map_choice.read()
+    if choice is None or choice.map_id != map_id:
+        return 0
+    return choice.floor_index
+
+
+def device_floor_hashes(map_id: str, zones_file: str, active: Optional[DeviceMapHash]) -> Dict[str, str]:
+    """{str(floor): hash} for every floor this device holds (FLOORS): the
+    floors beside the active floor's localisation yaml, with the active
+    floor's own hash (`active`) over its entry. Never raises. Blocking."""
+    from floors import floor_hashes
+
+    if not map_id or active is None:
+        return {}
+    map_dir = os.path.dirname(active.map_yaml) if active.map_yaml else None
+    try:
+        return floor_hashes(map_id, map_dir, zones_file, (active.floor_index, active.hash))
+    except Exception:  # noqa: BLE001 -- never stops the bridge
+        logger.exception("hashing the floors held failed")
+        return {str(active.floor_index): active.hash} if active.hash else {}
 
 
 def describe(device: Optional[DeviceMapHash]) -> str:
