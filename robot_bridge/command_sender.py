@@ -9,6 +9,7 @@ from typing import Callable, List, Optional
 from pydantic import TypeAdapter, ValidationError
 
 from clock import utc_now
+import estop_marks
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from greet import (
     GREET_ENDED_BY_STATE_COMMAND,
@@ -695,6 +696,7 @@ class CommandSender:
         # only then cancels the Nav2 goal, using the tail started here.
         estop_nav_tail = None
         if command.type == "ESTOP":
+            estop_marks.mark(logger, estop_marks.HANDLED, command.command_id)
             self._safety.trigger_estop()
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
@@ -748,6 +750,7 @@ class CommandSender:
                     # Never in the way of the E-Stop itself: the branch cuts
                     # both again and sends `emergency` regardless.
                     logger.exception("early motion stop for E-Stop failed; continuing")
+            estop_marks.mark(logger, estop_marks.EARLY_CUTS_DONE, command.command_id)
 
         try:
             # Not for ESTOP: check() approves it before reading either value
@@ -1024,6 +1027,7 @@ class CommandSender:
                     # does: the child can hold a Nav2 goal this side has
                     # already let go of. Never raises.
                     await self._nav.cancel_nav2_goal()
+                    estop_marks.mark(logger, estop_marks.NAV2_CANCEL_DONE, command.command_id)
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
             # motors back to `ready` (lying down, energised). It never stands

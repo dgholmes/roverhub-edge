@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+import estop_marks
 from clock import utc_now
 from config import BridgeConfig
 from shared.schemas.low_level_telemetry import ImuState, MotorState
@@ -1004,10 +1005,21 @@ class DobotAdapter:
             )
         else:
             # E-Stop's `emergency` never queues behind the default executor.
-            checked = self._stop_call_checked if target in STOP_CLASS_STATES else self._call_checked
-            await checked(
-                f"set_state({target})", self._client.set_target_state, target, show_progress=False,
-            )
+            stop_class = target in STOP_CLASS_STATES
+            checked = self._stop_call_checked if stop_class else self._call_checked
+            if stop_class:
+                # On CLOCK_MONOTONIC, for scripts/estop_stop_time.py (estop_marks.py).
+                estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_SENT)
+            try:
+                await checked(
+                    f"set_state({target})", self._client.set_target_state, target, show_progress=False,
+                )
+            except BaseException:
+                if stop_class:
+                    estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_FAILED)
+                raise
+            if stop_class:
+                estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_RETURNED)
         await self._settle(target)
 
     def state_settle_s(self, target: str) -> float:
