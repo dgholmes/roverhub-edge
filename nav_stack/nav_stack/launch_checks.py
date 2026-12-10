@@ -325,6 +325,29 @@ def localiser_problem(localiser: str, cloud_pcd: str,
         return f"cloud_pcd:={path} does not exist. Make it with {CLOUD_TOOL}."
     return None
 
+
+# The 3-D finder (2026-12-10, "2D tracks, 3D finds"): beside AMCL, nav_stack's
+# cloud_finder_node answers the bridge's "where is the robot?" with the
+# survey's cloud, once per request (cloud_finder_node.py).
+def finder_choice(localiser: str, finder_pcd: str,
+                  isfile: Callable[[str], bool] = os.path.isfile) -> tuple[bool, str]:
+    """(start the finder?, why) for this launch. Never a refusal: the finder
+    is a help, and a stack without one is exactly the stack before it.
+
+    Only beside AMCL -- the cloud localiser already finds the robot itself --
+    and only with a cloud that exists (nav_service.sh passes the survey's
+    pipeline/localisation_cloud.pcd for the map in use, or nothing).
+    `localiser` is localiser_choice's answer."""
+    path = finder_pcd.strip()
+    if localiser == "cloud":
+        return False, "not with localiser:=cloud, which finds the robot itself"
+    if not path:
+        return False, ("no localisation cloud for this map (finder_pcd empty): AMCL alone, "
+                       f"as before; {CLOUD_TOOL} makes one from the survey")
+    if not isfile(path):
+        return False, f"finder_pcd:={path} does not exist: AMCL alone, as before"
+    return True, f"the 3-D finder on {path}"
+
 # ⚠️ tf2 0.25.23 (Humble) deadlocks any costmap with an obstacle layer.
 # BufferCore::testTransformableRequests (the TF listener thread) holds
 # transformable_requests_mutex_ while calling tf2_ros::Buffer's waitForTransform

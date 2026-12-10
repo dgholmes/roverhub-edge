@@ -279,6 +279,79 @@ print("%s %s" % (d.get("map_id"), d.get("floor_index")))
         || refuse "NAV_CLOUD_PCD is map/floor '$out' ($meta), but the console chose map $CHOICE_MAP_ID floor $CHOICE_FLOOR ($NAV_MAP_CHOICE_FILE): point NAV_CLOUD_PCD at that survey's localisation_cloud.pcd, or set NAV_LOCALISER=amcl."
 }
 
+# The 3-D finder beside AMCL (nav.launch.py finder_pcd:=, 2026-12-10, "2D
+# tracks, 3D finds"): the localisation cloud of the map AMCL runs on, so the
+# bridge can have the robot found on the whole survey cloud when the 2-D side
+# cannot place it (nav_stack/cloud_finder_node.py). Never a refusal: without
+# one the stack is AMCL alone, exactly as before. Sets FINDER_PCD (or empty):
+#   * NAV_CLOUD_PCD, when set: if the file exists and -- with a map chosen
+#     from the console -- the .json beside it names that map and floor
+#     (check_cloud_map's rule, but warned about here, never refused, and a
+#     cloud with no .json is not used: nothing says which map it is);
+#   * otherwise, with a map chosen from the console: the newest
+#     $NAV_SURVEYS_DIR/*/pipeline/localisation_cloud.pcd whose .json names that
+#     map and floor (NAV_SURVEYS_DIR from the process environment, default
+#     ~/surveys, where the survey pipeline and make_localisation_cloud.py
+#     write it). A Use this map then brings its own cloud with it.
+FINDER_PCD=""
+
+# The newest of the .pcd paths given ($3...) whose .json names map $1 floor
+# $2, or nothing. Unreadable records and missing files are passed over.
+cloud_of_map() {
+    python3 -I -c '
+import json, os, sys
+want = "%s %s" % (sys.argv[1], sys.argv[2])
+best = None
+for pcd in sys.argv[3:]:
+    try:
+        with open(pcd[:-4] + ".json", encoding="utf-8") as handle:
+            d = json.load(handle)
+        if "%s %s" % (d.get("map_id"), d.get("floor_index")) != want or not os.path.isfile(pcd):
+            continue
+        t = os.path.getmtime(pcd)
+    except (OSError, ValueError, AttributeError):
+        continue
+    if best is None or t > best[0]:
+        best = (t, pcd)
+print(best[1] if best else "")
+' "$@"
+}
+
+find_finder_cloud() {
+    local found surveys
+    FINDER_PCD=""
+    if [ -n "${NAV_CLOUD_PCD:-}" ]; then
+        if [ ! -f "$NAV_CLOUD_PCD" ]; then
+            say "NAV_CLOUD_PCD ignored for the 3-D finder: no file at '$NAV_CLOUD_PCD' -- AMCL alone." >&2
+            return 0
+        fi
+        if [ -n "${CHOICE_MAP_ID:-}" ]; then
+            found="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$NAV_CLOUD_PCD" 2>/dev/null)"
+            found="${found//$'\r'/}"
+            if [ -z "$found" ]; then
+                say "WARNING: NAV_CLOUD_PCD ($NAV_CLOUD_PCD) is not recorded as map $CHOICE_MAP_ID floor $CHOICE_FLOOR, the map chosen from the console: no 3-D finder (AMCL alone). Point it at that survey's localisation_cloud.pcd, or empty it." >&2
+                return 0
+            fi
+        fi
+        FINDER_PCD="$(readlink -f "$NAV_CLOUD_PCD")"
+        say "3-D finder on NAV_CLOUD_PCD: $FINDER_PCD"
+        return 0
+    fi
+    if [ -z "${CHOICE_MAP_ID:-}" ]; then
+        say "no 3-D finder: NAV_CLOUD_PCD is empty, and the maps are the env file's (no console choice names a map to look one up for) -- AMCL alone."
+        return 0
+    fi
+    surveys="${NAV_SURVEYS_DIR:-$HOME/surveys}"
+    found="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$surveys"/*/pipeline/localisation_cloud.pcd 2>/dev/null)"
+    found="${found//$'\r'/}"
+    if [ -z "$found" ]; then
+        say "no 3-D finder: no localisation cloud for map $CHOICE_MAP_ID floor $CHOICE_FLOOR under $surveys -- AMCL alone. scripts/make_localisation_cloud.py makes one from the survey."
+        return 0
+    fi
+    FINDER_PCD="$(readlink -f "$found")"
+    say "3-D finder on map $CHOICE_MAP_ID floor $CHOICE_FLOOR's localisation cloud: $FINDER_PCD"
+}
+
 # Fills LAUNCH_ARGS and DRIVER_ARGS from the NAV_* variables, refusing what
 # nav_up.sh refuses. tests/test_nav_service.py checks the launch line matches
 # nav_up.sh --dry-run's for the same choices, and the driver parameters match
@@ -387,8 +460,10 @@ build_commands() {
     loc="$(printf '%s' "${NAV_LOCALISER:-amcl}" | tr '[:upper:]' '[:lower:]')"
     case "$loc" in
         amcl)
-            [ -z "${NAV_CLOUD_PCD:-}" ] \
-                || say "NAV_CLOUD_PCD ignored with NAV_LOCALISER=amcl (AMCL localises on the 2-D map)." >&2
+            # AMCL localises on the 2-D map; the cloud, if any, is only the
+            # 3-D finder's (find_finder_cloud).
+            find_finder_cloud
+            [ -z "$FINDER_PCD" ] || LAUNCH_ARGS+=(finder_pcd:="$FINDER_PCD")
             ;;
         cloud)
             if [ -z "${NAV_CLOUD_PCD:-}" ] || [ ! -f "$NAV_CLOUD_PCD" ]; then

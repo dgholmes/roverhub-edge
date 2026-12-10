@@ -281,3 +281,80 @@ def test_cloud_without_its_cloud_is_refused_and_says_how_to_make_one():
     assert localiser_problem("cloud", "/a.pcd", isfile=lambda p: True) is None
     # AMCL needs no cloud, and never looks for one.
     assert localiser_problem("amcl", "", isfile=lambda p: 1 / 0) is None
+
+
+# ---- the 3-D finder beside AMCL (2026-12-10) -----------------------------------------
+#
+# "2D tracks, 3D finds": cloud_finder_node starts beside AMCL when the map has
+# a localisation cloud, never under the cloud localiser, and an empty
+# finder_pcd is the stack exactly as before.
+
+from nav_stack.launch_checks import finder_choice  # noqa: E402
+
+
+def _finder_call():
+    (call,) = [c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+               and any(kw.arg == "executable" and _literal(kw.value) == "cloud_finder_node"
+                       for kw in c.keywords)]
+    return call
+
+
+def test_the_finder_condition_compares_the_settled_argument():
+    got = {n.targets[0].id: ast.unparse(n.value) for n in ast.walk(TREE)
+           if isinstance(n, ast.Assign) and len(n.targets) == 1
+           and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "finder_chosen"}
+    assert got == {"finder_chosen": "LaunchConfigurationEquals('finder', 'true')"}
+
+
+def test_the_finder_node_is_one_respawned_node_under_its_own_condition():
+    (node,) = [n for n in _nodes() if n.get("executable") == "cloud_finder_node"]
+    assert (node["package"], node["name"], node["output"]) == ("nav_stack", "cloud_finder", "screen")
+    assert node["condition"] == "finder_chosen"
+    assert node["respawn"] is True
+    # Neither localiser's set changes: it is beside them, not one of them.
+    assert node not in _started("amcl") and node not in _started("cloud")
+
+
+def test_the_finder_is_given_its_cloud_the_planning_grid_and_the_frames():
+    (params,) = [kw.value for kw in _finder_call().keywords if kw.arg == "parameters"]
+    (d,) = params.elts
+    got = {k.value: ast.unparse(v) for k, v in zip(d.keys, d.values, strict=True)}
+    assert got == {
+        "cloud_pcd": "ParameterValue(LaunchConfiguration('finder_pcd'), value_type=str)",
+        # the cloud localiser's planning_yaml too: one prepared-map cache for both
+        "planning_yaml": "ParameterValue(LaunchConfiguration('planning_map'), value_type=str)",
+        "base_frame": "'base_link'", "odom_frame": "'odom'", "lidar_frame": "'livox_level'"}
+
+
+def test_finder_pcd_defaults_to_none():
+    decls = {ast.literal_eval(c.args[0]): c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+             and getattr(c.func, "id", None) == "DeclareLaunchArgument"}
+    assert next(ast.unparse(kw.value) for kw in decls["finder_pcd"].keywords
+                if kw.arg == "default_value") == "''"
+
+
+def test_the_finder_is_settled_after_the_localiser_and_before_any_node():
+    body = next(c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+                and getattr(c.func, "id", None) == "LaunchDescription").args[0].elts
+    names = [getattr(e.func, "id", None) for e in body]
+    first_node = min(i for i, k in enumerate(names) if k in ("Node", "GroupAction"))
+    opaque = [ast.unparse(e) for i, e in enumerate(body) if names[i] == "OpaqueFunction"]
+    order = [k for k, src in enumerate(opaque) if "_choose_localiser" in src or "_choose_finder" in src]
+    assert len(order) == 2 and "_choose_localiser" in opaque[order[0]] and "_choose_finder" in opaque[order[1]]
+    assert [i for i, e in enumerate(body) if names[i] == "OpaqueFunction"
+            and "_choose_finder" in ast.unparse(e)][0] < first_node
+    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "_choose_finder")
+    src = ast.unparse(fn)
+    assert "finder_choice" in src and "SetLaunchConfiguration('finder'" in src
+    assert not any(isinstance(n, ast.Raise) for n in ast.walk(fn))   # never refuses a launch
+
+
+def test_finder_choice_starts_it_only_beside_amcl_with_a_cloud():
+    on, why = finder_choice("amcl", " /s/localisation_cloud.pcd ", isfile=lambda p: p == "/s/localisation_cloud.pcd")
+    assert on and "/s/localisation_cloud.pcd" in why
+    on, why = finder_choice("cloud", "/s/localisation_cloud.pcd", isfile=lambda p: True)
+    assert not on and "localiser:=cloud" in why
+    on, why = finder_choice("amcl", "", isfile=lambda p: 1 / 0)
+    assert not on and "as before" in why
+    on, why = finder_choice("amcl", "/gone.pcd", isfile=lambda p: False)
+    assert not on and "/gone.pcd" in why

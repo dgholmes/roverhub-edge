@@ -35,6 +35,7 @@ setup(
             "lidar_mount_tf = nav_stack.lidar_mount_tf:main",
             "speed_cap = nav_stack.speed_cap:main",
             "cloud_localiser_node = nav_stack.cloud_localiser_node:main",
+            "cloud_finder_node = nav_stack.cloud_finder_node:main",
         ],
     },
 )

@@ -356,3 +356,60 @@ def test_the_service_checks_the_cloud_against_the_chosen_map(tmp_path, stubs, cl
         assert any(a.startswith("cloud_pcd:=") and a.endswith("srv/localisation_cloud.pcd") for a in args)
     else:
         assert "the console chose map map-new floor 0" in r.stderr
+
+
+# ---- the 3-D finder beside AMCL, for the map chosen from the console (2026-12-10) ----
+
+def _survey_cloud(tmp_path, survey, map_id, floor=0, mtime=None):
+    d = tmp_path / "surveys" / survey / "pipeline"
+    d.mkdir(parents=True, exist_ok=True)
+    pcd = d / "localisation_cloud.pcd"
+    pcd.write_bytes(b"pcd")
+    (d / "localisation_cloud.json").write_text(json.dumps({"map_id": map_id, "floor_index": floor}))
+    if mtime is not None:
+        os.utime(pcd, (mtime, mtime))
+    return pcd
+
+
+def _finder_args(r):
+    return [a for a in _launch_args(r.stdout) if a.startswith(("finder_pcd:=", "localiser:=", "cloud_pcd:="))]
+
+
+@needs_bash
+def test_the_chosen_maps_newest_survey_cloud_starts_the_finder(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    _survey_cloud(tmp_path, "s-1", "map-new", mtime=1_000_000)
+    _survey_cloud(tmp_path, "s-2", "map-new", mtime=2_000_000)
+    _survey_cloud(tmp_path, "s-3", "map-old", mtime=3_000_000)   # another map: never
+    _survey_cloud(tmp_path, "s-4", "map-new", floor=1, mtime=4_000_000)   # another floor: never
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = _finder_args(r)
+    assert len(got) == 1 and got[0].endswith("surveys/s-2/pipeline/localisation_cloud.pcd"), got
+
+
+@needs_bash
+def test_no_cloud_for_the_chosen_map_is_amcl_alone_as_before(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    _survey_cloud(tmp_path, "s-3", "map-old")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _finder_args(r) == []
+    assert "no localisation cloud for map map-new floor 0" in r.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("cloud_map, used", [("map-new", True), ("map-old", False), (None, False)])
+def test_nav_cloud_pcd_feeds_the_finder_only_when_it_is_the_chosen_maps(tmp_path, stubs, cloud_map, used):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    pcd = _cloud(tmp_path, None if cloud_map is None else {"map_id": cloud_map, "floor_index": 0})
+    r = _run(tmp_path, stubs, _env(old) + f"NAV_CLOUD_PCD={_bash_path(pcd)}\n", "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr          # never a refusal under AMCL
+    got = _finder_args(r)
+    if used:
+        assert len(got) == 1 and got[0].endswith("srv/localisation_cloud.pcd")
+    else:
+        assert got == [] and "no 3-D finder (AMCL alone)" in r.stderr

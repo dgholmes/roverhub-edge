@@ -17,6 +17,14 @@ the survey's pipeline/localisation_cloud.pcd, and is refused without it
 before any node starts (launch_checks.localiser_problem). cloud_to_scan runs
 in both: the costmaps and the collision chain read its outputs.
 
+finder_pcd (default empty; nav_service.sh passes the map's localisation cloud
+under AMCL, 2026-12-10) starts nav_stack's cloud_finder_node BESIDE AMCL: "2D
+tracks, 3D finds". AMCL still publishes map -> odom; the finder only answers
+the bridge's "where is the robot?" with a whole-map search of the survey's
+cloud when the 2-D side cannot place it (cloud_finder_node.py), and is idle
+otherwise. Never with localiser:=cloud, and an empty or missing finder_pcd is
+the stack as before (launch_checks.finder_choice).
+
 obstacle_cloud (default auto = on whenever nav2 is) adds the live low band,
 0.05-0.9 m above the floor, to BOTH costmaps: cloud_to_scan publishes
 /obstacle_cloud, a VoxelLayer in each costmap reads it, and the global costmap
@@ -85,7 +93,7 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 from nav_stack.launch_checks import (STVL_PACKAGE, controller_choice, controller_server_overlays,
-                                     localiser_choice, localiser_problem, obstacle_cloud_enabled,
+                                     finder_choice, localiser_choice, localiser_problem, obstacle_cloud_enabled,
                                      obstacle_memory_mode, planning_map_problem,
                                      planning_map_to_serve, reverse_enabled, reverse_problem,
                                      smoother_overlays, strafe_enabled, strafe_problem,
@@ -156,6 +164,18 @@ def _choose_localiser(context):
                             "no AMCL")]
     return [SetLaunchConfiguration("localiser", choice),
             LogInfo(msg="nav.launch.py: localiser AMCL -- the 2-D map")]
+
+
+def _choose_finder(context):
+    """Settle finder to exactly "true" or "false" (the node's condition
+    compares the string), after _choose_localiser. Never refuses: without a
+    cloud the stack is AMCL alone, as before. Pure logic in
+    launch_checks.finder_choice (tests/test_launch_chain.py)."""
+    finder_pcd = os.path.expanduser(LaunchConfiguration("finder_pcd").perform(context).strip())
+    on, why = finder_choice(LaunchConfiguration("localiser").perform(context), finder_pcd)
+    return [SetLaunchConfiguration("finder", "true" if on else "false"),
+            SetLaunchConfiguration("finder_pcd", finder_pcd),
+            LogInfo(msg=f"nav.launch.py: 3-D finder {'ON' if on else 'OFF'} -- {why}")]
 
 
 def _obstacle_cloud_params(context, base, overlay):
@@ -327,6 +347,8 @@ def generate_launch_description() -> LaunchDescription:
     # amcl or cloud, settled by _choose_localiser before any node.
     amcl_chosen = LaunchConfigurationEquals("localiser", "amcl")
     cloud_chosen = LaunchConfigurationEquals("localiser", "cloud")
+    # "true" or "false", settled by _choose_finder after the localiser.
+    finder_chosen = LaunchConfigurationEquals("finder", "true")
     # nav2_quad.yaml again, or the rendered config/obstacle_cloud.yaml: set
     # by _obstacle_cloud_params before any node is created.
     obstacle_params = LaunchConfiguration("obstacle_cloud_params")
@@ -366,6 +388,13 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("cloud_pcd", default_value="",
                               description="The survey's pipeline/localisation_cloud.pcd. "
                                           "Required with localiser:=cloud"),
+        # The 3-D finder (2026-12-10): beside AMCL, cloud_finder_node answers
+        # the bridge's "where is the robot?" once per request from the
+        # survey's cloud ("2D tracks, 3D finds"). nav_service.sh passes the
+        # cloud of the map in use, or nothing; empty = AMCL alone, as before.
+        DeclareLaunchArgument("finder_pcd", default_value="",
+                              description="The survey's pipeline/localisation_cloud.pcd for the "
+                                          "3-D finder beside AMCL. Empty = no finder"),
         DeclareLaunchArgument("obstacle_cloud", default_value="auto",
                               description="auto (on with nav2) / true / false: the live "
                                           "0.05-0.9 m obstacle band in both costmaps, plus "
@@ -468,6 +497,7 @@ def generate_launch_description() -> LaunchDescription:
         OpaqueFunction(function=_refuse_deadlocking_tf2),
         OpaqueFunction(function=_require_planning_map),
         OpaqueFunction(function=_choose_localiser),
+        OpaqueFunction(function=_choose_finder),
         OpaqueFunction(function=_obstacle_cloud_params,
                        kwargs={"base": params, "overlay": obstacle_overlay}),
         OpaqueFunction(function=_serve_planning_map),
@@ -579,6 +609,20 @@ def generate_launch_description() -> LaunchDescription:
                                                           value_type=str),
                           "base_frame": "base_link", "odom_frame": "odom",
                           "map_frame": "map", "lidar_frame": "livox_level"}]),
+        # The 3-D finder beside AMCL (settled by _choose_finder: never with
+        # localiser:=cloud, never without a cloud). Idle until the bridge's
+        # relay asks: no lidar subscription and no map in memory between
+        # requests (cloud_finder_node.py). planning_yaml as the cloud
+        # localiser's, so both share one prepared-map cache. Respawned: it
+        # holds nothing a restart loses.
+        Node(package="nav_stack", executable="cloud_finder_node", name="cloud_finder",
+             output="screen", respawn=True, respawn_delay=5.0, condition=finder_chosen,
+             parameters=[{"cloud_pcd": ParameterValue(LaunchConfiguration("finder_pcd"),
+                                                      value_type=str),
+                          "planning_yaml": ParameterValue(LaunchConfiguration("planning_map"),
+                                                          value_type=str),
+                          "base_frame": "base_link", "odom_frame": "odom",
+                          "lidar_frame": "livox_level"}]),
 
         # ---- planning and control ----------------------------------------
         # The Nav2 servers are launched here rather than through nav2_bringup's

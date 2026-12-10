@@ -606,3 +606,27 @@ def test_localiser_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps
     r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
     assert r.returncode == 78, r.stdout + r.stderr
     assert words in r.stderr
+
+
+# ---- the 3-D finder beside AMCL (2026-12-10) -------------------------------------
+
+@needs_bash
+def test_amcl_with_an_existing_cloud_and_no_choice_starts_the_finder_on_it(tmp_path, stubs, maps):
+    pcd = maps / "localisation_cloud.pcd"
+    pcd.write_bytes(b"pcd")
+    r = _service(tmp_path, stubs, _env(maps, NAV_CLOUD_PCD=_bash_path(pcd)), "--dry-run")
+    assert r.returncode == 0, r.stderr
+    args = _launch_args(r.stdout, "then after")
+    got = [a for a in args if a.startswith(("localiser:=", "cloud_pcd:=", "finder_pcd:="))]
+    assert len(got) == 1 and got[0].startswith("finder_pcd:=/") and got[0].endswith("/localisation_cloud.pcd")
+    assert "3-D finder on NAV_CLOUD_PCD" in r.stdout
+
+
+@needs_bash
+def test_the_cloud_localiser_never_gets_a_finder_too(tmp_path, stubs, maps):
+    pcd = maps / "localisation_cloud.pcd"
+    pcd.write_bytes(b"pcd")
+    r = _service(tmp_path, stubs, _env(maps, NAV_LOCALISER="cloud", NAV_CLOUD_PCD=_bash_path(pcd)),
+                 "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert not any(a.startswith("finder_pcd:=") for a in _launch_args(r.stdout, "then after"))
