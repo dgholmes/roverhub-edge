@@ -475,6 +475,12 @@ class BridgeConfig:
     survey_min_free_gb: float = 2.0
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
+    # Copy each survey's raw recording to the server (recording_upload.py,
+    # 2026-12-10). Retention deletes a recording only once it is copied, so
+    # with this off no recording is ever freed.
+    recording_upload: bool = True
+    # Upload cap in megabits a second; 0 = none.
+    recording_upload_mbps: float = 0.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -522,6 +528,7 @@ class BridgeConfig:
             ("SURVEY_MAX_DURATION_S", self.survey_max_duration_s, 60.0, 4 * 3600.0),
             ("SURVEY_MIN_FREE_GB", self.survey_min_free_gb, 0.0, 1000.0),
             ("SURVEY_NAV_YIELD_TIMEOUT_S", self.survey_nav_yield_timeout_s, 5.0, 300.0),
+            ("RECORDING_UPLOAD_MBPS", self.recording_upload_mbps, 0.0, 10000.0),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
                 raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
@@ -767,4 +774,7 @@ class BridgeConfig:
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
+            recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
+            recording_upload_mbps=float(os.environ.get("RECORDING_UPLOAD_MBPS", "0") or "0"),
         )

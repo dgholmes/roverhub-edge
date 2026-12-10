@@ -167,7 +167,9 @@ def recording_parts(survey: Path) -> List[Path]:
     recording, plus map.pcd and pipeline/rebuild/ whole -- even before the
     slim copy exists, since the operator asked for exactly this."""
     parts = set(_retention().recording_paths(survey))
-    parts |= {survey / "bag", survey / "cameras", survey / "map.pcd", survey / "pipeline" / "rebuild"}
+    parts |= {survey / "bag", survey / "cameras", survey / "map.pcd", survey / "pipeline" / "rebuild",
+              # a fetch back from the server cut off (recording_upload.FETCH_DIR)
+              survey / "pipeline" / "recording_fetch"}
     present = [p for p in parts if p.exists() or p.is_symlink()]
     # pipeline/rebuild/map.pcd goes with pipeline/rebuild/: never both.
     return sorted(p for p in present if not any(other in p.parents for other in present))

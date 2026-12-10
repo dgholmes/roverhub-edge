@@ -401,9 +401,18 @@ map's checklist (below).
   survey whose live map drifted.
 
 Both take as long as the first time (the rebuild about the survey's length, up
-to an hour in all). They are refused while a survey records or processes, and
-when the recording is gone (*Delete recording* below, or the robot's
-clean-up): the survey's row says so.
+to an hour in all). They are refused while a survey records or processes.
+
+When the recording is no longer on the robot (*Delete recording* below, or the
+robot's clean-up) but the server holds a complete copy of it (2026-12-10, "Raw
+recordings on the server" below), the robot **fetches it back first**: the
+first stage reads *fetching the recording from the server (n of m GB)*, then
+the run goes on as usual (a fetched bag is always rebuilt, since the rebuilt
+map went with it). The fetch is refused (*disk full*) when the robot has less
+free than the recording plus `SURVEY_MIN_FREE_GB`. A fetch that is cut off
+keeps what it fetched (in `pipeline/recording_fetch/`), and the next Process
+again goes on from there. With no complete server copy, both are refused and
+the survey's row says so.
 
 ### Recordings on the robot: size, Keep, Delete
 
@@ -450,19 +459,56 @@ Everything is in the survey's **raw** frame (FAST-LIO2's start pose, tilted by
 the lidar's mount) except `pipeline/planning/`, which is in the map's levelled
 frame.
 
+### Raw recordings on the server (2026-12-10)
+
+Until 2026-12-10 the robot kept only the 5 newest recordings, and deleted the
+11-29 PictSquare 2F survey's lidar bag, so that survey could never be
+processed again. Now the bridge **copies every survey's raw recording to the
+server** (`robot_bridge/recording_upload.py`): `bag/`, `cameras/` and
+`map.pcd`, each file sha256-checked, in 8 MiB chunks that resume where the
+server got to after any cut (a restart, the network, the backend being down).
+
+- It starts after a survey's processing ends (done or failed), and looks again
+  every 10 minutes.
+- It **pauses while a survey is starting, recording, saving or processing,
+  and while a mission runs**, so it never competes with the lidar or the
+  robot's uplink. E-Stop does not matter to it.
+- When the server confirms every file complete with the same sha256, the
+  robot writes `~/surveys/<survey id>/RECORDING_COPIED` (server, time, files
+  and their sha256, `verified_at`).
+- The server copy can be deleted, so every 10 minutes the robot asks the
+  server again about each copied recording. Still there: `verified_at` is
+  refreshed. Gone, incomplete or different: `RECORDING_COPIED` is removed and
+  the recording is copied again.
+
+The console shows where each recording is (*On the robot only*, *Copying to
+the server 45 %*, *On the server*) and downloads the server copy as one ZIP.
+To copy a recording straight from the robot to a PC instead, over SSH, use
+`scripts/pull_recording.sh` (guide 07 §1.6).
+
+Settings in `robot_bridge/.env`: `RECORDING_UPLOAD` (`true`; `false` copies
+nothing, so the robot never frees a recording), `RECORDING_UPLOAD_MBPS` (`0`
+= no cap; megabits a second).
+
 ### What is kept on the robot
 
-After every survey the robot removes old files:
+After every processed survey the robot tidies old files (rule of 2026-12-10):
 
-1. **Recordings** (`bag/`, `cameras/`, `map.pcd` and the rebuilt
-   `pipeline/rebuild/map.pcd`, about 1.1 GB for a 6-minute lidar-only survey,
-   plus ~455 MB a minute with the front camera) are kept for the **5 newest
-   surveys**,
-2. and only while they fit in **30 GB** together. The oldest go first. The
-   newest recording is never removed, even if it alone is larger.
+1. A **recording** (`bag/`, `cameras/`, `map.pcd`, and the rebuilt
+   `pipeline/rebuild/map.pcd` made from it; about 1.1 GB for a 6-minute
+   lidar-only survey, plus ~455 MB a minute with the front camera) is deleted
+   **only when the server holds a checked copy**: `RECORDING_COPIED` lists
+   every recording file still on the robot with the same size, and the server
+   confirmed it less than `RECORDING_VERIFY_MAX_AGE_S` (1 hour) ago. Just
+   before deleting, the robot asks the server once more; no answer, no delete.
+2. And only while the disk has less than **`SURVEY_MIN_FREE_KEEP_GB` (40 GB)**
+   free: the oldest copied recordings go first, only as many as it takes.
+   **A recording with no copy on the server is never deleted**, however full
+   the disk (a new survey is refused below `SURVEY_MIN_FREE_GB` instead).
 3. **Results** (`pipeline/`, 40–60 MB) are kept for the **20 newest
    surveys**. That is enough for **Find moving things again**, which needs
-   only `cloud.pcd` and `counts.npz`. Older survey folders are removed.
+   only `cloud.pcd` and `counts.npz`. An older survey's folder is removed
+   once its recording is gone.
 
 A survey that is being processed is never touched. To keep one for good:
 
@@ -471,8 +517,10 @@ touch ~/surveys/<survey id>/KEEP
 ```
 
 To change the limits, set these in `robot_bridge/.env` and restart the
-bridge: `SURVEY_KEEP_RECORDINGS` (5), `SURVEY_KEEP_GB` (30),
-`SURVEY_KEEP_RESULTS` (20). To see what would go without removing anything:
+bridge: `SURVEY_MIN_FREE_KEEP_GB` (40), `RECORDING_VERIFY_MAX_AGE_S` (3600),
+`SURVEY_KEEP_RESULTS` (20). `SURVEY_KEEP_RECORDINGS` and `SURVEY_KEEP_GB` are
+retired: they are ignored, with one warning in the log. To see what would go
+without removing anything:
 
 ```bash
 cd ~/roverhub/roverhub-edge
