@@ -1993,3 +1993,37 @@ async def test_low_battery_ends_an_estop_pause_and_lies_down_only_once_released(
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
     assert h.ended() == ("aborted", "lowBattery")
     assert h.host.lie_downs == ["low battery"]
+
+
+# --- An unattended run after an E-Stop (2026-12-10) ---------------------------
+# A scheduled run has nobody watching. After an E-Stop it must stay paused:
+# never stand the robot up, never resume, never claim control -- not when the
+# running-time cap would have passed, not after an hour. What ends it is idle
+# power-down (abort("estop"), IdleMonitor under the latch since 2026-12-10),
+# low battery, the cloud-loss policy or a person; never by moving the robot.
+
+async def test_an_estopped_unattended_run_stays_paused_past_its_cap_and_never_moves():
+    h = Harness()
+    h.host.blocking.add("a")
+    await h.ex.start(RUN, [cmd("a"), cmd("b")], 10)
+    await settle()
+    assert h.host.warm_ups == 1
+    await h.clock.advance(3)
+
+    await h.estop()
+    calls = list(h.host.calls)
+    await h.clock.advance(3600)  # an hour, far past the 10 s cap: paused time
+
+    active = h.ex.active_run
+    assert (active.status, active.paused_for) == ("paused", "estop")
+    assert "run_ended" not in h.kinds() and "resumed" not in h.kinds()
+    assert h.host.warm_ups == 1           # never stood up again
+    assert h.host.owner is None           # the mission's hold let go, never retaken
+    assert h.host.calls == calls          # not one call on the robot's behalf
+    assert [s[1] for s in h.host.steps] == ["a"]
+
+    # Idle power-down under the latch (IdleMonitor -> make_idle_while_down).
+    h.ex.abort("estop")
+    await h.ex.wait_idle()
+    assert h.ended() == ("aborted", "estop")
+    assert h.host.calls == calls and h.host.lie_downs == []
