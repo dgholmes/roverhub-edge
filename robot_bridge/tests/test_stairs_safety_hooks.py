@@ -419,3 +419,56 @@ async def test_a_staircase_outside_the_limits_is_never_climbed():
                            battery_rejection=lambda _p: None, send=None, may_continue=lambda: True,
                            traversal=Traversal(), robot_type="quad", staircase_lookup=lambda _i: steep)
     assert (out.outcome, out.reason) == ("refused", "stairs_not_climbable: sc-1: too_steep")
+
+
+# --- the real controller behind the real sender -------------------------------------------------
+
+
+async def _real_controller_on_a_flight(make_config):
+    from test_stairs_controller import Rig, run
+
+    rig = Rig()
+    stub = _StubAdapter(sdk_state="walk")
+    safety = SafetyManager(make_config())
+    sender = CommandSender(stub, safety, lambda _c: None, battery_percent_provider=lambda: 80.0)
+    sender.attach_stairs(rig.controller)
+    climb = asyncio.ensure_future(run(rig))
+    while rig.clock.t < 6.0:
+        await asyncio.sleep(0)
+    assert rig.controller.on_flight
+    return rig, stub, safety, sender, climb
+
+
+async def test_real_controller_estop_through_the_sender_is_deferred_then_cut_on_the_landing(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.controller._estop_active = lambda: safety.estop_active
+    done = await sender.handle_command(command("ESTOP"))
+    assert done.result["deferred_until_level"] is True
+    assert "emergency" not in stub.set_state_calls and stub.cancel_motions_calls == []
+    with pytest.raises(StairsStopped):
+        await climb
+    assert rig.adapter.states[-1] == "emergency" and rig.world.x >= 2.7
+
+
+async def test_real_controller_take_over_past_the_deadline_hands_over_a_robot_standing_on_the_flight(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.world.slow = 0.12
+    take = asyncio.ensure_future(sender.handle_command(command("TAKE_CONTROL")))
+    with pytest.raises(StairsStopped):
+        await climb
+    done = await take
+    assert done.current_stage == "execution_completed", done.failure_reason
+    assert safety.control_owner == "operator-1"
+    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert sender.stairs_on_flight()   # still pitched: no automatic lie-down
+
+
+async def test_real_controller_stop_all_motion_returns_at_the_hold_and_nothing_lies_it_down(make_config):
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.world.slow = 0.12
+    await sender.stop_all_motion("low battery")
+    assert rig.controller.engaged and sender.stairs_on_flight()
+    assert rig.adapter.states == ["walk", "balance_stand"]
+    rig.controller.request_stop("stop_mission")
+    with pytest.raises(StairsStopped):
+        await climb

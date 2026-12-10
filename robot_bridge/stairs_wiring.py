@@ -78,6 +78,7 @@ def build_stairs_controller(
     odometry: Callable[[], Optional[Odometry]], position, posture: Callable[[], str],
     clip_fetcher: Optional[Callable[[str], bytes]], switch_floor: Optional[Callable],
     nav=None, obstacle_ahead: Optional[Callable[[], Optional[bool]]] = None,
+    active_floor: Optional[Callable[[], Optional[int]]] = None,
 ) -> Optional[StairsController]:
     """The controller, or None with STAIRS_ENABLED off."""
     if not getattr(config, "stairs_enabled", False):
@@ -106,7 +107,7 @@ def build_stairs_controller(
         odometry=odometry, position=lambda: position.get_position() if position is not None else None,
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
         publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,
-        obstacle_ahead=obstacle_ahead, suspend_nav=suspend_nav,
+        obstacle_ahead=obstacle_ahead, suspend_nav=suspend_nav, active_floor=active_floor,
     )
     adapter.state_guard = controller.state_refusal
     logger.warning("STAIRS_ENABLED: the stairs controller is on (speed ratio %s, vx %s, yaw sign %+g)",

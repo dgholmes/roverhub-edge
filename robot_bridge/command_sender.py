@@ -631,8 +631,10 @@ class CommandSender:
             self.staircase_lookup = staircase_lookup
 
     def stairs_on_flight(self) -> bool:
-        """The robot is on a flight of stairs (moving, finishing or holding)."""
-        return self._stairs is not None and self._stairs.on_flight
+        """The robot is on a flight of stairs (moving, finishing or holding),
+        or was left standing on one when a hold was released."""
+        stairs = self._stairs
+        return stairs is not None and (stairs.on_flight or bool(getattr(stairs, "left_on_flight", False)))
 
     async def _stairs_settle(self, trigger: str) -> bool:
         """A stop while a staircase is being walked: on a flight the controller

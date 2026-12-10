@@ -91,7 +91,8 @@ one-flight staircase). Record:
 | Take control mid-flight | The command waits. The robot finishes the flight, then control is handed over. The run ends `stairsInterrupted` on a landing |
 | Simulated low battery (raise `SAFETY_MIN_BATTERY_PCT` above the reading) mid-flight | Finishes the flight, lies down (`ready`) on level ground, run ends `lowBattery` |
 | A person steps onto the flight ahead | **Not testable yet**: no obstacle reading is wired (§6) |
-| Deadline (temporarily set `STAIRS_CLIMB_SPEED_MPS=1.0` so the deadline is short, then press E-Stop mid-flight) | Safe stop: holds standing on the flight and calls for help every 30 s. Take control ends the call |
+| Deadline (temporarily set `STAIRS_CLIMB_SPEED_MPS=1.0` so the deadline is short, then raise `SAFETY_MIN_BATTERY_PCT` above the reading mid-flight) | Safe stop: holds standing on the flight and calls for help every 30 s. **Stop mission** ends the call (Take control too, unless an E-Stop is latched: the latch refuses Take control, so use Stop mission). A Take control already waiting when the deadline passes gets the robot at once, standing on the flight |
+| Console E-Stop during that hold | Latched; the motors are **not** cut on the flight (ack `holding`). Only the remote's E-Stop cuts them there |
 | `systemctl restart roverhub-bridge` mid-flight | The stream drops and the robot stops standing (velocity tail). After the restart the bridge holds standing and calls for help; it does not resume |
 
 ## 6. What is unverified, or not built
@@ -112,6 +113,12 @@ one-flight staircase). Record:
 - **Dobot's own obstacle avoidance** is not touched during a climb. Check
   whether it stops the robot at the first riser; if it does, it must be held
   off for the flight as `nav_avoidance` does for Nav2 walks.
+- **After a hold is released on a flight**, the bridge refuses every lie-down or
+  E-Stop motor cut until the robot reads level again (pitch within 4°). The
+  person who took over walks it off; nothing automatic does.
+- **No LiveOps alarm or incident** is raised on a safe stop beyond StairsState
+  on /state and the voice call. The step's `speedRatio` is ignored; the climb
+  uses `STAIRS_SPEED_RATIO`.
 - **Resume after a stop mid-staircase is not supported.** A stop on an
   intermediate landing ends the run.
 - **The built-in help clip** (`robot_bridge/voice_lines/stairs_help.pcm`) was

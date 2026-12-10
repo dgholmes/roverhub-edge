@@ -1511,7 +1511,11 @@ class BridgeExecutorHost(ExecutorHost):
             except Exception:
                 robot_type = None
             caps = capabilities_for(robot_type)
-            if sdk_state not in PASSIVE_SDK_STATES and not self._safety.estop_active:
+            on_flight = getattr(self._sender, "stairs_on_flight", None)
+            if on_flight is not None and on_flight():
+                # Holding on a flight of stairs: standing is the posture there.
+                logger.warning("releasing a blocked run with the robot on a flight of stairs: no posture change")
+            elif sdk_state not in PASSIVE_SDK_STATES and not self._safety.estop_active:
                 robot = self._robot_view()
                 battery = robot.battery_percent if robot is not None else None
                 if self._safety.release_lies_down(battery):

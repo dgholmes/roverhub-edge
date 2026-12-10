@@ -424,7 +424,7 @@ async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
 
     def stuck():
         rig.world.slow = 0.12   # creeps, so "no progress" never fires first
-        rig.controller.request_stop("take_control")
+        rig.controller.request_stop("low_battery")
 
     released = []
 
@@ -564,3 +564,138 @@ def test_constants_follow_the_operator():
     assert sc.ENTRY_LEVEL_M == 0.3 and sc.LEVEL_PITCH_DEG == 4.0 and sc.LEVEL_HOLD_S == 0.5
     assert sc.FLIGHT_DONE_FRACTION == 0.8 and sc.HELP_EVERY_S == 30.0 and sc.OBSTACLE_WAIT_S == 60.0
     assert StairsConfig().speed_ratio == 10 and StairsConfig().vx == 0.64 and StairsConfig().enabled is False
+
+
+# --- the hand-offs (review 2026-12-10) --------------------------------------------------------
+
+
+def when(rig, test, fn, every=0.2):
+    def check():
+        if test():
+            fn()
+        else:
+            rig.at(rig.clock.t + every, check)
+    rig.at(rig.clock.t + every, check)
+
+
+async def test_a_bridge_shutdown_mid_flight_keeps_where_the_robot_is():
+    rig = Rig()
+    task = asyncio.ensure_future(run(rig))
+    while rig.clock.t < 6.0:
+        await asyncio.sleep(0)
+    assert rig.controller.on_flight
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rig.persisted[-1] is not None and rig.persisted[-1]["phase"] == "flight"
+
+
+async def test_a_take_over_waiting_when_the_deadline_passes_gets_the_robot_without_a_second_press():
+    rig = Rig()
+    results = []
+
+    def take():
+        rig.world.slow = 0.12
+
+        async def go():
+            results.append(await rig.controller.stop_and_settle("take_control"))
+        rig.task = asyncio.ensure_future(go())
+
+    rig.at(6.0, take)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    await rig.task
+    assert results == [False]                      # held on the flight: send it nothing
+    assert stopped.value.where == "flight" and stopped.value.trigger == "take_control"
+    assert rig.adapter.states == ["walk", "balance_stand"]
+    # Released with the robot still pitched: nothing automatic may lie it down.
+    assert rig.controller.left_on_flight
+    assert rig.controller.state_refusal("ready")
+    assert rig.controller.request_stop("estop").deferred
+
+
+async def test_a_low_battery_stop_returns_when_the_hold_begins_with_the_guard_up():
+    rig = Rig()
+    seen = []
+
+    def low():
+        rig.world.slow = 0.12
+
+        async def go():
+            seen.append(await rig.controller.stop_and_settle("low_battery"))
+            seen.append(rig.controller.engaged)
+            seen.append(rig.controller.state_refusal("ready"))
+            rig.controller.request_stop("stop_mission")
+        rig.task = asyncio.ensure_future(go())
+
+    rig.at(6.0, low)
+    with pytest.raises(StairsStopped):
+        await run(rig)
+    await rig.task
+    assert seen[0] is False and seen[1] is True and seen[2]
+
+
+async def test_an_estop_on_a_level_safe_stop_cuts_at_once_and_ends_the_hold():
+    rig = Rig(switch_ok=False)
+    decisions = []
+    when(rig, lambda: rig.controller._phase == "safe_stopped",
+         lambda: decisions.append(rig.controller.request_stop("estop")))
+    with pytest.raises(StairsStopped):
+        await run(rig)
+    assert decisions[0].deferred is False
+    assert not rig.controller.left_on_flight
+
+
+async def test_an_estop_on_the_last_flight_stops_at_the_top_without_switching_floor():
+    rig = Rig()
+
+    def press():
+        rig.estop = True
+        rig.controller.request_stop("estop")
+
+    when(rig, lambda: rig.controller._index == 2 and rig.controller.on_flight, press)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.trigger == "estop"
+    assert rig.switched == []
+    assert rig.adapter.states == ["walk", "emergency"]   # nothing after its own emergency
+
+
+async def test_level_ground_where_a_flight_should_be_stops_before_turning():
+    rig = Rig()
+    rig.world.on_flight_xy = lambda: False   # flat floor: the wrong floor, or a misplaced entry
+    with pytest.raises(RuntimeError, match="no climb"):
+        await run(rig)
+    assert rig.world.x < 1.0
+    assert rig.world.v == (0.0, 0.0, 0.0)
+    assert "landing" not in rig.phases()
+
+
+async def test_a_staircase_from_another_floor_is_refused_before_moving():
+    rig = Rig()
+    rig.controller._active_floor = lambda: 1
+    with pytest.raises(RuntimeError, match="floor 1"):
+        await run(rig)
+    assert rig.adapter.streams == []
+
+
+async def test_a_plain_return_from_switch_floor_counts():
+    rig = Rig()
+    calls = []
+    rig.controller._switch_floor = lambda floor, pose=None, *, internal=True: calls.append(floor) or {"switched": True}
+    await run(rig)
+    assert calls == [1]
+
+
+async def test_a_restart_under_the_latch_commands_nothing():
+    rig = Rig()
+    rig.estop = True
+    rig.controller.recover_after_restart({"staircase_id": "sc-1", "direction": "up", "segment_index": 0,
+                                          "segment_count": 3, "segment_kind": "flight", "phase": "finishing"})
+    for _ in range(3):
+        await rig.controller._sleep(1.0)
+    assert rig.adapter.states == []
+    assert any(k == "stairs_help" for _t, k, _i in rig.voice.said)
+    rig.controller.request_stop("take_control")
+    for _ in range(3):
+        await rig.controller._sleep(1.0)
