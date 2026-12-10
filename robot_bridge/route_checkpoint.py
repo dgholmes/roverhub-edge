@@ -164,6 +164,12 @@ def action_seconds(steps: List[ProgramStep], leg_index: int) -> float:
     return total
 
 
+def is_leg_group(steps: List[ProgramStep], block_id: str) -> bool:
+    """`block_id` heads a leg's group (its gait step or the leg itself), not
+    a waypoint's actions."""
+    return _leg_of(steps, group_head(steps, block_id)) is not None
+
+
 def legs_from(steps: List[ProgramStep], index: int) -> List[int]:
     """Indices of the legs at or after `index`."""
     return [j for j in range(index, len(steps)) if isinstance(steps[j], NavStep)]
@@ -175,5 +181,5 @@ def leg_group_head(steps: List[ProgramStep], leg_index: int) -> str:
     return group_head(steps, steps[leg_index].blockId)
 
 
-__all__ = ["ACTION_COMMAND_S", "action_seconds", "checkpoint_for", "group_head", "index_of", "is_route",
+__all__ = ["ACTION_COMMAND_S", "action_seconds", "checkpoint_for", "group_head", "index_of", "is_leg_group", "is_route",
            "leg_group_head", "legs_from"]

@@ -1340,7 +1340,7 @@ def path_length_m(points) -> "float | None":
     """The length of a polyline of (x, y), or None for fewer than one point."""
     if not points:
         return None
-    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:], strict=False))
 
 
 def plan_length_grid_job(request: dict, grid, robot: "tuple | None") -> dict:

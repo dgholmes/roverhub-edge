@@ -3783,8 +3783,9 @@ async def test_return_refused_in_no_go_zone(make_config):
 async def test_return_refused_in_passive_and_at_low_battery(make_config):
     rig = await nav_rig(make_config, sdk_state="passive")
     assert (await _return(rig, accept=False)).failure_reason == "REJECTED_ROBOT_IN_PASSIVE"
-    rig = await nav_rig(make_config, battery=10.0)
-    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_LOW_BATTERY"
+    # Return home is drive-home work (0.0.46): refused only under the floor.
+    rig = await nav_rig(make_config, battery=4.0)
+    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_BATTERY_CRITICAL"
     assert rig.goals() == []
 
 
@@ -4099,3 +4100,77 @@ async def test_a_placement_the_relay_never_answered_is_not_searched(make_config)
     rig.sender.cloud_finder = finder = _FakeCloudFinder(_find())
     cmd = await rig.send("RESET_POSITION", params=_reset_params())
     assert cmd.result["locate"]["reason"] == "unavailable" and finder.asked == []
+
+
+# =============================================================================
+# Battery return (0.0.46): a run walking home for its battery sends RETURN as
+# itself, with purpose "battery_return"; START_MISSION's part params.
+# =============================================================================
+
+
+class _WalkingHomeExecutor(_RunExecutor):
+    def __init__(self, walking=True):
+        super().__init__("running")
+        self.walking = walking
+
+    def walks_home(self, owner):
+        return self.walking and owner == "mission:r1"
+
+    def nav_purpose(self, owner):
+        return "battery_return" if self.walks_home(owner) else None
+
+    def step_may_dispatch(self, owner):
+        return owner == "mission:r1"
+
+
+async def test_a_run_walking_home_sends_return_as_itself(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, who="mission:r1")
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.nav.status.purpose == "battery_return"
+    assert rig.safety.control_owner == "mission:r1"
+
+
+async def test_a_run_not_walking_home_may_not_send_return(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor(walking=False))
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="mission:r1")
+    assert cmd.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert rig.goals() == []
+
+
+async def test_a_run_walking_home_does_not_let_a_person_send_return(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="operator-1")
+    assert cmd.current_stage == "execution_failed"
+    assert rig.goals() == []
+
+
+@pytest.mark.asyncio
+async def test_old_backend_params_start_as_today(make_config):
+    """START_MISSION without part params calls the executor exactly as before."""
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()   # start(run_id, steps, max_duration_s): no part kwarg
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_start([LINE_WALK_STEP]))
+    assert executor.calls == ["start:r1"], acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_part_two_without_resume_from_is_invalid(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    command = _command("START_MISSION", params={"run_id": "r1", "steps": [LINE_WALK_STEP], "part": 2})
+    await sender.handle_command(command)
+    assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: the run's part is not valid")
+    assert executor.calls == []

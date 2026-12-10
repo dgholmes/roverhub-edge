@@ -66,6 +66,28 @@ halt; this module owns everything around it:
   motion. START_MISSION refuses such a program up front for the same reason
   (`stairs_unsupported_reason`).
 
+- Battery return (0.0.46, spec 2026-12-10, routes only -- stage 1a): with
+  START_MISSION's `battery` and `home` (StartMissionPartParams.battery_return_on)
+  and SAFETY_MIN_BATTERY_PCT above 0, the run keeps a BatteryWatch. Before
+  every leg it asks "the leg, then home, with ARRIVE_MIN left?", and every
+  WALK_CHECK_S while walking "home from here?" (shared.schemas.energy, path
+  lengths from the relay's plan_length, the backend's home_paths_m, else a
+  straight line x 1.5). After every finished top-level step it reports a
+  `checkpoint` event. When the answer is "no" it saves a checkpoint, pauses
+  the program as a take-over does (the step cut, to be redone) and walks home
+  under the mission's hold on RETURN's path (purpose "battery_return", the
+  drive-home battery tier): lying down (`ready`) and releasing on arrival, the
+  part ends `suspended / batteryReturn`. A walk home that fails lies down
+  where it is (`batteryReturnBlocked`, `batteryCritical`, `batteryUnknown`);
+  Take control ends it `takenOver`; an E-Stop pauses it, and RESUME walks home
+  again, never the mission. Crossing SAFETY_MIN_BATTERY_PCT walks home too
+  when home is affordable above the drive floor, else lies down where it is
+  (`suspended / lowBattery`); a missing reading lies down (`suspended /
+  batteryUnknown`) -- a checkpoint saved either way. A later part (`part` > 1,
+  `resume_from`) starts at the checkpoint's step, first walking back to its
+  pose (purpose "approach") when it has one. With battery return off nothing
+  here changes: the run ends `aborted / lowBattery | batteryUnknown` as before.
+
 What it never does: send `passive`, or take control from a person. A resume
 that finds the robot in `passive` ends the run instead (§6.4), and a resume that
 finds someone else holding control stays paused.
@@ -89,6 +111,7 @@ from nav_supervisor import STATE_STALE_S
 from program_runner import (
     LEAF_STEP_KINDS,
     LegResult,
+    leg_disposition,
     RobotView,
     RunGate,
     RunLogEntry,
@@ -101,8 +124,17 @@ from program_runner import (
 from run_reporter import RunReporter
 from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, run_stairs
 from shared.schemas.bridge_status import ActiveRun
-from shared.schemas.commands import MISSION_OWNER_PREFIX, Command
+from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, NavGotoParams
 from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
+
+try:  # battery return (0.0.46): a device whose shared/ is older runs as before
+    import route_checkpoint as _rc
+    from battery_watch import BatteryWatch
+    from shared.schemas.energy import rough_length_m
+except ImportError:  # pragma: no cover -- shared/ older than 0.0.46
+    _rc = None
+    BatteryWatch = None
+    rough_length_m = None
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
 
@@ -120,6 +152,38 @@ LIE_DOWN_STATES = frozenset({"ready", "stand_down"})
 
 # How often the time-cap watchdog looks at the gate.
 WATCHDOG_TICK_S = 1.0
+
+# -- battery return (0.0.46) ----------------------------------------------------
+# While walking a leg, how often "can I still get home?" is asked (plan E4),
+# and how often the walk-home length is planned again for it.
+WALK_CHECK_S = 5.0
+HOME_PLAN_EVERY_S = 10.0
+# ActiveRun.battery: on a change of decision, else at most this often.
+ESTIMATE_PUBLISH_S = 10.0
+# The walk home: a goal within this of home has arrived; failed walks are tried
+# again this many times, waiting RETURN_RETRY_WAIT_S x attempt between, before
+# the part ends batteryReturnBlocked; each walk gets at least RETURN_MIN_S and
+# RETURN_TIME_FACTOR times its walking time at the profile's speed.
+HOME_TOLERANCE_M = 0.5
+RETURN_RETRIES = 2
+RETURN_RETRY_WAIT_S = 5.0
+RETURN_MIN_S = 180.0
+RETURN_TIME_FACTOR = 3.0
+RETURN_MAX_S = 1800.0
+# A continued part's walk back to its checkpoint.
+APPROACH_RETRIES = 2
+APPROACH_TOLERANCE_M = 0.5
+# How long the arrival line may hold up the part's end.
+ARRIVAL_LINE_MAX_S = 20.0
+# How long a battery line waits for other speech to finish (voice_lines.SPEECH_WAIT_S).
+VOICE_WAIT_S = 3.0
+# What "upright" excludes for the decision's battery reading (plan §1.1).
+LYING_SDK_STATES = frozenset({"ready", "stand_down", "passive"})
+# Leg reasons that mean the battery, not the way, ended a walk home.
+_RETURN_BATTERY_REASONS = {
+    "battery_critical": "batteryCritical", "REJECTED_BATTERY_CRITICAL": "batteryCritical",
+    "battery_unknown": "batteryUnknown", "REJECTED_BATTERY_UNKNOWN": "batteryUnknown",
+}
 
 # How often a running (or paused) run's battery is looked at, besides before
 # every command step. program_runner.POLL_S, the passive check's cadence.
@@ -267,6 +331,20 @@ def _utc_now_iso() -> str:
     return utc_now().isoformat()
 
 
+def _approach_step(cp, steps: List[ProgramStep]) -> NavStep:
+    """A continued part's walk back to its checkpoint's pose (0.0.46), as a
+    route leg: the floor's version taken from the route's own legs there."""
+    pose = cp.pose
+    floor_id = str(pose.floor_index)
+    map_hash = next((s.goal.map_hash for s in steps if isinstance(s, NavStep)
+                     and s.goal.map_id == pose.map_id and s.goal.floor_id == floor_id), None)
+    goal = NavGotoParams(x_m=pose.x_m, y_m=pose.y_m, yaw_rad=pose.yaw_rad, map_id=pose.map_id,
+                         floor_id=floor_id, map_hash=map_hash)
+    return NavStep(kind="navigate", blockId="approach", label=f"Walking back to {cp.label or cp.block_id}",
+                   waypointId=cp.waypoint_id or cp.block_id, goal=goal, toleranceM=APPROACH_TOLERANCE_M,
+                   maxSeconds=RETURN_MAX_S / 3.0, retries=APPROACH_RETRIES)
+
+
 @dataclass
 class _PendingStart:
     """A start that is still in its warm-up, before it holds control.
@@ -321,6 +399,52 @@ class _Run:
     background: Set[asyncio.Task] = field(default_factory=set)
     # The host was given the run's door prompts (run_extras): end_run_extras at the end.
     has_extras: bool = False
+    # Battery return (0.0.46): None when the run has none.
+    battery: Optional["_Battery"] = None
+    # Walking home for the battery (ActiveRun.phase "battery_return"), the
+    # walk's task, and whether it has arrived (then the part is ending).
+    returning: bool = False
+    return_task: Optional[asyncio.Task] = None
+    arrived_home: bool = False
+    # A continued part: where its program starts, and the walk back first.
+    start_at: Optional[str] = None
+    approach: Optional[NavStep] = None
+    # The top-level steps, for the checkpoint after a skipped approach.
+    steps: List[ProgramStep] = field(default_factory=list)
+    # A continued part's checkpoint (runs.RunCheckpoint).
+    resume_from: Optional[object] = None
+
+
+@dataclass
+class _PartPlan:
+    """What START_MISSION's part params decided before the warm-up."""
+
+    battery: Optional["_Battery"] = None
+    start_at: Optional[str] = None
+    approach: Optional[NavStep] = None
+    skipped: List[Tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class _Battery:
+    """A run's battery return: its START_MISSION params, its watch, and the
+    route's picture (0.0.46)."""
+
+    params: object  # runs.StartMissionPartParams
+    watch: "BatteryWatch"
+    steps: List[ProgramStep]
+    home_xy: Tuple[float, float]
+    # The first top-level step not yet finished (the checkpoint's step).
+    cursor_block: Optional[str] = None
+    published_decision: Optional[str] = None
+    published_at: Optional[float] = None
+    # What the legs finished in this part were predicted to cost, for k.
+    predicted_pct: float = 0.0
+    leg_cost: Dict[str, float] = field(default_factory=dict)
+    # The walk-home length while walking: (when, metres or None, source).
+    home_plan: Optional[Tuple[float, Optional[float], str]] = None
+    home_plan_task: Optional[asyncio.Task] = None
+    walk_checked_at: Optional[float] = None
 
 
 class _Effects:
@@ -371,6 +495,19 @@ class _Effects:
             # As send(): the watch's check runs before every leg too.
             await ex._end_for(run, problem)
             return LegResult("failed", problem)
+        if run.battery is not None and not run.returning:
+            # Battery return (0.0.46): the leg and then home must fit.
+            verdict = await ex._before_leg(run, step)
+            if verdict == "return":
+                # The gate is paused for the walk home: the runner reads
+                # this as a pause, and the leg is the checkpoint's step.
+                return LegResult("failed", "battery_return")
+            if verdict == "away":
+                # No path home from the leg's end, and it leads further
+                # from home: not started -- blocked, for a person to see.
+                return LegResult("failed", "battery_no_path_home")
+            if run.gate.paused or run.gate.stopped is not None:
+                return LegResult("failed", "battery_check")
         return LegResult(*await ex._host.navigate(step, run.owner))
 
     def block(self, step: NavStep, reason: str) -> None:
@@ -454,8 +591,12 @@ class MissionExecutor:
         clock_iso: Callable[[], str] = _utc_now_iso,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         min_battery_pct: float = 0.0,
+        drive_floor_battery_pct: float = 5.0,
     ) -> None:
         self._host = host
+        # SAFETY_DRIVE_FLOOR_BATTERY_PCT (0.0.46): the walk home for a battery
+        # swap is drive-home work, allowed down to it.
+        self._drive_floor_pct = drive_floor_battery_pct
         # SAFETY_MIN_BATTERY_PCT. 0 (the default) never ends a run for battery,
         # as 0 turns off the safety gate's battery tiers too.
         self._min_battery_pct = min_battery_pct
@@ -485,8 +626,36 @@ class MissionExecutor:
 
     @property
     def executing(self) -> bool:
-        """A run exists and is not paused. Feeds heartbeat's `mission_active`."""
-        return self._run is not None and not self._run.gate.paused
+        """A run exists and is not paused -- or is walking home for its
+        battery (0.0.46). Feeds heartbeat's `mission_active`."""
+        run = self._run
+        return run is not None and (not run.gate.paused or self._walking_home(run))
+
+    @staticmethod
+    def _walking_home(run: _Run) -> bool:
+        """`run` walks home for its battery now: not paused for an E-Stop or a
+        person, not arrived, not ended (0.0.46)."""
+        return (run.returning and run.paused_for is None and not run.arrived_home
+                and run.gate.stopped is None)
+
+    def walks_home(self, owner: str) -> bool:
+        """`owner` (mission:<run_id>) is the active run walking home for its
+        battery: command_sender lets its RETURN through (0.0.46)."""
+        run = self._run
+        return run is not None and run.owner == owner and self._walking_home(run)
+
+    def nav_purpose(self, owner: str) -> Optional[str]:
+        """NavGoalStatus.purpose for `owner`'s goal (0.0.46):
+        "battery_return" walking home, "approach" walking back to a
+        checkpoint, else None (the command's own)."""
+        run = self._run
+        if run is None or run.owner != owner:
+            return None
+        if run.returning:
+            return "battery_return"
+        if run.active.phase == "approach":
+            return "approach"
+        return None
 
     @property
     def has_run(self) -> bool:
@@ -511,7 +680,7 @@ class MissionExecutor:
             self._pending is None
             and run is not None
             and run.owner == owner
-            and not run.gate.paused
+            and (not run.gate.paused or self._walking_home(run))
             and run.gate.stopped is None
         )
 
@@ -535,11 +704,17 @@ class MissionExecutor:
 
     # --- start ---------------------------------------------------------------
     async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float],
-                    doors=(), voice_lines=None) -> None:
+                    doors=(), voice_lines=None, part=None) -> None:
         """`doors` (nav_doors.Door, parsed) and `voice_lines` ({key: clip_id})
         are the run's door prompts (0.0.43): handed to the host's run_extras
         once the run holds control, let go by end_run_extras at its end. A host
-        without them (tests, older fakes) runs the program without prompts."""
+        without them (tests, older fakes) runs the program without prompts.
+
+        `part` (runs.StartMissionPartParams, 0.0.46): the run's battery return
+        and, for a part after the first, where it continues. None: as before.
+        Its checks -- the cursor, whether the checkpoint can be walked to, the
+        battery for the first leg and home -- all come before the warm-up, so
+        a refusal never stands the robot up."""
         if self._run is not None or self._pending is not None:
             raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
         if not steps:
@@ -560,6 +735,10 @@ class MissionExecutor:
         if holder is not None:
             # Never take control away from anyone implicitly (§6.6).
             raise MissionRejected("REJECTED_CONTROL_HELD", f"control is held by {holder}")
+        plan = await self._plan_part(part, steps) if part is not None else None
+        if self._run is not None or self._pending is not None:
+            # Another start got in across the planner's answers.
+            raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
 
         owner = f"{MISSION_OWNER_PREFIX}{run_id}"
         # The warm-up awaits the robot, and stop(), abort() and a take-over can
@@ -584,16 +763,30 @@ class MissionExecutor:
         # Everything that can fail is made before control is claimed, so a
         # failure here leaves no mission holding the robot.
         reporter = self._reporter_factory(run_id)
+        number = part.part if part is not None else 1
+        if part is not None and (part.part > 1 or part.seq_start > 0):
+            reporter.start_part(part.part, part.seq_start)
         # The gate is made now because active_seconds() counts from construction.
         gate = RunGate(self._clock, sleep=self._sleep)
+        active = ActiveRun(run_id=run_id, status="running", started_at=self._clock_iso())
+        if number > 1:
+            active = active.model_copy(update={"part": number})
         run = _Run(
             run_id=run_id,
             owner=owner,
             gate=gate,
             reporter=reporter,
             flush_stop=asyncio.Event(),
-            active=ActiveRun(run_id=run_id, status="running", started_at=self._clock_iso()),
+            active=active,
+            steps=list(steps),
         )
+        if plan is not None:
+            run.battery, run.start_at, run.approach = plan.battery, plan.start_at, plan.approach
+            run.resume_from = part.resume_from
+            if run.approach is not None:
+                run.active = run.active.model_copy(update={
+                    "phase": "approach", "step_label": run.approach.label, "step_kind": "navigate",
+                    "waypoint_id": part.resume_from.waypoint_id})
         flush = asyncio.create_task(reporter.flush_forever(run.flush_stop))
         self._flush_tasks.add(flush)
         flush.add_done_callback(self._flush_tasks.discard)
@@ -601,7 +794,15 @@ class MissionExecutor:
         self._host.acquire_control(owner)
         try:
             self._run = run
-            reporter.emit("run_started")
+            if number > 1:
+                # A continued part (0.0.46): never a second run_started.
+                reporter.emit("part_started", message=f"from {part.resume_from.label or part.resume_from.block_id}",
+                              block_id=run.start_at, waypoint_id=part.resume_from.waypoint_id)
+                for waypoint_id, label in plan.skipped:
+                    reporter.emit("task_skipped", waypoint_id=waypoint_id, message=label,
+                                  reason="checkpointUnreachable")
+            else:
+                reporter.emit("run_started")
             extras = getattr(self._host, "run_extras", None)
             if extras is not None:
                 run.has_extras = True
@@ -630,8 +831,19 @@ class MissionExecutor:
         result: str = "failed"
         reason: Optional[str] = None
         try:
-            outcome = await run_program(steps, _Effects(self, run), run.gate)
-            result, reason = outcome.result, outcome.reason
+            halted = None
+            if run.approach is not None:
+                halted = await self._approach(run, steps)
+            if halted is not None:
+                result, reason = halted
+            else:
+                kwargs = {}
+                if run.start_at is not None:
+                    kwargs["start_at"] = run.start_at
+                if run.battery is not None:
+                    kwargs["on_step_done"] = lambda step, nxt: self._step_done(run, step, nxt)
+                outcome = await run_program(steps, _Effects(self, run), run.gate, **kwargs)
+                result, reason = outcome.result, outcome.reason
             if run.lie_down is not None:
                 # Lie down, then release (in _finish): never hand back a robot
                 # that is still on its way down.
@@ -652,8 +864,9 @@ class MissionExecutor:
             self._finish(run, result, reason)
 
     def _finish(self, run: _Run, result: str, reason: Optional[str]) -> None:
-        for t in (run.watchdog, run.resume_task, run.watch):
-            if t is not None and not t.done():
+        plan_task = run.battery.home_plan_task if run.battery is not None else None
+        for t in (run.watchdog, run.resume_task, run.watch, run.return_task, plan_task):
+            if t is not None and not t.done() and t is not asyncio.current_task():
                 t.cancel()
         run.reporter.emit("run_ended", result=result, reason=reason)
         end_extras = getattr(self._host, "end_run_extras", None)
@@ -732,10 +945,21 @@ class MissionExecutor:
             await self._sleep(BATTERY_POLL_S)
             if run.gate.stopped is not None or self._run is not run:
                 return
+            if run.battery is not None:
+                self._record_battery(run.battery)
             problem = self._watch_problem()
             if problem is not None:
+                if run.returning:
+                    # On the walk home (0.0.46): under 15 % is expected there.
+                    if await self._return_problem(run, problem):
+                        return
+                    continue
                 await self._end_for(run, problem)
+                if run.returning and run.gate.stopped is None and self._run is run:
+                    continue  # a low battery sent it home: keep watching the walk
                 return
+            if run.battery is not None and not run.returning:
+                await self._walking_check(run)
 
     def _watch_problem(self) -> Optional[str]:
         """The run-end reason the robot's state calls for, or None, in this
@@ -768,6 +992,25 @@ class MissionExecutor:
         """
         if self._run is not run or run.gate.stopped is not None:
             return
+        b = run.battery
+        if b is not None:
+            # Battery return (0.0.46, Part F decision 5): under 15 % it walks
+            # home when home is affordable above the drive floor; otherwise,
+            # and for an unknown reading, it lies down where it is -- the
+            # checkpoint saved either way. An operator's pause is theirs:
+            # only the run ends, with its checkpoint.
+            if run.returning:
+                return
+            if reason == "lowBattery" and run.paused_for != "operator":
+                affordable, est = await self._home_affordable(run)
+                if self._run is not run or run.gate.stopped is not None or run.returning:
+                    return
+                if affordable:
+                    await self._return_for_battery(run, "lowBattery", est)
+                    return
+            if b.cursor_block is not None:
+                self._emit_checkpoint(run, b.cursor_block, reason)
+        result = "suspended" if b is not None else "aborted"
         robot = self._host.robot()
         logger.warning("run %s: battery %s%% (threshold %s%%); ending it %s",
                        run.run_id, robot.battery_percent if robot else None,
@@ -779,7 +1022,7 @@ class MissionExecutor:
             resume.cancel()
         # Stop first, synchronously with starting the lie-down below: the
         # runner wakes on the stop and its task then waits for run.lie_down.
-        run.gate.stop(reason, "aborted")
+        run.gate.stop(reason, result)
         if not (resuming or not paused):
             # Paused: the robot is the operator's -- unless the robot paused
             # it as blocked, or an E-Stop did (2026-11-26), and nobody holds
@@ -814,13 +1057,493 @@ class MissionExecutor:
         logger.warning("run %s: ending it %s", run.run_id, reason)
         resume = run.resume_task
         resuming = resume is not None and not resume.done() and resume is not asyncio.current_task()
-        paused = run.gate.paused
+        paused = run.gate.paused and not self._walking_home(run)
         if resuming:
             resume.cancel()
+        self._cancel_return(run)
         run.gate.stop(reason, "aborted")
         if resuming or not paused:
             # Shielded: _finish cancels the watch task this runs in.
             await asyncio.shield(self._host.stop_motion(reason))
+
+    # --- battery return (0.0.46) ---------------------------------------------
+    async def _plan_part(self, part, steps: List[ProgramStep]) -> _PartPlan:
+        """START_MISSION's part params, checked before the warm-up: a
+        continued part's cursor and whether its checkpoint can be walked to
+        (else the next waypoint that can), and -- with battery return on --
+        whether the battery covers the first leg and the walk home."""
+        plan = _PartPlan()
+        if part.part > 1:
+            cp = part.resume_from
+            frames = cp.cursor.frames
+            if _rc is None or len(frames) != 1 or _rc.index_of(steps, frames[0].block_id) is None:
+                raise MissionRejected("REJECTED_INVALID_PROGRAM", "resume_from needs a program cursor (stage 1b)")
+            plan.start_at = frames[0].block_id
+            if cp.pose is not None:
+                if await self._reachable((cp.pose.x_m, cp.pose.y_m)):
+                    plan.approach = _approach_step(cp, steps)
+                else:
+                    found = await self._next_reachable(steps, plan.start_at, cp)
+                    if found is None:
+                        raise MissionRejected(
+                            "REJECTED_CHECKPOINT_UNREACHABLE",
+                            f"no path to {cp.label or cp.block_id} or to any later waypoint")
+                    plan.start_at, plan.skipped = found
+        on = (part.battery_return_on and self._min_battery_pct > 0 and _rc is not None
+              and BatteryWatch is not None and _rc.is_route(steps))
+        if not on:
+            return plan
+        home = part.home
+        watch = BatteryWatch(part.energy_profile, part.battery, self._clock, self._clock_iso)
+        b = _Battery(params=part, watch=watch, steps=list(steps), home_xy=(home.x_m, home.y_m),
+                     cursor_block=plan.start_at or steps[0].blockId)
+        self._record_battery(b)
+        pct = watch.pct()
+        if pct is not None:
+            est = await self._first_leg_estimate(b, plan)
+            if est is not None and est.decision == "return_now":
+                raise MissionRejected(
+                    "REJECTED_BATTERY_RETURN", f"{pct:.0f}% cannot cover the first leg and the walk home")
+        plan.battery = b
+        return plan
+
+    async def _first_leg_estimate(self, b: _Battery, plan: _PartPlan):
+        """The before-leg estimate for a part's first leg: the walk back to
+        the checkpoint (when there is one) plus the leg, then home."""
+        steps = b.steps
+        start = _rc.index_of(steps, plan.start_at) if plan.start_at is not None else 0
+        legs = _rc.legs_from(steps, start or 0)
+        if not legs:
+            return None
+        nav = steps[legs[0]]
+        origin = None
+        approach_m: Optional[float] = 0.0
+        if plan.approach is not None:
+            origin = (plan.approach.goal.x_m, plan.approach.goal.y_m)
+            approach_m, _ = await self._path_m(origin, None)
+        leg_m, _ = await self._path_m((nav.goal.x_m, nav.goal.y_m), origin)
+        home_m, source = await self._home_after(b, nav)
+        next_m = None if approach_m is None or leg_m is None else approach_m + leg_m
+        return b.watch.before_leg(next_m, _rc.action_seconds(steps, legs[0]), home_m, source)
+
+    async def _reachable(self, goal: Tuple[float, float]) -> bool:
+        """False only when the planner and the grid both found no way."""
+        answer = await self._plan(goal, None)
+        return not (answer is not None and getattr(answer, "unreachable", False))
+
+    async def _next_reachable(self, steps: List[ProgramStep], block: str, cp):
+        """(the first later step that can be walked to, the waypoints passed
+        over) or None: the legs from the checkpoint's own on, in order. A
+        checkpoint at a waypoint's actions skips that waypoint first."""
+        start = _rc.index_of(steps, block)
+        if start is None:
+            return None
+        skipped: List[Tuple[str, str]] = []
+        if not _rc.is_leg_group(steps, block):
+            skipped.append((cp.waypoint_id or block, cp.label or block))
+        for index in _rc.legs_from(steps, start):
+            nav = steps[index]
+            if await self._reachable((nav.goal.x_m, nav.goal.y_m)):
+                return _rc.leg_group_head(steps, index), skipped
+            skipped.append((nav.waypointId, nav.label))
+        return None
+
+    async def _plan(self, goal: Tuple[float, float], start: Optional[Tuple[float, float]]):
+        ask = getattr(self._host, "plan_length", None)
+        if ask is None:
+            return None
+        try:
+            return await ask(goal, start)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- a length not known, never a refusal
+            logger.exception("planning a path length failed")
+            return None
+
+    async def _path_m(self, goal: Tuple[float, float], start: Optional[Tuple[float, float]]):
+        """(metres, PathSource) from `start` (None: the robot) to `goal`: the
+        relay's planner or grid, else a straight line x 1.5; (None, "none")
+        when no way exists or nothing is known of where the robot is."""
+        answer = await self._plan(goal, start)
+        if answer is not None:
+            if answer.length_m is not None:
+                return float(answer.length_m), answer.source
+            if getattr(answer, "unreachable", False):
+                return None, "none"
+        origin = start if start is not None else self._here()
+        if origin is None or rough_length_m is None:
+            return None, "none"
+        return rough_length_m(goal[0] - origin[0], goal[1] - origin[1]), "straight_line"
+
+    async def _home_after(self, b: _Battery, nav: NavStep):
+        """From a leg's end to home: the backend's grid length, else planned."""
+        known = b.params.home_paths_m.get(nav.waypointId)
+        if known is not None:
+            return float(known), "backend_grid"
+        return await self._path_m(b.home_xy, (nav.goal.x_m, nav.goal.y_m))
+
+    def _here(self) -> Optional[Tuple[float, float]]:
+        where = getattr(self._host, "position_xy", None)
+        try:
+            return where() if where is not None else None
+        except Exception:  # noqa: BLE001 -- not known
+            return None
+
+    def _record_battery(self, b: _Battery) -> None:
+        robot = self._host.robot()
+        if robot is not None:
+            b.watch.record(robot.battery_percent, robot.sdk_state not in LYING_SDK_STATES)
+
+    def _battery_pct(self, run: _Run) -> Optional[float]:
+        pct = run.battery.watch.pct() if run.battery is not None else None
+        if pct is None:
+            robot = self._host.robot()
+            pct = robot.battery_percent if robot is not None else None
+        return pct
+
+    def _publish_estimate(self, run: _Run, est) -> None:
+        """ActiveRun.battery: on a change of decision, else at most every
+        ESTIMATE_PUBLISH_S."""
+        b = run.battery
+        now = self._clock()
+        if (est.decision != b.published_decision or b.published_at is None
+                or now - b.published_at >= ESTIMATE_PUBLISH_S):
+            b.published_decision, b.published_at = est.decision, now
+            self._update(run, battery=est)
+
+    def _emit_checkpoint(self, run: _Run, block: str, reason: str):
+        """A `checkpoint` event: `block` is the first step not yet finished."""
+        b = run.battery
+        seq = getattr(run.reporter, "next_seq", 0)
+        cp = _rc.checkpoint_for(b.steps, block, seq=seq, at=self._clock_iso(), part=run.active.part,
+                                reason=reason, battery_pct=self._battery_pct(run))
+        if cp is not None:
+            run.reporter.emit("checkpoint", checkpoint=cp, block_id=cp.block_id, waypoint_id=cp.waypoint_id,
+                              battery_pct=cp.battery_pct)
+        return cp
+
+    def _step_done(self, run: _Run, step: ProgramStep, next_block: Optional[str]) -> None:
+        """A top-level step finished: k learns what its leg cost, and the
+        next step becomes the checkpoint."""
+        b = run.battery
+        if b is None or self._run is not run:
+            return
+        if isinstance(step, NavStep):
+            cost = b.leg_cost.pop(step.blockId, None)
+            if cost is not None:
+                b.predicted_pct += cost
+                b.watch.note_used(b.predicted_pct)
+        b.cursor_block = next_block
+        if next_block is not None:
+            self._emit_checkpoint(run, next_block, "step")
+
+    async def _before_leg(self, run: _Run, step: NavStep) -> str:
+        """Before a leg: "go", "return" (walking home now), or "away" (no
+        path home from the leg's end, and it leads further from home)."""
+        b = run.battery
+        self._record_battery(b)
+        here = self._here()
+        goal = (step.goal.x_m, step.goal.y_m)
+        next_m, _ = await self._path_m(goal, None)
+        index = _rc.index_of(b.steps, step.blockId)
+        action_s = _rc.action_seconds(b.steps, index) if index is not None else 0.0
+        home_m, source = await self._home_after(b, step)
+        if self._run is not run or run.gate.stopped is not None or run.gate.paused:
+            return "go"
+        est = b.watch.before_leg(next_m, action_s, home_m, source)
+        self._publish_estimate(run, est)
+        if est.decision == "return_now":
+            await self._return_for_battery(run, "battery", est)
+            return "return"
+        if home_m is None and here is not None:
+            hx, hy = b.home_xy
+            if math.hypot(goal[0] - hx, goal[1] - hy) > math.hypot(here[0] - hx, here[1] - hy):
+                logger.warning("run %s: no path home from %s, which is further from home; not starting it",
+                               run.run_id, step.label)
+                return "away"
+        if next_m is not None:
+            b.leg_cost[step.blockId] = b.watch.cost(next_m, action_s)
+        return "go"
+
+    async def _walking_check(self, run: _Run) -> None:
+        """Every WALK_CHECK_S while a leg walks: is home still affordable?"""
+        b = run.battery
+        if run.gate.paused or run.in_flight is None or run.active.step_kind != "navigate":
+            return
+        now = self._clock()
+        if b.walk_checked_at is not None and now - b.walk_checked_at < WALK_CHECK_S:
+            return
+        b.walk_checked_at = now
+        self._refresh_home_plan(run)
+        if b.home_plan is None:
+            return
+        _, home_m, source = b.home_plan
+        est = b.watch.walking(home_m, source)
+        self._publish_estimate(run, est)
+        if est.decision == "return_now":
+            await self._return_for_battery(run, "battery", est)
+
+    def _refresh_home_plan(self, run: _Run) -> None:
+        """Plan here -> home in the background, at most every
+        HOME_PLAN_EVERY_S: the watch never waits for the relay."""
+        b = run.battery
+        if b.home_plan_task is not None and not b.home_plan_task.done():
+            return
+        if b.home_plan is not None and self._clock() - b.home_plan[0] < HOME_PLAN_EVERY_S:
+            return
+
+        async def plan() -> None:
+            metres, source = await self._path_m(b.home_xy, None)
+            b.home_plan = (self._clock(), metres, source)
+
+        b.home_plan_task = asyncio.ensure_future(plan())
+
+    async def _home_affordable(self, run: _Run):
+        """(home is reachable above the drive floor from here, the estimate)."""
+        b = run.battery
+        robot = self._host.robot()
+        pct = robot.battery_percent if robot is not None else None
+        metres, source = await self._path_m(b.home_xy, None)
+        est = b.watch.walking(metres, source)
+        if pct is None or metres is None:
+            return False, est
+        need = max(1.0, b.params.battery.margin) * b.watch.cost(metres)
+        return pct - need >= self._drive_floor_pct, est
+
+    async def _return_for_battery(self, run: _Run, reason: str, est=None) -> None:
+        """Save the checkpoint and walk home (spec §C.4). Running: the program
+        is paused as a take-over pauses it (its step cut, to be redone from
+        the checkpoint), then the walk goes on RETURN's path under the
+        mission's hold. Paused by an E-Stop: only stored -- nothing moves
+        under the latch; RESUME walks home. Blocked: once the hand-back has
+        let go, the mission takes the robot back and walks home."""
+        if self._run is not run or run.gate.stopped is not None or run.returning:
+            return
+        b = run.battery
+        if est is None:
+            plan = b.home_plan
+            est = b.watch.walking(plan[1], plan[2]) if plan is not None else b.watch.walking(None, "none")
+        cp = self._emit_checkpoint(run, b.cursor_block, reason) if b.cursor_block is not None else None
+        run.returning = True
+        run.reporter.emit("battery_return_started", battery_pct=self._battery_pct(run), estimate=est,
+                          waypoint_id=cp.waypoint_id if cp is not None else None,
+                          message=cp.label if cp is not None else None)
+        b.published_decision, b.published_at = est.decision, self._clock()
+        logger.warning("run %s: walking home for the battery (%s, %s%%)", run.run_id, reason,
+                       self._battery_pct(run))
+        if run.paused_for == "estop":
+            self._update(run, phase="battery_return", battery=est)
+            return
+        resume = run.resume_task
+        if resume is not None and not resume.done() and resume is not asyncio.current_task():
+            resume.cancel()
+        blocked = run.paused_for == "blocked"
+        run.gate.pause()
+        run.paused_by = run.paused_for = None
+        self._update(run, status="running", paused_for=None, pause_reason=None, phase="battery_return",
+                     battery=est, step_label="Home", step_kind="navigate", waypoint_id=None,
+                     redo_step_label=cp.label if cp is not None else None)
+        self._say(run, "battery_return")
+        if blocked:
+            await self._await_hand_back(run)
+            if self._host.control_owner() is None:
+                self._host.acquire_control(run.owner)
+        else:
+            await self._host.stop_motion("battery return")
+        if self._run is not run or not self._walking_home(run):
+            return
+        run.return_task = asyncio.create_task(self._walk_home(run))
+
+    def _return_seconds(self, b: _Battery) -> float:
+        metres = b.home_plan[1] if b.home_plan is not None else None
+        if metres is None:
+            here = self._here()
+            if here is not None and rough_length_m is not None:
+                metres = rough_length_m(here[0] - b.home_xy[0], here[1] - b.home_xy[1])
+        if metres is None:
+            return RETURN_MAX_S / 3.0
+        walk = metres / b.watch.profile.return_speed_mps * RETURN_TIME_FACTOR + 60.0
+        return min(RETURN_MAX_S, max(RETURN_MIN_S, walk))
+
+    async def _walk_home(self, run: _Run) -> None:
+        """The walk home, tried again RETURN_RETRIES times; then the part
+        ends batteryReturnBlocked, lying down where it is."""
+        b = run.battery
+        walk = getattr(self._host, "walk_home", None)
+        attempt = 0
+        while self._run is run and self._walking_home(run):
+            if walk is None:
+                await self._return_failed(run, "batteryReturnBlocked", "this bridge cannot walk home")
+                return
+            try:
+                leg = LegResult(*await walk(b.params.home, run.owner, self._return_seconds(b)))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- never an arrival
+                logger.exception("run %s: the walk home raised", run.run_id)
+                leg = LegResult("failed", f"walk_home_error: {exc!r}")
+            if self._run is not run or not self._walking_home(run):
+                return
+            if leg.outcome == "arrived":
+                await self._arrive_home(run)
+                return
+            if self._host.estop_active():
+                return  # pause_for_estop holds the walk; RESUME walks again
+            ended_by_battery = _RETURN_BATTERY_REASONS.get(leg_reason_key(leg.reason))
+            if ended_by_battery is not None:
+                await self._return_failed(run, ended_by_battery, leg.reason)
+                return
+            action, _ = leg_disposition(leg.reason)
+            attempt += 1
+            if action == "abort" or attempt > RETURN_RETRIES:
+                await self._return_failed(run, "batteryReturnBlocked", leg.reason or "unknown")
+                return
+            run.reporter.emit("alert", message="Walking home for battery: trying again", reason=leg.reason)
+            await self._sleep(RETURN_RETRY_WAIT_S * attempt)
+
+    async def _arrive_home(self, run: _Run) -> None:
+        """Home: lie down (`ready`, never `passive`), let go, ask for a swap,
+        and end the part suspended / batteryReturn."""
+        run.arrived_home = True
+        if not self._host.estop_active():
+            run.lie_down = asyncio.ensure_future(self._host.lie_down("battery return: home"))
+            try:
+                await asyncio.shield(run.lie_down)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("lying down at home on run %s failed", run.run_id)
+                run.reporter.emit("alert", message=f"battery return: lying down failed: {exc}")
+        self._release_own_hold(run)
+        await self._say(run, "battery_swap", wait=True)
+        run.reporter.emit("battery_return_arrived", battery_pct=self._battery_pct(run))
+        run.gate.stop("batteryReturn", "suspended")
+
+    async def _return_failed(self, run: _Run, reason: str, message: Optional[str]) -> None:
+        """The walk home ended short of home: lie down where it is (unless the
+        E-Stop latch holds -- E-Stop wins) and end the part suspended."""
+        if self._run is not run or run.gate.stopped is not None:
+            return
+        self._cancel_return(run)
+        run.reporter.emit("battery_return_failed", message=message, reason=reason,
+                          battery_pct=self._battery_pct(run))
+        run.gate.stop(reason, "suspended")
+        if self._host.estop_active():
+            return
+        run.lie_down = asyncio.ensure_future(self._host.lie_down(f"battery return: {reason}"))
+        try:
+            await asyncio.shield(run.lie_down)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("lying down after a failed walk home on run %s failed", run.run_id)
+            run.reporter.emit("alert", message=f"battery return: lying down failed: {exc}")
+
+    async def _return_problem(self, run: _Run, problem: str) -> bool:
+        """The watch's problem on the walk home. True when it ended the part."""
+        if problem == "lowBattery":
+            robot = self._host.robot()
+            pct = robot.battery_percent if robot is not None else None
+            if pct is not None and pct < self._drive_floor_pct:
+                await self._return_failed(run, "batteryCritical", "battery below the drive floor")
+                return True
+            return False  # the walk home is drive-home work: on it goes
+        if problem == "batteryUnknown":
+            await self._return_failed(run, "batteryUnknown", "the battery reading was lost")
+            return True
+        await self._end_cutting_motion(run, problem)
+        return True
+
+    def _cancel_return(self, run: _Run) -> None:
+        task = run.return_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _say(self, run: _Run, key: str, wait: bool = False):
+        """A voice line (battery_return, battery_swap): in the background, or
+        awaited (bounded) when `wait`. Never raises, never moves anything."""
+        say = getattr(self._host, "say", None)
+
+        async def speak() -> None:
+            if say is None:
+                return
+            try:
+                await asyncio.wait_for(say(key), ARRIVAL_LINE_MAX_S)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 -- a line never breaks the return
+                logger.warning("voice line %s was not said", key, exc_info=True)
+
+        if wait:
+            return speak()
+        task = asyncio.ensure_future(speak())
+        run.background.add(task)
+        task.add_done_callback(run.background.discard)
+        return None
+
+    async def _approach(self, run: _Run, steps: List[ProgramStep]) -> Optional[Tuple[str, str]]:
+        """A continued part's walk back to its checkpoint (spec §C.5), before
+        its program. None to go on (arrived, or skipped on to the next
+        waypoint that can be reached); else the run's (result, reason)."""
+        step = run.approach
+        gate = run.gate
+        attempt = 0
+        while True:
+            if not await gate.wait_resumed():
+                reason, result = gate.stopped
+                return result, reason
+            guard = guard_failure(self._host.robot(), self._host.control_owner() == run.owner,
+                                  self._host.estop_active())
+            if guard:
+                return "aborted", guard
+            epoch = gate.pause_epoch
+            try:
+                leg = LegResult(*await self._host.navigate(step, run.owner))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- never an arrival
+                logger.exception("the walk back on run %s raised", run.run_id)
+                leg = LegResult("failed", f"leg_error: {exc!r}")
+            if gate.stopped is not None:
+                reason, result = gate.stopped
+                return result, reason
+            if leg.outcome == "arrived":
+                self._update(run, phase="mission")
+                return None
+            if gate.pause_epoch != epoch:
+                attempt = 0
+                continue  # paused (a take-over, an E-Stop): walk back again once resumed
+            if self._host.estop_active():
+                return "aborted", "estop"
+            action, run_reason = leg_disposition(leg.reason)
+            if action == "abort":
+                return "aborted", run_reason or "commandFailed"
+            attempt += 1
+            if action in ("retry", "warm_retry", "relocalise") and attempt <= step.retries:
+                run.reporter.emit("alert", message=step.label, reason=leg.reason)
+                slept = await gate.sleep(step.retryWaitS * attempt)
+                if slept == "stopped":
+                    reason, result = gate.stopped
+                    return result, reason
+                if action == "warm_retry":
+                    try:
+                        await self._host.warm_up()
+                    except Exception:  # noqa: BLE001 -- the next attempt says why
+                        logger.exception("warm-up before walking back again failed")
+                continue
+            logger.warning("run %s: the walk back to %s failed (%s); skipping on", run.run_id, step.label,
+                           leg.reason)
+            found = await self._next_reachable(steps, run.start_at, run.resume_from)
+            if found is None:
+                return "failed", "checkpointUnreachable"
+            run.start_at, skipped = found
+            for waypoint_id, label in skipped:
+                run.reporter.emit("task_skipped", waypoint_id=waypoint_id, message=label,
+                                  reason="checkpointUnreachable")
+            if run.battery is not None:
+                run.battery.cursor_block = run.start_at
+            self._update(run, phase="mission")
+            return None
 
     # --- stop / abort --------------------------------------------------------
     async def stop(self, run_id: str) -> None:
@@ -839,13 +1562,15 @@ class MissionExecutor:
             return
         resume = run.resume_task
         resuming = resume is not None and not resume.done()
-        paused = run.gate.paused
+        # The walk home for the battery (0.0.46) is the mission's motion too.
+        paused = run.gate.paused and not self._walking_home(run)
         if resuming:
             # The operator released and the resume is standing the robot back
             # up: that motion is the mission's, not the operator's, so it is cut
             # like any other mission motion. Cancel first, so the resume cannot
             # reclaim control or reopen the gate after the stop.
             resume.cancel()
+        self._cancel_return(run)
         run.gate.stop("stopped")
         # While genuinely paused the operator is driving, and any motion is
         # theirs: there is no mission motion to cancel.
@@ -863,7 +1588,15 @@ class MissionExecutor:
         resume = run.resume_task
         if resume is not None and not resume.done() and resume is not asyncio.current_task():
             resume.cancel()
+        walking_home = self._walking_home(run)
+        self._cancel_return(run)
         run.gate.stop(reason, result)
+        if walking_home:
+            # The walk home is the mission's own goal: it must not walk on
+            # with nobody's run behind it.
+            task = asyncio.ensure_future(self._host.stop_motion(reason))
+            run.background.add(task)
+            task.add_done_callback(run.background.discard)
 
     def pause_for_estop(self) -> None:
         """E-Stop: pause the run instead of ending it (0.0.33, 2026-11-26).
@@ -908,6 +1641,18 @@ class MissionExecutor:
             return
         run = self._run
         if run is None or run.gate.stopped is not None:
+            return
+        if run.returning:
+            # On the walk home (0.0.46): an E-Stop pause like any other, the
+            # phase kept, so RESUME walks home again -- never the mission.
+            if run.arrived_home or run.paused_for == "estop":
+                return
+            self._cancel_return(run)
+            run.paused_by = None
+            run.paused_for = "estop"
+            self._release_own_hold(run)
+            run.reporter.emit("paused", message="Returning home for battery")
+            self._update(run, status="paused", paused_for="estop", pause_reason=None)
             return
         if run.in_flight is not None and run.active.step_kind == "stairs":
             return
@@ -956,6 +1701,21 @@ class MissionExecutor:
             return
         run = self._run
         if run is None:
+            return
+        if run.returning:
+            # Take control on the walk home (0.0.46): the walk is cancelled
+            # and the part ends suspended / takenOver, its checkpoint already
+            # saved. The person has the robot; Return home is theirs to send.
+            if run.arrived_home or run.gate.stopped is not None:
+                return
+            resume = run.resume_task
+            if resume is not None and not resume.done():
+                resume.cancel()
+            self._cancel_return(run)
+            run.reporter.emit("battery_return_failed", message="takenOver", reason="takenOver",
+                              battery_pct=self._battery_pct(run))
+            run.gate.stop("takenOver", "suspended")
+            await self._host.stop_motion("operator took control")
             return
         if run.resume_task is not None and not run.resume_task.done():
             # A take-over landed while a resume was still warming up: the run
@@ -1106,6 +1866,12 @@ class MissionExecutor:
         run.reporter.emit("resumed", block_id=run.active.block_id, message=run.active.redo_step_label,
                           waypoint_id=run.current_waypoint, actor=actor)
         run.paused_by = run.paused_for = None
+        if run.returning:
+            # An E-Stop paused the walk home (0.0.46): walk home again. The
+            # program stays paused behind it.
+            self._update(run, status="running", paused_for=None, pause_reason=None)
+            run.return_task = asyncio.create_task(self._walk_home(run))
+            return
         run.gate.resume()
         self._update(run, status="running", paused_for=None, pause_reason=None)
 
@@ -1376,7 +2142,47 @@ class BridgeExecutorHost(ExecutorHost):
         it all again; this only keeps a stopped leg from trying."""
         return self._safety.control_owner == owner and not self._safety.estop_active
 
-    async def _walk_leg(self, step: NavStep, owner: str) -> LegResult:
+    async def plan_length(self, goal, start=None):
+        """The relay's path length to `goal` (nav_link.PlanLength), or None
+        on a bridge without nav or whose relay is not answering (0.0.46)."""
+        ask = getattr(self._nav, "plan_length", None) if self._nav is not None else None
+        if ask is None:
+            return None
+        try:
+            return await ask(goal, start)
+        except Exception as exc:  # noqa: BLE001 -- NavLinkError, a relay away: not known
+            logger.info("no path length from the relay: %r", exc)
+            return None
+
+    def position_xy(self) -> Optional[Tuple[float, float]]:
+        """Where the robot is on the map, or None when that is not known."""
+        position = self._where()
+        if position is None or getattr(position, "quality", "lost") == "lost":
+            return None
+        x, y = getattr(position, "x_m", None), getattr(position, "y_m", None)
+        if type(x) not in (int, float) or type(y) not in (int, float):
+            return None
+        return float(x), float(y)
+
+    async def walk_home(self, home, owner: str, max_s: float) -> LegResult:
+        """One walk home for a battery swap (0.0.46): RETURN through the
+        sender as the mission (purpose "battery_return", the drive-home
+        battery tier), judged as a leg to `home` within HOME_TOLERANCE_M."""
+        goal = NavGotoParams(**home.model_dump())
+        step = NavStep(kind="navigate", blockId="battery-return", label="Home", waypointId="home",
+                       goal=goal, toleranceM=HOME_TOLERANCE_M, maxSeconds=max(1.0, min(RETURN_MAX_S, max_s)))
+        return await self._walk_leg(step, owner, command_type="RETURN", params=home.model_dump())
+
+    async def say(self, key: str) -> bool:
+        """A voice line through the sender's VoiceLines (battery_return,
+        battery_swap); False when there is none or it was not said."""
+        voice = getattr(self._sender, "voice_lines", None)
+        if voice is None:
+            return False
+        return await voice.say(key, wait_s=VOICE_WAIT_S)
+
+    async def _walk_leg(self, step: NavStep, owner: str, command_type: str = "NAV_GOTO",
+                        params: Optional[dict] = None) -> LegResult:
         """One walk of a route leg: the leg's NAV_GOTO through the sender's
         own handler (so it meets the gate, the map and zone checks and the
         supervisor exactly as a tapped goal does), then wait for the goal's
@@ -1388,13 +2194,14 @@ class BridgeExecutorHost(ExecutorHost):
             return LegResult("failed", "REJECTED_NAV_DISABLED: this bridge does not run nav")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + step.maxSeconds
-        params = step.goal.model_dump()
-        if step.maxSpeedMps is not None:
-            params["max_speed_mps"] = step.maxSpeedMps
+        if params is None:
+            params = step.goal.model_dump()
+            if step.maxSpeedMps is not None:
+                params["max_speed_mps"] = step.maxSpeedMps
         command = Command(
             command_id=f"{owner}-leg-{uuid.uuid4().hex[:8]}",
             robot_id=self._robot_id,
-            type="NAV_GOTO",
+            type=command_type,
             label=step.label,
             params=params,
             initiated_by=owner,
