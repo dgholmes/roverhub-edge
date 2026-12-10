@@ -139,8 +139,8 @@ def _sync(root, cloud, system=None, map_id="", zones_file="", env=None, gate=Non
     gate = gate or build_zone_gate(zones_file, map_id, 0.4)
     sync = MapSync(map_id=map_id, zones_file=zones_file, nav_env_file=str(env or root / "nav.env"),
                    fetch=cloud.fetch, link=None, zone_gate=gate,
-                   on_hash=lambda dev, relocalise: told.append((dev, relocalise)),
-                   on_switch=lambda m, z, dev: switched.append((m, z, dev)),
+                   on_hash=lambda dev, relocalise, *rest: told.append((dev, relocalise)),
+                   on_switch=lambda m, z, dev, **kw: switched.append((m, z, dev)),
                    system=system or FakeSystem(), maps_root=str(root / "maps"))
     return sync, gate, switched
 
@@ -704,7 +704,7 @@ def test_main_wires_the_switch_and_nav_localised():
     assert switched.index('nav_localised.set(False, f"Use this map switched to {map_id}")') < switched.index(
         "sender.set_nav_map(map_id, device)")
     assert "nav_link.on_localiser = nav_localised.localiser" in src
-    assert "pose_memory.map_switched(map_id, device.hash, device.problem)" in src
+    assert "pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)" in src
     assert "retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)" in src
 
 
