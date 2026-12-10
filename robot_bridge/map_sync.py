@@ -100,6 +100,46 @@ shielded, and a cancellation waits for them before deciding whether to undo;
 only the download and the build are under PREPARE_BUDGET_S, never the
 install. A PID of 1 or below is never signalled (signalable).
 
+THE FRAME (2026-12-10, operator)
+--------------------------------
+`relocalise` says AMCL's map was reloaded, and AMCL starts over on it. Whether
+the robot's saved position (pose_memory.py) still means anything is another
+question: it does whenever the map FRAME stayed put, which every map edit
+does (Clean 3D, a grid or planning edit, zones). So each sync and each Use
+this map of the map already running also says `frame_moved`: the localisation
+grid's width, height, resolution or origin differ (map_hash's grid entry
+without its pixels -- `grid_frame`), or a side cannot be read. The saved pose
+is cleared only then (or for another map id); otherwise it is kept, re-keyed
+to the new hash, for the lidar to confirm. The ack's words are unchanged.
+
+THE LOCALISATION CLOUD (2026-12-10, "2D tracks, 3D finds")
+---------------------------------------------------------
+A map made from an external scan has no survey on the device, so the 3-D
+finder (nav_stack/cloud_finder_node.py) had no cloud to search. The backend
+now keeps one per scan floor (its maps/localisation_cloud.py: the cleaned scan
+points in the map frame, thinned as survey_pipeline/localisation_cloud.py
+thins a survey's) and serves it as the floor's artifacts
+`localisation_cloud_meta` (the .json, as survey_pipeline writes it: map_id,
+floor_index, levelling, floor_z_m, points, voxel_m, z_band_m, sha256 ...) and
+`localisation_cloud` (the .pcd, x y z float32, binary). After a sync, and
+inside a Use this map before the nav stack restarts, `sync_cloud` fetches the
+record; when its sha256 is not the one already beside the map it downloads the
+.pcd, checks the sha256 and writes both next to the localisation grid:
+
+    <map dir>/floor<i>_localisation_cloud.pcd   (pcd first, then the json)
+    <map dir>/floor<i>_localisation_cloud.json
+
+-- `<map dir>` the directory of the localisation yaml (~/maps/<map_id>/ for a
+map chosen from the console) -- and removes the finder's .npz caches of the old
+one. nav_service.sh prefers that cloud for the finder. The cloud is not part of
+the map hash, never decides `relocalise` or `frame_moved`, and never fails a
+command: a backend without it (404), a robot survey's map (the device keeps
+its own under ~/surveys), a download that fails or a record that does not name
+this map and floor leave everything exactly as before, logged. A sync fetches
+it in the background after its ack (`cloud_task`); a finder that is already
+running loads a replaced cloud at its next request, one that is not starts at
+the next nav start (Use this map restarts it).
+
 Stdlib only (urllib, like snapshots.py and audio_clips.py), and no numpy: the
 bridge never imports it. map_hash is imported lazily, like map_integrity does.
 """
@@ -107,6 +147,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -435,11 +476,47 @@ def zones_document(map_id: str, zones: List[dict]) -> bytes:
 @dataclass
 class Plan:
     """What a sync writes: target path -> new bytes, per part, for the parts
-    that changed. `staged_hash` is the staged files' content hash."""
+    that changed. `staged_hash` is the staged files' content hash.
+    `frame_moved`: the localisation grid changed and its frame with it
+    (THE FRAME); False when it did not change or only its pixels did."""
 
     staged_hash: str
     changed: List[str]
     writes: Dict[str, Dict[str, bytes]] = field(default_factory=dict)
+    frame_moved: bool = False
+
+
+# map_hash's grid entry, less its pixels: what places the grid in the map frame.
+FRAME_KEYS = ("width", "height", "resolution_m", "origin_xy_m")
+
+
+def grid_frame(entry) -> Optional[tuple]:
+    """The frame of a map_hash grid entry (FRAME_KEYS), or None when there is
+    no entry or it could not be read ("unreadable")."""
+    if not isinstance(entry, dict) or any(key not in entry for key in FRAME_KEYS):
+        return None
+    return tuple(tuple(entry[key]) if isinstance(entry[key], list) else entry[key] for key in FRAME_KEYS)
+
+
+def frame_moved(before, after) -> bool:
+    """Whether two map_hash grid entries put their grids in different frames
+    (THE FRAME). A side that cannot be read counts as moved: never keep a
+    saved pose on a guess."""
+    old, new = grid_frame(before), grid_frame(after)
+    return old is None or new is None or old != new
+
+
+def yaml_grid_entry(yaml_path: Optional[str]):
+    """map_hash's grid entry of the grid a Nav2 yaml names, or None when it
+    cannot be read. Blocking."""
+    from shared.schemas.map_hash import MapHashError, grid_entry_from_yaml
+
+    if not yaml_path:
+        return None
+    try:
+        return grid_entry_from_yaml(yaml_path)
+    except (MapHashError, OSError, ValueError, TypeError):
+        return None
 
 
 def _read(path: str) -> Optional[bytes]:
@@ -535,15 +612,89 @@ def build_plan(files: NavFiles, map_id: str, site_map: dict, floor_index: int,
     current_paths = {"localisation": files.map_yaml, "planning": files.planning_yaml, "zones": files.zones_file}
     changed = []
     writes: Dict[str, Dict[str, bytes]] = {}
+    moved = False
     for kind in PARTS:
         if kind not in final:
             continue
-        if _part_entry(kind, current_paths[kind], map_id) == _part_entry(kind, staged_paths[kind], map_id):
+        current_entry = _part_entry(kind, current_paths[kind], map_id)
+        staged_entry = _part_entry(kind, staged_paths[kind], map_id)
+        if current_entry == staged_entry:
             continue
         changed.append(kind)
+        if kind == "localisation":
+            moved = frame_moved(current_entry, staged_entry)
         # Within a part, only the files whose bytes differ.
         writes[kind] = {path: data for path, data in final[kind].items() if _read(path) != data}
-    return Plan(staged_hash, changed, writes)
+    return Plan(staged_hash, changed, writes, moved)
+
+
+# --- the localisation cloud (THE LOCALISATION CLOUD) -------------------------------
+
+CLOUD_KIND = "localisation_cloud"
+CLOUD_META_KIND = "localisation_cloud_meta"
+# A Use this map waits this long for the cloud before restarting the nav stack
+# without it (USE_NAV_MAP_BUDGET_S is 300 s: prepare 90, restart 90 + 5).
+CLOUD_BUDGET_S = 45.0
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def cloud_paths(map_dir: str, floor_index: int) -> Tuple[str, str]:
+    """(pcd, json) of a floor's localisation cloud beside its map files."""
+    stem = os.path.join(map_dir, f"floor{int(floor_index)}_localisation_cloud")
+    return stem + ".pcd", stem + ".json"
+
+
+def _read_json_file(path: str) -> Optional[dict]:
+    data = _read(path)
+    if data is None:
+        return None
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def check_cloud_meta(doc: object, map_id: str, floor_index: int) -> str:
+    """The record's sha256, or MapSyncError saying why the record cannot be
+    used: it must name this map and floor, as nav_service.sh's cloud_of_map
+    checks before it uses one."""
+    if not isinstance(doc, dict):
+        raise MapSyncError("the localisation cloud's record is not an object")
+    if doc.get("map_id") != map_id or doc.get("floor_index") != floor_index:
+        raise MapSyncError(f"the localisation cloud's record names map {doc.get('map_id')!r} floor "
+                           f"{doc.get('floor_index')!r}, not {map_id!r} floor {floor_index}")
+    sha = doc.get("sha256")
+    if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+        raise MapSyncError("the localisation cloud's record has no sha256")
+    return sha
+
+
+def write_cloud(map_dir: str, floor_index: int, pcd: bytes, meta: dict) -> str:
+    """Write the cloud and its record beside the map (pcd first, then the
+    json, each to a temporary name renamed into place, so nav_service.sh never
+    sees a record without its cloud), then remove the finder's caches of any
+    older cloud there. Returns the pcd's path. Blocking."""
+    os.makedirs(map_dir, exist_ok=True)
+    pcd_path, meta_path = cloud_paths(map_dir, floor_index)
+    _install_atomically(pcd_path, pcd)
+    _install_atomically(meta_path, (json.dumps(meta, indent=2) + "\n").encode("utf-8"))
+    # cloud_localiser_node.cache_path_for: <stem>.<key>.localiser.npz, the key
+    # the cloud's and the planning grid's sha256. A new cloud never uses an old
+    # one; the next request builds its own.
+    stem = os.path.splitext(os.path.basename(pcd_path))[0]
+    for old in glob.glob(os.path.join(glob.escape(map_dir), glob.escape(stem) + ".*.localiser.npz")):
+        try:
+            os.remove(old)
+        except OSError as exc:
+            logger.warning("map sync: could not remove the old finder cache %s: %s", old, exc)
+    return pcd_path
+
+
+def _install_atomically(path: str, data: bytes) -> None:
+    tmp = path + ".tmp"
+    _fsync_write(tmp, data)
+    os.replace(tmp, path)
 
 
 # --- replacing them -------------------------------------------------------------
@@ -722,12 +873,14 @@ class MapSync:
 
     `fetch(path) -> bytes` downloads from the cloud (http_fetch); `link` is
     the NavLink (load_map); `zone_gate` the bridge's NavZoneGate; and
-    `on_hash(DeviceMapHash, relocalise)` is told the device's new hash after
-    every sync that touched anything, successful or restored."""
+    `on_hash(DeviceMapHash, relocalise, frame_moved)` is told the device's
+    new hash after every sync that touched anything, successful or restored
+    (THE FRAME); `on_switch(map_id, zones_file, DeviceMapHash, frame_moved=)`
+    after a Use this map."""
 
     def __init__(self, *, map_id: str, zones_file: str, nav_env_file: str, fetch: Callable[[str], bytes],
-                 link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None],
-                 on_switch: Optional[Callable[[str, str, DeviceMapHash], None]] = None,
+                 link, zone_gate, on_hash: Callable[[DeviceMapHash, bool, bool], None],
+                 on_switch: Optional[Callable[..., None]] = None,
                  system: Optional[NavServiceSystem] = None, maps_root: str = "",
                  budget: Optional[dict] = None) -> None:
         self._map_id = map_id
@@ -754,6 +907,9 @@ class MapSync:
         # or None. Cancelled by the next "Use this map" once its signal has
         # gone; asyncio.run cancels it when the bridge stops.
         self._recovery: Optional["asyncio.Task"] = None
+        # The localisation cloud a sync fetches after its ack (THE
+        # LOCALISATION CLOUD), or None. Tests await it.
+        self.cloud_task: Optional["asyncio.Task"] = None
 
     @property
     def map_id(self) -> str:
@@ -797,11 +953,69 @@ class MapSync:
                                "or unreachable?); nothing was changed") from None
         if not plan.changed:
             device = await asyncio.to_thread(device_map_hash, map_id, self._zones_file, self._nav_env_file)
-            self._tell(device, False)
+            self._tell(device, False, frame_moved=False)
+            self._cloud_after(map_id, floor_index, os.path.dirname(files.map_yaml))
             return {"map_hash": map_hash, "changed": [], "relocalise": False}
 
         # 4-6. Replace, make live, verify; restore on any failure.
-        return await self._apply(files, plan, map_hash)
+        result = await self._apply(files, plan, map_hash)
+        self._cloud_after(map_id, floor_index, os.path.dirname(files.map_yaml))
+        return result
+
+    def _cloud_after(self, map_id: str, floor_index: int, map_dir: str) -> None:
+        """Fetch the localisation cloud in the background, after the ack (THE
+        LOCALISATION CLOUD). Never raises."""
+        try:
+            task = asyncio.ensure_future(self.sync_cloud(map_id, floor_index, map_dir))
+            task.add_done_callback(_log_unretrieved)
+            self.cloud_task = task
+        except Exception:  # noqa: BLE001 -- the sync is done; the cloud is a nicety
+            logger.exception("map sync: could not start fetching the localisation cloud")
+
+    async def sync_cloud(self, map_id: str, floor_index: int, map_dir: str) -> str:
+        """Make `map_dir`'s localisation cloud for this floor the cloud's (THE
+        LOCALISATION CLOUD). Returns "updated", "current" or "none" (no cloud
+        to have, or it could not be had -- logged). Never raises."""
+        quoted = urllib.parse.quote(map_id, safe="")
+        base = f"/maps/{quoted}/floors/{int(floor_index)}/"
+        try:
+            try:
+                raw = await asyncio.to_thread(self._fetch, base + CLOUD_META_KIND)
+            except MapSyncError as exc:
+                logger.info("map sync: no localisation cloud for map %s floor %d from the cloud (%s); the 3-D "
+                            "finder uses what this device already has", map_id, floor_index, exc)
+                return "none"
+            try:
+                meta = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                raise MapSyncError("the localisation cloud's record is not JSON") from None
+            sha = check_cloud_meta(meta, map_id, floor_index)
+            pcd_path, meta_path = cloud_paths(map_dir, floor_index)
+            have = await asyncio.to_thread(_read_json_file, meta_path)
+            if have is not None and have.get("sha256") == sha and os.path.isfile(pcd_path):
+                logger.info("map sync: the localisation cloud of map %s floor %d is current (%s)", map_id,
+                            floor_index, sha[:12])
+                return "current"
+            pcd = await asyncio.to_thread(self._fetch, base + CLOUD_KIND)
+            got = hashlib.sha256(pcd).hexdigest()
+            if got != sha:
+                raise MapSyncError(f"the downloaded localisation cloud hashes to {got[:12]}, its record says "
+                                   f"{sha[:12]}")
+            if b"\nDATA binary" not in pcd[:4096] and b"\nDATA ascii" not in pcd[:4096]:
+                raise MapSyncError("the downloaded localisation cloud is not an uncompressed PCD")
+            meta = {**meta, "downloaded_at": utc_now().isoformat(), "downloaded_by": "robot_bridge/map_sync.py"}
+            path = await asyncio.to_thread(write_cloud, map_dir, floor_index, pcd, meta)
+            logger.info("map sync: wrote map %s floor %d's localisation cloud to %s (%s points, %.1f MB, %s); the "
+                        "3-D finder uses it from the next nav start", map_id, floor_index, path,
+                        meta.get("points", "?"), len(pcd) / 1e6, sha[:12])
+            return "updated"
+        except MapSyncError as exc:
+            logger.warning("map sync: the localisation cloud of map %s floor %d was not updated: %s", map_id,
+                           floor_index, exc)
+        except Exception:  # noqa: BLE001 -- never fails the map it came with
+            logger.exception("map sync: fetching the localisation cloud of map %s floor %d failed", map_id,
+                             floor_index)
+        return "none"
 
     async def _prepare(self, map_hash: str, floor_index: int) -> "Tuple[NavFiles, Plan]":
         """Steps 1-3: read the device's files, download, build and hash.
@@ -900,16 +1114,19 @@ class MapSync:
             reason = exc if isinstance(exc, MapSyncError) else f"{type(exc).__name__}: {exc}"
             if not isinstance(exc, MapSyncError):
                 logger.exception("map sync failed")
-            raise MapSyncError(await self._restore(files, replaced, loaded, stamp, str(reason))) from None
+            raise MapSyncError(await self._restore(files, replaced, loaded, stamp, str(reason),
+                                                   frame_moved=plan.frame_moved)) from None
         finally:
             for items in replaced.values():
                 for item in items:
                     await asyncio.to_thread(prune_backups, item.path)
         relocalise = "localisation" in plan.changed
-        self._tell(device, relocalise)
+        self._tell(device, relocalise, frame_moved=plan.frame_moved)
         logger.info("map sync: done -- this robot now runs map %s version %s (%s)%s", self._map_id,
                     map_hash[:12], ", ".join(plan.changed),
-                    "; its position must be set again" if relocalise else "")
+                    ("; the localisation grid's frame moved: its position must be set again" if plan.frame_moved
+                     else "; the localisation grid's frame is unchanged: its saved position is kept for the "
+                          "lidar to confirm") if relocalise else "")
         return {"map_hash": map_hash, "changed": list(plan.changed), "relocalise": relocalise}
 
     async def _activate(self, files: NavFiles, parts: List[str], loaded: List[str]) -> None:
@@ -957,9 +1174,10 @@ class MapSync:
                 logger.error("map sync cancelled: could not restore %s: %s", item.path, exc)
 
     async def _restore(self, files: NavFiles, replaced: Dict[str, List[Replaced]], loaded: List[str],
-                       stamp: str, reason: str) -> str:
+                       stamp: str, reason: str, frame_moved: bool = True) -> str:
         """Put every replaced file back, reload what had been touched, publish
-        the hash. Returns the command's failure reason."""
+        the hash. Returns the command's failure reason. `frame_moved` is the
+        plan's: AMCL ran on that frame meanwhile if its grid was reloaded."""
         if not replaced:
             logger.warning("map sync failed before any file was replaced: %s", reason)
             return f"{reason}; nothing was changed"
@@ -997,7 +1215,7 @@ class MapSync:
                 refuse("the map files could not be restored after a failed Send to robot ("
                        + "; ".join(problems) + ") -- restart the nav stack and the bridge")
         device = await asyncio.to_thread(device_map_hash, self._map_id, self._zones_file, self._nav_env_file)
-        self._tell(device, relocalise)
+        self._tell(device, relocalise, frame_moved=frame_moved)
         words = f"{reason}; the previous map was restored"
         if problems:
             words = f"{reason}; restoring the previous map failed too ({'; '.join(problems)}) -- nav goals are " \
@@ -1197,7 +1415,18 @@ class MapSync:
                 f"sudo systemctl restart {system.unit}, then try again")
         logger.info("use map: making map %s floor %d version %s this robot's map (it runs %s)", map_id,
                     floor_index, map_hash[:12], self._map_id or "no map")
+        # The same map again (THE FRAME): its grid as the nav stack runs it
+        # now, to tell whether the frame moved. Another map always moves it.
+        before = await asyncio.to_thread(self._running_grid) if map_id == self._map_id else None
         choice, replaced, stamp = await self.install_new_map(map_id, floor_index, map_hash)
+        # Before the restart, so nav_service.sh finds the map's own cloud for
+        # the 3-D finder when it starts (THE LOCALISATION CLOUD).
+        try:
+            await asyncio.wait_for(self.sync_cloud(map_id, floor_index, os.path.dirname(choice.map_yaml)),
+                                   CLOUD_BUDGET_S)
+        except asyncio.TimeoutError:
+            logger.warning("use map: the localisation cloud took longer than %gs; going on without it (the 3-D "
+                           "finder uses whatever this device already has)", CLOUD_BUDGET_S)
         previous = await asyncio.to_thread(nav_map_choice.read_bytes)
 
         def undo(why: str) -> str:
@@ -1243,11 +1472,13 @@ class MapSync:
             logger.error("use map: could not remove the map hold %s (%s); the bridge will start with no map -- "
                          "delete it on the device", nav_map_choice.hold_path(), exc)
         device = await asyncio.to_thread(device_map_hash, map_id, choice.zones_file, self._nav_env_file)
+        moved = True if before is None else frame_moved(before, await asyncio.to_thread(yaml_grid_entry,
+                                                                                         choice.map_yaml))
         self._map_id, self._zones_file = map_id, choice.zones_file
         zone_problem = self._zone_gate.reload(choice.zones_file, map_id)
         try:
             if self._on_switch is not None:
-                self._on_switch(map_id, choice.zones_file, device)
+                self._on_switch(map_id, choice.zones_file, device, frame_moved=moved)
         except Exception:  # noqa: BLE001 -- the switch has happened; telling must not undo it
             logger.exception("use map: telling the bridge about the new map failed")
         problems = []
@@ -1359,15 +1590,24 @@ class MapSync:
         logger.info("use map: the nav stack came back (MainPID %d) %.0fs after the switch; nav goals are accepted "
                     "again; set the robot's position", new_pid, loop.time() - switched_at)
 
-    def _tell(self, device: DeviceMapHash, relocalise: bool) -> None:
+    def _running_grid(self):
+        """map_hash's entry of the localisation grid the nav stack runs now
+        (the choice's, else nav.env's), or None. Blocking."""
         try:
-            self._on_hash(device, relocalise)
+            files = resolve_nav_files(self._zones_file, self._nav_env_file)
+        except MapSyncError:
+            return None
+        return yaml_grid_entry(files.map_yaml)
+
+    def _tell(self, device: DeviceMapHash, relocalise: bool, frame_moved: bool = True) -> None:
+        try:
+            self._on_hash(device, relocalise, frame_moved)
         except Exception:  # noqa: BLE001 -- publishing must not undo a sync
             logger.exception("map sync: publishing the new map hash failed")
 
 
-def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bool], None],
-                   on_switch: Optional[Callable[[str, str, DeviceMapHash], None]] = None) -> Optional[MapSync]:
+def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bool, bool], None],
+                   on_switch: Optional[Callable[..., None]] = None) -> Optional[MapSync]:
     """The device's MapSync, or None: with nav off (no relay link, no zone
     gate), and on a device whose shared/ predates SYNC_MAP (0.0.26), where
     SYNC_MAP is then refused as unknown before it gets here."""

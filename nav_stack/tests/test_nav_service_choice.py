@@ -413,3 +413,54 @@ def test_nav_cloud_pcd_feeds_the_finder_only_when_it_is_the_chosen_maps(tmp_path
         assert len(got) == 1 and got[0].endswith("srv/localisation_cloud.pcd")
     else:
         assert got == [] and "no 3-D finder (AMCL alone)" in r.stderr
+
+
+# ---- the map's own cloud, sent with it (map_sync THE LOCALISATION CLOUD, 2026-12-10) ----
+
+def _own_cloud(maps, map_id, floor=0):
+    pcd = maps / f"floor{floor}_localisation_cloud.pcd"
+    pcd.write_bytes(b"pcd")
+    (maps / f"floor{floor}_localisation_cloud.json").write_text(
+        json.dumps({"map_id": map_id, "floor_index": floor}))
+    return pcd
+
+
+@needs_bash
+def test_the_maps_own_cloud_is_preferred_over_the_surveys(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    _survey_cloud(tmp_path, "s-2", "map-new", mtime=4_000_000_000)   # newer, but a survey's
+    _own_cloud(new, "map-new")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = _finder_args(r)
+    assert len(got) == 1 and got[0].endswith("new/floor0_localisation_cloud.pcd"), got
+    assert "own localisation cloud (sent with the map)" in r.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("cloud_map, floor", [("map-old", 0), ("map-new", 1)])
+def test_a_cloud_beside_the_map_that_names_another_map_or_floor_is_passed_over(tmp_path, stubs, cloud_map, floor):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    pcd = _own_cloud(new, cloud_map)
+    if floor != 0:                                   # a floor-1 record under floor 0's name
+        (new / "floor0_localisation_cloud.json").write_text(json.dumps({"map_id": cloud_map, "floor_index": 1}))
+    _survey_cloud(tmp_path, "s-1", "map-new")
+    r = _run(tmp_path, stubs, _env(old), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr          # never a refusal
+    got = _finder_args(r)
+    assert len(got) == 1 and got[0].endswith("surveys/s-1/pipeline/localisation_cloud.pcd"), got
+    assert f"{pcd.name}" in r.stderr and "not used for the 3-D finder" in r.stderr
+
+
+@needs_bash
+def test_nav_cloud_pcd_still_wins_over_the_maps_own_cloud(tmp_path, stubs):
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    _own_cloud(new, "map-new")
+    pcd = _cloud(tmp_path, {"map_id": "map-new", "floor_index": 0})
+    r = _run(tmp_path, stubs, _env(old) + f"NAV_CLOUD_PCD={_bash_path(pcd)}\n", "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = _finder_args(r)
+    assert len(got) == 1 and got[0].endswith("srv/localisation_cloud.pcd"), got
