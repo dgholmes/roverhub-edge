@@ -126,6 +126,10 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "GREET", "SET_GREETER",
     # Setting the device clock (0.0.40) restarts the nav stack: a person's.
     "SYNC_CLOCK",
+    # Changing floor (0.0.45) moves where every later goal lands, like
+    # RESET_POSITION. A stairs step changes floor through the bridge's own
+    # floor_switch API, never as a command.
+    "SET_FLOOR",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -165,7 +169,9 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
                                          "USE_NAV_MAP",
                                          # Nor a bridge to restart: the survey
                                          # would end half-recorded (0.0.29).
-                                         "SET_SITE"})
+                                         "SET_SITE",
+                                         # Nor map servers to swap (0.0.45).
+                                         "SET_FLOOR"})
 
 # While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
 # map files are being replaced and reloaded, so nothing may start that walks
@@ -180,7 +186,9 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
 MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
                                            "START_SURVEY", "REPROCESS_SURVEY", "SET_SITE",
                                            # Return home walks like NAV_GOTO (0.0.33).
-                                           "RETURN"})
+                                           "RETURN",
+                                           # Changing floor reloads the map servers (0.0.45).
+                                           "SET_FLOOR"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -288,6 +296,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
+    # Changing floor (0.0.45) moves nothing: it re-seeds the localiser.
+    "SET_FLOOR",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",

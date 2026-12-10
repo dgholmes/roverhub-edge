@@ -250,6 +250,9 @@ def expected_duration_s(command: Command) -> float:
         return MAP_SYNC_BUDGET_S
     if command.type == "USE_NAV_MAP":
         return USE_NAV_MAP_BUDGET_S
+    if command.type == "SET_FLOOR":
+        # floor_switch.SET_FLOOR_BUDGET_S: the swap and its relocalise.
+        return SET_FLOOR_BUDGET_S
     if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
         # The costmaps are cleared before the goal is sent again.
         return CLEAR_COSTMAPS_TIMEOUT_S
@@ -280,6 +283,11 @@ def _volume_fraction(params: dict) -> float:
     return max(0.0, min(100.0, volume_pct)) / 100.0
 
 
+# SET_FLOOR (0.0.45): the swap's own budget (floor_switch.py); the command's
+# timeout is this plus the grace margin.
+SET_FLOOR_BUDGET_S = 15.0
+
+
 def _chosen_floor(map_id: str) -> Optional[int]:
     """The floor "Use this map" chose, when it chose `map_id`; else None (no
     choice, another map's, or a choice that cannot be read -- map_sync then
@@ -307,6 +315,7 @@ SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
     "SET_LIDAR_MOUNT", "RETURN",
+    "SET_FLOOR",
 })
 SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
@@ -548,6 +557,9 @@ class CommandSender:
         # Set position the 2-D match could not confirm is searched for on the
         # survey's cloud near the operator's pose. Set by main; None as before.
         self.cloud_finder = None
+        # floor_switch.FloorSwitcher, or None (nav off): SET_FLOOR's swap,
+        # wired by main like the cloud finder (multi-floor, 0.0.45).
+        self.floor_switcher = None
         # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
         # RESET_POSITION names the map it was picked on, and is refused when
         # it differs; with nav on and none configured, both are refused.
@@ -1358,6 +1370,8 @@ class CommandSender:
             command.result = await self._sync_map(params)
         elif command.type == "USE_NAV_MAP":
             command.result = await self._use_nav_map(params)
+        elif command.type == "SET_FLOOR":
+            command.result = await self._set_floor(params)
         elif command.type == "SET_SITE":
             command.result = await self._set_site(params)
         elif command.type == "SET_DETECTION":
@@ -1503,14 +1517,9 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: this robot is set up for map {self._nav_map_id!r}, not "
                 f"{request.map_id!r} -- its NAV_MAP_ID names the map it runs")
-        chosen_floor = await asyncio.to_thread(_chosen_floor, request.map_id)
-        if chosen_floor is not None and chosen_floor != request.floor_index:
-            # "Use this map" chose another floor of this map: a sync would put
-            # this floor's grids into the chosen floor's files (final review M4).
-            raise SdkExecutionError(
-                f"REJECTED_NAV_MAP_MISMATCH: this robot runs floor {chosen_floor} of map {request.map_id!r}, "
-                f"not floor {request.floor_index} -- use \"Use this map\" for floor {request.floor_index} "
-                "to change floors")
+        # Another floor of this map (multi-floor, 0.0.45): map_sync updates
+        # that floor's own files when the device holds it, and refuses
+        # REJECTED_FLOOR_NOT_HELD otherwise -- never this floor's files.
         # Synchronous from here to begin().
         if self._site_moving:
             # A move started during the await above (fix round 3): _execute's
@@ -1540,6 +1549,52 @@ class CommandSender:
             return await asyncio.shield(task)
         except MapSyncError as exc:
             raise SdkExecutionError(f"sending the map failed: {exc}") from None
+
+    # -- changing floor (SET_FLOOR, 0.0.45) -----------------------------------
+
+    def floor_busy_reason(self, internal: bool) -> Optional[str]:
+        """Why the floor may not be changed now, or None: floor_switch's
+        `busy`. `internal` (the bridge's own swap, a stairs step) skips the
+        run check only -- the run is the one changing floor."""
+        if self._site_moving:
+            return SITE_MOVING_REFUSAL
+        if self._safety.estop_active:
+            return "REJECTED_ESTOP: the robot is in E-Stop -- release it before changing floor"
+        if not internal and self._mission_run_exists():
+            return "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before changing floor"
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            return "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before changing floor"
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            return "REJECTED_SURVEY_ACTIVE: a survey is recording or being processed -- wait until it is done"
+        return None
+
+    async def _set_floor(self, params: dict) -> dict:
+        """SET_FLOOR: make another floor of this robot's map the active one,
+        in place (floor_switch.FloorSwitcher.switch_floor). Returns the ack's
+        result; every refusal and failure is the switcher's, named."""
+        switcher = self.floor_switcher
+        if switcher is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_DISABLED: nav is not on on this robot (NAV_ENABLED is not true), so it has no "
+                "floors to change between")
+        from shared.schemas import commands as schema
+
+        model = getattr(schema, "SetFloorParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_FLOOR_UNAVAILABLE: this robot's shared/ is older than 0.0.45")
+        request = _validated(model, params, ("floor_index",))
+        if self._nav_map_id is None or request.map_id != self._nav_map_id:
+            raise SdkExecutionError(
+                f"REJECTED_NAV_MAP_MISMATCH: this robot runs map {self._nav_map_id!r}, not {request.map_id!r}")
+        pose = None if request.pose is None else (request.pose.x_m, request.pose.y_m, request.pose.yaw_rad)
+        from floor_switch import FloorSwitchError
+
+        try:
+            return await switcher.switch_floor(request.floor_index, pose, internal=False)
+        except FloorSwitchError as exc:
+            raise SdkExecutionError(str(exc)) from None
 
     # -- "Use this map" (0.0.29) ---------------------------------------------
 

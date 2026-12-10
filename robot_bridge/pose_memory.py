@@ -328,6 +328,8 @@ class PoseMemory:
         # Monotonic time of the last floor switch: a pose sample or a verdict
         # from before it describes the old floor's frame and is never saved.
         self._floor_switched_at: Optional[float] = None
+        # True from a floor swap until its relocalise ends (floor_settled).
+        self._floor_hold = False
         self._robot_id = robot_id
         self._map_id = map_id
         self._map_hash = map_hash
@@ -381,6 +383,8 @@ class PoseMemory:
             logger.info("the robot's position was set after it was cleared; saving it again")
         sample = self._link.last_pose
         if sample is None or now - sample.captured_at > SAVE_FRESH_S or sample.cov_xy > SAVE_COV_XY_LIMIT:
+            return None
+        if self._floor_hold:
             return None
         switched = self._floor_switched_at
         if switched is not None and sample.captured_at <= switched:
@@ -533,6 +537,7 @@ class PoseMemory:
                     frame_moved = True  # another floor is another frame
                 self._floor = int(floor_index)
             self._floor_switched_at = None
+            self._floor_hold = False
             if old and map_id == old and not frame_moved and map_hash is not None:
                 self._keep(previous, map_hash, f"map {map_id} was used again with its frame unchanged")
             else:
@@ -552,10 +557,28 @@ class PoseMemory:
             self._last_written = None
             self._last_write_at = None
             self._floor_switched_at = self._clock()
+            # Nothing is saved on the new floor until the swap's 3-D
+            # confirmation (floor_settled): a 2-D scan match of the swap's own
+            # /initialpose is not the lidar's word on a floor.
+            self._floor_hold = True
             logger.info("saving the robot's position on floor %d of map %s from the lidar's next confirmation",
                         self._floor, self._map_id)
         except Exception:  # noqa: BLE001
             logger.exception("updating the saved position for a floor change failed")
+
+    def floor_settled(self, confirmed: bool) -> None:
+        """The swap's relocalise ended (floor_switch.py phase b). Confirmed:
+        poses are saved from the next good verdict. Not: none until a person
+        places the robot again (the link's next placement). Never raises."""
+        try:
+            if not self._floor_hold:
+                return
+            self._floor_hold = False
+            if not confirmed:
+                self._placements_at_invalidate = self._link.placements
+                logger.info("the floor swap was not confirmed; the position is saved again once it is set")
+        except Exception:  # noqa: BLE001
+            logger.exception("updating the saved position after a floor change failed")
 
     def close(self) -> None:
         """A last save on the way out, then wait (bounded) for the disk.

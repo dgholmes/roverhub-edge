@@ -34,7 +34,7 @@ from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
-from map_sync import NavServiceSystem, build_map_sync, sigint_nav_unit
+from map_sync import NavServiceSystem, build_map_sync, read_floor_facts, sigint_nav_unit
 from nav_localised import NavLocalised
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
@@ -149,6 +149,12 @@ class _LatestState:
         # | "stop" with nav on, None with it off (the console hides the
         # setting). Rides on every publish like nav_goal.
         self.nav_stuck_policy: str | None = None
+        # Multi-floor maps (0.0.45): the floor nav runs on, every held floor's
+        # content hash ("0", "1", ...) and the building record's hash. None /
+        # {} with nav off or before the first reading. Ride on every publish.
+        self.nav_floor_index: int | None = None
+        self.nav_floor_hashes: dict = {}
+        self.building_hash: str | None = None
         # NAV_CLOCK time of the last poll the robot answered; None before the
         # first. A failed poll keeps everything above, so only this says it
         # is current (nav_supervisor.STATE_STALE_S).
@@ -198,6 +204,10 @@ def build_state_update(
         # Greeter mode's status (0.0.36, greeter.py); a keyword like the two
         # above. None when this bridge runs no watcher.
         greeter=greeter,
+        # Multi-floor maps (0.0.45): keywords, dropped by an older shared/.
+        nav_floor_index=latest_state.nav_floor_index,
+        nav_floor_hashes=dict(latest_state.nav_floor_hashes),
+        building_hash=latest_state.building_hash,
     )
 
 
@@ -1303,6 +1313,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     zone_gate = None
     if nav_link is not None:
         zone_gate = build_zone_gate(config.nav_zones_file, config.nav_map_id, config.nav_zone_margin_m)
+        # The active floor's zones only (multi-floor, 0.0.45): the choice's floor.
+        zone_gate.set_floor(getattr(map_hash, "floor_index", 0) or 0)
         nav = build_nav_controller(
             config, nav_link, drive, safety, position, latest_state, latest_battery.read,
             make_nav_status_handler(latest_state, publish_state,
@@ -1329,7 +1341,35 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # the device's new map hash to everything that checks or publishes it.
     # `frame_moved` (map_sync THE FRAME): only a moved frame clears the saved
     # pose; an edit in the same frame keeps it for the lidar to confirm.
+    # Multi-floor maps (0.0.45): what the device holds, for the registration
+    # and /state -- the active floor, every held floor's hash, the building
+    # record's hash. Re-read (off the loop: it hashes files) whenever the map,
+    # a floor or the building record may have changed.
+    nav_files = {"map_id": config.nav_map_id, "zones_file": config.nav_zones_file, "device": map_hash}
+
+    async def refresh_floors() -> None:
+        device = nav_files["device"]
+        if not config.nav_enabled or device is None or not nav_files["map_id"]:
+            return
+        try:
+            index, hashes, building = await asyncio.to_thread(
+                read_floor_facts, nav_files["map_id"], nav_files["zones_file"], device)
+        except Exception:  # noqa: BLE001 -- a stale reading must not stop the bridge
+            logger.exception("reading the floors this robot holds failed")
+            return
+        latest_state.nav_floor_index, latest_state.nav_floor_hashes = index, hashes
+        latest_state.building_hash = building
+        connection.nav_floor_index, connection.nav_floor_hashes = index, hashes
+        connection.building_hash = building
+        publish_registration()
+        publish_state()
+
+    def floors_changed() -> None:
+        asyncio.ensure_future(refresh_floors())
+
     def on_map_hash(device, relocalise: bool, frame_moved: bool = True) -> None:
+        nav_files["device"] = device
+        floors_changed()
         sender.set_nav_map_hash(device)
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
@@ -1345,19 +1385,23 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # too: the sender's word goes through NavLocalised.placement, which
         # under the cloud localiser a False does not move.
         nav_localised.set(False, f"Use this map switched to {map_id}")
+        nav_files.update(map_id=map_id, zones_file=zones_file, device=device)
+        floors_changed()
         sender.set_nav_map(map_id, device)
         connection.nav_map_id = map_id
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
         if pose_memory is not None:
-            pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)
+            pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved,
+                                     floor_index=getattr(device, "floor_index", None))
         else:
             logger.info("this bridge started with no map, so the robot's position is not saved or restored "
                         "until the bridge restarts")
         retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)
         publish_registration()
 
-    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)
+    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched,
+                              on_floors=floors_changed)
     if map_sync is not None:
         safety.map_sync_source = lambda: map_sync.active
 
@@ -1421,6 +1465,37 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         sender.cloud_finder = cloud_finder
         if pose_memory is not None:
             pose_memory.finder = cloud_finder
+
+    # Changing floor in place (SET_FLOOR, multi-floor, 0.0.45; floor_switch.py).
+    # Also the bridge's own API for a stairs step: sender.floor_switcher.
+    # switch_floor(floor_index, pose=None, internal=True).
+    def on_floor_switched(device, floor_index: int) -> None:
+        nav_localised.set(False, f"changed to floor {floor_index}")
+        nav_files["device"] = device
+        sender.set_nav_map(nav_files["map_id"], device)
+        connection.nav_map_hash = device.hash
+        (logger.info if device.hash else logger.warning)(describe_map_hash(device))
+        if pose_memory is not None:
+            pose_memory.floor_switched(floor_index, device.hash, device.problem)
+        floors_changed()
+        publish_registration()
+
+    def on_floor_localised(confirmed: bool) -> None:
+        nav_localised.set(confirmed, "the 3-D map " + ("confirmed" if confirmed else "did not confirm")
+                          + " the floor change")
+        if pose_memory is not None:
+            pose_memory.floor_settled(confirmed)
+
+    if map_sync is not None and nav_link is not None:
+        from floor_switch import FloorSwitcher
+
+        sender.floor_switcher = FloorSwitcher(
+            link=nav_link, map_sync=map_sync, zone_gate=zone_gate,
+            map_id=lambda: nav_files["map_id"], zones_file=lambda: nav_files["zones_file"],
+            nav_env_file=config.nav_env_file, busy=sender.floor_busy_reason,
+            localised=lambda: bool(nav_localised.value),
+            on_switched=on_floor_switched, on_localised=on_floor_localised)
+    floors_changed()
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
 

@@ -1882,8 +1882,29 @@ class MapSync:
             logger.exception("map sync: publishing the new map hash failed")
 
 
+def read_floor_facts(map_id: str, zones_file: str, device) -> "tuple[int | None, dict, str | None]":
+    """(active floor, every held floor's hash, the building record's hash)
+    for the registration and /state (multi-floor, 0.0.45). Blocking: it
+    hashes files. A floor whose files cannot be hashed is left out."""
+    import os
+
+    from floors import FloorError, read_building
+    from map_integrity import device_floor_hashes
+
+    if getattr(device, "map_yaml", None) is None:
+        return None, {}, None
+    hashes = device_floor_hashes(map_id, zones_file, device)
+    try:
+        building = read_building(os.path.dirname(device.map_yaml), map_id)
+    except FloorError as exc:
+        logger.warning("the building record cannot be read: %s", exc)
+        building = None
+    return getattr(device, "floor_index", 0), hashes, (building.building_hash if building is not None else None)
+
+
 def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bool, bool], None],
-                   on_switch: Optional[Callable[..., None]] = None) -> Optional[MapSync]:
+                   on_switch: Optional[Callable[..., None]] = None,
+                   on_floors: Optional[Callable[[], None]] = None) -> Optional[MapSync]:
     """The device's MapSync, or None: with nav off (no relay link, no zone
     gate), and on a device whose shared/ predates SYNC_MAP (0.0.26), where
     SYNC_MAP is then refused as unknown before it gets here."""
@@ -1901,6 +1922,7 @@ def build_map_sync(config, link, zone_gate, on_hash: Callable[[DeviceMapHash, bo
         map_id=config.nav_map_id, zones_file=config.nav_zones_file, nav_env_file=config.nav_env_file,
         fetch=http_fetch(config.cloud_api_url, config.cloud_api_key, max_bytes=budget["max_download_bytes"]),
         link=link, zone_gate=zone_gate, on_hash=on_hash, on_switch=on_switch, budget=budget,
+        on_floors=on_floors,
     )
 
 

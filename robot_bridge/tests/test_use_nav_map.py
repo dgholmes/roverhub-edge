@@ -699,7 +699,7 @@ def test_main_wires_the_switch_and_nav_localised():
     assert "connection.nav_localised = nav_localised.value" in src
     assert "nav_localised.survey_state(status.state)" in src
     assert "nav_localised.watch(NavServiceSystem(), drive_stop)" in src
-    assert "build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)" in src
+    assert "build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched," in src
     assert "sender.set_nav_map(map_id, device)" in src and "nav_localised_changed=nav_localised.placement," in src
     # Said directly too, before the sender: under the cloud localiser
     # placement(False) is ignored, and "Use this map" must still unplace.
@@ -707,7 +707,7 @@ def test_main_wires_the_switch_and_nav_localised():
     assert switched.index('nav_localised.set(False, f"Use this map switched to {map_id}")') < switched.index(
         "sender.set_nav_map(map_id, device)")
     assert "nav_link.on_localiser = nav_localised.localiser" in src
-    assert "pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)" in src
+    assert "pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved," in src
     assert "retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)" in src
 
 

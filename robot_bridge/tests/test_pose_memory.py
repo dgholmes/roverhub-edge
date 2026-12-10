@@ -1094,3 +1094,39 @@ def test_a_pose_saved_on_older_files_is_not_made_restorable_by_a_later_edit(tmp_
     memory.map_changed(NEW_HASH, None, relocalise=True, frame_moved=False)
     assert memory._writer.submitted == []
     assert memory.saved is not None and memory.saved.map_hash == "e" * 64
+
+
+# ---- floors (0.0.45, SET_FLOOR) ---------------------------------------------------------------
+
+
+def test_nothing_is_saved_on_a_new_floor_until_the_3d_map_confirms_it(tmp_path):
+    """A floor swap's own /initialpose matched in 2-D is not the lidar's word
+    on a floor: nothing is saved until floor_settled(True), and after an
+    unconfirmed swap nothing until a person places the robot again."""
+    from nav_link import LocalisationVerdict
+
+    clock = [10.0]
+    memory, link, _ = _memory(tmp_path)
+    memory._clock = lambda: clock[0]
+    memory.floor_switched(1, HASH, None)
+    clock[0] = 11.0
+    link.pose(1.0, 1.0, 0.0, at=11.0)
+    link.last_localisation = LocalisationVerdict(True, "a matched placement", 11.0, "placement")
+    assert memory._candidate(11.0) is None                      # held until the swap is settled
+    memory.floor_settled(False)
+    assert memory._candidate(11.0) is None                      # not confirmed: wait for a placement
+    link.placements += 1
+    assert memory._candidate(11.0) is not None
+
+
+def test_a_confirmed_swap_saves_from_the_next_good_verdict(tmp_path):
+    from nav_link import LocalisationVerdict
+
+    clock = [10.0]
+    memory, link, _ = _memory(tmp_path)
+    memory._clock = lambda: clock[0]
+    memory.floor_switched(1, HASH, None)
+    memory.floor_settled(True)
+    link.pose(1.0, 1.0, 0.0, at=11.0)
+    link.last_localisation = LocalisationVerdict(True, "the 3-D map", 11.0, "finder")
+    assert memory._candidate(11.0) is not None
