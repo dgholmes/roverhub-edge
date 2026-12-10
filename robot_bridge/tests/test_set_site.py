@@ -356,7 +356,9 @@ def test_the_site_move_lock_never_holds_a_stop():
                       "DELETE_SURVEY_RECORDING", "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL",
                       "FIND_MOVING", "NAV_GOTO", "RESET_POSITION", "SET_LIDAR_MOUNT",
                       # Return home walks like NAV_GOTO (0.0.33).
-                      "RETURN"}
+                      "RETURN",
+                      # Changing floor reloads the map servers (0.0.45).
+                      "SET_FLOOR"}
     for stop in ("ESTOP", "RESET_ESTOP", "STOP_MISSION", "RELEASE_CONTROL", "NAV_CANCEL", "STOP_SURVEY",
                  "SET_STATE", "DRIVE"):
         assert stop not in locked
@@ -758,21 +760,17 @@ def test_the_hold_is_fsynced_and_an_unreadable_one_still_holds(monkeypatch):
 # ---- fix round 3 (re-review of 600101e) ------------------------------------------------
 
 
-async def test_a_sync_map_whose_floor_check_spans_a_move_start_is_refused(make_config, monkeypatch):
-    """Round 3 item 1: M4's floor check awaits a thread after _execute's gate;
-    a move starting in that await must stop the sync before begin()."""
+async def test_a_sync_map_after_a_move_started_is_refused(make_config, monkeypatch):
+    """Round 3 item 1: a move that started after _execute's gate stops the
+    sync before begin(). (M4's floor check, whose await opened that window,
+    went with multi-floor maps, 0.0.45: map_sync now takes any held floor.)"""
     from tests.test_map_sync import MAP, FakeSync as SyncFake
 
     sync = SyncFake()
     safety = SafetyManager(make_config())
     sender = CommandSender(_StubAdapter(), safety, lambda c: None, battery_percent_provider=lambda: 80.0,
                            nav_map_id=MAP, map_sync=sync, site_id=HERE)
-
-    def _move_starts_meanwhile(map_id):
-        sender._site_moving = True
-        return None
-
-    monkeypatch.setattr(command_sender, "_chosen_floor", _move_starts_meanwhile)
+    sender._site_moving = True
     with pytest.raises(Exception) as caught:
         await sender._sync_map({"map_id": MAP, "floor_index": 0, "map_hash": "ab" * 32})
     assert str(caught.value).startswith("REJECTED_SITE_MOVING"), str(caught.value)
