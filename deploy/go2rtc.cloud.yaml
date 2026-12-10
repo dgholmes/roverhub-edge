@@ -1,0 +1,21 @@
+# Cloud mode overlay for go2rtc: a second -config, merged over go2rtc.yaml by
+# go2rtc itself (later files win, key by key). scripts/install_cloud_mode.sh adds
+# it to roverhub-go2rtc.service through a drop-in; without that drop-in the
+# device runs exactly as on the LAN.
+#
+# In cloud mode the browser never talks to this device. The server's MediaMTX
+# pulls each camera over the WireGuard tunnel (rtsp://10.66.0.2:8554/front|back)
+# and serves the browser itself. So:
+
+rtsp:
+  # Every interface, so the server can reach it on wg0. The device firewall
+  # (deploy/edge-cloud-firewall.nft) accepts 8554 only from 10.66.0.1 on wg0
+  # and from loopback (perception), and drops it from everything else. The
+  # stream is unblurred and go2rtc's RTSP server has no authentication: never
+  # load this file without that firewall.
+  listen: ":8554"
+
+webrtc:
+  # Nothing connects here in cloud mode; loopback keeps the media port shut to
+  # the LAN even before the firewall is loaded.
+  listen: "127.0.0.1:8555"

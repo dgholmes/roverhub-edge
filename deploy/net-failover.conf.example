@@ -12,6 +12,10 @@
 # router. Add the office server's LAN address to also catch a WiFi whose
 # router answers but nothing behind it does.
 #WIFI_PROBE_TARGETS="gateway"
+# In cloud mode (scripts/install_cloud_mode.sh) probe the server too: a WiFi
+# that reaches its router but not the server has lost the broker and the video
+# tunnel, so it counts as failed and the device moves to LTE.
+#WIFI_PROBE_TARGETS="gateway <VM public IP>"
 #LTE_PROBE_TARGETS="1.1.1.1 8.8.8.8"
 
 # Timing. Switch to LTE after FAIL_AFTER failed WiFi rounds, back after

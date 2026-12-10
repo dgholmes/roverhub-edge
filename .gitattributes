@@ -21,3 +21,5 @@ deploy/*.example text eol=lf
 # Copied into /etc/modprobe.d. A CR would ride along into the last option's
 # value (rtw_country_code=KR\r).
 deploy/*.conf    text eol=lf
+# Loaded by nft on the device (roverhub-cloud-firewall.service).
+deploy/*.nft     text eol=lf

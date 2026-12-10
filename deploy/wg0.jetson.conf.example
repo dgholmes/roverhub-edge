@@ -1,0 +1,21 @@
+# /etc/wireguard/wg0.conf on an edge device: its end of the tunnel to the cloud
+# server. scripts/install_cloud_mode.sh writes this from its arguments; this file
+# shows what it writes. Mode 600, owned by root.
+#
+# The device's private key is not in here. It lives in its own file, created on
+# the device and never copied off it; wg-quick loads it with PostUp. The server
+# only ever needs the PUBLIC key, which the installer prints.
+
+[Interface]
+Address = 10.66.0.2/24
+PostUp = wg set %i private-key /etc/wireguard/roverhub-wg.key
+
+[Peer]
+# The server's public key, from whoever set up the server's end of the tunnel.
+PublicKey = <VM public key>
+Endpoint = <VM public IP>:51820
+# Only the server's own tunnel address goes through wg0, never a default route:
+# the robot link, the LAN and the internet stay as they are.
+AllowedIPs = 10.66.0.1/32
+# The device is behind NAT and the server never dials in; keep the mapping open.
+PersistentKeepalive = 25
