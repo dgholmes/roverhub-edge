@@ -303,7 +303,7 @@ Bridge side (trial 5, the first with every mark): received → handled +5 ms →
 after set_state's settle; since 2026-12-10 it goes right after `emergency` (nothing Nav2 sends
 reaches the robot once nav is disarmed at +5 ms, so this changed no stop time).
 
-**Clear zone:** until a distance is measured, use the trials' own rule (§3): nobody within
+**Clear zone (operator confirmed 2026-12-10):** until a distance is measured, nobody within
 **1.5 m** of a walking robot's path — for attended runs, and for where an unattended route goes.
 
 ### 9.6 An unattended (scheduled) run and E-Stop
@@ -319,8 +319,10 @@ What happens if someone presses E-Stop — in the console, or `LB+B` — during 
   (`IDLE_PASSIVE_TIMEOUT_S`, 300 s by default, counted from the E-Stop): ended `estop` with the
   E-Stop still latched and nothing sent to the robot. Low battery or a lost cloud end it too. The
   occurrence then shows **failed** with the reason.
-- ⚠️ **rover-jetson runs with `IDLE_PASSIVE_TIMEOUT_S=0`** (guide 18): there an E-Stopped
-  scheduled run stays paused until a person comes.
+- **Set a nonzero `IDLE_PASSIVE_TIMEOUT_S` on every robot that runs unattended.** With 0, an
+  E-Stopped scheduled run stays paused until a person comes and blocks every later patrol.
+  rover-jetson: 0 until 2026-12-10, then **600 s** (operator's call). Note it also lies an idle,
+  attended robot down after 10 min with no command.
 
 ### 9.7 Still unmeasured
 
