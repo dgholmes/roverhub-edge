@@ -35,8 +35,11 @@ unverified. Do not turn it on outside these sessions.
   zones and the saved pose on the start floor would put every later goal and
   Set position in the wrong frame. The motor cut never waits on the switch.
   The run ends `estop` either way. If the switch fails, the step's reason says
-  `floor NOT switched` and the robot is marked not localised: set its floor
-  and position (`SET_FLOOR` with its position) before it walks. No help call
+  `floor NOT switched`: set the robot's floor and position (`SET_FLOOR` with
+  its position) before it walks. The robot is marked not localised only when
+  the map load or the 3-D check failed; a switch refused before it started
+  (floor not held, stale building record) leaves the device on the start
+  floor still reporting its old pose, so read the reason. No help call
   follows, because the motors are already cut on level ground. An E-Stop on
   an earlier flight stops on the landing and never switches floor. The
   alternative, switching first and cutting after, was rejected: it holds the
