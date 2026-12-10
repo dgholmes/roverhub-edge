@@ -85,10 +85,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from clock import utc_now
 from cloud_auth import auth_headers, describe_refusal
 
 logger = logging.getLogger("robot_bridge.recording_upload")
@@ -391,7 +391,7 @@ def write_marker(survey: Path, server: str, manifest: List[dict], now: Optional[
     _atomic_write_json(Path(survey) / _retention().COPIED_FILE, {
         "server": server,
         "survey_id": Path(survey).name,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": utc_now().isoformat(),
         "verified_at": time.time() if now is None else now,
         "files": [{"path": f["path"], "size": f["size"], "sha256": f["sha256"]} for f in manifest],
     })
