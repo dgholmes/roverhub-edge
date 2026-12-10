@@ -115,6 +115,21 @@ def restore_nav_stuck_policy(data: Optional[dict]) -> tuple[str, Optional[str]]:
     return DEFAULT_NAV_STUCK_POLICY, f"nav_stuck_policy is {value!r}, not one of {', '.join(NAV_STUCK_POLICIES)}"
 
 
+def restore_stairs_state(data: Optional[dict]) -> tuple[Optional[dict], Optional[str]]:
+    """THE STAIRS STATE (2026-12-10): the staircase the robot was on when the
+    previous bridge stopped -- {staircase_id, direction, segment_index, phase,
+    ...} -- or None. An extra key like the stuck policy: a bad value is
+    dropped with a warning and never makes the file unusable. A bridge that
+    finds one does not resume the climb: it holds standing and calls for help
+    (stairs_controller.recover_after_restart)."""
+    if not isinstance(data, dict) or data.get("stairs_state") is None:
+        return None, None
+    value = data["stairs_state"]
+    if isinstance(value, dict) and isinstance(value.get("staircase_id"), str) and value.get("phase"):
+        return dict(value), None
+    return None, f"stairs_state is {value!r}, not a staircase position"
+
+
 class StateFileError(Exception):
     """The state file exists but cannot be used."""
 
@@ -344,6 +359,10 @@ class BridgeStatePersister:
         self._activity_persist_s = activity_persist_s
         self._last_command_at = last_command_at
         self._persisted_command_at = last_command_at
+        # Where on a staircase the robot is (stairs_controller), or None.
+        self._stairs_state: Optional[dict] = None
+        # What the previous bridge left (open_bridge_state), for main.
+        self.restored_stairs: Optional[dict] = None
 
     def snapshot(self) -> dict:
         now = self._clock()
@@ -356,6 +375,7 @@ class BridgeStatePersister:
             "written_at": now,
             "bridge_boot_id": self._boot_id,
             "nav_stuck_policy": self._nav_stuck_policy,
+            "stairs_state": self._stairs_state,
         }
 
     @property
@@ -379,6 +399,14 @@ class BridgeStatePersister:
                 listener()
             except Exception:
                 logger.exception("stuck policy listener failed")
+
+    def set_stairs_state(self, state: Optional[dict]) -> None:
+        """The stairs controller's phase changes (None: off the stairs).
+        Written at once: a power cut mid-flight must find it."""
+        if state == self._stairs_state:
+            return
+        self._stairs_state = None if state is None else dict(state)
+        self.save()
 
     def save(self) -> None:
         """Never raises: SafetyManager calls it on the E-Stop path."""
@@ -441,6 +469,16 @@ def open_bridge_state(
     persister = BridgeStatePersister(
         safety, writer, config.robot_id, boot_id, last_command_at=restored.last_command_at, clock=clock,
         nav_stuck_policy=policy)
+    stairs, stairs_problem = restore_stairs_state(data)
+    if stairs_problem is not None:
+        logger.warning("bridge state: %s -- dropped", stairs_problem)
+    if stairs is not None:
+        logger.error("bridge state: the previous bridge stopped with the robot on staircase %s "
+                     "(segment %s, %s) -- the climb is NOT resumed", stairs.get("staircase_id"),
+                     stairs.get("segment_index"), stairs.get("phase"))
+        # Kept until the controller lets go (it writes None then).
+        persister._stairs_state = stairs
+    persister.restored_stairs = stairs
     safety.on_persist = persister.on_safety_change
     if restored.rewrite or problem is not None:
         persister.save()

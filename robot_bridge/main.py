@@ -60,6 +60,8 @@ from shared.schemas.robot_state import NavGoalStatus
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
+from staircases import staircase_file_for
+from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
 from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
 from state_machine import DriveGait
@@ -180,6 +182,7 @@ def build_state_update(
     updated_at: str,
     leg_config: str = "unknown",
     greeter=None,
+    stairs=None,
 ) -> StateUpdate:
     """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
     a state transition, a posture change, a heartbeat tick, a run change --
@@ -208,6 +211,9 @@ def build_state_update(
         nav_floor_index=latest_state.nav_floor_index,
         nav_floor_hashes=dict(latest_state.nav_floor_hashes),
         building_hash=latest_state.building_hash,
+        # Where on a staircase the robot is (StairsState, 0.0.45;
+        # stairs_controller.state_dict). A keyword: an older shared/ drops it.
+        **({"stairs": stairs} if stairs is not None else {}),
     )
 
 
@@ -1006,6 +1012,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     executor: MissionExecutor | None = None
     # Greeter mode's watcher (greeter.py), built after the CommandSender.
     greeter = None
+    # The stairs controller (STAIRS_ENABLED; stairs_wiring.py), built after
+    # the CommandSender. None: every Stairs step is refused as before.
+    stairs_controller = None
+    latest_imu = LatestImu(NAV_CLOCK)
+    reader = None
 
     def state_update() -> StateUpdate:
         return build_state_update(
@@ -1013,6 +1024,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             executor.active_run if executor is not None else None,
             BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
             greeter=greeter.status() if greeter is not None else None,
+            stairs=stairs_controller.state_dict() if stairs_controller is not None else None,
         )
 
     def publish_state() -> None:
@@ -1172,6 +1184,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
         def on_lower_state(imu, motors, battery_level):
             low_level_reader.on_lower_state(imu, motors, battery_level)
+            latest_imu.update(imu)
             posture_changed = posture_detector.update(imu.quaternion)
             legs_changed = leg_config_detector.update(motors)
             if posture_changed or legs_changed:
@@ -1457,6 +1470,34 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         greeter_setting_file=config.greeter_setting_file,
         clock_keeper=clock_keeper,
     )
+    # The stairs controller (spec 2026-12-10): off unless STAIRS_ENABLED=true.
+    # Its staircases come from the map's own staircases.json beside zones.json.
+    staircase_file = staircase_file_for(config.nav_zones_file)
+    staircase_lookup = staircase_file.lookup if staircase_file is not None else None
+    stairs_controller = build_stairs_controller(
+        config, adapter, sender=sender, safety=safety, state_persister=state_persister,
+        publish_state=publish_state,
+        odometry=make_odometry(lambda: reader.last_snapshot if reader is not None else None,
+                               lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu),
+        position=position, posture=lambda: posture_detector.posture,
+        clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
+        switch_floor=resolve_switch_floor(sender, map_sync), nav=nav,
+        # The floor the device runs (SET_FLOOR / Use this map), so a climb
+        # refuses to start from the wrong floor.
+        active_floor=lambda: latest_state.nav_floor_index,
+    )
+    if stairs_controller is not None:
+        sender.attach_stairs(stairs_controller, staircase_lookup)
+    else:
+        sender.staircase_lookup = staircase_lookup
+    if state_persister.restored_stairs is not None:
+        if stairs_controller is not None:
+            # Never resume a climb after a restart: hold standing, call for help.
+            stairs_controller.recover_after_restart(state_persister.restored_stairs,
+                                                    link_up=lambda: adapter.link_up)
+        else:
+            logger.error("the previous bridge stopped on a staircase but STAIRS_ENABLED is off: "
+                         "check the robot -- it may be standing on the stairs")
     # "2D tracks, 3D finds" (cloud_find.py): the 3-D finder beside AMCL is
     # asked to find the robot when the 2-D side cannot place it -- by
     # pose_memory after start, by Set position, and on its own when a check
@@ -1523,6 +1564,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             adapter, robot_id=config.robot_id, nav=nav, position=position,
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
+            stairs_traversal=stairs_controller,
+            staircase_lookup=sender.lookup_staircase,
         ),
         make_reporter_factory(config, connection,
                               on_event=run_tracer.on_event if run_tracer is not None else None),

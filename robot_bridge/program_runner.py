@@ -95,6 +95,7 @@ from shared.schemas.missions import (
     WaitStep,
     WaitUntilStep,
 )
+from stairs_step import NOT_REDOABLE as STAIRS_NOT_REDOABLE
 from stairs_step import StairsOutcome, stairs_run_end
 from state_machine import PASSIVE_SDK_STATES
 
@@ -834,13 +835,24 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                 return None
             if _estop_seen(fx):
                 # Before the pause check, unlike a leg or a command step
-                # (designer's call, 2026-11-26): an E-Stop mid-flight ends the
-                # run even when the run was paused for it. Resume would stand
-                # a dropped robot up mid-staircase.
+                # (designer's call, 2026-11-26): an E-Stop during a Stairs step
+                # ends the run even when the run was paused for it. Resume
+                # would stand a stopped robot up mid-staircase. Since the
+                # stairs controller (2026-12-10) this answer only comes once the
+                # controller has finished to level ground (or safe-stopped):
+                # the E-Stop no longer ends the run the moment it lands
+                # (mission_executor.pause_for_estop leaves a flight alone).
                 return halt(step, "aborted", "estop", "cancelled")
             if gate.stopped is not None:
                 reason, result = gate.stopped
                 return halt(step, result, reason, "cancelled")
+            if r.reason and r.reason.split(":", 1)[0].strip() in STAIRS_NOT_REDOABLE:
+                # Stopped mid-staircase (an intermediate landing, or a safe
+                # stop on a flight): a redo would be refused at the entry, so
+                # the run ends here with the step's own reason, paused or not.
+                result, run_reason = stairs_run_end(r.reason)
+                note(step, "failed", r.reason)
+                return _Halt(result, run_reason)  # type: ignore[arg-type]
             if gate.pause_epoch != epoch:
                 # A take-over cut the attempt: redo it whole, legs re-read.
                 note(step, "cancelled", r.reason)

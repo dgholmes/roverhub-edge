@@ -475,6 +475,20 @@ class BridgeConfig:
     survey_min_free_gb: float = 2.0
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
+    # The stairs controller (stairs_controller.py, spec 2026-12-10): off by
+    # default, so no device climbs until the operator turns it on; while off,
+    # every Stairs step is refused as before (stairs_not_supported_by_sdk).
+    stairs_enabled: bool = False
+    # The climb, as the operator drove it by hand on 2026-11-29: speed ratio
+    # 10 and a forward stick of 0.64, plain `walk`.
+    stairs_speed_ratio: int = 10
+    stairs_vx: float = 0.64
+    # Ground speed along a flight, for the finishing deadline only (an
+    # estimate from 11-29's timings, not a measurement).
+    stairs_climb_speed_mps: float = 0.2
+    # +1 or -1: which way a positive yaw rate turns the robot on the raw
+    # velocity stream. Verified standing still before any climb (guide 22).
+    stairs_yaw_sign: float = 1.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -498,9 +512,26 @@ class BridgeConfig:
             raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
         self._check_survey()
         self._check_greeter()
+        self._check_stairs()
         hz = self.run_trace_hz
         if type(hz) not in (int, float) or not (math.isfinite(hz) and 0.5 <= hz <= 20.0):
             raise ValueError(f"RUN_TRACE_HZ must be a number of samples a second in 0.5..20, got {hz!r}")
+
+    def _check_stairs(self) -> None:
+        """Fail at startup, naming the setting, on a climb value outside what
+        the SDK takes or what makes sense on a flight."""
+        if type(self.stairs_enabled) is not bool:
+            raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
+        if not (10 <= self.stairs_speed_ratio <= 100):
+            raise ValueError(f"STAIRS_SPEED_RATIO must be 10-100, got {self.stairs_speed_ratio!r}")
+        for name, value, lo, hi in (
+            ("STAIRS_VX", self.stairs_vx, 0.05, 1.0),
+            ("STAIRS_CLIMB_SPEED_MPS", self.stairs_climb_speed_mps, 0.05, 1.0),
+        ):
+            if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
+                raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
+        if self.stairs_yaw_sign not in (1.0, -1.0):
+            raise ValueError(f"STAIRS_YAW_SIGN must be 1 or -1, got {self.stairs_yaw_sign!r}")
 
     def _check_greeter(self) -> None:
         """Fail at startup, naming the setting, on a camera constant that
@@ -767,4 +798,10 @@ class BridgeConfig:
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
+            # Only an explicit "true" turns the stairs controller on.
+            stairs_enabled=os.environ.get("STAIRS_ENABLED", "false").strip().lower() == "true",
+            stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
+            stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
+            stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),
+            stairs_yaw_sign=float(os.environ.get("STAIRS_YAW_SIGN", "1")),
         )

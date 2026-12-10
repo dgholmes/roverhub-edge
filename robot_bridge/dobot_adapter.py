@@ -457,6 +457,13 @@ class DobotAdapter:
         connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
     ):
         self._state_settle_s = state_settle_s
+        # The stairs guard (stairs_controller.StairsController.state_refusal,
+        # 2026-12-10): while the robot is on a flight of stairs only `walk` and
+        # `balance_stand` may be sent -- no automatic `ready` / `passive` /
+        # `emergency` (idle power-down, cloud loss, a run's lie-down) may reach
+        # a robot standing mid-stairs. Returns the refusal, or None. None here:
+        # nothing is guarded.
+        self.state_guard = None
         # Injected so tests exercise the real ordering without actually waiting.
         self._sleep = sleep
         self._dds_stale_after_s = dds_stale_after_s
@@ -980,6 +987,7 @@ class DobotAdapter:
         RobotLinkDown saying the robot did not get it; the bridge's latch, the
         cancels and the drive stop have happened by then regardless.
         """
+        self._check_state_guard(target)
         if target in STOP_CLASS_STATES and not self._link_up:
             # Bounded as a whole: a supervisor try already in progress holds
             # the connect lock, and this must not wait out that try and then
@@ -1050,6 +1058,14 @@ class DobotAdapter:
         if self._motion_epoch != epoch:
             raise SdkExecutionError(f"{target} interrupted by a stop request")
 
+    def _check_state_guard(self, target: str) -> None:
+        guard = self.state_guard
+        if guard is None:
+            return
+        refusal = guard(target)
+        if refusal:
+            raise SdkExecutionError(refusal)
+
     async def try_set_state(self, target: str, timeout_s: float) -> bool:
         """`set_state` that gives up after `timeout_s`, cancelling its stream.
 
@@ -1066,6 +1082,7 @@ class DobotAdapter:
         timeout its ExecuteSequence stream is cancelled rather than abandoned.
         Returns False on timeout; raises SdkExecutionError if the robot refuses.
         """
+        self._check_state_guard(target)
         self._require_connected()
         description = f"set_state({target})"
         task = asyncio.ensure_future(self._run_motion(
