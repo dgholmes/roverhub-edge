@@ -1,0 +1,117 @@
+"""main.py's wiring of the stairs controller (stairs_controller.py), kept out of
+main so the seams stay testable and main's diff stays small.
+
+STAIRS_ENABLED off (the default): nothing is built, the executor keeps
+NoStairsTraversal, every Stairs step is refused as before, and no hook in
+command_sender has anything to ask.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, Callable, Optional
+
+from stairs_controller import Odometry, StairsConfig, StairsController
+from voice_lines import VoiceLines
+
+logger = logging.getLogger("robot_bridge.stairs_wiring")
+
+# The DDS IMU's pitch is preferred while it is this fresh (gRPC ori_body is
+# 10 Hz, ~5 samples in the 0.5 s level window).
+IMU_FRESH_S = 0.3
+
+
+class LatestImu:
+    """The newest DDS IMU attitude (main's on_lower_state feeds it)."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self.rpy: Optional[tuple] = None
+        self.at: Optional[float] = None
+
+    def update(self, imu: Any) -> None:
+        try:
+            self.rpy = tuple(float(v) for v in imu.rpy)
+            self.at = self._clock()
+        except Exception:  # noqa: BLE001 -- a malformed sample is no sample
+            pass
+
+    def pitch(self) -> Optional[float]:
+        if self.rpy is None or self.at is None or self._clock() - self.at > IMU_FRESH_S:
+            return None
+        return self.rpy[1]
+
+
+def make_odometry(snapshot: Callable[[], Any], refreshed_at: Callable[[], Optional[float]],
+                  clock: Callable[[], float], imu: Optional[LatestImu] = None) -> Callable[[], Optional[Odometry]]:
+    """Odometry from the telemetry poll (pos_body, ori_body), its age from
+    the poll's last success; pitch from the DDS IMU when it is fresh."""
+    def read() -> Optional[Odometry]:
+        snap = snapshot()
+        at = refreshed_at()
+        if snap is None or at is None:
+            return None
+        try:
+            x, y, z = (float(v) for v in snap.pos_body[:3])
+            _roll, pitch, yaw = (float(v) for v in snap.ori_body[:3])
+        except Exception:  # noqa: BLE001
+            return None
+        imu_pitch = imu.pitch() if imu is not None else None
+        if imu_pitch is not None and math.isfinite(imu_pitch):
+            pitch = imu_pitch
+        return Odometry(x=x, y=y, z=z, pitch=pitch, yaw=yaw, age_s=clock() - at)
+    return read
+
+
+def resolve_switch_floor(*owners: Any) -> Optional[Callable]:
+    """SET_FLOOR's internal path (multi-floor map work): the first owner that
+    has `switch_floor(floor_index, pose=None, *, internal=True)`."""
+    for owner in owners:
+        fn = getattr(owner, "switch_floor", None)
+        if callable(fn):
+            return fn
+    return None
+
+
+def build_stairs_controller(
+    config, adapter, *, sender, safety, state_persister, publish_state: Callable[[], None],
+    odometry: Callable[[], Optional[Odometry]], position, posture: Callable[[], str],
+    clip_fetcher: Optional[Callable[[str], bytes]], switch_floor: Optional[Callable],
+    nav=None, obstacle_ahead: Optional[Callable[[], Optional[bool]]] = None,
+) -> Optional[StairsController]:
+    """The controller, or None with STAIRS_ENABLED off."""
+    if not getattr(config, "stairs_enabled", False):
+        return None
+    # Its own voice: the door lines' instance is stopped by every E-Stop and
+    # cleared at every run end, exactly when the call for help must go on.
+    voice = VoiceLines(adapter, clip_fetcher, estop_active=lambda: safety.estop_active,
+                       volume=lambda: getattr(adapter, "speak_volume", 1.0))
+
+    def suspend_nav():
+        # Risers read as walls: no nav goal may run, and the supervisor only
+        # judges an armed goal (scan stale, collision monitor, localisation
+        # lost), so halting any goal suspends them. Restored by doing nothing:
+        # the next leg arms its own goal.
+        if nav is not None:
+            try:
+                nav.halt("canceled", "stairs")
+            except Exception:  # noqa: BLE001
+                logger.exception("stairs: halting the nav goal failed")
+        return lambda: None
+
+    controller = StairsController(
+        adapter,
+        StairsConfig(enabled=True, speed_ratio=config.stairs_speed_ratio, vx=config.stairs_vx,
+                     climb_speed_mps=config.stairs_climb_speed_mps, yaw_sign=config.stairs_yaw_sign),
+        odometry=odometry, position=lambda: position.get_position() if position is not None else None,
+        posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
+        publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,
+        obstacle_ahead=obstacle_ahead, suspend_nav=suspend_nav,
+    )
+    adapter.state_guard = controller.state_refusal
+    logger.warning("STAIRS_ENABLED: the stairs controller is on (speed ratio %s, vx %s, yaw sign %+g)",
+                   config.stairs_speed_ratio, config.stairs_vx, config.stairs_yaw_sign)
+    return controller
+
+
+__all__ = ["LatestImu", "build_stairs_controller", "make_odometry", "resolve_switch_floor"]
