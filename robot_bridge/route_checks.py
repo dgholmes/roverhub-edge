@@ -34,6 +34,7 @@ from __future__ import annotations
 from typing import Callable, List, Optional
 
 import stairs_step
+from floors import floor_index_of
 
 from nav_zones import goal_zone_rejection
 from program_runner import iter_steps
@@ -80,8 +81,16 @@ def start_problem(
     for leg in legs:
         # The map, then its version (0.0.20; getattr for a shared/ before it):
         # a leg planned on other map files is refused before anything moves.
-        check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}")
-        rejection = goal_zone_rejection(zone_gate, leg.goal.x_m, leg.goal.y_m)
+        # A leg on another floor (a route that climbs, 0.0.45) meets that
+        # floor's map version and that floor's zones, not the active floor's.
+        floor_id = getattr(leg.goal, "floor_id", None)
+        floor = floor_index_of(floor_id)
+        if floor is None:
+            check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}")
+        else:
+            check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}",
+                      floor_id, any_floor=True)
+        rejection = goal_zone_rejection(zone_gate, leg.goal.x_m, leg.goal.y_m, floor=floor)
         if rejection is not None:
             return f"{rejection} (waypoint {leg.waypointId})"
     refusal = nav.supervisor.may_drive()

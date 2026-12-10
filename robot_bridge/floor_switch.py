@@ -21,8 +21,10 @@ mission run); a floor this device does not hold (REJECTED_FLOOR_NOT_HELD); a
 building record that disagrees with the floor's files (REJECTED_FLOOR_STALE);
 and, with no pose given, a robot that is not localised
 (REJECTED_FLOOR_NOT_LOCALISED) or a floor either side of the move that has no
-usable placement (REJECTED_FLOOR_NOT_PLACED: no placement, or one not yet
-confirmed in the console).
+usable placement (REJECTED_FLOOR_NOT_PLACED: floors.placement_problem, the
+backend's own rule -- not placed, stale, or proposed and not same_source).
+E-Stop refuses an operator's SET_FLOOR, never the bridge's own swap: a stairs
+step's deferred E-Stop cuts the motors at the top, then the floor follows.
 
 THE SWAP, in two phases.
   a. All or nothing, inside SWAP_LOAD_BUDGET_S: both map servers load the
@@ -126,12 +128,18 @@ class FloorSwitcher:
     # -- the entry point ---------------------------------------------------------
 
     async def switch_floor(self, floor_index: int, pose: Optional[Tuple[float, float, float]] = None, *,
-                           internal: bool = True) -> dict:
+                           internal: bool = True,
+                           source_pose: Optional[Tuple[float, float, float]] = None) -> dict:
         """Make floor `floor_index` the active one, in place (module doc).
         `pose`: (x_m, y_m, yaw_rad) on the new floor, or None to carry the
         current pose through the placements. `internal`: True for the
         bridge's own swaps (a stairs step), which a mission run does not
-        refuse; SET_FLOOR passes False."""
+        refuse; SET_FLOOR passes False. `source_pose`: where the robot is in
+        the CURRENT floor's frame (the stairs controller's odometry at the top
+        of a climb); carried through both placements when both are usable,
+        which beats `pose` -- an estimate that assumes the staircase's
+        exit_pose stands exactly at the top of its last flight, when the map
+        allows it up to 1.5 m away."""
         if type(floor_index) is not int or floor_index < 0:
             raise FloorSwitchError(f"REJECTED_INVALID_PARAMS: floor_index {floor_index!r} is not a floor")
         if self._link is None:
@@ -147,7 +155,7 @@ class FloorSwitcher:
         self.active = True
         if self._map_sync is not None:
             self._map_sync.active = True
-        task = asyncio.ensure_future(self._switch(floor_index, pose))
+        task = asyncio.ensure_future(self._switch(floor_index, pose, source_pose, internal))
         task.add_done_callback(self._unlock)
         # Shielded: a caller's timeout or cancel stops the wait, never the
         # swap -- one cut half-way would leave the map servers, the zone gate
@@ -163,7 +171,8 @@ class FloorSwitcher:
 
     # -- the steps ----------------------------------------------------------------
 
-    async def _switch(self, floor_index: int, pose: Optional[Tuple[float, float, float]]) -> dict:
+    async def _switch(self, floor_index: int, pose: Optional[Tuple[float, float, float]],
+                      source_pose: Optional[Tuple[float, float, float]] = None, internal: bool = False) -> dict:
         import nav_map_choice
         from floors import FloorError, floor_content_hash, floor_paths, read_building, usable_for_pose
 
@@ -214,6 +223,14 @@ class FloorSwitcher:
             source = "given"
             if target is None:
                 return {"floor_index": floor_index, "map_hash": actual, "switched": False}
+        elif source_pose is not None and all(
+                building.placements.get(index) is not None
+                and usable_for_pose(index, building.placements[index]) is None for index in (current, floor_index)):
+            from floors import floor_to_floor
+
+            target = floor_to_floor(building.placements[current], building.placements[floor_index],
+                                    *(float(v) for v in source_pose))
+            source = "placement"
         elif pose is not None:
             target, source = (float(pose[0]), float(pose[1]), float(pose[2])), "given"
         else:
@@ -233,7 +250,15 @@ class FloorSwitcher:
 
         if floor_index != current:
             before = _Before(current, choice.map_yaml, choice.planning_yaml, choice_bytes)
-            await self._phase_a(map_id, floor_index, loc, planning_yaml, zones_file, before)
+            try:
+                await self._phase_a(map_id, floor_index, loc, planning_yaml, zones_file, before)
+            except FloorSwitchError:
+                if internal:
+                    # A climb has carried the robot to the other floor while
+                    # the device is back on this one: its pose here means
+                    # nothing until someone sets its floor and position.
+                    self._tell(self._on_localised, False)
+                raise
             # Every later find (Set position, the auto-find) searches this floor.
             self._link.active_floor = floor_index
             device = await asyncio.to_thread(self._device_hash, map_id, zones_file)

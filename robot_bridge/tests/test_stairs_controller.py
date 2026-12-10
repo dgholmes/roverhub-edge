@@ -653,8 +653,19 @@ async def test_an_estop_on_a_level_safe_stop_cuts_at_once_and_ends_the_hold():
     assert not rig.controller.left_on_flight
 
 
-async def test_an_estop_on_the_last_flight_stops_at_the_top_without_switching_floor():
+async def test_an_estop_on_the_last_flight_cuts_at_the_top_then_the_floor_follows_the_robot():
+    """The robot is on the upper floor once it finishes the flight: the motors
+    are cut there first, then the device swaps floor (no motion), so nav,
+    zones and the saved pose are never left on the floor below."""
     rig = Rig()
+    order = []
+    switch = rig.controller._switch_floor
+
+    async def recording(floor, pose=None, *, internal=True):
+        order.append(("switch", list(rig.adapter.states)))
+        return await switch(floor, pose, internal=internal)
+
+    rig.controller._switch_floor = recording
 
     def press():
         rig.estop = True
@@ -663,9 +674,26 @@ async def test_an_estop_on_the_last_flight_stops_at_the_top_without_switching_fl
     when(rig, lambda: rig.controller._index == 2 and rig.controller.on_flight, press)
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
-    assert stopped.value.trigger == "estop"
-    assert rig.switched == []
-    assert rig.adapter.states == ["walk", "emergency"]   # nothing after its own emergency
+    assert stopped.value.trigger == "estop" and "floor switched" in str(stopped.value)
+    assert [floor for floor, _pose, _internal in rig.switched] == [1]
+    assert order == [("switch", ["walk", "emergency"])]      # cut first, swap after
+    assert rig.adapter.states == ["walk", "emergency"]       # nothing after its own emergency
+    assert rig.voice.said == []                               # no help call: it is cut on level ground
+
+
+async def test_an_estop_at_the_top_whose_floor_swap_fails_says_so_and_calls_no_help():
+    rig = Rig(switch_ok=False)
+
+    def press():
+        rig.estop = True
+        rig.controller.request_stop("estop")
+
+    when(rig, lambda: rig.controller._index == 2 and rig.controller.on_flight, press)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert "floor NOT switched" in str(stopped.value) and "SET_FLOOR" in str(stopped.value)
+    assert rig.adapter.states == ["walk", "emergency"]
+    assert rig.voice.said == []
 
 
 async def test_level_ground_where_a_flight_should_be_stops_before_turning():

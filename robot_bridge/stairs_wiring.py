@@ -7,6 +7,7 @@ command_sender has anything to ask.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from typing import Any, Callable, Optional
@@ -87,11 +88,20 @@ class LazySwitchFloor:
     def available(self) -> bool:
         return self._find() is not None
 
-    def __call__(self, floor_index: int, pose=None, *, internal: bool = True):
+    def __call__(self, floor_index: int, pose=None, *, internal: bool = True, source_pose=None):
         fn = self._find()
         if fn is None:
             raise RuntimeError("this bridge cannot switch floor (no floor switcher)")
+        if source_pose is not None and _takes(fn, "source_pose"):
+            return fn(floor_index, pose, internal=internal, source_pose=source_pose)
         return fn(floor_index, pose, internal=internal)
+
+
+def _takes(fn: Callable, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def resolve_switch_floor(*owners: Any) -> Optional[Callable]:

@@ -20,6 +20,7 @@ from greet import (
 )
 from greet import IN_PROGRESS as GREETING_IN_PROGRESS
 from greeter import GREETER_INITIATOR, SETTINGS_ONLY_COMMANDS
+from floors import floor_index_of
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_doors import parse_doors
@@ -492,6 +493,11 @@ class CommandSender:
         # file. Replaced by each START_MISSION.
         self._run_staircases: dict = {}
         self.run_building_hash: Optional[str] = None
+        # {str(floor): content hash} of every floor this device holds
+        # (main: the registration's nav_floor_hashes), for START_MISSION's
+        # check of a leg on a floor the robot is not on yet (a route that
+        # climbs, 0.0.45). None: only the active floor's legs can be checked.
+        self.floor_hashes: Optional[Callable[[], dict]] = None
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
@@ -1662,7 +1668,10 @@ class CommandSender:
         run check only -- the run is the one changing floor."""
         if self._site_moving:
             return SITE_MOVING_REFUSAL
-        if self._safety.estop_active:
+        if self._safety.estop_active and not internal:
+            # Not for the bridge's own swap: a stairs step whose E-Stop was
+            # deferred to the top has cut the motors there, and the swap that
+            # follows moves nothing -- it makes the device's floor the robot's.
             return "REJECTED_ESTOP: the robot is in E-Stop -- release it before changing floor"
         if not internal and self._mission_run_exists():
             return "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before changing floor"
@@ -2151,7 +2160,8 @@ class CommandSender:
         raise SdkExecutionError(
             "REJECTED_NAV_DISABLED: tap-to-walk is off on this bridge (NAV_ENABLED is not true)")
 
-    def _check_map(self, map_id: str, map_hash: Optional[str] = None, what: str = "the point") -> None:
+    def _check_map(self, map_id: str, map_hash: Optional[str] = None, what: str = "the point",
+                   floor_id: Optional[str] = None, any_floor: bool = False) -> None:
         """The plan's map check: a coordinate means something only in the frame
         it was picked in, and the console can hold a stale map after a
         re-survey. Then the version check (0.0.20): `map_hash` is the content
@@ -2165,7 +2175,32 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: the point is on map {map_id!r} but this robot is "
                 f"localised on {self._nav_map_id!r} -- reload the map in the console")
-        refusal = map_hash_refusal(self._nav_map_hash, map_hash, map_id, what)
+        # FLOORS (0.0.45): a point on another floor of this map than the one
+        # the robot runs. A goal there would be walked in the wrong frame, so
+        # it is refused; START_MISSION (`any_floor`) checks a later leg of a
+        # climbing route against this device's copy of THAT floor instead.
+        floor = floor_index_of(floor_id)
+        active = getattr(self._nav_map_hash, "floor_index", None)
+        device = self._nav_map_hash
+        if floor is not None and active is not None and floor != active:
+            if not any_floor:
+                raise SdkExecutionError(
+                    f"REJECTED_NAV_WRONG_FLOOR: {what} is on floor {floor} of map {map_id!r}, but this robot is "
+                    f"on floor {active} -- change floor first (a Stairs step, or SET_FLOOR)")
+            held = {}
+            if self.floor_hashes is not None:
+                try:
+                    held = dict(self.floor_hashes() or {})
+                except Exception:  # noqa: BLE001 -- unknown is not held
+                    logger.exception("reading the floors this device holds failed")
+            if str(floor) not in held:
+                raise SdkExecutionError(
+                    f"REJECTED_FLOOR_NOT_HELD: {what} is on floor {floor} of map {map_id!r}, which this robot "
+                    "does not hold -- use \"Use this map\" to send it every floor")
+            from map_integrity import DeviceMapHash
+
+            device = DeviceMapHash(held[str(floor)], floor_index=floor)
+        refusal = map_hash_refusal(device, map_hash, map_id, what)
         if refusal is not None:
             raise SdkExecutionError(refusal)
 
@@ -2204,7 +2239,7 @@ class CommandSender:
         else:
             goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
         # getattr: a device whose shared/ predates 0.0.20 has no such field.
-        self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal")
+        self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal", getattr(goal, "floor_id", None))
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)

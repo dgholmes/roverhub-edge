@@ -1515,6 +1515,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Changing floor in place (SET_FLOOR, multi-floor, 0.0.45; floor_switch.py).
     # Also the bridge's own API for a stairs step: sender.floor_switcher.
     # switch_floor(floor_index, pose=None, internal=True).
+    # START_MISSION checks a later leg on another floor against this device's
+    # copy of THAT floor: the hashes the registration reports.
+    sender.floor_hashes = lambda: dict(latest_state.nav_floor_hashes)
+
     def on_floor_switched(device, floor_index: int) -> None:
         nav_localised.set(False, f"changed to floor {floor_index}")
         nav_files["device"] = device

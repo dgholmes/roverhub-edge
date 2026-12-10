@@ -301,6 +301,7 @@ class StairsController:
         self._settled = asyncio.Event()
         self._wake = asyncio.Event()
         self._t_odom: Optional[Tuple[float, float, float]] = None  # (dx, dy, dyaw) odom -> geometry
+        self._t_start: Optional[Tuple[float, float, float]] = None  # odom -> the start floor's frame
         self._recovery: Optional[asyncio.Task] = None
         # Where a level stop happened ("entry" | "landing"), and whether a
         # request met the last flight's end (the staircase is then complete).
@@ -380,9 +381,20 @@ class StairsController:
             if trigger == "estop" and self._deferred_estop:
                 await self._deferred_passive()
             if self._sent_estop or (trigger == "estop" and self._estop_active()):
-                # At the top, under the E-Stop: never switch floor (section
-                # 8.2 refuses it) and send nothing more. The run ends estop.
-                raise StairsStopped("estop", "landing", "E-Stop at the end of the staircase; floor not switched")
+                # At the top, under the E-Stop: the motors are cut first (above,
+                # on level ground -- the cut never waits on a map load), THEN
+                # the floor follows the robot. The swap moves nothing (map
+                # servers, zones, /initialpose, a 3-D locate), and the robot IS
+                # on the end floor now: leaving nav, zones and the saved pose on
+                # the start floor would put every later goal, Set position and
+                # restore in the wrong frame. The run still ends estop.
+                detail = "E-Stop at the end of the staircase"
+                if needs_switch:
+                    why = await self._switch_after_estop(plan.end_floor)
+                    detail += ("; floor switched" if why is None else
+                               f"; floor NOT switched ({why}) -- the robot is on floor {plan.end_floor}: set its "
+                               "floor and position (SET_FLOOR with its position) before it walks")
+                raise StairsStopped("estop", "landing", detail)
             if needs_switch:
                 await self._switch_to(plan.end_floor)
             if trigger == "estop":
@@ -669,6 +681,10 @@ class StairsController:
             # The step checked a live fix a moment ago; without one now, the
             # entry pose itself is the best there is.
             pose = (plan.entry_xy[0], plan.entry_xy[1], plan.heading_rad)
+        # odom -> the START floor's frame, from that fix: dead reckoning in the
+        # frame the robot leaves, which the floor switch carries through the
+        # placements (_source_pose).
+        self._t_start = self._transform(pose, odom)
         if plan.entry_in_geometry is not None:
             # Localised in another frame (descent from the upper floor): carry
             # the robot's offset from the entry pose over to the geometry entry.
@@ -681,15 +697,17 @@ class StairsController:
             pose = (gx + c * fx - s * fy, gy + s * fx + c * fy, _wrap(gyaw + dyaw))
         self._set_transform(pose, odom)
 
-    def _set_transform(self, pose: Tuple[float, float, float], odom: Odometry) -> None:
+    @staticmethod
+    def _transform(pose: Tuple[float, float, float], odom: Odometry) -> Tuple[float, float, float]:
         dyaw = _wrap(pose[2] - odom.yaw)
         c, s = math.cos(dyaw), math.sin(dyaw)
-        tx = pose[0] - (c * odom.x - s * odom.y)
-        ty = pose[1] - (s * odom.x + c * odom.y)
-        self._t_odom = (tx, ty, dyaw)
+        return (pose[0] - (c * odom.x - s * odom.y), pose[1] - (s * odom.x + c * odom.y), dyaw)
 
-    def _geometry_pose(self, odom: Odometry) -> Tuple[float, float, float]:
-        tx, ty, dyaw = self._t_odom or (0.0, 0.0, 0.0)
+    def _set_transform(self, pose: Tuple[float, float, float], odom: Odometry) -> None:
+        self._t_odom = self._transform(pose, odom)
+
+    def _geometry_pose(self, odom: Odometry, transform=None) -> Tuple[float, float, float]:
+        tx, ty, dyaw = transform or self._t_odom or (0.0, 0.0, 0.0)
         c, s = math.cos(dyaw), math.sin(dyaw)
         return (tx + c * odom.x - s * odom.y, ty + s * odom.x + c * odom.y, _wrap(odom.yaw + dyaw))
 
@@ -824,6 +842,26 @@ class StairsController:
                 ey + math.sin(eyaw) * fx + math.cos(eyaw) * fy,
                 _wrap(eyaw + _wrap(yaw - h)))
 
+    def _source_pose(self) -> Optional[Tuple[float, float, float]]:
+        """Where the robot stands in the frame of the floor it is LEAVING, from
+        odometry, or None. The floor switcher carries it through both
+        placements when it can, which is exact where `_end_pose` is not: that
+        assumes exit_pose stands exactly at the top of the last flight, and the
+        map lets it stand up to 1.5 m away (both ways: going up it places the
+        robot on exit_pose, going down it anchors the descent there). Up: the
+        geometry (lower) frame. Down: the upper frame, dead-reckoned from the
+        fix at the start of the descent."""
+        plan = self._plan
+        if plan is None or not plan.path:
+            return None
+        odom = self._fresh_odometry()
+        if odom is None:
+            return None
+        if plan.entry_in_geometry is None:
+            # Up: the geometry frame IS the start floor's (re-anchored on the way).
+            return self._geometry_pose(odom)
+        return self._geometry_pose(odom, self._t_start) if self._t_start is not None else None
+
     def _floor_now(self) -> Optional[int]:
         if self._active_floor is None:
             return None
@@ -836,8 +874,12 @@ class StairsController:
     async def _switch_to(self, floor: Optional[int]) -> None:
         if self._switch_floor is None or floor is None:
             return
+        kwargs = {"internal": True}
+        source = self._source_pose()
+        if source is not None and _takes(self._switch_floor, "source_pose"):
+            kwargs["source_pose"] = source
         try:
-            ok = self._switch_floor(floor, self._end_pose(), internal=True)
+            ok = self._switch_floor(floor, self._end_pose(), **kwargs)
             if inspect.isawaitable(ok):
                 ok = await ok
         except Exception as exc:  # noqa: BLE001
@@ -847,6 +889,30 @@ class StairsController:
             # Section 8.2: no confirmation -> the step fails standing on level
             # ground, and calls for help.
             raise _SafeStop(f"floor_switch_failed: {ok}")
+
+    async def _switch_after_estop(self, floor: Optional[int]) -> Optional[str]:
+        """The floor swap after a deferred E-Stop has cut the motors at the
+        top (or bottom): never a safe stop or a help call -- the robot is
+        already de-energised on level ground. Returns why it failed, or None."""
+        if self._switch_floor is None or floor is None:
+            return "this bridge cannot switch floor"
+        kwargs = {"internal": True}
+        source = self._source_pose()
+        if source is not None and _takes(self._switch_floor, "source_pose"):
+            kwargs["source_pose"] = source
+        try:
+            ok = self._switch_floor(floor, self._end_pose(), **kwargs)
+            if inspect.isawaitable(ok):
+                ok = await ok
+        except Exception as exc:  # noqa: BLE001
+            logger.error("stairs: under E-Stop at the end of the staircase, switching to floor %s failed: %s",
+                         floor, exc)
+            return str(exc) or type(exc).__name__
+        if ok is False:
+            return "the floor switch said no"
+        logger.warning("stairs: E-Stop at the end of the staircase; the motors are cut and the device is on "
+                       "floor %s with the robot", floor)
+        return None
 
     # --- internals: walking -------------------------------------------------------
 
@@ -1139,6 +1205,14 @@ class StairsController:
             self._publish()
         except Exception:  # noqa: BLE001
             logger.exception("stairs: publishing the stairs state failed")
+
+
+def _takes(fn: Any, name: str) -> bool:
+    """Whether `fn` accepts the keyword `name` (an older switch_floor does not)."""
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class _PendingLevelStop(Exception):

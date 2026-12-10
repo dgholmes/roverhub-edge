@@ -319,3 +319,29 @@ def test_the_bridge_imports_no_0_0_45_name_at_module_level():
         for node in tree.body:
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("shared"):
                 assert not new & {a.name for a in node.names}, f"{path.name} imports {new & {a.name for a in node.names}}"
+
+
+async def test_a_source_pose_is_carried_through_the_placements_ahead_of_a_given_estimate(tmp_path):
+    """The stairs controller's handoff: its odometry pose on the floor it
+    leaves beats its exit_pose estimate whenever both placements are usable,
+    and needs no localised robot (nav is halted for the climb)."""
+    switcher, link, gate, cloud, told, _ = await _rig(tmp_path, localised=False)
+    result = await switcher.switch_floor(1, (9.0, 9.0, 0.0), internal=True, source_pose=HERE)
+    assert result["pose_source"] == "placement"
+    (_, x, y, yaw) = next(c for c in link.calls if c[0] == "initial_pose")
+    assert (x, y, yaw) == pytest.approx(THERE, abs=1e-6)
+
+
+async def test_an_unusable_placement_falls_back_to_the_given_pose(tmp_path):
+    switcher, link, gate, cloud, told, _ = await _rig(
+        tmp_path, placement1=dict(PLACEMENT1, status="proposed"), localised=False)
+    result = await switcher.switch_floor(1, (9.0, 9.0, 0.0), internal=True, source_pose=HERE)
+    assert result["pose_source"] == "given"
+    assert next(c for c in link.calls if c[0] == "initial_pose")[1:3] == (9.0, 9.0)
+
+
+async def test_an_estop_refuses_set_floor_but_not_the_bridges_own_swap(make_config):
+    sender, safety, _ = _sender(make_config, nav=FakeNav())
+    safety.trigger_estop()
+    assert sender.floor_busy_reason(False).startswith("REJECTED_ESTOP")
+    assert sender.floor_busy_reason(True) is None

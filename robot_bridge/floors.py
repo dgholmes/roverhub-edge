@@ -58,9 +58,13 @@ STAIRCASES_FILE = "staircases.json"
 STAIRCASES_FILE_VERSION = 1
 _FLOOR_YAML_RE = re.compile(r"floor(\d+)_localisation\.yaml")
 
-# Placement statuses a derived pose may be carried through. "proposed" has not
-# been confirmed by anyone, "stale" was matched against grids that changed
-# since (spec 5.1): neither may move the robot's believed position.
+# Placement statuses a derived pose may be carried through without more
+# said: "confirmed". "stale" (matched against grids that changed since, spec
+# 5.1) never is. "proposed" is, exactly when the placement came with the
+# floor's own survey ("same_source": one survey walked both floors, so the
+# frames are one) -- the backend's rule for a route that climbs, which is
+# shared's maps.placement_problem; usable_for_pose applies that very function
+# when shared/ has it (0.0.45), and the same rule written out when it does not.
 USABLE_PLACEMENT_STATUSES = frozenset({"confirmed"})
 
 
@@ -123,6 +127,17 @@ def floor_content_hash(map_id: str, map_yaml: str, planning_yaml: Optional[str],
     except FloorError as exc:
         raise mh.MapHashError(str(exc)) from None
     return mh.content_hash(map_id, localisation, planning, mh.zone_entries(mine))
+
+
+def floor_index_of(floor_id) -> Optional[int]:
+    """A goal's floor_id as a MapFloor.index (0.0.45: the console and the
+    backend send str(index)), or None when it does not name one (an older
+    console's free-form id)."""
+    if isinstance(floor_id, int) and not isinstance(floor_id, bool):
+        return floor_id if floor_id >= 0 else None
+    if isinstance(floor_id, str) and floor_id.isdigit():
+        return int(floor_id)
+    return None
 
 
 # --- the floors held -----------------------------------------------------------------
@@ -188,6 +203,7 @@ class Placement:
     dyaw_deg: float
     dz_m: float = 0.0
     status: Optional[str] = None
+    method: Optional[str] = None
 
     @staticmethod
     def identity() -> "Placement":
@@ -206,9 +222,10 @@ def parse_placement(raw: Any) -> Optional[Placement]:
         return None
     get = raw.get if isinstance(raw, Mapping) else (lambda key, default=None: getattr(raw, key, default))
     status = get("status")
+    method = get("method")
     return Placement(_number(get("dx_m", 0.0), "dx_m"), _number(get("dy_m", 0.0), "dy_m"),
                      _number(get("dyaw_deg", 0.0), "dyaw_deg"), _number(get("dz_m", 0.0) or 0.0, "dz_m"),
-                     status if isinstance(status, str) else None)
+                     status if isinstance(status, str) else None, method if isinstance(method, str) else None)
 
 
 def placement_of(floor_index: int, raw: Any) -> Optional[Placement]:
@@ -233,15 +250,42 @@ def floor_to_floor(src: Placement, dst: Placement, x: float, y: float, yaw: floa
     return out_x, out_y, out_yaw
 
 
-def usable_for_pose(floor_index: int, placement: Optional[Placement]) -> Optional[str]:
-    """Why a pose may not be carried through this floor's placement, or None."""
+def placement_problem(floor_index: int, placement: Optional[Placement]) -> Optional[str]:
+    """None, "unplaced", "stale" or "proposed": shared's maps.placement_problem
+    (the backend's rule), or the same rule here on a shared/ without it. A
+    Placement whose status is not known (an older building.json) is judged
+    as confirmed, as before."""
+    if placement is not None and placement.status is None:
+        return None
+    try:
+        from shared.schemas.maps import placement_problem as shared_rule
+    except ImportError:
+        shared_rule = None
+    if shared_rule is not None:
+        if floor_index == 0 and placement is not None and placement.status == "confirmed":
+            return None
+        return shared_rule(floor_index, placement)
     if placement is None:
+        return None if floor_index == 0 else "unplaced"
+    if placement.status == "stale":
+        return "stale"
+    if placement.status not in USABLE_PLACEMENT_STATUSES and placement.method != "same_source":
+        return "proposed"
+    return None
+
+
+def usable_for_pose(floor_index: int, placement: Optional[Placement]) -> Optional[str]:
+    """Why a pose may not be carried through this floor's placement, or None
+    (placement_problem: the backend's rule)."""
+    problem = placement_problem(floor_index, placement)
+    if problem is None:
+        return None
+    if problem == "unplaced":
         return (f"REJECTED_FLOOR_NOT_PLACED: floor {floor_index} is not placed in the building -- give the "
                 "robot's position on it, or place the floor in Map > Floors first")
-    if placement.status is not None and placement.status not in USABLE_PLACEMENT_STATUSES:
-        return (f"REJECTED_FLOOR_NOT_PLACED: floor {floor_index}'s placement is {placement.status}, not "
-                "confirmed -- confirm it in Map > Floors, or give the robot's position on the new floor")
-    return None
+    why = "stale" if problem == "stale" else "proposed, not from the floor's own survey"
+    return (f"REJECTED_FLOOR_NOT_PLACED: floor {floor_index}'s placement is {why}, not confirmed -- confirm "
+            "it in Map > Floors, or give the robot's position on the new floor")
 
 
 # --- building.json and staircases.json -------------------------------------------------

@@ -531,10 +531,14 @@ class NavZoneGate:
         self.problem, self.zones, self.all_zones = problem, None, None
         logger.error("nav zones: every nav goal is refused: %s", problem)
 
-    def check(self, x, y) -> Optional[str]:
-        """None if the robot may be at (x, y), else the reason. No I/O."""
+    def check(self, x, y, floor: Optional[int] = None) -> Optional[str]:
+        """None if the robot may be at (x, y), else the reason. No I/O.
+        `floor`: the point is on that floor (FLOORS), in its frame -- a later
+        leg of a route that climbs; None is the active floor."""
         if self.problem is not None:
             return f"zones_not_loaded: {self.problem}"
+        if floor is not None and int(floor) != self.floor and self.all_zones is not None:
+            return self.all_zones.on_floor(int(floor)).violation(x, y, self.margin_m)
         return self.zones.violation(x, y, self.margin_m)
 
     @property
@@ -602,14 +606,14 @@ def _load_for_map(path: str, expected_map_id: str) -> tuple[Optional[ZoneSet], O
     return zones, None
 
 
-def goal_zone_rejection(gate: Optional[NavZoneGate], x, y) -> Optional[str]:
+def goal_zone_rejection(gate: Optional[NavZoneGate], x, y, floor: Optional[int] = None) -> Optional[str]:
     """NAV_GOTO's check of the goal point: None, or the command's rejection.
 
     No gate on a bridge running nav is refused like a gate that failed to load:
     there is no way to start a goal past the zones."""
     if gate is None:
         return "REJECTED_NAV_ZONES_NOT_LOADED: this bridge has no zone gate"
-    reason = gate.check(x, y)
+    reason = gate.check(x, y) if floor is None else gate.check(x, y, floor=floor)
     if reason is None:
         return None
     if reason.startswith("zones_not_loaded: "):

@@ -27,6 +27,20 @@ unverified. Do not turn it on outside these sessions.
   the run is stopped. It never sends `ready` or `passive` on a flight.
 - A restart mid-flight does not resume. The bridge holds standing and calls
   for help until someone takes control.
+- **An E-Stop on the LAST flight (decided 2026-12-10).** The robot finishes
+  to the top (or bottom), the controller sends `emergency` there, and only
+  then does the bridge switch floor. The switch moves nothing (map servers,
+  zones, `/initialpose`, a 3-D locate), and it is the one floor change an
+  E-Stop does not refuse: the robot is on the end floor, and leaving nav, the
+  zones and the saved pose on the start floor would put every later goal and
+  Set position in the wrong frame. The motor cut never waits on the switch.
+  The run ends `estop` either way. If the switch fails, the step's reason says
+  `floor NOT switched` and the robot is marked not localised: set its floor
+  and position (`SET_FLOOR` with its position) before it walks. No help call
+  follows, because the motors are already cut on level ground. An E-Stop on
+  an earlier flight stops on the landing and never switches floor. The
+  alternative, switching first and cutting after, was rejected: it holds the
+  motors live on level ground for up to 15 s (`SET_FLOOR_BUDGET_S`).
 
 **The handheld remote's E-Stop is outside all of this.** It cuts the motors
 instantly, on a flight too. Use it only when the robot is about to fall.
@@ -116,6 +130,8 @@ one-flight staircase). Record:
   floor, so its pose on the staircase is anchored at the top of the last
   flight. This assumes `exit_pose` sits there; the gap is unknown without the
   building placements. It steers on odometry alone until the floor switch.
+  The pose for the floor switch does not use this anchor (see "The floor
+  switch's pose").
 - **Dobot's own obstacle avoidance** is not touched during a climb. Check
   whether it stops the robot at the first riser; if it does, it must be held
   off for the flight as `nav_avoidance` does for Nav2 walks.
@@ -125,12 +141,21 @@ one-flight staircase). Record:
 - **No LiveOps alarm or incident** is raised on a safe stop beyond StairsState
   on /state and the voice call. The step's `speedRatio` is ignored; the climb
   uses `STAIRS_SPEED_RATIO`.
-- **The floor switch's pose.** The bridge passes the robot's pose on the
-  end floor, worked out from odometry. Going up, it is `exit_pose` plus the
-  offset from the top of the last flight, which assumes `exit_pose` stands at
-  that top facing along the flight. The floor switcher still confirms it in
-  3-D. It is unverified whether it accepts the pose after a climb, and whether
-  its `busy` check stays quiet during a stairs step.
+- **The floor switch's pose.** The controller passes the robot's pose in
+  the frame of the floor it is leaving, dead-reckoned from odometry. That is
+  the lower floor's frame going up, and the upper floor's from the fix at the
+  start of a descent. The floor switcher carries the pose through both
+  floors' placements when both are usable. Usable is the backend's rule
+  (shared `maps.placement_problem`): confirmed, or proposed from the floor's
+  own survey (`same_source`), and never stale. Without usable placements it
+  falls back to the old estimate. That estimate is `exit_pose` plus the
+  offset from the top of the last flight. It assumes `exit_pose` stands at
+  that top, though the map allows up to 1.5 m between them. On fakes the old
+  estimate was 0.6 m off for a staircase whose exit pose stood 0.6 m past the
+  last riser. The 3-D locate (≤ 3 m) still confirms the pose. The
+  cross-repo test (root `tests/integration/test_edge_climbs_two_floors.py`)
+  proves the handoff on fakes: the swap is accepted after a climb with nav
+  halted, and its `busy` check stays quiet. Unverified on hardware.
 - **The start-floor check is inert.** The controller refuses a staircase from
   any floor but its start floor, but only when it is given the active floor.
   `main.py` passes none yet, because the floors work has no public reader. The

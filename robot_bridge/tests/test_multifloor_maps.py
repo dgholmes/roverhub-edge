@@ -197,6 +197,31 @@ def test_an_unplaced_or_unconfirmed_floor_carries_no_pose():
     assert usable_for_pose(0, placement_of(0, None)) is None
 
 
+# The backend's rule for a route that climbs (shared maps.placement_problem;
+# the same table is in shared's and the backend's tests).
+PLACEMENT_RULE = [
+    ("confirmed", "stairwell_match", True),
+    ("confirmed", "manual", True),
+    ("proposed", "same_source", True),        # one survey walked both floors
+    ("proposed", "stairwell_match", False),
+    ("proposed", "manual", False),
+    ("stale", "same_source", False),
+    ("stale", "stairwell_match", False),
+]
+
+
+@pytest.mark.parametrize("status, method, usable", PLACEMENT_RULE)
+def test_a_pose_is_carried_through_a_placement_exactly_when_the_backend_lets_a_route_climb(status, method, usable):
+    placement = placement_of(1, dict(PLACEMENT1, status=status, method=method))
+    assert placement.method == method
+    assert (usable_for_pose(1, placement) is None) is usable
+    try:
+        from shared.schemas.maps import placement_problem
+    except ImportError:
+        return
+    assert (placement_problem(1, dict(PLACEMENT1, status=status, method=method)) is None) is usable
+
+
 # ---- the zone gate ----------------------------------------------------------------------
 
 
