@@ -83,7 +83,7 @@ async def test_idle_power_down_releases_a_restored_hold_on_time(make_config):
         async def get_robot_config(self):
             return "quad"
 
-        async def set_state(self, state):
+        async def set_state(self, state, **_settle):
             self.states.append(state)
 
     clock, adapter = Clock(), Adapter()

@@ -18,7 +18,7 @@ class _FakeAdapter:
     async def get_robot_config(self):
         return self.robot_type
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.set_state_calls.append(target)
         self.sdk_state = target
 

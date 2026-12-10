@@ -701,26 +701,9 @@ class NavSupervisor:
         over from the person who holds control passes that person as `owner`
         (nav_goals WALK TAKES OVER); it is armed with no owner, under its own
         `nav:` hold."""
-        if self._safety.estop_active:
-            return "estop"
-        holder = self._safety.control_owner
-        own = owner or self._owner
-        if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
-            return "operator_has_control"
-        # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
-        # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
-        rejection = self._safety.battery_rejection("drive_home", self._battery())
-        if rejection is not None:
-            return _BATTERY_REASONS.get(rejection, rejection)
-        # The battery above, and the state the /joy rule below reads, come from
-        # the same telemetry snapshot, which a failed poll keeps: a stale one
-        # is refused here before anything else trusts it.
-        if robot_state_stale(self._state.refreshed_at, self._clock()):
-            return "robot_state_stale"
-        # posture_detector's committed answer (its own 1 s sustain is the only
-        # debounce). "unknown" -- no IMU, or no reading yet -- is not fallen.
-        if self._safety.robot_fallen:
-            return "robot_fallen"
+        reason = self._robot_refusal(owner or self._owner)
+        if reason is not None:
+            return reason
         position = self._position.get_position()  # once: both rules judge the same pose
         self._judged_position = position  # and the walk scorecard reads it, no second call
         if position.quality == "lost":
@@ -744,6 +727,47 @@ class NavSupervisor:
         if reason is not None:
             return f"joy_unusable: {reason}"
         return self.walk_gate.refusal(now)
+
+    def _robot_refusal(self, own: Optional[str]) -> Optional[str]:
+        """may_drive's first rules, which read no position: E-Stop, control,
+        battery, robot state (stale, then fallen)."""
+        if self._safety.estop_active:
+            return "estop"
+        holder = self._safety.control_owner
+        if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
+            return "operator_has_control"
+        # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
+        # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
+        rejection = self._safety.battery_rejection("drive_home", self._battery())
+        if rejection is not None:
+            return _BATTERY_REASONS.get(rejection, rejection)
+        # The battery above, and the state the /joy rule reads, come from the
+        # same telemetry snapshot, which a failed poll keeps: a stale one is
+        # refused here before anything else trusts it.
+        if robot_state_stale(self._state.refreshed_at, self._clock()):
+            return "robot_state_stale"
+        # posture_detector's committed answer (its own 1 s sustain is the only
+        # debounce). "unknown" -- no IMU, or no reading yet -- is not fallen.
+        if self._safety.robot_fallen:
+            return "robot_fallen"
+        return None
+
+    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+        """Before a walk stands a lying robot up (command_sender WALK STANDS
+        UP, 2026-12-10): may_drive's rules that standing up cannot change, so
+        a walk they would refuse is refused with the robot still lying down.
+        E-Stop, control, battery, state (stale, fallen), and /joy judged as if
+        the robot were already in NAV_GAIT -- wheel, an unknown type, a dead
+        /joy link, nobody reading it, the remote in use. Position, zones,
+        scans and the walk check are left to may_drive after the stand-up:
+        the pre-walk check may still correct a lost position. No I/O."""
+        reason = self._robot_refusal(owner)
+        if reason is not None:
+            return reason
+        reason = self._joy.unusable_reason(NAV_GAIT, self._state.robot_type, NAV_GAIT)
+        if reason is not None:
+            return f"joy_unusable: {reason}"
+        return None
 
     def _scan_limit_s(self, source: str) -> float:
         """How old `source`'s scan may be, in seconds: `scan_stale_ms` for all

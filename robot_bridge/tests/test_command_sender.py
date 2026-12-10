@@ -49,7 +49,7 @@ class _StubAdapter:
             raise RuntimeError("not connected")
         return self._sdk_state
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.call_log.append(("set_state", target))
         self.set_state_calls.append(target)
 
@@ -1803,7 +1803,7 @@ async def test_take_control_pauses_the_executor_before_the_warm_up(make_config):
 
 
 class _FailingWarmUpAdapter(_StubAdapter):
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "walk":
             raise RuntimeError("walk refused")
@@ -1928,7 +1928,7 @@ class _EstopMidChainAdapter(_StubAdapter):
         super().__init__()
         self._safety = safety
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "balance_stand":
             self._safety.trigger_estop()
@@ -2550,7 +2550,7 @@ async def test_nav_goto_while_an_operator_takes_control_is_refused(make_config):
             self.gate = asyncio.Event()
             self.entered = asyncio.Event()
 
-        async def set_state(self, target):
+        async def set_state(self, target, **_settle):
             self.entered.set()
             await self.gate.wait()
             await super().set_state(target)
