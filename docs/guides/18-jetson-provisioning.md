@@ -206,6 +206,61 @@ The WiFi will stall now and then until the installer turns off the driver's
 power saving and the device reboots (§6). Expect the odd SSH hang until then;
 re-running is safe.
 
+### 4.1 Start each boot at the right time, and keep the logs
+
+**Why (2026-12-10, rover-jetson).** The Jetson's clock chip has no battery,
+so every boot starts at a date in the past. It stays there until the network
+time server answers (systemd-timesyncd, usually within a minute of WiFi). The
+log store (journald) is capped at 4 GB by default, and once full it deletes
+the files it believes are oldest. A boot that started in the past looks oldest.
+On 2026-12-10, the bridge's logs for the whole of 12-09 and that morning were
+gone by the afternoon, while logs from 11-16 were still there. The power cuts
+(see the root CLAUDE.md) also leave damaged `*.journal~` files behind.
+`SYNC_CLOCK` and NTP fix the clock **after** the network is up. They cannot
+fix the time a boot starts at.
+
+Two fixes, both needing sudo:
+
+1. **fake-hwclock** saves the time to a file and restores it early at boot,
+   so a boot starts at roughly the last known time instead of in the past.
+   Its own job saves every hour; a power cut can cost up to an hour, so it
+   also saves every 5 minutes here. It only ever moves the clock forward.
+2. **More room, and less lost in a power cut.** The disk has about 150 GB
+   free. Allow the logs 10 GB, always keep 20 GB free, and write to disk
+   every 30 s, not every 5 min.
+
+Run on the device, in a real terminal (sudo asks for the password):
+
+```bash
+ssh -t rover@10.0.12.116
+
+# 1. Start every boot at the last saved time
+sudo apt-get install -y fake-hwclock
+timedatectl | grep 'System clock synchronized'     # must say: yes
+sudo fake-hwclock save force                       # save the correct time now
+echo '*/5 * * * * root /sbin/fake-hwclock save' | sudo tee /etc/cron.d/fake-hwclock-often
+
+# 2. Room for the logs, and a shorter write interval
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=10G\nSystemKeepFree=20G\nSyncIntervalSec=30s\n' \
+  | sudo tee /etc/systemd/journald.conf.d/roverhub.conf
+sudo systemctl restart systemd-journald
+```
+
+Check:
+
+```bash
+cat /etc/fake-hwclock.data                    # today's date and time (UTC)
+systemctl is-enabled fake-hwclock             # enabled
+systemd-analyze cat-config systemd/journald.conf | grep -E 'SystemMaxUse|SyncInterval'
+journalctl --disk-usage
+```
+
+After the next reboot, `journalctl --list-boots | tail -2` should show the new
+boot starting at about the time the device was switched on, not on an old
+date. Damaged `*.journal~` files from earlier power cuts can be left alone:
+journald reads what it can of them and deletes them under the new limits.
+
 ---
 
 ## 5. Access: this PC to the Jetson, and the Jetson to GitHub
