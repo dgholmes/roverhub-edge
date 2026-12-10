@@ -20,6 +20,16 @@
 # answer ICMP echo (ping) -- its NCLOUD ACG has to allow inbound ICMP echo --
 # or the WiFi always reads failed.
 #WIFI_PROBE_TARGETS="<VM public IP>"
+# Also in cloud mode: a ping proves ICMP gets through, not WireGuard's UDP. A
+# customer WiFi that passes ping but blocks UDP leaves the device with no broker
+# and no video, so require the tunnel to have shaken hands recently too (it
+# re-handshakes every 2 min while traffic flows; PersistentKeepalive 25 keeps
+# traffic flowing). Off unless set. Judged only after WG_HANDSHAKE_MAX_AGE_S on
+# WiFi; a failover it causes keeps the device off that WiFi for
+# WG_UDP_BLOCKED_HOLD_S (on LTE nothing can tell whether the WiFi passes UDP).
+#WIFI_REQUIRE_WG_HANDSHAKE=wg0
+#WG_HANDSHAKE_MAX_AGE_S=180
+#WG_UDP_BLOCKED_HOLD_S=600
 #LTE_PROBE_TARGETS="1.1.1.1 8.8.8.8"
 
 # Timing. Switch to LTE after FAIL_AFTER failed WiFi rounds, back after

@@ -8,6 +8,7 @@ from net_failover import (
     LTE,
     WIFI,
     Decider,
+    HandshakeGate,
     Route,
     Settings,
     Want,
@@ -16,6 +17,7 @@ from net_failover import (
     detect_wifi,
     parse_default_routes,
     parse_iface_addrs,
+    parse_latest_handshakes,
     route_commands,
     rp_filter,
     system_routes,
@@ -194,3 +196,93 @@ def test_rp_filter_takes_the_stricter(tmp_path: Path):
     (tmp_path / "all" / "rp_filter").write_text("0\n")
     assert rp_filter("usb0", tmp_path) == 1
     assert rp_filter("wlan0", tmp_path) == 0
+
+
+# ---- cloud mode: the WireGuard handshake (WIFI_REQUIRE_WG_HANDSHAKE) --------------------
+
+def test_parse_latest_handshakes_takes_the_newest():
+    text = "AbCdEf0123456789abcdef0123456789abcdefABCD=\t1765350000\nXyZ=\t1765350100\n"
+    assert parse_latest_handshakes(text) == 1765350100
+    assert parse_latest_handshakes("AbC=\t0\n") == 0
+    assert parse_latest_handshakes("") == 0
+    assert parse_latest_handshakes("garbage\nAbC=\tnope\n") == 0
+
+
+def test_settings_handshake_check_is_off_by_default():
+    s = Settings.from_env({})
+    assert s.wifi_require_wg_handshake == ""
+    assert (s.wg_handshake_max_age_s, s.wg_udp_blocked_hold_s) == (180, 600)
+    s = Settings.from_env({"WIFI_REQUIRE_WG_HANDSHAKE": "wg0", "WG_HANDSHAKE_MAX_AGE_S": "240"})
+    assert (s.wifi_require_wg_handshake, s.wg_handshake_max_age_s) == ("wg0", 240)
+
+
+@pytest.mark.parametrize("env", [{"WIFI_REQUIRE_WG_HANDSHAKE": "wg0; reboot"},
+                                 {"WG_HANDSHAKE_MAX_AGE_S": "10"}, {"WG_UDP_BLOCKED_HOLD_S": "-1"}])
+def test_settings_refuse_bad_handshake_values(env):
+    with pytest.raises(ValueError):
+        Settings.from_env(env)
+
+
+def test_gate_passes_a_fresh_handshake_and_fails_a_stale_one():
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    t0 = 1000.0
+    assert g.wifi_ok(WIFI, True, 0, t0)                    # just started: not judged yet
+    assert g.wifi_ok(WIFI, True, int(t0 + 100), t0 + 200)  # 100 s old
+    assert not g.stale
+    assert not g.wifi_ok(WIFI, True, int(t0 + 100), t0 + 300)  # 200 s old
+    assert g.stale
+    assert not g.wifi_ok(WIFI, True, 0, t0 + 300)          # never shook hands
+    assert not g.wifi_ok(WIFI, False, int(t0 + 290), t0 + 300)  # ping failing is failing
+
+
+def test_gate_skips_the_check_when_wg_cannot_be_read():
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    g.wifi_ok(WIFI, True, None, 0)
+    assert g.wifi_ok(WIFI, True, None, 1000)
+    assert not g.wifi_ok(WIFI, False, None, 1000)
+
+
+def test_udp_blocking_wifi_fails_over_and_is_held_off():
+    # A customer WiFi that passes ping but blocks WireGuard's UDP.
+    d = Decider(fail_after=3, recover_after=2)
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    last_handshake = 0
+    now = 0.0
+    modes = []
+    for _ in range(185):
+        before = d.mode
+        mode = d.update(g.wifi_ok(before, True, last_handshake, now), True)
+        g.switched(before, mode, now)
+        modes.append(mode)
+        now += 1
+    assert modes[:180] == [WIFI] * 180      # given max_age to shake hands
+    assert modes[-1] == LTE                 # then 3 stale rounds -> LTE
+    switched_at = now - 1
+    # On LTE the WiFi still answers ping, but it is not taken back during the hold...
+    for _ in range(10):
+        before = d.mode
+        mode = d.update(g.wifi_ok(before, True, None, now), True)
+        g.switched(before, mode, now)
+        assert mode == LTE
+        now += 1
+    # ...and is once the hold is over.
+    now = switched_at + 600
+    for _ in range(2):
+        before = d.mode
+        mode = d.update(g.wifi_ok(before, True, None, now), True)
+        g.switched(before, mode, now)
+        now += 1
+    assert mode == WIFI
+
+
+def test_ping_failure_failover_is_not_held_off():
+    d = Decider(fail_after=2, recover_after=2)
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    for t in range(2):
+        before = d.mode
+        g.switched(before, d.update(g.wifi_ok(before, False, t, t), True), t)
+    assert d.mode == LTE
+    for t in (2, 3):
+        before = d.mode
+        g.switched(before, d.update(g.wifi_ok(before, True, None, t), True), t)
+    assert d.mode == WIFI

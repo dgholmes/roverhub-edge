@@ -156,6 +156,8 @@ finish() {
     echo "gateway would hide a WiFi that reaches its router but not the server;"
     echo "the server's ACG must allow inbound ICMP echo):"
     echo "  WIFI_PROBE_TARGETS=\"$VM_IP\""
+    echo "and, so a WiFi that passes ping but blocks WireGuard's UDP counts as failed:"
+    echo "  WIFI_REQUIRE_WG_HANDSHAKE=wg0"
     echo
 }
 

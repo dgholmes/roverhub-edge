@@ -156,6 +156,16 @@ def test_failover_example_documents_the_server_alone_as_the_wifi_probe():
     assert "ICMP echo" in text
 
 
+def test_failover_example_documents_the_handshake_check_off_by_default():
+    """A ping to the server does not prove WireGuard's UDP gets through
+    (spec 8.1): cloud mode also asks for a recent handshake, opt-in."""
+    text = FAILOVER.read_text(encoding="utf-8")
+    assert "#WIFI_REQUIRE_WG_HANDSHAKE=wg0" in text
+    assert "#WG_HANDSHAKE_MAX_AGE_S=180" in text
+    assert not re.search(r"^WIFI_REQUIRE_WG_HANDSHAKE", text, re.M)
+    assert "WIFI_REQUIRE_WG_HANDSHAKE=wg0" in SCRIPT.read_text(encoding="utf-8")
+
+
 def test_installer_suggests_the_server_alone_as_the_wifi_probe():
     src = SCRIPT.read_text(encoding="utf-8")
     assert 'WIFI_PROBE_TARGETS=\\"$VM_IP\\"' in src
