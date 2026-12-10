@@ -747,6 +747,16 @@ class CommandSender:
         walks_home = getattr(executor, "walks_home", None) if executor is not None else None
         return bool(walks_home is not None and initiated_by and walks_home(initiated_by))
 
+    def _resume_drives_home(self, command: Command) -> bool:
+        """RESUME of a run whose walk home for its battery an E-Stop paused
+        (0.0.46): the drive-home battery tier, not new work."""
+        if command.type != "RESUME":
+            return False
+        executor = self._mission_executor
+        ask = getattr(executor, "resume_drives_home", None) if executor is not None else None
+        run_id = (command.params or {}).get("run_id")
+        return bool(ask is not None and isinstance(run_id, str) and ask(run_id))
+
     def _mission_nav_purpose(self, initiated_by: Optional[str], default: str) -> str:
         """The NavGoalStatus.purpose of a mission's own goal (0.0.46):
         "battery_return" on its walk home, "approach" on a continued part's
@@ -772,7 +782,12 @@ class CommandSender:
         if command.type == "ESTOP":
             return True
         executor = self._mission_executor
-        return executor is not None and executor.step_may_dispatch(initiated_by)
+        # The command itself (0.0.46): on the walk home only the walk's own
+        # goal may pass. An executor from before it takes the owner alone.
+        try:
+            return executor is not None and executor.step_may_dispatch(initiated_by, command)
+        except TypeError:
+            return executor is not None and executor.step_may_dispatch(initiated_by)
 
     async def handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
         """Run one command through the safety gate to the robot, and return it
@@ -952,6 +967,7 @@ class CommandSender:
             initiated_by=command.initiated_by,
             sdk_state=sdk_state,
             params=command_params,
+            resume_drives_home=self._resume_drives_home(command),
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -2244,7 +2260,7 @@ class CommandSender:
         voice_lines = params.get("voice_lines")
         if isinstance(voice_lines, dict) and voice_lines:
             extras["voice_lines"] = voice_lines
-        part = self._mission_part_params(params)
+        part = self._mission_part_params(params, steps, run_id)
         if part is not None:
             extras["part"] = part
         try:
@@ -2252,7 +2268,7 @@ class CommandSender:
         except MissionRejected as rejected:
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
 
-    def _mission_part_params(self, params: dict):
+    def _mission_part_params(self, params: dict, steps=(), run_id: str = ""):
         """START_MISSION's battery-return keys (runs.StartMissionPartParams,
         0.0.46), or None when they ask for nothing new -- a backend from
         before them, or a first part without battery return -- so the
@@ -2267,6 +2283,13 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_INVALID_PROGRAM: the run's part is not valid ({where}: {first['msg']})"
             ) from None
+        if part.battery_return_on:
+            off = self._battery_return_off_reason(part, steps)
+            if off is not None:
+                # Never a refusal: the run goes as it would without battery
+                # return, which is what the backend asked for otherwise.
+                logger.warning("run %s: battery return is off for this run: %s", run_id, off)
+                part = part.model_copy(update={"battery": None})
         if part.part <= 1 and part.seq_start <= 0 and part.resume_from is None and not part.battery_return_on:
             return None
         if part.battery_return_on:
@@ -2274,6 +2297,22 @@ class CommandSender:
             # checks as Return home, before anything moves.
             self._check_map(part.home.map_id, part.home.map_hash, "home")
         return part
+
+    def _battery_return_off_reason(self, part, steps) -> Optional[str]:
+        """Why battery return cannot apply to this run (stage 1a), or None:
+        no battery gating on this bridge, a route with stairs, or legs on a
+        floor or map other than the battery home's (multi-floor, 0.0.45)."""
+        if getattr(self._safety, "min_battery_pct", 0.0) <= 0:
+            return "SAFETY_MIN_BATTERY_PCT is 0 on this bridge"
+        if any(getattr(step, "kind", None) == "stairs" for step in steps):
+            return "the route has stairs (stage 1a covers one floor)"
+        home = part.home
+        for step in steps:
+            goal = getattr(step, "goal", None) if getattr(step, "kind", None) == "navigate" else None
+            if goal is not None and (goal.map_id != home.map_id or str(goal.floor_id) != str(home.floor_id)):
+                return (f"the route walks on floor {goal.floor_id} of {goal.map_id}; the battery home is on "
+                        f"floor {home.floor_id} of {home.map_id}")
+        return None
 
     # -- tap-to-walk (Task 8) ----------------------------------------------
 

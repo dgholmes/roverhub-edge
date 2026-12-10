@@ -68,6 +68,7 @@ class BatteryHost(FakeHost):
         self.plan_down = False  # the relay not answering
         self.home_answers = []  # walk_home answers in order, then arrived
         self.home_walks = []
+        self.home_ids = []
         self.home_blocking = False
         self._home_fut = None
         self.said = []
@@ -93,8 +94,9 @@ class BatteryHost(FakeHost):
                 hook()
         return answer
 
-    async def walk_home(self, home, owner, max_s):
+    async def walk_home(self, home, owner, max_s, command_id=None):
         self.home_walks.append(owner)
+        self.home_ids.append(command_id)
         self.calls.append("walk_home")
         if self.home_blocking:
             self._home_fut = asyncio.get_running_loop().create_future()
@@ -267,7 +269,8 @@ async def test_returns_while_walking_three_points_under():
     await rig.run_to_end()
     assert rig.ended() == ("suspended", "batteryReturn")
     assert rig.host.home_walks == [OWNER]
-    assert "battery_return" in rig.host.said and "battery_swap" in rig.host.said
+    await rig.until(lambda: "battery_swap" in rig.host.said)
+    assert "battery_return" in rig.host.said
 
 
 async def test_no_path_home_refuses_legs_away_from_home():
@@ -319,6 +322,7 @@ async def test_arrival_lies_down_releases_and_suspends():
     assert rig.host.owner is None
     kinds = rig.kinds()
     assert kinds.index("battery_return_arrived") < kinds.index("run_ended")
+    await rig.until(lambda: "battery_swap" in rig.host.said)
     assert rig.host.said.index("battery_swap") > rig.host.said.index("battery_return")
 
 
@@ -519,3 +523,128 @@ async def test_nothing_reachable_after_failed_approach_fails_the_part():
     rig.host.no_route = {(30.0, 0.0)}
     await rig.run_to_end()
     assert rig.ended() == ("failed", "checkpointUnreachable")
+
+
+# --- review fixes (2026-12-10) -----------------------------------------------------
+def _cmd(type_, command_id):
+    from shared.schemas.commands import Command
+    return Command(command_id=command_id, robot_id="robot-1", type=type_, label=type_, params={},
+                   initiated_by=OWNER)
+
+
+async def _walking_home(rig):
+    rig.host.on_arrive["1"] = lambda: rig.battery(23.0)
+    rig.host.home_blocking = True
+    await rig.start()
+    await rig.until(lambda: rig.host.home_walks)
+
+
+async def test_s1_only_the_walk_homes_own_goal_may_dispatch():
+    rig = Rig(battery=30.0)
+    await _walking_home(rig)
+    home_id = rig.host.home_ids[-1]
+    assert home_id
+    ex = rig.ex
+    assert ex.step_may_dispatch(OWNER, _cmd("RETURN", home_id))
+    assert ex.step_may_dispatch(OWNER, _cmd("NAV_GOTO", home_id))          # the goal resumed
+    assert ex.step_may_dispatch(OWNER, _cmd("NAV_RESOLVE", f"{home_id}-auto-o1"))
+    assert not ex.step_may_dispatch(OWNER, _cmd("SNAPSHOT", "mission:r1-x"))
+    assert not ex.step_may_dispatch(OWNER, _cmd("NAV_GOTO", "mission:r1-leg-1"))   # a drawn-path fallback
+    assert not ex.step_may_dispatch(OWNER, _cmd("RETURN", "mission:r1-other"))
+    assert not ex.step_may_dispatch(OWNER)                                  # no command: a program check
+
+
+async def test_s2_stop_while_the_part_is_planned_refuses_the_start():
+    rig = Rig()
+    gate = asyncio.Event()
+    real = rig.host.plan_length
+
+    async def slow(goal, start=None):
+        await gate.wait()
+        return await real(goal, start)
+
+    rig.host.plan_length = slow
+    task = asyncio.ensure_future(rig.ex.start(RUN, ROUTE, None, part=part_params()))
+    await settle()
+    assert rig.ex.has_run
+    await rig.ex.stop(RUN)
+    gate.set()
+    with pytest.raises(MissionRejected) as err:
+        await task
+    assert err.value.code == "REJECTED_STOPPED"
+    assert rig.host.warm_ups == 0 and rig.host.owner is None and rig.ex.active_run is None
+
+
+async def test_s2_take_control_while_the_part_is_planned_refuses_the_start():
+    rig = Rig()
+    gate = asyncio.Event()
+    real = rig.host.plan_length
+
+    async def slow(goal, start=None):
+        await gate.wait()
+        return await real(goal, start)
+
+    rig.host.plan_length = slow
+    task = asyncio.ensure_future(rig.ex.start(RUN, ROUTE, None, part=part_params()))
+    await settle()
+    await rig.ex.pause_for_operator("operator-dev")
+    rig.host.owner = "operator-dev"
+    gate.set()
+    with pytest.raises(MissionRejected) as err:
+        await task
+    assert err.value.code == "REJECTED_CONTROL_HELD"
+    assert rig.host.warm_ups == 0 and rig.host.owner == "operator-dev"
+
+
+async def test_s3_resume_drives_home_only_for_a_walk_home_paused_by_estop():
+    rig = Rig(battery=30.0)
+    await _walking_home(rig)
+    assert not rig.ex.resume_drives_home(RUN)          # walking, not paused
+    rig.host.estop = True
+    rig.ex.pause_for_estop()
+    await settle()
+    assert rig.ex.resume_drives_home(RUN)
+    assert not rig.ex.resume_drives_home("other-run")
+
+
+@pytest.mark.parametrize("reason", ["robot_fallen", "REJECTED_NOT_CONTROL_OWNER", "operator_has_control",
+                                    "joy_unusable: remote active"])
+async def test_s4_a_walk_home_ended_by_these_sends_no_motion(reason):
+    rig = Rig(battery=30.0)
+    rig.host.on_arrive["1"] = lambda: rig.battery(23.0)
+    rig.host.home_answers = [("failed", reason, None)]
+    await rig.start()
+    await rig.run_to_end()
+    assert rig.ended() == ("suspended", "batteryReturnBlocked")
+    assert rig.host.lie_downs == [] and len(rig.host.home_walks) == 1
+
+
+async def test_s5_the_time_cap_cuts_the_walk_home():
+    rig = Rig(battery=30.0)
+    rig.host.on_arrive["1"] = lambda: rig.battery(23.0)
+    rig.host.home_blocking = True
+    await rig.ex.start(RUN, ROUTE, 30.0, part=part_params())
+    await rig.until(lambda: rig.host.home_walks)
+    stops = list(rig.host.stops)
+    await rig.run_to_end()
+    assert rig.ended() == ("failed", "timeLimit")
+    assert "time limit" in rig.host.stops[len(stops):]
+
+
+async def test_s6_a_line_that_never_ends_loses_no_event():
+    rig = Rig(battery=30.0)
+    rig.host.on_arrive["1"] = lambda: rig.battery(23.0)
+    never = asyncio.get_running_loop().create_future()
+
+    async def say(key):
+        rig.host.said.append(key)
+        if key == "battery_swap":
+            await never   # the battery is pulled mid-line
+        return True
+
+    rig.host.say = say
+    await rig.start()
+    await rig.run_to_end()
+    assert rig.ended() == ("suspended", "batteryReturn")
+    assert "battery_return_arrived" in rig.kinds()
+    never.cancel()

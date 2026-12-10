@@ -180,6 +180,17 @@ VOICE_WAIT_S = 3.0
 # What "upright" excludes for the decision's battery reading (plan §1.1).
 LYING_SDK_STATES = frozenset({"ready", "stand_down", "passive"})
 # Leg reasons that mean the battery, not the way, ended a walk home.
+# Walk-home endings after which nothing may be sent to the robot (S4): it has
+# fallen, someone else holds it, or the remote is in use.
+_NO_MOTION_REASONS = frozenset({"robot_fallen", "REJECTED_ROBOT_FALLEN", "operator_has_control",
+                                "REJECTED_NOT_CONTROL_OWNER"})
+
+
+def _no_motion_reason(reason: Optional[str]) -> bool:
+    key = leg_reason_key(reason) if reason else ""
+    return key in _NO_MOTION_REASONS or (reason or "").startswith("joy_unusable") or key.startswith("joy_unusable")
+
+
 _RETURN_BATTERY_REASONS = {
     "battery_critical": "batteryCritical", "REJECTED_BATTERY_CRITICAL": "batteryCritical",
     "battery_unknown": "batteryUnknown", "REJECTED_BATTERY_UNKNOWN": "batteryUnknown",
@@ -331,6 +342,17 @@ def _utc_now_iso() -> str:
     return utc_now().isoformat()
 
 
+def _is_home_command(command, home_id: Optional[str]) -> bool:
+    """`command` is the walk home's own goal: its RETURN (`home_id`), the goal
+    resumed as NAV_GOTO under the same id, or an auto-resolve of it."""
+    if command is None or home_id is None:
+        return False
+    cid, kind = getattr(command, "command_id", None), getattr(command, "type", None)
+    if cid == home_id and kind in ("RETURN", "NAV_GOTO"):
+        return True
+    return kind == "NAV_RESOLVE" and isinstance(cid, str) and cid.startswith(f"{home_id}-auto-")
+
+
 def _approach_step(cp, steps: List[ProgramStep]) -> NavStep:
     """A continued part's walk back to its checkpoint's pose (0.0.46), as a
     route leg: the floor's version taken from the route's own legs there."""
@@ -406,6 +428,15 @@ class _Run:
     returning: bool = False
     return_task: Optional[asyncio.Task] = None
     arrived_home: bool = False
+    # The command id of the walk home's RETURN in flight: on the walk home it
+    # is the only mission command that may reach the robot (step_may_dispatch).
+    home_command_id: Optional[str] = None
+    # The walk home counts as running time for the cap, though the program's
+    # gate is paused behind it: seconds walked so far, and since when.
+    home_walk_s: float = 0.0
+    home_walk_since: Optional[float] = None
+    # The line said once the part has ended at home (battery_swap).
+    after_end_line: Optional[Callable[[], Awaitable[object]]] = None
     # A continued part: where its program starts, and the walk back first.
     start_at: Optional[str] = None
     approach: Optional[NavStep] = None
@@ -644,6 +675,13 @@ class MissionExecutor:
         run = self._run
         return run is not None and run.owner == owner and self._walking_home(run)
 
+    def resume_drives_home(self, run_id: str) -> bool:
+        """RESUME {run_id} would continue a walk home for the battery that an
+        E-Stop paused (0.0.46): the gate judges it drive-home work."""
+        run = self._run
+        return (run is not None and run.run_id == run_id and run.returning and not run.arrived_home
+                and run.paused_for == "estop" and run.gate.stopped is None)
+
     def nav_purpose(self, owner: str) -> Optional[str]:
         """NavGoalStatus.purpose for `owner`'s goal (0.0.46):
         "battery_return" walking home, "approach" walking back to a
@@ -665,7 +703,7 @@ class MissionExecutor:
         otherwise leave nothing on the bridge stopping a walk home under it."""
         return self._run is not None or self._pending is not None
 
-    def step_may_dispatch(self, owner: str) -> bool:
+    def step_may_dispatch(self, owner: str, command=None) -> bool:
         """Whether a step sent as `owner` (mission:<run_id>) may still reach
         the robot: its run is the active one, not paused and not stopped.
 
@@ -676,13 +714,14 @@ class MissionExecutor:
         check captures the epoch before the cut, and is then cancelled by it.
         """
         run = self._run
-        return (
-            self._pending is None
-            and run is not None
-            and run.owner == owner
-            and (not run.gate.paused or self._walking_home(run))
-            and run.gate.stopped is None
-        )
+        if self._pending is not None or run is None or run.owner != owner or run.gate.stopped is not None:
+            return False
+        if self._walking_home(run):
+            # The walk home for the battery (0.0.46): only its own goal -- the
+            # RETURN, and that goal resumed or resolved by the nav stack under
+            # the same id. Every program step waits, as on a paused run.
+            return _is_home_command(command, run.home_command_id)
+        return not run.gate.paused
 
     def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
         """Why this bridge cannot walk a flight (START_MISSION refuses a program
@@ -735,30 +774,20 @@ class MissionExecutor:
         if holder is not None:
             # Never take control away from anyone implicitly (§6.6).
             raise MissionRejected("REJECTED_CONTROL_HELD", f"control is held by {holder}")
-        plan = await self._plan_part(part, steps) if part is not None else None
-        if self._run is not None or self._pending is not None:
-            # Another start got in across the planner's answers.
-            raise MissionRejected("REJECTED_RUN_ACTIVE", "a mission run is already active on this robot")
-
         owner = f"{MISSION_OWNER_PREFIX}{run_id}"
-        # The warm-up awaits the robot, and stop(), abort() and a take-over can
-        # all land meanwhile. They mark this pending start, which is checked
-        # below, before control is claimed.
+        # The part's checks (several path lengths from the relay) and the
+        # warm-up both await, and stop(), abort() and a take-over can all land
+        # meanwhile. They mark this pending start, which is checked after
+        # each -- before anything stands up, and before control is claimed.
         pending = _PendingStart(run_id)
         self._pending = pending
         try:
+            plan = await self._plan_part(part, steps) if part is not None else None
+            self._refuse_if_interrupted(pending)
             await self._host.warm_up()
         finally:
             self._pending = None
-        if pending.stop_reason == "estop" or self._host.estop_active():
-            raise MissionRejected("REJECTED_ESTOP", "E-Stop was pressed while the run was starting")
-        if pending.stop_reason is not None:
-            raise MissionRejected(
-                "REJECTED_STOPPED", f"the run was stopped while starting ({pending.stop_reason})")
-        holder = self._host.control_owner()
-        if pending.taken_over or holder is not None:
-            raise MissionRejected(
-                "REJECTED_CONTROL_HELD", f"control was taken while the run was starting ({holder})")
+        self._refuse_if_interrupted(pending)
 
         # Everything that can fail is made before control is claimed, so a
         # failure here leaves no mission holding the robot.
@@ -882,6 +911,9 @@ class MissionExecutor:
         if self._run is run:
             self._run = None
         self._on_change()
+        if run.after_end_line is not None:
+            # Said after the part has ended, never cancelled with it.
+            self._speak_detached(run.after_end_line)
         # Let the flush loop drain and stop. It is not awaited: with the cloud
         # down it keeps retrying until run_ended is delivered.
         run.flush_stop.set()
@@ -903,7 +935,7 @@ class MissionExecutor:
             await self._sleep(WATCHDOG_TICK_S)
             if run.gate.stopped is not None:
                 return
-            if run.gate.active_seconds() > max_duration_s:
+            if run.gate.active_seconds() + self._home_walk_seconds(run) > max_duration_s:
                 # As stop(): a resume still warming up is the mission's motion
                 # and is cut; while genuinely paused the operator is driving,
                 # and that motion is theirs (final review M3). The cap counts
@@ -911,9 +943,11 @@ class MissionExecutor:
                 # with the cap already passed.
                 resume = run.resume_task
                 resuming = resume is not None and not resume.done()
-                paused = run.gate.paused
+                # The walk home for the battery is the mission's motion too.
+                paused = run.gate.paused and not self._walking_home(run)
                 if resuming:
                     resume.cancel()
+                self._cancel_return(run)
                 run.gate.stop("timeLimit", "failed")
                 if resuming or not paused:
                     # Shielded: stopping the gate ends the run, and _finish
@@ -1065,6 +1099,18 @@ class MissionExecutor:
         if resuming or not paused:
             # Shielded: _finish cancels the watch task this runs in.
             await asyncio.shield(self._host.stop_motion(reason))
+
+    def _refuse_if_interrupted(self, pending: _PendingStart) -> None:
+        """A stop, an E-Stop or a take-over landed while the start awaited."""
+        if pending.stop_reason == "estop" or self._host.estop_active():
+            raise MissionRejected("REJECTED_ESTOP", "E-Stop was pressed while the run was starting")
+        if pending.stop_reason is not None:
+            raise MissionRejected(
+                "REJECTED_STOPPED", f"the run was stopped while starting ({pending.stop_reason})")
+        holder = self._host.control_owner()
+        if pending.taken_over or holder is not None:
+            raise MissionRejected(
+                "REJECTED_CONTROL_HELD", f"control was taken while the run was starting ({holder})")
 
     # --- battery return (0.0.46) ---------------------------------------------
     async def _plan_part(self, part, steps: List[ProgramStep]) -> _PartPlan:
@@ -1352,6 +1398,7 @@ class MissionExecutor:
             await self._host.stop_motion("battery return")
         if self._run is not run or not self._walking_home(run):
             return
+        run.home_walk_since = self._clock()
         run.return_task = asyncio.create_task(self._walk_home(run))
 
     def _return_seconds(self, b: _Battery) -> float:
@@ -1375,8 +1422,10 @@ class MissionExecutor:
             if walk is None:
                 await self._return_failed(run, "batteryReturnBlocked", "this bridge cannot walk home")
                 return
+            run.home_command_id = f"{run.owner}-home-{uuid.uuid4().hex[:8]}"
             try:
-                leg = LegResult(*await walk(b.params.home, run.owner, self._return_seconds(b)))
+                leg = LegResult(*await walk(b.params.home, run.owner, self._return_seconds(b),
+                                            command_id=run.home_command_id))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- never an arrival
@@ -1389,6 +1438,11 @@ class MissionExecutor:
                 return
             if self._host.estop_active():
                 return  # pause_for_estop holds the walk; RESUME walks again
+            if _no_motion_reason(leg.reason):
+                # Fallen, someone else's hold, the remote in use: nothing is
+                # sent to the robot, as _end_cutting_motion does not.
+                await self._return_failed(run, "batteryReturnBlocked", leg.reason, lie_down=False)
+                return
             ended_by_battery = _RETURN_BATTERY_REASONS.get(leg_reason_key(leg.reason))
             if ended_by_battery is not None:
                 await self._return_failed(run, ended_by_battery, leg.reason)
@@ -1415,11 +1469,14 @@ class MissionExecutor:
                 logger.exception("lying down at home on run %s failed", run.run_id)
                 run.reporter.emit("alert", message=f"battery return: lying down failed: {exc}")
         self._release_own_hold(run)
-        await self._say(run, "battery_swap", wait=True)
+        # The events first: a battery pulled during the line must not lose
+        # them. The line is said once the part has ended (_finish).
         run.reporter.emit("battery_return_arrived", battery_pct=self._battery_pct(run))
+        run.after_end_line = self._line("battery_swap")
         run.gate.stop("batteryReturn", "suspended")
 
-    async def _return_failed(self, run: _Run, reason: str, message: Optional[str]) -> None:
+    async def _return_failed(self, run: _Run, reason: str, message: Optional[str],
+                             lie_down: bool = True) -> None:
         """The walk home ended short of home: lie down where it is (unless the
         E-Stop latch holds -- E-Stop wins) and end the part suspended."""
         if self._run is not run or run.gate.stopped is not None:
@@ -1428,7 +1485,7 @@ class MissionExecutor:
         run.reporter.emit("battery_return_failed", message=message, reason=reason,
                           battery_pct=self._battery_pct(run))
         run.gate.stop(reason, "suspended")
-        if self._host.estop_active():
+        if not lie_down or self._host.estop_active():
             return
         run.lie_down = asyncio.ensure_future(self._host.lie_down(f"battery return: {reason}"))
         try:
@@ -1454,10 +1511,43 @@ class MissionExecutor:
         await self._end_cutting_motion(run, problem)
         return True
 
+    def _speak_detached(self, line: Callable[[], Awaitable[object]]) -> None:
+        async def speak() -> None:
+            try:
+                await asyncio.wait_for(line(), ARRIVAL_LINE_MAX_S)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 -- a line never matters more than the end
+                logger.warning("the battery swap line was not said", exc_info=True)
+
+        task = asyncio.ensure_future(speak())
+        self._flush_tasks.add(task)
+        task.add_done_callback(self._flush_tasks.discard)
+
+    def _home_walk_seconds(self, run: _Run) -> float:
+        since = run.home_walk_since if self._walking_home(run) else None
+        return run.home_walk_s + (self._clock() - since if since is not None else 0.0)
+
     def _cancel_return(self, run: _Run) -> None:
         task = run.return_task
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+
+    def _line(self, key: str) -> Callable[[], Awaitable[object]]:
+        """Line `key`, its clip taken now (before the run's clips are let go):
+        the host's line(), else a plain say()."""
+        make = getattr(self._host, "line", None)
+        if make is not None:
+            try:
+                return make(key)
+            except Exception:  # noqa: BLE001 -- a line never breaks the return
+                logger.warning("voice line %s could not be prepared", key, exc_info=True)
+        say = getattr(self._host, "say", None)
+
+        async def speak():
+            if say is not None:
+                await say(key)
+        return speak
 
     def _say(self, run: _Run, key: str, wait: bool = False):
         """A voice line (battery_return, battery_swap): in the background, or
@@ -1647,6 +1737,9 @@ class MissionExecutor:
             # phase kept, so RESUME walks home again -- never the mission.
             if run.arrived_home or run.paused_for == "estop":
                 return
+            if run.home_walk_since is not None:
+                run.home_walk_s += self._clock() - run.home_walk_since
+                run.home_walk_since = None
             self._cancel_return(run)
             run.paused_by = None
             run.paused_for = "estop"
@@ -1870,6 +1963,7 @@ class MissionExecutor:
             # An E-Stop paused the walk home (0.0.46): walk home again. The
             # program stays paused behind it.
             self._update(run, status="running", paused_for=None, pause_reason=None)
+            run.home_walk_since = self._clock()
             run.return_task = asyncio.create_task(self._walk_home(run))
             return
         run.gate.resume()
@@ -2164,14 +2258,15 @@ class BridgeExecutorHost(ExecutorHost):
             return None
         return float(x), float(y)
 
-    async def walk_home(self, home, owner: str, max_s: float) -> LegResult:
+    async def walk_home(self, home, owner: str, max_s: float, command_id: Optional[str] = None) -> LegResult:
         """One walk home for a battery swap (0.0.46): RETURN through the
         sender as the mission (purpose "battery_return", the drive-home
         battery tier), judged as a leg to `home` within HOME_TOLERANCE_M."""
         goal = NavGotoParams(**home.model_dump())
         step = NavStep(kind="navigate", blockId="battery-return", label="Home", waypointId="home",
                        goal=goal, toleranceM=HOME_TOLERANCE_M, maxSeconds=max(1.0, min(RETURN_MAX_S, max_s)))
-        return await self._walk_leg(step, owner, command_type="RETURN", params=home.model_dump())
+        return await self._walk_leg(step, owner, command_type="RETURN", params=home.model_dump(),
+                                    command_id=command_id)
 
     async def say(self, key: str) -> bool:
         """A voice line through the sender's VoiceLines (battery_return,
@@ -2181,8 +2276,20 @@ class BridgeExecutorHost(ExecutorHost):
             return False
         return await voice.say(key, wait_s=VOICE_WAIT_S)
 
+    def line(self, key: str) -> Callable[[], Awaitable[bool]]:
+        """Line `key` with its clip taken now -- the run's own clip, before
+        the run's end lets the clips go -- to be said later."""
+        voice = getattr(self._sender, "voice_lines", None)
+        pcm = voice.clip_for(key) if voice is not None else b""
+
+        async def speak() -> bool:
+            if voice is None or not pcm:
+                return False
+            return await voice.say(key, wait_s=VOICE_WAIT_S, pcm=pcm)
+        return speak
+
     async def _walk_leg(self, step: NavStep, owner: str, command_type: str = "NAV_GOTO",
-                        params: Optional[dict] = None) -> LegResult:
+                        params: Optional[dict] = None, command_id: Optional[str] = None) -> LegResult:
         """One walk of a route leg: the leg's NAV_GOTO through the sender's
         own handler (so it meets the gate, the map and zone checks and the
         supervisor exactly as a tapped goal does), then wait for the goal's
@@ -2199,7 +2306,7 @@ class BridgeExecutorHost(ExecutorHost):
             if step.maxSpeedMps is not None:
                 params["max_speed_mps"] = step.maxSpeedMps
         command = Command(
-            command_id=f"{owner}-leg-{uuid.uuid4().hex[:8]}",
+            command_id=command_id or f"{owner}-leg-{uuid.uuid4().hex[:8]}",
             robot_id=self._robot_id,
             type=command_type,
             label=step.label,

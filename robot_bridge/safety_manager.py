@@ -668,6 +668,12 @@ class SafetyManager:
             return "REJECTED_LOW_BATTERY"
         return None
 
+    @property
+    def min_battery_pct(self) -> float:
+        """SAFETY_MIN_BATTERY_PCT: 0 means no battery gating (and so no
+        battery return, 0.0.46)."""
+        return self._config.safety_min_battery_pct
+
     def release_lies_down(self, battery_percent: Optional[float]) -> bool:
         """Whether RELEASE_CONTROL must send the safe-stop state rather than
         stand the robot up (review ruling 2026-10-30): battery gating is on and
@@ -693,7 +699,11 @@ class SafetyManager:
         initiated_by: Optional[str] = None,
         sdk_state: Optional[str] = None,
         params: Optional[dict] = None,
+        resume_drives_home: bool = False,
     ) -> SafetyCheckResult:
+        """`resume_drives_home` (0.0.46): this RESUME continues a run's walk
+        home for its battery after an E-Stop, so it is judged as drive-home
+        work, as the walk itself is; any other RESUME stays new work."""
         # First, before any exemption below: ESTOP's and STOP_MISSION's
         # always-approve, RESET_ESTOP's pass through the latch and the battery
         # gate, and the mission owner's own pass through the owner check are all
@@ -880,8 +890,10 @@ class SafetyManager:
                 return SafetyCheckResult(approved=False, rejection_code=rejection)
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
-        rejection = self.battery_rejection(
-            battery_tier(command_type, state, caps, sdk_state), battery_percent)
+        tier = battery_tier(command_type, state, caps, sdk_state)
+        if command_type == "RESUME" and resume_drives_home:
+            tier = "drive_home"
+        rejection = self.battery_rejection(tier, battery_percent)
         if rejection is not None:
             return SafetyCheckResult(approved=False, rejection_code=rejection)
 

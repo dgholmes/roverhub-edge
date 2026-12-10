@@ -524,3 +524,48 @@ async def test_battery_return_walks_home_through_return_and_suspends(make_config
     assert any("ready" in str(c) for c in b.rig.adapter.call_log)   # lying down at home
     sent = [c for c in b.rig.adapter.call_log if "passive" in str(c)]
     assert sent == []
+
+
+async def test_s1_on_the_walk_home_no_other_mission_command_reaches_the_robot(make_config, monkeypatch):
+    """Review S1: a program step (here a photo, as one parked in its pre-check
+    would be) sent as the mission while it walks home is refused like a
+    paused run's; the walk home's own goal stays the only one."""
+    import mission_executor
+    monkeypatch.setattr(mission_executor, "WALK_CHECK_S", 0.4)
+    monkeypatch.setattr(mission_executor, "HOME_PLAN_EVERY_S", 0.4)
+    b = await route_bridge(make_config)
+    b.executor._min_battery_pct = 15.0
+
+    async def no_relay(goal, start=None):
+        return None
+
+    b.host.plan_length = no_relay
+    b.rig.battery = 95.0
+    nav2 = Nav2(b.rig, ["hold", "hold"])
+
+    async def keep_scans_fresh():
+        while True:
+            b.rig.proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 0.0}})
+            await asyncio.sleep(0.02)
+
+    scans = asyncio.ensure_future(keep_scans_fresh())
+    try:
+        params = {"run_id": RUN, "steps": ROUTE, "max_duration_s": None, "home": BATTERY_HOME,
+                  "battery": {"enabled": True, "arrive_min_pct": 90.0, "margin": 1.3}}
+        await b.send("START_MISSION", "operator-1", params)
+        await b.until(lambda: nav2.held is not None)
+        held = nav2.held
+        b.rig.position.x_m = 0.5
+        b.rig.battery = 85.0
+        await b.until(lambda: nav2.held is not None and nav2.held != held, timeout=8.0)
+        assert b.rig.nav.status.purpose == "battery_return"
+        photo = await b.send("SNAPSHOT", OWNER, {"camera": "front"})
+        assert photo.current_stage != "execution_completed"
+        assert b.snapshots == []
+        await b.send("STOP_MISSION", "operator-1", {"run_id": RUN})
+        await b.until(lambda: b.ended() is not None)
+    finally:
+        scans.cancel()
+        nav2.close()
+    assert b.ended() == ("aborted", "stopped")
+    assert b.rig.nav.status.state == "canceled"

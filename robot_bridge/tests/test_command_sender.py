@@ -4174,3 +4174,117 @@ async def test_part_two_without_resume_from_is_invalid(make_config):
     await sender.handle_command(command)
     assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: the run's part is not valid")
     assert executor.calls == []
+
+
+# --- review fixes (2026-12-10) --------------------------------------------------
+
+from pydantic import TypeAdapter as _TypeAdapter  # noqa: E402
+
+from shared.schemas.missions import ProgramStep as _ProgramStep  # noqa: E402
+
+_PROGRAM_STEPS_TEST = _TypeAdapter(list[_ProgramStep])
+
+
+class _ResumeHomeExecutor(_FakeExecutor):
+    def __init__(self, drives_home):
+        super().__init__(paused=True)
+        self.drives_home = drives_home
+
+    def resume_drives_home(self, run_id):
+        return self.drives_home and run_id == "r1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drives_home,battery,expected", [
+    (True, 10.0, "execution_completed"),       # the walk home: drive-home tier
+    (False, 10.0, "REJECTED_LOW_BATTERY"),     # any other RESUME: new work
+    (True, 4.0, "REJECTED_BATTERY_CRITICAL"),  # never under the drive floor
+])
+async def test_s3_resume_of_a_walk_home_is_drive_home_at_the_gate(make_config, drives_home, battery, expected):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: battery)
+    executor = _ResumeHomeExecutor(drives_home)
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_command("RESUME", params={"run_id": "r1"}))
+    if expected == "execution_completed":
+        assert acks[-1].current_stage == expected, acks[-1].failure_reason
+        assert executor.calls == ["resume_paused:r1:operator-1"]
+    else:
+        assert acks[-1].failure_reason == expected
+        assert executor.calls == []
+
+
+async def test_s1_the_sender_asks_with_the_command(make_config):
+    """_mission_step_may_dispatch hands the executor the command itself, so
+    the walk home can let only its own goal through."""
+    rig = await nav_rig(make_config)
+    asked = []
+
+    class Executor(_WalkingHomeExecutor):
+        def step_may_dispatch(self, owner, command=None):
+            asked.append((owner, command.type if command is not None else None))
+            return False
+
+    rig.sender.attach_mission_executor(Executor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="mission:r1")
+    assert cmd.current_stage != "execution_completed"
+    assert ("mission:r1", "RETURN") in asked
+    assert rig.goals() == []
+
+
+def _battery_start(steps, **over):
+    params = {"run_id": "r1", "steps": steps,
+              "home": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "map_id": NAV_MAP, "floor_id": "0",
+                       "map_hash": "0" * 64},
+              "battery": {"enabled": True}}
+    params.update(over)
+    return params
+
+
+def _leg_on_floor(floor):
+    return {"kind": "navigate", "blockId": "wp:1:go", "label": "One", "waypointId": "1",
+            "goal": {"x_m": 1.0, "y_m": 0.0, "yaw_rad": None, "map_id": NAV_MAP, "floor_id": floor}}
+
+
+async def test_multifloor_route_off_the_home_floor_runs_without_battery_return(make_config, caplog):
+    """The home floor's version is not checked (it would be refused here: the
+    hash is wrong) when the route is on another floor: the run simply has no
+    battery return, and says so once."""
+    rig = await nav_rig(make_config)
+    from shared.schemas.runs import StartMissionPartParams
+    part = StartMissionPartParams.model_validate(_battery_start([]))
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("1")])
+    with caplog.at_level("WARNING"):
+        assert rig.sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "battery return is off" in caplog.text and "floor 1" in caplog.text
+    assert part.battery_return_on
+
+
+async def test_same_floor_route_still_checks_the_home(make_config):
+    rig = await nav_rig(make_config)
+    from map_integrity import DeviceMapHash
+    rig.sender.set_nav_map_hash(DeviceMapHash("1" * 64))   # this device runs another version
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0")])
+    with pytest.raises(SdkExecutionError) as err:
+        rig.sender._mission_part_params(_battery_start([]), steps, "r1")
+    assert "REJECTED_" in str(err.value)
+
+
+async def test_no_battery_gating_runs_without_battery_return(make_config, caplog):
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config(safety_min_battery_pct=0.0)), lambda a: None,
+                           battery_percent_provider=lambda: None)
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0")])
+    with caplog.at_level("WARNING"):
+        assert sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "SAFETY_MIN_BATTERY_PCT is 0" in caplog.text
+
+
+async def test_stairs_route_logs_that_battery_return_is_off(make_config, caplog):
+    rig = await nav_rig(make_config)
+    stairs = {"kind": "stairs", "blockId": "s1", "label": "Stairs", "zoneId": "z1", "direction": "up"}
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0"), stairs])
+    with caplog.at_level("WARNING"):
+        assert rig.sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "has stairs" in caplog.text

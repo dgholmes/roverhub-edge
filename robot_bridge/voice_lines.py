@@ -150,20 +150,23 @@ class VoiceLines:
         """A line is being said, or waiting for other speech to end."""
         return self._token is not None
 
-    async def say(self, key: str, *, wait_s: float = 0.0, ignore_estop: bool = False) -> bool:
+    async def say(self, key: str, *, wait_s: float = 0.0, ignore_estop: bool = False,
+                  pcm: Optional[bytes] = None) -> bool:
         """Say line `key`. True once it has played to the end; False when it
         was not said (E-Stop, no clip, other speech still playing after
         `wait_s`, the speaker failing) or was stopped.
 
         `ignore_estop`: the stairs controller's call for help, which must be
         heard exactly while an E-Stop is latched on a flight (spec 2026-12-10
-        section 7). Nothing else passes it."""
+        section 7). Nothing else passes it.
+
+        `pcm`: a clip taken earlier (clip_for), said even after clear()."""
         def stopped_by_estop() -> bool:
             return not ignore_estop and self._estop_active()
 
         if stopped_by_estop():
             return False
-        pcm = self.clip_for(key)
+        pcm = pcm if pcm else self.clip_for(key)
         if not pcm:
             return False
         token = asyncio.Event()
