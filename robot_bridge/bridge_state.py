@@ -120,8 +120,8 @@ def restore_stairs_state(data: Optional[dict]) -> tuple[Optional[dict], Optional
     previous bridge stopped -- {staircase_id, direction, segment_index, phase,
     ...} -- or None. An extra key like the stuck policy: a bad value is
     dropped with a warning and never makes the file unusable. A bridge that
-    finds one does not resume the climb: it holds standing and calls for help
-    (stairs_controller.recover_after_restart)."""
+    finds one does not resume the climb: it safe-stops (`ready`) and calls for
+    help (stairs_controller.recover_after_restart)."""
     if not isinstance(data, dict) or data.get("stairs_state") is None:
         return None, None
     value = data["stairs_state"]

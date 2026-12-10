@@ -20,7 +20,7 @@ point-foot quad: `stairs_controller.StairsController` (spec 2026-12-10
 multi-floor and stairs, §7 and §8.3) holds one velocity sequence per flight,
 steers on the robot's yaw, ends a flight on the IMU, turns only on landings,
 switches floor at the end, and owns the operator's stairs safety rules
-(finish to level ground, then stop; else hold standing and call for help).
+(finish to level ground, then stop; else safe stop -- `ready` -- and call for help).
 It is used only with STAIRS_ENABLED=true (default false); otherwise
 `NoStairsTraversal` refuses every flight as `stairs_not_supported_by_sdk`, as
 before, and wheel robots are refused either way. Unverified on hardware: see

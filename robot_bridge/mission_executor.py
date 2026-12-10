@@ -1310,8 +1310,9 @@ class BridgeExecutorHost(ExecutorHost):
         await self._sender.stop_all_motion(reason)
         on_flight = getattr(self._sender, "stairs_on_flight", None)
         if on_flight is not None and on_flight():
-            # Safe-stopped on a flight of stairs: the robot holds standing
-            # there, and lies down only on level ground (section 7).
+            # Safe-stopped on a flight of stairs: the stairs controller already
+            # sent the safe stop there and calls for help (section 7). Nothing
+            # more is sent to a robot on a flight from here.
             logger.warning("not lying down for %s: the robot is holding on a flight of stairs", reason)
             return
         try:

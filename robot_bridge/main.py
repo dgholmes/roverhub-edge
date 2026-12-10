@@ -1492,7 +1492,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         sender.staircase_lookup = staircase_lookup
     if state_persister.restored_stairs is not None:
         if stairs_controller is not None:
-            # Never resume a climb after a restart: hold standing, call for help.
+            # Never resume a climb after a restart: safe stop, call for help.
             stairs_controller.recover_after_restart(state_persister.restored_stairs,
                                                     link_up=lambda: adapter.link_up)
         else:

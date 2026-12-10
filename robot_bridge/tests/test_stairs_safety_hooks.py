@@ -467,7 +467,7 @@ async def test_real_controller_estop_through_the_sender_is_deferred_then_cut_on_
     assert rig.adapter.states[-1] == "emergency" and rig.world.x >= 2.7
 
 
-async def test_real_controller_take_over_past_the_deadline_hands_over_a_robot_standing_on_the_flight(make_config):
+async def test_real_controller_take_over_past_the_deadline_hands_over_a_robot_safe_stopped_on_the_flight(make_config):
     rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
     rig.world.slow = 0.12
     take = asyncio.ensure_future(sender.handle_command(command("TAKE_CONTROL")))
@@ -476,16 +476,16 @@ async def test_real_controller_take_over_past_the_deadline_hands_over_a_robot_st
     done = await take
     assert done.current_stage == "execution_completed", done.failure_reason
     assert safety.control_owner == "operator-1"
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["walk", "ready"]
     assert sender.stairs_on_flight()   # still pitched: no automatic lie-down
 
 
-async def test_real_controller_stop_all_motion_returns_at_the_hold_and_nothing_lies_it_down(make_config):
+async def test_real_controller_stop_all_motion_returns_at_the_safe_stop_and_nothing_cuts_it(make_config):
     rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
     rig.world.slow = 0.12
     await sender.stop_all_motion("low battery")
     assert rig.controller.engaged and sender.stairs_on_flight()
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["walk", "ready"]
     rig.controller.request_stop("stop_mission")
     with pytest.raises(StairsStopped):
         await climb
@@ -519,6 +519,45 @@ async def test_an_estop_during_a_hold_through_the_sender_keeps_it_standing(make_
     rig.controller.request_stop("stop_mission")
     with pytest.raises(StairsStopped):
         await climb
+
+
+async def test_a_second_estop_through_the_sender_cuts_the_motors_on_the_flight(make_config):
+    # Operator, 2026-12-10: the first E-Stop defers the cut to level ground;
+    # a SECOND one while that is pending cuts the motors there and then.
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.controller._estop_active = lambda: safety.estop_active
+    first = await sender.handle_command(command("ESTOP"))
+    assert first.result["deferred_until_level"] is True
+    assert rig.controller.estop_deferred and rig.controller.state_dict()["estop_deferred"] is True
+    for _ in range(2):
+        await rig.controller._sleep(0.5)
+    assert "emergency" not in rig.adapter.states and "emergency" not in stub.set_state_calls
+    # QoS 1 may deliver the same press twice: that is not the second press.
+    again = await sender.handle_command(command("ESTOP"))
+    assert again.result["deferred_until_level"] is True and "emergency" not in rig.adapter.states
+    assert rig.world.x < 2.7                     # still on flight 1 when it is pressed
+    second = await sender.handle_command(Command(command_id="ESTOP-2", robot_id="robot-dev-01", type="ESTOP",
+                                                 label="ESTOP", initiated_by="operator-1"))
+    assert second.current_stage == "execution_completed", second.failure_reason
+    assert second.result == {"motors_cut_on_flight": True}
+    # `emergency` on the flight -- no `ready` before it, and not the landing's.
+    assert rig.adapter.states == ["walk", "emergency"]
+    streams = len(rig.adapter.streams)
+    for _ in range(40):
+        await rig.controller._sleep(1.0)
+    assert len(rig.adapter.streams) == streams and rig.adapter.states == ["walk", "emergency"]
+    assert rig.controller.state_dict()["phase"] == "safe_stopped"
+    assert any(k == "stairs_help" for _t, k, _i in rig.voice.said)
+    # Release E-Stop's passive -> ready is not refused there any more.
+    assert rig.controller.state_refusal("passive") is None and rig.controller.state_refusal("ready") is None
+    # A third press re-sends `emergency` at once (the motors are already cut).
+    third = await sender.handle_command(Command(command_id="ESTOP-3", robot_id="robot-dev-01", type="ESTOP",
+                                                label="ESTOP", initiated_by="operator-1"))
+    assert third.current_stage == "execution_completed", third.failure_reason
+    rig.controller.request_stop("stop_mission")
+    with pytest.raises(StairsStopped) as stopped:
+        await climb
+    assert stopped.value.where == "flight" and "estop_cut" in stopped.value.detail
 
 
 async def test_the_time_cap_does_not_silence_the_call(make_config):

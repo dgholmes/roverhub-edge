@@ -433,7 +433,7 @@ async def test_settling_waits_for_the_landing_and_says_level():
 # --- safe stop and help -------------------------------------------------------------------
 
 
-async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
+async def test_finishing_past_its_deadline_safe_stops_and_calls_for_help():
     rig = Rig()
 
     def stuck():
@@ -455,7 +455,7 @@ async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert stopped.value.where == "flight" and "deadline" in stopped.value.detail
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["walk", "ready"]   # the safe stop: a slow lie-down where it is
     assert released[0].deferred and released[0].holding
     helps = [entry for entry in rig.voice.said if entry[1] == "stairs_help"]
     assert len(helps) >= 3 and all(ignore for _t, _k, ignore in helps)
@@ -474,7 +474,8 @@ async def test_a_fall_on_a_flight_is_a_safe_stop():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert stopped.value.where == "flight" and stopped.value.trigger == "stop_mission"
-    assert "ready" not in rig.adapter.states and "passive" not in rig.adapter.states
+    # The safe stop is `ready` (a slow lie-down), never `passive`.
+    assert rig.adapter.states == ["walk", "ready"] and "passive" not in rig.adapter.states
 
 
 async def test_lost_attitude_on_a_flight_is_a_safe_stop():
@@ -488,7 +489,7 @@ async def test_lost_attitude_on_a_flight_is_a_safe_stop():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert "lost_attitude" in stopped.value.detail
-    assert rig.adapter.states[-1] == "balance_stand"
+    assert rig.adapter.states[-1] == "ready"
 
 
 async def test_a_failed_floor_switch_holds_and_calls_for_help():
@@ -536,10 +537,90 @@ async def test_an_obstacle_that_stays_is_a_safe_stop_after_a_minute():
     assert 60.0 <= rig.clock.t
 
 
+# --- a second E-Stop (operator, 2026-12-10) -------------------------------------------------
+
+
+async def test_a_second_estop_during_a_safe_stop_cuts_and_a_released_latch_starts_over():
+    rig = Rig()
+    out = {}
+
+    def stuck():
+        rig.world.slow = 0.12   # creeps, so the finishing deadline passes: a safe stop
+        rig.controller.request_stop("low_battery")
+
+    def when_stopped():
+        if rig.controller._phase != "safe_stopped":
+            rig.at(rig.clock.t + 0.5, when_stopped)
+            return
+        rig.estop = True
+        out["first"] = rig.controller.request_stop("estop")
+        out["deferred"] = rig.controller.estop_deferred
+        out["published"] = rig.controller.state_dict()["estop_deferred"]
+        rig.estop = False                            # Release E-Stop: nothing is owed any more
+        out["after_release"] = rig.controller.estop_deferred
+        rig.estop = True                             # a new first press
+        out["again"] = rig.controller.request_stop("estop")
+        out["deferred_again"] = rig.controller.estop_deferred
+        out["cut"] = asyncio.ensure_future(rig.controller.cut_motors_now())   # the second press
+        rig.at(rig.clock.t + 35.0, lambda: rig.controller.request_stop("stop_mission"))
+
+    rig.at(6.0, stuck)
+    rig.at(6.5, when_stopped)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    await out["cut"]
+    assert out["first"].deferred and out["first"].holding and out["deferred"] and out["published"]
+    assert out["after_release"] is False
+    assert out["again"].deferred and out["deferred_again"]
+    # The safe stop's `ready` on the flight, then the second press's `emergency` there.
+    assert rig.adapter.states == ["walk", "ready", "emergency"]
+    assert stopped.value.where == "flight" and stopped.value.trigger == "stop_mission"
+    # It still calls for help after the cut, until the run is stopped.
+    helps = [t for t, k, _i in rig.voice.said if k == "stairs_help"]
+    assert len(helps) >= 2
+    # De-energised on the flight: Release E-Stop's passive -> ready is not guarded after.
+    assert not rig.controller.left_on_flight and rig.controller.state_refusal("passive") is None
+
+
+async def test_a_single_estop_never_cuts_on_the_flight_and_nothing_drives_after_a_cut():
+    rig = Rig()
+    out = {}
+
+    def press():
+        rig.estop = True
+        out["first"] = rig.controller.request_stop("estop")
+
+    def second():
+        out["x"] = rig.world.x
+        out["states_before"] = list(rig.adapter.states)
+        out["cut"] = asyncio.ensure_future(rig.controller.cut_motors_now())
+
+    def after():
+        out["streams"] = len(rig.adapter.streams)
+        out["state"] = rig.controller.state_dict()
+        rig.at(rig.clock.t + 20.0, lambda: rig.controller.request_stop("stop_mission"))
+
+    rig.at(6.0, press)
+    rig.at(7.0, second)
+    rig.at(7.5, after)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    await out["cut"]
+    assert out["first"].deferred and out["states_before"] == ["walk"]   # one press: no cut
+    assert out["x"] < 2.7                                              # still on flight 1
+    assert rig.adapter.states == ["walk", "emergency"]                 # no `ready` after the cut
+    assert len(rig.adapter.streams) == out["streams"]                  # nothing driven after it
+    assert out["state"]["phase"] == "safe_stopped" and out["state"]["estop_deferred"] is False
+    assert out["state"]["finishing_reason"].startswith("estop_cut")
+    assert stopped.value.where == "flight" and "estop_cut" in stopped.value.detail
+    # A further E-Stop is not deferred: the motors are already cut.
+    assert rig.controller.request_stop("estop").deferred is False
+
+
 # --- restart --------------------------------------------------------------------------------
 
 
-async def test_after_a_restart_mid_flight_it_holds_and_calls_until_someone_takes_control():
+async def test_after_a_restart_mid_flight_it_safe_stops_and_calls_until_someone_takes_control():
     rig = Rig()
     saved = {"staircase_id": "sc-1", "direction": "up", "segment_index": 0, "segment_count": 3,
              "segment_kind": "flight", "phase": "flight"}
@@ -555,7 +636,7 @@ async def test_after_a_restart_mid_flight_it_holds_and_calls_until_someone_takes
     link["up"] = True
     for _ in range(40):
         await rig.controller._sleep(1.0)
-    assert rig.adapter.states == ["balance_stand"]
+    assert rig.adapter.states == ["ready"]
     assert any(k == "stairs_help" for _t, k, _i in rig.voice.said)
     assert rig.controller.request_stop("take_control").deferred is False
     for _ in range(3):
@@ -623,7 +704,7 @@ async def test_a_take_over_waiting_when_the_deadline_passes_gets_the_robot_witho
     await rig.task
     assert results == [False]                      # held on the flight: send it nothing
     assert stopped.value.where == "flight" and stopped.value.trigger == "take_control"
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["walk", "ready"]
     # Released with the robot still pitched: nothing automatic may lie it down.
     assert rig.controller.left_on_flight
     assert rig.controller.state_refusal("ready")
