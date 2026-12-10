@@ -1,0 +1,121 @@
+# 22 — Stairs missions: the stairs controller on hardware
+
+The bridge can now walk a staircase itself (`robot_bridge/stairs_controller.py`,
+spec `docs/superpowers/specs/2026-12-10-multifloor-and-stairs-design.md` §7 and
+§8.3, root repo). **Nothing of it has run on a robot.** This guide is the
+procedure for the first sessions (spec §10 H2 and H4) and the list of what is
+unverified. Do not turn it on outside these sessions.
+
+## 1. What it does
+
+- Gait `walk`, speed ratio `STAIRS_SPEED_RATIO` (10), forward command
+  `STAIRS_VX` (0.64): what the operator used by hand on 2026-11-29.
+- One held velocity sequence per flight, heading held on the robot's yaw,
+  progress from odometry. A flight ends when pitch is within 4° of level for
+  0.5 s **and** 80 % of the run is covered.
+- Landings: walk to the turn point, turn in place, re-align. It never turns or
+  reverses on a flight.
+- At the end it switches floor (`SET_FLOOR`'s internal path).
+- Safety (§7): on a flight, every stop (E-Stop, Take control, Stop mission,
+  low battery) **finishes to level ground first**. The deadline is the
+  remaining distance / `STAIRS_CLIMB_SPEED_MPS` × 2 + 5 s. The E-Stop is
+  latched at once and acked with `{"deferred_until_level": true, "deadline_s": n}`.
+  If the deadline passes, the robot falls, attitude goes stale or a motion
+  fails, it does a **safe stop**: it holds standing (`balance_stand`) on the
+  flight and says "계단에서 멈췄습니다. 도와주세요. / I've stopped on the stairs.
+  Please help." every 30 s. It keeps calling until someone takes control or
+  the run is stopped. It never sends `ready` or `passive` on a flight.
+- A restart mid-flight does not resume. The bridge holds standing and calls
+  for help until someone takes control.
+
+**The handheld remote's E-Stop is outside all of this.** It cuts the motors
+instantly, on a flight too. Use it only when the robot is about to fall.
+
+## 2. Settings (`robot_bridge/.env`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `STAIRS_ENABLED` | `false` | Off: every Stairs step is refused (`stairs_not_supported_by_sdk`) |
+| `STAIRS_SPEED_RATIO` | `10` | Speed % during the climb (restored after) |
+| `STAIRS_VX` | `0.64` | Forward command on a flight; landings use 60 % of it |
+| `STAIRS_CLIMB_SPEED_MPS` | `0.2` | Ground speed, **for the finishing deadline only**. An estimate from 11-29 |
+| `STAIRS_YAW_SIGN` | `1` | Which way a positive yaw rate turns the robot on the raw stream |
+
+The staircase comes from `staircases.json` beside the map's `zones.json`, which
+the multi-floor map work writes when the map is sent to the robot.
+
+## 3. Before any session
+
+1. `scripts/preflight.sh`, and DDS must read a healthy rate. The pitch comes
+   from the DDS IMU when it is fresh, otherwise from gRPC `ori_body` at 10 Hz.
+2. Robot tethered. Operator at the handheld remote, remote **off**
+   (`/joy` is the bridge's) but in hand. A spotter on the stairs below the robot.
+3. Logs: `journalctl -u roverhub-bridge -f | tee` into
+   `docs/research-notes/_inbox/YYYY-MM-DD-stairs-<test>.log` (root repo).
+4. `STAIRS_ENABLED=true` only for the session; set it back to `false` after.
+
+## 4. H2 — one flight, up and down
+
+**H2.0 — zero displacement first, in the tethered test space.** Nothing in
+it leaves the spot:
+
+- **Yaw sign.** Take control and send a DRIVE with `vx 0, vyaw +0.3` for
+  2 s. It goes over the same raw velocity stream the controller uses. Read
+  the telemetry yaw (`ori_body[2]`) before and after. If it increased, keep
+  `STAIRS_YAW_SIGN=1`; if it decreased, set `-1`.
+- **Refusals.** With `STAIRS_ENABLED=true`, start a mission whose Stairs step
+  names the staircase while the robot stands away from its entry. It must be
+  refused `notAtStairsEntry` with nothing moving. Then try a wheel robot or
+  a non-climbable staircase, if you have one: also refused before moving.
+- **The help call.** Run `python -c` against `VoiceLines.say("stairs_help",
+  ignore_estop=True)` on the device, or leave a deadline test (H4) for it.
+  Listen to the clip once.
+
+**H2.1 — one flight up, spotted, on the real stairs** (not the confined test
+space: this one moves). A Stairs step on the first flight only (a zone, or a
+one-flight staircase). Record:
+
+- time per flight and the robot's measured ground speed (sets
+  `STAIRS_CLIMB_SPEED_MPS`);
+- the pitch trace and when the flight was judged done;
+- lateral drift at the top;
+- how many sequences it opened (`velocity_driver` rpc count in the log).
+
+**H2.2 — the same flight down.**
+
+## 5. H4 — safety, each on its own run
+
+| Test | Expect |
+|---|---|
+| Console E-Stop mid-flight | Ack `deferred_until_level`. The console shows E-Stop latched. The robot reaches the landing or top, then goes `passive`. Time the stop from arrival |
+| Take control mid-flight | The command waits. The robot finishes the flight, then control is handed over. The run ends `stairsInterrupted` on a landing |
+| Simulated low battery (raise `SAFETY_MIN_BATTERY_PCT` above the reading) mid-flight | Finishes the flight, lies down (`ready`) on level ground, run ends `lowBattery` |
+| A person steps onto the flight ahead | **Not testable yet**: no obstacle reading is wired (§6) |
+| Deadline (temporarily set `STAIRS_CLIMB_SPEED_MPS=1.0` so the deadline is short, then press E-Stop mid-flight) | Safe stop: holds standing on the flight and calls for help every 30 s. Take control ends the call |
+| `systemctl restart roverhub-bridge` mid-flight | The stream drops and the robot stops standing (velocity tail). After the restart the bridge holds standing and calls for help; it does not resume |
+
+## 6. What is unverified, or not built
+
+- **Everything on hardware.** This covers the yaw sign, the climb ground speed,
+  whether a 10 Hz gRPC pitch is enough for the 0.5 s level rule, and whether
+  pitch reads level on a landing as expected. It also covers what
+  `balance_stand` does on a 30° flight (§7 calls holding standing there safer
+  than lying down; that is the operator's call to confirm).
+- **The obstacle detector is not wired.** `obstacle_ahead()` is injected as
+  `None`, so the "Excuse me" wait and its 60 s safe stop exist and are tested
+  on fakes, but nothing feeds them. The rule (lidar points above the stair
+  profile in the corridor ahead) is still to be written.
+- **The descent anchor.** Going down, the robot is localised on the upper
+  floor, so its pose on the staircase is anchored at the top of the last
+  flight. This assumes `exit_pose` sits there; the gap is unknown without the
+  building placements. It steers on odometry alone until the floor switch.
+- **Dobot's own obstacle avoidance** is not touched during a climb. Check
+  whether it stops the robot at the first riser; if it does, it must be held
+  off for the flight as `nav_avoidance` does for Nav2 walks.
+- **Resume after a stop mid-staircase is not supported.** A stop on an
+  intermediate landing ends the run.
+- **The built-in help clip** (`robot_bridge/voice_lines/stairs_help.pcm`) was
+  rendered with the door-prompt TTS (MeloTTS + Kokoro), but nobody has
+  listened to it on the robot. A site can replace it with a `stairs_help`
+  clip, as it does the door lines. This needs `shared/schemas/sites.py` and the
+  root repo's `tools/voice_lines/render.py` to learn the key.
