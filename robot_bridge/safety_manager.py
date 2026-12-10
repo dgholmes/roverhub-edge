@@ -116,10 +116,10 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "USE_NAV_MAP",
     # Moving the robot to another site (0.0.29) restarts the bridge: the same.
     "SET_SITE",
-    # Return home (0.0.33) is a person's, like a tapped goal, and unlike
-    # NAV_GOTO a mission never sends one at all (it stays in
-    # MISSION_FORBIDDEN_COMMAND_TYPES below). A "Return home" step in programs
-    # is a follow-up, not part of 0.0.33.
+    # Return home (0.0.33) is a person's, like a tapped goal: a program may
+    # never carry one. The one RETURN a mission sends is the bridge's own
+    # battery-return walk (0.0.46), which the gate lets through below and
+    # command_sender lets through only while that run is walking home.
     "RETURN",
     # Greeting (0.0.36): no greeting runs during a mission (spec non-goal,
     # v1), and Greeter mode is a supervisor's setting, never a program's.
@@ -133,9 +133,13 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
-# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16) and the
-# NAV_RESOLVE a stuck leg takes its other way with (0.0.27, always "auto").
-MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE"}
+# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16), the
+# NAV_RESOLVE a stuck leg takes its other way with (0.0.27, always "auto"),
+# and the RETURN of a battery return (0.0.46): the executor's own walk home,
+# never a program step (START_MISSION refuses a RETURN step by
+# MISSION_FORBIDDEN_STEP_TYPES, and command_sender refuses a mission's RETURN
+# unless its run is walking home for its battery).
+MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE", "RETURN"}
 
 # A nav goal holds control as f"nav:{goal_id}" while it walks (nav_goals.py).
 # Never sent on the wire: it is the bridge's own label for its own hold.
@@ -286,10 +290,11 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
 # off, as it always has (a gRPC-only host has no reading to gate on).
 # NAV_CANCEL ends a walk and RESET_POSITION moves nothing (it seeds the
 # localiser), so both are tier 1. NAV_GOTO is new work and falls through to
-# tier 3 like every type not listed here, and so is RETURN (Return home,
-# 0.0.33; designer's call: the drive-home tier, down to the floor, is the
-# alternative once home is a charger -- adding it to
-# BATTERY_DRIVE_HOME_COMMAND_TYPES is the one-line change).
+# tier 3 like every type not listed here. RETURN (Return home) is drive-home
+# since 0.0.46 (battery return, spec 2026-12-10 §C.4): the walk home for a
+# battery swap must still go below 15 %, down to the floor, and an operator's
+# Return home is the same walk -- the 2026-11-26 call "Return home has
+# NAV_GOTO's battery tier" reversed, as it anticipated.
 # STOP_SURVEY ends a recording and the settings move nothing (0.0.23):
 # tier 1. START_SURVEY is new work (tier 3).
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
@@ -310,6 +315,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
+    "RETURN",
 })
 
 BatteryTier = Literal["always", "drive_home", "new_work"]

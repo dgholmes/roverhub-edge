@@ -96,10 +96,11 @@ async def test_a_walk_refused_for_the_battery_leaves_the_robot_lying(make_config
 
 
 async def test_a_return_refused_for_the_battery_leaves_the_robot_lying(make_config):
-    rig = await lying_rig(make_config, battery=10.0)
+    # Return home is drive-home work (0.0.46): refused under the drive floor.
+    rig = await lying_rig(make_config, battery=4.0)
     cmd = await _return(rig, accept=False)
 
-    assert cmd.failure_reason == "REJECTED_LOW_BATTERY"
+    assert cmd.failure_reason == "REJECTED_BATTERY_CRITICAL"
     assert rig.adapter.set_state_calls == []
 
 
