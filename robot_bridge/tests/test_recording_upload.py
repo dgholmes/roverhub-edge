@@ -392,18 +392,27 @@ async def test_a_pause_mid_file_stops_the_upload_before_its_next_chunk(tmp_path)
     server = FakeServer()
     make_survey(tmp_path, bag=64 * 20)
     paused = [False]
+    seen = [0]                      # times the watcher read the pause as True
     gate = threading.Event()
 
     def chunk(sid, rel, n):
         if n == 128:
             paused[0] = True        # a mission run started
-            gate.wait(2)            # hold the worker until the watcher has seen it
+            gate.wait(10)           # hold the worker until the watcher has seen it
+
+    def is_paused():
+        if paused[0]:
+            seen[0] += 1
+        return paused[0]
 
     server.after_chunk = chunk
-    up = uploader(server, tmp_path, paused=lambda: paused[0])
+    up = uploader(server, tmp_path, paused=is_paused)
 
     async def release():
-        await asyncio.sleep(0.1)
+        # Not a fixed delay: a loaded machine missed 0.1 s (2026-12-10).
+        while not seen[0]:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)   # the watcher sets halt right after it reads True
         gate.set()
 
     asyncio.ensure_future(release())
@@ -418,16 +427,29 @@ async def test_a_survey_becoming_active_halts_its_upload(tmp_path):
     server = FakeServer()
     make_survey(tmp_path, bag=64 * 20)
     active = [None]
+    seen = [0]
     gate = threading.Event()
 
     def chunk(sid, rel, n):
         if n == 64:
             active[0] = "sv-1"
-            gate.wait(2)
+            gate.wait(10)
+
+    def which():
+        if active[0]:
+            seen[0] += 1
+        return active[0]
 
     server.after_chunk = chunk
-    up = uploader(server, tmp_path, active=lambda: active[0])
-    asyncio.get_running_loop().call_later(0.1, gate.set)
+    up = uploader(server, tmp_path, active=which)
+
+    async def release():            # once the watcher has seen it, not after 0.1 s
+        while not seen[0]:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        gate.set()
+
+    asyncio.ensure_future(release())
     assert await up.pass_once(asyncio.Event()) == {"sv-1": "halted"}
 
 
@@ -438,11 +460,14 @@ async def test_the_uploader_survives_the_backend_being_down(tmp_path):
     up = uploader(server, tmp_path)
     stop = asyncio.Event()
     task = asyncio.ensure_future(up.run(stop))
-    await asyncio.sleep(0.1)
+    for _ in range(500):            # not a fixed 0.1 s: a loaded machine missed it
+        if up.last_error:
+            break
+        await asyncio.sleep(0.01)
     assert up.last_error and "could not reach" in up.last_error
     assert not task.done()
     server.down = False
-    for _ in range(300):
+    for _ in range(1000):
         if (tmp_path / "sv-1" / retention.COPIED_FILE).exists():
             break
         await asyncio.sleep(0.01)
