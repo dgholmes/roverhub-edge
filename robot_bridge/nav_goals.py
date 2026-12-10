@@ -1512,6 +1512,19 @@ class NavGoalController:
         """Why the relay child cannot be used, or None. No I/O."""
         return self._link.unavailable_reason()
 
+    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+        """Why a walk that would first stand the robot up is refused now, as
+        "<CODE>: <why>", or None (NavSupervisor.stand_up_refusal, after the
+        relay child's own availability). `owner` is the walk's: a route leg's
+        mission, or the person a tap walk takes over from. No I/O."""
+        unavailable = self._link.unavailable_reason()
+        if unavailable is not None:
+            return f"REJECTED_NAV_UNAVAILABLE: {unavailable}"
+        refusal = self._supervisor.stand_up_refusal(owner)
+        if refusal is not None:
+            return f"REJECTED_NAV_REFUSED: {refusal}"
+        return None
+
     async def check_localisation(self) -> "LocalisationCheck":
         """The pre-walk check (NavLink.check_localisation). Raises NavLinkError
         when it cannot run. The caller never asks while a goal walks."""

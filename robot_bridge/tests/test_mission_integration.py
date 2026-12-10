@@ -369,7 +369,7 @@ class _HeldWalkAdapter(_MotionAdapter):
         self.walk_held = asyncio.Event()
         self._release = asyncio.Event()
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "walk" and self.hold_walk:
             self.walk_held.set()
@@ -484,7 +484,7 @@ async def test_take_control_whose_warm_up_outlasts_a_steps_precheck(make_config)
     warm = asyncio.Event()
     orig_set = b.adapter.set_state
 
-    async def slow_set(target):
+    async def slow_set(target, **_settle):
         await warm.wait()
         return await orig_set(target)
 
@@ -715,7 +715,7 @@ async def test_take_control_is_refused_while_the_low_battery_lie_down_runs(make_
     release_lie_down = asyncio.Event()
     plain_set_state = b.adapter.set_state
 
-    async def slow_set_state(target):
+    async def slow_set_state(target, **_settle):
         await plain_set_state(target)
         if target == "ready":
             await release_lie_down.wait()
