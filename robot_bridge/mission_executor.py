@@ -893,8 +893,13 @@ class MissionExecutor:
           left to finish; RESUME refuses while it does (it holds control).
         - A resume still warming up is cancelled (its stand-up is cut by the
           E-Stop itself); the run stays paused, now as `estop`.
-        - A Stairs step in flight ends the run `estop` instead (designer's
-          call 7): Resume would stand a dropped robot up mid-staircase.
+        - A Stairs step in flight is left to the stairs controller
+          (2026-12-10, spec section 7): on a flight the robot finishes to
+          level ground before the motors are cut, so nothing here may pause
+          or end the run the moment the E-Stop lands. The step's own outcome
+          then ends the run `estop` (program_runner.run_flight; designer's
+          call 7 still stands: Resume would stand a stopped robot up
+          mid-staircase).
         """
         pending = self._pending
         if pending is not None:
@@ -905,7 +910,6 @@ class MissionExecutor:
         if run is None or run.gate.stopped is not None:
             return
         if run.in_flight is not None and run.active.step_kind == "stairs":
-            self.abort("estop")
             return
         resume = run.resume_task
         if resume is not None and not resume.done() and resume is not asyncio.current_task():
@@ -1200,7 +1204,11 @@ class BridgeExecutorHost(ExecutorHost):
         zone_gate=None,
         stairs_traversal: Optional[StairsTraversal] = None,
         arrival_settle_s: float = ARRIVAL_SETTLE_S,
+        staircase_lookup: Optional[Callable[[str], object]] = None,
     ) -> None:
+        # A whole staircase (StairsStep.staircaseId, 0.0.45): this bridge's own
+        # staircases file (staircases.py), never the step's word.
+        self._staircase_lookup = staircase_lookup
         self._sender = sender
         # How long a heading-free leg stands inside its tolerance, not closing
         # in, before it counts as arrived (ARRIVAL_SETTLE_S; tests shorten it).
@@ -1253,6 +1261,11 @@ class BridgeExecutorHost(ExecutorHost):
         voice = getattr(self._sender, "voice_lines", None)
         if voice is not None:
             voice.prefetch(voice_lines)
+        # The site's call for help on the stairs (stairs_help), into the
+        # stairs controller's own voice (it must speak under an E-Stop).
+        stairs_voice = getattr(self._stairs_traversal, "voice", None)
+        if stairs_voice is not None:
+            stairs_voice.prefetch(voice_lines)
 
     def end_run_extras(self) -> None:
         """The run is over: no doors for later goals, the door line being said
@@ -1295,6 +1308,12 @@ class BridgeExecutorHost(ExecutorHost):
         if self._safety.estop_active:
             return
         await self._sender.stop_all_motion(reason)
+        on_flight = getattr(self._sender, "stairs_on_flight", None)
+        if on_flight is not None and on_flight():
+            # Safe-stopped on a flight of stairs: the robot holds standing
+            # there, and lies down only on level ground (section 7).
+            logger.warning("not lying down for %s: the robot is holding on a flight of stairs", reason)
+            return
         try:
             sdk_state = await self._adapter.get_sdk_state()
         except Exception:
@@ -1462,6 +1481,7 @@ class BridgeExecutorHost(ExecutorHost):
             may_continue=lambda: may_continue() and not self._safety.estop_active,
             traversal=self._stairs_traversal,
             robot_type=robot_type,
+            staircase_lookup=self._staircase_lookup,
         )
 
     def _where(self):

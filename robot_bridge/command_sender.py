@@ -94,6 +94,26 @@ RECHECK_ENDED_BY = {
 }
 
 
+# stop_all_motion's reasons as the stairs controller's triggers (section 7).
+STAIRS_TRIGGER_FOR_REASON = {
+    "E-Stop": "estop",
+    "operator took control": "take_control",
+    "release of control": "take_control",
+    "Stop mission": "stop_mission",
+    "time limit": "stop_mission",
+    "low battery": "low_battery",
+    "battery unknown": "battery_unknown",
+    "unreachable": "fault",
+    "fallen": "fault",
+    # Cloud loss has no effect on a climb: it applies once on level ground.
+    "cloud lost": "pause",
+}
+
+
+def stairs_trigger_for(reason: str) -> str:
+    return STAIRS_TRIGGER_FOR_REASON.get(reason, "stop_mission")
+
+
 def _no_ack(_command: Command) -> None:
     """The ack handler of a resent nav goal: its NAV_GOTO was acked once."""
 
@@ -447,7 +467,14 @@ class CommandSender:
         greeter_setting_file: Optional[str] = None,
         greeter=None,
         clock_keeper=None,
+        stairs=None,
     ):
+        # The stairs controller (stairs_controller.StairsController, 2026-12-10),
+        # or None (STAIRS_ENABLED off): asked before any stop on a staircase.
+        self._stairs = stairs
+        # This bridge's staircases (staircases.StaircaseFile.lookup), for
+        # START_MISSION's check of a Stairs step naming a staircaseId.
+        self.staircase_lookup = None
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
@@ -596,6 +623,27 @@ class CommandSender:
     def attach_greeter(self, greeter) -> None:
         self._greeter = greeter
 
+    def attach_stairs(self, stairs, staircase_lookup=None) -> None:
+        """The stairs controller: E-Stop, take-overs and every stop ask it first
+        while it walks a staircase (spec 2026-12-10 section 7)."""
+        self._stairs = stairs
+        if staircase_lookup is not None:
+            self.staircase_lookup = staircase_lookup
+
+    def stairs_on_flight(self) -> bool:
+        """The robot is on a flight of stairs (moving, finishing or holding)."""
+        return self._stairs is not None and self._stairs.on_flight
+
+    async def _stairs_settle(self, trigger: str) -> bool:
+        """A stop while a staircase is being walked: on a flight the controller
+        finishes to level ground first (or safe-stops). True when the robot is
+        on level ground and the controller has let go; False when it is
+        holding on a flight -- the caller then sends the robot nothing."""
+        stairs = self._stairs
+        if stairs is None or not stairs.engaged:
+            return True
+        return await stairs.stop_and_settle(trigger)
+
     def attach_avoidance_hold(self, hold) -> None:
         """nav_avoidance.AvoidanceHold: an operator's SET_OBSTACLE_AVOIDANCE
         is theirs, so the hold stops owing a restore."""
@@ -694,8 +742,19 @@ class CommandSender:
         # below still cancels motions, stops the drive, sends `emergency`, and
         # only then cancels the Nav2 goal, using the tail started here.
         estop_nav_tail = None
+        # On a flight of stairs an E-Stop is latched at once but does not cut
+        # the motors: the stairs controller finishes to level ground and sends
+        # `emergency` there, or safe-stops standing (spec 2026-12-10 section
+        # 7). Asked here, synchronously, right after the latch.
+        estop_deferral = None
         if command.type == "ESTOP":
             self._safety.trigger_estop()
+            if self._stairs is not None:
+                decision = self._stairs.request_stop("estop")
+                if decision.deferred:
+                    estop_deferral = decision
+                    logger.warning("E-Stop on a flight of stairs: latched; the motors are cut on level "
+                                   "ground (deadline %s s)", decision.deadline_s)
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
             # Nor a door-prompt line (0.0.43): one can still be playing after
@@ -737,11 +796,12 @@ class CommandSender:
             command.failure_reason = RETURN_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
-        if command.type == "ESTOP":
+        if command.type == "ESTOP" and estop_deferral is None:
             # Every motion cut that needs no answer from the robot, before it is
             # asked anything: tracked motions first (a LINE_WALK kept walking
-            # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive.
-            for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive):
+            # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive,
+            # then a stairs stream on level ground (deferred on a flight: none).
+            for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs):
                 try:
                     await cut()
                 except Exception:
@@ -862,12 +922,16 @@ class CommandSender:
         self._advance(command, "execution_started", ack)
 
         budget_s = self._cmd_timeout_s + expected_duration_s(command)
+        if command.type in ("TAKE_CONTROL", "STOP_MISSION") and self._stairs is not None:
+            # Either may wait for the robot to finish a flight first.
+            budget_s += self._stairs.budget_s()
         try:
             await asyncio.wait_for(
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
                     dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
                     greet_generation=greet_generation, full_warm_up=full_warm_up,
+                    estop_deferral=estop_deferral,
                 ),
                 timeout=budget_s,
             )
@@ -947,6 +1011,7 @@ class CommandSender:
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
         greet_generation: Optional[int] = None, full_warm_up: bool = False,
+        estop_deferral=None,
     ) -> None:
         params = command.params or {}
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
@@ -1013,9 +1078,19 @@ class CommandSender:
             if self._nav is not None:
                 nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
             nav_tails = [tail for tail in nav_tails if tail is not None]
+            if estop_deferral is None and self._stairs is not None:
+                # Asked again: the robot may have stepped onto a flight since.
+                decision = self._stairs.request_stop("estop")
+                if decision.deferred:
+                    estop_deferral = decision
             try:
-                await self.stop_all_motion("E-Stop", nav_reason="estop")
-                await self._adapter.set_state(ESTOP_TARGET_STATE)
+                if estop_deferral is not None:
+                    # On a flight: latched (above), the motor cut is the stairs
+                    # controller's, on level ground. The ack says so.
+                    command.result = estop_deferral.result()
+                else:
+                    await self.stop_all_motion("E-Stop", nav_reason="estop")
+                    await self._adapter.set_state(ESTOP_TARGET_STATE)
             finally:
                 if self._nav is not None:
                     for tail in nav_tails:
@@ -1084,6 +1159,9 @@ class CommandSender:
                     "REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
             self._takeovers += 1
             try:
+                # On a staircase the robot finishes to level ground first, or
+                # a safe stop's hold ends here (the person takes it over).
+                await self._stairs_settle("take_control")
                 if executor is not None:
                     await executor.pause_for_operator(command.initiated_by)
                     active = executor.active_run
@@ -1937,6 +2015,7 @@ class CommandSender:
             problem = start_problem(
                 steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav,
                 stairs_unsupported=lambda: executor.stairs_unsupported_reason(robot_type),
+                staircase_lookup=self.staircase_lookup,
             )
         except UnknownStepKind as exc:
             raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
@@ -2384,6 +2463,11 @@ class CommandSender:
         happen regardless. (It is a flag flip plus a non-blocking call.cancel(),
         so it should not fail; this is the belt to that brace.)
         """
+        # A staircase first: on a flight the robot finishes to level ground (or
+        # holds standing) before anything is cut; on level ground its stream
+        # is cut with the rest (spec 2026-12-10 section 7).
+        if self._stairs is not None and self._stairs.engaged:
+            await self._stairs_settle(stairs_trigger_for(reason))
         # The nav goal's bookkeeping first, before any await: the supervisor
         # is disarmed here, so no /cmd_vel sample can follow the stop.
         nav_tail = self._nav.halt("canceled", nav_reason or reason) if self._nav is not None else None
@@ -2396,6 +2480,12 @@ class CommandSender:
         finally:
             if nav_tail is not None:
                 await nav_tail
+
+    async def _cut_stairs(self) -> None:
+        """Cut a stairs stream now -- only ever on level ground (cut() itself
+        leaves a flight to the controller)."""
+        if self._stairs is not None:
+            await self._stairs.cut()
 
     async def _stop_drive(self) -> None:
         """Cut any held DRIVE sequence immediately, with no braking ramp.
