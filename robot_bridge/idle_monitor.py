@@ -101,8 +101,21 @@ class IdleMonitor:
         if self._clock() - self._last_command_at < timeout:
             return False
         # E-Stop has already halted the robot and `passive` is E-Stop's own SDK
-        # target, so there's nothing to add.
+        # target, so the robot is never touched here. But a mission run the
+        # E-Stop paused still has to end once idle has elapsed (2026-12-10):
+        # before, idle did nothing at all under the latch, so a run E-Stopped
+        # with nobody there to press Release -- a scheduled, unattended one --
+        # stayed paused for good (its running-time cap counts running time
+        # only), held the robot busy for every later patrol, and its
+        # occurrence never got an outcome. Ending a paused run never moves the
+        # robot (MissionExecutor.abort); idle counts from the ESTOP itself,
+        # which is a command. Once per idle period, as below.
         if self._estop_active_provider():
+            self._fired = True
+            try:
+                self._on_idle_while_down()
+            except Exception:
+                logger.exception("idle-while-down handler failed under the E-Stop latch")
             return False
 
         try:

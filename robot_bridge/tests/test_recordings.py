@@ -199,11 +199,18 @@ def test_keep_and_unkeep_are_fsynced_in_the_survey_directory(tmp_path, monkeypat
 def test_retention_honours_the_keep_file_set_keep_writes(tmp_path):
     from survey_pipeline import retention
 
+    import recording_upload
+
     for day in range(1, 4):
-        survey(tmp_path, f"sv-{day}", started_at=f"2026-11-0{day}T01:00:00+00:00")
+        sdir = survey(tmp_path, f"sv-{day}", started_at=f"2026-11-0{day}T01:00:00+00:00")
+        # every recording copied to the server: the disk being short decides
+        files = retention.copy_files(sdir)
+        hashes = recording_upload.file_hashes(sdir, files)
+        recording_upload.write_marker(sdir, "http://cloud", [
+            {"path": rel, "size": hashes[rel]["size"], "sha256": hashes[rel]["sha256"]} for rel in files])
     recordings.set_keep(tmp_path, "sv-1", True)
-    gone = retention.plan(tmp_path, keep_recordings=1, max_recording_bytes=10**12, keep_results=20)
-    assert [a["survey"] for a in gone] == ["sv-2"]
+    gone = retention.plan(tmp_path, keep_results=20, min_free_keep_bytes=10**12, free_bytes=0)
+    assert [a["survey"] for a in gone] == ["sv-2", "sv-3"]
 
 
 # ---- the controller ------------------------------------------------------------------------

@@ -49,7 +49,7 @@ class _StubAdapter:
             raise RuntimeError("not connected")
         return self._sdk_state
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.call_log.append(("set_state", target))
         self.set_state_calls.append(target)
 
@@ -1803,7 +1803,7 @@ async def test_take_control_pauses_the_executor_before_the_warm_up(make_config):
 
 
 class _FailingWarmUpAdapter(_StubAdapter):
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "walk":
             raise RuntimeError("walk refused")
@@ -1928,7 +1928,7 @@ class _EstopMidChainAdapter(_StubAdapter):
         super().__init__()
         self._safety = safety
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "balance_stand":
             self._safety.trigger_estop()
@@ -2140,6 +2140,10 @@ async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
 import math  # noqa: E402
 import time  # noqa: E402
 
+import logging as _logging  # noqa: E402
+import re as _re  # noqa: E402
+
+import estop_marks  # noqa: E402
 import nav_link  # noqa: E402
 
 from joy_driver import JoyDriver  # noqa: E402
@@ -2550,7 +2554,7 @@ async def test_nav_goto_while_an_operator_takes_control_is_refused(make_config):
             self.gate = asyncio.Event()
             self.entered = asyncio.Event()
 
-        async def set_state(self, target):
+        async def set_state(self, target, **_settle):
             self.entered.set()
             await self.gate.wait()
             await super().set_state(target)
@@ -2862,6 +2866,92 @@ async def test_estop_with_no_goal_still_sends_a_defensive_nav2_cancel_after_emer
     assert cmd.current_stage == "execution_completed"
     assert CANCEL in rig.log
     assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+
+
+estop_logger = _logging.getLogger("robot_bridge.dobot_adapter")
+# estop_marks.ESTOP_MARK_FORMAT, as scripts/estop_stop_time.py reads it.
+MARK_RE = _re.compile(r"estop timing: (\w+) mono=")
+
+
+class _SettlingEmergency(_StubAdapter):
+    """set_state as the real adapter does it for `emergency`: the
+    sdk_emergency_sent mark, the call handed to the stop executor (a real
+    suspension), then the settle the SDK budgets after every switch -- held
+    here until the test lets it go -- and sdk_emergency_returned."""
+
+    def __init__(self):
+        super().__init__(sdk_state="balance_stand")
+        self.settle = asyncio.Event()
+        self.settle.set()
+
+    async def set_state(self, target, **_settle):
+        if target != "emergency":
+            return await super().set_state(target)
+        estop_marks.mark(estop_logger, estop_marks.SDK_EMERGENCY_SENT)
+        self.call_log.append(("set_state", target))
+        self.set_state_calls.append(target)
+        await asyncio.sleep(0)  # the stop executor runs the call
+        estop_marks.mark(estop_logger, estop_marks.SDK_EMERGENCY_RETURNED)
+        await self.settle.wait()  # set_state's 2 s settle
+        self.call_log.append(("settled", target))
+
+
+def _marks(caplog):
+    return [m.group(1) for m in (MARK_RE.search(r.getMessage()) for r in caplog.records) if m]
+
+
+async def test_estop_sends_the_nav2_cancel_right_after_emergency_not_after_the_settle(make_config, caplog):
+    """2026-12-10, rover-jetson 20:21:42: nav2_cancel_done came 2.28 s after
+    the ESTOP because it waited for set_state's settle. Nothing Nav2 computes
+    reaches the robot once nav is disarmed at `handled`, but the goal itself
+    should end with the E-Stop. Now the cancel goes as soon as `emergency` has
+    gone out -- never before it, and never holding it up -- and the marks run
+    handled, early_cuts_done, sdk_emergency_sent, then the cancel, all while
+    the settle is still going."""
+    adapter = _SettlingEmergency()
+    rig = await nav_rig(make_config, adapter=adapter)
+    await rig.goto()
+    rig.log.clear()
+    adapter.settle.clear()
+    caplog.set_level(_logging.INFO)
+
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    # Wait for the cancel to have gone out AND finished (its done mark): on
+    # Python 3.10 the mark lands a loop turn after the cancel is logged.
+    for _ in range(2000):
+        if CANCEL in rig.log and estop_marks.NAV2_CANCEL_DONE in _marks(caplog):
+            break
+        await asyncio.sleep(0.001)
+    # The cancel is out while the settle has not ended.
+    assert CANCEL in rig.log and ("settled", "emergency") not in rig.log
+    assert not estop.done()
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    marks = _marks(caplog)
+    assert marks[:3] == [estop_marks.HANDLED, estop_marks.EARLY_CUTS_DONE, estop_marks.SDK_EMERGENCY_SENT]
+    assert estop_marks.NAV2_CANCEL_DONE in marks
+    assert marks.index(estop_marks.SDK_EMERGENCY_SENT) < marks.index(estop_marks.NAV2_CANCEL_DONE)
+
+    adapter.settle.set()
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.count(CANCEL) == 1  # once, not again after the settle
+    assert _marks(caplog).count(estop_marks.NAV2_CANCEL_DONE) == 1
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+
+
+async def test_estop_whose_emergency_fails_still_cancels_the_nav2_goal(make_config):
+    class FailingEmergency(_StubAdapter):
+        async def set_state(self, target, **_settle):
+            await super().set_state(target)
+            if target == "emergency":
+                raise SdkExecutionError("set_state(emergency) failed")
+
+    rig = await nav_rig(make_config, adapter=FailingEmergency(sdk_state="balance_stand"))
+    await rig.goto()
+    rig.log.clear()
+    await rig.send("ESTOP", "operator-9")
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert rig.log.count(CANCEL) == 1
 
 
 async def test_estop_with_the_nav_child_down_still_reaches_the_robot(make_config):

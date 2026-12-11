@@ -497,6 +497,12 @@ class BridgeConfig:
     # ... then this far on at flight speed, still level, so the hind legs are
     # off the last step before a turn, the floor swap or an E-Stop's cut.
     stairs_clear_top_m: float = 0.4
+    # Copy each survey's raw recording to the server (recording_upload.py,
+    # 2026-12-10). Retention deletes a recording only once it is copied, so
+    # with this off no recording is ever freed.
+    recording_upload: bool = True
+    # Upload cap in megabits a second; 0 = none.
+    recording_upload_mbps: float = 0.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -564,6 +570,7 @@ class BridgeConfig:
             ("SURVEY_MAX_DURATION_S", self.survey_max_duration_s, 60.0, 4 * 3600.0),
             ("SURVEY_MIN_FREE_GB", self.survey_min_free_gb, 0.0, 1000.0),
             ("SURVEY_NAV_YIELD_TIMEOUT_S", self.survey_nav_yield_timeout_s, 5.0, 300.0),
+            ("RECORDING_UPLOAD_MBPS", self.recording_upload_mbps, 0.0, 10000.0),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
                 raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
@@ -818,4 +825,7 @@ class BridgeConfig:
             stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),
             stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
             stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
+            recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
+            recording_upload_mbps=float(os.environ.get("RECORDING_UPLOAD_MBPS", "0") or "0"),
         )

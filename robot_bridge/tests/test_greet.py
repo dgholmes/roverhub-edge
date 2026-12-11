@@ -61,7 +61,7 @@ class GreetAdapter:
     def state_settle_s(self, target):
         return 0.0
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.calls.append(target)
         if target in self.hold:
             self.hold.discard(target)

@@ -148,6 +148,24 @@ Per-device status as of 2026-08-12: the **Pi** is fully set up. The **Jetson** h
 key and an SSH remote but the key is not yet authorised on GitHub, so it cannot
 pull; use `scp` until it is.
 
+## 1.6 Copy a survey's raw recording to this PC
+
+Each survey's raw recording is copied to the server by the bridge, and the
+console downloads it from there (guide 17, "Raw recordings on the server").
+To copy one straight from the device instead -- the server has no copy, or
+you are on the robot's LAN with no cloud:
+
+```bash
+scripts/pull_recording.sh <survey id> [dest]                    # rover@10.0.12.116
+EDGE_HOST=rover@<pi address> scripts/pull_recording.sh <survey id> ~/recordings
+```
+
+It copies `bag/`, `cameras/`, `map.pcd` and `survey.json` (whichever are
+there) into `[dest]/<survey id>/`. With rsync on both ends a cut copy
+resumes when you run it again (`--partial`); otherwise `scp -r` copies it
+whole. Read-only on the device. In Git Bash on Windows, which has no rsync,
+it falls back to scp.
+
 ---
 
 ## 2. Keeping the edge device in sync with this repo

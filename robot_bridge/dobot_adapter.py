@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+import estop_marks
 from clock import utc_now
 from config import BridgeConfig
 from shared.schemas.low_level_telemetry import ImuState, MotorState
@@ -348,6 +349,17 @@ STATE_SETTLE_S = {
     "jump": 3.0,
     "recovery": 4.0,
 }
+
+# A stand-up chain's settle (set_state(settle_on_report=True): TAKE_CONTROL's
+# and the mission executor's warm-up, and a walk's stand-up) ends once the
+# robot reports the state it was sent, plus this margin, instead of waiting
+# out the whole DEFAULT_STATE_SETTLE_S, which stays the upper bound (operator,
+# 2026-12-10: Take control from lying down took 9 s, 4 of them settles). The
+# state is read every SETTLE_REPORT_POLL_S. Never for STATE_SETTLE_S or
+# ATOMIC_ACTION_SETTLE_S targets: those waits are a gesture's documented
+# length, which the robot reporting the state says nothing about.
+SETTLE_REPORTED_MARGIN_S = 0.3
+SETTLE_REPORT_POLL_S = 0.1
 
 # The SDK's ATOMIC_ACTION_POST_SLEEP_SECONDS: each v1.3.0 choreography move's
 # length plus ~1 s. These are not FSM states -- set_target_state() rejects them
@@ -960,8 +972,13 @@ class DobotAdapter:
             self._require_connected()
         return self._robot_type
 
-    async def set_state(self, target: str) -> None:
+    async def set_state(self, target: str, *, settle_on_report: bool = False) -> None:
         """Switch FSM state, then wait for the robot to settle.
+
+        `settle_on_report`: the stand-up chains' faster settle -- done once the
+        robot reports `target` plus SETTLE_REPORTED_MARGIN_S, the full settle
+        at most (see that constant). Off by default: every other caller keeps
+        the SDK's fixed wait.
 
         The SDK's own state helpers (`ready()`, `wheel_loco()`,
         `balance_stand()`, ...) all route through `_set_state_with_delay(...,
@@ -1012,11 +1029,22 @@ class DobotAdapter:
             )
         else:
             # E-Stop's `emergency` never queues behind the default executor.
-            checked = self._stop_call_checked if target in STOP_CLASS_STATES else self._call_checked
-            await checked(
-                f"set_state({target})", self._client.set_target_state, target, show_progress=False,
-            )
-        await self._settle(target)
+            stop_class = target in STOP_CLASS_STATES
+            checked = self._stop_call_checked if stop_class else self._call_checked
+            if stop_class:
+                # On CLOCK_MONOTONIC, for scripts/estop_stop_time.py (estop_marks.py).
+                estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_SENT)
+            try:
+                await checked(
+                    f"set_state({target})", self._client.set_target_state, target, show_progress=False,
+                )
+            except BaseException:
+                if stop_class:
+                    estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_FAILED)
+                raise
+            if stop_class:
+                estop_marks.mark(logger, estop_marks.SDK_EMERGENCY_RETURNED)
+        await self._settle(target, settle_on_report=settle_on_report)
 
     def state_settle_s(self, target: str) -> float:
         """Seconds to wait after reaching `target`: STATE_SETTLE_S for gesture
@@ -1032,14 +1060,16 @@ class DobotAdapter:
         for wake in list(self._settle_wakes):
             wake.set()
 
-    async def _settle(self, target: str) -> None:
+    async def _settle(self, target: str, settle_on_report: bool = False) -> None:
         """Wait out `target`'s settle time, or until something ends it sooner.
 
         A gesture runs on the robot after its stream reports done, so this wait
         is the only thing that knows it is still going. It ends early when
         another state command is sent (the robot has moved on, and the command
         completes) or when cancel_motions() runs (an E-Stop or release: the
-        command fails, since the gesture did not finish).
+        command fails, since the gesture did not finish). With
+        `settle_on_report`, for a target with no documented length, it also
+        ends once the robot reports `target` (_reported).
         """
         settle_s = self.state_settle_s(target)
         if settle_s <= 0:
@@ -1049,11 +1079,14 @@ class DobotAdapter:
         self._settle_wakes.add(wake)
         sleeper = asyncio.ensure_future(self._sleep(settle_s))
         woken = asyncio.ensure_future(wake.wait())
+        waits = {sleeper, woken}
+        if settle_on_report and target not in STATE_SETTLE_S and target not in ATOMIC_ACTION_SETTLE_S:
+            waits.add(asyncio.ensure_future(self._reported(target)))
         try:
-            await asyncio.wait({sleeper, woken}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
         finally:
             self._settle_wakes.discard(wake)
-            for task in (sleeper, woken):
+            for task in waits:
                 task.cancel()
         if self._motion_epoch != epoch:
             raise SdkExecutionError(f"{target} interrupted by a stop request")
@@ -1065,6 +1098,21 @@ class DobotAdapter:
         refusal = guard(target)
         if refusal:
             raise SdkExecutionError(refusal)
+
+    async def _reported(self, target: str) -> None:
+        """Returns SETTLE_REPORTED_MARGIN_S after the robot first reports
+        `target`, read every SETTLE_REPORT_POLL_S off the event loop (_read).
+        A read that fails is tried again; never returning leaves the settle's
+        own bound to end the wait."""
+        while True:
+            try:
+                state = await self.get_sdk_state()
+            except Exception:  # noqa: BLE001 -- the settle's bound still ends the wait
+                state = None
+            if state == target:
+                await self._sleep(SETTLE_REPORTED_MARGIN_S)
+                return
+            await self._sleep(SETTLE_REPORT_POLL_S)
 
     async def try_set_state(self, target: str, timeout_s: float) -> bool:
         """`set_state` that gives up after `timeout_s`, cancelling its stream.

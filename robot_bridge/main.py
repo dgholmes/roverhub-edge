@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
@@ -26,6 +27,7 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
+import estop_marks
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
@@ -62,6 +64,7 @@ from status_lights import StatusLights
 from stream_manager import StreamManager
 from staircases import staircase_file_for
 from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
+from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
 from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
 from state_machine import DriveGait
@@ -388,9 +391,10 @@ def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Calla
 def _idle_end_reason(active: ActiveRun) -> str:
     """A run the robot paused as blocked, that nobody resumed, ends `blocked`;
     one an E-Stop paused ends `estop`, as it did when E-Stop ended the run
-    (0.0.33, 2026-11-26) -- idle does nothing under the latch, so it counts
-    from Release E-Stop; any other paused run `poweredDown` (route missions,
-    0.0.16)."""
+    (0.0.33, 2026-11-26) -- idle counts from the ESTOP command, and since
+    2026-12-10 ends it even while the latch is still set (nobody released it:
+    an unattended run), never moving the robot; any other paused run
+    `poweredDown` (route missions, 0.0.16)."""
     if active.paused_for in ("blocked", "estop"):
         return active.paused_for
     return "poweredDown"
@@ -1085,15 +1089,35 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # state changes; the registration goes out again only when they change.
     recordings_watcher: RecordingsWatcher | None = None
     survey_state_seen: list = [None]
+    # Each survey's raw recording is copied to the server (recording_upload.py,
+    # 2026-12-10): retention frees a recording only once it is copied, and
+    # REPROCESS_SURVEY fetches one back. The uploader is poked when a survey's
+    # processing ends; it pauses while a survey or a mission run is active.
+    recording_uploader: RecordingUploader | None = None
+    recording_fetcher: RecordingFetcher | None = None
 
     def publish_survey_status(status) -> None:
         connection.publish_survey_status(status)
         nav_localised.survey_state(status.state)
-        if recordings_watcher is not None and status.state != survey_state_seen[0]:
+        if status.state != survey_state_seen[0]:
             survey_state_seen[0] = status.state
-            recordings_watcher.poke()
+            if recordings_watcher is not None:
+                recordings_watcher.poke()
+            if recording_uploader is not None and status.state in ("done", "failed"):
+                recording_uploader.poke()
 
-    survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map)
+    survey_root = Path(config.survey_root) if config.survey_root else Path.home() / "surveys"
+
+    def recording_upload_paused() -> bool:
+        return (survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)
+
+    recording_uploader, recording_fetcher = build_recording_upload(
+        config, survey_root, recording_upload_paused,
+        lambda: survey.active_survey_id() if survey is not None else None)
+    survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map,
+                                     recording_fetcher=recording_fetcher)
+    if survey is None:
+        recording_uploader = None
     safety.survey_source = lambda: survey is not None and survey.lidar_held
 
     def on_recordings(kept: list, disk_free_gb) -> None:
@@ -1644,6 +1668,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # whether the command never arrived, arrived and was starved, or arrived
         # and executed.
         logger.info("command received: %s (%s)", command.type, command.command_id)
+        if command.type == "ESTOP":
+            # On CLOCK_MONOTONIC, for scripts/estop_stop_time.py (estop_marks.py).
+            estop_marks.mark(logger, estop_marks.RECEIVED, command.command_id)
         # Re-arm the idle timer on any well-formed command, before the safety
         # check runs -- an operator issuing commands is present whether or not
         # each one is approved.
@@ -1762,6 +1789,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([survey.run(drive_stop)] if survey is not None else []),
             # The recordings in the registration (recordings.py).
             *([recordings_watcher.run(drive_stop)] if recordings_watcher is not None else []),
+            # Copies survey recordings to the server, paused while a survey or
+            # a mission run is active (recording_upload.py).
+            *([recording_uploader.run(drive_stop)] if recording_uploader is not None else []),
             # The nav unit's MainPID: a restart for any reason means the
             # robot is no longer placed (nav_localised.py).
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),

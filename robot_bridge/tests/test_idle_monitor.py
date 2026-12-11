@@ -18,7 +18,7 @@ class _FakeAdapter:
     async def get_robot_config(self):
         return self.robot_type
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.set_state_calls.append(target)
         self.sdk_state = target
 
@@ -119,6 +119,43 @@ async def test_no_op_while_estop_is_active(make_config):
     clock.advance(301.0)
     assert await monitor.check_once() is False
     assert adapter.set_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_under_the_latch_idle_still_ends_a_paused_run_without_touching_the_robot(make_config):
+    """2026-12-10: an E-Stopped run nobody released (a scheduled run, nobody
+    there) used to stay paused for good -- idle did nothing under the latch
+    and the run's cap counts running time only. Idle now ends it, once per
+    idle period, and still never reads or moves the robot."""
+    ended = []
+    adapter, clock = _FakeAdapter(sdk_state="passive"), _Clock()
+    adapter.raise_on_read = True  # the robot is never even asked
+    monitor = _monitor(make_config, adapter, clock, estop_active_provider=lambda: True,
+                       on_idle_while_down=lambda: ended.append("idle"))
+    monitor.record_command()  # the ESTOP itself
+    clock.advance(299.0)
+    assert await monitor.check_once() is False
+    assert ended == []
+    clock.advance(2.0)
+    assert await monitor.check_once() is False
+    assert ended == ["idle"]
+    assert adapter.set_state_calls == []
+    clock.advance(301.0)
+    await monitor.check_once()
+    assert ended == ["idle"]  # once per idle period
+
+
+@pytest.mark.asyncio
+async def test_under_the_latch_with_idle_off_nothing_ends_the_run(make_config):
+    """IDLE_PASSIVE_TIMEOUT_S=0 (rover-jetson) turns this off too: an
+    E-Stop-paused run then waits for a person, however long."""
+    ended = []
+    adapter, clock = _FakeAdapter(sdk_state="passive"), _Clock()
+    monitor = _monitor(make_config, adapter, clock, timeout=0.0, estop_active_provider=lambda: True,
+                       on_idle_while_down=lambda: ended.append("idle"))
+    clock.advance(10_000.0)
+    assert await monitor.check_once() is False
+    assert ended == []
 
 
 @pytest.mark.asyncio
