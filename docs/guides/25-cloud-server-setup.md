@@ -150,10 +150,12 @@ exceed its request size limit. Check with `nslookup roverhub.pictlab.co.kr 8.8.8
 must return 211.188.60.30, not a Cloudflare address.
 
 No Cloudflare API token: a DNS token cannot be limited to two records, only to the
-whole domain, so it could edit PMS's records too. The server gets its certificates
-over port 80 instead (HTTP challenge). ⚠️ The day-one code still uses the Cloudflare DNS
-challenge (`acme_dns cloudflare` in `infra/cloud/caddy/Caddyfile`, `CF_API_TOKEN` in
-`cloud.env`); that change is pending.
+whole domain, so it could edit PMS's records too. Instead the server proves it owns the
+names over port 80 (Let's Encrypt's HTTP challenge), which works because both records
+are DNS-only. Done 2026-12-11 (root `eb5d00d`): the Caddyfile has
+`cert_issuer acme { disable_tlsalpn_challenge }`, Caddy no longer has the Cloudflare plugin,
+and `cloud.env` has no `CF_API_TOKEN`. Both records were added 2026-12-11 and resolve to
+211.188.60.30.
 
 ## 7. The login key
 
@@ -274,9 +276,48 @@ To prove the stored passphrase is the right one (it unlocks nothing, only checks
 ssh -t root@211.188.60.30 "cryptsetup open --test-passphrase --key-slot 1 /dev/disk/by-id/virtio-147525255 && echo PASSPHRASE-OK"
 ```
 
-### 8.5 Next
+### 8.5 WireGuard (the tunnel's hub)
 
-- [ ] Docker and WireGuard; continue with the runbook (Task 7, step 1b onwards)
+Done 2026-12-11, from the root repo's `infra/cloud/wireguard/`:
+
+```bash
+apt-get install -y wireguard iptables
+(umask 077; wg genkey | tee /etc/wireguard/wg0.key | wg pubkey > /etc/wireguard/wg0.pub)
+install -m 600 wg0.vm.conf.tmpl /etc/wireguard/wg0.conf
+install -m 755 add-peer.sh /usr/local/sbin/roverhub-add-peer
+systemctl enable --now wg-quick@wg0
+```
+
+The server is `10.66.0.1`, listening on UDP 51820. Its public key (public, safe to share) is
+`J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U=`. The private key stays in
+`/etc/wireguard/wg0.key` and never goes into `wg0.conf`. The config's `RH-WG-FWD` rules
+stop tunnel devices reaching each other or the internet through the server.
+
+### 8.6 Read access to the code (deploy keys)
+
+One read-only key per private repo, made on the server, because GitHub allows a key on
+one repository only:
+
+```bash
+cd /root/.ssh
+for r in roverhub roverhub-shared roverhub-backend roverhub-frontend; do
+  ssh-keygen -q -t ed25519 -N "" -C "pict-lab-01 read-only $r" -f deploy_$r
+  printf "Host gh-%s\n    HostName github.com\n    User git\n    IdentityFile /root/.ssh/deploy_%s\n    IdentitiesOnly yes\n\n" "$r" "$r" >> config
+done
+chmod 600 config
+ssh-keyscan -t ed25519 github.com >> known_hosts   # SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+```
+
+Then on GitHub, for each repo: **Settings › Deploy keys › Add deploy key**, title
+`pict-lab-01 (read-only)`, paste that repo's `deploy_<repo>.pub`, and leave
+**Allow write access unticked**. Check: `ssh -T gh-roverhub` (and the other three) answers
+with the repo's name.
+
+- [ ] four deploy keys added on GitHub
+
+### 8.7 Next
+
+- [ ] Docker, then the runbook from Task 7 step 4 (secrets and deploy)
 
 ## 9. Admin access from anywhere (a Mac at home or on site)
 
@@ -311,8 +352,10 @@ Set up **at least two** admin devices, so a lost or broken one can be removed fr
 
 ```bash
 echo '<the Mac's ssh public key line>' >> /root/.ssh/authorized_keys
-/opt/roverhub/src/infra/cloud/wireguard/add-peer.sh admin-mac '<the Mac's WireGuard public key>' 10.66.0.10
+roverhub-add-peer admin-mac '<the Mac's WireGuard public key>' 10.66.0.10
 ```
+
+(`roverhub-add-peer` is `infra/cloud/wireguard/add-peer.sh`, installed in `/usr/local/sbin`.)
 
 `add-peer.sh` prints the device's side of the config.
 
