@@ -403,7 +403,7 @@ of 98 GB.
 ### 8.12 Next
 
 - [ ] first owner account (runbook step 5)
-- [ ] admin devices on WireGuard (§9), then delete the ACG's port 22 rule
+- [x] admin devices on WireGuard (§9), and the ACG's port 22 rule deleted (2026-12-11)
 - [ ] rover-jetson to the server (runbook step 6)
 
 ## 9. Admin access from anywhere (a Mac at home or on site)
@@ -483,8 +483,9 @@ Registered so far:
 | Device | Address | Added |
 |---|---|---|
 | `admin-mac` | 10.66.0.10 | 2026-12-11, `ssh root@10.66.0.1` works |
+| `admin-office-pc` | 10.66.0.11 | 2026-12-11, `ssh root@10.66.0.1` works |
 
-Only after both admin devices log in over the tunnel is the ACG's port 22 rule deleted.
+Only after both admin devices log in over the tunnel is the ACG's port 22 rule deleted. **Done 2026-12-11:** the rule is deleted. `ssh root@211.188.60.30` now times out, and `ssh root@10.66.0.1` works from both devices. From now on, every admin login is `root@10.66.0.1` with the tunnel on. If both admin devices are ever lost, add a temporary port 22 rule for one IP in the ACG, or use NCLOUD's console access.
 
 ## Checks
 
