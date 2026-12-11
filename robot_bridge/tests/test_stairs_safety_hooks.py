@@ -365,6 +365,32 @@ async def test_stairs_enabled_builds_the_controller_and_guards_the_adapter(make_
     assert built.unsupported_reason("quad") is None and built.unsupported_reason("wheel") is not None
 
 
+def test_a_climb_keeps_dobots_avoidance_off_until_it_ends(make_config):
+    """2026-12-11: halting the Nav2 goal ended its walk and the hold turned
+    Dobot's avoidance back on, so the robot would not step at the first riser.
+    The climb is a walk of its own: off at the start, given back at the end,
+    and only after the goal was halted (or the halt's walk-end would win)."""
+    calls = []
+    nav = SimpleNamespace(halt=lambda *a: calls.append(("halt", a)))
+    built = build_stairs_controller(
+        make_config(stairs_enabled=True), _StubAdapter(), sender=None, safety=SimpleNamespace(estop_active=False),
+        state_persister=SimpleNamespace(set_stairs_state=lambda _s: None), publish_state=lambda: None,
+        odometry=lambda: None, position=None, posture=lambda: "upright", clip_fetcher=None, switch_floor=None,
+        nav=nav, avoidance_walking=lambda active: calls.append(("walking", active)))
+    restore = built._suspend_nav()
+    assert calls == [("halt", ("canceled", "stairs")), ("walking", True)]
+    restore()
+    assert calls[-1] == ("walking", False)
+
+
+def test_a_climb_without_an_avoidance_hold_restores_nothing(make_config):
+    built = build_stairs_controller(
+        make_config(stairs_enabled=True), _StubAdapter(), sender=None, safety=SimpleNamespace(estop_active=False),
+        state_persister=SimpleNamespace(set_stairs_state=lambda _s: None), publish_state=lambda: None,
+        odometry=lambda: None, position=None, posture=lambda: "upright", clip_fetcher=None, switch_floor=None)
+    assert built._suspend_nav()() is None
+
+
 def test_bad_stairs_settings_fail_the_start(make_config):
     with pytest.raises(ValueError, match="STAIRS_SPEED_RATIO"):
         make_config(stairs_speed_ratio=5)
