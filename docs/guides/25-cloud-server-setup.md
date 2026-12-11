@@ -380,7 +380,27 @@ Caddy got Let's Encrypt certificates for both names by itself within a minute:
 Container status: `cd /opt/roverhub/src && docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env ps`
 (leave out `--env-file` and it only warns that the variables are unset; the running services have them).
 
-### 8.11 Next
+### 8.11 The office console's data (2026-12-11)
+
+The cloud console starts with an empty data disk, so it says "No accounts yet". The office
+backend's `roverhub-backend/data` was copied over instead of creating a new owner. Users,
+sites, maps, missions, tasks, runs, snapshots, audio clips, scans and history came first
+(6.9 GB, 91 s). The survey recordings followed (29 GB, about 6.5 min). Steps:
+
+1. Stop the cloud backend: `docker compose ... stop backend`.
+2. Snapshot `history.sqlite3` with SQLite's backup API (the office backend kept running, so
+   a raw file copy could be torn). Check the snapshot with `PRAGMA integrity_check`.
+3. Stream everything else with `tar | ssh ... tar -x -C /opt/roverhub/data --no-same-owner`.
+   Leave out `auth_secret`: the server has its own `AUTH_SECRET`, so office sessions do not
+   carry over and everyone signs in again.
+4. Start the backend. `python -m auth.manage list` shows the users.
+5. Copy `surveys/` last, through a staging folder, so a dropped connection leaves no
+   half-copied recording in place.
+
+Afterwards the two consoles are separate copies and drift apart. The data disk was at 36 GB
+of 98 GB.
+
+### 8.12 Next
 
 - [ ] first owner account (runbook step 5)
 - [ ] admin devices on WireGuard (§9), then delete the ACG's port 22 rule
@@ -462,7 +482,7 @@ Registered so far:
 
 | Device | Address | Added |
 |---|---|---|
-| `admin-mac` | 10.66.0.10 | 2026-12-11 |
+| `admin-mac` | 10.66.0.10 | 2026-12-11, `ssh root@10.66.0.1` works |
 
 Only after both admin devices log in over the tunnel is the ACG's port 22 rule deleted.
 
