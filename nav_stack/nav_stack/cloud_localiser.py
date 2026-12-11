@@ -318,6 +318,12 @@ class CloudMap:
     walkable_xy: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
     near: np.ndarray = field(default_factory=lambda: np.zeros((0, 0, 0), dtype=bool))
     near_origin: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    # STAIRWELL COLUMNS (2026-12-12): rows (xmin, ymin, xmax, ymax, zlo, zhi),
+    # heights above `floor_z`, where the map holds points outside MAP_Z_BAND
+    # -- the staircase to the next floor and that floor round its top
+    # (floor_clouds.stairwell_extension). Inside one, a height in [zlo, zhi]
+    # is on the map's volume; everywhere else MAP_Z_BAND alone decides.
+    tall: np.ndarray = field(default_factory=lambda: np.zeros((0, 6)))
 
     @property
     def bounds(self):
@@ -411,17 +417,30 @@ def cells_near(xy: np.ndarray, reach_m: float = 1.0, cell: float = GLOBAL_STEP_M
     return np.column_stack([(i + lo[0] + 0.5) * cell, (j + lo[1] + 0.5) * cell])
 
 
+def in_volume(points: np.ndarray, floor_z: float, tall: Optional[np.ndarray] = None) -> np.ndarray:
+    """Which map-frame points lie in the map's volume of heights: MAP_Z_BAND
+    above `floor_z`, or inside a stairwell column (CloudMap.tall) its range."""
+    rel = points[:, 2] - floor_z
+    ok = (rel >= MAP_Z_BAND[0]) & (rel <= MAP_Z_BAND[1])
+    if tall is not None and len(tall):
+        for x0, y0, x1, y1, z0, z1 in np.asarray(tall, dtype=np.float64):
+            ok |= ((points[:, 0] >= x0) & (points[:, 0] <= x1) & (points[:, 1] >= y0) & (points[:, 1] <= y1)
+                   & (rel >= z0) & (rel <= z1))
+    return ok
+
+
 def build_map(points: np.ndarray, resolutions: Sequence[float] = NDT_RESOLUTIONS,
-              floor_z: Optional[float] = None, walkable_xy: Optional[np.ndarray] = None) -> CloudMap:
+              floor_z: Optional[float] = None, walkable_xy: Optional[np.ndarray] = None,
+              tall: Optional[np.ndarray] = None) -> CloudMap:
     """Prepare a levelled survey cloud (N x 3, map frame) for matching.
     `walkable_xy` (M x 2): where the global search may put the robot (see
     `cells_near`); default, a guess from the cloud (`walkable_cells`)."""
     pts = voxel_downsample(points, MAP_VOXEL_M)
     if floor_z is None and len(pts):
         floor_z = estimate_floor(pts, below=float(np.median(pts[:, 2])))
+    tall = np.zeros((0, 6)) if tall is None else np.asarray(tall, dtype=np.float64).reshape(-1, 6)
     if floor_z is not None:
-        rel = pts[:, 2] - floor_z
-        pts = pts[(rel >= MAP_Z_BAND[0]) & (rel <= MAP_Z_BAND[1])]
+        pts = pts[in_volume(pts, floor_z, tall)]
     if len(pts) < 100:
         raise ValueError("the map cloud has fewer than 100 points")
     grids = {}
@@ -445,7 +464,7 @@ def build_map(points: np.ndarray, resolutions: Sequence[float] = NDT_RESOLUTIONS
             floor_z = float(pts[:, 2].min())
     walk = walkable_cells(pts, floor_z) if walkable_xy is None else np.asarray(walkable_xy, dtype=np.float64)
     near, near_lo = _near_grid(pts, float(floor_z))
-    return CloudMap(pts, grids, fit_keys, fld, lo, float(floor_z), walk, near, near_lo)
+    return CloudMap(pts, grids, fit_keys, fld, lo, float(floor_z), walk, near, near_lo, tall)
 
 
 def _ball(k: int) -> np.ndarray:
@@ -459,7 +478,9 @@ def _near_grid(pts: np.ndarray, floor_z: float):
     map point in NEAR_MAP_BAND_M. See `occluders`."""
     k = max(int(round(DYNAMIC_NEAR_M / NEAR_CELL_M)), 1)
     rel = pts[:, 2] - floor_z
-    band = pts[(rel >= NEAR_MAP_BAND_M[0]) & (rel <= NEAR_MAP_BAND_M[1])]
+    # Never the floor's own surface (MAP_Z_BAND[0] .. NEAR_MAP_BAND_M[0]); a
+    # stairwell column's points above or below the band all count.
+    band = pts[(rel >= NEAR_MAP_BAND_M[0]) | (rel < MAP_Z_BAND[0])]
     if len(band) == 0:
         return np.zeros((1, 1, 1), dtype=bool), np.zeros(3)
     lo = band.min(axis=0) - (k + 1) * NEAR_CELL_M
@@ -510,7 +531,7 @@ def occluders(cmap: CloudMap, pts_map: np.ndarray, ground: Optional[float] = Non
 
 # --- caching a prepared map ---------------------------------------------------------------
 
-MAP_FORMAT = 3  # bump when CloudMap or how it is built changes
+MAP_FORMAT = 4  # bump when CloudMap or how it is built changes
 
 
 def save_map(cmap: CloudMap, path) -> None:
@@ -519,6 +540,7 @@ def save_map(cmap: CloudMap, path) -> None:
     arrays = {"format": np.array(MAP_FORMAT), "points": cmap.points, "fit_keys": cmap.fit_keys,
               "field": cmap.field, "field_origin": cmap.field_origin, "floor_z": np.array(cmap.floor_z),
               "walkable_xy": cmap.walkable_xy, "near": cmap.near, "near_origin": cmap.near_origin,
+              "tall": np.asarray(cmap.tall, dtype=np.float64).reshape(-1, 6),
               "resolutions": np.array(sorted(cmap.grids))}
     for res, gs in cmap.grids.items():
         for k, g in enumerate(gs):
@@ -544,7 +566,7 @@ def load_map(path) -> CloudMap:
                 k += 1
             grids[float(res)] = gs
         return CloudMap(z["points"], grids, z["fit_keys"], z["field"], z["field_origin"],
-                        float(z["floor_z"]), z["walkable_xy"], z["near"], z["near_origin"])
+                        float(z["floor_z"]), z["walkable_xy"], z["near"], z["near_origin"], z["tall"])
 
 
 # --- the scan -----------------------------------------------------------------------
@@ -877,11 +899,10 @@ def beyond_map(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
     accepted)."""
     if len(pts_map) == 0:
         return np.zeros(0, dtype=bool)
-    rel = pts_map[:, 2] - cmap.floor_z
     lo = cmap.field_origin[:2]
     hi = lo + np.array(cmap.field.shape[:2]) * FIELD_CELL_M
     out_xy = np.any((pts_map[:, :2] < lo) | (pts_map[:, :2] > hi), axis=1)
-    return out_xy | (rel < MAP_Z_BAND[0]) | (rel > MAP_Z_BAND[1])
+    return out_xy | ~in_volume(pts_map, cmap.floor_z, cmap.tall)
 
 
 class Judged(NamedTuple):

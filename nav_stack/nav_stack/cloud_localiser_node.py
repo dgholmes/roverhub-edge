@@ -193,7 +193,7 @@ class LocaliserCore:
     callback, which only sets a field under the GIL."""
 
     def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic,
-                 startup_hold_s: float = 0.0, seq: int = 0):
+                 startup_hold_s: float = 0.0, seq: int = 0, z_seed: Optional[float] = None):
         self.cmap = cmap
         self.clock = clock
         self.state = "starting"
@@ -219,6 +219,13 @@ class LocaliserCore:
         self._next_startup = clock() + startup_hold_s if startup_hold_s > 0 else 0.0
         self.track_seconds: List[float] = []
         self.locate_seconds: List[float] = []
+        # A floor swap on a staircase (2026-12-12): the lidar's height carried
+        # from the old floor through the placements, for the first Set
+        # position -- the floor under the scan there is a step or the floor
+        # above, not this map's floor, and a search at this map's floor height
+        # never places it (simulated: switching to 2F standing at the top of
+        # PICT's stairs on 3F never localised). None: not elevated on this map.
+        self._z_seed: Optional[float] = z_seed if cl.elevated(cmap, z_seed) else None
 
     # -- inputs ----------------------------------------------------------------------
 
@@ -243,8 +250,9 @@ class LocaliserCore:
         if self._hint is not None:
             hint, _ = self._hint
             self._hint = None
+            z_seed, self._z_seed = self._z_seed, None
             return self._locate(frame, base_to_lidar(hint, frame.mount, 0.0)[:2],
-                                LOCATE_HINT_RADIUS_M, "initialpose", hint)
+                                LOCATE_HINT_RADIUS_M, "initialpose", hint, z_hint=z_seed)
         if self.map_odom is None:
             if now < self._next_startup:
                 return Update(None)
@@ -504,12 +512,14 @@ def _sha256(path) -> str:
     return h.hexdigest()
 
 
-def cache_path_for(cloud_pcd, planning_yaml: Optional[str]) -> Path:
+def cache_path_for(cloud_pcd, planning_yaml: Optional[str], extra_key: Optional[str] = None) -> Path:
     """<cloud>.<key>.localiser.npz, key = sha256 of the cloud, the planning
     grid's yaml and image (they decide the candidates) and MAP_FORMAT."""
     h = hashlib.sha256()
     h.update(_sha256(cloud_pcd).encode())
     h.update(str(cl.MAP_FORMAT).encode())
+    if extra_key:
+        h.update(("stairwells:" + extra_key).encode())    # floor_clouds.stairwell_extension
     if planning_yaml:
         h.update(_sha256(planning_yaml).encode())
         try:
@@ -523,12 +533,27 @@ def cache_path_for(cloud_pcd, planning_yaml: Optional[str]) -> Path:
     return cloud.with_name("{}.{}.localiser.npz".format(cloud.stem, h.hexdigest()[:16]))
 
 
+def floor_extension(floor_dir: str, map_id: str, floor: Optional[int], log: Callable[[str], None] = print):
+    """floor_clouds.stairwell_extension for this floor, or None (and why, logged)."""
+    if not floor_dir or not map_id or floor is None:
+        return None
+    try:
+        ext = floor_clouds.stairwell_extension(floor_dir, map_id, int(floor), read_pcd_xyz, band=cl.MAP_Z_BAND)
+    except Exception as error:  # noqa: BLE001 -- the floor alone, as before
+        log("floor {}: no stairwell columns ({})".format(floor, error))
+        return None
+    if ext is not None:
+        log("floor {}: {:,} points of the neighbouring floors in {} stairwell column(s)".format(
+            floor, len(ext[0]), len(ext[1])))
+    return ext
+
+
 def load_or_build_map(cloud_pcd, planning_yaml: Optional[str] = None,
-                      log: Callable[[str], None] = print) -> cl.CloudMap:
+                      log: Callable[[str], None] = print, extension=None) -> cl.CloudMap:
     """The prepared map: from the cache when there is one for exactly this
     cloud and grid, otherwise built and cached (best effort: a read-only
     folder only costs the next start the build)."""
-    cache = cache_path_for(cloud_pcd, planning_yaml)
+    cache = cache_path_for(cloud_pcd, planning_yaml, extension[2] if extension is not None else None)
     if cache.is_file():
         try:
             t0 = time.perf_counter()
@@ -547,7 +572,16 @@ def load_or_build_map(cloud_pcd, planning_yaml: Optional[str] = None,
         except Exception as error:  # noqa: BLE001 -- the cloud's guess instead
             log("planning grid {} unreadable for candidates ({}); using the cloud's guess".format(
                 planning_yaml, error))
-    cmap = cl.build_map(read_pcd_xyz(cloud_pcd), walkable_xy=walk)
+    points = read_pcd_xyz(cloud_pcd)
+    if extension is None:
+        cmap = cl.build_map(points, walkable_xy=walk)
+    else:
+        # The floor's own height from its own points: the column's would move
+        # estimate_floor's median.
+        thin = cl.voxel_downsample(points, cl.MAP_VOXEL_M)
+        floor_z = cl.estimate_floor(thin, below=float(np.median(thin[:, 2])))
+        cmap = cl.build_map(np.concatenate([points, extension[0]]), floor_z=floor_z, walkable_xy=walk,
+                            tall=extension[1])
     log("map built from {}: {:,} points, {} candidate squares, floor z {:.2f}, in {:.1f} s".format(
         cloud_pcd, len(cmap.points), len(cmap.walkable_xy), cmap.floor_z, time.perf_counter() - t0))
     try:
@@ -675,9 +709,10 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
             if index == int(p["floor"]):
                 continue
             try:
-                if not cache_path_for(fc.pcd, fc.planning_yaml).is_file():
+                ext = floor_extension(str(p["floor_dir"]), str(p["map_id"]), index, log.info)
+                if not cache_path_for(fc.pcd, fc.planning_yaml, ext[2] if ext else None).is_file():
                     log.info("floor {}: preparing its map once, in the background".format(index))
-                    load_or_build_map(fc.pcd, fc.planning_yaml, log.info)
+                    load_or_build_map(fc.pcd, fc.planning_yaml, log.info, ext)
             except Exception as error:  # noqa: BLE001 -- a swap will try (and say) again
                 log.error("floor {}: preparing its map failed: {}".format(index, error))
 
@@ -686,7 +721,9 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
             cloud = str(p["cloud_pcd"])
             if not cloud or not Path(cloud).is_file():
                 raise FileNotFoundError("no cloud at cloud_pcd='{}' (NAV_CLOUD_PCD)".format(cloud))
-            cmap = load_or_build_map(cloud, str(p["planning_yaml"]) or None, log.info)
+            ext = (floor_extension(str(p["floor_dir"]), str(p["map_id"]), int(p["floor"]), log.info)
+                   if floors_on else None)
+            cmap = load_or_build_map(cloud, str(p["planning_yaml"]) or None, log.info, ext)
             with lock:
                 shared["core"] = LocaliserCore(cmap)
             log.info("ready: {:,} map points, waiting for a frame".format(len(cmap.points)))
@@ -706,7 +743,8 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
                 log.error("floor {}: no localisation cloud of map {} in {}; staying on floor {}".format(
                     floor, p["map_id"], p["floor_dir"], shared["floor"]))
                 return
-            cmap = load_or_build_map(fc.pcd, fc.planning_yaml, log.info)
+            cmap = load_or_build_map(fc.pcd, fc.planning_yaml, log.info,
+                                     floor_extension(str(p["floor_dir"]), str(p["map_id"]), floor, log.info))
             with lock:
                 if shared["wanted"] != floor:
                     # The bridge gave up meanwhile and put another floor back
@@ -715,8 +753,10 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
                         floor, shared["wanted"]))
                     return
                 old = shared["core"]
+                z_seed = floor_clouds.carry_height(str(p["floor_dir"]), str(p["map_id"]), shared["floor"], floor,
+                                                   old.lidar_z if old is not None else None)
                 shared["core"] = LocaliserCore(cmap, startup_hold_s=SWAP_STARTUP_HOLD_S,
-                                               seq=old._seq if old is not None else 0)
+                                               seq=old._seq if old is not None else 0, z_seed=z_seed)
                 shared["floor"] = floor
             log.info("floor {}: running on {} ({:,} map points)".format(floor, fc.pcd, len(cmap.points)))
             publish_status(force=True)

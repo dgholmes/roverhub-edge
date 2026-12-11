@@ -679,3 +679,16 @@ def test_a_re_locate_on_a_landing_keeps_its_height(landing_hall):
     res = cl.locate(cmap, scan, hint_xy=(truth[0] + 0.5, truth[1]), radius_m=2.0, z_hint=lz)
     assert res.accepted, (res.reason, res.fit)
     assert _err(res.pose, truth)[0] < 0.1 and abs(res.pose[2] - lz) < 0.3
+
+
+def test_a_stairwell_column_keeps_the_neighbouring_floor_inside_the_map():
+    """2026-12-12: a floor's map holds the floor above inside its stairwell
+    (floor_clouds.stairwell_extension). Those points are in the map's volume
+    there, and only there."""
+    tall = np.array([[0.0, 0.0, 2.0, 2.0, -0.3, 8.0]])
+    pts = np.array([[1.0, 1.0, 6.0], [5.0, 5.0, 6.0], [1.0, 1.0, 9.0], [5.0, 5.0, 1.0]])
+    assert cl.in_volume(pts, 0.0, tall).tolist() == [True, False, False, True]
+    assert cl.in_volume(pts, 0.0).tolist() == [False, False, False, True]
+    cmap = cl.build_map(np.vstack([_room(np.random.default_rng(1)), pts[:1]]), floor_z=0.0, tall=tall)
+    assert cmap.tall.shape == (1, 6)
+    assert cl.beyond_map(cmap, pts).tolist() == [False, True, True, False]

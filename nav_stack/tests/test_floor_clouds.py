@@ -77,3 +77,61 @@ def test_a_swapped_core_waits_for_the_new_floors_pose():
     assert held._next_startup == 100.0 + cn.SWAP_STARTUP_HOLD_S
     # its locates go on counting from the old core's: the bridge waits for a newer seq
     assert cn.LocaliserCore(cmap=object(), seq=7)._seq == 7 and fresh._seq == 0
+
+
+# --- stairwell columns and carried height (2026-12-12) --------------------------------
+
+def _building(d, map_id="m-tower", dz=4.0, upper_status="confirmed"):
+    for floor in (0, 1):
+        _cloud(d, floor, map_id=map_id)
+        (d / f"floor{floor}_localisation_cloud.json").write_text(
+            json.dumps({"map_id": map_id, "floor_index": floor, "floor_z_m": 0.0}), encoding="utf-8")
+    (d / "building.json").write_text(json.dumps({"map_id": map_id, "floors": [
+        {"index": 0, "placement": None},
+        {"index": 1, "placement": {"dx_m": 0.0, "dy_m": 0.0, "dz_m": dz, "dyaw_deg": 0.0,
+                                   "status": upper_status}}]}), encoding="utf-8")
+    (d / "staircases.json").write_text(json.dumps({"map_id": map_id, "staircases": [
+        {"staircase_id": "s", "lower_floor": 0, "upper_floor": 1, "path": [
+            {"start_xyz": [0.0, 0.0, 0.0], "end_xyz": [3.0, 0.0, 2.0]},
+            {"start_xyz": [3.0, 0.0, 2.0], "end_xyz": [3.0, 2.0, 4.0]}]}]}), encoding="utf-8")
+
+
+def _clouds():
+    import numpy as np
+    # Each floor: a point in the stairwell at two heights, and one far away.
+    pts = np.array([[1.0, 1.0, 1.0], [1.0, 1.0, 3.9], [1.0, 1.0, -0.2], [20.0, 20.0, 1.0], [20.0, 20.0, -2.0]])
+    return lambda pcd: pts.copy()
+
+
+def test_a_floor_borrows_its_neighbour_only_inside_the_stairwell_and_outside_its_own_band(tmp_path):
+    _building(tmp_path)
+    pts, cols, key = fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds())
+    # 3F's points moved up 4 m: z 5.0 and 7.9 are above 2F's band; 3.8 is in it,
+    # and the far points are outside the stairwell's box.
+    assert sorted(pts[:, 2].round(2).tolist()) == [5.0, 7.9]
+    assert cols.shape == (1, 6)
+    x0, y0, x1, y1, z0, z1 = cols[0]
+    assert (x0, y0, x1, y1) == (-1.5, -1.5, 4.5, 3.5) and (z0, z1) == (-0.3, 8.0)
+    below, _, _ = fc.stairwell_extension(str(tmp_path), "m-tower", 1, _clouds())
+    # 2F's points moved down 4 m: -3.0 and -4.2 are below 3F's band; -0.1 is in it.
+    assert sorted(below[:, 2].round(2).tolist()) == [-4.2, -3.0]
+    assert tuple(fc.stairwell_extension(str(tmp_path), "m-tower", 1, _clouds())[1][0][4:]) == (-4.3, 4.0)
+    assert key != fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds(), margin_m=1.0)[2]
+
+
+def test_no_column_without_a_placed_neighbour_or_a_staircase(tmp_path):
+    _building(tmp_path, upper_status="stale")
+    assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds()) is None
+    _building(tmp_path)
+    assert fc.stairwell_extension(str(tmp_path), "another", 0, _clouds()) is None
+    (tmp_path / "staircases.json").unlink()
+    assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds()) is None
+
+
+def test_a_height_carries_across_the_placements(tmp_path):
+    _building(tmp_path, dz=4.0)
+    assert fc.carry_height(str(tmp_path), "m-tower", 1, 0, 0.5) == 4.5
+    assert fc.carry_height(str(tmp_path), "m-tower", 0, 1, 4.5) == 0.5
+    assert fc.carry_height(str(tmp_path), "m-tower", None, 0, 0.5) is None
+    assert fc.carry_height(str(tmp_path), "m-tower", 1, 0, None) is None
+    assert fc.carry_height(str(tmp_path), "m-tower", 2, 0, 0.5) is None

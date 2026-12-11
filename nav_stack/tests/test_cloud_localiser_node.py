@@ -307,3 +307,38 @@ def test_lost_on_a_landing_searches_only_near_it_at_its_height():
     assert core.localised, (core.state, core.reason, core.locate_info)
     assert _err(cn._c(core.map_odom, (0.0, 0.0, 0.0)), base)[0] < 0.1
     assert abs(core.lidar_z - lz) < cn.ELEVATED_Z_STEP_M     # same storey (height is weak there)
+
+
+def test_a_floor_swap_on_a_staircase_locates_at_the_carried_height():
+    """2026-12-12 simulation: at the top of the stairs going down, the bridge
+    swaps to the lower floor's map. Its initial-pose search assumed the robot
+    stood on that floor and never placed it. The swap carries the lidar's
+    height across, and the first locate searches there."""
+    rng = np.random.default_rng(6)
+    surfaces = tcl._hall_with_landing(rng)
+    cmap = cl.build_map(surfaces, floor_z=0.0)
+    clock = Clock()
+    lz = tcl.LANDING_Z + 0.45
+    base = (8.0, 3.0, math.radians(200.0))
+    lidar = cn.base_to_lidar(base, MOUNT, lz)
+    scan = cl.prepare_scan(tcl._seen_from(rng, surfaces, (lidar[0], lidar[1], lidar[3]), lz))
+    calls = []
+    real = cl.locate
+
+    def spy(cmap_, scan_, hint_xy=None, radius_m=3.0, z_hint=None, **kw):
+        calls.append(z_hint)
+        return real(cmap_, scan_, hint_xy=hint_xy, radius_m=radius_m, z_hint=z_hint, **kw)
+
+    cl_locate, cl.locate = cl.locate, spy
+    try:
+        core = cn.LocaliserCore(cmap, clock, z_seed=lz)
+        core.initial_pose(base)
+        clock.t += 0.5
+        core.process(cn.Frame(scan, clock.t, (0.0, 0.0, 0.0), MOUNT))
+    finally:
+        cl.locate = cl_locate
+    assert calls and calls[0] == lz, calls
+    assert core.localised, (core.state, core.reason, core.locate_info)
+    assert abs(core.lidar_z - lz) < cn.ELEVATED_Z_STEP_M
+    # On level ground the seed is dropped: the search finds the height itself.
+    assert cn.LocaliserCore(cmap, clock, z_seed=0.45)._z_seed is None
