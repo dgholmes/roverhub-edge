@@ -445,8 +445,24 @@ Save, **Activate**, then `ssh root@10.66.0.1`.
 - It works from any network that lets outgoing UDP 51820 through: home, site WiFi, LTE.
   Some hospital, hotel and corporate networks block it; use a phone hotspot there.
 - A lost device: on the server, delete its `[Peer]` block from `/etc/wireguard/wg0.conf`
-  and run `wg syncconf wg0 <(wg-quick strip wg0)`, and delete its line from
+  and run `wg set wg0 peer '<its public key>' remove` (live; others stay connected), and delete its line from
   `/root/.ssh/authorized_keys`.
+
+⚠️ Never reload the hub with a bare `wg syncconf wg0 <(wg-quick strip wg0)`. `wg0.conf`
+holds no private key, so that reload removes the server's key and every tunnel goes dead
+(it happened on 2026-12-11 when the first peer was added; `add-peer.sh` now pipes the key
+in, root `2f21213`). If it ever happens: `wg set wg0 private-key /etc/wireguard/wg0.key`.
+
+**On the Mac (also from the On-Demand row):** leave **On-Demand** unticked. Those boxes would
+switch the tunnel on by itself whenever the Mac joins Ethernet or WiFi. Since the tunnel
+carries only traffic for the server, there is no harm in it being on, but switching it on by
+hand when you need the server keeps it simple.
+
+Registered so far:
+
+| Device | Address | Added |
+|---|---|---|
+| `admin-mac` | 10.66.0.10 | 2026-12-11 |
 
 Only after both admin devices log in over the tunnel is the ACG's port 22 rule deleted.
 
