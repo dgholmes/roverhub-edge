@@ -429,6 +429,14 @@ class Nav2StairsTraversal:
         self.phase = "entering"
         pinned = False
         previous_override = getattr(self._nav, "stuck_policy_override", None) if self._nav is not None else None
+        # The 2-D walk check (nav_supervisor.WalkLocalisationGate) matches the
+        # level lidar scan against the flat floor map: on a flight the body
+        # pitches and the scan sees risers, so it stops the walk as
+        # `localization_lost` while the 3-D localiser is fine (rover-jetson,
+        # 2026-12-11 23:43: "the scan fits 0.32 m / 1 deg" on flight 1, cloud
+        # fit 0.95). Off for the staircase only; restored however it ends.
+        gate = getattr(getattr(self._nav, "_supervisor", None), "walk_gate", None)
+        gate_was = getattr(gate, "enabled", None)
         sent_any = False
         completed = False
         try:
@@ -443,6 +451,9 @@ class Nav2StairsTraversal:
                     self._nav.stuck_policy_override = "stop"
                 except Exception:  # noqa: BLE001
                     logger.exception("stairs (nav2): setting the stuck policy failed")
+            if gate is not None and gate_was:
+                gate.enabled = False
+                logger.warning("stairs (nav2): the 2-D walk check is off for the staircase")
 
             if self._link is not None:
                 # Before anything moves (and before the descent's floor
@@ -529,6 +540,9 @@ class Nav2StairsTraversal:
                 restore_failed = repr(exc)
             if self._on_flight:
                 self._left_flights = [(s, e) for k, s, e in _segments(plan) if k == "flight"]
+            if gate is not None and gate_was:
+                gate.enabled = gate_was
+                logger.warning("stairs (nav2): the 2-D walk check is back on")
             if self._nav is not None:
                 try:
                     self._nav.stuck_policy_override = previous_override

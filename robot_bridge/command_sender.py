@@ -1412,7 +1412,7 @@ class CommandSender:
             if self._mission_executor is not None and params.get("resume_run") is True:
                 self._mission_executor.resume_after_release(command.initiated_by)
         elif command.type == "START_MISSION":
-            await self._start_mission(params)
+            await self._start_mission(params, starter=command.initiated_by)
         elif command.type == "STOP_MISSION":
             # From any operator, in any state, under the E-Stop latch too
             # (safety_manager approves it unconditionally): ending a run must
@@ -2197,7 +2197,7 @@ class CommandSender:
             )
         return self._mission_executor
 
-    async def _start_mission(self, params: dict) -> None:
+    async def _start_mission(self, params: dict, starter: Optional[str] = None) -> None:
         """START_MISSION: validate the program, then hand it to the executor.
 
         Returns once the run is running, not when it ends: the command's ack
@@ -2274,10 +2274,30 @@ class CommandSender:
         part = self._mission_part_params(params, steps, run_id)
         if part is not None:
             extras["part"] = part
+        handed = await self._hand_own_control_to_the_run(starter)
         try:
             await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
+            if handed and self._safety.control_owner is None:
+                # Refused: the operator keeps the control they had.
+                self._safety.acquire_control(starter)
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
+
+    async def _hand_own_control_to_the_run(self, starter: Optional[str]) -> bool:
+        """The operator holding control starts a mission: their control goes to
+        the run (operator's ruling 2026-12-11, "if I start a mission and I have
+        control we just start the mission"). Their drive stops and the hold is
+        let go without a posture change -- the run's own warm-up stands the
+        robot. Control held by SOMEONE ELSE is never taken implicitly: the
+        executor still refuses that REJECTED_CONTROL_HELD (section 6.6)."""
+        if not starter or starter.startswith((MISSION_OWNER_PREFIX, NAV_OWNER_PREFIX)):
+            return False
+        if self._safety.control_owner != starter:
+            return False
+        logger.info("START_MISSION from %s, who holds control: handing it to the run", starter)
+        await self.stop_all_motion("mission start by the operator in control", nav_reason="release_control")
+        self._safety.release_control()
+        return True
 
     def _mission_part_params(self, params: dict, steps=(), run_id: str = ""):
         """START_MISSION's battery-return keys (runs.StartMissionPartParams,
