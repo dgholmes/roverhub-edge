@@ -245,4 +245,5 @@ def test_battery_lines_are_known_and_have_built_ins():
         from shared.schemas.sites import VOICE_LINE_KEYS as SHARED_KEYS
     except ImportError:
         return
-    assert set(SHARED_KEYS) == set(VOICE_LINE_KEYS)
+    # stairs_help is this bridge's own until shared learns it (voice_lines.py).
+    assert set(SHARED_KEYS) == set(VOICE_LINE_KEYS) - {"stairs_help"}
