@@ -708,6 +708,17 @@ class CommandSender:
         self._greet_generation += 1
         self.greeting.cancel(reason, end_gesture=end_gesture)
 
+    @property
+    def nav_map_id(self) -> Optional[str]:
+        """The map this device runs (NAV_MAP_ID / Use this map), or None."""
+        return self._nav_map_id
+
+    @property
+    def nav_floor_index(self) -> Optional[int]:
+        """The floor of it the nav stack runs now, or None when not known."""
+        floor = getattr(self._nav_map_hash, "floor_index", None)
+        return floor if isinstance(floor, int) and not isinstance(floor, bool) else None
+
     def set_nav_map(self, map_id: str, nav_map_hash) -> None:
         """Use this map switched this device to `map_id` (map_sync.py,
         USE_NAV_MAP): every later NAV_GOTO, RESET_POSITION, route leg and

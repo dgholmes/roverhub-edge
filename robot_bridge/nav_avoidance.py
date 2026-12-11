@@ -78,6 +78,9 @@ class AvoidanceHold:
         self._read = read_avoidance
         self._path = path
         self._walking = False
+        # A staircase walked with Nav2 goals (stairs_nav2.py): off for the
+        # whole staircase, across the supervisor's walking(False) between goals.
+        self._pinned = False
         self._handled = False      # this walk's switch-off is done (or not needed)
         self._owed = self._load()  # it was switched off by us and must go back on
         self._wake: Optional[asyncio.Event] = None
@@ -111,11 +114,24 @@ class AvoidanceHold:
         if self._wake is not None:
             self._wake.set()
 
+    def _active(self) -> bool:
+        return self._walking or self._pinned
+
     def walking(self, active: bool) -> None:
         """The supervisor armed (True) or ended (False) a walk. Synchronous."""
-        if active and not self._walking:
-            self._handled = False
+        was = self._active()
         self._walking = active
+        if self._active() and not was:
+            self._handled = False
+        self._poke()
+
+    def pin(self, active: bool) -> None:
+        """Hold the avoidance off (True) for a whole staircase, whatever the
+        supervisor says between its goals; False lets the walks decide again."""
+        was = self._active()
+        self._pinned = active
+        if self._active() and not was:
+            self._handled = False
         self._poke()
 
     def operator_set(self, enabled: bool) -> None:
@@ -139,7 +155,7 @@ class AvoidanceHold:
 
     async def step(self) -> None:
         """One reconciliation. Raises what the robot call raises."""
-        if self._walking and not self._handled:
+        if self._active() and not self._handled:
             if self._current() is False:
                 self._handled = True        # already off: nothing of ours to undo
                 return
@@ -147,14 +163,14 @@ class AvoidanceHold:
             self._owed, self._handled = True, True
             self._save()
             logger.info("Dobot obstacle avoidance off for the Nav2 walk")
-        elif not self._walking and self._owed:
+        elif not self._active() and self._owed:
             await self._switch(True)
             self._owed = False
             self._save()
             logger.info("Dobot obstacle avoidance back on: the Nav2 walk ended")
 
     def _pending(self) -> bool:
-        return (self._walking and not self._handled) or (not self._walking and self._owed)
+        return (self._active() and not self._handled) or (not self._active() and self._owed)
 
     async def run(self, stop: asyncio.Event) -> None:
         self._wake = asyncio.Event()

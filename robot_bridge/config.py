@@ -479,13 +479,19 @@ class BridgeConfig:
     # default, so no device climbs until the operator turns it on; while off,
     # every Stairs step is refused as before (stairs_not_supported_by_sdk).
     stairs_enabled: bool = False
+    # How a staircase is walked (2026-12-11): "nav2" (the default) with
+    # ordinary Nav2 goals on its centre line, as mission legs walk
+    # (stairs_nav2.py); "controller" with the stairs controller's own velocity
+    # stream (stairs_controller.py), which did not move the legs on a /joy
+    # drive channel. Only with STAIRS_ENABLED=true either way.
+    stairs_mode: str = "nav2"
     # The climb, as the operator drove it by hand on 2026-11-29: speed ratio
     # 10 and a forward stick of 0.64, plain `walk`.
     stairs_speed_ratio: int = 10
     stairs_vx: float = 0.64
     # Ground speed along a flight, for the finishing deadline only (an
     # estimate from 11-29's timings, not a measurement).
-    stairs_climb_speed_mps: float = 0.2
+    stairs_climb_speed_mps: float = 0.2  # STAIRS_MODE=nav2: also each stairs goal's speed cap
     # +1 or -1: which way a positive yaw rate turns the robot on the raw
     # velocity stream. Verified standing still before any climb (guide 23).
     stairs_yaw_sign: float = 1.0
@@ -536,6 +542,8 @@ class BridgeConfig:
         the SDK takes or what makes sense on a flight."""
         if type(self.stairs_enabled) is not bool:
             raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
+        if self.stairs_mode not in ("nav2", "controller"):
+            raise ValueError(f"STAIRS_MODE must be nav2 or controller, got {self.stairs_mode!r}")
         if not (10 <= self.stairs_speed_ratio <= 100):
             raise ValueError(f"STAIRS_SPEED_RATIO must be 10-100, got {self.stairs_speed_ratio!r}")
         for name, value, lo, hi in (
@@ -818,6 +826,7 @@ class BridgeConfig:
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
             # Only an explicit "true" turns the stairs controller on.
             stairs_enabled=os.environ.get("STAIRS_ENABLED", "false").strip().lower() == "true",
+            stairs_mode=os.environ.get("STAIRS_MODE", "nav2").strip().lower() or "nav2",
             stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
             stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
             stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),

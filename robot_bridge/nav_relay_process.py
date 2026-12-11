@@ -40,6 +40,12 @@ stdin  one JSON object per line:
                                                 is answered by goal_state lines
          {"clear_costmaps": {"id": n}}         clear both costmaps (a stuck
                                                 walk's "retry")
+         {"stairs_obstacles": {"id": n, "on": bool}}
+                                                the live obstacle layers of both
+                                                costmaps and the collision
+                                                monitor off (false) or back on
+                                                (true) for a staircase (see
+                                                STAIRS OBSTACLES)
          {"plan_length": {"id": n, "goal": [x, y], "start": [x, y] | null}}
                                                 how far it is to walk from
                                                 `start` (the robot when null)
@@ -158,6 +164,9 @@ stdout one JSON object per line:
                                                  obstacle cloud on)
          {"clear_costmaps_result": {"id": n, "ok": bool, "reason": str | null}}
                                                  one per clear_costmaps
+         {"stairs_obstacles_result": {"id": n, "on": bool, "ok": bool,
+                                      "reason": str | null, "absent": [str]}}
+                                                 one per stairs_obstacles
          {"route_options_result": {"id": n, "routes": [option, ...],
                                    "nearest": option | null,
                                    "back": option | null,
@@ -667,6 +676,20 @@ is stuck (nav_stuck.py) and asks this child three things.
   ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
   a stuck walk's "retry", for when the box has just been moved.
 
+  STAIRS OBSTACLES (2026-12-11, stairs_nav2.py). Facing up a flight, the
+  risers 0.2-1 m ahead sit 0.15-0.9 m above the floor: the live layers mark
+  them lethal and Nav2 refuses the goal or stops at the foot, and the
+  collision monitor's footprint_approach (on the near-field scans) slows the
+  robot to a stop at the first riser. So for a staircase only, a
+  stairs_obstacles line with on=false sets `<layer>.enabled` false on every
+  live layer in STAIRS_OBSTACLE_PARAMS (rcl_interfaces SetParameters, one
+  request per parameter; a layer the running config does not have -- the
+  obstacle cloud off -- is "absent", not a failure), and makes /cmd_vel_smoothed
+  (the collision monitor's INPUT) the velocity sent up instead of /cmd_vel:
+  Humble's collision monitor has no runtime switch. on=true undoes both. On
+  its own thread. At start the child also puts every layer back on
+  (best effort), so a bridge that died mid-staircase leaves no costmap blind.
+
 THE DOORWAY (door prompts, 2026-12-08, schema 0.0.43). On a mission leg the
 bridge holds short of a door drawn on the map when it is shut, and asks for
 it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
@@ -1086,6 +1109,20 @@ CLEAR_COSTMAP_SERVICES = (
     "/local_costmap/clear_entirely_local_costmap",
 )
 CLEAR_COSTMAP_WAIT_S = 2.0
+# STAIRS OBSTACLES: (node, parameter) of every live obstacle layer, from
+# nav2_quad.yaml (local obstacle_layer) and obstacle_cloud.yaml (local and
+# global low_obstacle_layer, global scan_obstacle_layer). The static layer and
+# inflation stay as they are.
+STAIRS_OBSTACLE_PARAMS = (
+    ("/local_costmap/local_costmap", "obstacle_layer.enabled"),
+    ("/local_costmap/local_costmap", "low_obstacle_layer.enabled"),
+    ("/global_costmap/global_costmap", "scan_obstacle_layer.enabled"),
+    ("/global_costmap/global_costmap", "low_obstacle_layer.enabled"),
+)
+SET_PARAM_WAIT_S = 2.0
+SET_PARAM_CALL_S = 3.0
+# How long the start-up restore waits for the costmaps to come up.
+STAIRS_RESTORE_WAIT_S = 60.0
 CLEAR_COSTMAP_CALL_S = 5.0
 FOLLOW_ACTION = "follow_path"
 # nav2_quad.yaml's controller_server: controller_plugins [FollowPath],
@@ -1151,6 +1188,20 @@ def _parse_clear_costmaps(value) -> "dict | str":
     if rid is None:
         return "clear_costmaps needs an id"
     return {"clear_costmaps": {"id": rid}}
+
+
+def _parse_stairs_obstacles(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "stairs_obstacles must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "stairs_obstacles needs an id"
+    on = value.get("on")
+    if type(on) is not bool:
+        return "stairs_obstacles on must be true or false"
+    return {"stairs_obstacles": {"id": rid, "on": on}}
 
 
 def _parse_route_options(value) -> "dict | str":
@@ -1224,6 +1275,32 @@ def clear_costmaps_job(request: dict, call) -> dict:
         if why is not None:
             failures.append(f"{service}: {why}")
     return clear_costmaps_result_line(request["id"], not failures, "; ".join(failures) or None)
+
+
+def stairs_obstacles_job(request: dict, set_param, set_bypass) -> dict:
+    """STAIRS OBSTACLES: every layer of STAIRS_OBSTACLE_PARAMS to `on`, and
+    the collision-monitor bypass to `not on` -- the bypass FIRST going off and
+    LAST coming back, so the monitor is never skipped while a layer still
+    sees. `set_param(node, name, value)` returns None (set), "absent" (the
+    running config has no such layer) or why not; `set_bypass(flag)`. Every
+    parameter is tried; ok only if none failed."""
+    on = bool(request["on"])
+    failures, absent = [], []
+    if not on:
+        set_bypass(True)
+    for node, name in STAIRS_OBSTACLE_PARAMS:
+        try:
+            why = set_param(node, name, on)
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear about it
+            why = repr(exc)
+        if why == "absent":
+            absent.append(f"{node}:{name}")
+        elif why is not None:
+            failures.append(f"{node} {name}: {why}")
+    if on:
+        set_bypass(False)
+    return {"stairs_obstacles_result": {"id": request["id"], "on": on, "ok": not failures,
+                                        "reason": "; ".join(failures) or None, "absent": absent}}
 
 
 def route_options_result_line(request_id: int, result) -> dict:
@@ -1397,7 +1474,7 @@ def parse_command_line(line: str) -> "dict | str":
         return "not an object"
     if len(obj) != 1:
         return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
-                "follow, clear_costmaps, route_options, doorway, find, set_floor per line")
+                "follow, clear_costmaps, stairs_obstacles, route_options, doorway, find, set_floor per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -1429,6 +1506,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_follow(value)
     if key == "clear_costmaps":
         return _parse_clear_costmaps(value)
+    if key == "stairs_obstacles":
+        return _parse_stairs_obstacles(value)
     if key == "route_options":
         return _parse_route_options(value)
     if key == "plan_length":
@@ -3550,7 +3629,9 @@ def main() -> int:
     from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rcl_interfaces.msg import Log
-    from rcl_interfaces.srv import GetParameters
+    from rcl_interfaces.msg import Parameter as ParameterMsg
+    from rcl_interfaces.msg import ParameterType, ParameterValue
+    from rcl_interfaces.srv import GetParameters, SetParameters
     from std_msgs.msg import String
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -3618,7 +3699,19 @@ def main() -> int:
     tf_buffer = Buffer()
     tf_listener = TransformListener(tf_buffer, node)
 
+    # STAIRS OBSTACLES: while true, the velocity sent up is the collision
+    # monitor's input (/cmd_vel_smoothed), not its output (/cmd_vel).
+    monitor_bypass = {"on": False}
+
     def on_cmd_vel(msg: "Twist") -> None:
+        if monitor_bypass["on"]:
+            return
+        vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
+        _emit({"cmd_vel": {"vx": vx, "vy": vy, "wz": wz, "t": time.monotonic()}})
+
+    def on_cmd_vel_smoothed(msg: "Twist") -> None:
+        if not monitor_bypass["on"]:
+            return
         vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
         _emit({"cmd_vel": {"vx": vx, "vy": vy, "wz": wz, "t": time.monotonic()}})
 
@@ -3765,6 +3858,7 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+    node.create_subscription(Twist, "/cmd_vel_smoothed", on_cmd_vel_smoothed, 10)
 
     # speed_cap's answer, for the bridge's goal arrival (nav_supervisor
     # ARRIVAL): it publishes reliable + volatile, depth 10, as controller_server
@@ -4791,6 +4885,75 @@ def main() -> int:
     def run_clear_costmaps(request: dict) -> None:
         _emit(clear_costmaps_job(request, call_clear))
 
+    # STAIRS OBSTACLES: one SetParameters client per costmap node.
+    param_clients = {name: node.create_client(SetParameters, f"{name}/set_parameters", callback_group=clear_group)
+                     for name in {n for n, _p in STAIRS_OBSTACLE_PARAMS}}
+
+    def call_set_param(target: str, name: str, value: bool, wait_s: float = SET_PARAM_WAIT_S) -> "str | None":
+        client = param_clients[target]
+        if not client.wait_for_service(timeout_sec=wait_s):
+            return f"not available within {wait_s:g}s"
+        request = SetParameters.Request()
+        request.parameters = [ParameterMsg(name=name, value=ParameterValue(
+            type=ParameterType.PARAMETER_BOOL, bool_value=bool(value)))]
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _future: answered.set())
+        if not answered.wait(SET_PARAM_CALL_S):
+            future.cancel()
+            return f"no answer within {SET_PARAM_CALL_S:g}s"
+        results = future.result().results if future.result() is not None else []
+        if results and results[0].successful:
+            return None
+        reason = results[0].reason if results else "no result"
+        if "declared" in (reason or "").lower():
+            return "absent"
+        return reason or "refused"
+
+    def set_bypass(flag: bool) -> None:
+        monitor_bypass["on"] = bool(flag)
+        _emit({"error": f"stairs: collision monitor {'BYPASSED' if flag else 'back in the path'}"})
+
+    # One switch at a time, in the order the lines came (a FIFO and one
+    # worker): a slow "off", or the start-up restore, never lands after the
+    # "on" that followed it.
+    import queue as _queue
+    stairs_jobs: "_queue.Queue" = _queue.Queue()
+
+    def run_stairs_obstacles(request: dict) -> None:
+        try:
+            _emit(stairs_obstacles_job(request, call_set_param, set_bypass))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            monitor_bypass["on"] = False
+            _emit({"stairs_obstacles_result": {"id": request["id"], "on": request["on"], "ok": False,
+                                               "reason": repr(exc), "absent": []}})
+
+    def restore_stairs_obstacles() -> None:
+        # A bridge that died mid-staircase left the layers off in the nav
+        # stack, which outlives this child: put them back once it answers.
+        try:
+            answer = stairs_obstacles_job(
+                {"id": 0, "on": True},
+                lambda target, name, value: call_set_param(target, name, value, wait_s=STAIRS_RESTORE_WAIT_S),
+                lambda flag: monitor_bypass.__setitem__("on", bool(flag)))
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {exc!r}"})
+            return
+        body = answer["stairs_obstacles_result"]
+        if not body["ok"]:
+            _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {body['reason']}"})
+
+    def stairs_worker() -> None:
+        while True:
+            job, arg = stairs_jobs.get()
+            try:
+                job(*arg)
+            except Exception as exc:  # noqa: BLE001 -- the worker must live on
+                _emit({"error": f"stairs obstacles worker: {exc!r}"})
+
+    stairs_jobs.put((restore_stairs_obstacles, ()))
+    threading.Thread(target=stairs_worker, name="stairs-obstacles", daemon=True).start()
+
     # LOADING A MAP: one client per map server, answered on their own group.
     load_map_group = MutuallyExclusiveCallbackGroup()
     load_map_clients = {service: node.create_client(LoadMap, service, callback_group=load_map_group)
@@ -5015,6 +5178,8 @@ def main() -> int:
                 elif "clear_costmaps" in command:
                     threading.Thread(target=run_clear_costmaps, args=(command["clear_costmaps"],),
                                      name="clear-costmaps", daemon=True).start()
+                elif "stairs_obstacles" in command:
+                    stairs_jobs.put((run_stairs_obstacles, (command["stairs_obstacles"],)))
                 elif "route_options" in command:
                     # Its own thread: up to budget_s of search must not hold up
                     # a cancel read after it (OTHER WAYS).

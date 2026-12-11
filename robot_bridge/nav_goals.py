@@ -568,6 +568,10 @@ class NavGoalController:
         # "ask" | "auto" | "stop", read when a goal gets stuck (main: the
         # bridge state's stored setting). A mission leg is always "auto".
         self.stuck_policy: Callable[[], str] = lambda: nav_stuck.DEFAULT_POLICY
+        # Set by a staircase walked with Nav2 goals (stairs_nav2.py): "stop",
+        # so a stuck goal on the stairs ends rather than detours off the
+        # centre line. None: the policy above.
+        self.stuck_policy_override: Optional[str] = None
         # Walks the option "auto" chose (CommandSender.auto_resolve_nav, wired
         # by main). None: "auto" ends the goal instead.
         self.on_auto_resolve: Optional[AutoResolve] = None
@@ -1001,6 +1005,8 @@ class NavGoalController:
         return (pose.x_m, pose.y_m)
 
     def _policy(self) -> str:
+        if self.stuck_policy_override in nav_stuck.POLICIES:
+            return self.stuck_policy_override
         if self._acquired is None:
             return nav_stuck.LEG_POLICY  # a mission leg: nobody is there to ask
         try:

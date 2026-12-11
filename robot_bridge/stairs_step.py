@@ -417,13 +417,16 @@ async def run_stairs(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock: Callable[[], float] = time.monotonic,
     staircase_lookup: Optional[Callable[[str], Any]] = None,
+    walk: Optional[Callable[[Any], Awaitable[Any]]] = None,
 ) -> StairsOutcome:
     """One attempt at a Stairs step, in the order the module docstring gives.
 
     `send(type, params, label)` sends a command as the mission (the executor's
     run_step); `may_continue()` is False once the run is paused, stopped or
     E-Stopped. A step naming a `staircaseId` (0.0.45) is looked up through
-    `staircase_lookup` (this bridge's own staircases file), never the step."""
+    `staircase_lookup` (this bridge's own staircases file), never the step.
+    `walk(goal)`: one Nav2 goal as the run (the host's leg path), for a
+    traversal that walks with Nav2 (`wants_walk`, stairs_nav2.py)."""
     staircase_id = getattr(step, "staircaseId", None)
     if staircase_id:
         staircase = staircase_lookup(staircase_id) if staircase_lookup is not None else None
@@ -479,7 +482,10 @@ async def run_stairs(
     if not may_continue():
         return StairsOutcome("cancelled")
     try:
-        await traversal.traverse(plan)
+        if getattr(traversal, "wants_walk", False):
+            await traversal.traverse(plan, walk=walk, may_continue=may_continue)  # type: ignore[call-arg]
+        else:
+            await traversal.traverse(plan)
     except asyncio.CancelledError:
         raise
     except StairsStopped as stopped:
