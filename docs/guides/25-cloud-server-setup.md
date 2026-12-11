@@ -1,11 +1,31 @@
 # 25 — Cloud server: set up NCLOUD and reach it from anywhere
 
 How the RoverHub cloud server was set up on NCLOUD on 2026-12-11, written as the
-steps to repeat it. The design is `docs/superpowers/specs/2026-12-10-cloud-hosting-design.md`
-(root repo); the full runbook (deploy, WireGuard, moving rover-jetson) is Task 7 of
-`docs/superpowers/plans/2026-12-10-cloud-hosting-day-one.md`. The deploy files it names
-(`infra/cloud/…`) are in the root repo on branch `feat/cloud-hosting` until it is merged. This guide covers what
-that runbook calls "Step 1: Provision", plus the console traps we hit on the way.
+steps to repeat it, in the order they were done, with every command as it was run and
+every trap we hit (§14). At the end of that day the console was live at
+**https://roverhub.pictlab.co.kr** with the office console's users, maps and missions, and
+the server could be reached only over the WireGuard tunnel.
+
+The design is `docs/superpowers/specs/2026-12-10-cloud-hosting-design.md` (root repo); the
+runbook is Task 7 of `docs/superpowers/plans/2026-12-10-cloud-hosting-day-one.md`. The deploy
+files this guide names (`infra/cloud/…`) are in the root repo on branch `feat/cloud-hosting`
+until it is merged. Moving rover-jetson onto the server (runbook steps 6-8) is not in this
+guide yet; it is added when it is done.
+
+**Order of work** (all done 2026-12-11 unless unticked):
+
+- [x] §2-§5 NCLOUD: server, firewall (ACG), data disk, bucket
+- [x] §6 DNS records, and how HTTPS certificates are obtained
+- [x] §7 login key and a password manager
+- [x] §8 first login: SSH keys only, close stray ports, encrypt the data disk, recovery passphrase
+- [x] §9 server software: WireGuard hub, GitHub deploy keys, Docker, the code, secrets, deploy
+- [x] §10 copy the office console's data
+- [x] §11 admin devices (Mac, office PC) on the tunnel, then close SSH to the internet
+- [ ] runbook step 6-8: rover-jetson to the server, video check, LTE
+
+⚠️ **Since §11 the server's public SSH is closed.** Commands below written as
+`ssh root@211.188.60.30` were run before that; repeat them today as `ssh root@10.66.0.1`
+with the WireGuard tunnel on.
 
 **The server as built:**
 
@@ -69,7 +89,7 @@ console shows "Your changes have not yet been saved" and nothing is stored.
 | UDP | `0.0.0.0/0` | 8189 | 영상 전송 |
 | UDP | `0.0.0.0/0` | 51820 | WireGuard |
 | ICMP | `0.0.0.0/0` | (none) | ping: the Jetson's WiFi check pings this server |
-| TCP | office IP `/32` (the **myIp** button fills it) | 22 | 초기 SSH, 나중에 삭제 |
+| TCP | office IP `/32` (the **myIp** button fills it) | 22 | 초기 SSH, 나중에 삭제. **Deleted 2026-12-11 (§11.4)** |
 
 Nothing else: no 22 from `0.0.0.0/0`, no 3389, no rule whose source is another ACG.
 The 22 rule is removed once WireGuard works (runbook step 3); from then on SSH is over
@@ -149,15 +169,30 @@ Grey cloud is required: TURN cannot go through Cloudflare's proxy, and scan uplo
 exceed its request size limit. Check with `nslookup roverhub.pictlab.co.kr 8.8.8.8`: it
 must return 211.188.60.30, not a Cloudflare address.
 
-No Cloudflare API token: a DNS token cannot be limited to two records, only to the
-whole domain, so it could edit PMS's records too. Instead the server proves it owns the
-names over port 80 (Let's Encrypt's HTTP challenge), which works because both records
-are DNS-only. Done 2026-12-11 (root `eb5d00d`): the Caddyfile has
-`cert_issuer acme { disable_tlsalpn_challenge }`, Caddy no longer has the Cloudflare plugin,
-and `cloud.env` has no `CF_API_TOKEN`. Both records were added 2026-12-11 and resolve to
-211.188.60.30.
+Both records were added 2026-12-11 and resolve to 211.188.60.30.
 
-## 7. The login key
+**HTTPS certificates (Let's Encrypt), with no Cloudflare token.** Before Let's Encrypt
+issues a certificate for a name, the server must prove it controls that name. There are
+two ways:
+
+- **DNS challenge:** the server briefly adds a record in Cloudflare. That needs a
+  Cloudflare API token, and a token cannot be limited to two records, only to the whole
+  `pictlab.co.kr` domain, so a broken-into RoverHub server could change PMS's records too.
+- **HTTP challenge (used):** Let's Encrypt fetches a small file from
+  `http://roverhub.pictlab.co.kr/.well-known/acme-challenge/…` on port 80. No credentials
+  anywhere. It works because both records are DNS-only and port 80 is open.
+
+The certificate and the encryption are the same either way. In the code (root `eb5d00d`):
+the Caddyfile's global block has `cert_issuer acme { disable_tlsalpn_challenge }`, Caddy is
+built without the Cloudflare plugin, and `cloud.env` has no `CF_API_TOKEN`. TLS-ALPN is
+turned off because that challenge would arrive on :443 for `turn.…` and Caddy's layer4
+route hands that name to coturn. Caddy fetches both certificates by itself on the first
+deploy (§9.6) and renews them about 30 days before expiry.
+
+Until the first deploy, a browser shows **"Not secure"** or cannot connect: nothing is
+listening on 80/443 yet. That is expected, not a certificate problem.
+
+## 7. The login key and a password manager
 
 `c2v.pem` recovers the root password, so treat it as a secret:
 
@@ -167,6 +202,17 @@ and `cloud.env` has no `CF_API_TOKEN`. Both records were added 2026-12-11 and re
   holding it can recover their root passwords too.
 - After first login (§8) the server takes SSH keys only, so the key and password stop
   being a way in.
+
+**Password manager.** The team had none. Bitwarden Free, with its free two-person
+organization, so a second person can open the shared entries. Entries kept there:
+
+| Entry | What |
+|---|---|
+| RoverHub data disk (pict-lab-01) | the LUKS passphrase (§8.4), with the header backup attached |
+| RoverHub console owner | the console sign-in of the owner account |
+| NCLOUD login key `c2v.pem` | attached file |
+
+Never paste any of these into a chat, a ticket or a screenshot.
 
 ## 8. First login
 
@@ -276,9 +322,14 @@ To prove the stored passphrase is the right one (it unlocks nothing, only checks
 ssh -t root@211.188.60.30 "cryptsetup open --test-passphrase --key-slot 1 /dev/disk/by-id/virtio-147525255 && echo PASSPHRASE-OK"
 ```
 
-### 8.5 WireGuard (the tunnel's hub)
+## 9. Server software
 
-Done 2026-12-11, from the root repo's `infra/cloud/wireguard/`:
+All of this runs as root on the server.
+
+### 9.1 WireGuard (the tunnel's hub)
+
+From the root repo's `infra/cloud/wireguard/` (copied to the server with `scp` before the code
+was cloned; after §9.4 it is in `/opt/roverhub/src/infra/cloud/wireguard/`):
 
 ```bash
 apt-get install -y wireguard iptables
@@ -286,17 +337,29 @@ apt-get install -y wireguard iptables
 install -m 600 wg0.vm.conf.tmpl /etc/wireguard/wg0.conf
 install -m 755 add-peer.sh /usr/local/sbin/roverhub-add-peer
 systemctl enable --now wg-quick@wg0
+wg show wg0            # interface up, listening port 51820
 ```
 
-The server is `10.66.0.1`, listening on UDP 51820. Its public key (public, safe to share) is
-`J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U=`. The private key stays in
-`/etc/wireguard/wg0.key` and never goes into `wg0.conf`. The config's `RH-WG-FWD` rules
-stop tunnel devices reaching each other or the internet through the server.
+| | |
+|---|---|
+| Server tunnel address | `10.66.0.1/24`, UDP 51820 |
+| Server public key (public, safe to share) | `J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U=` |
+| Addresses | `.1` server, `.2` rover-jetson, `.10` and up admin devices |
 
-### 8.6 Read access to the code (deploy keys)
+The private key stays in `/etc/wireguard/wg0.key`; `PostUp` loads it and it is never
+written into `wg0.conf`. The config's `RH-WG-FWD` iptables chain stops tunnel devices
+reaching each other or the internet through the server.
 
-One read-only key per private repo, made on the server, because GitHub allows a key on
-one repository only:
+⚠️ Because `wg0.conf` holds no private key, never reload it with a bare
+`wg syncconf wg0 <(wg-quick strip wg0)`: that removes the server's key and every tunnel
+dies. It happened on 2026-12-11 when the first device was added; `add-peer.sh` now pipes the
+key into the reload (root `2f21213`) and fails loudly if the key is missing afterwards.
+Recovery: `wg set wg0 private-key /etc/wireguard/wg0.key`.
+
+### 9.2 Read access to the code (GitHub deploy keys)
+
+The repos are private. The server gets one **read-only** key per repo (GitHub allows a deploy
+key on one repository only), made on the server so the private halves never leave it:
 
 ```bash
 cd /root/.ssh
@@ -305,20 +368,34 @@ for r in roverhub roverhub-shared roverhub-backend roverhub-frontend; do
   printf "Host gh-%s\n    HostName github.com\n    User git\n    IdentityFile /root/.ssh/deploy_%s\n    IdentitiesOnly yes\n\n" "$r" "$r" >> config
 done
 chmod 600 config
-ssh-keyscan -t ed25519 github.com >> known_hosts   # SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+ssh-keyscan -t ed25519 github.com >> known_hosts   # must be SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+for r in roverhub roverhub-shared roverhub-backend roverhub-frontend; do cat deploy_$r.pub; done
 ```
 
-Then on GitHub, for each repo: **Settings › Deploy keys › Add deploy key**, title
-`pict-lab-01 (read-only)`, paste that repo's `deploy_<repo>.pub`, and leave
-**Allow write access unticked**. Check: `ssh -T gh-roverhub` (and the other three) answers
-with the repo's name.
+Then in a browser, signed in to GitHub, **for each of the four repos**:
 
-- [x] four deploy keys added on GitHub, 2026-12-11 (each `ssh -T gh-<repo>` answers `Hi dgholmes/<repo>!`)
+1. `github.com/dgholmes/<repo>` › **Settings › Deploy keys › Add deploy key**.
+2. Title: `pict-lab-01 (read-only)`.
+3. Key: the line from `deploy_<repo>.pub` **for that repo** (each key works only on its own repo).
+4. **Leave "Allow write access" unticked.** The server only downloads code. With write
+   access, someone who broke into the server could push code into the repos, and it would
+   reach every PC and robot at their next update.
+5. **Add key**.
 
-### 8.7 Docker
+Check from the server; each must answer with its own repo's name:
+
+```bash
+for r in roverhub roverhub-shared roverhub-backend roverhub-frontend; do ssh -T gh-$r; done
+# Hi dgholmes/roverhub! You've successfully authenticated, but GitHub does not provide shell access.
+```
+
+(The GitHub CLI `gh` is not installed on the office PC, so this step is in the browser.)
+
+### 9.3 Docker
 
 From Docker's own repository (its signing key's fingerprint is
-`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`):
+`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`; check it with
+`gpg --show-keys --with-fingerprint /etc/apt/keyrings/docker.asc`):
 
 ```bash
 apt-get install -y ca-certificates curl rsync gettext-base git
@@ -328,13 +405,15 @@ chmod a+r /etc/apt/keyrings/docker.asc
 . /etc/os-release
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
 apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+docker version --format '{{.Server.Version}}'; docker compose version --short
 ```
 
 Docker 29.10.2, Compose 5.8.1 on 2026-12-11. Docker puts its own `FORWARD` rules above
 `RH-WG-FWD` and sets the policy to DROP; tunnel traffic still cannot reach the internet or
-other peers. The runbook's `smoke.sh --from-peer` check proves it once rover-jetson joins.
+other devices (`iptables -S FORWARD` shows the order). `deploy.sh` adds a drop-in so Docker
+starts after `wg-quick@wg0`.
 
-### 8.8 The code
+### 9.4 The code
 
 ```bash
 cd /opt/roverhub
@@ -346,29 +425,81 @@ git clone gh-roverhub-frontend:dgholmes/roverhub-frontend.git roverhub-frontend
 git checkout --detach origin/feat/cloud-hosting   # until it is merged: master has no infra/cloud
 ```
 
-### 8.9 Secrets: `/opt/roverhub/cloud.env`
+The `gh-<repo>` names are the aliases from §9.2, so each clone uses its own deploy key.
+The last line matters: a fresh clone is on `master`, which has no `infra/cloud/deploy.sh`
+yet (§14).
 
-Made **on the server**, so no secret is ever typed, pasted or shown: each secret is
-`secrets.token_urlsafe(32)` (what `auth.manage new-key` prints), written straight into
-the file. Root-owned, mode 600 (`deploy.sh` refuses anything else). Its variables are
-`infra/cloud/cloud.env.example`'s: `AUTH_SECRET`, `BROKER_SERVICE_PASSWORD`,
-`DEVICE_KEYS=rover-jetson:<key>`, `TURN_SECRET` (secrets), plus `TURN_URLS`,
-`VM_PUBLIC_IP=211.188.60.30` and the fixed ones. To look at it without printing secrets:
+### 9.5 Secrets: `/opt/roverhub/cloud.env`
+
+Made **on the server**, so no secret is ever typed, pasted, shown or logged. Each secret is
+`secrets.token_urlsafe(32)` (the same as `python -m auth.manage new-key`), written straight
+into the file:
+
+```bash
+F=/opt/roverhub/cloud.env
+[ -e "$F" ] && echo "exists, not overwriting" || {
+k() { python3 -c "import secrets; print(secrets.token_urlsafe(32))"; }
+umask 077
+cat > "$F" <<EOF
+AUTH_SECRET=$(k)
+AUTH_ENABLED=true
+AUTH_COOKIE_SECURE=true
+FRONTEND_ORIGINS=https://roverhub.pictlab.co.kr
+FORWARDED_ALLOW_IPS=*
+CLOUD_MQTT_URL=mqtt://mosquitto:1883
+BROKER_SERVICE_PASSWORD=$(k)
+DEVICE_KEYS=rover-jetson:$(k)
+TURN_SECRET=$(k)
+TURN_URLS=turn:turn.roverhub.pictlab.co.kr:3478?transport=udp,turns:turn.roverhub.pictlab.co.kr:443?transport=tcp
+VM_PUBLIC_IP=211.188.60.30
+EOF
+chown root:root "$F"; chmod 600 "$F"; }
+```
+
+What each is: the variables of `infra/cloud/cloud.env.example`. `AUTH_SECRET` signs sign-in
+tokens; `BROKER_SERVICE_PASSWORD` is the backend's own broker login; `DEVICE_KEYS` holds one
+key per robot allowed to connect (rover-jetson's is copied into its `.env` in runbook
+step 6); `TURN_SECRET` is shared by coturn and the backend for video relay logins.
+`deploy.sh` refuses the file unless it is root-owned, mode 600, and has no `$` in a value.
+
+To look at it without printing secrets:
 
 ```bash
 sed -E 's/^(AUTH_SECRET|BROKER_SERVICE_PASSWORD|TURN_SECRET)=.*/\1=<set>/; s/^(DEVICE_KEYS=[^:]*:).*/\1<set>/' /opt/roverhub/cloud.env
 ```
 
-### 8.10 Deploy
+### 9.6 Deploy
+
+The first deploy takes about 10 minutes (console build plus images), so run it in the
+background with a log:
 
 ```bash
-/opt/roverhub/src/infra/cloud/deploy.sh --root origin/feat/cloud-hosting --shared b03b5b5 \
-  --backend origin/feat/cloud-hosting --frontend origin/feat/cloud-hosting
+cd /root
+nohup /opt/roverhub/src/infra/cloud/deploy.sh --root origin/feat/cloud-hosting --shared b03b5b5 \
+  --backend origin/feat/cloud-hosting --frontend origin/feat/cloud-hosting > /root/deploy-1.log 2>&1 &
+tail -f /root/deploy-1.log
 ```
 
-(After the merge, plain `deploy.sh` deploys every repo's `master`.) First deploy
-2026-12-11: about 10 minutes (console build plus images), `smoke: 16 passed, 0 failed`.
-Caddy got Let's Encrypt certificates for both names by itself within a minute:
+`--shared b03b5b5` pins the schema package to the version every test ran against. After
+`feat/cloud-hosting` is merged, plain `deploy.sh` deploys every repo's `master`.
+
+What it does, in order (the log's `==` lines): checks the server; checks out the four
+repos; builds the console in a Node container; renders `mediamtx.yml` and
+`turnserver.conf` from `cloud.env`; `docker compose up` (Caddy, Mosquitto, the backend,
+MediaMTX, coturn, all `restart: unless-stopped`); then a smoke test. 2026-12-11:
+`smoke: 16 passed, 0 failed`. Caddy fetched both Let's Encrypt certificates within a minute.
+
+Then, **from a PC outside the server** (the office PC, Git Bash, in the root repo):
+
+```bash
+SMOKE_IP=211.188.60.30 infra/cloud/smoke.sh roverhub.pictlab.co.kr
+```
+
+(`SMOKE_IP` because Git Bash on Windows cannot run the script's DNS lookup.) It checks
+HTTPS and both certificates, the redirect, that the private routes answer 404, that the API
+and video refuse a caller with no sign-in, and that no internal port is reachable from the
+internet. Result after §11.4, 2026-12-11: **`smoke: 24 passed, 0 failed`**, including
+`TCP 22 closed`.
 
 | Check (from any PC) | Result 2026-12-11 |
 |---|---|
@@ -377,124 +508,283 @@ Caddy got Let's Encrypt certificates for both names by itself within a minute:
 | certificate issuer, expiry | Let's Encrypt (YE1), 2027-03-11, renewed automatically |
 | `turn.roverhub.pictlab.co.kr:443` | its own Let's Encrypt certificate |
 
-Container status: `cd /opt/roverhub/src && docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env ps`
-(leave out `--env-file` and it only warns that the variables are unset; the running services have them).
+At this point the site loads but says **"No accounts yet"**: the data disk is empty.
+Either copy the office console's data (§10, what we did) or create a first owner (§12.3).
 
-### 8.11 The office console's data (2026-12-11)
+## 10. Copy the office console's data
 
-The cloud console starts with an empty data disk, so it says "No accounts yet". The office
-backend's `roverhub-backend/data` was copied over instead of creating a new owner. Users,
-sites, maps, missions, tasks, runs, snapshots, audio clips, scans and history came first
-(6.9 GB, 91 s). The survey recordings followed (29 GB, about 6.5 min). Steps:
+The office console's data is the folder `roverhub-backend/data` on the office PC: users,
+sites, maps, missions, tasks, runs, snapshots, audio clips, scans, the history database
+(`history.sqlite3`: telemetry history, incidents, audit log) and survey recordings. All
+of it was copied, users included, with the same passwords. On 2026-12-11 it was 36 GB: 29 GB
+of survey recordings and 6.9 GB of everything else.
 
-1. Stop the cloud backend: `docker compose ... stop backend`.
-2. Snapshot `history.sqlite3` with SQLite's backup API (the office backend kept running, so
-   a raw file copy could be torn). Check the snapshot with `PRAGMA integrity_check`.
-3. Stream everything else with `tar | ssh ... tar -x -C /opt/roverhub/data --no-same-owner`.
-   Leave out `auth_secret`: the server has its own `AUTH_SECRET`, so office sessions do not
-   carry over and everyone signs in again.
-4. Start the backend. `python -m auth.manage list` shows the users.
-5. Copy `surveys/` last, through a staging folder, so a dropped connection leaves no
-   half-copied recording in place.
+Two things are deliberately **not** copied:
 
-Afterwards the two consoles are separate copies and drift apart. The data disk was at 36 GB
-of 98 GB.
+- `auth_secret`: the server has its own `AUTH_SECRET`, so office sign-ins do not carry over
+  and everyone signs in again on the cloud console.
+- A raw copy of `history.sqlite3` while the office backend runs: it could be half-written.
+  A consistent snapshot is taken instead.
 
-### 8.12 Next
-
-- [ ] first owner account (runbook step 5)
-- [x] admin devices on WireGuard (§9), and the ACG's port 22 rule deleted (2026-12-11)
-- [ ] rover-jetson to the server (runbook step 6)
-
-## 9. Admin access from anywhere (a Mac at home or on site)
-
-Once port 22 is closed to the internet (runbook step 3), the only way in is over the
-WireGuard tunnel: the server is `10.66.0.1` inside it. Each admin device becomes a tunnel
-peer with an address of its own (laptops from `10.66.0.10`, rover-jetson is `.2`) and an
-SSH key of its own. Nothing secret is ever sent: each device makes its own private keys
-and only public keys travel.
-
-| Device | Tunnel address |
-|---|---|
-| Admin Mac | `10.66.0.10` |
-| Office Windows PC | `10.66.0.11` |
-
-Set up **at least two** admin devices, so a lost or broken one can be removed from the other.
-
-**On the Mac:**
-
-1. SSH key. Terminal:
-   ```bash
-   ssh-keygen -t ed25519 -C "roverhub-admin-mac"
-   cat ~/.ssh/id_ed25519.pub
-   ```
-   Press Enter for the default file, and give it a passphrase (the Mac's keychain can
-   remember it). Send the one line `cat` prints; it is the public half and safe to share.
-   If `~/.ssh/id_ed25519.pub` already exists, skip `ssh-keygen` and send that file.
-2. WireGuard: install **WireGuard** from the Mac App Store. Click **+ › Add Empty Tunnel…**,
-   name it `roverhub`. The app makes the private key itself and shows the **Public key**
-   at the top: send that. Leave the `PrivateKey = …` line where it is; it never leaves the Mac.
-
-**On the server** (from a device that already has access):
+From the office PC, Git Bash. `$TMP` is any scratch folder:
 
 ```bash
-echo '<the Mac's ssh public key line>' >> /root/.ssh/authorized_keys
-roverhub-add-peer admin-mac '<the Mac's WireGuard public key>' 10.66.0.10
+# 1. stop the cloud backend and remove its empty history database
+ssh root@10.66.0.1 'cd /opt/roverhub/src && docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env stop backend && rm -f /opt/roverhub/data/history.sqlite3*'
+
+# 2. a consistent snapshot of the history database (the office backend can keep running)
+cd ~/Documents/dev/2026/dobot_x1_projects/roverhub_v0/roverhub-backend/data
+python -c "
+import sqlite3
+src = sqlite3.connect('file:history.sqlite3?mode=ro', uri=True)
+dst = sqlite3.connect(r'$TMP/history.sqlite3')
+src.backup(dst); dst.execute('PRAGMA journal_mode=DELETE'); dst.close()
+print(sqlite3.connect(r'$TMP/history.sqlite3').execute('PRAGMA integrity_check').fetchone()[0])"   # ok
+
+# 3. everything except surveys (6.9 GB: 91 s)
+tar -cf - --exclude=./surveys --exclude=./auth_secret --exclude='./history.sqlite3*' . -C "$TMP" history.sqlite3 \
+  | ssh -o Compression=no root@10.66.0.1 'tar -xf - -C /opt/roverhub/data --no-same-owner'
+
+# 4. start the backend and check
+ssh root@10.66.0.1 'cd /opt/roverhub/src && C="docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env"; $C start backend; sleep 8; $C exec -T backend python -m auth.manage list; ls /opt/roverhub/data/maps'
+
+# 5. survey recordings last (29 GB: about 6.5 min), through a staging folder so a dropped
+#    connection never leaves a half-copied recording in place
+tar -cf - surveys | ssh -o Compression=no root@10.66.0.1 'set -e; S=/opt/roverhub/data/.surveys-incoming
+  rm -rf $S; mkdir -p $S; tar -xf - -C $S --no-same-owner
+  for d in $S/surveys/*; do n=$(basename $d); [ -e /opt/roverhub/data/surveys/$n ] || mv $d /opt/roverhub/data/surveys/; done
+  rm -rf $S; df -h /opt/roverhub/data'
+```
+
+The site is usable after step 4; step 5 only matters for **Rebuild from recording**.
+Result: 5 users, 8 maps, 2 sites, all survey recordings; data disk 36 GB of 98 GB used.
+
+⚠️ **The two consoles are now separate copies.** A map or mission made on one does not
+appear on the other. Once rover-jetson moves to the cloud (runbook step 6), the cloud
+console is the one to use.
+
+⚠️ **The copied test accounts** (`owner`, `operator`, `technician`, `viewer`) are now
+reachable from the internet with their office passwords. Give them strong passwords, or
+disable them, in **Org › Team**.
+
+## 11. Admin access from anywhere (Mac at home or on site, office PC)
+
+After §11.4 the only way into the server is the WireGuard tunnel, where the server is
+`10.66.0.1`. Each admin device is a tunnel device with its own address and its own SSH
+key. Nothing secret travels: each device makes its own private keys, and only the
+**public** keys are sent.
+
+| Device | Tunnel address | Name on the server |
+|---|---|---|
+| Admin Mac | `10.66.0.10` | `admin-mac` |
+| Office Windows PC | `10.66.0.11` | `admin-office-pc` |
+
+Set up **at least two**, so a lost or broken one can be removed from the other.
+
+### 11.1 On the Mac
+
+1. **SSH key.** Terminal: `ls ~/.ssh/id_ed25519.pub`.
+   - If it exists, use it: `cat ~/.ssh/id_ed25519.pub` and send that one line.
+   - If not: `ssh-keygen -t ed25519 -C "roverhub-admin-mac"`, Enter for the default file,
+     a passphrase (the Mac's keychain can remember it), then `cat` it.
+   - If `ssh-keygen` asks **"…/id_ed25519 already exists. Overwrite (y/n)?"**, answer **n**.
+     The Mac already has a key (ours was used for GitHub); overwriting it would break
+     whatever uses it. Use the existing one.
+2. **WireGuard.** Install **WireGuard** from the Mac App Store. Open it, **+ › Add Empty
+   Tunnel…**, name `roverhub`. The app makes the key pair and shows the **Public key** at
+   the top. Click into it, select all, copy, and send **only that text**.
+   - ⚠️ **Never screenshot this window.** It shows the `PrivateKey = …` line. If a
+     screenshot with it has been sent anywhere, **Discard** that tunnel and make a new one;
+     treat that key as exposed. (This happened on 2026-12-11; the exposed key was never registered.)
+   - Paste the key as text, don't retype it: in that font `I` and `l` look alike, and the
+     first character is easy to drop.
+   - Leave **On-Demand (Ethernet / Wi-Fi) unticked**. On-Demand switches the tunnel on by
+     itself whenever the Mac joins a network. Not needed: switch it on when you need the server.
+   - **Save**.
+
+### 11.2 On the Windows PC
+
+1. **SSH key.** PowerShell: `type $env:USERPROFILE\.ssh\id_ed25519.pub`. If there is none,
+   `ssh-keygen -t ed25519` first (same rule: never overwrite an existing one).
+2. **WireGuard.** Install **WireGuard for Windows** from https://www.wireguard.com/install/
+   (needs an administrator). Open it, **Add Tunnel ▾ › Add empty tunnel…**, name `roverhub`,
+   and send only the **Public key** text shown at the top. **Save**.
+
+### 11.3 Register each device on the server
+
+From a device that already has access (the first one went in over the temporary port 22 rule):
+
+```bash
+echo '<the device's ssh public key line>' >> /root/.ssh/authorized_keys
+roverhub-add-peer admin-mac '<the device's WireGuard public key>' 10.66.0.10
+roverhub-add-peer admin-office-pc '<its WireGuard public key>' 10.66.0.11
+wg show wg0 public-key    # must still be J+Z9…ZleM0U=; "(none)" means see §9.1's warning
 ```
 
 (`roverhub-add-peer` is `infra/cloud/wireguard/add-peer.sh`, installed in `/usr/local/sbin`.)
 
-`add-peer.sh` prints the device's side of the config.
-
-**Back on the Mac**, in the `roverhub` tunnel, below the `PrivateKey` line, paste:
+Then on the device, open the `roverhub` tunnel (**Edit**), keep the `[Interface]` and
+`PrivateKey = …` lines exactly as they are, and paste **below** them (with that device's address):
 
 ```ini
 Address = 10.66.0.10/32
 
 [Peer]
-PublicKey = <the server's WireGuard public key, from add-peer.sh>
+PublicKey = J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U=
 Endpoint = 211.188.60.30:51820
 AllowedIPs = 10.66.0.1/32
 PersistentKeepalive = 25
 ```
 
-Save, **Activate**, then `ssh root@10.66.0.1`.
+**Save**, **Activate**, then test:
+
+```bash
+ping 10.66.0.1          # replies in ~7 ms from the office
+ssh root@10.66.0.1      # first time: answer yes to the fingerprint
+```
 
 - `AllowedIPs = 10.66.0.1/32` sends only traffic for the server through the tunnel. The
-  Mac's normal internet is untouched, so the tunnel can stay on.
+  device's normal internet is untouched, so leaving the tunnel on does no harm.
 - It works from any network that lets outgoing UDP 51820 through: home, site WiFi, LTE.
   Some hospital, hotel and corporate networks block it; use a phone hotspot there.
-- A lost device: on the server, delete its `[Peer]` block from `/etc/wireguard/wg0.conf`
-  and run `wg set wg0 peer '<its public key>' remove` (live; others stay connected), and delete its line from
-  `/root/.ssh/authorized_keys`.
+- On the server, `wg show wg0 latest-handshakes` shows when each device last connected.
 
-⚠️ Never reload the hub with a bare `wg syncconf wg0 <(wg-quick strip wg0)`. `wg0.conf`
-holds no private key, so that reload removes the server's key and every tunnel goes dead
-(it happened on 2026-12-11 when the first peer was added; `add-peer.sh` now pipes the key
-in, root `2f21213`). If it ever happens: `wg set wg0 private-key /etc/wireguard/wg0.key`.
+### 11.4 Close SSH to the internet
 
-**On the Mac (also from the On-Demand row):** leave **On-Demand** unticked. Those boxes would
-switch the tunnel on by itself whenever the Mac joins Ethernet or WiFi. Since the tunnel
-carries only traffic for the server, there is no harm in it being on, but switching it on by
-hand when you need the server keeps it simple.
+Only once **both** admin devices log in over the tunnel:
 
-Registered so far:
+1. NCLOUD › **Server › ACG**, select `roverhub`, **Set ACG rules**.
+2. **Inbound**: delete the **TCP 22** rule (the office IP). Keep 80, 443, 3478/udp,
+   8189/udp, 51820/udp and ICMP.
+3. **Apply**.
 
-| Device | Address | Added |
+Check: `ssh root@211.188.60.30` must now **time out**, `ssh root@10.66.0.1` must work, and
+the outside smoke test (§9.6) reports `TCP 22 closed`.
+
+**Done 2026-12-11.** Both devices registered and tested, the rule deleted, smoke 24/24.
+
+If both admin devices are ever lost: add a temporary TCP 22 rule for one IP `/32` in the
+ACG, log in, register a new device, delete the rule again. Without any working SSH key,
+NCLOUD's console access is the last resort.
+
+### 11.5 Remove a lost device
+
+```bash
+wg set wg0 peer '<its WireGuard public key>' remove      # live; others stay connected
+# then delete its [Peer] block from /etc/wireguard/wg0.conf,
+# and its line from /root/.ssh/authorized_keys
+```
+
+## 12. Running it day to day
+
+Log in: tunnel on, `ssh root@10.66.0.1`. Then:
+
+```bash
+cd /opt/roverhub/src
+C="docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env"
+```
+
+### 12.1 Status and logs
+
+| What | Command |
+|---|---|
+| Services running | `$C ps` (backend, caddy, coturn, mediamtx, mosquitto all `Up`) |
+| Backend log | `$C logs --tail 100 -f backend` (also `caddy`, `mosquitto`, `mediamtx`, `coturn`) |
+| Restart one service | `$C restart backend` |
+| Data disk space | `df -h /opt/roverhub/data` |
+| Tunnel devices | `wg show wg0 latest-handshakes` |
+| Certificate expiry | from any PC, the command below |
+
+```bash
+echo | openssl s_client -connect roverhub.pictlab.co.kr:443 -servername roverhub.pictlab.co.kr 2>/dev/null | openssl x509 -noout -dates
+```
+
+Leave out `--env-file` and compose only warns that the variables are not set; the running
+services still have them.
+
+### 12.2 Deploy an update
+
+Push the change to GitHub, then on the server run `deploy.sh` as in §9.6 (with the
+branch or commit to deploy for each repo; after the merge, plain `deploy.sh` deploys
+`master`). It refuses to run if a checkout has local edits or if the data disk is not
+mounted. Then run the outside smoke test (§9.6).
+
+### 12.3 Accounts
+
+Normally from the console: **Org › Team** (owners and admins add people, set roles,
+reset passwords, disable accounts). From the server, when needed:
+
+```bash
+$C exec -T backend python -m auth.manage list
+ssh -t root@10.66.0.1 "cd /opt/roverhub/src && docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env exec backend python -m auth.manage reset-password <username>"
+```
+
+On an empty server (no copied data), the first owner is created the same way with
+`create-owner <username> --name '<Full Name>'`. Run it yourself with `ssh -t`, so the
+password prompt is in your own terminal and the password never passes through a chat or
+a log. Everyone else is added from Org › Team.
+
+### 12.4 Reboot
+
+Everything comes back by itself. Checked 2026-12-11: the data disk unlocks and mounts a
+few seconds into boot, `wg-quick@wg0` starts, Docker starts after it, and the containers
+restart (`unless-stopped`). Wait until `systemctl is-system-running` says `running` before
+checking `findmnt /opt/roverhub/data`.
+
+### 12.5 Backups
+
+**None yet.** As of 2026-12-11 the only other copy of the data is the office PC's (older,
+and drifting). Nightly backups to the private Object Storage bucket `pict-lab-01` are a
+follow-up item. The LUKS header backup and passphrase (§8.4) are what make a restored disk
+readable.
+
+## 13. Security checklist
+
+| Item | State 2026-12-11 |
+|---|---|
+| Public ports | 80, 443, 3478/udp, 8189/udp, 51820/udp, ICMP only (smoke 24/24) |
+| SSH | keys only, root password locked, reachable over the tunnel only |
+| Data disk | LUKS2, passphrase in Bitwarden, header backup off the server |
+| Secrets | only in `/opt/roverhub/cloud.env` (root, 600), never in git, an image, a chat or a log |
+| Code access | four read-only deploy keys |
+| Certificates | Let's Encrypt over HTTP, no DNS token on the server |
+| ACG | `roverhub` only (`common` removed) |
+| Protection | termination protection and storage return protection on |
+| ☐ Test accounts | give strong passwords or disable (`owner`, `operator`, `technician`, `viewer`) |
+| ☐ LUKS header file | move from the office PC's `Documents\roverhub-server-recovery` to the company folder / Bitwarden attachment, delete the local copy |
+| ☐ `c2v.pem` | delete from the messenger; find out whether other servers use the same key |
+| ☐ Backups | §12.5 |
+
+## 14. Traps we hit
+
+| Symptom | Cause | Fix |
 |---|---|---|
-| `admin-mac` | 10.66.0.10 | 2026-12-11, `ssh root@10.66.0.1` works |
-| `admin-office-pc` | 10.66.0.11 | 2026-12-11, `ssh root@10.66.0.1` works |
-
-Only after both admin devices log in over the tunnel is the ACG's port 22 rule deleted. **Done 2026-12-11:** the rule is deleted. `ssh root@211.188.60.30` now times out, and `ssh root@10.66.0.1` works from both devices. From now on, every admin login is `root@10.66.0.1` with the tunnel on. If both admin devices are ever lost, add a temporary port 22 rule for one IP in the ACG, or use NCLOUD's console access.
+| Create storage: "There is no server to add storage" | the form defaults to the XEN hypervisor | choose **KVM** (§4) |
+| No "encrypt storage" choice | NCLOUD encrypts only if the boot disk was encrypted at server creation, and it was not offered | LUKS on the server (§8.3) |
+| The new server had the `common` ACG | NCLOUD attaches it by default | remove it, keep `roverhub` only (§3) |
+| Can't find the root password | it is under **Manage servers ▾ › Get admin password** | §8 |
+| Storage return protection off | it was turned off to attach the disk | turn it back on (§4) |
+| Mac: `id_ed25519 already exists. Overwrite (y/n)?` | the Mac already has a key | answer **n**, use the existing key (§11.1) |
+| A screenshot showed WireGuard's `PrivateKey` | the edit window shows it | discard that tunnel, make a new one, send only the public key as text (§11.1) |
+| Adding a device stopped every tunnel | `wg syncconf` without the private key | fixed in `add-peer.sh` (root `2f21213`); recover with `wg set wg0 private-key /etc/wireguard/wg0.key` (§9.1) |
+| `deploy.sh: No such file or directory` | the server's root checkout was on `master` | `git checkout --detach origin/feat/cloud-hosting` first (§9.4) |
+| compose warns `"AUTH_SECRET" variable is not set` | a manual compose command without `--env-file` | add `--env-file /opt/roverhub/cloud.env`; harmless (§12.1) |
+| Site says "No accounts yet" | empty data disk | copy the data (§10) or `create-owner` (§12.3) |
+| Browser "Not secure" before the deploy | nothing listening on 80/443 yet | deploy; Caddy gets the certificates (§6) |
+| `smoke.sh`: `cannot resolve roverhub.pictlab.co.kr` | Git Bash on Windows | `SMOKE_IP=211.188.60.30 infra/cloud/smoke.sh …` (§9.6) |
+| `ssh root@211.188.60.30` times out | by design since §11.4 | tunnel on, `ssh root@10.66.0.1` |
 
 ## Checks
 
-| What | How | Expected |
+| What | How | Expected (2026-12-11) |
 |---|---|---|
-| Only the listed ports are open | from a laptop **off** the office network: `infra/cloud/smoke.sh` port list | 80, 443 answer; 22 closed from outside the office |
-| Ping | `ping 211.188.60.30` | replies |
-| Disks | `lsblk` on the server | `vda` 50G, `vdb` 100G |
+| Outside view | `SMOKE_IP=211.188.60.30 infra/cloud/smoke.sh roverhub.pictlab.co.kr` from the office PC | 24 passed, 0 failed |
+| Tunnel | `ping 10.66.0.1`; `ssh root@10.66.0.1` | replies; logs in |
+| Public SSH | `ssh root@211.188.60.30` | times out |
+| Passwords refused | over the tunnel: `ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no root@10.66.0.1 true` | `Permission denied (publickey)` |
+| Disks | `lsblk` | `vda` 50G, `vdb` 100G |
 | Data disk encrypted and mounted | `findmnt /opt/roverhub/data; cryptsetup status roverhub-data` | `/dev/mapper/roverhub-data`, LUKS2 |
-| Passwords refused | `ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no root@211.188.60.30 true` | `Permission denied (publickey)` |
-| ACG | console, `pict-lab-01` › Modify ACG | `roverhub` only |
+| Services | `$C ps` (§12) | 5 services `Up` |
+| Accounts | `$C exec -T backend python -m auth.manage list` | the copied users |
+| ACG | console, `pict-lab-01` › Modify ACG | `roverhub` only, no TCP 22 |
 | Protection | console, server and storage details | termination protection Enable; storage return protection Enable |
