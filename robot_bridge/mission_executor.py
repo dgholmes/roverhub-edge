@@ -2169,7 +2169,7 @@ class BridgeExecutorHost(ExecutorHost):
             return
         await self._sender.stop_all_motion(reason)
         on_flight = getattr(self._sender, "stairs_on_flight", None)
-        if on_flight is not None and on_flight():
+        if (on_flight is not None and on_flight()) or getattr(self._stairs_traversal, "on_flight", False):
             # Safe-stopped on a flight of stairs: the stairs controller already
             # sent the safe stop there and calls for help (section 7). Nothing
             # more is sent to a robot on a flight from here.
@@ -2397,7 +2397,25 @@ class BridgeExecutorHost(ExecutorHost):
             traversal=self._stairs_traversal,
             robot_type=robot_type,
             staircase_lookup=self._staircase_lookup,
+            walk=lambda goal: self._stairs_walk(goal, owner),
         )
+
+    async def _stairs_walk(self, goal, owner: str) -> LegResult:
+        """One Nav2 goal of a staircase (stairs_nav2.StairsGoal) as `owner`,
+        through the leg path every route leg takes (_walk_leg): the gate, the
+        map and zone checks, the supervisor, the time cap and the tolerance."""
+        map_id = getattr(self._sender, "nav_map_id", None)
+        if not map_id:
+            return LegResult("failed", "REJECTED_NAV_NO_MAP: this robot runs no map")
+        floor = goal.floor
+        if floor is None:
+            floor = getattr(self._sender, "nav_floor_index", None)
+        params = NavGotoParams(x_m=goal.x, y_m=goal.y, yaw_rad=goal.yaw, map_id=map_id,
+                               floor_id=str(floor if floor is not None else 0))
+        step = NavStep(kind="navigate", blockId="stairs", label=goal.label, waypointId="stairs", goal=params,
+                       toleranceM=goal.tolerance_m, maxSeconds=goal.max_s, retries=0,
+                       maxSpeedMps=goal.max_speed_mps)
+        return LegResult(*await self._walk_leg(step, owner))
 
     def _where(self):
         try:
@@ -2427,7 +2445,7 @@ class BridgeExecutorHost(ExecutorHost):
                 robot_type = None
             caps = capabilities_for(robot_type)
             on_flight = getattr(self._sender, "stairs_on_flight", None)
-            if on_flight is not None and on_flight():
+            if (on_flight is not None and on_flight()) or getattr(self._stairs_traversal, "on_flight", False):
                 # Holding on a flight of stairs: standing is the posture there.
                 logger.warning("releasing a blocked run with the robot on a flight of stairs: no posture change")
             elif sdk_state not in PASSIVE_SDK_STATES and not self._safety.estop_active:

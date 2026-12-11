@@ -1273,6 +1273,18 @@ class NavLink:
             return "unknown"
         return answer
 
+    async def stairs_obstacles(self, on: bool, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
+        """The live obstacle layers of both costmaps and the collision
+        monitor off (`on` False) or back on, for a staircase walked with Nav2
+        goals (nav_relay_process STAIRS OBSTACLES). None when done, else why
+        not -- including no answer in time. Raises NavLinkError only if it
+        cannot be sent."""
+        answer = await self._request("stairs_obstacles", {"on": bool(on)}, "stairs_obstacles_result",
+                                     timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            return str(answer)
+        return answer
+
     async def clear_costmaps(self, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
         """Clear both costmaps. None when both cleared, else why not --
         including no answer in time. Raises NavLinkError only if it cannot be
@@ -1796,6 +1808,21 @@ class NavLink:
             answer = None if ok else (reason or "the floor was not selected")
             (logger.info if ok else logger.warning)("nav relay set_floor %d: %s", seq, "done" if ok else answer)
             future = self._pending.get(("set_floor_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
+        elif "stairs_obstacles_result" in msg:
+            body = msg["stairs_obstacles_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            ok = body.get("ok") if isinstance(body, dict) else None
+            reason = body.get("reason") if isinstance(body, dict) else None
+            if type(seq) is not int or type(ok) is not bool or (reason is not None and not isinstance(reason, str)):
+                self._skip(raw)
+                return
+            answer = None if ok else (reason or "the obstacle layers were not switched")
+            (logger.warning if ok else logger.error)(
+                "nav relay stairs_obstacles %d (%s): %s; layers it does not have: %s", seq,
+                "on" if body.get("on") else "OFF", "done" if ok else answer, body.get("absent") or "none")
+            future = self._pending.get(("stairs_obstacles_result", seq))
             if future is not None and not future.done():
                 future.set_result(answer)
         elif "clear_costmaps_result" in msg:

@@ -1,5 +1,88 @@
 # 23 — Stairs missions: the stairs controller on hardware
 
+## 0. 2026-12-11: `STAIRS_MODE=nav2` is the default
+
+On 2026-12-11 the stairs controller never moved the legs on rover-jetson,
+whose drive channel is `/joy` (`DRIVE_CHANNEL=joy`). Nav2 walks fine there, and
+the robot had walked down these stairs the day before with one go-to-point. So,
+the operator's call: **a staircase is now walked with ordinary Nav2 goals**, the
+way mission legs walk (`robot_bridge/stairs_nav2.py`). Still only with
+`STAIRS_ENABLED=true`. The controller described below remains, as
+`STAIRS_MODE=controller`.
+
+What `nav2` does:
+
+- The step's entry checks are unchanged: localised, at the entry, turn to face
+  the flight, legs switched to normal, battery.
+- **Goals on the centre line, one at a time,** each sent as a route leg
+  (`NAV_GOTO` through the mission's gate, map and zone checks, and the
+  supervisor):
+  1. the first flight's start;
+  2. about every 1 m along each flight, facing up (or down) the flight;
+  3. each landing's far end, facing the next flight, so the turn happens on
+     level ground;
+  4. `STAIRS_CLEAR_TOP_M` (0.4 m) past the last flight.
+
+  Each goal is built from the staircase's own segment endpoints. Each is
+  capped at `STAIRS_CLIMB_SPEED_MPS` (0.2 m/s), with a 0.3 m arrival tolerance
+  and a time cap of at least 30 s.
+- **A goal that fails fails the step**, and the run fails. The robot is left
+  standing where Nav2 stopped it. A stuck goal stops; on the stairs it never
+  takes a detour. A stop (Stop mission, Take control, low battery) cancels the
+  goal, as it does on a leg. Nothing lies the robot down while it is on a
+  flight.
+- **Floors.** Going up, Nav2 stays on the lower floor's map, where the flights
+  lie. On level ground past the top, the active floor is switched to the upper
+  floor (the internal `SET_FLOOR` path, as the controller does). Then one last
+  goal walks to the staircase's exit pose. Going down, the floor is switched
+  to the lower floor **first**, standing at the top, and the descent is walked
+  on the lower floor's map. If that switch fails, nothing moves.
+- **Dobot's obstacle avoidance stays off** for the whole staircase, including
+  between goals.
+- **The live obstacle layers are off for the walk.** Facing up a flight, the
+  risers mark the costmaps lethal, and the collision monitor would stop the
+  robot at the first riser. So before the first goal (going down, before the
+  floor switch), the bridge does three things:
+  - It sets `enabled: false` on the local `obstacle_layer` and
+    `low_obstacle_layer`, and on the global `scan_obstacle_layer` and
+    `low_obstacle_layer`, with ROS `SetParameters` from the nav relay. A layer
+    the running config does not have is skipped.
+  - It bypasses the collision monitor: the relay forwards
+    `/cmd_vel_smoothed` instead of `/cmd_vel`. Humble's monitor has no runtime
+    switch.
+  - It clears both costmaps.
+
+  If the layers cannot be switched off, nothing moves. They are always put
+  back on, with the costmaps cleared again, when the walk ends, however it
+  ends: done, a failed goal, a stop, an E-Stop, or the bridge shutting down.
+  Going up, they also come back on before the exit goal on the upper floor.
+  The nav relay also puts them back on when it starts, in case a bridge died
+  mid-staircase. Check the bridge log for `live obstacle layers OFF` and then
+  `back on`. **The static planning grid must not block the staircase**; that
+  is the backend's job.
+- Every goal, and the line between goals, is checked against the zones before
+  the first goal is sent. A staircase under a stairs zone (or a no-go zone) is
+  refused at the entry. Draw no stairs zone over a staircase.
+
+What it does not do, unlike the controller:
+
+- **E-Stop is not deferred to level ground.** An E-Stop on a flight cuts the
+  motors there, as on any walk. The run ends `estop`.
+- Nothing about the staircase is saved across a bridge restart.
+- Each goal starts with the walk's localisation check (`NAV_LOCATE_CHECK`). A
+  check that fails on the stairs fails the step there.
+
+Unverified on hardware:
+
+- AMCL near the top on the lower floor's map.
+- The 3-D floor confirmation from the top of the stairs going down.
+- The 0.2 m/s cap on a flight.
+- That Humble's costmap layers take `enabled` at runtime. If they refuse it,
+  the step fails before moving, and the log says which layer refused.
+
+To use the controller again: `STAIRS_MODE=controller` in `robot_bridge/.env`,
+then restart the bridge.
+
 The bridge can now walk a staircase itself (`robot_bridge/stairs_controller.py`,
 spec `docs/superpowers/specs/2026-12-10-multifloor-and-stairs-design.md` §7 and
 §8.3, root repo). **Nothing of it has run on a robot.** This guide is the

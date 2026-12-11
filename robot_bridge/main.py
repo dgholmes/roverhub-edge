@@ -63,6 +63,7 @@ from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
 from staircases import staircase_file_for
+from stairs_nav2 import build_nav2_stairs, choose_stairs
 from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
 from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
 from recordings import RecordingsWatcher
@@ -1500,21 +1501,38 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Its staircases come from the map's own staircases.json beside zones.json.
     staircase_file = staircase_file_for(config.nav_zones_file)
     staircase_lookup = staircase_file.lookup if staircase_file is not None else None
-    stairs_controller = build_stairs_controller(
-        config, adapter, sender=sender, safety=safety, state_persister=state_persister,
-        publish_state=publish_state,
-        odometry=make_odometry(lambda: reader.last_snapshot if reader is not None else None,
-                               lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu),
-        position=position, posture=lambda: posture_detector.posture,
-        clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
-        switch_floor=resolve_switch_floor(sender, map_sync), nav=nav,
-        # The floor the device runs (SET_FLOOR / Use this map), so a climb
-        # refuses to start from the wrong floor.
-        active_floor=lambda: latest_state.nav_floor_index,
-        # Dobot's avoidance off for the whole climb (stairs_wiring.suspend_nav).
-        # The hold is made further down; read when a climb starts, after.
-        avoidance_walking=lambda active: (avoidance_hold.walking(active)
-                                          if avoidance_hold is not None else None),
+    # STAIRS_MODE (2026-12-11): "nav2" (default) walks a staircase with Nav2
+    # goals on its centre line (stairs_nav2.py); "controller" with the stairs
+    # controller's own velocity stream. Only the controller is attached to the
+    # sender (E-Stop deferral, take-over settling, restart recovery).
+    stairs_controller, stairs_nav2 = choose_stairs(
+        config,
+        nav2=lambda: build_nav2_stairs(
+            config, position=position, switch_floor=resolve_switch_floor(sender, map_sync),
+            active_floor=lambda: latest_state.nav_floor_index,
+            zone_check=zone_gate.check if zone_gate is not None else None,
+            # Dobot's avoidance off for the whole staircase, across goals.
+            # The hold is made further down; read when a staircase starts.
+            pin_avoidance=lambda active: (avoidance_hold.pin(active) if avoidance_hold is not None else None),
+            # The costmaps' live obstacle layers and the collision monitor off
+            # for the staircase (nav_relay_process STAIRS OBSTACLES).
+            nav=nav, link=nav_link),
+        controller=lambda: build_stairs_controller(
+            config, adapter, sender=sender, safety=safety, state_persister=state_persister,
+            publish_state=publish_state,
+            odometry=make_odometry(lambda: reader.last_snapshot if reader is not None else None,
+                                   lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu),
+            position=position, posture=lambda: posture_detector.posture,
+            clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
+            switch_floor=resolve_switch_floor(sender, map_sync), nav=nav,
+            # The floor the device runs (SET_FLOOR / Use this map), so a climb
+            # refuses to start from the wrong floor.
+            active_floor=lambda: latest_state.nav_floor_index,
+            # Dobot's avoidance off for the whole climb (stairs_wiring.suspend_nav).
+            # The hold is made further down; read when a climb starts, after.
+            avoidance_walking=lambda active: (avoidance_hold.walking(active)
+                                              if avoidance_hold is not None else None),
+        ),
     )
     if stairs_controller is not None:
         sender.attach_stairs(stairs_controller, staircase_lookup)
@@ -1526,8 +1544,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             stairs_controller.recover_after_restart(state_persister.restored_stairs,
                                                     link_up=lambda: adapter.link_up)
         else:
-            logger.error("the previous bridge stopped on a staircase but STAIRS_ENABLED is off: "
-                         "check the robot -- it may be standing on the stairs")
+            logger.error("the previous bridge stopped on a staircase but the stairs controller is not on "
+                         "(STAIRS_ENABLED off, or STAIRS_MODE=nav2): check the robot -- it may be standing on "
+                         "the stairs")
     # "2D tracks, 3D finds" (cloud_find.py): the 3-D finder beside AMCL is
     # asked to find the robot when the 2-D side cannot place it -- by
     # pose_memory after start, by Set position, and on its own when a check
@@ -1598,7 +1617,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             adapter, robot_id=config.robot_id, nav=nav, position=position,
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
-            stairs_traversal=stairs_controller,
+            stairs_traversal=stairs_controller if stairs_controller is not None else stairs_nav2,
             staircase_lookup=sender.lookup_staircase,
         ),
         make_reporter_factory(config, connection,
