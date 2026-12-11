@@ -143,7 +143,12 @@ def _placements(floor_dir: str, map_id: str) -> Dict[int, tuple]:
                 out[0] = (0.0, 0.0, 0.0, 0.0)
             continue
         try:
-            if isinstance(p, dict) and p.get("status") == "stale":
+            # floors.placement_problem's rule: confirmed, or same_source;
+            # an older record without a status counts as confirmed.
+            status, method = p.get("status"), p.get("method")
+            if status is not None and status != "confirmed" and method != "same_source":
+                continue
+            if status == "stale":
                 continue
             out[f["index"]] = (float(p["dx_m"]), float(p["dy_m"]), float(p.get("dz_m") or 0.0),
                                math.radians(float(p.get("dyaw_deg") or 0.0)))
@@ -172,21 +177,26 @@ def _to_floor(points, src: tuple, dst: tuple):
 
 
 def stairwell_extension(floor_dir: str, map_id: str, floor: int, read_xyz,
-                        band=(-0.3, 4.0), margin_m: float = COLUMN_MARGIN_M):
+                        band=(-0.3, 4.0), margin_m: float = COLUMN_MARGIN_M, why: Optional[list] = None):
     """(points (N, 3), columns (K, 6), key str) to add to floor `floor`'s map
     (see above), or None when no staircase joins it to a placed floor that has
     a cloud. `read_xyz(pcd)` reads a cloud; `band` is the localiser's
-    MAP_Z_BAND; `key` changes whenever the inputs do (the map cache's key)."""
+    MAP_Z_BAND; `key` changes whenever the inputs do (the map cache's key).
+    `why`, given, collects the reason for each staircase left out, and for a
+    None: a column missing near the top of a flight loses the robot there."""
+    why = why if why is not None else []
     import hashlib
     import numpy as np
     if not floor_dir or type(floor) is not int:
         return None
     stairs = _read_json(os.path.join(floor_dir, STAIRCASES_FILE))
     if not isinstance(stairs, dict) or stairs.get("map_id") not in (None, map_id):
+        why.append("no {} of this map".format(STAIRCASES_FILE))
         return None
     placements = _placements(floor_dir, map_id)
     here = floor_cloud(floor_dir, map_id, floor)
     if here is None or floor not in placements:
+        why.append("this floor has no cloud" if here is None else "this floor is not placed")
         return None
     fz_here = _floor_z(here.pcd)
     clouds: Dict[int, object] = {}
@@ -196,15 +206,19 @@ def stairwell_extension(floor_dir: str, map_id: str, floor: int, read_xyz,
             lower, upper = int(sc["lower_floor"]), int(sc["upper_floor"])
             xy = np.array([v[:2] for seg in sc["path"] for v in (seg["start_xyz"], seg["end_xyz"])], dtype=float)
         except (KeyError, TypeError, ValueError, IndexError):
+            why.append("a staircase without floors or a path")
             continue
         if floor not in (lower, upper) or len(xy) == 0:
             continue
         other = upper if floor == lower else lower
         theirs = floor_cloud(floor_dir, map_id, other)
         if theirs is None or other not in placements or lower not in placements:
+            why.append("{}: floor {} {}".format(sc.get("staircase_id"), other,
+                                               "has no cloud" if theirs is None else "is not placed"))
             continue
         fz_other = _floor_z(theirs.pcd)
         if fz_here is None or fz_other is None:
+            why.append("{}: no floor_z_m in a cloud's record".format(sc.get("staircase_id")))
             continue
         # The staircase's box (its path is in the LOWER floor's frame), in ours.
         lo, hi = xy.min(axis=0) - margin_m, xy.max(axis=0) + margin_m

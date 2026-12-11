@@ -81,15 +81,16 @@ def test_a_swapped_core_waits_for_the_new_floors_pose():
 
 # --- stairwell columns and carried height (2026-12-12) --------------------------------
 
-def _building(d, map_id="m-tower", dz=4.0, upper_status="confirmed"):
+def _building(d, map_id="m-tower", dz=4.0, upper_status="confirmed", method="match", floor_z=True):
     for floor in (0, 1):
         _cloud(d, floor, map_id=map_id)
         (d / f"floor{floor}_localisation_cloud.json").write_text(
-            json.dumps({"map_id": map_id, "floor_index": floor, "floor_z_m": 0.0}), encoding="utf-8")
+            json.dumps({"map_id": map_id, "floor_index": floor, **({"floor_z_m": 0.0} if floor_z else {})}),
+            encoding="utf-8")
     (d / "building.json").write_text(json.dumps({"map_id": map_id, "floors": [
         {"index": 0, "placement": None},
         {"index": 1, "placement": {"dx_m": 0.0, "dy_m": 0.0, "dz_m": dz, "dyaw_deg": 0.0,
-                                   "status": upper_status}}]}), encoding="utf-8")
+                                   "status": upper_status, "method": method}}]}), encoding="utf-8")
     (d / "staircases.json").write_text(json.dumps({"map_id": map_id, "staircases": [
         {"staircase_id": "s", "lower_floor": 0, "upper_floor": 1, "path": [
             {"start_xyz": [0.0, 0.0, 0.0], "end_xyz": [3.0, 0.0, 2.0]},
@@ -121,7 +122,18 @@ def test_a_floor_borrows_its_neighbour_only_inside_the_stairwell_and_outside_its
 
 def test_no_column_without_a_placed_neighbour_or_a_staircase(tmp_path):
     _building(tmp_path, upper_status="stale")
+    why = []
+    assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds(), why=why) is None
+    assert why == ["s: floor 1 is not placed"]
+    # floors.placement_problem's rule: a proposed match is not placed; same_source is.
+    _building(tmp_path, upper_status="proposed")
     assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds()) is None
+    _building(tmp_path, upper_status="proposed", method="same_source")
+    assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds()) is not None
+    _building(tmp_path, floor_z=False)
+    why = []
+    assert fc.stairwell_extension(str(tmp_path), "m-tower", 0, _clouds(), why=why) is None
+    assert why == ["s: no floor_z_m in a cloud's record"]
     _building(tmp_path)
     assert fc.stairwell_extension(str(tmp_path), "another", 0, _clouds()) is None
     (tmp_path / "staircases.json").unlink()

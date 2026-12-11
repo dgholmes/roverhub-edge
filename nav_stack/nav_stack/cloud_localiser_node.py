@@ -537,14 +537,19 @@ def floor_extension(floor_dir: str, map_id: str, floor: Optional[int], log: Call
     """floor_clouds.stairwell_extension for this floor, or None (and why, logged)."""
     if not floor_dir or not map_id or floor is None:
         return None
+    why: list = []
     try:
-        ext = floor_clouds.stairwell_extension(floor_dir, map_id, int(floor), read_pcd_xyz, band=cl.MAP_Z_BAND)
+        ext = floor_clouds.stairwell_extension(floor_dir, map_id, int(floor), read_pcd_xyz, band=cl.MAP_Z_BAND,
+                                               why=why)
     except Exception as error:  # noqa: BLE001 -- the floor alone, as before
         log("floor {}: no stairwell columns ({})".format(floor, error))
         return None
     if ext is not None:
         log("floor {}: {:,} points of the neighbouring floors in {} stairwell column(s)".format(
             floor, len(ext[0]), len(ext[1])))
+    if why:
+        log("floor {}: {}: {}".format(floor, "stairwell columns left out" if ext is not None
+                                      else "no stairwell columns", "; ".join(why)))
     return ext
 
 
