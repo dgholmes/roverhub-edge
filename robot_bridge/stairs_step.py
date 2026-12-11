@@ -187,6 +187,12 @@ LEG_POLL_S = 0.25
 # More than FACE_MAX_DEG off is not "at the entry facing the wrong way": it is
 # refused as before.
 FACE_TRIES = 2
+# Walked with Nav2 (2026-12-11, the operator's call): the first goal is the foot
+# of the flight, facing up it, so Nav2 itself brings the robot there and turns
+# it. The step then only asks for a live fix within NAV2_ENTRY_TOLERANCE_M of
+# the entry -- no heading rule, no turn on the spot. On 23:18 it was refused
+# 0.33 m and 4 deg from the entry, 3 cm outside the controller's 0.30 m.
+NAV2_ENTRY_TOLERANCE_M = 3.0
 FACE_SETTLE_S = 1.0
 FACE_MAX_DEG = 120.0
 FACE_MIN_TURN_DEG = 3.0
@@ -319,7 +325,8 @@ def _wrap_deg(angle: float) -> float:
     return (angle + 180.0) % 360.0 - 180.0
 
 
-def entry_problem(plan: StairsPlan, position: Any) -> Optional[str]:
+def entry_problem(plan: StairsPlan, position: Any, *, tolerance_m: Optional[float] = None,
+                  check_heading: bool = True) -> Optional[str]:
     """None when `position` (a RobotPosition) is a live, localised fix at the
     plan's entry landing, facing the flight; else the reason, with what was
     measured after a ":"."""
@@ -335,7 +342,8 @@ def entry_problem(plan: StairsPlan, position: Any) -> Optional[str]:
     x, y, heading_deg = values
     off_m = math.hypot(x - plan.entry_xy[0], y - plan.entry_xy[1])
     off_deg = abs(_wrap_deg(heading_deg - math.degrees(plan.heading_rad)))
-    if off_m > ENTRY_TOLERANCE_M or off_deg > ENTRY_HEADING_TOLERANCE_DEG:
+    limit_m = ENTRY_TOLERANCE_M if tolerance_m is None else tolerance_m
+    if off_m > limit_m or (check_heading and off_deg > ENTRY_HEADING_TOLERANCE_DEG):
         return (f"{NOT_AT_STAIRS_ENTRY}: {off_m:.2f} m and {off_deg:.0f} deg from the "
                 f"{'bottom' if plan.direction == 'up' else 'top'} landing of {plan.zone_name}")
     return None
@@ -458,12 +466,14 @@ async def run_stairs(
         # Never toggle blind.
         return StairsOutcome("refused", LEG_CONFIG_UNKNOWN)
 
+    by_nav2 = bool(getattr(traversal, "wants_walk", False))
+    entry = dict(tolerance_m=NAV2_ENTRY_TOLERANCE_M, check_heading=False) if by_nav2 else {}
     unsupported = traversal.unsupported_reason(robot_type)
-    if unsupported is None:
+    if unsupported is None and not by_nav2:
         turned = await _face_the_flight(plan, position, send, may_continue, sleep)
         if turned is not None:
             return turned
-    problem = entry_problem(plan, position())
+    problem = entry_problem(plan, position(), **entry)
     if problem is not None:
         return StairsOutcome("refused", problem)
 
@@ -475,7 +485,7 @@ async def run_stairs(
         switched = await _switch_to_normal(robot, send, may_continue, sleep, clock)
         if switched is not None:
             return switched
-        problem = entry_problem(plan, position())
+        problem = entry_problem(plan, position(), **entry)
         if problem is not None:
             return StairsOutcome("refused", problem)
 

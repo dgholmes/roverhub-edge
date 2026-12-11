@@ -342,3 +342,36 @@ async def test_a_turn_that_did_not_complete_fails_the_step_without_climbing():
     out = await rig.run()
     assert out.outcome == "failed" and out.reason.startswith("not_at_stairs_entry")
     assert rig.traversal.walked == []
+
+
+# --- walked with Nav2: only a live fix near the entry (2026-12-11) --------------------
+
+
+class WalkingTraversal(FakeTraversal):
+    """A traversal Nav2 walks (stairs_nav2.Nav2StairsTraversal's shape)."""
+    wants_walk = True
+
+    async def traverse(self, plan, *, walk=None, may_continue=None):
+        self.walked.append(plan)
+
+
+@pytest.mark.parametrize("position", [
+    pose(x=0.33, heading=4.0),          # rover-jetson 23:18: refused 3 cm outside 0.30 m
+    pose(x=1.5, y=1.0, heading=140.0),  # near the foot, facing anywhere: Nav2 turns it
+])
+async def test_nav2_walk_needs_no_exact_entry_and_no_heading(position):
+    rig = TurningRig(position=position, traversal=WalkingTraversal())
+    out = await rig.run()
+    assert out.outcome == "done" and len(rig.traversal.walked) == 1
+    assert rig.sent == []               # no turn on the spot: the first goal faces the flight
+
+
+@pytest.mark.parametrize("position", [
+    pose(x=4.0),                        # too far: not this staircase's foot
+    pose(quality="lost"),
+    None,
+])
+async def test_nav2_walk_still_needs_a_live_fix_near_the_entry(position):
+    rig = TurningRig(position=position, traversal=WalkingTraversal())
+    out = await rig.run()
+    assert out.outcome == "refused" and rig.traversal.walked == []
