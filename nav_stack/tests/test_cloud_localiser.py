@@ -595,3 +595,87 @@ def test_recorded_office_frames_locate_and_track():
         assert res.accepted and ev.err(res.pose, gt)[0] < 0.15
         tr = cl.track(cmap, scan, (gt[0] + 0.2, gt[1] - 0.1, gt[2], gt[3] + 0.05))
         assert tr.accepted and ev.err(tr.pose, gt)[0] < 0.1
+
+
+# --- off the map's floor: a landing 2 m up (2026-12-12) ------------------------------------
+# On the 2026-12-11 stairs recording the robot was declared lost on the landing
+# at fit 0.99, and the whole-map re-locate then put it on the floor below. The
+# world here: a 4.5 m tall hall whose east part (x 6-10) is a landing slab 2 m
+# up, with a desk-height box and a cabinet on it. A Mid-360 sees at most 7 deg
+# below level, so from the landing it sees almost nothing of the floor below.
+
+LANDING_Z = 2.0
+
+
+def _hall_with_landing(rng):
+    w, d, h = 10.0, 6.0, 4.5
+    parts = [
+        _plane(rng, (0, 0, 0), (6.0, 0, 0), (0, d, 0)),                       # floor, west
+        _plane(rng, (6.0, 0, LANDING_Z), (4.0, 0, 0), (0, d, 0)),              # the landing
+        _plane(rng, (6.0, 0, 0), (0, d, 0), (0, 0, LANDING_Z)),                # its front face
+        _plane(rng, (0, 0, h), (w, 0, 0), (0, d, 0), 150),                     # roof
+        _plane(rng, (0, 0, 0), (w, 0, 0), (0, 0, h)), _plane(rng, (0, d, 0), (w, 0, 0), (0, 0, h)),
+        _plane(rng, (0, 0, 0), (0, d, 0), (0, 0, h)), _plane(rng, (w, 0, 0), (0, d, 0), (0, 0, h)),
+        _box(rng, (7.0, 4.5, LANDING_Z), (8.5, 5.5, LANDING_Z + 0.75)),          # a desk on it
+        _box(rng, (9.0, 0.3, LANDING_Z), (9.7, 2.0, LANDING_Z + 1.9)),           # a cabinet on it
+        _box(rng, (1.0, 1.0, 0), (2.0, 2.5, 1.2)),                              # a shelf below
+    ]
+    return np.concatenate(parts)
+
+
+def _seen_from(rng, surfaces, pose, lidar_z, n=6000, down_deg=7.0):
+    """_scan_at for a lidar `lidar_z` up, with the Mid-360's field of view
+    (nothing more than `down_deg` below level) and no occlusion."""
+    x, y, yaw = pose
+    p = surfaces - np.array([x, y, lidar_z])
+    r = np.linalg.norm(p, axis=1)
+    p = p[(r < 12.0) & (p[:, 2] >= -np.tan(np.radians(down_deg)) * np.hypot(p[:, 0], p[:, 1]))]
+    p = p @ cl.rot_z(yaw) + rng.normal(0, 0.01, p.shape)
+    if len(p) > n:
+        p = p[rng.choice(len(p), n, replace=False)]
+    return p
+
+
+@pytest.fixture(scope="module")
+def landing_hall():
+    rng = np.random.default_rng(12)
+    surfaces = _hall_with_landing(rng)
+    return surfaces, cl.build_map(surfaces, floor_z=0.0)
+
+
+def test_ground_under_is_the_floor_until_the_lidar_climbs():
+    cmap = type("M", (), {"floor_z": -0.2})()
+    assert cl.ground_under(cmap, None) == -0.2
+    assert cl.ground_under(cmap, -0.2 + 0.6) == -0.2          # a tall lidar on the floor
+    assert not cl.elevated(cmap, -0.2 + 0.6)
+    on_landing = cl.ground_under(cmap, -0.2 + 2.0 + 0.45)
+    assert 1.4 < on_landing - (-0.2) < 2.0
+    assert cl.elevated(cmap, -0.2 + 2.0 + 0.45)
+
+
+def test_a_robot_on_a_landing_is_judged_against_what_stands_beside_it(landing_hall):
+    surfaces, cmap = landing_hall
+    rng = np.random.default_rng(3)
+    truth = (8.0, 3.0, math.radians(200.0))
+    lz = LANDING_Z + 0.45
+    scan = cl.prepare_scan(_seen_from(rng, surfaces, truth, lz))
+    *_, sfit = cl.judge_points(cmap, scan, (truth[0], truth[1], lz, truth[2]))
+    assert sfit >= 0.9, sfit
+    pred = (truth[0] + 0.15, truth[1] - 0.1, lz + 0.1, truth[2] + math.radians(3.0))
+    tr = cl.track(cmap, scan, pred)
+    assert tr.accepted, (tr.reason, tr.fit)
+    # Height is weak here (the lidar barely sees the floor it stands on; the
+    # 2026-12-11 recording read 2.1-2.3 m on a ~2.4 m landing too): xy is what
+    # Nav2 uses, and the height only has to stay on the right storey.
+    assert _err(tr.pose, truth)[0] < 0.08 and abs(tr.pose[2] - lz) < 0.4
+
+
+def test_a_re_locate_on_a_landing_keeps_its_height(landing_hall):
+    surfaces, cmap = landing_hall
+    rng = np.random.default_rng(4)
+    truth = (7.6, 2.4, math.radians(170.0))
+    lz = LANDING_Z + 0.45
+    scan = cl.prepare_scan(_seen_from(rng, surfaces, truth, lz))
+    res = cl.locate(cmap, scan, hint_xy=(truth[0] + 0.5, truth[1]), radius_m=2.0, z_hint=lz)
+    assert res.accepted, (res.reason, res.fit)
+    assert _err(res.pose, truth)[0] < 0.1 and abs(res.pose[2] - lz) < 0.3

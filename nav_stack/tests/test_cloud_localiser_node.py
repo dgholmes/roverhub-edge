@@ -269,3 +269,41 @@ def test_a_whole_map_that_cannot_decide_lets_a_clearly_better_local_match_stand(
     assert not cn._whole_map_agrees(local, _lr(False, (6.0, 1.0, 0.5, 0.0), 95.0, "ambiguous"))
     # refused at the same place
     assert cn._whole_map_agrees(local, _lr(False, (1.0, 1.05, 0.5, 0.0), 120.0, "ambiguous"))
+
+
+def test_lost_on_a_landing_searches_only_near_it_at_its_height():
+    """2026-12-11 recording: lost on the landing, the whole-map search put the
+    robot on the floor below. On a staircase only local searches, at the
+    tracked height, may place it -- and none that changes it by a storey."""
+    rng = np.random.default_rng(5)
+    surfaces = tcl._hall_with_landing(rng)
+    cmap = cl.build_map(surfaces, floor_z=0.0)
+    clock = Clock()
+    core = cn.LocaliserCore(cmap, clock)
+    lz = tcl.LANDING_Z + 0.45
+    base = (8.0, 3.0, math.radians(200.0))
+    lidar = cn.base_to_lidar(base, MOUNT, lz)
+    scan = cl.prepare_scan(tcl._seen_from(rng, surfaces, (lidar[0], lidar[1], lidar[3]), lz))
+    # It was tracked here, then lost.
+    core.map_odom, core.lidar_z = (base[0], base[1], base[2]), lz
+    core._set("not_localised", "lost")
+    calls = []
+    real = cl.locate
+
+    def spy(cmap_, scan_, hint_xy=None, radius_m=3.0, z_hint=None, **kw):
+        calls.append((hint_xy is not None, z_hint))
+        return real(cmap_, scan_, hint_xy=hint_xy, radius_m=radius_m, z_hint=z_hint, **kw)
+
+    cl_locate, cl.locate = cl.locate, spy
+    try:
+        for _ in range(6):
+            clock.t += 0.5
+            core.process(cn.Frame(scan, clock.t, (0.0, 0.0, 0.0), MOUNT))
+            if core.localised:
+                break
+    finally:
+        cl.locate = cl_locate
+    assert calls and all(local and z == lz for local, z in calls), calls
+    assert core.localised, (core.state, core.reason, core.locate_info)
+    assert _err(cn._c(core.map_odom, (0.0, 0.0, 0.0)), base)[0] < 0.1
+    assert abs(core.lidar_z - lz) < cn.ELEVATED_Z_STEP_M     # same storey (height is weak there)

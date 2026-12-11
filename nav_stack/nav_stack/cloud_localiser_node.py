@@ -99,7 +99,10 @@ LOCATE_HINT_RADIUS_M = 3.0
 STARTUP_RETRY_S = 30.0
 LOST_REFUSALS = 2
 LOST_LOW_FIT_S = 3.0
-LOST_RADII_M = (1.0, 2.0, 3.0, 3.0)     # then the whole map, then 3 m again
+LOST_RADII_M = (1.0, 2.0, 3.0, 3.0)
+# A re-locate on a staircase may move the lidar's height at most this far from
+# where it was tracked (2026-12-12): a riser is 0.17 m, a storey 3.7 m.
+ELEVATED_Z_STEP_M = 0.5     # then the whole map, then 3 m again
 CROWD_LOST_S = 20.0
 CROWD_LOST_M = 2.0
 IMU_WINDOW_S = 1.0
@@ -320,6 +323,14 @@ class LocaliserCore:
         pred = self.predict(frame)
         k = self._lost_tries
         self._lost_tries += 1
+        if cl.elevated(self.cmap, self.lidar_z):
+            # Lost on a staircase (cloud_localiser ELEVATED_M): it cannot have
+            # been carried off it unseen, and the whole map only knows the
+            # floor -- on 2026-12-11's recording it put a robot on the landing
+            # onto the 2F floor 4 m away. Local searches at its own height only.
+            radius = LOST_RADII_M[min(k, len(LOST_RADII_M) - 1)]
+            return self._locate(frame, pred[:2], radius, "lost", lidar_to_base(pred, frame.mount),
+                                z_hint=self.lidar_z)
         if k < len(LOST_RADII_M):
             return self._locate(frame, pred[:2], LOST_RADII_M[k], "lost", lidar_to_base(pred, frame.mount))
         if k == len(LOST_RADII_M):
@@ -327,13 +338,23 @@ class LocaliserCore:
         self._lost_tries = len(LOST_RADII_M) - 1     # back to 3 m, whole map every other
         return self._locate(frame, pred[:2], LOST_RADII_M[-1], "lost", lidar_to_base(pred, frame.mount))
 
-    def _locate(self, frame: Frame, hint_xy, radius, source: str, hint_base: Optional[Pose3]) -> Update:
+    def _locate(self, frame: Frame, hint_xy, radius, source: str, hint_base: Optional[Pose3],
+                z_hint: Optional[float] = None) -> Update:
         if radius is None:
             res = cl.locate(self.cmap, frame.scan)
         else:
-            res = cl.locate(self.cmap, frame.scan, hint_xy=hint_xy, radius_m=radius)
+            res = cl.locate(self.cmap, frame.scan, hint_xy=hint_xy, radius_m=radius, z_hint=z_hint)
         confirm = ""
-        if res.accepted and source == "lost" and radius is not None:
+        if res.accepted and z_hint is not None and abs(res.pose[2] - z_hint) > ELEVATED_Z_STEP_M:
+            # A re-locate on a staircase that moved the robot up or down a storey.
+            res.accepted, res.reason = False, "ambiguous"
+            confirm = " (height {:.2f} m, was {:.2f} m: refused)".format(res.pose[2], z_hint)
+        elif res.accepted and source == "lost" and radius is not None and z_hint is not None:
+            # On a staircase the whole map cannot agree or disagree (it only
+            # searches the floor): the local answer stands on its own fit and
+            # rival ratio, at the height the robot was tracked at.
+            confirm = " (on a staircase: no whole-map check)"
+        elif res.accepted and source == "lost" and radius is not None:
             # A robot that is lost may have been carried anywhere: if its true
             # square is not among a local search's candidates a wrong place can
             # win clearly (README, Risks). Measured in

@@ -153,7 +153,29 @@ DYNAMIC_NEAR_M = 0.3
 NEAR_CELL_M = 0.1
 # Map points that count for the near test: the band, widened by the reach --
 # but never the floor itself (a person's feet would be "near" it).
-NEAR_MAP_BAND_M = (0.1, DYNAMIC_BAND_M[1] + DYNAMIC_NEAR_M)
+# Since 2026-12-12 (stairs) the band reaches the top of the map's band: on a
+# landing or a flight the robot's own body height lies 2-4 m above the map's
+# floor, and the walls beside it must count as "near" there too (else every
+# one of them is an occluder and the robot is "crowded" on an empty stairwell).
+NEAR_MAP_BAND_M = (0.1, MAP_Z_BAND[1])
+
+# --- off the map's floor: stairs and landings (2026-12-12) ------------------------
+# Every band above (RANK_BAND_M, DYNAMIC_BAND_M) is a height above the ground
+# the ROBOT stands on, which is the map's floor everywhere but on a staircase.
+# Replayed on the 2026-12-11 stairs recording (rover-jetson, PICT 2F, flight 1
+# to the landing and back), judging them against the map's floor declared the
+# robot lost on the landing at fit 0.99 -- the walls 0.15-2.2 m above the 2F
+# floor lie BELOW a lidar standing 2 m up, which sees 7 deg down at most -- and
+# the whole-map re-locate that followed accepted a place on the 2F floor 4 m
+# away facing the other way. `ground_under` is that ground, from the lidar's
+# tracked height: the map's floor until the lidar is LEVEL_DEADBAND_M above
+# its standing height there, then that much lower than the lidar.
+LIDAR_HEIGHT_M = 0.45       # _scan_height_offset's fallback; the survey track's mean
+LEVEL_DEADBAND_M = 0.3      # the lidar's own height varies 0.45-0.6 m on level floor
+# A robot whose lidar is this far above its level-floor height is OFF the
+# map's floor (on a staircase): no whole-map search (it only knows the floor)
+# may place it, and a re-locate keeps its height.
+ELEVATED_M = 0.5
 # A match must rest on at least this many scan points that land on the map
 # (SCAN_MAX_POINTS is 2000; a clear office frame matches ~1,400-1,900).
 # A START, to be measured on the booth's recordings.
@@ -454,14 +476,28 @@ def _near_grid(pts: np.ndarray, floor_z: float):
     return out, lo
 
 
-def occluders(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
+def ground_under(cmap: CloudMap, lidar_z: Optional[float]) -> float:
+    """The height of the ground under a lidar at `lidar_z` (map frame): the
+    map's floor, or on a staircase the step it stands on (module constants)."""
+    if lidar_z is None or not math.isfinite(float(lidar_z)):
+        return cmap.floor_z
+    return cmap.floor_z + max(0.0, float(lidar_z) - cmap.floor_z - LIDAR_HEIGHT_M - LEVEL_DEADBAND_M)
+
+
+def elevated(cmap: CloudMap, lidar_z: Optional[float]) -> bool:
+    """Whether a lidar at `lidar_z` is off the map's floor (ELEVATED_M)."""
+    return (lidar_z is not None and math.isfinite(float(lidar_z))
+            and float(lidar_z) - cmap.floor_z - LIDAR_HEIGHT_M > ELEVATED_M)
+
+
+def occluders(cmap: CloudMap, pts_map: np.ndarray, ground: Optional[float] = None) -> np.ndarray:
     """Which map-frame scan points are occluders: between DYNAMIC_BAND_M above
     the floor with no map point within ~DYNAMIC_NEAR_M. A map built without
     the near grid (an old cache) reports none."""
     out = np.zeros(len(pts_map), dtype=bool)
     if cmap.near.size == 0 or len(pts_map) == 0:
         return out
-    rel = pts_map[:, 2] - cmap.floor_z
+    rel = pts_map[:, 2] - (cmap.floor_z if ground is None else ground)
     band = (rel > DYNAMIC_BAND_M[0]) & (rel < DYNAMIC_BAND_M[1])
     ii = np.floor((pts_map - cmap.near_origin) / NEAR_CELL_M).astype(np.int64)
     inside = np.all((ii >= 0) & (ii < np.array(cmap.near.shape)), axis=1)
@@ -474,7 +510,7 @@ def occluders(cmap: CloudMap, pts_map: np.ndarray) -> np.ndarray:
 
 # --- caching a prepared map ---------------------------------------------------------------
 
-MAP_FORMAT = 2  # bump when CloudMap or how it is built changes
+MAP_FORMAT = 3  # bump when CloudMap or how it is built changes
 
 
 def save_map(cmap: CloudMap, path) -> None:
@@ -750,7 +786,8 @@ def _is_rival(a, b) -> bool:
 
 def locate(cmap: CloudMap, scan: np.ndarray, hint_xy: Optional[Sequence[float]] = None,
            radius_m: float = 3.0, step_m: float = GLOBAL_STEP_M,
-           step_deg: float = GLOBAL_STEP_DEG, peaks: int = PEAKS) -> LocateResult:
+           step_deg: float = GLOBAL_STEP_DEG, peaks: int = PEAKS,
+           z_hint: Optional[float] = None) -> LocateResult:
     """Global initialisation at any heading: within `radius_m` of `hint_xy`
     (Set position's drag), or anywhere walkable on the map when no hint."""
     t0 = time.perf_counter()
@@ -764,8 +801,10 @@ def locate(cmap: CloudMap, scan: np.ndarray, hint_xy: Optional[Sequence[float]] 
         gx, gy = np.meshgrid(g, g, indexing="ij")
         keep = gx ** 2 + gy ** 2 <= radius_m ** 2
         xy = np.column_stack([gx[keep] + hint_xy[0], gy[keep] + hint_xy[1]])
-    z0 = _scan_height_offset(cmap, scan)
-    rel = scan[:, 2] + z0 - cmap.floor_z
+    # `z_hint`: the lidar's height when it is known (a re-locate on a
+    # staircase, where the floor under the scan is a step, not the map's floor).
+    z0 = float(z_hint) if z_hint is not None else _scan_height_offset(cmap, scan)
+    rel = scan[:, 2] + z0 - ground_under(cmap, z0)
     # See RANK_BAND_M: the search, and the ranking, leave out floor and ceiling.
     above = scan[(rel > RANK_BAND_M[0]) & (rel < RANK_BAND_M[1])]
     if len(above) < 50:
@@ -877,14 +916,15 @@ def judge_points(cmap: CloudMap, scan: np.ndarray, pose: Sequence[float],
     structure, test_locate_refuses_a_scan_of_somewhere_else). Under
     MIN_STRUCTURE_POINTS structure points it is 0: no evidence of where."""
     q = apply(scan, pose, tilt)
+    ground = ground_under(cmap, pose[2])
     inside = ~beyond_map(cmap, q)
-    keep = inside & ~occluders(cmap, q)
+    keep = inside & ~occluders(cmap, q, ground)
     m = int(inside.sum())
     n = int(keep.sum())
     if n == 0:
         return Judged(keep, 0.0, 0, 1.0 if m else 0.0, m, 0.0)
     fit = fit_share(cmap, q[keep])
-    rel = q[:, 2] - cmap.floor_z
+    rel = q[:, 2] - ground
     structure = keep & (rel > RANK_BAND_M[0]) & (rel < RANK_BAND_M[1])
     sfit = fit_share(cmap, q[structure]) if int(structure.sum()) >= MIN_STRUCTURE_POINTS else 0.0
     return Judged(keep, fit, int(round(fit * n)), 1.0 - n / m, m, sfit)
@@ -980,7 +1020,7 @@ def track(cmap: CloudMap, scan: np.ndarray, predicted: Sequence[float],
         p0 = pred
     q0 = apply(scan, p0)
     inside0 = ~beyond_map(cmap, q0)
-    keep0 = inside0 & ~occluders(cmap, q0)
+    keep0 = inside0 & ~occluders(cmap, q0, ground_under(cmap, p0[2]))
     share0 = 1.0 - float(keep0.sum()) / max(int(inside0.sum()), 1) if len(scan) else 1.0
     min_matched = max(floor_matched, int(math.ceil(MIN_MATCHED_SHARE * int(inside0.sum()))))
     if share0 > MAX_DYNAMIC_SHARE:
