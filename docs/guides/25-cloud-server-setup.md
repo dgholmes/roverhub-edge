@@ -313,11 +313,78 @@ Then on GitHub, for each repo: **Settings › Deploy keys › Add deploy key**, 
 **Allow write access unticked**. Check: `ssh -T gh-roverhub` (and the other three) answers
 with the repo's name.
 
-- [ ] four deploy keys added on GitHub
+- [x] four deploy keys added on GitHub, 2026-12-11 (each `ssh -T gh-<repo>` answers `Hi dgholmes/<repo>!`)
 
-### 8.7 Next
+### 8.7 Docker
 
-- [ ] Docker, then the runbook from Task 7 step 4 (secrets and deploy)
+From Docker's own repository (its signing key's fingerprint is
+`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`):
+
+```bash
+apt-get install -y ca-certificates curl rsync gettext-base git
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+```
+
+Docker 29.10.2, Compose 5.8.1 on 2026-12-11. Docker puts its own `FORWARD` rules above
+`RH-WG-FWD` and sets the policy to DROP; tunnel traffic still cannot reach the internet or
+other peers. The runbook's `smoke.sh --from-peer` check proves it once rover-jetson joins.
+
+### 8.8 The code
+
+```bash
+cd /opt/roverhub
+git clone gh-roverhub:dgholmes/roverhub.git src
+cd src
+git clone gh-roverhub-shared:dgholmes/roverhub-shared.git shared
+git clone gh-roverhub-backend:dgholmes/roverhub-backend.git roverhub-backend
+git clone gh-roverhub-frontend:dgholmes/roverhub-frontend.git roverhub-frontend
+git checkout --detach origin/feat/cloud-hosting   # until it is merged: master has no infra/cloud
+```
+
+### 8.9 Secrets: `/opt/roverhub/cloud.env`
+
+Made **on the server**, so no secret is ever typed, pasted or shown: each secret is
+`secrets.token_urlsafe(32)` (what `auth.manage new-key` prints), written straight into
+the file. Root-owned, mode 600 (`deploy.sh` refuses anything else). Its variables are
+`infra/cloud/cloud.env.example`'s: `AUTH_SECRET`, `BROKER_SERVICE_PASSWORD`,
+`DEVICE_KEYS=rover-jetson:<key>`, `TURN_SECRET` (secrets), plus `TURN_URLS`,
+`VM_PUBLIC_IP=211.188.60.30` and the fixed ones. To look at it without printing secrets:
+
+```bash
+sed -E 's/^(AUTH_SECRET|BROKER_SERVICE_PASSWORD|TURN_SECRET)=.*/\1=<set>/; s/^(DEVICE_KEYS=[^:]*:).*/\1<set>/' /opt/roverhub/cloud.env
+```
+
+### 8.10 Deploy
+
+```bash
+/opt/roverhub/src/infra/cloud/deploy.sh --root origin/feat/cloud-hosting --shared b03b5b5 \
+  --backend origin/feat/cloud-hosting --frontend origin/feat/cloud-hosting
+```
+
+(After the merge, plain `deploy.sh` deploys every repo's `master`.) First deploy
+2026-12-11: about 10 minutes (console build plus images), `smoke: 16 passed, 0 failed`.
+Caddy got Let's Encrypt certificates for both names by itself within a minute:
+
+| Check (from any PC) | Result 2026-12-11 |
+|---|---|
+| `curl -I https://roverhub.pictlab.co.kr/` | 200, certificate valid |
+| `curl -I http://roverhub.pictlab.co.kr/` | 308 to `https://` |
+| certificate issuer, expiry | Let's Encrypt (YE1), 2027-03-11, renewed automatically |
+| `turn.roverhub.pictlab.co.kr:443` | its own Let's Encrypt certificate |
+
+Container status: `cd /opt/roverhub/src && docker compose -p roverhub-cloud -f infra/cloud/docker-compose.yml --env-file /opt/roverhub/cloud.env ps`
+(leave out `--env-file` and it only warns that the variables are unset; the running services have them).
+
+### 8.11 Next
+
+- [ ] first owner account (runbook step 5)
+- [ ] admin devices on WireGuard (§9), then delete the ACG's port 22 rule
+- [ ] rover-jetson to the server (runbook step 6)
 
 ## 9. Admin access from anywhere (a Mac at home or on site)
 
