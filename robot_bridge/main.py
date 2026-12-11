@@ -1511,6 +1511,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # The floor the device runs (SET_FLOOR / Use this map), so a climb
         # refuses to start from the wrong floor.
         active_floor=lambda: latest_state.nav_floor_index,
+        # Dobot's avoidance off for the whole climb (stairs_wiring.suspend_nav).
+        # The hold is made further down; read when a climb starts, after.
+        avoidance_walking=lambda active: (avoidance_hold.walking(active)
+                                          if avoidance_hold is not None else None),
     )
     if stairs_controller is not None:
         sender.attach_stairs(stairs_controller, staircase_lookup)

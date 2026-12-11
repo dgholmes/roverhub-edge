@@ -115,6 +115,7 @@ def build_stairs_controller(
     clip_fetcher: Optional[Callable[[str], bytes]], switch_floor: Optional[Callable],
     nav=None, obstacle_ahead: Optional[Callable[[], Optional[bool]]] = None,
     active_floor: Optional[Callable[[], Optional[int]]] = None,
+    avoidance_walking: Optional[Callable[[bool], None]] = None,
 ) -> Optional[StairsController]:
     """The controller, or None with STAIRS_ENABLED off."""
     if not getattr(config, "stairs_enabled", False):
@@ -134,7 +135,26 @@ def build_stairs_controller(
                 nav.halt("canceled", "stairs")
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: halting the nav goal failed")
-        return lambda: None
+        # Dobot's own avoidance must stay OFF on the flight: with it on the
+        # robot refuses to step towards the first riser (something close in
+        # front). Halting the goal above ended the Nav2 walk, and the hold
+        # (nav_avoidance.AvoidanceHold) turned it back on: on 2026-12-11 20:5x
+        # (rover-jetson, PICT 2F) the climb stood at the foot of the flight
+        # for 8 s and safe-stopped "no progress". So the climb is a walk too,
+        # from here until it ends, however it ends.
+        if avoidance_walking is None:
+            return lambda: None
+        try:
+            avoidance_walking(True)
+        except Exception:  # noqa: BLE001
+            logger.exception("stairs: turning Dobot's obstacle avoidance off failed")
+
+        def restore():
+            try:
+                avoidance_walking(False)
+            except Exception:  # noqa: BLE001
+                logger.exception("stairs: putting Dobot's obstacle avoidance back failed")
+        return restore
 
     controller = StairsController(
         adapter,
