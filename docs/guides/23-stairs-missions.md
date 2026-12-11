@@ -64,6 +64,12 @@ What `nav2` does:
   the first goal is sent. A staircase under a stairs zone (or a no-go zone) is
   refused at the entry. Draw no stairs zone over a staircase.
 
+- If the layers cannot be put back on, the step fails, even when the staircase
+  was walked. Going up, the exit goal is never sent with them off.
+- A step that names a stairs **zone** (`zoneId`) is refused in this mode: its
+  polygon covers the flight. Use a staircase (`staircaseId`).
+- If the robot stalls on the risers, raise `STAIRS_CLIMB_SPEED_MPS` first.
+
 What it does not do, unlike the controller:
 
 - **E-Stop is not deferred to level ground.** An E-Stop on a flight cuts the

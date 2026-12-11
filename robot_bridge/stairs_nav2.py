@@ -89,6 +89,12 @@ GOAL_TOLERANCE_M = 0.3
 GOAL_MIN_S = 30.0
 # The zone pre-check samples the walked line this often.
 ZONE_STEP_M = 0.25
+# A walk that ended on a flight keeps the robot "on the flight" (nothing may
+# lie it down) until its live position is this far from every flight's centre
+# line, or past either end.
+LEFT_ON_FLIGHT_M = 1.0
+# A failed switch of the obstacle layers back on is tried this many times.
+RESTORE_TRIES = 2
 # Ends a goal that stalled, if the robot stands within GOAL_TOLERANCE_M.
 STALL_REASONS = frozenset({"leg_timeout", "nav2_aborted", "no_progress", "no_route", "reached_nearest"})
 
@@ -219,6 +225,8 @@ class Nav2StairsTraversal:
         self.speed_mps = speed_mps
         self._engaged = False
         self._on_flight = False
+        # Flights (start, end) of a walk that ENDED with the robot on one.
+        self._left_flights: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
         self.phase: Optional[str] = None
 
     # --- what the host and the sender read --------------------------------------
@@ -229,8 +237,29 @@ class Nav2StairsTraversal:
 
     @property
     def on_flight(self) -> bool:
-        """The robot was last sent onto (or is on) a flight: nothing may lie it down."""
-        return self._on_flight
+        """The robot was last sent onto (or is on) a flight, or a walk ended
+        with it there and it has not been seen off every flight since
+        (left_on_flight): nothing may lie it down."""
+        return self._on_flight or self.left_on_flight
+
+    @property
+    def left_on_flight(self) -> bool:
+        if not self._left_flights:
+            return False
+        here = self._pose()
+        if here is None:
+            return True     # unknown is not "off the stairs"
+        for s, e in self._left_flights:
+            dx, dy = e[0] - s[0], e[1] - s[1]
+            run = math.hypot(dx, dy)
+            if run <= 0:
+                continue
+            along = ((here[0] - s[0]) * dx + (here[1] - s[1]) * dy) / run
+            across = abs((here[1] - s[1]) * dx - (here[0] - s[0]) * dy) / run
+            if -0.3 <= along <= run + 0.3 and across <= LEFT_ON_FLIGHT_M:
+                return True
+        self._left_flights = []
+        return False
 
     def unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
         if not self.enabled:
@@ -347,17 +376,23 @@ class Nav2StairsTraversal:
             why = f"costmaps not cleared: {cleared}"
         return why
 
-    async def _obstacles_back_on(self) -> None:
+    async def _obstacles_back_on(self) -> Optional[str]:
         # Only after an attempt to switch them off (which may have half done it).
         if self._link is None or not self._obstacles_tried:
-            return
-        self._obstacles_tried = False
-        why = await self._obstacles(True)
+            return None
+        why = None
+        for _ in range(RESTORE_TRIES):
+            why = await self._obstacles(True)
+            if why is None:
+                break
         if why is not None:
+            # Left "tried": the finally tries again.
             logger.error("stairs (nav2): putting the costmaps' live obstacle layers and the collision monitor "
                          "back on FAILED: %s -- restart the nav relay (it restores them at start)", why)
-        else:
-            logger.warning("stairs (nav2): live obstacle layers and the collision monitor back on")
+            return why
+        self._obstacles_tried = False
+        logger.warning("stairs (nav2): live obstacle layers and the collision monitor back on")
+        return None
 
     async def traverse(self, plan: StairsPlan, *, walk: Optional[WalkFn] = None,
                        may_continue: Callable[[], bool] = lambda: True) -> None:
@@ -390,10 +425,12 @@ class Nav2StairsTraversal:
 
         self._engaged = True
         self._on_flight = False
+        self._left_flights = []
         self.phase = "entering"
         pinned = False
         previous_override = getattr(self._nav, "stuck_policy_override", None) if self._nav is not None else None
         sent_any = False
+        completed = False
         try:
             if self._pin_avoidance is not None:
                 try:
@@ -452,7 +489,10 @@ class Nav2StairsTraversal:
                     await self._switch(plan.end_floor, guess, here)
                     # Level ground on the upper floor: obstacles back on
                     # for the exit goal.
-                    await self._obstacles_back_on()
+                    why = await self._obstacles_back_on()
+                    if why is not None:
+                        raise RuntimeError(f"on the upper floor, but the live obstacle layers could not be put "
+                                           f"back on: {why}")
                     if not may_continue():
                         raise StairsStopped("stop", "landing", "stopped after the floor switch at the top")
                 self.phase = goal.kind
@@ -479,11 +519,16 @@ class Nav2StairsTraversal:
                 if goal.kind in ("landing", "clear", "exit", "align"):
                     self._on_flight = False
             self.phase = "done"
+            completed = True
         finally:
+            restore_failed = None
             try:
-                await self._obstacles_back_on()
-            except BaseException:  # noqa: BLE001 -- the rest of the cleanup must still run
+                restore_failed = await self._obstacles_back_on()
+            except BaseException as exc:  # noqa: BLE001 -- the rest of the cleanup must still run
                 logger.exception("stairs (nav2): putting the obstacle layers back on raised")
+                restore_failed = repr(exc)
+            if self._on_flight:
+                self._left_flights = [(s, e) for k, s, e in _segments(plan) if k == "flight"]
             if self._nav is not None:
                 try:
                     self._nav.stuck_policy_override = previous_override
@@ -497,6 +542,9 @@ class Nav2StairsTraversal:
             self._engaged = False
             self._on_flight = False
             self.phase = None
+        if completed and restore_failed is not None:
+            # Walked, but every later goal would run blind: never a success.
+            raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
 
     def _where(self, goal: StairsGoal, sent_any: bool, plan: StairsPlan) -> str:
         """Where a stop while walking towards `goal` leaves the robot (StairsStopped.where)."""

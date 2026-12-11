@@ -83,13 +83,14 @@ class Switcher:
 class Link:
     """NavLink's stairs_obstacles / clear_costmaps, recorded."""
 
-    def __init__(self, fail_off=None, log=None):
+    def __init__(self, fail_off=None, log=None, fail_on=None):
         self.calls = [] if log is None else log
         self.fail_off = fail_off
+        self.fail_on = fail_on
 
     async def stairs_obstacles(self, on):
         self.calls.append(("obstacles", on))
-        return self.fail_off if not on else None
+        return self.fail_off if not on else self.fail_on
 
     async def clear_costmaps(self):
         self.calls.append(("clear",))
@@ -184,7 +185,8 @@ async def test_a_failed_goal_fails_the_step_and_sends_nothing_after_it():
     with pytest.raises(RuntimeError, match=r"goal 3/9 \(Stairs: flight 1, 2/3\) ended nav2_aborted"):
         await t.traverse(plan_up(), walk=walker, may_continue=lambda: True)
     assert len(walker.goals) == 3 and switcher.calls == []
-    assert not t.engaged and not t.on_flight
+    # It stands at the last goal it reached, on flight 1: left on it.
+    assert not t.engaged and t.on_flight
 
 
 async def test_a_stalled_goal_within_tolerance_counts_as_reached():
@@ -210,7 +212,8 @@ async def test_a_stop_on_a_flight_cancels_and_ends_the_step_mid_staircase():
         await t.traverse(plan_up(), walk=walker, may_continue=lambda: not walker.stopped)
     assert stopped.value.where == "flight"
     assert len(walker.goals) == 3
-    assert not t.engaged and not t.on_flight
+    # Stopped on flight 1 (the walker stands at its last goal): left on it.
+    assert not t.engaged and t.left_on_flight
 
 
 async def test_a_stop_before_anything_was_sent_is_at_the_entry():
@@ -357,16 +360,42 @@ async def test_the_host_sends_each_stairs_goal_as_a_route_leg_on_the_runs_map():
     assert sent[1][0].goal.floor_id == "1"
 
 
-async def test_nothing_lies_the_robot_down_while_the_nav2_walk_is_on_a_flight():
+async def test_nothing_lies_the_robot_down_after_a_stop_left_it_on_a_flight():
+    """The real order: the stop that ends the walk comes first (stop_all_motion
+    unwinds traverse), and only then does lie_down read the flag."""
+    walker = Walker(stop_at=2)
+    t = traversal(walker)
     calls = []
-    sender = SimpleNamespace(stop_all_motion=lambda reason: asyncio.sleep(0, calls.append(("stop", reason))))
+    walk_task = None
+
+    async def stop_all_motion(reason):
+        calls.append(("stop", reason))
+        walker.stopped = True
+        release.set()
+        with pytest.raises(StairsStopped):
+            await walk_task
+    release = asyncio.Event()
+
+    async def walk(goal):
+        if len(walker.goals) == 2:
+            walker.goals.append(goal)
+            walker.here = pose(1.2, 0.05)          # halfway up flight 1
+            await release.wait()
+            return LegResult("failed", "canceled", walker.here)
+        return await walker(goal)
+    walk_task = asyncio.ensure_future(t.traverse(plan_up(), walk=walk, may_continue=lambda: not walker.stopped))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert t.on_flight
+    sender = SimpleNamespace(stop_all_motion=stop_all_motion)
     adapter = SimpleNamespace(set_state=lambda s: asyncio.sleep(0, calls.append(("set_state", s))))
-    t = Nav2StairsTraversal(position=lambda: None)
-    t._on_flight = True
     host = BridgeExecutorHost(sender, SimpleNamespace(estop_active=False), lambda: None, adapter,
                               robot_id="r", stairs_traversal=t)
     await host.lie_down("low battery")
     assert calls == [("stop", "low battery")]
+    assert not t.engaged and t.left_on_flight
+    walker.here = pose(-2.0, 0.0)                  # carried off the stairs
+    assert not t.on_flight
 
 
 # --- STAIRS_MODE -----------------------------------------------------------------------------------
@@ -486,3 +515,24 @@ async def test_down_obstacles_off_before_the_floor_switch():
     await t.traverse(plan_down(), walk=walker)
     assert log[:4] == [("obstacles", False), ("clear",), ("switch", 0), ("clear",)]
     assert log[-2:] == [("obstacles", True), ("clear",)]
+
+
+async def test_obstacles_that_will_not_come_back_on_stop_the_exit_goal_and_fail_the_step():
+    log = []
+    walker = Walker(on_walk=lambda g: log.append(("goal", g.kind)))
+    t = traversal(walker, link=Link(fail_on="global: refused", log=log))
+    with pytest.raises(RuntimeError, match="could not be put back on"):
+        await t.traverse(plan_up(), walk=walker)
+    assert ("goal", "exit") not in log
+    assert log.count(("obstacles", True)) >= 3     # retried before the exit, and again at the end
+
+
+async def test_a_walked_flight_whose_obstacles_stay_off_is_never_a_success():
+    plan = StairsPlan(zone_id="s1", zone_name="s", direction="up", entry_xy=(0.0, 0.0), heading_rad=0.0,
+                      length_m=2.0, speed_ratio=30, lower_floor=None, upper_floor=None)
+    walker = Walker()
+    walker.here = pose(0.0, 0.0)
+    t = traversal(walker, floor=None, link=Link(fail_on="local: refused"))
+    with pytest.raises(RuntimeError, match="could not be put back on: local: refused"):
+        await t.traverse(plan, walk=walker)
+    assert walker.goals[-1].kind == "clear"

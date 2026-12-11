@@ -4914,6 +4914,12 @@ def main() -> int:
         monitor_bypass["on"] = bool(flag)
         _emit({"error": f"stairs: collision monitor {'BYPASSED' if flag else 'back in the path'}"})
 
+    # One switch at a time, in the order the lines came (a FIFO and one
+    # worker): a slow "off", or the start-up restore, never lands after the
+    # "on" that followed it.
+    import queue as _queue
+    stairs_jobs: "_queue.Queue" = _queue.Queue()
+
     def run_stairs_obstacles(request: dict) -> None:
         try:
             _emit(stairs_obstacles_job(request, call_set_param, set_bypass))
@@ -4925,15 +4931,28 @@ def main() -> int:
     def restore_stairs_obstacles() -> None:
         # A bridge that died mid-staircase left the layers off in the nav
         # stack, which outlives this child: put them back once it answers.
-        answer = stairs_obstacles_job(
-            {"id": 0, "on": True},
-            lambda target, name, value: call_set_param(target, name, value, wait_s=STAIRS_RESTORE_WAIT_S),
-            lambda flag: monitor_bypass.__setitem__("on", bool(flag)))
+        try:
+            answer = stairs_obstacles_job(
+                {"id": 0, "on": True},
+                lambda target, name, value: call_set_param(target, name, value, wait_s=STAIRS_RESTORE_WAIT_S),
+                lambda flag: monitor_bypass.__setitem__("on", bool(flag)))
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {exc!r}"})
+            return
         body = answer["stairs_obstacles_result"]
         if not body["ok"]:
             _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {body['reason']}"})
 
-    threading.Thread(target=restore_stairs_obstacles, name="stairs-obstacles-restore", daemon=True).start()
+    def stairs_worker() -> None:
+        while True:
+            job, arg = stairs_jobs.get()
+            try:
+                job(*arg)
+            except Exception as exc:  # noqa: BLE001 -- the worker must live on
+                _emit({"error": f"stairs obstacles worker: {exc!r}"})
+
+    stairs_jobs.put((restore_stairs_obstacles, ()))
+    threading.Thread(target=stairs_worker, name="stairs-obstacles", daemon=True).start()
 
     # LOADING A MAP: one client per map server, answered on their own group.
     load_map_group = MutuallyExclusiveCallbackGroup()
@@ -5160,8 +5179,7 @@ def main() -> int:
                     threading.Thread(target=run_clear_costmaps, args=(command["clear_costmaps"],),
                                      name="clear-costmaps", daemon=True).start()
                 elif "stairs_obstacles" in command:
-                    threading.Thread(target=run_stairs_obstacles, args=(command["stairs_obstacles"],),
-                                     name="stairs-obstacles", daemon=True).start()
+                    stairs_jobs.put((run_stairs_obstacles, (command["stairs_obstacles"],)))
                 elif "route_options" in command:
                     # Its own thread: up to budget_s of search must not hold up
                     # a cancel read after it (OTHER WAYS).
