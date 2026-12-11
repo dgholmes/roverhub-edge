@@ -24,7 +24,7 @@ switches floor at the end, and owns the operator's stairs safety rules
 It is used only with STAIRS_ENABLED=true (default false); otherwise
 `NoStairsTraversal` refuses every flight as `stairs_not_supported_by_sdk`, as
 before, and wheel robots are refused either way. Unverified on hardware: see
-roverhub-edge/docs/guides/22-stairs-missions.md before anyone turns it on.
+roverhub-edge/docs/guides/23-stairs-missions.md before anyone turns it on.
 
 A step names either a stairs zone (`zoneId`, a single same-floor flight, 0.0.21)
 or a whole staircase between two floors (`staircaseId`, 0.0.45: the bridge's

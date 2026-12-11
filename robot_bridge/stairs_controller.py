@@ -107,7 +107,7 @@ help (`recover_after_restart`) until someone takes control.
 UNVERIFIED ON HARDWARE (2026-12-10): all of it. In particular the yaw sign of
 the raw velocity stream (STAIRS_YAW_SIGN), the climb ground speed, the pitch
 signal on a flight (gRPC ori_body at 10 Hz), and what `ready` (a slow
-lie-down) does on a 30 deg flight. See roverhub-edge/docs/guides/22-stairs-missions.md.
+lie-down) does on a 30 deg flight. See roverhub-edge/docs/guides/23-stairs-missions.md.
 """
 from __future__ import annotations
 
@@ -208,7 +208,7 @@ class StairsConfig:
     # flights and a landing in ~32 s of the 67 s climb), not a measurement.
     climb_speed_mps: float = 0.2
     # +1: a positive vyaw turns the robot anticlockwise (yaw increases).
-    # Verify standing still on level ground before any climb (guide 22 H2.0).
+    # Verify standing still on level ground before any climb (guide 23 H2.0).
     yaw_sign: float = 1.0
     # Level = |pitch - baseline| <= level_pitch_deg, held level_hold_s.
     level_pitch_deg: float = LEVEL_PITCH_DEG

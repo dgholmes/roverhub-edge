@@ -1,4 +1,4 @@
-# 22 — Stairs missions: the stairs controller on hardware
+# 23 — Stairs missions: the stairs controller on hardware
 
 The bridge can now walk a staircase itself (`robot_bridge/stairs_controller.py`,
 spec `docs/superpowers/specs/2026-12-10-multifloor-and-stairs-design.md` §7 and

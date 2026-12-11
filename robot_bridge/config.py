@@ -487,7 +487,7 @@ class BridgeConfig:
     # estimate from 11-29's timings, not a measurement).
     stairs_climb_speed_mps: float = 0.2
     # +1 or -1: which way a positive yaw rate turns the robot on the raw
-    # velocity stream. Verified standing still before any climb (guide 22).
+    # velocity stream. Verified standing still before any climb (guide 23).
     stairs_yaw_sign: float = 1.0
     # Flight end: pitch within this of the level baseline taken standing at
     # the entry (11-29: level floor read -2.5, a descending landing -3..-4.5),
