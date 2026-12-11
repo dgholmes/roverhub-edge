@@ -252,8 +252,8 @@ passphrase never passes through anything logged:
 ssh -t root@211.188.60.30 "cryptsetup luksAddKey --key-file /root/.luks/roverhub-data.key /dev/disk/by-id/virtio-147525255"
 ```
 
-It asks for the new passphrase twice. Store it in the company password manager as
-"RoverHub data disk (pict-lab-01)". Then take the header backup (it must come after
+It asks for the new passphrase twice. Store it in the team password manager (Bitwarden Free with its free two-person
+organization, so two people can open it) as "RoverHub data disk (pict-lab-01)". Then take the header backup (it must come after
 the passphrase, or the backup lacks that keyslot) and copy it to the PC:
 
 ```powershell
@@ -263,8 +263,16 @@ scp root@211.188.60.30:/root/.luks/roverhub-data.header .
 
 Keep the header file next to the passphrase entry (as an attachment), not in git.
 
-- [ ] passphrase added and stored
-- [ ] header backup taken after it and stored off the server
+- [x] passphrase added (keyslot 1; the keyfile is slot 0) and stored in Bitwarden, 2026-12-11
+- [x] header backup taken after it, 2026-12-11 (sha256 `d5dbd92a…22cc96`), copied off the server as
+  `pict-lab-01-roverhub-data.luks-header`. The header alone unlocks nothing without the
+  passphrase or keyfile, so a company drive folder (`RoverHub/server-recovery/`) is a fine home for it
+
+To prove the stored passphrase is the right one (it unlocks nothing, only checks):
+
+```powershell
+ssh -t root@211.188.60.30 "cryptsetup open --test-passphrase --key-slot 1 /dev/disk/by-id/virtio-147525255 && echo PASSPHRASE-OK"
+```
 
 ### 8.5 Next
 
