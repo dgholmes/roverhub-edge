@@ -434,6 +434,8 @@ def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[
         publish,
         lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs, api_key=config.cloud_api_key),
         clock_iso,
+        # RunEvent.robot_id (0.0.46): a run's parts may run on different robots.
+        robot_id=getattr(config, "robot_id", None),
     )
 
 
@@ -1603,6 +1605,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # lies the robot down (operator ruling 2026-10-30). Same threshold, and
         # the same reading (latest_battery via the robot view), as the gate.
         min_battery_pct=config.safety_min_battery_pct,
+        # The walk home for a battery swap (0.0.46) is drive-home work: it may
+        # go on down to the drive floor, and lies down below it.
+        drive_floor_battery_pct=config.safety_drive_floor_battery_pct,
     )
     sender.attach_mission_executor(executor)
     # Greeter mode (0.0.36): watches perception's people and greets through

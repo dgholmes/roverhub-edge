@@ -39,6 +39,7 @@ from shared.schemas.commands import (
     ResumeParams,
 )
 from shared.schemas import commands as _commands_schema
+from shared.schemas import runs as _runs_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from voice_lines import VoiceLines
@@ -357,6 +358,14 @@ RETURN_RUN_ACTIVE_REFUSAL = ("REJECTED_RUN_ACTIVE: a mission run is active on th
 # ReturnParams (0.0.33). getattr: a device whose shared/ is older refuses
 # RETURN with a reason rather than failing to import.
 _ReturnParams = getattr(_commands_schema, "ReturnParams", None)
+
+# START_MISSION's battery-return keys (0.0.46, runs.StartMissionPartParams).
+# getattr: a device whose shared/ is older runs every mission as before.
+_StartMissionPartParams = getattr(_runs_schema, "StartMissionPartParams", None)
+
+# A mission's RETURN that is not its battery return (0.0.46): a program may
+# never carry one, and the gate lets the executor's own through.
+MISSION_RETURN_REFUSAL = "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
@@ -731,6 +740,32 @@ class CommandSender:
             return False
         return bool(getattr(executor, "has_run", False)) or executor.active_run is not None
 
+    def _mission_walks_home(self, initiated_by: Optional[str]) -> bool:
+        """`initiated_by` is a mission run walking home for its battery
+        (MissionExecutor.walks_home, 0.0.46): its RETURN is the bridge's own."""
+        executor = self._mission_executor
+        walks_home = getattr(executor, "walks_home", None) if executor is not None else None
+        return bool(walks_home is not None and initiated_by and walks_home(initiated_by))
+
+    def _resume_drives_home(self, command: Command) -> bool:
+        """RESUME of a run whose walk home for its battery an E-Stop paused
+        (0.0.46): the drive-home battery tier, not new work."""
+        if command.type != "RESUME":
+            return False
+        executor = self._mission_executor
+        ask = getattr(executor, "resume_drives_home", None) if executor is not None else None
+        run_id = (command.params or {}).get("run_id")
+        return bool(ask is not None and isinstance(run_id, str) and ask(run_id))
+
+    def _mission_nav_purpose(self, initiated_by: Optional[str], default: str) -> str:
+        """The NavGoalStatus.purpose of a mission's own goal (0.0.46):
+        "battery_return" on its walk home, "approach" on a continued part's
+        walk back; `default` for everything else."""
+        executor = self._mission_executor
+        ask = getattr(executor, "nav_purpose", None) if executor is not None else None
+        purpose = ask(initiated_by) if ask is not None and initiated_by else None
+        return purpose or default
+
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
         return executor is not None and bool(getattr(executor, "lying_down", False))
@@ -747,7 +782,12 @@ class CommandSender:
         if command.type == "ESTOP":
             return True
         executor = self._mission_executor
-        return executor is not None and executor.step_may_dispatch(initiated_by)
+        # The command itself (0.0.46): on the walk home only the walk's own
+        # goal may pass. An executor from before it takes the owner alone.
+        try:
+            return executor is not None and executor.step_may_dispatch(initiated_by, command)
+        except TypeError:
+            return executor is not None and executor.step_may_dispatch(initiated_by)
 
     async def handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
         """Run one command through the safety gate to the robot, and return it
@@ -846,7 +886,16 @@ class CommandSender:
             command.failure_reason = GREET_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
-        if command.type == "RETURN" and self._mission_run_exists():
+        if (command.type == "RETURN" and command.initiated_by
+                and command.initiated_by.startswith(MISSION_OWNER_PREFIX)
+                and not self._mission_walks_home(command.initiated_by)):
+            # The gate lets a mission's RETURN through for its battery return
+            # (0.0.46) only; any other is refused as a program's step would be.
+            command.failure_reason = MISSION_RETURN_REFUSAL
+            self._advance(command, "execution_failed", ack)
+            return command
+        if (command.type == "RETURN" and self._mission_run_exists()
+                and not self._mission_walks_home(command.initiated_by)):
             # Ahead of the gate, so a running run reads as itself rather than
             # as its hold (REJECTED_NOT_CONTROL_OWNER). Checked again at the
             # hand-over (_nav_goto's may_start), past the awaits below.
@@ -918,6 +967,7 @@ class CommandSender:
             initiated_by=command.initiated_by,
             sdk_state=sdk_state,
             params=command_params,
+            resume_drives_home=self._resume_drives_home(command),
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -1371,13 +1421,17 @@ class CommandSender:
             except MissionRejected as rejected:
                 raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
         elif command.type == "NAV_GOTO":
+            # A continued part's walk back is "approach" (0.0.46).
             await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by,
+                                 purpose=self._mission_nav_purpose(command.initiated_by, "goto"),
                                  robot_type=robot_type)
         elif command.type == "RETURN":
             # Return home (0.0.33): NAV_GOTO's path with the floor's home as
-            # the goal, reported with purpose "return".
+            # the goal, reported with purpose "return" -- "battery_return"
+            # when it is a mission's walk home for its battery (0.0.46).
             await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by,
-                                 purpose="return", robot_type=robot_type)
+                                 purpose=self._mission_nav_purpose(command.initiated_by, "return"),
+                                 robot_type=robot_type)
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
         elif command.type == "NAV_RESOLVE":
@@ -2206,10 +2260,59 @@ class CommandSender:
         voice_lines = params.get("voice_lines")
         if isinstance(voice_lines, dict) and voice_lines:
             extras["voice_lines"] = voice_lines
+        part = self._mission_part_params(params, steps, run_id)
+        if part is not None:
+            extras["part"] = part
         try:
             await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
+
+    def _mission_part_params(self, params: dict, steps=(), run_id: str = ""):
+        """START_MISSION's battery-return keys (runs.StartMissionPartParams,
+        0.0.46), or None when they ask for nothing new -- a backend from
+        before them, or a first part without battery return -- so the
+        executor is called exactly as before. Invalid ones refuse the run."""
+        if _StartMissionPartParams is None:
+            return None
+        try:
+            part = _StartMissionPartParams.model_validate(params)
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(p) for p in first["loc"]) or "params"
+            raise SdkExecutionError(
+                f"REJECTED_INVALID_PROGRAM: the run's part is not valid ({where}: {first['msg']})"
+            ) from None
+        if part.battery_return_on:
+            off = self._battery_return_off_reason(part, steps)
+            if off is not None:
+                # Never a refusal: the run goes as it would without battery
+                # return, which is what the backend asked for otherwise.
+                logger.warning("run %s: battery return is off for this run: %s", run_id, off)
+                part = part.model_copy(update={"battery": None})
+        if part.part <= 1 and part.seq_start <= 0 and part.resume_from is None and not part.battery_return_on:
+            return None
+        if part.battery_return_on:
+            # Home is walked to on this robot's map: the same frame and version
+            # checks as Return home, before anything moves.
+            self._check_map(part.home.map_id, part.home.map_hash, "home")
+        return part
+
+    def _battery_return_off_reason(self, part, steps) -> Optional[str]:
+        """Why battery return cannot apply to this run (stage 1a), or None:
+        no battery gating on this bridge, a route with stairs, or legs on a
+        floor or map other than the battery home's (multi-floor, 0.0.45)."""
+        if getattr(self._safety, "min_battery_pct", 0.0) <= 0:
+            return "SAFETY_MIN_BATTERY_PCT is 0 on this bridge"
+        if any(getattr(step, "kind", None) == "stairs" for step in steps):
+            return "the route has stairs (stage 1a covers one floor)"
+        home = part.home
+        for step in steps:
+            goal = getattr(step, "goal", None) if getattr(step, "kind", None) == "navigate" else None
+            if goal is not None and (goal.map_id != home.map_id or str(goal.floor_id) != str(home.floor_id)):
+                return (f"the route walks on floor {goal.floor_id} of {goal.map_id}; the battery home is on "
+                        f"floor {home.floor_id} of {home.map_id}")
+        return None
 
     # -- tap-to-walk (Task 8) ----------------------------------------------
 
@@ -2294,7 +2397,7 @@ class CommandSender:
         own warm-up chain, instead of being refused "joy_unusable: robot in
         ready" -- see _stand_up_for_walk for the order and what ends it."""
         nav = self._require_nav()
-        if purpose == "return":
+        if purpose in ("return", "battery_return"):
             if _ReturnParams is None:
                 raise SdkExecutionError(
                     "REJECTED_INVALID_PARAMS: this device's shared/ predates RETURN -- update it to "

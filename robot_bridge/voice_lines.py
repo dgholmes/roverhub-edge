@@ -2,8 +2,8 @@
 plays, and the rules for speaking one.
 
 THE CLIPS. A run carries the backend's clip id for each line it has ready
-(START_MISSION `voice_lines`: {"door_ask" | "door_thanks" | "excuse_me":
-clip_id}). `prefetch` fetches them in the background through
+(START_MISSION `voice_lines`: {"door_ask" | "door_thanks" | "excuse_me" |
+"battery_return" | "battery_swap" | "resume_warning": clip_id}). `prefetch` fetches them in the background through
 audio_clips.fetch_clip_pcm (cached on the device, so after the first run a
 clip is a disk read), offloaded, never delaying the run's first step. A line
 with no clip, or whose clip has not arrived or failed, plays the built-in:
@@ -38,7 +38,9 @@ logger = logging.getLogger("robot_bridge.voice_lines")
 # "stairs_help" (the stairs controller's call for help, 2026-12-10) is this
 # bridge's own until shared/schemas/sites.py learns it: a run may carry a clip
 # for it like the door lines, and the built-in plays otherwise.
-VOICE_LINE_KEYS = ("door_ask", "door_thanks", "excuse_me", "stairs_help")
+# Battery return (0.0.46) adds battery_return (walking home), battery_swap (at
+# home) and resume_warning (before a continued part).
+VOICE_LINE_KEYS = ("door_ask", "door_thanks", "excuse_me", "stairs_help", "battery_return", "battery_swap", "resume_warning")
 DEFAULT_BUILTIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_lines")
 # How often a line waiting for other speech looks again.
 SPEECH_POLL_S = 0.1
@@ -148,20 +150,23 @@ class VoiceLines:
         """A line is being said, or waiting for other speech to end."""
         return self._token is not None
 
-    async def say(self, key: str, *, wait_s: float = 0.0, ignore_estop: bool = False) -> bool:
+    async def say(self, key: str, *, wait_s: float = 0.0, ignore_estop: bool = False,
+                  pcm: Optional[bytes] = None) -> bool:
         """Say line `key`. True once it has played to the end; False when it
         was not said (E-Stop, no clip, other speech still playing after
         `wait_s`, the speaker failing) or was stopped.
 
         `ignore_estop`: the stairs controller's call for help, which must be
         heard exactly while an E-Stop is latched on a flight (spec 2026-12-10
-        section 7). Nothing else passes it."""
+        section 7). Nothing else passes it.
+
+        `pcm`: a clip taken earlier (clip_for), said even after clear()."""
         def stopped_by_estop() -> bool:
             return not ignore_estop and self._estop_active()
 
         if stopped_by_estop():
             return False
-        pcm = self.clip_for(key)
+        pcm = pcm if pcm else self.clip_for(key)
         if not pcm:
             return False
         token = asyncio.Event()

@@ -231,3 +231,19 @@ def test_the_shipped_built_ins_exist_and_are_24k_s16_mono():
         path = os.path.join(voice_lines.DEFAULT_BUILTIN_DIR, f"{key}.pcm")
         size = os.path.getsize(path)
         assert size % 2 == 0 and 1.0 < size / 48000 < 10.0, (key, size)
+
+
+def test_battery_lines_are_known_and_have_built_ins():
+    """Battery return (0.0.46): its three lines are keys a run may carry,
+    and each has a rendered built-in, matching the shared schema."""
+    import os
+    from voice_lines import DEFAULT_BUILTIN_DIR, VOICE_LINE_KEYS
+    for key in ("battery_return", "battery_swap", "resume_warning"):
+        assert key in VOICE_LINE_KEYS
+        assert os.path.getsize(os.path.join(DEFAULT_BUILTIN_DIR, f"{key}.pcm")) > 24000 * 2
+    try:
+        from shared.schemas.sites import VOICE_LINE_KEYS as SHARED_KEYS
+    except ImportError:
+        return
+    # stairs_help is this bridge's own until shared learns it (voice_lines.py).
+    assert set(SHARED_KEYS) == set(VOICE_LINE_KEYS) - {"stairs_help"}

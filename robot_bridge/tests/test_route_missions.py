@@ -127,7 +127,7 @@ class RouteBridge:
     async def until(self, predicate, timeout=3.0):
         deadline = asyncio.get_running_loop().time() + timeout
         while not predicate():
-            assert asyncio.get_running_loop().time() < deadline, self.kinds()
+            assert asyncio.get_running_loop().time() < deadline, [(e.kind, e.reason, e.message) for e in self.events]
             await asyncio.sleep(0.001)
 
     def kinds(self):
@@ -470,3 +470,102 @@ async def test_take_control_while_a_leg_waits_for_its_position_pauses_the_run(ma
         nav2.close()
     assert b.ended() == ("aborted", "stopped")
     assert b.rig.goals() == []
+
+
+# =============================================================================
+# Battery return (0.0.46): the walk home goes through the sender as the run's
+# own RETURN (purpose "battery_return"), and the part ends suspended at home,
+# lying down, released.
+# =============================================================================
+
+BATTERY_HOME = {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "map_id": NAV_MAP, "floor_id": "0"}
+
+
+async def test_battery_return_walks_home_through_return_and_suspends(make_config, monkeypatch):
+    import mission_executor
+    monkeypatch.setattr(mission_executor, "WALK_CHECK_S", 0.4)
+    monkeypatch.setattr(mission_executor, "HOME_PLAN_EVERY_S", 0.4)
+    b = await route_bridge(make_config)
+    b.executor._min_battery_pct = 15.0
+
+    async def no_relay(goal, start=None):   # the relay not answering: straight lines
+        return None
+
+    b.host.plan_length = no_relay
+    b.rig.battery = 95.0
+    nav2 = Nav2(b.rig, ["hold", "succeeded"])
+
+    async def keep_scans_fresh():   # the walk home's pre-walk check runs on real time
+        while True:
+            b.rig.proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 0.0}})
+            await asyncio.sleep(0.02)
+
+    scans = asyncio.ensure_future(keep_scans_fresh())
+    try:
+        params = {"run_id": RUN, "steps": ROUTE, "max_duration_s": None, "home": BATTERY_HOME,
+                  "battery": {"enabled": True, "arrive_min_pct": 90.0, "margin": 1.3}}
+        started = await b.send("START_MISSION", "operator-1", params)
+        assert started.current_stage == "execution_completed", started.failure_reason
+        await b.until(lambda: nav2.held is not None)
+        b.rig.position.x_m = 0.5
+        b.rig.battery = 85.0          # under 90 - 3 with home 0.75 m away
+        await b.until(lambda: b.ended() is not None, timeout=8.0)
+    finally:
+        scans.cancel()
+        nav2.close()
+    assert b.ended() == ("suspended", "batteryReturn")
+    goals = b.rig.goals()
+    assert (goals[-1]["x"], goals[-1]["y"]) == (0.0, 0.0)
+    kinds = [k for k, _ in b.kinds()]
+    assert "battery_return_started" in kinds and "battery_return_arrived" in kinds
+    assert kinds.index("checkpoint") < kinds.index("battery_return_started")
+    assert b.rig.safety.control_owner is None
+    assert any(s is not None and s.phase == "battery_return" for s in b.states)
+    assert any("ready" in str(c) for c in b.rig.adapter.call_log)   # lying down at home
+    sent = [c for c in b.rig.adapter.call_log if "passive" in str(c)]
+    assert sent == []
+
+
+async def test_s1_on_the_walk_home_no_other_mission_command_reaches_the_robot(make_config, monkeypatch):
+    """Review S1: a program step (here a photo, as one parked in its pre-check
+    would be) sent as the mission while it walks home is refused like a
+    paused run's; the walk home's own goal stays the only one."""
+    import mission_executor
+    monkeypatch.setattr(mission_executor, "WALK_CHECK_S", 0.4)
+    monkeypatch.setattr(mission_executor, "HOME_PLAN_EVERY_S", 0.4)
+    b = await route_bridge(make_config)
+    b.executor._min_battery_pct = 15.0
+
+    async def no_relay(goal, start=None):
+        return None
+
+    b.host.plan_length = no_relay
+    b.rig.battery = 95.0
+    nav2 = Nav2(b.rig, ["hold", "hold"])
+
+    async def keep_scans_fresh():
+        while True:
+            b.rig.proc.say({"scans": {"lidar": 0.0, "front": 0.0, "back": 0.0, "t": 0.0}})
+            await asyncio.sleep(0.02)
+
+    scans = asyncio.ensure_future(keep_scans_fresh())
+    try:
+        params = {"run_id": RUN, "steps": ROUTE, "max_duration_s": None, "home": BATTERY_HOME,
+                  "battery": {"enabled": True, "arrive_min_pct": 90.0, "margin": 1.3}}
+        await b.send("START_MISSION", "operator-1", params)
+        await b.until(lambda: nav2.held is not None)
+        held = nav2.held
+        b.rig.position.x_m = 0.5
+        b.rig.battery = 85.0
+        await b.until(lambda: nav2.held is not None and nav2.held != held, timeout=8.0)
+        assert b.rig.nav.status.purpose == "battery_return"
+        photo = await b.send("SNAPSHOT", OWNER, {"camera": "front"})
+        assert photo.current_stage != "execution_completed"
+        assert b.snapshots == []
+        await b.send("STOP_MISSION", "operator-1", {"run_id": RUN})
+        await b.until(lambda: b.ended() is not None)
+    finally:
+        scans.cancel()
+        nav2.close()
+    assert b.ended() == ("aborted", "stopped")
+    assert b.rig.nav.status.state == "canceled"
