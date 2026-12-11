@@ -781,3 +781,30 @@ async def test_an_unattended_run_estopped_and_never_released_is_ended_estop_by_i
     assert b.safety.estop_active           # still latched: only a person releases it
     assert b.adapter.set_state_calls == after_estop  # nothing sent to the robot
     assert len(b.adapter.line_walk_calls) == 1 and "resumed" not in b.kinds()
+
+
+async def test_the_operator_in_control_starts_a_mission_and_it_takes_their_control(make_config):
+    """Operator's ruling 2026-12-11: "if I start a mission and I have control
+    we just start the mission"."""
+    b = Bridge(make_config)
+    await b.send("TAKE_CONTROL", OPERATOR)
+    assert b.safety.control_owner == OPERATOR
+    command = await b.start(walk("a"))
+    assert command.current_stage == "execution_completed"
+    assert b.safety.control_owner == OWNER and b.executor.executing
+
+
+async def test_control_held_by_someone_else_still_refuses_the_start(make_config):
+    b = Bridge(make_config)
+    await b.send("TAKE_CONTROL", "operator-other")
+    command = await b.start(walk("a"))
+    assert command.current_stage != "execution_completed"
+    assert b.safety.control_owner == "operator-other" and b.executor.active_run is None
+
+
+async def test_a_refused_program_leaves_the_operators_control_alone(make_config):
+    b = Bridge(make_config)
+    await b.send("TAKE_CONTROL", OPERATOR)
+    command = await b.send("START_MISSION", OPERATOR, {"run_id": RUN, "steps": [], "max_duration_s": None})
+    assert command.current_stage != "execution_completed"
+    assert b.safety.control_owner == OPERATOR

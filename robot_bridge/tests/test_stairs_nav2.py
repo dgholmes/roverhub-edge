@@ -536,3 +536,29 @@ async def test_a_walked_flight_whose_obstacles_stay_off_is_never_a_success():
     with pytest.raises(RuntimeError, match="could not be put back on: local: refused"):
         await t.traverse(plan, walk=walker)
     assert walker.goals[-1].kind == "clear"
+
+
+async def test_the_2d_walk_check_is_off_on_the_staircase_and_back_on_after():
+    gate = SimpleNamespace(enabled=True)
+    nav = SimpleNamespace(stuck_policy_override=None, _supervisor=SimpleNamespace(walk_gate=gate))
+    seen = []
+    walker = Walker(on_walk=lambda g: seen.append(gate.enabled))
+    await traversal(walker, nav=nav).traverse(plan_up(), walk=walker)
+    assert seen and set(seen) == {False} and gate.enabled is True
+
+
+async def test_the_2d_walk_check_comes_back_on_when_a_goal_fails():
+    gate = SimpleNamespace(enabled=True)
+    nav = SimpleNamespace(stuck_policy_override=None, _supervisor=SimpleNamespace(walk_gate=gate))
+    walker = Walker(fail_at=1)
+    with pytest.raises(RuntimeError):
+        await traversal(walker, nav=nav).traverse(plan_up(), walk=walker)
+    assert gate.enabled is True
+
+
+async def test_a_walk_check_turned_off_by_config_stays_off():
+    gate = SimpleNamespace(enabled=False)
+    nav = SimpleNamespace(stuck_policy_override=None, _supervisor=SimpleNamespace(walk_gate=gate))
+    walker = Walker()
+    await traversal(walker, nav=nav).traverse(plan_up(), walk=walker)
+    assert gate.enabled is False
