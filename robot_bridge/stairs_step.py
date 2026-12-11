@@ -178,6 +178,18 @@ ENTRY_HEADING_TOLERANCE_DEG = 10.0
 # failed switch, and the run does not go on to the stairs.
 LEG_SWITCH_TIMEOUT_S = 10.0
 LEG_POLL_S = 0.25
+# Facing the flight (2026-12-11): Nav2 parks the robot at the foot at whatever
+# heading its path ended on -- rover-jetson stood 0.25 m from the entry but 17
+# deg off, and the step was refused notAtStairsEntry. At the entry (within
+# ENTRY_TOLERANCE_M) but turned more than ENTRY_HEADING_TOLERANCE_DEG, the step
+# turns on the spot to face the flight (ROTATE, through the run's own gate),
+# at most FACE_TRIES times, waiting FACE_SETTLE_S for the position to follow.
+# More than FACE_MAX_DEG off is not "at the entry facing the wrong way": it is
+# refused as before.
+FACE_TRIES = 2
+FACE_SETTLE_S = 1.0
+FACE_MAX_DEG = 120.0
+FACE_MIN_TURN_DEG = 3.0
 # Where a switch was measured to work from (hand-off: "works from balance_stand").
 SWITCH_FROM_STATE = "balance_stand"
 
@@ -443,11 +455,15 @@ async def run_stairs(
         # Never toggle blind.
         return StairsOutcome("refused", LEG_CONFIG_UNKNOWN)
 
+    unsupported = traversal.unsupported_reason(robot_type)
+    if unsupported is None:
+        turned = await _face_the_flight(plan, position, send, may_continue, sleep)
+        if turned is not None:
+            return turned
     problem = entry_problem(plan, position())
     if problem is not None:
         return StairsOutcome("refused", problem)
 
-    unsupported = traversal.unsupported_reason(robot_type)
     if unsupported is not None:
         logger.info("stairs step %s refused: %s", getattr(step, "blockId", "?"), unsupported)
         return StairsOutcome("refused", unsupported)
@@ -479,6 +495,47 @@ async def run_stairs(
         logger.warning("stairs step %s failed: %s", getattr(step, "blockId", "?"), exc)
         return StairsOutcome("failed", f"{STAIRS_FAILED}: {exc}")
     return StairsOutcome("done")
+
+
+def _heading_off_deg(plan: StairsPlan, position: Any) -> Optional[float]:
+    """How far to turn (deg, + = left) to face the flight, when `position`
+    is a live fix at the entry that is facing it no more than FACE_MAX_DEG
+    off; else None (not at the entry, not localised: entry_problem says why)."""
+    if position is None or getattr(position, "quality", None) != "localized" \
+            or getattr(position, "freshness", None) != "live":
+        return None
+    values = [getattr(position, name, None) for name in ("x_m", "y_m", "heading_deg")]
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+        return None
+    x, y, heading_deg = values
+    if math.hypot(x - plan.entry_xy[0], y - plan.entry_xy[1]) > ENTRY_TOLERANCE_M:
+        return None
+    off = _wrap_deg(math.degrees(plan.heading_rad) - heading_deg)
+    return off if abs(off) <= FACE_MAX_DEG else None
+
+
+async def _face_the_flight(plan: StairsPlan, position, send: SendFn, may_continue, sleep) -> Optional[StairsOutcome]:
+    """Turn on the spot until the robot faces the flight (FACE_TRIES at
+    most). None to go on to the entry check; an outcome when a turn was
+    stopped or did not complete."""
+    for _ in range(FACE_TRIES):
+        off = _heading_off_deg(plan, position())
+        if off is None or abs(off) <= ENTRY_HEADING_TOLERANCE_DEG:
+            return None
+        if not may_continue():
+            return StairsOutcome("cancelled")
+        if abs(off) < FACE_MIN_TURN_DEG:
+            return None
+        logger.info("stairs: at the %s of %s but %.0f deg off; turning %s to face the flight",
+                    "bottom" if plan.direction == "up" else "top", plan.zone_name, abs(off),
+                    "left" if off > 0 else "right")
+        r = await send("ROTATE", {"direction": "left" if off > 0 else "right", "angle": round(abs(off), 1)},
+                       "Face the stairs")
+        if getattr(r, "outcome", None) != "completed":
+            return StairsOutcome("cancelled") if not may_continue() else StairsOutcome(
+                "failed", f"{NOT_AT_STAIRS_ENTRY}: turning to face the flight ended {getattr(r, 'outcome', r)}")
+        await sleep(FACE_SETTLE_S)
+    return None
 
 
 async def _switch_to_normal(robot, send: SendFn, may_continue, sleep, clock) -> Optional[StairsOutcome]:

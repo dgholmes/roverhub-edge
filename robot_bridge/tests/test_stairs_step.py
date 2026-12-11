@@ -279,3 +279,66 @@ def test_the_module_imports_nothing_from_shared():
     modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     modules |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert not any(m and m.startswith("shared") for m in modules)
+
+
+# --- facing the flight at the foot (2026-12-11) ------------------------------------
+
+
+class TurningRig(Rig):
+    """A ROTATE turns the robot by `gain` x the angle asked (+ = left)."""
+
+    def __init__(self, gain=1.0, **kw):
+        super().__init__(**kw)
+        self.gain = gain
+
+    async def send(self, type_, params, label):
+        r = await super().send(type_, params, label)
+        if type_ == "ROTATE" and r.outcome == "completed" and self.position is not None:
+            turn = params["angle"] * (1 if params["direction"] == "left" else -1) * self.gain
+            self.position = pose(self.position.x_m, self.position.y_m, self.position.heading_deg + turn)
+        return r
+
+
+async def test_at_the_foot_but_turned_away_it_turns_to_face_the_flight_and_climbs():
+    rig = TurningRig(position=pose(x=0.25, heading=-17.0))    # rover-jetson, 2026-12-11 21:56
+    out = await rig.run()
+    assert rig.sent == [("ROTATE", {"direction": "left", "angle": 17.0})]
+    assert out.outcome == "done" and len(rig.traversal.walked) == 1
+
+
+async def test_turned_the_other_way_it_turns_right():
+    rig = TurningRig(position=pose(heading=40.0))
+    await rig.run()
+    assert rig.sent[0] == ("ROTATE", {"direction": "right", "angle": 40.0})
+
+
+async def test_a_turn_that_falls_short_is_tried_once_more_then_refused():
+    rig = TurningRig(gain=0.0, position=pose(heading=-30.0))
+    out = await rig.run()
+    assert [s[0] for s in rig.sent] == ["ROTATE", "ROTATE"]
+    assert out.outcome == "refused" and out.reason.startswith("not_at_stairs_entry")
+    assert rig.traversal.walked == []
+
+
+@pytest.mark.parametrize("position", [
+    pose(x=ENTRY_TOLERANCE_M + 0.05, heading=-17.0),   # not at the entry: no turning there
+    pose(heading=180.0),                                # facing away: not a small misalignment
+    pose(heading=-17.0, quality="lost"),
+])
+async def test_it_turns_only_at_the_entry_facing_roughly_up_the_flight(position):
+    rig = TurningRig(position=position)
+    out = await rig.run()
+    assert rig.sent == [] and out.outcome == "refused"
+
+
+async def test_no_turning_when_this_robot_cannot_walk_a_flight():
+    rig = TurningRig(position=pose(heading=-17.0), traversal=FakeTraversal(supported=False))
+    out = await rig.run()
+    assert rig.sent == [] and out.outcome == "refused"
+
+
+async def test_a_turn_that_did_not_complete_fails_the_step_without_climbing():
+    rig = TurningRig(position=pose(heading=-17.0), results={"ROTATE": "failed"})
+    out = await rig.run()
+    assert out.outcome == "failed" and out.reason.startswith("not_at_stairs_entry")
+    assert rig.traversal.walked == []
