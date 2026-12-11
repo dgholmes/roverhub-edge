@@ -120,10 +120,12 @@ def test_goals_walk_the_centre_line_in_order_with_the_flights_heading():
     goals = centreline_goals(plan_up(), 1.0, 0.4, floor=0)
     xy = [(round(g.x, 3), round(g.y, 3), round(math.degrees(g.yaw)), g.kind) for g in goals]
     assert xy == [
-        (0.0, 0.0, 0, "align"),
+        # Off the first riser, every foot on level ground (2026-12-12).
+        (-0.55, 0.0, 0, "align"),
         (0.833, 0.0, 0, "flight"), (1.667, 0.0, 0, "flight"), (2.5, 0.0, 0, "flight"),
-        # The landing's far end, facing the NEXT flight: the turn is on level ground.
-        (2.5, 1.0, 180, "landing"),
+        # Straight on off the flight, then in front of the next one facing it:
+        # every turn with the whole body on the landing.
+        (3.05, 0.0, 0, "landing"), (3.05, 1.0, 180, "landing"),
         (1.5, 1.0, 180, "flight"), (0.5, 1.0, 180, "flight"),
         (0.1, 1.0, 180, "clear"),
     ]
@@ -133,11 +135,46 @@ def test_goals_walk_the_centre_line_in_order_with_the_flights_heading():
         assert seg is not None
 
 
+def test_no_turn_point_is_on_a_riser():
+    """2026-12-12: the align and landing goals sat on the first riser of a
+    flight, so the robot turned with its feet on the stairs."""
+    goals = centreline_goals(plan_up(), 1.0, 0.55)
+    flights = [(s, e) for k, s, e in PATH if k == "flight"]
+    for g in goals:
+        if g.kind == "flight":
+            continue
+        for s, e in flights:
+            for end in (s, e):
+                assert math.hypot(g.x - end[0], g.y - end[1]) >= 0.55 - 1e-9, (g.label, end)
+
+
+def test_the_walk_on_past_the_top_never_leaves_the_hind_legs_on_the_edge():
+    """STAIRS_CLEAR_TOP_M (0.4 m) is the controller's walk-on from where the
+    pitch reads level; the Nav2 walk measures from the top riser's edge."""
+    t = Nav2StairsTraversal(position=lambda: None, clear_m=0.4)
+    assert t.clear_m == pytest.approx(0.55)
+    assert Nav2StairsTraversal(position=lambda: None, clear_m=0.8).clear_m == pytest.approx(0.8)
+    assert Nav2StairsTraversal(position=lambda: None, clear_m=0.0).clear_m == 0.0
+
+
+def test_a_short_straight_landing_is_walked_through_its_middle():
+    path = (("flight", (0.0, 0.0, 0.0), (2.0, 0.0, 1.2)), ("landing", (2.0, 0.0, 1.2), (2.8, 0.0, 1.2)),
+            ("flight", (2.8, 0.0, 1.2), (4.8, 0.0, 2.4)))
+    goals = centreline_goals(plan_up(path=path), 1.0, 0.55)
+    landing = [(round(g.x, 3), round(g.y, 3), g.kind) for g in goals if g.kind == "landing"]
+    assert landing == [(2.4, 0.0, "landing")]
+    xs = [g.x for g in goals]
+    assert xs == sorted(xs)        # never back
+
+
 def test_no_two_goals_on_a_flight_are_more_than_the_spacing_apart():
     goals = centreline_goals(plan_up(), 1.0, 0.4)
     for a, b in zip(goals, goals[1:], strict=False):
-        if b.kind == "flight":
+        if a.kind == "flight" and b.kind == "flight":
             assert math.hypot(b.x - a.x, b.y - a.y) <= 1.0 + 1e-9
+    for _k, s, _e in (seg for seg in PATH if seg[0] == "flight"):
+        first = min((g for g in goals if g.kind == "flight"), key=lambda g: math.hypot(g.x - s[0], g.y - s[1]))
+        assert math.hypot(first.x - s[0], first.y - s[1]) <= 1.0 + 1e-9
 
 
 def test_a_zone_flight_is_one_flight_from_its_entry():
@@ -145,7 +182,7 @@ def test_a_zone_flight_is_one_flight_from_its_entry():
                       length_m=2.0, speed_ratio=30, lower_floor=None, upper_floor=None)
     goals = centreline_goals(plan, 1.0, 0.4)
     assert [(round(g.x, 6), round(g.y, 6), g.kind) for g in goals] == [
-        (1.0, 2.0, "align"), (1.0, 3.0, "flight"), (1.0, 4.0, "flight"), (1.0, 4.4, "clear")]
+        (1.0, 1.45, "align"), (1.0, 3.0, "flight"), (1.0, 4.0, "flight"), (1.0, 4.4, "clear")]
 
 
 # --- walking up ---------------------------------------------------------------------------
@@ -169,7 +206,7 @@ async def test_up_walks_every_goal_then_switches_floor_past_the_top_then_walks_t
     assert kinds[-2:] == [("switch", 1), ("goal", "exit", 1)]
     assert all(e[2] == 0 for e in kinds[:-2])
     assert switcher.calls[0][2] is True                       # internal: the run is the one changing floor
-    assert switcher.calls[0][3] == (pytest.approx(0.1), pytest.approx(1.0), pytest.approx(math.pi))
+    assert switcher.calls[0][3] == (pytest.approx(-0.05), pytest.approx(1.0), pytest.approx(math.pi))
     exit_goal = walker.goals[-1]
     assert (exit_goal.x, exit_goal.y, exit_goal.yaw) == EXIT
     assert all(g.max_speed_mps == 0.2 and g.tolerance_m == 0.3 and g.max_s >= 30 for g in walker.goals)
@@ -182,7 +219,7 @@ async def test_a_failed_goal_fails_the_step_and_sends_nothing_after_it():
     walker, switcher = Walker(fail_at=2, reason="nav2_aborted"), Switcher()
     walker.here = pose(5.0, 5.0)    # nowhere near the goal: not "reached"
     t = traversal(walker, switcher)
-    with pytest.raises(RuntimeError, match=r"goal 3/9 \(Stairs: flight 1, 2/3\) ended nav2_aborted"):
+    with pytest.raises(RuntimeError, match=r"goal 3/10 \(Stairs: flight 1, 2/3\) ended nav2_aborted"):
         await t.traverse(plan_up(), walk=walker, may_continue=lambda: True)
     assert len(walker.goals) == 3 and switcher.calls == []
     # It stands at the last goal it reached, on flight 1: left on it.
@@ -266,8 +303,9 @@ async def test_down_switches_to_the_lower_floor_first_then_walks_down_the_centre
     assert source == (pytest.approx(EXIT[0]), pytest.approx(EXIT[1]), pytest.approx(-math.pi / 2))
     assert all(after == 1 for _e, after in events)                                  # every goal after the switch
     assert [(round(g.x, 3), round(g.y, 3), g.kind) for g in walker.goals] == [
-        (0.5, 1.0, "align"), (1.5, 1.0, "flight"), (2.5, 1.0, "flight"), (2.5, 0.0, "landing"),
-        (1.667, 0.0, "flight"), (0.833, 0.0, "flight"), (0.0, 0.0, "flight"), (-0.4, 0.0, "clear")]
+        (-0.05, 1.0, "align"), (1.5, 1.0, "flight"), (2.5, 1.0, "flight"), (3.05, 1.0, "landing"),
+        (3.05, 0.0, "landing"), (1.667, 0.0, "flight"), (0.833, 0.0, "flight"), (0.0, 0.0, "flight"),
+        (-0.55, 0.0, "clear")]
     assert all(g.floor == 0 for g in walker.goals)
 
 

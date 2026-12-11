@@ -17,11 +17,17 @@ What `nav2` does:
 - **Goals on the centre line, one at a time,** each sent as a route leg
   (`NAV_GOTO` through the mission's gate, map and zone checks, and the
   supervisor):
-  1. the first flight's start;
-  2. about every 1 m along each flight, facing up (or down) the flight;
-  3. each landing's far end, facing the next flight, so the turn happens on
+  1. 0.55 m before the first flight's start, facing it, every foot still on
      level ground;
-  4. `STAIRS_CLEAR_TOP_M` (0.4 m) past the last flight.
+  2. about every 1 m along each flight, facing up (or down) the flight;
+  3. on each landing, 0.55 m straight on past the flight it came off, then
+     0.55 m in front of the next flight, facing it. Every turn happens with
+     the whole body on the landing. Until 2026-12-12 the turn points were on
+     the risers themselves, and on PICT's 2F-3F map the landing one sat
+     inside the wall's inflation, so Nav2 could not reach it;
+  4. `STAIRS_CLEAR_TOP_M` (0.4 m) past the last flight, but never less than
+     0.55 m: here it runs from the top riser's edge, not from where the
+     pitch reads level.
 
   Each goal is built from the staircase's own segment endpoints. Each is
   capped at `STAIRS_CLIMB_SPEED_MPS` (0.2 m/s), with a 0.3 m arrival tolerance

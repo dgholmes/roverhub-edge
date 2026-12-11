@@ -13,13 +13,22 @@ goals ON THE CENTRE LINE, walked one at a time, each through the mission's own
 leg path (BridgeExecutorHost._walk_leg: NAV_GOTO through the sender's gate, map
 and zone checks, the supervisor, the leg's time cap and arrival tolerance):
 
-  * the first flight's start (level ground at the foot, or the top edge going
-    down), facing along the flight -- lines the robot up on the centre line;
+  * STEP_OFF_M before the first flight's start (level ground at the foot, or
+    at the top going down), facing along the flight -- lines the robot up on
+    the centre line with every foot still on level ground;
   * every GOAL_SPACING_M (about 1 m) along each flight, the last at its end,
     each facing along the flight, so it walks straight and stays centred;
-  * each landing's far end, facing the NEXT flight, so any turn happens on
-    level ground;
-  * STAIRS_CLEAR_TOP_M past the last flight's end along it, on level ground.
+  * on each landing, STEP_OFF_M straight on past the flight it came off, then
+    STEP_OFF_M in front of the next flight facing it, so every turn happens
+    with the whole body on the landing (a short straight landing: its middle);
+  * STAIRS_CLEAR_TOP_M past the last flight's end along it, on level ground,
+    and never less than STEP_OFF_M.
+
+  Why off the edges (2026-12-12): the first version put the align goal ON the
+  first riser and the landing goal ON the next flight's first riser, so the
+  robot turned with its feet on the stairs; and on PICT's 2F-3F map the
+  landing goal sat 0.11 m from the wall's end, inside the robot's footprint
+  (Nav2 refuses such a goal), so flight 2 could never start.
 
 Every goal is built from the plan's own segment endpoints: none can be off the
 centre line. Every one is checked against the zone gate (and the line between
@@ -83,6 +92,14 @@ logger = logging.getLogger("robot_bridge.stairs_nav2")
 
 # About every metre along a flight (operator, 2026-12-11).
 GOAL_SPACING_M = 1.0
+# Turn points sit this far off a flight's end (its first or last riser): the
+# body is 0.76 x 0.37 m, so turning in place sweeps 0.42 m round its centre.
+STEP_OFF_M = 0.55
+# Past the last flight: at least the same, on level ground. STAIRS_CLEAR_TOP_M
+# (0.4 m, the operator's) is the controller's walk-on from where the pitch
+# reads level, the hind legs already near the top; here the distance runs
+# from the top riser's edge, so it never goes below STEP_OFF_M.
+CLEAR_M = STEP_OFF_M
 # A goal counts as reached within this of its point (NavStep's own minimum).
 GOAL_TOLERANCE_M = 0.3
 # Each goal's time cap: at least this, or 3x its length at the stairs speed + 10 s.
@@ -136,8 +153,8 @@ def _heading(start, end) -> float:
     return math.atan2(end[1] - start[1], end[0] - start[0])
 
 
-def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_m: float = 0.4,
-                     floor: Optional[int] = None) -> List[StairsGoal]:
+def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_m: float = CLEAR_M,
+                     floor: Optional[int] = None, step_off_m: float = STEP_OFF_M) -> List[StairsGoal]:
     """The walk's goals on the staircase's centre line, in travel order, in
     the frame of the plan's path (the lower floor's, for a staircase). See the
     module docstring. Raises ValueError on a plan with no flight or a
@@ -150,6 +167,10 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
     goals: List[StairsGoal] = []
     flights = [i for i, (kind, _s, _e) in enumerate(segs) if kind == "flight"]
     first, last = flights[0], flights[-1]
+
+    def off(point, heading, d):
+        return point[0] + d * math.cos(heading), point[1] + d * math.sin(heading)
+
     for i, (kind, s, e) in enumerate(segs):
         run = math.hypot(e[0] - s[0], e[1] - s[1])
         if not math.isfinite(run) or run < 1e-3:
@@ -158,16 +179,41 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
         if kind == "flight":
             n_flight = flights.index(i) + 1
             if i == first and (not segs[:i]):
-                goals.append(StairsGoal(s[0], s[1], h, floor, f"Stairs: line up on flight {n_flight}", "align"))
+                ax, ay = off(s, h, -step_off_m)
+                goals.append(StairsGoal(ax, ay, h, floor, f"Stairs: line up on flight {n_flight}", "align"))
             n = max(1, math.ceil(run / spacing_m - 1e-9))
             for k in range(1, n + 1):
                 f = k / n
                 goals.append(StairsGoal(s[0] + (e[0] - s[0]) * f, s[1] + (e[1] - s[1]) * f, h, floor,
                                         f"Stairs: flight {n_flight}, {k}/{n}", "flight"))
         else:
-            nxt = next((segs[j] for j in range(i + 1, len(segs)) if segs[j][0] == "flight"), None)
-            yaw = _heading(nxt[1], nxt[2]) if nxt is not None else h
-            goals.append(StairsGoal(e[0], e[1], yaw, floor, f"Stairs: landing {i + 1}", "landing"))
+            before = segs[i - 1] if i > 0 and segs[i - 1][0] == "flight" else None
+            nxt_i = next((j for j in range(i + 1, len(segs)) if segs[j][0] == "flight"), None)
+            nxt = segs[nxt_i] if nxt_i is not None else None
+            if nxt is None:
+                goals.append(StairsGoal(e[0], e[1], h, floor, f"Stairs: landing {i + 1}", "landing"))
+                continue
+            h_next = _heading(nxt[1], nxt[2])
+            n_next = flights.index(nxt_i) + 1
+            line_up = off(nxt[1], h_next, -step_off_m)
+            if before is None:
+                goals.append(StairsGoal(line_up[0], line_up[1], h_next, floor,
+                                        f"Stairs: line up on flight {n_next}", "landing"))
+                continue
+            h_before = _heading(before[1], before[2])
+            step_off = off(s, h_before, step_off_m)
+            ahead = ((line_up[0] - step_off[0]) * math.cos(h_before)
+                     + (line_up[1] - step_off[1]) * math.sin(h_before))
+            straight = abs(_wrap(h_next - h_before)) < math.radians(45.0)
+            if straight and ahead <= 0.0:
+                # A landing too short to stand on whole: walk through its middle.
+                goals.append(StairsGoal((s[0] + e[0]) / 2, (s[1] + e[1]) / 2, h_next, floor,
+                                        f"Stairs: landing {i + 1}", "landing"))
+                continue
+            goals.append(StairsGoal(step_off[0], step_off[1], h_before, floor,
+                                    f"Stairs: onto landing {i + 1}", "landing"))
+            goals.append(StairsGoal(line_up[0], line_up[1], h_next, floor,
+                                    f"Stairs: line up on flight {n_next}", "landing"))
     _kind, ls, le = segs[last]
     h = _heading(ls, le)
     if last == len(segs) - 1 and clear_m > 0:
@@ -206,7 +252,7 @@ class Nav2StairsTraversal:
         link: Any = None,
         enabled: bool = True,
         spacing_m: float = GOAL_SPACING_M,
-        clear_m: float = 0.4,
+        clear_m: float = CLEAR_M,
         speed_mps: Optional[float] = None,
     ) -> None:
         self._position = position
@@ -221,7 +267,7 @@ class Nav2StairsTraversal:
         self._obstacles_tried = False
         self.enabled = enabled
         self.spacing_m = spacing_m
-        self.clear_m = clear_m
+        self.clear_m = max(clear_m, STEP_OFF_M) if clear_m > 0 else clear_m
         self.speed_mps = speed_mps
         self._engaged = False
         self._on_flight = False
@@ -601,7 +647,7 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
         position=lambda: position.get_position() if position is not None else None,
         switch_floor=switch_floor, active_floor=active_floor, zone_check=zone_check,
         pin_avoidance=pin_avoidance, nav=nav, link=link, enabled=True,
-        clear_m=getattr(config, "stairs_clear_top_m", 0.4), speed_mps=speed,
+        clear_m=getattr(config, "stairs_clear_top_m", CLEAR_M), speed_mps=speed,
     )
     logger.warning("STAIRS_ENABLED with STAIRS_MODE=nav2: staircases are walked with Nav2 goals on the centre "
                    "line every %.1f m, capped at %s m/s (STAIRS_CLIMB_SPEED_MPS), %.2f m past the end",
