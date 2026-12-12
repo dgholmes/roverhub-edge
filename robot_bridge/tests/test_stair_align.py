@@ -9,6 +9,7 @@ flight 1 came.
 """
 import math
 
+import numpy as np
 import pytest
 
 from stair_align import (
@@ -49,8 +50,42 @@ def _off_flight_1(u=0.45):
     return (F1_TOP[0] + u * math.cos(H1), F1_TOP[1] + u * math.sin(H1), H1)
 
 
-def _check(plan, start, target, *, lat_tol=0.08, yaw_tol_deg=3.0):
+def _swept_ok(start, primitives, fs, length=0.76, width=0.37):
+    """Independent of the planner's own checker: walk every primitive in 1 deg /
+    1 cm steps and test the bare body rectangle (no margin), outline every 1 cm
+    plus its centre, against the free space."""
+    hl, hw = length / 2, width / 2
+    xs, ys = np.arange(-hl, hl + 1e-9, 0.01), np.arange(-hw, hw + 1e-9, 0.01)
+    outline = np.concatenate([np.column_stack([xs, np.full_like(xs, -hw)]), np.column_stack([xs, np.full_like(xs, hw)]),
+                              np.column_stack([np.full_like(ys, -hl), ys]), np.column_stack([np.full_like(ys, hl), ys]),
+                              [[0.0, 0.0]]])
+
+    def free_at(x, y, yaw):
+        c, s = math.cos(yaw), math.sin(yaw)
+        pts = np.column_stack([x + c * outline[:, 0] - s * outline[:, 1], y + s * outline[:, 0] + c * outline[:, 1]])
+        return bool(fs.free(pts).all())
+
+    x, y, yaw = start
+    assert free_at(x, y, yaw)
+    for p in primitives:
+        if isinstance(p, TurnInPlace):
+            n = max(1, int(abs(math.degrees(p.delta_rad))))
+            for i in range(1, n + 1):
+                assert free_at(x, y, yaw + p.delta_rad * i / n), f"turn sweeps out at {(x, y)}"
+            yaw += p.delta_rad
+        else:
+            n = max(1, int(abs(p.distance_m) / 0.01))
+            for i in range(1, n + 1):
+                d = p.distance_m * i / n
+                assert free_at(x + d * math.cos(yaw), y + d * math.sin(yaw), yaw), "straight leaves free space"
+            x, y = x + p.distance_m * math.cos(yaw), y + p.distance_m * math.sin(yaw)
+    return True
+
+
+def _check(plan, start, target, *, lat_tol=0.08, yaw_tol_deg=3.0, fs=None):
     assert isinstance(plan, AlignmentPlan), plan
+    if fs is not None:
+        assert _swept_ok(start, plan.primitives, fs)
     end = execute(start, plan.primitives)
     along, lat, dyaw = alignment_error(end, target, plan.standoff_m)
     assert abs(along) <= 0.02 and abs(lat) <= lat_tol and abs(math.degrees(dyaw)) <= yaw_tol_deg
@@ -69,7 +104,7 @@ def test_open_floor_squares_up_on_the_centre_line():
     target = StairTarget(4.0, 0.3, 0.0)               # first riser at x = 4 (flight beyond is blocked)
     start = (0.5, -1.2, math.radians(70))
     plan = plan_alignment(start, target, fs)
-    _check(plan, start, target)
+    _check(plan, start, target, fs=fs)
     assert plan.kind == "square-up"
     assert plan.standoff_m == pytest.approx(0.55)
     assert isinstance(plan.primitives[-1], Straight) and plan.primitives[-1].distance_m > 0
@@ -88,7 +123,7 @@ def test_pict_switchback_landing(depth):
     target = StairTarget(F2_BOT[0], F2_BOT[1], H2)
     start = _off_flight_1()
     plan = plan_alignment(start, target, fs)
-    end = _check(plan, start, target)
+    end = _check(plan, start, target, fs=fs)
     # it turned round: the robot came up facing H1, leaves facing H2 (~180 deg)
     assert abs(math.degrees(math.atan2(math.sin(end[2] - start[2]), math.cos(end[2] - start[2])))) > 170
 
@@ -100,7 +135,7 @@ def test_right_angle_landing():
     start = (0.43, 0.0, 0.0)                          # just off flight 1 (which climbed along +x)
     target = StairTarget(0.6, 0.6, math.pi / 2)       # flight 2 starts on the landing's left edge
     plan = plan_alignment(start, target, fs)
-    _check(plan, start, target)
+    _check(plan, start, target, fs=fs)
 
 
 def test_tiny_switchback_landing_09m():
@@ -111,7 +146,7 @@ def test_tiny_switchback_landing_09m():
     target = StairTarget(F2_BOT[0], F2_BOT[1], H2)
     start = _off_flight_1(0.43)
     plan = plan_alignment(start, target, fs, footprint=Footprint(margin=0.01))
-    _check(plan, start, target)
+    _check(plan, start, target, fs=fs)
     assert plan.standoff_m < 0.55
 
 
@@ -148,7 +183,7 @@ def test_small_lateral_error_in_a_tight_spot_is_corrected():
     target = StairTarget(1.0, 0.0, 0.0)
     start = (1.0 - 0.5, 0.15, 0.0)
     plan = plan_alignment(start, target, fs)
-    _check(plan, start, target)
+    _check(plan, start, target, fs=fs)
 
 
 def test_closed_loop_converges_with_execution_errors():
@@ -190,3 +225,20 @@ def test_target_from_a_body_frame_detection():
     assert t.heading_rad == pytest.approx(math.pi / 2 + 0.1)
     down = StairTarget.from_detection(Det(), (0, 0, 0), going_down=True)
     assert down.heading_rad == pytest.approx(0.1 - math.pi)
+
+
+def test_lattice_search_alone_plans_a_valid_shuffle():
+    """The bounded lattice (shuffles / three-point turns) is the planner's last
+    resort and no scenario above reaches it, so run it directly. Facing away
+    from the flight, 6 cm off the middle of a 0.95 m strip: the full turn
+    (0.90 m disc) does not fit where it stands, so it must back up, turn a
+    little, back up again and turn round there. Every swept pose is checked
+    independently of the planner."""
+    from stair_align import AlignParams, _Checker, _lattice
+    fs = FreeSpace.from_polygons([_rect(0, 0, 0, -1.5, 1.2, -0.475, 0.475)], resolution=0.01)
+    target = StairTarget(1.2, 0.0, 0.0)
+    start = (0.0, 0.06, math.pi)
+    plan = _lattice(_Checker(fs, Footprint()), start, (1.2 - 0.55, 0.0, 0.0), 0.55, AlignParams())
+    assert plan is not None and plan.kind == "lattice"
+    assert sum(isinstance(p, Straight) and p.distance_m < 0 for p in plan.primitives) >= 2
+    _check(plan, start, target, fs=fs)

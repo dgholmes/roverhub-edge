@@ -40,10 +40,18 @@ from stair_detector import (  # noqa: E402
     lidar_cloud_to_body,
 )
 
-# base_link -> lidar on the X1 backpack (nav.launch.py lidar_x / lidar_y; yaw
-# measured -1 deg, taken as 0). z is left at 0: heights are then relative to
-# the lidar, and the floor is found from the points.
-MOUNT = SensorMount(x=0.234, y=0.015, z=0.0)
+# base_link -> lidar on the X1 backpack: x, y from nav.launch.py (lidar_x /
+# lidar_y; yaw measured -1 deg, taken as 0); roll and pitch MEASURED from the
+# Livox accelerometer with the robot standing still on the 2F floor at the end
+# of this bag (frames 948-959): roll -1.59 deg, pitch 20.49 deg nose-down. z is
+# left at 0, so heights are relative to the lidar.
+MOUNT = SensorMount(x=0.234, y=0.015, z=0.0, roll=math.radians(-1.59), pitch=math.radians(20.49))
+# The floor, relative to the lidar, standing: measured on the same frames
+# (median of estimate_ground_z, -0.567 m). Passed as the ground guess: without
+# it the lowest level in view at the foot of the flight is tread 1, not the
+# floor (the lidar cannot see the floor at its feet), and every edge comes out
+# one tread too far.
+GROUND_Z = -0.567
 
 
 def _wrap(a: float) -> float:
@@ -91,6 +99,7 @@ def main(argv=None):
     ap.add_argument("--csv", required=True)
     ap.add_argument("--png")
     ap.add_argument("--every", type=int, default=1)
+    ap.add_argument("--no-ground", action="store_true", help="estimate the floor from the points only")
     args = ap.parse_args(argv)
 
     d = np.load(args.npz)
@@ -117,7 +126,7 @@ def main(argv=None):
         raw = raw[np.linalg.norm(raw, axis=1) > 0.1]
         body = lidar_cloud_to_body(raw, MOUNT, sensor_accel=acc)
         tic = time.perf_counter()
-        det = detect_stairs(body, ground_z=None, sensor_xy=(MOUNT.x, MOUNT.y))
+        det = detect_stairs(body, ground_z=None if args.no_ground else GROUND_Z, sensor_xy=(MOUNT.x, MOUNT.y))
         row["ms"] = round((time.perf_counter() - tic) * 1000)
         if det is not None:
             row.update(direction=det.direction, edge_x=round(det.edge_xy[0], 3), edge_y=round(det.edge_xy[1], 3),

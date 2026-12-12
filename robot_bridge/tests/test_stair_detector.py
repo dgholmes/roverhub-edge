@@ -280,3 +280,17 @@ def test_tall_structures_and_floors_are_masked():
                                                                  np.zeros(5000)])])
     assert sd.tall_structure_mask(pts)[:100].all()
     assert sd.large_plane_mask(pts)[-5000:].all()
+
+
+def test_floor_out_of_view_needs_the_ground_height():
+    """Robot 0.8 m from the first riser: the pitched lidar cannot see the floor
+    at its feet, so the lowest level in view is tread 1. With the ground height
+    (mount z + body height) the first riser is extrapolated down the lattice;
+    without it the result is trusted less."""
+    f = Flight(start_xy=(0.8, 0.0), heading=0.0, side_walls=False)
+    pts = body_scan(flight_surfaces(f, floor_before=0.0))
+    given = sd.detect_stairs(pts, ground_z=0.0)
+    assert given is not None and not given.ground_observed
+    assert abs(_edge_err(given, f)[0]) <= 0.06
+    guessed = sd.detect_stairs(pts, ground_z=None)
+    assert guessed is None or abs(_edge_err(guessed, f)[0]) <= 0.06 or guessed.confidence <= 0.7

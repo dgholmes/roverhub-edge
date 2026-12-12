@@ -82,7 +82,7 @@ lazily (the stairs step), or accept numpy as a bridge dependency.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -592,6 +592,11 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
     if g is None:
         return None
     ground_observed = observed is not None
+    # without a ground height from the mount, the "floor" may be the first
+    # tread: a nose-down lidar cannot see the floor at its feet, and the
+    # lowest level in view at the foot of a flight IS tread 1 (2026-12-11 bag:
+    # 0.15 m above the floor the same robot stood on later). Trust it less.
+    ground_given = ground_z is not None
 
     p = p[(p[:, 2] >= g - 3.0) & (p[:, 2] <= g + 3.0)]
     p = _voxel(p, prm.voxel_m)
@@ -634,6 +639,8 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
     best: Optional[StairDetection] = None
     for _, yaw, slope, c, _ in ranked[:prm.refine]:
         det = _evaluate(p, w, yaw, slope, c, g, ground_observed, prm, prior)
+        if det is not None and not ground_given:
+            det = replace(det, confidence=det.confidence * 0.7)
         if det is not None and (best is None or _rank(det) > _rank(best)):
             best = det
     if best is not None and best.confidence >= prm.min_confidence:
