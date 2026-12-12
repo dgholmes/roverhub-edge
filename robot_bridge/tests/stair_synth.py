@@ -189,7 +189,7 @@ def scan(surfaces: np.ndarray, sensor_xyz=(0.234, 0.0, 0.55), *, sensor_pitch_de
     n_az = int(round(360.0 / res_deg))
     reach = np.minimum(4, np.round(0.5 * np.degrees(splat_m / np.maximum(rng_[idx], 0.1)) / res_deg)).astype(int)
     reach = np.maximum(reach, 0)
-    cells, ranges, owners = [], [], []
+    cells, ranges = [], []
     for da in range(-4, 5):
         for de in range(-4, 5):
             sel = reach >= max(abs(da), abs(de))
@@ -197,10 +197,8 @@ def scan(surfaces: np.ndarray, sensor_xyz=(0.234, 0.0, 0.55), *, sensor_pitch_de
                 continue
             cells.append(((ia[sel] + da) % n_az) * 100000 + (ie[sel] + de))
             ranges.append(rng_[idx[sel]])
-            owners.append(idx[sel])
     cell = np.concatenate(cells)
     rr = np.concatenate(ranges)
-    own = np.concatenate(owners)
     order = np.lexsort((rr, cell))
     cs = cell[order]
     first = np.ones(len(cs), bool)

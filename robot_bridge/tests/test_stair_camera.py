@@ -72,3 +72,90 @@ def test_fuse_reports_the_prior_offset():
     out = fuse(lidar, None, None, prior)
     assert out.prior_offset is not None and not out.prior_offset.agrees
     assert out.prior_offset.lateral_m == pytest.approx(-0.5, abs=0.12)
+
+
+# --- elevation filter and direction-weighted fusion (2026-12-12, round 2) ---
+
+CAM_X1 = sd.SensorMount(x=0.35, y=0.0, z=0.45, pitch=math.radians(10.0))   # camera ~0.45 m over the floor
+
+
+def _image_line(p0, p1, mount=CAM_X1):
+    """(theta, rho) of the image line through two body-frame points."""
+    from stair_camera import project_points
+    (u0, v0, _), (u1, v1, _) = project_points(np.array([p0, p1], float), K, mount)
+    theta = math.atan2(u1 - u0, -(v1 - v0))        # the line's normal
+    if theta < 0:
+        theta += math.pi
+    rho = u0 * math.cos(theta) + v0 * math.sin(theta)
+    return theta, rho
+
+
+def _horizontal_3d_line(dist, heading, z, mount=CAM_X1):
+    """Two points of a horizontal line `dist` ahead, square to `heading`."""
+    c, s = math.cos(heading), math.sin(heading)
+    mid = np.array([mount.x + dist * c, dist * s, z])
+    across = np.array([-s, c, 0.0])
+    return mid - 0.5 * across, mid + 0.5 * across
+
+
+def test_line_elevation_is_where_the_line_lies():
+    from stair_camera import line_elevation_deg
+    r = sd._level_body_rotation(sd.rotation_rpy(0.0, 0.0)) @ CAM_X1.rotation()
+    for dist, dz in ((2.0, -0.45), (1.5, -0.30), (4.0, 0.5), (8.0, -0.1)):
+        th, rho = _image_line(*_horizontal_3d_line(dist, 0.0, CAM_X1.z + dz))
+        assert line_elevation_deg(th, rho, K.matrix(), r) == pytest.approx(
+            math.degrees(math.atan2(dz, dist)), abs=0.3)
+
+
+def test_horizon_lines_are_ill_conditioned_and_left_out(monkeypatch):
+    """Why the filter: half a degree of image tilt on a line at ~1 deg of
+    elevation swings its 3-D direction by tens of degrees; on a nosing at
+    -14 deg, by about 2. So three nosings 1.5-2.1 m ahead beat four stronger
+    edges at camera height 6-9 m off (a shelf, a window sill)."""
+    import stair_camera
+    from stair_camera import _line_direction_3d
+    r = sd._level_body_rotation(sd.rotation_rpy(0.0, 0.0)) @ CAM_X1.rotation()
+
+    def swing(dist, dz):
+        th, rho = _image_line(*_horizontal_3d_line(dist, 0.0, CAM_X1.z + dz))
+        a = _line_direction_3d(th, rho, K.matrix(), r)
+        b = _line_direction_3d(th + math.radians(0.5), rho, K.matrix(), r)
+        return math.degrees(math.acos(min(1.0, abs(float(a @ b)))))
+    assert swing(7.0, 0.1) > 10.0
+    assert swing(1.8, -0.45) < 2.5
+
+    stairs = [_image_line(*_horizontal_3d_line(1.5 + 0.3 * i, 0.2, 0.164 * i)) + (300.0,) for i in range(3)]
+    far = [_image_line(*_horizontal_3d_line(6.0 + i, -0.6, CAM_X1.z + 0.1)) + (600.0,) for i in range(4)]
+    monkeypatch.setattr(stair_camera, "find_horizontal_lines", lambda gray: stairs + far)
+    hint = rgb_stair_hint(np.zeros((480, 640)), K, CAM_X1)
+    assert hint is not None and _mod_pi_deg(hint.heading_rad, 0.2) <= 1.0
+    assert hint.lines == 3
+
+
+def _down(conf, edge=(2.0, 0.0), heading=math.pi, steps=4):
+    base = _det(conf=conf)
+    return dataclasses.replace(base, direction="down", edge_xy=edge, heading_rad=heading, steps_seen=steps,
+                               edge_line=((edge[0], edge[1] + 0.5), (edge[0], edge[1] - 0.5)))
+
+
+def test_fuse_going_down_trusts_depth_and_the_lidar_drop_edge():
+    depth = _down(0.6, edge=(2.12, 0.03))
+    drop = _down(0.45, edge=(2.0, 0.0), steps=0)            # lidar from the top floor: the edge only
+    out = fuse(drop, depth)
+    assert out.source == "depth"
+    assert out.detection.steps_seen == 4                     # depth's steps ...
+    assert out.detection.edge_xy == (2.0, 0.0)               # ... placed by the lidar's edge
+    # a lidar drop edge somewhere else does not move it
+    assert fuse(_down(0.45, edge=(3.0, 0.0), steps=0), depth).detection.edge_xy == (2.12, 0.03)
+    # going up the lidar still leads
+    assert fuse(_det(conf=0.6), _det(conf=0.7)).source == "lidar"
+
+
+def test_rgb_counts_for_less_going_down():
+    up = _det()
+    hint = RgbStairHint(heading_rad=up.heading_rad + math.radians(4.0), confidence=0.5, lines=5,
+                        spread_deg=1.0, image_lines=())
+    moved_up = fuse(up, None, hint).detection.heading_rad - up.heading_rad
+    down = dataclasses.replace(up, direction="down")
+    moved_down = fuse(down, None, hint).detection.heading_rad - down.heading_rad
+    assert moved_down == pytest.approx(moved_up / 3.0, rel=0.05)
