@@ -42,15 +42,19 @@ from stair_detector import (  # noqa: E402
 
 # base_link -> lidar on the X1 backpack: x, y from nav.launch.py (lidar_x /
 # lidar_y; yaw measured -1 deg, taken as 0); roll and pitch MEASURED from the
-# Livox accelerometer with the robot standing still on the 2F floor at the end
-# of this bag (frames 948-959): roll -1.59 deg, pitch 20.49 deg nose-down. z is
-# left at 0, so heights are relative to the lidar.
+# Livox accelerometer with the robot standing still on the ground floor, back
+# down at the end of this bag (frames 948-959): roll -1.59 deg, pitch 20.49 deg
+# nose-down. z is left at 0, so heights are relative to the lidar.
 MOUNT = SensorMount(x=0.234, y=0.015, z=0.0, roll=math.radians(-1.59), pitch=math.radians(20.49))
 # The floor, relative to the lidar, standing: measured on the same frames
 # (median of estimate_ground_z, -0.567 m). Passed as the ground guess: without
 # it the lowest level in view at the foot of the flight is tread 1, not the
 # floor (the lidar cannot see the floor at its feet), and every edge comes out
-# one tread too far.
+# one tread too far. Sensitivity on the foot frames: -0.567 and -0.62 give the
+# same edge (0.88 m), -0.67 puts it one tread nearer in 30 % of frames, so the
+# caller's floor must be good to about a third of a riser. It is a STANDING
+# value: on the flight (body pitched) or a landing it is wrong; pass
+# --no-ground there (or a per-posture height from the body).
 GROUND_Z = -0.567
 
 

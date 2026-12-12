@@ -293,4 +293,5 @@ def test_floor_out_of_view_needs_the_ground_height():
     assert given is not None and not given.ground_observed
     assert abs(_edge_err(given, f)[0]) <= 0.06
     guessed = sd.detect_stairs(pts, ground_z=None)
-    assert guessed is None or abs(_edge_err(guessed, f)[0]) <= 0.06 or guessed.confidence <= 0.7
+    # a floor found from the points alone is trusted less than one given
+    assert guessed is None or guessed.confidence < given.confidence
