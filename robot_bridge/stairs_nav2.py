@@ -135,7 +135,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
-from stairs_alignment import (AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior, descent_anchor,
+from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior, descent_anchor,
                                landing_fit_problem, landing_space, plan_flights, plan_masks)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
@@ -1255,7 +1255,7 @@ class Nav2StairsTraversal:
         self._changed()
         if approach_down:
             here = self._pose()
-            if here is not None and math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1]) < 1.4:
+            if here is not None and math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1]) < DETECT_DOWN_FROM_M - 0.05:
                 prims = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
                 if prims:
                     try:
@@ -1561,7 +1561,7 @@ def _takes(fn: Any, name: str) -> bool:
 
 def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_check, pin_avoidance,
                       nav, link=None, safety=None, odometry=None, adapter=None, voice=None,
-                      publish=None) -> Optional[Nav2StairsTraversal]:
+                      publish=None, aligner=None) -> Optional[Nav2StairsTraversal]:
     """The nav2 stairs walk, or None with STAIRS_ENABLED off.
 
     `safety`, `odometry` (stairs_wiring.make_odometry), `adapter` (its
@@ -1582,6 +1582,7 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
         level_pitch_deg=getattr(config, "stairs_level_pitch_deg", stairs_level.LEVEL_PITCH_DEG),
         level_hold_s=getattr(config, "stairs_level_hold_s", stairs_level.LEVEL_HOLD_S),
         flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", FLIGHT_YAW_RATE_MAX),
+        aligner=aligner,
     )
     if adapter is not None:
         adapter.state_guard = traversal.state_refusal
@@ -1593,11 +1594,19 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
     return traversal
 
 
-def choose_stairs(config, *, controller: Callable[[], Any], nav2: Callable[[], Any]) -> Tuple[Any, Any]:
-    """(stairs controller, nav2 traversal) by STAIRS_MODE: exactly one builder
-    is called, and the other is None. Either is None with STAIRS_ENABLED off."""
-    if getattr(config, "stairs_mode", "nav2") == "controller":
+def choose_stairs(config, *, controller: Callable[[], Any], nav2: Callable[[], Any],
+                  hybrid: Optional[Callable[[Any], Any]] = None) -> Tuple[Any, Any]:
+    """(stairs controller, walk the host drives) by STAIRS_MODE. "controller":
+    (controller, None). "nav2": (None, nav2 walk). "hybrid" (the default):
+    (controller, hybrid walk over it) -- the controller is returned for its
+    restart recovery; the hybrid is what the sender and the executor use.
+    Either is None with STAIRS_ENABLED off."""
+    mode = getattr(config, "stairs_mode", "hybrid")
+    if mode == "controller":
         return controller(), None
+    if mode == "hybrid" and hybrid is not None:
+        c = controller()
+        return c, (hybrid(c) if c is not None else None)
     return None, nav2()
 
 

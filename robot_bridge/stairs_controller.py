@@ -133,7 +133,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
-from stairs_alignment import (AlignmentRefused, AlignmentStopped, FlightPrior, carry, carry_polygon,
+from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, FlightPrior, carry, carry_polygon,
                                carry_prior, descent_anchor, landing_fit_problem, landing_space, plan_flights,
                                plan_masks)
 from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
@@ -694,7 +694,7 @@ class StairsController:
         if here is None:
             return
         edge_d = math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1])
-        if edge_d >= 1.5 - 0.1:
+        if edge_d >= DETECT_DOWN_FROM_M - 0.05:
             return
         plan = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
         if plan is None:

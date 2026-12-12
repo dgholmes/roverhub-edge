@@ -138,6 +138,7 @@ def build_stairs_controller(
     avoidance_walking: Optional[Callable[[bool], None]] = None,
     drive=None, sdk_state: Optional[Callable[[], Optional[str]]] = None,
     robot_type: Optional[Callable[[], Optional[str]]] = None,
+    aligner=None,
 ) -> Optional[StairsController]:
     """The controller, or None with STAIRS_ENABLED off.
 
@@ -199,6 +200,7 @@ def build_stairs_controller(
         driver=(ChannelStairsDrive(drive, sdk_state=sdk_state or (lambda: None),
                                    robot_type=robot_type or (lambda: "quad"))
                 if drive is not None else None),
+        aligner=aligner,
     )
     adapter.state_guard = controller.state_refusal
     logger.warning("STAIRS_ENABLED: the stairs controller is on (drive %s, speed ratio %s, vx %s, yaw sign %+g, "

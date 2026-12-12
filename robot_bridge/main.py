@@ -63,6 +63,8 @@ from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
 from staircases import staircase_file_for
+from stairs_alignment import PlanningGridFreeSpace, StairsAligner, planning_yaml_finder
+from stairs_hybrid import build_hybrid_stairs
 from stairs_nav2 import build_nav2_stairs, choose_stairs
 from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
 from voice_lines import VoiceLines
@@ -1035,8 +1037,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             executor.active_run if executor is not None else None,
             BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
             greeter=greeter.status() if greeter is not None else None,
-            stairs=(stairs_controller.state_dict() if stairs_controller is not None
-                    else stairs_nav2.state_dict() if stairs_nav2 is not None else None),
+            # The walk the sender answers to: the hybrid's (which defers to
+            # the controller on a flight and in a restart's hold), nav2's, or
+            # the controller's alone.
+            stairs=(stairs_nav2.state_dict() if stairs_nav2 is not None
+                    else stairs_controller.state_dict() if stairs_controller is not None else None),
         )
 
     def publish_state() -> None:
@@ -1517,25 +1522,36 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # restart (the nav2 walk does not persist where it is).
     stairs_odometry = make_odometry(lambda: reader.last_snapshot if reader is not None else None,
                                     lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu)
+    # Lining up with every flight before stepping on it (stairs_alignment):
+    # the map's staircase, refined by the nav relay's stairs detector when it
+    # agrees, planned in the floor's planning grid.
+    stairs_aligner = StairsAligner(
+        link=nav_link, free_space=PlanningGridFreeSpace(planning_yaml_finder(getattr(config, "nav_env_file", ""))),
+        lidar_height_m=getattr(config, "stairs_lidar_standing_height_m", 0.567))
+    stairs_voice = VoiceLines(adapter, lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id,
+                                                                      api_key=config.cloud_api_key),
+                              estop_active=lambda: safety.estop_active,
+                              volume=lambda: getattr(adapter, "speak_volume", 1.0))
+    nav2_stairs_kwargs = dict(
+        position=position, switch_floor=resolve_switch_floor(sender, map_sync),
+        active_floor=lambda: latest_state.nav_floor_index,
+        zone_check=zone_gate.check if zone_gate is not None else None,
+        # Dobot's avoidance off for the whole staircase, across goals.
+        # The hold is made further down; read when a staircase starts.
+        pin_avoidance=lambda active: (avoidance_hold.pin(active) if avoidance_hold is not None else None),
+        # The costmaps' live obstacle layers and the collision monitor off
+        # for the staircase (nav_relay_process STAIRS OBSTACLES).
+        nav=nav, link=nav_link,
+        # The level check, the deferred E-Stop and the hold on a flight.
+        safety=safety, odometry=stairs_odometry, adapter=adapter,
+        voice=stairs_voice, publish=publish_state, aligner=stairs_aligner)
     stairs_controller, stairs_nav2 = choose_stairs(
         config,
-        nav2=lambda: build_nav2_stairs(
-            config, position=position, switch_floor=resolve_switch_floor(sender, map_sync),
-            active_floor=lambda: latest_state.nav_floor_index,
-            zone_check=zone_gate.check if zone_gate is not None else None,
-            # Dobot's avoidance off for the whole staircase, across goals.
-            # The hold is made further down; read when a staircase starts.
-            pin_avoidance=lambda active: (avoidance_hold.pin(active) if avoidance_hold is not None else None),
-            # The costmaps' live obstacle layers and the collision monitor off
-            # for the staircase (nav_relay_process STAIRS OBSTACLES).
-            nav=nav, link=nav_link,
-            # The level check, the deferred E-Stop and the hold on a flight.
-            safety=safety, odometry=stairs_odometry, adapter=adapter,
-            voice=VoiceLines(adapter, lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id,
-                                                                     api_key=config.cloud_api_key),
-                             estop_active=lambda: safety.estop_active,
-                             volume=lambda: getattr(adapter, "speak_volume", 1.0)),
-            publish=publish_state),
+        nav2=lambda: build_nav2_stairs(config, **nav2_stairs_kwargs),
+        # STAIRS_MODE=hybrid: over the controller; persisted for a restart.
+        hybrid=lambda controller: build_hybrid_stairs(config, controller=controller,
+                                                      persist=state_persister.set_stairs_state,
+                                                      **nav2_stairs_kwargs),
         controller=lambda: build_stairs_controller(
             config, adapter, sender=sender, safety=safety, state_persister=state_persister,
             publish_state=publish_state,
@@ -1554,12 +1570,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # DRIVE_CHANNEL=joy), as DRIVE and Nav2 do (stairs_drive.py).
             drive=drive, sdk_state=lambda: latest_state.sdk_state,
             robot_type=lambda: latest_state.robot_type,
+            aligner=stairs_aligner,
         ),
     )
-    if stairs_controller is not None:
-        sender.attach_stairs(stairs_controller, staircase_lookup)
-    elif stairs_nav2 is not None:
+    if stairs_nav2 is not None:
+        # nav2 or hybrid (the hybrid answers for its controller too).
         sender.attach_stairs(stairs_nav2, staircase_lookup)
+    elif stairs_controller is not None:
+        sender.attach_stairs(stairs_controller, staircase_lookup)
     else:
         sender.staircase_lookup = staircase_lookup
     if state_persister.restored_stairs is not None:
@@ -1641,7 +1659,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             adapter, robot_id=config.robot_id, nav=nav, position=position,
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
-            stairs_traversal=stairs_controller if stairs_controller is not None else stairs_nav2,
+            stairs_traversal=stairs_nav2 if stairs_nav2 is not None else stairs_controller,
             staircase_lookup=sender.lookup_staircase,
         ),
         make_reporter_factory(config, connection,

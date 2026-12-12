@@ -503,12 +503,28 @@ def _nav2(config):
                              pin_avoidance=None, nav=None)
 
 
-def test_stairs_mode_defaults_to_nav2(make_config):
+def _hybrid(config, controller):
+    from stairs_hybrid import build_hybrid_stairs
+    return build_hybrid_stairs(config, controller=controller, position=None, switch_floor=None, active_floor=None,
+                               zone_check=None, pin_avoidance=None, nav=None)
+
+
+def test_stairs_mode_defaults_to_hybrid(make_config):
+    from stairs_hybrid import HybridStairsTraversal
     config = make_config(stairs_enabled=True)
-    assert config.stairs_mode == "nav2"
-    controller, nav2 = choose_stairs(config, controller=lambda: _controller(config), nav2=lambda: _nav2(config))
-    assert controller is None and isinstance(nav2, Nav2StairsTraversal)
-    assert nav2.unsupported_reason("quad") is None and nav2.unsupported_reason("wheel") is not None
+    assert config.stairs_mode == "hybrid"
+    controller, walk = choose_stairs(config, controller=lambda: _controller(config), nav2=lambda: _nav2(config),
+                                     hybrid=lambda c: _hybrid(config, c))
+    assert isinstance(controller, StairsController) and isinstance(walk, HybridStairsTraversal)
+    assert walk.controller is controller and walk.wants_walk
+    assert walk.unsupported_reason("quad") is None and walk.unsupported_reason("wheel") is not None
+
+
+def test_stairs_mode_nav2_builds_the_nav2_walk(make_config):
+    config = make_config(stairs_enabled=True, stairs_mode="nav2")
+    controller, nav2 = choose_stairs(config, controller=lambda: _controller(config), nav2=lambda: _nav2(config),
+                                     hybrid=lambda c: _hybrid(config, c))
+    assert controller is None and type(nav2) is Nav2StairsTraversal
 
 
 def test_stairs_mode_controller_still_builds_the_controller(make_config):
@@ -531,7 +547,7 @@ def test_stairs_mode_from_the_environment(monkeypatch):
     monkeypatch.setenv("STAIRS_MODE", "Controller")
     assert BridgeConfig.from_env().stairs_mode == "controller"
     monkeypatch.delenv("STAIRS_MODE")
-    assert BridgeConfig.from_env().stairs_mode == "nav2"
+    assert BridgeConfig.from_env().stairs_mode == "hybrid"
 
 
 # --- live obstacles off for the walk ---------------------------------------------------------------

@@ -36,6 +36,7 @@ a bridge that never aligns (STAIRS_ENABLED off) never loads it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import os
@@ -90,6 +91,9 @@ class FlightPrior:
     riser_m: Optional[float] = None
     steps: Optional[int] = None
     label: str = "flight"
+    # Run per tread (flight run / (steps - 1)): the detector needs riser AND
+    # tread to confirm a down flight from the top (it cannot measure them there).
+    tread_m: Optional[float] = None
 
     @property
     def face_heading(self) -> float:
@@ -98,7 +102,7 @@ class FlightPrior:
 
     def link_prior(self) -> Dict[str, Any]:
         return {"edge_mid_map": [self.edge_xy[0], self.edge_xy[1]], "heading_map_rad": self.ascent_heading,
-                "riser_m": self.riser_m, "width_m": self.width_m, "steps": self.steps}
+                "riser_m": self.riser_m, "tread_m": self.tread_m, "width_m": self.width_m, "steps": self.steps}
 
     def detect_pose(self, distance_m: float = DETECT_DOWN_FROM_M) -> Pose:
         """On the centre line `distance_m` back from the edge, facing the flight."""
@@ -115,10 +119,11 @@ def flight_prior(start_xyz, end_xyz, *, direction: str, width_m: Optional[float]
     travel = math.atan2(ey - sy, ex - sx)
     ascent = travel if direction == "up" else _wrap(travel + math.pi)
     rise = abs(ez - sz)
+    run = math.hypot(ex - sx, ey - sy)
     riser = rise / steps if steps else None
-    return FlightPrior(edge_xy=(sx, sy), ascent_heading=ascent, direction=direction,
-                       run_m=math.hypot(ex - sx, ey - sy), width_m=width_m, riser_m=riser, steps=steps,
-                       label=label)
+    tread = run / (steps - 1) if steps and steps > 1 else None
+    return FlightPrior(edge_xy=(sx, sy), ascent_heading=ascent, direction=direction, run_m=run, width_m=width_m,
+                       riser_m=riser, steps=steps, label=label, tread_m=tread)
 
 
 def carry(pose: Pose, src: Pose, dst: Pose) -> Pose:
@@ -132,8 +137,7 @@ def carry(pose: Pose, src: Pose, dst: Pose) -> Pose:
 
 def carry_prior(prior: FlightPrior, src: Pose, dst: Pose) -> FlightPrior:
     x, y, h = carry((prior.edge_xy[0], prior.edge_xy[1], prior.ascent_heading), src, dst)
-    return FlightPrior(edge_xy=(x, y), ascent_heading=h, direction=prior.direction, run_m=prior.run_m,
-                       width_m=prior.width_m, riser_m=prior.riser_m, steps=prior.steps, label=prior.label)
+    return dataclasses.replace(prior, edge_xy=(x, y), ascent_heading=h)
 
 
 def flight_mask(start_xy, end_xy, width_m: Optional[float], default_width_m: float = 1.2) -> Polygon:

@@ -1,0 +1,301 @@
+"""STAIRS_MODE=hybrid (the default from 2026-12-12): Nav2 on level ground,
+the stairs controller on every flight (spec 2026-12-12 section 2).
+
+WHAT EACH DOES. Nav2 goals (stairs_nav2.Nav2StairsTraversal, whose walk this
+is) take the robot to the foot of the staircase, across every landing and off
+the top -- the parts where a planner and the costmaps help. Before every flight
+the robot is lined up with it (stairs_alignment; the line-up's turns and
+straights run as the controller's own level-ground primitives, never Nav2's
+loose 0.35 rad yaw tolerance). Each flight is then walked by the controller
+(stairs_controller.traverse(only_segment=...)): one straight walk up or down
+the centre line, its yaw a capped trim, until the pitch reads level on the
+ground past it. The floor switch at the top (or first, at the top going down)
+is the nav2 walk's.
+
+FALLBACKS -- decided ONLY on level ground, never once a foot is on a flight,
+never with a stop or an E-Stop pending, each one reported in
+StairsState.fallbacks and logged:
+
+  * the controller cannot START a flight (stairs_controller.CannotStartFlight:
+    no fresh odometry, no level baseline, no live pose, the speed or gait
+    refused, the drive unusable, or a drive that sends and does not move the
+    robot in NO_PROGRESS_S at the foot) -> that flight is walked with the nav2
+    walk's own centre-line goals: the same level gate at its end, the same
+    deferred E-Stop and the same yaw lock. "No climb" (level all the way: the
+    wrong stairs) is NOT a fallback: it fails the step.
+  * Nav2 cannot reach a level goal (the approach, a landing line-up, the exit):
+    refused, no route, stalled outside its tolerance -> the controller's
+    primitives take the robot there: turn in place to face it, walk straight,
+    turn to the goal's heading (no crab).
+
+WHO ANSWERS THE SENDER. While the controller walks a flight, every call of
+the sender's protocol (request_stop, estop_deferred, hold_now, stop_and_settle,
+budget_s, state_refusal, on_flight ...) is the controller's; otherwise the
+nav2 walk's. The adapter's state guard is this object's: either walker's
+refusal refuses. A hold on a flight stands (balance_stand), from either.
+
+RESTART. The walk persists where it is (the hybrid's own state between
+flights, the controller's on one); after a restart the controller's
+recover_after_restart holds a robot saved on a flight standing and calls for
+help, and nothing resumes the climb.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, Callable, List, Optional
+
+from stairs_alignment import AlignmentStopped, carry, primitives_to
+from stairs_controller import CannotStartFlight, StopDecision
+from stairs_nav2 import STALL_REASONS, Nav2StairsTraversal, StairsGoal, _heading, _segments
+from stairs_step import StairsPlan, StairsStopped
+
+logger = logging.getLogger("robot_bridge.stairs_hybrid")
+
+# A level goal Nav2 could not reach falls back to the controller on these
+# reasons only (a cancel, a stop or a zone refusal never does).
+LEVEL_FALLBACK_REASONS = frozenset(STALL_REASONS | {"refused", "rejected", "goal_rejected", "nav2_rejected",
+                                                    "planner_failed", "no_path"})
+
+
+class HybridStairsTraversal(Nav2StairsTraversal):
+    """Nav2 on level ground, the controller on the flights (module docstring)."""
+
+    def __init__(self, *, controller: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.controller = controller
+        self._sub_active = False
+
+    # --- which walker answers -------------------------------------------------------
+
+    def _sub(self) -> Any:
+        c = self.controller
+        return c if c is not None and getattr(c, "engaged", False) else None
+
+    @property
+    def engaged(self) -> bool:
+        return self._engaged or self._sub() is not None
+
+    @property
+    def on_flight(self) -> bool:
+        sub = self._sub()
+        if sub is not None:
+            return bool(sub.on_flight)
+        return self._on_flight or self.left_on_flight
+
+    @property
+    def left_on_flight(self) -> bool:
+        c = self.controller
+        return bool(Nav2StairsTraversal.left_on_flight.fget(self)) or bool(
+            c is not None and getattr(c, "left_on_flight", False))
+
+    @property
+    def estop_deferred(self) -> bool:
+        sub = self._sub()
+        if sub is not None:
+            return bool(sub.estop_deferred)
+        return bool(Nav2StairsTraversal.estop_deferred.fget(self))
+
+    @property
+    def held_on_flight(self) -> bool:
+        sub = self._sub()
+        if sub is not None:
+            return bool(getattr(sub, "held_on_flight", False))
+        return self._held_by_estop
+
+    def request_stop(self, trigger: str) -> StopDecision:
+        sub = self._sub()
+        if sub is not None:
+            if trigger in ("take_control", "stop_mission") and self._release_pending is None and self._engaged:
+                self._release_pending = trigger
+            return sub.request_stop(trigger)
+        if not self._engaged and self.controller is not None and getattr(self.controller, "left_on_flight", False):
+            return self.controller.request_stop(trigger)
+        return super().request_stop(trigger)
+
+    async def hold_now(self) -> None:
+        sub = self._sub()
+        if sub is not None:
+            await sub.hold_now()
+            return
+        await super().hold_now()
+
+    async def cut_motors_now(self) -> None:
+        await self.hold_now()
+
+    async def cut(self) -> None:
+        sub = self._sub()
+        if sub is not None:
+            await sub.cut()
+
+    async def stop_and_settle(self, trigger: str, timeout_s: Optional[float] = None) -> bool:
+        sub = self._sub()
+        if sub is not None:
+            return await sub.stop_and_settle(trigger, timeout_s)
+        return await super().stop_and_settle(trigger, timeout_s)
+
+    def budget_s(self) -> float:
+        sub = self._sub()
+        if sub is not None:
+            return float(sub.budget_s())
+        return super().budget_s()
+
+    def publish_state(self) -> None:
+        sub = self._sub()
+        if sub is not None:
+            sub.publish_state()
+            return
+        super().publish_state()
+
+    def state_refusal(self, target: str) -> Optional[str]:
+        c = self.controller
+        if c is not None:
+            why = c.state_refusal(target)
+            if why is not None:
+                return why
+        return super().state_refusal(target)
+
+    def state_dict(self) -> Optional[dict]:
+        sub = self._sub()
+        if sub is not None:
+            d = sub.state_dict()
+            if d is not None:
+                d = dict(d)
+                d["walker"] = "controller"
+                d["fallbacks"] = list(self.fallbacks)
+                d["alignment"] = self.alignment_note or d.get("alignment")
+            return d
+        return super().state_dict()
+
+    def _walker_now(self) -> str:
+        return "nav2"
+
+    def _fallback(self, line: str) -> None:
+        logger.error("STAIRS (hybrid) FALLBACK: %s", line)
+        self.fallbacks.append(line)
+        self._changed()
+
+    # --- the flights -----------------------------------------------------------------
+
+    async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
+                                   may_continue: Callable[[], bool]) -> Optional[int]:
+        """The controller walks the flight starting at goals[i]; returns the
+        goal to go on from (past the flight's goals and its step-off). On a
+        CannotStartFlight: None (walked with Nav2 goals, reported)."""
+        c = self.controller
+        if c is None or self._deferred_estop:
+            return None
+        if not may_continue():
+            raise StairsStopped("stop", self._where(goals[i], True, plan), f"before {goals[i].label}")
+        seg = goals[i].segment
+        segs = _segments(plan)
+        n_flight = sum(1 for k, _s, _e in segs[:seg + 1] if k == "flight")
+        start_pose = self._start_pose_for(plan, seg)
+        self._sub_active = True
+        self.phase = "flight"
+        try:
+            await c.traverse(plan, only_segment=seg, fallback_ok=True, start_pose=start_pose)
+        except CannotStartFlight as exc:
+            if not may_continue() or self._deferred_estop or c.on_flight:
+                # Never decided with a stop pending or off level ground.
+                raise StairsStopped("stop", self._where(goals[i], True, plan), str(exc)) from None
+            self._fallback(f"flight {n_flight}: the controller could not start ({exc}) -- walked with Nav2 goals")
+            return None
+        except StairsStopped as stopped:
+            last = not any(k == "flight" for k, _s, _e in segs[seg + 1:])
+            if (stopped.trigger == "estop" and last and stopped.where != "flight"
+                    and self._needs_switch(plan) and plan.direction == "up"):
+                # Cut on level ground past the top: the floor follows the robot.
+                why = await self._switch_after_estop(plan)
+                raise StairsStopped("estop", "landing", stopped.detail + (
+                    "; floor switched" if why is None else
+                    f"; floor NOT switched ({why}) -- the robot is on floor {plan.end_floor}: set its floor and "
+                    "position (SET_FLOOR with its position) before it walks")) from None
+            raise
+        finally:
+            self._sub_active = False
+            self._aligned = None
+            self._on_flight = False
+            self._changed()
+        j = i
+        while j < len(goals) and goals[j].kind == "flight" and goals[j].segment == seg:
+            j += 1
+        if j < len(goals) and roles[j] == "step_off":
+            j += 1
+        return j
+
+    def _start_pose_for(self, plan: StairsPlan, seg: int):
+        """Where the robot stands in the plan's frame: relative to the edge it
+        was just lined up on (a detected edge moves the centre line with it),
+        else the live pose."""
+        here = self._pose()
+        if here is None:
+            return None
+        aligned = self._aligned
+        if aligned is None:
+            return here
+        result, prior = aligned
+        s, e = _segments(plan)[seg][1:]
+        face = _heading(s, e)
+        if math.hypot(prior.edge_xy[0] - s[0], prior.edge_xy[1] - s[1]) > 1e-6:
+            return here
+        return carry(here, result.target, (s[0], s[1], face))
+
+    # --- level ground ----------------------------------------------------------------
+
+    async def _execute_alignment(self, prims, walk, may_continue: Callable[[], bool]) -> None:
+        c = self.controller
+        if c is None:
+            await super()._execute_alignment(prims, walk, may_continue)
+            return
+        await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
+
+    async def _level_goal_fallback(self, goal: StairsGoal, reason: Optional[str],
+                                   may_continue: Callable[[], bool]) -> bool:
+        c = self.controller
+        base = (reason or "").split(":", 1)[0]
+        if (c is None or base not in LEVEL_FALLBACK_REASONS or self._deferred_estop or self._on_flight
+                or not may_continue()):
+            return False
+        here = self._pose()
+        if here is None:
+            return False
+        prims = primitives_to(here, (goal.x, goal.y, goal.yaw))
+        if prims is None:
+            return False
+        self._fallback(f"{goal.label}: Nav2 ended {reason} -- reached with the controller's turn and straight walk")
+        try:
+            await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
+        except AlignmentStopped:
+            raise StairsStopped("stop", "entry" if goal.kind == "align" else "landing",
+                                f"stopped walking to {goal.label}") from None
+        except RuntimeError as exc:
+            raise RuntimeError(f"{goal.label}: Nav2 ended {reason}, and the controller's walk failed: {exc}") from None
+        return True
+
+
+def build_hybrid_stairs(config, *, controller, adapter=None, persist=None, **nav2_kwargs) -> Optional[
+        HybridStairsTraversal]:
+    """The hybrid walk over `controller` (stairs_wiring.build_stairs_controller),
+    or None with STAIRS_ENABLED off. Its state guard replaces both walkers'."""
+    from stairs_nav2 import build_nav2_stairs
+    if not getattr(config, "stairs_enabled", False) or controller is None:
+        return None
+    plain = build_nav2_stairs(config, adapter=adapter, **nav2_kwargs)
+    if plain is None:
+        return None
+    hybrid = HybridStairsTraversal.__new__(HybridStairsTraversal)
+    hybrid.__dict__.update(plain.__dict__)
+    hybrid.controller = controller
+    hybrid._sub_active = False
+    hybrid._persist = persist
+    # One voice for both walkers' help calls (the executor prefetches into it).
+    hybrid._voice = getattr(controller, "voice", None) or getattr(hybrid, "_voice", None)
+    if adapter is not None:
+        adapter.state_guard = hybrid.state_refusal
+    logger.warning("STAIRS_MODE=hybrid: Nav2 goals on level ground, the stairs controller on every flight, a line-up "
+                   "before each; fallbacks only on level ground")
+    return hybrid
+
+
+__all__ = ["HybridStairsTraversal", "LEVEL_FALLBACK_REASONS", "build_hybrid_stairs"]
