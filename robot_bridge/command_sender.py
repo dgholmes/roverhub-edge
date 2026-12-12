@@ -839,29 +839,30 @@ class CommandSender:
         # only then cancels the Nav2 goal, using the tail started here.
         estop_nav_tail = None
         # On a flight of stairs an E-Stop is latched at once but does not cut
-        # the motors: the stairs controller finishes to level ground and sends
-        # `emergency` there, or safe-stops standing (spec 2026-12-10 section
-        # 7). Asked here, synchronously, right after the latch.
+        # the motors: the stairs walk finishes straight on to level ground and
+        # sends `emergency` there, or holds standing on the flight (spec
+        # 2026-12-12 section 1). Asked here, synchronously, right after the latch.
         estop_deferral = None
-        # A SECOND E-Stop while the first is deferred on the flight cuts the
-        # motors there at once (operator, 2026-12-10): the robot may fall, so
-        # the console asks for a deliberate confirm before it sends one. Asked
-        # before this press latches (a first E-Stop released meanwhile leaves
-        # nothing deferred), and never for a redelivery of the deferring one.
-        stairs_cut_now = False
-        stairs_cut_error: Optional[BaseException] = None
+        # A SECOND E-Stop while the first is deferred on the flight stops the
+        # walk and holds the robot standing there, motors ON (spec 2026-12-12
+        # section 1: never cut the motors on a flight; it cut them from
+        # 2026-12-10 until the fall of 2026-12-11). Asked before this press
+        # latches (a first E-Stop released meanwhile leaves nothing deferred),
+        # and never for a redelivery of the deferring one.
+        stairs_hold_now = False
+        stairs_hold_error: Optional[BaseException] = None
         if command.type == "ESTOP":
             estop_marks.mark(logger, estop_marks.HANDLED, command.command_id)
-            stairs_cut_now = (self._stairs is not None and bool(getattr(self._stairs, "estop_deferred", False))
-                              and command.command_id != self._stairs_deferred_estop_id)
+            stairs_hold_now = (self._stairs is not None and bool(getattr(self._stairs, "estop_deferred", False))
+                               and command.command_id != self._stairs_deferred_estop_id)
             self._safety.trigger_estop()
-            if self._stairs is not None and not stairs_cut_now:
+            if self._stairs is not None and not stairs_hold_now:
                 decision = self._stairs.request_stop("estop")
                 if decision.deferred:
                     estop_deferral = decision
                     self._stairs_deferred_estop_id = command.command_id
                     logger.warning("E-Stop on a flight of stairs: latched; the motors are cut on level "
-                                   "ground (deadline %s s); a second E-Stop cuts them now",
+                                   "ground (deadline %s s); a second E-Stop stops and holds it standing",
                                    decision.deadline_s)
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
@@ -921,13 +922,14 @@ class CommandSender:
             # `emergency` is deferred, and the stairs stream is not cut here
             # (cut() leaves a flight to the controller); an operator's DRIVE
             # or LINE_WALK after a released hold is cut like any other.
-            if stairs_cut_now:
-                # The second press: the climb's stream and `emergency`, first.
+            if stairs_hold_now:
+                # The second press: stop the walk and stand, first. Never
+                # `emergency` on the flight.
                 try:
-                    await self._stairs.cut_motors_now()
+                    await self._stairs.hold_now()
                 except Exception as exc:  # noqa: BLE001 -- retried in the branch below
-                    stairs_cut_error = exc
-                    logger.exception("the second E-Stop's motor cut on the stairs failed; retrying")
+                    stairs_hold_error = exc
+                    logger.exception("the second E-Stop's hold on the stairs failed; retrying")
             for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs):
                 try:
                     await cut()
@@ -1060,8 +1062,8 @@ class CommandSender:
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
                     dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
                     greet_generation=greet_generation, full_warm_up=full_warm_up,
-                    estop_deferral=estop_deferral, stairs_cut_now=stairs_cut_now,
-                    stairs_cut_error=stairs_cut_error,
+                    estop_deferral=estop_deferral, stairs_hold_now=stairs_hold_now,
+                    stairs_hold_error=stairs_hold_error,
                 ),
                 timeout=budget_s,
             )
@@ -1141,8 +1143,8 @@ class CommandSender:
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
         greet_generation: Optional[int] = None, full_warm_up: bool = False,
-        estop_deferral=None, stairs_cut_now: bool = False,
-        stairs_cut_error: Optional[BaseException] = None,
+        estop_deferral=None, stairs_hold_now: bool = False,
+        stairs_hold_error: Optional[BaseException] = None,
     ) -> None:
         params = command.params or {}
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
@@ -1222,7 +1224,7 @@ class CommandSender:
             if self._nav is not None:
                 nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
             nav_tails = [tail for tail in nav_tails if tail is not None]
-            if estop_deferral is None and self._stairs is not None and not stairs_cut_now:
+            if estop_deferral is None and self._stairs is not None and not stairs_hold_now:
                 # Asked again: the robot may have stepped onto a flight since.
                 decision = self._stairs.request_stop("estop")
                 if decision.deferred:
@@ -1230,15 +1232,15 @@ class CommandSender:
                     self._stairs_deferred_estop_id = command.command_id
             nav2_cancel: Optional[asyncio.Future] = None
             try:
-                if stairs_cut_now:
-                    # The second press: the motors were cut on the flight
-                    # (above). Retried here if that `emergency` failed -- the
-                    # stairs guard is off once the cut began -- raising if it
-                    # fails again. The ack says so.
+                if stairs_hold_now:
+                    # The second press: the walk was stopped and the robot
+                    # stands on the flight, motors on (above). Retried here if
+                    # that failed, raising if it fails again. Never
+                    # `emergency` on a flight. The latch stays; the ack says so.
                     self._stairs_deferred_estop_id = None
-                    if stairs_cut_error is not None:
-                        await self._adapter.set_state(ESTOP_TARGET_STATE)
-                    command.result = {"motors_cut_on_flight": True}
+                    if stairs_hold_error is not None:
+                        await self._stairs.hold_now()
+                    command.result = {"held_on_flight": True}
                 elif estop_deferral is not None:
                     # On a flight: latched (above), the motor cut is the stairs
                     # controller's, on level ground. The ack says so.

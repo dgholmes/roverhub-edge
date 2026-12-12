@@ -49,12 +49,22 @@ the heading was corrected by eye (~170 yaw corrections over 4 minutes). So:
   * at the end `switch_floor(end_floor)` (SET_FLOOR's internal path, owned by
     the multi-floor map work), then the step is handed back.
 
-Every motion is cancellable: the flight's stream by `VelocityDriver.stop()`,
-which nothing but this controller holds (cancel_motions does not track a
-velocity stream), and the only state commands are `walk` before the first
-flight, the robot type's safe-stop state (`ready`) when it gives up, and
-`emergency` -- on level ground, or on the flight when a SECOND E-Stop asks for
-it (`cut_motors_now`).
+Every motion is cancellable: the flight's held command by its driver's
+`stop()` -- since 2026-12-12 the bridge's own drive channel (stairs_drive.py:
+/joy or gRPC, whichever DRIVE_CHANNEL this bridge drives with), or a private
+`VelocityDriver` where nothing else is wired. The only state commands are
+`walk` before the first flight, `balance_stand` to hold standing ON A FLIGHT,
+and -- ON LEVEL GROUND only -- the robot type's safe-stop state (`ready`) when
+it gives up, and `emergency` for a deferred E-Stop.
+
+NEVER CUT ON A FLIGHT (operator, 2026-12-12, after the fall of 2026-12-11)
+-------------------------------------------------------------------------
+Nothing this controller sends may cut the motors, lie the robot down or sit
+it while it is on a flight: no `emergency`/`passive`, no `ready`, no sit
+target -- not for an E-Stop, a second E-Stop, a give-up, a deadline, a fault
+or a restart. On a flight a stop is a HOLD: the walk is stopped and the robot
+stands (`balance_stand`), motors on, and calls for help. The handheld
+remote's own E-Stop is the robot's and still cuts instantly.
 
 THE SAFETY RULES (section 7, the operator's)
 --------------------------------------------
@@ -68,26 +78,26 @@ the call is idempotent, and a finishing deadline is never restarted.
   * On level ground a stop is immediate: the stream is cut and the trigger's
     normal behaviour applies (the caller's: passive for an E-Stop, the hand-over
     for a take-over, the lie-down for a low battery).
-  * On a flight: FINISHING. Carry on to the next level point with a hard
-    deadline of remaining / STAIRS_CLIMB_SPEED_MPS x 2 + 5 s, then apply the
-    trigger there. For an E-Stop the controller itself sends `emergency` on
-    arrival -- if the latch is still set (Release E-Stop meanwhile: no passive).
-  * A SECOND E-Stop while the first is deferred (operator, 2026-12-10) cuts the
-    motors at once, on the flight, deliberately: command_sender reads
-    `estop_deferred` before the new press latches and calls `cut_motors_now`,
-    which cancels the climb's stream and sends `emergency` there. The robot may
-    fall; the console asks for a deliberate confirm before it sends one. Then
-    the controller calls for help as after a safe stop. One press never cuts
-    on a flight.
+  * On a flight: FINISHING. Carry on STRAIGHT to the next level point with a
+    hard deadline of remaining / STAIRS_CLIMB_SPEED_MPS x 2 + 5 s, then apply
+    the trigger there. For an E-Stop the controller itself sends `emergency` on
+    arrival -- if the latch is still set (Release E-Stop meanwhile: nothing).
+  * A SECOND E-Stop while the first is deferred (spec 2026-12-12 section 1;
+    it cut the motors from 2026-12-10 until the fall of 2026-12-11) STOPS the
+    walk and HOLDS the robot standing on the flight, motors on:
+    command_sender reads `estop_deferred` before the new press latches and
+    calls `hold_now`, which stops the climb's drive and sends `balance_stand`.
+    The latch stays; the ack says `held_on_flight`; the controller calls for
+    help as after any hold. A third press sends nothing either.
   * Past the deadline, a motion failure, the robot falling, attitude or
     odometry going stale, overrunning the flight, no progress, or a heading
-    far off: SAFE STOP where it is (operator, 2026-12-10) -- stop the stream
-    and send the robot type's safe-stop state (`ready`, a slow lie-down; never
-    `passive`), on the flight too -- then call for help, Korean then English,
-    every HELP_EVERY_S (30 s), until someone takes control or the run is
-    stopped. LiveOps raises an alarm from StairsState's `safe_stopped`. An
-    E-Stop during that stop is latched but does not cut the motors; a second
-    one does, as above.
+    far off: on a flight, HOLD STANDING where it is (stop the drive,
+    `balance_stand`, motors on); on level ground (a landing) the robot type's
+    safe-stop state (`ready`) as before -- then call for help, Korean then
+    English, every HELP_EVERY_S (30 s), until someone takes control or the
+    run is stopped. LiveOps raises an alarm from StairsState's `safe_stopped`
+    (the phase name is the schema's; on a flight it now means held standing).
+    An E-Stop during a hold on a flight is latched and sends nothing.
   * An obstacle ahead on a flight (the injected `obstacle_ahead()`): stop,
     stand, say the door prompts' "excuse me", go on after two clear readings in
     a row, safe stop + help after OBSTACLE_WAIT_S (60 s).
@@ -96,18 +106,20 @@ the call is idempotent, and a finishing deadline is never restarted.
     `balance_stand` while the robot is on a flight (`state_refusal`), so no
     automatic `ready`/`passive` -- idle power-down, cloud loss, a run's
     lie-down -- can reach a robot walking mid-stairs. The controller's own
-    sends (the safe stop's `ready`, a second E-Stop's `emergency`) pass it;
-    after a second E-Stop has cut the motors the guard is off (Release E-Stop
-    must be able to run `passive -> ready` there).
+    sends pass it (on a flight it only ever sends `balance_stand`). The guard
+    stays up through a hold, a second E-Stop included, and after a hold is
+    released while the robot still stands on the flight (`left_on_flight`).
 
 Persisted (bridge_state.py `stairs_state`) on every phase change; a bridge that
-starts with one there does not resume: it safe-stops (`ready`) and calls for
-help (`recover_after_restart`) until someone takes control.
+starts with one there does not resume: on a flight (or anywhere it cannot
+tell) it holds standing, on level ground it safe-stops (`ready`), and it calls
+for help (`recover_after_restart`) until someone takes control.
 
-UNVERIFIED ON HARDWARE (2026-12-10): all of it. In particular the yaw sign of
-the raw velocity stream (STAIRS_YAW_SIGN), the climb ground speed, the pitch
-signal on a flight (gRPC ori_body at 10 Hz), and what `ready` (a slow
-lie-down) does on a 30 deg flight. See roverhub-edge/docs/guides/23-stairs-missions.md.
+UNVERIFIED ON HARDWARE (2026-12-12): all of it. In particular the yaw sign of
+the drive (STAIRS_YAW_SIGN) on whichever channel drives, the climb ground
+speed, the pitch signal on a flight (gRPC ori_body at 10 Hz), and what
+`balance_stand` from `walk` does on a 30 deg flight. See
+roverhub-edge/docs/guides/23-stairs-missions.md.
 """
 from __future__ import annotations
 
@@ -194,8 +206,9 @@ EXCUSE_LINE = "excuse_me"
 HOLD_STATE = "balance_stand"   # standing: allowed on a flight (a take-over stands the robot up)
 WALK_GAIT = "walk"
 ESTOP_STATE = "emergency"
-# Why the controller stopped when a second E-Stop cut the motors on a flight.
-CUT_REASON = "estop_cut: E-Stop pressed again on the flight -- motors cut"
+# Why the controller stopped when a second E-Stop held the robot on a flight
+# (spec 2026-12-12 section 1: never cut the motors on a flight).
+HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
 STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT})
 
@@ -350,11 +363,13 @@ class StairsController:
         self._hold_started = asyncio.Event()
         self._release_pending: Optional[str] = None   # a take-over / stop waiting when a hold begins
         self._sent_estop = False                      # this controller sent `emergency`: send nothing after
-        # A second E-Stop cut the motors on the flight (cut_motors_now): the
-        # guard is off and the call for help goes on. Never carried past a climb.
-        self._cut_on_flight = False
+        # A second E-Stop stopped the walk on the flight (hold_now): the robot
+        # holds standing there, the latch stays, the guard stays up and the
+        # call for help goes on. Never carried past a climb.
+        self._held_by_estop = False
         # The state this controller is sending itself right now: the guard
-        # lets it through (the safe stop's `ready`, the cut's `emergency`).
+        # lets it through (the hold's `balance_stand`, a level stop's `ready`
+        # or `emergency`).
         self._own_target: Optional[str] = None
         # The level baseline (deg), kept past the climb for left_on_flight;
         # None after a restart (absolute 0 is then all there is).
@@ -531,35 +546,43 @@ class StairsController:
     @property
     def estop_deferred(self) -> bool:
         """An E-Stop is latched on a flight and its motor cut waits for level
-        ground (or a safe stop there): a SECOND E-Stop now cuts the motors at
-        once (`cut_motors_now`). Read it BEFORE a new E-Stop sets the latch: a
-        first E-Stop released meanwhile leaves nothing deferred."""
+        ground: a SECOND E-Stop now stops the walk and holds the robot standing
+        there (`hold_now`). Read it BEFORE a new E-Stop sets the latch: a first
+        E-Stop released meanwhile leaves nothing deferred."""
         return (self._engaged and self._on_flight and self._deferred_estop and not self._sent_estop
-                and not self._cut_on_flight and bool(self._estop_active()))
+                and not self._held_by_estop and bool(self._estop_active()))
 
-    async def cut_motors_now(self) -> None:
-        """The second E-Stop while one is deferred (operator, 2026-12-10): cut
-        the motors HERE, on the flight, deliberately -- the robot may fall.
-        Cancel the climb's stream, then `emergency`. The traversal then stops
-        as a safe stop does and calls for help until someone takes control or
-        the run is stopped (Release E-Stop works there: the guard is off).
-        Raises when `emergency` did not go out, so the ESTOP fails loudly."""
+    @property
+    def held_on_flight(self) -> bool:
+        """A second E-Stop stopped the walk on the flight: holding standing."""
+        return self._engaged and self._held_by_estop
+
+    async def hold_now(self) -> None:
+        """The second E-Stop while one is deferred (spec 2026-12-12 section 1,
+        replacing the 2026-12-10 motor cut): stop the walking HERE, on the
+        flight, and hold standing -- motors ON, never `emergency`, `ready` or a
+        sit. The latch stays set. The traversal then calls for help until
+        someone takes control or the run is stopped. Raises when the walk could
+        not be stopped, so the ESTOP fails loudly."""
         if not self._engaged:
             raise RuntimeError("not on a staircase")
-        logger.error("STAIRS: a second E-Stop on the flight -- cutting the motors now (the robot may fall)")
-        self._cut_on_flight = True
-        self._sent_estop = True
+        logger.error("STAIRS: a second E-Stop on the flight -- stopping and holding standing there, motors on")
+        self._held_by_estop = True
         self._deferred_estop = False
-        self._finishing_reason = CUT_REASON
+        self._finishing_reason = HELD_REASON
         self._wake.set()
         try:
             await self._driver.stop()
-        except Exception:  # noqa: BLE001 -- the `emergency` below still goes
-            logger.exception("stairs: cancelling the climb's stream for the motor cut failed")
-        try:
-            await self._send_own_state(ESTOP_STATE)
+            try:
+                await self._send_own_state(HOLD_STATE)
+            except Exception:  # noqa: BLE001 -- the walk is stopped; it stands in its gait
+                logger.exception("stairs: `%s` for the hold on the flight failed", HOLD_STATE)
         finally:
             self._changed()
+
+    async def cut_motors_now(self) -> None:
+        """The old name of `hold_now` (it no longer cuts the motors)."""
+        await self.hold_now()
 
     def publish_state(self) -> None:
         """Publish StairsState now (an E-Stop released elsewhere changes
@@ -570,10 +593,6 @@ class StairsController:
     def state_refusal(self, target: str) -> Optional[str]:
         """dobot_adapter's state guard: why `target` must not be sent now."""
         if self._own_target is not None and target == self._own_target:
-            return None
-        if self._engaged and self._cut_on_flight:
-            # De-energised on the flight by a second E-Stop: Release E-Stop's
-            # `passive -> ready` must work there, and nothing is left to guard.
             return None
         if (self.on_flight or self.left_on_flight) and target not in STATES_ALLOWED_ON_FLIGHT:
             return (f"REJECTED_ON_STAIRS: the robot is on a flight of stairs; `{target}` is not sent "
@@ -594,9 +613,10 @@ class StairsController:
                 # E-Stop still does).
                 return StopDecision(True, None, holding=True)
             return StopDecision(False)
-        if trigger == "estop" and self._cut_on_flight:
-            # The motors are already cut on the flight: nothing is deferred.
-            return StopDecision(False)
+        if trigger == "estop" and self._held_by_estop:
+            # Held standing on the flight by a second E-Stop: a third sends
+            # nothing either (the remote's E-Stop still cuts).
+            return StopDecision(True, None, holding=True)
         newly_deferred = trigger == "estop" and not self._deferred_estop
         if trigger in RELEASES_HOLD and self._release_pending is None:
             self._release_pending = trigger
@@ -705,7 +725,7 @@ class StairsController:
             "segment_kind": seg.kind if seg is not None else "flight",
             "phase": self._phase,
             "finishing_reason": self._finishing_reason,
-            "deadline_s": (None if self._deadline is None or self._cut_on_flight
+            "deadline_s": (None if self._deadline is None or self._held_by_estop
                            else round(max(0.0, self._deadline - self._clock()), 1)),
             "estop_deferred": self.estop_deferred,
         }
@@ -714,9 +734,10 @@ class StairsController:
 
     def recover_after_restart(self, saved: dict, link_up: Callable[[], bool] = lambda: True) -> None:
         """The previous bridge stopped on a staircase (persisted state found at
-        start): do not resume. Hold standing and call for help until someone
-        takes control (request_stop("take_control") releases it). It safe-stops
-        (`ready`) where it is, as any safe stop on the stairs does."""
+        start): do not resume. Stop where it is and call for help until someone
+        takes control (request_stop("take_control") releases it): on a flight
+        -- or saved anywhere it cannot tell -- it holds standing (never
+        `ready`), on level ground it safe-stops (`ready`)."""
         self._reset()
         self._engaged = True
         # On a flight unless it was saved level (a landing, or the entry).
@@ -735,7 +756,7 @@ class StairsController:
             length_m=0.0, speed_ratio=10, lower_floor=None, upper_floor=None,
             staircase_id=saved.get("staircase_id"))
         logger.error("STAIRS: the bridge restarted with the robot on staircase %s (segment %s, %s) -- "
-                     "not resuming; safe stop and calling for help until someone takes control",
+                     "not resuming; stopping where it is and calling for help until someone takes control",
                      saved.get("staircase_id"), saved.get("segment_index"), saved.get("phase"))
         self._changed()
         self._recovery = asyncio.ensure_future(self._recover(link_up))
@@ -1199,9 +1220,9 @@ class StairsController:
             await self._tick()
 
     def _check_cut(self) -> None:
-        """A second E-Stop cut the motors: nothing more is driven."""
-        if self._cut_on_flight:
-            raise _SafeStop(CUT_REASON)
+        """A second E-Stop holds the robot on the flight: nothing more is driven."""
+        if self._held_by_estop:
+            raise _SafeStop(HELD_REASON)
 
     def _check_level_request(self) -> None:
         if self._request is not None:
@@ -1227,10 +1248,10 @@ class StairsController:
             if self._on_flight:
                 raise _SafeStop(f"motion failed: {exc}") from exc
             raise
-        if self._cut_on_flight:
-            # Cut while that call was out: whatever it opened goes too.
+        if self._held_by_estop:
+            # Held while that call was out: whatever it opened goes too.
             await self._driver.stop()
-            raise _SafeStop(CUT_REASON)
+            raise _SafeStop(HELD_REASON)
 
     def _obstacle_reading(self) -> bool:
         try:
@@ -1293,24 +1314,30 @@ class StairsController:
             self._own_target = None
 
     async def _safe_stop_here(self) -> None:
-        """The safe stop (operator, 2026-12-10): stop the stream and send the
-        safe-stop state where the robot is -- on a flight too. It replaced
-        holding standing (`balance_stand`) there."""
+        """Stop where the robot is. ON A FLIGHT: stop the walk and hold
+        standing (`balance_stand`), motors on -- never `ready`, a sit or
+        `passive` there (spec 2026-12-12 section 1; the 2026-12-10 "safe stop =
+        lie down" answer was for level ground only). ON LEVEL GROUND: the
+        robot type's safe-stop state (`ready`), as before."""
         if self._sent_estop:
-            # This controller cut the motors already: send nothing more.
+            # This controller cut the motors already (on level ground): send nothing more.
+            return
+        if self._held_by_estop:
+            # A second E-Stop already stopped the walk and stood it (hold_now).
             return
         try:
             await self._driver.stop()
         except Exception:  # noqa: BLE001
             logger.exception("stairs: cutting the stream for a safe stop failed")
-        target = self._safe_stop_target()
+        target = HOLD_STATE if self._on_flight else self._safe_stop_target()
         try:
             await self._send_own_state(target)
         except Exception:  # noqa: BLE001 -- the stream is cut; the robot stands where it stopped
             logger.exception("stairs: `%s` for the safe stop failed", target)
 
     async def _hold_and_call(self, reason: str) -> None:
-        logger.error("STAIRS SAFE STOP: %s -- safe stop where it is and calling for help", reason)
+        logger.error("STAIRS SAFE STOP: %s -- %s and calling for help", reason,
+                     "holding standing on the flight" if self._on_flight else "safe stop where it is")
         self._finishing_reason = reason
         self._phase = "safe_stopped"
         self._changed()
@@ -1321,9 +1348,9 @@ class StairsController:
             # finish that did not come): that is the person the call is for.
             self._released = self._release_pending
             logger.warning("stairs: safe stop released at once -- %s was already waiting", self._released)
-        if self._released is None and self._sent_estop and not self._cut_on_flight:
-            # The motors were cut on level ground: nobody needs calling. Cut on
-            # the flight by a second E-Stop, it still does.
+        if self._released is None and self._sent_estop:
+            # The motors were cut on level ground: nobody needs calling. Held
+            # on the flight (a second E-Stop, a give-up), it still does.
             self._released = "estop"
         await self._call_until_released()
 
@@ -1349,9 +1376,8 @@ class StairsController:
 
     def _finish(self, keep_persisted: bool = False) -> None:
         self._holding_on_flight_after = self._phase == "safe_stopped" and self._on_flight
-        # Not after a second E-Stop cut the motors there: the robot is
-        # de-energised and Release E-Stop (passive -> ready) must work.
-        self._left_on_flight_carry = self._holding_on_flight_after and not self._cut_on_flight
+        # Held there by a second E-Stop too: still standing on the flight.
+        self._left_on_flight_carry = self._holding_on_flight_after
         self._left_level_since = None
         odom = self._fresh_odometry() if self._holding_on_flight_after else None
         self._left_at = (odom.x, odom.y) if odom is not None else None
