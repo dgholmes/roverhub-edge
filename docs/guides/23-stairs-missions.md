@@ -76,11 +76,41 @@ What `nav2` does:
   polygon covers the flight. Use a staircase (`staircaseId`).
 - If the robot stalls on the risers, raise `STAIRS_CLIMB_SPEED_MPS` first.
 
+Safety on a flight (2026-12-12, after the fall of 2026-12-11; spec
+`2026-12-12-stairs-modes-detector-alignment-design.md` §1 and §3):
+
+- **An E-Stop on a flight never cuts the motors there.** It is latched at
+  once and acked `deferred_until_level`; the goal is not cancelled and the
+  robot walks on to the step-off goal. On level ground (seen, see below) the
+  goal is stopped and `emergency` sent, unless Release E-Stop came first.
+  An E-Stop off a flight cuts as on any walk. The run ends `estop`.
+- Only the finishing goals pass the latch: each NAV_GOTO the walk sends while
+  finishing is admitted by its own command id, from the run's owner, and the
+  Nav2 supervisor keeps driving a goal armed under that owner. Nothing else
+  moves the robot under the latch.
+- **A second E-Stop on a flight holds the robot standing (`balance_stand`),
+  motors on**, and it calls for help every 30 s. So do: a finish past its
+  deadline, a finish goal that fails, no progress (< 5 cm in 1.2 s, not at the
+  goal), the per-flight watchdog, and no level ground after the extensions.
+  It never lies or sits down on a flight. **Stop mission** ends the hold (it
+  is accepted under the latch); Take control is refused while the latch is set.
+- **Level ground is checked, not assumed** (when an attitude source is wired;
+  else arrival counts, as before). A baseline is taken standing at the entry
+  (none: refused before moving). The step-off counts only if the pitch reads
+  within 4° of the baseline, held 0.5 s while moving, after at least 2 s on
+  the flight and a 10° excursion. If not, the robot walks straight on in
+  0.15 m steps, up to 0.3 m (zones allowing), else holds. Turns and the floor
+  switch come only after.
+- On a flight goal the robot walks forward only: no sideways step, no
+  turnaround, yaw rate capped at `STAIRS_FLIGHT_YAW_RATE_MAX` (0.15 rad/s) and
+  never more than 8° further off the flight's heading.
+
 What it does not do, unlike the controller:
 
-- **E-Stop is not deferred to level ground.** An E-Stop on a flight cuts the
-  motors there, as on any walk. The run ends `estop`.
 - Nothing about the staircase is saved across a bridge restart.
+- A deferred E-Stop that finishes at the **top** sends `emergency` there but
+  does **not** switch floor: set the robot's floor and position before it
+  walks again.
 - Each goal starts with the walk's localisation check (`NAV_LOCATE_CHECK`). A
   check that fails on the stairs fails the step there.
 
@@ -137,34 +167,37 @@ unverified. Do not turn it on outside these sessions.
   low battery) **finishes to level ground first**. The deadline is the
   remaining distance / `STAIRS_CLIMB_SPEED_MPS` × 2 + 5 s. The E-Stop is
   latched at once and acked with `{"deferred_until_level": true, "deadline_s": n}`.
-  If the deadline passes, the robot falls, attitude goes stale or a motion
-  fails, it does a **safe stop** where it is (operator, 2026-12-10): it cuts
-  the stream and sends the robot's safe-stop state, `ready` (a slow,
-  controlled lie-down, from `robot_capabilities`), **on the flight too**. It
-  never sends `passive` there for this. Then it says "계단에서 멈췄습니다.
+  If the deadline passes, the robot falls, attitude goes stale, it makes no
+  progress (< 5 cm in 1.2 s) or a motion fails, it does a **safe stop** where
+  it is: on a flight it stops the stream and **holds standing
+  (`balance_stand`), motors on** (2026-12-12, after the fall of 2026-12-11; on
+  level ground it is still `ready`, a slow lie-down). It never sends `passive`
+  or `ready` on a flight. A fall is logged; the motors are not cut. Then it says "계단에서 멈췄습니다.
   도와주세요. / I've stopped on the stairs. Please help." every 30 s, until
   someone takes control or the run is stopped. The console shows it as an
   alarm: LiveOps' stairs banner reads "Rover stopped on the stairs — safe
   stop, needs help" with the staircase, the flight and the reason, and the
   site's alert bell gets one critical entry linking to LiveOps. Both come from
-  StairsState (`phase: safe_stopped`, `finishing_reason`). Until 2026-12-10
-  the safe stop held standing (`balance_stand`) on the flight.
-- **A second console E-Stop cuts the motors on the flight (operator,
-  2026-12-10).** The first press latches and defers the cut to level ground,
-  as above, and StairsState says `estop_deferred: true`. LiveOps then reads
-  "E-Stop: finishing to level ground — press E-Stop again to cut motors now
-  (robot may fall)", and the E-Stop button becomes **Cut motors now**, which
-  asks for a deliberate confirm. A second ESTOP (a different `command_id`; a
-  QoS redelivery of the first does not count) cancels the climb's stream and
-  sends `emergency` there and then: the robot may fall. The ack is
-  `{"motors_cut_on_flight": true}`, the reason `estop_cut: …`, and the robot
-  calls for help as after a safe stop. The stairs guard is then off, so
-  Release E-Stop (`passive → ready`) works on the flight. Space and the
-  gamepad's B never send that second press: only the confirmed button does.
-  One press never cuts on a flight. An E-Stop released in between starts
-  over: the next press is a first press again.
-- A restart mid-flight does not resume. The bridge safe-stops (`ready`) and
-  calls for help until someone takes control.
+  StairsState (`phase: safe_stopped`, `finishing_reason`). (2026-12-10 to
+  12-12 the safe stop on a flight was `ready`; before that it held standing,
+  as it does again now.)
+- **A second console E-Stop on the flight holds the robot standing — it never
+  cuts the motors there (2026-12-12; this replaces the 2026-12-10 "cut motors
+  now" decision after the fall).** The first press latches and defers to level
+  ground, as above, and StairsState says `estop_deferred: true`. A second ESTOP
+  (a different `command_id`; a QoS redelivery of the first does not count)
+  stops the climb's stream and holds `balance_stand`, motors on. The ack is
+  `{"held_on_flight": true}`, the reason `estop_hold: …`, and the robot calls
+  for help. Stop mission ends the hold. ⚠️ The console still labels that
+  press **Cut motors now** and reads `motors_cut_on_flight`; the frontend has
+  not been updated.
+- A restart mid-flight does not resume. The bridge stops the stream and holds
+  standing (`balance_stand`) and calls for help until someone takes control.
+- **The climb walks forward only.** On a flight `vy` is 0 and the yaw trim is
+  capped at `STAIRS_FLIGHT_YAW_RATE_MAX` (0.15 rad/s); turns happen on
+  landings. In controller mode the climb drives through the bridge's drive
+  channel (the /joy stick, as the operator did by hand), so its lowest turn
+  rate is the stick's floor, ~0.18 rad/s, above that cap: unverified.
 - **An E-Stop on the LAST flight (decided 2026-12-10).** The robot finishes
   to the top (or bottom), the controller sends `emergency` there, and only
   then does the bridge switch floor. The switch moves nothing (map servers,
@@ -252,23 +285,22 @@ one-flight staircase). Record:
 
 | Test | Expect |
 |---|---|
-| Console E-Stop mid-flight | Ack `deferred_until_level`. The console shows "finishing to level ground — press E-Stop again to cut motors now". The robot reaches the landing or top, then goes `passive`. Time the stop from arrival |
-| Console E-Stop twice mid-flight (spotter ready below; the robot may fall) | The first press as above. The second asks for a confirm, then the ack is `motors_cut_on_flight` and the robot goes `passive` on the flight at once. It calls for help; LiveOps shows the alarm. Release E-Stop works there. Time the cut from the second ack |
+| Console E-Stop mid-flight (both modes) | Ack `deferred_until_level`. The robot reaches level ground on the landing or top, then goes `passive`. Time the stop from arrival |
+| Console E-Stop twice mid-flight (spotter ready below) | The first press as above. The second: ack `held_on_flight`; the robot stops and stands (`balance_stand`) on the flight, motors on, and calls for help. Stop mission ends the call |
 | Take control mid-flight | The command waits. The robot finishes the flight, then control is handed over. The run ends `stairsInterrupted` on a landing |
 | Simulated low battery (raise `SAFETY_MIN_BATTERY_PCT` above the reading) mid-flight | Finishes the flight, lies down (`ready`) on level ground, run ends `lowBattery` |
 | A person steps onto the flight ahead | **Not testable yet**: no obstacle reading is wired (§6) |
-| Deadline (temporarily set `STAIRS_CLIMB_SPEED_MPS=1.0` so the deadline is short, then raise `SAFETY_MIN_BATTERY_PCT` above the reading mid-flight) | Safe stop: lies down (`ready`) on the flight and calls for help every 30 s. LiveOps shows "Rover stopped on the stairs — safe stop, needs help" and the alert bell rings once. **Stop mission** ends the call (Take control too, unless an E-Stop is latched: the latch refuses Take control, so use Stop mission). A Take control already waiting when the deadline passes gets the robot at once, lying on the flight. Watch how `ready` settles on the risers |
-| Console E-Stop during that safe stop | Latched; the motors are **not** cut on the flight (ack `holding`). A second console E-Stop (confirmed) cuts them; so does the remote's |
-| `systemctl restart roverhub-bridge` mid-flight | The stream drops and the robot stops standing (velocity tail). After the restart the bridge safe-stops (`ready`) and calls for help; it does not resume |
+| Deadline (temporarily set `STAIRS_CLIMB_SPEED_MPS=1.0` so the deadline is short, then raise `SAFETY_MIN_BATTERY_PCT` above the reading mid-flight) | Safe stop: holds standing (`balance_stand`) on the flight and calls for help every 30 s. LiveOps shows "Rover stopped on the stairs — safe stop, needs help" and the alert bell rings once. **Stop mission** ends the call (Take control too, unless an E-Stop is latched: the latch refuses Take control, so use Stop mission). A Take control already waiting when the deadline passes gets the robot at once, standing on the flight |
+| Console E-Stop during that safe stop | Latched; the motors are **not** cut on the flight (ack `holding`), however many times it is pressed. Only the remote's E-Stop cuts there |
+| `systemctl restart roverhub-bridge` mid-flight | The stream drops and the robot stops standing (velocity tail). After the restart the bridge holds standing and calls for help; it does not resume |
 
 ## 6. What is unverified, or not built
 
 - **Everything on hardware.** This covers the yaw sign, the climb ground speed,
   whether a 10 Hz gRPC pitch is enough for the 0.5 s level rule, and whether
-  pitch reads level on a landing as expected. It also covers what
-  `ready` does on a 30° flight: the operator chose the safe stop (a slow
-  lie-down) there on 2026-12-10, over holding standing; whether the robot
-  slides on the risers is for H4 to see.
+  pitch reads level on a landing as expected. It also covers how long
+  `balance_stand` holds on a 30° flight (the safe stop there since
+  2026-12-12).
 - **The obstacle detector is not wired.** `obstacle_ahead()` is injected as
   `None`, so the "Excuse me" wait and its 60 s safe stop exist and are tested
   on fakes, but nothing feeds them. The rule (lidar points above the stair
@@ -302,7 +334,7 @@ one-flight staircase). Record:
   read +13° for ~45 s at the top and level only ~10 s after the height
   stopped rising. If the robot keeps walking at flight speed (~0.2 m/s) for
   those 10 s, it passes the flight's end + 1.0 m (`FLIGHT_OVERRUN_M`) + the
-  walk-on while still reading +13°, and safe-stops (`ready`) and calls for help.
+  walk-on while still reading +13°, and holds standing and calls for help.
   If it creeps there, as the 11-29 timing suggests, it finishes and walks on.
   Both cases are tested on fakes; the ground speed at the top is for H2.1 to
   measure before the overrun limit is changed.
@@ -313,14 +345,20 @@ one-flight staircase). Record:
   entries already raised in a console remain there. The
   step's `speedRatio` is ignored; the climb uses `STAIRS_SPEED_RATIO`.
 - **Two consoles pressing E-Stop at once.** The bridge takes any ESTOP with a
-  new `command_id` that arrives while one is deferred as the second press.
-  Two operators who both press before either console shows the deferral
-  therefore cut the motors without a confirm. Only the console's own
-  surfaces ask for one; the bridge cannot tell.
+  new `command_id` that arrives while one is deferred as the second press, so
+  the robot holds standing where it is rather than finishing. Nothing cuts.
 - **A console E-Stop after a released safe stop** (someone took control and is
   walking the robot off the flight) latches but never cuts the motors there,
-  however many times it is pressed: StairsState is gone then, so the console
-  cannot offer the confirmed second press. Use the remote's E-Stop.
+  however many times it is pressed. Use the remote's E-Stop.
+- **Releasing a latched hold from the console.** While a mission holds
+  control, Release E-Stop is refused (an operator: `REJECTED_NOT_CONTROL_OWNER`)
+  and Take control is refused by the latch. Stop mission is the way out: it
+  ends the run, and the robot stays standing and latched; once the run has
+  released control, Release E-Stop should work. Tested on fakes only up to
+  the stop; not tried on a robot.
+- **The height cue is not wired.** The level rule could also require the
+  3-D localiser's height within 0.08 m of the landing's; that height does not
+  reach the bridge (`/amcl_pose` is 2-D), so pitch decides alone.
 - **The floor switch's pose.** The controller passes the robot's pose in
   the frame of the floor it is leaving, dead-reckoned from odometry. That is
   the lower floor's frame going up, and the upper floor's from the fix at the

@@ -24,7 +24,8 @@ and, with no pose given, a robot that is not localised
 usable placement (REJECTED_FLOOR_NOT_PLACED: floors.placement_problem, the
 backend's own rule -- not placed, stale, or proposed and not same_source).
 E-Stop refuses an operator's SET_FLOOR, never the bridge's own swap: a stairs
-step's deferred E-Stop cuts the motors at the top, then the floor follows.
+step's deferred E-Stop (controller mode) finishes to level ground at the top
+and sends `emergency` there -- never on the flight -- then the floor follows.
 
 THE SWAP, in two phases.
   a. All or nothing, inside SWAP_LOAD_BUDGET_S: both map servers load the
