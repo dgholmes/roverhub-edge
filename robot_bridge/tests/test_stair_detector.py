@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import stair_detector as sd
-from stair_synth import Flight, body_scan, down_flight_surfaces, flight_surfaces, floor_around, person, wall
+from stair_synth import Flight, body_scan, down_flight_surfaces, flight_surfaces, floor, floor_around, person, wall
 
 
 def _ang_deg(a, b):
@@ -94,7 +94,9 @@ def test_partial_view_and_sparse_tilted_scan():
 
 
 def test_ground_estimated_when_not_given():
-    f = Flight(start_xy=(1.2, 0.0), heading=0.0, floor_z=-0.5)
+    # 2 m out: the lidar's first floor return is ~1.2 m ahead, and the flight's
+    # side walls hide the floor beyond them (the scan occludes since round 2)
+    f = Flight(start_xy=(2.0, 0.0), heading=0.0, floor_z=-0.5)
     pts = body_scan(flight_surfaces(f), floor_around(f), sensor_xyz=(0.234, 0.0, 0.05))
     det = sd.detect_stairs(pts, ground_z=None)
     assert det is not None and det.ground_observed
@@ -102,27 +104,88 @@ def test_ground_estimated_when_not_given():
     assert abs(_edge_err(det, f)[0]) <= 0.06
 
 
-@pytest.mark.parametrize("descent,edge", [(0.0, (2.0, 0.0)), (-0.8, (1.6, -1.6)), (0.0, (2.6, 0.3))])
-def test_sees_a_flight_going_down_from_the_top(descent, edge):
-    pts = body_scan(down_flight_surfaces(edge, descent))
-    det = sd.detect_stairs(pts, ground_z=0.0)
-    assert det is not None and det.direction == "down"
-    # ascent heading points back at the robot
-    assert _ang_deg(det.heading_rad, descent + math.pi) <= 3.0
+DOWN_LIDAR = dict(sensor_xyz=(0.234, 0.0, 0.567), sensor_pitch_deg=20.0)   # the X1 backpack, measured
+
+
+def _down_err(det, edge, descent):
     c, s = math.cos(descent), math.sin(descent)
-    along = (det.edge_xy[0] - edge[0]) * c + (det.edge_xy[1] - edge[1]) * s
-    assert abs(along) <= 0.06
-    assert det.riser_m == pytest.approx(0.164, abs=0.015)
+    dx, dy = det.edge_xy[0] - edge[0], det.edge_xy[1] - edge[1]
+    return dx * c + dy * s, -dx * s + dy * c
+
+
+@pytest.mark.parametrize("standoff,descent,lateral", [
+    (1.5, 0.0, 0.0), (1.75, 0.4, 0.3), (2.0, 0.0, 0.0), (2.0, -0.4, -0.2), (2.5, 0.0, 0.0),
+])
+def test_down_flight_from_the_top_is_its_drop_edge(standoff, descent, lateral):
+    """From the floor above, the tilted lidar's lowest ray (-27 deg) is
+    shallower than the flight (29 deg): it passes over every tread, so the
+    only thing to see is where the floor ends with nothing at floor level
+    after it (the stairwell's bottom is metres away). From 1.5 m back the
+    floor's end is in view, and the edge comes out to a few cm."""
+    ex = standoff * math.cos(descent) - lateral * math.sin(descent)
+    ey = standoff * math.sin(descent) + lateral * math.cos(descent)
+    pts = body_scan(down_flight_surfaces((ex, ey), descent, riser=0.164, tread=0.30, steps=12), **DOWN_LIDAR)
+    det = sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.234, 0.0))
+    assert det is not None and det.direction == "down"
+    assert _ang_deg(det.heading_rad, descent + math.pi) <= 2.0     # ascent points back at the robot
+    along, lat = _down_err(det, (ex, ey), descent)
+    assert abs(along) <= 0.04
+    assert abs(lat) <= 0.25                                         # the outer ends of the edge may be hidden
+    assert 0.45 <= det.width_m <= 1.25                              # a lower bound: the ends are hidden
+    assert math.isnan(det.riser_m) and det.steps_seen == 0         # no treads seen: no step measured
+    assert det.confidence <= 0.45                                   # no prior to agree with
+    (lx, ly), (rx, ry) = det.edge_line
+    assert math.hypot(lx - rx, ly - ry) == pytest.approx(det.width_m, abs=0.01)
+
+
+def test_down_flight_with_the_map_prior_carries_its_step():
+    pts = body_scan(down_flight_surfaces((2.0, 0.0), 0.0, riser=0.164, tread=0.30, steps=12), **DOWN_LIDAR)
+    prior = sd.StairPrior(edge_xy=(2.08, 0.05), heading_rad=math.pi + 0.04, riser_m=0.164, tread_m=0.30,
+                          width_m=1.2, direction="down")
+    det = sd.detect_stairs(pts, ground_z=0.0, prior=prior, sensor_xy=(0.234, 0.0))
+    assert det is not None and det.direction == "down"
+    assert det.riser_m == pytest.approx(0.164) and det.tread_m == pytest.approx(0.30)
+    assert det.steps_seen == 0
+    assert det.prior_offset is not None and det.prior_offset.agrees
+    assert det.prior_offset.along_m == pytest.approx(0.08, abs=0.04)   # the map is 8 cm off: reported
+    assert 0.4 < det.confidence <= 0.6
+
+
+@pytest.mark.parametrize("standoff", [0.8, 1.0, 1.25])
+def test_down_flight_too_close_is_not_seen_and_nothing_else_is_made_up(standoff):
+    """Nearer than ~1.4 m the floor's end is inside the lidar's blind patch
+    (first floor return ~1.3 m ahead of base_link): nothing is reported,
+    rather than an edge somewhere else."""
+    pts = body_scan(down_flight_surfaces((standoff, 0.0), 0.0, riser=0.164, tread=0.30, steps=12), **DOWN_LIDAR)
+    assert sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.234, 0.0)) is None
+
+
+def test_a_floor_ending_at_a_wall_is_not_a_drop():
+    pts = body_scan(floor(4.0), wall((2.0, -2.0), (2.0, 2.0), z0=0.0), **DOWN_LIDAR)
+    assert sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.234, 0.0)) is None
+    assert sd.detect_drop_edge(sd.remove_body(pts), 0.0, sensor_xy=(0.234, 0.0)) is None
+
+
+def test_down_flight_with_the_body_pitched_onto_it_measures_the_steps():
+    """Pitched nose-down (the body tipping onto the first step: 45 deg
+    lidar), the lower treads come into view and the lattice measures them."""
+    pts = body_scan(down_flight_surfaces((0.7, 0.0), 0.0, riser=0.164, tread=0.30, steps=12),
+                    sensor_xyz=(0.234, 0.0, 0.567), sensor_pitch_deg=45.0)
+    det = sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.234, 0.0))
+    assert det is not None and det.direction == "down"
+    assert det.riser_m == pytest.approx(0.164, abs=0.01)
+    assert det.tread_m == pytest.approx(0.30, abs=0.02)
+    assert det.steps_seen >= 4
+    assert abs(_down_err(det, (0.7, 0.0), 0.0)[0]) <= 0.21           # the lattice alone: within ~2/3 tread
 
 
 def test_drop_edge_alone():
-    """Treads below too dark for the lattice: the edge line still comes out."""
-    pts = body_scan(down_flight_surfaces((2.0, 0.0), 0.0))
-    det = sd.detect_drop_edge(sd.remove_body(pts), 0.0)
+    pts = body_scan(down_flight_surfaces((2.0, 0.0), 0.0), **DOWN_LIDAR)
+    det = sd.detect_drop_edge(sd.remove_body(pts), 0.0, sensor_xy=(0.234, 0.0))
     assert det is not None and det.direction == "down"
-    assert det.edge_xy[0] == pytest.approx(2.0, abs=0.06)
-    assert _ang_deg(det.heading_rad, math.pi) <= 3.0
-    assert det.confidence <= 0.6
+    assert det.edge_xy[0] == pytest.approx(2.0, abs=0.04)
+    assert _ang_deg(det.heading_rad, math.pi) <= 2.0
+    assert det.confidence <= 0.45
 
 
 def test_prior_narrows_and_reports_the_offset():

@@ -13,11 +13,26 @@ only be, and looks for a family of >= `min_lines` lines that agree. It
 returns the heading (modulo 180 deg, chosen to point away from the camera:
 an image cannot tell up from down) and a confidence capped at 0.5.
 
-`fuse` picks the best metric source (lidar > depth) and lets RGB refine only
-the heading, and only when it agrees; RGB alone never produces a position.
-Industry note: RGB edges are sharp going up (risers face the camera) and
-fuzzy going down; depth is the reverse -- so a down detection from depth is
-not discounted for a weak RGB hint.
+Elevation filter: a horizontal 3-D line seen at a small elevation angle
+(close to the camera's own height, or far off) back-projects to a plane that
+is nearly horizontal, and the direction recovered from it swings with every
+pixel of error -- at 2 deg a one-pixel tilt is several degrees of heading,
+and the horizon, ceiling edges and far furniture all sit there. Lines whose
+elevation |e| is under `min_elevation_deg` are dropped and the rest are
+weighted by sin|e|. A stair edge the robot is about to climb is seen well
+below the camera (2 m ahead of a 0.6 m camera: -17 deg, the first nosing
+nearer -30 deg). The lidar path needs no such filter: it measures heights
+directly and does not recover directions from angles.
+
+`fuse` picks the best metric source and lets RGB refine only the heading,
+and only when it agrees; RGB alone never produces a position. Direction-
+weighted: going UP, risers face the camera and their edges are sharp, so
+lidar leads and RGB refines at full weight; going DOWN, only nosings and
+shadowed treads face the camera (RGB edges fuzzy, often absent) while a
+camera tipped down sees the treads in depth, which the lidar cannot from
+the top floor (it sees only the drop edge) -- so depth leads, RGB refines
+at a third of its weight, and an agreeing lidar drop edge still places the
+edge.
 
 Cameras are an optional add-on: nothing here is required by the lidar path.
 numpy only.
@@ -129,11 +144,29 @@ def _line_direction_3d(theta: float, rho: float, k: np.ndarray, r_body_cam: np.n
     return d / norm
 
 
+def line_elevation_deg(theta: float, rho: float, k: np.ndarray, r_body_cam: np.ndarray) -> float:
+    """The elevation (signed, deg; negative below the camera) at which a
+    horizontal 3-D line seen as this image line lies, seen square on: the
+    tilt of the plane through the camera that contains it."""
+    line = np.array([math.cos(theta), math.sin(theta), -rho])
+    n_body = r_body_cam @ (OPTICAL_TO_LINK @ (k.T @ line))
+    n = n_body / max(float(np.linalg.norm(n_body)), 1e-12)
+    tilt = math.degrees(math.acos(min(1.0, abs(float(n[2])))))
+    # below the camera when the image line passes under the principal point's
+    # horizon: test the line's own midpoint ray
+    c, s_ = math.cos(theta), math.sin(theta)
+    u0, v0 = c * rho, s_ * rho                   # the line's point nearest the image origin
+    ray = r_body_cam @ (OPTICAL_TO_LINK @ (np.linalg.inv(k) @ np.array([u0, v0, 1.0])))
+    return -tilt if ray[2] < 0 else tilt
+
+
 def rgb_stair_hint(gray: np.ndarray, intrinsics: CameraIntrinsics, mount: SensorMount, *,
                    body_roll_pitch: Tuple[float, float] = (0.0, 0.0), min_lines: int = 3,
-                   family_tol_deg: float = 6.0) -> Optional[RgbStairHint]:
+                   family_tol_deg: float = 6.0, min_elevation_deg: float = 3.0) -> Optional[RgbStairHint]:
     """A staircase heading from parallel horizontal edges, or None. `mount`
-    is the camera LINK's pose in base_link (x forward, not optical)."""
+    is the camera LINK's pose in base_link (x forward, not optical). Lines
+    under `min_elevation_deg` of elevation are dropped, the rest weighted by
+    sin|elevation| (module docstring)."""
     from stair_detector import _level_body_rotation, rotation_rpy
 
     lines = find_horizontal_lines(gray)
@@ -145,6 +178,10 @@ def rgb_stair_hint(gray: np.ndarray, intrinsics: CameraIntrinsics, mount: Sensor
     k_mat = intrinsics.matrix()
     dirs = []
     for theta, rho, votes in lines:
+        elev = line_elevation_deg(theta, rho, k_mat, r_level_cam)
+        if abs(elev) < min_elevation_deg:
+            continue                         # ill-conditioned: the horizon, a far edge, camera height
+        votes = votes * math.sin(math.radians(min(abs(elev), 30.0))) / math.sin(math.radians(30.0))
         d = _line_direction_3d(theta, rho, k_mat, r_level_cam)
         if d is not None:
             # a direction modulo 180 deg, as a doubled angle
@@ -188,18 +225,32 @@ def fuse(lidar: Optional[StairDetection], depth: Optional[StairDetection],
          rgb: Optional[RgbStairHint] = None, prior: Optional[StairPrior] = None, *,
          min_metric_confidence: float = 0.25, rgb_agree_deg: float = 8.0,
          rgb_weight: float = 0.25) -> FusedStairs:
-    """The best detection of the frame. Lidar beats depth unless depth is
-    clearly more confident (by 0.2); RGB only nudges the heading of the chosen
-    metric detection, by at most `rgb_weight` of the difference, and only when
-    it agrees within `rgb_agree_deg` (mod 180). With the map prior, the result
-    carries the offset to it (confirm / disagree)."""
+    """The best detection of the frame, direction-weighted (module
+    docstring). Going up -- or when only one metric source saw stairs --
+    lidar beats depth unless depth is clearly more confident (by 0.2); going
+    down, depth leads the same way, and when it does an agreeing lidar drop
+    edge (no steps seen, heading within 10 deg, edge within 0.4 m) places the
+    edge. RGB only nudges the heading of the chosen metric detection, by at
+    most `rgb_weight` of the difference (a third of it going down), and only
+    when it agrees within `rgb_agree_deg` (mod 180). With the map prior, the
+    result carries the offset to it (confirm / disagree)."""
     chosen, source = None, "none"
-    candidates = [(d, s) for d, s in ((lidar, "lidar"), (depth, "depth"))
-                  if d is not None and d.confidence >= min_metric_confidence]
-    if candidates:
-        chosen, source = candidates[0]
-        if len(candidates) == 2 and candidates[1][0].confidence > chosen.confidence + 0.2:
-            chosen, source = candidates[1]
+    ok = {s: d for d, s in ((lidar, "lidar"), (depth, "depth"))
+          if d is not None and d.confidence >= min_metric_confidence}
+    if len(ok) == 1:
+        source, chosen = next(iter(ok.items()))
+    elif len(ok) == 2:
+        down = ok["depth"].direction == "down" or ok["lidar"].direction == "down"
+        lead, other = ("depth", "lidar") if down else ("lidar", "depth")
+        source = other if ok[other].confidence > ok[lead].confidence + 0.2 else lead
+        chosen = ok[source]
+        drop = ok["lidar"]
+        if (source == "depth" and chosen.direction == "down" and drop.direction == "down"
+                and drop.steps_seen == 0
+                and math.degrees(abs(math.atan2(math.sin(drop.heading_rad - chosen.heading_rad),
+                                                math.cos(drop.heading_rad - chosen.heading_rad)))) <= 10.0
+                and math.hypot(drop.edge_xy[0] - chosen.edge_xy[0], drop.edge_xy[1] - chosen.edge_xy[1]) <= 0.4):
+            chosen = replace(chosen, edge_xy=drop.edge_xy, edge_line=drop.edge_line)
     rgb_heading = rgb.heading_rad if rgb is not None else None
     used = False
     if chosen is not None and rgb is not None and rgb.confidence > 0:
@@ -210,7 +261,7 @@ def fuse(lidar: Optional[StairDetection], depth: Optional[StairDetection],
             if math.cos(target - chosen.heading_rad) < 0:
                 target += math.pi
             delta = math.atan2(math.sin(target - chosen.heading_rad), math.cos(target - chosen.heading_rad))
-            k = rgb_weight * min(1.0, rgb.confidence / 0.5)
+            k = rgb_weight * min(1.0, rgb.confidence / 0.5) * (1.0 if chosen.direction == "up" else 1.0 / 3.0)
             chosen = replace(chosen, heading_rad=math.atan2(math.sin(chosen.heading_rad + k * delta),
                                                             math.cos(chosen.heading_rad + k * delta)))
             used = True
