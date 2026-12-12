@@ -1221,7 +1221,7 @@ class Nav2StairsTraversal:
         """Alignment's primitives as Nav2 goals: a turn is a goal at the same
         xy with the new yaw, a straight a goal that far along the heading (a
         forward one placed NAV2_XY_TOLERANCE_M beyond, so the leg's arrival
-        tolerance does not cut it short). Nav2's own yaw tolerance (0.35 rad
+        tolerance does not cut it short; a back one too). Nav2's own yaw tolerance (0.35 rad
         in nav2_quad.yaml) bounds what this reaches: the loop's re-check then
         replans or refuses."""
         for p in prims:
@@ -1237,10 +1237,10 @@ class Nav2StairsTraversal:
                                tolerance_m=GOAL_TOLERANCE_M)
             else:
                 d = float(p.distance_m)
-                reach = d + (NAV2_XY_TOLERANCE_M if d > 0 else 0.0)
+                reach = d + math.copysign(NAV2_XY_TOLERANCE_M, d)
                 g = StairsGoal(here[0] + reach * math.cos(here[2]), here[1] + reach * math.sin(here[2]), here[2],
                                None, f"Stairs: line up, {'forward' if d >= 0 else 'back'} {abs(d):.2f} m", "align",
-                               tolerance_m=GOAL_TOLERANCE_M + abs(reach - d))
+                               tolerance_m=GOAL_TOLERANCE_M + NAV2_XY_TOLERANCE_M)
             result = await walk(g)
             arrived, why, _pos = self._judge(result, g)
             if not arrived:
