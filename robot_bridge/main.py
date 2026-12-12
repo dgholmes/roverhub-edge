@@ -1511,15 +1511,18 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # Its staircases come from the map's own staircases.json beside zones.json.
     staircase_file = staircase_file_for(config.nav_zones_file)
     staircase_lookup = staircase_file.lookup if staircase_file is not None else None
-    # STAIRS_MODE (2026-12-11): "nav2" (default) walks a staircase with Nav2
-    # goals on its centre line (stairs_nav2.py); "controller" with the stairs
-    # controller, which drives through the bridge's drive channel (/joy or
-    # gRPC, stairs_drive.py). Either is attached to the sender: an E-Stop on a
+    # STAIRS_MODE (2026-12-12): "hybrid" (default, stairs_hybrid.py) walks
+    # level ground with Nav2 goals and each flight with the stairs controller;
+    # "nav2" walks it all with Nav2 goals on the centre line (stairs_nav2.py);
+    # "controller" with the stairs controller alone, which drives through the
+    # bridge's drive channel (/joy or gRPC, stairs_drive.py). Every mode lines
+    # up before each flight (stairs_alignment.py, the lidar detector when the
+    # relay has it). The walk is attached to the sender: an E-Stop on a
     # flight walks on straight to level ground and `emergency` waits for it
     # there; a second E-Stop stops it and holds it STANDING on the flight,
     # motors on -- nothing ever cuts the motors, lies or sits the robot on a
-    # flight (spec 2026-12-12 s1). Only the controller recovers after a
-    # restart (the nav2 walk does not persist where it is).
+    # flight (spec 2026-12-12 s1). The controller recovers after a restart
+    # (hybrid and controller persist where they are; plain nav2 does not).
     stairs_odometry = make_odometry(lambda: reader.last_snapshot if reader is not None else None,
                                     lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu)
     # Lining up with every flight before stepping on it (stairs_alignment):
