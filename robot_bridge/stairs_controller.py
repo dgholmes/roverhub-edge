@@ -115,12 +115,13 @@ import asyncio
 import inspect
 import logging
 import math
-import statistics
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
+from stairs_level import LevelWatch, Odometry, fresh_odometry, level_baseline
 from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 from velocity_driver import STOPPED, VelocityDriver
 
@@ -139,17 +140,18 @@ PHASES = ("entering", "flight", "landing", "exiting", "finishing", "holding", "s
 
 # --- the operator's numbers and the calls (section 7, section 12) -----------------
 ENTRY_LEVEL_M = 0.3              # (op) still within 0.3 m of the entry = level already
-LEVEL_PITCH_DEG = 4.0            # flight end: pitch within 4 deg of the baseline ...
-LEVEL_HOLD_S = 0.5               # ... for 0.5 s, continuously ...
+# Level ground is stairs_level's rule (shared with the Nav2 walk): pitch within
+# LEVEL_PITCH_DEG of the entry's baseline for LEVEL_HOLD_S, continuously, while
+# moving ...
+LEVEL_PITCH_DEG = stairs_level.LEVEL_PITCH_DEG
+LEVEL_HOLD_S = stairs_level.LEVEL_HOLD_S
 FLIGHT_DONE_FRACTION = 0.8       # ... and >= 80 % of the run covered ...
 CLEAR_TOP_M = 0.4                # ... then this far on, still level (hind legs off the step)
-# The level baseline: the median pitch over BASELINE_S standing at the entry.
-# Fewer than BASELINE_MIN_SAMPLES fresh readings, a median further than
-# BASELINE_MAX_DEG from 0 (that is not level ground) or a spread wider than the
-# level threshold (the robot is not standing still) refuses the climb.
-BASELINE_S = 1.0
-BASELINE_MIN_SAMPLES = 5
-BASELINE_MAX_DEG = 8.0
+# The level baseline (stairs_level.level_baseline): the median pitch over
+# BASELINE_S standing at the entry, or the climb is refused.
+BASELINE_S = stairs_level.BASELINE_S
+BASELINE_MIN_SAMPLES = stairs_level.BASELINE_MIN_SAMPLES
+BASELINE_MAX_DEG = stairs_level.BASELINE_MAX_DEG
 # The robot must be seen to climb: pitch past CLIMB_PITCH_DEG within the first
 # CLIMB_CHECK_M of a flight (or CLIMB_CHECK_FRACTION of a short one), or it is
 # not on these stairs (wrong floor, misplaced entry) and stops on level ground.
@@ -165,7 +167,7 @@ HELP_EVERY_S = 30.0
 OBSTACLE_WAIT_S = 60.0
 OBSTACLE_CLEAR_READINGS = 2
 # (call) bounds the controller checks for itself on a flight.
-ODOM_STALE_S = 1.0               # attitude / odometry older than this: lost_attitude
+ODOM_STALE_S = stairs_level.ODOM_STALE_S   # attitude / odometry older than this: lost_attitude
 FLIGHT_OVERRUN_M = 1.0           # past the run by this much and still not level
 NO_PROGRESS_S = 8.0              # no 0.1 m of progress for this long
 NO_PROGRESS_M = 0.1
@@ -215,18 +217,6 @@ class StairsConfig:
     level_hold_s: float = LEVEL_HOLD_S
     # The walk-on past a flight's level point, at flight speed, still level.
     clear_top_m: float = CLEAR_TOP_M
-
-
-@dataclass(frozen=True)
-class Odometry:
-    """One reading: odometry position (pos_body), attitude (roll, pitch, yaw;
-    rad) and its age in seconds."""
-    x: float
-    y: float
-    z: float
-    pitch: float
-    yaw: float
-    age_s: float
 
 
 @dataclass(frozen=True)
@@ -777,10 +767,10 @@ class StairsController:
 
     def _rel_pitch_deg(self, odom: Odometry) -> float:
         """Pitch relative to the level baseline, in degrees."""
-        return math.degrees(odom.pitch) - (self._baseline_deg or 0.0)
+        return stairs_level.rel_pitch_deg(odom, self._baseline_deg)
 
     def _is_level(self, odom: Odometry) -> bool:
-        return abs(self._rel_pitch_deg(odom)) <= self.config.level_pitch_deg
+        return stairs_level.is_level(odom, self._baseline_deg, self.config.level_pitch_deg)
 
     async def _capture_baseline(self) -> float:
         """The median pitch (deg) over BASELINE_S, standing at the entry.
@@ -796,32 +786,13 @@ class StairsController:
             if self._clock() >= end - 1e-9:
                 break
             await self._tick()
-        if len(samples) < BASELINE_MIN_SAMPLES:
-            raise RuntimeError(
-                f"no level baseline: {len(samples)} fresh pitch readings in {BASELINE_S:g} s at the entry "
-                f"(need {BASELINE_MIN_SAMPLES}; no IMU/attitude?) -- not climbing blind")
-        baseline = statistics.median(samples)
-        spread = max(samples) - min(samples)
-        if abs(baseline) > BASELINE_MAX_DEG:
-            raise RuntimeError(f"no level baseline: the entry reads {baseline:.1f} deg of pitch, not level ground "
-                               f"(over {BASELINE_MAX_DEG:g}) -- not climbing")
-        if spread > self.config.level_pitch_deg:
-            raise RuntimeError(f"no level baseline: pitch moved {spread:.1f} deg in {BASELINE_S:g} s at the entry "
-                               "(the robot is not standing still) -- not climbing")
+        # Raises stairs_level.NoLevelBaseline (a RuntimeError) with the reason.
+        baseline, spread = level_baseline(samples, self.config.level_pitch_deg)
         logger.info("stairs: level baseline %.2f deg (%d readings, spread %.2f)", baseline, len(samples), spread)
         return baseline
 
     def _fresh_odometry(self) -> Optional[Odometry]:
-        try:
-            odom = self._odometry()
-        except Exception:  # noqa: BLE001 -- a reading fault is "no reading"
-            return None
-        if odom is None or not (odom.age_s <= ODOM_STALE_S):
-            return None
-        values = (odom.x, odom.y, odom.pitch, odom.yaw)
-        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
-            return None
-        return odom
+        return fresh_odometry(self._odometry, ODOM_STALE_S)
 
     def _anchor(self, plan: StairsPlan, odom: Odometry) -> None:
         """The odom -> geometry transform, from where the robot stands now."""
@@ -1073,7 +1044,9 @@ class StairsController:
         if start_odom is None:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
-        level_since: Optional[float] = None
+        # Level for level_hold_s, continuously, while moving (stairs_level).
+        watch = LevelWatch(self._baseline_deg, level_pitch_deg=self.config.level_pitch_deg,
+                           hold_s=self.config.level_hold_s)
         clear_from: Optional[Tuple[float, float]] = None   # where the walk-on began
         clear_m = max(0.0, self.config.clear_top_m)
         climbed = False
@@ -1112,15 +1085,12 @@ class StairsController:
                 self._on_flight = False
                 raise RuntimeError(f"no climb: still level {travelled:.2f} m into the flight "
                                    "(wrong floor or a misplaced entry?)")
-            if pitch_deg <= self.config.level_pitch_deg:
-                level_since = now if level_since is None else level_since
-            else:
+            held = watch.update(odom, now)
+            if not watch.level:
                 # Continuous only: a reading out of level restarts the hold
                 # AND the walk-on (a flicker never counts).
-                level_since = None
                 clear_from = None
-            if (clear_from is None and climbed and level_since is not None
-                    and now - level_since >= self.config.level_hold_s
+            if (clear_from is None and climbed and held
                     and along >= FLIGHT_DONE_FRACTION * seg.run_m):
                 # Level: now walk on, so the hind legs leave the last step.
                 clear_from = (x, y)
