@@ -6,6 +6,7 @@ The walk runs on a manual clock: each goal takes WALK_S of ticks, the robot's
 odometry follows the goal it is walking, and the pitch is the test's.
 """
 import asyncio
+import dataclasses
 import math
 from types import SimpleNamespace
 
@@ -505,3 +506,40 @@ async def test_stop_mission_under_the_latch_is_the_consoles_way_out_of_a_hold(ma
     assert stopped.value.trigger == "stop_mission" and stopped.value.where == "flight"
     assert rig.safety.estop_active and "emergency" not in rig.adapter.set_state_calls
     assert rig.sender.stairs_on_flight()          # left standing on it: E-Stops stay latch-only
+
+
+# --- 2026-12-12: the floor follows a deferred E-Stop at the top (task 3a) -----------------
+
+
+async def test_a_deferred_estop_finishing_at_the_top_switches_floor_after_emergency(make_config):
+    rig = Rig(make_config)
+    switches = []
+
+    async def switch(floor, pose=None, *, internal=True, source_pose=None):
+        switches.append((floor, rig.adapter.set_state_calls[-1:] if rig.adapter.set_state_calls else []))
+        return {"floor_index": floor}
+    rig.t._switch_floor = switch
+    two_floors = dataclasses.replace(plan_up(), upper_floor=1, exit_pose=(10.0, 20.0, math.pi / 2))
+    walk = asyncio.ensure_future(rig.t.traverse(two_floors, walk=rig.walker, may_continue=rig.may_continue))
+    # On flight 2 (the last): its first goal.
+    await rig.until(lambda: any(g.label.startswith("Stairs: flight 2") for g in rig.walker.goals))
+    rig.world.paused = True
+    done = await rig.sender.handle_command(estop())
+    assert done.result["deferred_until_level"] is True
+    rig.world.paused = False
+    with pytest.raises(StairsStopped) as stopped:
+        await asyncio.wait_for(walk, 10)
+    assert stopped.value.trigger == "estop" and "floor switched" in str(stopped.value)
+    # `emergency` first, on level ground past the top; the swap after it.
+    assert switches == [(1, ["emergency"])]
+    assert rig.walker.goals[-1].kind == "clear"
+    assert not any(g.kind == "exit" for g in rig.walker.goals)
+
+
+async def test_clear_top_zero_still_gates_the_top_on_level_ground(make_config):
+    """STAIRS_CLEAR_TOP_M=0 (task 3c): the clear goal stays, STEP_OFF_M past the top."""
+    rig = Rig(make_config)
+    rig.t.clear_m = Nav2StairsTraversal(position=lambda: None, clear_m=0.0).clear_m
+    goals = rig.t.plan_goals(plan_up())
+    assert goals[-1].kind == "clear"
+    assert goals[-1].x == pytest.approx(0.5 - 0.55)

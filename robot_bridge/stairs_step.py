@@ -230,6 +230,9 @@ class StairsPlan:
     # Going up: the staircase's exit_pose (UPPER floor frame), where the
     # robot is placed on the upper floor's map after the last flight.
     exit_pose: Optional[Tuple[float, float, float]] = None
+    # Each segment's (width_m, steps) in TRAVEL order, as `path` (2026-12-12:
+    # the alignment's prior and the flights' masks). Empty: unknown.
+    segment_meta: Tuple[Tuple[Optional[float], Optional[int]], ...] = ()
 
     @property
     def start_floor(self) -> Optional[int]:
@@ -276,21 +279,27 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
     last riser", the gap is unknown without the building's placements; the
     80 %-of-the-run rule makes a short gap harmless)."""
     segments = []
+    meta = []
     for seg in getattr(staircase, "path", None) or ():
         kind = str(getattr(seg, "kind", "flight"))
         segments.append((kind, _xyz(seg.start_xyz), _xyz(seg.end_xyz)))
+        width, steps = getattr(seg, "width_m", None), getattr(seg, "steps", None)
+        meta.append((float(width) if isinstance(width, (int, float)) else None,
+                     int(steps) if isinstance(steps, int) and not isinstance(steps, bool) else None))
     if not segments:
         raise ValueError("the staircase has no segments")
     up = step.direction == "up"
     if up:
         entry = _pose(staircase.entry_pose)
         path = tuple(segments)
+        meta_travel = tuple(meta)
         geometry_entry = None
         upper_exit = _pose(staircase.exit_pose)
     else:
         exit_pose = _pose(staircase.exit_pose)
         entry = (exit_pose[0], exit_pose[1], _reverse(exit_pose[2]))
         path = tuple((kind, end, start) for kind, start, end in reversed(segments))
+        meta_travel = tuple(reversed(meta))
         upper_exit = None
         first = path[0]
         geometry_entry = (first[1][0], first[1][1],
@@ -303,7 +312,7 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
         speed_ratio=int(getattr(step, "speedRatio", 30) or 30),
         lower_floor=getattr(staircase, "lower_floor", None), upper_floor=getattr(staircase, "upper_floor", None),
         path=path, staircase_id=staircase.staircase_id, entry_in_geometry=geometry_entry,
-        exit_pose=upper_exit,
+        exit_pose=upper_exit, segment_meta=meta_travel,
     )
 
 

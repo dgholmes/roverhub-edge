@@ -154,7 +154,8 @@ def test_the_walk_on_past_the_top_never_leaves_the_hind_legs_on_the_edge():
     t = Nav2StairsTraversal(position=lambda: None, clear_m=0.4)
     assert t.clear_m == pytest.approx(0.55)
     assert Nav2StairsTraversal(position=lambda: None, clear_m=0.8).clear_m == pytest.approx(0.8)
-    assert Nav2StairsTraversal(position=lambda: None, clear_m=0.0).clear_m == 0.0
+    # 0 never removes the step-off: the clear goal is the level gate at the top (2026-12-12).
+    assert Nav2StairsTraversal(position=lambda: None, clear_m=0.0).clear_m == pytest.approx(0.55)
 
 
 def test_a_short_straight_landing_is_walked_through_its_middle():
@@ -215,15 +216,47 @@ async def test_up_walks_every_goal_then_switches_floor_past_the_top_then_walks_t
     assert not t.engaged and not t.on_flight
 
 
-async def test_a_failed_goal_fails_the_step_and_sends_nothing_after_it():
+async def test_a_failed_goal_on_a_flight_holds_standing_and_calls_until_released():
+    """2026-12-12 (task 3d): a plain goal failure on a flight no longer fails
+    the step (the hand-back left the robot on the risers with nobody called):
+    it holds standing there and calls for help until a stop releases it."""
     walker, switcher = Walker(fail_at=2, reason="nav2_aborted"), Switcher()
     walker.here = pose(5.0, 5.0)    # nowhere near the goal: not "reached"
+    said = []
+
+    class Voice:
+        async def say(self, key, ignore_estop=False):
+            said.append(key)
+            return True
+
+    async def no_sleep(_s):
+        await asyncio.sleep(0)
     t = traversal(walker, switcher)
-    with pytest.raises(RuntimeError, match=r"goal 3/10 \(Stairs: flight 1, 2/3\) ended nav2_aborted"):
-        await t.traverse(plan_up(), walk=walker, may_continue=lambda: True)
+    t._voice, t._sleep = Voice(), no_sleep
+    task = asyncio.ensure_future(t.traverse(plan_up(), walk=walker, may_continue=lambda: True))
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if said:
+            break
+    assert said == ["stairs_help"] and not task.done()
+    state = t.state_dict()
+    assert state["phase"] == "safe_stopped" and state["held_standing"] is True
+    assert "goal_failed" in t.finishing_reason
+    t.request_stop("stop_mission")
+    with pytest.raises(StairsStopped) as stopped:
+        await task
+    assert stopped.value.where == "flight" and stopped.value.trigger == "stop_mission"
     assert len(walker.goals) == 3 and switcher.calls == []
-    # It stands at the last goal it reached, on flight 1: left on it.
-    assert not t.engaged and t.on_flight
+    assert not t.engaged and t.on_flight     # left standing on flight 1
+
+
+async def test_a_failed_level_goal_still_fails_the_step():
+    walker, switcher = Walker(fail_at=0, reason="no_route"), Switcher()
+    walker.here = pose(5.0, 5.0)
+    t = traversal(walker, switcher)
+    with pytest.raises(RuntimeError, match=r"goal 1/10 \(Stairs: line up on flight 1\) ended no_route"):
+        await t.traverse(plan_up(), walk=walker, may_continue=lambda: True)
+    assert not t.engaged and not t.on_flight
 
 
 async def test_a_stalled_goal_within_tolerance_counts_as_reached():
@@ -520,7 +553,8 @@ async def test_obstacles_off_and_cleared_before_the_first_goal_back_on_before_th
 @pytest.mark.parametrize("ending", ["fail", "stop", "estop_cancel"])
 async def test_obstacles_always_back_on_however_the_walk_ends(ending):
     log = []
-    walker = Walker(fail_at=2 if ending == "fail" else None, stop_at=2 if ending != "fail" else None)
+    # A failure on the level align goal (one on a flight now holds, 2026-12-12).
+    walker = Walker(fail_at=0 if ending == "fail" else None, stop_at=2 if ending != "fail" else None)
     walker.here = pose(5.0, 5.0)
     t = traversal(walker, link=Link(log=log))
     with pytest.raises((RuntimeError, StairsStopped)):
@@ -603,7 +637,8 @@ async def test_the_2d_walk_check_is_off_on_the_staircase_and_back_on_after():
 async def test_the_2d_walk_check_comes_back_on_when_a_goal_fails():
     gate = SimpleNamespace(enabled=True)
     nav = SimpleNamespace(stuck_policy_override=None, _supervisor=SimpleNamespace(walk_gate=gate))
-    walker = Walker(fail_at=1)
+    walker = Walker(fail_at=0)   # the level align goal (a flight failure holds)
+    walker.here = pose(5.0, 5.0)
     with pytest.raises(RuntimeError):
         await traversal(walker, nav=nav).traverse(plan_up(), walk=walker)
     assert gate.enabled is True

@@ -1,0 +1,643 @@
+"""Lining the robot up with a flight before it steps on it, in every
+STAIRS_MODE (spec 2026-12-12 section 5; the planner is stair_align.py).
+
+WHEN. Before the first flight (at the bottom going up, at the top going
+down) and at every landing line-up: the robot is on level ground, and nothing
+is sent past the first riser until the robot is on the flight's centre line,
+facing it, within LATERAL_TOL_M (0.08 m) and YAW_TOL_DEG (3 deg), at a
+standoff that fits. If it cannot be done, the staircase is REFUSED there,
+before stepping on, with the planner's reason (`AlignmentRefused`).
+
+THE TARGET. The map's staircase is the prior: the flight's first riser
+midpoint going up, its top edge going down, and its ascent heading, in the
+frame the robot is localised in. The staircase detector (the nav relay's
+`detect_stairs`, lidar, StairTracker-confirmed over several frames) refines
+it when it is available and AGREES with the prior; a confirmed detection that
+DISAGREES refuses (the map or the robot is wrong, and only a person can say
+which). No detection (an older relay, nothing confirmed, cameras off): the
+prior alone. Going down, the detector cannot see a down flight from 0.55 m
+(the drop edge is below its field of view), so the caller first brings the
+robot DETECT_DOWN_FROM_M (1.5 m) back from the top edge (`detect_pose`).
+
+THE FREE SPACE. The floor's planning grid (planning.pgm + yaml, the grid
+Nav2 plans on; unknown counts as blocked), with every flight of the
+staircase masked out beyond its first riser -- the backend opens the stairs in
+the planning grid so Nav2 can plan across them, and the line-up must never
+put a foot on a step. No grid: refused ("no planning grid"), never guessed.
+
+THE LOOP (stair_align.AlignmentLoop): plan -> execute (the mode's own
+primitives: the controller's turn in place / straight walk, or Nav2 goals) ->
+re-detect -> within tolerance, done; else replan, at most MAX_ITERATIONS (3)
+plans, then refuse.
+
+numpy is needed (stair_align); it is in requirements.txt. Imported lazily, so
+a bridge that never aligns (STAIRS_ENABLED off) never loads it.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger("robot_bridge.stairs_alignment")
+
+Pose = Tuple[float, float, float]
+Polygon = List[Tuple[float, float]]
+
+MAX_ITERATIONS = 3
+DETECT_TIMEOUT_S = 4.0
+# Going down, detect from at least this far back from the top edge.
+DETECT_DOWN_FROM_M = 1.5
+# The free space is cut out of the grid this far round the target.
+WINDOW_M = 2.5
+# A flight's mask: its width plus this either side, from its first riser on.
+MASK_SIDE_MARGIN_M = 0.05
+# The lidar's height above the floor standing (measured 2026-12-11 on
+# rover-jetson: the floor 0.567 m below the lidar). Config
+# STAIRS_LIDAR_STANDING_HEIGHT_M.
+LIDAR_STANDING_HEIGHT_M = 0.567
+# A planning grid cell is free at or above this value (254 free, 205
+# unknown, 0 occupied: roverhub-backend maps/cloud_clean.py).
+PGM_FREE_MIN = 250
+
+
+def _wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+class AlignmentRefused(RuntimeError):
+    """The robot could not be lined up: nothing has been sent onto the flight."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"alignment refused: {reason}")
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class FlightPrior:
+    """One flight as the map has it, in the frame of the robot's pose.
+    `edge_xy`: first riser midpoint (up) or top edge midpoint (down);
+    `ascent_heading`: up the flight."""
+
+    edge_xy: Tuple[float, float]
+    ascent_heading: float
+    direction: str
+    run_m: float
+    width_m: Optional[float] = None
+    riser_m: Optional[float] = None
+    steps: Optional[int] = None
+    label: str = "flight"
+
+    @property
+    def face_heading(self) -> float:
+        """The heading the robot faces to walk it."""
+        return self.ascent_heading if self.direction == "up" else _wrap(self.ascent_heading + math.pi)
+
+    def link_prior(self) -> Dict[str, Any]:
+        return {"edge_mid_map": [self.edge_xy[0], self.edge_xy[1]], "heading_map_rad": self.ascent_heading,
+                "riser_m": self.riser_m, "width_m": self.width_m, "steps": self.steps}
+
+    def detect_pose(self, distance_m: float = DETECT_DOWN_FROM_M) -> Pose:
+        """On the centre line `distance_m` back from the edge, facing the flight."""
+        h = self.face_heading
+        return (self.edge_xy[0] - distance_m * math.cos(h), self.edge_xy[1] - distance_m * math.sin(h), h)
+
+
+def flight_prior(start_xyz, end_xyz, *, direction: str, width_m: Optional[float] = None,
+                 steps: Optional[int] = None, label: str = "flight") -> FlightPrior:
+    """A flight in TRAVEL order (start = where the robot steps on: the bottom
+    going up, the top going down), as a prior in the same frame."""
+    sx, sy, sz = (float(v) for v in start_xyz)
+    ex, ey, ez = (float(v) for v in end_xyz)
+    travel = math.atan2(ey - sy, ex - sx)
+    ascent = travel if direction == "up" else _wrap(travel + math.pi)
+    rise = abs(ez - sz)
+    riser = rise / steps if steps else None
+    return FlightPrior(edge_xy=(sx, sy), ascent_heading=ascent, direction=direction,
+                       run_m=math.hypot(ex - sx, ey - sy), width_m=width_m, riser_m=riser, steps=steps,
+                       label=label)
+
+
+def carry(pose: Pose, src: Pose, dst: Pose) -> Pose:
+    """`pose`'s offset from anchor `src`, re-applied at anchor `dst` (another frame)."""
+    dx, dy = pose[0] - src[0], pose[1] - src[1]
+    c, s = math.cos(-src[2]), math.sin(-src[2])
+    fx, fy = c * dx - s * dy, s * dx + c * dy
+    c2, s2 = math.cos(dst[2]), math.sin(dst[2])
+    return (dst[0] + c2 * fx - s2 * fy, dst[1] + s2 * fx + c2 * fy, _wrap(dst[2] + _wrap(pose[2] - src[2])))
+
+
+def carry_prior(prior: FlightPrior, src: Pose, dst: Pose) -> FlightPrior:
+    x, y, h = carry((prior.edge_xy[0], prior.edge_xy[1], prior.ascent_heading), src, dst)
+    return FlightPrior(edge_xy=(x, y), ascent_heading=h, direction=prior.direction, run_m=prior.run_m,
+                       width_m=prior.width_m, riser_m=prior.riser_m, steps=prior.steps, label=prior.label)
+
+
+def flight_mask(start_xy, end_xy, width_m: Optional[float], default_width_m: float = 1.2) -> Polygon:
+    """The flight's footprint from its first riser (travel order) to its far end."""
+    w = (width_m or default_width_m) / 2 + MASK_SIDE_MARGIN_M
+    h = math.atan2(end_xy[1] - start_xy[1], end_xy[0] - start_xy[0])
+    nx, ny = -math.sin(h) * w, math.cos(h) * w
+    return [(start_xy[0] + nx, start_xy[1] + ny), (end_xy[0] + nx, end_xy[1] + ny),
+            (end_xy[0] - nx, end_xy[1] - ny), (start_xy[0] - nx, start_xy[1] - ny)]
+
+
+def carry_polygon(poly: Polygon, src: Pose, dst: Pose) -> Polygon:
+    return [carry((x, y, 0.0), src, dst)[:2] for x, y in poly]
+
+
+def plan_segments(plan) -> List[Tuple[str, Tuple[float, float, float], Tuple[float, float, float]]]:
+    """A StairsPlan's segments in travel order (a zone's flight becomes one)."""
+    if plan.path:
+        return [(str(k), tuple(float(v) for v in s), tuple(float(v) for v in e)) for k, s, e in plan.path]
+    sx, sy = plan.entry_xy
+    return [("flight", (sx, sy, 0.0), (sx + plan.length_m * math.cos(plan.heading_rad),
+                                       sy + plan.length_m * math.sin(plan.heading_rad), 0.0))]
+
+
+def plan_flights(plan) -> List[Tuple[int, FlightPrior]]:
+    """(segment index, prior) for every flight of a StairsPlan, in travel
+    order, in the plan's GEOMETRY frame (the lower floor's)."""
+    meta = tuple(getattr(plan, "segment_meta", ()) or ())
+    out = []
+    n = 0
+    for i, (kind, start, end) in enumerate(plan_segments(plan)):
+        if kind != "flight":
+            continue
+        n += 1
+        width, steps = meta[i] if i < len(meta) else (None, None)
+        out.append((i, flight_prior(start, end, direction=plan.direction, width_m=width, steps=steps,
+                                    label=f"flight {n}")))
+    return out
+
+
+def plan_masks(plan) -> List[Polygon]:
+    """Every flight's footprint (geometry frame), from its first riser on."""
+    meta = tuple(getattr(plan, "segment_meta", ()) or ())
+    return [flight_mask(s[:2], e[:2], meta[i][0] if i < len(meta) else None)
+            for i, (k, s, e) in enumerate(plan_segments(plan)) if k == "flight"]
+
+
+def _rect(start, heading: float, length: float, half_width: float) -> Polygon:
+    ux, uy = math.cos(heading), math.sin(heading)
+    nx, ny = -uy * half_width, ux * half_width
+    ex, ey = start[0] + ux * length, start[1] + uy * length
+    return [(start[0] + nx, start[1] + ny), (ex + nx, ey + ny), (ex - nx, ey - ny), (start[0] - nx, start[1] - ny)]
+
+
+def landing_polygons(plan, seg_index: int, default_width_m: float = 1.2) -> Optional[List[Polygon]]:
+    """The landing at `seg_index` (travel order), geometry frame, as polygons
+    whose union is where the body may stand. Its path segment runs from the
+    flight it comes off (that flight's end) to the next flight's first riser.
+    A straight-on landing (the flights within 45 deg): one rectangle along
+    the segment, the flights' width across. A turning one (a switchback, an
+    L): `width_m` deep beyond the flight it comes off and before the next --
+    the flights' continuation and approach, and the band between. None: not
+    a landing."""
+    segs = plan_segments(plan)
+    if not (0 <= seg_index < len(segs)) or segs[seg_index][0] == "flight":
+        return None
+    meta = tuple(getattr(plan, "segment_meta", ()) or ())
+
+    def width(j):
+        return (meta[j][0] if 0 <= j < len(meta) and meta[j][0] else None)
+    _k, s, e = segs[seg_index]
+    prev = segs[seg_index - 1] if seg_index > 0 and segs[seg_index - 1][0] == "flight" else None
+    nxt = segs[seg_index + 1] if seg_index + 1 < len(segs) and segs[seg_index + 1][0] == "flight" else None
+    fw = max([w for w in (width(seg_index - 1) if prev else None, width(seg_index + 1) if nxt else None)
+              if w] or [default_width_m])
+    length = math.hypot(e[0] - s[0], e[1] - s[1])
+    h_seg = math.atan2(e[1] - s[1], e[0] - s[0]) if length > 1e-6 else 0.0
+    h1 = math.atan2(prev[2][1] - prev[1][1], prev[2][0] - prev[1][0]) if prev else h_seg
+    h2 = math.atan2(nxt[2][1] - nxt[1][1], nxt[2][0] - nxt[1][0]) if nxt else h_seg
+    if abs(_wrap(h2 - h1)) < math.radians(45.0) or length < 1e-6 and prev is None:
+        return [_rect(s, h_seg, max(length, 1e-3), fw / 2)]
+    depth = width(seg_index) or default_width_m
+    polys = [_rect(s, h1, depth, fw / 2), _rect((e[0] - math.cos(h2) * depth, e[1] - math.sin(h2) * depth),
+                                               h2, depth, fw / 2)]
+    if length > 1e-6:
+        ux, uy = math.cos(h1) * depth, math.sin(h1) * depth
+        polys.append([(s[0], s[1]), (e[0], e[1]), (e[0] + ux, e[1] + uy), (s[0] + ux, s[1] + uy)])
+    return polys
+
+
+def landing_space(plan, seg_index: int):
+    """stair_align.FreeSpace of the landing at `seg_index` with the flights
+    masked (the floor's 2-D grid says nothing at a landing's height), or why
+    there is none."""
+    polys = landing_polygons(plan, seg_index)
+    if polys is None:
+        return f"segment {seg_index + 1} is not a landing"
+    try:
+        import numpy as np
+        from stair_align import FreeSpace, _point_in_polygon
+    except ImportError as exc:
+        return f"the alignment planner cannot load ({exc})"
+    space = FreeSpace.from_polygons(polys)
+    masks = plan_masks(plan)
+    if masks:
+        res = space.resolution
+        xs = space.origin[0] + (np.arange(space.grid.shape[1]) + 0.5) * res
+        ys = space.origin[1] + (np.arange(space.grid.shape[0]) + 0.5) * res
+        xx, yy = np.meshgrid(xs, ys)
+        grid = space.grid.copy()
+        for m in masks:
+            grid &= ~_point_in_polygon(xx, yy, np.asarray(m, float))
+        space = FreeSpace(grid, res, space.origin)
+    return space
+
+
+# Where the robot stands coming off a flight onto a landing: its body just
+# clear of the last step (half its length plus the footprint margin).
+ARRIVE_M = 0.42
+
+
+def landing_fit_problem(plan) -> Optional[str]:
+    """Why a landing between two flights cannot be lined up on, or None: the
+    planner itself, from where the robot arrives (just off the flight it
+    comes off, facing along it) to square on the next flight's centre line,
+    inside the landing (spec 2026-12-12 section 5: a landing of about 0.88 m
+    or less refuses -- the body cannot turn round on it). Checked before the
+    first step: such a staircase is refused at its entry, never on the
+    landing. A planner that cannot load: None (each line-up then refuses)."""
+    try:
+        from stair_align import AlignmentRefusal, StairTarget, plan_alignment
+    except ImportError:
+        return None
+    segs = plan_segments(plan)
+    flights = dict(plan_flights(plan))
+    for i, (kind, _start, _end) in enumerate(segs):
+        if kind == "flight" or i == 0 or segs[i - 1][0] != "flight":
+            continue
+        nxt = next((j for j in range(i + 1, len(segs)) if segs[j][0] == "flight"), None)
+        if nxt is None:
+            continue
+        space = landing_space(plan, i)
+        if isinstance(space, str):
+            return space
+        _k, ps, pe = segs[i - 1]
+        h1 = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+        arrive = (pe[0] + ARRIVE_M * math.cos(h1), pe[1] + ARRIVE_M * math.sin(h1), h1)
+        prior = flights[nxt]
+        res = plan_alignment(arrive, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space)
+        if isinstance(res, AlignmentRefusal):
+            meta = tuple(getattr(plan, "segment_meta", ()) or ())
+            depth = meta[i][0] if i < len(meta) and meta[i][0] else None
+            return (f"{res.reason}: landing {i + 1}" + (f" ({depth:.2f} m deep)" if depth else "")
+                    + f" is too small to line up on {prior.label}: {res.detail}")
+    return None
+
+
+def descent_anchor(plan) -> Optional[Tuple[Pose, Pose]]:
+    """Going down a staircase, (geometry anchor, start-floor anchor): the top
+    of the first flight facing down it in the LOWER floor's frame, and the
+    descent's entry pose (exit_pose facing down) in the UPPER floor's -- the
+    plan's own assumption that exit_pose stands at that top (stairs_step
+    plan_for_staircase). None: the plan's frame is the robot's."""
+    if getattr(plan, "entry_in_geometry", None) is None:
+        return None
+    return (tuple(plan.entry_in_geometry), (plan.entry_xy[0], plan.entry_xy[1], plan.heading_rad))
+
+
+# --- the planning grid --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Grid:
+    free: Any            # numpy bool array, row 0 = the LOWEST y (flipped from the image)
+    resolution: float
+    origin: Tuple[float, float]
+
+
+def _read_yaml_values(path: str) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle.read().splitlines():
+            key, sep, value = line.split("#", 1)[0].partition(":")
+            if sep:
+                values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def read_planning_grid(yaml_path: str) -> Grid:
+    """A Nav2 map yaml + its 8-bit P5 image as a free/blocked grid. Image row
+    0 is the TOP (max y); the grid here is flipped so row 0 is origin y.
+    Unknown (205) and occupied are blocked. Raises OSError / ValueError."""
+    import numpy as np
+
+    values = _read_yaml_values(yaml_path)
+    image = values.get("image")
+    if not image:
+        raise ValueError(f"{yaml_path} names no image")
+    if not os.path.isabs(image):
+        image = os.path.join(os.path.dirname(yaml_path), image)
+    resolution = float(values["resolution"])
+    ox, oy, oyaw = (float(v) for v in values["origin"].strip("[] ").split(","))
+    if oyaw != 0.0:
+        raise ValueError(f"{yaml_path}: a rotated origin is not handled")
+    if float(values.get("negate", "0")) != 0.0:
+        raise ValueError(f"{yaml_path}: negate is not handled")
+    with open(image, "rb") as handle:
+        data = handle.read()
+    width, height, pixels = _pgm(data, image)
+    img = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width)
+    return Grid(free=np.flipud(img >= PGM_FREE_MIN).copy(), resolution=resolution, origin=(ox, oy))
+
+
+def _pgm(data: bytes, where: str) -> Tuple[int, int, bytes]:
+    try:
+        from shared.schemas.map_hash import pgm_pixels
+        return pgm_pixels(data, where)
+    except ImportError:  # pragma: no cover -- an older shared/
+        import re
+        m = re.match(rb"P5\s+(?:#[^\n]*\s+)*(\d+)\s+(\d+)\s+(\d+)\s", data)
+        if m is None:
+            raise ValueError(f"{where} is not a binary PGM") from None
+        w, h = int(m.group(1)), int(m.group(2))
+        return w, h, data[m.end():m.end() + w * h]
+
+
+def free_space_from_grid(grid: Grid, centre: Tuple[float, float], masks: Sequence[Polygon],
+                         window_m: float = WINDOW_M):
+    """stair_align.FreeSpace cut out of `grid` round `centre`, with `masks`
+    (flight footprints) blocked."""
+    import numpy as np
+    from stair_align import FreeSpace, _point_in_polygon
+
+    res = grid.resolution
+    h, w = grid.free.shape
+    c0 = max(0, int(math.floor((centre[0] - window_m - grid.origin[0]) / res)))
+    c1 = min(w, int(math.ceil((centre[0] + window_m - grid.origin[0]) / res)))
+    r0 = max(0, int(math.floor((centre[1] - window_m - grid.origin[1]) / res)))
+    r1 = min(h, int(math.ceil((centre[1] + window_m - grid.origin[1]) / res)))
+    if c1 <= c0 or r1 <= r0:
+        raise ValueError("the staircase is outside the planning grid")
+    free = grid.free[r0:r1, c0:c1].copy()
+    origin = (grid.origin[0] + c0 * res, grid.origin[1] + r0 * res)
+    if masks:
+        xs = origin[0] + (np.arange(free.shape[1]) + 0.5) * res
+        ys = origin[1] + (np.arange(free.shape[0]) + 0.5) * res
+        xx, yy = np.meshgrid(xs, ys)
+        for poly in masks:
+            free &= ~_point_in_polygon(xx, yy, np.asarray(poly, float))
+    return FreeSpace(free, res, origin)
+
+
+class PlanningGridFreeSpace:
+    """The aligners' free space: `yaml_for_floor(floor)` names the planning
+    yaml of a floor (None: the active map's), read once per file version."""
+
+    def __init__(self, yaml_for_floor: Callable[[Optional[int]], Optional[str]], window_m: float = WINDOW_M) -> None:
+        self._yaml_for_floor = yaml_for_floor
+        self._window_m = window_m
+        self._cache: Dict[str, Tuple[float, Grid]] = {}
+
+    def grid(self, floor: Optional[int]) -> Grid:
+        try:
+            path = self._yaml_for_floor(floor)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"cannot find the planning grid: {exc}") from None
+        if not path or not os.path.isfile(path):
+            raise ValueError(f"no planning grid for floor {floor} ({path or 'none set'})")
+        mtime = os.path.getmtime(path)
+        cached = self._cache.get(path)
+        if cached is None or cached[0] != mtime:
+            cached = (mtime, read_planning_grid(path))
+            self._cache[path] = cached
+        return cached[1]
+
+    def __call__(self, floor: Optional[int], centre: Tuple[float, float], masks: Sequence[Polygon]):
+        try:
+            return free_space_from_grid(self.grid(floor), centre, masks, self._window_m)
+        except (OSError, ValueError, KeyError) as exc:
+            return f"no planning grid to line up against: {exc}"
+
+
+def planning_yaml_finder(nav_env_file: str = "") -> Callable[[Optional[int]], Optional[str]]:
+    """main's yaml_for_floor: floor N of the map the console chose
+    (nav_map_choice, floors.floor_paths), else NAV_PLANNING_YAML from the nav
+    stack's env file (a single-floor device)."""
+    def find(floor: Optional[int]) -> Optional[str]:
+        try:
+            import nav_map_choice
+            from floors import floor_paths
+            choice = nav_map_choice.read()
+        except Exception:  # noqa: BLE001
+            choice = None
+        if choice is not None and floor is not None:
+            _loc, planning = floor_paths(os.path.dirname(choice.map_yaml), floor)
+            if os.path.isfile(planning):
+                return planning
+        try:
+            from map_integrity import read_nav_env_with_choice
+            env = read_nav_env_with_choice(nav_env_file)
+        except Exception:  # noqa: BLE001
+            return None
+        path = env.get("NAV_PLANNING_YAML")
+        return os.path.realpath(os.path.expanduser(path)) if path else None
+    return find
+
+
+# --- the loop -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AlignResult:
+    iterations: int
+    along_m: float
+    lateral_m: float
+    yaw_deg: float
+    standoff_m: float
+    source: str           # "map" or the detector's source ("lidar" ...)
+    target: Pose          # the flight edge and the heading to face, in the pose frame
+
+    def note(self, label: str) -> str:
+        return (f"{label}: aligned in {self.iterations} plan{'s' if self.iterations != 1 else ''}, "
+                f"{abs(self.lateral_m):.2f} m / {abs(self.yaw_deg):.1f} deg off, {self.standoff_m:.2f} m before "
+                f"the edge, target from {self.source}")
+
+
+DetectFn = Callable[..., Awaitable[Optional[dict]]]
+
+
+class StairsAligner:
+    """One per walk. `link`: the nav link (its `detect_stairs`, if it has one).
+    `free_space(floor, centre, masks)`: a stair_align.FreeSpace or why not."""
+
+    def __init__(self, *, link: Any = None, free_space: Optional[Callable[..., Any]] = None,
+                 lidar_height_m: float = LIDAR_STANDING_HEIGHT_M, max_iterations: int = MAX_ITERATIONS,
+                 detect_timeout_s: float = DETECT_TIMEOUT_S, params: Any = None, in_thread: bool = True) -> None:
+        self._link = link
+        self._free_space = free_space
+        self.lidar_height_m = lidar_height_m
+        self.max_iterations = max_iterations
+        self.detect_timeout_s = detect_timeout_s
+        self._params = params
+        self._in_thread = in_thread
+
+    @property
+    def can_detect(self) -> bool:
+        return self._link is not None and callable(getattr(self._link, "detect_stairs", None))
+
+    async def detect(self, prior: FlightPrior) -> Tuple[Optional[dict], Optional[str]]:
+        """(a confirmed detection that agrees with `prior`, or None; why it
+        disagrees, or None). An older relay or a failing call: (None, None)."""
+        if not self.can_detect:
+            return None, None
+        try:
+            det = await self._link.detect_stairs(prior=prior.link_prior(), floor_z_m=-self.lidar_height_m,
+                                                 direction=prior.direction, timeout_s=self.detect_timeout_s)
+        except Exception as exc:  # noqa: BLE001 -- no detection, the prior stands
+            logger.warning("stairs alignment: detect_stairs failed (%s) -- the map's staircase alone", exc)
+            return None, None
+        if not isinstance(det, dict) or not det.get("confirmed"):
+            return None, None
+        offset = det.get("prior_offset")
+        if isinstance(offset, dict) and offset.get("agrees") is False:
+            return None, (f"{det.get('source', 'detector')} sees the flight {offset.get('along_m', 0):+.2f} m along, "
+                          f"{offset.get('lateral_m', 0):+.2f} m across and {offset.get('heading_deg', 0):+.0f} deg off "
+                          f"the map ({offset.get('reason') or 'outside tolerance'})")
+        try:
+            float(det["edge_mid_map"][0]), float(det["edge_mid_map"][1]), float(det["heading_map_rad"])
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None, None
+        return det, None
+
+    def _target(self, prior: FlightPrior, det: Optional[dict]):
+        from stair_align import StairTarget
+        if det is None:
+            return StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), "map"
+        ascent = float(det["heading_map_rad"])
+        face = ascent if prior.direction == "up" else _wrap(ascent + math.pi)
+        x, y = float(det["edge_mid_map"][0]), float(det["edge_mid_map"][1])
+        return StairTarget(x, y, face), str(det.get("source") or "detector")
+
+    async def _run(self, fn, *args):
+        if self._in_thread:
+            return await asyncio.to_thread(fn, *args)
+        return fn(*args)
+
+    async def plan_to_detect_point(self, prior: FlightPrior, *, space: Any, pose: Pose,
+                                   distance_m: float = DETECT_DOWN_FROM_M) -> Optional[tuple]:
+        """Going down: primitives from `pose` to the centre line `distance_m`
+        back from the top edge, facing the flight, through the free space (the
+        planner's own moves); None when there is no room or no plan -- the
+        caller then detects from where it stands."""
+        try:
+            from stair_align import AlignmentPlan, AlignParams, StairTarget, plan_alignment, simplify
+        except ImportError:
+            return None
+        if space is None or isinstance(space, str):
+            return None
+        target = StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
+        params = AlignParams(standoff_m=distance_m, min_standoff_m=max(0.6, distance_m - 0.6),
+                             lattice_expansions=4000)
+        res = await self._run(lambda: plan_alignment(pose, target, space, params=params))
+        if not isinstance(res, AlignmentPlan):
+            return None
+        return simplify(res.primitives)
+
+    def entry_space(self, floor: Optional[int], prior: FlightPrior, masks: Sequence[Polygon]):
+        """Free space at the foot (or the top) of a staircase: that floor's
+        planning grid with the flights masked, or why there is none."""
+        if self._free_space is None:
+            return "no planning grid wired to line up against"
+        try:
+            return self._free_space(floor, prior.edge_xy, masks)
+        except ImportError as exc:
+            return f"the alignment planner cannot load ({exc})"
+
+    async def align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
+                    execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
+                    should_stop: Callable[[], Optional[str]] = lambda: None) -> AlignResult:
+        """Line up with `prior` in `space` (a stair_align.FreeSpace, or a
+        string: why there is none -- refused). Module docstring. Raises
+        AlignmentRefused; a stop (`should_stop()` says why) raises
+        AlignmentStopped."""
+        try:
+            from stair_align import AlignmentLoop, AlignParams, simplify
+        except ImportError as exc:  # numpy missing on the device
+            raise AlignmentRefused(f"the alignment planner cannot load ({exc})") from None
+        if space is None or isinstance(space, str):
+            raise AlignmentRefused(space or "no free space to line up in")
+        det, disagree = (await self.detect(prior)) if detect else (None, None)
+        if disagree is not None:
+            raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
+        target, source = self._target(prior, det)
+        loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations)
+        while True:
+            why = should_stop()
+            if why:
+                raise AlignmentStopped(why)
+            here = pose()
+            if here is None:
+                raise AlignmentRefused("no live pose to line up from")
+            decision = await self._run(loop.update, here, target)
+            if decision.status == "done":
+                result = AlignResult(decision.iteration, decision.along_m, decision.lateral_m, decision.yaw_deg,
+                                     loop.standoff or 0.0, source, (target.x, target.y, target.heading_rad))
+                logger.warning("stairs alignment: %s", result.note(prior.label))
+                return result
+            if decision.status == "refuse":
+                ref = decision.refusal
+                raise AlignmentRefused(f"{prior.label}: {ref.reason}: {ref.detail}" if ref is not None
+                                       else f"{prior.label}: refused")
+            prims = simplify(decision.plan.primitives)
+            logger.info("stairs alignment: %s try %d (%s): %s", prior.label, decision.iteration, decision.plan.kind,
+                        ", ".join(_describe(p) for p in prims))
+            await execute(prims)
+            if detect:
+                det, disagree = await self.detect(prior)
+                if disagree is not None:
+                    raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
+                if det is not None:
+                    target, source = self._target(prior, det)
+
+
+class AlignmentStopped(Exception):
+    """A stop request while lining up (on level ground)."""
+
+
+def _describe(p) -> str:
+    d = getattr(p, "delta_rad", None)
+    if d is not None:
+        return f"turn {math.degrees(d):+.0f} deg"
+    return f"{'forward' if p.distance_m >= 0 else 'back'} {abs(p.distance_m):.2f} m"
+
+
+def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
+    """Turn to face `goal`, walk straight to it, turn to its heading: the
+    controller's way to a level goal Nav2 could not reach. Each sweep is
+    checked against `free_space` when given. None: it does not fit."""
+    from stair_align import Footprint, Straight, TurnInPlace, _Checker
+
+    chk = _Checker(free_space, Footprint()) if free_space is not None else None
+    x, y, t = start
+    prims = []
+    dist = math.hypot(goal[0] - x, goal[1] - y)
+    if dist > 0.05:
+        face = math.atan2(goal[1] - y, goal[0] - x)
+        d = _wrap(face - t)
+        if chk is not None and not chk.turn_free(x, y, t, d):
+            return None
+        if abs(d) > 1e-3:
+            prims.append(TurnInPlace(d, face))
+        t = face
+        if chk is not None and not chk.straight_free(x, y, t, dist):
+            return None
+        prims.append(Straight(dist))
+        x, y = goal[0], goal[1]
+    d = _wrap(goal[2] - t)
+    if chk is not None and not chk.turn_free(x, y, t, d):
+        return None
+    if abs(d) > 1e-3:
+        prims.append(TurnInPlace(d, goal[2]))
+    return tuple(prims)
+
+
+__all__ = ["AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
+           "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",
+           "free_space_from_grid", "planning_yaml_finder", "primitives_to", "read_planning_grid"]

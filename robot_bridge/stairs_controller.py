@@ -133,7 +133,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
-from stairs_level import LevelWatch, Odometry, fresh_odometry, level_baseline
+from stairs_alignment import (AlignmentRefused, AlignmentStopped, FlightPrior, carry, carry_polygon,
+                               carry_prior, descent_anchor, landing_fit_problem, landing_space, plan_flights,
+                               plan_masks)
+from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
 from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 from velocity_driver import STOPPED, VelocityDriver
 
@@ -201,6 +204,19 @@ STUCK_M = 0.05
 # Each flight's own watchdog: its run at the climb speed x DEADLINE_FACTOR +
 # DEADLINE_MARGIN_S, from its first step, finishing or not.
 YAW_QUANTUM = 0.05               # rad/s: the held sequence is re-issued only on a change this big
+# The flight's yaw trim on a drive with a turn floor (/joy, 2026-12-12): /joy
+# cannot turn slower than its first stick (0.3), which walking turns the robot
+# at ~0.37 rad/s (joy_mapping.WALK_TURN_CURVE; 0.18 in place). Any smaller
+# trim would go out as that floor -- 2.5x the flight's cap. So on such a drive
+# the trim is either 0 or one tick of the floor, duty-cycled (sigma-delta) so
+# the MEAN is the trim asked for (still capped at STAIRS_FLIGHT_YAW_RATE_MAX);
+# under YAW_DEADBAND it is 0. gRPC has no floor and re-issues cost a settle:
+# no duty cycle there.
+YAW_DEADBAND = 0.02
+# Alignment's own turns end within this (the line-up wants 3 deg in all).
+ALIGN_TURN_DONE_DEG = 1.0
+ALIGN_STRAIGHT_DONE_M = 0.02
+ALIGN_SPEED_FACTOR = 0.5         # alignment walks at this fraction of STAIRS_VX
 TURN_RATE = 0.4                  # rad/s turning in place on a landing
 MIN_TURN_RATE = 0.15
 TURN_DONE_DEG = 3.0
@@ -274,6 +290,15 @@ class _Seg:
         return math.hypot(self.end[0] - self.start[0], self.end[1] - self.start[1])
 
 
+class CannotStartFlight(RuntimeError):
+    """The controller could not start a flight and the robot never left level
+    ground (STAIRS_MODE=hybrid's fallback, spec 2026-12-12 section 2): no
+    fresh odometry, no level baseline, no live pose to anchor on, the speed or
+    gait refused, the drive unusable, or a drive that did not move the robot
+    at the foot. Raised only with `fallback_ok` (traverse's segment mode), no
+    stop pending and the robot not on the flight; the drive is stopped."""
+
+
 class _SafeStop(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -322,6 +347,7 @@ class StairsController:
         suspend_nav: Optional[Callable[[], Optional[Callable[[], None]]]] = None,
         active_floor: Optional[Callable[[], Optional[int]]] = None,
         driver: Optional[VelocityDriver] = None,
+        aligner=None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -348,6 +374,12 @@ class StairsController:
         # deferred E-Stop. Unwired (tests, a bridge with no drive channel): a
         # private VelocityDriver that nothing else holds.
         self._driver = driver if driver is not None else VelocityDriver(adapter, clock=clock)
+        # stairs_alignment.StairsAligner (2026-12-12): lines the robot up with
+        # each flight before it steps on (controller mode). None: no line-up
+        # beyond the landing's turn (tests, an older wiring).
+        self.aligner = aligner
+        # StairsState.alignment: the last line-up (kept across a walk).
+        self.alignment_note: Optional[str] = None
         self._reset()
 
     def _reset(self) -> None:
@@ -389,6 +421,16 @@ class StairsController:
         # The level baseline (deg), kept past the climb for left_on_flight;
         # None after a restart (absolute 0 is then all there is).
         self._baseline_deg: Optional[float] = getattr(self, "_baseline_deg", None)
+        # StairsState.held_standing: True holding standing, False lay down
+        # (`ready`) or cut on level ground, None while walking.
+        self._held_standing: Optional[bool] = None
+        # traverse(only_segment=...): one flight of a walk someone else owns
+        # (stairs_hybrid.py); `fallback_ok`: a failure to start is raised as
+        # CannotStartFlight rather than handled here.
+        self._segment_mode = False
+        self._fallback_ok = False
+        self._previous_ratio: Optional[int] = None
+        self._duty_acc = 0.0
 
     # --- the StairsTraversal hook -----------------------------------------------
 
@@ -400,61 +442,103 @@ class StairsController:
             return STAIRS_NOT_SUPPORTED_BY_SDK
         return None
 
-    async def traverse(self, plan: StairsPlan) -> None:
+    async def traverse(self, plan: StairsPlan, *, only_segment: Optional[int] = None,
+                       fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None) -> None:
+        """Walk `plan`. `only_segment` (STAIRS_MODE=hybrid, stairs_hybrid.py):
+        walk that one flight of the plan and stop on the level ground past it
+        -- no floor checks, no floor switch, no alignment (the caller does
+        those), and a stop pending at its end is raised as StairsStopped
+        (where "landing", or "entry" before the first flight) for the caller
+        to decide; the robot must be localised in the plan's frame. With
+        `fallback_ok`, a failure to start is raised as CannotStartFlight.
+        `start_pose`: where the robot stands now in the plan's frame, as the
+        caller's line-up measured it (relative to the flight edge it lined up
+        on, so the centre line steered is the one lined up on); None: the
+        live localised pose."""
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
         segs = segments_of(plan)
         if not any(s.kind == "flight" for s in segs):
             raise RuntimeError("the staircase has no flight")
-        needs_switch = (plan.start_floor is not None and plan.end_floor is not None
+        segment_mode = only_segment is not None
+        if segment_mode and not (0 <= int(only_segment) < len(segs) and segs[only_segment].kind == "flight"):
+            raise RuntimeError(f"segment {only_segment} is not a flight of this staircase")
+        fallback_ok = bool(fallback_ok and segment_mode)
+        needs_switch = (not segment_mode and plan.start_floor is not None and plan.end_floor is not None
                         and plan.start_floor != plan.end_floor and plan.path)
         available = getattr(self._switch_floor, "available", None)
         if needs_switch and (self._switch_floor is None or (callable(available) and not available())):
             raise RuntimeError("this bridge cannot switch floor (SET_FLOOR is not available)")
         floor_now = self._floor_now()
-        if floor_now is not None and plan.start_floor is not None and floor_now != plan.start_floor:
+        if (not segment_mode and floor_now is not None and plan.start_floor is not None
+                and floor_now != plan.start_floor):
             raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
                                f"{plan.start_floor}")
+        if not segment_mode and self.aligner is not None:
+            # Every landing must be big enough to line up on: refused here,
+            # at the entry, never on the landing.
+            problem = await asyncio.to_thread(landing_fit_problem, plan)
+            if problem is not None:
+                raise RuntimeError(f"alignment refused: {problem}")
         odom = self._fresh_odometry()
         if odom is None:
-            raise RuntimeError("no fresh odometry/attitude from the robot")
+            raise (CannotStartFlight if fallback_ok else RuntimeError)("no fresh odometry/attitude from the robot")
+        if segment_mode and start_pose is None and self._map_pose() is None:
+            raise (CannotStartFlight if fallback_ok else RuntimeError)(
+                "no live, localised pose to anchor the flight on")
         self._left_on_flight_carry = False
         self._reset()
+        self._segment_mode = segment_mode
+        self._fallback_ok = fallback_ok
         self._engaged = True
         self._plan = plan
         self._segs = segs
+        self._index = int(only_segment) if segment_mode else 0
         self._anchor(plan, odom)
+        if start_pose is not None and segment_mode:
+            self._set_transform(tuple(start_pose), odom)
         restore_nav = None
-        previous_ratio = None
         cancelled = False
         try:
             if self._suspend_nav is not None:
                 restore_nav = self._suspend_nav()
-            self._set_phase("entering", 0)
-            # Before anything is sent: a refusal leaves the robot as it was.
-            self._baseline_deg = await self._capture_baseline()
-            previous_ratio = await self._speed_ratio_now()
-            await self._adapter.set_speed_ratio(int(self.config.speed_ratio))
-            sdk_state = None
-            try:
-                sdk_state = await self._adapter.get_sdk_state()
-            except Exception:  # noqa: BLE001 -- unknown: send walk anyway
-                sdk_state = None
-            if sdk_state != WALK_GAIT:
-                await self._adapter.set_state(WALK_GAIT)
-            for i, seg in enumerate(segs):
+            self._set_phase("entering", self._index)
+            if not segment_mode and self.aligner is not None:
+                # Controller mode: walk gait first (the line-up moves), then
+                # line up with the first flight, THEN the baseline, standing
+                # where the flight starts.
+                await self._prepare_walk()
+                await self._align_entry(plan)
+                self._baseline_deg = await self._capture_baseline()
+            else:
+                # Before anything is sent: a refusal leaves the robot as it was.
+                self._baseline_deg = await self._capture_baseline()
+                await self._prepare_walk()
+            indices = [self._index] if segment_mode else range(len(segs))
+            for i in indices:
                 self._index = i
                 if self._stop_at_end:
                     break
-                if seg.kind == "flight":
-                    await self._walk_flight(i, seg)
+                if segs[i].kind == "flight":
+                    await self._walk_flight(i, segs[i])
                 else:
-                    await self._walk_landing(i, seg)
+                    await self._walk_landing(i, segs[i])
             # The far end: level ground.
             await self._driver.stop()
             self._on_flight = False
-            self._set_phase("exiting", len(segs) - 1)
+            self._set_phase("exiting", self._index if segment_mode else len(segs) - 1)
             trigger = self._request
+            if segment_mode:
+                # One flight of someone else's walk: level ground now. A
+                # deferred E-Stop's `emergency` is owed here; anything else
+                # pending is the caller's to apply (StairsStopped).
+                if trigger == "estop" and self._deferred_estop:
+                    await self._deferred_passive()
+                if trigger is not None:
+                    raise StairsStopped(trigger, self._where_level(),
+                                        f"at the end of flight segment {self._index + 1}"
+                                        + (" (E-Stop: motors cut on level ground)" if self._sent_estop else ""))
+                return
             if trigger == "estop" and self._deferred_estop:
                 await self._deferred_passive()
             if self._sent_estop or (trigger == "estop" and self._estop_active()):
@@ -505,6 +589,7 @@ class StairsController:
                 await self._driver.stop()
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping the stream failed")
+            previous_ratio = self._previous_ratio
             if previous_ratio is not None and not self._on_flight:
                 try:
                     await self._adapter.set_speed_ratio(int(previous_ratio))
@@ -516,6 +601,176 @@ class StairsController:
                 except Exception:  # noqa: BLE001
                     logger.exception("stairs: restoring the nav monitors failed")
             self._finish(keep_persisted=cancelled and self._phase not in (None, "entering"))
+
+    async def _prepare_walk(self) -> None:
+        """The climb's speed ratio and the `walk` gait (the ratio restored
+        when the walk ends). A refusal is a failure to start."""
+        try:
+            self._previous_ratio = await self._speed_ratio_now()
+            await self._adapter.set_speed_ratio(int(self.config.speed_ratio))
+            sdk_state = None
+            try:
+                sdk_state = await self._adapter.get_sdk_state()
+            except Exception:  # noqa: BLE001 -- unknown: send walk anyway
+                sdk_state = None
+            if sdk_state != WALK_GAIT:
+                await self._adapter.set_state(WALK_GAIT)
+        except Exception as exc:  # noqa: BLE001
+            if self._can_fall_back():
+                raise CannotStartFlight(f"the robot refused the climb's speed or gait: {exc}") from exc
+            raise
+
+    def _can_fall_back(self) -> bool:
+        """A failure now may be handed back as CannotStartFlight."""
+        return self._fallback_ok and self._request is None and not self._on_flight
+
+    # --- alignment (controller mode; spec 2026-12-12 section 5) ----------------------
+
+    def _anchor_to_target(self, target: Tuple[float, float, float], seg_index: int, odom: Odometry) -> None:
+        """Anchor the geometry frame so the robot stands to the flight at
+        `seg_index` exactly as it stands to `target` (its edge and the heading
+        to face, in the live map frame): the centre line steered is the one
+        lined up on (a detection that moved the edge moves it too)."""
+        pose = self._map_pose()
+        seg = self._segs[seg_index]
+        if pose is None:
+            return
+        dst = (seg.start[0], seg.start[1], seg.heading)
+        self._set_transform(carry(pose, target, dst), odom)
+
+    async def _align_entry(self, plan: StairsPlan) -> None:
+        """Line up with the first flight before stepping on it. Going down,
+        the robot is localised on the UPPER floor: the flight is carried there
+        through the descent's anchor and the line-up happens in that frame,
+        after walking back DETECT_DOWN_FROM_M to let the detector see the
+        drop. Refused: RuntimeError (nothing has gone onto the flight)."""
+        flights = plan_flights(plan)
+        if not flights:
+            return
+        seg_index, prior = flights[0]
+        masks = plan_masks(plan)
+        anchor = descent_anchor(plan)
+        floor = plan.lower_floor
+        if anchor is not None:
+            prior = carry_prior(prior, anchor[0], anchor[1])
+            masks = [carry_polygon(m, anchor[0], anchor[1]) for m in masks]
+            floor = plan.upper_floor
+        space = self.aligner.entry_space(floor, prior, masks)
+        result = await self._align(prior, space=space, pose=self._map_pose, detect=True,
+                                   approach_down=prior.direction == "down")
+        if result is not None:
+            odom = self._fresh_odometry()
+            if odom is not None:
+                self._anchor_to_target(result.target, seg_index, odom)
+
+    async def _align(self, prior: FlightPrior, *, space, pose, detect: bool,
+                     approach_down: bool = False):
+        """One line-up through the aligner, executed with this controller's
+        own primitives. A stop pending is a stop on level ground."""
+        aligner = self.aligner
+        if aligner is None:
+            return None
+        self._check_level_request()
+        if approach_down:
+            await self._walk_to_detect_point(prior, space, pose)
+        try:
+            result = await aligner.align(prior, space=space, pose=pose,
+                                         execute=lambda prims: self.run_primitives(prims), detect=detect,
+                                         should_stop=lambda: self._request)
+        except AlignmentStopped:
+            raise _PendingLevelStop() from None
+        except AlignmentRefused as refused:
+            self.alignment_note = f"{prior.label}: refused -- {refused.reason}"
+            self._changed()
+            raise RuntimeError(str(refused)) from None
+        self.alignment_note = result.note(prior.label)
+        self._changed()
+        return result
+
+    async def _walk_to_detect_point(self, prior: FlightPrior, space, pose) -> None:
+        """Going down: back from the top edge to where the detector can see
+        the drop (best effort: no room, or no plan, detects from here)."""
+        here = pose()
+        if here is None:
+            return
+        edge_d = math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1])
+        if edge_d >= 1.5 - 0.1:
+            return
+        plan = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
+        if plan is None:
+            logger.warning("stairs: no room to walk back from the top edge to see the drop -- detecting from here")
+            return
+        await self.run_primitives(plan)
+
+    async def run_primitives(self, primitives, *, should_stop: Callable[[], Optional[str]] = lambda: None) -> None:
+        """stair_align primitives on level ground with this controller's own
+        drive: TurnInPlace by odometry yaw, Straight (forward, or back) along
+        the heading held at its start; never a crab. Relative, so any frame's
+        plan runs. Inside a walk a stop pending raises there (a level stop);
+        outside (the hybrid's line-up) `should_stop()` saying why raises
+        AlignmentStopped. Raises RuntimeError on a timeout or lost odometry;
+        the drive is stopped standing either way."""
+        try:
+            for p in primitives:
+                delta = getattr(p, "delta_rad", None)
+                if delta is not None:
+                    await self._turn_rel(float(delta), should_stop)
+                else:
+                    await self._straight_rel(float(p.distance_m), should_stop)
+        finally:
+            try:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+            except Exception:  # noqa: BLE001
+                logger.exception("stairs: stopping after a line-up move failed")
+
+    def _primitive_check(self, should_stop) -> Odometry:
+        if self._engaged:
+            self._check_level_request()
+        else:
+            why = should_stop()
+            if why:
+                raise AlignmentStopped(why)
+        odom = self._fresh_odometry()
+        if odom is None:
+            raise RuntimeError("lost odometry/attitude while lining up")
+        if self._posture() == "fallen":
+            raise RuntimeError("the robot reads fallen while lining up")
+        return odom
+
+    async def _turn_rel(self, delta: float, should_stop) -> None:
+        odom = self._primitive_check(should_stop)
+        target = _wrap(odom.yaw + delta)
+        deadline = self._clock() + TURN_TIMEOUT_S
+        while True:
+            odom = self._primitive_check(should_stop)
+            err = _wrap(target - odom.yaw)
+            if abs(math.degrees(err)) <= ALIGN_TURN_DONE_DEG:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                return
+            if self._clock() > deadline:
+                raise RuntimeError("lining up: the turn did not finish in time")
+            rate = max(MIN_TURN_RATE, min(TURN_RATE, abs(err) * K_YAW))
+            await self._drive(0.0, math.copysign(rate, err) / K_YAW, TURN_RATE, turning=True)
+            await self._tick()
+
+    async def _straight_rel(self, distance: float, should_stop) -> None:
+        odom = self._primitive_check(should_stop)
+        x0, y0, yaw0 = odom.x, odom.y, odom.yaw
+        speed = max(self.config.climb_speed_mps * ALIGN_SPEED_FACTOR, 0.05)
+        deadline = self._clock() + abs(distance) / speed * DEADLINE_FACTOR + DEADLINE_MARGIN_S
+        sign = 1.0 if distance >= 0 else -1.0
+        while True:
+            odom = self._primitive_check(should_stop)
+            done = (odom.x - x0) * math.cos(yaw0) + (odom.y - y0) * math.sin(yaw0)
+            remaining = distance - done
+            if abs(remaining) <= ALIGN_STRAIGHT_DONE_M or remaining * sign < 0:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                return
+            if self._clock() > deadline:
+                raise RuntimeError("lining up: the straight walk did not finish in time")
+            await self._drive(sign * self.config.vx * ALIGN_SPEED_FACTOR, _wrap(yaw0 - odom.yaw), MAX_YAW_RATE)
+            await self._tick()
+
 
     # --- the safety API -----------------------------------------------------------
 
@@ -583,6 +838,7 @@ class StairsController:
             raise RuntimeError("not on a staircase")
         logger.error("STAIRS: a second E-Stop on the flight -- stopping and holding standing there, motors on")
         self._held_by_estop = True
+        self._held_standing = True
         self._deferred_estop = False
         self._finishing_reason = HELD_REASON
         self._wake.set()
@@ -743,6 +999,11 @@ class StairsController:
             "deadline_s": (None if self._deadline is None or self._held_by_estop
                            else round(max(0.0, self._deadline - self._clock()), 1)),
             "estop_deferred": self.estop_deferred,
+            # 2026-12-12 (additive): standing or lying in a stop; this walker.
+            "held_standing": self._held_standing if self._phase == "safe_stopped" or self._held_by_estop else None,
+            "walker": "controller",
+            "fallbacks": [],
+            "alignment": self.alignment_note,
         }
 
     # --- restart ----------------------------------------------------------------
@@ -790,8 +1051,11 @@ class StairsController:
                 if self._estop_active() or sdk_state in ("passive", "emergency"):
                     # Under the latch, or already de-energised: send nothing.
                     logger.error("stairs: restarted under E-Stop (robot %s) -- not commanding a safe stop", sdk_state)
+                    self._held_standing = None if sdk_state not in ("passive", "emergency") else False
+                    self._changed()
                 else:
                     await self._safe_stop_here()
+                    self._changed()
             await self._call_until_released()
         except asyncio.CancelledError:
             cancelled = True
@@ -815,7 +1079,7 @@ class StairsController:
         end = self._clock() + BASELINE_S
         while True:
             if self._request is not None:
-                await self._stop_on_level("entry")
+                await self._stop_on_level()
             odom = self._fresh_odometry()
             if odom is not None:
                 samples.append(math.degrees(odom.pitch))
@@ -823,7 +1087,12 @@ class StairsController:
                 break
             await self._tick()
         # Raises stairs_level.NoLevelBaseline (a RuntimeError) with the reason.
-        baseline, spread = level_baseline(samples, self.config.level_pitch_deg)
+        try:
+            baseline, spread = level_baseline(samples, self.config.level_pitch_deg)
+        except NoLevelBaseline as exc:
+            if self._can_fall_back():
+                raise CannotStartFlight(str(exc)) from exc
+            raise
         logger.info("stairs: level baseline %.2f deg (%d readings, spread %.2f)", baseline, len(samples), spread)
         return baseline
 
@@ -943,7 +1212,7 @@ class StairsController:
         """Where a stop on level ground leaves the robot: "entry" before or
         within ENTRY_LEVEL_M of the first flight, else "landing"."""
         first_flight = next((i for i, s in enumerate(self._segs) if s.kind == "flight"), 0)
-        if self._phase == "entering" or (self._index <= first_flight and self._segs[self._index].kind == "flight"):
+        if self._index <= first_flight and (self._phase == "entering" or self._segs[self._index].kind == "flight"):
             return "entry"
         return "landing"
 
@@ -1080,6 +1349,7 @@ class StairsController:
         if start_odom is None:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
+        self._duty_acc = 0.0
         # Level for level_hold_s, continuously, while moving (stairs_level).
         # Two-sided (2026-12-12): level counts only after FLIGHT_MIN_S on the
         # flight and a deep pitch excursion (CLIMB_PITCH_DEG) seen.
@@ -1158,6 +1428,12 @@ class StairsController:
                 best_along, best_at = along, now
             elif now - best_at > NO_PROGRESS_S:
                 if not self._on_flight:
+                    if self._can_fall_back():
+                        # A drive that sends and does not move the robot
+                        # (2026-12-11, /joy): still on level ground.
+                        await self._driver.stop()
+                        raise CannotStartFlight(f"no progress at the foot of the flight in {NO_PROGRESS_S:g} s "
+                                                "(the drive does not move the robot)")
                     raise _SafeStop("no progress at the foot of the flight")
                 raise _SafeStop(f"no progress for {NO_PROGRESS_S:g} s")
             if self._on_flight:
@@ -1179,7 +1455,7 @@ class StairsController:
             # there): odometry and yaw only; landings re-anchor.
             bend = _clamp(math.atan(K_LATERAL * lateral), MAX_LATERAL_BEND_RAD)
             await self._drive(self.config.vx, _wrap(seg.heading - bend - yaw),
-                              min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max)))
+                              min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max)), flight=True)
             await self._tick()
 
     async def _stop_lost(self, _odom) -> None:
@@ -1187,6 +1463,8 @@ class StairsController:
             if self._request is not None:
                 await self._stop_on_level()
             await self._driver.stop()
+            if self._can_fall_back():
+                raise CannotStartFlight("lost odometry/attitude at the foot of the flight")
             raise RuntimeError("lost odometry/attitude on level ground")
         raise _SafeStop("lost_attitude: no fresh attitude/odometry from the robot")
 
@@ -1203,6 +1481,9 @@ class StairsController:
                     nxt.start[1] - APPROACH_M * math.sin(nxt.heading))
         await self._walk_to(approach, None)
         await self._turn_to(nxt.heading)
+        if self.aligner is not None:
+            await self._align_landing(i, nxt)
+            return
         # Re-align once, on the localiser where it is in this frame.
         odom = self._fresh_odometry()
         if odom is not None:
@@ -1212,6 +1493,31 @@ class StairsController:
             if abs(lateral) > REALIGN_TOL_M:
                 await self._walk_to(approach, None)
                 await self._turn_to(nxt.heading)
+
+    async def _align_landing(self, landing: int, nxt: _Seg) -> None:
+        """Line up with the next flight on this landing (controller mode), in
+        the geometry frame from odometry. The detector refines the target only
+        going up, where the robot's map frame IS the geometry frame."""
+        odom = self._fresh_odometry()
+        if odom is not None:
+            self._apply_fix(odom)
+        plan = self._plan
+        index = self._segs.index(nxt)
+        prior = next((p for i, p in plan_flights(plan) if i == index), None)
+        if prior is None:
+            return
+
+        def pose():
+            o = self._fresh_odometry()
+            return self._geometry_pose(o) if o is not None else None
+        result = await self._align(prior, space=landing_space(plan, landing), pose=pose,
+                                   detect=plan.entry_in_geometry is None)
+        if result is not None and result.source != "map":
+            # Steer the flight on the line lined up on (a moved edge).
+            o = self._fresh_odometry()
+            here = pose()
+            if o is not None and here is not None:
+                self._set_transform(carry(here, result.target, (nxt.start[0], nxt.start[1], nxt.heading)), o)
 
     async def _walk_to(self, target: Tuple[float, float], final_heading: Optional[float]) -> None:
         """Turn to face `target`, then walk straight to it (landing only)."""
@@ -1270,9 +1576,40 @@ class StairsController:
             raise _SafeStop("fallen")
         return odom
 
-    async def _drive(self, vx: float, heading_error: float, limit: float, turning: bool = False) -> None:
+    def _yaw_floor(self) -> Tuple[float, float]:
+        """(command, effect) of the drive's smallest turn while walking:
+        (0, 0) for a drive with no floor (gRPC)."""
+        fn = getattr(self._driver, "yaw_floor", None)
+        if not callable(fn):
+            return (0.0, 0.0)
+        try:
+            command, effect = fn(walking=True)
+            return (float(command), float(effect))
+        except Exception:  # noqa: BLE001 -- unknown: no duty cycle
+            return (0.0, 0.0)
+
+    def _duty_yaw(self, desired: float, command: float, effect: float) -> float:
+        """0, or one tick of the drive's floor turn, so the mean over the
+        ticks is `desired` (sigma-delta; YAW_DEADBAND and under: 0)."""
+        if abs(desired) < YAW_DEADBAND:
+            self._duty_acc = 0.0
+            return 0.0
+        self._duty_acc += desired * TICK_S
+        if abs(self._duty_acc) >= effect * TICK_S / 2:
+            sign = math.copysign(1.0, self._duty_acc)
+            self._duty_acc -= sign * effect * TICK_S
+            return sign * command
+        return 0.0
+
+    async def _drive(self, vx: float, heading_error: float, limit: float, turning: bool = False,
+                     flight: bool = False) -> None:
         vyaw = _clamp(K_YAW * heading_error, limit)
-        vyaw = round(vyaw / YAW_QUANTUM) * YAW_QUANTUM
+        command, effect = self._yaw_floor() if flight and not turning else (0.0, 0.0)
+        if effect > 0.0 and abs(vyaw) < effect:
+            # A trim under the drive's floor: duty-cycled (YAW_DEADBAND).
+            vyaw = self._duty_yaw(vyaw, command, effect)
+        else:
+            vyaw = round(vyaw / YAW_QUANTUM) * YAW_QUANTUM
         vyaw *= self.config.yaw_sign
         self._check_cut()
         # A held /joy drive silenced underneath (the handheld remote, a lost
@@ -1283,6 +1620,8 @@ class StairsController:
             if self._on_flight:
                 raise _SafeStop(f"drive lost: {why}")
             await self._driver.stop()
+            if self._can_fall_back():
+                raise CannotStartFlight(f"the stairs drive stopped: {why}")
             raise RuntimeError(f"the stairs drive stopped: {why}")
         try:
             await self._driver.set_velocity((float(vx), 0.0, float(vyaw)), WALK_GAIT)
@@ -1290,6 +1629,12 @@ class StairsController:
         except Exception as exc:  # noqa: BLE001 -- a motion failure
             if self._on_flight:
                 raise _SafeStop(f"motion failed: {exc}") from exc
+            if self._can_fall_back():
+                try:
+                    await self._driver.stop()
+                except Exception:  # noqa: BLE001
+                    logger.exception("stairs: stopping a drive that would not start failed")
+                raise CannotStartFlight(f"the drive refused the climb: {exc}") from exc
             raise
         if self._held_by_estop:
             # Held while that call was out: whatever it opened goes too.
@@ -1364,15 +1709,18 @@ class StairsController:
         robot type's safe-stop state (`ready`), as before."""
         if self._sent_estop:
             # This controller cut the motors already (on level ground): send nothing more.
+            self._held_standing = False
             return
         if self._held_by_estop:
             # A second E-Stop already stopped the walk and stood it (hold_now).
+            self._held_standing = True
             return
         try:
             await self._driver.stop()
         except Exception:  # noqa: BLE001
             logger.exception("stairs: cutting the stream for a safe stop failed")
         target = HOLD_STATE if self._on_flight else self._safe_stop_target()
+        self._held_standing = target == HOLD_STATE
         try:
             await self._send_own_state(target)
         except Exception:  # noqa: BLE001 -- the stream is cut; the robot stands where it stopped
@@ -1383,8 +1731,11 @@ class StairsController:
                      "holding standing on the flight" if self._on_flight else "safe stop where it is")
         self._finishing_reason = reason
         self._phase = "safe_stopped"
+        self._held_standing = True if (self._on_flight or self._held_by_estop) else (
+            False if self._sent_estop else None)
         self._changed()
         await self._safe_stop_here()
+        self._changed()
         self._hold_started.set()
         if self._released is None and self._release_pending is not None:
             # Someone already asked to take over or stop (it waited for the

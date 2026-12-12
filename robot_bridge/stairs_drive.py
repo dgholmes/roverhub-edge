@@ -41,7 +41,7 @@ import logging
 import math
 from typing import Callable, Optional
 
-from joy_mapping import FORWARD_CURVE, speed_on
+from joy_mapping import FORWARD_CURVE, TURN_CURVE, WALK_TURN_CURVE, speed_on
 from velocity_driver import STOPPED, Velocity
 
 logger = logging.getLogger("robot_bridge.stairs_drive")
@@ -96,6 +96,19 @@ class ChannelStairsDrive:
             # The operator's stick, through the curve JoyDriver inverts.
             vx = math.copysign(speed_on(min(1.0, abs(vx)), FORWARD_CURVE), vx)
         return (vx, 0.0, vyaw)   # never a crab
+
+    def yaw_floor(self, walking: bool = True) -> tuple:
+        """(command, effect) of the smallest turn this drive can make: on /joy
+        any yaw under TURN_CURVE's first point goes out as its stick (0.3),
+        which turns the robot ~0.18 rad/s in place and ~0.37 rad/s walking
+        (WALK_TURN_CURVE, 2026-11-24). (0, 0) on gRPC: no floor. The
+        controller duty-cycles a smaller trim on a flight against it
+        (stairs_controller YAW_DEADBAND)."""
+        channel = self._channel or self._predict_channel(self._gait or "walk")
+        if channel != "joy":
+            return (0.0, 0.0)
+        stick, in_place = TURN_CURVE[0]
+        return (in_place, speed_on(stick, WALK_TURN_CURVE) if walking else in_place)
 
     def lost(self) -> Optional[str]:
         """Why the held drive is no longer going out, or None: a /joy drive

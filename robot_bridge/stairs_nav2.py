@@ -135,6 +135,8 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
+from stairs_alignment import (AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior, descent_anchor,
+                               landing_fit_problem, landing_space, plan_flights, plan_masks)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
@@ -367,8 +369,15 @@ class Nav2StairsTraversal:
         level_pitch_deg: float = stairs_level.LEVEL_PITCH_DEG,
         level_hold_s: float = stairs_level.LEVEL_HOLD_S,
         flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX,
+        aligner: Any = None,
+        persist: Optional[Callable[[Optional[dict]], None]] = None,
     ) -> None:
         self._position = position
+        # stairs_alignment.StairsAligner (2026-12-12): line up with every
+        # flight before stepping on it. None: the goals' own line-up only.
+        self.aligner = aligner
+        # Where the walk is, for a restart (the hybrid's; plain nav2: None).
+        self._persist = persist
         self._switch_floor = switch_floor
         self._active_floor = active_floor
         self._zone_check = zone_check
@@ -380,7 +389,10 @@ class Nav2StairsTraversal:
         self._obstacles_tried = False
         self.enabled = enabled
         self.spacing_m = spacing_m
-        self.clear_m = max(clear_m, STEP_OFF_M) if clear_m > 0 else clear_m
+        # Never below STEP_OFF_M, 0 included (2026-12-12): the clear goal IS
+        # the level gate at the top -- without it the floor switch (or the
+        # end of a descent) would follow the last flight goal on the risers.
+        self.clear_m = max(clear_m, STEP_OFF_M)
         self.speed_mps = speed_mps
         self._engaged = False
         self._on_flight = False
@@ -423,6 +435,11 @@ class Nav2StairsTraversal:
         self._stop_why: Optional[str] = None
         self._own_target: Optional[str] = None
         self.finishing_reason: Optional[str] = None
+        # StairsState.fallbacks / .alignment (2026-12-12): what the walk fell
+        # back to (hybrid) and the last line-up with a flight.
+        self.fallbacks: List[str] = []
+        self.alignment_note: Optional[str] = None
+        self._aligned: Optional[Tuple[Any, Any]] = None
         self._wake: Optional[asyncio.Event] = None
         self._settled: Optional[asyncio.Event] = None
         self._hold_started: Optional[asyncio.Event] = None
@@ -582,11 +599,29 @@ class Nav2StairsTraversal:
             "finishing_reason": self.finishing_reason,
             "deadline_s": deadline,
             "estop_deferred": self.estop_deferred,
+            # 2026-12-12 (additive): a hold here always stands, wherever it is.
+            "held_standing": True if self._holding is not None else None,
+            "walker": self._walker_now(),
+            "fallbacks": list(self.fallbacks),
+            "alignment": self.alignment_note,
         }
+
+    def _walker_now(self) -> str:
+        return "nav2"
+
+    @property
+    def voice(self):
+        """The walk's VoiceLines (the executor prefetches the help line)."""
+        return self._voice
 
     # --- internals: stops ------------------------------------------------------------
 
     def _changed(self) -> None:
+        if self._persist is not None:
+            try:
+                self._persist(self.state_dict() if self._engaged else None)
+            except Exception:  # noqa: BLE001
+                logger.exception("stairs (nav2): persisting the stairs state failed")
         if self._publish is None:
             return
         try:
@@ -681,10 +716,17 @@ class Nav2StairsTraversal:
                 waited += 1.0
         logger.warning("stairs (nav2): hold released -- %s", self._released)
 
-    async def _at_level_after_estop(self, where: str) -> None:
+    async def _at_level_after_estop(self, where: str, at_top: bool = False) -> None:
         """A deferred E-Stop reached level ground: stop the goal, then
         `emergency` -- only if the latch is still set (a Release meanwhile
-        owes nothing). Ends the walk there."""
+        owes nothing). Ends the walk there.
+
+        `at_top`: this level ground is past the LAST flight going up (the
+        clear goal). The floor then follows the robot, as the controller does
+        (2026-12-12): the motors are cut first, then the swap, which moves
+        nothing (map servers, zones, /initialpose, a 3-D locate) and is the
+        one floor change an E-Stop does not refuse. Its failure is in the
+        reason, never a hold: the robot is on level ground."""
         self._on_flight = False
         self._deferred_estop = False
         self._end_finish()
@@ -706,8 +748,32 @@ class Nav2StairsTraversal:
         else:
             logger.warning("stairs (nav2): level ground; the deferred E-Stop was released meanwhile -- "
                            "nothing sent")
-        raise StairsStopped("estop", where, "finished to level ground after an E-Stop on the flight"
-                            + ("" if latched else " (released before arrival)"))
+        detail = "finished to level ground after an E-Stop on the flight" + ("" if latched else
+                                                                             " (released before arrival)")
+        plan = self._plan
+        if at_top and plan is not None and self._needs_switch(plan) and plan.direction == "up":
+            why = await self._switch_after_estop(plan)
+            detail += ("; floor switched" if why is None else
+                       f"; floor NOT switched ({why}) -- the robot is on floor {plan.end_floor}: set its floor and "
+                       "position (SET_FLOOR with its position) before it walks")
+        raise StairsStopped("estop", where, detail)
+
+    async def _switch_after_estop(self, plan: StairsPlan) -> Optional[str]:
+        """The floor swap at the top after a deferred E-Stop: None, or why not."""
+        if self._switch_floor is None:
+            return "this bridge cannot switch floor"
+        here = self._pose()
+        last = next(((k, s, e) for k, s, e in reversed(_segments(plan)) if k == "flight"))
+        top = (last[2][0], last[2][1], _heading(last[1], last[2]))
+        guess = _carry(here, top, plan.exit_pose) if here is not None and plan.exit_pose else None
+        try:
+            await self._switch(plan.end_floor, guess, here)
+        except Exception as exc:  # noqa: BLE001 -- reported, never a hold on level ground
+            logger.error("stairs (nav2): under E-Stop at the top, the floor switch failed: %s", exc)
+            return str(exc) or type(exc).__name__
+        logger.warning("stairs (nav2): E-Stop at the top; the motors are cut and the device is on floor %s",
+                       plan.end_floor)
+        return None
 
     # --- what the host and the sender read --------------------------------------
 
@@ -912,6 +978,10 @@ class Nav2StairsTraversal:
                        len(goals), " (floor switch first)" if down_switch_first else
                        (" (floor switch at the top)" if needs_switch else ""))
 
+        if self.aligner is not None:
+            problem = await asyncio.to_thread(landing_fit_problem, plan)
+            if problem is not None:
+                raise RuntimeError(f"alignment refused: {problem}")
         baseline = await self._capture_baseline(plan)
 
         self._reset_stop_state()
@@ -970,6 +1040,13 @@ class Nav2StairsTraversal:
                 if not may_continue():
                     raise StairsStopped("stop", "entry", "stopped while switching the obstacle layers off")
 
+            aligned_before_switch = False
+            if down_switch_first and self.aligner is not None:
+                # Line up at the top BEFORE the switch, in the upper floor's
+                # frame and grid (the lower floor's grid has nothing at the
+                # top landing's height); the align goal is then skipped.
+                await self._align_top_of_descent(plan, walk, may_continue)
+                aligned_before_switch = True
             if down_switch_first:
                 if not may_continue():
                     raise StairsStopped("stop", "entry", "stopped before the floor switch")
@@ -988,8 +1065,21 @@ class Nav2StairsTraversal:
                         raise RuntimeError(f"costmaps not cleared after the floor switch: {why}")
 
             watch: Optional[LevelWatch] = None
+            skip_to = 0
             for i, goal in enumerate(goals):
+                if i < skip_to:
+                    continue
                 role = roles[i]
+                if goal.kind == "align" and aligned_before_switch:
+                    continue
+                if goal.kind == "flight" and (i == 0 or roles[i - 1] != "flight"):
+                    # A new flight: the hybrid walks it with the controller.
+                    nxt = await self._walk_flight_segment(plan, goals, roles, i, may_continue)
+                    if nxt is not None:
+                        skip_to = nxt
+                        watch = None
+                        sent_any = True
+                        continue
                 if self._deferred_estop and role == "level":
                     # Never past level ground after a deferred E-Stop (the
                     # step-off ends it); a guard, should a plan get here.
@@ -1041,7 +1131,12 @@ class Nav2StairsTraversal:
                                                       f"{goal.label}: {reason}")
                     if not may_continue():
                         raise StairsStopped("stop", where_if_stopped, f"{goal.label}: {reason}")
-                    raise RuntimeError(f"goal {i + 1}/{len(goals)} ({goal.label}) ended {reason}")
+                    if self._on_flight:
+                        # Never just fail the step on a flight (2026-12-12): the
+                        # robot stands on the risers; hold there and call.
+                        raise _Hold(f"goal_failed: {goal.label} ended {reason} on the flight")
+                    if not (role == "level" and await self._level_goal_fallback(goal, reason, may_continue)):
+                        raise RuntimeError(f"goal {i + 1}/{len(goals)} ({goal.label}) ended {reason}")
                 if role == "step_off":
                     if not level_seen:
                         level_seen = await self._extend(goal, walk, watch, may_continue)
@@ -1052,10 +1147,15 @@ class Nav2StairsTraversal:
                     watch = None
                     self._lock(supervisor, None, "level", goals, i)
                     if self._deferred_estop:
-                        await self._at_level_after_estop("landing")
+                        await self._at_level_after_estop("landing", at_top=goal.kind == "clear")
                 elif role == "level" and goal.kind in ("landing", "clear", "exit", "align"):
                     self._on_flight = False
                     watch = None
+                if (role == "level" and goal.kind in ("align", "landing") and i + 1 < len(goals)
+                        and goals[i + 1].kind == "flight" and self.aligner is not None):
+                    # Level ground in front of a flight: line up with it.
+                    await self._align_on_level(plan, goals[i + 1].segment, walk, may_continue,
+                                               landing=goal.segment if goal.kind == "landing" else None)
             self.phase = "done"
             completed = True
         except _Hold as hold:
@@ -1102,6 +1202,115 @@ class Nav2StairsTraversal:
         if completed and restore_failed is not None:
             # Walked, but every later goal would run blind: never a success.
             raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
+
+    # --- alignment (spec 2026-12-12 section 5; stairs_alignment.py) -----------------
+
+    async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
+                                   may_continue: Callable[[], bool]) -> Optional[int]:
+        """The hybrid's seam: walk the flight starting at goals[i] some other
+        way and return the index of the goal to go on from; None: walk its
+        goals here."""
+        return None
+
+    async def _level_goal_fallback(self, goal: StairsGoal, reason: Optional[str],
+                                   may_continue: Callable[[], bool]) -> bool:
+        """The hybrid's seam: reach a level goal Nav2 could not; True: reached."""
+        return False
+
+    async def _run_alignment_primitives(self, prims, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
+        """Alignment's primitives as Nav2 goals: a turn is a goal at the same
+        xy with the new yaw, a straight a goal that far along the heading (a
+        forward one placed NAV2_XY_TOLERANCE_M beyond, so the leg's arrival
+        tolerance does not cut it short). Nav2's own yaw tolerance (0.35 rad
+        in nav2_quad.yaml) bounds what this reaches: the loop's re-check then
+        replans or refuses."""
+        for p in prims:
+            if not may_continue():
+                raise AlignmentStopped("stop")
+            here = self._pose()
+            if here is None:
+                raise AlignmentRefused("no live pose while lining up")
+            delta = getattr(p, "delta_rad", None)
+            if delta is not None:
+                g = StairsGoal(here[0], here[1], _wrap(here[2] + float(delta)), None,
+                               f"Stairs: line up, turn {math.degrees(float(delta)):+.0f} deg", "align",
+                               tolerance_m=GOAL_TOLERANCE_M)
+            else:
+                d = float(p.distance_m)
+                reach = d + (NAV2_XY_TOLERANCE_M if d > 0 else 0.0)
+                g = StairsGoal(here[0] + reach * math.cos(here[2]), here[1] + reach * math.sin(here[2]), here[2],
+                               None, f"Stairs: line up, {'forward' if d >= 0 else 'back'} {abs(d):.2f} m", "align",
+                               tolerance_m=GOAL_TOLERANCE_M + abs(reach - d))
+            result = await walk(g)
+            arrived, why, _pos = self._judge(result, g)
+            if not arrived:
+                if not may_continue():
+                    raise AlignmentStopped("stop")
+                raise AlignmentRefused(f"a line-up goal ended {why}")
+
+    async def _align_with(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool],
+                          detect: bool = True, approach_down: bool = False):
+        """One line-up; a refusal raises RuntimeError before stepping on."""
+        self.phase = "align"
+        self._changed()
+        if approach_down:
+            here = self._pose()
+            if here is not None and math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1]) < 1.4:
+                prims = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
+                if prims:
+                    try:
+                        await self._execute_alignment(prims, walk, may_continue)
+                    except AlignmentStopped:
+                        raise StairsStopped("stop", "entry", "stopped walking back to see the drop") from None
+                    except (AlignmentRefused, RuntimeError) as exc:
+                        logger.warning("stairs: walking back to see the drop failed (%s): detecting from here", exc)
+        try:
+            result = await self.aligner.align(
+                prior, space=space, pose=self._pose, detect=detect,
+                execute=lambda prims: self._execute_alignment(prims, walk, may_continue),
+                should_stop=lambda: None if may_continue() else "stop")
+        except AlignmentStopped:
+            raise StairsStopped("stop", "entry" if prior.label == "flight 1" else "landing",
+                                f"stopped lining up with {prior.label}") from None
+        except AlignmentRefused as refused:
+            self.alignment_note = f"{prior.label}: refused -- {refused.reason}"
+            self._changed()
+            logger.error("stairs: %s", self.alignment_note)
+            raise RuntimeError(str(refused)) from None
+        self.alignment_note = result.note(prior.label)
+        self._aligned = (result, prior)
+        self._changed()
+        return result
+
+    async def _execute_alignment(self, prims, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
+        await self._run_alignment_primitives(prims, walk, may_continue)
+
+    async def _align_on_level(self, plan: StairsPlan, flight_seg: int, walk: WalkFn,
+                              may_continue: Callable[[], bool], landing: Optional[int]) -> None:
+        """Line up with the flight at `flight_seg` (geometry frame: the
+        robot is localised in it here -- below the switch going up, after it
+        going down)."""
+        prior = next((p for k, p in plan_flights(plan) if k == flight_seg), None)
+        if prior is None:
+            return
+        if landing is not None:
+            space = landing_space(plan, landing)
+        else:
+            space = self.aligner.entry_space(plan.lower_floor if plan.direction == "up" else plan.end_floor,
+                                             prior, plan_masks(plan))
+        await self._align_with(prior, space, walk, may_continue)
+
+    async def _align_top_of_descent(self, plan: StairsPlan, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
+        """Going down: back to DETECT_DOWN_FROM_M from the top edge, detect,
+        line up -- all on the upper floor, before the switch."""
+        flights = plan_flights(plan)
+        anchor = descent_anchor(plan)
+        if not flights or anchor is None:
+            return
+        prior = carry_prior(flights[0][1], anchor[0], anchor[1])
+        masks = [carry_polygon(m, anchor[0], anchor[1]) for m in plan_masks(plan)]
+        space = self.aligner.entry_space(plan.start_floor, prior, masks)
+        await self._align_with(prior, space, walk, may_continue, approach_down=True)
 
     # --- internals: the level check, the flight lock, the walk ---------------------
 
