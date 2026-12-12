@@ -45,7 +45,15 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from stair_detector import OPTICAL_TO_LINK, PriorOffset, SensorMount, StairDetection, StairPrior, _prior_offset
+from stair_detector import (OPTICAL_TO_LINK, DetectorParams, PriorOffset, SensorMount, StairDetection, StairPrior,
+                            _prior_offset)
+
+# detect_stairs' parameters for a depth camera's cloud (2026-12-12, first
+# real frames: the 2026-11-20 PICT survey's front depth module, 640x480 at
+# ~9 Hz). An up flight needs 3 consecutive risers seen face-on: a couch's
+# base and back otherwise fit as a 4-step flight 1.4 m ahead
+# (stair_detector.DetectorParams.min_riser_faces).
+DEPTH_DETECTOR_PARAMS = replace(DetectorParams(), min_riser_faces=3)
 
 
 @dataclass(frozen=True)

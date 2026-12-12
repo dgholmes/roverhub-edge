@@ -260,6 +260,64 @@ simulator, `tests/stairs_sim.py`):
 - the duty-cycled `/joy` trim on a flight (does a 0.1 s tick at 0.37 rad/s
   read as a wobble?).
 
+**The depth camera on real frames (2026-12-12).** The only bag with camera
+topics is the 2026-11-20 PICT corridor survey
+(`_survey_backups/survey-20261120-113333-2881/cameras/cameras_0.mcap`,
+rover-jetson); the 2026-12-11 stairs bag has lidar, IMU, `/joy` and odometry
+only. Its front depth module (`/camera/camera2/image_depth`, 640×480 16UC1 mm,
+~9 Hz) was replayed through `stair_detector` with
+`tools/extract_camera_frames.py` + `tools/replay_stair_camera.py` (on a copy):
+
+- the mount, from the floor in 287 frames: 0.29 m up, 12.4° nose down, 1.8°
+  roll;
+- **one real flight**, seen at 1030.7–1031.1 s, 2.80–2.86 m ahead: riser
+  0.149–0.163 m, tread 0.218–0.233 m, 3–4 steps, width 0.74–0.84 m, heading
+  steady within 7°. The camera bag carries no pose, so it is not placed on
+  the map: by size it matches none of PICT's flights exactly (SW 0.165/0.30,
+  east 0.152/0.256);
+- **a couch read as a 4-step flight** 1.2–1.9 m ahead in 24 of 1448 frames
+  (0.14–0.19 / 0.31 m): its base and back are two upright faces a couch's
+  height apart, and the riser between them has no face. Fixed for the depth
+  path: `stair_camera.DEPTH_DETECTOR_PARAMS` needs 3 risers in a row seen
+  face-on (`DetectorParams.min_riser_faces`, each with ≥ 15 % of the best
+  riser's points). The real flight keeps all 5 frames; the couch keeps none.
+  The lidar keeps the old rule (its sparse scan can miss a riser);
+- **a glossy floor read as a 2.2 m drop edge** (190.5 s, 303.1 s): returns
+  0.4–0.7 m under a floor the camera still sees beyond them. Fixed for any
+  sensor that passes its height: `detect_drop_edge(sensor_z=…)` counts an
+  under-floor return only when its ray crosses floor level past the floor's
+  end (`LOS_TOL_M` 0.15). The relay now passes the depth camera's TF origin;
+- the RGB heading hint fires on 1418 of 1448 frames, on any parallel lines
+  (blinds, tiles, shelves), and disagrees with depth by up to 90° on the
+  flight: it is a tie-breaker for a detection, never evidence of one.
+
+CSV and plot: `docs/research-notes/_inbox/2026-12-12-stair-camera-replay.*`.
+
+**Capturing camera frames at the stairs** (nothing has been recorded there
+yet). On the device, with the bridge stopped or idle, record next to the
+lidar bag:
+
+```bash
+ros2 bag record -s mcap -o ~/bags/$(date +%F)-stairs-cameras \
+  /camera/camera2/image_depth /camera/camera2/camera_info \
+  /camera/camera2/image_compressed /camera/camera0/image_compressed \
+  /livox/imu /foot_odom/data /odom /amcl_pose /tf /tf_static
+```
+
+Walk (or carry) the robot to each flight's foot from 3 m, 2 m and 1 m back,
+straight on and 20° off; at each top from 2 m and 1.5 m back; hold 3 s at
+each. Note the clock time of each stop. `camera0` publishes no camera_info,
+so depth comes from `camera2` only. Then, on the dev machine, on a **copy**
+of the bag:
+
+```bash
+python tools/extract_camera_frames.py COPY.mcap frames.npz 10 [FROM_S TO_S]
+python tools/replay_stair_camera.py frames.npz --csv out.csv --png out.png
+```
+
+The replay finds the camera's height and pitch from the floor itself; check
+them against the mount before trusting the edge distances.
+
 ## 0. 2026-12-11: `STAIRS_MODE=nav2` (the default until 2026-12-12)
 
 On 2026-12-11 the stairs controller never moved the legs on rover-jetson,

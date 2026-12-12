@@ -94,6 +94,12 @@ import numpy as np
 RISER_RANGE_M = (0.12, 0.20)
 TREAD_RANGE_M = (0.22, 0.35)
 PITCH_RANGE_DEG = (25.0, 45.0)
+# DetectorParams.min_riser_faces: a riser counts as seen face-on with at least
+# this share of the best-seen riser's points (see _riser_face_run)
+RISER_FACE_SHARE = 0.15
+# detect_drop_edge(sensor_z=...): a return under the floor must be in sight
+# past the floor's end, its ray crossing floor level at most this far before it
+LOS_TOL_M = 0.15
 
 # Body: Dobot X1 quad, 0.76 x 0.37 m.
 BODY_LENGTH_M = 0.76
@@ -352,6 +358,16 @@ class DetectorParams:
     drop_max_floor_m: float = 4.0  # the floor must be seen to end within this of the sensor
     drop_clear_m: float = 1.0      # nothing at or above floor level this far past the end
     drop_max_range_m: float = 15.0  # far returns count as "below": a stairwell's bottom is metres off
+    # An UP flight must show this many consecutive risers with points on
+    # their faces (mid-height, on the riser line); 0: off. The depth camera's
+    # path (stair_camera.DEPTH_DETECTOR_PARAMS) sets it: on the 2026-11-20
+    # PICT survey two upright faces a couch's height apart (its base and its
+    # back, 0.65 m deep) fitted a 0.137 / 0.315 m lattice with 4 "steps",
+    # every level explained by a face spanning two riser heights or a tread
+    # corner. A camera looking at a real flight from its foot sees every
+    # riser (the 11-20 terrace stair: 6 of 6). Off for the lidar: its sparse,
+    # non-repetitive scan can miss a riser on a real flight.
+    min_riser_faces: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +478,9 @@ def estimate_ground_z(points: np.ndarray, *, guess: Optional[float] = None, radi
     if len(near) < min_points:
         return None
     bins = np.arange(near[:, 2].min() - 0.01, near[:, 2].max() + 0.02, 0.01)
-    if len(bins) < 3:
+    # fewer than 3 histogram bins (a noise-free floor): np.convolve "same"
+    # would return 3 values for 2 bins and index past the edges
+    if len(bins) < 4:
         return float(np.median(near[:, 2]))
     hist, edges = np.histogram(near[:, 2], bins=bins)
     smooth = np.convolve(hist, np.ones(3), mode="same")
@@ -593,7 +611,7 @@ def _across_extent(v: np.ndarray, *, bin_m: float = 0.05, gap_m: float = 0.20) -
 def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
                   prior: Optional[StairPrior] = None,
                   params: DetectorParams = _DEFAULT_DETECTOR_PARAMS,
-                  sensor_xy: Xy = (0.0, 0.0)) -> Optional[StairDetection]:
+                  sensor_xy: Xy = (0.0, 0.0), sensor_z: Optional[float] = None) -> Optional[StairDetection]:
     """The strongest staircase in `points` (N x 3, gravity-aligned body
     frame), or None.
 
@@ -604,7 +622,9 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
                riser search, limits where the edge may be, and fills
                `prior_offset` (confirm / disagree).
     sensor_xy  where the sensor is, for the range limits (the lidar is ahead
-               of base_link)."""
+               of base_link).
+    sensor_z   its height in this frame, or None: the drop edge's line-of-sight
+               check (detect_drop_edge)."""
     prm = params
     p = np.asarray(points, dtype=float).reshape(-1, 3)
     p = p[np.all(np.isfinite(p), axis=1)]
@@ -686,7 +706,7 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
         far = np.hypot(p_drop[:, 0] - sensor_xy[0], p_drop[:, 1] - sensor_xy[1])
         p_drop = _voxel(p_drop[(far >= prm.min_range_m) & (far <= prm.drop_max_range_m)], prm.voxel_m)
         drop = detect_drop_edge(p_drop, g, ground_observed=ground_observed, prior=prior, params=prm,
-                                sensor_xy=sensor_xy)
+                                sensor_xy=sensor_xy, sensor_z=sensor_z)
     if lattice_ok:
         # going down the lattice measures the steps well but places the top
         # edge less well (the top riser faces away from the sensor, synthetic
@@ -758,7 +778,8 @@ def _robust_line(xy: np.ndarray, tol: float = 0.05, iters: int = 200, seed: int 
 
 def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bool = True,
                      prior: Optional[StairPrior] = None, params: DetectorParams = _DEFAULT_DETECTOR_PARAMS,
-                     sensor_xy: Xy = (0.0, 0.0), az_bin_deg: float = 2.0) -> Optional[StairDetection]:
+                     sensor_xy: Xy = (0.0, 0.0), az_bin_deg: float = 2.0,
+                     sensor_z: Optional[float] = None) -> Optional[StairDetection]:
     """Where the robot's floor ends with nothing at or above floor level
     after it: the top edge of a flight going down, as a line.
 
@@ -779,6 +800,15 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
     all. The floor must be seen to end inside `max_floor_m`; a floor the lidar
     loses at grazing range is not an edge. A robust (absolute-loss) line
     through the samples is the edge.
+
+    With `sensor_z` (the sensor's height in this frame) a return below the
+    floor counts only when the sensor could SEE it past the floor's end: its
+    ray crosses floor level no nearer than LOS_TOL_M before the last floor
+    return in that bin. A shiny floor or a window shows the depth camera
+    points metres "under" a floor it is still seeing beyond them (2026-11-20
+    PICT survey: 202 returns 0.4-0.7 m under the office floor 1.6-1.9 m
+    ahead, with floor carrying on to 2.3 m: a 2.2 m wide drop edge that is
+    not there). Line of sight rules that out for any sensor; None skips it.
 
     Its nearest observable distance is set by the lidar's blind patch: the
     floor is first seen ~1.3 m ahead of base_link (20 deg mount, 0.57 m up),
@@ -830,7 +860,14 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
         # the floor coming back a little further on (a dark tile, a mat)
         if np.any(beyond & on_floor & (r <= r_f[b] + 2.0)):
             continue
-        n_below = int(np.sum(beyond & deep))
+        deep_b = beyond & deep
+        if sensor_z is not None and np.any(deep_b):
+            h = sensor_z - ground_z
+            if h > 0.05:
+                # where the ray to each deep return crosses floor level
+                cross = r * h / np.maximum(h + (ground_z - p[:, 2]), 1e-6)
+                deep_b &= cross >= r_f[b] - LOS_TOL_M
+        n_below = int(np.sum(deep_b))
         if n_below == 0 and np.any(beyond):
             continue  # far returns at floor level, above it, or only just under it: not a drop
         edge.append(p[i_f[b], :2])
@@ -1192,6 +1229,9 @@ def _evaluate(p: np.ndarray, w: np.ndarray, yaw: float, slope: float, c: float, 
         direction, seen = "down", below
     if len(seen) < prm.min_steps:
         return None
+    if prm.min_riser_faces > 0 and direction == "up" and \
+            _riser_face_run(u, z, fit, kg, seen, prm) < prm.min_riser_faces:
+        return None
     # level j's riser (from level j-1 to j) stands at u0 + (j + kg - 1) t
     if direction == "up":
         first = seen[0]
@@ -1253,6 +1293,32 @@ def _evaluate(p: np.ndarray, w: np.ndarray, yaw: float, slope: float, c: float, 
         edge_extrapolated_steps=int(max(0, extrap)), inlier_fraction=inlier_fraction,
         support=float(np.sum(ww[inl] * np.clip(1.0 - (d[inl] / prm.tol_m) ** 2, 0.0, None))),
         points=used, prior_offset=offset)
+
+
+def _riser_face_run(u: np.ndarray, z: np.ndarray, fit: "_Fit", kg: int, seen: Sequence[int],
+                    prm: DetectorParams) -> int:
+    """The longest run of consecutive levels (relative to the floor, up to the
+    last in `seen`) whose RISER shows its face: points within tol_m of its
+    line in the middle half of its height, at least min_step_points and at
+    least RISER_FACE_SHARE of the best-seen riser's. A face spanning two riser
+    heights (a couch's back) supports the riser it stands on; the one between
+    gets a few stray points (2-6 on the 11-20 survey, against 80-160), where a
+    real flight's weakest face kept 24 of 79."""
+    if not seen:
+        return 0
+    counts = []
+    for j in range(1, max(seen) + 1):
+        k = j + kg
+        ul = fit.u0 + (k - 1) * fit.t
+        z_lo = fit.z0 + (k - 1) * fit.h + 0.25 * fit.h
+        z_hi = fit.z0 + k * fit.h - 0.25 * fit.h
+        counts.append(int(np.sum((np.abs(u - ul) <= prm.tol_m) & (z >= z_lo) & (z <= z_hi))))
+    need = max(prm.min_step_points, RISER_FACE_SHARE * max(counts))
+    best = run = 0
+    for n in counts:
+        run = run + 1 if n >= need else 0
+        best = max(best, run)
+    return best
 
 
 def _prior_offset(edge: Xy, heading: float, riser: float, prior: StairPrior, *,

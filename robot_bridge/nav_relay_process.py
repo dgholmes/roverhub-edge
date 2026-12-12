@@ -1598,9 +1598,10 @@ class StairSession:
         return (math.atan2(r_world_body[2, 1], r_world_body[2, 2]),
                 math.asin(max(-1.0, min(1.0, -r_world_body[2, 0]))))
 
-    def add(self, points, accel, pose, captured_at: float, depth_body=None) -> None:
+    def add(self, points, accel, pose, captured_at: float, depth_body=None, depth_origin=None) -> None:
         """One frame. `points` (N, 3) in the lidar's frame; `depth_body`
-        (M, 3) in base_link (not levelled), or None."""
+        (M, 3) in base_link (not levelled), or None; `depth_origin` the depth
+        camera's position in base_link, or None."""
         import numpy as np
 
         sd = self._sd
@@ -1619,9 +1620,13 @@ class StairSession:
             rp = self.body_roll_pitch(accel) or (0.0, 0.0)
             r_level = sd._level_body_rotation(sd.rotation_rpy(*rp))
             levelled = np.asarray(depth_body, float) @ r_level.T
+            cam = (0.0, 0.0, None) if depth_origin is None else tuple(r_level @ np.asarray(depth_origin, float))
             # base_link's own height over the floor is not configured: the
-            # depth cloud's floor is found from its own points
-            depth = sd.detect_stairs(levelled, ground_z=None, prior=prior, sensor_xy=(0.0, 0.0))
+            # depth cloud's floor is found from its own points. The camera's
+            # parameters: up flights need their risers seen face-on, and a
+            # drop's under-floor returns must be in the camera's line of sight
+            depth = sd.detect_stairs(levelled, ground_z=None, prior=prior, sensor_xy=(cam[0], cam[1]),
+                                     sensor_z=cam[2], params=stair_camera.DEPTH_DETECTOR_PARAMS)
             depth = depth if depth is not None and depth.direction == want else None
             fused = stair_camera.fuse(lidar, depth, None, prior)
             det, source = fused.detection, fused.source
@@ -5255,7 +5260,8 @@ def main() -> int:
         return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
 
     def stair_depth_body():
-        """The newest depth cloud in base_link (not levelled), or None."""
+        """The newest depth cloud in base_link (not levelled) and the camera's
+        position there, or None."""
         import numpy as np
 
         newest = stairs["depth"]
@@ -5268,7 +5274,8 @@ def main() -> int:
         rot = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
                         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
                         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-        return np.asarray(points, float) @ rot.T + np.array([tr.x, tr.y, tr.z])
+        origin = np.array([tr.x, tr.y, tr.z])
+        return np.asarray(points, float) @ rot.T + origin, origin
 
     def stair_frame(session: "StairSession", newest) -> None:
         points, _, stamp = stair_cloud(newest[0])
@@ -5287,7 +5294,8 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001 -- the depth camera is never required
                 depth = None
                 session.skip(f"depth unreadable: {exc!r}")
-        session.add(points, stair_accel_g(samples), pose, newest[1], depth)
+        depth_points, depth_origin = depth if depth is not None else (None, None)
+        session.add(points, stair_accel_g(samples), pose, newest[1], depth_points, depth_origin)
 
     def run_detect_stairs(request: dict) -> None:
         """STAIRS DETECTION: always answered, null with a reason when not seen."""

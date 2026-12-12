@@ -232,7 +232,7 @@ def test_a_depth_cloud_is_fused_when_the_lidar_sees_nothing():
     depth = body_scan(*_up_scene(), sensor_xyz=(0.3, 0.0, 0.45), sensor_pitch_deg=30.0) - [0.0, 0.0, 0.3]
     session = StairSession(_request(), CFG, now=0.0)
     for _ in range(3):
-        session.add(floor_only, None, POSE, captured_at=0.0, depth_body=depth)
+        session.add(floor_only, None, POSE, captured_at=0.0, depth_body=depth, depth_origin=(0.3, 0.0, 0.15))
     det, _ = session.answer(0.0)
     assert det is not None and det["source"] == "depth" and det["confirmed"]
     assert det["edge_mid_map"] == pytest.approx(list(_map_xy((2.0, 0.0))), abs=0.08)

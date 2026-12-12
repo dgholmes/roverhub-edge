@@ -358,3 +358,95 @@ def test_floor_out_of_view_needs_the_ground_height():
     guessed = sd.detect_stairs(pts, ground_z=None)
     # a floor found from the points alone is trusted less than one given
     assert guessed is None or guessed.confidence < given.confidence
+
+
+# --- 2026-12-12: the first real depth-camera frames (2026-11-20 PICT survey) ----
+
+def test_a_real_drop_is_in_the_sensors_line_of_sight():
+    """With sensor_z the under-floor returns past a real drop still count:
+    they are seen over the edge."""
+    pts = body_scan(down_flight_surfaces((2.0, 0.0), 0.0), **DOWN_LIDAR)
+    det = sd.detect_drop_edge(sd.remove_body(pts), 0.0, sensor_xy=(0.234, 0.0),
+                              sensor_z=DOWN_LIDAR["sensor_xyz"][2])
+    assert det is not None and det.edge_xy[0] == pytest.approx(2.0, abs=0.04)
+    det = sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.234, 0.0), sensor_z=DOWN_LIDAR["sensor_xyz"][2])
+    assert det is not None and det.direction == "down"
+
+
+def _reflection_scene():
+    """An office floor seen by a depth camera 0.29 m up, running on past
+    2.3 m, with a glossy patch 1.5-1.9 m ahead whose returns land 0.4-0.7 m
+    under it (a reflection: 202 such points on the 11-20 survey), and
+    nothing past 2.3 m (the camera's floor runs out of range)."""
+    rng = np.random.default_rng(3)
+    x, y = np.meshgrid(np.arange(0.6, 2.3, 0.03), np.arange(-1.0, 1.0, 0.03))
+    fl = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+    # the patch's own floor returns are missing: the reflection replaced them
+    fl = fl[~((fl[:, 0] > 1.5) & (fl[:, 0] < 1.9) & (fl[:, 1] > -0.6) & (fl[:, 1] < 0.6))]
+    n = 400
+    ghost = np.column_stack([rng.uniform(1.95, 2.5, n), rng.uniform(-0.8, 0.8, n), rng.uniform(-0.7, -0.4, n)])
+    return np.vstack([fl, ghost])
+
+
+def test_returns_under_a_floor_still_seen_beyond_them_are_not_a_drop():
+    pts = _reflection_scene()
+    # without the camera's height the ghost returns read as a stairwell
+    assert sd.detect_drop_edge(pts, 0.0, sensor_xy=(0.3, 0.0)) is not None
+    # their rays cross floor level ~1.0 m ahead, where the floor is still
+    # seen out to 2.3 m: not in sight past any edge
+    assert sd.detect_drop_edge(pts, 0.0, sensor_xy=(0.3, 0.0), sensor_z=0.29) is None
+    assert sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.3, 0.0), sensor_z=0.29) is None
+
+
+def test_a_noise_free_floor_does_not_break_the_ground_estimate():
+    x, y = np.meshgrid(np.arange(0.5, 3.0, 0.03), np.arange(-1.0, 1.0, 0.03))
+    flat = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+    assert sd.detect_stairs(flat, ground_z=0.0, sensor_xy=(0.3, 0.0), sensor_z=0.29) is None
+
+
+def _couch(x0=1.45, w=1.2, seed=0):
+    """The 11-20 survey's sofa, as the depth camera saw it 1.45 m ahead: an
+    upright face (its base, 0.12-0.31 m), the seat at 0.44 m, and the back's
+    face 0.63 m further (0.42-0.60 m) -- two faces a couch's height apart."""
+    rng = np.random.default_rng(seed)
+
+    def grid(a0, a1, b0, b1, sp=0.02):
+        a, b = np.meshgrid(np.arange(a0, a1 + 1e-9, sp), np.arange(b0, b1 + 1e-9, sp))
+        return a.ravel(), b.ravel()
+
+    y, z = grid(-w / 2, w / 2, 0.12, 0.31)
+    base = np.column_stack([np.full_like(y, x0 + 0.31), y, z])
+    x, y = grid(x0 + 0.6, x0 + 0.92, -w / 2, w / 2)
+    seat = np.column_stack([x, y, np.full_like(x, 0.44)])
+    y, z = grid(-w / 2, w / 2, 0.42, 0.60)
+    back = np.column_stack([np.full_like(y, x0 + 0.94), y, z])
+    x, y = grid(0.5, x0 + 0.31, -1.5, 1.5, 0.03)
+    fl = np.column_stack([x, y, np.zeros_like(x)])
+    p = np.vstack([base, seat, back, fl])
+    return p + rng.normal(0.0, 0.005, p.shape)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_a_couch_is_not_a_flight_to_the_depth_camera(seed):
+    """Its two faces fit a 0.15 / 0.31 m lattice with 3-4 "steps" (the real
+    frames: 24 of 1448 at 10 Hz, 1.2-1.9 m ahead), but the riser between
+    them has no face. The depth path asks for 3 risers in a row seen
+    face-on; the lidar's sparse scan cannot, so its parameters keep the old
+    rule (and still take the couch -- the map's prior is its guard)."""
+    from stair_camera import DEPTH_DETECTOR_PARAMS
+    pts = _couch(seed=seed)
+    assert sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.3, 0.0)) is not None
+    assert sd.detect_stairs(pts, ground_z=0.0, sensor_xy=(0.3, 0.0), params=DEPTH_DETECTOR_PARAMS) is None
+
+
+@pytest.mark.parametrize("standoff,heading", [(1.0, 0.0), (1.6, 0.3), (2.4, -0.2), (2.8, 0.5), (3.2, 0.0)])
+def test_the_depth_cameras_parameters_keep_a_real_flight(standoff, heading):
+    """A flight seen from the 11-20 camera mount (0.29 m up, 12.3 deg nose
+    down, +-23 deg vertical): every riser faces the camera."""
+    from stair_camera import DEPTH_DETECTOR_PARAMS
+    f = Flight(start_xy=(standoff, 0.0), heading=heading, steps=10, width=1.2)
+    body = body_scan(flight_surfaces(f), floor_around(f), sensor_xyz=(0.3, 0.0, 0.29), sensor_pitch_deg=12.3,
+                     fov_deg=(-23.0, 23.0), res_deg=0.25)
+    det = sd.detect_stairs(body, ground_z=0.0, sensor_xy=(0.3, 0.0), sensor_z=0.29, params=DEPTH_DETECTOR_PARAMS)
+    assert det is not None and det.direction == "up"
+    assert det.riser_m == pytest.approx(f.riser, abs=0.012)
