@@ -238,11 +238,9 @@ TURN_RATE = 0.4                  # rad/s turning in place on a landing
 MIN_TURN_RATE = 0.15
 TURN_DONE_DEG = 3.0
 TURN_TIMEOUT_S = 20.0
-APPROACH_M = 0.3                 # landing: stand this far before the next flight's first riser
-# With an aligner: the approach leaves the whole body on the landing (half
-# its length + margin past the 0.55 m standoff would be 0.97 m; the landing
-# may be smaller, so 0.6 m, the line-up then finds the standoff that fits).
-ALIGN_APPROACH_M = 0.6
+HALF_BODY_M = 0.4                # half the body length + the footprint margin (stair_align)
+LEVEL_CREEP_M = 0.1              # walked while pitch holds level for STAIRS_LEVEL_HOLD_S
+APPROACH_M = 0.3                 # landing, no aligner: stand this far before the next flight's first riser
 ARRIVED_M = 0.12
 REALIGN_TOL_M = 0.15
 LANDING_SPEED_FACTOR = 0.6       # landing walks at this fraction of STAIRS_VX
@@ -498,7 +496,7 @@ class StairsController:
         if not segment_mode and self.aligner is not None:
             # Every landing must be big enough to line up on: refused here,
             # at the entry, never on the landing.
-            problem = await asyncio.to_thread(landing_fit_problem, plan)
+            problem = await asyncio.to_thread(landing_fit_problem, plan, self.landing_arrive_m())
             if problem is not None:
                 raise RuntimeError(f"alignment refused: {problem}")
         odom = self._fresh_odometry()
@@ -740,7 +738,12 @@ class StairsController:
                     await self._straight_rel(float(p.distance_m), should_stop)
         finally:
             try:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                if self._estop_active():
+                    # Latched (the sender cuts on level ground): end the
+                    # stream, never a fresh walk sequence under the E-Stop.
+                    await self._driver.stop()
+                else:
+                    await self._driver.set_velocity(STOPPED, WALK_GAIT)
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping after a line-up move failed")
 
@@ -1489,6 +1492,13 @@ class StairsController:
             raise RuntimeError("lost odometry/attitude on level ground")
         raise _SafeStop("lost_attitude: no fresh attitude/odometry from the robot")
 
+    def landing_arrive_m(self) -> Tuple[float, ...]:
+        """How far past a flight's end the body centre may stop on a landing:
+        the tail just off the last step reads level (half the body + the
+        level hold's creep), then the walk-on (STAIRS_CLEAR_TOP_M)."""
+        level = HALF_BODY_M + LEVEL_CREEP_M
+        return (level, level + max(0.0, self.config.clear_top_m))
+
     async def _walk_landing(self, i: int, seg: _Seg) -> None:
         """Level ground: walk to the turn point, turn in place, re-align."""
         self._on_flight = False
@@ -1498,13 +1508,16 @@ class StairsController:
             # A trailing landing: walk to its end.
             await self._walk_to(seg.end, seg.heading)
             return
-        back = ALIGN_APPROACH_M if self.aligner is not None else APPROACH_M
-        approach = (nxt.start[0] - back * math.cos(nxt.heading), nxt.start[1] - back * math.sin(nxt.heading))
-        await self._walk_to(approach, None)
-        await self._turn_to(nxt.heading)
         if self.aligner is not None:
+            # The line-up plans from where the robot came off the flight --
+            # the pose landing_fit_problem checked at the entry -- inside the
+            # landing's own free space; no blind approach walk first (on a
+            # small landing that could end where no plan starts).
             await self._align_landing(i, nxt)
             return
+        approach = (nxt.start[0] - APPROACH_M * math.cos(nxt.heading), nxt.start[1] - APPROACH_M * math.sin(nxt.heading))
+        await self._walk_to(approach, None)
+        await self._turn_to(nxt.heading)
         # Re-align once, on the localiser where it is in this frame.
         odom = self._fresh_odometry()
         if odom is not None:

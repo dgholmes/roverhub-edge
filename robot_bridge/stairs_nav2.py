@@ -408,6 +408,7 @@ class Nav2StairsTraversal:
         self.clear_m = max(clear_m, STEP_OFF_M)
         self.speed_mps = speed_mps
         self._engaged = False
+        self._keep_persisted = False
         self._on_flight = False
         # Flights (start, end) of a walk that ENDED with the robot on one.
         self._left_flights: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
@@ -630,7 +631,7 @@ class Nav2StairsTraversal:
     # --- internals: stops ------------------------------------------------------------
 
     def _changed(self) -> None:
-        if self._persist is not None:
+        if self._persist is not None and not (self._keep_persisted and not self._engaged):
             try:
                 self._persist(self.state_dict() if self._engaged else None)
             except Exception:  # noqa: BLE001
@@ -992,13 +993,14 @@ class Nav2StairsTraversal:
                        (" (floor switch at the top)" if needs_switch else ""))
 
         if self.aligner is not None:
-            problem = await asyncio.to_thread(landing_fit_problem, plan)
+            problem = await asyncio.to_thread(landing_fit_problem, plan, self._landing_arrive_m())
             if problem is not None:
                 raise RuntimeError(f"alignment refused: {problem}")
         baseline = await self._capture_baseline(plan)
 
         self._reset_stop_state()
         self._engaged = True
+        self._keep_persisted = False
         self._on_flight = False
         self._left_flights = []
         self._left_unlevel = None
@@ -1176,6 +1178,13 @@ class Nav2StairsTraversal:
             # someone takes over or stops the run (never cut, lie or sit).
             await self._hold_and_call(hold.reason)
             raise StairsStopped(self._released or "stop", "flight", hold.reason) from None
+        except asyncio.CancelledError:
+            # A bridge shutting down (SIGTERM) mid-staircase: the next bridge
+            # must find where the robot is, so what was persisted is kept
+            # (the controller's rule; recover_after_restart reads it).
+            if self.on_flight or self.phase not in (None, "entering", "done"):
+                self._keep_persisted = True
+            raise
         finally:
             self._lock(supervisor, None, "level", [], 0)
             if self._deferred_estop or self._holding is not None:
@@ -1217,6 +1226,11 @@ class Nav2StairsTraversal:
             raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
 
     # --- alignment (spec 2026-12-12 section 5; stairs_alignment.py) -----------------
+
+    def _landing_arrive_m(self):
+        """Where this walk's body stops coming off a flight: the step-off goal
+        (STEP_OFF_M past its end; Nav2 stops within its tolerance short)."""
+        return (STEP_OFF_M,)
 
     async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
                                    may_continue: Callable[[], bool]) -> Optional[int]:

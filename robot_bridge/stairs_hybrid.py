@@ -53,9 +53,12 @@ from stairs_step import StairsPlan, StairsStopped
 logger = logging.getLogger("robot_bridge.stairs_hybrid")
 
 # A level goal Nav2 could not reach falls back to the controller on these
-# reasons only (a cancel, a stop or a zone refusal never does).
-LEVEL_FALLBACK_REASONS = frozenset(STALL_REASONS | {"refused", "rejected", "goal_rejected", "nav2_rejected",
-                                                    "planner_failed", "no_path"})
+# reasons only -- the words the leg path really ends with (mission_executor
+# _walk_leg: the relay's status.reason, the supervisor's words after
+# "REJECTED_NAV_REFUSED: ", leg_timeout, off_target). A cancel, a stop, a
+# zone or map refusal (every other REJECTED_NAV_*) never falls back.
+LEVEL_FALLBACK_REASONS = frozenset(STALL_REASONS | {"unreachable", "nav2_rejected", "off_target",
+                                                    "goal_rejected", "planner_failed", "no_path"})
 
 
 class HybridStairsTraversal(Nav2StairsTraversal):
@@ -177,6 +180,12 @@ class HybridStairsTraversal(Nav2StairsTraversal):
 
     # --- the flights -----------------------------------------------------------------
 
+    def _landing_arrive_m(self):
+        """The controller walks the flights (its walk-on), Nav2 a fallback
+        flight (its step-off): every landing must line up from either."""
+        own = self.controller.landing_arrive_m() if self.controller is not None else ()
+        return tuple(own) + tuple(super()._landing_arrive_m())
+
     async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
                                    may_continue: Callable[[], bool]) -> Optional[int]:
         """The controller walks the flight starting at goals[i]; returns the
@@ -203,11 +212,15 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             return None
         except StairsStopped as stopped:
             last = not any(k == "flight" for k, _s, _e in segs[seg + 1:])
-            if (stopped.trigger == "estop" and last and stopped.where != "flight"
-                    and self._needs_switch(plan) and plan.direction == "up"):
-                # Cut on level ground past the top: the floor follows the robot.
+            if (last and stopped.where != "flight" and self._needs_switch(plan) and plan.direction == "up"
+                    and not c.on_flight):
+                # Stopped (an E-Stop cut, a Stop mission, a take-over) on level
+                # ground past the top: the robot IS on the end floor, so the
+                # floor follows it -- nav, zones and the saved pose left on the
+                # start floor would put every later goal in the wrong frame.
+                # The swap moves nothing.
                 why = await self._switch_after_estop(plan)
-                raise StairsStopped("estop", "landing", stopped.detail + (
+                raise StairsStopped(stopped.trigger, "landing", stopped.detail + (
                     "; floor switched" if why is None else
                     f"; floor NOT switched ({why}) -- the robot is on floor {plan.end_floor}: set its floor and "
                     "position (SET_FLOOR with its position) before it walks")) from None

@@ -50,7 +50,10 @@ FLIGHT_W = 1.1
 PATH = (("flight", (-5.57, -1.33, 0.0), (-5.04, -4.62, 1.97)),
         ("landing", (-5.04, -4.62, 1.97), (-3.76, -4.42, 1.97)),
         ("flight", (-3.76, -4.42, 1.97), (-4.16, -1.0, 3.99)))
-META = ((FLIGHT_W, 12), (1.4, None), (FLIGHT_W, 12))   # the landing 1.4 m deep (unmeasured)
+META = ((FLIGHT_W, 12), (1.4, None), (FLIGHT_W, 12))
+# The landing's depth along flight 1 is unmeasured. Detector replay r2 (2026-12-12): standing on it
+# facing along flight 1, the wall was 0.97 m ahead of base_link, and base_link was at least half a body
+# (0.38 m) past the last riser -- so >= ~1.35 m deep. 1.4 m here.
 EXIT = (10.0, 20.0, math.pi / 2)            # the top of flight 2, facing up it, in 3F's frame
 LOWER, UPPER = 2, 3
 LEVELS = (0.0, 1.97, 3.99)
@@ -246,10 +249,13 @@ class SimDrive:
         self.world = world
         self.refuse = refuse
         self.sent = []
+        self.after_cut = []        # velocity commands sent after `emergency`
 
     async def set_velocity(self, velocity, gait):
         if self.refuse:
             raise RuntimeError("the drive channel refused the climb (sim)")
+        if getattr(self.world, "cut", False):
+            self.after_cut.append((tuple(velocity), gait))
         self.sent.append(velocity)
         self.world.body = tuple(velocity)
         return True
@@ -313,7 +319,7 @@ class SimNav2:
         if self.on_goal is not None:
             self.on_goal(len(self.goals) - 1, goal)
         if any(goal.label.startswith(r) for r in self.refuse):
-            return LegResult("failed", "refused", w.position())
+            return LegResult("failed", "nav2_rejected", w.position())
         stops = self.nav.stops()
         x0, y0, yaw0 = w.map_pose()
         dist = math.hypot(goal.x - x0, goal.y - y0)
@@ -406,6 +412,8 @@ class SimAdapter(_StubAdapter):
             raise RuntimeError(why)
         if self.world.on_flight():
             self.states_on_flight.append(target)
+        if target in ("emergency", "passive"):
+            self.world.cut = True
         await super().set_state(target, **settle)
         self._sdk_state = target
 

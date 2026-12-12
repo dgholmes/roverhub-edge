@@ -259,14 +259,16 @@ def landing_space(plan, seg_index: int):
 ARRIVE_M = 0.42
 
 
-def landing_fit_problem(plan) -> Optional[str]:
+def landing_fit_problem(plan, arrive_m: Sequence[float] = (ARRIVE_M,)) -> Optional[str]:
     """Why a landing between two flights cannot be lined up on, or None: the
     planner itself, from where the robot arrives (just off the flight it
     comes off, facing along it) to square on the next flight's centre line,
     inside the landing (spec 2026-12-12 section 5: a landing of about 0.88 m
     or less refuses -- the body cannot turn round on it). Checked before the
     first step: such a staircase is refused at its entry, never on the
-    landing. A planner that cannot load: None (each line-up then refuses)."""
+    landing. `arrive_m`: how far past the flight's end the walker's body
+    centre may stop coming off it (its walk-on); each must plan. A planner
+    that cannot load: None (each line-up then refuses)."""
     try:
         from stair_align import AlignmentRefusal, StairTarget, plan_alignment
     except ImportError:
@@ -284,9 +286,12 @@ def landing_fit_problem(plan) -> Optional[str]:
             return space
         _k, ps, pe = segs[i - 1]
         h1 = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
-        arrive = (pe[0] + ARRIVE_M * math.cos(h1), pe[1] + ARRIVE_M * math.sin(h1), h1)
         prior = flights[nxt]
-        res = plan_alignment(arrive, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space)
+        for d in sorted(set(arrive_m) | {ARRIVE_M}):
+            arrive = (pe[0] + d * math.cos(h1), pe[1] + d * math.sin(h1), h1)
+            res = plan_alignment(arrive, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space)
+            if isinstance(res, AlignmentRefusal):
+                break
         if isinstance(res, AlignmentRefusal):
             meta = tuple(getattr(plan, "segment_meta", ()) or ())
             depth = meta[i][0] if i < len(meta) and meta[i][0] else None
