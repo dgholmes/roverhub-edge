@@ -25,6 +25,34 @@ put on the flight's centre line, facing it, within 0.08 m and 3°, 0.55 m
 onto the flight until that holds; otherwise the step is refused there, with
 the planner's reason (in StairsState.alignment and the log).
 
+- **Standoff range** (2026-12-12): 0.55 m preferred, then 0.53 … 0.43 m;
+  only when none of those fits (or no plan reaches one) **0.60 … 0.90 m** in
+  0.05 m steps — further back on level floor, then straight onto the flight.
+  Why: on PICT's 3F (map v8) the backend burns the stairwell 0.15 m past the
+  top flight's end and the stored grid is blocked 0.13–0.18 m back from the
+  edge as well, so nothing from 0.55 m down fits at the top and the descent
+  was refused in every mode (`goal_does_not_fit`, 0/27 perturbed starts). Now
+  it lines up at **0.60 m** (16/27 perturbed starts round exit_pose; the
+  other 11 start with the body already in blocked cells, `start_not_free`:
+  all 9 that start 0.45 m from the edge, and 2 at 0.60 m turned 15° and
+  0.15 m off the centre line). The refusal names
+  the whole range tried ("between 0.43 and 0.90 m … 0.55 m preferred").
+- **The straight in** (entry line-ups only, the foot going up and the top
+  going down): a standoff counts only if the straight walk from it until the
+  body's front reaches the edge is free, except the last 0.20 m before the
+  edge across the flight's width + 0.20 m each side (the backend's 0.15 m
+  burn plus a 0.05 m grid cell — the stairwell itself on an upper floor).
+  Blocked: `approach_blocked`. Landings are not checked this way (their free
+  space ends at the next flight).
+- **Every walk starts the flight from the standoff chosen**: the controller's
+  "on the flight" point (`ENTRY_LEVEL_M`, 0.3 m), its no-climb check
+  (`CLIMB_CHECK_M`) and its flight watchdog move back by *standoff − 0.55 m*
+  (the hybrid passes its line-up's standoff to the controller); the nav2
+  `align` goal going up is placed at the standoff the line-up will aim for.
+  The level watch needs a ≥ 10° pitch excursion before level counts, so the
+  extra level floor at the start does not fool it; the detector takes no
+  standoff (going down it still looks from 1.5 m back).
+
 - **Target**: the map's staircase, refined by the nav relay's stairs detector
   (`NavLink.detect_stairs`, lidar) when it confirms a flight and AGREES with the
   map. A confirmed detection that DISAGREES refuses (the map or the robot is
@@ -60,7 +88,7 @@ the planner's reason (in StairsState.alignment and the log).
   before anything moves, with the same planner, from both ends of where that
   walker stops coming off the flight. The refusal says which landing, its
   free depth and why (`alignment refused: landing_too_small: …` or the
-  planner's `goal_does_not_fit` / `no_plan`).
+  planner's `goal_does_not_fit` / `approach_blocked` / `no_plan`).
 - **The planner** (`stair_align.plan_alignment`) tries square-up, direct and
   via at every standoff first, then the multi-point lattice (turns of 10/30°,
   ±0.05/0.15 m moves, back moves ≤ 0.4 m each and **≤ 1.2 m in all**) at the

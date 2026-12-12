@@ -611,11 +611,45 @@ def open_free_space(floor, centre, masks):
                                 masks)
 
 
-def walled_free_space(well, obstacles=()):
-    """The planning grids: the upper floor open; the lower floor open except
-    the stairwell's walls -- every cell past flight 1's top edge that is
-    neither the landing's true floor (`well.box`) nor over a flight (the
-    backend opens the stairs in the grid; the walks mask them)."""
+# roverhub-backend maps/stair_burn.py: the planning grid SERVED for a
+# staircase's UPPER floor has every segment of its path (flights and
+# landings) burned occupied, width_m + 2 * BURN_MARGIN_M wide and
+# BURN_MARGIN_M longer at each end, mapped through the placements -- the void
+# the flights come up through. The LOWER floor is not burned (2026-12-11:
+# Nav2 walks the flights and landings there).
+BURN_MARGIN_M = 0.15
+
+
+def burn_rectangle(s, e, width_m, margin_m=BURN_MARGIN_M):
+    """stair_burn.burn_rectangle: the segment's footprint grown by `margin_m`
+    on every side (lower floor's frame)."""
+    (x1, y1), (x2, y2) = s[:2], e[:2]
+    half = width_m / 2.0 + margin_m
+    run = math.hypot(x2 - x1, y2 - y1)
+    ux, uy = (x2 - x1) / run, (y2 - y1) / run
+    x1, y1, x2, y2 = x1 - ux * margin_m, y1 - uy * margin_m, x2 + ux * margin_m, y2 + uy * margin_m
+    nx, ny = -uy * half, ux * half
+    return [(x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x2 - nx, y2 - ny), (x2 + nx, y2 + ny)]
+
+
+def upper_burns(well, margin_m=BURN_MARGIN_M):
+    """The stairwell burned on the upper floor (stair_burn.floor_burns), in
+    the upper floor's frame (the sim's placements: `well.top_anchor` in the
+    lower frame is EXIT in the upper)."""
+    out = []
+    for (_k, s, e), meta in zip(well.path, well.meta, strict=True):
+        poly = burn_rectangle(s, e, meta[0], margin_m)
+        out.append([carry((x, y, 0.0), well.top_anchor, EXIT)[:2] for x, y in poly])
+    return out
+
+
+def walled_free_space(well, obstacles=(), burn_margin_m=BURN_MARGIN_M):
+    """The planning grids as the backend serves them: the upper floor open
+    but for the stairwell's burn (`upper_burns`; `burn_margin_m` None: no
+    burn, the grids before 2026-12-12); the lower floor open except the
+    stairwell's walls -- every cell past flight 1's top edge that is neither
+    the landing's true floor (`well.box`) nor over a flight (the backend
+    opens the stairs in the grid; the walks mask them)."""
     from stair_align import _point_in_polygon
     (_k1, s1, e1), (_k2, s2, e2) = well.path[0], well.path[2]
     box = np.asarray(well.box, float)
@@ -627,6 +661,7 @@ def walled_free_space(well, obstacles=()):
                          (s[0] - n[0], s[1] - n[1])])
     flights = [flight_poly(s1, e1), flight_poly(s2, e2)]
     to_axes = _axes(s1, e1)
+    burns = upper_burns(well, burn_margin_m) if burn_margin_m is not None else []
 
     def free_space(floor, centre, masks):
         origin = (centre[0] - 10.0, centre[1] - 10.0)
@@ -642,6 +677,12 @@ def walled_free_space(well, obstacles=()):
             free = ~((along > 0.0) & ~keep)
             for ob in obstacles:
                 free &= ~_point_in_polygon(xx, yy, np.asarray(ob, float))
+        elif burns:
+            xs = origin[0] + (np.arange(400) + 0.5) * 0.05
+            ys = origin[1] + (np.arange(400) + 0.5) * 0.05
+            xx, yy = np.meshgrid(xs, ys)
+            for poly in burns:
+                free &= ~_point_in_polygon(xx, yy, np.asarray(poly, float))
         return free_space_from_grid(Grid(free, 0.05, origin), centre, masks)
     return free_space
 
@@ -651,7 +692,7 @@ class Sim:
 
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
                  refuse=(), detect=True, truth_path=None, align=True, yaw_tol=0.35, ratio_refuse=False,
-                 nav2_mover=True, well=PICT, obstacles=()):
+                 nav2_mover=True, well=PICT, obstacles=(), burn_margin_m=BURN_MARGIN_M, align_params=None):
         self.mode = mode
         self.world = World(start, level=level, floor=floor, well=well)
         truth_path = truth_path or well.path
@@ -669,7 +710,8 @@ class Sim:
                                     velocity_driver=SenderDrive())
         self.persisted = []
         w = self.world
-        aligner = StairsAligner(link=self.link, free_space=walled_free_space(well, obstacles), in_thread=False) if align else None
+        aligner = StairsAligner(link=self.link, free_space=walled_free_space(well, obstacles, burn_margin_m),
+                                params=align_params, in_thread=False) if align else None
         self.drive = SimDrive(w, refuse=drive_refuse)
         # Every mode has the controller: it walks (controller), walks the
         # flights (hybrid), or only makes the line-up's moves (nav2's mover).

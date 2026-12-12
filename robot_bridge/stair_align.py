@@ -6,7 +6,25 @@ On the flight's centre line, facing up (or down) the flight, with base_link
 `standoff` before the first riser (going down: before the drop edge), within
 0.08 m laterally and 3 deg in yaw. Standoff is BODY CENTRE TO RISER LINE:
 0.55 m by default, shrinking on a small landing to half the body length plus
-0.05 m (0.43 m: the nose 5 cm off the riser) and no further.
+0.05 m (0.43 m: the nose 5 cm off the riser) and no further. Only when
+nothing from 0.55 down to 0.43 m fits (or no plan reaches it) are LARGER
+standoffs tried, 0.60 m up to MAX_STANDOFF_M (0.90 m) in 0.05 m steps
+(2026-12-12): standing further back on level floor and walking straight onto
+the flight is safe, and on PICT's 3F the stored grid plus the backend's
+stairwell burn (BURN_MARGIN_M, 0.15 m past the top flight's end) block the
+last 0.13-0.18 m before the top edge, so no standoff up to 0.55 m fits there.
+Whoever walks onto the flight afterwards walks from the standoff CHOSEN
+(AlignmentPlan.standoff_m), never the constant.
+
+THE APPROACH (2026-12-12, opt-in: `approach`). With a larger standoff more
+level floor lies between the goal and the edge, and the robot walks it
+straight. A standoff counts only if that straight -- from the goal until the
+body's front reaches the edge -- is free, except the last
+APPROACH_EXEMPT_BACK_M (0.20 m: the backend's 0.15 m burn plus a 0.05 m grid
+cell) before the edge, across the flight's width plus the same margin either
+side: that strip is the stairwell itself on an upper floor. Entry line-ups
+pass it (StairsAligner); landings do not (their free space is the landing's
+polygons, which end at the next flight).
 
 PRIMITIVES
 ----------
@@ -33,7 +51,10 @@ Tried in this order, the cheapest valid plan of each kind kept:
 
 The three families are tried at every standoff (largest first) before the
 lattice, which runs only at the lattice_standoffs (2) smallest -- the most
-room behind the goal, and it is slow when it fails. Back moves: at most
+room behind the goal, and it is slow when it fails. The larger standoffs are
+a second round, only after the first (0.55 -> 0.43 m) found nothing, with the
+same rule (families at each, smallest first; the lattice at the 2 smallest),
+so every line-up that passed at 0.55 m or less keeps its plan. Back moves: at most
 max_back_m (0.4 m) each and max_total_back_m (1.2 m) in all. A plan's
 consecutive moves are merged (simplify): fewer stops and starts, each merged
 move sweeping a subset of what it replaces.
@@ -60,6 +81,14 @@ BODY_LENGTH_M = 0.76
 BODY_WIDTH_M = 0.37
 DEFAULT_STANDOFF_M = 0.55
 MIN_STANDOFF_M = BODY_LENGTH_M / 2 + 0.05     # 0.43: the nose 5 cm off the riser
+# Only when nothing from DEFAULT down to MIN fits: further back, up to this.
+MAX_STANDOFF_M = 0.90
+EXTEND_STEP_M = 0.05
+# The approach's exempt strip before the edge: the backend's stairwell burn
+# (roverhub-backend maps/stair_burn.py BURN_MARGIN_M, 0.15 m past each flight
+# end and side) plus one 0.05 m planning-grid cell.
+STAIRWELL_BURN_M = 0.15
+APPROACH_EXEMPT_BACK_M = STAIRWELL_BURN_M + 0.05
 LATERAL_TOL_M = 0.08
 YAW_TOL_DEG = 3.0
 
@@ -257,7 +286,7 @@ class AlignmentPlan:
 
 @dataclass(frozen=True)
 class AlignmentRefusal:
-    reason: str      # goal_does_not_fit | no_plan | iterations_exhausted | start_not_free
+    reason: str      # goal_does_not_fit | approach_blocked | no_plan | iterations_exhausted | start_not_free
     detail: str
 
 
@@ -266,6 +295,8 @@ class AlignParams:
     standoff_m: float = DEFAULT_STANDOFF_M
     min_standoff_m: float = MIN_STANDOFF_M
     standoff_step_m: float = 0.02
+    max_standoff_m: float = MAX_STANDOFF_M     # the second round's limit (<= standoff_m: no second round)
+    extend_step_m: float = EXTEND_STEP_M
     max_back_m: float = 0.40              # one back move
     max_total_back_m: float = 1.2         # all back moves of one plan together
     lattice_standoffs: int = 2            # the lattice runs at this many standoffs (smallest first)
@@ -281,6 +312,81 @@ class AlignParams:
     along_tol_m: float = 0.05
 
 _DEFAULT_ALIGN_PARAMS = AlignParams()  # frozen: one shared default is safe
+
+
+@dataclass(frozen=True)
+class Approach:
+    """Check the straight walk from the standoff to the edge (module
+    docstring, THE APPROACH): free except `exempt_back_m` before the edge,
+    `exempt_half_width_m` either side of the centre line."""
+
+    exempt_half_width_m: float
+    exempt_back_m: float = APPROACH_EXEMPT_BACK_M
+
+    @classmethod
+    def for_flight(cls, width_m: Optional[float]) -> "Approach":
+        """The flight's width (None: 1.1 m, PICT's) plus the burn and a cell either side."""
+        w = float(width_m) if width_m else 1.1
+        return cls(w / 2 + APPROACH_EXEMPT_BACK_M)
+
+
+def standoff_rounds(prm: AlignParams) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """(preferred: standoff_m down to min_standoff_m; larger: from one step
+    past standoff_m up to max_standoff_m), each in the order tried."""
+    first = []
+    s = prm.standoff_m
+    while s >= prm.min_standoff_m - 1e-9:
+        first.append(round(s, 4))
+        s -= prm.standoff_step_m
+    second = []
+    k = 1
+    while prm.extend_step_m > 0 and prm.standoff_m + k * prm.extend_step_m <= prm.max_standoff_m + 1e-9:
+        second.append(round(prm.standoff_m + k * prm.extend_step_m, 4))
+        k += 1
+    return tuple(first), tuple(second)
+
+
+class _ExemptSpace:
+    """`space` with the strip before a flight's edge counted free (THE APPROACH)."""
+
+    def __init__(self, space: FreeSpace, target: "StairTarget", approach: Approach) -> None:
+        self.space, self.target, self.approach = space, target, approach
+        self.resolution = space.resolution
+
+    def free(self, xy: np.ndarray) -> np.ndarray:
+        xy = np.asarray(xy, dtype=float)
+        c, s = math.cos(self.target.heading_rad), math.sin(self.target.heading_rad)
+        dx, dy = xy[..., 0] - self.target.x, xy[..., 1] - self.target.y
+        along = dx * c + dy * s
+        lateral = -dx * s + dy * c
+        exempt = (along >= -self.approach.exempt_back_m) & (np.abs(lateral) <= self.approach.exempt_half_width_m)
+        return self.space.free(xy) | exempt
+
+
+def _approach_clear(chk: "_Checker", target: "StairTarget", standoff: float) -> bool:
+    """The straight from the goal at `standoff` until the body's front is at
+    the edge, swept against the exempting space."""
+    gx, gy, gyaw = _goal(target, standoff)
+    dist = standoff - (chk.fp.length / 2 + chk.fp.margin)
+    if dist <= 1e-3:
+        return True
+    return chk.straight_free(gx, gy, gyaw, dist)
+
+
+def first_fitting_standoff(target: "StairTarget", free_space: FreeSpace, *,
+                           footprint: Optional[Footprint] = None, params: AlignParams = _DEFAULT_ALIGN_PARAMS,
+                           approach: Optional[Approach] = None) -> Optional[float]:
+    """The standoff plan_alignment would aim for first (the goal fits, and
+    with `approach` its straight in is clear), or None: none does. For a walk
+    that places a goal before the line-up (Nav2's align goal)."""
+    fp = footprint or _DEFAULT_FOOTPRINT
+    chk = _Checker(free_space, fp)
+    achk = _Checker(_ExemptSpace(free_space, target, approach), fp) if approach is not None else None
+    for group in standoff_rounds(params):
+        for s in group:
+            if chk.poses_free(np.array([_goal(target, s)])) and (achk is None or _approach_clear(achk, target, s)):
+                return s
+    return None
 
 
 def _goal(target: StairTarget, standoff: float) -> Pose:
@@ -376,50 +482,72 @@ def alignment_error(robot_pose: Pose, target: StairTarget, standoff: float) -> T
 
 
 def plan_alignment(robot_pose: Pose, target: StairTarget, free_space: FreeSpace, *,
-                   footprint: Footprint = _DEFAULT_FOOTPRINT, params: AlignParams = _DEFAULT_ALIGN_PARAMS
-                   ) -> Union[AlignmentPlan, AlignmentRefusal]:
+                   footprint: Footprint = _DEFAULT_FOOTPRINT, params: AlignParams = _DEFAULT_ALIGN_PARAMS,
+                   approach: Optional[Approach] = None) -> Union[AlignmentPlan, AlignmentRefusal]:
     """Primitives that put the robot square on the flight's centre line at the
-    largest standoff that fits, or a refusal with the reason."""
+    largest standoff from 0.55 down to 0.43 m that fits, else the smallest
+    larger one (up to max_standoff_m), or a refusal with the reason. With
+    `approach`, a standoff whose straight walk to the edge is not free does
+    not count (module docstring)."""
     prm = params
     chk = _Checker(free_space, footprint)
     if not chk.poses_free(np.array([robot_pose])):
         return AlignmentRefusal("start_not_free",
                                 "the robot's own footprint is not inside the free space it was given")
-    standoffs = []
-    s = prm.standoff_m
-    while s >= prm.min_standoff_m - 1e-9:
-        standoffs.append(round(s, 4))
-        s -= prm.standoff_step_m
-    fitting = [s for s in standoffs if chk.poses_free(np.array([_goal(target, s)]))]
-    if not fitting:
+    achk = _Checker(_ExemptSpace(free_space, target, approach), footprint) if approach is not None else None
+    rounds = standoff_rounds(prm)
+    tried = [s for group in rounds for s in group]
+    fitted: List[float] = []
+    blocked: List[float] = []
+    for group in rounds:
+        fitting = []
+        for s in group:
+            if not chk.poses_free(np.array([_goal(target, s)])):
+                continue
+            if achk is not None and not _approach_clear(achk, target, s):
+                blocked.append(s)
+                continue
+            fitting.append(s)
+        if not fitting:
+            continue
+        fitted.extend(fitting)
+        # already there?
+        for s in fitting:
+            along, lat, dyaw = alignment_error(robot_pose, target, s)
+            if abs(lat) <= prm.lateral_tol_m / 2 and abs(math.degrees(dyaw)) <= prm.yaw_tol_deg / 2 \
+                    and abs(along) <= prm.along_tol_m:
+                return AlignmentPlan((), robot_pose, s, "none", 0.0, 0.0, 0.0, 0.0, ())
+        # The cheap families at every standoff of the round first (in its
+        # order), then the lattice -- which is slow when it fails -- at the
+        # round's smallest standoffs only (the most room behind the goal,
+        # where a multi-point turn needs it).
+        for s in fitting:
+            plan = _plan_for_standoff(chk, robot_pose, target, s, prm, lattice=False)
+            if plan is not None:
+                return _merged(plan)
+        for s in sorted(fitting)[:max(0, prm.lattice_standoffs)]:
+            plan = _lattice(chk, robot_pose, _goal(target, s), s, prm)
+            if plan is not None:
+                return _merged(plan)
+    lo, hi = (min(tried), max(tried)) if tried else (prm.min_standoff_m, prm.standoff_m)
+    if not fitted and blocked:
+        return AlignmentRefusal(
+            "approach_blocked",
+            f"the body fits on the centre line at {min(blocked):.2f}-{max(blocked):.2f} m before the edge, but the "
+            f"straight walk from there to the edge is not free (beyond the last "
+            f"{approach.exempt_back_m:.2f} m, the stairwell's own strip); tried {lo:.2f}-{hi:.2f} m "
+            f"({prm.standoff_m:.2f} m preferred)")
+    if not fitted:
         return AlignmentRefusal(
             "goal_does_not_fit",
             f"the body ({footprint.length:.2f} x {footprint.width:.2f} m + {footprint.margin:.2f} m margin) does not "
-            f"fit on the centre line anywhere between {prm.standoff_m:.2f} and {prm.min_standoff_m:.2f} m before "
-            f"the riser")
-    # already there?
-    along, lat, dyaw = alignment_error(robot_pose, target, fitting[0])
-    for s in fitting:
-        along, lat, dyaw = alignment_error(robot_pose, target, s)
-        if abs(lat) <= prm.lateral_tol_m / 2 and abs(math.degrees(dyaw)) <= prm.yaw_tol_deg / 2 \
-                and abs(along) <= prm.along_tol_m:
-            return AlignmentPlan((), robot_pose, s, "none", 0.0, 0.0, 0.0, 0.0, ())
-    # The cheap families at every standoff first (largest first), then the
-    # lattice -- which is slow when it fails -- at the smallest standoffs only
-    # (the most room behind the goal, where a multi-point turn needs it).
-    for s in fitting:
-        plan = _plan_for_standoff(chk, robot_pose, target, s, prm, lattice=False)
-        if plan is not None:
-            return _merged(plan)
-    for s in list(reversed(fitting))[:max(0, prm.lattice_standoffs)]:
-        plan = _lattice(chk, robot_pose, _goal(target, s), s, prm)
-        if plan is not None:
-            return _merged(plan)
+            f"fit on the centre line anywhere between {lo:.2f} and {hi:.2f} m before the riser "
+            f"({prm.standoff_m:.2f} m preferred)")
     return AlignmentRefusal(
         "no_plan",
         f"no turn-in-place / straight sequence fits from ({robot_pose[0]:.2f}, {robot_pose[1]:.2f}, "
-        f"{math.degrees(robot_pose[2]):.0f} deg) to the flight at standoffs {fitting[0]:.2f}-{fitting[-1]:.2f} m: "
-        f"turning in place needs a {2 * footprint.turn_radius:.2f} m clear disc")
+        f"{math.degrees(robot_pose[2]):.0f} deg) to the flight at standoffs {min(fitted):.2f}-{max(fitted):.2f} m "
+        f"(tried {lo:.2f}-{hi:.2f} m): turning in place needs a {2 * footprint.turn_radius:.2f} m clear disc")
 
 
 def _merged(plan: AlignmentPlan) -> AlignmentPlan:
@@ -607,8 +735,10 @@ class AlignmentLoop:
     the flight."""
 
     def __init__(self, free_space: FreeSpace, *, footprint: Footprint = _DEFAULT_FOOTPRINT,
-                 params: AlignParams = _DEFAULT_ALIGN_PARAMS, max_iterations: int = 3) -> None:
+                 params: AlignParams = _DEFAULT_ALIGN_PARAMS, max_iterations: int = 3,
+                 approach: Optional[Approach] = None) -> None:
         self.free_space = free_space
+        self.approach = approach
         self.footprint = footprint
         self.params = params
         self.max_iterations = max_iterations
@@ -630,7 +760,8 @@ class AlignmentLoop:
                                    f"still {lat:+.2f} m off the centre line and {math.degrees(dyaw):+.1f} deg "
                                    f"after {self.iteration} tries")
             return AlignmentDecision("refuse", None, along, lat, math.degrees(dyaw), self.iteration, ref)
-        res = plan_alignment(robot_pose, target, space, footprint=self.footprint, params=prm)
+        res = plan_alignment(robot_pose, target, space, footprint=self.footprint, params=prm,
+                             approach=self.approach)
         self.iteration += 1
         if isinstance(res, AlignmentRefusal):
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)

@@ -178,6 +178,12 @@ PHASES = ("entering", "flight", "landing", "exiting", "finishing", "holding", "s
 
 # --- the operator's numbers and the calls (section 7, section 12) -----------------
 ENTRY_LEVEL_M = 0.3              # (op) still within 0.3 m of the entry = level already
+# ENTRY_LEVEL_M and CLIMB_CHECK_M are counted from a line-up at this standoff
+# (stair_align.DEFAULT_STANDOFF_M, body centre to the first riser / top edge).
+# A line-up further back (up to 0.90 m, when 0.55 does not fit) adds the
+# difference to both, and to the flight's watchdog: the robot walks that much
+# more level floor before the riser (`_lead_m`).
+LINE_UP_STANDOFF_M = 0.55
 # Level ground is stairs_level's rule (shared with the Nav2 walk): pitch within
 # LEVEL_PITCH_DEG of the entry's baseline for LEVEL_HOLD_S, continuously, while
 # moving ...
@@ -416,6 +422,9 @@ class StairsController:
 
     def _reset(self) -> None:
         self._walk_on: Dict[int, WalkOn] = {}
+        # {flight segment index: level floor walked before its riser beyond
+        # LINE_UP_STANDOFF_M}, from the line-up's chosen standoff.
+        self._lead_m: Dict[int, float] = {}
         self._engaged = False
         self._plan: Optional[StairsPlan] = None
         self._segs: List[_Seg] = []
@@ -476,7 +485,8 @@ class StairsController:
         return None
 
     async def traverse(self, plan: StairsPlan, *, only_segment: Optional[int] = None,
-                       fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None) -> None:
+                       fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None,
+                       standoff_m: Optional[float] = None) -> None:
         """Walk `plan`. `only_segment` (STAIRS_MODE=hybrid, stairs_hybrid.py):
         walk that one flight of the plan and stop on the level ground past it
         -- no floor checks, no floor switch, no alignment (the caller does
@@ -487,7 +497,9 @@ class StairsController:
         `start_pose`: where the robot stands now in the plan's frame, as the
         caller's line-up measured it (relative to the flight edge it lined up
         on, so the centre line steered is the one lined up on); None: the
-        live localised pose."""
+        live localised pose. `standoff_m`: the standoff that line-up chose
+        (the flight's entry and climb checks start that much further back
+        than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M."""
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
         segs = segments_of(plan)
@@ -547,6 +559,8 @@ class StairsController:
         self._plan = plan
         self._segs = segs
         self._index = int(only_segment) if segment_mode else 0
+        if segment_mode and standoff_m is not None:
+            self._note_standoff(int(only_segment), standoff_m)
         self._anchor(plan, odom)
         if start_pose is not None and segment_mode:
             self._set_transform(tuple(start_pose), odom)
@@ -713,8 +727,9 @@ class StairsController:
             floor = plan.upper_floor
         space = self.aligner.entry_space(floor, prior, masks)
         result = await self._align(prior, space=space, pose=self._map_pose, detect=True,
-                                   approach_down=prior.direction == "down")
+                                   approach_down=prior.direction == "down", entry=True)
         if result is not None:
+            self._note_standoff(seg_index, result.standoff_m)
             odom = self._fresh_odometry()
             if odom is not None:
                 self._anchor_to_target(result.target, seg_index, odom)
@@ -746,8 +761,13 @@ class StairsController:
             self._anchor(new, odom)
         return new
 
+    def _note_standoff(self, seg_index: int, standoff_m: float) -> None:
+        """The line-up for the flight at `seg_index` stopped `standoff_m`
+        before its edge: the walk onto it starts that far back."""
+        self._lead_m[seg_index] = max(0.0, float(standoff_m) - LINE_UP_STANDOFF_M)
+
     async def _align(self, prior: FlightPrior, *, space, pose, detect: bool,
-                     approach_down: bool = False):
+                     approach_down: bool = False, entry: bool = False):
         """One line-up through the aligner, executed with this controller's
         own primitives. A stop pending is a stop on level ground."""
         aligner = self.aligner
@@ -759,7 +779,7 @@ class StairsController:
         try:
             result = await aligner.align(prior, space=space, pose=pose,
                                          execute=lambda prims: self.run_primitives(prims), detect=detect,
-                                         should_stop=lambda: self._request)
+                                         should_stop=lambda: self._request, entry=entry)
         except AlignmentStopped:
             raise _PendingLevelStop() from None
         except AlignmentRefused as refused:
@@ -1449,8 +1469,11 @@ class StairsController:
         watch = LevelWatch(self._baseline_deg, level_pitch_deg=self.config.level_pitch_deg,
                            hold_s=self.config.level_hold_s, min_flight_s=stairs_level.FLIGHT_MIN_S,
                            excursion_deg=CLIMB_PITCH_DEG)
-        watchdog_at = (self._clock() + seg.run_m / max(self.config.climb_speed_mps, 0.05) * DEADLINE_FACTOR
-                       + DEADLINE_MARGIN_S)
+        # Level floor between the line-up's standoff and the riser, beyond
+        # LINE_UP_STANDOFF_M: the entry and climb checks start that much later.
+        lead = self._lead_m.get(i, 0.0)
+        watchdog_at = (self._clock() + (seg.run_m + lead) / max(self.config.climb_speed_mps, 0.05)
+                       * DEADLINE_FACTOR + DEADLINE_MARGIN_S)
         stuck_along, stuck_at = -math.inf, self._clock()
         clear_from: Optional[Tuple[float, float]] = None   # where the walk-on began
         clear_m = max(0.0, self.config.clear_top_m)
@@ -1465,7 +1488,7 @@ class StairsController:
             min_along = seg.run_m + window.min_m
             far_along = seg.run_m + window.max_m
         climbed = False
-        climb_check_m = min(CLIMB_CHECK_M, CLIMB_CHECK_FRACTION * seg.run_m)
+        climb_check_m = min(CLIMB_CHECK_M, CLIMB_CHECK_FRACTION * seg.run_m) + lead
         best_along = -math.inf
         best_at = self._clock()
         ux, uy = math.cos(seg.heading), math.sin(seg.heading)
@@ -1481,7 +1504,7 @@ class StairsController:
                 raise _SafeStop("fallen")
             x, y, yaw = self._geometry_pose(odom)  # type: ignore[arg-type]
             travelled = math.hypot(x - start_xy[0], y - start_xy[1])
-            if travelled >= ENTRY_LEVEL_M and not self._on_flight and self._request is None:
+            if travelled >= ENTRY_LEVEL_M + lead and not self._on_flight and self._request is None:
                 # Promoted only with no stop pending: one that came within
                 # 0.3 m of the start is a stop on level ground.
                 self._on_flight = True
@@ -1654,6 +1677,8 @@ class StairsController:
             return self._geometry_pose(o) if o is not None else None
         result = await self._align(prior, space=self._landing_space(plan, landing), pose=pose,
                                    detect=plan.entry_in_geometry is None)
+        if result is not None:
+            self._note_standoff(index, result.standoff_m)
         if result is not None and result.source != "map":
             # Steer the flight on the line lined up on (a moved edge).
             o = self._fresh_odometry()

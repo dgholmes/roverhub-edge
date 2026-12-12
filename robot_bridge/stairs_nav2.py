@@ -15,7 +15,10 @@ and zone checks, the supervisor, the leg's time cap and arrival tolerance):
 
   * STEP_OFF_M before the first flight's start (level ground at the foot, or
     at the top going down), facing along the flight -- lines the robot up on
-    the centre line with every foot still on level ground;
+    the centre line with every foot still on level ground. With an aligner,
+    at the standoff the line-up will aim for (0.55 m, or 0.43-0.90 m when
+    0.55 does not fit: StairsAligner.entry_standoff), so Nav2 is never sent
+    to a pose the body does not fit in;
   * every GOAL_SPACING_M (about 1 m) along each flight, the last at its end,
     each facing along the flight, so it walks straight and stays centred;
   * on each landing, STEP_OFF_M straight on past the flight it came off, then
@@ -294,11 +297,14 @@ def _heading(start, end) -> float:
 
 def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_m: float = CLEAR_M,
                      floor: Optional[int] = None, step_off_m: float = STEP_OFF_M,
-                     step_off_for: Optional[Dict[int, float]] = None) -> List[StairsGoal]:
+                     step_off_for: Optional[Dict[int, float]] = None,
+                     align_off_m: Optional[float] = None) -> List[StairsGoal]:
     """The walk's goals on the staircase's centre line, in travel order, in
     the frame of the plan's path (the lower floor's, for a staircase). See the
     module docstring. `step_off_for`: {landing segment index: how far past
     the flight the step-off goal goes} (WALK-ON; default `step_off_m`).
+    `align_off_m`: the align goal's distance before the first flight (the
+    line-up's chosen standoff; default `step_off_m`).
     Raises ValueError on a plan with no flight or a degenerate segment."""
     segs = _segments(plan)
     if not any(kind == "flight" for kind, _s, _e in segs):
@@ -320,7 +326,7 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
         if kind == "flight":
             n_flight = flights.index(i) + 1
             if i == first and (not segs[:i]):
-                ax, ay = off(s, h, -step_off_m)
+                ax, ay = off(s, h, -(step_off_m if align_off_m is None else align_off_m))
                 goals.append(StairsGoal(ax, ay, h, floor, f"Stairs: line up on flight {n_flight}", "align",
                                         segment=i))
             n = max(1, math.ceil(run / spacing_m - 1e-9))
@@ -872,11 +878,13 @@ class Nav2StairsTraversal:
 
     # --- the walk -----------------------------------------------------------------
 
-    def plan_goals(self, plan: StairsPlan, windows: Optional[Dict[int, WalkOn]] = None) -> List[StairsGoal]:
+    def plan_goals(self, plan: StairsPlan, windows: Optional[Dict[int, WalkOn]] = None,
+                   align_off_m: Optional[float] = None) -> List[StairsGoal]:
         """Every goal of `plan`, in order, with its floor, time cap and speed.
         The exit_pose goal (going up a staircase) is last, on the upper floor.
         `windows`: the turning landings' walk-on windows (the step-off goal
-        is sized to each, WALK-ON)."""
+        is sized to each, WALK-ON). `align_off_m`: the align goal's distance
+        before the first flight (default STEP_OFF_M)."""
         staircase = bool(plan.path)
         floor = plan.lower_floor if staircase else None
         step_offs = {}
@@ -884,7 +892,8 @@ class Nav2StairsTraversal:
             g = self._step_off_for(window)
             if not isinstance(g, str):
                 step_offs[i] = g
-        goals = centreline_goals(plan, self.spacing_m, self.clear_m, floor, step_off_for=step_offs)
+        goals = centreline_goals(plan, self.spacing_m, self.clear_m, floor, step_off_for=step_offs,
+                                 align_off_m=align_off_m)
         if staircase and plan.direction == "up" and plan.exit_pose is not None and self._needs_switch(plan):
             ex, ey, eyaw = plan.exit_pose
             goals.append(StairsGoal(ex, ey, eyaw, plan.upper_floor, "Stairs: exit at the top", "exit",
@@ -1019,7 +1028,7 @@ class Nav2StairsTraversal:
                                f"{plan.start_floor}")
         try:
             windows = await self._walk_on_windows(plan)
-            goals = self.plan_goals(plan, windows)
+            goals = self.plan_goals(plan, windows, await self._align_goal_standoff(plan, needs_switch))
         except ValueError as exc:
             raise RuntimeError(f"the staircase cannot be walked: {exc}") from None
         for window in windows.values():
@@ -1469,8 +1478,26 @@ class Nav2StairsTraversal:
         except (AlignmentRefused, RuntimeError) as exc:
             logger.warning("stairs: walking back to see the drop failed (%s): detecting from here", exc)
 
+    async def _align_goal_standoff(self, plan: StairsPlan, needs_switch: bool) -> Optional[float]:
+        """Where the align goal goes: the standoff the entry line-up will aim
+        for (StairsAligner.entry_standoff, in the same free space as
+        _align_on_level), or None (STEP_OFF_M): no aligner, the descent's
+        line-up happens at the top before the switch (its align goal is
+        skipped), or nothing fits (the line-up refuses, with its reason,
+        before any step)."""
+        if (self.aligner is None or (needs_switch and plan.direction == "down")
+                or not callable(getattr(self.aligner, "entry_standoff", None))):
+            return None
+        flights = plan_flights(plan)
+        if not flights or flights[0][0] != 0:
+            return None
+        prior = flights[0][1]
+        space = self.aligner.entry_space(plan.lower_floor if plan.direction == "up" else plan.end_floor,
+                                         prior, plan_masks(plan))
+        return await asyncio.to_thread(self.aligner.entry_standoff, prior, space)
+
     async def _align_with(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool],
-                          detect: bool = True, approach_down: bool = False):
+                          detect: bool = True, approach_down: bool = False, entry: bool = False):
         """One line-up; a refusal raises RuntimeError before stepping on."""
         self.phase = "align"
         self._changed()
@@ -1480,7 +1507,7 @@ class Nav2StairsTraversal:
             result = await self.aligner.align(
                 prior, space=space, pose=self._pose, detect=detect,
                 execute=lambda prims: self._execute_alignment(prims, walk, may_continue),
-                should_stop=self._move_stop(may_continue))
+                should_stop=self._move_stop(may_continue), entry=entry)
         except AlignmentStopped:
             raise StairsStopped("stop", "entry" if prior.label == "flight 1" else "landing",
                                 f"stopped lining up with {prior.label}") from None
@@ -1512,7 +1539,7 @@ class Nav2StairsTraversal:
                                              prior, plan_masks(plan))
         self._align_landing = landing is not None
         try:
-            await self._align_with(prior, space, walk, may_continue)
+            await self._align_with(prior, space, walk, may_continue, entry=landing is None)
         finally:
             self._align_landing = False
 
@@ -1532,7 +1559,7 @@ class Nav2StairsTraversal:
         prior = carry_prior(flights[0][1], anchor[0], anchor[1])
         masks = [carry_polygon(m, anchor[0], anchor[1]) for m in plan_masks(plan)]
         space = self.aligner.entry_space(plan.start_floor, prior, masks)
-        await self._align_with(prior, space, walk, may_continue, approach_down=True)
+        await self._align_with(prior, space, walk, may_continue, approach_down=True, entry=True)
         return plan
 
     async def _resolve_descent(self, plan: StairsPlan, walk: WalkFn, may_continue: Callable[[], bool]) -> StairsPlan:

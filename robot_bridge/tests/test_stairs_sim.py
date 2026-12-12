@@ -471,6 +471,65 @@ async def test_no_usable_placement_the_drop_edge_anchors_the_descent(make_config
         assert any("drop edge" in f and "0.60 m" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
 
 
+# --- the top of a descent as PICT's 3F serves it (map v8, 2026-12-12) ---------------------------
+# The backend burns the stairwell BURN_MARGIN_M (0.15 m) past the top flight's
+# end, and PICT's stored 3F grid is blocked 0.13-0.18 m back from the edge on
+# top of that: no standoff from 0.55 down to 0.43 m fits there (the body's
+# front, 0.40 m ahead of its centre, reaches into it). Modelled as a burn
+# 0.18 m deep.
+PICT_TOP_BLOCKED_M = 0.18
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_pict_like_top_lines_up_further_back_and_walks_down(make_config, mode, caplog):
+    """Nothing up to 0.58 m fits at the top: the line-up stands further back
+    on level floor (0.60 m, the first larger standoff), checks the straight
+    walk from there to the edge, and the descent walks in every mode. Before
+    the larger standoffs this was refused at the top in every mode."""
+    import logging
+    import re
+    caplog.set_level(logging.WARNING, logger="robot_bridge.stairs_alignment")
+    sim = _sim(make_config, mode, down=True, burn_margin_m=PICT_TOP_BLOCKED_M)
+    task = await _walk(sim, S.plan_down())
+    task.result()
+    w = sim.world
+    assert w.floor == S.LOWER and abs(w.level) < 1e-6 and not w.on_flight()
+    assert w.max_pitch_deg > 20
+    sim.never_cut_on_a_flight()
+    sim.stayed_inside()
+    top = [r.getMessage() for r in caplog.records if "flight 1: aligned" in r.getMessage()]
+    assert top, "no line-up at the top"
+    standoff = float(re.search(r"([0-9.]+) m before the edge", top[-1]).group(1))
+    assert 0.58 < standoff <= 0.90, top[-1]
+    print(mode, "PICT-like top:", top[-1])
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_pict_like_top_without_larger_standoffs_is_refused_at_the_top(make_config, mode):
+    """The same top with the standoff capped at 0.55 m (the planner before
+    2026-12-12): refused before anything moves down, naming the range tried."""
+    from stair_align import AlignParams
+    sim = _sim(make_config, mode, down=True, burn_margin_m=PICT_TOP_BLOCKED_M,
+               align_params=AlignParams(max_standoff_m=0.55))
+    task = await _walk(sim, S.plan_down())
+    with pytest.raises(RuntimeError, match="goal_does_not_fit.*between 0.43 and 0.55 m"):
+        task.result()
+    assert not sim.world.was_on_flight and sim.world.floor == S.UPPER
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_top_blocked_0_4_m_back_is_refused_for_its_straight_in(make_config, mode):
+    """0.40 m blocked behind the edge: a goal fits only from 0.80 m, but the
+    straight walk from there onto the flight crosses 0.20 m of blocked floor
+    that is not the stairwell's own strip -- refused at the top
+    (approach_blocked), nothing sent down."""
+    sim = _sim(make_config, mode, down=True, burn_margin_m=0.40)
+    task = await _walk(sim, S.plan_down())
+    with pytest.raises(RuntimeError, match="approach_blocked"):
+        task.result()
+    assert not sim.world.was_on_flight and sim.world.floor == S.UPPER
+
+
 @pytest.mark.parametrize("mode", MODES)
 async def test_no_usable_placement_and_no_detector_refuses_the_descent_at_the_top(make_config, mode):
     sim = _sim(make_config, mode, down=True, detect=False)

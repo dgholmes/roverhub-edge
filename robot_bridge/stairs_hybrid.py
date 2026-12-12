@@ -216,10 +216,11 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         segs = _segments(plan)
         n_flight = sum(1 for k, _s, _e in segs[:seg + 1] if k == "flight")
         start_pose = self._start_pose_for(plan, seg)
+        standoff = self._aligned_standoff(plan, seg)
         self._sub_active = True
         self.phase = "flight"
         try:
-            await c.traverse(plan, only_segment=seg, fallback_ok=True, start_pose=start_pose)
+            await c.traverse(plan, only_segment=seg, fallback_ok=True, start_pose=start_pose, standoff_m=standoff)
         except CannotStartFlight as exc:
             if not may_continue() or self._deferred_estop or c.on_flight:
                 # Never decided with a stop pending or off level ground.
@@ -259,6 +260,17 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         if j < len(goals) and roles[j] == "step_off":
             j += 1
         return j
+
+    def _aligned_standoff(self, plan: StairsPlan, seg: int) -> Optional[float]:
+        """The standoff the line-up before this flight chose (the controller's
+        entry and climb checks start from it), or None. The line-up is the
+        last one (cleared after every flight), in whichever frame it ran --
+        the top of a descent lines up in the upper floor's -- and the
+        standoff is a distance, the same in both."""
+        aligned = self._aligned
+        if aligned is None:
+            return None
+        return getattr(aligned[0], "standoff_m", None)
 
     def _start_pose_for(self, plan: StairsPlan, seg: int):
         """Where the robot stands in the plan's frame: relative to the edge it

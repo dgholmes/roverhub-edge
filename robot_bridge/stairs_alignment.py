@@ -5,8 +5,13 @@ WHEN. Before the first flight (at the bottom going up, at the top going
 down) and at every landing line-up: the robot is on level ground, and nothing
 is sent past the first riser until the robot is on the flight's centre line,
 facing it, within LATERAL_TOL_M (0.08 m) and YAW_TOL_DEG (3 deg), at a
-standoff that fits. If it cannot be done, the staircase is REFUSED there,
-before stepping on, with the planner's reason (`AlignmentRefused`).
+standoff that fits: 0.55 m preferred, down to 0.43 m, and only then further
+back, up to 0.90 m (stair_align). An ENTRY line-up (the foot going up, the
+top going down) also needs the straight walk from that standoff to the edge
+free (stair_align THE APPROACH). AlignResult.standoff_m is the one chosen,
+and the walks start the flight from there. If it cannot be done, the
+staircase is REFUSED there, before stepping on, with the planner's reason
+(`AlignmentRefused`).
 
 THE TARGET. The map's staircase is the prior: the flight's first riser
 midpoint going up, its top edge going down, and its ascent heading, in the
@@ -15,9 +20,11 @@ frame the robot is localised in. The staircase detector (the nav relay's
 it when it is available and AGREES with the prior; a confirmed detection that
 DISAGREES refuses (the map or the robot is wrong, and only a person can say
 which). No detection (an older relay, nothing confirmed, cameras off): the
-prior alone. Going down, the detector cannot see a down flight from 0.55 m
-(the drop edge is below its field of view), so the caller first brings the
-robot DETECT_DOWN_FROM_M (1.5 m) back from the top edge (`detect_pose`).
+prior alone. Going down, the detector cannot see a down flight from the
+line-up's standoff (0.43-0.90 m: the drop edge is below its field of view),
+so the caller first brings the robot DETECT_DOWN_FROM_M (1.5 m) back from the
+top edge (`detect_pose`); the detector itself takes no standoff (it looks
+for the map's edge wherever the robot stands).
 
 THE FREE SPACE. The floor's planning grid (planning.pgm + yaml, the grid
 Nav2 plans on; unknown counts as blocked), with every flight of the
@@ -706,7 +713,7 @@ class StairsAligner:
             return None
         target = StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
         params = AlignParams(standoff_m=distance_m, min_standoff_m=max(0.6, distance_m - 0.6),
-                             lattice_expansions=4000)
+                             max_standoff_m=distance_m, lattice_expansions=4000)
         res = await self._run(lambda: plan_alignment(pose, target, space, params=params))
         if not isinstance(res, AlignmentPlan):
             return None
@@ -734,6 +741,21 @@ class StairsAligner:
         if why is not None:
             return None, f"the detector's drop edge does not match the map's flight: {why}"
         return det, ""
+
+    def entry_standoff(self, prior: FlightPrior, space: Any) -> Optional[float]:
+        """The standoff an entry line-up with `prior` in `space` aims for
+        first (the goal fits and its straight in is clear), or None (no
+        space, no planner, or none fits: the line-up itself says why). For
+        a goal placed before the line-up runs (nav2's align goal)."""
+        if space is None or isinstance(space, str):
+            return None
+        try:
+            from stair_align import AlignParams, Approach, StairTarget, first_fitting_standoff
+        except ImportError:
+            return None
+        target = StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
+        return first_fitting_standoff(target, space, params=self._params or AlignParams(),
+                                      approach=Approach.for_flight(prior.width_m))
 
     def entry_space(self, floor: Optional[int], prior: FlightPrior, masks: Sequence[Polygon]):
         """Free space at the foot (or the top) of a staircase: that floor's
@@ -774,13 +796,16 @@ class StairsAligner:
 
     async def align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
                     execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
-                    should_stop: Callable[[], Optional[str]] = lambda: None) -> AlignResult:
+                    should_stop: Callable[[], Optional[str]] = lambda: None,
+                    entry: bool = False) -> AlignResult:
         """Line up with `prior` in `space` (a stair_align.FreeSpace, or a
-        string: why there is none -- refused). Module docstring. Raises
-        AlignmentRefused; a stop (`should_stop()` says why) raises
-        AlignmentStopped."""
+        string: why there is none -- refused). Module docstring. `entry`: the
+        foot (up) or the top (down) of the staircase, where the straight walk
+        from the standoff to the edge is checked too (stair_align THE
+        APPROACH); a landing's is not. Raises AlignmentRefused; a stop
+        (`should_stop()` says why) raises AlignmentStopped."""
         try:
-            from stair_align import AlignmentLoop, AlignParams, simplify
+            from stair_align import AlignmentLoop, AlignParams, Approach, simplify
         except ImportError as exc:  # numpy missing on the device
             raise AlignmentRefused(f"the alignment planner cannot load ({exc})") from None
         if space is None or isinstance(space, str):
@@ -793,7 +818,8 @@ class StairsAligner:
                            "staircase from the localised pose", prior.label,
                            "no detector on this relay" if not self.can_detect else "unavailable or not seen")
         target, source = self._target(prior, det)
-        loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations)
+        loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations,
+                             approach=Approach.for_flight(prior.width_m) if entry else None)
         while True:
             why = should_stop()
             if why:

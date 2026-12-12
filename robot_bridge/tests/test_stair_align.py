@@ -89,7 +89,7 @@ def _check(plan, start, target, *, lat_tol=0.08, yaw_tol_deg=3.0, fs=None):
     end = execute(start, plan.primitives)
     along, lat, dyaw = alignment_error(end, target, plan.standoff_m)
     assert abs(along) <= 0.02 and abs(lat) <= lat_tol and abs(math.degrees(dyaw)) <= yaw_tol_deg
-    assert 0.43 - 1e-6 <= plan.standoff_m <= 0.55 + 1e-6
+    assert 0.43 - 1e-6 <= plan.standoff_m <= 0.90 + 1e-6
     for p in plan.primitives:
         assert isinstance(p, (TurnInPlace, Straight))
         if isinstance(p, Straight) and p.distance_m < 0:
@@ -242,3 +242,80 @@ def test_lattice_search_alone_plans_a_valid_shuffle():
     assert plan is not None and plan.kind == "lattice"
     assert sum(isinstance(p, Straight) and p.distance_m < 0 for p in plan.primitives) >= 2
     _check(plan, start, target, fs=fs)
+
+
+# --- larger standoffs and the approach (2026-12-12: PICT 3F, map v8) --------------------------------
+
+def _top(blocked_back, obstacles=()):
+    """Level floor up to a top edge at x = 4.0 (facing +x), 2 m wide, with the
+    last `blocked_back` m before the edge not free (the backend's stairwell
+    burn plus the stored grid), and `obstacles` (x0, x1, y0, y1) cut out."""
+    def pred(xx, yy):
+        free = (xx >= 0.0) & (xx < 4.0 - blocked_back) & (np.abs(yy) <= 1.0)
+        for x0, x1, y0, y1 in obstacles:
+            free &= ~((xx >= x0) & (xx <= x1) & (yy >= y0) & (yy <= y1))
+        return free
+    return FreeSpace.from_predicate(pred, (-0.1, -1.1, 4.5, 1.1), resolution=0.01)
+
+
+def test_a_top_blocked_0_18_m_before_the_edge_lines_up_further_back():
+    """No standoff from 0.55 down to 0.43 m fits (the body's front, 0.40 m
+    ahead of its centre, reaches the blocked strip): the first larger one,
+    0.60 m, with and without the approach check (the strip is exempt)."""
+    from stair_align import AlignParams, Approach
+    fs = _top(0.18)
+    target = StairTarget(4.0, 0.0, 0.0)
+    start = (1.5, 0.2, 0.3)
+    for approach in (None, Approach.for_flight(1.1)):
+        plan = plan_alignment(start, target, fs, approach=approach)
+        assert isinstance(plan, AlignmentPlan), plan
+        assert plan.standoff_m == pytest.approx(0.60)
+        _check(plan, start, target, fs=fs)
+    # Capped at 0.55 m (the planner before the larger standoffs): refused, naming the range.
+    res = plan_alignment(start, target, fs, params=AlignParams(max_standoff_m=0.55))
+    assert isinstance(res, AlignmentRefusal) and res.reason == "goal_does_not_fit"
+    assert "between 0.43 and 0.55 m" in res.detail
+
+
+def test_the_preferred_standoffs_still_win_when_they_fit():
+    """0.12 m blocked: 0.55 m fits exactly as before, never a larger one."""
+    fs = _top(0.12)
+    plan = plan_alignment((1.5, 0.2, 0.3), StairTarget(4.0, 0.0, 0.0), fs)
+    assert isinstance(plan, AlignmentPlan) and plan.standoff_m == pytest.approx(0.55)
+
+
+def test_nothing_fits_names_the_whole_range_tried():
+    fs = FreeSpace.from_polygons([_rect(0, 0, 0, -2.0, 2.9, -1, 1)])
+    res = plan_alignment((1.0, 0.0, 0.0), StairTarget(4.0, 0.0, 0.0), fs)
+    assert isinstance(res, AlignmentRefusal) and res.reason == "goal_does_not_fit"
+    assert "between 0.43 and 0.90 m" in res.detail and "0.55 m preferred" in res.detail
+
+
+def test_a_blocked_straight_in_to_the_edge_does_not_count():
+    """Something on the level floor between the larger standoffs and the
+    edge (x 3.60-3.70): the goals at 0.85 / 0.90 m fit, but walking straight
+    from them to the edge would hit it -- refused as approach_blocked with
+    the check, planned at 0.85 m without it."""
+    from stair_align import Approach
+    fs = _top(0.18, obstacles=[(3.60, 3.70, -0.1, 0.1)])
+    target = StairTarget(4.0, 0.0, 0.0)
+    res = plan_alignment((1.5, 0.0, 0.0), target, fs, approach=Approach.for_flight(1.1))
+    assert isinstance(res, AlignmentRefusal) and res.reason == "approach_blocked", res
+    plan = plan_alignment((1.5, 0.0, 0.0), target, fs)
+    assert isinstance(plan, AlignmentPlan) and plan.standoff_m == pytest.approx(0.85)
+
+
+def test_the_loop_aims_at_the_standoff_it_chose():
+    from stair_align import Approach, first_fitting_standoff
+    fs = _top(0.18)
+    target = StairTarget(4.0, 0.0, 0.0)
+    assert first_fitting_standoff(target, fs, approach=Approach.for_flight(1.1)) == pytest.approx(0.60)
+    loop = AlignmentLoop(fs, approach=Approach.for_flight(1.1))
+    pose = (1.5, 0.2, 0.3)
+    for _ in range(3):
+        d = loop.update(pose, target)
+        if d.status == "done":
+            break
+        assert d.status == "replan"
+        pose = execute(pose, d.plan.primitives)
+    assert d.status == "done" and loop.standoff == pytest.approx(0.60)
