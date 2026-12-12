@@ -60,6 +60,16 @@ stdin  one JSON object per line:
                                                 (a leg's door plan)
          {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
                       "inflate_m": f}}         is a door open? (THE DOORWAY)
+         {"detect_stairs": {"id": n, "direction": "up" | "down",
+                            "timeout_s": f, "floor_z_m": f | null,
+                            "prior": {"edge_mid_map": [x, y],
+                                      "heading_map_rad": f, "riser_m": f | null,
+                                      "tread_m": f | null, "width_m": f | null,
+                                      "steps": n | null}
+                                     | null}}
+                                                find the staircase ahead in the
+                                                lidar for up to timeout_s
+                                                (STAIRS DETECTION)
          {"find": {"id": n, "hint": {"x", "y", "yaw"} | null,
                    "radius_m": f | null, "whole_map": bool, "wait_s": f,
                    "floor": n}}                 have the 3-D finder find the
@@ -195,6 +205,11 @@ stdout one JSON object per line:
                                                | "unknown",
                              "reason": str | null}}
                                                  one per doorway (THE DOORWAY)
+         {"detect_stairs_result": {"id": n, "detection": {...} | null,
+                                   "reason": str | null, "frames": n,
+                                   "ms": f | null}}
+                                                 one per detect_stairs
+                                                 (STAIRS DETECTION)
          {"controller": {"name": "FollowPath" | "FollowPathTight",
                          "available": bool, "why": str | null}}
                                                  on each /controller_selector
@@ -703,6 +718,42 @@ it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
     route_options.doorway_state)? "clear", "blocked", or "unknown" with no
     fresh local costmap or a door not wholly in its window. On its own short
     thread, like OTHER WAYS, and always answered.
+
+STAIRS DETECTION (stairs detector, 2026-12-12; stair_detector.py has the
+method). A detect_stairs line asks where the staircase is: the bridge's
+stairs step sends it on approach, with the map's flight as the prior. This
+child then, on its own thread and ONLY while asked (nothing runs between
+requests; the subscriptions are made on the first request), takes the newest
+/livox/lidar cloud (PointCloud2, as navigation runs the driver) at up to
+STAIR_DETECT_HZ, levels it with the lidar's own accelerometer (/livox/imu, in
+g, averaged over STAIR_IMU_WINDOW_S round the cloud; moving, it is not used
+and the body is taken as level), reads the map pose at the cloud's stamp
+(within STAIR_POSE_MAX_SKEW_S, else the frame is skipped), and runs the
+detector with the prior brought into the body frame (StairSession). A
+StairTracker in the map frame confirms after 3 consistent frames; the answer
+comes as soon as it is confirmed, or at timeout_s with what there is
+(`confirmed` false) or null and a reason. A newer request supersedes the
+running one, which is answered "superseded".
+  detection: {"confirmed", "direction", "edge_mid_map": [x, y],
+              "heading_map_rad" (ascent), "width_m" | null, "riser_m",
+              "tread_m", "steps_seen", "confidence", "source": "lidar" |
+              "depth", "prior_offset": {"along_m", "lateral_m", "heading_deg",
+              "agrees", "reason"} | null, "age_s" (since the last frame that
+              agreed)}
+  The edge is the first riser's foot going up, the top edge going down. The
+  ground is the mount's: minus STAIR_LIDAR_HEIGHT_M (the lidar's height over
+  the floor the robot stands on). floor_z_m is accepted and echoed in the log
+  only: AMCL has no z. A down flight seen from the top floor is its drop edge
+  alone (no tread is visible to a 20 deg nose-down lidar: its lowest ray is
+  shallower than the flight); its riser and tread then come from the prior
+  (riser_m AND tread_m: the map's rise / steps and run / (steps - 1)), and
+  without them the frame is not counted. The edge must be ~1.4 m or
+  more ahead of base_link for the lidar to see it at all (the blind patch in
+  front of the feet). The mount comes from STAIR_LIDAR_X_M, _Y_M, _HEIGHT_M,
+  _PITCH_DEG and _ROLL_DEG (stair_mount_config). A depth camera is optional:
+  STAIR_DEPTH_TOPIC names its PointCloud2 (any frame TF can put in
+  base_link); its detections are fused (stair_camera.fuse: lidar leads going
+  up, depth going down) and `source` says which was used.
 
 PLAN LENGTH (battery return, schema 0.0.46). The mission's battery check asks
 how far it is to walk home, or along the next leg, with a plan_length line,
@@ -1386,6 +1437,264 @@ def doorway_job(request: dict, live=None, no_live_reason: "str | None" = None) -
     return {"doorway_result": {"id": request["id"], "state": state, "reason": reason}}
 
 
+# ---- STAIRS DETECTION (stairs detector, 2026-12-12) ----------------------------------------------
+
+STAIR_LIDAR_TOPIC = "/livox/lidar"      # PointCloud2 while navigating (nav.launch.py: xfer_format 0)
+STAIR_IMU_TOPIC = "/livox/imu"          # the lidar's own accelerometer, in g (guide 11: z ~0.99 at rest)
+STAIR_DETECT_HZ = 2.0                   # frames run per second while asked; never while not
+STAIR_DETECT_MAX_TIMEOUT_S = 30.0
+STAIR_DIRECTIONS = ("up", "down")
+STAIR_IMU_WINDOW_S = 0.5                # accelerometer samples averaged round each frame
+STAIR_POSE_MAX_SKEW_S = 0.3             # a map pose further than this from the cloud's stamp is not used
+STAIR_FRAME_MAX_AGE_S = 1.0             # a cloud older than this when picked up is skipped
+
+
+def stair_mount_config(env=None) -> dict:
+    """The lidar's 3-D mount for the stairs detector, from the environment
+    (the bridge's .env, inherited): STAIR_LIDAR_X_M / _Y_M (base_link), its
+    HEIGHT above the floor the robot stands on (_HEIGHT_M), and its tilt
+    (_PITCH_DEG nose-down, _ROLL_DEG). Defaults: the X1 backpack's Mid-360S as
+    measured from its accelerometer in the 2026-12-11 bag. lidar_mount.py's
+    mount is planar (Nav2's), so it cannot stand in. STAIR_DEPTH_TOPIC (a
+    depth camera's PointCloud2, any frame TF knows) is off when empty."""
+    env = os.environ if env is None else env
+
+    def num(name: str, default: float) -> float:
+        raw = env.get(name, "")
+        try:
+            value = float(raw) if raw.strip() else default
+        except ValueError:
+            return default
+        return value if math.isfinite(value) else default
+
+    return {"x": num("STAIR_LIDAR_X_M", 0.234), "y": num("STAIR_LIDAR_Y_M", 0.015),
+            "height": num("STAIR_LIDAR_HEIGHT_M", 0.567),
+            "pitch_deg": num("STAIR_LIDAR_PITCH_DEG", 20.49), "roll_deg": num("STAIR_LIDAR_ROLL_DEG", -1.59),
+            "depth_topic": env.get("STAIR_DEPTH_TOPIC", "").strip() or None}
+
+
+def _parse_stair_prior(value) -> "dict | None | str":
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return "detect_stairs prior must be an object or null"
+    edge = _xy(value.get("edge_mid_map"))
+    if edge is None:
+        return "detect_stairs prior edge_mid_map must be [x, y]"
+    heading = value.get("heading_map_rad")
+    if not _finite(heading):
+        return "detect_stairs prior heading_map_rad must be a number"
+    out = {"edge_mid_map": edge, "heading_map_rad": float(heading)}
+    for key, lo, hi in (("riser_m", 0.05, 0.40), ("tread_m", 0.10, 0.60), ("width_m", 0.2, 6.0)):
+        v = value.get(key)
+        if v is not None and (not _finite(v) or not lo <= v <= hi):
+            return f"detect_stairs prior {key} must be a number in {lo:g}..{hi:g} or null"
+        out[key] = None if v is None else float(v)
+    steps = value.get("steps")
+    if steps is not None and (type(steps) is not int or not 1 <= steps <= 200):
+        return "detect_stairs prior steps must be a whole number 1..200 or null"
+    out["steps"] = steps
+    return out
+
+
+def _parse_detect_stairs(value) -> "dict | str":
+    """STAIRS DETECTION."""
+    if not isinstance(value, dict):
+        return "detect_stairs must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "detect_stairs needs an id"
+    direction = value.get("direction")
+    if direction not in STAIR_DIRECTIONS:
+        return "detect_stairs direction must be up or down"
+    timeout = value.get("timeout_s")
+    if not _finite(timeout) or not 0.0 < timeout <= STAIR_DETECT_MAX_TIMEOUT_S:
+        return f"detect_stairs timeout_s must be a number in 0..{STAIR_DETECT_MAX_TIMEOUT_S:g}"
+    floor_z = value.get("floor_z_m")
+    if floor_z is not None and not _finite(floor_z):
+        return "detect_stairs floor_z_m must be a number or null"
+    prior = _parse_stair_prior(value.get("prior"))
+    if isinstance(prior, str):
+        return prior
+    return {"detect_stairs": {"id": rid, "direction": direction, "timeout_s": float(timeout),
+                              "floor_z_m": None if floor_z is None else float(floor_z), "prior": prior}}
+
+
+def detect_stairs_result_line(request_id: int, detection: "dict | None", reason: "str | None",
+                              frames: int, ms: "float | None" = None) -> dict:
+    """The line answering one detect_stairs (STAIRS DETECTION)."""
+    return {"detect_stairs_result": {"id": request_id, "detection": detection,
+                                     "reason": None if detection is not None else (reason or "not_seen"),
+                                     "frames": int(frames), "ms": None if ms is None else round(float(ms), 1)}}
+
+
+def _stair_heading_delta(a: float, b: float) -> float:
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+class StairSession:
+    """One detect_stairs request: frames in, an answer out. Pure (numpy and
+    stair_detector, imported lazily); the ROS half feeds it.
+
+    Each frame is the raw lidar cloud (its own frame), the lidar's
+    accelerometer average in g (None: assume the body level), the robot's
+    map pose (x, y, yaw) at the cloud's stamp, and optionally a depth cloud
+    already in base_link. The detector runs in the gravity-aligned body
+    frame at the lidar's height (ground = minus the lidar's height: AMCL has
+    no z, so the request's floor_z_m is logged, never used; a depth cloud's
+    ground is found from its own floor points), the request's prior brought
+    into it;
+    detections the other way are dropped. A StairTracker in the MAP frame
+    confirms after 3 consistent frames. The answer: the tracked staircase in
+    the map frame, confirmed or not, or None with a reason."""
+
+    def __init__(self, request: dict, mount_cfg: dict, now: float) -> None:
+        import stair_detector as sd  # numpy: never at module level (the bridge imports this file)
+
+        self._sd = sd
+        self.request = request
+        self.cfg = mount_cfg
+        self.mount = sd.SensorMount(x=mount_cfg["x"], y=mount_cfg["y"], z=0.0,
+                                    roll=math.radians(mount_cfg["roll_deg"]),
+                                    pitch=math.radians(mount_cfg["pitch_deg"]))
+        self.ground_z = -float(mount_cfg["height"])
+        self.tracker = sd.StairTracker()
+        self.deadline = now + request["timeout_s"]
+        self.frames = 0
+        self.ms = 0.0
+        self._last_hit_at: "float | None" = None
+        self._steps = 0
+        self._source = "lidar"
+        self._refused: "str | None" = None
+        self.skipped = 0
+        self._skip_reason: "str | None" = None
+        self.superseded = False
+
+    def skip(self, reason: str) -> None:
+        """A frame that could not be used (no map pose at its stamp, ...)."""
+        self.skipped += 1
+        self._skip_reason = reason
+
+    def _body_prior(self, pose):
+        p = self.request["prior"]
+        if p is None:
+            return None
+        sd = self._sd
+        ex, ey = sd._from_frame(pose, tuple(p["edge_mid_map"]))
+        return sd.StairPrior(edge_xy=(ex, ey), heading_rad=sd._wrap(p["heading_map_rad"] - pose[2]),
+                             riser_m=p.get("riser_m"), tread_m=p.get("tread_m"), width_m=p.get("width_m"),
+                             direction=self.request["direction"])
+
+    def body_roll_pitch(self, accel) -> "tuple[float, float] | None":
+        """The body's roll and pitch from the lidar's accelerometer (for a
+        depth cloud, which the lidar's levelling does not reach)."""
+        if accel is None:
+            return None
+        sd = self._sd
+        roll, pitch = sd.roll_pitch_from_accel(accel)
+        r_world_body = sd.rotation_rpy(roll, pitch) @ self.mount.rotation().T
+        return (math.atan2(r_world_body[2, 1], r_world_body[2, 2]),
+                math.asin(max(-1.0, min(1.0, -r_world_body[2, 0]))))
+
+    def add(self, points, accel, pose, captured_at: float, depth_body=None) -> None:
+        """One frame. `points` (N, 3) in the lidar's frame; `depth_body`
+        (M, 3) in base_link (not levelled), or None."""
+        import numpy as np
+
+        sd = self._sd
+        t0 = time.perf_counter()
+        self.frames += 1
+        body = sd.lidar_cloud_to_body(np.asarray(points, float), self.mount, sensor_accel=accel)
+        prior = self._body_prior(pose)
+        want = self.request["direction"]
+        sensor_xy = (self.mount.x, self.mount.y)
+        lidar = sd.detect_stairs(body, ground_z=self.ground_z, prior=prior, sensor_xy=sensor_xy)
+        lidar = lidar if lidar is not None and lidar.direction == want else None
+        depth = None
+        if depth_body is not None and len(depth_body):
+            import stair_camera
+
+            rp = self.body_roll_pitch(accel) or (0.0, 0.0)
+            r_level = sd._level_body_rotation(sd.rotation_rpy(*rp))
+            levelled = np.asarray(depth_body, float) @ r_level.T
+            # base_link's own height over the floor is not configured: the
+            # depth cloud's floor is found from its own points
+            depth = sd.detect_stairs(levelled, ground_z=None, prior=prior, sensor_xy=(0.0, 0.0))
+            depth = depth if depth is not None and depth.direction == want else None
+            fused = stair_camera.fuse(lidar, depth, None, prior)
+            det, source = fused.detection, fused.source
+        else:
+            det, source = lidar, "lidar"
+        if det is not None and not (math.isfinite(det.riser_m) and math.isfinite(det.tread_m)):
+            # a bare drop edge: where, but not what step -- the step can only
+            # come from the prior, and all of it must
+            self._refused = ("drop edge seen, no step measured (no prior)" if self.request["prior"] is None
+                             else "drop edge seen, the prior has no riser_m and tread_m")
+            det = None
+        prev = self.tracker.current
+        prev_hits = None if prev is None else prev.hits
+        cur = self.tracker.update(det, pose)
+        if det is not None and cur is not None and (cur is not prev or cur.hits != prev_hits):
+            self._last_hit_at = captured_at
+            self._steps = det.steps_seen
+            self._source = source
+        self.ms += (time.perf_counter() - t0) * 1000.0
+
+    def done(self, now: float) -> bool:
+        cur = self.tracker.current
+        return now >= self.deadline or (cur is not None and cur.confirmed)
+
+    def answer(self, now: float) -> "tuple[dict | None, str | None]":
+        """(detection dict, None) or (None, reason)."""
+        sd = self._sd
+        cur = self.tracker.current
+        if cur is None:
+            if self.frames == 0:
+                return None, self._skip_reason or "no_lidar"
+            return None, self._refused or "not_seen"
+        if not (math.isfinite(cur.riser_m) and math.isfinite(cur.tread_m)):
+            return None, "no step measured"
+        offset = None
+        p = self.request["prior"]
+        if p is not None:
+            mp = sd.StairPrior(edge_xy=tuple(p["edge_mid_map"]), heading_rad=p["heading_map_rad"],
+                               riser_m=p.get("riser_m"))
+            o = sd._prior_offset(cur.edge_xy, cur.heading_rad, cur.riser_m, mp)
+            offset = {"along_m": round(o.along_m, 3), "lateral_m": round(o.lateral_m, 3),
+                      "heading_deg": round(o.heading_deg, 2), "agrees": bool(o.agrees), "reason": o.reason}
+        width = cur.width_m if math.isfinite(cur.width_m) else None
+        return {"confirmed": bool(cur.confirmed), "direction": cur.direction,
+                "edge_mid_map": [round(cur.edge_xy[0], 3), round(cur.edge_xy[1], 3)],
+                "heading_map_rad": round(sd._wrap(cur.heading_rad), 4),
+                "width_m": None if width is None else round(width, 3),
+                "riser_m": round(cur.riser_m, 4), "tread_m": round(cur.tread_m, 4),
+                "steps_seen": int(self._steps), "confidence": round(float(cur.confidence), 3),
+                "source": self._source, "prior_offset": offset,
+                "age_s": round(max(0.0, now - (self._last_hit_at if self._last_hit_at is not None else now)), 2)}, None
+
+    def result_line(self, now: float) -> dict:
+        detection, reason = self.answer(now)
+        return detect_stairs_result_line(self.request["id"], detection, reason, self.frames, self.ms)
+
+
+def stair_accel_g(samples) -> "list | None":
+    """The mean of (ax, ay, az) samples, in g: the Livox driver reports g,
+    other IMUs m/s^2 -- a mean over 3 g is taken to be m/s^2 and scaled.
+    None for no samples or a body that was moving (stair_detector's rule)."""
+    import numpy as np
+    import stair_detector as sd
+
+    if not samples:
+        return None
+    a = np.asarray(samples, float).reshape(-1, 3)
+    if float(np.linalg.norm(a.mean(axis=0))) > 3.0:
+        a = a / 9.80665
+    mean = sd.average_accel(a, g=1.0, max_dev=0.15)
+    return None if mean is None else [float(v) for v in mean]
+
+
 def _parse_plan_length(value) -> "dict | str":
     if not isinstance(value, dict):
         return "plan_length must be an object"
@@ -1463,8 +1772,7 @@ def parse_command_line(line: str) -> "dict | str":
     """The command on this line, or the reason it is refused. Never raises.
 
     A malformed line from the parent must not kill the child in the middle of a
-    goal. Exactly one of goal / cancel / initial_pose / locate_check /
-    load_map / follow / clear_costmaps / route_options per line.
+    goal. Exactly one command per line (the module docstring's stdin list).
     """
     try:
         obj = json.loads(line)
@@ -1474,7 +1782,8 @@ def parse_command_line(line: str) -> "dict | str":
         return "not an object"
     if len(obj) != 1:
         return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
-                "follow, clear_costmaps, stairs_obstacles, route_options, doorway, find, set_floor per line")
+                "follow, clear_costmaps, stairs_obstacles, route_options, plan_length, doorway, "
+                "detect_stairs, find, set_floor per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -1514,6 +1823,8 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_plan_length(value)
     if key == "doorway":
         return _parse_doorway(value)
+    if key == "detect_stairs":
+        return _parse_detect_stairs(value)
     if key == "find":
         return _parse_find(value)
     if key == "set_floor":
@@ -4866,6 +5177,162 @@ def main() -> int:
             _emit({"error": f"doorway failed: {exc!r}"})
             _emit({"doorway_result": {"id": request["id"], "state": "unknown", "reason": repr(exc)}})
 
+
+    # STAIRS DETECTION: subscribed on the first detect_stairs, and idle
+    # between requests (the callbacks only keep the newest bytes while a
+    # session runs). The lidar is PointCloud2 while navigating.
+    from sensor_msgs.msg import Imu as StairImu
+    from sensor_msgs.msg import PointCloud2
+
+    stair_cfg = stair_mount_config()
+    stairs = {"session": None, "subscribed": False, "lidar": None, "depth": None, "imu": [], "warned": False}
+    stair_lock = threading.Lock()
+
+    def on_stair_lidar(raw) -> None:
+        if stairs["session"] is not None:
+            stairs["lidar"] = (raw, time.monotonic())
+
+    def on_stair_depth(raw) -> None:
+        if stairs["session"] is not None:
+            stairs["depth"] = (raw, time.monotonic())
+
+    def on_stair_imu(raw) -> None:
+        if stairs["session"] is None:
+            return
+        try:
+            msg = deserialize_message(raw, StairImu)
+            a = msg.linear_acceleration
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            with stair_lock:
+                buf = stairs["imu"]
+                buf.append((t, a.x, a.y, a.z))
+                if len(buf) > 600:          # 3 s at 200 Hz
+                    del buf[:len(buf) - 600]
+        except Exception as exc:  # noqa: BLE001 -- a callback must never raise
+            if not stairs["warned"]:
+                stairs["warned"] = True
+                _emit({"error": f"stairs imu unreadable: {exc!r}"})
+
+    def stair_subscribe() -> None:
+        with stair_lock:
+            if stairs["subscribed"]:
+                return
+            stairs["subscribed"] = True
+        # The executor rebuilds its wait set on every turn, and its timers
+        # turn it several times a second, so subscriptions made here are
+        # picked up within a fraction of a second.
+        node.create_subscription(PointCloud2, STAIR_LIDAR_TOPIC, on_stair_lidar, qos_profile_sensor_data,
+                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        node.create_subscription(StairImu, STAIR_IMU_TOPIC, on_stair_imu, qos_profile_sensor_data,
+                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        if stair_cfg["depth_topic"]:
+            node.create_subscription(PointCloud2, stair_cfg["depth_topic"], on_stair_depth,
+                                     qos_profile_sensor_data, callback_group=MutuallyExclusiveCallbackGroup(),
+                                     raw=True)
+
+    def stair_cloud(raw):
+        """(points (N, 3) float32 in the cloud's own frame, frame_id, stamp)."""
+        import survey_map  # numpy: never at module level
+
+        msg = deserialize_message(raw, PointCloud2)
+        points = survey_map.xyz_from_cloud(msg.fields, bytes(msg.data), msg.point_step,
+                                           msg.width * msg.height, bool(msg.is_bigendian))
+        return points, msg.header.frame_id, Time.from_msg(msg.header.stamp)
+
+    def stair_pose_at(stamp: "Time"):
+        """The robot's map pose at `stamp`, or None (STAIR_POSE_MAX_SKEW_S)."""
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, stamp, timeout=Duration(seconds=0.2))
+        except Exception:  # noqa: BLE001 -- not at that time: the latest, if near enough
+            try:
+                tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+            except Exception:  # noqa: BLE001 -- no map pose at all
+                return None
+            skew = abs(Time.from_msg(tf.header.stamp).nanoseconds - stamp.nanoseconds) * 1e-9
+            if skew > STAIR_POSE_MAX_SKEW_S:
+                return None
+        tr, ro = tf.transform.translation, tf.transform.rotation
+        return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
+
+    def stair_depth_body():
+        """The newest depth cloud in base_link (not levelled), or None."""
+        import numpy as np
+
+        newest = stairs["depth"]
+        if newest is None or time.monotonic() - newest[1] > STAIR_FRAME_MAX_AGE_S:
+            return None
+        points, frame_id, _ = stair_cloud(newest[0])
+        tf = tf_buffer.lookup_transform(BASE_FRAME, frame_id, Time())
+        tr, ro = tf.transform.translation, tf.transform.rotation
+        x, y, z, w = ro.x, ro.y, ro.z, ro.w
+        rot = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        return np.asarray(points, float) @ rot.T + np.array([tr.x, tr.y, tr.z])
+
+    def stair_frame(session: "StairSession", newest) -> None:
+        points, _, stamp = stair_cloud(newest[0])
+        pose = stair_pose_at(stamp)
+        if pose is None:
+            session.skip("no map pose at the cloud's time")
+            return
+        t = stamp.nanoseconds * 1e-9
+        half = STAIR_IMU_WINDOW_S / 2.0
+        with stair_lock:
+            samples = [s[1:] for s in stairs["imu"] if abs(s[0] - t) <= half]
+        depth = None
+        if stair_cfg["depth_topic"]:
+            try:
+                depth = stair_depth_body()
+            except Exception as exc:  # noqa: BLE001 -- the depth camera is never required
+                depth = None
+                session.skip(f"depth unreadable: {exc!r}")
+        session.add(points, stair_accel_g(samples), pose, newest[1], depth)
+
+    def run_detect_stairs(request: dict) -> None:
+        """STAIRS DETECTION: always answered, null with a reason when not seen."""
+        rid = request["id"]
+        try:
+            session = StairSession(request, stair_cfg, time.monotonic())
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"detect_stairs failed: {exc!r}"})
+            _emit(detect_stairs_result_line(rid, None, repr(exc), 0))
+            return
+        with stair_lock:
+            previous, stairs["session"] = stairs["session"], session
+            stairs["imu"] = []
+        if previous is not None:
+            previous.superseded = True
+        _note(f"detect_stairs {rid}: {request['direction']}, floor_z_m {request['floor_z_m']}, "
+              f"prior {'yes' if request['prior'] else 'no'}, up to {request['timeout_s']:g} s")
+        last = None
+        try:
+            stair_subscribe()
+            while True:
+                now = time.monotonic()
+                if session.superseded:
+                    _emit(detect_stairs_result_line(rid, None, "superseded", session.frames, session.ms))
+                    return
+                if session.done(now):
+                    break
+                newest = stairs["lidar"]
+                if newest is None or newest is last or now - newest[1] > STAIR_FRAME_MAX_AGE_S:
+                    time.sleep(0.05)
+                    continue
+                last = newest
+                started = time.monotonic()
+                stair_frame(session, newest)
+                pause = 1.0 / STAIR_DETECT_HZ - (time.monotonic() - started)
+                time.sleep(max(0.0, min(pause, session.deadline - time.monotonic())))
+            _emit(session.result_line(time.monotonic()))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"detect_stairs failed: {exc!r}"})
+            _emit(detect_stairs_result_line(rid, None, repr(exc), session.frames, session.ms))
+        finally:
+            with stair_lock:
+                if stairs["session"] is session:
+                    stairs["session"], stairs["lidar"], stairs["depth"] = None, None, None
+
     clear_group = MutuallyExclusiveCallbackGroup()
     clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)
                      for service in CLEAR_COSTMAP_SERVICES}
@@ -5211,6 +5678,11 @@ def main() -> int:
                     # costmap must not hold up a cancel read after it.
                     threading.Thread(target=run_doorway, args=(command["doorway"],),
                                      name="doorway", daemon=True).start()
+                elif "detect_stairs" in command:
+                    # Its own thread (STAIRS DETECTION): seconds of frames
+                    # must hold up neither a cancel nor the worker.
+                    threading.Thread(target=run_detect_stairs, args=(command["detect_stairs"],),
+                                     name="detect-stairs", daemon=True).start()
                 elif "find" in command:
                     # Its own thread (THE 3-D FINDER): a whole-map search takes
                     # seconds, and must hold up neither a cancel nor the worker.

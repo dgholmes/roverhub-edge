@@ -797,6 +797,8 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
     on_floor = (np.abs(p[:, 2] - ground_z) <= 0.04) & ~tall_structure_mask(p)
     above = p[:, 2] > ground_z + 0.04
     below = p[:, 2] < ground_z - 0.10
+    # a drop, not a dip or one step down: two risers or more under the floor
+    deep = p[:, 2] < ground_z - 0.30
     if on_floor.sum() < 20:
         return None
     n_bins = int(round(360.0 / az_bin_deg))
@@ -825,9 +827,9 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
         # the floor coming back a little further on (a dark tile, a mat)
         if np.any(beyond & on_floor & (r <= r_f[b] + 2.0)):
             continue
-        n_below = int(np.sum(beyond & below))
+        n_below = int(np.sum(beyond & deep))
         if n_below == 0 and np.any(beyond):
-            continue  # only far returns at or above floor level: a far wall, not a drop under it
+            continue  # far returns at floor level, above it, or only just under it: not a drop
         edge.append(p[i_f[b], :2])
         evidence.append(1.0 if n_below else 0.5)
     if len(edge) < 5:
@@ -844,6 +846,11 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
         return None
     centre, direction, inl = fitted
     if inl.sum() < 5:
+        return None
+    # with no map to say a flight is here, "nothing came back" alone is not
+    # a drop (a black floor, glass, a far doorway): most of the edge must
+    # have returns well below the floor past it
+    if prior is None and float(np.mean(ev[inl])) < 0.75:
         return None
     along = (exy[inl] - centre) @ direction
     lo, hi = float(np.percentile(along, 2)), float(np.percentile(along, 98))

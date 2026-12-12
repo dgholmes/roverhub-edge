@@ -131,7 +131,7 @@ def test_down_flight_from_the_top_is_its_drop_edge(standoff, descent, lateral):
     along, lat = _down_err(det, (ex, ey), descent)
     assert abs(along) <= 0.04
     assert abs(lat) <= 0.25                                         # the outer ends of the edge may be hidden
-    assert 0.55 <= det.width_m <= 1.25
+    assert 0.45 <= det.width_m <= 1.25                              # a lower bound: the ends are hidden
     assert math.isnan(det.riser_m) and det.steps_seen == 0         # no treads seen: no step measured
     assert det.confidence <= 0.45                                   # no prior to agree with
     (lx, ly), (rx, ry) = det.edge_line
@@ -148,7 +148,7 @@ def test_down_flight_with_the_map_prior_carries_its_step():
     assert det.steps_seen == 0
     assert det.prior_offset is not None and det.prior_offset.agrees
     assert det.prior_offset.along_m == pytest.approx(0.08, abs=0.04)   # the map is 8 cm off: reported
-    assert 0.45 < det.confidence <= 0.6
+    assert 0.4 < det.confidence <= 0.6
 
 
 @pytest.mark.parametrize("standoff", [0.8, 1.0, 1.25])
