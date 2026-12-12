@@ -324,6 +324,26 @@ class Building:
     placements: Dict[int, Optional[Placement]]
 
 
+def active_placements() -> Optional[Dict[int, Optional[Placement]]]:
+    """The placements of the map the console chose for this device
+    (nav_map_choice + its building.json), or None: no choice, no record, or
+    one that cannot be read (logged). Stairs descents anchor on them."""
+    try:
+        import nav_map_choice
+        choice = nav_map_choice.read()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("floors: the map choice cannot be read (%s)", exc)
+        return None
+    if choice is None:
+        return None
+    try:
+        building = read_building(os.path.dirname(choice.map_yaml), choice.map_id)
+    except FloorError as exc:
+        logger.warning("floors: %s", exc)
+        return None
+    return dict(building.placements) if building is not None else None
+
+
 def read_building(map_dir: str, map_id: str) -> Optional[Building]:
     """building.json beside the maps, or None when there is none. Raises
     FloorError for one that cannot be used."""

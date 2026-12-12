@@ -27,6 +27,7 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
+from floors import active_placements
 import estop_marks
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
@@ -1664,6 +1665,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             zone_gate=zone_gate,
             stairs_traversal=stairs_nav2 if stairs_nav2 is not None else stairs_controller,
             staircase_lookup=sender.lookup_staircase,
+            # A descent's anchor: the running map's floor placements.
+            building_placements=active_placements,
         ),
         make_reporter_factory(config, connection,
                               on_event=run_tracer.on_event if run_tracer is not None else None),

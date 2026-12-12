@@ -2065,10 +2065,14 @@ class BridgeExecutorHost(ExecutorHost):
         stairs_traversal: Optional[StairsTraversal] = None,
         arrival_settle_s: float = ARRIVAL_SETTLE_S,
         staircase_lookup: Optional[Callable[[str], object]] = None,
+        building_placements: Optional[Callable[[], object]] = None,
     ) -> None:
         # A whole staircase (StairsStep.staircaseId, 0.0.45): this bridge's own
         # staircases file (staircases.py), never the step's word.
         self._staircase_lookup = staircase_lookup
+        # The running map's floor placements (building.json): a descent's
+        # anchor on the lower floor (stairs_step.plan_for_staircase).
+        self._building_placements = building_placements
         self._sender = sender
         # How long a heading-free leg stands inside its tolerance, not closing
         # in, before it counts as arrived (ARRIVAL_SETTLE_S; tests shorten it).
@@ -2398,6 +2402,7 @@ class BridgeExecutorHost(ExecutorHost):
             robot_type=robot_type,
             staircase_lookup=self._staircase_lookup,
             walk=lambda goal: self._stairs_walk(goal, owner),
+            placements=self._building_placements,
         )
 
     async def _stairs_walk(self, goal, owner: str) -> LegResult:

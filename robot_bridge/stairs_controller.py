@@ -152,7 +152,7 @@ import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
 from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, FlightPrior, carry, carry_polygon,
                                carry_prior, descent_anchor, landing_fit_problem, landing_space, plan_flights,
-                               plan_masks)
+                               plan_masks, reanchor_descent)
 from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
 from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 from velocity_driver import STOPPED, VelocityDriver
@@ -493,6 +493,13 @@ class StairsController:
                 and floor_now != plan.start_floor):
             raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
                                f"{plan.start_floor}")
+        if (not segment_mode and plan.direction == "down" and getattr(plan, "anchor_source", "") == "assumed"
+                and (self.aligner is None or not self.aligner.can_detect)):
+            # stairs_step DESCENT ANCHOR: no usable placement, nothing to see
+            # the top edge with -- every landing would be dead-reckoned from
+            # a guess. Refused at the top, before anything moves.
+            raise RuntimeError("alignment refused: the descent's anchor is unknown -- the floors have no usable "
+                               "placement and there is no stairs detector to find the top edge")
         if not segment_mode and self.aligner is not None:
             # Every landing must be big enough to line up on: refused here,
             # at the entry, never on the landing.
@@ -670,6 +677,9 @@ class StairsController:
         masks = plan_masks(plan)
         anchor = descent_anchor(plan)
         floor = plan.lower_floor
+        if anchor is not None and getattr(plan, "anchor_source", "") == "assumed":
+            plan = await self._resolve_descent(plan, prior, masks)
+            anchor = descent_anchor(plan)
         if anchor is not None:
             prior = carry_prior(prior, anchor[0], anchor[1])
             masks = [carry_polygon(m, anchor[0], anchor[1]) for m in masks]
@@ -681,6 +691,33 @@ class StairsController:
             odom = self._fresh_odometry()
             if odom is not None:
                 self._anchor_to_target(result.target, seg_index, odom)
+
+    async def _resolve_descent(self, plan: StairsPlan, prior: FlightPrior, masks) -> StairsPlan:
+        """An ASSUMED descent anchor replaced by the detector's confirmed drop
+        edge (stairs_alignment.reanchor_descent), the walk re-anchored on it;
+        or RuntimeError, refused at the top."""
+        anchor = descent_anchor(plan)
+        carried = carry_prior(prior, anchor[0], anchor[1])
+        space = self.aligner.entry_space(plan.upper_floor, carried,
+                                         [carry_polygon(m, anchor[0], anchor[1]) for m in masks])
+        self._check_level_request()
+        await self._walk_to_detect_point(carried, space, self._map_pose)
+        det, why = await self.aligner.detect_drop_edge(carried)
+        if det is None:
+            self.alignment_note = f"descent refused: no usable floor placement, and {why}"
+            self._changed()
+            raise RuntimeError(f"alignment refused: the descent's anchor is unknown -- no usable floor placement, "
+                               f"and {why}")
+        new = reanchor_descent(plan, det)
+        top = plan_flights(new)[0][1].edge_xy
+        logger.error("stairs: descent anchored on the detector's drop edge (no usable floor placement): exit_pose is "
+                     "%.2f m from the top riser", math.hypot(new.entry_in_geometry[0] - top[0],
+                                                              new.entry_in_geometry[1] - top[1]))
+        self._plan = new
+        odom = self._fresh_odometry()
+        if odom is not None:
+            self._anchor(new, odom)
+        return new
 
     async def _align(self, prior: FlightPrior, *, space, pose, detect: bool,
                      approach_down: bool = False):
@@ -1279,8 +1316,13 @@ class StairsController:
         x, y, yaw = self._geometry_pose(odom)
         if plan.direction == "down":
             return (x, y, yaw)
+        if getattr(plan, "upper_from_lower", None) is not None:
+            # Through the building's placements: exact.
+            return plan.lower_to_upper((x, y, yaw))
         if plan.exit_pose is None:
             return None
+        logger.warning("stairs: no usable placement -- the switch's pose on floor %s assumes exit_pose stands at the "
+                       "top riser", plan.end_floor)
         last = next((s for s in reversed(self._segs) if s.kind == "flight"), None)
         if last is None:
             return None

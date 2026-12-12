@@ -254,14 +254,48 @@ async def test_a_landing_too_small_to_line_up_on_is_refused_at_the_entry(make_co
     assert not sim.world.was_on_flight and sim.nav2.goals == []
 
 
-async def test_a_descent_whose_exit_pose_is_not_at_the_top_is_refused_by_the_detector(make_config):
-    """stairs_step anchors a descent on the top riser; with exit_pose
-    EXIT_GAP_M past it the prior is that far off and the detector disagrees."""
-    sim = _sim(make_config, "hybrid", down=True)
-    task = await _walk(sim, S.plan_down(known_gap=False))
-    with pytest.raises(RuntimeError, match="detector disagrees"):
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_descent_with_exit_pose_past_the_top_walks_on_the_placements_with_no_detector(make_config, mode):
+    """PICT's exit_pose stands 0.6 m past the top riser. The building's
+    placements carry it into the lower floor's frame exactly: the descent
+    walks with no detector at all."""
+    sim = _sim(make_config, mode, down=True, detect=False)
+    plan = S.plan_down(anchor="placement")
+    assert plan.anchor_source == "placement"
+    task = await _walk(sim, plan)
+    task.result()
+    w = sim.world
+    assert w.floor == S.LOWER and abs(w.level) < 1e-6 and not w.on_flight()
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("anchor", ["none", "stale"])
+async def test_no_usable_placement_the_drop_edge_anchors_the_descent(make_config, mode, anchor):
+    """No placement (or a stale one): the top riser is only ASSUMED; the
+    detector's confirmed drop edge, 0.6 m in front of that guess, anchors the
+    descent, and it walks -- said in the log and StairsState.fallbacks."""
+    sim = _sim(make_config, mode, down=True)
+    plan = S.plan_down(anchor=anchor)
+    assert plan.anchor_source == "assumed"
+    task = await _walk(sim, plan)
+    task.result()
+    w = sim.world
+    assert w.floor == S.LOWER and abs(w.level) < 1e-6 and not w.on_flight()
+    sim.never_cut_on_a_flight()
+    if mode != "controller":
+        assert any("drop edge" in f and "0.60 m" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_no_usable_placement_and_no_detector_refuses_the_descent_at_the_top(make_config, mode):
+    sim = _sim(make_config, mode, down=True, detect=False)
+    start = sim.world.map_pose()
+    task = await _walk(sim, S.plan_down(anchor="none"))
+    with pytest.raises(RuntimeError, match="anchor is unknown"):
         task.result()
-    assert not sim.world.was_on_flight
+    assert not sim.world.was_on_flight and sim.world.floor == S.UPPER
+    assert math.hypot(sim.world.map_pose()[0] - start[0], sim.world.map_pose()[1] - start[1]) < 1.0
 
 
 async def test_nav2_mode_cannot_line_up_with_nav2s_own_yaw_tolerance(make_config):

@@ -27,6 +27,7 @@ floor's frame, compared with the prior it was given.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import math
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
@@ -42,7 +43,7 @@ from stairs_controller import StairsConfig, StairsController
 from stairs_hybrid import HybridStairsTraversal
 from stairs_level import Odometry
 from stairs_nav2 import Nav2StairsTraversal
-from stairs_step import StairsPlan
+from stairs_step import plan_for_staircase
 from test_command_sender import _StubAdapter
 
 OWNER = "mission:run-sim"
@@ -81,25 +82,51 @@ def shifted_path(dx=0.0, dy=0.0):
     return tuple((k, (s[0] + dx, s[1] + dy, s[2]), (e[0] + dx, e[1] + dy, e[2])) for k, s, e in PATH)
 
 
-def plan_up(path=PATH, meta=META):
-    start = (path[0][1][0], path[0][1][1])
-    return StairsPlan(zone_id="pict", zone_name="PICT stairs", direction="up", entry_xy=start,
-                      heading_rad=_h(path[0][1], path[0][2]), length_m=0.0, speed_ratio=10, lower_floor=LOWER,
-                      upper_floor=UPPER, path=path, staircase_id="pict", exit_pose=EXIT, segment_meta=meta)
+def placements(gap=EXIT_GAP_M):
+    """The building's placements ({floor: Placement}) that make the upper
+    floor's frame the sim's: the lower floor's pose `gap` past the top of
+    flight 2 is EXIT on the upper floor. A rotated, shifted frame, so an
+    inverted transform cannot pass."""
+    from floors import Placement
+    h = _H2
+    top = (PATH[2][2][0] + gap * math.cos(h), PATH[2][2][1] + gap * math.sin(h), h)
+    b = top[2] - EXIT[2]
+    dx = top[0] - (math.cos(b) * EXIT[0] - math.sin(b) * EXIT[1])
+    dy = top[1] - (math.sin(b) * EXIT[0] + math.cos(b) * EXIT[1])
+    return {LOWER: Placement(0.0, 0.0, 0.0, 0.0, "confirmed", "identity"),
+            UPPER: Placement(dx, dy, math.degrees(b), 4.0, "confirmed", "same_source")}
 
 
-def plan_down(path=PATH, meta=META, known_gap=True):
-    """The descent. `known_gap`: the geometry anchor is where exit_pose
-    truly stands (EXIT_GAP_M past the top); False: stairs_step's own
-    assumption, the top riser itself (plan_for_staircase)."""
-    travel = tuple((k, e, s) for k, s, e in reversed(path))
-    top = travel[0]
-    anchor = ((TOP_ANCHOR[0], TOP_ANCHOR[1]) if known_gap else (top[1][0], top[1][1]))
-    return StairsPlan(zone_id="pict", zone_name="PICT stairs", direction="down", entry_xy=(EXIT[0], EXIT[1]),
-                      heading_rad=_wrap(EXIT[2] + math.pi), length_m=0.0, speed_ratio=10, lower_floor=LOWER,
-                      upper_floor=UPPER, path=travel, staircase_id="pict",
-                      entry_in_geometry=(anchor[0], anchor[1], _h(top[1], top[2])),
-                      segment_meta=tuple(reversed(meta)))
+def staircase(path=PATH, meta=META, exit_pose=EXIT):
+    """PICT's 2F-3F as the bridge's staircases.json holds it (bottom -> top,
+    lower floor's frame; exit_pose in the upper floor's)."""
+    segs = [SimpleNamespace(kind=k, start_xyz=s, end_xyz=e, width_m=m[0], steps=m[1])
+            for (k, s, e), m in zip(path, meta, strict=True)]
+    x, y, h = path[0][1][0], path[0][1][1], _h(path[0][1], path[0][2])
+    return SimpleNamespace(staircase_id="pict", label="PICT stairs", lower_floor=LOWER, upper_floor=UPPER,
+                           path=segs, entry_pose=SimpleNamespace(x_m=x - 0.6 * math.cos(h), y_m=y - 0.6 * math.sin(h),
+                                                                 yaw_rad=h),
+                           exit_pose=SimpleNamespace(x_m=exit_pose[0], y_m=exit_pose[1], yaw_rad=exit_pose[2]))
+
+
+def _built(direction, path, meta, anchor):
+    known = {"placement": placements(), "none": None,
+             "stale": {**placements(), UPPER: dataclasses.replace(placements()[UPPER], status="stale")}}[anchor]
+    plan = plan_for_staircase(SimpleNamespace(direction=direction, speedRatio=10), staircase(path, meta), known)
+    return dataclasses.replace(plan, zone_name="PICT stairs")
+
+
+def plan_up(path=PATH, meta=META, anchor="placement"):
+    """Through the bridge's own builder (stairs_step.plan_for_staircase)."""
+    return _built("up", path, meta, anchor)
+
+
+def plan_down(path=PATH, meta=META, anchor="placement"):
+    """The descent through stairs_step.plan_for_staircase. `anchor`:
+    "placement" (usable placements: exit_pose carried exactly, EXIT_GAP_M
+    past the top riser), "none" / "stale" (no usable placement: the top
+    riser is ASSUMED until the detector confirms the drop edge)."""
+    return _built("down", path, meta, anchor)
 
 
 class World:

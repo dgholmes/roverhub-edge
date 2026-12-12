@@ -148,8 +148,9 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
-from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior, descent_anchor,
-                               landing_fit_problem, landing_space, plan_flights, plan_masks)
+from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior,
+                               descent_anchor, landing_fit_problem, landing_space, plan_flights, plan_masks,
+                               reanchor_descent)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
@@ -984,6 +985,13 @@ class Nav2StairsTraversal:
         down_switch_first = needs_switch and plan.direction == "down"
         if down_switch_first and plan.entry_in_geometry is None:
             raise RuntimeError("the descent has no top-of-flight pose in the lower floor's frame")
+        if down_switch_first and getattr(plan, "anchor_source", "") == "assumed" and (
+                self.aligner is None or not self.aligner.can_detect):
+            # No usable placement and nothing to see the drop with: the gap
+            # between exit_pose and the top riser is unknown, and every lower-
+            # floor goal would be that far off. Refused before anything moves.
+            raise RuntimeError("alignment refused: the descent's anchor is unknown -- the floors have no usable "
+                               "placement and there is no stairs detector to find the top edge")
         start_xy = None if down_switch_first else plan.entry_xy
         problem = self._zone_problem(goals, start_xy)
         if problem is not None:
@@ -1059,8 +1067,10 @@ class Nav2StairsTraversal:
             if down_switch_first and self.aligner is not None:
                 # Line up at the top BEFORE the switch, in the upper floor's
                 # frame and grid (the lower floor's grid has nothing at the
-                # top landing's height); the align goal is then skipped.
-                await self._align_top_of_descent(plan, walk, may_continue)
+                # top landing's height); the align goal is then skipped. An
+                # assumed anchor is first replaced by the detector's drop edge.
+                plan = await self._align_top_of_descent(plan, walk, may_continue)
+                self._plan = plan
                 aligned_before_switch = True
             if down_switch_first:
                 if not may_continue():
@@ -1108,7 +1118,16 @@ class Nav2StairsTraversal:
                     here = self._pose()
                     last = next(((k, s, e) for k, s, e in reversed(_segments(plan)) if k == "flight"))
                     top = (last[2][0], last[2][1], _heading(last[1], last[2]))
-                    guess = _carry(here, top, plan.exit_pose) if here is not None and plan.exit_pose else None
+                    guess = None
+                    if here is not None and getattr(plan, "upper_from_lower", None) is not None:
+                        guess = plan.lower_to_upper(here)
+                    elif here is not None and plan.exit_pose:
+                        # No usable placement: exit_pose taken to stand at
+                        # the top riser (the switch prefers the placements
+                        # when it has them; it has not).
+                        logger.warning("stairs (nav2): no usable placement -- the switch's pose on floor %s assumes "
+                                       "exit_pose stands at the top riser", plan.end_floor)
+                        guess = _carry(here, top, plan.exit_pose)
                     self.phase = "switching floor"
                     self._on_flight = False
                     self._changed()
@@ -1275,22 +1294,31 @@ class Nav2StairsTraversal:
                     raise AlignmentStopped("stop")
                 raise AlignmentRefused(f"a line-up goal ended {why}")
 
+    async def _walk_back_to_see(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
+        """Going down: back to DETECT_DOWN_FROM_M from the top edge, so the
+        detector can see the drop (best effort: no room or no plan detects
+        from here)."""
+        here = self._pose()
+        if here is None or math.hypot(here[0] - prior.edge_xy[0],
+                                      here[1] - prior.edge_xy[1]) >= DETECT_DOWN_FROM_M - 0.05:
+            return
+        prims = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
+        if not prims:
+            return
+        try:
+            await self._execute_alignment(prims, walk, may_continue)
+        except AlignmentStopped:
+            raise StairsStopped("stop", "entry", "stopped walking back to see the drop") from None
+        except (AlignmentRefused, RuntimeError) as exc:
+            logger.warning("stairs: walking back to see the drop failed (%s): detecting from here", exc)
+
     async def _align_with(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool],
                           detect: bool = True, approach_down: bool = False):
         """One line-up; a refusal raises RuntimeError before stepping on."""
         self.phase = "align"
         self._changed()
         if approach_down:
-            here = self._pose()
-            if here is not None and math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1]) < DETECT_DOWN_FROM_M - 0.05:
-                prims = await self.aligner.plan_to_detect_point(prior, space=space, pose=here)
-                if prims:
-                    try:
-                        await self._execute_alignment(prims, walk, may_continue)
-                    except AlignmentStopped:
-                        raise StairsStopped("stop", "entry", "stopped walking back to see the drop") from None
-                    except (AlignmentRefused, RuntimeError) as exc:
-                        logger.warning("stairs: walking back to see the drop failed (%s): detecting from here", exc)
+            await self._walk_back_to_see(prior, space, walk, may_continue)
         try:
             result = await self.aligner.align(
                 prior, space=space, pose=self._pose, detect=detect,
@@ -1327,17 +1355,53 @@ class Nav2StairsTraversal:
                                              prior, plan_masks(plan))
         await self._align_with(prior, space, walk, may_continue)
 
-    async def _align_top_of_descent(self, plan: StairsPlan, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
+    async def _align_top_of_descent(self, plan: StairsPlan, walk: WalkFn,
+                                    may_continue: Callable[[], bool]) -> StairsPlan:
         """Going down: back to DETECT_DOWN_FROM_M from the top edge, detect,
-        line up -- all on the upper floor, before the switch."""
+        line up -- all on the upper floor, before the switch. An ASSUMED
+        anchor (no usable placement) is first replaced by the detector's drop
+        edge, or the descent is refused here. Returns the plan walked."""
         flights = plan_flights(plan)
         anchor = descent_anchor(plan)
         if not flights or anchor is None:
-            return
+            return plan
+        if getattr(plan, "anchor_source", "") == "assumed":
+            plan = await self._resolve_descent(plan, walk, may_continue)
+            anchor = descent_anchor(plan)
         prior = carry_prior(flights[0][1], anchor[0], anchor[1])
         masks = [carry_polygon(m, anchor[0], anchor[1]) for m in plan_masks(plan)]
         space = self.aligner.entry_space(plan.start_floor, prior, masks)
         await self._align_with(prior, space, walk, may_continue, approach_down=True)
+        return plan
+
+    async def _resolve_descent(self, plan: StairsPlan, walk: WalkFn, may_continue: Callable[[], bool]) -> StairsPlan:
+        """The descent's anchor from the detector's confirmed drop edge
+        (stairs_alignment.reanchor_descent), or RuntimeError: refused at the
+        top, nothing sent down."""
+        self.phase = "align"
+        self._changed()
+        anchor = descent_anchor(plan)
+        prior = carry_prior(plan_flights(plan)[0][1], anchor[0], anchor[1])
+        masks = [carry_polygon(m, anchor[0], anchor[1]) for m in plan_masks(plan)]
+        space = self.aligner.entry_space(plan.start_floor, prior, masks)
+        await self._walk_back_to_see(prior, space, walk, may_continue)
+        if not may_continue():
+            raise StairsStopped("stop", "entry", "stopped looking for the top edge")
+        det, why = await self.aligner.detect_drop_edge(prior)
+        if det is None:
+            self.alignment_note = f"descent refused: no usable floor placement, and {why}"
+            self._changed()
+            raise RuntimeError(f"alignment refused: the descent's anchor is unknown -- no usable floor placement, "
+                               f"and {why}")
+        new = reanchor_descent(plan, det)
+        top = plan_flights(new)[0][1].edge_xy
+        gap = math.hypot(new.entry_in_geometry[0] - top[0], new.entry_in_geometry[1] - top[1])
+        line = (f"descent anchored on the detector's drop edge (no usable floor placement): exit_pose is "
+                f"{gap:.2f} m from the top riser")
+        logger.error("stairs: %s", line)
+        self.fallbacks.append(line)
+        self._changed()
+        return new
 
     # --- internals: the level check, the flight lock, the walk ---------------------
 

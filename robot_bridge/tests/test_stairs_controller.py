@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import stairs_controller as sc
+from floors import Placement
 from stairs_controller import Odometry, StairsConfig, StairsController
 from stairs_step import StairsStopped, plan_for_staircase
 
@@ -38,8 +39,13 @@ def staircase():
     )
 
 
+# The building's placements: the upper floor's frame puts exit_pose exactly
+# at the top of flight 2 (facing on along it), so a descent anchors there.
+PLACEMENTS = {1: Placement(-10.0, -8.8, 0.0, 3.6, "confirmed", "same_source")}
+
+
 def plan(direction="up"):
-    return plan_for_staircase(SimpleNamespace(direction=direction, speedRatio=30), staircase())
+    return plan_for_staircase(SimpleNamespace(direction=direction, speedRatio=30), staircase(), PLACEMENTS)
 
 
 class Clock:

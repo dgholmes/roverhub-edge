@@ -52,8 +52,10 @@ MAX_ITERATIONS = 3
 DETECT_TIMEOUT_S = 4.0
 # Going down, detect from at least this far back from the top edge.
 DETECT_DOWN_FROM_M = 1.5
-# The free space is cut out of the grid this far round the target.
+# The free space is cut out of the grid this far round a point WINDOW_BACK_M
+# behind the flight's edge (StairsAligner.entry_space).
 WINDOW_M = 2.5
+WINDOW_BACK_M = 0.8
 # A flight's mask: its width plus this either side, from its first riser on.
 MASK_SIDE_MARGIN_M = 0.05
 # The lidar's height above the floor standing (measured 2026-12-11 on
@@ -301,14 +303,65 @@ def landing_fit_problem(plan, arrive_m: Sequence[float] = (ARRIVE_M,)) -> Option
 
 
 def descent_anchor(plan) -> Optional[Tuple[Pose, Pose]]:
-    """Going down a staircase, (geometry anchor, start-floor anchor): the top
-    of the first flight facing down it in the LOWER floor's frame, and the
-    descent's entry pose (exit_pose facing down) in the UPPER floor's -- the
-    plan's own assumption that exit_pose stands at that top (stairs_step
-    plan_for_staircase). None: the plan's frame is the robot's."""
+    """Going down a staircase, (geometry anchor, start-floor anchor): the
+    descent's entry pose (exit_pose facing down) in the LOWER floor's frame,
+    and the same pose in the UPPER floor's. Exact when the plan's
+    anchor_source is "placement" or "detector"; "assumed" puts it at the top
+    riser (stairs_step DESCENT ANCHOR) and must be resolved first
+    (resolve_descent_anchor). None: the plan's frame is the robot's."""
     if getattr(plan, "entry_in_geometry", None) is None:
         return None
     return (tuple(plan.entry_in_geometry), (plan.entry_xy[0], plan.entry_xy[1], plan.heading_rad))
+
+
+# Going down with no usable placement, the detector's drop edge anchors the
+# descent: its edge may lie up to this far in front of the assumed top riser
+# (exit_pose is "level, past the last riser"; the detector's own search window
+# is 1.2 m round the prior), or this far behind it, and must agree across and
+# in heading as the detector's own rule does (stair_detector._prior_offset).
+MAX_EXIT_GAP_M = 1.2
+DROP_ALONG_BEHIND_M = 0.3
+DROP_LATERAL_TOL_M = 0.2
+DROP_HEADING_TOL_DEG = 8.0
+
+
+def drop_edge_offset(prior: "FlightPrior", det: dict) -> Tuple[float, float, float]:
+    """(along, lateral, heading deg) of a detection against `prior`, in the
+    prior's ascent axes (+ along = further up the flight)."""
+    x, y = float(det["edge_mid_map"][0]), float(det["edge_mid_map"][1])
+    h = prior.ascent_heading
+    dx, dy = x - prior.edge_xy[0], y - prior.edge_xy[1]
+    along = dx * math.cos(h) + dy * math.sin(h)
+    lateral = -dx * math.sin(h) + dy * math.cos(h)
+    return along, lateral, math.degrees(_wrap(float(det["heading_map_rad"]) - h))
+
+
+def drop_edge_problem(prior: "FlightPrior", det: dict) -> Optional[str]:
+    """Why a confirmed drop edge cannot anchor a descent whose gap is
+    unknown, or None."""
+    along, lateral, dh = drop_edge_offset(prior, det)
+    if not (-MAX_EXIT_GAP_M <= along <= DROP_ALONG_BEHIND_M):
+        return f"its edge is {along:+.2f} m along the flight from the assumed top riser"
+    if abs(lateral) > DROP_LATERAL_TOL_M:
+        return f"its edge is {lateral:+.2f} m across the map's flight"
+    if abs(dh) > DROP_HEADING_TOL_DEG:
+        return f"its heading is {dh:+.1f} deg off the map's flight"
+    return None
+
+
+def reanchor_descent(plan, det: dict):
+    """`plan` with its descent anchored on a confirmed drop edge `det` (upper
+    floor's map frame): the entry pose's offset from the detected edge is
+    carried onto the map's top riser in the lower frame."""
+    flights = plan_flights(plan)
+    if not flights:
+        return plan
+    prior = flights[0][1]           # geometry frame: the top riser, ascent heading
+    upper_edge = (float(det["edge_mid_map"][0]), float(det["edge_mid_map"][1]),
+                  _wrap(float(det["heading_map_rad"]) + math.pi))
+    geom_edge = (prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
+    entry = (plan.entry_xy[0], plan.entry_xy[1], plan.heading_rad)
+    return dataclasses.replace(plan, entry_in_geometry=carry(entry, upper_edge, geom_edge), anchor_source="detector")
 
 
 # --- the planning grid --------------------------------------------------------------
@@ -549,13 +602,42 @@ class StairsAligner:
             return None
         return simplify(res.primitives)
 
+    async def detect_drop_edge(self, prior: FlightPrior) -> Tuple[Optional[dict], str]:
+        """Going down when the descent's anchor is ASSUMED (no usable
+        placement): the detector's confirmed drop edge near `prior` (carried
+        through the assumed anchor), judged by drop_edge_problem -- the gap
+        along the flight is what is being measured, so the detector's own
+        along tolerance does not apply. (detection, "") or (None, why not)."""
+        if not self.can_detect:
+            return None, "this nav relay has no stairs detector"
+        try:
+            det = await self._link.detect_stairs(prior=prior.link_prior(), floor_z_m=-self.lidar_height_m,
+                                                 direction=prior.direction, timeout_s=self.detect_timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"detect_stairs failed ({exc})"
+        if not isinstance(det, dict) or not det.get("confirmed"):
+            return None, "the detector confirmed no drop edge"
+        try:
+            why = drop_edge_problem(prior, det)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None, "the detection is malformed"
+        if why is not None:
+            return None, f"the detector's drop edge does not match the map's flight: {why}"
+        return det, ""
+
     def entry_space(self, floor: Optional[int], prior: FlightPrior, masks: Sequence[Polygon]):
         """Free space at the foot (or the top) of a staircase: that floor's
         planning grid with the flights masked, or why there is none."""
         if self._free_space is None:
             return "no planning grid wired to line up against"
+        # The window's centre sits WINDOW_BACK_M back from the edge, facing
+        # the flight: the line-up and the walk back to see a drop
+        # (DETECT_DOWN_FROM_M, plus the body) happen behind the edge, and
+        # beyond it is the flight, masked anyway.
+        h = prior.face_heading
+        centre = (prior.edge_xy[0] - WINDOW_BACK_M * math.cos(h), prior.edge_xy[1] - WINDOW_BACK_M * math.sin(h))
         try:
-            return self._free_space(floor, prior.edge_xy, masks)
+            return self._free_space(floor, centre, masks)
         except ImportError as exc:
             return f"the alignment planner cannot load ({exc})"
 

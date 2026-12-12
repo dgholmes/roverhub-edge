@@ -233,6 +233,17 @@ class StairsPlan:
     # Each segment's (width_m, steps) in TRAVEL order, as `path` (2026-12-12:
     # the alignment's prior and the flights' masks). Empty: unknown.
     segment_meta: Tuple[Tuple[Optional[float], Optional[int]], ...] = ()
+    # The lower floor's frame in the upper floor's: (x, y, yaw) of the lower
+    # origin there, from the building's placements when BOTH floors' are
+    # usable (floors.usable_for_pose); None: unknown (lower_to_upper).
+    upper_from_lower: Optional[Tuple[float, float, float]] = None
+    # How a descent's entry_in_geometry was found (DESCENT ANCHOR in
+    # plan_for_staircase): "placement" (exact), "detector" (the drop edge
+    # the stairs detector confirmed, stairs_alignment.resolve_descent_anchor),
+    # "assumed" (exit_pose taken to stand AT the top riser -- the gap is
+    # unknown; every walker refuses to walk down on it). "" for a plan built
+    # by hand: its anchor is what it says.
+    anchor_source: str = ""
 
     @property
     def start_floor(self) -> Optional[int]:
@@ -241,6 +252,13 @@ class StairsPlan:
     @property
     def end_floor(self) -> Optional[int]:
         return self.upper_floor if self.direction == "up" else self.lower_floor
+
+    def lower_to_upper(self, pose: Tuple[float, float, float]) -> Optional[Tuple[float, float, float]]:
+        """A lower-floor (geometry) pose in the upper floor's frame, through
+        the placements; None when they are not known."""
+        if self.upper_from_lower is None:
+            return None
+        return compose(self.upper_from_lower, pose)
 
 
 def _xyz(value: Any) -> Tuple[float, float, float]:
@@ -265,7 +283,48 @@ def _reverse(angle: float) -> float:
     return math.atan2(-math.sin(angle), -math.cos(angle))
 
 
-def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
+def compose(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    """Pose `b` (in a's frame) in the frame `a` is expressed in."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    yaw = a[2] + b[2]
+    return (a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], math.atan2(math.sin(yaw), math.cos(yaw)))
+
+
+def invert(a: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return (-(c * a[0] + s * a[1]), -(-s * a[0] + c * a[1]), math.atan2(math.sin(-a[2]), math.cos(-a[2])))
+
+
+def upper_from_lower(placements: Any, lower: Optional[int], upper: Optional[int]
+                     ) -> Tuple[Optional[Tuple[float, float, float]], str]:
+    """(the lower floor's frame in the upper's, None) from the building's
+    `placements` ({floor index: floors.Placement or a FloorPlacement dict}),
+    or (None, why not): no placements, a floor missing, or one not usable for
+    a pose (floors.usable_for_pose: confirmed, or proposed with method
+    same_source; never stale)."""
+    if placements is None or lower is None or upper is None:
+        return None, "no building placements"
+    try:
+        from floors import Placement, floor_to_floor, placement_of, usable_for_pose
+    except ImportError as exc:  # pragma: no cover
+        return None, f"floors cannot load ({exc})"
+    got = {}
+    for index in (lower, upper):
+        raw = placements.get(index) if hasattr(placements, "get") else None
+        try:
+            placement = raw if isinstance(raw, Placement) else placement_of(index, raw)
+        except Exception as exc:  # noqa: BLE001 -- a bad record is not usable
+            return None, f"floor {index}'s placement cannot be read ({exc})"
+        if placement is None and index == 0:
+            placement = Placement.identity()
+        why = usable_for_pose(index, placement)
+        if why is not None:
+            return None, why
+        got[index] = placement
+    return floor_to_floor(got[lower], got[upper], 0.0, 0.0, 0.0), "placement"
+
+
+def plan_for_staircase(step: Any, staircase: Any, placements: Any = None) -> StairsPlan:
     """The plan for `step` over a whole `staircase` (schema 0.0.45 Staircase:
     lower_floor, upper_floor, path [StairSegment...] bottom -> top in the lower
     floor's frame, entry_pose in the lower frame, exit_pose in the upper).
@@ -276,8 +335,18 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
     facing back down the stairs (its yaw + pi), localised in the UPPER frame,
     so the robot's pose in the geometry frame is anchored at the top of the
     last flight facing down it (call, 2026-12-10: exit_pose is "level, past the
-    last riser", the gap is unknown without the building's placements; the
-    80 %-of-the-run rule makes a short gap harmless)."""
+    last riser").
+
+    DESCENT ANCHOR (2026-12-12). exit_pose is NOT at the top riser: on PICT
+    it stands 0.6 m past it. With the building's `placements` usable for
+    both floors, the entry pose is carried from the upper floor's frame into
+    the lower's exactly (`entry_in_geometry`, anchor_source "placement").
+    Without, the top riser is ASSUMED (anchor_source "assumed", logged), and
+    each walker must confirm the drop edge with the stairs detector before it
+    walks down (stairs_alignment.resolve_descent_anchor), or refuse at the
+    top -- dead reckoning from a guessed anchor would put a landing's turns
+    that far off. `upper_from_lower` (going up: the floor switch's guess at
+    the top, and the exit) comes from the same placements."""
     segments = []
     meta = []
     for seg in getattr(staircase, "path", None) or ():
@@ -301,9 +370,23 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
         path = tuple((kind, end, start) for kind, start, end in reversed(segments))
         meta_travel = tuple(reversed(meta))
         upper_exit = None
+    lower, upper = getattr(staircase, "lower_floor", None), getattr(staircase, "upper_floor", None)
+    frame, frame_why = upper_from_lower(placements, lower, upper)
+    anchor_source = ""
+    if not up:
         first = path[0]
-        geometry_entry = (first[1][0], first[1][1],
-                          math.atan2(first[2][1] - first[1][1], first[2][0] - first[1][0]))
+        top = (first[1][0], first[1][1], math.atan2(first[2][1] - first[1][1], first[2][0] - first[1][0]))
+        if frame is not None:
+            geometry_entry = compose(invert(frame), entry)
+            anchor_source = "placement"
+            gap = math.hypot(geometry_entry[0] - top[0], geometry_entry[1] - top[1])
+            logger.info("stairs: descent of %s anchored through the placements: exit_pose is %.2f m from the top "
+                        "riser", staircase.staircase_id, gap)
+        else:
+            geometry_entry = top
+            anchor_source = "assumed"
+            logger.error("stairs: descent of %s: no usable placement (%s) -- exit_pose ASSUMED to stand at the top "
+                         "riser until the stairs detector confirms the drop edge", staircase.staircase_id, frame_why)
     length = sum(math.hypot(e[0] - s[0], e[1] - s[1]) for _k, s, e in path)
     label = getattr(staircase, "label", None) or staircase.staircase_id
     return StairsPlan(
@@ -312,7 +395,7 @@ def plan_for_staircase(step: Any, staircase: Any) -> StairsPlan:
         speed_ratio=int(getattr(step, "speedRatio", 30) or 30),
         lower_floor=getattr(staircase, "lower_floor", None), upper_floor=getattr(staircase, "upper_floor", None),
         path=path, staircase_id=staircase.staircase_id, entry_in_geometry=geometry_entry,
-        exit_pose=upper_exit, segment_meta=meta_travel,
+        exit_pose=upper_exit, segment_meta=meta_travel, upper_from_lower=frame, anchor_source=anchor_source,
     )
 
 
@@ -435,6 +518,7 @@ async def run_stairs(
     clock: Callable[[], float] = time.monotonic,
     staircase_lookup: Optional[Callable[[str], Any]] = None,
     walk: Optional[Callable[[Any], Awaitable[Any]]] = None,
+    placements: Optional[Callable[[], Any]] = None,
 ) -> StairsOutcome:
     """One attempt at a Stairs step, in the order the module docstring gives.
 
@@ -443,7 +527,10 @@ async def run_stairs(
     E-Stopped. A step naming a `staircaseId` (0.0.45) is looked up through
     `staircase_lookup` (this bridge's own staircases file), never the step.
     `walk(goal)`: one Nav2 goal as the run (the host's leg path), for a
-    traversal that walks with Nav2 (`wants_walk`, stairs_nav2.py)."""
+    traversal that walks with Nav2 (`wants_walk`, stairs_nav2.py).
+    `placements()`: the building's floor placements ({index: Placement},
+    floors.read_building), which anchor a descent exactly (DESCENT ANCHOR in
+    plan_for_staircase); None or a failing call: no placements."""
     staircase_id = getattr(step, "staircaseId", None)
     if staircase_id:
         staircase = staircase_lookup(staircase_id) if staircase_lookup is not None else None
@@ -455,8 +542,14 @@ async def run_stairs(
             # Outside the site's limits (too steep, too narrow, no room to
             # turn on a landing, too many steps): saved, never climbed.
             return StairsOutcome("refused", f"{STAIRS_NOT_CLIMBABLE}: {staircase_id}: {reason}")
+        known = None
+        if placements is not None:
+            try:
+                known = placements()
+            except Exception as exc:  # noqa: BLE001 -- no placements: the walker must see the drop
+                logger.warning("stairs: the building's placements cannot be read (%s)", exc)
         try:
-            plan = plan_for_staircase(step, staircase)
+            plan = plan_for_staircase(step, staircase, known)
         except Exception as exc:  # noqa: BLE001 -- a bad file is refused, never walked
             return StairsOutcome("refused", f"{STAIRCASE_UNKNOWN}: {staircase_id}: {exc}")
     else:
