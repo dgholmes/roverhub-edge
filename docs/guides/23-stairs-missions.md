@@ -36,8 +36,15 @@ the planner's reason (in StairsState.alignment and the log).
 - **Free space**: at the foot (or the top), the floor's planning grid
   (`planning.pgm`, unknown counts as blocked) with every flight masked from its
   first riser; on a landing, the landing itself from the staircase's geometry
-  (its `width_m` deep). A staircase whose landing is too small to turn on
-  (≈ 0.88 m or less) is refused at the entry, before anything moves.
+  (its `width_m` deep). Every landing is checked at the entry, before
+  anything moves, from where the walker really stops coming off a flight:
+  the controller (and so the hybrid) ≈ 0.9 m past the last riser (half the
+  body, the level hold's creep, `STAIRS_CLEAR_TOP_M` 0.4); the nav2 walk
+  0.55 m. In the simulator a switchback landing must be **≥ 1.4 m deep** for
+  hybrid/controller (1.0–1.2 m refuse at the entry; lowering
+  `STAIRS_CLEAR_TOP_M` lowers it) and ≥ 1.0 m for nav2. PICT's is unmeasured
+  (detector replay r2 puts it at ≥ ~1.35 m): **measure it before the first
+  run**.
 - **The moves**: the controller's turn in place and straight walk (`hybrid`,
   `controller`); Nav2 goals in `nav2` mode (a turn = a goal at the same spot
   with the new heading).
@@ -53,9 +60,12 @@ StairsState.fallbacks and an error line in the log:
   that does not move the robot within 8 s at the foot): that flight is walked
   with Nav2 centre-line goals (same level gate, deferred E-Stop and yaw cap).
   Level all the way ("no climb") is not a fallback: the step fails.
-- Nav2 cannot reach a level goal (refused, no route, stalled outside its
-  tolerance): the controller turns to face it, walks straight, turns to its
-  heading.
+- Nav2 cannot reach a level goal (`nav2_aborted`, `nav2_rejected`,
+  `no_route`, `unreachable`, `no_progress`, `reached_nearest`, `leg_timeout`,
+  `off_target`): the controller turns to face it, walks straight, turns to its
+  heading. A zone or map refusal (`REJECTED_NAV_*`) or a cancel never falls
+  back. This straight walk does not check the grid or the costmap: Nav2 said
+  no route, and the controller walks it blind (Dobot's own avoidance only).
 - The controller's drive will not move the robot for a line-up: its moves go
   out as Nav2 goals.
 
@@ -73,9 +83,14 @@ is the mean on `/joy`. The nav2 walk's yaw on `/joy` goes through the joy
 closed loop (JOY_CLOSED_LOOP=nav); how it handles a trim under the floor is
 unmeasured.
 
-**Restart**: the hybrid persists where it is; a bridge restarted with the
-robot saved on a flight holds it standing and calls for help (the
-controller's recovery), and nothing resumes the climb.
+**Restart**: the hybrid persists where it is (a SIGTERM keeps it); a bridge
+restarted with the robot saved on a flight holds it standing and calls for
+help (the controller's recovery), and nothing resumes the climb.
+
+**Stops**: in hybrid and controller modes a Stop mission or a take-over on a
+flight finishes to the next level ground; past the top of the last flight
+going up the floor then switches (the robot is on the end floor). The nav2
+walk stops the goal where it is and stands (§0).
 
 **Still needs hardware** (all of this is tested only on fakes and the
 simulator, `tests/stairs_sim.py`):
