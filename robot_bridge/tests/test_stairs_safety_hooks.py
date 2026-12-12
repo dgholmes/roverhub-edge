@@ -665,3 +665,45 @@ async def test_a_staircase_neither_carried_nor_held_is_refused_and_a_bad_one_ref
                   params={"run_id": "r2", "steps": [], "staircases": [{"staircase_id": "x"}]})
     refused = await b.rig.sender.handle_command(bad)
     assert refused.failure_reason.startswith("REJECTED_INVALID_PROGRAM: staircases[0]"), refused.failure_reason
+
+
+class _RecordingDrive:
+    """The sender's DRIVE channel: counts its stops."""
+
+    def __init__(self):
+        self.stops = 0
+
+    async def stop(self):
+        self.stops += 1
+
+
+async def test_a_deferred_estop_leaves_the_bridge_drive_to_the_climb_and_a_level_one_stops_it(make_config):
+    # Since 2026-12-12 the climb drives through the bridge's own drive channel
+    # (stairs_drive.py): the first E-Stop on a flight must not stop it there.
+    rig, stub, safety, sender, climb = await _real_controller_on_a_flight(make_config)
+    rig.controller._estop_active = lambda: safety.estop_active
+    drive = _RecordingDrive()
+    sender._velocity_driver = drive
+    done = await sender.handle_command(command("ESTOP"))
+    assert done.result["deferred_until_level"] is True
+    assert drive.stops == 0
+    with pytest.raises(StairsStopped):
+        await climb
+    assert rig.adapter.states[-1] == "emergency"            # on level ground, by the controller
+    # On level ground (no staircase engaged) an E-Stop stops the drive as always.
+    again = await sender.handle_command(Command(command_id="ESTOP-L", robot_id="robot-dev-01", type="ESTOP",
+                                                label="ESTOP", initiated_by="operator-1"))
+    assert again.current_stage == "execution_completed", again.failure_reason
+    assert drive.stops >= 1
+
+
+async def test_the_wired_controller_drives_through_the_bridge_drive_channel(make_config):
+    from stairs_drive import ChannelStairsDrive
+
+    channel = SimpleNamespace(mode="joy", channel=None, joy=None)
+    built = build_stairs_controller(
+        make_config(stairs_enabled=True), _StubAdapter(), sender=None, safety=SimpleNamespace(estop_active=False),
+        state_persister=SimpleNamespace(set_stairs_state=lambda _s: None), publish_state=lambda: None,
+        odometry=lambda: None, position=None, posture=lambda: "upright", clip_fetcher=None, switch_floor=None,
+        drive=channel, sdk_state=lambda: "walk", robot_type=lambda: "quad")
+    assert isinstance(built._driver, ChannelStairsDrive) and built._driver._drive is channel

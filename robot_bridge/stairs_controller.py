@@ -330,8 +330,11 @@ class StairsController:
         self._active_floor = active_floor
         self._clock = clock
         self._sleep = sleep
-        # The flight's own held sequence: nothing else holds it, so nothing
-        # else (cancel_motions, the DRIVE driver's stop) cuts it.
+        # The flight's held command. Wired (stairs_wiring): the bridge's own
+        # drive channel (stairs_drive.ChannelStairsDrive -- /joy or gRPC, as
+        # DRIVE_CHANNEL says), which command_sender leaves running through a
+        # deferred E-Stop. Unwired (tests, a bridge with no drive channel): a
+        # private VelocityDriver that nothing else holds.
         self._driver = driver if driver is not None else VelocityDriver(adapter, clock=clock)
         self._reset()
 
@@ -1241,6 +1244,15 @@ class StairsController:
         vyaw = round(vyaw / YAW_QUANTUM) * YAW_QUANTUM
         vyaw *= self.config.yaw_sign
         self._check_cut()
+        # A held /joy drive silenced underneath (the handheld remote, a lost
+        # link): never start the walk again -- and never on another channel.
+        lost = getattr(self._driver, "lost", None)
+        why = lost() if callable(lost) else None
+        if why:
+            if self._on_flight:
+                raise _SafeStop(f"drive lost: {why}")
+            await self._driver.stop()
+            raise RuntimeError(f"the stairs drive stopped: {why}")
         try:
             await self._driver.set_velocity((float(vx), 0.0, float(vyaw)), WALK_GAIT)
             await self._driver.top_up()

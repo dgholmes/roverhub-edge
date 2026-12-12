@@ -930,7 +930,16 @@ class CommandSender:
                 except Exception as exc:  # noqa: BLE001 -- retried in the branch below
                     stairs_hold_error = exc
                     logger.exception("the second E-Stop's hold on the stairs failed; retrying")
-            for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs):
+            # Deferred with a staircase being walked: the walk goes on through
+            # the bridge's drive channel to level ground, so the drive is not
+            # stopped here (stairs_drive.py, stairs_nav2.py). Every other
+            # E-Stop -- a released hold's included -- cuts it as before.
+            finishing_stairs = (estop_deferral is not None and self._stairs is not None
+                                and self._stairs.engaged)
+            cuts = (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs)
+            if finishing_stairs:
+                cuts = (lambda: self._adapter.cancel_motions("E-Stop"), self._cut_stairs)
+            for cut in cuts:
                 try:
                     await cut()
                 except Exception:

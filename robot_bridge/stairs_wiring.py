@@ -13,6 +13,7 @@ import math
 from typing import Any, Callable, Optional
 
 from stairs_controller import Odometry, StairsConfig, StairsController
+from stairs_drive import ChannelStairsDrive
 from voice_lines import VoiceLines
 
 logger = logging.getLogger("robot_bridge.stairs_wiring")
@@ -116,8 +117,16 @@ def build_stairs_controller(
     nav=None, obstacle_ahead: Optional[Callable[[], Optional[bool]]] = None,
     active_floor: Optional[Callable[[], Optional[int]]] = None,
     avoidance_walking: Optional[Callable[[bool], None]] = None,
+    drive=None, sdk_state: Optional[Callable[[], Optional[str]]] = None,
+    robot_type: Optional[Callable[[], Optional[str]]] = None,
 ) -> Optional[StairsController]:
-    """The controller, or None with STAIRS_ENABLED off."""
+    """The controller, or None with STAIRS_ENABLED off.
+
+    `drive`: the bridge's DriveChannel (main's, the one DRIVE and the nav
+    supervisor drive through). The climb then goes out on the same channel --
+    /joy under DRIVE_CHANNEL=joy -- instead of a gRPC stream of its own, which
+    never moved the legs on rover-jetson (2026-12-11). `sdk_state` /
+    `robot_type`: the bridge's latest readings, which /joy needs to start."""
     if not getattr(config, "stairs_enabled", False):
         return None
     # Its own voice: the door lines' instance is stopped by every E-Stop and
@@ -167,10 +176,14 @@ def build_stairs_controller(
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
         publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,
         obstacle_ahead=obstacle_ahead, suspend_nav=suspend_nav, active_floor=active_floor,
+        driver=(ChannelStairsDrive(drive, sdk_state=sdk_state or (lambda: None),
+                                   robot_type=robot_type or (lambda: "quad"))
+                if drive is not None else None),
     )
     adapter.state_guard = controller.state_refusal
-    logger.warning("STAIRS_ENABLED: the stairs controller is on (speed ratio %s, vx %s, yaw sign %+g, "
+    logger.warning("STAIRS_ENABLED: the stairs controller is on (drive %s, speed ratio %s, vx %s, yaw sign %+g, "
                    "level %s deg of the entry baseline for %s s, walk-on %s m)",
+                   f"channel {getattr(drive, 'mode', '?')}" if drive is not None else "own gRPC stream",
                    config.stairs_speed_ratio, config.stairs_vx, config.stairs_yaw_sign,
                    controller.config.level_pitch_deg, controller.config.level_hold_s,
                    controller.config.clear_top_m)

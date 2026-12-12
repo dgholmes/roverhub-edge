@@ -1532,6 +1532,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # The hold is made further down; read when a climb starts, after.
             avoidance_walking=lambda active: (avoidance_hold.walking(active)
                                               if avoidance_hold is not None else None),
+            # The climb drives through the bridge's own channel (/joy under
+            # DRIVE_CHANNEL=joy), as DRIVE and Nav2 do (stairs_drive.py).
+            drive=drive, sdk_state=lambda: latest_state.sdk_state,
+            robot_type=lambda: latest_state.robot_type,
         ),
     )
     if stairs_controller is not None:
