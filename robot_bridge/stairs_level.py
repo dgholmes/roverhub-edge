@@ -23,6 +23,20 @@ level the body on a slope in place, and standing still on the last step reads
 level too. The callers add their own rules on top (the controller: 80 % of the
 run covered, then the walk-on).
 
+TWO-SIDED (2026-12-12, from the RHex / Go2 stair work): a robot that never
+really pitched onto the flight must not read "level, done" off the first
+riser. Both walks ask for it (`min_flight_s`, `excursion_deg`): level counts
+only once the robot has been on the flight FLIGHT_MIN_S (2 s) AND a deep
+excursion -- |pitch - baseline| >= EXCURSION_DEG (10 deg) -- has been seen
+since. Off by default (both 0 / None) for any other caller.
+
+HEIGHT, A SECOND CUE (optional). Pitch lags the feet. Where the caller has the
+robot's height in the staircase's frame and the landing's or top's elevation
+(StairSegment z), `update(..., height_off_m=)` also needs |height - that z| <=
+HEIGHT_TOL_M (0.08 m). None: pitch alone. (2026-12-12: no height source in the
+bridge carries the 3-D localiser's z yet -- /amcl_pose is 2-D -- so both
+walks pass None; the hook is here for when it does.)
+
 Only the rules live here. The sampling loops stay with the callers, which own
 their own stop checks while they sample.
 """
@@ -43,6 +57,12 @@ BASELINE_MIN_SAMPLES = 5
 BASELINE_MAX_DEG = 8.0
 # An attitude / odometry reading older than this is no reading.
 ODOM_STALE_S = 1.0
+# Two-sided (module docstring): on the flight at least this long, with a
+# pitch excursion at least this deep seen, before level counts.
+FLIGHT_MIN_S = 2.0
+EXCURSION_DEG = 10.0
+# The height cue: within this of the landing's / top's elevation.
+HEIGHT_TOL_M = 0.08
 
 
 @dataclass(frozen=True)
@@ -113,31 +133,48 @@ class LevelWatch:
     of level, or None (no fresh reading), restarts the hold."""
 
     def __init__(self, baseline_deg: Optional[float], *, level_pitch_deg: float = LEVEL_PITCH_DEG,
-                 hold_s: float = LEVEL_HOLD_S, min_move_m: float = MIN_MOVE_M) -> None:
+                 hold_s: float = LEVEL_HOLD_S, min_move_m: float = MIN_MOVE_M,
+                 min_flight_s: float = 0.0, excursion_deg: Optional[float] = None,
+                 height_tol_m: float = HEIGHT_TOL_M) -> None:
         self.baseline_deg = baseline_deg
         self.level_pitch_deg = level_pitch_deg
         self.hold_s = hold_s
         self.min_move_m = min_move_m
+        self.min_flight_s = min_flight_s
+        self.excursion_deg = excursion_deg
+        self.height_tol_m = height_tol_m
         self.level = False
         self.held = False
+        # Two-sided: when the watch began, and whether the deep excursion has
+        # been seen. Kept by reset(), which restarts the level hold only.
+        self.started: Optional[float] = None
+        self.deep_seen = excursion_deg is None
         self._since: Optional[float] = None
         self._from: Optional[Tuple[float, float]] = None
 
     def reset(self) -> None:
+        """Restart the level hold (not the two-sided record)."""
         self.level = False
         self.held = False
         self._since = None
         self._from = None
 
-    def update(self, odom: Optional[Odometry], now: float) -> bool:
-        if odom is None or not is_level(odom, self.baseline_deg, self.level_pitch_deg):
+    def update(self, odom: Optional[Odometry], now: float, height_off_m: Optional[float] = None) -> bool:
+        if self.started is None:
+            self.started = now
+        if (odom is not None and self.excursion_deg is not None
+                and abs(rel_pitch_deg(odom, self.baseline_deg)) >= self.excursion_deg):
+            self.deep_seen = True
+        if (odom is None or not is_level(odom, self.baseline_deg, self.level_pitch_deg)
+                or (height_off_m is not None and not abs(height_off_m) <= self.height_tol_m)):
             self.reset()
             return False
         self.level = True
         if self._since is None:
             self._since, self._from = now, (odom.x, odom.y)
         moved = math.hypot(odom.x - self._from[0], odom.y - self._from[1])  # type: ignore[index]
-        self.held = now - self._since >= self.hold_s and moved >= self.min_move_m
+        self.held = (now - self._since >= self.hold_s and moved >= self.min_move_m
+                     and self.deep_seen and now - self.started >= self.min_flight_s)
         return self.held
 
     @property
@@ -151,6 +188,7 @@ def make_level_reader(read: Callable[[], Any]) -> Callable[[], Optional[Odometry
     return lambda: fresh_odometry(read)
 
 
-__all__ = ["BASELINE_MAX_DEG", "BASELINE_MIN_SAMPLES", "BASELINE_S", "LEVEL_HOLD_S", "LEVEL_PITCH_DEG",
+__all__ = ["BASELINE_MAX_DEG", "BASELINE_MIN_SAMPLES", "BASELINE_S", "EXCURSION_DEG", "FLIGHT_MIN_S",
+           "HEIGHT_TOL_M", "LEVEL_HOLD_S", "LEVEL_PITCH_DEG",
            "LevelWatch", "MIN_MOVE_M", "NoLevelBaseline", "ODOM_STALE_S", "Odometry", "fresh_odometry",
            "is_level", "level_baseline", "make_level_reader", "rel_pitch_deg"]

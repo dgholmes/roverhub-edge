@@ -23,20 +23,39 @@ logger = logging.getLogger("robot_bridge.stairs_wiring")
 IMU_FRESH_S = 0.3
 
 
+IMU_RATE_LOG_S = 60.0
+
+
 class LatestImu:
-    """The newest DDS IMU attitude (main's on_lower_state feeds it)."""
+    """The newest DDS IMU attitude. main's on_lower_state feeds it from the RAW
+    DDS callback, before LowLevelReader decimates /lower_state to
+    LOWER_STATE_PUBLISH_HZ (5 Hz) for publishing -- so the stairs level check
+    sees every sample (checked 2026-12-12). With no DDS the pitch falls back
+    to gRPC ori_body at the telemetry poll (10 Hz). The effective rate is
+    logged every IMU_RATE_LOG_S (`rate_hz`)."""
 
     def __init__(self, clock: Callable[[], float]) -> None:
         self._clock = clock
         self.rpy: Optional[tuple] = None
         self.at: Optional[float] = None
+        self.rate_hz: Optional[float] = None
+        self._window_start: Optional[float] = None
+        self._window_n = 0
 
     def update(self, imu: Any) -> None:
         try:
             self.rpy = tuple(float(v) for v in imu.rpy)
             self.at = self._clock()
         except Exception:  # noqa: BLE001 -- a malformed sample is no sample
-            pass
+            return
+        if self._window_start is None:
+            self._window_start, self._window_n = self.at, 0
+        self._window_n += 1
+        span = self.at - self._window_start
+        if span >= IMU_RATE_LOG_S:
+            self.rate_hz = self._window_n / span
+            logger.info("stairs level check: IMU attitude at %.1f Hz (raw DDS callback)", self.rate_hz)
+            self._window_start, self._window_n = self.at, 0
 
     def pitch(self) -> Optional[float]:
         if self.rpy is None or self.at is None or self._clock() - self.at > IMU_FRESH_S:
@@ -171,7 +190,8 @@ def build_stairs_controller(
                      climb_speed_mps=config.stairs_climb_speed_mps, yaw_sign=config.stairs_yaw_sign,
                      level_pitch_deg=getattr(config, "stairs_level_pitch_deg", 4.0),
                      level_hold_s=getattr(config, "stairs_level_hold_s", 0.5),
-                     clear_top_m=getattr(config, "stairs_clear_top_m", 0.4)),
+                     clear_top_m=getattr(config, "stairs_clear_top_m", 0.4),
+                     flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", 0.15)),
         odometry=odometry, position=lambda: position.get_position() if position is not None else None,
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
         publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,

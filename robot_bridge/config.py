@@ -503,6 +503,11 @@ class BridgeConfig:
     # ... then this far on at flight speed, still level, so the hind legs are
     # off the last step before a turn, the floor swap or an E-Stop's cut.
     stairs_clear_top_m: float = 0.4
+    # The most yaw rate (rad/s) sent while on a flight, either mode: a small
+    # trim only, never a turn (spec 2026-12-12; Spot forbids turning on
+    # stairs, and yaw swings are a named fall cause). Turns happen on level
+    # ground only.
+    stairs_flight_yaw_rate_max: float = 0.15
     # Copy each survey's raw recording to the server (recording_upload.py,
     # 2026-12-10). Retention deletes a recording only once it is copied, so
     # with this off no recording is ever freed.
@@ -552,6 +557,7 @@ class BridgeConfig:
             ("STAIRS_LEVEL_PITCH_DEG", self.stairs_level_pitch_deg, 1.0, 9.0),
             ("STAIRS_LEVEL_HOLD_S", self.stairs_level_hold_s, 0.2, 5.0),
             ("STAIRS_CLEAR_TOP_M", self.stairs_clear_top_m, 0.0, 1.5),
+            ("STAIRS_FLIGHT_YAW_RATE_MAX", self.stairs_flight_yaw_rate_max, 0.0, 0.4),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
                 raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
@@ -834,6 +840,7 @@ class BridgeConfig:
             stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),
             stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
             stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
+            stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
             not in ("false", "0", "no", "off"),
             recording_upload_mbps=float(os.environ.get("RECORDING_UPLOAD_MBPS", "0") or "0"),

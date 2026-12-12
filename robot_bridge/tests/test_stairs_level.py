@@ -64,3 +64,28 @@ def test_a_reading_out_of_level_or_missing_restarts_the_hold():
         assert not watch.update(odom(0.0, x=0.02 * t), t / 10)   # only 0.3 s since it came back
     assert not watch.update(None, 0.9)
     assert watch.since is None
+
+
+def test_two_sided_level_needs_time_on_the_flight_and_a_deep_excursion_first():
+    # Level and moving from the start (a robot that never got onto the
+    # flight): never "level, done".
+    watch = LevelWatch(0.0, min_flight_s=2.0, excursion_deg=10.0)
+    assert not any(watch.update(odom(0.0, x=0.02 * t), t / 10) for t in range(40))
+    # Pitched 15 deg for 1.5 s, then level: passes only once 2 s on the
+    # flight AND 0.5 s level have both gone by.
+    watch = LevelWatch(0.0, min_flight_s=2.0, excursion_deg=10.0)
+    out = []
+    for t in range(40):
+        pitch = 15.0 if t < 15 else 0.0
+        out.append(watch.update(odom(pitch, x=0.02 * t), t / 10))
+    assert watch.deep_seen and out.index(True) == 20
+    # Early level (pitched 0.5 s only): the 2 s on the flight still gate it.
+    watch = LevelWatch(0.0, min_flight_s=2.0, excursion_deg=10.0)
+    out = [watch.update(odom(15.0 if t < 5 else 0.0, x=0.02 * t), t / 10) for t in range(30)]
+    assert out.index(True) == 20
+
+
+def test_the_height_cue_must_agree_when_there_is_one():
+    watch = LevelWatch(0.0)
+    assert not any(watch.update(odom(0.0, x=0.02 * t), t / 10, height_off_m=0.15) for t in range(10))
+    assert [watch.update(odom(0.0, x=0.02 * t), t / 10, height_off_m=0.05) for t in range(10, 16)][-1] is True

@@ -188,7 +188,18 @@ HEADING_FAULT_DEG = 35.0         # a heading this far off on a flight is a fault
 K_YAW = 1.2                      # rad/s per rad of heading error
 K_LATERAL = 1.0                  # rad of heading bend per metre of lateral offset
 MAX_LATERAL_BEND_RAD = math.radians(15.0)
-MAX_YAW_RATE = 0.4               # rad/s on a flight
+# On a flight the yaw rate is capped at StairsConfig.flight_yaw_rate_max
+# (STAIRS_FLIGHT_YAW_RATE_MAX, 0.15 rad/s): a trim, never a turn (2026-12-12).
+# Landings keep this one.
+MAX_YAW_RATE = 0.4               # rad/s on a landing walk
+FLIGHT_YAW_RATE_MAX = 0.15
+# Stuck on a flight (2026-12-12, from the Go2 blind-stair work): less than
+# STUCK_M of progress along it in STUCK_S -> stop and hold standing, call for
+# help. Only once on the flight; the foot keeps NO_PROGRESS_S.
+STUCK_S = 1.2
+STUCK_M = 0.05
+# Each flight's own watchdog: its run at the climb speed x DEADLINE_FACTOR +
+# DEADLINE_MARGIN_S, from its first step, finishing or not.
 YAW_QUANTUM = 0.05               # rad/s: the held sequence is re-issued only on a change this big
 TURN_RATE = 0.4                  # rad/s turning in place on a landing
 MIN_TURN_RATE = 0.15
@@ -230,6 +241,7 @@ class StairsConfig:
     level_hold_s: float = LEVEL_HOLD_S
     # The walk-on past a flight's level point, at flight speed, still level.
     clear_top_m: float = CLEAR_TOP_M
+    flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX
 
 
 @dataclass(frozen=True)
@@ -1069,8 +1081,14 @@ class StairsController:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
         # Level for level_hold_s, continuously, while moving (stairs_level).
+        # Two-sided (2026-12-12): level counts only after FLIGHT_MIN_S on the
+        # flight and a deep pitch excursion (CLIMB_PITCH_DEG) seen.
         watch = LevelWatch(self._baseline_deg, level_pitch_deg=self.config.level_pitch_deg,
-                           hold_s=self.config.level_hold_s)
+                           hold_s=self.config.level_hold_s, min_flight_s=stairs_level.FLIGHT_MIN_S,
+                           excursion_deg=CLIMB_PITCH_DEG)
+        watchdog_at = (self._clock() + seg.run_m / max(self.config.climb_speed_mps, 0.05) * DEADLINE_FACTOR
+                       + DEADLINE_MARGIN_S)
+        stuck_along, stuck_at = -math.inf, self._clock()
         clear_from: Optional[Tuple[float, float]] = None   # where the walk-on began
         clear_m = max(0.0, self.config.clear_top_m)
         climbed = False
@@ -1084,6 +1102,9 @@ class StairsController:
             if odom is None:
                 await self._stop_lost(None)
             if self._posture() == "fallen":
+                # Logged only: no motor cut on a fall (operator's decision
+                # pending, 2026-12-12); the walk stops and holds.
+                logger.error("STAIRS: the robot reads FALLEN on the flight -- stopping; no motor cut")
                 raise _SafeStop("fallen")
             x, y, yaw = self._geometry_pose(odom)  # type: ignore[arg-type]
             travelled = math.hypot(x - start_xy[0], y - start_xy[1])
@@ -1139,16 +1160,26 @@ class StairsController:
                 if not self._on_flight:
                     raise _SafeStop("no progress at the foot of the flight")
                 raise _SafeStop(f"no progress for {NO_PROGRESS_S:g} s")
+            if self._on_flight:
+                if along > stuck_along + STUCK_M:
+                    stuck_along, stuck_at = along, now
+                elif now - stuck_at > STUCK_S:
+                    raise _SafeStop(f"stuck: under {STUCK_M * 100:.0f} cm along the flight in {STUCK_S:g} s")
+            else:
+                stuck_along, stuck_at = along, now
+            if now > watchdog_at:
+                raise _SafeStop(f"flight watchdog: {seg.run_m:.2f} m flight not done in time")
             if self._on_flight and abs(math.degrees(_wrap(seg.heading - yaw))) > HEADING_FAULT_DEG:
                 raise _SafeStop(f"heading {math.degrees(_wrap(seg.heading - yaw)):.0f} deg off the flight")
             if self._on_flight and self._obstacle_ahead is not None and self._obstacle_reading():
                 await self._wait_for_clear_flight()
-                best_at = self._clock()
+                best_at = stuck_at = self._clock()
                 continue
             # No localiser fix on a flight (2-D localisation is unreliable
             # there): odometry and yaw only; landings re-anchor.
             bend = _clamp(math.atan(K_LATERAL * lateral), MAX_LATERAL_BEND_RAD)
-            await self._drive(self.config.vx, _wrap(seg.heading - bend - yaw), MAX_YAW_RATE)
+            await self._drive(self.config.vx, _wrap(seg.heading - bend - yaw),
+                              min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max)))
             await self._tick()
 
     async def _stop_lost(self, _odom) -> None:

@@ -437,7 +437,7 @@ async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
     rig = Rig()
 
     def stuck():
-        rig.world.slow = 0.12   # creeps, so "no progress" never fires first
+        rig.world.slow = 0.3    # creeps (6 cm / 1.2 s), so neither "stuck" nor "no progress" fires first
         rig.controller.request_stop("low_battery")
 
     released = []
@@ -454,7 +454,9 @@ async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
     rig.at(6.5, check_holding)
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
-    assert stopped.value.where == "flight" and "deadline" in stopped.value.detail
+    # The finishing deadline, or the flight's own watchdog (2026-12-12), whichever first.
+    assert stopped.value.where == "flight" and ("deadline" in stopped.value.detail
+                                                or "watchdog" in stopped.value.detail)
     # On a flight it holds standing, motors on: never `ready` there (spec 2026-12-12 s1).
     assert rig.adapter.states == ["walk", "balance_stand"]
     assert released[0].deferred and released[0].holding
@@ -1166,3 +1168,41 @@ async def test_a_ten_second_straddle_while_creeping_finishes_and_walks_on():
     await run(rig)
     _p, _i, x_landing, _y, t_landing = first(marks, "landing")
     assert x_landing >= 2.7 + 0.6 + CLEAR_M - 0.1
+
+
+async def test_on_a_flight_the_yaw_command_is_capped_at_a_trim():
+    # 2026-12-12: no yaw swings on a flight (STAIRS_FLIGHT_YAW_RATE_MAX).
+    rig = Rig()
+    rig.world.yaw = 0.3          # start 17 deg off ...
+
+    def kick():
+        rig.world.yaw += 0.25    # ... and knocked 14 deg off on the flight: 0.3 rad/s uncapped
+    rig.at(4.0, kick)
+    await run(rig)
+    on_flight = [abs(vyaw) for _t, flight, _vx, vyaw in rig.world.log if flight]
+    assert on_flight and max(on_flight) <= 0.15 + 1e-9
+    assert rig.controller.config.flight_yaw_rate_max == pytest.approx(0.15)
+
+
+async def test_stuck_on_a_flight_stops_and_holds_standing():
+    rig = Rig()
+
+    def jam():
+        if rig.controller.on_flight:
+            rig.world.slow = 0.0
+        else:
+            rig.at(rig.clock.t + 0.2, jam)
+
+    rig.at(2.0, jam)
+
+    def release():
+        if rig.controller._phase == "safe_stopped":
+            rig.controller.request_stop("take_control")
+        else:
+            rig.at(rig.clock.t + 0.5, release)
+
+    rig.at(3.0, release)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and stopped.value.detail.startswith("stuck")
+    assert rig.adapter.states == ["walk", "balance_stand"]

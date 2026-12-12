@@ -707,3 +707,16 @@ async def test_the_wired_controller_drives_through_the_bridge_drive_channel(make
         odometry=lambda: None, position=None, posture=lambda: "upright", clip_fetcher=None, switch_floor=None,
         drive=channel, sdk_state=lambda: "walk", robot_type=lambda: "quad")
     assert isinstance(built._driver, ChannelStairsDrive) and built._driver._drive is channel
+
+
+def test_the_imu_attitude_rate_is_measured_from_every_sample():
+    from stairs_wiring import IMU_RATE_LOG_S, LatestImu
+
+    now = {"t": 0.0}
+    imu = LatestImu(lambda: now["t"])
+    sample = SimpleNamespace(rpy=(0.0, 0.1, 0.0))
+    for k in range(int(IMU_RATE_LOG_S * 200) + 1):    # 200 Hz, the raw DDS rate
+        now["t"] = k / 200.0
+        imu.update(sample)
+    assert imu.rate_hz == pytest.approx(200.0, rel=0.01)
+    assert imu.pitch() == pytest.approx(0.1)
