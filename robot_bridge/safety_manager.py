@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Tuple
 
 from config import BridgeConfig
 from shared.schemas.commands import (
@@ -485,6 +485,9 @@ class SafetyManager:
     def __init__(self, config: BridgeConfig):
         self._config = config
         self._estop_active = False
+        # (owner, goal command id) of a staircase walk finishing a deferred
+        # E-Stop, or None. See begin_stairs_finish.
+        self._stairs_finish: Optional[Tuple[str, Optional[str]]] = None
         self._control_owner: Optional[str] = None
         # Called (on the loop thread) whenever control_owner changes, so the
         # retained /state carries the new owner at once rather than on the
@@ -555,6 +558,9 @@ class SafetyManager:
         self._persist()
 
     def clear_estop(self) -> None:
+        # Release E-Stop: nothing is owed to the latch any more, so no
+        # staircase finish is exempt from it either.
+        self._stairs_finish = None
         if not self._estop_active:
             return
         self._estop_active = False
@@ -563,9 +569,57 @@ class SafetyManager:
     def restore(self, estop_latched: bool, control_owner: Optional[str]) -> None:
         """Start from what the previous bridge left (bridge_state.py), before
         any command is accepted. Calls no listener: nothing changed, and nothing
-        is listening yet."""
+        is listening yet. A staircase finish is never restored."""
         self._estop_active = bool(estop_latched)
         self._control_owner = control_owner
+        self._stairs_finish = None
+
+    # --- a deferred E-Stop finishing a flight (spec 2026-12-12 section 1) -----------
+    #
+    # An E-Stop on a flight is latched at once, but the robot walks STRAIGHT ON
+    # to the next level ground before `emergency` (never cut on a flight). With
+    # STAIRS_MODE=nav2 that walk is Nav2 goals, which the latch refuses. So the
+    # Nav2 stairs walk -- and nothing else -- registers here while it finishes:
+    # its run's owner, and the command id of the one goal it is about to send.
+    # Exactly that NAV_GOTO passes the latch in check(), and the nav supervisor
+    # lets a goal armed under that owner drive (stairs_finish_drives). Set only
+    # while latched, cleared when the walk ends however it ends, by Release
+    # E-Stop, and never restored after a restart.
+
+    @property
+    def stairs_finish_owner(self) -> Optional[str]:
+        finish = self._stairs_finish
+        return finish[0] if finish is not None else None
+
+    def begin_stairs_finish(self, owner: str) -> None:
+        """The Nav2 stairs walk owes a deferred E-Stop and finishes as
+        `owner` (its run's hold). Only under the latch."""
+        if self._estop_active and owner:
+            self._stairs_finish = (owner, None)
+
+    def admit_stairs_finish_goal(self, command_id: str) -> None:
+        """The next finishing goal's NAV_GOTO command id (one at a time)."""
+        if self._stairs_finish is not None:
+            self._stairs_finish = (self._stairs_finish[0], command_id)
+
+    def end_stairs_finish(self) -> None:
+        self._stairs_finish = None
+
+    def stairs_finish_admits(self, command_type: str, initiated_by: Optional[str],
+                             command_id: Optional[str]) -> bool:
+        """Whether this command is the finishing staircase walk's own goal,
+        which the E-Stop latch lets through. NAV_GOTO only, from the
+        registered owner, with the registered command id."""
+        finish = self._stairs_finish
+        return (self._estop_active and finish is not None and command_type == "NAV_GOTO"
+                and initiated_by is not None and initiated_by == finish[0]
+                and command_id is not None and command_id == finish[1])
+
+    def stairs_finish_drives(self, owner: Optional[str]) -> bool:
+        """Whether a nav goal armed under `owner` may keep driving under the
+        latch: it is the finishing staircase walk's."""
+        finish = self._stairs_finish
+        return self._estop_active and finish is not None and owner is not None and owner == finish[0]
 
     def _persist(self) -> None:
         persist = self.on_persist
@@ -700,6 +754,7 @@ class SafetyManager:
         sdk_state: Optional[str] = None,
         params: Optional[dict] = None,
         resume_drives_home: bool = False,
+        command_id: Optional[str] = None,
     ) -> SafetyCheckResult:
         """`resume_drives_home` (0.0.46): this RESUME continues a run's walk
         home for its battery after an E-Stop, so it is judged as drive-home
@@ -752,7 +807,8 @@ class SafetyManager:
         if command_type == "SET_GREETER" and isinstance(params, dict) and params.get("enabled") is False:
             return SafetyCheckResult(approved=True)
 
-        if self._estop_active and command_type != "RESET_ESTOP":
+        if (self._estop_active and command_type != "RESET_ESTOP"
+                and not self.stairs_finish_admits(command_type, initiated_by, command_id)):
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
 
         # See MAP_SYNC_LOCKED_COMMAND_TYPES.

@@ -2415,7 +2415,12 @@ class BridgeExecutorHost(ExecutorHost):
         step = NavStep(kind="navigate", blockId="stairs", label=goal.label, waypointId="stairs", goal=params,
                        toleranceM=goal.tolerance_m, maxSeconds=goal.max_s, retries=0,
                        maxSpeedMps=goal.max_speed_mps)
-        return LegResult(*await self._walk_leg(step, owner))
+        # A goal of a deferred E-Stop's finish carries the command id the
+        # latch was told to let through (SafetyManager.admit_stairs_finish_goal).
+        command_id = getattr(goal, "command_id", None)
+        if command_id is None:
+            return LegResult(*await self._walk_leg(step, owner))
+        return LegResult(*await self._walk_leg(step, owner, command_id=command_id))
 
     def _where(self):
         try:

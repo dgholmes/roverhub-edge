@@ -114,6 +114,9 @@ from walk_score import WalkScore, WalkScorer
 APPROACH_DIST_M = 1.0
 APPROACH_SPEED_MPS = 0.2
 APPROACH_CRUISE_MPS = 0.5
+# On a flight (NavSupervisor.flight_lock): a yaw that would take the body
+# further than this off the flight's heading is dropped (2026-12-12).
+FLIGHT_HEADING_MAX_DEG = 8.0
 
 
 def approach_cap(distance_m: float) -> Optional[float]:
@@ -503,6 +506,15 @@ class NavSupervisor:
         self._arrival_ticks = 0
         self._tight_moves = TightMoves()
         self._turnaround = Turnaround()
+        # FLIGHT LOCK (stairs, 2026-12-12): (flight heading rad, yaw-rate cap
+        # rad/s) while a Nav2 stairs walk has a goal on a flight
+        # (stairs_nav2.py sets and clears it), else None. On a flight: no
+        # sideways step, no turnaround spin, the yaw rate capped to a trim,
+        # and never a yaw that takes the body further than
+        # FLIGHT_HEADING_MAX_DEG off the flight's heading (Spot forbids turning
+        # or side-stepping on stairs; yaw swings are a named fall cause).
+        # Turns happen on level ground only. Not cleared by arm/disarm.
+        self.flight_lock: Optional[tuple] = None
         self._escape = Escape()
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
@@ -732,7 +744,11 @@ class NavSupervisor:
         """may_drive's first rules, which read no position: E-Stop, control,
         battery, robot state (stale, then fallen)."""
         if self._safety.estop_active:
-            return "estop"
+            # The one exemption: a staircase walk finishing a deferred E-Stop
+            # to level ground (SafetyManager.begin_stairs_finish) drives on.
+            finishing = getattr(self._safety, "stairs_finish_drives", None)
+            if not (callable(finishing) and finishing(own)):
+                return "estop"
         holder = self._safety.control_owner
         if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
             return "operator_has_control"
@@ -856,6 +872,9 @@ class NavSupervisor:
         # cap, which is about what is ahead of the nose.
         spin = self._turnaround.update(vx, wz, self._route_heading_error(), self._turn_room(),
                                        self._tight(), self._clock())
+        if spin is not None and self.flight_lock is not None:
+            spin = None     # never a spin on a flight (flight_lock)
+            self._turnaround.stop()
         if spin is not None:
             self._score_tick(0.0, spin)
             await self._send_drive((0.0, 0.0, spin))
@@ -884,8 +903,31 @@ class NavSupervisor:
         # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
         # walking, not turning on the spot, so the scorecard gets the linear
         # speed, signed as vx: the same number as before whenever vy is 0.
+        if self.flight_lock is not None:
+            vx, vy, wz = self._flight_filter(vx, vy, wz)
         self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
         await self._send_drive((vx, vy, wz))
+
+    def _flight_filter(self, vx: float, vy: float, wz: float) -> tuple:
+        """On a flight (flight_lock): forward only, no sideways, the yaw rate
+        a capped trim, and no yaw away from the flight heading once the body
+        is FLIGHT_HEADING_MAX_DEG off it. Never raises: any doubt keeps the
+        cap and drops the yaw that would turn further off."""
+        try:
+            heading, cap = self.flight_lock  # type: ignore[misc]
+            cap = max(0.0, float(cap))
+        except (TypeError, ValueError):
+            return max(0.0, vx), 0.0, 0.0
+        wz = max(-cap, min(cap, wz))
+        pos = self._judged_position
+        try:
+            off = math.atan2(math.sin(math.radians(pos.heading_deg) - heading),
+                             math.cos(math.radians(pos.heading_deg) - heading))
+        except (AttributeError, TypeError, ValueError):
+            off = None
+        if off is not None and abs(off) > math.radians(FLIGHT_HEADING_MAX_DEG) and wz * off > 0:
+            wz = 0.0        # would turn the body further off the flight
+        return max(0.0, vx), 0.0, wz
 
     async def _send_drive(self, velocity) -> None:
         self._driving = True

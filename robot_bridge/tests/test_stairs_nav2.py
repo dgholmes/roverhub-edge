@@ -398,6 +398,21 @@ async def test_the_host_sends_each_stairs_goal_as_a_route_leg_on_the_runs_map():
     assert sent[1][0].goal.floor_id == "1"
 
 
+async def test_a_finishing_goal_is_sent_under_the_command_id_the_latch_admits():
+    seen = []
+    sender = SimpleNamespace(nav_map_id="map-1", nav_floor_index=1)
+    host = BridgeExecutorHost(sender, SimpleNamespace(estop_active=True, control_owner="mission:r1"),
+                              lambda: None, SimpleNamespace(), robot_id="robot-dev-01", nav=object())
+
+    async def walk_leg(step, owner, command_id=None):
+        seen.append(command_id)
+        return LegResult("arrived", None, None)
+    host._walk_leg = walk_leg
+    await host._stairs_walk(StairsGoal(1.0, 2.0, 0.5, 0, "x", "flight", command_id="mission:r1-stairs-1"),
+                            "mission:r1")
+    assert seen == ["mission:r1-stairs-1"]
+
+
 async def test_nothing_lies_the_robot_down_after_a_stop_left_it_on_a_flight():
     """The real order: the stop that ends the walk comes first (stop_all_motion
     unwinds traverse), and only then does lie_down read the flag."""

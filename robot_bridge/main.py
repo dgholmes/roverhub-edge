@@ -65,6 +65,7 @@ from stream_manager import StreamManager
 from staircases import staircase_file_for
 from stairs_nav2 import build_nav2_stairs, choose_stairs
 from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
+from voice_lines import VoiceLines
 from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
 from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
@@ -1022,6 +1023,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # The stairs controller (STAIRS_ENABLED; stairs_wiring.py), built after
     # the CommandSender. None: every Stairs step is refused as before.
     stairs_controller = None
+    # Or the Nav2 stairs walk (STAIRS_MODE=nav2, stairs_nav2.py): the same
+    # StairsState goes out for either.
+    stairs_nav2 = None
     latest_imu = LatestImu(NAV_CLOCK)
     reader = None
 
@@ -1031,7 +1035,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             executor.active_run if executor is not None else None,
             BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
             greeter=greeter.status() if greeter is not None else None,
-            stairs=stairs_controller.state_dict() if stairs_controller is not None else None,
+            stairs=(stairs_controller.state_dict() if stairs_controller is not None
+                    else stairs_nav2.state_dict() if stairs_nav2 is not None else None),
         )
 
     def publish_state() -> None:
@@ -1503,8 +1508,15 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     staircase_lookup = staircase_file.lookup if staircase_file is not None else None
     # STAIRS_MODE (2026-12-11): "nav2" (default) walks a staircase with Nav2
     # goals on its centre line (stairs_nav2.py); "controller" with the stairs
-    # controller's own velocity stream. Only the controller is attached to the
-    # sender (E-Stop deferral, take-over settling, restart recovery).
+    # controller, which drives through the bridge's drive channel (/joy or
+    # gRPC, stairs_drive.py). Either is attached to the sender: an E-Stop on a
+    # flight walks on straight to level ground and `emergency` waits for it
+    # there; a second E-Stop stops it and holds it STANDING on the flight,
+    # motors on -- nothing ever cuts the motors, lies or sits the robot on a
+    # flight (spec 2026-12-12 s1). Only the controller recovers after a
+    # restart (the nav2 walk does not persist where it is).
+    stairs_odometry = make_odometry(lambda: reader.last_snapshot if reader is not None else None,
+                                    lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu)
     stairs_controller, stairs_nav2 = choose_stairs(
         config,
         nav2=lambda: build_nav2_stairs(
@@ -1516,12 +1528,18 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             pin_avoidance=lambda active: (avoidance_hold.pin(active) if avoidance_hold is not None else None),
             # The costmaps' live obstacle layers and the collision monitor off
             # for the staircase (nav_relay_process STAIRS OBSTACLES).
-            nav=nav, link=nav_link),
+            nav=nav, link=nav_link,
+            # The level check, the deferred E-Stop and the hold on a flight.
+            safety=safety, odometry=stairs_odometry, adapter=adapter,
+            voice=VoiceLines(adapter, lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id,
+                                                                     api_key=config.cloud_api_key),
+                             estop_active=lambda: safety.estop_active,
+                             volume=lambda: getattr(adapter, "speak_volume", 1.0)),
+            publish=publish_state),
         controller=lambda: build_stairs_controller(
             config, adapter, sender=sender, safety=safety, state_persister=state_persister,
             publish_state=publish_state,
-            odometry=make_odometry(lambda: reader.last_snapshot if reader is not None else None,
-                                   lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu),
+            odometry=stairs_odometry,
             position=position, posture=lambda: posture_detector.posture,
             clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
             switch_floor=resolve_switch_floor(sender, map_sync), nav=nav,
@@ -1540,6 +1558,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     )
     if stairs_controller is not None:
         sender.attach_stairs(stairs_controller, staircase_lookup)
+    elif stairs_nav2 is not None:
+        sender.attach_stairs(stairs_nav2, staircase_lookup)
     else:
         sender.staircase_lookup = staircase_lookup
     if state_persister.restored_stairs is not None:

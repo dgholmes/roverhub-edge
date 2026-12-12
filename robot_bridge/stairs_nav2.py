@@ -49,11 +49,47 @@ floor from the top of the stairs).
 
 GOALS. Each must end succeeded within GOAL_TOLERANCE_M (or end stalled within
 it: a heading goal never "settles" in the leg path). Anything else fails the
-step with the goal and its reason. A stop (E-Stop, Stop mission, a take-over,
-the battery) cancels the active goal through the sender's own stop path, as it
-does a leg; this ends with StairsStopped: "entry" before the robot left the
-entry, else "flight" or "landing" by where the goal was taking it -- both end
-the run rather than redo a step whose entry the robot has left.
+step with the goal and its reason. A stop other than an E-Stop on a flight
+(Stop mission, a take-over, the battery, an E-Stop on level ground) cancels
+the active goal through the sender's own stop path, as it does a leg; this
+ends with StairsStopped: "entry" before the robot left the entry, else
+"flight" or "landing" by where the goal was taking it -- both end the run
+rather than redo a step whose entry the robot has left. Nothing here ever
+lies or sits the robot down on a flight (the adapter's state guard is this
+walk's `state_refusal`: only `balance_stand` and `walk` while on one).
+
+NEVER CUT ON A FLIGHT (spec 2026-12-12 section 1; the fall of 2026-12-11).
+The walk is attached to the sender (command_sender.attach_stairs) with the
+controller's protocol. An E-Stop while the robot is on a flight is latched at
+once but DEFERRED: the active goal is not halted, its drive not stopped and
+its Nav2 goal not cancelled; the robot walks straight on to the next level
+ground (the step-off goal, level confirmed), and only there is the goal
+stopped and `emergency` sent -- if the latch is still set (a Release meanwhile
+owes nothing). The goals of that finish pass the latch through ONE narrow
+exemption: SafetyManager.begin_stairs_finish(owner) /
+admit_stairs_finish_goal(command_id) -- exactly the admitted NAV_GOTO, from the
+run's owner, under the latch, and the supervisor keeps driving a goal armed
+under that owner (stairs_finish_drives). Cleared at level ground, by any
+hold, by Release E-Stop, when the walk ends, and never restored after a
+restart. A SECOND E-Stop stops the walk there and HOLDS it standing
+(`balance_stand`), motors on; so does a finish past its deadline, a finish
+goal that fails, stuck, the flight watchdog, and no level ground after the
+extensions. A hold calls for help until someone takes control or stops the
+run (STOP_MISSION is approved under the latch: the console's way out).
+
+LEVEL GROUND (spec 2026-12-12 section 3; stairs_level). The baseline is taken
+standing at the entry before anything moves (none: refused). The first goal
+off a flight (the step-off) counts only if level was seen -- two-sided:
+after FLIGHT_MIN_S on the flight and a deep pitch excursion -- while walking
+it; else it walks on straight in EXTEND_STEP_M steps up to EXTEND_MAX_M (each
+placed NAV2_XY_TOLERANCE_M beyond the step from where it stands, and only if
+the zones allow it), else holds on the flight. Turns, line-ups and the floor
+switch come only after. No attitude source wired: arrival counts, as before.
+
+FLIGHT LOCK. While a goal is on a flight the supervisor's flight_lock is set:
+forward only, no sideways step, no turnaround, the yaw rate capped at
+STAIRS_FLIGHT_YAW_RATE_MAX and no yaw further off the flight's heading than
+nav_supervisor.FLIGHT_HEADING_MAX_DEG. Turns happen on level ground only.
 
 LIVE OBSTACLES OFF (2026-12-11). Facing up a flight the risers sit 0.15-0.9 m
 above the floor 0.2-1 m ahead: the costmaps' live layers mark them lethal and
@@ -72,20 +108,35 @@ on_walk(False) would otherwise turn it back on between goals, and with it on
 the robot refuses to step towards a riser). A goal that gets stuck stops
 rather than taking a detour route off the centre line (`nav.stuck_policy_override`).
 
-WHAT IT DOES NOT DO (unlike the controller): it does not defer an E-Stop on a
-flight to level ground -- an E-Stop on the stairs cuts the motors there, as it
-does on any walk; it does not persist where it is across a bridge restart.
+WHAT IT DOES NOT DO: it never cuts the motors on a flight (nothing does). It
+does not persist where it is across a bridge restart (the controller does).
+A deferred E-Stop that finishes at the top sends `emergency` there WITHOUT the
+floor switch: the device stays on the lower floor's map (the controller
+switches). The height cue (stairs_level.HEIGHT_TOL_M) is not fed: the 3-D
+localiser's z does not reach the bridge. An ordinary goal failure on a flight
+with no stop pending still fails the step (the run's hand-back then leaves the
+robot standing, no help call). With STAIRS_CLEAR_TOP_M=0 there is no step-off
+before the switch at the top, so no level gate there. Stuck guard, watchdog
+and extensions are unverified on hardware.
 
-Imports nothing from shared.schemas (the host builds the NavStep).
+Imports nothing from shared.schemas directly (the host builds the NavStep);
+StopDecision comes from stairs_controller.
 """
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import inspect
 import logging
 import math
+import time
+import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import stairs_level
+from stairs_controller import StopDecision
+from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 
 logger = logging.getLogger("robot_bridge.stairs_nav2")
@@ -110,10 +161,56 @@ ZONE_STEP_M = 0.25
 # lie it down) until its live position is this far from every flight's centre
 # line, or past either end.
 LEFT_ON_FLIGHT_M = 1.0
+# Left held on a flight with no level ground seen: off it once the pitch reads
+# level, held LEVEL_HOLD_S, while moving this far (the controller's rule).
+LEFT_MOVED_M = 0.5
 # A failed switch of the obstacle layers back on is tried this many times.
 RESTORE_TRIES = 2
 # Ends a goal that stalled, if the robot stands within GOAL_TOLERANCE_M.
 STALL_REASONS = frozenset({"leg_timeout", "nav2_aborted", "no_progress", "no_route", "reached_nearest"})
+
+# --- safety on a flight (spec 2026-12-12 sections 1 and 3) -------------------------
+# Not level after the step-off goal: walk on straight in steps this long, up
+# to EXTEND_MAX_M in all, each only if the zones allow it; still not level:
+# hold standing on the flight.
+EXTEND_STEP_M = 0.15
+EXTEND_MAX_M = 0.3
+# Nav2's own goal checker ends a goal within this (nav_stack/config/nav2_quad.yaml
+# xy_goal_tolerance): an extension goal is placed this much beyond the step
+# from where the robot stands, so it really walks the step.
+NAV2_XY_TOLERANCE_M = 0.25
+# The level sampler's tick.
+TICK_S = 0.1
+# A deferred E-Stop's finish to level ground: the remaining distance at the
+# stairs speed x this + this, from the press.
+DEADLINE_FACTOR = 2.0
+DEADLINE_MARGIN_S = 5.0
+DEFAULT_SPEED_MPS = 0.2
+# Stuck on a flight: under STUCK_M travelled in STUCK_S -> stop and hold.
+# Judged only once a goal has walked STUCK_GRACE_S (Nav2 ramps up).
+STUCK_S = 1.2
+STUCK_M = 0.05
+STUCK_GRACE_S = 2.0
+# A hold calls for help this often until someone takes over or stops the run.
+HELP_EVERY_S = 30.0
+HELP_LINE = "stairs_help"
+HOLD_STATE = "balance_stand"
+ESTOP_STATE = "emergency"
+STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "walk"})
+HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
+RELEASES_HOLD = ("take_control", "stop_mission")
+FLIGHT_YAW_RATE_MAX = 0.15
+# StairsState.phase (shared/schemas/robot_state.py) for each of this walk's phases.
+_PHASE_OUT = {"entering": "entering", "align": "entering", "flight": "flight", "landing": "landing",
+              "switching floor": "exiting", "clear": "exiting", "exit": "exiting", "done": "exiting"}
+
+
+class _Hold(Exception):
+    """Stop walking HERE, on the flight, and hold standing (never cut)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -131,6 +228,11 @@ class StairsGoal:
     tolerance_m: float = GOAL_TOLERANCE_M
     max_s: float = GOAL_MIN_S
     max_speed_mps: Optional[float] = None
+    # The plan segment (travel order) the goal belongs to; -1: not known.
+    segment: int = -1
+    # The NAV_GOTO's command id, when the walk must know it in advance: a goal
+    # sent under a deferred E-Stop's finish (SafetyManager.admit_stairs_finish_goal).
+    command_id: Optional[str] = None
 
 
 WalkFn = Callable[[StairsGoal], Awaitable[Any]]  # -> LegResult (outcome, reason, position)
@@ -180,25 +282,26 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
             n_flight = flights.index(i) + 1
             if i == first and (not segs[:i]):
                 ax, ay = off(s, h, -step_off_m)
-                goals.append(StairsGoal(ax, ay, h, floor, f"Stairs: line up on flight {n_flight}", "align"))
+                goals.append(StairsGoal(ax, ay, h, floor, f"Stairs: line up on flight {n_flight}", "align",
+                                        segment=i))
             n = max(1, math.ceil(run / spacing_m - 1e-9))
             for k in range(1, n + 1):
                 f = k / n
                 goals.append(StairsGoal(s[0] + (e[0] - s[0]) * f, s[1] + (e[1] - s[1]) * f, h, floor,
-                                        f"Stairs: flight {n_flight}, {k}/{n}", "flight"))
+                                        f"Stairs: flight {n_flight}, {k}/{n}", "flight", segment=i))
         else:
             before = segs[i - 1] if i > 0 and segs[i - 1][0] == "flight" else None
             nxt_i = next((j for j in range(i + 1, len(segs)) if segs[j][0] == "flight"), None)
             nxt = segs[nxt_i] if nxt_i is not None else None
             if nxt is None:
-                goals.append(StairsGoal(e[0], e[1], h, floor, f"Stairs: landing {i + 1}", "landing"))
+                goals.append(StairsGoal(e[0], e[1], h, floor, f"Stairs: landing {i + 1}", "landing", segment=i))
                 continue
             h_next = _heading(nxt[1], nxt[2])
             n_next = flights.index(nxt_i) + 1
             line_up = off(nxt[1], h_next, -step_off_m)
             if before is None:
                 goals.append(StairsGoal(line_up[0], line_up[1], h_next, floor,
-                                        f"Stairs: line up on flight {n_next}", "landing"))
+                                        f"Stairs: line up on flight {n_next}", "landing", segment=i))
                 continue
             h_before = _heading(before[1], before[2])
             step_off = off(s, h_before, step_off_m)
@@ -208,17 +311,17 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
             if straight and ahead <= 0.0:
                 # A landing too short to stand on whole: walk through its middle.
                 goals.append(StairsGoal((s[0] + e[0]) / 2, (s[1] + e[1]) / 2, h_next, floor,
-                                        f"Stairs: landing {i + 1}", "landing"))
+                                        f"Stairs: landing {i + 1}", "landing", segment=i))
                 continue
             goals.append(StairsGoal(step_off[0], step_off[1], h_before, floor,
-                                    f"Stairs: onto landing {i + 1}", "landing"))
+                                    f"Stairs: onto landing {i + 1}", "landing", segment=i))
             goals.append(StairsGoal(line_up[0], line_up[1], h_next, floor,
-                                    f"Stairs: line up on flight {n_next}", "landing"))
+                                    f"Stairs: line up on flight {n_next}", "landing", segment=i))
     _kind, ls, le = segs[last]
     h = _heading(ls, le)
     if last == len(segs) - 1 and clear_m > 0:
         goals.append(StairsGoal(le[0] + clear_m * math.cos(h), le[1] + clear_m * math.sin(h), h, floor,
-                                "Stairs: off the last flight", "clear"))
+                                "Stairs: off the last flight", "clear", segment=last))
     return goals
 
 
@@ -254,6 +357,16 @@ class Nav2StairsTraversal:
         spacing_m: float = GOAL_SPACING_M,
         clear_m: float = CLEAR_M,
         speed_mps: Optional[float] = None,
+        safety: Any = None,
+        odometry: Optional[Callable[[], Any]] = None,
+        set_state: Optional[Callable[[str], Awaitable[Any]]] = None,
+        voice: Any = None,
+        publish: Optional[Callable[[], None]] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        level_pitch_deg: float = stairs_level.LEVEL_PITCH_DEG,
+        level_hold_s: float = stairs_level.LEVEL_HOLD_S,
+        flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX,
     ) -> None:
         self._position = position
         self._switch_floor = switch_floor
@@ -273,7 +386,328 @@ class Nav2StairsTraversal:
         self._on_flight = False
         # Flights (start, end) of a walk that ENDED with the robot on one.
         self._left_flights: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        self._left_unlevel: Optional[LevelWatch] = None
         self.phase: Optional[str] = None
+        # Safety on a flight (spec 2026-12-12; module docstring). `safety`:
+        # SafetyManager (the latch, the run's hold, the finish exemption).
+        # `odometry`: stairs_level.Odometry readings for the level check (None:
+        # level check off -- arrival at the step-off goal counts, as before).
+        # `set_state`: adapter.set_state, for the hold's stand and the
+        # deferred E-Stop's `emergency` on level ground.
+        self._safety = safety
+        self._odometry = odometry
+        self._set_state = set_state
+        self._voice = voice
+        self._publish = publish
+        self._clock = clock
+        self._sleep = sleep
+        self.level_pitch_deg = level_pitch_deg
+        self.level_hold_s = level_hold_s
+        self.flight_yaw_rate_max = flight_yaw_rate_max
+        self._reset_stop_state()
+
+    def _reset_stop_state(self) -> None:
+        self._owner: Optional[str] = None
+        self._plan: Optional[StairsPlan] = None
+        self._goal: Optional[StairsGoal] = None
+        self._goal_count = 0
+        self._baseline_deg: Optional[float] = None
+        self._deferred_estop = False
+        self._finish_deadline: Optional[float] = None
+        self._finish_from: Optional[Tuple[List[StairsGoal], int]] = None
+        self._held_by_estop = False
+        self._flight_deadline: Optional[float] = None
+        self._holding: Optional[str] = None
+        self._released: Optional[str] = None
+        self._release_pending: Optional[str] = None
+        self._stop_why: Optional[str] = None
+        self._own_target: Optional[str] = None
+        self.finishing_reason: Optional[str] = None
+        self._wake: Optional[asyncio.Event] = None
+        self._settled: Optional[asyncio.Event] = None
+        self._hold_started: Optional[asyncio.Event] = None
+
+    # --- the sender's protocol (command_sender.attach_stairs) --------------------
+    #
+    # The same calls the stairs controller answers: E-Stop, take-overs and
+    # every stop ask this first while a staircase is walked.
+
+    def request_stop(self, trigger: str) -> StopDecision:
+        """Synchronous. An E-Stop with the robot on a flight is DEFERRED: the
+        walk goes on straight to the next level ground (the active goal is
+        not halted, the remaining goals of the flight pass the latch through
+        SafetyManager.begin_stairs_finish), and `emergency` is sent there.
+        Every other trigger is not deferred (the sender stops the goal as it
+        does a leg; the robot stands where it is -- nothing lies it down on a
+        flight). A hold on the flight is released by a take-over or a stop."""
+        if not self._engaged:
+            if trigger == "estop" and self.left_on_flight:
+                return StopDecision(True, None, holding=True)
+            return StopDecision(False)
+        if trigger in RELEASES_HOLD and self._release_pending is None:
+            self._release_pending = trigger
+        if self._holding is not None:
+            if trigger in RELEASES_HOLD and self._released is None:
+                self._released = trigger
+                self._wake_up()
+            if trigger == "estop":
+                return StopDecision(True, None, holding=True)
+            return StopDecision(False)
+        if trigger == "estop" and self._on_flight:
+            if not self._deferred_estop:
+                self._deferred_estop = True
+                self.finishing_reason = "estop"
+                self._finish_deadline = self._clock() + self._finish_budget_s()
+                if self._safety is not None and self._owner:
+                    self._safety.begin_stairs_finish(self._owner)
+                logger.error("STAIRS (nav2): E-Stop on the flight -- latched; walking straight on to level "
+                             "ground, `emergency` there (deadline %.1f s)", self._finish_deadline - self._clock())
+                self._changed()
+            return StopDecision(True, max(0.0, (self._finish_deadline or self._clock()) - self._clock()))
+        return StopDecision(False)
+
+    @property
+    def estop_deferred(self) -> bool:
+        """An E-Stop is latched on a flight and waits for level ground: a
+        SECOND E-Stop now stops the walk and holds the robot standing there."""
+        return (self._engaged and self._deferred_estop and self._holding is None
+                and bool(self._safety is not None and self._safety.estop_active))
+
+    @property
+    def held_on_flight(self) -> bool:
+        return self._held_by_estop
+
+    async def hold_now(self) -> None:
+        """The second E-Stop while one is deferred: stop walking HERE and hold
+        standing -- motors on, never `emergency`, `ready` or a sit. The latch
+        stays. The walk then calls for help until someone takes over or stops
+        the run. Raises when the walk could not be stopped."""
+        if not self._engaged:
+            raise RuntimeError("not on a staircase")
+        logger.error("STAIRS (nav2): a second E-Stop on the flight -- stopping and holding standing, motors on")
+        self._held_by_estop = True
+        self._deferred_estop = False
+        self.finishing_reason = HELD_REASON
+        self._end_finish()
+        try:
+            await self._stop_goal("estop_hold")
+            await self._stand()
+        finally:
+            self._wake_up()
+            self._changed()
+
+    async def cut_motors_now(self) -> None:
+        """The controller's old name; it never cuts the motors."""
+        await self.hold_now()
+
+    async def cut(self) -> None:
+        """No stream of its own: the sender stops the nav goal itself."""
+        return None
+
+    async def stop_and_settle(self, trigger: str, timeout_s: Optional[float] = None) -> bool:
+        """request_stop(trigger), then: finishing a deferred E-Stop, wait until
+        the robot is on level ground (True) or holds on the flight (False);
+        holding, False; otherwise True at once (the caller stops the goal)."""
+        if not self._engaged:
+            return True
+        self.request_stop(trigger)
+        if self._holding is not None:
+            return not self._on_flight
+        if not self._deferred_estop or self._settled is None or self._hold_started is None:
+            return True
+        settled, holding = self._settled, self._hold_started
+
+        async def either() -> None:
+            waits = [asyncio.ensure_future(settled.wait()), asyncio.ensure_future(holding.wait())]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waits:
+                    w.cancel()
+        try:
+            if timeout_s is None:
+                await either()
+            else:
+                await asyncio.wait_for(either(), timeout_s)
+        except asyncio.TimeoutError:
+            return not self._on_flight
+        return not self._on_flight
+
+    def budget_s(self) -> float:
+        """How long a command waiting on a finish may take."""
+        if not self._engaged or not self._deferred_estop or self._finish_deadline is None:
+            return 0.0
+        return max(0.0, self._finish_deadline - self._clock()) + 2.0
+
+    def publish_state(self) -> None:
+        if self._engaged:
+            self._changed()
+
+    def state_refusal(self, target: str) -> Optional[str]:
+        """dobot_adapter's state guard: why `target` must not be sent now."""
+        if self._own_target is not None and target == self._own_target:
+            return None
+        if self.on_flight and target not in STATES_ALLOWED_ON_FLIGHT:
+            return (f"REJECTED_ON_STAIRS: the robot is on a flight of stairs; `{target}` is not sent "
+                    "until it is on level ground")
+        return None
+
+    def state_dict(self) -> Optional[dict]:
+        """StairsState (schema 0.0.45) as a dict, or None when not on stairs."""
+        plan = self._plan
+        if not self._engaged or plan is None:
+            return None
+        segs = _segments(plan)
+        count = max(1, len(segs))
+        goal = self._goal
+        i = goal.segment if goal is not None and goal.segment >= 0 else 0
+        i = max(0, min(count - 1, i))
+        index = i if plan.direction == "up" else count - 1 - i
+        if self._holding is not None:
+            phase = "safe_stopped"
+        elif self._deferred_estop:
+            phase = "finishing"
+        else:
+            phase = _PHASE_OUT.get(self.phase or "", "entering")
+        deadline = None
+        if self._deferred_estop and self._finish_deadline is not None:
+            deadline = round(max(0.0, self._finish_deadline - self._clock()), 1)
+        return {
+            "staircase_id": plan.staircase_id or plan.zone_id,
+            "direction": plan.direction,
+            "segment_index": index,
+            "segment_count": count,
+            "segment_kind": segs[i][0] if segs else "flight",
+            "phase": phase,
+            "finishing_reason": self.finishing_reason,
+            "deadline_s": deadline,
+            "estop_deferred": self.estop_deferred,
+        }
+
+    # --- internals: stops ------------------------------------------------------------
+
+    def _changed(self) -> None:
+        if self._publish is None:
+            return
+        try:
+            self._publish()
+        except Exception:  # noqa: BLE001 -- the console's picture never breaks a stop
+            logger.exception("stairs (nav2): publishing the stairs state failed")
+
+    def _wake_up(self) -> None:
+        if self._wake is not None:
+            self._wake.set()
+
+    def _end_finish(self) -> None:
+        if self._safety is not None:
+            try:
+                self._safety.end_stairs_finish()
+            except Exception:  # noqa: BLE001
+                logger.exception("stairs (nav2): ending the E-Stop finish exemption failed")
+
+    def _finish_budget_s(self) -> float:
+        """The remaining walk to level ground at the stairs speed x 2 + 5 s."""
+        speed = self.speed_mps or DEFAULT_SPEED_MPS
+        remaining = EXTEND_MAX_M
+        here = self._pose()
+        frm = self._finish_from
+        if frm is not None:
+            goals, i = frm
+            prev = (here[0], here[1]) if here is not None else None
+            for g in goals[i:]:
+                if prev is not None:
+                    remaining += math.hypot(g.x - prev[0], g.y - prev[1])
+                prev = (g.x, g.y)
+                if g.kind != "flight":
+                    break
+        return remaining / max(speed, 0.05) * DEADLINE_FACTOR + DEADLINE_MARGIN_S
+
+    async def _stop_goal(self, reason: str) -> None:
+        """Stop the active nav goal and its drive (never raises)."""
+        if self._nav is None:
+            return
+        try:
+            await self._nav.stop("canceled", reason)
+        except Exception:  # noqa: BLE001
+            logger.exception("stairs (nav2): stopping the goal failed")
+
+    async def _stand(self) -> None:
+        """Stand where it is: `balance_stand`, motors on. A failure is logged:
+        the walk is stopped and it stands in its gait."""
+        if self._set_state is None:
+            return
+        self._own_target = HOLD_STATE
+        try:
+            await self._set_state(HOLD_STATE)
+        except Exception:  # noqa: BLE001
+            logger.exception("stairs (nav2): `%s` for the hold on the flight failed", HOLD_STATE)
+        finally:
+            self._own_target = None
+
+    async def _say(self, key: str) -> bool:
+        if self._voice is None:
+            return False
+        try:
+            return bool(await self._voice.say(key, ignore_estop=True))
+        except TypeError:
+            return bool(await self._voice.say(key))
+        except Exception:  # noqa: BLE001 -- a line never breaks the hold
+            logger.exception("stairs (nav2): saying %s failed", key)
+            return False
+
+    async def _hold_and_call(self, reason: str) -> None:
+        """Stopped on the flight: hold standing (motors on) and call for help
+        until someone takes control or stops the run. Never `emergency`,
+        `ready` or a sit here, whatever is latched."""
+        logger.error("STAIRS (nav2) HOLD: %s -- holding standing on the flight and calling for help", reason)
+        self._holding = reason
+        self._deferred_estop = False
+        self._end_finish()
+        if not reason.startswith("estop_hold"):
+            self.finishing_reason = reason
+        await self._stop_goal("stairs_hold")
+        if not self._held_by_estop:
+            await self._stand()
+        if self._hold_started is not None:
+            self._hold_started.set()
+        self._changed()
+        if self._released is None and self._release_pending is not None:
+            self._released = self._release_pending
+        while self._released is None:
+            await self._say(HELP_LINE)
+            waited = 0.0
+            while self._released is None and waited < HELP_EVERY_S:
+                await self._sleep(min(1.0, HELP_EVERY_S - waited))
+                waited += 1.0
+        logger.warning("stairs (nav2): hold released -- %s", self._released)
+
+    async def _at_level_after_estop(self, where: str) -> None:
+        """A deferred E-Stop reached level ground: stop the goal, then
+        `emergency` -- only if the latch is still set (a Release meanwhile
+        owes nothing). Ends the walk there."""
+        self._on_flight = False
+        self._deferred_estop = False
+        self._end_finish()
+        await self._stop_goal("estop")
+        latched = self._safety is not None and self._safety.estop_active
+        if latched:
+            logger.error("STAIRS (nav2): level ground after a deferred E-Stop -- `emergency` now")
+            if self._set_state is not None:
+                self._own_target = ESTOP_STATE
+                try:
+                    await self._set_state(ESTOP_STATE)
+                finally:
+                    self._own_target = None
+            if self._nav is not None:
+                try:
+                    await self._nav.cancel_nav2_goal()
+                except Exception:  # noqa: BLE001
+                    logger.exception("stairs (nav2): the Nav2 cancel after `emergency` failed")
+        else:
+            logger.warning("stairs (nav2): level ground; the deferred E-Stop was released meanwhile -- "
+                           "nothing sent")
+        raise StairsStopped("estop", where, "finished to level ground after an E-Stop on the flight"
+                            + ("" if latched else " (released before arrival)"))
 
     # --- what the host and the sender read --------------------------------------
 
@@ -290,6 +724,14 @@ class Nav2StairsTraversal:
 
     @property
     def left_on_flight(self) -> bool:
+        watch = getattr(self, "_left_unlevel", None)
+        if watch is not None:
+            # Left held on the flight by the level check: on it until the
+            # pitch has read level again, held, while moving LEFT_MOVED_M.
+            odom = fresh_odometry(self._odometry) if self._odometry is not None else None
+            if not watch.update(odom, self._clock()):
+                return True
+            self._left_unlevel = None
         if not self._left_flights:
             return False
         here = self._pose()
@@ -325,14 +767,15 @@ class Nav2StairsTraversal:
         goals = centreline_goals(plan, self.spacing_m, self.clear_m, floor)
         if staircase and plan.direction == "up" and plan.exit_pose is not None and self._needs_switch(plan):
             ex, ey, eyaw = plan.exit_pose
-            goals.append(StairsGoal(ex, ey, eyaw, plan.upper_floor, "Stairs: exit at the top", "exit"))
+            goals.append(StairsGoal(ex, ey, eyaw, plan.upper_floor, "Stairs: exit at the top", "exit",
+                                    segment=len(_segments(plan)) - 1))
         out = []
         prev: Optional[Tuple[float, float]] = None
         for g in goals:
             d = math.hypot(g.x - prev[0], g.y - prev[1]) if prev is not None and g.kind != "exit" else 1.5
             speed = self.speed_mps
             budget = max(GOAL_MIN_S, 3.0 * d / speed + 10.0) if speed else GOAL_MIN_S
-            out.append(StairsGoal(g.x, g.y, g.yaw, g.floor, g.label, g.kind, GOAL_TOLERANCE_M, budget, speed))
+            out.append(dataclasses.replace(g, tolerance_m=GOAL_TOLERANCE_M, max_s=budget, max_speed_mps=speed))
             prev = (g.x, g.y)
         return out
 
@@ -469,10 +912,24 @@ class Nav2StairsTraversal:
                        len(goals), " (floor switch first)" if down_switch_first else
                        (" (floor switch at the top)" if needs_switch else ""))
 
+        baseline = await self._capture_baseline(plan)
+
+        self._reset_stop_state()
         self._engaged = True
         self._on_flight = False
         self._left_flights = []
+        self._left_unlevel = None
         self.phase = "entering"
+        self._plan = plan
+        self._goal_count = len(goals)
+        self._baseline_deg = baseline
+        self._owner = getattr(self._safety, "control_owner", None) if self._safety is not None else None
+        self._wake = asyncio.Event()
+        self._settled = asyncio.Event()
+        self._hold_started = asyncio.Event()
+        roles = _roles(goals)
+        supervisor = getattr(self._nav, "_supervisor", None)
+        self._changed()
         pinned = False
         previous_override = getattr(self._nav, "stuck_policy_override", None) if self._nav is not None else None
         # The 2-D walk check (nav_supervisor.WalkLocalisationGate) matches the
@@ -530,8 +987,14 @@ class Nav2StairsTraversal:
                     if why is not None:
                         raise RuntimeError(f"costmaps not cleared after the floor switch: {why}")
 
+            watch: Optional[LevelWatch] = None
             for i, goal in enumerate(goals):
-                if not may_continue():
+                role = roles[i]
+                if self._deferred_estop and role == "level":
+                    # Never past level ground after a deferred E-Stop (the
+                    # step-off ends it); a guard, should a plan get here.
+                    await self._at_level_after_estop("landing")
+                if not self._deferred_estop and not may_continue():
                     raise StairsStopped("stop", self._where(goal, sent_any, plan), f"before {goal.label}")
                 if goal.kind == "exit" and needs_switch:
                     # Level ground past the top: the floor follows the robot.
@@ -543,6 +1006,7 @@ class Nav2StairsTraversal:
                     guess = _carry(here, top, plan.exit_pose) if here is not None and plan.exit_pose else None
                     self.phase = "switching floor"
                     self._on_flight = False
+                    self._changed()
                     await self._switch(plan.end_floor, guess, here)
                     # Level ground on the upper floor: obstacles back on
                     # for the exit goal.
@@ -554,30 +1018,55 @@ class Nav2StairsTraversal:
                         raise StairsStopped("stop", "landing", "stopped after the floor switch at the top")
                 self.phase = goal.kind
                 if goal.kind == "flight":
+                    if not self._on_flight or watch is None:
+                        # Onto the stairs: the level watch (two-sided).
+                        watch = self._new_watch()
+                    if i == 0 or roles[i - 1] != "flight":
+                        # A new flight: its own watchdog.
+                        self._flight_deadline = self._clock() + self._flight_budget_s(goals, i)
                     self._on_flight = True
+                self._goal = goal
+                self._finish_from = (goals, i)
+                self._changed()
                 logger.info("stairs (nav2): goal %d/%d %s -> (%.2f, %.2f) heading %.0f deg, floor %s",
                             i + 1, len(goals), goal.label, goal.x, goal.y, math.degrees(goal.yaw), goal.floor)
                 where_if_stopped = self._where(goal, sent_any, plan)
                 sent_any = True
-                result = await walk(goal)
-                outcome = getattr(result, "outcome", None) if not isinstance(result, tuple) else result[0]
-                reason = getattr(result, "reason", None) if not isinstance(result, tuple) else result[1]
-                position = (result[2] if isinstance(result, tuple) and len(result) > 2
-                            else getattr(result, "position", None))
-                if outcome == "arrived":
-                    pass
-                elif not may_continue():
-                    raise StairsStopped("stop", where_if_stopped, f"{goal.label}: {reason}")
-                elif (reason or "").split(":", 1)[0] in STALL_REASONS and self._within(position, goal):
-                    logger.info("stairs (nav2): %s ended %s but within %.2f m: reached", goal.label, reason,
-                                goal.tolerance_m)
-                else:
-                    raise RuntimeError(f"goal {i + 1}/{len(goals)} ({goal.label}) ended {reason or outcome}")
-                if goal.kind in ("landing", "clear", "exit", "align"):
+                self._lock(supervisor, goal, role, goals, i)
+                result, level_seen = await self._walk_watched(goal, walk, watch, role)
+                arrived, reason, position = self._judge(result, goal)
+                if not arrived:
+                    if self._on_flight and (self._deferred_estop or self._stop_why is not None):
+                        raise _Hold(self._stop_why or f"the walk to level ground after an E-Stop ended: "
+                                                      f"{goal.label}: {reason}")
+                    if not may_continue():
+                        raise StairsStopped("stop", where_if_stopped, f"{goal.label}: {reason}")
+                    raise RuntimeError(f"goal {i + 1}/{len(goals)} ({goal.label}) ended {reason}")
+                if role == "step_off":
+                    if not level_seen:
+                        level_seen = await self._extend(goal, walk, watch, may_continue)
+                    if not level_seen:
+                        raise _Hold(f"not level after {goal.label} and {EXTEND_MAX_M:.2f} m on: holding on the "
+                                    "flight")
                     self._on_flight = False
+                    watch = None
+                    self._lock(supervisor, None, "level", goals, i)
+                    if self._deferred_estop:
+                        await self._at_level_after_estop("landing")
+                elif role == "level" and goal.kind in ("landing", "clear", "exit", "align"):
+                    self._on_flight = False
+                    watch = None
             self.phase = "done"
             completed = True
+        except _Hold as hold:
+            # Stopped on the flight: hold standing and call for help until
+            # someone takes over or stops the run (never cut, lie or sit).
+            await self._hold_and_call(hold.reason)
+            raise StairsStopped(self._released or "stop", "flight", hold.reason) from None
         finally:
+            self._lock(supervisor, None, "level", [], 0)
+            if self._deferred_estop or self._holding is not None:
+                self._end_finish()
             restore_failed = None
             try:
                 restore_failed = await self._obstacles_back_on()
@@ -586,6 +1075,9 @@ class Nav2StairsTraversal:
                 restore_failed = repr(exc)
             if self._on_flight:
                 self._left_flights = [(s, e) for k, s, e in _segments(plan) if k == "flight"]
+                if self._holding is not None and self._baseline_deg is not None and self._odometry is not None:
+                    self._left_unlevel = LevelWatch(self._baseline_deg, level_pitch_deg=self.level_pitch_deg,
+                                                    hold_s=self.level_hold_s, min_move_m=LEFT_MOVED_M)
             if gate is not None and gate_was:
                 gate.enabled = gate_was
                 logger.warning("stairs (nav2): the 2-D walk check is back on")
@@ -602,9 +1094,207 @@ class Nav2StairsTraversal:
             self._engaged = False
             self._on_flight = False
             self.phase = None
+            self._deferred_estop = False
+            self._end_finish()
+            if self._settled is not None:
+                self._settled.set()
+            self._changed()
         if completed and restore_failed is not None:
             # Walked, but every later goal would run blind: never a success.
             raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
+
+    # --- internals: the level check, the flight lock, the walk ---------------------
+
+    async def _capture_baseline(self, plan: StairsPlan) -> Optional[float]:
+        """The level baseline (stairs_level), standing still at the entry,
+        before anything moves. No odometry wired: None, and the level check
+        is off (logged). No baseline: the staircase is refused."""
+        if self._odometry is None:
+            logger.warning("stairs (nav2): no attitude source wired -- the level check is OFF; arriving at the "
+                           "step-off goal counts as level ground")
+            return None
+        samples: List[float] = []
+        end = self._clock() + stairs_level.BASELINE_S
+        while True:
+            odom = fresh_odometry(self._odometry)
+            if odom is not None:
+                samples.append(math.degrees(odom.pitch))
+            if self._clock() >= end:
+                break
+            await self._sleep(TICK_S)
+        where = "the top" if plan.direction == "down" else "the entry"
+        try:
+            baseline, spread = level_baseline(samples, self.level_pitch_deg, where=where)
+        except NoLevelBaseline as exc:
+            raise RuntimeError(f"no level baseline at {where}: {exc}") from None
+        logger.warning("stairs (nav2): level baseline %.1f deg at %s (spread %.1f deg, %d readings)",
+                       baseline, where, spread, len(samples))
+        return baseline
+
+    def _new_watch(self) -> Optional[LevelWatch]:
+        if self._odometry is None or self._baseline_deg is None:
+            return None
+        return LevelWatch(self._baseline_deg, level_pitch_deg=self.level_pitch_deg, hold_s=self.level_hold_s,
+                          min_flight_s=stairs_level.FLIGHT_MIN_S, excursion_deg=stairs_level.EXCURSION_DEG)
+
+    def _flight_budget_s(self, goals: List[StairsGoal], i: int) -> float:
+        """A flight's own watchdog, from its first goal: its goals' length at
+        the stairs speed x 2 + 5 s, and never less than the sum of their own
+        time caps (each goal may dwell at its point: a heading goal never
+        settles) plus the extensions'. Unverified on hardware."""
+        length, prev, caps = EXTEND_MAX_M, self._pose(), 0.0
+        for g in goals[i:]:
+            if prev is not None:
+                length += math.hypot(g.x - prev[0], g.y - prev[1])
+            prev = (g.x, g.y)
+            caps += g.max_s
+            if g.kind != "flight":
+                break
+        by_speed = length / max(self.speed_mps or DEFAULT_SPEED_MPS, 0.05) * DEADLINE_FACTOR + DEADLINE_MARGIN_S
+        return max(by_speed, caps + 2 * GOAL_MIN_S)
+
+    def _lock(self, supervisor: Any, goal: Optional[StairsGoal], role: str, goals: List[StairsGoal],
+              i: int) -> None:
+        """The supervisor's flight lock (nav_supervisor.flight_lock): on a
+        flight, forward only and the yaw a capped trim -- turns only on level
+        ground."""
+        if supervisor is None or not hasattr(supervisor, "flight_lock"):
+            return
+        lock = None
+        if goal is not None and role in ("flight", "through", "step_off"):
+            heading = goal.yaw
+            if role == "step_off":
+                prev = next((g for g in reversed(goals[:i]) if g.kind == "flight"), None)
+                heading = prev.yaw if prev is not None else goal.yaw
+                if abs(_wrap(goal.yaw - heading)) > math.radians(10.0):
+                    logger.warning("stairs (nav2): %s turns off the flight's heading: no flight lock for it",
+                                   goal.label)
+                    heading = None
+            if heading is not None:
+                lock = (heading, self.flight_yaw_rate_max)
+        try:
+            supervisor.flight_lock = lock
+        except Exception:  # noqa: BLE001
+            logger.exception("stairs (nav2): setting the flight lock failed")
+
+    async def _walk_watched(self, goal: StairsGoal, walk: WalkFn, watch: Optional[LevelWatch],
+                            role: str) -> Tuple[Any, bool]:
+        """walk(goal) with the level sampler beside it: (result, level held at
+        some point while it walked). On a flight the sampler also stops the
+        goal (`_stop_why`) when stuck, past the flight's watchdog or past a
+        deferred E-Stop's deadline."""
+        self._stop_why = None
+        on_flight_role = role in ("flight", "through", "step_off")
+        if self._deferred_estop:
+            # A goal of the finish: only this one passes the latch.
+            goal = dataclasses.replace(goal, command_id=f"{self._owner}-stairs-{uuid.uuid4().hex[:8]}")
+            if self._safety is not None:
+                self._safety.admit_stairs_finish_goal(goal.command_id)
+        seen = False
+        started = self._clock()
+        progress: Dict[str, Any] = {"xy": None, "at": started}
+
+        def sample() -> Optional[str]:
+            nonlocal seen
+            now = self._clock()
+            odom = fresh_odometry(self._odometry) if self._odometry is not None else None
+            if watch is not None and watch.update(odom, now) and role == "step_off":
+                seen = True
+            if not on_flight_role or not self._on_flight:
+                return None
+            if self._deferred_estop and self._finish_deadline is not None and now > self._finish_deadline:
+                return "deadline: the E-Stop's walk to level ground did not reach it in time"
+            if getattr(self, "_flight_deadline", None) is not None and now > self._flight_deadline:
+                return "flight watchdog: the flight was not done in time"
+            if odom is not None:
+                try:
+                    at_goal = self._within(self._position(), goal)
+                except Exception:  # noqa: BLE001 -- unknown: not at the goal
+                    at_goal = False
+                if (at_goal or progress["xy"] is None
+                        or math.hypot(odom.x - progress["xy"][0], odom.y - progress["xy"][1]) >= STUCK_M):
+                    # Standing at the goal's point (a heading goal dwells
+                    # there) is arrival, not stuck.
+                    progress["xy"], progress["at"] = (odom.x, odom.y), now
+                elif now - started >= STUCK_GRACE_S and now - progress["at"] > STUCK_S:
+                    return f"stuck: under {STUCK_M * 100:.0f} cm travelled in {STUCK_S:g} s on the flight"
+            return None
+
+        async def sampler() -> None:
+            while True:
+                await self._sleep(TICK_S)
+                why = sample()
+                if why is not None and self._stop_why is None:
+                    self._stop_why = why
+                    logger.error("STAIRS (nav2): %s -- stopping %s", why, goal.label)
+                    await self._stop_goal("stairs_stop")
+                    return
+
+        sample()
+        task = asyncio.ensure_future(sampler())
+        try:
+            self._goal = goal
+            result = await walk(goal)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        if self._stop_why is None:
+            sample()
+        if self._held_by_estop:
+            raise _Hold(HELD_REASON)
+        if self._stop_why is not None and self._on_flight:
+            raise _Hold(self._stop_why)
+        if role == "step_off" and (watch is None):
+            # No level check wired: arrival counts, as before 2026-12-12.
+            seen = True
+        return result, seen
+
+    def _judge(self, result: Any, goal: StairsGoal) -> Tuple[bool, Optional[str], Any]:
+        outcome = getattr(result, "outcome", None) if not isinstance(result, tuple) else result[0]
+        reason = getattr(result, "reason", None) if not isinstance(result, tuple) else result[1]
+        position = (result[2] if isinstance(result, tuple) and len(result) > 2
+                    else getattr(result, "position", None))
+        if outcome == "arrived":
+            return True, None, position
+        if (reason or "").split(":", 1)[0] in STALL_REASONS and self._within(position, goal):
+            logger.info("stairs (nav2): %s ended %s but within %.2f m: reached", goal.label, reason,
+                        goal.tolerance_m)
+            return True, None, position
+        return False, reason or outcome, position
+
+    async def _extend(self, goal: StairsGoal, walk: WalkFn, watch: Optional[LevelWatch],
+                      may_continue: Callable[[], bool]) -> bool:
+        """Not level yet at the step-off goal: walk straight on in
+        EXTEND_STEP_M steps, up to EXTEND_MAX_M, each only if the zones allow
+        it. True once level is seen while walking one."""
+        ext = 0.0
+        while ext < EXTEND_MAX_M - 1e-9:
+            ext = min(EXTEND_MAX_M, ext + EXTEND_STEP_M)
+            here = self._pose()
+            fx, fy = (here[0], here[1]) if here is not None else (goal.x, goal.y)
+            reach = EXTEND_STEP_M + NAV2_XY_TOLERANCE_M
+            g = dataclasses.replace(goal, x=fx + reach * math.cos(goal.yaw), y=fy + reach * math.sin(goal.yaw),
+                                    label=f"{goal.label} (+{ext:.2f} m, to level ground)")
+            problem = self._zone_problem([g], (fx, fy))
+            if problem is not None:
+                logger.error("stairs (nav2): not level at %s, and walking on is refused by the zones: %s",
+                             goal.label, problem)
+                return False
+            if not self._deferred_estop and not may_continue():
+                raise StairsStopped("stop", "flight", f"before {g.label}")
+            logger.warning("stairs (nav2): not level at %s yet -- walking %.2f m straight on", goal.label, ext)
+            result, seen = await self._walk_watched(g, walk, watch, "step_off")
+            arrived, reason, _position = self._judge(result, g)
+            if not arrived:
+                if not self._deferred_estop and not may_continue():
+                    raise StairsStopped("stop", "flight", f"{g.label}: {reason}")
+                raise _Hold(f"{g.label} ended {reason}, not level")
+            if seen:
+                return True
+        return False
 
     def _where(self, goal: StairsGoal, sent_any: bool, plan: StairsPlan) -> str:
         """Where a stop while walking towards `goal` leaves the robot (StairsStopped.where)."""
@@ -630,6 +1320,29 @@ class Nav2StairsTraversal:
         return math.hypot(x - goal.x, y - goal.y) <= goal.tolerance_m
 
 
+def _roles(goals: List[StairsGoal]) -> List[str]:
+    """Each goal's part in the walk: "flight" (on a flight), "step_off" (the
+    first goal off a flight: level ground is confirmed while walking it),
+    "through" (the middle of a landing too short to stand on, with a flight
+    right after: still on the stairs, no level gate) or "level" (level ground:
+    the align, a line-up, the exit). The last flight's goal before the exit,
+    with no clear goal between (STAIRS_CLEAR_TOP_M=0), stays "flight"."""
+    roles: List[str] = []
+    for i, g in enumerate(goals):
+        if g.kind == "flight":
+            roles.append("flight")
+            continue
+        after_flight = i > 0 and roles[i - 1] in ("flight", "through")
+        nxt = goals[i + 1] if i + 1 < len(goals) else None
+        if after_flight and g.kind != "exit" and nxt is not None and nxt.kind == "flight":
+            roles.append("through")
+        elif after_flight and g.kind != "exit":
+            roles.append("step_off")
+        else:
+            roles.append("level")
+    return roles
+
+
 def _takes(fn: Any, name: str) -> bool:
     try:
         return name in inspect.signature(fn).parameters
@@ -638,8 +1351,14 @@ def _takes(fn: Any, name: str) -> bool:
 
 
 def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_check, pin_avoidance,
-                      nav, link=None) -> Optional[Nav2StairsTraversal]:
-    """The nav2 stairs walk, or None with STAIRS_ENABLED off."""
+                      nav, link=None, safety=None, odometry=None, adapter=None, voice=None,
+                      publish=None) -> Optional[Nav2StairsTraversal]:
+    """The nav2 stairs walk, or None with STAIRS_ENABLED off.
+
+    `safety`, `odometry` (stairs_wiring.make_odometry), `adapter` (its
+    set_state; its state guard is set to the walk's), `voice` and `publish`
+    give it the stairs safety of spec 2026-12-12: the level check, the
+    deferred E-Stop and the hold. main attaches it to the sender."""
     if not getattr(config, "stairs_enabled", False):
         return None
     speed = getattr(config, "stairs_climb_speed_mps", None)
@@ -648,10 +1367,20 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
         switch_floor=switch_floor, active_floor=active_floor, zone_check=zone_check,
         pin_avoidance=pin_avoidance, nav=nav, link=link, enabled=True,
         clear_m=getattr(config, "stairs_clear_top_m", CLEAR_M), speed_mps=speed,
+        safety=safety, odometry=odometry,
+        set_state=getattr(adapter, "set_state", None) if adapter is not None else None,
+        voice=voice, publish=publish,
+        level_pitch_deg=getattr(config, "stairs_level_pitch_deg", stairs_level.LEVEL_PITCH_DEG),
+        level_hold_s=getattr(config, "stairs_level_hold_s", stairs_level.LEVEL_HOLD_S),
+        flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", FLIGHT_YAW_RATE_MAX),
     )
+    if adapter is not None:
+        adapter.state_guard = traversal.state_refusal
     logger.warning("STAIRS_ENABLED with STAIRS_MODE=nav2: staircases are walked with Nav2 goals on the centre "
-                   "line every %.1f m, capped at %s m/s (STAIRS_CLIMB_SPEED_MPS), %.2f m past the end",
-                   traversal.spacing_m, speed, traversal.clear_m)
+                   "line every %.1f m, capped at %s m/s (STAIRS_CLIMB_SPEED_MPS), %.2f m past the end; "
+                   "level check %s, yaw on a flight capped at %.2f rad/s",
+                   traversal.spacing_m, speed, traversal.clear_m, "on" if odometry is not None else "OFF",
+                   traversal.flight_yaw_rate_max)
     return traversal
 
 

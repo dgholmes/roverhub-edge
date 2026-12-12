@@ -877,7 +877,11 @@ class CommandSender:
             # run since 0.0.33 (2026-11-26); until then it ended it `estop`.
             if self._mission_executor is not None:
                 self._mission_executor.pause_for_estop()
-            if self._nav is not None:
+            # Deferred with a staircase being walked (spec 2026-12-12 s1): the
+            # walk carries on straight to level ground and the motor cut waits
+            # there -- with STAIRS_MODE=nav2 that walk IS the nav goal, so it
+            # is not halted here. Every other E-Stop halts it as before.
+            if self._nav is not None and not (estop_deferral is not None and self._stairs.engaged):
                 estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
         if command.type in GREET_ENDED_BY_STOP:
             # Stop: the greeting ends, and ends its own gesture (greet.py).
@@ -990,6 +994,7 @@ class CommandSender:
             sdk_state=sdk_state,
             params=command_params,
             resume_drives_home=self._resume_drives_home(command),
+            command_id=command.command_id,
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -1229,16 +1234,23 @@ class CommandSender:
             # 2026-12-10 it waited for that: nav2_cancel_done at +2.28 s on
             # rover-jetson, 20:21:42). Awaited in the finally, so it still
             # happens if anything before it raised (fix round 1, Task 8).
-            nav_tails = [estop_nav_tail]
-            if self._nav is not None:
-                nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
-            nav_tails = [tail for tail in nav_tails if tail is not None]
             if estop_deferral is None and self._stairs is not None and not stairs_hold_now:
                 # Asked again: the robot may have stepped onto a flight since.
+                # (Before the halt below since 2026-12-12: a staircase walk
+                # finishing to level ground is a nav goal under nav2.)
                 decision = self._stairs.request_stop("estop")
                 if decision.deferred:
                     estop_deferral = decision
                     self._stairs_deferred_estop_id = command.command_id
+            # Deferred with a staircase being walked: its walk to level ground
+            # is not halted, and its Nav2 goal not cancelled (spec 2026-12-12
+            # s1). The stairs walk sends `emergency` there itself.
+            finishing_stairs = (estop_deferral is not None and self._stairs is not None
+                                and self._stairs.engaged)
+            nav_tails = [estop_nav_tail]
+            if self._nav is not None and not finishing_stairs:
+                nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
+            nav_tails = [tail for tail in nav_tails if tail is not None]
             nav2_cancel: Optional[asyncio.Future] = None
             try:
                 if stairs_hold_now:
@@ -1268,9 +1280,10 @@ class CommandSender:
                 if self._nav is not None:
                     for tail in nav_tails:
                         await tail
-                    if nav2_cancel is None:
+                    if nav2_cancel is None and not finishing_stairs:
                         nav2_cancel = asyncio.ensure_future(self._estop_nav2_cancel(command.command_id))
-                    await nav2_cancel
+                    if nav2_cancel is not None:
+                        await nav2_cancel
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
             # motors back to `ready` (lying down, energised). It never stands
