@@ -145,17 +145,19 @@ def switchback(depth):
     return pict(depth=depth, map_depth=depth)
 
 
-def l_landing(size, side=1):
-    """A 90 deg (L) turn: flight 1 along +x, a square landing `size` deep and
-    the flight's width across, flight 2 leaving its left (side=1) or right
-    (side=-1) edge at its middle. The map's landing is honestly `size`."""
-    half = FLIGHT_W / 2
+def l_landing(size, side=1, across=FLIGHT_W):
+    """A 90 deg (L) turn: flight 1 along +x, a landing `size` deep and
+    `across` wide (centred on flight 1), flight 2 leaving its left (side=1)
+    or right (side=-1) edge at its middle. The map's landing is honestly
+    `size`. Going down, the free depth ahead is `across`."""
+    half = across / 2
     f1 = ((0.0, 0.0, 0.0), (3.3, 0.0, 1.97))
     start2 = (3.3 + size / 2, side * half, 1.97)
     end2 = (start2[0], start2[1] + side * 3.3, 3.99)
     path = (("flight",) + f1, ("landing", f1[1], start2), ("flight", start2, end2))
     return Well(path, ((FLIGHT_W, 12), (size, None), (FLIGHT_W, 12)),
-                tuple(_box(f1[0], f1[1], size, (-half, half))), f"L {size:.2f} m {'left' if side > 0 else 'right'}")
+                tuple(_box(f1[0], f1[1], size, (-half, half))),
+                f"L {size:.2f}x{across:.2f} m {'left' if side > 0 else 'right'}")
 
 
 PICT = pict()
@@ -552,6 +554,7 @@ class SimAdapter(_StubAdapter):
         self.world = world
         self.state_guard = None
         self.states_on_flight = []
+        self.cuts = []                     # (x, y, on a flight) at each cut, the truth
         self.refused = []
         self.ratio_refuse = ratio_refuse
 
@@ -570,6 +573,7 @@ class SimAdapter(_StubAdapter):
             self.states_on_flight.append(target)
         if target in ("emergency", "passive"):
             self.world.cut = True
+            self.cuts.append((self.world.x, self.world.y, self.world.on_flight()))
         await super().set_state(target, **settle)
         self._sdk_state = target
 

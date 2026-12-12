@@ -2,6 +2,7 @@
 STAIRS_MODE, with the stops and fallbacks of spec 2026-12-12 (task 4)."""
 import asyncio
 import math
+import time
 
 import pytest
 
@@ -18,10 +19,25 @@ def _sim(make_config, mode, down=False, well=S.PICT, **kw):
     return S.Sim(make_config, mode, start=S.foot_of_flight_one(well=well), well=well, **kw)
 
 
+# Real seconds a walk may take: the sim clock stands still while a walk
+# waits on a real thread (the planner), so a hang there never reaches
+# limit_s -- this catches it, with the walk's stack.
+WALL_LIMIT_S = 120.0
+
+
+def _wall_check(task, started):
+    if time.monotonic() - started > WALL_LIMIT_S:
+        task.print_stack()
+        task.cancel()
+        raise AssertionError(f"the walk is stuck: {WALL_LIMIT_S:g} s of real time")
+
+
 async def _walk(sim, plan, limit_s=400.0, task=None):
     task = task or sim.start(plan)
+    started = time.monotonic()
     while not task.done():
         await asyncio.sleep(0)
+        _wall_check(task, started)
         if sim.world.t > limit_s:
             task.cancel()
             raise AssertionError(f"still walking at t={sim.world.t:.0f} s")
@@ -29,9 +45,11 @@ async def _walk(sim, plan, limit_s=400.0, task=None):
 
 
 async def _until_t(sim, task, predicate, limit_s=400.0):
+    started = time.monotonic()
     while not predicate():
         assert not task.done(), f"the walk ended first: {task.exception() if not task.cancelled() else 'cancelled'}"
         await asyncio.sleep(0)
+        _wall_check(task, started)
         assert sim.world.t < limit_s, "never happened"
 
 
@@ -93,7 +111,8 @@ async def test_down_3f_to_2f(make_config, mode):
 # --- tight landings (WALK-ON; the landing is the map's cut by the planning grid) ----------------
 
 LANDINGS = [S.switchback(d) for d in (0.9, 1.0, 1.05, 1.1, 1.2, 1.3, 1.4)] + [
-    S.l_landing(d) for d in (1.1, 1.2, 1.4)] + [S.l_landing(1.2, side=-1)]
+    S.l_landing(d) for d in (1.1, 1.2, 1.4)] + [S.l_landing(1.2, side=-1)] + [
+    S.l_landing(d, across=d) for d in (1.2, 1.3)]
 WALKED = {}
 
 
@@ -122,6 +141,32 @@ async def test_a_landing_walks_or_is_refused_at_the_entry(make_config, mode, wel
     err = await _landing_walk(make_config, mode, well, down)
     print(mode, well.name, "down" if down else "up", "->", WALKED[(mode, well.name, down)])
     del err
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_estop_on_flight_one_onto_a_tight_landing_cuts_only_with_the_hind_feet_off(make_config, mode):
+    """A 1.05 m switchback (nav2 tops up through the drive there): an E-Stop
+    mid-flight finishes onto the landing and cuts only once the body's
+    centre is past the hind-clear minimum, inside the walls."""
+    well = S.switchback(1.05 if mode == "nav2" else 1.2)
+    sim = _sim(make_config, mode, well=well)
+    task = sim.start(S.plan_up(well=well))
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5)
+    done = await sim.estop()
+    assert done.result.get("deferred_until_level") is True, done.result
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped) as stopped:
+        task.result()
+    assert stopped.value.trigger == "estop" and stopped.value.where == "landing"
+    assert sim.adapter.cuts, "never cut"
+    x, y, on_flight = sim.adapter.cuts[0]
+    _k, s, e = sim.world.flights[0]
+    along, _a, run = sim.world._along((x, y), s, e)
+    past = along - run
+    assert not on_flight and past >= 0.43 - 0.05, (past, on_flight)   # the truth: the hind feet off the step
+    sim.never_cut_on_a_flight()
+    sim.stayed_inside()
+    print(mode, well.name, "cut at", round(past, 2), "m past the edge")
 
 
 @pytest.mark.parametrize("down", [False, True], ids=["up", "down"])

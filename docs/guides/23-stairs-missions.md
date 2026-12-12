@@ -52,7 +52,10 @@ the planner's reason (in StairsState.alignment and the log).
   step-off goal 0.68 m past the edge (Nav2 stops up to 0.25 m short, still
   ≥ 0.43 m), cut to the window, tops up the last centimetres through the
   drive, and extends (not level yet) through the drive in 0.15 m steps, never
-  past the window. A straight landing is walked through as before.
+  past the window. The top-up also runs under a deferred E-Stop, so the cut
+  happens with the hind feet off the step (simulator, 1.05 m switchback: cut
+  at 0.45 m past the edge; hybrid/controller on 1.2 m: 0.57–0.58 m). A
+  straight landing is walked through as before.
 - **Refused at the entry, never on the landing**: every landing is checked
   before anything moves, with the same planner, from both ends of where that
   walker stops coming off the flight. The refusal says which landing, its
@@ -64,13 +67,15 @@ the planner's reason (in StairsState.alignment and the log).
   two smallest standoffs; consecutive moves are merged. Every sweep is checked
   against the free space, so it never crosses a masked flight or a blocked
   cell. On a straight strip a 180° turn needs ≈ 0.9 m (the body's turning
-  disc); multi-point turns only help where the space is not a plain strip.
+  disc); multi-point turns only help where the space is not a plain strip —
+  e.g. a 1.0 × 1.0 m L with the robot 0.1 m off: turn −30°, 5 cm forward,
+  +60°, 5 cm back, +60° (`test_a_1_m_square_landing_off_centre_needs_a_multi_point_turn…`).
 - **Minimum landings** (simulator, `test_a_landing_walks_or_is_refused_at_the_entry`;
   free depth = what is free straight ahead coming off the flight):
 
   | Mode | 180° switchback | 90° L, going up | 90° L, going down |
   |---|---|---|---|
-  | `hybrid`, `controller` | ≥ 1.16 m free (1.2 m walks, 1.1 m refuses) | 1.2 m walks, 1.1 m refuses | the free depth is the landing's width across flight 1: 1.1 m refuses |
+  | `hybrid`, `controller` | ≥ 1.16 m free (1.2 m walks, 1.1 m refuses) | 1.2 m walks, 1.1 m refuses | needs ≥ 1.16 m across flight 1 (coming down, that is the depth ahead): 1.2 × 1.2 m walks, any L only 1.1 m across refuses |
   | `nav2` | ≥ 1.0 m free (1.05 m walks, 1.0 m refuses) | 1.1 m walks | 1.1 m walks |
 
   The controller's floor is where it confirms level coming off a flight

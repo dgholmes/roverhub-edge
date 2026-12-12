@@ -273,3 +273,22 @@ def test_the_planner_merges_moves_and_bounds_its_back_moves():
         assert not (isinstance(a, TurnInPlace) and isinstance(b, TurnInPlace))
         assert not (isinstance(a, Straight) and isinstance(b, Straight) and (a.distance_m > 0) == (b.distance_m > 0))
     assert sum(-p.distance_m for p in prims if isinstance(p, Straight) and p.distance_m < 0) <= 0.6 + 1e-9
+
+
+def test_a_1_m_square_landing_off_centre_needs_a_multi_point_turn_and_the_back_bound_binds():
+    """1.0 x 1.0 m landing, the robot 0.1 m off where it came off the flight:
+    no square-up, direct or via fits; the lattice turns in three steps with a
+    5 cm shuffle forward and back. With no back move allowed: refused."""
+    from stair_align import AlignParams
+    w = 1.0
+    space = FreeSpace.from_predicate(lambda xx, yy: (xx > -0.4) & (xx < w - 0.4) & (yy > -w / 2) & (yy < w / 2),
+                                     (-1.4, -1.5, 1.6, 1.5), 0.025)
+    target = StairTarget(w / 2 - 0.4, w / 2, math.pi / 2)
+    res = plan_alignment((0.1, 0.1, 0.0), target, space)
+    assert not isinstance(res, AlignmentRefusal), res
+    assert res.kind == "lattice"
+    turns = [p for p in res.primitives if isinstance(p, TurnInPlace)]
+    assert len(turns) >= 3 and any(isinstance(p, Straight) and p.distance_m < 0 for p in res.primitives)
+    assert res.back_m <= AlignParams().max_total_back_m
+    assert isinstance(plan_alignment((0.1, 0.1, 0.0), target, space, params=AlignParams(max_total_back_m=0.0)),
+                      AlignmentRefusal)

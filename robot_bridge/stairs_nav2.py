@@ -1770,8 +1770,11 @@ class Nav2StairsTraversal:
         logger.warning("stairs (nav2): %s -- %.2f m past the edge, walking %.2f m on to clear the step", goal.label,
                        past, need)
         try:
-            await self.mover.run_primitives((Straight(need),),
-                                            should_stop=lambda: None if may_continue() else "stop")
+            # Part of reaching level ground: a deferred E-Stop (whose finish
+            # ends here, on level ground) does not stop it.
+            await self.mover.run_primitives(
+                (Straight(need),),
+                should_stop=lambda: None if (self._deferred_estop or may_continue()) else "stop")
         except AlignmentStopped:
             raise StairsStopped("stop", "landing", f"stopped clearing the step at {goal.label}") from None
         except RuntimeError as exc:
