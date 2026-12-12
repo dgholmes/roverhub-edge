@@ -28,11 +28,16 @@ ODOM_ROT = -0.4
 ODOM_SHIFT = (5.0, -3.0)
 
 
-def staircase():
-    seg = lambda kind, s, e: SimpleNamespace(kind=kind, start_xyz=s, end_xyz=e)  # noqa: E731
+# The landing's depth past flight 1's top: room for the full walk-on (the
+# body stops at most 1.6 - 0.15 - 0.38 = 1.07 m past the edge, WALK-ON).
+LANDING_DEPTH = 1.6
+
+
+def staircase(landing_depth=LANDING_DEPTH):
+    seg = lambda kind, s, e, w=None: SimpleNamespace(kind=kind, start_xyz=s, end_xyz=e, width_m=w)  # noqa: E731
     return SimpleNamespace(
         staircase_id="sc-1", label="South stairs", lower_floor=0, upper_floor=1,
-        path=[seg("flight", *FLIGHT1), seg("landing", *LANDING), seg("flight", *FLIGHT2)],
+        path=[seg("flight", *FLIGHT1), seg("landing", *LANDING, landing_depth), seg("flight", *FLIGHT2)],
         entry_pose=SimpleNamespace(x_m=-0.2, y_m=0.0, yaw_rad=0.0),
         # Upper floor's frame: somewhere else entirely, facing on along flight 2.
         exit_pose=SimpleNamespace(x_m=10.0, y_m=10.0, yaw_rad=math.pi),
@@ -1031,7 +1036,9 @@ async def test_the_old_absolute_rule_reproduces_the_flicker():
     release_any_hold(rig)
     with pytest.raises(StairsStopped) as stopped:
         await run(rig, "down")
-    assert stopped.value.where == "flight" and "overrun" in stopped.value.detail
+    # Onto the turning landing, the window's far end comes first (WALK-ON).
+    assert stopped.value.where == "flight" and "landing_limit" in stopped.value.detail
+    assert "not level" in stopped.value.detail
 
 
 async def test_a_level_dip_shorter_than_the_hold_does_not_end_the_flight():
@@ -1146,15 +1153,18 @@ def straddle_by_time(seconds):
 
 
 async def test_a_ten_second_straddle_at_flight_speed_overruns_into_a_safe_stop():
-    # At 0.2 m/s, 10 s of +13 is 2 m past the top: past run + 1.0 + the
-    # walk-on, so it holds and calls for help. FLIGHT_OVERRUN_M is the
-    # operator's call; the ground speed at the top is measured in H2.1.
+    # At 0.2 m/s, 10 s of +13 is 2 m past the top: past the landing's
+    # window (1.07 m here, WALK-ON) long before run + 1.0 + the walk-on, so
+    # it holds standing there and calls for help.
     rig = Rig()
     rig.world.pitch_fn = straddle_by_time(10.0)
     release_any_hold(rig)
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
-    assert stopped.value.where == "flight" and "overrun" in stopped.value.detail
+    assert stopped.value.where == "flight" and "landing_limit" in stopped.value.detail
+    # Held standing: nothing that cuts, lies or sits.
+    assert "balance_stand" in rig.adapter.states
+    assert not {"emergency", "passive", "ready", "stand_down"} & set(rig.adapter.states)
 
 
 async def test_a_ten_second_straddle_while_creeping_finishes_and_walks_on():

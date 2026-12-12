@@ -230,10 +230,15 @@ def landing_polygons(plan, seg_index: int, default_width_m: float = 1.2) -> Opti
     return polys
 
 
-def landing_space(plan, seg_index: int):
+def landing_space(plan, seg_index: int, grid: Any = None):
     """stair_align.FreeSpace of the landing at `seg_index` with the flights
-    masked (the floor's 2-D grid says nothing at a landing's height), or why
-    there is none."""
+    masked, or why there is none. The landing's polygons (landing_polygons:
+    its map depth) are only what the map SAYS; `grid` -- a FreeSpace of the
+    LOWER floor's planning grid round the landing, in the geometry frame
+    (StairsAligner.landing_space) -- is what the lidar saw: walls round a
+    stairwell stand through every floor, so a cell blocked there is blocked
+    on the landing too, and the landing is their intersection. (PICT: the
+    map gives 1.80 m, the grid 1.45 m.)"""
     polys = landing_polygons(plan, seg_index)
     if polys is None:
         return f"segment {seg_index + 1} is not a landing"
@@ -244,33 +249,127 @@ def landing_space(plan, seg_index: int):
         return f"the alignment planner cannot load ({exc})"
     space = FreeSpace.from_polygons(polys)
     masks = plan_masks(plan)
-    if masks:
-        res = space.resolution
-        xs = space.origin[0] + (np.arange(space.grid.shape[1]) + 0.5) * res
-        ys = space.origin[1] + (np.arange(space.grid.shape[0]) + 0.5) * res
-        xx, yy = np.meshgrid(xs, ys)
-        grid = space.grid.copy()
-        for m in masks:
-            grid &= ~_point_in_polygon(xx, yy, np.asarray(m, float))
-        space = FreeSpace(grid, res, space.origin)
-    return space
+    res = space.resolution
+    xs = space.origin[0] + (np.arange(space.grid.shape[1]) + 0.5) * res
+    ys = space.origin[1] + (np.arange(space.grid.shape[0]) + 0.5) * res
+    xx, yy = np.meshgrid(xs, ys)
+    cells = space.grid.copy()
+    for m in masks:
+        cells &= ~_point_in_polygon(xx, yy, np.asarray(m, float))
+    if grid is not None:
+        cells &= grid.free(np.stack([xx, yy], axis=-1))
+    return FreeSpace(cells, res, space.origin)
 
 
 # Where the robot stands coming off a flight onto a landing: its body just
 # clear of the last step (half its length plus the footprint margin).
 ARRIVE_M = 0.42
+# THE WALK-ON WINDOW (2026-12-12, the operator's rule for tight landings).
+# Coming off a flight onto a TURNING landing, the body's centre stops at
+# least HIND_CLEAR_M past the flight's last edge (half the body + 5 cm: the
+# hind feet off the step), and its front never comes within FRONT_CLEAR_M of
+# the far side of the landing's free space; level not confirmed by then:
+# HOLD STANDING there. Both ends come from the landing's FREE depth straight
+# ahead (landing_walk_on), which is the map's landing cut by the planning grid.
+HIND_CLEAR_M = 0.43
+FRONT_CLEAR_M = 0.15
+HALF_LENGTH_M = 0.38
+# The body's band across, for the free depth ahead: half its width + the
+# footprint margin, plus a little for where it comes off the flight.
+WALK_ON_BAND_M = 0.37 / 2 + 0.02 + 0.05
 
 
-def landing_fit_problem(plan, arrive_m: Sequence[float] = (ARRIVE_M,)) -> Optional[str]:
+@dataclass(frozen=True)
+class WalkOn:
+    """Where the body's centre may stop coming off flight `flight` onto
+    landing `landing` (travel-order segment indices), measured past the
+    flight's last edge along it: [min_m, max_m]; `depth_m` the free depth
+    straight ahead of the edge."""
+    landing: int
+    flight: int
+    depth_m: float
+    min_m: float
+    max_m: float
+
+    @property
+    def fits(self) -> bool:
+        return self.max_m >= self.min_m
+
+    def describe(self) -> str:
+        return (f"landing {self.landing + 1}: {self.depth_m:.2f} m free ahead of the flight's top edge; the body may "
+                f"stop {self.min_m:.2f}-{self.max_m:.2f} m past it (hind feet {HIND_CLEAR_M - HALF_LENGTH_M:.2f} m "
+                f"off the step, front {FRONT_CLEAR_M:.2f} m off the far side)")
+
+
+def turning_landing(plan, seg_index: int) -> bool:
+    """A landing between two flights that turns 45 deg or more (an L, a
+    switchback): the body must stop on it and turn. A straight one is walked
+    through (its far side is the next flight)."""
+    segs = plan_segments(plan)
+    if not (0 < seg_index < len(segs) - 1) or segs[seg_index][0] == "flight":
+        return False
+    prev = segs[seg_index - 1]
+    nxt = next((segs[j] for j in range(seg_index + 1, len(segs)) if segs[j][0] == "flight"), None)
+    if prev[0] != "flight" or nxt is None:
+        return False
+    h1 = math.atan2(prev[2][1] - prev[1][1], prev[2][0] - prev[1][0])
+    h2 = math.atan2(nxt[2][1] - nxt[1][1], nxt[2][0] - nxt[1][0])
+    return abs(_wrap(h2 - h1)) >= math.radians(45.0)
+
+
+def landing_walk_on(plan, seg_index: int, space: Any) -> Optional[WalkOn]:
+    """The walk-on window coming off the flight before a TURNING landing
+    (else None): the free depth straight ahead of that flight's last edge,
+    over the body's band, in `space` (landing_space). A string `space`: None
+    (the line-up refuses on it anyway)."""
+    if isinstance(space, str) or space is None or not turning_landing(plan, seg_index):
+        return None
+    import numpy as np
+    segs = plan_segments(plan)
+    _k, ps, pe = segs[seg_index - 1]
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+    ux, uy = math.cos(h), math.sin(h)
+    step = space.resolution / 2
+    across = np.linspace(-WALK_ON_BAND_M, WALK_ON_BAND_M, 13)
+    # From just past the edge: the flight's own mask (and its rasterised
+    # cell) reaches the edge line itself.
+    d = depth = 2 * space.resolution
+    limit = 6.0
+    while d < limit:
+        pts = np.array([(pe[0] + d * ux - a * uy, pe[1] + d * uy + a * ux) for a in across])
+        if not bool(space.free(pts).all()):
+            break
+        depth = d
+        d += step
+    return WalkOn(seg_index, seg_index - 1, depth, HIND_CLEAR_M, depth - FRONT_CLEAR_M - HALF_LENGTH_M)
+
+
+def walk_on_windows(plan, space_for: Callable[[int], Any]) -> Dict[int, WalkOn]:
+    """{landing segment index: WalkOn} for every turning landing of `plan`
+    (travel order), each from `space_for(i)`'s free depth."""
+    out: Dict[int, WalkOn] = {}
+    for i, (kind, _s, _e) in enumerate(plan_segments(plan)):
+        if kind != "flight" and turning_landing(plan, i):
+            window = landing_walk_on(plan, i, space_for(i))
+            if window is not None:
+                out[i] = window
+    return out
+
+
+def landing_fit_problem(plan, arrive_m: Any = (ARRIVE_M,), space_for: Optional[Callable[[int], Any]] = None
+                        ) -> Optional[str]:
     """Why a landing between two flights cannot be lined up on, or None: the
     planner itself, from where the robot arrives (just off the flight it
     comes off, facing along it) to square on the next flight's centre line,
-    inside the landing (spec 2026-12-12 section 5: a landing of about 0.88 m
-    or less refuses -- the body cannot turn round on it). Checked before the
-    first step: such a staircase is refused at its entry, never on the
-    landing. `arrive_m`: how far past the flight's end the walker's body
-    centre may stop coming off it (its walk-on); each must plan. A planner
-    that cannot load: None (each line-up then refuses)."""
+    inside the landing. Checked before the first step: such a staircase is
+    refused at its entry, never on the landing.
+
+    `arrive_m`: how far past the flight's end the walker's body centre may
+    stop coming off it -- a sequence, or a callable taking the landing's
+    WalkOn (None on a straight landing) and returning a sequence or a string
+    (why that walker cannot stop on it: refused). Each must plan.
+    `space_for(i)`: the landing's free space (default: the map's polygons
+    alone). A planner that cannot load: None (each line-up then refuses)."""
     try:
         from stair_align import AlignmentRefusal, StairTarget, plan_alignment
     except ImportError:
@@ -283,22 +382,33 @@ def landing_fit_problem(plan, arrive_m: Sequence[float] = (ARRIVE_M,)) -> Option
         nxt = next((j for j in range(i + 1, len(segs)) if segs[j][0] == "flight"), None)
         if nxt is None:
             continue
-        space = landing_space(plan, i)
+        space = space_for(i) if space_for is not None else landing_space(plan, i)
         if isinstance(space, str):
             return space
+        window = landing_walk_on(plan, i, space)
+        prior = flights[nxt]
+        if callable(arrive_m):
+            arrivals = arrive_m(window)
+            if isinstance(arrivals, str):
+                return f"landing_too_small: {arrivals} -- cannot line up on {prior.label}"
+        else:
+            arrivals = arrive_m
+            if window is not None and not window.fits:
+                return (f"landing_too_small: {window.describe()} -- no room to stop, so no line-up on "
+                        f"{prior.label}")
         _k, ps, pe = segs[i - 1]
         h1 = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
-        prior = flights[nxt]
-        for d in sorted(set(arrive_m) | {ARRIVE_M}):
+        res = None
+        for d in sorted(set(arrivals)):
             arrive = (pe[0] + d * math.cos(h1), pe[1] + d * math.sin(h1), h1)
             res = plan_alignment(arrive, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space)
             if isinstance(res, AlignmentRefusal):
                 break
         if isinstance(res, AlignmentRefusal):
             meta = tuple(getattr(plan, "segment_meta", ()) or ())
-            depth = meta[i][0] if i < len(meta) and meta[i][0] else None
-            return (f"{res.reason}: landing {i + 1}" + (f" ({depth:.2f} m deep)" if depth else "")
-                    + f" is too small to line up on {prior.label}: {res.detail}")
+            depth = window.depth_m if window is not None else (meta[i][0] if i < len(meta) and meta[i][0] else None)
+            return (f"{res.reason}: landing {i + 1}" + (f" ({depth:.2f} m free)" if depth else "")
+                    + f" is too small to line up on {prior.label} from {d:.2f} m past the flight: {res.detail}")
     return None
 
 
@@ -641,6 +751,27 @@ class StairsAligner:
         except ImportError as exc:
             return f"the alignment planner cannot load ({exc})"
 
+    def landing_space(self, plan, seg_index: int):
+        """The landing at `seg_index` (landing_space): the map's polygons cut
+        by the LOWER floor's planning grid (the plan's geometry frame). No
+        grid: the polygons alone, logged -- the map's depth is then trusted."""
+        grid = None
+        floor = plan.start_floor if plan.direction == "up" else plan.end_floor
+        polys = landing_polygons(plan, seg_index)
+        if self._free_space is not None and polys:
+            pts = [p for poly in polys for p in poly]
+            centre = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+            try:
+                got = self._free_space(floor, centre, [])
+            except ImportError as exc:
+                return f"the alignment planner cannot load ({exc})"
+            if isinstance(got, str):
+                logger.warning("stairs alignment: landing %d not checked against a planning grid (%s) -- the map's "
+                               "landing depth is trusted", seg_index + 1, got)
+            else:
+                grid = got
+        return landing_space(plan, seg_index, grid)
+
     async def align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
                     execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
                     should_stop: Callable[[], Optional[str]] = lambda: None) -> AlignResult:
@@ -733,6 +864,7 @@ def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
     return tuple(prims)
 
 
-__all__ = ["AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
+__all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "WalkOn", "landing_walk_on", "turning_landing", "walk_on_windows",
+           "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
            "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",
            "free_space_from_grid", "planning_yaml_finder", "primitives_to", "read_planning_grid"]

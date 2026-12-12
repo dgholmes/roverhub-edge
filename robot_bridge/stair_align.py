@@ -31,6 +31,13 @@ Tried in this order, the cheapest valid plan of each kind kept:
              families cannot do: shuffles and three-point turns in a space
              barely larger than the body's 0.845 m turning diagonal.
 
+The three families are tried at every standoff (largest first) before the
+lattice, which runs only at the lattice_standoffs (2) smallest -- the most
+room behind the goal, and it is slow when it fails. Back moves: at most
+max_back_m (0.4 m) each and max_total_back_m (1.2 m) in all. A plan's
+consecutive moves are merged (simplify): fewer stops and starts, each merged
+move sweeping a subset of what it replaces.
+
 If nothing fits it refuses BEFORE anything moves, with the reason (the
 standoff goal does not fit, or no plan reaches it).
 
@@ -257,7 +264,9 @@ class AlignParams:
     standoff_m: float = DEFAULT_STANDOFF_M
     min_standoff_m: float = MIN_STANDOFF_M
     standoff_step_m: float = 0.02
-    max_back_m: float = 0.40
+    max_back_m: float = 0.40              # one back move
+    max_total_back_m: float = 1.2         # all back moves of one plan together
+    lattice_standoffs: int = 2            # the lattice runs at this many standoffs (smallest first)
     stage_extra_m: Tuple[float, ...] = (0.25, 0.15, 0.35, 0.5, 0.1, 0.7, 0.05, 1.0)
     waypoint_step_m: float = 0.1
     turn_cost_m_per_rad: float = 0.25
@@ -310,7 +319,8 @@ class _Builder:
     def go(self, dist: float) -> bool:
         if abs(dist) < 1e-3:
             return True
-        if dist < 0 and -dist > self.prm.max_back_m + 1e-9:
+        if dist < 0 and (-dist > self.prm.max_back_m + 1e-9
+                         or self.back - dist > self.prm.max_total_back_m + 1e-9):
             return False
         x, y, t = self.pose
         if not self.chk.straight_free(x, y, t, dist):
@@ -390,15 +400,33 @@ def plan_alignment(robot_pose: Pose, target: StairTarget, free_space: FreeSpace,
         if abs(lat) <= prm.lateral_tol_m / 2 and abs(math.degrees(dyaw)) <= prm.yaw_tol_deg / 2 \
                 and abs(along) <= prm.along_tol_m:
             return AlignmentPlan((), robot_pose, s, "none", 0.0, 0.0, 0.0, 0.0, ())
+    # The cheap families at every standoff first (largest first), then the
+    # lattice -- which is slow when it fails -- at the smallest standoffs only
+    # (the most room behind the goal, where a multi-point turn needs it).
     for s in fitting:
-        plan = _plan_for_standoff(chk, robot_pose, target, s, prm)
+        plan = _plan_for_standoff(chk, robot_pose, target, s, prm, lattice=False)
         if plan is not None:
-            return plan
+            return _merged(plan)
+    for s in list(reversed(fitting))[:max(0, prm.lattice_standoffs)]:
+        plan = _lattice(chk, robot_pose, _goal(target, s), s, prm)
+        if plan is not None:
+            return _merged(plan)
     return AlignmentRefusal(
         "no_plan",
         f"no turn-in-place / straight sequence fits from ({robot_pose[0]:.2f}, {robot_pose[1]:.2f}, "
         f"{math.degrees(robot_pose[2]):.0f} deg) to the flight at standoffs {fitting[0]:.2f}-{fitting[-1]:.2f} m: "
         f"turning in place needs a {2 * footprint.turn_radius:.2f} m clear disc")
+
+
+def _merged(plan: AlignmentPlan) -> AlignmentPlan:
+    """The plan with consecutive turns, and consecutive straights one way,
+    merged (simplify): the robot stops and starts less. Every merged move
+    sweeps a subset of what the moves it replaces swept, so it stays free."""
+    prims = simplify(plan.primitives)
+    if len(prims) == len(plan.primitives):
+        return plan
+    return AlignmentPlan(prims, plan.goal, plan.standoff_m, plan.kind, plan.cost, plan.forward_m, plan.back_m,
+                         plan.turn_rad, ())
 
 
 def _finish(b: _Builder, goal: Pose, stage_d: float, standoff: float) -> Optional[_Builder]:
@@ -413,7 +441,7 @@ def _finish(b: _Builder, goal: Pose, stage_d: float, standoff: float) -> Optiona
 
 
 def _plan_for_standoff(chk: _Checker, start: Pose, target: StairTarget, standoff: float,
-                       prm: AlignParams) -> Optional[AlignmentPlan]:
+                       prm: AlignParams, lattice: bool = True) -> Optional[AlignmentPlan]:
     goal = _goal(target, standoff)
     h = target.heading_rad
     root = _Builder(chk, start, prm)
@@ -466,7 +494,7 @@ def _plan_for_standoff(chk: _Checker, start: Pose, target: StairTarget, standoff
         for d, sx, sy in finals:
             for b2 in b.leg_to(sx, sy):
                 consider(_finish(b2, goal, d, standoff), "via")
-    if best is not None:
+    if best is not None or not lattice:
         return best
     return _lattice(chk, start, goal, standoff, prm)
 
@@ -533,10 +561,7 @@ def _lattice(chk: _Checker, start: Pose, goal: Pose, standoff: float, prm: Align
                 heapq.heappush(heap, (b2.cost() + heuristic(b2.pose), counter, b2))
         for m in moves:
             b2 = b.copy()
-            # a back move only within the total back budget
-            if m < 0 and b2.back - m > prm.max_back_m * 3:
-                continue
-            if b2.go(m):
+            if b2.go(m):    # go() keeps every back move within max_total_back_m
                 counter += 1
                 heapq.heappush(heap, (b2.cost() + heuristic(b2.pose), counter, b2))
     return None

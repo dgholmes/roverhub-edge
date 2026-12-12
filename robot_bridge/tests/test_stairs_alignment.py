@@ -5,10 +5,10 @@ import math
 import numpy as np
 import pytest
 
-from stair_align import FreeSpace, Straight, TurnInPlace, execute
+from stair_align import AlignmentRefusal, FreeSpace, StairTarget, Straight, TurnInPlace, execute, plan_alignment
 from stairs_alignment import (AlignmentRefused, StairsAligner, carry, carry_prior, descent_anchor,
-                              flight_prior, free_space_from_grid, landing_fit_problem, landing_space, plan_flights,
-                              plan_masks, primitives_to, read_planning_grid)
+                              flight_prior, free_space_from_grid, landing_fit_problem, landing_space, landing_walk_on,
+                              plan_flights, plan_masks, primitives_to, read_planning_grid, turning_landing)
 from stairs_step import StairsPlan
 
 # The PICT 2F -> 3F staircase as measured (lower floor's frame).
@@ -207,3 +207,69 @@ def test_carry_round_trips():
     p = (1.5, 2.5, 0.8)
     assert carry(carry(p, a, b), b, a) == pytest.approx(p)
     assert flight_prior((0, 0, 0), (2, 0, 1), direction="up", steps=8).riser_m == pytest.approx(0.125)
+
+
+# --- WALK-ON: the landing cut by the planning grid (2026-12-12) -------------------------
+
+
+def _pict_walls(depth):
+    """Floor 0's planning grid round PICT's landing: blocked past flight 1's
+    top edge except `depth` deep and -0.6..+1.9 m across (as probed)."""
+    pe, ps = (-5.04, -4.62), (-5.57, -1.33)
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+
+    def pred(xx, yy):
+        along = (xx - pe[0]) * math.cos(h) + (yy - pe[1]) * math.sin(h)
+        lat = -(xx - pe[0]) * math.sin(h) + (yy - pe[1]) * math.cos(h)
+        return ~((along > 0) & ((along > depth) | (lat < -0.6) | (lat > 1.9)))
+    return FreeSpace.from_predicate(pred, (-9, -9, -1, 1), 0.025)
+
+
+def test_pict_the_maps_landing_cut_by_the_grid_leaves_1_45_m_and_a_0_43_to_0_92_window():
+    plan = pict(landing_w=1.8)
+    assert landing_walk_on(plan, 1, landing_space(plan, 1)).depth_m == pytest.approx(1.8, abs=0.05)
+    window = landing_walk_on(plan, 1, landing_space(plan, 1, _pict_walls(1.45)))
+    assert window.depth_m == pytest.approx(1.45, abs=0.04)
+    assert window.min_m == pytest.approx(0.43) and window.max_m == pytest.approx(0.92, abs=0.04)
+
+
+def test_every_arrival_in_the_pict_window_lines_up_on_flight_two():
+    plan = pict(landing_w=1.8)
+    space = landing_space(plan, 1, _pict_walls(1.45))
+    assert landing_fit_problem(plan, lambda w: (w.min_m, 0.6, w.max_m), lambda i: space) is None
+
+
+@pytest.mark.parametrize("depth, refused", [(0.9, True), (1.0, False), (1.2, False)])
+def test_a_landing_is_refused_at_the_entry_by_its_free_depth(depth, refused):
+    plan = pict(landing_w=1.8)
+    space = landing_space(plan, 1, _pict_walls(depth))
+    problem = landing_fit_problem(plan, lambda w: (w.min_m,) if w.fits else "no room", lambda i: space)
+    assert (problem is not None) == refused, problem
+    if refused:
+        assert "landing" in problem and "flight 2" in problem
+
+
+def test_a_straight_landing_has_no_walk_on_window():
+    path = (("flight", (0.0, 0.0, 0.0), (2.0, 0.0, 1.2)), ("landing", (2.0, 0.0, 1.2), (3.0, 0.0, 1.2)),
+            ("flight", (3.0, 0.0, 1.2), (5.0, 0.0, 2.4)))
+    plan = pict(path=path, segment_meta=((1.1, 12), (1.0, None), (1.1, 12)))
+    assert not turning_landing(plan, 1)
+    assert landing_walk_on(plan, 1, landing_space(plan, 1)) is None
+
+
+def test_the_planner_merges_moves_and_bounds_its_back_moves():
+    from stair_align import AlignParams
+    plan = pict(landing_w=1.8)
+    space = landing_space(plan, 1, _pict_walls(1.0))
+    prior = plan_flights(plan)[1][1]
+    pe, ps = (-5.04, -4.62), (-5.57, -1.33)
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+    start = (pe[0] + 0.43 * math.cos(h), pe[1] + 0.43 * math.sin(h), h)
+    res = plan_alignment(start, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space,
+                         params=AlignParams(max_total_back_m=0.6))
+    assert not isinstance(res, AlignmentRefusal), res
+    prims = res.primitives
+    for a, b in zip(prims, prims[1:], strict=False):
+        assert not (isinstance(a, TurnInPlace) and isinstance(b, TurnInPlace))
+        assert not (isinstance(a, Straight) and isinstance(b, Straight) and (a.distance_m > 0) == (b.distance_m > 0))
+    assert sum(-p.distance_m for p in prims if isinstance(p, Straight) and p.distance_m < 0) <= 0.6 + 1e-9

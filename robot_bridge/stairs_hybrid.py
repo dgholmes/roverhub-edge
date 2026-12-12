@@ -22,11 +22,16 @@ StairsState.fallbacks and logged:
     robot in NO_PROGRESS_S at the foot) -> that flight is walked with the nav2
     walk's own centre-line goals: the same level gate at its end, the same
     deferred E-Stop and the same yaw lock. "No climb" (level all the way: the
-    wrong stairs) is NOT a fallback: it fails the step.
-  * Nav2 cannot reach a level goal (the approach, a landing line-up, the exit):
-    refused, no route, stalled outside its tolerance -> the controller's
-    primitives take the robot there: turn in place to face it, walk straight,
-    turn to the goal's heading (no crab).
+    wrong stairs) is NOT a fallback: it fails the step. Nor is a flight onto
+    a turning landing that Nav2's step-off cannot stop on (WALK-ON): refused
+    there, on level ground at its foot.
+  * Nav2 cannot reach a level goal (the approach, the exit; a landing's
+    line-up is never a Nav2 goal with an aligner): refused, no route, stalled
+    outside its tolerance -> the controller's primitives take the robot there:
+    turn in place to face it, walk straight, turn to the goal's heading (no
+    crab) -- ONLY if every sweep fits the free space (Nav2StairsTraversal.
+    _level_space: the landing's, or the goal floor's planning grid with the
+    flights masked). Otherwise refused, standing on level ground; never blind.
 
 WHO ANSWERS THE SENDER. While the controller walks a flight, every call of
 the sender's protocol (request_stop, estop_deferred, hold_now, stop_and_settle,
@@ -182,9 +187,20 @@ class HybridStairsTraversal(Nav2StairsTraversal):
 
     def _landing_arrive_m(self):
         """The controller walks the flights (its walk-on), Nav2 a fallback
-        flight (its step-off): every landing must line up from either."""
-        own = self.controller.landing_arrive_m() if self.controller is not None else ()
-        return tuple(own) + tuple(super()._landing_arrive_m())
+        flight (its step-off): every landing must line up from either. A
+        landing the controller cannot stop on refuses the staircase; one only
+        Nav2's step-off cannot stop on leaves that flight without its Nav2
+        fallback (_walk_flight_segment)."""
+        c = self.controller
+        base = super()._landing_arrive_m()
+
+        def arrivals(window):
+            own = c.landing_arrivals(window) if c is not None else ()
+            if isinstance(own, str):
+                return own
+            nav = base(window)
+            return tuple(own) + (() if isinstance(nav, str) else tuple(nav))
+        return arrivals
 
     async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
                                    may_continue: Callable[[], bool]) -> Optional[int]:
@@ -208,6 +224,13 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             if not may_continue() or self._deferred_estop or c.on_flight:
                 # Never decided with a stop pending or off level ground.
                 raise StairsStopped("stop", self._where(goals[i], True, plan), str(exc)) from None
+            window = getattr(self, "_windows", {}).get(seg + 1)
+            why = self._step_off_for(window) if window is not None else None
+            if isinstance(why, str):
+                # Nav2's step-off cannot stop on the landing this flight leads
+                # to: no fallback. Still on level ground at the foot.
+                raise RuntimeError(f"flight {n_flight}: the controller could not start ({exc}), and a Nav2 walk "
+                                   f"cannot stop on the landing after it: {why}") from None
             self._fallback(f"flight {n_flight}: the controller could not start ({exc}) -- walked with Nav2 goals")
             return None
         except StairsStopped as stopped:
@@ -283,8 +306,18 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         here = self._pose()
         if here is None:
             return False
-        prims = primitives_to(here, (goal.x, goal.y, goal.yaw))
+        # Never blind (2026-12-12): every sweep -- the turn to face the goal,
+        # the straight, the final turn -- checked against the free space of
+        # where the robot is. Not inside it: refused, and the robot stays
+        # standing where Nav2 left it, on level ground.
+        space = self._level_space(self._plan, goal) if self._plan is not None else "no plan"
+        if isinstance(space, str) or space is None:
+            self._fallback(f"{goal.label}: Nav2 ended {reason}, and the controller's walk is refused: {space}")
+            return False
+        prims = primitives_to(here, (goal.x, goal.y, goal.yaw), space)
         if prims is None:
+            self._fallback(f"{goal.label}: Nav2 ended {reason}, and the controller's turn-and-straight walk to it "
+                           "does not fit the free space -- refused, standing on level ground")
             return False
         self._fallback(f"{goal.label}: Nav2 ended {reason} -- reached with the controller's turn and straight walk")
         try:

@@ -35,19 +35,72 @@ the planner's reason (in StairsState.alignment and the log).
   first backs to 1.5 m from the top edge, detects, then lines up.
 - **Free space**: at the foot (or the top), the floor's planning grid
   (`planning.pgm`, unknown counts as blocked) with every flight masked from its
-  first riser; on a landing, the landing itself from the staircase's geometry
-  (its `width_m` deep). Every landing is checked at the entry, before
-  anything moves, from where the walker really stops coming off a flight:
-  the controller (and so the hybrid) ≈ 0.9 m past the last riser (half the
-  body, the level hold's creep, `STAIRS_CLEAR_TOP_M` 0.4); the nav2 walk
-  0.55 m. In the simulator a switchback landing must be **≥ 1.4 m deep** for
-  hybrid/controller (1.0–1.2 m refuse at the entry; lowering
-  `STAIRS_CLEAR_TOP_M` lowers it) and ≥ 1.0 m for nav2. PICT's is unmeasured
-  (detector replay r2 puts it at ≥ ~1.35 m): **measure it before the first
-  run**.
+  first riser. On a landing: the map's landing (`width_m` read as its depth
+  past the flight it comes off) **cut by the lower floor's planning grid** —
+  the stairwell's walls stand through every floor, so the grid has them.
+  PICT's map says 1.80 m; its grid is free only **1.44 / 1.46 / 1.42 m** ahead
+  of flight 1's top edge (at −0.4 / 0 / +0.4 m across), so 1.45 m is what the
+  walks use. No grid: the map's depth is trusted, with a warning in the log.
+- **The walk-on onto a turning landing** (an L or a switchback; operator's
+  rule 2026-12-12): the body's centre stops at least **0.43 m** past the
+  flight's last edge (half the body + 5 cm: the hind feet off the step) and
+  its front never comes within **0.15 m** of the far side of the landing's
+  free space, i.e. at most *free depth − 0.53 m* past the edge (PICT: 0.92 m).
+  Level not confirmed by that limit: **hold standing** there and call. The
+  controller measures its walk-on from the level event and cuts it to the
+  window (on PICT: level ≈ 0.6 m, then ≤ 0.29 m more); the nav2 walk puts its
+  step-off goal 0.68 m past the edge (Nav2 stops up to 0.25 m short, still
+  ≥ 0.43 m), cut to the window, tops up the last centimetres through the
+  drive, and extends (not level yet) through the drive in 0.15 m steps, never
+  past the window. A straight landing is walked through as before.
+- **Refused at the entry, never on the landing**: every landing is checked
+  before anything moves, with the same planner, from both ends of where that
+  walker stops coming off the flight. The refusal says which landing, its
+  free depth and why (`alignment refused: landing_too_small: …` or the
+  planner's `goal_does_not_fit` / `no_plan`).
+- **The planner** (`stair_align.plan_alignment`) tries square-up, direct and
+  via at every standoff first, then the multi-point lattice (turns of 10/30°,
+  ±0.05/0.15 m moves, back moves ≤ 0.4 m each and **≤ 1.2 m in all**) at the
+  two smallest standoffs; consecutive moves are merged. Every sweep is checked
+  against the free space, so it never crosses a masked flight or a blocked
+  cell. On a straight strip a 180° turn needs ≈ 0.9 m (the body's turning
+  disc); multi-point turns only help where the space is not a plain strip.
+- **Minimum landings** (simulator, `test_a_landing_walks_or_is_refused_at_the_entry`;
+  free depth = what is free straight ahead coming off the flight):
+
+  | Mode | 180° switchback | 90° L, going up | 90° L, going down |
+  |---|---|---|---|
+  | `hybrid`, `controller` | ≥ 1.16 m free (1.2 m walks, 1.1 m refuses) | 1.2 m walks, 1.1 m refuses | the free depth is the landing's width across flight 1: 1.1 m refuses |
+  | `nav2` | ≥ 1.0 m free (1.05 m walks, 1.0 m refuses) | 1.1 m walks | 1.1 m walks |
+
+  The controller's floor is where it confirms level coming off a flight
+  (`LEVEL_AT_M` 0.6 m: the 2026-11-29 straddle plus the hold's creep) plus
+  the 0.53 m front rule. **Measure on hardware where level is confirmed**: if
+  it is nearer 0.5 m the controller's minimum drops to ≈ 1.06 m. PICT (1.45 m)
+  walks in every mode, both ways, in the simulator.
 - **The moves**: the controller's turn in place and straight walk (`hybrid`,
-  `controller`); Nav2 goals in `nav2` mode (a turn = a goal at the same spot
-  with the new heading).
+  `controller`). In `nav2` mode Nav2 brings the robot to the line-up point,
+  and every turn and every straight up to 0.5 m (all moves on a landing) go
+  through the bridge's drive channel (the stairs controller's
+  `run_primitives` over `/joy` or gRPC, built in nav2 mode for this alone):
+  Nav2's goal checker ends a goal within 0.35 rad of its yaw
+  (`nav2_quad.yaml`), so goals alone can never make 3°. A drive that will not
+  move the robot falls back to Nav2 goals (once per walk, reported) — and the
+  3° line-up then refuses.
+- **On a landing the line-up is never a Nav2 walk to an approach point**
+  (hybrid and nav2): it plans from where the robot came off the flight, the
+  pose checked at the entry.
+- **The descent's anchor** (`stairs_step.plan_for_staircase`): `exit_pose`
+  is "level, past the last riser" — on PICT 0.60 m past it. When both floors
+  have a usable placement (confirmed, or `same_source`; never stale) the
+  descent's start is carried into the lower floor's frame exactly. Without
+  one, the top riser is only ASSUMED (logged at ERROR): every walker backs
+  off to see the drop and re-anchors on the detector's confirmed drop edge
+  (gap along the flight measured, up to 1.2 m in front or 0.3 m behind;
+  across within 0.2 m and heading within 8°), reported in
+  StairsState.fallbacks ("descent anchored on the detector's drop edge …
+  0.60 m from the top riser"); no confirmed edge, or no detector: refused at
+  the top before anything moves.
 - `STAIRS_LIDAR_STANDING_HEIGHT_M` (0.567, measured 2026-12-11): the lidar's
   height above the floor standing. Re-measure after a remount.
 
@@ -63,9 +116,13 @@ StairsState.fallbacks and an error line in the log:
 - Nav2 cannot reach a level goal (`nav2_aborted`, `nav2_rejected`,
   `no_route`, `unreachable`, `no_progress`, `reached_nearest`, `leg_timeout`,
   `off_target`): the controller turns to face it, walks straight, turns to its
-  heading. A zone or map refusal (`REJECTED_NAV_*`) or a cancel never falls
-  back. This straight walk does not check the grid or the costmap: Nav2 said
-  no route, and the controller walks it blind (Dobot's own avoidance only).
+  heading — **only if every sweep fits the free space** (2026-12-12): the
+  landing's for a landing goal, else the goal's floor's planning grid round
+  the robot and the goal with every flight masked (carried into the upper
+  floor's frame through the placements for the exit). It does not fit, or
+  there is no grid: refused, reported, the robot standing where Nav2 left it
+  on level ground. A zone or map refusal (`REJECTED_NAV_*`) or a cancel never
+  falls back. The live costmap is not consulted (the grid is the map's).
 - The controller's drive will not move the robot for a line-up: its moves go
   out as Nav2 goals.
 
@@ -98,21 +155,18 @@ simulator, `tests/stairs_sim.py`):
 - the whole hybrid on PICT: the controller's flights through `/joy`, the hand-
   over to Nav2 on each landing, the floor switch at the top;
 - the line-up loop's reach with the real turn and straight errors, and how
-  long it takes; whether 0.6 m approach plus the line-up fits PICT's landing
-  (its depth is unmeasured; the simulator assumes 1.4 m — at 1.2 m the
-  controller's 0.4 m walk-on past level leaves the tail off the landing);
+  long it takes, on PICT's 1.45 m landing;
+- **where level is confirmed coming off a flight** (the controller's
+  `LEVEL_AT_M`, 0.6 m assumed) and how far odometry's "along" drifts on a
+  flight: the walk-on's far limit and the hind-clear check both read it;
 - the detector agreeing at the foot (0.88 m first-riser distance, within
-  0.10 m / 4° on the bag) and from 1.5 m at the top going down;
-- **nav2 mode's line-up**: Nav2 succeeds a goal within 0.35 rad of its yaw
-  (`nav2_quad.yaml`), so a turn smaller than 20° is never made and the 3° line-
-  up can never be met — in the simulator with that tolerance, `nav2` mode
-  refuses every staircase. Use `hybrid` (or tighten the tolerance for these
-  goals) before using `nav2` mode with the line-up;
-- **the descent's anchor**: a descent's prior on the upper floor is carried
-  from the top riser through `exit_pose`, which stairs_step assumes stands at
-  that riser. With `exit_pose` 0.6 m past it (the simulator), the prior is
-  0.6 m off and a working detector DISAGREES: refused at the top. Place
-  `exit_pose` at the top riser, or give the gap, before descending;
+  0.10 m / 4° on the bag), from 1.5 m at the top going down, and its drop
+  edge when a descent has no usable placement;
+- **nav2 mode's line-up through the drive**: turns below `/joy`'s floor
+  (≈ 0.18 rad/s in place) are duty-cycled; how close the real robot gets to
+  3° that way is unmeasured;
+- that the lower floor's planning grid really shows the stairwell walls at
+  the landing's height on other sites (PICT's does);
 - the duty-cycled `/joy` trim on a flight (does a 0.1 s tick at 0.37 rad/s
   read as a wobble?).
 

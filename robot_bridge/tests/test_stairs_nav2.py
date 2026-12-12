@@ -21,12 +21,15 @@ PATH = (
     ("flight", (2.5, 1.0, 1.5), (0.5, 1.0, 3.0)),
 )
 EXIT = (10.0, 20.0, math.pi / 2)   # upper floor frame
+# The landing's depth past flight 1's top (WALK-ON): deep enough for the
+# full step-off. A tight one is the simulator's (test_stairs_sim).
+META = ((None, None), (1.6, None), (None, None))
 
 
 def plan_up(**kw):
     base = dict(zone_id="sc1", zone_name="Main stairs", direction="up", entry_xy=(-0.3, 0.0), heading_rad=0.0,
                 length_m=5.5, speed_ratio=30, lower_floor=0, upper_floor=1, path=PATH, staircase_id="sc1",
-                exit_pose=EXIT)
+                exit_pose=EXIT, segment_meta=META)
     base.update(kw)
     return StairsPlan(**base)
 
@@ -35,7 +38,8 @@ def plan_down():
     path = tuple((k, e, s) for k, s, e in reversed(PATH))
     return StairsPlan(zone_id="sc1", zone_name="Main stairs", direction="down", entry_xy=(EXIT[0], EXIT[1]),
                       heading_rad=-math.pi / 2, length_m=5.5, speed_ratio=30, lower_floor=0, upper_floor=1,
-                      path=path, staircase_id="sc1", entry_in_geometry=(0.5, 1.0, 0.0))
+                      path=path, staircase_id="sc1", entry_in_geometry=(0.5, 1.0, 0.0),
+                      segment_meta=tuple(reversed(META)))
 
 
 def pose(x, y, deg=0.0):
@@ -336,7 +340,9 @@ async def test_down_switches_to_the_lower_floor_first_then_walks_down_the_centre
     assert source == (pytest.approx(EXIT[0]), pytest.approx(EXIT[1]), pytest.approx(-math.pi / 2))
     assert all(after == 1 for _e, after in events)                                  # every goal after the switch
     assert [(round(g.x, 3), round(g.y, 3), g.kind) for g in walker.goals] == [
-        (-0.05, 1.0, "align"), (1.5, 1.0, "flight"), (2.5, 1.0, "flight"), (3.05, 1.0, "landing"),
+        # The step-off onto the turning landing: 0.68 m past the edge, so
+        # Nav2 stopping 0.25 m short still leaves the hind feet off (WALK-ON).
+        (-0.05, 1.0, "align"), (1.5, 1.0, "flight"), (2.5, 1.0, "flight"), (3.18, 1.0, "landing"),
         (3.05, 0.0, "landing"), (1.667, 0.0, "flight"), (0.833, 0.0, "flight"), (0.0, 0.0, "flight"),
         (-0.55, 0.0, "clear")]
     assert all(g.floor == 0 for g in walker.goals)
@@ -392,7 +398,8 @@ async def test_run_stairs_binds_the_walk_and_reports_a_mid_staircase_stop():
         blockId, direction, zoneId, staircaseId, speedRatio = "st", "up", None, "sc1", 30
     staircase = SimpleNamespace(
         staircase_id="sc1", label="Main", lower_floor=0, upper_floor=1,
-        path=[SimpleNamespace(kind=k, start_xyz=s, end_xyz=e) for k, s, e in PATH],
+        path=[SimpleNamespace(kind=k, start_xyz=s, end_xyz=e, width_m=m[0])
+              for (k, s, e), m in zip(PATH, META, strict=True)],
         entry_pose={"x_m": -0.3, "y_m": 0.0, "yaw_rad": 0.0}, exit_pose={"x_m": 10.0, "y_m": 20.0, "yaw_rad": 1.0})
     walker.here = pose(-0.3, 0.0, 0.0)
 

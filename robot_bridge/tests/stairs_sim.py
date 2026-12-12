@@ -51,10 +51,14 @@ FLIGHT_W = 1.1
 PATH = (("flight", (-5.57, -1.33, 0.0), (-5.04, -4.62, 1.97)),
         ("landing", (-5.04, -4.62, 1.97), (-3.76, -4.42, 1.97)),
         ("flight", (-3.76, -4.42, 1.97), (-4.16, -1.0, 3.99)))
-META = ((FLIGHT_W, 12), (1.4, None), (FLIGHT_W, 12))
-# The landing's depth along flight 1 is unmeasured. Detector replay r2 (2026-12-12): standing on it
-# facing along flight 1, the wall was 0.97 m ahead of base_link, and base_link was at least half a body
-# (0.38 m) past the last riser -- so >= ~1.35 m deep. 1.4 m here.
+# The map's landing `width_m` (map-pict-multi-floor-c29507, stairs-0-1-1): 1.798 m -- landing_polygons
+# reads it as the depth past flight 1's top. The planning grid round the landing (floor 0's
+# planning.pgm, probed 2026-12-12) is free only 1.44 / 1.46 / 1.42 m ahead of flight 1's top edge at
+# lateral -0.4 / 0 / +0.4 m, and from -0.6 to +1.9 m across (flight 2's centre line is +1.29 m): the
+# wall is there, and the landing the walkers may use is the map's cut by the grid.
+META = ((FLIGHT_W, 12), (1.8, None), (FLIGHT_W, 12))
+PICT_DEPTH_M = 1.45
+PICT_ACROSS = (-0.6, 1.9)
 EXIT = (10.0, 20.0, math.pi / 2)            # the top of flight 2, facing up it, in 3F's frame
 LOWER, UPPER = 2, 3
 LEVELS = (0.0, 1.97, 3.99)
@@ -82,14 +86,89 @@ def shifted_path(dx=0.0, dy=0.0):
     return tuple((k, (s[0] + dx, s[1] + dy, s[2]), (e[0] + dx, e[1] + dy, e[2])) for k, s, e in PATH)
 
 
-def placements(gap=EXIT_GAP_M):
+def _axes(s, e):
+    """(along, across) of a point in a segment's axes from its END."""
+    h = _h(s, e)
+    c, n = math.cos(h), math.sin(h)
+    return lambda x, y: ((x - e[0]) * c + (y - e[1]) * n, -(x - e[0]) * n + (y - e[1]) * c)
+
+
+def _box(s, e, depth, across):
+    """The landing's TRUE free floor: `depth` past flight 1's top edge (s, e:
+    flight 1), `across` = (min, max) either side of its centre line."""
+    h = _h(s, e)
+    c, n = math.cos(h), math.sin(h)
+
+    def pt(a, b):
+        return (e[0] + a * c - b * n, e[1] + a * n + b * c)
+    # From 5 cm behind the top edge: the last tread is the landing's level,
+    # and flight 2's first riser may stand a little either side of the line.
+    return [pt(-0.05, across[0]), pt(depth, across[0]), pt(depth, across[1]), pt(-0.05, across[1])]
+
+
+@dataclasses.dataclass(frozen=True)
+class Well:
+    """A stairwell: two flights and a landing (lower floor's frame, bottom ->
+    top), the map's segment metadata, and the TRUTH: the landing's free floor
+    (`box`, a polygon at the landing's height) -- the walls round it stand
+    through every floor, so the lower floor's planning grid has them."""
+    path: tuple
+    meta: tuple
+    box: tuple
+    name: str = "PICT"
+
+    @property
+    def top_anchor(self):
+        h = _h(self.path[2][1], self.path[2][2])
+        e = self.path[2][2]
+        return (e[0] + EXIT_GAP_M * math.cos(h), e[1] + EXIT_GAP_M * math.sin(h), h)
+
+    @property
+    def bottom(self):
+        s, e = self.path[0][1], self.path[0][2]
+        return (s[0], s[1], _h(s, e))
+
+    @property
+    def levels(self):
+        return (self.path[0][1][2], self.path[1][1][2], self.path[2][2][2])
+
+
+def pict(depth=PICT_DEPTH_M, map_depth=1.8, across=PICT_ACROSS):
+    """PICT's 2F-3F switchback: the map says `map_depth`, the walls stand
+    `depth` past flight 1's top."""
+    return Well(PATH, ((FLIGHT_W, 12), (map_depth, None), (FLIGHT_W, 12)),
+                tuple(_box(PATH[0][1], PATH[0][2], depth, across)), f"PICT {depth:.2f} m")
+
+
+def switchback(depth):
+    """PICT's switchback with a `depth` m landing, honestly mapped."""
+    return pict(depth=depth, map_depth=depth)
+
+
+def l_landing(size, side=1):
+    """A 90 deg (L) turn: flight 1 along +x, a square landing `size` deep and
+    the flight's width across, flight 2 leaving its left (side=1) or right
+    (side=-1) edge at its middle. The map's landing is honestly `size`."""
+    half = FLIGHT_W / 2
+    f1 = ((0.0, 0.0, 0.0), (3.3, 0.0, 1.97))
+    start2 = (3.3 + size / 2, side * half, 1.97)
+    end2 = (start2[0], start2[1] + side * 3.3, 3.99)
+    path = (("flight",) + f1, ("landing", f1[1], start2), ("flight", start2, end2))
+    return Well(path, ((FLIGHT_W, 12), (size, None), (FLIGHT_W, 12)),
+                tuple(_box(f1[0], f1[1], size, (-half, half))), f"L {size:.2f} m {'left' if side > 0 else 'right'}")
+
+
+PICT = pict()
+
+
+def placements(gap=EXIT_GAP_M, path=PATH):
     """The building's placements ({floor: Placement}) that make the upper
     floor's frame the sim's: the lower floor's pose `gap` past the top of
     flight 2 is EXIT on the upper floor. A rotated, shifted frame, so an
     inverted transform cannot pass."""
     from floors import Placement
-    h = _H2
-    top = (PATH[2][2][0] + gap * math.cos(h), PATH[2][2][1] + gap * math.sin(h), h)
+    h = _h(path[2][1], path[2][2])
+    top = (path[2][2][0] + gap * math.cos(h), path[2][2][1] + gap * math.sin(h), h)
     b = top[2] - EXIT[2]
     dx = top[0] - (math.cos(b) * EXIT[0] - math.sin(b) * EXIT[1])
     dy = top[1] - (math.sin(b) * EXIT[0] + math.cos(b) * EXIT[1])
@@ -109,30 +188,41 @@ def staircase(path=PATH, meta=META, exit_pose=EXIT):
                            exit_pose=SimpleNamespace(x_m=exit_pose[0], y_m=exit_pose[1], yaw_rad=exit_pose[2]))
 
 
-def _built(direction, path, meta, anchor):
-    known = {"placement": placements(), "none": None,
-             "stale": {**placements(), UPPER: dataclasses.replace(placements()[UPPER], status="stale")}}[anchor]
+def _built(direction, path, meta, anchor, well=None):
+    if well is not None:
+        path, meta = well.path, well.meta
+    known = {"placement": placements(path=path), "none": None,
+             "stale": {**placements(path=path), UPPER: dataclasses.replace(placements(path=path)[UPPER],
+                                                                        status="stale")}}[anchor]
     plan = plan_for_staircase(SimpleNamespace(direction=direction, speedRatio=10), staircase(path, meta), known)
     return dataclasses.replace(plan, zone_name="PICT stairs")
 
 
-def plan_up(path=PATH, meta=META, anchor="placement"):
-    """Through the bridge's own builder (stairs_step.plan_for_staircase)."""
-    return _built("up", path, meta, anchor)
+def plan_up(path=PATH, meta=META, anchor="placement", well=None):
+    """Through the bridge's own builder (stairs_step.plan_for_staircase).
+    `well`: its path and metadata instead."""
+    return _built("up", path, meta, anchor, well)
 
 
-def plan_down(path=PATH, meta=META, anchor="placement"):
+def plan_down(path=PATH, meta=META, anchor="placement", well=None):
     """The descent through stairs_step.plan_for_staircase. `anchor`:
     "placement" (usable placements: exit_pose carried exactly, EXIT_GAP_M
     past the top riser), "none" / "stale" (no usable placement: the top
     riser is ASSUMED until the detector confirms the drop edge)."""
-    return _built("down", path, meta, anchor)
+    return _built("down", path, meta, anchor, well)
 
 
 class World:
     """Truth, a manual clock, odometry with errors."""
 
-    def __init__(self, pose, level=0.0, floor=LOWER):
+    def __init__(self, pose, level=0.0, floor=LOWER, well=PICT):
+        self.well = well
+        self.flights = (well.path[0], well.path[2])
+        self.levels = well.levels
+        self.top_anchor = well.top_anchor
+        self.box = np.asarray(well.box, float)
+        self.collisions: List[tuple] = []     # (t, corner) outside the landing's walls
+        self.turned_on_flight: List[float] = []   # turns in place with a foot on a step
         self.t = 0.0
         self.x, self.y, self.yaw = pose
         self.level = level
@@ -158,7 +248,7 @@ class World:
     def _connected(self):
         """The flights that touch the robot's level (both, on the landing)."""
         out = []
-        for idx, (_k, s, e) in enumerate((PATH[0], PATH[2])):
+        for idx, (_k, s, e) in enumerate(self.flights):
             if self.cur == idx or abs(self.level - s[2]) < 0.01 or abs(self.level - e[2]) < 0.01:
                 out.append((idx, s, e))
         return out
@@ -176,12 +266,12 @@ class World:
         f = self.flight_at(p)
         if f is not None:
             idx, frac = f
-            _k, s, e = (PATH[0], PATH[2])[idx]
+            _k, s, e = self.flights[idx]
             n = 12
             return s[2] + (e[2] - s[2]) * min(1.0, math.ceil(frac * n - 1e-9) / n)
         if self.cur is not None:
             # Off the end of the flight the robot is on: that end's ground.
-            _k, s, e = (PATH[0], PATH[2])[self.cur]
+            _k, s, e = self.flights[self.cur]
             along, _across, run = self._along(p, s, e)
             return e[2] if along > run else s[2]
         return self.level
@@ -201,7 +291,35 @@ class World:
         zs = [self.z_at(p) for p in self.ends()]
         if abs(zs[0] - zs[1]) > 0.01:
             return True
-        return any(all(abs(z - lv) > 0.01 for lv in LEVELS) for z in zs)
+        return any(all(abs(z - lv) > 0.01 for lv in self.levels) for z in zs)
+
+    def corners(self):
+        """The body's four corners (+-0.38 m, +-0.185 m)."""
+        c, s_ = math.cos(self.yaw), math.sin(self.yaw)
+        return [(self.x + a * c - b * s_, self.y + a * s_ + b * c) for a in (HALF_BODY, -HALF_BODY)
+                for b in (0.185, -0.185)]
+
+    def _check_walls(self) -> None:
+        """Ground truth: no corner of the body past the landing's walls. A
+        corner is fine over a flight, inside the landing's box, behind
+        flight 1's bottom (2F) or beyond flight 2's top (3F)."""
+        if not (self.cur is not None or abs(self.level - self.levels[1]) < 0.01):
+            return
+        (_k1, s1, e1), (_k2, s2, e2) = self.flights
+        for p in self.corners():
+            a1, _c1, _r1 = self._along(p, s1, e1)       # from flight 1's foot
+            a2, c2, r2 = self._along(p, s2, e2)
+            if a1 <= 0.01 or (a2 >= r2 - 0.01 and abs(c2) <= FLIGHT_W):
+                continue
+            over = False
+            for _k, s, e in self.flights:
+                a, c, r = self._along(p, s, e)
+                over = over or (0.0 <= a <= r and abs(c) <= FLIGHT_W / 2 + 0.02)
+            if over:
+                continue
+            from stair_align import _point_in_polygon
+            if not _point_in_polygon(np.array([p[0]]), np.array([p[1]]), self.box)[0]:
+                self.collisions.append((round(self.t, 2), (round(p[0], 3), round(p[1], 3))))
 
     def _update_level(self) -> None:
         self.was_on_flight = getattr(self, "was_on_flight", False) or self.on_flight()
@@ -210,14 +328,18 @@ class World:
         if self.on_flight():
             if on is not None:
                 self.cur = on
+            self._check_walls()
             return
         zs = [self.z_at(p) for p in self.ends()]
-        self.level = min(LEVELS, key=lambda lv: abs(lv - zs[0]))
+        self.level = min(self.levels, key=lambda lv: abs(lv - zs[0]))
         self.cur = None
+        self._check_walls()
 
     # --- motion ---------------------------------------------------------------
     def move(self, dx_body, dyaw):
         """Truth moves; odometry sees 97 % of the distance and 0.5 deg/m extra yaw."""
+        if abs(dx_body) < 1e-6 and abs(dyaw) > 1e-6 and self.on_flight():
+            self.turned_on_flight.append(round(self.t, 2))
         self.x += dx_body * math.cos(self.yaw)
         self.y += dx_body * math.sin(self.yaw)
         self.yaw = _wrap(self.yaw + dyaw)
@@ -247,7 +369,7 @@ class World:
     def map_pose(self):
         """The truth in the active floor's map frame."""
         p = (self.x, self.y, self.yaw)
-        return p if self.floor == LOWER else carry(p, TOP_ANCHOR, EXIT)
+        return p if self.floor == LOWER else carry(p, self.top_anchor, EXIT)
 
     def position(self):
         x, y, yaw = self.map_pose()
@@ -256,7 +378,7 @@ class World:
     def set_map_pose(self, x, y, yaw):
         """Nav2's walk moved the robot here (map frame); odometry follows
         the same displacement, in its own frame."""
-        p = (x, y, yaw) if self.floor == LOWER else carry((x, y, yaw), EXIT, TOP_ANCHOR)
+        p = (x, y, yaw) if self.floor == LOWER else carry((x, y, yaw), EXIT, self.top_anchor)
         dx, dy = p[0] - self.x, p[1] - self.y
         c, s_ = math.cos(self.oyaw - self.yaw), math.sin(self.oyaw - self.yaw)
         self.ox += c * dx - s_ * dy
@@ -403,7 +525,7 @@ class SimLink:
                 continue
             ascent = _h(s, e)
             for edge in ((s[0], s[1], ascent), (e[0], e[1], ascent)):
-                mp = edge if self.world.floor == LOWER else carry(edge, TOP_ANCHOR, EXIT)
+                mp = edge if self.world.floor == LOWER else carry(edge, self.world.top_anchor, EXIT)
                 d = math.hypot(mp[0] - px, mp[1] - py)
                 if best is None or d < best[0]:
                     best = (d, mp)
@@ -485,14 +607,50 @@ def open_free_space(floor, centre, masks):
                                 masks)
 
 
+def walled_free_space(well, obstacles=()):
+    """The planning grids: the upper floor open; the lower floor open except
+    the stairwell's walls -- every cell past flight 1's top edge that is
+    neither the landing's true floor (`well.box`) nor over a flight (the
+    backend opens the stairs in the grid; the walks mask them)."""
+    from stair_align import _point_in_polygon
+    (_k1, s1, e1), (_k2, s2, e2) = well.path[0], well.path[2]
+    box = np.asarray(well.box, float)
+
+    def flight_poly(s, e):
+        h = _h(s, e)
+        n = (-math.sin(h) * FLIGHT_W / 2, math.cos(h) * FLIGHT_W / 2)
+        return np.array([(s[0] + n[0], s[1] + n[1]), (e[0] + n[0], e[1] + n[1]), (e[0] - n[0], e[1] - n[1]),
+                         (s[0] - n[0], s[1] - n[1])])
+    flights = [flight_poly(s1, e1), flight_poly(s2, e2)]
+    to_axes = _axes(s1, e1)
+
+    def free_space(floor, centre, masks):
+        origin = (centre[0] - 10.0, centre[1] - 10.0)
+        free = np.ones((400, 400), bool)
+        if floor == LOWER:
+            xs = origin[0] + (np.arange(400) + 0.5) * 0.05
+            ys = origin[1] + (np.arange(400) + 0.5) * 0.05
+            xx, yy = np.meshgrid(xs, ys)
+            along, _across = to_axes(xx, yy)
+            keep = _point_in_polygon(xx, yy, box)
+            for f in flights:
+                keep |= _point_in_polygon(xx, yy, f)
+            free = ~((along > 0.0) & ~keep)
+            for ob in obstacles:
+                free &= ~_point_in_polygon(xx, yy, np.asarray(ob, float))
+        return free_space_from_grid(Grid(free, 0.05, origin), centre, masks)
+    return free_space
+
+
 class Sim:
     """One robot, one mode, the real CommandSender + SafetyManager."""
 
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
-                 refuse=(), detect=True, truth_path=PATH, align=True, yaw_tol=0.35, ratio_refuse=False,
-                 nav2_mover=True):
+                 refuse=(), detect=True, truth_path=None, align=True, yaw_tol=0.35, ratio_refuse=False,
+                 nav2_mover=True, well=PICT, obstacles=()):
         self.mode = mode
-        self.world = World(start, level=level, floor=floor)
+        self.world = World(start, level=level, floor=floor, well=well)
+        truth_path = truth_path or well.path
         self.world.moves = moves
         self.nav = SimNav()
         self.nav2 = SimNav2(self.world, self.nav, refuse=refuse, yaw_tol=yaw_tol)
@@ -507,7 +665,7 @@ class Sim:
                                     velocity_driver=SenderDrive())
         self.persisted = []
         w = self.world
-        aligner = StairsAligner(link=self.link, free_space=open_free_space, in_thread=False) if align else None
+        aligner = StairsAligner(link=self.link, free_space=walled_free_space(well, obstacles), in_thread=False) if align else None
         self.drive = SimDrive(w, refuse=drive_refuse)
         # Every mode has the controller: it walks (controller), walks the
         # flights (hybrid), or only makes the line-up's moves (nav2's mover).
@@ -517,7 +675,7 @@ class Sim:
             odometry=w.odometry, position=w.position, posture=lambda: "upright",
             estop_active=lambda: self.safety.estop_active, switch_floor=self.switcher,
             persist=self.persisted.append, voice=self.voice, active_floor=lambda: w.floor,
-            driver=self.drive, aligner=aligner if mode == "controller" else None,
+            driver=self.drive, aligner=aligner,
             clock=w.clock, sleep=w.sleep)
         kw = dict(position=w.position, switch_floor=self.switcher, active_floor=lambda: w.floor, nav=self.nav,
                   link=self.link, clear_m=0.4, speed_mps=0.2, safety=self.safety, odometry=w.odometry,
@@ -557,15 +715,21 @@ class Sim:
         bad = [s for s in self.adapter.states_on_flight if s in FORBIDDEN_ON_FLIGHT]
         assert not bad, f"sent {bad} with a foot on a flight"
 
+    def stayed_inside(self):
+        """Ground truth: no corner past the landing's walls, no turn in place
+        with a foot on a step."""
+        assert not self.world.collisions, f"{self.world.well.name}: past the walls at {self.world.collisions[:5]}"
+        assert not self.world.turned_on_flight, f"turned in place on a flight at {self.world.turned_on_flight[:5]}"
 
-def foot_of_flight_one(back=1.6, lateral=0.2, yaw_off=0.25):
+
+def foot_of_flight_one(back=1.6, lateral=0.2, yaw_off=0.25, well=PICT):
     """Standing on 2F in front of flight 1, a little off its centre line."""
-    x, y, h = BOTTOM
+    x, y, h = well.bottom
     return (x - back * math.cos(h) - lateral * math.sin(h), y - back * math.sin(h) + lateral * math.cos(h),
             _wrap(h + yaw_off))
 
 
-def top_of_flight_two(back=1.0, yaw_off=-0.2):
+def top_of_flight_two(back=1.0, yaw_off=-0.2, well=PICT):
     """Standing on 3F behind the top of flight 2, facing down it (lower frame)."""
-    x, y, h = TOP_ANCHOR
+    x, y, h = well.top_anchor
     return (x + back * math.cos(h), y + back * math.sin(h), _wrap(h + math.pi + yaw_off))

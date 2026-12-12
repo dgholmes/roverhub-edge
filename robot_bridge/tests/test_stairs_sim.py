@@ -11,10 +11,11 @@ from stairs_step import StairsStopped
 MODES = ("hybrid", "controller", "nav2")
 
 
-def _sim(make_config, mode, down=False, **kw):
+def _sim(make_config, mode, down=False, well=S.PICT, **kw):
     if down:
-        return S.Sim(make_config, mode, start=S.top_of_flight_two(), level=3.99, floor=S.UPPER, **kw)
-    return S.Sim(make_config, mode, start=S.foot_of_flight_one(), **kw)
+        return S.Sim(make_config, mode, start=S.top_of_flight_two(well=well), level=well.levels[2], floor=S.UPPER,
+                     well=well, **kw)
+    return S.Sim(make_config, mode, start=S.foot_of_flight_one(well=well), well=well, **kw)
 
 
 async def _walk(sim, plan, limit_s=400.0, task=None):
@@ -53,7 +54,7 @@ def _flight(sim, idx):
 def _frac(sim):
     """How far up the flight the robot's centre is (0..1)."""
     w = sim.world
-    _k, s, e = (S.PATH[0], S.PATH[2])[w.cur]
+    _k, s, e = w.flights[w.cur]
     along, _a, run = w._along((w.x, w.y), s, e)
     return along / run
 
@@ -68,6 +69,7 @@ async def test_up_2f_to_3f(make_config, mode):
     assert w.max_pitch_deg > 20
     sim.never_cut_on_a_flight()
     assert [c[0] for c in sim.switcher.calls] == [S.UPPER]
+    sim.stayed_inside()
     if mode != "controller":
         # The walk ends at the exit pose on 3F.
         x, y, _yaw = w.map_pose()
@@ -84,7 +86,51 @@ async def test_down_3f_to_2f(make_config, mode):
     assert w.floor == S.LOWER and abs(w.level) < 1e-6 and not w.on_flight()
     sim.never_cut_on_a_flight()
     assert [c[0] for c in sim.switcher.calls] == [S.LOWER]
+    sim.stayed_inside()
     print(mode, "down", round(w.t, 1), "s")
+
+
+# --- tight landings (WALK-ON; the landing is the map's cut by the planning grid) ----------------
+
+LANDINGS = [S.switchback(d) for d in (0.9, 1.0, 1.05, 1.1, 1.2, 1.3, 1.4)] + [
+    S.l_landing(d) for d in (1.1, 1.2, 1.4)] + [S.l_landing(1.2, side=-1)]
+WALKED = {}
+
+
+async def _landing_walk(make_config, mode, well, down):
+    sim = _sim(make_config, mode, down=down, well=well)
+    plan = S.plan_down(well=well) if down else S.plan_up(well=well)
+    task = await _walk(sim, plan, limit_s=900)
+    err = task.exception()
+    w = sim.world
+    if err is None:
+        assert w.floor == (S.LOWER if down else S.UPPER) and not w.on_flight()
+    else:
+        # Refused at the ENTRY, before a foot touched a step, with the reason.
+        assert not w.was_on_flight, f"{well.name} {mode}: stopped on the stairs: {err}"
+        assert "alignment refused" in str(err) and "landing" in str(err), str(err)
+    sim.never_cut_on_a_flight()
+    sim.stayed_inside()
+    WALKED[(mode, well.name, down)] = "walks" if err is None else f"refused: {str(err)[:90]}"
+    return err
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("well", LANDINGS, ids=[w.name for w in LANDINGS])
+async def test_a_landing_walks_or_is_refused_at_the_entry(make_config, mode, well, down):
+    err = await _landing_walk(make_config, mode, well, down)
+    print(mode, well.name, "down" if down else "up", "->", WALKED[(mode, well.name, down)])
+    del err
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
+@pytest.mark.parametrize("mode", MODES)
+async def test_the_pict_landing_as_measured_walks(make_config, mode, down):
+    """The map's 1.80 m landing cut to the grid's 1.45 m: walked, inside
+    the walls, in every mode, both ways."""
+    err = await _landing_walk(make_config, mode, S.PICT, down)
+    assert err is None
 
 
 # --- E-Stops ----------------------------------------------------------------------------------
@@ -238,13 +284,44 @@ async def test_hybrid_with_a_drive_that_cannot_move_the_robot_is_refused_at_the_
     assert any("line-up" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
 
 
-async def test_hybrid_nav2_refusing_the_landing_line_up_goal_falls_back_to_the_controller(make_config):
-    sim = _sim(make_config, "hybrid", refuse=("Stairs: line up on flight 2",))
+@pytest.mark.parametrize("mode", ["hybrid", "nav2"])
+async def test_a_landing_line_up_is_never_a_nav2_goal(make_config, mode):
+    """With an aligner the landing's line-up plans from where the robot came
+    off the flight (the pose checked at the entry): no blind Nav2 walk to an
+    approach point first."""
+    sim = _sim(make_config, mode)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    assert not [g.label for g in sim.nav2.goals if g.label.startswith("Stairs: line up on flight 2")]
+    sim.stayed_inside()
+
+
+async def test_hybrid_nav2_refusing_the_align_goal_falls_back_to_the_controller_inside_the_grid(make_config):
+    sim = _sim(make_config, "hybrid", refuse=("Stairs: line up on flight 1",))
     task = await _walk(sim, S.plan_up())
     task.result()
     assert sim.world.floor == S.UPPER
     assert len(sim.walk_obj.fallbacks) == 1 and "Nav2 ended nav2_rejected" in sim.walk_obj.fallbacks[0]
     sim.never_cut_on_a_flight()
+    sim.stayed_inside()
+
+
+async def test_hybrid_fallback_whose_sweep_does_not_fit_the_grid_is_refused_on_level_ground(make_config):
+    """Problem 4: the controller's turn-and-straight to a goal Nav2 refused
+    is checked against the planning grid. A pillar between the robot and the
+    align goal: refused, standing where Nav2 left it, never blind."""
+    x, y, h = S.PICT.bottom
+    gx, gy = x - 0.55 * math.cos(h), y - 0.55 * math.sin(h)          # the align goal
+    sx, sy, _ = S.foot_of_flight_one()
+    mx, my = (gx + sx) / 2, (gy + sy) / 2
+    pillar = [(mx - 0.15, my - 0.15), (mx + 0.15, my - 0.15), (mx + 0.15, my + 0.15), (mx - 0.15, my + 0.15)]
+    sim = _sim(make_config, "hybrid", refuse=("Stairs: line up on flight 1",), obstacles=(pillar,))
+    task = await _walk(sim, S.plan_up())
+    with pytest.raises(RuntimeError, match="line up on flight 1"):
+        task.result()
+    assert not sim.world.was_on_flight
+    assert any("does not fit the free space" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
+    assert not sim.drive.sent or all(v == (0.0, 0.0, 0.0) for v in sim.drive.sent)
 
 
 # --- refusals before stepping on --------------------------------------------------------------------
@@ -252,7 +329,9 @@ async def test_hybrid_nav2_refusing_the_landing_line_up_goal_falls_back_to_the_c
 
 @pytest.mark.parametrize("mode", MODES)
 async def test_a_detector_that_disagrees_with_the_map_refuses_before_the_first_step(make_config, mode):
-    sim = _sim(make_config, mode)
+    # A roomy stairwell: the shifted map's landing still fits, so it is the
+    # detector that refuses.
+    sim = _sim(make_config, mode, well=S.pict(depth=3.0, across=(-3.0, 4.0)))
     wrong_map = S.plan_up(path=S.shifted_path(0.45, 0.0))      # the map's staircase 0.45 m off
     task = await _walk(sim, wrong_map)
     with pytest.raises(RuntimeError, match="detector disagrees with the map"):

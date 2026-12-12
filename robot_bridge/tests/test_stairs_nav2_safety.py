@@ -34,7 +34,7 @@ def plan_up():
     # One floor (no switch): the walk ends past the top.
     return StairsPlan(zone_id="sc1", zone_name="Main stairs", direction="up", entry_xy=(-0.55, 0.0),
                       heading_rad=0.0, length_m=5.5, speed_ratio=30, lower_floor=0, upper_floor=0, path=PATH,
-                      staircase_id="sc1", exit_pose=None)
+                      staircase_id="sc1", exit_pose=None, segment_meta=((None, None), (2.0, None), (None, None)))
 
 
 class World:

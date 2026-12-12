@@ -20,7 +20,15 @@ and zone checks, the supervisor, the leg's time cap and arrival tolerance):
     each facing along the flight, so it walks straight and stays centred;
   * on each landing, STEP_OFF_M straight on past the flight it came off, then
     STEP_OFF_M in front of the next flight facing it, so every turn happens
-    with the whole body on the landing (a short straight landing: its middle);
+    with the whole body on the landing (a short straight landing: its middle).
+    WALK-ON (2026-12-12): onto a TURNING landing the step-off goal is sized to
+    the landing's free depth (stairs_alignment.landing_walk_on: the map's
+    landing cut by the planning grid) -- 0.68 m past the edge, so Nav2
+    stopping its 0.25 m tolerance short still leaves the hind feet off, never
+    past free depth - 0.53 m; the drive tops up to 0.43 m and makes any
+    extension; level not seen by the limit: hold standing. With an aligner
+    the second goal (the line-up point) is not walked: the line-up plans from
+    where the robot stands;
   * STAIRS_CLEAR_TOP_M past the last flight's end along it, on level ground,
     and never less than STEP_OFF_M.
 
@@ -154,9 +162,9 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
-from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, carry_polygon, carry_prior,
-                               descent_anchor, landing_fit_problem, landing_space, plan_flights, plan_masks,
-                               reanchor_descent)
+from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, WalkOn,
+                               carry_polygon, carry_prior, descent_anchor, landing_fit_problem, landing_space,
+                               plan_flights, plan_masks, reanchor_descent, walk_on_windows)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
@@ -202,8 +210,12 @@ EXTEND_MAX_M = 0.3
 # from where the robot stands, so it really walks the step.
 NAV2_XY_TOLERANCE_M = 0.25
 # A line-up straight up to this long goes through the mover (the drive
-# channel); a longer one is a Nav2 goal (LINE-UP).
+# channel); a longer one is a Nav2 goal (LINE-UP). On a landing every move
+# goes through the mover.
 MOVER_STRAIGHT_MAX_M = 0.5
+# Stepping off onto a turning landing short of the hind-clear minimum, the
+# drive walks on to it plus this.
+TOP_UP_MARGIN_M = 0.02
 # The level sampler's tick.
 TICK_S = 0.1
 # A deferred E-Stop's finish to level ground: the remaining distance at the
@@ -281,11 +293,13 @@ def _heading(start, end) -> float:
 
 
 def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_m: float = CLEAR_M,
-                     floor: Optional[int] = None, step_off_m: float = STEP_OFF_M) -> List[StairsGoal]:
+                     floor: Optional[int] = None, step_off_m: float = STEP_OFF_M,
+                     step_off_for: Optional[Dict[int, float]] = None) -> List[StairsGoal]:
     """The walk's goals on the staircase's centre line, in travel order, in
     the frame of the plan's path (the lower floor's, for a staircase). See the
-    module docstring. Raises ValueError on a plan with no flight or a
-    degenerate segment."""
+    module docstring. `step_off_for`: {landing segment index: how far past
+    the flight the step-off goal goes} (WALK-ON; default `step_off_m`).
+    Raises ValueError on a plan with no flight or a degenerate segment."""
     segs = _segments(plan)
     if not any(kind == "flight" for kind, _s, _e in segs):
         raise ValueError("the staircase has no flight")
@@ -329,7 +343,7 @@ def centreline_goals(plan: StairsPlan, spacing_m: float = GOAL_SPACING_M, clear_
                                         f"Stairs: line up on flight {n_next}", "landing", segment=i))
                 continue
             h_before = _heading(before[1], before[2])
-            step_off = off(s, h_before, step_off_m)
+            step_off = off(s, h_before, (step_off_for or {}).get(i, step_off_m))
             ahead = ((line_up[0] - step_off[0]) * math.cos(h_before)
                      + (line_up[1] - step_off[1]) * math.sin(h_before))
             straight = abs(_wrap(h_next - h_before)) < math.radians(45.0)
@@ -449,6 +463,8 @@ class Nav2StairsTraversal:
         self._reset_stop_state()
 
     def _reset_stop_state(self) -> None:
+        self._windows: Dict[int, WalkOn] = {}
+        self._align_landing = False
         self._owner: Optional[str] = None
         self._plan: Optional[StairsPlan] = None
         self._goal: Optional[StairsGoal] = None
@@ -856,12 +872,19 @@ class Nav2StairsTraversal:
 
     # --- the walk -----------------------------------------------------------------
 
-    def plan_goals(self, plan: StairsPlan) -> List[StairsGoal]:
+    def plan_goals(self, plan: StairsPlan, windows: Optional[Dict[int, WalkOn]] = None) -> List[StairsGoal]:
         """Every goal of `plan`, in order, with its floor, time cap and speed.
-        The exit_pose goal (going up a staircase) is last, on the upper floor."""
+        The exit_pose goal (going up a staircase) is last, on the upper floor.
+        `windows`: the turning landings' walk-on windows (the step-off goal
+        is sized to each, WALK-ON)."""
         staircase = bool(plan.path)
         floor = plan.lower_floor if staircase else None
-        goals = centreline_goals(plan, self.spacing_m, self.clear_m, floor)
+        step_offs = {}
+        for i, window in (windows or {}).items():
+            g = self._step_off_for(window)
+            if not isinstance(g, str):
+                step_offs[i] = g
+        goals = centreline_goals(plan, self.spacing_m, self.clear_m, floor, step_off_for=step_offs)
         if staircase and plan.direction == "up" and plan.exit_pose is not None and self._needs_switch(plan):
             ex, ey, eyaw = plan.exit_pose
             goals.append(StairsGoal(ex, ey, eyaw, plan.upper_floor, "Stairs: exit at the top", "exit",
@@ -995,9 +1018,14 @@ class Nav2StairsTraversal:
             raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
                                f"{plan.start_floor}")
         try:
-            goals = self.plan_goals(plan)
+            windows = await self._walk_on_windows(plan)
+            goals = self.plan_goals(plan, windows)
         except ValueError as exc:
             raise RuntimeError(f"the staircase cannot be walked: {exc}") from None
+        for window in windows.values():
+            why = self._landing_arrive_m()(window)
+            if isinstance(why, str):
+                raise RuntimeError(f"alignment refused: landing_too_small: {why}")
         down_switch_first = needs_switch and plan.direction == "down"
         if down_switch_first and plan.entry_in_geometry is None:
             raise RuntimeError("the descent has no top-of-flight pose in the lower floor's frame")
@@ -1017,12 +1045,14 @@ class Nav2StairsTraversal:
                        (" (floor switch at the top)" if needs_switch else ""))
 
         if self.aligner is not None:
-            problem = await asyncio.to_thread(landing_fit_problem, plan, self._landing_arrive_m())
+            problem = await asyncio.to_thread(landing_fit_problem, plan, self._landing_arrive_m(),
+                                              lambda i: self._landing_space(plan, i))
             if problem is not None:
                 raise RuntimeError(f"alignment refused: {problem}")
         baseline = await self._capture_baseline(plan)
 
         self._reset_stop_state()
+        self._windows = windows
         self._engaged = True
         self._keep_persisted = False
         self._on_flight = False
@@ -1125,6 +1155,22 @@ class Nav2StairsTraversal:
                     # Never past level ground after a deferred E-Stop (the
                     # step-off ends it); a guard, should a plan get here.
                     await self._at_level_after_estop("landing")
+                if (self.aligner is not None and role == "level" and goal.kind == "landing" and i > 0
+                        and roles[i - 1] == "step_off" and i + 1 < len(goals) and goals[i + 1].kind == "flight"):
+                    # A landing line-up: planned from where the robot came off
+                    # the flight -- the pose landing_fit_problem checked at
+                    # the entry -- inside the landing's free space, never a
+                    # blind Nav2 walk to an approach point first (on a small
+                    # landing that could sweep the far side or end where no
+                    # plan starts).
+                    if not may_continue():
+                        raise StairsStopped("stop", "landing", f"before {goal.label}")
+                    self.phase = "landing"
+                    self._on_flight = False
+                    watch = None
+                    self._changed()
+                    await self._align_on_level(plan, goals[i + 1].segment, walk, may_continue, landing=goal.segment)
+                    continue
                 if not self._deferred_estop and not may_continue():
                     raise StairsStopped("stop", self._where(goal, sent_any, plan), f"before {goal.label}")
                 if goal.kind == "exit" and needs_switch:
@@ -1188,11 +1234,16 @@ class Nav2StairsTraversal:
                     if not (role == "level" and await self._level_goal_fallback(goal, reason, may_continue)):
                         raise RuntimeError(f"goal {i + 1}/{len(goals)} ({goal.label}) ended {reason}")
                 if role == "step_off":
+                    window = self._windows.get(goal.segment) if goal.kind == "landing" else None
                     if not level_seen:
-                        level_seen = await self._extend(goal, walk, watch, may_continue)
+                        level_seen = await self._extend(goal, walk, watch, may_continue, plan, window)
                     if not level_seen:
-                        raise _Hold(f"not level after {goal.label} and {EXTEND_MAX_M:.2f} m on: holding on the "
-                                    "flight")
+                        raise _Hold(f"not level after {goal.label} and "
+                                    + (f"the landing's limit ({window.describe()})" if window is not None
+                                       else f"{EXTEND_MAX_M:.2f} m on")
+                                    + ": holding standing")
+                    if window is not None:
+                        await self._clear_the_step(goal, plan, window, may_continue)
                     self._on_flight = False
                     watch = None
                     self._lock(supervisor, None, "level", goals, i)
@@ -1263,9 +1314,77 @@ class Nav2StairsTraversal:
     # --- alignment (spec 2026-12-12 section 5; stairs_alignment.py) -----------------
 
     def _landing_arrive_m(self):
+        """landing_fit_problem's `arrive_m` for this walk (_landing_arrivals)."""
+        return self._landing_arrivals
+
+    def _landing_arrivals(self, window: Optional[WalkOn]):
         """Where this walk's body stops coming off a flight: the step-off goal
-        (STEP_OFF_M past its end; Nav2 stops within its tolerance short)."""
-        return (STEP_OFF_M,)
+        (Nav2 stops within its tolerance short of it). A turning landing:
+        between the goal less that tolerance (topped up to the hind-clear
+        minimum by the drive) and the goal; or why it cannot stop on it."""
+        if window is None:
+            return (STEP_OFF_M,)
+        g = self._step_off_for(window)
+        if isinstance(g, str):
+            return g
+        return (max(window.min_m, g - NAV2_XY_TOLERANCE_M), g)
+
+    def _step_off_for(self, window: WalkOn):
+        """How far past the flight the step-off goal goes onto a turning
+        landing (WALK-ON): far enough that Nav2, stopping up to its xy
+        tolerance short, still leaves the hind feet off the step -- cut to the
+        window. A goal Nav2 may stop short of the hind-clear minimum needs the
+        drive (`mover`) to make up the rest. A string: why it cannot."""
+        g = min(max(STEP_OFF_M, window.min_m + NAV2_XY_TOLERANCE_M), window.max_m)
+        if g - NAV2_XY_TOLERANCE_M >= window.min_m - 1e-9:
+            return g
+        if self.mover is not None and g >= window.min_m + TOP_UP_MARGIN_M:
+            return g
+        return (f"{window.describe()}; a Nav2 step-off goal stops up to {NAV2_XY_TOLERANCE_M:.2f} m short"
+                + ("" if self.mover is not None else ", and there is no drive to make up the rest"))
+
+    def _level_space(self, plan: StairsPlan, goal: StairsGoal):
+        """The free space for reaching level goal `goal` some other way than
+        Nav2 (the hybrid's fallback): the landing's (landing_space, cut by the
+        grid) for a landing goal; else the planning grid of the goal's floor
+        round the robot and the goal, with every flight masked, carried into
+        that floor's frame. A string: why there is none -- the fallback is
+        then refused, never walked blind."""
+        if goal.kind == "landing" and goal.segment >= 0:
+            return self._landing_space(plan, goal.segment)
+        if self.aligner is None or getattr(self.aligner, "_free_space", None) is None:
+            return "no planning grid to check the walk against"
+        here = self._pose()
+        if here is None:
+            return "no live pose"
+        masks = plan_masks(plan)
+        upper = plan.upper_floor if plan.path else None
+        if goal.floor is not None and upper is not None and goal.floor == upper and upper != plan.lower_floor:
+            if getattr(plan, "upper_from_lower", None) is not None:
+                masks = [[plan.lower_to_upper((x, y, 0.0))[:2] for x, y in m] for m in masks]
+            elif plan.exit_pose is not None:
+                last = next(((k, s_, e) for k, s_, e in reversed(_segments(plan)) if k == "flight"))
+                top = (last[2][0], last[2][1], _heading(last[1], last[2]))
+                masks = [carry_polygon(m, top, plan.exit_pose) for m in masks]
+            else:
+                return "no transform into the upper floor's frame for the flights' masks"
+        centre = ((here[0] + goal.x) / 2, (here[1] + goal.y) / 2)
+        try:
+            return self.aligner._free_space(goal.floor, centre, masks)
+        except ImportError as exc:
+            return f"the alignment planner cannot load ({exc})"
+
+    async def _walk_on_windows(self, plan: StairsPlan):
+        """walk_on_windows over this walk's landing spaces; the planning grid
+        (an aligner) is read off the event loop."""
+        if self.aligner is None:
+            return walk_on_windows(plan, lambda i: landing_space(plan, i))
+        return await asyncio.to_thread(walk_on_windows, plan, lambda i: self._landing_space(plan, i))
+
+    def _landing_space(self, plan: StairsPlan, i: int):
+        if self.aligner is not None:
+            return self.aligner.landing_space(plan, i)
+        return landing_space(plan, i)
 
     async def _walk_flight_segment(self, plan: StairsPlan, goals: List[StairsGoal], roles: List[str], i: int,
                                    may_continue: Callable[[], bool]) -> Optional[int]:
@@ -1296,7 +1415,8 @@ class Nav2StairsTraversal:
                 raise AlignmentStopped("stop")
             delta = getattr(p, "delta_rad", None)
             if (self.mover is not None and not self._mover_failed
-                    and (delta is not None or abs(float(p.distance_m)) <= MOVER_STRAIGHT_MAX_M)):
+                    and (delta is not None or self._align_landing
+                         or abs(float(p.distance_m)) <= MOVER_STRAIGHT_MAX_M)):
                 try:
                     await self.mover.run_primitives((p,), should_stop=lambda: None if may_continue() else "stop")
                     continue
@@ -1386,11 +1506,15 @@ class Nav2StairsTraversal:
         if prior is None:
             return
         if landing is not None:
-            space = landing_space(plan, landing)
+            space = self._landing_space(plan, landing)
         else:
             space = self.aligner.entry_space(plan.lower_floor if plan.direction == "up" else plan.end_floor,
                                              prior, plan_masks(plan))
-        await self._align_with(prior, space, walk, may_continue)
+        self._align_landing = landing is not None
+        try:
+            await self._align_with(prior, space, walk, may_continue)
+        finally:
+            self._align_landing = False
 
     async def _align_top_of_descent(self, plan: StairsPlan, walk: WalkFn,
                                     may_continue: Callable[[], bool]) -> StairsPlan:
@@ -1602,17 +1726,98 @@ class Nav2StairsTraversal:
             return True, None, position
         return False, reason or outcome, position
 
+    def _mover_walk(self, distance: float) -> WalkFn:
+        """A WalkFn that walks `distance` straight on through the drive
+        (`mover`), whatever goal it is given: for steps Nav2 cannot make
+        (closer than its xy tolerance). Stopped only by the level sampler's
+        own stop (`_stop_why`): a deferred E-Stop still finishes to level."""
+        async def walk(_goal: StairsGoal):
+            from stair_align import Straight
+            try:
+                await self.mover.run_primitives(
+                    (Straight(distance),), should_stop=lambda: self._stop_why)
+            except AlignmentStopped as exc:
+                return ("failed", f"stopped: {exc}", self._position())
+            except RuntimeError as exc:
+                return ("failed", f"drive_failed: {exc}", self._position())
+            return ("arrived", None, self._position())
+        return walk
+
+    def _past_edge(self, goal: StairsGoal, plan: StairsPlan) -> Optional[float]:
+        """How far past the last edge of the flight it steps off the body's
+        centre stands (geometry frame), for a step-off goal; None: no pose."""
+        here = self._pose()
+        if here is None:
+            return None
+        edge = _segments(plan)[goal.segment][1]
+        return (here[0] - edge[0]) * math.cos(goal.yaw) + (here[1] - edge[1]) * math.sin(goal.yaw)
+
+    async def _clear_the_step(self, goal: StairsGoal, plan: StairsPlan, window: WalkOn,
+                              may_continue: Callable[[], bool]) -> None:
+        """Level, stepped off onto a turning landing (WALK-ON): the centre must
+        stand window.min_m past the edge. Short of it (Nav2 stopped within its
+        tolerance): the drive walks on, never past window.max_m; it cannot:
+        hold standing."""
+        past = self._past_edge(goal, plan)
+        if past is None or past >= window.min_m - 1e-3:
+            return
+        need = window.min_m + TOP_UP_MARGIN_M - past
+        if self.mover is None or past + need > window.max_m + 1e-9 or self._mover_failed:
+            raise _Hold(f"{goal.label}: level, but the body's centre is {past:.2f} m past the edge, not "
+                        f"{window.min_m:.2f} (the hind feet may be on the step) and the drive cannot walk on: "
+                        "holding standing")
+        from stair_align import Straight
+        logger.warning("stairs (nav2): %s -- %.2f m past the edge, walking %.2f m on to clear the step", goal.label,
+                       past, need)
+        try:
+            await self.mover.run_primitives((Straight(need),),
+                                            should_stop=lambda: None if may_continue() else "stop")
+        except AlignmentStopped:
+            raise StairsStopped("stop", "landing", f"stopped clearing the step at {goal.label}") from None
+        except RuntimeError as exc:
+            raise _Hold(f"{goal.label}: the drive did not walk on to clear the step ({exc}): holding standing") from None
+        past = self._past_edge(goal, plan)
+        if past is not None and past < window.min_m - 0.05:
+            raise _Hold(f"{goal.label}: still only {past:.2f} m past the edge after walking on: holding standing")
+
     async def _extend(self, goal: StairsGoal, walk: WalkFn, watch: Optional[LevelWatch],
-                      may_continue: Callable[[], bool]) -> bool:
+                      may_continue: Callable[[], bool], plan: Optional[StairsPlan] = None,
+                      window: Optional[WalkOn] = None) -> bool:
         """Not level yet at the step-off goal: walk straight on in
         EXTEND_STEP_M steps, up to EXTEND_MAX_M, each only if the zones allow
-        it. True once level is seen while walking one."""
+        it. True once level is seen while walking one. Onto a turning landing
+        (`window`): no goal past window.max_m -- the body's front stays
+        FRONT_CLEAR_M off the far side -- and none at all once there."""
         ext = 0.0
         while ext < EXTEND_MAX_M - 1e-9:
             ext = min(EXTEND_MAX_M, ext + EXTEND_STEP_M)
             here = self._pose()
             fx, fy = (here[0], here[1]) if here is not None else (goal.x, goal.y)
             reach = EXTEND_STEP_M + NAV2_XY_TOLERANCE_M
+            step_walk = walk
+            if window is not None and plan is not None:
+                past = self._past_edge(goal, plan)
+                if past is None:
+                    return False
+                room = window.max_m - past
+                if self.mover is not None and not self._mover_failed:
+                    # The drive walks exactly the step (Nav2 would stop its
+                    # tolerance short of a goal this close), never past the
+                    # window.
+                    reach = min(EXTEND_STEP_M, room)
+                    if reach < 0.03:
+                        logger.error("stairs (nav2): not level %.2f m past the edge -- the landing's limit is "
+                                     "%.2f m", past, window.max_m)
+                        return False
+                    step_walk = self._mover_walk(reach)
+                else:
+                    reach = min(reach, room)
+                    if reach <= NAV2_XY_TOLERANCE_M + 0.02:
+                        # Nav2 would not move (inside its tolerance) or the
+                        # far side is too close: hold standing here.
+                        logger.error("stairs (nav2): not level %.2f m past the edge -- the landing's limit is "
+                                     "%.2f m", past, window.max_m)
+                        return False
             g = dataclasses.replace(goal, x=fx + reach * math.cos(goal.yaw), y=fy + reach * math.sin(goal.yaw),
                                     label=f"{goal.label} (+{ext:.2f} m, to level ground)")
             problem = self._zone_problem([g], (fx, fy))
@@ -1623,7 +1828,7 @@ class Nav2StairsTraversal:
             if not self._deferred_estop and not may_continue():
                 raise StairsStopped("stop", "flight", f"before {g.label}")
             logger.warning("stairs (nav2): not level at %s yet -- walking %.2f m straight on", goal.label, ext)
-            result, seen = await self._walk_watched(g, walk, watch, "step_off")
+            result, seen = await self._walk_watched(g, step_walk, watch, "step_off")
             arrived, reason, _position = self._judge(result, g)
             if not arrived:
                 if not self._deferred_estop and not may_continue():
