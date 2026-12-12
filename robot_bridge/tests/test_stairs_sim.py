@@ -169,6 +169,49 @@ async def test_estop_on_flight_one_onto_a_tight_landing_cuts_only_with_the_hind_
     print(mode, well.name, "cut at", round(past, 2), "m past the edge")
 
 
+async def test_nav2_second_estop_while_clearing_the_step_holds_standing(make_config):
+    """nav2 on a 1.05 m switchback tops up off the step through the drive.
+    A first E-Stop mid-flight lets that top-up finish to level ground; a
+    SECOND press during it stops it at once and holds standing (motors
+    on) -- never carried on through, never a level-ground lie-down with
+    the hind feet on the step."""
+    from stair_align import Straight
+    well = S.switchback(1.05)
+    sim = _sim(make_config, "nav2", well=well)
+    walk = sim.walk_obj
+    original = walk.mover.run_primitives
+    fired = {}
+
+    async def run_primitives(primitives, *, should_stop=lambda: None):
+        if (not fired and walk._deferred_estop and len(primitives) == 1
+                and isinstance(primitives[0], Straight) and primitives[0].distance_m > 0):
+            fired["second"] = await sim.estop("ESTOP-2")
+            fired["where"] = (sim.world.x, sim.world.y)
+        return await original(primitives, should_stop=should_stop)
+
+    walk.mover.run_primitives = run_primitives
+    task = sim.start(S.plan_up(well=well))
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5)
+    first = await sim.estop()
+    assert first.result.get("deferred_until_level") is True, first.result
+    await _until_t(sim, task, lambda: "stairs_help" in sim.voice.said)
+    assert fired, "the drive never topped up off the step"
+    assert fired["second"].result == {"held_on_flight": True}, fired["second"].result
+    assert abs(sim.world.x - fired["where"][0]) < 0.05 and abs(sim.world.y - fired["where"][1]) < 0.05, \
+        "kept walking after the second E-Stop"
+    state = walk.state_dict()
+    assert state["held_standing"] is True, state
+    _wire(state)
+    assert "balance_stand" in sim.adapter.set_state_calls
+    assert not any(c in ("emergency", "ready", "passive") for c in sim.adapter.set_state_calls), \
+        sim.adapter.set_state_calls
+    sim.stopped = True
+    await sim.sender.stop_all_motion("Stop mission")
+    await _walk(sim, None, task=task)
+    sim.never_cut_on_a_flight()
+    sim.stayed_inside()
+
+
 @pytest.mark.parametrize("down", [False, True], ids=["up", "down"])
 @pytest.mark.parametrize("mode", MODES)
 async def test_the_pict_landing_as_measured_walks(make_config, mode, down):

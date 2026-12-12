@@ -1418,7 +1418,7 @@ class Nav2StairsTraversal:
                     and (delta is not None or self._align_landing
                          or abs(float(p.distance_m)) <= MOVER_STRAIGHT_MAX_M)):
                 try:
-                    await self.mover.run_primitives((p,), should_stop=lambda: None if may_continue() else "stop")
+                    await self.mover.run_primitives((p,), should_stop=self._move_stop(may_continue))
                     continue
                 except AlignmentStopped:
                     raise
@@ -1480,7 +1480,7 @@ class Nav2StairsTraversal:
             result = await self.aligner.align(
                 prior, space=space, pose=self._pose, detect=detect,
                 execute=lambda prims: self._execute_alignment(prims, walk, may_continue),
-                should_stop=lambda: None if may_continue() else "stop")
+                should_stop=self._move_stop(may_continue))
         except AlignmentStopped:
             raise StairsStopped("stop", "entry" if prior.label == "flight 1" else "landing",
                                 f"stopped lining up with {prior.label}") from None
@@ -1735,7 +1735,7 @@ class Nav2StairsTraversal:
             from stair_align import Straight
             try:
                 await self.mover.run_primitives(
-                    (Straight(distance),), should_stop=lambda: self._stop_why)
+                    (Straight(distance),), should_stop=lambda: "held" if self._held_by_estop else self._stop_why)
             except AlignmentStopped as exc:
                 return ("failed", f"stopped: {exc}", self._position())
             except RuntimeError as exc:
@@ -1751,6 +1751,20 @@ class Nav2StairsTraversal:
             return None
         edge = _segments(plan)[goal.segment][1]
         return (here[0] - edge[0]) * math.cos(goal.yaw) + (here[1] - edge[1]) * math.sin(goal.yaw)
+
+    def _move_stop(self, may_continue: Callable[[], bool], *,
+                   finishing: bool = False) -> Callable[[], Optional[str]]:
+        """The drive's stop check for every move it makes for this walk. A
+        second E-Stop (held_on_flight) stops it at once, always: the robot
+        holds standing where it is. `finishing`: the move is part of reaching
+        level ground, so a deferred (first) E-Stop does not stop it."""
+        def check() -> Optional[str]:
+            if self._held_by_estop:
+                return "held"
+            if finishing and self._deferred_estop:
+                return None
+            return None if may_continue() else "stop"
+        return check
 
     async def _clear_the_step(self, goal: StairsGoal, plan: StairsPlan, window: WalkOn,
                               may_continue: Callable[[], bool]) -> None:
@@ -1771,12 +1785,15 @@ class Nav2StairsTraversal:
                        past, need)
         try:
             # Part of reaching level ground: a deferred E-Stop (whose finish
-            # ends here, on level ground) does not stop it.
+            # ends here, on level ground) does not stop it; a second E-Stop does.
             await self.mover.run_primitives(
                 (Straight(need),),
-                should_stop=lambda: None if (self._deferred_estop or may_continue()) else "stop")
-        except AlignmentStopped:
-            raise StairsStopped("stop", "landing", f"stopped clearing the step at {goal.label}") from None
+                should_stop=self._move_stop(may_continue, finishing=True))
+        except AlignmentStopped as exc:
+            # The hind feet may still be on the step: never a level-ground
+            # stop (which may lie the robot down) -- hold standing.
+            raise _Hold(f"{goal.label}: stopped ({exc}) while clearing the step, {past:.2f} m past the edge: "
+                        "holding standing") from None
         except RuntimeError as exc:
             raise _Hold(f"{goal.label}: the drive did not walk on to clear the step ({exc}): holding standing") from None
         past = self._past_edge(goal, plan)
