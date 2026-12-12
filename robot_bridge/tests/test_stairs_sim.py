@@ -202,10 +202,11 @@ async def test_stop_mission_mid_flight_never_lies_it_down_there(make_config, mod
 # --- fallbacks (hybrid) ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("silent", [False, True])
-async def test_hybrid_controller_cannot_start_a_flight_walks_it_with_nav2(make_config, silent):
-    kw = dict(moves=False) if silent else dict(drive_refuse=True)
-    sim = _sim(make_config, "hybrid", **kw)
+async def test_hybrid_controller_cannot_start_a_flight_walks_it_with_nav2(make_config):
+    """The controller cannot START a flight (here: the robot refuses the
+    climb's speed ratio), on level ground, after the line-up: that flight is
+    walked with Nav2 goals, both flights, reported."""
+    sim = _sim(make_config, "hybrid", ratio_refuse=True)
     task = sim.start(S.plan_up())
     await _until_t(sim, task, lambda: sim.walk_obj.fallbacks and _flight(sim, 0), limit_s=900)
     mid = sim.walk_obj.state_dict()
@@ -219,6 +220,22 @@ async def test_hybrid_controller_cannot_start_a_flight_walks_it_with_nav2(make_c
     assert len(flights) == 2 and all("walked with Nav2 goals" in f for f in flights)
     sim.never_cut_on_a_flight()
     print("fallbacks:", sim.walk_obj.fallbacks)
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_hybrid_with_a_drive_that_cannot_move_the_robot_is_refused_at_the_entry(make_config, silent):
+    """The drive channel refuses (or sends and does not move the robot): the
+    line-up's moves fall back to Nav2 goals, whose 0.35 rad yaw tolerance
+    cannot make a 3 deg line-up -- refused before the first step, with the
+    fallback reported. (Nav2 drives through the same channel on the robot,
+    so a dead channel would stop it too.)"""
+    kw = dict(moves=False) if silent else dict(drive_refuse=True)
+    sim = _sim(make_config, "hybrid", **kw)
+    task = await _walk(sim, S.plan_up(), limit_s=900)
+    with pytest.raises(RuntimeError, match="alignment refused"):
+        task.result()
+    assert not sim.world.was_on_flight
+    assert any("line-up" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
 
 
 async def test_hybrid_nav2_refusing_the_landing_line_up_goal_falls_back_to_the_controller(make_config):
@@ -298,15 +315,32 @@ async def test_no_usable_placement_and_no_detector_refuses_the_descent_at_the_to
     assert math.hypot(sim.world.map_pose()[0] - start[0], sim.world.map_pose()[1] - start[1]) < 1.0
 
 
-async def test_nav2_mode_cannot_line_up_with_nav2s_own_yaw_tolerance(make_config):
-    """nav2_quad.yaml: yaw_goal_tolerance 0.35 rad. A turn smaller than that
-    is not made at all, so the 3 deg line-up is never met: refused."""
-    sim = _sim(make_config, "nav2", yaw_tol=0.35)
+async def test_nav2_mode_without_a_mover_cannot_line_up_with_nav2s_own_yaw_tolerance(make_config):
+    """nav2_quad.yaml: yaw_goal_tolerance 0.35 rad. With Nav2 goals alone a
+    turn smaller than that is not made at all, so the 3 deg line-up is never
+    met: refused before the first step. (With the drive channel's mover --
+    the default -- the same walk passes: test_up_2f_to_3f.)"""
+    sim = _sim(make_config, "nav2", nav2_mover=False)
     task = await _walk(sim, S.plan_up())
     with pytest.raises(RuntimeError, match="alignment refused"):
         task.result()
     assert not sim.world.was_on_flight
-    print("nav2 line-up with a 0.35 rad yaw tolerance:", sim.walk_obj.alignment_note)
+    print("nav2 line-up with a 0.35 rad yaw tolerance and no mover:", sim.walk_obj.alignment_note)
+
+
+@pytest.mark.parametrize("down", [False, True])
+async def test_nav2_mode_lines_up_to_3_deg_through_the_drive_with_nav2s_real_tolerance(make_config, down):
+    sim = _sim(make_config, "nav2", down=down)
+    assert sim.nav2.yaw_tol == 0.35
+    task = await _walk(sim, S.plan_down() if down else S.plan_up())
+    task.result()
+    note = sim.walk_obj.alignment_note
+    assert note and "aligned" in note, note
+    lat, yaw = (float(v) for v in note.split("plan")[1].split(",")[1].replace(" m / ", " ").split()[:2])
+    assert lat <= 0.08 and yaw <= 3.0, note
+    # Nav2 never got a bare turn goal: every turn went through the drive.
+    assert not any("line up, turn" in g.label for g in sim.nav2.goals)
+    assert sim.drive.sent, "the mover never drove"
 
 
 # --- a restart mid-flight ---------------------------------------------------------------------------
@@ -314,7 +348,7 @@ async def test_nav2_mode_cannot_line_up_with_nav2s_own_yaw_tolerance(make_config
 
 @pytest.mark.parametrize("on", ["controller_flight", "nav2_fallback_flight"])
 async def test_hybrid_restart_mid_flight_holds_standing_and_never_resumes(make_config, on):
-    kw = dict(drive_refuse=True) if on == "nav2_fallback_flight" else {}
+    kw = dict(ratio_refuse=True) if on == "nav2_fallback_flight" else {}
     sim = _sim(make_config, "hybrid", **kw)
     task = sim.start(S.plan_up())
     await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5, limit_s=900)
@@ -375,11 +409,13 @@ async def test_any_landing_depth_walks_or_refuses_at_the_entry_never_on_the_land
     print(f"\n{mode} landing {depth} m: {outcome}")
 
 
+@pytest.mark.parametrize("mode", ["hybrid", "nav2"])
 @pytest.mark.parametrize("where", ["entry", "landing"])
-async def test_hybrid_estop_during_a_line_up_cuts_and_sends_nothing_after(make_config, where):
-    """The hybrid's line-up runs the controller's moves on level ground: an
-    E-Stop there cuts at once, and no drive command follows `emergency`."""
-    sim = _sim(make_config, "hybrid")
+async def test_estop_during_a_line_up_cuts_and_sends_nothing_after(make_config, where, mode):
+    """The line-up runs the controller's moves through the drive on level
+    ground (the hybrid's, and nav2's mover): an E-Stop there cuts at once,
+    and no drive command follows `emergency`."""
+    sim = _sim(make_config, mode)
     level = 0.0 if where == "entry" else 1.97
     fired = []
     real = sim.controller.run_primitives

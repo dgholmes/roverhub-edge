@@ -328,13 +328,14 @@ class SimNav2:
     XY_TOL of it (so the walk stops that far short of a longer goal, which is
     what stairs_nav2 places its goals for) and within `yaw_tol` of its yaw (a
     smaller turn is not made at all; a larger one stops `yaw_tol` * 0.7
-    short). `yaw_tol`: 0.02 (an ideal Nav2) or 0.35 (nav2_quad.yaml). Goals
-    whose label starts with one of `refuse` are refused."""
+    short). `yaw_tol`: 0.35 (nav2_quad.yaml's yaw_goal_tolerance, the
+    default) or 0.02 (an ideal Nav2). Goals whose label starts with one of
+    `refuse` are refused."""
 
     SPEED = 0.2
     XY_TOL = 0.25
 
-    def __init__(self, world, nav, refuse=(), yaw_tol=0.02):
+    def __init__(self, world, nav, refuse=(), yaw_tol=0.35):
         self.world, self.nav, self.refuse = world, nav, tuple(refuse)
         self.yaw_tol = yaw_tol
         self.goals = []
@@ -424,12 +425,18 @@ class SimLink:
 class SimAdapter(_StubAdapter):
     """Enforces the state guard and records the truth at every state."""
 
-    def __init__(self, world):
+    def __init__(self, world, ratio_refuse=False):
         super().__init__(sdk_state="walk")
         self.world = world
         self.state_guard = None
         self.states_on_flight = []
         self.refused = []
+        self.ratio_refuse = ratio_refuse
+
+    async def set_speed_ratio(self, ratio):
+        if self.ratio_refuse:
+            raise RuntimeError("the robot refused the speed ratio (sim)")
+        return await super().set_speed_ratio(ratio)
 
     async def set_state(self, target, **settle):
         guard = self.state_guard
@@ -482,13 +489,14 @@ class Sim:
     """One robot, one mode, the real CommandSender + SafetyManager."""
 
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
-                 refuse=(), detect=True, truth_path=PATH, align=True, yaw_tol=0.02):
+                 refuse=(), detect=True, truth_path=PATH, align=True, yaw_tol=0.35, ratio_refuse=False,
+                 nav2_mover=True):
         self.mode = mode
         self.world = World(start, level=level, floor=floor)
         self.world.moves = moves
         self.nav = SimNav()
         self.nav2 = SimNav2(self.world, self.nav, refuse=refuse, yaw_tol=yaw_tol)
-        self.adapter = SimAdapter(self.world)
+        self.adapter = SimAdapter(self.world, ratio_refuse=ratio_refuse)
         self.safety = SafetyManager(make_config())
         self.safety.acquire_control(OWNER)
         self.voice = Voice()
@@ -501,16 +509,16 @@ class Sim:
         w = self.world
         aligner = StairsAligner(link=self.link, free_space=open_free_space, in_thread=False) if align else None
         self.drive = SimDrive(w, refuse=drive_refuse)
-        controller = None
-        if mode in ("controller", "hybrid"):
-            controller = StairsController(
-                self.adapter, StairsConfig(enabled=True, speed_ratio=10, vx=0.64, climb_speed_mps=0.2,
-                                           clear_top_m=0.4),
-                odometry=w.odometry, position=w.position, posture=lambda: "upright",
-                estop_active=lambda: self.safety.estop_active, switch_floor=self.switcher,
-                persist=self.persisted.append, voice=self.voice, active_floor=lambda: w.floor,
-                driver=self.drive, aligner=aligner if mode == "controller" else None,
-                clock=w.clock, sleep=w.sleep)
+        # Every mode has the controller: it walks (controller), walks the
+        # flights (hybrid), or only makes the line-up's moves (nav2's mover).
+        controller = StairsController(
+            self.adapter, StairsConfig(enabled=True, speed_ratio=10, vx=0.64, climb_speed_mps=0.2,
+                                       clear_top_m=0.4),
+            odometry=w.odometry, position=w.position, posture=lambda: "upright",
+            estop_active=lambda: self.safety.estop_active, switch_floor=self.switcher,
+            persist=self.persisted.append, voice=self.voice, active_floor=lambda: w.floor,
+            driver=self.drive, aligner=aligner if mode == "controller" else None,
+            clock=w.clock, sleep=w.sleep)
         kw = dict(position=w.position, switch_floor=self.switcher, active_floor=lambda: w.floor, nav=self.nav,
                   link=self.link, clear_m=0.4, speed_mps=0.2, safety=self.safety, odometry=w.odometry,
                   set_state=self.adapter.set_state, voice=self.voice, clock=w.clock, sleep=w.sleep,
@@ -520,7 +528,7 @@ class Sim:
         elif mode == "hybrid":
             self.walk_obj = HybridStairsTraversal(controller=controller, persist=self.persisted.append, **kw)
         else:
-            self.walk_obj = Nav2StairsTraversal(**kw)
+            self.walk_obj = Nav2StairsTraversal(mover=controller if nav2_mover else None, **kw)
         self.controller = controller
         self.adapter.state_guard = self.walk_obj.state_refusal
         self.sender.attach_stairs(self.walk_obj)

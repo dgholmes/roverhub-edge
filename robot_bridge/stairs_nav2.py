@@ -119,9 +119,15 @@ robot standing there and calls for help (it no longer just fails the step).
 LINE-UP (2026-12-12, stairs_alignment): with an aligner, the robot is lined
 up with each flight on level ground before it (after the align goal, after
 each landing's line-up goal; going down, at the top BEFORE the floor switch,
-in the upper floor's frame, and the align goal is then skipped). Its moves
-are Nav2 goals here, which Nav2's own yaw tolerance (0.35 rad) limits: see
-guide 23 section 00. A landing too small to line up on refuses at the entry.
+in the upper floor's frame, and the align goal is then skipped). Nav2 brings
+the robot to the line-up point; Nav2's goal checker ends a goal within 0.35
+rad of its yaw (nav2_quad.yaml), so the line-up's turns and short straights
+go through the bridge's own drive channel (`mover`: the stairs controller's
+run_primitives over /joy or gRPC -- turn in place, straight, no crab) and the
+loop's re-check on the localised pose decides; only a straight longer than
+MOVER_STRAIGHT_MAX_M is a Nav2 goal. Without a mover every move is a Nav2
+goal, and a 3 deg line-up then refuses. A landing too small to line up on
+refuses at the entry.
 
 HYBRID (stairs_hybrid.py) subclasses this walk: `_walk_flight_segment`,
 `_level_goal_fallback` and `_execute_alignment` are its seams.
@@ -195,6 +201,9 @@ EXTEND_MAX_M = 0.3
 # xy_goal_tolerance): an extension goal is placed this much beyond the step
 # from where the robot stands, so it really walks the step.
 NAV2_XY_TOLERANCE_M = 0.25
+# A line-up straight up to this long goes through the mover (the drive
+# channel); a longer one is a Nav2 goal (LINE-UP).
+MOVER_STRAIGHT_MAX_M = 0.5
 # The level sampler's tick.
 TICK_S = 0.1
 # A deferred E-Stop's finish to level ground: the remaining distance at the
@@ -385,11 +394,17 @@ class Nav2StairsTraversal:
         flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX,
         aligner: Any = None,
         persist: Optional[Callable[[Optional[dict]], None]] = None,
+        mover: Any = None,
     ) -> None:
         self._position = position
         # stairs_alignment.StairsAligner (2026-12-12): line up with every
         # flight before stepping on it. None: the goals' own line-up only.
         self.aligner = aligner
+        # Level-ground primitives through the bridge's drive channel (an
+        # object with the stairs controller's `run_primitives`): the line-up's
+        # turns and short straights, which Nav2's 0.35 rad yaw tolerance
+        # cannot make (LINE-UP). None: Nav2 goals only.
+        self.mover = mover
         # Where the walk is, for a restart (the hybrid's; plain nav2: None).
         self._persist = persist
         self._switch_floor = switch_floor
@@ -453,6 +468,7 @@ class Nav2StairsTraversal:
         # StairsState.fallbacks / .alignment (2026-12-12): what the walk fell
         # back to (hybrid) and the last line-up with a flight.
         self.fallbacks: List[str] = []
+        self._mover_failed = False
         self.alignment_note: Optional[str] = None
         self._aligned: Optional[Tuple[Any, Any]] = None
         self._wake: Optional[asyncio.Event] = None
@@ -1264,19 +1280,40 @@ class Nav2StairsTraversal:
         return False
 
     async def _run_alignment_primitives(self, prims, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
-        """Alignment's primitives as Nav2 goals: a turn is a goal at the same
-        xy with the new yaw, a straight a goal that far along the heading (a
-        forward one placed NAV2_XY_TOLERANCE_M beyond, so the leg's arrival
-        tolerance does not cut it short; a back one too). Nav2's own yaw tolerance (0.35 rad
-        in nav2_quad.yaml) bounds what this reaches: the loop's re-check then
-        replans or refuses."""
+        """Alignment's primitives. With a `mover` (the bridge's drive channel,
+        nav2 mode): every turn in place and every straight up to
+        MOVER_STRAIGHT_MAX_M through it, closed loop on odometry, while the
+        alignment loop's re-check closes the loop on the localised pose; a
+        longer straight goes to Nav2. Without one (or when its drive will not
+        move the robot): Nav2 goals -- a turn is a goal at the same xy with
+        the new yaw, a straight a goal that far along the heading (placed
+        NAV2_XY_TOLERANCE_M beyond, so the leg's arrival tolerance does not
+        cut it short). Nav2's own yaw tolerance (0.35 rad, nav2_quad.yaml)
+        bounds what goals reach: a 3 deg line-up is never met by goals alone,
+        and the loop then refuses."""
         for p in prims:
             if not may_continue():
                 raise AlignmentStopped("stop")
+            delta = getattr(p, "delta_rad", None)
+            if (self.mover is not None and not self._mover_failed
+                    and (delta is not None or abs(float(p.distance_m)) <= MOVER_STRAIGHT_MAX_M)):
+                try:
+                    await self.mover.run_primitives((p,), should_stop=lambda: None if may_continue() else "stop")
+                    continue
+                except AlignmentStopped:
+                    raise
+                except RuntimeError as exc:
+                    if not may_continue() or self._deferred_estop:
+                        raise AlignmentStopped("stop") from None
+                    # Not again this walk: every later move goes to Nav2.
+                    self._mover_failed = True
+                    line = f"line-up: the drive did not move the robot ({exc}) -- its moves as Nav2 goals"
+                    logger.error("stairs (nav2): %s", line)
+                    self.fallbacks.append(line)
+                    self._changed()
             here = self._pose()
             if here is None:
                 raise AlignmentRefused("no live pose while lining up")
-            delta = getattr(p, "delta_rad", None)
             if delta is not None:
                 g = StairsGoal(here[0], here[1], _wrap(here[2] + float(delta)), None,
                                f"Stairs: line up, turn {math.degrees(float(delta)):+.0f} deg", "align",
@@ -1652,7 +1689,7 @@ def _takes(fn: Any, name: str) -> bool:
 
 def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_check, pin_avoidance,
                       nav, link=None, safety=None, odometry=None, adapter=None, voice=None,
-                      publish=None, aligner=None) -> Optional[Nav2StairsTraversal]:
+                      publish=None, aligner=None, mover=None) -> Optional[Nav2StairsTraversal]:
     """The nav2 stairs walk, or None with STAIRS_ENABLED off.
 
     `safety`, `odometry` (stairs_wiring.make_odometry), `adapter` (its
@@ -1673,7 +1710,7 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
         level_pitch_deg=getattr(config, "stairs_level_pitch_deg", stairs_level.LEVEL_PITCH_DEG),
         level_hold_s=getattr(config, "stairs_level_hold_s", stairs_level.LEVEL_HOLD_S),
         flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", FLIGHT_YAW_RATE_MAX),
-        aligner=aligner,
+        aligner=aligner, mover=mover,
     )
     if adapter is not None:
         adapter.state_guard = traversal.state_refusal
@@ -1698,7 +1735,14 @@ def choose_stairs(config, *, controller: Callable[[], Any], nav2: Callable[[], A
     if mode == "hybrid" and hybrid is not None:
         c = controller()
         return c, (hybrid(c) if c is not None else None)
-    return None, nav2()
+    # nav2: the controller is built only as the line-up's mover (its
+    # run_primitives over the bridge's drive channel, LINE-UP) -- it never
+    # walks a flight here, and the walk's own state guard is the adapter's.
+    mover = controller()
+    walk = nav2()
+    if walk is not None and walk.mover is None and mover is not None:
+        walk.mover = mover
+    return None, walk
 
 
 __all__ = ["Nav2StairsTraversal", "StairsGoal", "build_nav2_stairs", "centreline_goals", "choose_stairs"]
