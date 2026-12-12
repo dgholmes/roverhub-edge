@@ -505,6 +505,12 @@ class BridgeConfig:
     # ... then this far on at flight speed, still level, so the hind legs are
     # off the last step before a turn, the floor swap or an E-Stop's cut.
     stairs_clear_top_m: float = 0.4
+    # Where level is CONFIRMED coming off a flight: the body's centre this far
+    # past the flight's last edge, the level hold included (0.6 assumed from
+    # the 2026-11-29 straddle; measure it, guide 23 section 00). Every mode
+    # refuses a turning landing at the entry when the walk-on window ends
+    # before it (stairs_alignment.walk_on_problem).
+    stairs_level_at_m: float = 0.6
     # The most yaw rate (rad/s) sent while on a flight, either mode: a small
     # trim only, never a turn (spec 2026-12-12; Spot forbids turning on
     # stairs, and yaw swings are a named fall cause). Turns happen on level
@@ -568,6 +574,7 @@ class BridgeConfig:
             ("STAIRS_LEVEL_PITCH_DEG", self.stairs_level_pitch_deg, 1.0, 9.0),
             ("STAIRS_LEVEL_HOLD_S", self.stairs_level_hold_s, 0.2, 5.0),
             ("STAIRS_CLEAR_TOP_M", self.stairs_clear_top_m, 0.0, 1.5),
+            ("STAIRS_LEVEL_AT_M", self.stairs_level_at_m, 0.2, 1.2),
             ("STAIRS_FLIGHT_YAW_RATE_MAX", self.stairs_flight_yaw_rate_max, 0.0, 0.4),
             ("STAIRS_LIDAR_STANDING_HEIGHT_M", self.stairs_lidar_standing_height_m, 0.2, 1.5),
         ):
@@ -852,6 +859,7 @@ class BridgeConfig:
             stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),
             stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
             stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
+            stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()

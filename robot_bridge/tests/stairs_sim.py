@@ -10,7 +10,12 @@ THE ROBOT. A true pose (lower frame) and a level: 0 (2F), 1.97 (the landing)
 or 3.99 (3F). Body pitch comes from the ground height under its nose and tail
 (+-0.38 m), so it ramps on and off each flight as a real body does; "on a
 flight" is a nose or a tail over a flight's footprint (ground truth, not what
-any walker believes). Odometry integrates the commanded motion with a 3 %
+any walker believes). With that alone level reads with the centre ~0.1 m past
+a flight's top (0.39 m past its foot going down) -- earlier than a real body,
+which straddled the top at +13 deg on 2026-11-29. `straddle_m` (World, Sim)
+models that: coming off a flight, pitch reads STRADDLE_DEG until the centre
+is that far past its end, so level is CONFIRMED (hold + creep) about
+straddle_m + LEVEL_CREEP_M past it -- the truth STAIRS_LEVEL_AT_M estimates. Odometry integrates the commanded motion with a 3 %
 distance error and a slow yaw drift; the localised position is the truth in
 the active floor's frame.
 
@@ -63,6 +68,11 @@ EXIT = (10.0, 20.0, math.pi / 2)            # the top of flight 2, facing up it,
 LOWER, UPPER = 2, 3
 LEVELS = (0.0, 1.97, 3.99)
 HALF_BODY = 0.38
+# Coming off a flight within World.straddle_m: the body reads this pitch (out
+# of level, under the 10 deg excursion), as the 2026-11-29 straddle did.
+STRADDLE_DEG = 8.0
+# Level holds 0.5 s at 0.2 m/s: confirmed this far past where it begins.
+LEVEL_CREEP_M = 0.1
 FORBIDDEN_ON_FLIGHT = ("emergency", "passive", "ready", "stand_down", "sit", "sit_down")
 
 
@@ -217,8 +227,9 @@ def plan_down(path=PATH, meta=META, anchor="placement", well=None):
 class World:
     """Truth, a manual clock, odometry with errors."""
 
-    def __init__(self, pose, level=0.0, floor=LOWER, well=PICT):
+    def __init__(self, pose, level=0.0, floor=LOWER, well=PICT, straddle_m=None):
         self.well = well
+        self.straddle_m = straddle_m
         self.flights = (well.path[0], well.path[2])
         self.levels = well.levels
         self.top_anchor = well.top_anchor
@@ -284,7 +295,27 @@ class World:
 
     def pitch_deg(self) -> float:
         nose, tail = self.ends()
-        return math.degrees(math.atan2(self.z_at(nose) - self.z_at(tail), 2 * HALF_BODY))
+        return math.degrees(math.atan2(self.z_at(nose) - self.z_at(tail), 2 * HALF_BODY)) + self._straddle_deg()
+
+    def past_exit(self) -> Optional[float]:
+        """How far the centre is past the end of a flight it is coming off
+        (facing its way of travel, on the level it leads to), else None."""
+        for _k, s, e in self.flights:
+            along, across, run = self._along((self.x, self.y), s, e)
+            if abs(across) > FLIGHT_W / 2 + 0.1:
+                continue
+            fwd = math.cos(_wrap(self.yaw - _h(s, e)))
+            if fwd > 0.5 and abs(self.level - e[2]) < 0.01 and along >= run:
+                return along - run
+            if fwd < -0.5 and abs(self.level - s[2]) < 0.01 and along <= 0.0:
+                return -along
+        return None
+
+    def _straddle_deg(self) -> float:
+        if self.straddle_m is None or self.cur is not None:
+            return 0.0
+        past = self.past_exit()
+        return STRADDLE_DEG if past is not None and past < self.straddle_m else 0.0
 
     def on_flight(self) -> bool:
         """Ground truth: a nose or a tail on a step -- a tread between a
@@ -692,9 +723,13 @@ class Sim:
 
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
                  refuse=(), detect=True, truth_path=None, align=True, yaw_tol=0.35, ratio_refuse=False,
-                 nav2_mover=True, well=PICT, obstacles=(), burn_margin_m=BURN_MARGIN_M, align_params=None):
+                 nav2_mover=True, well=PICT, obstacles=(), burn_margin_m=BURN_MARGIN_M, align_params=None,
+                 level_at_m=None, straddle_m=None):
+        """`level_at_m`: the walkers' STAIRS_LEVEL_AT_M (None: the default);
+        `straddle_m`: the truth (World)."""
         self.mode = mode
-        self.world = World(start, level=level, floor=floor, well=well)
+        self.world = World(start, level=level, floor=floor, well=well, straddle_m=straddle_m)
+        level_kw = {} if level_at_m is None else {"level_at_m": level_at_m}
         truth_path = truth_path or well.path
         self.world.moves = moves
         self.nav = SimNav()
@@ -717,7 +752,7 @@ class Sim:
         # flights (hybrid), or only makes the line-up's moves (nav2's mover).
         controller = StairsController(
             self.adapter, StairsConfig(enabled=True, speed_ratio=10, vx=0.64, climb_speed_mps=0.2,
-                                       clear_top_m=0.4),
+                                       clear_top_m=0.4, **level_kw),
             odometry=w.odometry, position=w.position, posture=lambda: "upright",
             estop_active=lambda: self.safety.estop_active, switch_floor=self.switcher,
             persist=self.persisted.append, voice=self.voice, active_floor=lambda: w.floor,
@@ -726,7 +761,7 @@ class Sim:
         kw = dict(position=w.position, switch_floor=self.switcher, active_floor=lambda: w.floor, nav=self.nav,
                   link=self.link, clear_m=0.4, speed_mps=0.2, safety=self.safety, odometry=w.odometry,
                   set_state=self.adapter.set_state, voice=self.voice, clock=w.clock, sleep=w.sleep,
-                  aligner=aligner)
+                  aligner=aligner, **level_kw)
         if mode == "controller":
             self.walk_obj = controller
         elif mode == "hybrid":

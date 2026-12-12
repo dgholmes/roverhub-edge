@@ -81,8 +81,11 @@ the planner's reason (in StairsState.alignment and the log).
   ≥ 0.43 m), cut to the window, tops up the last centimetres through the
   drive, and extends (not level yet) through the drive in 0.15 m steps, never
   past the window. The top-up also runs under a deferred E-Stop, so the cut
-  happens with the hind feet off the step (simulator, 1.05 m switchback: cut
-  at 0.45 m past the edge; hybrid/controller on 1.2 m: 0.57–0.58 m). A
+  happens with the hind feet off the step (simulator, 1.05 m switchback with
+  `STAIRS_LEVEL_AT_M` 0.45: every mode cuts 0.43 m or more past the edge,
+  `test_estop_on_flight_one_onto_a_tight_landing…`). The step-off goal is at
+  least `STAIRS_LEVEL_AT_M` − 0.05 m past the edge (it and the extension then
+  reach the level point), and so is nav2's goal past the last flight. A
   straight landing is walked through as before.
 - **Refused at the entry, never on the landing**: every landing is checked
   before anything moves, with the same planner, from both ends of where that
@@ -98,19 +101,73 @@ the planner's reason (in StairsState.alignment and the log).
   disc); multi-point turns only help where the space is not a plain strip —
   e.g. a 1.0 × 1.0 m L with the robot 0.1 m off: turn −30°, 5 cm forward,
   +60°, 5 cm back, +60° (`test_a_1_m_square_landing_off_centre_needs_a_multi_point_turn…`).
-- **Minimum landings** (simulator, `test_a_landing_walks_or_is_refused_at_the_entry`;
-  free depth = what is free straight ahead coming off the flight):
+- **Minimum landings** (2026-12-12, round 2: ONE entry rule for every mode,
+  `stairs_alignment.walk_on_problem`). Coming off a flight onto a turning
+  landing the body's centre must stop between the hind-clear minimum (0.43 m
+  past the edge) and *free depth − 0.53 m* (front 0.15 m off the far side),
+  **and** past where level is confirmed — `STAIRS_LEVEL_AT_M` (0.6 assumed),
+  plus 0.03 m. So a landing needs
+  **free depth ≥ max(0.43, STAIRS_LEVEL_AT_M) + 0.03 + 0.38 + 0.15**:
+  0.99 m when level is confirmed by the time the hind feet are off, 1.16 m at
+  the assumed 0.60 m. Below it every mode refuses at the entry, naming the
+  landing, its free depth and the figure it needs.
 
-  | Mode | 180° switchback | 90° L, going up | 90° L, going down |
-  |---|---|---|---|
-  | `hybrid`, `controller` | ≥ 1.16 m free (1.2 m walks, 1.1 m refuses) | 1.2 m walks, 1.1 m refuses | needs ≥ 1.16 m across flight 1 (coming down, that is the depth ahead): 1.2 × 1.2 m walks, any L only 1.1 m across refuses |
-  | `nav2` | ≥ 1.0 m free (1.05 m walks, 1.0 m refuses) | 1.1 m walks | 1.1 m walks |
+  Why nav2 "walked" 1.05 m before and the controller needed 1.16 m: only the
+  controller checked where level comes. Nav2's step-off had no level point
+  in its entry check, and the simulator read level 0.11 m past the top
+  (nose/tail heights only), so it passed; with level at 0.6 m on hardware it
+  would have held standing on the landing. The simulator now models the
+  straddle (`World.straddle_m`: pitch reads 8° until the centre is that far
+  past the end), and nav2's step-off and exit goals reach the level point
+  (they held standing at the top of every staircase from 0.65 m before).
 
-  The controller's floor is where it confirms level coming off a flight
-  (`LEVEL_AT_M` 0.6 m: the 2026-11-29 straddle plus the hold's creep) plus
-  the 0.53 m front rule. **Measure on hardware where level is confirmed**: if
-  it is nearer 0.5 m the controller's minimum drops to ≈ 1.06 m. PICT (1.45 m)
-  walks in every mode, both ways, in the simulator.
+  **The physical floor** is that window, not the turn: a turn in place
+  needs a 0.90 m disc (body 0.76 × 0.37 + 0.02 m margin), and the window
+  already asks 0.99 m. For a 90° L: going up the landing's depth along
+  flight 1 is the free depth ahead; going down it is the landing's width
+  (the across at least 0.90 m for the turn). The simulator's measured free
+  depth is its landing less ~0.03 m (grid), so its minima sit one 0.05 m
+  step above the formula.
+
+  **Simulator, every mode, minimum landing that walks (m, true depth); 0.05 m
+  less is refused at the entry in every cell** (`tests/stairs_landing_sweep.py`,
+  config and truth agreeing; walks count only with no wall contact, no turn on
+  a step, no cut on a flight):
+
+  | STAIRS_LEVEL_AT_M | 0.43 | 0.45 | 0.50 | 0.55 | 0.60 | 0.65 | 0.70 | 0.75 |
+  |---|---|---|---|---|---|---|---|---|
+  | formula (free depth) | 0.99 | 0.99 | 1.06 | 1.11 | 1.16 | 1.21 | 1.26 | 1.31 |
+  | `hybrid`, `nav2`: switchback up / down | 1.05 / 1.05 | 1.05 / 1.05 | 1.10 / 1.10 | 1.15 / 1.20 | 1.20 / 1.20 | 1.25 / 1.25 | 1.30 / 1.30 | 1.35 / 1.40 |
+  | `hybrid`, `nav2`: L up / down | 1.05 / 1.05 | 1.05 / 1.05 | 1.05 / 1.05 | 1.15 / 1.15 | 1.20 / 1.20 | 1.25 / 1.25 | 1.30 / 1.30 | 1.35 / 1.35 |
+  | `controller`: up (switchback, L) | 1.05 | 1.05 | 1.10, 1.05 | 1.15 | 1.20 | 1.25 | 1.30 | 1.35 |
+  | `controller`: down switchback / L | 1.20 / 1.15 | 1.20 / 1.15 | 1.25 / 1.20 | 1.30 / 1.30 | 1.35 / 1.30 | 1.40 / 1.35 | 1.45 / 1.40 | > 1.45 / 1.45 |
+
+  **The controller going down is dead-reckoned** (`DEAD_RECKON_FRACTION`
+  3 %): nothing re-anchors odometry between the top and the bottom (it is
+  localised on the upper floor), and the simulator's odometry reads 3 %
+  short — 0.14 m on PICT's flight. Without a cut it believed it stopped
+  inside the window and truly stood 0.13 m further, and its turn touched the
+  wall on a 1.05 m landing. So its window's far end is cut by 3 % of the walk
+  from the top line-up (0.13 m on PICT) and the line-up is planned from the
+  worst-case true stop too: its minima going down are ~0.13 m larger. The
+  hybrid (default) and nav2 plan landings on the localiser and need no cut.
+  A fix on the landing would remove it.
+
+  **Level later than assumed is safe, not refused**: with the truth 0.10 m
+  past `STAIRS_LEVEL_AT_M`, hybrid and controller still walked every landing
+  they accepted, and nav2 held STANDING on 42 of 76 (centre 0.49–0.73 m past
+  the edge, hind feet off) — never a turn on a step, a cut or a wall. Earlier
+  than assumed: everything walks. So set `STAIRS_LEVEL_AT_M` from the
+  measurement, rounded **up**.
+
+  **Measure it tomorrow** (H2, going up, on PICT's flight 1): note where the
+  bridge logs the level event coming off the flight (the controller's
+  `flight done` / nav2's `level`), and the body's centre past the top edge
+  then (tape from the top nosing to the hip, or odometry's along − run).
+  The largest of three runs, + the 0.5 s hold's creep if read at the start
+  of the level stretch, is `STAIRS_LEVEL_AT_M`; the table gives the smallest
+  landing at once. PICT (1.45 m) walks in every mode, both ways, at every
+  value up to 0.75 m except the controller going down at 0.75 m.
 - **The moves**: the controller's turn in place and straight walk (`hybrid`,
   `controller`). In `nav2` mode Nav2 brings the robot to the line-up point,
   and every turn and every straight up to 0.5 m (all moves on a landing) go
@@ -434,6 +491,7 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_LEVEL_PITCH_DEG` | `4` | Level = pitch within this of the baseline taken at the entry (1–9) |
 | `STAIRS_LEVEL_HOLD_S` | `0.5` | How long pitch must stay level, without a break, to end a flight |
 | `STAIRS_CLEAR_TOP_M` | `0.4` | Walk-on past the level point, still level, before turning or swapping floor. In nav2/hybrid the step-off goal past the top is never less than 0.55 m (0 does not remove it) |
+| `STAIRS_LEVEL_AT_M` | `0.6` | Where level is CONFIRMED coming off a flight: the body's centre this far past the edge (level hold included). Every mode refuses a turning landing at the entry when it has no room to stop past this (§00, minimum landings). Assumed; measure it and round up |
 | `STAIRS_MODE` | `hybrid` | `hybrid`, `nav2` or `controller` (§00) |
 | `STAIRS_FLIGHT_YAW_RATE_MAX` | `0.15` | Yaw cap on a flight (rad/s); the MEAN rate on `/joy` (§00) |
 | `STAIRS_LIDAR_STANDING_HEIGHT_M` | `0.567` | The lidar's height above the floor standing, for the stairs detector |

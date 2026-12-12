@@ -192,6 +192,7 @@ def build_stairs_controller(
                      level_pitch_deg=getattr(config, "stairs_level_pitch_deg", 4.0),
                      level_hold_s=getattr(config, "stairs_level_hold_s", 0.5),
                      clear_top_m=getattr(config, "stairs_clear_top_m", 0.4),
+                     level_at_m=getattr(config, "stairs_level_at_m", 0.6),
                      flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", 0.15)),
         odometry=odometry, position=lambda: position.get_position() if position is not None else None,
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,

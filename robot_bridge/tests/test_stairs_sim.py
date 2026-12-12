@@ -110,6 +110,10 @@ async def test_down_3f_to_2f(make_config, mode):
 
 # --- tight landings (WALK-ON; the landing is the map's cut by the planning grid) ----------------
 
+# Level confirmed 0.45 m past the edge, and the simulator's truth to match
+# (straddle + the hold's creep): the tightest landings walk.
+TIGHT = dict(level_at_m=0.45, straddle_m=0.45 - S.LEVEL_CREEP_M)
+
 LANDINGS = [S.switchback(d) for d in (0.9, 1.0, 1.05, 1.1, 1.2, 1.3, 1.4)] + [
     S.l_landing(d) for d in (1.1, 1.2, 1.4)] + [S.l_landing(1.2, side=-1)] + [
     S.l_landing(d, across=d) for d in (1.2, 1.3)]
@@ -145,11 +149,12 @@ async def test_a_landing_walks_or_is_refused_at_the_entry(make_config, mode, wel
 
 @pytest.mark.parametrize("mode", MODES)
 async def test_estop_on_flight_one_onto_a_tight_landing_cuts_only_with_the_hind_feet_off(make_config, mode):
-    """A 1.05 m switchback (nav2 tops up through the drive there): an E-Stop
+    """A 1.05 m switchback (nav2 tops up through the drive there) with level
+    confirmed by 0.45 m (STAIRS_LEVEL_AT_M; the truth to match): an E-Stop
     mid-flight finishes onto the landing and cuts only once the body's
     centre is past the hind-clear minimum, inside the walls."""
-    well = S.switchback(1.05 if mode == "nav2" else 1.2)
-    sim = _sim(make_config, mode, well=well)
+    well = S.switchback(1.05)
+    sim = _sim(make_config, mode, well=well, **TIGHT)
     task = sim.start(S.plan_up(well=well))
     await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5)
     done = await sim.estop()
@@ -177,7 +182,7 @@ async def test_nav2_second_estop_while_clearing_the_step_holds_standing(make_con
     the hind feet on the step."""
     from stair_align import Straight
     well = S.switchback(1.05)
-    sim = _sim(make_config, "nav2", well=well)
+    sim = _sim(make_config, "nav2", well=well, **TIGHT)
     walk = sim.walk_obj
     original = walk.mover.run_primitives
     fired = {}
@@ -667,3 +672,76 @@ async def test_estop_during_a_line_up_cuts_and_sends_nothing_after(make_config, 
     assert sim.drive.after_cut == [], sim.drive.after_cut
     assert not sim.world.on_flight()
     sim.never_cut_on_a_flight()
+
+# --- the smallest landing (2026-12-12): one entry rule for every mode -------------------------
+# stairs_alignment.walk_on_problem: the walk-on window (centre 0.43 m past the
+# edge .. free depth - 0.53 m) must reach past max(0.43, STAIRS_LEVEL_AT_M) +
+# 0.03. Free depth here is what landing_walk_on measures: the simulator's
+# landing less ~0.03 m (grid). tests/stairs_landing_sweep.py runs the table.
+
+def _sweep_walk(mode, case, depth, level_at, truth_offset=0.0):
+    import stairs_landing_sweep as SW
+    return SW.walk_once(mode, case, depth, level_at, max(0.0, level_at + truth_offset - S.LEVEL_CREEP_M))
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("level_at,smallest", [(0.45, 1.05), (0.6, 1.2), (0.75, 1.35)])
+async def test_every_mode_walks_the_same_smallest_switchback_and_refuses_below_it_at_the_entry(
+        mode, level_at, smallest):
+    """Level confirmed `level_at` past the edge (config and truth agree):
+    every mode walks the smallest landing the rule allows, safely, and
+    refuses 0.05 m less at the ENTRY, nothing on a step, naming the reason."""
+    ok = await _sweep_walk(mode, "switchback-up", smallest, level_at)
+    assert ok["outcome"] == "walks", ok
+    below = await _sweep_walk(mode, "switchback-up", round(smallest - 0.05, 2), level_at)
+    assert below["outcome"] == "refused", below
+    assert "landing_too_small" in below["detail"] and "free ahead" in below["detail"], below
+
+
+async def test_the_physical_floor_is_the_hind_clear_window_not_the_turning_disc():
+    """Level by the hind-clear minimum: 0.43 + 0.03 + 0.38 + 0.15 = 0.99 m
+    free ahead -- above the 0.90 m disc a turn in place needs, so the
+    window, not the turn, sets the floor."""
+    from stair_align import Footprint
+    from stairs_alignment import WalkOn, walk_on_problem
+    assert 2 * Footprint().turn_radius < 0.91
+    fits = WalkOn(1, 0, 0.99, 0.43, 0.99 - 0.53)
+    short = WalkOn(1, 0, 0.98, 0.43, 0.98 - 0.53)
+    assert walk_on_problem(fits, 0.43) is None
+    assert "0.99 m free ahead" in walk_on_problem(short, 0.43)
+    assert walk_on_problem(WalkOn(1, 0, 1.16, 0.43, 0.63), 0.6) is None
+    assert "1.16 m free ahead" in walk_on_problem(WalkOn(1, 0, 1.15, 0.43, 0.62), 0.6)
+
+
+async def test_controller_descent_is_dead_reckoned_so_its_window_is_cut():
+    """Controller mode going down has no fix between the top and the bottom:
+    its landing window's far end is cut by the dead-reckoning allowance, so
+    it refuses at the entry where the others walk -- and where it walks it
+    stays inside the walls (it touched them on a 1.05 m landing without the
+    cut)."""
+    hyb = await _sweep_walk("hybrid", "switchback-down", 1.05, 0.45)
+    assert hyb["outcome"] == "walks", hyb
+    ctl = await _sweep_walk("controller", "switchback-down", 1.05, 0.45)
+    assert ctl["outcome"] == "refused" and "odometry alone" in ctl["detail"], ctl
+    ok = await _sweep_walk("controller", "switchback-down", 1.2, 0.45)
+    assert ok["outcome"] == "walks", ok
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_level_later_than_assumed_never_turns_on_a_step(mode):
+    """STAIRS_LEVEL_AT_M 0.45 but the robot confirms level 0.1 m later: on
+    the smallest landing the walk either still fits or holds STANDING on it
+    (nav2: its window ends first) -- never a turn with a foot on a step, a
+    cut or the walls."""
+    res = await _sweep_walk(mode, "switchback-up", 1.05, 0.45, truth_offset=0.1)
+    assert res["outcome"] in ("walks", "held"), res
+    assert not (res["turned_on_flight"] or res["collisions"] or res["cut_on_flight"]), res
+    if res["outcome"] == "held":
+        assert res["past"] is not None and res["past"] >= 0.43 - 0.05, res
+
+
+async def test_nav2_reaches_level_past_the_top_when_it_comes_late():
+    """Level at 0.75 m: nav2's goal past the last flight goes at least to the
+    level point (it stood at 0.55 m and held standing at the top before)."""
+    res = await _sweep_walk("nav2", "switchback-up", 1.4, 0.75)
+    assert res["outcome"] == "walks", res

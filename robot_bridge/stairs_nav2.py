@@ -29,7 +29,10 @@ and zone checks, the supervisor, the leg's time cap and arrival tolerance):
     landing cut by the planning grid) -- 0.68 m past the edge, so Nav2
     stopping its 0.25 m tolerance short still leaves the hind feet off, never
     past free depth - 0.53 m; the drive tops up to 0.43 m and makes any
-    extension; level not seen by the limit: hold standing. With an aligner
+    extension; level not seen by the limit: hold standing. A window that
+    ends before the hind-clear minimum or before where level is confirmed
+    (STAIRS_LEVEL_AT_M) is refused at the entry, the same rule as every mode
+    (stairs_alignment.walk_on_problem, 2026-12-12). With an aligner
     the second goal (the line-up point) is not walked: the line-up plans from
     where the robot stands;
   * STAIRS_CLEAR_TOP_M past the last flight's end along it, on level ground,
@@ -165,9 +168,9 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
-from stairs_alignment import (DETECT_DOWN_FROM_M, AlignmentRefused, AlignmentStopped, WalkOn,
+from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, AlignmentRefused, AlignmentStopped, WalkOn,
                                carry_polygon, carry_prior, descent_anchor, landing_fit_problem, landing_space,
-                               plan_flights, plan_masks, reanchor_descent, walk_on_windows)
+                               plan_flights, plan_masks, reanchor_descent, walk_on_problem, walk_on_windows)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
@@ -219,6 +222,9 @@ MOVER_STRAIGHT_MAX_M = 0.5
 # Stepping off onto a turning landing short of the hind-clear minimum, the
 # drive walks on to it plus this.
 TOP_UP_MARGIN_M = 0.02
+# A step-off goal reaches this far past itself looking for level: Nav2 may
+# stop its tolerance short, then the extension walks EXTEND_MAX_M.
+LEVEL_REACH_M = EXTEND_MAX_M - NAV2_XY_TOLERANCE_M
 # The level sampler's tick.
 TICK_S = 0.1
 # A deferred E-Stop's finish to level ground: the remaining distance at the
@@ -415,8 +421,12 @@ class Nav2StairsTraversal:
         aligner: Any = None,
         persist: Optional[Callable[[Optional[dict]], None]] = None,
         mover: Any = None,
+        level_at_m: float = LEVEL_AT_M,
     ) -> None:
         self._position = position
+        # Where level is confirmed coming off a flight (STAIRS_LEVEL_AT_M):
+        # the entry rule for turning landings every mode shares.
+        self.level_at_m = level_at_m
         # stairs_alignment.StairsAligner (2026-12-12): line up with every
         # flight before stepping on it. None: the goals' own line-up only.
         self.aligner = aligner
@@ -441,7 +451,12 @@ class Nav2StairsTraversal:
         # Never below STEP_OFF_M, 0 included (2026-12-12): the clear goal IS
         # the level gate at the top -- without it the floor switch (or the
         # end of a descent) would follow the last flight goal on the risers.
-        self.clear_m = max(clear_m, STEP_OFF_M)
+        # And far enough that Nav2 stopping its tolerance short, then the
+        # extension (EXTEND_MAX_M), still reaches where level is confirmed
+        # (STAIRS_LEVEL_AT_M, 2026-12-12): a goal at 0.55 m reaches 0.60 m,
+        # and the simulator held standing at the top of every staircase from
+        # STAIRS_LEVEL_AT_M 0.65 up.
+        self.clear_m = max(clear_m, STEP_OFF_M, level_at_m - LEVEL_REACH_M)
         self.speed_mps = speed_mps
         self._engaged = False
         self._keep_persisted = False
@@ -1333,6 +1348,9 @@ class Nav2StairsTraversal:
         minimum by the drive) and the goal; or why it cannot stop on it."""
         if window is None:
             return (STEP_OFF_M,)
+        why = walk_on_problem(window, self.level_at_m)
+        if why is not None:
+            return why
         g = self._step_off_for(window)
         if isinstance(g, str):
             return g
@@ -1344,7 +1362,7 @@ class Nav2StairsTraversal:
         tolerance short, still leaves the hind feet off the step -- cut to the
         window. A goal Nav2 may stop short of the hind-clear minimum needs the
         drive (`mover`) to make up the rest. A string: why it cannot."""
-        g = min(max(STEP_OFF_M, window.min_m + NAV2_XY_TOLERANCE_M), window.max_m)
+        g = min(max(STEP_OFF_M, window.min_m + NAV2_XY_TOLERANCE_M, self.level_at_m - LEVEL_REACH_M), window.max_m)
         if g - NAV2_XY_TOLERANCE_M >= window.min_m - 1e-9:
             return g
         if self.mover is not None and g >= window.min_m + TOP_UP_MARGIN_M:
@@ -1963,6 +1981,7 @@ def build_nav2_stairs(config, *, position, switch_floor, active_floor, zone_chec
         level_hold_s=getattr(config, "stairs_level_hold_s", stairs_level.LEVEL_HOLD_S),
         flight_yaw_rate_max=getattr(config, "stairs_flight_yaw_rate_max", FLIGHT_YAW_RATE_MAX),
         aligner=aligner, mover=mover,
+        level_at_m=getattr(config, "stairs_level_at_m", LEVEL_AT_M),
     )
     if adapter is not None:
         adapter.state_guard = traversal.state_refusal

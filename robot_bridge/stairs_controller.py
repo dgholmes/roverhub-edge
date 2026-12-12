@@ -39,8 +39,10 @@ the heading was corrected by eye (~170 yaw corrections over 4 minutes). So:
     (WALK-ON, 2026-12-12) the walk-on is cut so the body's centre stops at
     most free depth - 0.53 m past the edge (the front 0.15 m off the far
     side) and at least 0.43 m past it; level not confirmed by then: hold
-    standing there. A landing whose window ends before LEVEL_AT_M is refused
-    at the entry. On 11-29 the body read
+    standing there. A landing whose window ends before the hind-clear
+    minimum or before where level is confirmed (StairsConfig.level_at_m,
+    STAIRS_LEVEL_AT_M) is refused at the entry -- the same rule as every
+    mode (stairs_alignment.walk_on_problem). On 11-29 the body read
     +13 deg for ~45 s straddling the top and level only ~10 s after the height
     stopped rising, hind legs still on the stairs: the walk-on gets them off
     the last step before a landing's turn in place, the floor swap or a
@@ -150,15 +152,15 @@ import inspect
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
-from stairs_alignment import (DETECT_DOWN_FROM_M, FRONT_CLEAR_M, HALF_LENGTH_M, AlignmentRefused, AlignmentStopped,
+from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
                                FlightPrior, WalkOn, carry, carry_polygon, carry_prior, descent_anchor,
                                landing_fit_problem, landing_space, plan_flights, plan_masks, reanchor_descent,
-                               walk_on_windows)
+                               plan_segments, walk_on_problem, walk_on_windows)
 from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
 from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 from velocity_driver import STOPPED, VelocityDriver
@@ -253,12 +255,24 @@ TURN_TIMEOUT_S = 20.0
 HALF_BODY_M = 0.4                # half the body length + the footprint margin (stair_align)
 LEVEL_CREEP_M = 0.1              # walked while pitch holds level for STAIRS_LEVEL_HOLD_S
 # Where the body's centre stands, past a flight's last edge, when level is
-# confirmed coming off it, going up: the body straddles the top (it read
-# +13 deg there on 2026-11-29; STRADDLE_M 0.5 in the tests), then the level
-# hold's creep. A turning landing whose window ends before this (plus
-# WALK_ON_MARGIN_M) cannot be walked by the controller: refused at the entry.
-LEVEL_AT_M = 0.5 + LEVEL_CREEP_M
-WALK_ON_MARGIN_M = 0.03
+# confirmed coming off it (the body straddles the top -- +13 deg there on
+# 2026-11-29 -- then the level hold's creep): stairs_alignment.LEVEL_AT_M,
+# StairsConfig.level_at_m (STAIRS_LEVEL_AT_M). Since 2026-12-12 it is ONE
+# entry rule for every mode (walk_on_problem); at run time the walk stops on
+# the level event (+ the walk-on) whatever this says, and holds standing at
+# the window's far end if level never came.
+# DEAD RECKONING (2026-12-12). Going DOWN in controller mode nothing re-anchors
+# odometry between the top and the bottom (the robot is localised on the
+# upper floor, a different frame), so where it believes it stops on a landing
+# can be short of the truth by this fraction of the distance walked since the
+# line-up at the top (the simulator's odometry reads 3 % short: 0.14 m on
+# PICT's flight; on hardware unmeasured). The walk-on window's far end is cut
+# by it there, so the front rule holds in TRUTH, and the line-up is planned
+# from the worst-case true stop too. Going up a localised fix re-anchors
+# before the landing's turn; the hybrid and nav2 plan landings on the
+# localiser.
+DEAD_RECKON_FRACTION = 0.03
+DEAD_RECKON_FROM_M = 0.9         # the line-up at the top: at most this before the first edge
 APPROACH_M = 0.3                 # landing, no aligner: stand this far before the next flight's first riser
 ARRIVED_M = 0.12
 REALIGN_TOL_M = 0.15
@@ -268,6 +282,18 @@ LEVEL_SETTLE_S = 2.0             # a stop on level ground waits at most this for
 FIX_JUMP_LIMIT_M = 0.5           # a localiser fix further than this from dead reckoning is ignored
 HELP_LINE = "stairs_help"
 EXCUSE_LINE = "excuse_me"
+
+
+def dead_reckoning_m(plan: Optional[StairsPlan], window: WalkOn) -> float:
+    """How far short of the truth the controller's belief may be where it
+    stops on `window`'s landing (DEAD RECKONING): DEAD_RECKON_FRACTION of the
+    walk from the top line-up to that flight's end. 0 without a dead-reckoned
+    `plan`."""
+    if plan is None:
+        return 0.0
+    segs = plan_segments(plan)
+    walked = DEAD_RECKON_FROM_M + sum(math.hypot(e[0] - s[0], e[1] - s[1]) for _k, s, e in segs[:window.flight + 1])
+    return DEAD_RECKON_FRACTION * walked
 HOLD_STATE = "balance_stand"   # standing: allowed on a flight (a take-over stands the robot up)
 WALK_GAIT = "walk"
 ESTOP_STATE = "emergency"
@@ -296,6 +322,9 @@ class StairsConfig:
     # The walk-on past a flight's level point, at flight speed, still level.
     clear_top_m: float = CLEAR_TOP_M
     flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX
+    # Where level is confirmed coming off a flight (STAIRS_LEVEL_AT_M): the
+    # entry check for turning landings and straight-landing arrivals only.
+    level_at_m: float = LEVEL_AT_M
 
 
 @dataclass(frozen=True)
@@ -422,6 +451,8 @@ class StairsController:
 
     def _reset(self) -> None:
         self._walk_on: Dict[int, WalkOn] = {}
+        # The plan whose landings are dead-reckoned, while the entry checks run.
+        self._dr_plan: Optional[StairsPlan] = None
         # {flight segment index: level floor walked before its riser beyond
         # LINE_UP_STANDOFF_M}, from the line-up's chosen standoff.
         self._lead_m: Dict[int, float] = {}
@@ -530,19 +561,25 @@ class StairsController:
         # landing's free depth (the map's landing cut by the planning grid).
         windows = walk_on_windows(plan, lambda i: self._landing_space(plan, i)) if self.aligner is None else (
             await asyncio.to_thread(walk_on_windows, plan, lambda i: self._landing_space(plan, i)))
-        for window in windows.values():
-            why = self.landing_arrivals(window)
-            if isinstance(why, str):
-                # Refused at the entry (or, a flight of the hybrid's, at its
-                # foot on level ground) -- never discovered on the landing.
-                raise RuntimeError(f"alignment refused: landing_too_small: {why}")
-        if not segment_mode and self.aligner is not None:
-            # Every landing must be big enough to line up on: refused here,
-            # at the entry, never on the landing.
-            problem = await asyncio.to_thread(landing_fit_problem, plan, self.landing_arrivals,
-                                              lambda i: self._landing_space(plan, i))
-            if problem is not None:
-                raise RuntimeError(f"alignment refused: {problem}")
+        # DEAD RECKONING: a descent walked by the controller alone.
+        dr_plan = plan if (not segment_mode and plan.entry_in_geometry is not None) else None
+        self._dr_plan = dr_plan
+        try:
+            for window in windows.values():
+                why = self.landing_arrivals(window)
+                if isinstance(why, str):
+                    # Refused at the entry (or, a flight of the hybrid's, at its
+                    # foot on level ground) -- never discovered on the landing.
+                    raise RuntimeError(f"alignment refused: landing_too_small: {why}")
+            if not segment_mode and self.aligner is not None:
+                # Every landing must be big enough to line up on: refused here,
+                # at the entry, never on the landing.
+                problem = await asyncio.to_thread(landing_fit_problem, plan, self.landing_arrivals,
+                                                  lambda i: self._landing_space(plan, i))
+                if problem is not None:
+                    raise RuntimeError(f"alignment refused: {problem}")
+        finally:
+            self._dr_plan = None
         odom = self._fresh_odometry()
         if odom is None:
             raise (CannotStartFlight if fallback_ok else RuntimeError)("no fresh odometry/attitude from the robot")
@@ -554,7 +591,8 @@ class StairsController:
         self._segment_mode = segment_mode
         self._fallback_ok = fallback_ok
         # {flight segment index: WalkOn} -- the flight before each turning landing.
-        self._walk_on = {w.flight: w for w in windows.values()}
+        self._walk_on = {w.flight: replace(w, max_m=w.max_m - dead_reckoning_m(dr_plan, w))
+                         for w in windows.values()}
         self._engaged = True
         self._plan = plan
         self._segs = segs
@@ -1484,7 +1522,14 @@ class StairsController:
         window = self._walk_on.get(i)
         min_along = far_along = None
         if window is not None:
-            clear_m = max(0.0, min(clear_m, window.max_m - LEVEL_AT_M - WALK_ON_MARGIN_M))
+            # Stop early in the window, not at its far end: the walk is on
+            # odometry alone there (3 % over a flight is ~0.1 m), and every
+            # centimetre short of the far side is margin for the turn the
+            # line-up planned from the believed pose. Cut so that, with level
+            # where STAIRS_LEVEL_AT_M says, the walk-on ends at the window's
+            # far end; a later level event still stops at it (below).
+            at = max(window.min_m, self.config.level_at_m)
+            clear_m = max(0.0, min(clear_m, window.max_m - at - WALK_ON_MARGIN_M))
             min_along = seg.run_m + window.min_m
             far_along = seg.run_m + window.max_m
         climbed = False
@@ -1604,24 +1649,31 @@ class StairsController:
     def landing_arrive_m(self) -> Tuple[float, ...]:
         """How far past a flight's end the body centre may stop on a straight
         landing: the tail just off the last step reads level (half the body +
-        the level hold's creep), then the walk-on (STAIRS_CLEAR_TOP_M)."""
-        return (LEVEL_AT_M, LEVEL_AT_M + max(0.0, self.config.clear_top_m))
+        the level hold's creep: StairsConfig.level_at_m), then the walk-on
+        (STAIRS_CLEAR_TOP_M)."""
+        at = self.config.level_at_m
+        return (at, at + max(0.0, self.config.clear_top_m))
 
     def landing_arrivals(self, window: Optional[WalkOn]):
         """landing_fit_problem's `arrive_m` for this walker: where the body's
         centre may stop coming off a flight onto a landing, or why it cannot
         stop on it. A turning landing (`window`): from the hind-clear minimum
         (level confirmed, and the centre HIND_CLEAR_M past the edge) to the
-        walk-on cut to the window -- level is confirmed about LEVEL_AT_M past
-        the edge, so a window that ends before that cannot be walked."""
+        walk-on cut to the window. Refused by the rule every mode shares
+        (stairs_alignment.walk_on_problem): the window must reach past both
+        the hind-clear minimum and where level is confirmed."""
         if window is None:
             return self.landing_arrive_m()
-        if window.max_m < LEVEL_AT_M + WALK_ON_MARGIN_M:
-            return (f"{window.describe()}; the stairs controller confirms level ground with the body's centre about "
-                    f"{LEVEL_AT_M:.2f} m past the edge, so it needs "
-                    f"{LEVEL_AT_M + WALK_ON_MARGIN_M + FRONT_CLEAR_M + HALF_LENGTH_M:.2f} m "
-                    "free ahead")
-        return (window.min_m, min(LEVEL_AT_M + max(0.0, self.config.clear_top_m), window.max_m - WALK_ON_MARGIN_M))
+        dr = dead_reckoning_m(self._dr_plan, window)
+        if dr > 0.0:
+            window = replace(window, max_m=window.max_m - dr)
+        why = walk_on_problem(window, self.config.level_at_m)
+        if why is not None:
+            return why + (f" (walked down on odometry alone: the far end cut by {dr:.2f} m)" if dr > 0.0 else "")
+        at = max(window.min_m, self.config.level_at_m)
+        upper = min(at + max(0.0, self.config.clear_top_m), window.max_m - WALK_ON_MARGIN_M)
+        # Dead-reckoned: the line-up must also plan from the worst-case TRUE stop.
+        return (window.min_m, upper) + ((upper + dr,) if dr > 0.0 else ())
 
     def _landing_space(self, plan, i: int):
         """The landing's free space: cut by the planning grid when the

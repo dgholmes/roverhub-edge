@@ -284,6 +284,32 @@ HALF_LENGTH_M = 0.38
 # The body's band across, for the free depth ahead: half its width + the
 # footprint margin, plus a little for where it comes off the flight.
 WALK_ON_BAND_M = 0.37 / 2 + 0.02 + 0.05
+# Where level is CONFIRMED coming off a flight: the body's centre this far
+# past its last edge, the level hold (and its creep) included. A property of
+# the robot on the steps, not of any walker (STAIRS_LEVEL_AT_M; 0.6 assumed
+# from the 2026-11-29 straddle until measured). ONE entry rule for every
+# mode (walk_on_problem, 2026-12-12): before this, only the controller used
+# it, so nav2 "walked" 1.05 m landings that, with level at 0.6 m, it could
+# only have held standing on.
+LEVEL_AT_M = 0.6
+# The walker stops this far inside the window's far end.
+WALK_ON_MARGIN_M = 0.03
+
+
+def walk_on_problem(window: "WalkOn", level_at_m: float = LEVEL_AT_M) -> Optional[str]:
+    """Why no walker can stop on this turning landing coming off the flight,
+    or None: the window must reach past both the hind-clear minimum and the
+    point where level is confirmed (`level_at_m`), plus WALK_ON_MARGIN_M.
+    The physical floor (level confirmed by HIND_CLEAR_M): HIND_CLEAR_M +
+    margin + HALF_LENGTH_M + FRONT_CLEAR_M = 0.99 m free ahead."""
+    need = max(window.min_m, level_at_m) + WALK_ON_MARGIN_M
+    if window.max_m >= need - 1e-9:
+        return None
+    why = (f"level is confirmed about {level_at_m:.2f} m past the edge (STAIRS_LEVEL_AT_M)"
+           if level_at_m > window.min_m else
+           f"the hind feet are off the step {window.min_m:.2f} m past the edge")
+    return (f"{window.describe()}; {why}, so it needs "
+            f"{need + FRONT_CLEAR_M + HALF_LENGTH_M:.2f} m free ahead")
 
 
 @dataclass(frozen=True)
@@ -890,7 +916,8 @@ def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
     return tuple(prims)
 
 
-__all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "WalkOn", "landing_walk_on", "turning_landing", "walk_on_windows",
+__all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "LEVEL_AT_M", "WALK_ON_MARGIN_M", "WalkOn", "landing_walk_on",
+           "turning_landing", "walk_on_problem", "walk_on_windows",
            "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
            "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",
            "free_space_from_grid", "planning_yaml_finder", "primitives_to", "read_planning_grid"]
