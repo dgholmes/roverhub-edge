@@ -76,6 +76,17 @@ LEVEL_CREEP_M = 0.1
 FORBIDDEN_ON_FLIGHT = ("emergency", "passive", "ready", "stand_down", "sit", "sit_down")
 
 
+def _dist_to_polygon(p, poly) -> float:
+    """Distance from p to the nearest edge of polygon `poly` (N x 2)."""
+    best = math.inf
+    for i in range(len(poly)):
+        a, b = poly[i], poly[(i + 1) % len(poly)]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / max(dx * dx + dy * dy, 1e-12)))
+        best = min(best, math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy))
+    return best
+
+
 def _wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
@@ -235,6 +246,8 @@ class World:
         self.top_anchor = well.top_anchor
         self.box = np.asarray(well.box, float)
         self.collisions: List[tuple] = []     # (t, corner) outside the landing's walls
+        self.min_wall_clear = math.inf       # the nearest any checked corner came to the landing's walls
+        self.max_past_onto_landing = None    # furthest the centre went past a flight's end onto the landing
         self.turned_on_flight: List[float] = []   # turns in place with a foot on a step
         self.t = 0.0
         self.x, self.y, self.yaw = pose
@@ -353,6 +366,15 @@ class World:
             from stair_align import _point_in_polygon
             if not _point_in_polygon(np.array([p[0]]), np.array([p[1]]), self.box)[0]:
                 self.collisions.append((round(self.t, 2), (round(p[0], 3), round(p[1], 3))))
+                self.min_wall_clear = min(self.min_wall_clear, 0.0)
+            else:
+                self.min_wall_clear = min(self.min_wall_clear, _dist_to_polygon(p, self.box))
+
+    def _track_landing(self) -> None:
+        if abs(self.level - self.levels[1]) < 0.01 and self.cur is None:
+            past = self.past_exit()
+            if past is not None:
+                self.max_past_onto_landing = max(past, self.max_past_onto_landing or 0.0)
 
     def _update_level(self) -> None:
         self.was_on_flight = getattr(self, "was_on_flight", False) or self.on_flight()
@@ -382,6 +404,7 @@ class World:
         self.oy += d * math.sin(self.oyaw)
         self._update_level()
         self.max_pitch_deg = max(self.max_pitch_deg, abs(self.pitch_deg()))
+        self._track_landing()
 
     def clock(self):
         return self.t
@@ -420,6 +443,7 @@ class World:
         self.x, self.y, self.yaw = p
         self._update_level()
         self.max_pitch_deg = max(self.max_pitch_deg, abs(self.pitch_deg()))
+        self._track_landing()
 
 
 

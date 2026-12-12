@@ -69,7 +69,11 @@ async def walk_once(mode: str, case: str, depth: float, level_at: float, straddl
     while not task.done() and "stairs_help" not in sim.voice.said and w.t < limit_s:
         await asyncio.sleep(0)
     out = {"turned_on_flight": len(w.turned_on_flight), "collisions": len(w.collisions),
-           "cut_on_flight": sum(1 for s in sim.adapter.states_on_flight if s in S.FORBIDDEN_ON_FLIGHT)}
+           "cut_on_flight": sum(1 for s in sim.adapter.states_on_flight if s in S.FORBIDDEN_ON_FLIGHT),
+           "min_wall_clear": None if w.min_wall_clear == float("inf") else round(w.min_wall_clear, 3),
+           # the body's front to the landing's far side at the furthest walk-on (true depth)
+           "front_clear": None if w.max_past_onto_landing is None
+           else round(depth - w.max_past_onto_landing - S.HALF_BODY, 3)}
     if not task.done():
         past = w.past_exit()
         out.update(outcome="held" if "stairs_help" in sim.voice.said else "timeout",

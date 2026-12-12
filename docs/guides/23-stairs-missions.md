@@ -136,7 +136,7 @@ the planner's reason (in StairsState.alignment and the log).
 
   | STAIRS_LEVEL_AT_M | 0.43 | 0.45 | 0.50 | 0.55 | 0.60 | 0.65 | 0.70 | 0.75 |
   |---|---|---|---|---|---|---|---|---|
-  | formula (free depth) | 0.99 | 0.99 | 1.06 | 1.11 | 1.16 | 1.21 | 1.26 | 1.31 |
+  | formula (free depth) | 0.99 | 1.01 | 1.06 | 1.11 | 1.16 | 1.21 | 1.26 | 1.31 |
   | `hybrid`, `nav2`: switchback up / down | 1.05 / 1.05 | 1.05 / 1.05 | 1.10 / 1.10 | 1.15 / 1.20 | 1.20 / 1.20 | 1.25 / 1.25 | 1.30 / 1.30 | 1.35 / 1.40 |
   | `hybrid`, `nav2`: L up / down | 1.05 / 1.05 | 1.05 / 1.05 | 1.05 / 1.05 | 1.15 / 1.15 | 1.20 / 1.20 | 1.25 / 1.25 | 1.30 / 1.30 | 1.35 / 1.35 |
   | `controller`: up (switchback, L) | 1.05 | 1.05 | 1.10, 1.05 | 1.15 | 1.20 | 1.25 | 1.30 | 1.35 |
@@ -150,7 +150,18 @@ the planner's reason (in StairsState.alignment and the log).
   wall on a 1.05 m landing. So its window's far end is cut by 3 % of the walk
   from the top line-up (0.13 m on PICT) and the line-up is planned from the
   worst-case true stop too: its minima going down are ~0.13 m larger. The
-  hybrid (default) and nav2 plan landings on the localiser and need no cut.
+  hybrid (default) and nav2 plan the landing's line-up on the localiser, so
+  their windows are not cut; but the hybrid's walk-on onto a landing is
+  still the controller's, on odometry since the last fix, and overshoots
+  too. **Measured in the simulator at each minimum (true front clearance at
+  the furthest walk-on, rule 0.15 m):** with `STAIRS_LEVEL_AT_M` 0.45 the
+  hybrid stops 0.09–0.10 m from the far side (all four cases), the
+  controller going up 0.10–0.11 m and going down an L 0.07 m, nav2
+  0.135–0.185 m; with 0.60 every mode keeps ≥ 0.146 m. No contact in any
+  run. With exact odometry and no cut the controller walks 1.05 m down with
+  0.18 m to spare: the shortfall is the simulator's 3 % odometry error
+  alone, not the rule. On hardware it is the real drift on a flight
+  (unmeasured), so the 0.15 m is a target, not a guarantee, until it is.
   A fix on the landing would remove it.
 
   **Level later than assumed is safe, not refused**: with the truth 0.10 m
@@ -246,8 +257,8 @@ simulator, `tests/stairs_sim.py`):
   over to Nav2 on each landing, the floor switch at the top;
 - the line-up loop's reach with the real turn and straight errors, and how
   long it takes, on PICT's 1.45 m landing;
-- **where level is confirmed coming off a flight** (the controller's
-  `LEVEL_AT_M`, 0.6 m assumed) and how far odometry's "along" drifts on a
+- **where level is confirmed coming off a flight** (`STAIRS_LEVEL_AT_M`,
+  0.6 m assumed, every mode) and how far odometry's "along" drifts on a
   flight: the walk-on's far limit and the hind-clear check both read it;
 - the detector agreeing at the foot (0.88 m first-riser distance, within
   0.10 m / 4° on the bag), from 1.5 m at the top going down, and its drop
@@ -272,9 +283,13 @@ only. Its front depth module (`/camera/camera2/image_depth`, 640×480 16UC1 mm,
   roll;
 - **one real flight**, seen at 1030.7–1031.1 s, 2.80–2.86 m ahead: riser
   0.149–0.163 m, tread 0.218–0.233 m, 3–4 steps, width 0.74–0.84 m, heading
-  steady within 7°. The camera bag carries no pose, so it is not placed on
-  the map: by size it matches none of PICT's flights exactly (SW 0.165/0.30,
-  east 0.152/0.256);
+  steady within 7°. Placed with the lidar bag's `/Odometry` (same clock), its
+  edge lands at (−3.58, −10.40) ± 0.05 m in the survey's own frame across all
+  5 frames, ascent heading −98 ± 1°. The survey's map.pcd there holds several
+  levels and a sloped band, not a clean profile, so the riser and tread are
+  NOT confirmed against a map; by size they match none of the site map's
+  PICT flights (SW 0.165/0.30, east 0.152/0.256). One flight, 5 frames: the
+  guards below are tuned on that alone;
 - **a couch read as a 4-step flight** 1.2–1.9 m ahead in 24 of 1448 frames
   (0.14–0.19 / 0.31 m): its base and back are two upright faces a couch's
   height apart, and the riser between them has no face. Fixed for the depth
@@ -294,29 +309,30 @@ only. Its front depth module (`/camera/camera2/image_depth`, 640×480 16UC1 mm,
 CSV and plot: `docs/research-notes/_inbox/2026-12-12-stair-camera-replay.*`.
 
 **Capturing camera frames at the stairs** (nothing has been recorded there
-yet). On the device, with the bridge stopped or idle, record next to the
-lidar bag:
+yet). Record a survey at the stairwell with the camera set **`front+depth`**
+— the survey's own camera recorder, `scripts/survey/camera_bag.sh`, which
+writes a second bag beside the lidar bag (`/camera/camera0/image_compressed`,
+`/camera/camera2/image_compressed`, `/camera/camera2/image_depth`,
+`/camera/camera2/camera_info`, at lowest CPU and disk priority) while the
+lidar bag carries `/livox/*`, `/foot_odom/data` and FAST-LIO's `/Odometry`
+on the same clock. That is how the 11-20 frames were made; do not hand-roll a
+`ros2 bag record` of more image topics (all six at once lost > 90 % of every
+stream, and `front+depth` alone already drops ~7 % of depth frames, ~1.2 GB a
+minute). Walk the robot to each flight's foot from 3 m, 2 m and 1 m back,
+straight on and 20° off, and to each top from 2 m and 1.5 m back; hold 3 s
+at each and note the clock time. `camera0` publishes no camera_info, so depth
+is `camera2`'s only. Then, on the dev machine, on a **copy** of the bags:
 
 ```bash
-ros2 bag record -s mcap -o ~/bags/$(date +%F)-stairs-cameras \
-  /camera/camera2/image_depth /camera/camera2/camera_info \
-  /camera/camera2/image_compressed /camera/camera0/image_compressed \
-  /livox/imu /foot_odom/data /odom /amcl_pose /tf /tf_static
-```
-
-Walk (or carry) the robot to each flight's foot from 3 m, 2 m and 1 m back,
-straight on and 20° off; at each top from 2 m and 1.5 m back; hold 3 s at
-each. Note the clock time of each stop. `camera0` publishes no camera_info,
-so depth comes from `camera2` only. Then, on the dev machine, on a **copy**
-of the bag:
-
-```bash
-python tools/extract_camera_frames.py COPY.mcap frames.npz 10 [FROM_S TO_S]
+python tools/extract_camera_frames.py COPY_cameras_0.mcap frames.npz 10 [FROM_S TO_S]
 python tools/replay_stair_camera.py frames.npz --csv out.csv --png out.png
 ```
 
 The replay finds the camera's height and pitch from the floor itself; check
-them against the mount before trusting the edge distances.
+them against the mount before trusting the edge distances. To place a
+detection, take the robot's pose from the lidar bag's `/Odometry` at the
+frame's time (both bags share the clock); that is the survey's own frame,
+not the site map's.
 
 ## 0. 2026-12-11: `STAIRS_MODE=nav2` (the default until 2026-12-12)
 
