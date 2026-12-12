@@ -345,10 +345,13 @@ class DetectorParams:
     min_width_m: float = 0.45
     min_confidence: float = 0.25
     ground_search_m: float = 2.0
-    ground_window_m: float = 0.10
+    ground_window_m: float = 0.06   # +0.03 slack: under the lowest riser (0.12), so tread 1 is never taken for the floor
     window_ahead_m: float = 4.5    # a prior's corridor reaches this far up (or down) the flight
     remove_body: bool = True
     drop_edge: bool = True
+    drop_max_floor_m: float = 4.0  # the floor must be seen to end within this of the sensor
+    drop_clear_m: float = 1.0      # nothing at or above floor level this far past the end
+    drop_max_range_m: float = 15.0  # far returns count as "below": a stairwell's bottom is metres off
 
 
 # ---------------------------------------------------------------------------
@@ -441,10 +444,14 @@ def estimate_ground_z(points: np.ndarray, *, guess: Optional[float] = None, radi
     height) only levels within `window_m` of it are considered; without, the
     lowest well-supported level below base_link. None when nothing qualifies:
     a tilted lidar sees no floor at its feet, and a robot at the top of a
-    flight may see only the drop."""
+    flight may see only the drop. Walls are left out: their feet would
+    otherwise make a "floor" anywhere in the window when the real floor is
+    out of view (a corridor, a stairwell)."""
     p = np.asarray(points, dtype=float)
     r = np.hypot(p[:, 0], p[:, 1])
     near = p[(r <= radius_m) & (r >= 0.3)]
+    if len(near):
+        near = near[~tall_structure_mask(near)]
     if guess is not None:
         near = near[np.abs(near[:, 2] - guess) <= window_m + 0.03]
     else:
@@ -465,9 +472,14 @@ def estimate_ground_z(points: np.ndarray, *, guess: Optional[float] = None, radi
         while i + 1 < len(smooth) and smooth[i + 1] >= smooth[i]:
             i += 1
     else:
-        i = int(np.argmax(smooth))
-        if smooth[i] < min_points:
+        # the supported level NEAREST the guess, not the densest: a riser
+        # face right in front (its points spread evenly up the window) can
+        # outnumber a floor seen only in a strip
+        ok = np.nonzero(smooth >= min_points)[0]
+        if len(ok) == 0:
             return None
+        centres = (edges[:-1] + edges[1:]) / 2
+        i = int(ok[np.argmin(np.abs(centres[ok] - guess))])
     lo, hi = edges[i] - 0.015, edges[i + 1] + 0.015
     sel = near[(near[:, 2] >= lo) & (near[:, 2] <= hi), 2]
     return float(np.median(sel)) if len(sel) else None
@@ -595,6 +607,7 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
     p = p[np.all(np.isfinite(p), axis=1)]
     if prm.remove_body:
         p = remove_body(p)
+    p_drop = p
     r = np.hypot(p[:, 0] - sensor_xy[0], p[:, 1] - sensor_xy[1])
     p = p[(r >= prm.min_range_m) & (r <= prm.max_range_m)]
     if len(p) < 50:
@@ -614,7 +627,6 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
 
     p = p[(p[:, 2] >= g - 3.0) & (p[:, 2] <= g + 3.0)]
     p = _voxel(p, prm.voxel_m)
-    p_full = p
     # walls, people and poles carry no steps; they only blur the vote
     p = p[~tall_structure_mask(p)]
     p = p[~large_plane_mask(p)]
@@ -663,14 +675,27 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
             det = replace(det, confidence=det.confidence * 0.7)
         if det is not None and (best is None or _rank(det) > _rank(best)):
             best = det
-    if best is not None and best.confidence >= prm.min_confidence:
+    lattice_ok = best is not None and best.confidence >= prm.min_confidence
+    if lattice_ok and best.direction == "up":
+        return best
+    drop = None
+    if prm.drop_edge:
+        far = np.hypot(p_drop[:, 0] - sensor_xy[0], p_drop[:, 1] - sensor_xy[1])
+        p_drop = _voxel(p_drop[(far >= prm.min_range_m) & (far <= prm.drop_max_range_m)], prm.voxel_m)
+        drop = detect_drop_edge(p_drop, g, ground_observed=ground_observed, prior=prior, params=prm,
+                                sensor_xy=sensor_xy)
+    if lattice_ok:
+        # going down the lattice measures the steps well but places the top
+        # edge less well (the top riser faces away from the sensor, synthetic
+        # 0-0.2 m off); where the floor's end is seen too, it places the edge
+        if (drop is not None and abs(_wrap(drop.heading_rad - best.heading_rad)) <= math.radians(10.0)
+                and math.hypot(drop.edge_xy[0] - best.edge_xy[0], drop.edge_xy[1] - best.edge_xy[1]) <= 0.4):
+            offset = None if prior is None else _prior_offset(drop.edge_xy, best.heading_rad, best.riser_m, prior)
+            return replace(best, edge_xy=drop.edge_xy, edge_line=drop.edge_line, prior_offset=offset)
         return best
     # no step lattice: a drop edge seen from the top is still worth reporting
-    if prm.drop_edge:
-        drop = detect_drop_edge(p_full, g, ground_observed=ground_observed, prior=prior, params=prm,
-                                sensor_xy=sensor_xy)
-        if drop is not None and drop.confidence >= prm.min_confidence:
-            return drop
+    if drop is not None and drop.confidence >= prm.min_confidence:
+        return drop
     return None
 
 
@@ -731,41 +756,87 @@ def _robust_line(xy: np.ndarray, tol: float = 0.05, iters: int = 200, seed: int 
 def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bool = True,
                      prior: Optional[StairPrior] = None, params: DetectorParams = DetectorParams(),
                      sensor_xy: Xy = (0.0, 0.0), az_bin_deg: float = 2.0) -> Optional[StairDetection]:
-    """Where the robot's floor ends and the data carries on BELOW it: the top
-    edge of a flight going down, as a line, when the treads below are not lit
-    well enough for the step lattice (a nose-down lidar sees them at grazing
-    incidence). Per azimuth from the sensor, the last floor point before the
-    first point under the floor is an edge sample; a robust (absolute-loss)
-    line through them is the edge. Riser and tread are measured only when the
-    lower treads repeat in z; otherwise they are NaN and only the pitch of the
-    surface under the edge is checked. Confidence is capped at 0.6."""
+    """Where the robot's floor ends with nothing at or above floor level
+    after it: the top edge of a flight going down, as a line.
+
+    WHY NOT THE TREADS. Seen from the floor above, a nose-down Mid-360S
+    (20 deg on the X1 backpack: lowest forward ray ~-25..-27 deg levelled)
+    never lands on a flight steeper than its lowest ray: a ray that clears the
+    top nose descends more slowly than the noses do, so it passes over every
+    tread and ends on the floor at the bottom or the stairwell's far wall,
+    metres away (tests/stair_synth.py sweep, 2026-12-12 round 2; the PICT
+    flights are 29 deg). The step lattice is therefore not available going
+    down until the body pitches onto the flight, and the edge is all there is.
+
+    Per azimuth bin round the sensor: the last floor return (`r_f`) is an edge
+    sample when, beyond it in that bin, nothing lies at floor level or above
+    within `clear_m` (a wall, a railing, a person, or the floor carrying on
+    after a dark patch), and there IS evidence of a drop: a return below the
+    floor (any range: the bottom of a stairwell is 3-10 m off) or no return at
+    all. The floor must be seen to end inside `max_floor_m`; a floor the lidar
+    loses at grazing range is not an edge. A robust (absolute-loss) line
+    through the samples is the edge.
+
+    Its nearest observable distance is set by the lidar's blind patch: the
+    floor is first seen ~1.3 m ahead of base_link (20 deg mount, 0.57 m up),
+    so the edge is found from 1.5 m back or more, not from closer.
+
+    Riser and tread are measured only when lower treads repeat in z right
+    below the edge (a body pitched onto the flight); otherwise they are the
+    prior's, or NaN without one, and `steps_seen` is 0. Confidence: at most
+    0.6, at most 0.45 with no prior to agree with."""
     prm = params
     p = np.asarray(points, dtype=float)
+    if len(p) < 50:
+        return None
     dx, dy = p[:, 0] - sensor_xy[0], p[:, 1] - sensor_xy[1]
     r = np.hypot(dx, dy)
     az = np.arctan2(dy, dx)
-    on_floor = np.abs(p[:, 2] - ground_z) <= 0.04
+    # a wall crossing floor height (a stairwell's side wall runs from the
+    # bottom of the flight to the ceiling) is not floor
+    on_floor = (np.abs(p[:, 2] - ground_z) <= 0.04) & ~tall_structure_mask(p)
+    above = p[:, 2] > ground_z + 0.04
     below = p[:, 2] < ground_z - 0.10
-    if below.sum() < 20 or on_floor.sum() < 20:
+    if on_floor.sum() < 20:
         return None
-    ab = np.floor((az + math.pi) / math.radians(az_bin_deg)).astype(int)
-    edge = []
-    for b in np.unique(ab[below]):
-        sel_b = (ab == b) & below
-        rb = float(r[sel_b].min())
-        sel_f = (ab == b) & on_floor & (r < rb)
-        if sel_f.sum() < 3:
+    n_bins = int(round(360.0 / az_bin_deg))
+    ab = np.floor((az + math.pi) / math.radians(az_bin_deg)).astype(int) % n_bins
+    # per bin: the farthest floor return within max_floor_m
+    floor_sel = on_floor & (r <= prm.drop_max_floor_m)
+    r_f = np.full(n_bins, -1.0)
+    np.maximum.at(r_f, ab[floor_sel], r[floor_sel])
+    n_f = np.bincount(ab[floor_sel], minlength=n_bins)
+    i_f = np.full(n_bins, -1, dtype=np.int64)
+    hit = floor_sel & (r >= r_f[ab] - 1e-9)
+    i_f[ab[hit]] = np.nonzero(hit)[0]
+    edge, evidence = [], []
+    for b in np.nonzero((n_f >= 3) & (r_f > 0))[0]:
+        in_b = ab == b
+        beyond = in_b & (r > r_f[b] + 0.03)
+        # something at or above floor level just past the end, or standing at
+        # or just before it (a wall the floor is glimpsed past), with nothing
+        # below the floor there: a wall, a step up, a person -- not a drop. A
+        # stairwell's side wall seen past the edge carries on below the floor,
+        # so it does not count.
+        blocked = np.any(beyond & ~below & (r <= r_f[b] + prm.drop_clear_m)) or np.any(
+            in_b & above & (r >= r_f[b] - 0.3) & (r <= r_f[b] + 0.15))
+        if blocked and not np.any(beyond & below & (r <= r_f[b] + prm.drop_clear_m + 1.0)):
             continue
-        i = np.nonzero(sel_f)[0][np.argmax(r[sel_f])]
-        if rb - r[i] > 0.8:
+        # the floor coming back a little further on (a dark tile, a mat)
+        if np.any(beyond & on_floor & (r <= r_f[b] + 2.0)):
             continue
-        edge.append(p[i, :2])
+        n_below = int(np.sum(beyond & below))
+        if n_below == 0 and np.any(beyond):
+            continue  # only far returns at or above floor level: a far wall, not a drop under it
+        edge.append(p[i_f[b], :2])
+        evidence.append(1.0 if n_below else 0.5)
     if len(edge) < 5:
         return None
     exy = np.array(edge)
+    ev = np.array(evidence)
     if prior is not None:
         near = np.hypot(exy[:, 0] - prior.edge_xy[0], exy[:, 1] - prior.edge_xy[1]) <= prior.position_window_m
-        exy = exy[near]
+        exy, ev = exy[near], ev[near]
         if len(exy) < 5:
             return None
     fitted = _robust_line(exy)
@@ -787,36 +858,40 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
     heading = _wrap(descent + math.pi)  # ascent points back at the robot
     if prior is not None and abs(_wrap(heading - prior.heading_rad)) > math.radians(prior.heading_window_deg):
         return None
-    # what lies under the edge: a surface falling away at a stair's pitch
+    # lower treads right under the edge (seen only with the body pitched
+    # onto the flight): measure the step if they repeat in z
     rel = p[:, :2] - mid
     dist = rel @ nrm
     lat = rel @ direction
-    corridor = below & (dist > 0.0) & (dist < 3.0) & (np.abs(lat) <= width / 2)
-    if corridor.sum() < 15:
-        return None
-    dd, zz = dist[corridor], p[corridor, 2] - ground_z
-    # robust slope of the drop through the edge (z = -s * dist): median ratio
-    s = float(np.median(-zz / np.maximum(dd, 0.05)))
-    pitch = math.degrees(math.atan(s))
-    if not (prm.slope_deg[0] - 5 <= pitch <= prm.slope_deg[1] + 10):
-        return None
+    corridor = below & (dist > 0.0) & (dist < 1.5) & (np.abs(lat) <= width / 2)
     riser, tread, steps = math.nan, math.nan, 0
-    rz, h, _ = _best_period(zz, np.ones(len(zz)), _riser_grid(prm, prior.riser_m if prior else None))
-    if rz >= 0.5:
-        riser, tread = h, h / s
-        steps = int(round(float(-zz.min()) / h))
-    conf = min(0.6, 0.25 + 0.02 * int(inl.sum()) + (0.15 if steps else 0.0))
+    if corridor.sum() >= 15:
+        dd, zz = dist[corridor], p[corridor, 2] - ground_z
+        s = float(np.median(-zz / np.maximum(dd, 0.05)))
+        pitch = math.degrees(math.atan(s)) if s > 0 else 0.0
+        if prm.slope_deg[0] - 5 <= pitch <= prm.slope_deg[1] + 10:
+            rz, h, _ = _best_period(zz, np.ones(len(zz)), _riser_grid(prm, prior.riser_m if prior else None))
+            if rz >= 0.5:
+                riser, tread = h, h / s
+                steps = int(round(float(-zz.min()) / h))
+    if not steps and prior is not None and prior.riser_m is not None:
+        riser = prior.riser_m
+        tread = prior.tread_m if prior.tread_m is not None else math.nan
+    n_in = int(inl.sum())
+    conf = 0.2 + 0.02 * n_in + (0.15 if steps else 0.0)
+    conf *= 0.5 + 0.5 * float(np.mean(ev[inl]))   # "nothing came back" is weaker than "it came back below"
+    conf = min(0.6 if prior is not None else 0.45, conf)
     if not ground_observed:
         conf *= 0.85
     a = mid + direction * hi
     b = mid + direction * lo
     # left / right as seen climbing (ascent heading)
     left, right = (a, b) if float((a - b) @ np.array([-math.sin(heading), math.cos(heading)])) > 0 else (b, a)
-    used = p[corridor]
     offset = None
     if prior is not None:
-        offset = _prior_offset((float(mid[0]), float(mid[1])), heading, riser if steps else (prior.riser_m or 0.0),
-                               prior)
+        offset = _prior_offset((float(mid[0]), float(mid[1])), heading, riser, prior)
+        if prior.direction is not None and prior.direction != "down":
+            conf *= 0.5
     return StairDetection(
         direction="down", edge_xy=(float(mid[0]), float(mid[1])),
         edge_line=((float(left[0]), float(left[1])), (float(right[0]), float(right[1]))),
@@ -824,7 +899,7 @@ def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bo
         steps_seen=steps, confidence=float(conf),
         residual_m=float(np.mean(np.abs((exy[inl] - centre) @ nrm))), ground_z=float(ground_z),
         ground_observed=ground_observed, edge_extrapolated_steps=0, inlier_fraction=float(inl.mean()),
-        support=float(inl.sum()), points=used, prior_offset=offset)
+        support=float(n_in), points=np.column_stack([exy[inl], np.full(n_in, ground_z)]), prior_offset=offset)
 
 
 def _rank(det: "StairDetection") -> Tuple[float, float]:
