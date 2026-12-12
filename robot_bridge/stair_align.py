@@ -164,6 +164,8 @@ class Footprint:
     def turn_radius(self) -> float:
         return math.hypot(self.length / 2 + self.margin, self.width / 2 + self.margin)
 
+_DEFAULT_FOOTPRINT = Footprint()  # frozen: one shared default is safe
+
 
 class _Checker:
     """Pose and sweep checks against a FreeSpace, cached."""
@@ -278,6 +280,8 @@ class AlignParams:
     yaw_tol_deg: float = YAW_TOL_DEG
     along_tol_m: float = 0.05
 
+_DEFAULT_ALIGN_PARAMS = AlignParams()  # frozen: one shared default is safe
+
 
 def _goal(target: StairTarget, standoff: float) -> Pose:
     return (target.x - standoff * math.cos(target.heading_rad),
@@ -372,7 +376,7 @@ def alignment_error(robot_pose: Pose, target: StairTarget, standoff: float) -> T
 
 
 def plan_alignment(robot_pose: Pose, target: StairTarget, free_space: FreeSpace, *,
-                   footprint: Footprint = Footprint(), params: AlignParams = AlignParams()
+                   footprint: Footprint = _DEFAULT_FOOTPRINT, params: AlignParams = _DEFAULT_ALIGN_PARAMS
                    ) -> Union[AlignmentPlan, AlignmentRefusal]:
     """Primitives that put the robot square on the flight's centre line at the
     largest standoff that fits, or a refusal with the reason."""
@@ -602,8 +606,8 @@ class AlignmentLoop:
     `max_iterations` times, then a refusal -- before any step is taken onto
     the flight."""
 
-    def __init__(self, free_space: FreeSpace, *, footprint: Footprint = Footprint(),
-                 params: AlignParams = AlignParams(), max_iterations: int = 3) -> None:
+    def __init__(self, free_space: FreeSpace, *, footprint: Footprint = _DEFAULT_FOOTPRINT,
+                 params: AlignParams = _DEFAULT_ALIGN_PARAMS, max_iterations: int = 3) -> None:
         self.free_space = free_space
         self.footprint = footprint
         self.params = params

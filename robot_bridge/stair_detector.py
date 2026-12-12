@@ -357,6 +357,9 @@ class DetectorParams:
 # ---------------------------------------------------------------------------
 # Small helpers.
 
+_DEFAULT_DETECTOR_PARAMS = DetectorParams()  # frozen: one shared default is safe
+
+
 def _wrap(a: float) -> float:
     return math.atan2(math.sin(a), math.cos(a))
 
@@ -589,7 +592,7 @@ def _across_extent(v: np.ndarray, *, bin_m: float = 0.05, gap_m: float = 0.20) -
 
 def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
                   prior: Optional[StairPrior] = None,
-                  params: DetectorParams = DetectorParams(),
+                  params: DetectorParams = _DEFAULT_DETECTOR_PARAMS,
                   sensor_xy: Xy = (0.0, 0.0)) -> Optional[StairDetection]:
     """The strongest staircase in `points` (N x 3, gravity-aligned body
     frame), or None.
@@ -699,7 +702,7 @@ def detect_stairs(points: np.ndarray, *, ground_z: Optional[float] = None,
     return None
 
 
-def prior_window_mask(points: np.ndarray, prior: StairPrior, prm: DetectorParams = DetectorParams()) -> np.ndarray:
+def prior_window_mask(points: np.ndarray, prior: StairPrior, prm: DetectorParams = _DEFAULT_DETECTOR_PARAMS) -> np.ndarray:
     """True for points in the prior's search corridor: along its ascent
     heading from `position_window_m` before its edge to `window_ahead_m`
     past it (behind it, for a flight going down), and across, half its width
@@ -754,7 +757,7 @@ def _robust_line(xy: np.ndarray, tol: float = 0.05, iters: int = 200, seed: int 
 
 
 def detect_drop_edge(points: np.ndarray, ground_z: float, *, ground_observed: bool = True,
-                     prior: Optional[StairPrior] = None, params: DetectorParams = DetectorParams(),
+                     prior: Optional[StairPrior] = None, params: DetectorParams = _DEFAULT_DETECTOR_PARAMS,
                      sensor_xy: Xy = (0.0, 0.0), az_bin_deg: float = 2.0) -> Optional[StairDetection]:
     """Where the robot's floor ends with nothing at or above floor level
     after it: the top edge of a flight going down, as a line.
