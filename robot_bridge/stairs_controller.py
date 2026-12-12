@@ -222,6 +222,10 @@ MIN_TURN_RATE = 0.15
 TURN_DONE_DEG = 3.0
 TURN_TIMEOUT_S = 20.0
 APPROACH_M = 0.3                 # landing: stand this far before the next flight's first riser
+# With an aligner: the approach leaves the whole body on the landing (half
+# its length + margin past the 0.55 m standoff would be 0.97 m; the landing
+# may be smaller, so 0.6 m, the line-up then finds the standoff that fits).
+ALIGN_APPROACH_M = 0.6
 ARRIVED_M = 0.12
 REALIGN_TOL_M = 0.15
 LANDING_SPEED_FACTOR = 0.6       # landing walks at this fraction of STAIRS_VX
@@ -1477,8 +1481,8 @@ class StairsController:
             # A trailing landing: walk to its end.
             await self._walk_to(seg.end, seg.heading)
             return
-        approach = (nxt.start[0] - APPROACH_M * math.cos(nxt.heading),
-                    nxt.start[1] - APPROACH_M * math.sin(nxt.heading))
+        back = ALIGN_APPROACH_M if self.aligner is not None else APPROACH_M
+        approach = (nxt.start[0] - back * math.cos(nxt.heading), nxt.start[1] - back * math.sin(nxt.heading))
         await self._walk_to(approach, None)
         await self._turn_to(nxt.heading)
         if self.aligner is not None:

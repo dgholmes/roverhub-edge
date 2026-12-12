@@ -1,0 +1,285 @@
+"""Full staircase walks in the stairs simulator (tests/stairs_sim.py), every
+STAIRS_MODE, with the stops and fallbacks of spec 2026-12-12 (task 4)."""
+import asyncio
+import math
+
+import pytest
+
+import stairs_sim as S
+from stairs_step import StairsStopped
+
+MODES = ("hybrid", "controller", "nav2")
+
+
+def _sim(make_config, mode, down=False, **kw):
+    if down:
+        return S.Sim(make_config, mode, start=S.top_of_flight_two(), level=3.99, floor=S.UPPER, **kw)
+    return S.Sim(make_config, mode, start=S.foot_of_flight_one(), **kw)
+
+
+async def _walk(sim, plan, limit_s=400.0, task=None):
+    task = task or sim.start(plan)
+    while not task.done():
+        await asyncio.sleep(0)
+        if sim.world.t > limit_s:
+            task.cancel()
+            raise AssertionError(f"still walking at t={sim.world.t:.0f} s")
+    return task
+
+
+async def _until_t(sim, task, predicate, limit_s=400.0):
+    while not predicate():
+        assert not task.done(), f"the walk ended first: {task.exception() if not task.cancelled() else 'cancelled'}"
+        await asyncio.sleep(0)
+        assert sim.world.t < limit_s, "never happened"
+
+
+def _flight(sim, idx):
+    return sim.world.cur == idx and sim.world.on_flight()
+
+
+def _frac(sim):
+    """How far up the flight the robot's centre is (0..1)."""
+    w = sim.world
+    _k, s, e = (S.PATH[0], S.PATH[2])[w.cur]
+    along, _a, run = w._along((w.x, w.y), s, e)
+    return along / run
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_up_2f_to_3f(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    w = sim.world
+    assert w.floor == S.UPPER and abs(w.level - 3.99) < 1e-6 and not w.on_flight()
+    assert w.max_pitch_deg > 20
+    sim.never_cut_on_a_flight()
+    assert [c[0] for c in sim.switcher.calls] == [S.UPPER]
+    if mode != "controller":
+        # The walk ends at the exit pose on 3F.
+        x, y, _yaw = w.map_pose()
+        assert math.hypot(x - S.EXIT[0], y - S.EXIT[1]) < 0.4
+    print(mode, "up", round(w.t, 1), "s; alignment:", getattr(sim.walk_obj, "alignment_note", None))
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_down_3f_to_2f(make_config, mode):
+    sim = _sim(make_config, mode, down=True)
+    task = await _walk(sim, S.plan_down())
+    task.result()
+    w = sim.world
+    assert w.floor == S.LOWER and abs(w.level) < 1e-6 and not w.on_flight()
+    sim.never_cut_on_a_flight()
+    assert [c[0] for c in sim.switcher.calls] == [S.LOWER]
+    print(mode, "down", round(w.t, 1), "s")
+
+
+# --- E-Stops ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_estop_at_the_foot_cuts_at_once_on_level_ground(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: sim.world.t > 3.0)
+    assert not sim.world.on_flight()
+    done = await sim.estop()
+    assert done.current_stage == "execution_completed", done.failure_reason
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped) as stopped:
+        task.result()
+    assert stopped.value.where == "entry"
+    assert "emergency" in sim.adapter.set_state_calls
+    assert not sim.world.was_on_flight and sim.world.floor == S.LOWER
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_estop_mid_flight_one_finishes_to_the_landing_then_emergency(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5)
+    done = await sim.estop()
+    assert done.result.get("deferred_until_level") is True, done.result
+    assert "emergency" not in sim.adapter.set_state_calls
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped) as stopped:
+        task.result()
+    assert stopped.value.trigger == "estop" and stopped.value.where == "landing"
+    w = sim.world
+    assert not w.on_flight() and abs(w.level - 1.97) < 1e-6 and w.floor == S.LOWER
+    assert sim.adapter.set_state_calls[-1] == "emergency"
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_estop_on_the_landing_cuts_there(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: abs(sim.world.level - 1.97) < 1e-6 and not sim.world.on_flight()
+                   and sim.world.t > 0 and sim.world.cur is None)
+    await sim.estop()
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped):
+        task.result()
+    assert "emergency" in sim.adapter.set_state_calls
+    assert abs(sim.world.level - 1.97) < 1e-6 and not sim.world.on_flight()
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("where", [0.4, 0.85])       # mid flight 2, and near its top
+async def test_estop_on_flight_two_finishes_at_the_top_and_switches_floor(make_config, mode, where):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: _flight(sim, 1) and _frac(sim) > where)
+    done = await sim.estop()
+    assert done.result.get("deferred_until_level") is True, done.result
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped) as stopped:
+        task.result()
+    assert stopped.value.trigger == "estop" and "floor switched" in str(stopped.value)
+    w = sim.world
+    assert not w.on_flight() and abs(w.level - 3.99) < 1e-6
+    assert w.floor == S.UPPER and [c[0] for c in sim.switcher.calls] == [S.UPPER]
+    assert "emergency" in sim.adapter.set_state_calls
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_second_estop_on_a_flight_holds_standing_until_stop_mission(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.3)
+    await sim.estop()
+    second = await sim.estop("ESTOP-2")
+    assert second.result == {"held_on_flight": True}
+    await _until_t(sim, task, lambda: "stairs_help" in sim.voice.said)
+    state = sim.walk_obj.state_dict()
+    assert state["phase"] == "safe_stopped" and state["held_standing"] is True
+    assert sim.world.on_flight()
+    assert "balance_stand" in sim.adapter.set_state_calls and "emergency" not in sim.adapter.set_state_calls
+    sim.stopped = True
+    await sim.sender.stop_all_motion("Stop mission")
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped) as stopped:
+        task.result()
+    assert stopped.value.where == "flight"
+    assert sim.world.on_flight() and sim.sender.stairs_on_flight()
+    sim.never_cut_on_a_flight()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_stop_mission_mid_flight_never_lies_it_down_there(make_config, mode):
+    sim = _sim(make_config, mode)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5)
+    sim.stopped = True
+    await sim.sender.stop_all_motion("Stop mission")
+    await _walk(sim, None, task=task)
+    with pytest.raises(StairsStopped):
+        task.result()
+    # Whatever the walk did, nothing went to a cut, a lie-down or a sit with a foot on a step.
+    sim.never_cut_on_a_flight()
+    if sim.world.on_flight():
+        assert sim.sender.stairs_on_flight()
+
+
+# --- fallbacks (hybrid) ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_hybrid_controller_cannot_start_a_flight_walks_it_with_nav2(make_config, silent):
+    kw = dict(moves=False) if silent else dict(drive_refuse=True)
+    sim = _sim(make_config, "hybrid", **kw)
+    task = await _walk(sim, S.plan_up(), limit_s=900)
+    task.result()
+    w = sim.world
+    assert w.floor == S.UPPER and abs(w.level - 3.99) < 1e-6
+    flights = [f for f in sim.walk_obj.fallbacks if f.startswith("flight")]
+    assert len(flights) == 2 and all("walked with Nav2 goals" in f for f in flights)
+    sim.never_cut_on_a_flight()
+    print("fallbacks:", sim.walk_obj.fallbacks)
+
+
+async def test_hybrid_nav2_refusing_the_landing_line_up_goal_falls_back_to_the_controller(make_config):
+    sim = _sim(make_config, "hybrid", refuse=("Stairs: line up on flight 2",))
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    assert sim.world.floor == S.UPPER
+    assert len(sim.walk_obj.fallbacks) == 1 and "Nav2 ended refused" in sim.walk_obj.fallbacks[0]
+    sim.never_cut_on_a_flight()
+
+
+# --- refusals before stepping on --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_detector_that_disagrees_with_the_map_refuses_before_the_first_step(make_config, mode):
+    sim = _sim(make_config, mode)
+    wrong_map = S.plan_up(path=S.shifted_path(0.45, 0.0))      # the map's staircase 0.45 m off
+    task = await _walk(sim, wrong_map)
+    with pytest.raises(RuntimeError, match="detector disagrees with the map"):
+        task.result()
+    assert not sim.world.was_on_flight
+    assert sim.adapter.set_state_calls.count("emergency") == 0
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_landing_too_small_to_line_up_on_is_refused_at_the_entry(make_config, mode):
+    sim = _sim(make_config, mode)
+    small = S.plan_up(meta=((S.FLIGHT_W, 12), (0.85, None), (S.FLIGHT_W, 12)))
+    task = await _walk(sim, small)
+    with pytest.raises(RuntimeError, match="landing 2"):
+        task.result()
+    assert not sim.world.was_on_flight and sim.nav2.goals == []
+
+
+async def test_a_descent_whose_exit_pose_is_not_at_the_top_is_refused_by_the_detector(make_config):
+    """stairs_step anchors a descent on the top riser; with exit_pose
+    EXIT_GAP_M past it the prior is that far off and the detector disagrees."""
+    sim = _sim(make_config, "hybrid", down=True)
+    task = await _walk(sim, S.plan_down(known_gap=False))
+    with pytest.raises(RuntimeError, match="detector disagrees"):
+        task.result()
+    assert not sim.world.was_on_flight
+
+
+async def test_nav2_mode_cannot_line_up_with_nav2s_own_yaw_tolerance(make_config):
+    """nav2_quad.yaml: yaw_goal_tolerance 0.35 rad. A turn smaller than that
+    is not made at all, so the 3 deg line-up is never met: refused."""
+    sim = _sim(make_config, "nav2", yaw_tol=0.35)
+    task = await _walk(sim, S.plan_up())
+    with pytest.raises(RuntimeError, match="alignment refused"):
+        task.result()
+    assert not sim.world.was_on_flight
+    print("nav2 line-up with a 0.35 rad yaw tolerance:", sim.walk_obj.alignment_note)
+
+
+# --- a restart mid-flight ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("on", ["controller_flight", "nav2_fallback_flight"])
+async def test_hybrid_restart_mid_flight_holds_standing_and_never_resumes(make_config, on):
+    kw = dict(drive_refuse=True) if on == "nav2_fallback_flight" else {}
+    sim = _sim(make_config, "hybrid", **kw)
+    task = sim.start(S.plan_up())
+    await _until_t(sim, task, lambda: _flight(sim, 0) and _frac(sim) > 0.5, limit_s=900)
+    task.cancel()                                     # the bridge stops (SIGTERM)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    saved = next(s for s in reversed(sim.persisted) if s is not None)
+    assert saved["segment_kind"] == "flight" and saved["phase"] in ("flight", "finishing")
+    # The next bridge, the same robot still on the flight.
+    after = S.Sim(make_config, "hybrid", start=(sim.world.x, sim.world.y, sim.world.yaw))
+    after.world.cur, after.world.level = sim.world.cur, sim.world.level
+    after.controller.recover_after_restart(saved)
+    await after.until(lambda: "stairs_help" in after.voice.said)
+    assert after.adapter.set_state_calls == ["balance_stand"]
+    state = after.walk_obj.state_dict()
+    assert state["phase"] == "safe_stopped" and state["held_standing"] is True and state["walker"] == "controller"
+    assert after.walk_obj.on_flight
+    after.walk_obj.request_stop("take_control")
+    await after.until(lambda: not after.controller.engaged)
+    after.never_cut_on_a_flight()

@@ -570,6 +570,10 @@ class StairsAligner:
         det, disagree = (await self.detect(prior)) if detect else (None, None)
         if disagree is not None:
             raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
+        if detect and det is None:
+            logger.warning("stairs alignment: %s: nothing confirmed by the detector (%s) -- lining up on the map's "
+                           "staircase from the localised pose", prior.label,
+                           "no detector on this relay" if not self.can_detect else "unavailable or not seen")
         target, source = self._target(prior, det)
         loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations)
         while True:

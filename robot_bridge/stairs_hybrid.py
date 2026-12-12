@@ -248,7 +248,17 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         if c is None:
             await super()._execute_alignment(prims, walk, may_continue)
             return
-        await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
+        try:
+            await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
+        except RuntimeError as exc:
+            # Level ground, the controller's drive would not move the robot
+            # (refused, or no turn in TURN_TIMEOUT_S): the line-up's moves as
+            # Nav2 goals instead -- the loop's re-check still decides.
+            if not may_continue() or self._deferred_estop:
+                raise AlignmentStopped("stop") from None
+            self._fallback(f"line-up: the controller's drive did not move the robot ({exc}) -- its moves as Nav2 "
+                           "goals")
+            await super()._execute_alignment(prims, walk, may_continue)
 
     async def _level_goal_fallback(self, goal: StairsGoal, reason: Optional[str],
                                    may_continue: Callable[[], bool]) -> bool:
