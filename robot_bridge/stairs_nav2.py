@@ -108,15 +108,28 @@ on_walk(False) would otherwise turn it back on between goals, and with it on
 the robot refuses to step towards a riser). A goal that gets stuck stops
 rather than taking a detour route off the centre line (`nav.stuck_policy_override`).
 
-WHAT IT DOES NOT DO: it never cuts the motors on a flight (nothing does). It
-does not persist where it is across a bridge restart (the controller does).
-A deferred E-Stop that finishes at the top sends `emergency` there WITHOUT the
-floor switch: the device stays on the lower floor's map (the controller
-switches). The height cue (stairs_level.HEIGHT_TOL_M) is not fed: the 3-D
-localiser's z does not reach the bridge. An ordinary goal failure on a flight
-with no stop pending still fails the step (the run's hand-back then leaves the
-robot standing, no help call). With STAIRS_CLEAR_TOP_M=0 there is no step-off
-before the switch at the top, so no level gate there. Stuck guard, watchdog
+TOP OF THE STAIRS (2026-12-12). A deferred E-Stop that finishes past the
+last flight going up cuts there and THEN switches the floor, as the
+controller does (the swap moves nothing; its failure is in the stop's reason,
+never a hold). STAIRS_CLEAR_TOP_M never removes the step-off past the top: the
+clear goal is at least STEP_OFF_M, because it is the level gate before the
+switch. An ordinary goal failure on a flight with no stop pending holds the
+robot standing there and calls for help (it no longer just fails the step).
+
+LINE-UP (2026-12-12, stairs_alignment): with an aligner, the robot is lined
+up with each flight on level ground before it (after the align goal, after
+each landing's line-up goal; going down, at the top BEFORE the floor switch,
+in the upper floor's frame, and the align goal is then skipped). Its moves
+are Nav2 goals here, which Nav2's own yaw tolerance (0.35 rad) limits: see
+guide 23 section 00. A landing too small to line up on refuses at the entry.
+
+HYBRID (stairs_hybrid.py) subclasses this walk: `_walk_flight_segment`,
+`_level_goal_fallback` and `_execute_alignment` are its seams.
+
+WHAT IT DOES NOT DO: it never cuts the motors on a flight (nothing does). On
+its own it does not persist where it is across a bridge restart (the hybrid
+and the controller do). The height cue (stairs_level.HEIGHT_TOL_M) is not
+fed: the 3-D localiser's z does not reach the bridge. Stuck guard, watchdog
 and extensions are unverified on hardware.
 
 Imports nothing from shared.schemas directly (the host builds the NavStep);

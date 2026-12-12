@@ -115,6 +115,23 @@ starts with one there does not resume: on a flight (or anywhere it cannot
 tell) it holds standing, on level ground it safe-stops (`ready`), and it calls
 for help (`recover_after_restart`) until someone takes control.
 
+LINE-UP AND HYBRID (2026-12-12). With an `aligner` (stairs_alignment) a full
+walk lines up with the first flight before its baseline (going down, after
+backing to where the detector sees the drop) and with each next flight on its
+landing, with this controller's own level-ground moves (`run_primitives`:
+turn in place by odometry yaw, straight forward or back, never a crab); a
+refusal fails the step before anything goes onto the flight. For
+STAIRS_MODE=hybrid, `traverse(plan, only_segment=i, fallback_ok=True,
+start_pose=...)` walks ONE flight and stops on the level ground past it (no
+floor checks or switch, no line-up: the hybrid does those); a failure to
+start, with no stop pending and the robot still on level ground, is raised as
+CannotStartFlight for the hybrid's Nav2 fallback.
+
+YAW ON /joy (2026-12-12). The smallest turn /joy can make walking is ~0.37
+rad/s (ChannelStairsDrive.yaw_floor). A trim under it is duty-cycled: 0 or
+that floor each tick, sigma-delta to the trim's mean, nothing under
+YAW_DEADBAND. gRPC has no floor and no duty cycle.
+
 UNVERIFIED ON HARDWARE (2026-12-12): all of it. In particular the yaw sign of
 the drive (STAIRS_YAW_SIGN) on whichever channel drives, the climb ground
 speed, the pitch signal on a flight (gRPC ori_body at 10 Hz), and what

@@ -1,6 +1,107 @@
 # 23 — Stairs missions: the stairs controller on hardware
 
-## 0. 2026-12-11: `STAIRS_MODE=nav2` is the default
+## 00. 2026-12-12: `STAIRS_MODE=hybrid` is the default
+
+Three ways to walk a staircase, chosen by `STAIRS_MODE` (only with
+`STAIRS_ENABLED=true`):
+
+| Mode | Level ground (approach, landings, exit) | Each flight | Module |
+|---|---|---|---|
+| `hybrid` (default) | Nav2 goals | the stairs controller's straight walk until level | `stairs_hybrid.py` |
+| `nav2` | Nav2 goals | Nav2 goals on the centre line (§0) | `stairs_nav2.py` |
+| `controller` | the controller's own walk and turns | the controller (§1) | `stairs_controller.py` |
+
+In every mode: an E-Stop on a flight finishes to the next level ground and
+cuts there (`emergency`); a second E-Stop holds the robot standing on the
+flight (`balance_stand`, motors on) and calls for help; nothing ever cuts,
+lies down or sits the robot on a flight; a deferred E-Stop that finishes past
+the top switches the floor after the cut.
+
+**Line-up before every flight** (`stairs_alignment.py`, planner
+`stair_align.py`), in all three modes: before the first flight (at the
+bottom going up, at the top going down) and on every landing, the robot is
+put on the flight's centre line, facing it, within 0.08 m and 3°, 0.55 m
+(down to 0.43 m on a small landing) before the first riser. Nothing is sent
+onto the flight until that holds; otherwise the step is refused there, with
+the planner's reason (in StairsState.alignment and the log).
+
+- **Target**: the map's staircase, refined by the nav relay's stairs detector
+  (`NavLink.detect_stairs`, lidar) when it confirms a flight and AGREES with the
+  map. A confirmed detection that DISAGREES refuses (the map or the robot is
+  wrong). No detection (none seen, an older relay) is not a refusal: the map's
+  staircase from the localised pose. The prior sent carries riser and tread
+  from the staircase's `steps`; without both a down flight is never confirmed.
+- **Going down** the detector sees the drop only from ≥ 1.5 m back, so the robot
+  first backs to 1.5 m from the top edge, detects, then lines up.
+- **Free space**: at the foot (or the top), the floor's planning grid
+  (`planning.pgm`, unknown counts as blocked) with every flight masked from its
+  first riser; on a landing, the landing itself from the staircase's geometry
+  (its `width_m` deep). A staircase whose landing is too small to turn on
+  (≈ 0.88 m or less) is refused at the entry, before anything moves.
+- **The moves**: the controller's turn in place and straight walk (`hybrid`,
+  `controller`); Nav2 goals in `nav2` mode (a turn = a goal at the same spot
+  with the new heading).
+- `STAIRS_LIDAR_STANDING_HEIGHT_M` (0.567, measured 2026-12-11): the lidar's
+  height above the floor standing. Re-measure after a remount.
+
+**Hybrid fallbacks** — decided only on level ground, never with a stop or an
+E-Stop pending, never once a foot is on the flight; each is one line in
+StairsState.fallbacks and an error line in the log:
+
+- The controller cannot start a flight (no fresh odometry, no level baseline,
+  no localised pose, the speed or gait refused, the drive unusable, or a drive
+  that does not move the robot within 8 s at the foot): that flight is walked
+  with Nav2 centre-line goals (same level gate, deferred E-Stop and yaw cap).
+  Level all the way ("no climb") is not a fallback: the step fails.
+- Nav2 cannot reach a level goal (refused, no route, stalled outside its
+  tolerance): the controller turns to face it, walks straight, turns to its
+  heading.
+- The controller's drive will not move the robot for a line-up: its moves go
+  out as Nav2 goals.
+
+**StairsState** (shared, additive, no schema bump): `held_standing` (True:
+the stopped walk keeps the robot standing — any hold on a flight, and the
+nav2 walk's hold wherever it happens; False: it lay the robot down or cut it
+on level ground; null while walking), `walker` (`nav2` | `controller`, who
+drives now), `fallbacks`, `alignment`.
+
+**/joy yaw on a flight.** `/joy` cannot turn slower than its first stick, which
+turns the robot ≈ 0.37 rad/s walking — 2.5× the 0.15 rad/s cap. The controller
+therefore sends a smaller trim as 0 or that floor, duty-cycled so the mean is
+the trim (under 0.02 rad/s: none). `STAIRS_FLIGHT_YAW_RATE_MAX` stays 0.15 and
+is the mean on `/joy`. The nav2 walk's yaw on `/joy` goes through the joy
+closed loop (JOY_CLOSED_LOOP=nav); how it handles a trim under the floor is
+unmeasured.
+
+**Restart**: the hybrid persists where it is; a bridge restarted with the
+robot saved on a flight holds it standing and calls for help (the
+controller's recovery), and nothing resumes the climb.
+
+**Still needs hardware** (all of this is tested only on fakes and the
+simulator, `tests/stairs_sim.py`):
+
+- the whole hybrid on PICT: the controller's flights through `/joy`, the hand-
+  over to Nav2 on each landing, the floor switch at the top;
+- the line-up loop's reach with the real turn and straight errors, and how
+  long it takes; whether 0.6 m approach plus the line-up fits PICT's landing
+  (its depth is unmeasured; the simulator assumes 1.4 m — at 1.2 m the
+  controller's 0.4 m walk-on past level leaves the tail off the landing);
+- the detector agreeing at the foot (0.88 m first-riser distance, within
+  0.10 m / 4° on the bag) and from 1.5 m at the top going down;
+- **nav2 mode's line-up**: Nav2 succeeds a goal within 0.35 rad of its yaw
+  (`nav2_quad.yaml`), so a turn smaller than 20° is never made and the 3° line-
+  up can never be met — in the simulator with that tolerance, `nav2` mode
+  refuses every staircase. Use `hybrid` (or tighten the tolerance for these
+  goals) before using `nav2` mode with the line-up;
+- **the descent's anchor**: a descent's prior on the upper floor is carried
+  from the top riser through `exit_pose`, which stairs_step assumes stands at
+  that riser. With `exit_pose` 0.6 m past it (the simulator), the prior is
+  0.6 m off and a working detector DISAGREES: refused at the top. Place
+  `exit_pose` at the top riser, or give the gap, before descending;
+- the duty-cycled `/joy` trim on a flight (does a 0.1 s tick at 0.37 rad/s
+  read as a wobble?).
+
+## 0. 2026-12-11: `STAIRS_MODE=nav2` (the default until 2026-12-12)
 
 On 2026-12-11 the stairs controller never moved the legs on rover-jetson,
 whose drive channel is `/joy` (`DRIVE_CHANNEL=joy`). Nav2 walks fine there, and
@@ -230,7 +331,10 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_YAW_SIGN` | `1` | Which way a positive yaw rate turns the robot on the raw stream |
 | `STAIRS_LEVEL_PITCH_DEG` | `4` | Level = pitch within this of the baseline taken at the entry (1–9) |
 | `STAIRS_LEVEL_HOLD_S` | `0.5` | How long pitch must stay level, without a break, to end a flight |
-| `STAIRS_CLEAR_TOP_M` | `0.4` | Walk-on past the level point, still level, before turning or swapping floor (0 turns it off) |
+| `STAIRS_CLEAR_TOP_M` | `0.4` | Walk-on past the level point, still level, before turning or swapping floor. In nav2/hybrid the step-off goal past the top is never less than 0.55 m (0 does not remove it) |
+| `STAIRS_MODE` | `hybrid` | `hybrid`, `nav2` or `controller` (§00) |
+| `STAIRS_FLIGHT_YAW_RATE_MAX` | `0.15` | Yaw cap on a flight (rad/s); the MEAN rate on `/joy` (§00) |
+| `STAIRS_LIDAR_STANDING_HEIGHT_M` | `0.567` | The lidar's height above the floor standing, for the stairs detector |
 
 The staircase comes from START_MISSION's `staircases` param (the backend sends the
 entries the route uses), else from `staircases.json` beside the map's `zones.json`, which
