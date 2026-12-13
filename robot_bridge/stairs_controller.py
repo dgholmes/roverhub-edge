@@ -231,6 +231,7 @@ FLIGHT_YAW_RATE_MAX = 0.15
 # STUCK_M of progress along it in STUCK_S -> stop and hold standing, call for
 # help. Only once on the flight; the foot keeps NO_PROGRESS_S.
 STUCK_S = 1.2
+FLIGHT_LOG_S = 0.5
 STUCK_M = 0.05
 # Each flight's own watchdog: its run at the climb speed x DEADLINE_FACTOR +
 # DEADLINE_MARGIN_S, from its first step, finishing or not.
@@ -1634,6 +1635,17 @@ class StairsController:
             bend = _clamp(math.atan(K_LATERAL * lateral), MAX_LATERAL_BEND_RAD)
             await self._drive(self.config.vx, _wrap(seg.heading - bend - yaw),
                               min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max)), flight=True)
+            if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
+                # What was asked and what the robot did, twice a second
+                # (2026-12-13: a climb veered 17 deg and stalled 0.6 m in,
+                # and nothing recorded what the controller had sent).
+                self._flight_log_at = now
+                svx, swz, herr = getattr(self, "_last_sent", (0.0, 0.0, 0.0))
+                logger.warning("stairs flight %d: along %.2f/%.2f m, lateral %+.2f m, heading %+.1f deg off, pitch "
+                               "%.1f deg, %s%s; sent vx %.2f, yaw %+.2f rad/s (steering for %+.1f deg)",
+                               i + 1, along, seg.run_m, lateral, math.degrees(_wrap(yaw - seg.heading)), pitch_deg,
+                               "on the flight" if self._on_flight else "at the foot",
+                               ", climbing" if climbed else "", svx, swz, math.degrees(herr))
             await self._tick()
 
     async def _stop_lost(self, _odom) -> None:
@@ -1843,6 +1855,7 @@ class StairsController:
                 raise CannotStartFlight(f"the stairs drive stopped: {why}")
             raise RuntimeError(f"the stairs drive stopped: {why}")
         try:
+            self._last_sent = (float(vx), float(vyaw), float(heading_error))
             await self._driver.set_velocity((float(vx), 0.0, float(vyaw)), WALK_GAIT)
             await self._driver.top_up()
         except Exception as exc:  # noqa: BLE001 -- a motion failure
