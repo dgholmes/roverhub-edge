@@ -794,6 +794,35 @@ async def test_the_operator_in_control_starts_a_mission_and_it_takes_their_contr
     assert b.safety.control_owner == OWNER and b.executor.executing
 
 
+async def test_the_run_gives_its_starters_control_back_when_it_ends(make_config):
+    """Operator, 2026-12-13: "when mission over lets release the control so I
+    don't have to press release control and take control just to have it back"."""
+    b = Bridge(make_config)
+    await b.send("TAKE_CONTROL", OPERATOR)
+    await b.start(walk("a"))
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.ended() == ("completed", None)
+    assert b.safety.control_owner == OPERATOR
+
+
+async def test_a_run_started_without_control_leaves_nobody_holding_it(make_config):
+    b = Bridge(make_config)
+    await b.start(walk("a"))
+    b.adapter.finish_walk()
+    await b.executor.wait_idle()
+    assert b.safety.control_owner is None
+
+
+async def test_a_stopped_run_also_gives_its_starters_control_back(make_config):
+    b = Bridge(make_config)
+    await b.send("TAKE_CONTROL", OPERATOR)
+    await b.start(walk("a"))
+    await b.send("STOP_MISSION", OPERATOR, {"run_id": RUN})
+    await b.executor.wait_idle()
+    assert b.safety.control_owner == OPERATOR
+
+
 async def test_control_held_by_someone_else_still_refuses_the_start(make_config):
     b = Bridge(make_config)
     await b.send("TAKE_CONTROL", "operator-other")
