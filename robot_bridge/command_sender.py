@@ -491,7 +491,15 @@ class CommandSender:
         greeter=None,
         clock_keeper=None,
         stairs=None,
+        idle_setting_file: Optional[str] = None,
+        idle_timeout_changed: Optional[Callable[[int], None]] = None,
     ):
+        # The idle safe stop (SET_IDLE_TIMEOUT, 0.0.47; idle_setting.py): where
+        # it is kept, and main's hook that applies it to the running
+        # IdleMonitor and publishes /state. None refuses SET_IDLE_TIMEOUT
+        # REJECTED_IDLE_TIMEOUT_UNAVAILABLE: a value nobody applies is a lie.
+        self._idle_setting_file = idle_setting_file
+        self._idle_timeout_changed = idle_timeout_changed
         # The stairs controller (stairs_controller.StairsController, 2026-12-10),
         # or None (STAIRS_ENABLED off): asked before any stop on a staircase.
         self._stairs = stairs
@@ -1642,6 +1650,8 @@ class CommandSender:
             command.result = await self._set_greeter(params)
         elif command.type == "SYNC_CLOCK":
             command.result = await self._sync_clock()
+        elif command.type == "SET_IDLE_TIMEOUT":
+            command.result = await self._set_idle_timeout(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -2045,6 +2055,32 @@ class CommandSender:
         return {"enabled": setting.enabled, "phase": "off" if not setting.enabled else "blocked",
                 "blocked_reason": None if not setting.enabled else "no_watcher",
                 "setting": setting.model_dump(mode="json")}
+
+    async def _set_idle_timeout(self, params: dict) -> dict:
+        """SET_IDLE_TIMEOUT (0.0.47): the robot's idle safe stop, kept on the
+        device (idle_setting.py) and applied to the running IdleMonitor at
+        once, which re-arms its clock. Written first: a failed write fails the
+        command and the robot keeps the old value. Moves nothing. Returns
+        {"timeout_s": ...}, the value now in use."""
+        model = getattr(_commands_schema, "SetIdleTimeoutParams", None)
+        if model is None:
+            raise SdkExecutionError(
+                "REJECTED_IDLE_TIMEOUT_UNAVAILABLE: this robot's shared/ is older than 0.0.47 -- "
+                "update the device's shared/ with update_edge.sh")
+        if self._idle_timeout_changed is None:
+            raise SdkExecutionError("REJECTED_IDLE_TIMEOUT_UNAVAILABLE: this bridge runs no idle monitor")
+        timeout_s = _validated(model, params, ("timeout_s",)).timeout_s
+        import idle_setting
+
+        try:
+            # Offloaded: it fsyncs, and the loop carries telemetry and E-Stop.
+            await asyncio.to_thread(idle_setting.write, timeout_s, self._idle_setting_file)
+        except (OSError, ValueError) as exc:
+            raise SdkExecutionError(f"writing the idle setting failed: {exc}") from None
+        self._idle_timeout_changed(timeout_s)
+        logger.warning("idle safe stop set to %s from the console",
+                       "never" if timeout_s == 0 else f"{timeout_s}s")
+        return {"timeout_s": timeout_s}
 
     # -- "Move to site" (0.0.29) ---------------------------------------------
 

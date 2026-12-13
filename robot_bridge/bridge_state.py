@@ -23,7 +23,8 @@ THE RULES ON RESTORE
     clears it; restoring sends the robot nothing.
   * A control owner is restored only when it is an operator and the last
     command the bridge saw is younger than idle power-down's window
-    (IDLE_PASSIVE_TIMEOUT_S, or OWNER_RESTORE_FALLBACK_S while idle is off).
+    (the idle timeout in use -- SET_IDLE_TIMEOUT's, else IDLE_PASSIVE_TIMEOUT_S
+    -- or OWNER_RESTORE_FALLBACK_S while idle is off).
       - Never `mission:<run_id>`: no run survives a restart. The executor's run
         lives in memory, and the backend fails a running run bridgeRestarted
         when the boot id changes, so the run behind that hold has ended.
@@ -442,9 +443,13 @@ class BridgeStatePersister:
 def open_bridge_state(
     config: "BridgeConfig", safety: "SafetyManager", boot_id: str, *,
     clock: Callable[[], float] = time.time, writer: Optional[StateWriter] = None,
+    idle_passive_timeout_s: Optional[float] = None,
 ) -> tuple[RestoredState, BridgeStatePersister]:
     """Read the state file, apply it to `safety`, and wire `safety` to persist
-    every later change. Call before anything can deliver a command."""
+    every later change. Call before anything can deliver a command.
+    `idle_passive_timeout_s` is the idle timeout in use (main: idle_setting.
+    IdleTimeout.seconds -- an operator's SET_IDLE_TIMEOUT overrides .env since
+    0.0.47); None falls back to config.idle_passive_timeout_s, the .env value."""
     path = writer.path if writer is not None else state_path(config.bridge_state_dir)
     writer = writer if writer is not None else StateWriter(path)
     data, error = None, None
@@ -452,7 +457,8 @@ def open_bridge_state(
         data = read_state_file(path)
     except StateFileError as exc:
         error = str(exc)
-    restored = decide_restore(data, error, config.robot_id, clock(), config.idle_passive_timeout_s)
+    idle_s = config.idle_passive_timeout_s if idle_passive_timeout_s is None else idle_passive_timeout_s
+    restored = decide_restore(data, error, config.robot_id, clock(), idle_s)
     if restored.unusable:
         logger.error(
             "BRIDGE STATE UNREADABLE (%s: %s) -- starting with the E-Stop LATCHED as a precaution. "

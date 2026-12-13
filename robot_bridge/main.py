@@ -32,6 +32,7 @@ import estop_marks
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
+from idle_setting import open_idle_timeout
 from joy_driver import JoyDriver
 from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
@@ -191,6 +192,7 @@ def build_state_update(
     leg_config: str = "unknown",
     greeter=None,
     stairs=None,
+    idle_timeout_s: Optional[int] = None,
 ) -> StateUpdate:
     """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
     a state transition, a posture change, a heartbeat tick, a run change --
@@ -222,6 +224,9 @@ def build_state_update(
         # Where on a staircase the robot is (StairsState, 0.0.45;
         # stairs_controller.state_dict). A keyword: an older shared/ drops it.
         **({"stairs": stairs} if stairs is not None else {}),
+        # The idle safe stop in use (0.0.47, idle_setting.IdleTimeout). A
+        # keyword: a shared/ older than 0.0.47 drops it.
+        **({"idle_timeout_s": idle_timeout_s} if idle_timeout_s is not None else {}),
     )
 
 
@@ -1002,7 +1007,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # unreadable file starts latched. The restored latch is on the first /state
     # the telemetry loop publishes (abstract_state E_STOP), within one poll of
     # the loops starting. See bridge_state.py.
-    restored, state_persister = open_bridge_state(config, safety, BRIDGE_BOOT_ID)
+    # The idle safe stop in use (0.0.47, idle_setting.py): an operator's
+    # SET_IDLE_TIMEOUT kept on the device, else IDLE_PASSIVE_TIMEOUT_S. Read
+    # here, before the bridge state: a restored hold's window is idle's.
+    idle_timeout = open_idle_timeout(config.idle_passive_timeout_s, config.idle_setting_file)
+    restored, state_persister = open_bridge_state(config, safety, BRIDGE_BOOT_ID,
+                                                  idle_passive_timeout_s=idle_timeout.seconds)
     # systemd's Type=notify and watchdog; a no-op off systemd (sd_notify.py).
     notifier = SystemdNotifier()
     latest_battery = _LatestBattery(adapter.battery_percent)
@@ -1043,6 +1053,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             # the controller's alone.
             stairs=(stairs_nav2.state_dict() if stairs_nav2 is not None
                     else stairs_controller.state_dict() if stairs_controller is not None else None),
+            idle_timeout_s=idle_timeout.reported(),
         )
 
     def publish_state() -> None:
@@ -1511,6 +1522,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         detection_setting_file=config.detection_setting_file,
         greeter_setting_file=config.greeter_setting_file,
         clock_keeper=clock_keeper,
+        idle_setting_file=config.idle_setting_file,
+        # Applied to the IdleMonitor built below; no command is delivered
+        # before it exists (the intake is wired after it).
+        idle_timeout_changed=lambda seconds: apply_idle_timeout(seconds),
     )
     # The stairs controller (spec 2026-12-10): off unless STAIRS_ENABLED=true.
     # Its staircases come from the map's own staircases.json beside zones.json.
@@ -1699,7 +1714,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     # Bridge-side so it still fires when the operator closes the browser tab or
     # the cloud uplink drops -- exactly when an unattended energised robot
-    # matters most. Disabled by IDLE_PASSIVE_TIMEOUT_S=0.
+    # matters most. Never with a timeout of 0 (SET_IDLE_TIMEOUT from the
+    # console since 0.0.47, else IDLE_PASSIVE_TIMEOUT_S; idle_setting.py).
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
@@ -1709,7 +1725,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             make_idle_mission_active(safety, executor, nav), lambda: sender.greeting.active),
         on_release_control=make_idle_release(safety, executor),
         on_idle_while_down=make_idle_while_down(executor),
+        timeout=idle_timeout,
     )
+
+    def apply_idle_timeout(seconds: int) -> None:
+        """SET_IDLE_TIMEOUT, written by the sender: re-arm and report it."""
+        idle.set_timeout_s(seconds)
+        publish_state()
     if restored.owner_idle_s is not None:
         # The restored hold is released when it would have been had the bridge
         # never stopped (bridge_state.py).
@@ -1820,8 +1842,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     connection.add_connect_listener(lambda: loop.call_soon_threadsafe(on_cloud_connected))
 
     logger.info(
-        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s, %s, %s",
-        adapter.robot_type or "unknown", config.bridge_id, config.idle_passive_timeout_s,
+        "robot_bridge started: robot_type=%s bridge_id=%s %s, %s, %s",
+        adapter.robot_type or "unknown", config.bridge_id, idle_timeout.describe(),
         describe_robot_link(adapter), describe_safety(safety),
     )
     # Never set in normal operation -- run() owns the process lifetime. It exists
