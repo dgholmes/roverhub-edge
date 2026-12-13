@@ -1387,6 +1387,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                                     also=nav_path.on_goal_status if nav_path is not None else None),
             zone_gate=zone_gate,
         )
+        # The walk check pauses while the body is pitched like a flight
+        # (nav_supervisor.FlightTilt), from the same raw DDS IMU the stairs
+        # level check reads; with no DDS it never pauses.
+        nav.supervisor.walk_gate.tilt.pitch = latest_imu.pitch
     # The last pose the lidar vouched for, saved and put back when AMCL comes
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,
