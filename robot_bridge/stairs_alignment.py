@@ -45,6 +45,20 @@ DETECT_DOWN_FROM_M back, so no look pose. AlignResult.seen_from says where
 the target was seen ("start pose", "look pose", "line-up try N", or "" for
 the map), and the log says it too.
 
+THE ALIGN GOAL AT THE LOOK DISTANCE (2026-12-13). The nav2 and hybrid
+walkers' align goal (their Nav2 stop before flight 1) used to sit at the
+line-up's standoff, 0.55-0.8 m out -- under LOOK_IF_CLOSER_M, so every
+upward line-up first stepped BACK to the look pose. Going up, with a
+detector and the look pose on, the goal now goes to look_goal_m: the look
+band (1.0 m, then down to 0.9 m, then up to 1.2 m, whichever fits the
+entry's free space first, its straight in preferred clear as for the
+standoff). The robot
+arrives there, detects once, and closes to the standoff. A detection
+confirmed on arrival (LOOK_IF_CLOSER_M to LOOK_KEEP_MAX_M out) counts as
+the look: kept to the end like one from the look pose (seen from the "start
+pose"). No room for it (a small space): the goal falls back to the
+standoff, as before.
+
 THE FREE SPACE. The floor's planning grid (planning.pgm + yaml, the grid
 Nav2 plans on; unknown counts as blocked), with every flight of the
 staircase masked out beyond its first riser -- the backend opens the stairs in
@@ -83,6 +97,11 @@ LOOK_FROM_M = 1.0
 LOOK_MIN_M = 0.9
 LOOK_MAX_M = 1.2
 LOOK_IF_CLOSER_M = 0.9
+# A detection confirmed where the line-up starts, this far out or less (and
+# at least LOOK_IF_CLOSER_M), counts as the look: the walkers' align goal is
+# placed at the look distance (StairsAligner.look_goal_m) and Nav2 stops up
+# to 0.25-0.3 m short of a goal, so the robot arrives 1.0-1.3 m out.
+LOOK_KEEP_MAX_M = LOOK_MAX_M + 0.3
 # The free space is cut out of the grid this far round a point WINDOW_BACK_M
 # behind the flight's edge (StairsAligner.entry_space).
 WINDOW_M = 2.5
@@ -807,6 +826,30 @@ class StairsAligner:
             return None, f"the detector's drop edge does not match the map's flight: {why}"
         return det, ""
 
+    def look_goal_m(self, prior: FlightPrior, space: Any) -> Optional[float]:
+        """Going up, with a detector and the look pose on: how far before
+        the edge a goal placed before the line-up (the walkers' align goal)
+        goes so the robot arrives at the look pose (module docstring, THE
+        ALIGN GOAL AT THE LOOK DISTANCE): LOOK_FROM_M, then down to
+        LOOK_MIN_M, then up to LOOK_MAX_M, the first whose pose fits `space`
+        (its straight in preferred clear). None: no look (down, no detector,
+        off), no space or planner, or none fits -- the caller then uses
+        entry_standoff."""
+        if not (self.look and self.can_detect and prior.direction == "up"):
+            return None
+        if space is None or isinstance(space, str):
+            return None
+        try:
+            from stair_align import AlignParams, Approach, StairTarget, first_fitting_standoff
+        except ImportError:
+            return None
+        base = self._params or AlignParams()
+        params = dataclasses.replace(base, standoff_m=LOOK_FROM_M, min_standoff_m=LOOK_MIN_M,
+                                     max_standoff_m=LOOK_MAX_M)
+        target = StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
+        return first_fitting_standoff(target, space, params=params,
+                                      approach=Approach.for_flight(prior.width_m, required=False))
+
     def entry_standoff(self, prior: FlightPrior, space: Any) -> Optional[float]:
         """The standoff an entry line-up with `prior` in `space` aims for
         first (the goal fits and its straight in is clear), or None (no
@@ -884,8 +927,19 @@ class StairsAligner:
         if disagree is not None:
             raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
         seen_from = "start pose" if det is not None else ""
-        kept = False      # the target came from the look pose: kept to the end
-        if detect and self.look and self.can_detect and prior.direction == "up":
+        kept = False      # the target came from the look pose (or look range): kept to the end
+        looking = detect and self.look and self.can_detect and prior.direction == "up"
+        if looking and det is not None:
+            here = pose()
+            dist = (math.hypot(here[0] - prior.edge_xy[0], here[1] - prior.edge_xy[1]) if here is not None
+                    else None)
+            if dist is not None and LOOK_IF_CLOSER_M <= dist <= LOOK_KEEP_MAX_M:
+                # Confirmed on arrival at the look distance (the align goal's,
+                # THE ALIGN GOAL AT THE LOOK DISTANCE): that is the look.
+                kept = True
+                logger.info("stairs alignment: %s: confirmed %.2f m from the edge, at the look distance -- this "
+                            "target is kept", prior.label, dist)
+        if looking:
             look = await self._look(prior, space, pose, execute, should_stop, det)
             if look is not None:
                 det, seen_from, kept = look, "look pose", True

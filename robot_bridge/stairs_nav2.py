@@ -1497,9 +1497,13 @@ class Nav2StairsTraversal:
             logger.warning("stairs: walking back to see the drop failed (%s): detecting from here", exc)
 
     async def _align_goal_standoff(self, plan: StairsPlan, needs_switch: bool) -> Optional[float]:
-        """Where the align goal goes: the standoff the entry line-up will aim
-        for (StairsAligner.entry_standoff, in the same free space as
-        _align_on_level), or None (STEP_OFF_M): no aligner, the descent's
+        """Where the align goal goes: going up, the look pose's distance when
+        it fits (StairsAligner.look_goal_m: the robot arrives where it can see
+        the flight, detects once and closes to the standoff, instead of
+        stepping back to look -- stairs_alignment THE ALIGN GOAL AT THE LOOK
+        DISTANCE); else the standoff the entry line-up will aim for
+        (StairsAligner.entry_standoff, in the same free space as
+        _align_on_level); or None (STEP_OFF_M): no aligner, the descent's
         line-up happens at the top before the switch (its align goal is
         skipped), or nothing fits (the line-up refuses, with its reason,
         before any step)."""
@@ -1512,6 +1516,12 @@ class Nav2StairsTraversal:
         prior = flights[0][1]
         space = self.aligner.entry_space(plan.lower_floor if plan.direction == "up" else plan.end_floor,
                                          prior, plan_masks(plan))
+        look_goal = getattr(self.aligner, "look_goal_m", None)
+        if callable(look_goal):
+            look = await asyncio.to_thread(look_goal, prior, space)
+            if look is not None:
+                logger.info("stairs: the align goal goes %.2f m before %s, at the look distance", look, prior.label)
+                return look
         return await asyncio.to_thread(self.aligner.entry_standoff, prior, space)
 
     async def _align_with(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool],

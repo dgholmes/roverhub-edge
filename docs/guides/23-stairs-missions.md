@@ -42,11 +42,25 @@ detect from 1.5 m back.
   pose fits, the detection there is kept, and the line-up ends within
   tolerance of it. With only 1.0 m of landing the look pose does not fit and
   the line-up goes on from the map.
-- In nav2 and hybrid modes the align goal still leaves the robot at the
-  standoff (0.55–0.8 m), so the look pose usually means a step back of
-  ~0.3–0.5 m first. A side effect seen in the simulator: from the look pose
-  the standoff is straight ahead, so even Nav2 goals alone (0.35 rad yaw
-  tolerance) can now finish a 3° line-up there.
+- **The align goal is the look pose** (nav2 and hybrid, going up, with a
+  detector): the walkers' Nav2 stop before flight 1 goes to the look
+  distance (`StairsAligner.look_goal_m`: 1.0 m, then 0.9, then up to 1.2 m,
+  the first that fits the entry's free space), not the standoff. The robot
+  arrives there (Nav2 stops up to 0.25 m short, so 1.0–1.25 m out), detects
+  once, and closes to the standoff — no step back. A detection confirmed on
+  arrival 0.9–1.5 m out counts as the look and is kept the same way (the
+  note says `seen from the start pose`; the log says `at the look distance
+  -- this target is kept`). No room for it: the goal falls back to the
+  standoff as before, and the line-up then backs off to look only if that
+  fits. Going down, with the look pose off, or with no detector, the goals
+  are unchanged. A landing's line-up is not a Nav2 goal (the aligner plans
+  from the step-off pose), so the look pose there is already a forward move.
+  Still a step back: a robot Nav2 leaves under 0.9 m from the edge (it
+  would have to overshoot its goal), and a plan whose first segment is level
+  floor before flight 1 (its line-up goal is still `STEP_OFF_M`).
+- A side effect seen in the simulator: from the look pose the standoff is
+  straight ahead, so even Nav2 goals alone (0.35 rad yaw tolerance) can now
+  finish a 3° line-up there.
 
 **Turning it on.** `NAV_CAMERA_SOURCES=robot` in `robot_bridge/.env` (the one
 camera switch), then restart the bridge. A survey started from the console is
@@ -166,6 +180,8 @@ the planner's reason (in StairsState.alignment and the log).
 - **Look pose first** (2026-12-13, going up): when nothing is confirmed
   where the line-up starts, or it starts closer than 0.9 m, it first walks to
   the centre line 1.0 m out, detects there and keeps that target (§000).
+  In nav2 and hybrid modes the align goal itself goes there, so the robot
+  arrives at the look distance and never steps back for it.
 - **Standoff range** (2026-12-12): 0.55 m preferred, then 0.53 … 0.43 m;
   only when none of those fits (or no plan reaches one) **0.60 … 0.90 m** in
   0.05 m steps — further back on level floor, then straight onto the flight.
