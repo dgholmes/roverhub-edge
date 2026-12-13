@@ -450,3 +450,12 @@ def test_the_depth_cameras_parameters_keep_a_real_flight(standoff, heading):
     det = sd.detect_stairs(body, ground_z=0.0, sensor_xy=(0.3, 0.0), sensor_z=0.29, params=DEPTH_DETECTOR_PARAMS)
     assert det is not None and det.direction == "up"
     assert det.riser_m == pytest.approx(f.riser, abs=0.012)
+
+
+def test_a_riser_two_centimetres_off_the_map_still_agrees():
+    # 2026-12-13 (PICT 2F-3F): 0.186 measured vs the map's 0.165, the edge 9 cm along and 3 deg off --
+    # refused at 0.02, the same staircase.
+    prior = sd.StairPrior(edge_xy=(1.0, 0.0), heading_rad=0.0, riser_m=0.165)
+    off = sd._prior_offset((1.09, 0.04), math.radians(-3.0), 0.186, prior)
+    assert off.agrees
+    assert not sd._prior_offset((1.09, 0.04), math.radians(-3.0), 0.215, prior).agrees

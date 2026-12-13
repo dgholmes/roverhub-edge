@@ -16,7 +16,8 @@ import pytest
 
 import stairs_controller as sc
 from floors import Placement
-from stairs_controller import Odometry, StairsConfig, StairsController
+from stairs_controller import (HIND_CLEAR_M, LANDING_NO_PROGRESS_S, LANDING_SPEED_FACTOR, Odometry, StairsConfig,
+                               StairsController)
 from stairs_step import StairsStopped, plan_for_staircase
 
 DEG = math.pi / 180.0
@@ -1045,21 +1046,81 @@ async def test_down_with_the_bias_the_flickering_landing_ends_the_flight():
     assert [s[0] for s in rig.switched] == [0]
 
 
-async def test_the_old_absolute_rule_reproduces_the_flicker():
-    # Baseline 0 (the old rule): -4.2 and -4.5 break every hold on the
-    # landing, the flight never ends, and it overruns into a safe stop.
+async def test_the_old_absolute_rule_no_longer_strands_the_robot_on_a_landing():
+    # Baseline 0 (the old rule): -4.2 and -4.5 break every 4 deg hold on the
+    # landing; before OFF THE TOP the flight never ended and it overran into a
+    # safe stop. Off the flight's end, under CLIMB_PITCH_DEG is level enough.
     rig = Rig("down")
     rig.world.pitch_fn = pitch_1129("down")
 
     async def absolute():
         return 0.0
     rig.controller._capture_baseline = absolute
+    marks = mark_phases(rig)
     release_any_hold(rig)
-    with pytest.raises(StairsStopped) as stopped:
-        await run(rig, "down")
-    # Onto the turning landing, the window's far end comes first (WALK-ON).
-    assert stopped.value.where == "flight" and "landing_limit" in stopped.value.detail
-    assert "not level" in stopped.value.detail
+    await run(rig, "down")
+    assert any(m[0] == "landing" for m in marks)
+
+
+def wall_at(rig, x_wall):
+    """Glass across flight 1's landing (2026-12-13, PICT): the body stops at
+    x_wall however hard it is driven."""
+    step = rig.world.step
+
+    def walled(dt):
+        step(dt)
+        if abs(rig.world.y) < 0.6 and rig.world.x > x_wall:
+            rig.world.x = x_wall
+    rig.world.step = walled
+
+
+def bobbing_landing(on_glass_deg=None, glass_from=None):
+    """Up: pitch_1129, but flight 1's landing reads 2..7 deg above level at
+    full stick (2026-12-13) -- past the 4 deg hold, under CLIMB_PITCH_DEG --
+    and `on_glass_deg` from `glass_from` past the top (nose up against it)."""
+    base = pitch_1129("up")
+
+    def pitch(world):
+        past = world.x - 2.7
+        if abs(world.y) < 0.6 and 0.0 <= past < 1.5:
+            if on_glass_deg is not None and past >= glass_from:
+                return BIAS + on_glass_deg
+            return BIAS + 4.5 + 2.5 * math.sin(7 * world.clock.t)
+        return base(world)
+    return pitch
+
+
+async def test_a_landing_that_bobs_past_the_level_hold_ends_the_flight_before_the_glass():
+    # 2026-12-13: at full stick off the top the body read 2..7 deg, the 4 deg
+    # hold never held, and the robot walked into the glass 1.05 m past the end.
+    rig = Rig()
+    rig.world.pitch_fn = bobbing_landing()
+    wall_at(rig, 2.7 + 1.05)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + 0.95
+    # Off the top it walks at the landing's speed, not the climb's full stick.
+    landing_vx = [vx for (x, y, vx, _w) in rig.world.track if abs(y) < 0.6 and 2.75 < x < 2.7 + 1.0 and vx > 0]
+    assert landing_vx and max(landing_vx) <= rig.controller.config.vx * LANDING_SPEED_FACTOR + 1e-6
+
+
+async def test_blocked_on_the_landing_stops_within_seconds_instead_of_pushing_on():
+    # Nose-up against the glass never reads level enough: no progress for
+    # LANDING_NO_PROGRESS_S with the tail clear of the step ends the flight
+    # there (level ground), not 8 s of full stick into the wall.
+    rig = Rig()
+    rig.world.pitch_fn = bobbing_landing(on_glass_deg=12.0, glass_from=0.2)
+    wall_at(rig, 2.7 + 0.6)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, t_landing = first(marks, "landing")
+    assert x_landing == pytest.approx(2.7 + 0.6, abs=0.02)
+    reached = next(t for (t, _on, _vx, _w), (x, y, _v, _ww) in zip(rig.world.log, rig.world.track)
+                   if x >= 2.7 + 0.6 - 1e-6 and abs(y) < 0.6)
+    assert t_landing - reached <= LANDING_NO_PROGRESS_S + 1.0
 
 
 async def test_a_level_dip_shorter_than_the_hold_does_not_end_the_flight():

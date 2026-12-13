@@ -1323,7 +1323,10 @@ def _riser_face_run(u: np.ndarray, z: np.ndarray, fit: "_Fit", kg: int, seen: Se
 
 def _prior_offset(edge: Xy, heading: float, riser: float, prior: StairPrior, *,
                   along_tol: float = 0.30, lateral_tol: float = 0.20, heading_tol_deg: float = 8.0,
-                  riser_tol: float = 0.02) -> PriorOffset:
+                  riser_tol: float = 0.04) -> PriorOffset:
+    # riser_tol: 0.02 refused PICT 2F-3F on 2026-12-13 at +0.021 m (0.186
+    # measured vs the map's 0.165) with the edge 9 cm and 3 deg from the map's:
+    # a measured riser's noise, not another staircase.
     dx, dy = edge[0] - prior.edge_xy[0], edge[1] - prior.edge_xy[1]
     ch, sh = math.cos(prior.heading_rad), math.sin(prior.heading_rad)
     along = dx * ch + dy * sh

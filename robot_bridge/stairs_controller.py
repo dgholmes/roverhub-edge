@@ -160,7 +160,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
-from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
+from stairs_alignment import (DETECT_DOWN_FROM_M, HIND_CLEAR_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
                                FlightPrior, WalkOn, carry, carry_polygon, carry_prior, descent_anchor,
                                landing_fit_problem, landing_space, plan_flights, plan_masks, reanchor_descent,
                                plan_segments, walk_on_problem, walk_on_windows)
@@ -220,6 +220,15 @@ ODOM_STALE_S = stairs_level.ODOM_STALE_S   # attitude / odometry older than this
 FLIGHT_OVERRUN_M = 1.0           # past the run by this much and still not level
 NO_PROGRESS_S = 8.0              # no 0.1 m of progress for this long (off the stairs proper)
 NO_PROGRESS_M = 0.1
+# OFF THE TOP (2026-12-13, PICT 2F-3F): the climb at full stick carried the
+# robot onto the landing at full stick; the body bobbed 2-7 deg there, the
+# 4 deg level hold never held, and it walked 1 m on into the landing's glass
+# wall for 8 s. Once off the flight's end and below CLIMB_PITCH_DEG it walks
+# at the landing's speed; past the end by HIND_CLEAR_M (the tail off the
+# last step) and under CLIMB_PITCH_DEG for LEVEL_HOLD_S it is on the landing;
+# and no LANDING_NO_PROGRESS_M in LANDING_NO_PROGRESS_S there is a wall.
+LANDING_NO_PROGRESS_S = 2.0
+LANDING_NO_PROGRESS_M = 0.05
 # Steering (call; tune on hardware).
 K_YAW = 1.2                      # rad/s per rad of heading error (level ground)
 MAX_YAW_RATE = 0.4               # rad/s on a landing walk
@@ -1570,6 +1579,10 @@ class StairsController:
             min_along = seg.run_m + window.min_m
             far_along = seg.run_m + window.max_m
         climbed = False
+        off_top = False                 # OFF THE TOP: past the end, the deep pitch gone
+        settled_at: Optional[float] = None
+        settled_xy: Tuple[float, float] = (0.0, 0.0)
+        land_best, land_at = -math.inf, self._clock()
         climb_check_m = min(CLIMB_CHECK_M, CLIMB_CHECK_FRACTION * seg.run_m) + lead
         best_along = -math.inf
         best_at = self._clock()
@@ -1609,18 +1622,56 @@ class StairsController:
                 raise RuntimeError(f"no climb: still level {travelled:.2f} m into the flight "
                                    "(wrong floor or a misplaced entry?)")
             held = watch.update(odom, now)
-            if not watch.level:
+            if climbed and not off_top and along >= seg.run_m and pitch_deg < CLIMB_PITCH_DEG:
+                off_top = True
+                land_best, land_at = along, self._clock()
+                self._burst = 0.0
+                self._lateral_bend = 0.0
+                logger.warning("stairs flight %d: off the top (along %.2f/%.2f m, pitch %.1f deg) -- walking on at "
+                               "the landing's speed", i + 1, along, seg.run_m, pitch_deg)
+            # OFF THE TOP: there, under CLIMB_PITCH_DEG is level enough (the
+            # body bobs past the 4 deg hold on a landing); a deep reading
+            # again is the steps.
+            loose = off_top and pitch_deg < CLIMB_PITCH_DEG
+            if not watch.level and not loose:
                 # Continuous only: a reading out of level restarts the hold
                 # AND the walk-on (a flicker never counts).
                 clear_from = None
+                settled_at = None
             if (clear_from is None and climbed and held
                     and along >= FLIGHT_DONE_FRACTION * seg.run_m):
                 # Level: now walk on, so the hind legs leave the last step.
                 clear_from = (x, y)
-            if (clear_from is not None
-                    and (math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m
+            now = self._clock()
+            if loose:
+                if settled_at is None:
+                    settled_at, settled_xy = now, (x, y)
+                if clear_from is None and now - settled_at >= LEVEL_HOLD_S:
+                    # Level enough off the top: the walk-on from where it settled.
+                    clear_from = settled_xy
+                    logger.warning("stairs flight %d: level enough off the top (pitch under %g deg for %g s, %.2f m "
+                                   "past the end) -- walking on %.2f m", i + 1, CLIMB_PITCH_DEG, LEVEL_HOLD_S,
+                                   along - seg.run_m, clear_m)
+            else:
+                settled_at = None
+            tail_off = off_top and along >= seg.run_m + HIND_CLEAR_M
+            blocked = False
+            if off_top:
+                if along > land_best + LANDING_NO_PROGRESS_M:
+                    land_best, land_at = along, now
+                elif now - land_at > LANDING_NO_PROGRESS_S:
+                    if not tail_off:
+                        raise _SafeStop(f"blocked coming off the flight: no {LANDING_NO_PROGRESS_M * 100:.0f} cm in "
+                                        f"{LANDING_NO_PROGRESS_S:g} s, {along - seg.run_m:.2f} m past its end")
+                    blocked = True
+            if blocked:
+                logger.warning("stairs flight %d: blocked ahead on the landing %.2f m past the end (pitch %.1f deg) "
+                               "-- stopping here", i + 1, along - seg.run_m, pitch_deg)
+            if ((clear_from is not None or blocked)
+                    and (blocked
+                         or math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m  # type: ignore[index]
                          or (far_along is not None and along >= far_along - WALK_ON_MARGIN_M))
-                    and (min_along is None or along >= min_along)):
+                    and (min_along is None or along >= min_along or blocked)):
                 # A level point: the flight is done.
                 if self._request is not None:
                     if not any(s.kind == "flight" for s in self._segs[i + 1:]):
@@ -1677,8 +1728,12 @@ class StairsController:
                 continue
             # No localiser fix on a flight (2-D localisation is unreliable
             # there): odometry and yaw only; landings re-anchor.
-            wz = self._flight_burst(i, off, lateral)
-            await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading) - yaw), flight=True)
+            if off_top:
+                # Level ground: the landing's walk, steered gently.
+                await self._drive(self.config.vx * LANDING_SPEED_FACTOR, _wrap(seg.heading - yaw), MAX_YAW_RATE)
+            else:
+                wz = self._flight_burst(i, off, lateral)
+                await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading) - yaw), flight=True)
             if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
                 # What was asked and what the robot did, twice a second
                 # (2026-12-13: a climb veered 17 deg and stalled 0.6 m in,
