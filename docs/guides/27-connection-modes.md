@@ -52,8 +52,9 @@ sudo roverhub-mode dev        # back to the dev computers
 console. In dev mode it shows on whichever dev computer the broker switch found.
 
 **Moving back to the local network.** If the robot started dev mode over LTE and WiFi comes back, it stays on
-the tunnel. That works, just through the server. Nothing moves a connected robot on its own; run
-`sudo roverhub-mode dev` again to make it reconnect to the computer on the local network.
+the tunnel. That works, just through the server. Nothing moves a connected robot on its own: with the
+robot idle, `sudo systemctl restart roverhub-bridge` makes it reconnect, now to the computer on the local
+network.
 
 ## 3. What the server lets through
 
@@ -129,7 +130,7 @@ Then:
    ```bash
    ssh root@10.66.0.1 "sed -n 's/^DEVICE_KEYS=//p' /opt/roverhub/cloud.env | tr , '\n' | sed -n 's/^rover-jetson://p'" \
      | ssh rover@10.0.12.116 'k=$(cat); f=~/roverhub/roverhub-edge/robot_bridge/mode-cloud.env; \
-         sed -i "s|^CLOUD_API_KEY=.*|CLOUD_API_KEY=$k|" "$f"; grep -c "^CLOUD_API_KEY=..*" "$f"'
+         sed -i "s|^CLOUD_API_KEY=.*|CLOUD_API_KEY='$k'|" "$f"; grep -c "^CLOUD_API_KEY='[^']\+'" "$f"'
    ```
 
    It prints `1` when the key is in place.
