@@ -2,8 +2,8 @@
 WireGuard tunnel and close every video and relay port to the LAN.
 
 deploy/go2rtc.cloud.yaml, deploy/edge-cloud-firewall.nft,
-deploy/bridge.env.cloud.example, deploy/wg0.jetson.conf.example and
-scripts/install_cloud_mode.sh. Nothing here touches a device: these check the
+deploy/mode-cloud.env.example (and mode-dev.env.example),
+deploy/wg0.jetson.conf.example and scripts/install_cloud_mode.sh. Nothing here touches a device: these check the
 files' contract with each other and with the server (10.66.0.1 pulls RTSP from
 this device at 10.66.0.2:8554, and the broker listens on 10.66.0.1:1883)."""
 import re
@@ -18,7 +18,8 @@ EDGE = Path(__file__).resolve().parents[2]
 DEPLOY = EDGE / "deploy"
 GO2RTC_CLOUD = DEPLOY / "go2rtc.cloud.yaml"
 NFT = DEPLOY / "edge-cloud-firewall.nft"
-ENV = DEPLOY / "bridge.env.cloud.example"
+ENV = DEPLOY / "mode-cloud.env.example"
+DEV_ENV = DEPLOY / "mode-dev.env.example"
 WG = DEPLOY / "wg0.jetson.conf.example"
 FAILOVER = DEPLOY / "net-failover.conf.example"
 SCRIPT = EDGE / "scripts" / "install_cloud_mode.sh"
@@ -106,13 +107,19 @@ def test_nft_drops_every_video_and_relay_port_after_the_accepts():
     assert any(r.startswith("tcp dport") for r in (rules[i] for i in drops))
 
 
-# --- bridge .env --------------------------------------------------------------
+# --- the mode files (robot_bridge/mode-cloud.env, mode-dev.env) ------------------
 
-def _env() -> dict[str, str]:
+MODE_SETTINGS = {"CLOUD_MQTT_URL", "CLOUD_API_URL", "CLOUD_API_KEY", "VIDEO_STREAM_HOST"}
+
+
+def _env(path: Path = ENV) -> dict[str, str]:
+    """Values unquoted: the files are sourced as shell, every value single-quoted."""
     out = {}
-    for line in _code_lines(ENV):
+    for line in _code_lines(path):
         k, _, v = line.partition("=")
-        out[k.strip()] = v.strip()
+        v = v.strip()
+        assert v.startswith("'") and v.endswith("'"), line
+        out[k.strip()] = v[1:-1]
     return out
 
 
@@ -134,13 +141,32 @@ def test_bridge_env_names_are_ones_the_bridge_reads():
         assert f'"{key}"' in config, f"{key} is not read by robot_bridge/config.py"
 
 
+def test_mode_files_hold_only_the_four_settings_that_differ():
+    assert set(_env()) == MODE_SETTINGS
+    # Dev has no CLOUD_API_URL: the bridge derives http://<broker host>:8000.
+    assert set(_env(DEV_ENV)) == MODE_SETTINGS - {"CLOUD_API_URL"}
+
+
+def test_dev_mode_file_is_todays_dev_setup():
+    env = _env(DEV_ENV)
+    assert env["CLOUD_MQTT_URL"] == "mqtt://roverhub-cloud:1884"
+    assert env["VIDEO_STREAM_HOST"] == "0.0.0.0"
+    assert env["CLOUD_API_KEY"] == ""
+
+
+def test_mode_files_are_gitignored_on_the_device():
+    ignore = (EDGE / ".gitignore").read_text(encoding="utf-8")
+    assert "robot_bridge/mode-*.env" in ignore and ".env.bak" in ignore
+
+
 # --- WireGuard ----------------------------------------------------------------
 
 def test_wg_example_is_the_device_side_of_the_tunnel():
     text = WG.read_text(encoding="utf-8")
     assert re.search(r"^Address = 10\.66\.0\.2/24$", text, re.M)
     assert re.search(r"^Endpoint = <VM public IP>:51820$", text, re.M)
-    assert re.search(r"^AllowedIPs = 10\.66\.0\.1/32$", text, re.M)
+    # The whole tunnel /24: dev mode reaches the developer computers through it.
+    assert re.search(r"^AllowedIPs = 10\.66\.0\.0/24$", text, re.M)
     assert re.search(r"^PersistentKeepalive = 25$", text, re.M)
     assert re.search(r"^PublicKey = <VM public key>$", text, re.M)
     # The device's private key stays in its own file, never in the config.
@@ -162,13 +188,17 @@ def test_failover_example_documents_the_handshake_check_off_by_default():
     text = FAILOVER.read_text(encoding="utf-8")
     assert "#WIFI_REQUIRE_WG_HANDSHAKE=wg0" in text
     assert "#WG_HANDSHAKE_MAX_AGE_S=180" in text
+    # They belong in the cloud overlay, not the base conf (dev mode keeps them off).
+    assert "/etc/roverhub-net-failover.cloud.conf" in text
     assert not re.search(r"^WIFI_REQUIRE_WG_HANDSHAKE", text, re.M)
     assert "WIFI_REQUIRE_WG_HANDSHAKE=wg0" in SCRIPT.read_text(encoding="utf-8")
 
 
-def test_installer_suggests_the_server_alone_as_the_wifi_probe():
+def test_installer_writes_the_server_alone_as_the_cloud_wifi_probe():
     src = SCRIPT.read_text(encoding="utf-8")
-    assert 'WIFI_PROBE_TARGETS=\\"$VM_IP\\"' in src
+    assert 'WIFI_PROBE_TARGETS="$VM_IP"' in src
+    assert "WIFI_REQUIRE_WG_HANDSHAKE=wg0" in src
+    assert "/etc/roverhub-net-failover.cloud.conf" in src
     assert "gateway $VM_IP" not in src
 
 
@@ -233,6 +263,17 @@ def test_installer_wires_go2rtc_after_the_tunnel_with_both_configs():
     assert "sudo -n true" in src  # prints the commands where sudo wants a password
 
 
+def test_installer_never_turns_cloud_mode_on():
+    """roverhub-mode turns it on and off; the installer only stages it."""
+    code = [ln for ln in _code_lines(SCRIPT) if not ln.startswith("echo ")]
+    for line in code:
+        assert "enable --now $FW_UNIT" not in line and "restart $FW_UNIT" not in line, line
+        assert "roverhub-go2rtc.service.d" not in line, line      # the live drop-in dir
+        assert "restart roverhub-bridge" not in line, line
+        assert not re.search(r"roverhub-mode (cloud|dev)\b", line), line
+        assert not re.search(r">\s*/etc/roverhub/mode\b", line), line
+
+
 @pytest.mark.skipif(BASH is None, reason="no bash")
 def test_installer_dry_run_prints_steps_without_running_them():
     r = subprocess.run(
@@ -244,16 +285,37 @@ def test_installer_dry_run_prints_steps_without_running_them():
     assert "Endpoint = 203.0.113.7:51820" in out
     assert "PublicKey = " + "A" * 43 + "=" in out
     assert "apt-get install -y wireguard-tools nftables" in out
-    assert "CLOUD_MQTT_URL=mqtt://10.66.0.1:1883" in out
+    assert "CLOUD_MQTT_URL='mqtt://10.66.0.1:1883'" in out
+    assert "Address = 10.66.0.2/24" in out and "AllowedIPs = 10.66.0.0/24" in out
+    assert "install -m 644 /dev/stdin /etc/roverhub/go2rtc-cloud.conf" in out
+    assert "WIFI_PROBE_TARGETS=\"203.0.113.7\"" in out
+    assert "install -m 755" in out and "/usr/local/sbin/roverhub-mode init" in out
+    # init (which moves .env's settings) before mode-cloud.env is made: a failed
+    # init must not leave a device with only mode-cloud.env, which the bridge's
+    # start would refuse.
+    assert out.index("roverhub-mode init") < out.index("mode-cloud.env.example\"")
     # The steps are an unquoted heredoc: a backtick or $() in them would run
     # here and cut the printed script short, silently but for stderr.
     assert r.stderr == "", r.stderr
     assert "PartOf=nftables.service" in out
-    assert out.rstrip().find("systemctl try-restart roverhub-go2rtc.service") > 0
+    assert "systemctl daemon-reload" in out
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
-@pytest.mark.parametrize("args", [[], ["not-a-key", "203.0.113.7"], ["A" * 43 + "=", ""]])
+def test_installer_takes_the_robots_tunnel_address():
+    r = subprocess.run(
+        [BASH, SCRIPT.as_posix(), "--dry-run", "A" * 43 + "=", "203.0.113.7", "10.66.0.3"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "Address = 10.66.0.3/24" in r.stdout and "peer 10.66.0.3/32" in r.stdout
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+@pytest.mark.parametrize("args", [[], ["not-a-key", "203.0.113.7"], ["A" * 43 + "=", ""],
+                                  ["A" * 43 + "=", "203.0.113.7", "10.66.0.10"],
+                                  ["A" * 43 + "=", "203.0.113.7", "10.66.0.1"],
+                                  ["A" * 43 + "=", "203.0.113.7", "10.66.0.2", "extra"]])
 def test_installer_refuses_bad_arguments(args):
     r = subprocess.run([BASH, SCRIPT.as_posix(), "--dry-run", *args],
                        capture_output=True, text=True, timeout=30)

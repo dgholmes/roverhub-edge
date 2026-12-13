@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Puts an edge device in cloud mode: a WireGuard tunnel to the cloud server, the
-# server pulling camera RTSP from go2rtc through it, and every video and relay
-# port closed to the LAN.
+# Makes an edge device ready for cloud mode -- a WireGuard tunnel to the cloud
+# server, the server pulling camera RTSP from go2rtc through it, and every video
+# and relay port closed to the LAN -- WITHOUT turning it on. The robot stays in
+# its current mode (dev) until someone runs `sudo roverhub-mode cloud`.
 #
-#   scripts/install_cloud_mode.sh <VM public key> <VM public IP>
-#   scripts/install_cloud_mode.sh --dry-run <VM public key> <VM public IP>
+#   scripts/install_cloud_mode.sh <VM public key> <VM public IP> [tunnel address]
+#   scripts/install_cloud_mode.sh --dry-run <VM public key> <VM public IP> [tunnel address]
+#
+# The tunnel address is this robot's on wg0, 10.66.0.2-10.66.0.9 (robots;
+# default 10.66.0.2, rover-jetson; rover-pi is 10.66.0.3). Design: the root
+# repo's docs/superpowers/specs/2026-12-13-robot-connection-modes-design.md.
 #
 # Run it ON THE DEVICE, from the deployed checkout (it is not an ssh wrapper like
 # install_service.sh: the device's WireGuard key pair is made here and its
@@ -14,14 +19,24 @@
 #   2. makes the device key pair if there is none, and prints the PUBLIC key --
 #      the server's wg0 needs it as this device's peer
 #   3. writes /etc/wireguard/wg0.conf (deploy/wg0.jetson.conf.example, filled
-#      in from the arguments) and enables wg-quick@wg0
-#   4. installs deploy/edge-cloud-firewall.nft and a unit that loads it at boot
-#   5. adds deploy/go2rtc.cloud.yaml to roverhub-go2rtc.service with a drop-in
-#      that starts it after the tunnel and only with the firewall loaded
-#   6. prints the robot_bridge/.env lines to set (deploy/bridge.env.cloud.example)
+#      in from the arguments) and enables wg-quick@wg0. The tunnel is up in
+#      both modes: it is the remote way in, and dev mode's way to a developer's
+#      computer when no local one answers (AllowedIPs 10.66.0.0/24)
+#   4. installs deploy/edge-cloud-firewall.nft and a unit that loads it, but
+#      does not enable or start it: roverhub-mode does, in cloud mode only
+#   5. stages go2rtc's cloud drop-in (deploy/go2rtc.cloud.yaml after the
+#      tunnel, only with the firewall loaded) at /etc/roverhub/go2rtc-cloud.conf;
+#      roverhub-mode puts it in place in cloud mode and removes it in dev
+#   6. writes the network failover's cloud overlay,
+#      /etc/roverhub-net-failover.cloud.conf (the server checks), if absent
+#   7. installs scripts/roverhub-mode as /usr/local/sbin/roverhub-mode
+#   8. runs `roverhub-mode init`: robot_bridge/.env's broker, backend, key and
+#      video bind move into robot_bridge/mode-dev.env, and the mode is dev --
+#      nothing about the device changes
+#   9. creates robot_bridge/mode-cloud.env from deploy/mode-cloud.env.example
+#      if absent (mode 600, the bridge user's), with the key left empty
 #
-# It does not edit .env or restart the bridge: that switches the robot to the
-# server's broker, and is the operator's step.
+# It never changes the live mode, and never restarts the bridge.
 #
 # Needs root. Where sudo is passwordless it runs unattended; where it is not (the
 # Jetson) it prints the commands instead, as install_service.sh does. Re-running
@@ -32,21 +47,25 @@ DRY_RUN=""
 if [ "${1:-}" = "--dry-run" ]; then DRY_RUN=1; shift; fi
 
 usage() {
-    echo "usage: $0 [--dry-run] <VM public key> <VM public IP>" >&2
+    echo "usage: $0 [--dry-run] <VM public key> <VM public IP> [tunnel address, 10.66.0.2-10.66.0.9]" >&2
     exit 1
 }
 
 VM_PUBKEY="${1:-}"
 VM_IP="${2:-}"
-[ $# -eq 2 ] || usage
+TUNNEL_ADDR="${3:-10.66.0.2}"
+[ $# -eq 2 ] || [ $# -eq 3 ] || usage
 # A WireGuard key is 32 bytes of base64: 43 characters and a trailing '='.
 [[ "$VM_PUBKEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "not a WireGuard public key: '$VM_PUBKEY'" >&2; usage; }
 [[ "$VM_IP" =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "not an address: '$VM_IP'" >&2; usage; }
+# Robots are 10.66.0.2-.9; the server's RH-WG-FWD tells a peer's role by it.
+[[ "$TUNNEL_ADDR" =~ ^10\.66\.0\.[2-9]$ ]] || { echo "not a robot tunnel address (10.66.0.2-10.66.0.9): '$TUNNEL_ADDR'" >&2; usage; }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EDGE_PATH="${EDGE_PATH:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BIN_DIR="${BIN_DIR:-/home/rover/roverhub/bin}"
 DEPLOY="$EDGE_PATH/deploy"
+BRIDGE="$EDGE_PATH/robot_bridge"
 
 # The device's private key. Created in place by `wg genkey`, read only by `wg`
 # (pubkey, and wg-quick's PostUp). Never printed, copied or put in wg0.conf.
@@ -55,12 +74,15 @@ PUB_FILE="/etc/wireguard/roverhub-wg.pub"
 WG_CONF="/etc/wireguard/wg0.conf"
 NFT_DEST="/etc/roverhub/edge-cloud-firewall.nft"
 FW_UNIT="roverhub-cloud-firewall.service"
-GO2RTC_DROPIN_DIR="/etc/systemd/system/roverhub-go2rtc.service.d"
+GO2RTC_STAGED="/etc/roverhub/go2rtc-cloud.conf"
+FAILOVER_CLOUD="/etc/roverhub-net-failover.cloud.conf"
+MODE_BIN="/usr/local/sbin/roverhub-mode"
 
 _say() { printf '  %-8s %-22s %s\n' "$1" "$2" "${3:-}"; }
 
-for f in go2rtc.yaml go2rtc.cloud.yaml edge-cloud-firewall.nft bridge.env.cloud.example; do
-    [ -f "$DEPLOY/$f" ] || { _say FAIL "$f" "missing from $DEPLOY -- deploy the repo first (update_edge.sh)"; exit 1; }
+for f in deploy/go2rtc.yaml deploy/go2rtc.cloud.yaml deploy/edge-cloud-firewall.nft \
+         deploy/mode-cloud.env.example scripts/roverhub-mode scripts/mode_env.sh; do
+    [ -f "$EDGE_PATH/$f" ] || { _say FAIL "$f" "missing from $EDGE_PATH -- deploy the repo first (update_edge.sh)"; exit 1; }
 done
 
 # Everything that needs root, as one script: run as-is, or printed for a human
@@ -84,19 +106,20 @@ chmod 644 "$PUB_FILE"
 # 3. The tunnel (deploy/wg0.jetson.conf.example)
 install -m 600 /dev/stdin "$WG_CONF" <<'WG'
 [Interface]
-Address = 10.66.0.2/24
+Address = $TUNNEL_ADDR/24
 PostUp = wg set %i private-key $KEY_FILE
 
 [Peer]
 PublicKey = $VM_PUBKEY
 Endpoint = $VM_IP:51820
-AllowedIPs = 10.66.0.1/32
+AllowedIPs = 10.66.0.0/24
 PersistentKeepalive = 25
 WG
 systemctl enable --now wg-quick@wg0
 systemctl restart wg-quick@wg0
 
-# 4. The firewall, loaded at every boot
+# 4. The firewall: installed, not enabled. roverhub-mode enables and starts it
+#    in cloud mode (so it survives a reboot there) and disables it in dev.
 install -d -m 755 /etc/roverhub
 install -m 644 "$DEPLOY/edge-cloud-firewall.nft" "$NFT_DEST"
 install -m 644 /dev/stdin /etc/systemd/system/$FW_UNIT <<'UNIT'
@@ -119,11 +142,12 @@ ExecStop=/usr/sbin/nft delete table inet roverhub_cloud
 WantedBy=multi-user.target
 UNIT
 
-# 5. go2rtc: the cloud overlay, after the tunnel, never without the firewall
-install -d -m 755 $GO2RTC_DROPIN_DIR
-install -m 644 /dev/stdin $GO2RTC_DROPIN_DIR/cloud.conf <<'DROPIN'
-# Cloud mode (scripts/install_cloud_mode.sh). RTSP listens on every interface
-# with this overlay, so go2rtc must not run without the firewall: Requires=.
+# 5. go2rtc's cloud drop-in, staged: roverhub-mode copies it to
+#    /etc/systemd/system/roverhub-go2rtc.service.d/cloud.conf in cloud mode.
+install -m 644 /dev/stdin $GO2RTC_STAGED <<'DROPIN'
+# Cloud mode (scripts/install_cloud_mode.sh stages this; roverhub-mode puts it
+# in place). RTSP listens on every interface with this overlay, so go2rtc must
+# not run without the firewall: Requires=.
 [Unit]
 After=wg-quick@wg0.service $FW_UNIT
 Wants=wg-quick@wg0.service
@@ -134,35 +158,63 @@ ExecStart=
 ExecStart=$BIN_DIR/go2rtc -config $DEPLOY/go2rtc.yaml -config $DEPLOY/go2rtc.cloud.yaml
 DROPIN
 systemctl daemon-reload
-systemctl enable --now $FW_UNIT
-systemctl restart $FW_UNIT
-systemctl try-restart roverhub-go2rtc.service
+
+# 6. The network failover's server checks, laid over its conf in cloud mode
+#    only (net_failover.py). Never overwritten: it may have been tuned.
+[ -f $FAILOVER_CLOUD ] || install -m 644 /dev/stdin $FAILOVER_CLOUD <<'FAILOVER'
+# roverhub-net-failover in CLOUD mode only: laid over
+# /etc/roverhub-net-failover.conf while /etc/roverhub/mode reads cloud
+# (scripts/install_cloud_mode.sh; guide 21). Probe the server alone -- a link
+# passes if ANY target answers, so adding the gateway would hide a WiFi that
+# reaches its router but not the server; the server's ACG must allow inbound
+# ICMP echo -- and require a recent WireGuard handshake, so a WiFi that passes
+# ping but blocks UDP counts as failed.
+WIFI_PROBE_TARGETS="$VM_IP"
+WIFI_REQUIRE_WG_HANDSHAKE=wg0
+FAILOVER
+
+# 7. The switch itself, pointed at this checkout.
+install -m 755 "$EDGE_PATH/scripts/roverhub-mode" $MODE_BIN
+sed -i 's|^EDGE_DEFAULT=.*|EDGE_DEFAULT="$EDGE_PATH"|' $MODE_BIN
+
+# 8. Move the device over to modes (idempotent; the mode stays as it is).
+$MODE_BIN init
+
+# 9. The cloud mode's settings, the key left empty for a person to fill in.
+if [ ! -f "$BRIDGE/mode-cloud.env" ]; then
+    install -m 600 "$DEPLOY/mode-cloud.env.example" "$BRIDGE/mode-cloud.env"
+    chown --reference="$BRIDGE/.env" "$BRIDGE/mode-cloud.env"
+fi
 EOF
 }
 
 env_lines() {
-    grep -Ev '^[[:space:]]*(#|$)' "$DEPLOY/bridge.env.cloud.example" | sed 's/^/  /'
+    grep -Ev '^[[:space:]]*(#|$)' "$DEPLOY/mode-cloud.env.example" | sed 's/^/  /'
 }
 
 finish() {
     echo
-    echo "Set these in $EDGE_PATH/robot_bridge/.env (CLOUD_API_KEY = this robot's"
-    echo "device key), then: sudo systemctl restart roverhub-bridge"
+    echo "Cloud mode is installed, NOT on: this robot stays in its current mode."
+    echo "To use it:"
+    echo "  1. add this device as the server's peer $TUNNEL_ADDR/32 (its public key above)"
+    echo "  2. put this robot's cloud device key (its DEVICE_KEYS entry on the server)"
+    echo "     in $BRIDGE/mode-cloud.env as CLOUD_API_KEY='...' -- that file holds:"
     echo
     env_lines
     echo
-    echo "And for the network failover (guide 21), in /etc/roverhub-net-failover.conf"
-    echo "(the server alone: a link passes if ANY target answers, so adding the"
-    echo "gateway would hide a WiFi that reaches its router but not the server;"
-    echo "the server's ACG must allow inbound ICMP echo):"
-    echo "  WIFI_PROBE_TARGETS=\"$VM_IP\""
-    echo "and, so a WiFi that passes ping but blocks WireGuard's UDP counts as failed:"
-    echo "  WIFI_REQUIRE_WG_HANDSHAKE=wg0"
+    echo "  3. sudo roverhub-mode cloud    (and back: sudo roverhub-mode dev)"
     echo
+    if grep -qE "^[[:space:]]*WIFI_(PROBE_TARGETS|REQUIRE_WG_HANDSHAKE)=.*(wg0|\b${VM_IP//./\\.}\b)" \
+        /etc/roverhub-net-failover.conf 2>/dev/null; then
+        echo "NOTE: /etc/roverhub-net-failover.conf still sets the server checks. They"
+        echo "now live in $FAILOVER_CLOUD (cloud mode only); remove them from the"
+        echo "base conf, or dev mode keeps failing a WiFi that cannot reach the server."
+        echo
+    fi
 }
 
 echo
-echo "Cloud mode: tunnel to $VM_IP, video to the server only"
+echo "Cloud mode, installed but not on: tunnel $TUNNEL_ADDR to $VM_IP"
 echo
 
 if [ -n "$DRY_RUN" ]; then
@@ -184,7 +236,7 @@ else
 Nothing is installed -- sudo needs a password and this script will not prompt
 for one. Either re-run it in a terminal on the device as
 
-  sudo $0 $VM_PUBKEY $VM_IP
+  sudo $0 $VM_PUBKEY $VM_IP $TUNNEL_ADDR
 
 or paste this whole block into a terminal on the device:
 
@@ -208,12 +260,14 @@ tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 steps > "$tmp"
 run_root "$tmp"
-_say OK tunnel "wg-quick@wg0 enabled"
-_say OK firewall "$FW_UNIT enabled"
-_say OK go2rtc "cloud overlay in $GO2RTC_DROPIN_DIR/cloud.conf"
+_say OK tunnel "wg-quick@wg0 enabled ($TUNNEL_ADDR)"
+_say OK firewall "$FW_UNIT installed (roverhub-mode starts it in cloud mode)"
+_say OK go2rtc "cloud drop-in staged at $GO2RTC_STAGED"
+_say OK failover "$FAILOVER_CLOUD"
+_say OK switch "$MODE_BIN (mode: $(head -n 1 /etc/roverhub/mode 2>/dev/null || echo none))"
 
 echo
-echo "This device's WireGuard PUBLIC key -- add it as the server's peer 10.66.0.2/32:"
+echo "This device's WireGuard PUBLIC key -- add it as the server's peer $TUNNEL_ADDR/32:"
 echo
 echo "  $(cat "$PUB_FILE")"
 finish
