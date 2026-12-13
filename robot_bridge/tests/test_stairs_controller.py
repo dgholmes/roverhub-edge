@@ -70,6 +70,7 @@ class World:
         self.v = (0.0, 0.0, 0.0)
         self.scale = 0.2 / 0.64        # ground speed per unit of command
         self.slow = 1.0                # multiply ground speed (a stuck robot)
+        self.turn_gain = 1.0           # multiply the turn (0: a robot that will not turn)
         self.posture = "upright"
         self.stale = False
         self.obstacle = lambda t: False
@@ -92,6 +93,7 @@ class World:
 
     def step(self, dt):
         vx, _vy, vyaw = self.v
+        vyaw *= self.turn_gain
         self.yaw = math.atan2(math.sin(self.yaw + vyaw * dt), math.cos(self.yaw + vyaw * dt))
         speed = vx * self.scale * self.slow
         self.x += speed * math.cos(self.yaw) * dt
@@ -1257,5 +1259,32 @@ async def test_a_flight_that_veers_stops_climbing_and_turns_straight_then_climbs
         await run(rig)
     text = caplog.text
     assert "stopping the climb to turn straight" in text and "straight again" in text
-    turning_in_place = [e for e in rig.world.log if e[2] == 0.0 and e[3] != 0.0]
-    assert turning_in_place
+    # It keeps stepping while it turns (a step does not turn in place).
+    straightening = [e for e in rig.world.log if 0.0 < e[2] <= 0.15 + 1e-9 and e[3] != 0.0]
+    assert straightening
+    assert not [e for e in rig.world.log if e[1] and e[2] == 0.0 and e[3] != 0.0]
+
+
+async def test_a_robot_that_will_not_straighten_stops_and_calls_for_help():
+    # 2026-12-13 16:49: it sent a turn for a minute and the robot never turned.
+    rig = Rig()
+
+    def kick():
+        if rig.controller.on_flight:
+            rig.world.yaw += math.radians(20.0)
+            rig.world.turn_gain = 0.0
+        else:
+            rig.at(rig.clock.t + 0.2, kick)
+
+    rig.at(2.0, kick)
+
+    def release():
+        if rig.controller._phase == "safe_stopped":
+            rig.controller.request_stop("take_control")
+        else:
+            rig.at(rig.clock.t + 0.5, release)
+
+    rig.at(3.0, release)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert "could not straighten" in stopped.value.detail

@@ -245,6 +245,14 @@ FLIGHT_YAW_RATE_HARD = 0.3
 STEER_SLOW_FACTOR = 0.4
 STRAIGHTEN_DEG = 12.0
 STRAIGHTEN_DONE_DEG = 5.0
+# Straightening keeps stepping: the robot does NOT turn in place on a step
+# (2026-12-13 16:49, rover-jetson: forward 0, -0.3 rad/s sent for over a
+# minute, heading 15.5 deg off throughout). Walking it turns (joy's walking
+# curve). So it creeps at STRAIGHTEN_VX with a walking turn, and if the
+# heading does not come back by STRAIGHTEN_TIMEOUT_S it stops and holds
+# standing, calling for help -- never stands there turning forever.
+STRAIGHTEN_VX = 0.15
+STRAIGHTEN_TIMEOUT_S = 6.0
 
 
 def flight_steer(heading_off_rad: float, lateral_m: float, soft_cap: float,
@@ -532,6 +540,7 @@ class StairsController:
         self._previous_ratio: Optional[int] = None
         self._duty_acc = 0.0
         self._straightening = False
+        self._straighten_until = 0.0
 
     # --- the StairsTraversal hook -----------------------------------------------
 
@@ -1666,6 +1675,7 @@ class StairsController:
             cap, speed = flight_steer(off, lateral, soft)
             if self._on_flight and abs(math.degrees(off)) >= STRAIGHTEN_DEG and not self._straightening:
                 self._straightening = True
+                self._straighten_until = now + STRAIGHTEN_TIMEOUT_S
                 logger.warning("stairs flight %d: %.0f deg off the flight -- stopping the climb to turn straight",
                                i + 1, math.degrees(off))
             elif self._straightening and abs(math.degrees(off)) <= STRAIGHTEN_DONE_DEG:
@@ -1673,9 +1683,14 @@ class StairsController:
                 logger.warning("stairs flight %d: straight again (%.1f deg off) -- climbing on", i + 1,
                                math.degrees(off))
             if self._straightening:
-                # Forward 0, turning straight: no progress is expected.
+                if now > self._straighten_until:
+                    raise _SafeStop(f"could not straighten: still {math.degrees(off):.0f} deg off the flight after "
+                                    f"{STRAIGHTEN_TIMEOUT_S:g} s")
+                # Creeping with a walking turn (a step does not turn in place):
+                # slow progress is expected.
                 best_at = stuck_at = now
-                await self._drive(0.0, _wrap(seg.heading - yaw), max(cap, FLIGHT_YAW_RATE_HARD), turning=True)
+                await self._drive(min(self.config.vx, STRAIGHTEN_VX), _wrap(seg.heading - yaw),
+                                  max(cap, FLIGHT_YAW_RATE_HARD), turning=True)
             else:
                 await self._drive(self.config.vx * speed, _wrap(seg.heading - bend - yaw), cap, flight=True)
             if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
