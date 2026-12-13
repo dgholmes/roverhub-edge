@@ -130,6 +130,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # RESET_POSITION. A stairs step changes floor through the bridge's own
     # floor_switch API, never as a command.
     "SET_FLOOR",
+    # The idle safe stop (0.0.47) is a supervisor's setting for the robot,
+    # like Greeter mode's: never a program's.
+    "SET_IDLE_TIMEOUT",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -250,7 +253,15 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
                                    # Setting the device clock (0.0.40): the
                                    # system clock, not the robot. The handler
                                    # refuses it while anything is under way.
-                                   "SYNC_CLOCK"})
+                                   "SYNC_CLOCK",
+                                   # The idle safe stop (0.0.47): how long
+                                   # with no command before the bridge lies
+                                   # the robot down. A file on the device and
+                                   # IdleMonitor's timer; it moves nothing, so
+                                   # from anyone and at any battery. Under the
+                                   # E-Stop latch it is refused like every
+                                   # setting here (the convention).
+                                   "SET_IDLE_TIMEOUT"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------

@@ -54,3 +54,12 @@ def _no_real_greeter_setting(tmp_path_factory, monkeypatch):
     where = tmp_path_factory.mktemp("greeter-setting") / "greeter.json"
     monkeypatch.setenv("GREETER_SETTING_FILE", str(where))
     return where
+
+
+@pytest.fixture(autouse=True)
+def _no_real_idle_setting(tmp_path_factory, monkeypatch):
+    """SET_IDLE_TIMEOUT (idle_setting.py): point it at an empty directory, so
+    no test reads or writes the real one."""
+    where = tmp_path_factory.mktemp("idle-setting") / "idle.json"
+    monkeypatch.setenv("IDLE_SETTING_FILE", str(where))
+    return where

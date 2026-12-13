@@ -147,6 +147,10 @@ class BridgeConfig:
     # frontend-side deliberately: it must still fire when the operator closes
     # the browser tab or the uplink drops, which is exactly when an unattended
     # energised robot matters most. 0 disables it.
+    # Since 0.0.47 this is only the DEFAULT: an operator's SET_IDLE_TIMEOUT
+    # (Fleet's "Idle safe stop") is stored in idle_setting_file and overrides
+    # it, live and across restarts (idle_setting.py). Read the value in use
+    # from idle_setting.IdleTimeout, never from here.
     idle_passive_timeout_s: float = 300.0
     # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- require
     # dds_middleware_python, which only installs on Linux/aarch64 or
@@ -458,6 +462,9 @@ class BridgeConfig:
     # writes, and the greeting clip kept beside it. Empty:
     # ~/.local/state/roverhub/greeter.json.
     greeter_setting_file: str = ""
+    # The idle safe stop set from the console (SET_IDLE_TIMEOUT, 0.0.47,
+    # idle_setting.py). Empty: ~/.local/state/roverhub/idle.json.
+    idle_setting_file: str = ""
     # The loopback UDP port perception sends each frame's people to. Must
     # match perception's PERCEPTION_PEOPLE_FEED_PORT. 0: no watcher at all.
     greeter_people_port: int = 47811
@@ -840,6 +847,7 @@ class BridgeConfig:
             detection_pause_file=os.environ.get("DETECTION_PAUSE_FILE", "").strip(),
             detection_setting_file=os.environ.get("DETECTION_SETTING_FILE", "").strip(),
             greeter_setting_file=os.environ.get("GREETER_SETTING_FILE", "").strip(),
+            idle_setting_file=os.environ.get("IDLE_SETTING_FILE", "").strip(),
             greeter_people_port=int(os.environ.get("GREETER_PEOPLE_PORT", "47811")),
             greeter_camera_vfov_deg=float(os.environ.get("GREETER_CAMERA_VFOV_DEG", "58")),
             greeter_camera_height_m=float(os.environ.get("GREETER_CAMERA_HEIGHT_M", "0.30")),
