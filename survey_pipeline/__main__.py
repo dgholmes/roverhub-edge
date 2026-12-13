@@ -26,9 +26,10 @@ console's Stop & save does, unless that was already done for this bag
 survey left running.
 
 From roverhub-edge/ (or with it on PYTHONPATH), with the bridge's venv python.
-The cloud address, device key, site and robot come from the environment, and
-from robot_bridge/.env for anything the environment does not set -- the same
-values the bridge uses. Progress goes to stderr, the result (JSON) to stdout;
+The cloud address, device key, site and robot come from the environment, then
+the robot's live connection-mode file (robot_bridge/mode-dev.env or
+mode-cloud.env, per /etc/roverhub/mode), then robot_bridge/.env, each only for
+what the ones before it do not set -- the same values the bridge uses. Progress goes to stderr, the result (JSON) to stdout;
 the exit code is 0 on success, 1 on failure.
 
 `_child` is the bridge's entry (runner.py), not for hand use.
@@ -65,6 +66,39 @@ def load_env_file(path: Path) -> None:
         value = value.split(" #", 1)[0].strip().strip("\"'")
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def live_mode_env_file(bridge_dir: Path, mode_file: Optional[Path] = None) -> Optional[Path]:
+    """The robot's live connection-mode file, robot_bridge/mode-dev.env or
+    mode-cloud.env, as scripts/mode_env.sh picks it for the bridge: the word in
+    ${ROVERHUB_MODE_FILE:-/etc/roverhub/mode}, dev when there is none. None when
+    the device has no such file (no mode yet: everything is in .env) or the
+    word is not dev/cloud."""
+    if mode_file is None:
+        mode_file = Path(os.environ.get("ROVERHUB_MODE_FILE") or "/etc/roverhub/mode")
+    try:
+        lines = mode_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    mode = "".join(lines[0].split()) if lines else ""
+    mode = mode or "dev"
+    if mode not in ("dev", "cloud"):
+        return None
+    path = bridge_dir / "mode-{}.env".format(mode)
+    return path if path.is_file() else None
+
+
+def load_backend_env(env_file: Path, bridge_dir: Optional[Path] = None,
+                     mode_file: Optional[Path] = None) -> List[Path]:
+    """The backend settings (CLOUD_API_URL / CLOUD_MQTT_URL, CLOUD_API_KEY...)
+    the bridge would use, in its order: the environment first, then the live
+    connection-mode file, then env_file (robot_bridge/.env). No file overrides
+    a variable already set. Returns the files read, in order."""
+    bridge_dir = BRIDGE_ENV.parent if bridge_dir is None else bridge_dir
+    files = [p for p in (live_mode_env_file(bridge_dir, mode_file), env_file) if p is not None]
+    for path in files:
+        load_env_file(path)
+    return files
 
 
 def _child() -> int:
@@ -262,7 +296,7 @@ def main(argv: Optional[list] = None) -> int:
     x.add_argument("--rate", type=float, help="the replay's playback rate (0.1-2.0)")
     x.add_argument("--no-upload", action="store_true", help="write the files only")
     args = parser.parse_args(argv)
-    load_env_file(args.env_file)
+    load_backend_env(args.env_file)
     config = PipelineConfig.from_env()
 
     if args.command == "replay-files":

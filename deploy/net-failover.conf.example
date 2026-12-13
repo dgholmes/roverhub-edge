@@ -14,6 +14,16 @@
 # whose router answers but nothing behind it does, replace `gateway` with
 # something behind the router, don't add to it.
 #WIFI_PROBE_TARGETS="gateway"
+#
+# --- Cloud mode: NOT in this file ---------------------------------------------
+# The server checks below belong in the overlay
+# /etc/roverhub-net-failover.cloud.conf, which scripts/install_cloud_mode.sh
+# writes (WIFI_PROBE_TARGETS=<server> and WIFI_REQUIRE_WG_HANDSHAKE=wg0). The
+# service lays it over this file only while /etc/roverhub/mode reads `cloud`,
+# and `roverhub-mode cloud|dev` restarts the service. Set here, they would also
+# apply in dev mode, where an office or booth WiFi that cannot reach the server
+# would be failed over to LTE. They are shown commented for reference.
+#
 # In cloud mode (scripts/install_cloud_mode.sh) probe the server alone: a WiFi
 # that reaches its router but not the server has lost the broker and the video
 # tunnel, and must count as failed so the device moves to LTE. The server must

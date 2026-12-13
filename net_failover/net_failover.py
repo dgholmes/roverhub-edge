@@ -56,7 +56,10 @@ which hands routing straight back to the system's own defaults.
   roverhub-net-failover --status   print the running service's last state
 
 Settings come from the environment (the unit's EnvironmentFile,
-/etc/roverhub-net-failover.conf); see deploy/net-failover.conf.example.
+/etc/roverhub-net-failover.conf); see deploy/net-failover.conf.example. When
+/etc/roverhub/mode reads `cloud`, /etc/roverhub-net-failover.cloud.conf (the
+server checks, written by scripts/install_cloud_mode.sh) is laid over them;
+`roverhub-mode` restarts this service on every switch.
 """
 from __future__ import annotations
 
@@ -627,6 +630,62 @@ class Service:
         return 0
 
 
+# --------------------------------------------------------------------------- mode
+
+# The robot's connection mode (roverhub-mode; spec 2026-12-13 section 5.2). In
+# cloud mode the server checks are on: WIFI_PROBE_TARGETS=<server> and
+# WIFI_REQUIRE_WG_HANDSHAKE=wg0, from this overlay, which
+# scripts/install_cloud_mode.sh writes. In dev mode they stay off, so an office
+# or booth WiFi that cannot reach the server is not failed over to LTE.
+MODE_FILE = Path("/etc/roverhub/mode")
+CLOUD_CONF = Path("/etc/roverhub-net-failover.cloud.conf")
+
+
+def parse_env_file(text: str) -> Dict[str, str]:
+    """KEY=VALUE lines as systemd's EnvironmentFile reads the base conf: blank
+    lines and lines starting with # or ; are skipped, one pair of surrounding
+    quotes is removed."""
+    out: Dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            out[key] = value
+    return out
+
+
+def read_mode(mode_file: Path = MODE_FILE) -> str:
+    """The mode word, or "" when there is none (a device with no mode is dev)."""
+    try:
+        lines = mode_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    return "".join(lines[0].split()) if lines else ""
+
+
+def with_mode_overlay(env: Dict[str, str], mode_file: Path = MODE_FILE,
+                      cloud_conf: Path = CLOUD_CONF) -> Dict[str, str]:
+    """env (the base conf, already loaded by the unit's EnvironmentFile) with the
+    cloud overlay on top when the mode is cloud and the overlay exists."""
+    if read_mode(mode_file) != "cloud":
+        return dict(env)
+    try:
+        text = cloud_conf.read_text(encoding="utf-8")
+    except OSError:
+        return dict(env)
+    merged = dict(env)
+    merged.update(parse_env_file(text))
+    return merged
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="WiFi-first, LTE-standby route switcher for an edge device.")
     parser.add_argument("--check", action="store_true", help="probe once and print what it would do; change nothing")
@@ -634,7 +693,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout)
     try:
-        settings = Settings.from_env()
+        settings = Settings.from_env(with_mode_overlay(dict(os.environ)))
     except ValueError as e:
         print(f"roverhub-net-failover: {e}", file=sys.stderr)
         return 2

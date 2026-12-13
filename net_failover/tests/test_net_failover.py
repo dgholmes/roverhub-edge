@@ -16,13 +16,16 @@ from net_failover import (
     detect_lte,
     detect_wifi,
     parse_default_routes,
+    parse_env_file,
     parse_iface_addrs,
     parse_latest_handshakes,
+    read_mode,
     route_commands,
     rp_filter,
     system_routes,
     targets_for,
     want_route,
+    with_mode_overlay,
 )
 
 # What the Jetson shows with the office WiFi, a tethered phone and our route.
@@ -286,3 +289,61 @@ def test_ping_failure_failover_is_not_held_off():
         before = d.mode
         g.switched(before, d.update(g.wifi_ok(before, True, None, t), True), t)
     assert d.mode == WIFI
+
+
+# --------------------------------------------------------------------------- mode overlay
+
+
+CLOUD_OVERLAY = 'WIFI_PROBE_TARGETS="203.0.113.7"\n# a comment\nWIFI_REQUIRE_WG_HANDSHAKE=wg0\n'
+BASE = {"WIFI_PROBE_TARGETS": "gateway", "FAIL_AFTER": "4"}
+
+
+def _mode_files(tmp_path, mode, overlay=CLOUD_OVERLAY):
+    mode_file = tmp_path / "mode"
+    if mode is not None:
+        mode_file.write_bytes(mode.encode())
+    conf = tmp_path / "net-failover.cloud.conf"
+    if overlay is not None:
+        conf.write_bytes(overlay.encode())
+    return mode_file, conf
+
+
+def test_cloud_mode_lays_the_overlay_over_the_base_conf(tmp_path):
+    mode_file, conf = _mode_files(tmp_path, "cloud\n")
+    env = with_mode_overlay(BASE, mode_file, conf)
+    assert env["WIFI_PROBE_TARGETS"] == "203.0.113.7"
+    assert env["WIFI_REQUIRE_WG_HANDSHAKE"] == "wg0"
+    assert env["FAIL_AFTER"] == "4"
+    s = Settings.from_env(env)
+    assert s.wifi_probe_targets == ["203.0.113.7"] and s.wifi_require_wg_handshake == "wg0"
+
+
+@pytest.mark.parametrize("mode", ["dev\n", None, "", "clouds"])
+def test_any_other_mode_keeps_the_base_conf(tmp_path, mode):
+    mode_file, conf = _mode_files(tmp_path, mode)
+    env = with_mode_overlay(BASE, mode_file, conf)
+    assert env == BASE
+    assert Settings.from_env(env).wifi_require_wg_handshake == ""
+
+
+def test_cloud_mode_without_an_overlay_keeps_the_base_conf(tmp_path):
+    mode_file, conf = _mode_files(tmp_path, "cloud", overlay=None)
+    assert with_mode_overlay(BASE, mode_file, conf) == BASE
+
+
+def test_the_overlay_never_changes_the_callers_env(tmp_path):
+    mode_file, conf = _mode_files(tmp_path, "cloud")
+    base = dict(BASE)
+    with_mode_overlay(base, mode_file, conf)
+    assert base == BASE
+
+
+def test_mode_word_tolerates_crlf_and_blanks(tmp_path):
+    (tmp_path / "m").write_bytes(b" cloud \r\n")
+    assert read_mode(tmp_path / "m") == "cloud"
+    assert read_mode(tmp_path / "absent") == ""
+
+
+def test_env_file_parser_reads_what_systemd_reads():
+    text = "# c\n; c\n\nA=1\nB = \"two words\"\nexport C='x'\nD\nE=\n"
+    assert parse_env_file(text) == {"A": "1", "B": "two words", "C": "x", "E": ""}
