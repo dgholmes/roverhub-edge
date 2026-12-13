@@ -91,8 +91,13 @@ def test_the_supervisor_runs_in_the_gather_and_both_listeners_are_wired():
     assert "adapter.add_link_listener(make_robot_link_listener(" in source
     assert "connection.add_connect_listener(lambda: loop.call_soon_threadsafe(on_cloud_connected))" in source
     assert "cloud_connected_provider=lambda: connection.cloud_connected" in source
-    # READY no longer waits for the robot, and says what the link is.
-    assert 'notifier.ready(f"running: {describe_robot_link(adapter)}' in source
+    # READY no longer waits for the robot, and says what the link is -- and,
+    # since the connection modes (roverhub-mode), the broker and busy parts.
+    assert "notifier.ready(last_status[0])" in source
+    status_line = source[source.index("def status_line()"):source.index("def set_status()")]
+    assert 'f"running: {describe_robot_link(adapter)}' in status_line
+    assert "describe_connection(connection.cloud_connected, broker_host," in status_line
+    assert "refresh_status(set_status, drive_stop)" in gather
 
 
 def test_heartbeat_ticks_republish_only_while_the_broker_is_connected():
