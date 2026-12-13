@@ -127,6 +127,39 @@ def on_the_landing_standing(sim):
     sim.never_cut_on_a_flight()
 
 
+# Measured with a phone, 2026-12-13: the intermediate landing is 1.43 m from
+# the top step to the glass (the map: 1.75-1.80 m); 2F in front of flight 1
+# is 1.44 m deep.
+MEASURED_LANDING_M = 1.43
+MEASURED_FOOT_M = 1.44
+
+
+@pytest.mark.parametrize("error", [(0.45, -0.35, 0.2), (0.0, 0.0, 0.0), (-0.3, 0.3, -0.15)])
+async def test_the_measured_pict_landing_is_climbed_while_the_map_is_lost_without_touching_the_glass(
+        make_config, error):
+    """The landing as measured (1.43 m to the glass), the map localiser lost
+    on flight 1 with its pose wrong `error` (x, y, yaw): flight 1 stops with
+    its hind feet clear, the 180 deg turn is made on odometry inside the
+    1.43 m, nothing touches a wall, nothing goes to Nav2, flight 2 is
+    climbed."""
+    w = well(MEASURED_LANDING_M)
+    # Starting inside 2F's 1.44 m in front of flight 1 (the centre 1.0 m back).
+    sim = S.Sim(make_config, "hybrid", start=S.foot_of_flight_one(back=1.0, well=w), well=w, landing_grid=False,
+                hard_walls=True)
+    world = sim.world
+    lose_the_map_on_flight_one(sim, error=error)
+    lost_goals = goals_while_lost(sim)
+    ends = flight_ends(sim)
+    task = await _walk(sim, S.plan_up(well=w))
+    task.result()
+    assert world.floor == S.UPPER and abs(world.level - world.levels[2]) < 1e-6
+    assert ends[0].segment == 0 and not ends[0].blocked and 0.43 <= ends[0].past_m <= 0.51
+    assert world.pressed == 0 and not world.collisions
+    assert world.max_past_onto_landing + S.HALF_BODY < MEASURED_LANDING_M - 0.03
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    sim.never_cut_on_a_flight()
+
+
 async def test_the_pict_landing_is_lined_up_on_odometry_while_the_map_is_lost(make_config):
     """1.2 m of real landing (the map says 1.8): flight 1 stops with its hind
     feet off the top, short of the glass; the line-up plans on odometry from
