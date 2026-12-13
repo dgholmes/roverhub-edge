@@ -11,9 +11,12 @@ Type=simple
 User=rover
 Group=rover
 # main.py imports its modules by plain name, like robot_bridge, so it runs
-# from its own directory. Settings come from perception/.env.
+# from its own directory. Settings come from perception/.env, under the
+# connection mode's broker and key: start_perception.sh exports the live mode
+# file (robot_bridge/mode-dev.env or mode-cloud.env, per /etc/roverhub/mode)
+# and then execs the venv's python main.py.
 WorkingDirectory=/home/rover/roverhub/roverhub-edge/perception
-ExecStart=/home/rover/roverhub/roverhub-edge/perception/.venv/bin/python main.py
+ExecStart=/home/rover/roverhub/roverhub-edge/perception/start_perception.sh
 Restart=always
 RestartSec=5
 # 78 = TensorRT engines not built: main.py logs the one-off build command and

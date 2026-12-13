@@ -15,6 +15,11 @@ runtime/recordings/
 # Env
 .env
 .env.local
+# roverhub-mode init's backups of a .env (they hold the device key)
+.env.bak
+.env.bak.*
+# The connection modes' settings (roverhub-mode): per device, hold a key
+robot_bridge/mode-*.env
 
 # OS/editor
 .DS_Store

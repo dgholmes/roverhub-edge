@@ -13,7 +13,8 @@ thinning and the cut are the pipeline's own functions, not a copy.
 
   * survey.json comes from the backend, as `python -m survey_pipeline` reaches
     it (CLOUD_API_URL / CLOUD_MQTT_URL, CLOUD_API_KEY from the environment,
-    then robot_bridge/.env), for the map in pipeline/state.json (--map-id
+    then the live connection-mode file -- robot_bridge/mode-dev.env or
+    mode-cloud.env, per /etc/roverhub/mode -- then robot_bridge/.env), for the map in pipeline/state.json (--map-id
     overrides) and --floor (default 0). --survey-json FILE reads it from a
     file instead, and needs no backend.
   * BEFORE anything is written, the frame is checked: the levelled cloud's
@@ -60,10 +61,10 @@ def _survey_doc(args, map_id: Optional[str], floor: int) -> dict:
     if not map_id:
         raise PipelineError("no map id: pipeline/state.json names none; pass --map-id, or "
                             "--survey-json with the floor's survey.json")
-    from survey_pipeline.__main__ import load_env_file
+    from survey_pipeline.__main__ import load_backend_env
     from survey_pipeline.backend import BackendClient
     from survey_pipeline.config import PipelineConfig
-    load_env_file(Path(args.env_file))
+    load_backend_env(Path(args.env_file))
     config = PipelineConfig.from_env()
     client = BackendClient(config.cloud_api_url, config.cloud_api_key,
                            config.http_timeout_s, config.upload_timeout_s)
@@ -82,8 +83,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="the localisation grid's yaml to check the frame against "
                              "(default: the one the nav stack loads)")
     parser.add_argument("--env-file", type=Path, default=BRIDGE_ENV,
-                        help="KEY=VALUE file for backend settings the environment lacks "
-                             "(default robot_bridge/.env)")
+                        help="KEY=VALUE file for backend settings neither the environment "
+                             "nor the live mode file sets (default robot_bridge/.env)")
     args = parser.parse_args(argv)
 
     from survey_pipeline.map_prep import load
