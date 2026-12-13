@@ -93,7 +93,7 @@ REST_S = 0.5
 # the remote, so trot runs at the trot speed that % gives. Trot's own
 # stick-to-speed curve is unmeasured (scripts/probe_joy_gait.py), which is why
 # Nav2's closed loop stays walk-only (NAV_GAIT).
-JOY_GAITS = ("walk", "flying_trot")
+JOY_GAITS = ("walk", "flying_trot", "rl")
 # RL (2026-12-13): the robot's own RL walking mode, set by SET_STATE rl. The
 # sticks mean the same in it (the remote drives it), so a manual DRIVE -- whose
 # gait resolves to walk, rl being no velocity gait of the SDK's -- is driven on

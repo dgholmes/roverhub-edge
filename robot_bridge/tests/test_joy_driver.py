@@ -930,3 +930,9 @@ async def test_a_fresh_drive_during_the_ease_takes_over():
     await _ticks(driver, clock, 3)
     assert driver.active and driver._ease_from is None
 
+
+async def test_balance_stand_switches_to_rl_when_the_gait_is_rl():
+    driver, link, adapter, clock, _ = _driver()
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "rl", sdk_state="balance_stand")
+    assert adapter.calls == [("rl", WALK_SWITCH_TIMEOUT_S)]
+    assert driver.usable("rl", "quad", "rl")
