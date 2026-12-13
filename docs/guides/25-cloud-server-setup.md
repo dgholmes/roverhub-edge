@@ -632,7 +632,7 @@ Address = 10.66.0.10/32
 [Peer]
 PublicKey = J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U=
 Endpoint = 211.188.60.30:51820
-AllowedIPs = 10.66.0.1/32
+AllowedIPs = 10.66.0.0/24
 PersistentKeepalive = 25
 ```
 
@@ -643,8 +643,11 @@ ping 10.66.0.1          # replies in ~7 ms from the office
 ssh root@10.66.0.1      # first time: answer yes to the fingerprint
 ```
 
-- `AllowedIPs = 10.66.0.1/32` sends only traffic for the server through the tunnel. The
-  device's normal internet is untouched, so leaving the tunnel on does no harm.
+- `AllowedIPs = 10.66.0.0/24` sends only tunnel traffic through the tunnel: the server
+  (`10.66.0.1`) and the robots (`10.66.0.2`–`.9`, for SSH and dev-mode video). The device's
+  normal internet is untouched, so leaving the tunnel on does no harm. The server decides what
+  may pass between devices (guide 27 §3); until 2026-12-13 this line was `10.66.0.1/32`, and a
+  device still set that way reaches the server but not the robots. Edit the line and save.
 - It works from any network that lets outgoing UDP 51820 through: home, site WiFi, LTE.
   Some hospital, hotel and corporate networks block it; use a phone hotspot there.
 - On the server, `wg show wg0 latest-handshakes` shows when each device last connected.
