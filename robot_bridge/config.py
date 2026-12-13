@@ -518,6 +518,11 @@ class BridgeConfig:
     # refuses a turning landing at the entry when the walk-on window ends
     # before it (stairs_alignment.walk_on_problem).
     stairs_level_at_m: float = 0.6
+    # Whether the lower floor's planning grid may cut a landing's free space
+    # (stairs_alignment.landing_space). Off since 2026-12-13: on PICT it cut
+    # the map's 1.75 m landing to 0.05 m and refused the climb at the foot
+    # (landing_too_small). Off, a landing is what the map says it is.
+    stairs_landing_grid: bool = False
     # The most yaw rate (rad/s) sent while on a flight, either mode: a small
     # trim only, never a turn (spec 2026-12-12; Spot forbids turning on
     # stairs, and yaw swings are a named fall cause). Turns happen on level
@@ -868,6 +873,7 @@ class BridgeConfig:
             stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
             stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
             stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
+            stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()

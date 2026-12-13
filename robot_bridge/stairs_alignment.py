@@ -674,9 +674,16 @@ class StairsAligner:
 
     def __init__(self, *, link: Any = None, free_space: Optional[Callable[..., Any]] = None,
                  lidar_height_m: float = LIDAR_STANDING_HEIGHT_M, max_iterations: int = MAX_ITERATIONS,
-                 detect_timeout_s: float = DETECT_TIMEOUT_S, params: Any = None, in_thread: bool = True) -> None:
+                 detect_timeout_s: float = DETECT_TIMEOUT_S, params: Any = None, in_thread: bool = True,
+                 landing_grid: bool = True) -> None:
         self._link = link
         self._free_space = free_space
+        # False (STAIRS_LANDING_GRID, the bridge's default since 2026-12-13):
+        # a landing is the map's alone. The lower floor's planning grid cut
+        # PICT's 1.75 m landing to 0.05 m and the climb was refused at the
+        # foot; the operator's ruling: the landing's size must not stop it.
+        self.landing_grid = landing_grid
+        self._landing_grid_logged = False
         self.lidar_height_m = lidar_height_m
         self.max_iterations = max_iterations
         self.detect_timeout_s = detect_timeout_s
@@ -806,7 +813,12 @@ class StairsAligner:
         grid = None
         floor = plan.start_floor if plan.direction == "up" else plan.end_floor
         polys = landing_polygons(plan, seg_index)
-        if self._free_space is not None and polys:
+        if not self.landing_grid:
+            if not self._landing_grid_logged:
+                logger.warning("stairs alignment: landings are the map's alone (STAIRS_LANDING_GRID off) -- the "
+                               "planning grid does not cut them")
+                self._landing_grid_logged = True
+        elif self._free_space is not None and polys:
             pts = [p for poly in polys for p in poly]
             centre = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
             try:

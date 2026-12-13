@@ -1550,7 +1550,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # agrees, planned in the floor's planning grid.
     stairs_aligner = StairsAligner(
         link=nav_link, free_space=PlanningGridFreeSpace(planning_yaml_finder(getattr(config, "nav_env_file", ""))),
-        lidar_height_m=getattr(config, "stairs_lidar_standing_height_m", 0.567))
+        lidar_height_m=getattr(config, "stairs_lidar_standing_height_m", 0.567),
+        landing_grid=getattr(config, "stairs_landing_grid", False))
     stairs_voice = VoiceLines(adapter, lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id,
                                                                       api_key=config.cloud_api_key),
                               estop_active=lambda: safety.estop_active,

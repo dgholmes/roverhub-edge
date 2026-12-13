@@ -292,3 +292,14 @@ def test_a_1_m_square_landing_off_centre_needs_a_multi_point_turn_and_the_back_b
     assert res.back_m <= AlignParams().max_total_back_m
     assert isinstance(plan_alignment((0.1, 0.1, 0.0), target, space, params=AlignParams(max_total_back_m=0.0)),
                       AlignmentRefusal)
+
+
+def test_the_planning_grid_does_not_cut_a_landing_unless_asked():
+    # 2026-12-13, PICT: the grid cut the map's 1.75 m landing to 0.05 m and the
+    # climb was refused landing_too_small at the foot.
+    plan = pict(landing_w=1.8)
+    blocked = lambda floor, centre, masks: _pict_walls(0.05)  # noqa: E731
+    by_map = StairsAligner(free_space=blocked, landing_grid=False)
+    assert landing_walk_on(plan, 1, by_map.landing_space(plan, 1)).depth_m == pytest.approx(1.8, abs=0.05)
+    by_grid = StairsAligner(free_space=blocked, landing_grid=True)
+    assert landing_walk_on(plan, 1, by_grid.landing_space(plan, 1)).depth_m < 0.2
