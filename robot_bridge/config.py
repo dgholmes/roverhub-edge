@@ -523,16 +523,21 @@ class BridgeConfig:
     # the map's 1.75 m landing to 0.05 m and refused the climb at the foot
     # (landing_too_small). Off, a landing is what the map says it is.
     stairs_landing_grid: bool = False
-    # The most yaw rate (rad/s) sent while on a flight, either mode: a small
-    # trim only, never a turn (spec 2026-12-12; Spot forbids turning on
-    # stairs, and yaw swings are a named fall cause). Turns happen on level
-    # ground only.
-    # On /joy the smallest turn the controller can send walking is ~0.37
-    # rad/s (stick 0.3, joy_mapping.WALK_TURN_CURVE): a smaller trim goes out
-    # duty-cycled (0 or that floor, averaging to the trim; stairs_controller
-    # YAW_DEADBAND), so this cap is the MEAN rate there. Kept at 0.15: raising
-    # it to 0.2 would not lift it over the floor.
+    # STAIRS_MODE=nav2 only: the most yaw rate (rad/s) its flight goals may
+    # ask for, a small trim (spec 2026-12-12). The controller's flight no
+    # longer uses it (2026-12-13, below).
     stairs_flight_yaw_rate_max: float = 0.15
+    # The controller's FLIGHT DRIVE (2026-12-13, the operator's own remote
+    # drive on PICT 2F-3F: full forward stick, the heading put back with short
+    # firm turn bursts of stick 0.8, ~1-1.4 rad/s; descending much slower).
+    # The controller's own trims that day (a duty-cycled -0.18 rad/s, forward
+    # slowed with the error, an in-place straighten) drifted 11-17 deg off,
+    # stalled ~0.3 m up and shook the hind legs. So the climb holds STAIRS_VX
+    # as a speed (0.64 = /joy full stick), the descent STAIRS_DESCEND_VX
+    # (~stick 0.45), and a steering burst turns at STAIRS_FLIGHT_BURST_WZ
+    # (~stick 0.77) -- a firm turn held briefly, nothing smaller.
+    stairs_descend_vx: float = 0.2
+    stairs_flight_burst_wz: float = 1.0
     # The lidar's height above the floor standing (m): the stairs detector's
     # floor plane is this far below it (measured 2026-12-11 on rover-jetson:
     # 0.567). Re-measure after any remount of the lidar.
@@ -588,6 +593,8 @@ class BridgeConfig:
             ("STAIRS_CLEAR_TOP_M", self.stairs_clear_top_m, 0.0, 1.5),
             ("STAIRS_LEVEL_AT_M", self.stairs_level_at_m, 0.2, 1.2),
             ("STAIRS_FLIGHT_YAW_RATE_MAX", self.stairs_flight_yaw_rate_max, 0.0, 0.4),
+            ("STAIRS_DESCEND_VX", self.stairs_descend_vx, 0.05, 1.0),
+            ("STAIRS_FLIGHT_BURST_WZ", self.stairs_flight_burst_wz, 0.3, 1.5),
             ("STAIRS_LIDAR_STANDING_HEIGHT_M", self.stairs_lidar_standing_height_m, 0.2, 1.5),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
@@ -875,6 +882,8 @@ class BridgeConfig:
             stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
             stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
+            stairs_descend_vx=float(os.environ.get("STAIRS_DESCEND_VX", "0.2")),
+            stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "1.0")),
             stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
             not in ("false", "0", "no", "off"),

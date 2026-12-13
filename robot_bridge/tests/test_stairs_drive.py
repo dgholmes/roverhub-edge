@@ -171,42 +171,40 @@ async def test_a_second_estop_holds_through_the_bridge_drive():
     assert rig.adapter.states == ["walk", "balance_stand"]
 
 
-# --- the yaw trim on a flight (2026-12-12, task 3b) ---------------------------------------
+# --- the flight drive (2026-12-13: the operator's remote drive) ---------------------------
 
 
-def test_joy_reports_its_turn_floor_and_grpc_has_none():
-    drive, *_ = rig("joy")
-    command, effect = drive.yaw_floor(walking=True)
-    assert command == pytest.approx(0.18)            # TURN_CURVE's first point: stick 0.3
-    assert effect == pytest.approx(0.37, abs=0.01)   # what stick 0.3 turns walking (WALK_TURN_CURVE)
-    assert drive.yaw_floor(walking=False) == (pytest.approx(0.18), pytest.approx(0.18))
-    grpc_drive, *_ = rig("grpc")
-    assert grpc_drive.yaw_floor() == (0.0, 0.0)
+async def test_on_a_flight_the_climb_is_full_stick_and_the_descent_a_slower_stick():
+    """set_flight_velocity takes forward as a SPEED: 0.64 m/s is /joy's full
+    stick (FORWARD_CURVE), as the operator climbs; 0.2 m/s about stick 0.45.
+    set_velocity's 0.64 stays stick 0.64 (level-ground walks)."""
+    drive, _channel, joy, _grpc, link, _ = rig("joy")
+    await drive.set_flight_velocity((0.64, 0.0, 0.0), "walk")
+    await joy.tick()
+    assert link.frames[-1][0][FORWARD_AXIS] == pytest.approx(1.0)
+    await drive.set_flight_velocity((0.2, 0.0, 0.0), "walk")
+    await joy.tick()
+    assert link.frames[-1][0][FORWARD_AXIS] == pytest.approx(0.45, abs=0.01)
+    await drive.set_velocity((0.64, 0.0, 0.0), "walk")
+    await joy.tick()
+    assert link.frames[-1][0][FORWARD_AXIS] == pytest.approx(0.64)
 
 
-def _controller(driver):
-    from stairs_controller import StairsConfig, StairsController
-    from test_command_sender import _StubAdapter
-    return StairsController(_StubAdapter(sdk_state="walk"), StairsConfig(enabled=True), odometry=lambda: None,
-                            position=lambda: None, driver=driver)
+async def test_a_flight_burst_is_one_steady_turn_stick_for_as_long_as_it_is_held():
+    drive, _channel, joy, _grpc, link, _ = rig("joy")
+    sticks = []
+    for _ in range(15):                       # a burst held 1.5 s, re-sent every tick
+        await drive.set_flight_velocity((0.64, 0.0, 1.0), "walk")
+        await joy.tick()
+        sticks.append(link.frames[-1][0][TURN_AXIS])
+    assert len(set(sticks)) == 1 and sticks[0] == pytest.approx(0.77, abs=0.01)   # TURN_CURVE at 1.0 rad/s
+    assert link.frames[-1][0][FORWARD_AXIS] == pytest.approx(1.0)
+    await drive.set_flight_velocity((0.64, 0.0, -1.0), "walk")
+    await joy.tick()
+    assert link.frames[-1][0][TURN_AXIS] == pytest.approx(-sticks[0])
 
 
-@pytest.mark.parametrize("trim", [0.04, 0.1, -0.12, 0.15])
-def test_a_trim_under_the_joy_floor_is_duty_cycled_to_its_mean(trim):
-    """/joy cannot turn slower than ~0.37 rad/s walking: a trim under the
-    0.15 rad/s cap goes out as 0 or one tick of the floor, so the MEAN
-    turn rate is the trim, never 0.37 held."""
-    drive, *_ = rig("joy")
-    c = _controller(drive)
-    command, effect = c._yaw_floor()
-    sent = [c._duty_yaw(trim, command, effect) for _ in range(200)]
-    assert set(sent) <= {0.0, command, -command}
-    mean_effect = sum(effect if s > 0 else -effect if s < 0 else 0.0 for s in sent) / len(sent)
-    assert mean_effect == pytest.approx(trim, abs=0.01)
-
-
-def test_a_trim_inside_the_deadband_sends_no_turn():
-    drive, *_ = rig("joy")
-    c = _controller(drive)
-    command, effect = c._yaw_floor()
-    assert all(c._duty_yaw(0.015, command, effect) == 0.0 for _ in range(100))
+async def test_on_grpc_a_flight_velocity_goes_out_unchanged():
+    drive, channel, _joy, grpc, _link, _ = rig("grpc")
+    await drive.set_flight_velocity((0.64, 0.0, 1.0), "walk")
+    assert channel.channel == "grpc" and grpc.setpoints[-1][0] == (0.64, 0.0, 1.0)

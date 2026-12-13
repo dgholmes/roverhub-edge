@@ -379,6 +379,11 @@ class _StandingSpace:
         self.hl = footprint.length / 2 + footprint.margin + space.resolution
         self.hw = footprint.width / 2 + footprint.margin + space.resolution
 
+    def __getattr__(self, name: str):
+        # The rest of the space (origin, grid: the via-waypoint search reads
+        # them) is the wrapped one's.
+        return getattr(self.space, name)
+
     def free(self, xy: np.ndarray) -> np.ndarray:
         xy = np.asarray(xy, dtype=float)
         c, s = math.cos(self.pose[2]), math.sin(self.pose[2])

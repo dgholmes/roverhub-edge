@@ -233,13 +233,20 @@ nav2 walk's hold wherever it happens; False: it lay the robot down or cut it
 on level ground; null while walking), `walker` (`nav2` | `controller`, who
 drives now), `fallbacks`, `alignment`.
 
-**/joy yaw on a flight.** `/joy` cannot turn slower than its first stick, which
-turns the robot ≈ 0.37 rad/s walking — 2.5× the 0.15 rad/s cap. The controller
-therefore sends a smaller trim as 0 or that floor, duty-cycled so the mean is
-the trim (under 0.02 rad/s: none). `STAIRS_FLIGHT_YAW_RATE_MAX` stays 0.15 and
-is the mean on `/joy`. The nav2 walk's yaw on `/joy` goes through the joy
-closed loop (JOY_CLOSED_LOOP=nav); how it handles a trim under the floor is
-unmeasured.
+**The controller's flight drive (2026-12-13).** Driven the way the operator
+drives stairs with the handheld remote: forward steady — the climb at
+`STAIRS_VX` as a speed (0.64 = `/joy` full stick), the descent at
+`STAIRS_DESCEND_VX` (0.2 m/s ≈ stick 0.45) — never slowed for heading. The
+heading is put back only with firm turn bursts at `STAIRS_FLIGHT_BURST_WZ`
+(1.0 rad/s ≈ turn stick 0.77): one starts 6° off the line, holds until within
+2°, and nothing smaller is sent (no trims, no duty cycle, no straightening).
+More than 0.15 m off the axis, the line steered for bends 10° back towards it.
+It stops and holds standing 40° off the line, or when the height (odometry z)
+has not changed 5 cm in 6 s on the stairs proper. The trims it replaced drifted
+11–17° off, stalled ~0.3 m up and shook the hind legs on PICT's 2F–3F stairs.
+`STAIRS_FLIGHT_YAW_RATE_MAX` is now the nav2 walk's alone; its yaw on `/joy`
+goes through the joy closed loop (JOY_CLOSED_LOOP=nav), and how it handles a
+trim under the floor is unmeasured.
 
 **Restart**: the hybrid persists where it is (a SIGTERM keeps it); a bridge
 restarted with the robot saved on a flight holds it standing and calls for
@@ -567,7 +574,9 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_CLEAR_TOP_M` | `0.4` | Walk-on past the level point, still level, before turning or swapping floor. In nav2/hybrid the step-off goal past the top is never less than 0.55 m (0 does not remove it) |
 | `STAIRS_LEVEL_AT_M` | `0.6` | Where level is CONFIRMED coming off a flight: the body's centre this far past the edge (level hold included). Every mode refuses a turning landing at the entry when it has no room to stop past this (§00, minimum landings). Assumed; measure it and round up |
 | `STAIRS_MODE` | `hybrid` | `hybrid`, `nav2` or `controller` (§00) |
-| `STAIRS_FLIGHT_YAW_RATE_MAX` | `0.15` | Yaw cap on a flight (rad/s); the MEAN rate on `/joy` (§00) |
+| `STAIRS_FLIGHT_YAW_RATE_MAX` | `0.15` | `nav2` mode: yaw cap on a flight (rad/s). Not used by the controller since 2026-12-13 |
+| `STAIRS_DESCEND_VX` | `0.2` | Controller: the descent's steady forward speed on a flight (m/s; ≈ `/joy` stick 0.45) |
+| `STAIRS_FLIGHT_BURST_WZ` | `1.0` | Controller: the yaw rate of a steering burst on a flight (rad/s; ≈ turn stick 0.77) |
 | `STAIRS_LIDAR_STANDING_HEIGHT_M` | `0.567` | The lidar's height above the floor standing, for the stairs detector |
 
 The staircase comes from START_MISSION's `staircases` param (the backend sends the

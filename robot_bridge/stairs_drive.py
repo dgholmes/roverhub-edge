@@ -30,6 +30,14 @@ any correction under its first point is lifted to stick 0.3 (the remote's own
 dead zone jump), so the smallest correction /joy can make is ~0.18 rad/s in
 place (more while walking, WALK_TURN_CURVE) -- unverified on a flight.
 
+ON A FLIGHT (2026-12-13, the operator's own remote drive: full forward stick,
+firm turn bursts). `set_flight_velocity` takes the forward command as a SPEED:
+JoyDriver maps it through FORWARD_CURVE, so STAIRS_VX 0.64 is stick 1.0 (full
+stick, as the operator climbs) and a 0.2 m/s descent stick ~0.45. Through
+`set_velocity` the same 0.64 is stick 0.64 -- the level-ground walks keep
+that. A steering burst of 1.0 rad/s is one steady turn stick (~0.77 on
+TURN_CURVE) for as long as it is held; the controller sends nothing smaller.
+
 NO SILENT FALLBACK. A drive that cannot go on /joy under DRIVE_CHANNEL=joy
 raises (DriveChannel's own rule), and a /joy drive silenced mid-flight (the
 handheld remote, a lost link) is reported by `lost()`: the controller holds
@@ -41,7 +49,7 @@ import logging
 import math
 from typing import Callable, Optional
 
-from joy_mapping import FORWARD_CURVE, TURN_CURVE, WALK_TURN_CURVE, speed_on
+from joy_mapping import FORWARD_CURVE, speed_on
 from velocity_driver import STOPPED, Velocity
 
 logger = logging.getLogger("robot_bridge.stairs_drive")
@@ -88,27 +96,14 @@ class ChannelStairsDrive:
             return "joy"
         return "joy" if self.mode == "joy" else "grpc"
 
-    def _command(self, velocity: Velocity, channel: str) -> Velocity:
+    def _command(self, velocity: Velocity, channel: str, as_speed: bool = False) -> Velocity:
         vx, _vy, vyaw = (float(c) for c in velocity)
         if not (math.isfinite(vx) and math.isfinite(vyaw)):
             raise ValueError(f"non-finite stairs velocity {velocity}")
-        if channel == "joy" and self._forward_is_stick and vx != 0.0:
+        if channel == "joy" and self._forward_is_stick and vx != 0.0 and not as_speed:
             # The operator's stick, through the curve JoyDriver inverts.
             vx = math.copysign(speed_on(min(1.0, abs(vx)), FORWARD_CURVE), vx)
         return (vx, 0.0, vyaw)   # never a crab
-
-    def yaw_floor(self, walking: bool = True) -> tuple:
-        """(command, effect) of the smallest turn this drive can make: on /joy
-        any yaw under TURN_CURVE's first point goes out as its stick (0.3),
-        which turns the robot ~0.18 rad/s in place and ~0.37 rad/s walking
-        (WALK_TURN_CURVE, 2026-11-24). (0, 0) on gRPC: no floor. The
-        controller duty-cycles a smaller trim on a flight against it
-        (stairs_controller YAW_DEADBAND)."""
-        channel = self._channel or self._predict_channel(self._gait or "walk")
-        if channel != "joy":
-            return (0.0, 0.0)
-        stick, in_place = TURN_CURVE[0]
-        return (in_place, speed_on(stick, WALK_TURN_CURVE) if walking else in_place)
 
     def lost(self) -> Optional[str]:
         """Why the held drive is no longer going out, or None: a /joy drive
@@ -122,16 +117,22 @@ class ChannelStairsDrive:
             return "the handheld remote took over /joy"
         return "the /joy drive stopped (link lost or rested)"
 
-    async def set_velocity(self, velocity: Velocity, gait: str) -> bool:
+    async def set_flight_velocity(self, velocity: Velocity, gait: str) -> bool:
+        """set_velocity with the forward command as a SPEED (ON A FLIGHT):
+        on /joy it goes through FORWARD_CURVE as m/s, so 0.64 is full stick."""
+        return await self.set_velocity(velocity, gait, as_speed=True)
+
+    async def set_velocity(self, velocity: Velocity, gait: str, as_speed: bool = False) -> bool:
         """Hold `velocity` (vy dropped). The same command again is the
-        keepalive. STOPPED ends the walk standing."""
+        keepalive. STOPPED ends the walk standing. `as_speed`: forward is a
+        speed, not a stick (set_flight_velocity)."""
         if tuple(float(c) for c in velocity) == STOPPED:
             held, self._held = self._held, STOPPED
             if held in (None, STOPPED):
                 return False
             return bool(await self._drive.set_velocity(STOPPED, gait, sdk_state=self._sdk_state()))
         channel = self._predict_channel(gait)
-        command = self._command(velocity, channel)
+        command = self._command(velocity, channel, as_speed)
         changed = command != self._held or gait != self._gait
         self._held, self._gait = command, gait
         self._channel = channel
@@ -140,7 +141,7 @@ class ChannelStairsDrive:
         if actual is not None and actual != channel:
             # Predicted wrong (auto): convert for the channel it went out on.
             self._channel = actual
-            fixed = self._command(velocity, actual)
+            fixed = self._command(velocity, actual, as_speed)
             if fixed != command:
                 self._held = fixed
                 sent = await self._drive.set_velocity(fixed, gait, sdk_state=self._sdk_state())

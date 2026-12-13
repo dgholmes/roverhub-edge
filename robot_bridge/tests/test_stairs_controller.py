@@ -79,6 +79,10 @@ class World:
         self.upper_pose = upper_pose   # what the localiser says on the upper floor
         self.pitch_fn = None           # degrees from the world, replacing 30 / 0
         self.track = []                # (x, y, vx, vyaw) per step
+        # Odometry height: the flights' rise where the robot stands on one,
+        # held off them (2026-12-13: stuck = the height not changing).
+        self.z = self.flight_z() or (3.6 if (x, y) == (0.0, 1.2) else 0.0)
+        self.z_frozen = False          # the height stops changing (a robot that cannot climb)
 
     def on_flight_xy(self):
         for (s, e) in (FLIGHT1, FLIGHT2):
@@ -91,6 +95,18 @@ class World:
                 return True
         return False
 
+    def flight_z(self):
+        """Height on a flight under the robot, else None."""
+        for (s, e) in (FLIGHT1, FLIGHT2):
+            hx, hy = e[0] - s[0], e[1] - s[1]
+            run = math.hypot(hx, hy)
+            ux, uy = hx / run, hy / run
+            along = (self.x - s[0]) * ux + (self.y - s[1]) * uy
+            lateral = -(self.x - s[0]) * uy + (self.y - s[1]) * ux
+            if 0.0 <= along <= run and abs(lateral) < 0.7:
+                return s[2] + (e[2] - s[2]) * along / run
+        return None
+
     def step(self, dt):
         vx, _vy, vyaw = self.v
         vyaw *= self.turn_gain
@@ -100,6 +116,9 @@ class World:
         self.y += speed * math.sin(self.yaw) * dt
         self.log.append((self.clock.t, self.on_flight_xy(), vx, vyaw))
         self.track.append((self.x, self.y, vx, vyaw))
+        z = self.flight_z()
+        if z is not None and not self.z_frozen:
+            self.z = z
 
     def odometry(self):
         if self.stale:
@@ -111,7 +130,7 @@ class World:
             pitch = self.pitch_fn(self) * DEG
         else:
             pitch = 30 * DEG if self.on_flight_xy() else 0.0
-        return Odometry(x=ox, y=oy, z=0.0, pitch=pitch, yaw=self.yaw + ODOM_ROT, age_s=0.05)
+        return Odometry(x=ox, y=oy, z=self.z, pitch=pitch, yaw=self.yaw + ODOM_ROT, age_s=0.05)
 
     def position(self):
         if self.upper_pose is not None:
@@ -1188,25 +1207,6 @@ async def test_a_ten_second_straddle_while_creeping_finishes_and_walks_on():
     assert x_landing >= 2.7 + 0.6 + CLEAR_M - 0.1
 
 
-async def test_on_a_flight_the_yaw_command_is_capped_at_a_trim():
-    # 2026-12-12: no yaw swings on a flight (STAIRS_FLIGHT_YAW_RATE_MAX).
-    rig = Rig()
-    rig.world.yaw = 0.3          # start 17 deg off ...
-
-    def kick():
-        rig.world.yaw += 0.25    # ... and knocked 14 deg off on the flight: 0.3 rad/s uncapped
-    rig.at(4.0, kick)
-    await run(rig)
-    # Since 2026-12-13 the cap rises with the error (flight_steer) to the hard
-    # cap, and only ever that: never the landing's 0.4 rad/s swing.
-    from stairs_controller import FLIGHT_YAW_RATE_HARD
-    on_flight = [abs(vyaw) for _t, flight, _vx, vyaw in rig.world.log if flight]
-    assert on_flight and max(on_flight) <= FLIGHT_YAW_RATE_HARD + 1e-9
-    climbing = [abs(vyaw) for _t, flight, vx, vyaw in rig.world.log if flight and vx > 0.5]
-    assert climbing and max(climbing) <= 0.15 + 1e-9     # at full speed: the gentle trim only
-    assert rig.controller.config.flight_yaw_rate_max == pytest.approx(0.15)
-
-
 async def test_stuck_on_a_flight_stops_and_holds_standing():
     rig = Rig()
 
@@ -1231,60 +1231,131 @@ async def test_stuck_on_a_flight_stops_and_holds_standing():
     assert rig.adapter.states == ["walk", "balance_stand"]
 
 
-def test_flight_steer_is_gentle_when_close_and_firm_and_slower_when_off():
-    import math as _m
-    from stairs_controller import FLIGHT_YAW_RATE_HARD, STEER_SLOW_FACTOR, flight_steer
-    cap, speed = flight_steer(_m.radians(3.0), 0.05, 0.15)
-    assert (cap, speed) == (0.15, 1.0)
-    cap, speed = flight_steer(_m.radians(17.0), 0.0, 0.15)          # 2026-12-13's veer
-    assert cap == FLIGHT_YAW_RATE_HARD and speed == STEER_SLOW_FACTOR
-    cap, speed = flight_steer(0.0, 0.225, 0.15)                      # halfway by the lateral offset
-    assert 0.15 < cap < FLIGHT_YAW_RATE_HARD and STEER_SLOW_FACTOR < speed < 1.0
-    assert flight_steer(_m.radians(-17.0), 0.0, 0.15) == flight_steer(_m.radians(17.0), 0.0, 0.15)
+# --- the flight drive: the operator's remote drive (2026-12-13, PICT 2F-3F) -----------------
+# Replaced the 2026-12-12/13 trim tests (the yaw cap, flight_steer's slowing,
+# the in-place/slowed straighten and its timeout): the controller drove that
+# way on 12-13 and drifted 11-17 deg, stalled and shook; the operator's own
+# climb held full stick and put the heading back with firm bursts.
 
 
-async def test_a_flight_that_veers_stops_climbing_and_turns_straight_then_climbs_on(caplog):
-    # 2026-12-13: 17 deg off on flight 1, then stalled. A kick of 20 deg once on
-    # the flight: the climb stops, turns straight in place, and finishes.
+def driving(rig):
+    """(vx, vyaw) sent while the robot's feet are on a flight and it walks."""
+    return [(vx, vyaw) for _t, on, vx, vyaw in rig.world.log if on and vx > 0.0]
+
+
+def when_on_flight(rig, fn):
+    when(rig, lambda: rig.controller.on_flight, fn, every=0.1)
+
+
+async def test_on_a_flight_forward_is_steady_while_off_heading():
     rig = Rig()
-
-    def kick():
-        if rig.controller.on_flight:
-            rig.world.yaw += math.radians(20.0)
-        else:
-            rig.at(rig.clock.t + 0.2, kick)
-
-    rig.at(2.0, kick)
-    with caplog.at_level("WARNING"):
-        await run(rig)
-    text = caplog.text
-    assert "stopping the climb to turn straight" in text and "straight again" in text
-    # It keeps stepping while it turns (a step does not turn in place).
-    straightening = [e for e in rig.world.log if 0.0 < e[2] <= 0.15 + 1e-9 and e[3] != 0.0]
-    assert straightening
-    assert not [e for e in rig.world.log if e[1] and e[2] == 0.0 and e[3] != 0.0]
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(15.0)))
+    await run(rig)
+    sent = driving(rig)
+    # Full speed the whole way, bursts or not: no slowing for heading error.
+    assert sent and {round(vx, 6) for vx, _ in sent} == {0.64}
+    assert any(vyaw != 0.0 for _, vyaw in sent)
 
 
-async def test_a_robot_that_will_not_straighten_stops_and_calls_for_help():
-    # 2026-12-13 16:49: it sent a turn for a minute and the robot never turned.
+async def test_a_flight_burst_is_all_or_nothing_in_both_directions():
     rig = Rig()
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(9.0)))
+    rig.at(14.0, lambda: setattr(rig.world, "yaw", rig.world.yaw - math.radians(12.0)))
+    await run(rig)
+    turns = {round(vyaw, 6) for _, vyaw in driving(rig)}
+    # Nothing between 0 and the burst rate: no trims, no duty-cycled pulses.
+    assert turns == {0.0, -1.0, 1.0}
 
-    def kick():
-        if rig.controller.on_flight:
-            rig.world.yaw += math.radians(20.0)
-            rig.world.turn_gain = 0.0
-        else:
-            rig.at(rig.clock.t + 0.2, kick)
 
-    rig.at(2.0, kick)
+def test_a_burst_starts_past_6_deg_and_holds_until_within_2():
+    c = Rig().controller
+    deg = math.radians
+    assert c._flight_burst(0, deg(5.5), 0.0) == 0.0          # under 6: nothing at all
+    assert c._flight_burst(0, deg(6.5), 0.0) == -1.0         # left of the line: turn right, full burst
+    assert c._flight_burst(0, deg(4.0), 0.0) == -1.0         # held ...
+    assert c._flight_burst(0, deg(2.5), 0.0) == -1.0
+    assert c._flight_burst(0, deg(1.5), 0.0) == 0.0          # ... until within 2
+    assert c._flight_burst(0, deg(4.0), 0.0) == 0.0          # and not again under 6
+    assert c._flight_burst(0, deg(-7.0), 0.0) == 1.0         # the other way
+    assert c._flight_burst(0, deg(1.0), 0.0) == 0.0          # past the line: ended
+    # Lateral: 0.2 m left of the axis, square to it -- the line steered for
+    # bends 10 deg towards the axis: a burst right, held until 2 deg of the bend.
+    assert c._flight_burst(0, 0.0, 0.2) == -1.0
+    assert c._flight_burst(0, deg(-8.5), 0.18) == 0.0
+    assert c._flight_burst(0, deg(-8.5), 0.1) == 0.0          # still bent until within 0.05 m
+    assert c._lateral_bend == 1.0
+    assert c._flight_burst(0, deg(-8.5), 0.04) == 1.0         # on the axis: back to the flight's line
+    assert c._lateral_bend == 0.0
 
-    def release():
-        if rig.controller._phase == "safe_stopped":
-            rig.controller.request_stop("take_control")
-        else:
-            rig.at(rig.clock.t + 0.5, release)
 
-    rig.at(3.0, release)
+async def test_the_burst_rate_is_configured_and_signed_by_yaw_sign():
+    from dataclasses import replace
+    rig = Rig()
+    rig.controller.config = replace(rig.controller.config, flight_burst_wz=0.8, yaw_sign=-1.0)
+    rig.world.turn_gain = -1.0                # this robot turns clockwise for a positive command
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(9.0)))
+    await run(rig)
+    sent = driving(rig)
+    assert {round(-vyaw, 6) for _, vyaw in sent} == {0.0, 0.8}   # the robot turned back right
+    assert rig.switched                                           # and climbed on
+
+
+async def test_the_descent_holds_the_slower_constant():
+    rig = Rig("down")
+    await run(rig, "down")
+    sent = driving(rig)
+    assert sent and {round(vx, 6) for vx, _ in sent} == {sc.DESCEND_VX}
+    assert rig.controller.config.descend_vx == pytest.approx(0.2)
+    assert rig.switched
+
+
+async def test_forty_degrees_off_the_line_stops_and_holds_standing():
+    rig = Rig()
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(41.0)))
+    release_any_hold(rig)
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
-    assert "could not straighten" in stopped.value.detail
+    assert stopped.value.where == "flight" and "deg off the flight" in stopped.value.detail
+    assert rig.adapter.states == ["walk", "balance_stand"]
+
+
+async def test_thirty_degrees_off_the_line_is_turned_back_not_stopped():
+    rig = Rig()
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw - math.radians(30.0)))
+    await run(rig)
+    assert rig.switched and rig.adapter.states == ["walk"]
+
+
+async def test_no_height_change_on_the_flight_stops_even_while_moving():
+    rig = Rig()
+    when_on_flight(rig, lambda: setattr(rig.world, "z_frozen", True))
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and "height unchanged" in stopped.value.detail
+    assert rig.adapter.states == ["walk", "balance_stand"]
+
+
+async def test_slow_but_rising_on_the_flight_is_not_stuck():
+    # 3 cm along per 1.2 s: what the old along-the-line rule called stuck.
+    rig = Rig()
+
+    def slow():
+        rig.world.slow = 0.15
+        rig.at(rig.clock.t + 8.0, lambda: setattr(rig.world, "slow", 1.0))
+    when_on_flight(rig, slow)
+    await run(rig)
+    assert rig.switched and rig.adapter.states == ["walk"]
+
+
+async def test_a_stop_on_the_slower_descent_finishes_it_within_a_deadline_scaled_to_it():
+    # The descent's watchdog and a finishing deadline expect the descent's
+    # own speed (climb_speed_mps x descend_vx / vx), not the climb's.
+    rig = Rig("down")
+    seen = []
+    when_on_flight(rig, lambda: seen.append(rig.controller.request_stop("low_battery")))
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig, "down")
+    assert stopped.value.where == "landing" and stopped.value.trigger == "low_battery"
+    assert seen[0].deferred and seen[0].deadline_s > 2.7 / 0.2 * 2   # longer than the climb's
+    assert rig.controller._flight_speed_mps() == pytest.approx(0.2 * 0.2 / 0.64)

@@ -418,7 +418,10 @@ class World:
         await asyncio.sleep(0)
 
     def odometry(self):
-        return Odometry(x=self.ox, y=self.oy, z=0.0, pitch=math.radians(self.pitch_deg()), yaw=self.oyaw,
+        # Height: the mean of the nose's and the tail's ground (a stuck robot's
+        # stays put -- 2026-12-13, stuck = the height not changing).
+        z = sum(self.z_at(p) for p in self.ends()) / 2
+        return Odometry(x=self.ox, y=self.oy, z=z, pitch=math.radians(self.pitch_deg()), yaw=self.oyaw,
                         age_s=0.05)
 
     # --- localisation ---------------------------------------------------------

@@ -14,10 +14,12 @@ the heading was corrected by eye (~170 yaw corrections over 4 minutes). So:
     STAIRS_VX (0.64) -- the same numbers. Restored afterwards.
   * a FLIGHT is ONE held velocity sequence along the flight's axis (a
     `VelocityDriver` of its own -- velocity_driver.py's reasoning: every RPC
-    boundary costs a settle, so the sequence is re-issued only when the yaw
-    correction moves by more than YAW_QUANTUM, never per tick). Heading is held
-    closed loop on the robot's yaw towards the segment heading, bent by the
-    lateral offset from the axis (no crab: vy stays 0). Progress is the
+    boundary costs a settle, so the sequence is re-issued only when the
+    command changes, never per tick). Since 2026-12-13 (FLIGHT DRIVE) the
+    forward command is steady and the heading is put back with firm turn
+    bursts only -- the operator's own remote drive -- towards the segment
+    heading, bent towards the axis when far off it (no crab: vy stays 0).
+    Progress is the
     horizontal distance along the axis from odometry (pos_body), through the
     map<-odom transform taken at the entry, where the step has just checked a
     live, localised fix. On the way up a fresh localised fix re-anchors it
@@ -97,8 +99,8 @@ the call is idempotent, and a finishing deadline is never restarted.
     The latch stays; the ack says `held_on_flight`; the controller calls for
     help as after any hold. A third press sends nothing either.
   * Past the deadline, a motion failure, the robot falling, attitude or
-    odometry going stale, overrunning the flight, no progress, or a heading
-    far off: on a flight, HOLD STANDING where it is (stop the drive,
+    odometry going stale, overrunning the flight, no progress (on the stairs
+    proper: no height change), or a heading far off: on a flight, HOLD STANDING where it is (stop the drive,
     `balance_stand`, motors on); on level ground (a landing) the robot type's
     safe-stop state (`ready`) as before -- then call for help, Korean then
     English, every HELP_EVERY_S (30 s), until someone takes control or the
@@ -134,10 +136,11 @@ floor checks or switch, no line-up: the hybrid does those); a failure to
 start, with no stop pending and the robot still on level ground, is raised as
 CannotStartFlight for the hybrid's Nav2 fallback.
 
-YAW ON /joy (2026-12-12). The smallest turn /joy can make walking is ~0.37
-rad/s (ChannelStairsDrive.yaw_floor). A trim under it is duty-cycled: 0 or
-that floor each tick, sigma-delta to the trim's mean, nothing under
-YAW_DEADBAND. gRPC has no floor and no duty cycle.
+THE FLIGHT DRIVE IS THE OPERATOR'S (2026-12-13, PICT 2F-3F; FLIGHT DRIVE
+below). Forward steady -- the climb at full stick, the descent at a slower
+constant -- and the heading put back only with short firm turn BURSTS,
+nothing in between: no trims, no duty cycle, no slowing, no straightening.
+Stuck on a flight = the height not changing; a stop at 40 deg off the line.
 
 UNVERIFIED ON HARDWARE (2026-12-12): all of it. In particular the yaw sign of
 the drive (STAIRS_YAW_SIGN) on whichever channel drives, the climb ground
@@ -215,70 +218,58 @@ OBSTACLE_CLEAR_READINGS = 2
 # (call) bounds the controller checks for itself on a flight.
 ODOM_STALE_S = stairs_level.ODOM_STALE_S   # attitude / odometry older than this: lost_attitude
 FLIGHT_OVERRUN_M = 1.0           # past the run by this much and still not level
-NO_PROGRESS_S = 8.0              # no 0.1 m of progress for this long
+NO_PROGRESS_S = 8.0              # no 0.1 m of progress for this long (off the stairs proper)
 NO_PROGRESS_M = 0.1
-HEADING_FAULT_DEG = 35.0         # a heading this far off on a flight is a fault
 # Steering (call; tune on hardware).
-K_YAW = 1.2                      # rad/s per rad of heading error
-K_LATERAL = 1.0                  # rad of heading bend per metre of lateral offset
-MAX_LATERAL_BEND_RAD = math.radians(15.0)
-# On a flight the yaw rate is capped at StairsConfig.flight_yaw_rate_max
-# (STAIRS_FLIGHT_YAW_RATE_MAX, 0.15 rad/s): a trim, never a turn (2026-12-12).
-# Landings keep this one.
+K_YAW = 1.2                      # rad/s per rad of heading error (level ground)
 MAX_YAW_RATE = 0.4               # rad/s on a landing walk
-FLIGHT_YAW_RATE_MAX = 0.15
-# Stuck on a flight (2026-12-12, from the Go2 blind-stair work): less than
-# STUCK_M of progress along it in STUCK_S -> stop and hold standing, call for
-# help. Only once on the flight; the foot keeps NO_PROGRESS_S.
-# DYNAMIC STEERING ON A FLIGHT (2026-12-13, operator: "if the mission is slow
-# the steering is also slow, but to stay on the path it must be more
-# responsive"). How far off the robot is sets how hard it may turn and how
-# fast it climbs (flight_steer): within STEER_SOFT_DEG / STEER_SOFT_LATERAL_M
-# the gentle cap (flight_yaw_rate_max) and full speed; at twice that, the hard
-# cap and STEER_SLOW_FACTOR of the speed, linearly between. At
-# STRAIGHTEN_DEG off the flight it stops climbing and turns straight (forward
-# 0) until within STRAIGHTEN_DONE_DEG -- before it walks diagonally into the
-# side (2026-12-13: 17 deg off and stalled 0.6 m in).
-STEER_SOFT_DEG = 8.0
-STEER_SOFT_LATERAL_M = 0.15
-FLIGHT_YAW_RATE_HARD = 0.3
-STEER_SLOW_FACTOR = 0.4
-STRAIGHTEN_DEG = 12.0
-STRAIGHTEN_DONE_DEG = 5.0
-# Straightening keeps stepping: the robot does NOT turn in place on a step
-# (2026-12-13 16:49, rover-jetson: forward 0, -0.3 rad/s sent for over a
-# minute, heading 15.5 deg off throughout). Walking it turns (joy's walking
-# curve). So it creeps at STRAIGHTEN_VX with a walking turn, and if the
-# heading does not come back by STRAIGHTEN_TIMEOUT_S it stops and holds
-# standing, calling for help -- never stands there turning forever.
-STRAIGHTEN_VX = 0.15
-STRAIGHTEN_TIMEOUT_S = 6.0
-
-
-def flight_steer(heading_off_rad: float, lateral_m: float, soft_cap: float,
-                 hard_cap: float = FLIGHT_YAW_RATE_HARD) -> Tuple[float, float]:
-    """(yaw-rate cap, forward-speed factor) on a flight for how far off it is."""
-    s = max(abs(math.degrees(heading_off_rad)) / STEER_SOFT_DEG, abs(lateral_m) / STEER_SOFT_LATERAL_M)
-    k = min(1.0, max(0.0, s - 1.0))
-    hard = max(hard_cap, soft_cap)
-    return soft_cap + (hard - soft_cap) * k, 1.0 - (1.0 - STEER_SLOW_FACTOR) * k
-
-
-STUCK_S = 1.2
+# FLIGHT DRIVE (2026-12-13, PICT 2F-3F) -- the operator's, from their own
+# recorded remote climb: the forward stick held FULL the whole way (0.97
+# mean; a flight in 8.6 s); the heading, which swung up to 52 deg, put back
+# with short firm turn-stick bursts of 0.8 (the robot answering ~1-1.4
+# rad/s) in either direction, and nothing in between; the descent much
+# slower (~a quarter stick, pausing). On flat ground the robot has no yaw
+# bias; on steps a foot catching a nose twists it either way. The
+# controller's own climbs that day failed on the flight: a duty-cycled
+# -0.18 rad/s trim let the heading drift +2.7 -> +11.6 deg (15-17 on
+# others), the forward command sank 0.64 -> 0.46 with the error, it stalled
+# ~0.3 m along at pitch 30 deg, the hind legs shuddered, the "stuck" rule
+# safe-stopped it, and an in-place straighten on a step did nothing. So on a
+# flight:
+#   * forward is STEADY: climbing StairsConfig.vx (STAIRS_VX 0.64) as a SPEED
+#     -- /joy stick 1.0 on joy_mapping.FORWARD_CURVE, full stick like the
+#     operator -- and descending StairsConfig.descend_vx (STAIRS_DESCEND_VX,
+#     DESCEND_VX 0.2 m/s, ~stick 0.45). Never slowed for heading error.
+#   * the yaw is 0 or a BURST of +-StairsConfig.flight_burst_wz
+#     (STAIRS_FLIGHT_BURST_WZ, FLIGHT_BURST_WZ 1.0 rad/s, ~stick 0.77 on /joy):
+#     a burst starts at BURST_ON_DEG off the line being steered for and is held
+#     until within BURST_OFF_DEG (or past it); nothing smaller ever goes out,
+#     so /joy sees one steady stick for the whole burst. Past BURST_LATERAL_ON_M
+#     off the flight's axis the line steered for bends BURST_LATERAL_BEND_DEG
+#     towards the axis, until back within BURST_LATERAL_OFF_M.
+#     StairsConfig no longer carries a yaw-rate CAP for the flight
+#     (STAIRS_FLIGHT_YAW_RATE_MAX, "a small trim only", stays stairs_nav2's).
+#   * OFF_LINE_STOP_DEG off the flight's own line: stop, hold standing.
+#   * STUCK = the height not changing: odometry z within STALL_DZ_M for STALL_S
+#     on the stairs proper (on the flight, before its end, not yet level) --
+#     slow progress along the line is not stuck. The flight watchdog stays.
+# Nothing here assumes STAIRS_SPEED_RATIO 10 (the operator drove at ~60): the
+# numbers are sticks/rates the robot scales by its own speed %.
+DESCEND_VX = 0.2
+FLIGHT_BURST_WZ = 1.0
+BURST_ON_DEG = 6.0
+BURST_OFF_DEG = 2.0
+BURST_LATERAL_ON_M = 0.15
+BURST_LATERAL_OFF_M = 0.05
+BURST_LATERAL_BEND_DEG = 10.0
+OFF_LINE_STOP_DEG = 40.0
+STALL_DZ_M = 0.05
+STALL_S = 6.0
 FLIGHT_LOG_S = 0.5
-STUCK_M = 0.05
 # Each flight's own watchdog: its run at the climb speed x DEADLINE_FACTOR +
-# DEADLINE_MARGIN_S, from its first step, finishing or not.
+# DEADLINE_MARGIN_S, from its first step, finishing or not (a descent's speed
+# scaled by descend_vx / vx).
 YAW_QUANTUM = 0.05               # rad/s: the held sequence is re-issued only on a change this big
-# The flight's yaw trim on a drive with a turn floor (/joy, 2026-12-12): /joy
-# cannot turn slower than its first stick (0.3), which walking turns the robot
-# at ~0.37 rad/s (joy_mapping.WALK_TURN_CURVE; 0.18 in place). Any smaller
-# trim would go out as that floor -- 2.5x the flight's cap. So on such a drive
-# the trim is either 0 or one tick of the floor, duty-cycled (sigma-delta) so
-# the MEAN is the trim asked for (still capped at STAIRS_FLIGHT_YAW_RATE_MAX);
-# under YAW_DEADBAND it is 0. gRPC has no floor and re-issues cost a settle:
-# no duty cycle there.
-YAW_DEADBAND = 0.02
 # Alignment's own turns end within this (the line-up wants 3 deg in all).
 ALIGN_TURN_DONE_DEG = 1.0
 ALIGN_STRAIGHT_DONE_M = 0.02
@@ -356,7 +347,12 @@ class StairsConfig:
     level_hold_s: float = LEVEL_HOLD_S
     # The walk-on past a flight's level point, at flight speed, still level.
     clear_top_m: float = CLEAR_TOP_M
-    flight_yaw_rate_max: float = FLIGHT_YAW_RATE_MAX
+    # FLIGHT DRIVE (2026-12-13, the operator's drive): the descent's steady
+    # forward speed (STAIRS_DESCEND_VX), and the yaw rate of a steering burst
+    # on a flight (STAIRS_FLIGHT_BURST_WZ) -- a firm turn held briefly, not a
+    # cap on a trim.
+    descend_vx: float = DESCEND_VX
+    flight_burst_wz: float = FLIGHT_BURST_WZ
     # Where level is confirmed coming off a flight (STAIRS_LEVEL_AT_M): the
     # entry check for turning landings and straight-landing arrivals only.
     level_at_m: float = LEVEL_AT_M
@@ -538,9 +534,10 @@ class StairsController:
         self._segment_mode = False
         self._fallback_ok = False
         self._previous_ratio: Optional[int] = None
-        self._duty_acc = 0.0
-        self._straightening = False
-        self._straighten_until = 0.0
+        # FLIGHT DRIVE: the burst under way (+1 / -1, the turn's sign before
+        # yaw_sign; 0: none) and the lateral bend's side (0: none).
+        self._burst = 0.0
+        self._lateral_bend = 0.0
 
     # --- the StairsTraversal hook -----------------------------------------------
 
@@ -1160,7 +1157,7 @@ class StairsController:
             return max(0.0, self._deadline - self._clock()) + 2.0
         longest = max((s.run_m for s in self._segs if s.kind == "flight"), default=0.0)
         longest += max(0.0, self.config.clear_top_m)
-        return longest / max(self.config.climb_speed_mps, 0.05) * DEADLINE_FACTOR + DEADLINE_MARGIN_S + 2.0
+        return longest / self._flight_speed_mps() * DEADLINE_FACTOR + DEADLINE_MARGIN_S + 2.0
 
     def state_dict(self) -> Optional[dict]:
         """StairsState (schema 0.0.45) as a dict, or None when not on stairs."""
@@ -1383,7 +1380,7 @@ class StairsController:
             remaining = max(0.0, seg.run_m - along)
         if seg.kind == "flight":
             remaining += max(0.0, self.config.clear_top_m)   # the walk-on is part of the flight
-        speed = max(self.config.climb_speed_mps, 0.05)
+        speed = self._flight_speed_mps()
         self._deadline = self._clock() + remaining / speed * DEADLINE_FACTOR + DEADLINE_MARGIN_S
         self._finishing_reason = trigger
         logger.warning("stairs: %s on a flight -- finishing to level ground (%.1f m, deadline %.0f s)",
@@ -1537,8 +1534,8 @@ class StairsController:
         if start_odom is None:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
-        self._duty_acc = 0.0
-        self._straightening = False
+        self._burst = 0.0
+        self._lateral_bend = 0.0
         # Level for level_hold_s, continuously, while moving (stairs_level).
         # Two-sided (2026-12-12): level counts only after FLIGHT_MIN_S on the
         # flight and a deep pitch excursion (CLIMB_PITCH_DEG) seen.
@@ -1548,9 +1545,11 @@ class StairsController:
         # Level floor between the line-up's standoff and the riser, beyond
         # LINE_UP_STANDOFF_M: the entry and climb checks start that much later.
         lead = self._lead_m.get(i, 0.0)
-        watchdog_at = (self._clock() + (seg.run_m + lead) / max(self.config.climb_speed_mps, 0.05)
+        watchdog_at = (self._clock() + (seg.run_m + lead) / self._flight_speed_mps()
                        * DEADLINE_FACTOR + DEADLINE_MARGIN_S)
-        stuck_along, stuck_at = -math.inf, self._clock()
+        # STUCK on the stairs proper: the height (odometry z) unchanged.
+        stall_z: Optional[float] = None
+        stall_at = self._clock()
         clear_from: Optional[Tuple[float, float]] = None   # where the walk-on began
         clear_m = max(0.0, self.config.clear_top_m)
         # Onto a turning landing (WALK-ON): the walk-on measured from the
@@ -1640,59 +1639,46 @@ class StairsController:
                                 "holding standing")
             if along > seg.run_m + FLIGHT_OVERRUN_M + clear_m:
                 raise _SafeStop(f"overrun: {along:.2f} m along a {seg.run_m:.2f} m flight, not level")
-            if along > best_along + NO_PROGRESS_M:
+            # The stairs proper: on the flight, short of its end, not yet
+            # level. There stuck means the height not changing (FLIGHT
+            # DRIVE); elsewhere -- the foot, the top-out, the walk-on --
+            # progress along the line.
+            stairs_proper = self._on_flight and clear_from is None and along < seg.run_m
+            if stairs_proper:
                 best_along, best_at = along, now
-            elif now - best_at > NO_PROGRESS_S:
-                if not self._on_flight:
-                    if self._can_fall_back():
-                        # A drive that sends and does not move the robot
-                        # (2026-12-11, /joy): still on level ground.
-                        await self._driver.stop()
-                        raise CannotStartFlight(f"no progress at the foot of the flight in {NO_PROGRESS_S:g} s "
-                                                "(the drive does not move the robot)")
-                    raise _SafeStop("no progress at the foot of the flight")
-                raise _SafeStop(f"no progress for {NO_PROGRESS_S:g} s")
-            if self._on_flight:
-                if along > stuck_along + STUCK_M:
-                    stuck_along, stuck_at = along, now
-                elif now - stuck_at > STUCK_S:
-                    raise _SafeStop(f"stuck: under {STUCK_M * 100:.0f} cm along the flight in {STUCK_S:g} s")
+                if stall_z is None or abs(odom.z - stall_z) >= STALL_DZ_M:  # type: ignore[union-attr]
+                    stall_z, stall_at = odom.z, now  # type: ignore[union-attr]
+                elif now - stall_at > STALL_S:
+                    raise _SafeStop(f"stuck: the height unchanged ({STALL_DZ_M * 100:.0f} cm) for {STALL_S:g} s "
+                                    "on the flight")
             else:
-                stuck_along, stuck_at = along, now
+                stall_z = None
+                if along > best_along + NO_PROGRESS_M:
+                    best_along, best_at = along, now
+                elif now - best_at > NO_PROGRESS_S:
+                    if not self._on_flight:
+                        if self._can_fall_back():
+                            # A drive that sends and does not move the robot
+                            # (2026-12-11, /joy): still on level ground.
+                            await self._driver.stop()
+                            raise CannotStartFlight(f"no progress at the foot of the flight in {NO_PROGRESS_S:g} s "
+                                                    "(the drive does not move the robot)")
+                        raise _SafeStop("no progress at the foot of the flight")
+                    raise _SafeStop(f"no progress for {NO_PROGRESS_S:g} s")
             if now > watchdog_at:
                 raise _SafeStop(f"flight watchdog: {seg.run_m:.2f} m flight not done in time")
-            if self._on_flight and abs(math.degrees(_wrap(seg.heading - yaw))) > HEADING_FAULT_DEG:
-                raise _SafeStop(f"heading {math.degrees(_wrap(seg.heading - yaw)):.0f} deg off the flight")
+            off = _wrap(yaw - seg.heading)
+            if self._on_flight and abs(math.degrees(off)) > OFF_LINE_STOP_DEG:
+                raise _SafeStop(f"heading {math.degrees(off):+.0f} deg off the flight (over {OFF_LINE_STOP_DEG:g})")
             if self._on_flight and self._obstacle_ahead is not None and self._obstacle_reading():
                 await self._wait_for_clear_flight()
-                best_at = stuck_at = self._clock()
+                best_at = stall_at = self._clock()
+                stall_z = None
                 continue
             # No localiser fix on a flight (2-D localisation is unreliable
             # there): odometry and yaw only; landings re-anchor.
-            bend = _clamp(math.atan(K_LATERAL * lateral), MAX_LATERAL_BEND_RAD)
-            off = _wrap(yaw - seg.heading)
-            soft = min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max))
-            cap, speed = flight_steer(off, lateral, soft)
-            if self._on_flight and abs(math.degrees(off)) >= STRAIGHTEN_DEG and not self._straightening:
-                self._straightening = True
-                self._straighten_until = now + STRAIGHTEN_TIMEOUT_S
-                logger.warning("stairs flight %d: %.0f deg off the flight -- stopping the climb to turn straight",
-                               i + 1, math.degrees(off))
-            elif self._straightening and abs(math.degrees(off)) <= STRAIGHTEN_DONE_DEG:
-                self._straightening = False
-                logger.warning("stairs flight %d: straight again (%.1f deg off) -- climbing on", i + 1,
-                               math.degrees(off))
-            if self._straightening:
-                if now > self._straighten_until:
-                    raise _SafeStop(f"could not straighten: still {math.degrees(off):.0f} deg off the flight after "
-                                    f"{STRAIGHTEN_TIMEOUT_S:g} s")
-                # Creeping with a walking turn (a step does not turn in place):
-                # slow progress is expected.
-                best_at = stuck_at = now
-                await self._drive(min(self.config.vx, STRAIGHTEN_VX), _wrap(seg.heading - yaw),
-                                  max(cap, FLIGHT_YAW_RATE_HARD), turning=True)
-            else:
-                await self._drive(self.config.vx * speed, _wrap(seg.heading - bend - yaw), cap, flight=True)
+            wz = self._flight_burst(i, off, lateral)
+            await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading) - yaw), flight=True)
             if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
                 # What was asked and what the robot did, twice a second
                 # (2026-12-13: a climb veered 17 deg and stalled 0.6 m in,
@@ -1700,10 +1686,11 @@ class StairsController:
                 self._flight_log_at = now
                 svx, swz, herr = getattr(self, "_last_sent", (0.0, 0.0, 0.0))
                 logger.warning("stairs flight %d: along %.2f/%.2f m, lateral %+.2f m, heading %+.1f deg off, pitch "
-                               "%.1f deg, %s%s; sent vx %.2f, yaw %+.2f rad/s (steering for %+.1f deg)",
-                               i + 1, along, seg.run_m, lateral, math.degrees(_wrap(yaw - seg.heading)), pitch_deg,
-                               "on the flight" if self._on_flight else "at the foot",
-                               ", climbing" if climbed else "", svx, swz, math.degrees(herr))
+                               "%.1f deg, z %+.2f m, %s%s; sent vx %.2f, yaw %+.2f rad/s (%s, steering for %+.1f deg)",
+                               i + 1, along, seg.run_m, lateral, math.degrees(off), pitch_deg,
+                               odom.z, "on the flight" if self._on_flight else "at the foot",  # type: ignore[union-attr]
+                               ", climbing" if climbed else "", svx, swz,
+                               "burst" if self._burst else "straight", math.degrees(herr))
             await self._tick()
 
     async def _stop_lost(self, _odom) -> None:
@@ -1865,40 +1852,68 @@ class StairsController:
             raise _SafeStop("fallen")
         return odom
 
-    def _yaw_floor(self) -> Tuple[float, float]:
-        """(command, effect) of the drive's smallest turn while walking:
-        (0, 0) for a drive with no floor (gRPC)."""
-        fn = getattr(self._driver, "yaw_floor", None)
-        if not callable(fn):
-            return (0.0, 0.0)
-        try:
-            command, effect = fn(walking=True)
-            return (float(command), float(effect))
-        except Exception:  # noqa: BLE001 -- unknown: no duty cycle
-            return (0.0, 0.0)
+    # --- internals: the flight drive (FLIGHT DRIVE) ----------------------------------
 
-    def _duty_yaw(self, desired: float, command: float, effect: float) -> float:
-        """0, or one tick of the drive's floor turn, so the mean over the
-        ticks is `desired` (sigma-delta; YAW_DEADBAND and under: 0)."""
-        if abs(desired) < YAW_DEADBAND:
-            self._duty_acc = 0.0
-            return 0.0
-        self._duty_acc += desired * TICK_S
-        if abs(self._duty_acc) >= effect * TICK_S / 2:
-            sign = math.copysign(1.0, self._duty_acc)
-            self._duty_acc -= sign * effect * TICK_S
-            return sign * command
-        return 0.0
+    def _descending(self) -> bool:
+        return getattr(self._plan, "direction", "up") == "down"
 
-    async def _drive(self, vx: float, heading_error: float, limit: float, turning: bool = False,
-                     flight: bool = False) -> None:
+    def _flight_vx(self) -> float:
+        """The flight's steady forward speed: the climb's vx, the descent's
+        descend_vx (never more than vx). Never slowed for heading."""
+        if self._descending():
+            return max(0.0, min(self.config.descend_vx, self.config.vx))
+        return self.config.vx
+
+    def _flight_speed_mps(self) -> float:
+        """Expected ground speed along a flight, for its watchdog and a
+        finishing deadline: climb_speed_mps, scaled down for the descent's
+        slower command."""
+        speed = self.config.climb_speed_mps
+        if self._descending() and self.config.vx > 0.0:
+            speed *= self._flight_vx() / self.config.vx
+        return max(speed, 0.02)
+
+    def _flight_target(self, heading: float) -> float:
+        """The line steered for: the flight's heading, bent towards its axis
+        by BURST_LATERAL_BEND_DEG while the lateral bend is on."""
+        return heading - self._lateral_bend * math.radians(BURST_LATERAL_BEND_DEG)
+
+    def _flight_burst(self, i: int, off: float, lateral: float) -> float:
+        """The yaw rate to send on a flight before yaw_sign: 0, or the full
+        burst (+-flight_burst_wz) -- never anything in between. `off`: yaw
+        minus the flight's heading; `lateral`: left of its axis (+)."""
+        if self._lateral_bend == 0.0 and abs(lateral) > BURST_LATERAL_ON_M:
+            self._lateral_bend = math.copysign(1.0, lateral)
+        elif self._lateral_bend != 0.0 and abs(lateral) < BURST_LATERAL_OFF_M:
+            self._lateral_bend = 0.0
+        # Error to the line steered for: positive = turn anticlockwise.
+        err = _wrap(self._lateral_bend * -math.radians(BURST_LATERAL_BEND_DEG) - off)
+        err_deg = math.degrees(err)
+        if self._burst == 0.0:
+            if abs(err_deg) > BURST_ON_DEG:
+                self._burst = math.copysign(1.0, err)
+                logger.warning("stairs flight %d: %+.1f deg off the line (lateral %+.2f m) -- turn burst %+.2f rad/s",
+                               i + 1, -err_deg, lateral, self._burst * self._burst_wz())
+        elif abs(err_deg) < BURST_OFF_DEG or math.copysign(1.0, err) != self._burst:
+            self._burst = 0.0
+            logger.warning("stairs flight %d: back on the line (%+.1f deg) -- burst ended", i + 1, -err_deg)
+        return self._burst * self._burst_wz()
+
+    def _burst_wz(self) -> float:
+        return max(0.0, self.config.flight_burst_wz)
+
+    async def _drive(self, vx: float, heading_error: float, limit: float, turning: bool = False) -> None:
+        """Level ground: proportional yaw, capped at `limit`, quantised."""
         vyaw = _clamp(K_YAW * heading_error, limit)
-        command, effect = self._yaw_floor() if flight and not turning else (0.0, 0.0)
-        if effect > 0.0 and abs(vyaw) < effect:
-            # A trim under the drive's floor: duty-cycled (YAW_DEADBAND).
-            vyaw = self._duty_yaw(vyaw, command, effect)
-        else:
-            vyaw = round(vyaw / YAW_QUANTUM) * YAW_QUANTUM
+        vyaw = round(vyaw / YAW_QUANTUM) * YAW_QUANTUM
+        await self._send(vx, vyaw, heading_error)
+
+    async def _send(self, vx: float, vyaw: float, heading_error: float, flight: bool = False) -> None:
+        """Send (vx, 0, vyaw x yaw_sign). `flight`: vx is a SPEED -- on a
+        drive that offers `set_flight_velocity` (ChannelStairsDrive) it goes
+        out through FORWARD_CURVE as a speed, so the climb's 0.64 is /joy's
+        full stick (FLIGHT DRIVE), not the stick 0.64 a level-ground walk's
+        vx stands for there."""
         vyaw *= self.config.yaw_sign
         self._check_cut()
         # A held /joy drive silenced underneath (the handheld remote, a lost
@@ -1912,9 +1927,12 @@ class StairsController:
             if self._can_fall_back():
                 raise CannotStartFlight(f"the stairs drive stopped: {why}")
             raise RuntimeError(f"the stairs drive stopped: {why}")
+        send = getattr(self._driver, "set_flight_velocity", None) if flight else None
+        if not callable(send):
+            send = self._driver.set_velocity
         try:
             self._last_sent = (float(vx), float(vyaw), float(heading_error))
-            await self._driver.set_velocity((float(vx), 0.0, float(vyaw)), WALK_GAIT)
+            await send((float(vx), 0.0, float(vyaw)), WALK_GAIT)
             await self._driver.top_up()
         except Exception as exc:  # noqa: BLE001 -- a motion failure
             if self._on_flight:
