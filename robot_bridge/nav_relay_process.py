@@ -40,6 +40,16 @@ stdin  one JSON object per line:
                                                 is answered by goal_state lines
          {"clear_costmaps": {"id": n}}         clear both costmaps (a stuck
                                                 walk's "retry")
+         {"stairs_obstacles": {"id": n, "on": bool}}
+                                                the live obstacle layers of both
+                                                costmaps and the collision
+                                                monitor off (false) or back on
+                                                (true) for a staircase (see
+                                                STAIRS OBSTACLES)
+         {"plan_length": {"id": n, "goal": [x, y], "start": [x, y] | null}}
+                                                how far it is to walk from
+                                                `start` (the robot when null)
+                                                to `goal` (see PLAN LENGTH)
          {"route_options": {"id": n, "robot": [x, y], "goal": [x, y],
                             "start": [x, y] | null, "stuck_at": [x, y] | null,
                             "block_m": f, "inflate_m": f, "budget_s": f}}
@@ -50,11 +60,26 @@ stdin  one JSON object per line:
                                                 (a leg's door plan)
          {"doorway": {"id": n, "polygon": [[x, y], ...], "robot": [x, y],
                       "inflate_m": f}}         is a door open? (THE DOORWAY)
+         {"detect_stairs": {"id": n, "direction": "up" | "down",
+                            "timeout_s": f, "floor_z_m": f | null,
+                            "prior": {"edge_mid_map": [x, y],
+                                      "heading_map_rad": f, "riser_m": f | null,
+                                      "tread_m": f | null, "width_m": f | null,
+                                      "steps": n | null}
+                                     | null}}
+                                                find the staircase ahead in the
+                                                lidar for up to timeout_s
+                                                (STAIRS DETECTION)
          {"find": {"id": n, "hint": {"x", "y", "yaw"} | null,
-                   "radius_m": f | null, "whole_map": bool, "wait_s": f}}
-                                                have the 3-D finder find the
+                   "radius_m": f | null, "whole_map": bool, "wait_s": f,
+                   "floor": n}}                 have the 3-D finder find the
                                                 robot, and seed AMCL with an
-                                                accepted answer (THE 3-D FINDER)
+                                                accepted answer (THE 3-D FINDER);
+                                                `floor` (optional, 0.0.45) is
+                                                the floor whose cloud to search
+         {"set_floor": {"id": n, "floor": n, "map_id": str,
+                        "wait_s": f}}           make floor `floor`'s cloud the
+                                                cloud localiser's (FLOORS)
        Goals and poses are in the `map` frame. A null goal yaw means "arrive
        facing the way the path arrives": planner_server is asked for the path
        first, and the goal faces along its last ARRIVAL_YAW_BACK_M; with no
@@ -149,6 +174,9 @@ stdout one JSON object per line:
                                                  obstacle cloud on)
          {"clear_costmaps_result": {"id": n, "ok": bool, "reason": str | null}}
                                                  one per clear_costmaps
+         {"stairs_obstacles_result": {"id": n, "on": bool, "ok": bool,
+                                      "reason": str | null, "absent": [str]}}
+                                                 one per stairs_obstacles
          {"route_options_result": {"id": n, "routes": [option, ...],
                                    "nearest": option | null,
                                    "back": option | null,
@@ -167,10 +195,21 @@ stdout one JSON object per line:
                                                  "narrowest_at", "turn_at_start",
                                                  "turn_at_narrowest"}; notes[0]
                                                  sums both up for the log
+         {"plan_length_result": {"id": n, "length_m": f | null,
+                                 "source": "planner" | "grid" | null,
+                                 "reason": str | null}}
+                                                 one per plan_length; reason
+                                                 "no_route" when neither the
+                                                 planner nor the grid has a way
          {"doorway_result": {"id": n, "state": "clear" | "blocked"
                                                | "unknown",
                              "reason": str | null}}
                                                  one per doorway (THE DOORWAY)
+         {"detect_stairs_result": {"id": n, "detection": {...} | null,
+                                   "reason": str | null, "frames": n,
+                                   "ms": f | null}}
+                                                 one per detect_stairs
+                                                 (STAIRS DETECTION)
          {"controller": {"name": "FollowPath" | "FollowPathTight",
                          "available": bool, "why": str | null}}
                                                  on each /controller_selector
@@ -200,6 +239,9 @@ stdout one JSON object per line:
                           "whole_map": "agrees" | "disagrees" | null,
                           "settled": bool}}
                                                  one per find
+         {"set_floor_result": {"id": n, "floor": n, "ok": bool,
+                               "reason": str | null}}
+                                                 one per set_floor (FLOORS)
          {"speed_limit": {"value": float, "percentage": bool}}
                                                  each /speed_limit message
          {"rear": {"clear": bool}}               whether the box behind the body
@@ -555,6 +597,26 @@ takes 10 s or more on the Jetson, and must hold up neither a placement nor a
 pre-walk check. Whether a finder is up is counted once a second with the
 localiser and sent as a `finder` line on each change.
 
+FLOORS (0.0.45, multi-floor maps; robot_bridge/floor_switch.py). The device
+holds every floor of its map, and SET_FLOOR swaps floor in place: the map
+servers reload by load_map, and the 3-D clouds follow here.
+
+  * A find line may name `floor`. The request to the finder then carries it,
+    and the finder (nav_stack cloud_finder_node.py) searches that floor's
+    cloud and echoes the floor it searched. An answer that does not echo the
+    floor asked for -- a finder older than floors, which searched whatever it
+    was started on -- is never applied: "refused", reason "no_map".
+  * A set_floor line publishes {"map_id", "floor"} on FLOOR_SELECT_TOPIC
+    (RELIABLE, VOLATILE: a localiser that starts later takes its floor from
+    its launch, which reads the choice file, never from an old selection; it
+    ignores another map's). Under the cloud localiser it then waits up to
+    `wait_s` (SET_FLOOR_WAIT_S by default) for a
+    status naming that floor -- the node loads the floor's cloud and starts
+    over on it -- and answers ok only then; a localiser that never names its
+    floor (older than floors) answers not ok, and the bridge refuses the
+    swap rather than track on the old floor's cloud. Under AMCL it answers ok
+    at once: AMCL's map is the localisation grid load_map has swapped.
+
 LIDAR CALIBRATION (2026-11-16). The bridge keeps measuring where the lidar
 sits (lidar_calibration.py, guide 16 §7), from two things only this child
 sees. Every new /scan, at CALIB_TICK_HZ, goes to calib_relay.TurnDetector
@@ -629,6 +691,20 @@ is stuck (nav_stuck.py) and asks this child three things.
   ClearEntireCostmap services (CLEAR_COSTMAP_SERVICES) on its own thread --
   a stuck walk's "retry", for when the box has just been moved.
 
+  STAIRS OBSTACLES (2026-12-11, stairs_nav2.py). Facing up a flight, the
+  risers 0.2-1 m ahead sit 0.15-0.9 m above the floor: the live layers mark
+  them lethal and Nav2 refuses the goal or stops at the foot, and the
+  collision monitor's footprint_approach (on the near-field scans) slows the
+  robot to a stop at the first riser. So for a staircase only, a
+  stairs_obstacles line with on=false sets `<layer>.enabled` false on every
+  live layer in STAIRS_OBSTACLE_PARAMS (rcl_interfaces SetParameters, one
+  request per parameter; a layer the running config does not have -- the
+  obstacle cloud off -- is "absent", not a failure), and makes /cmd_vel_smoothed
+  (the collision monitor's INPUT) the velocity sent up instead of /cmd_vel:
+  Humble's collision monitor has no runtime switch. on=true undoes both. On
+  its own thread. At start the child also puts every layer back on
+  (best effort), so a bridge that died mid-staircase leaves no costmap blind.
+
 THE DOORWAY (door prompts, 2026-12-08, schema 0.0.43). On a mission leg the
 bridge holds short of a door drawn on the map when it is shut, and asks for
 it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
@@ -642,6 +718,54 @@ it to be opened (nav_goals.py DOOR PROMPTS). It asks this child two things:
     route_options.doorway_state)? "clear", "blocked", or "unknown" with no
     fresh local costmap or a door not wholly in its window. On its own short
     thread, like OTHER WAYS, and always answered.
+
+STAIRS DETECTION (stairs detector, 2026-12-12; stair_detector.py has the
+method). A detect_stairs line asks where the staircase is: the bridge's
+stairs step sends it on approach, with the map's flight as the prior. This
+child then, on its own thread and ONLY while asked (nothing runs between
+requests; the subscriptions are made on the first request), takes the newest
+/livox/lidar cloud (PointCloud2, as navigation runs the driver) at up to
+STAIR_DETECT_HZ, levels it with the lidar's own accelerometer (/livox/imu, in
+g, averaged over STAIR_IMU_WINDOW_S round the cloud; moving, it is not used
+and the body is taken as level), reads the map pose at the cloud's stamp
+(within STAIR_POSE_MAX_SKEW_S, else the frame is skipped), and runs the
+detector with the prior brought into the body frame (StairSession). A
+StairTracker in the map frame confirms after 3 consistent frames; the answer
+comes as soon as it is confirmed, or at timeout_s with what there is
+(`confirmed` false) or null and a reason. A newer request supersedes the
+running one, which is answered "superseded".
+  detection: {"confirmed", "direction", "edge_mid_map": [x, y],
+              "heading_map_rad" (ascent), "width_m" | null, "riser_m",
+              "tread_m", "steps_seen", "confidence", "source": "lidar" |
+              "depth", "prior_offset": {"along_m", "lateral_m", "heading_deg",
+              "agrees", "reason"} | null, "age_s" (since the last frame that
+              agreed)}
+  The edge is the first riser's foot going up, the top edge going down. The
+  ground is the mount's: minus STAIR_LIDAR_HEIGHT_M (the lidar's height over
+  the floor the robot stands on). floor_z_m is accepted and echoed in the log
+  only: AMCL has no z. A down flight seen from the top floor is its drop edge
+  alone (no tread is visible to a 20 deg nose-down lidar: its lowest ray is
+  shallower than the flight); its riser and tread then come from the prior
+  (riser_m AND tread_m: the map's rise / steps and run / (steps - 1)), and
+  without them the frame is not counted. The edge must be ~1.4 m or
+  more ahead of base_link for the lidar to see it at all (the blind patch in
+  front of the feet). The mount comes from STAIR_LIDAR_X_M, _Y_M, _HEIGHT_M,
+  _PITCH_DEG and _ROLL_DEG (stair_mount_config). A depth camera is optional:
+  STAIR_DEPTH_TOPIC names its PointCloud2 (any frame TF can put in
+  base_link); its detections are fused (stair_camera.fuse: lidar leads going
+  up, depth going down) and `source` says which was used.
+
+PLAN LENGTH (battery return, schema 0.0.46). The mission's battery check asks
+how far it is to walk home, or along the next leg, with a plan_length line,
+answered on its own short thread like OTHER WAYS. First planner_server
+(ComputePathToPose on PREPLAN_ACTION, `use_start` when a start is given),
+summing the plan's length in the map frame -- but only while NO walk goal is
+active: planner_server takes one goal at a time, and a request of ours would
+preempt the navigator's own replanning mid-walk. Then, or instead, the
+planning grid's static A* (route_options, no live obstacles) from the start,
+or from the robot. "no_route" means neither found a way; any other reason
+(no planning grid yet, a point off the map, a search out of time) means the
+length is not known.
 
 CHOOSING THE CONTROLLER (2026-11-24; tight_spot.py has the why and the
 rule). With reverse or sideways steps on, controller_server has two
@@ -854,6 +978,10 @@ NAV_PATH_KEEPALIVE_S = 2.0
 # own action and the id nav2_quad.yaml's planner_server and the trees use.
 PREPLAN_ACTION = "compute_path_to_pose"
 PREPLAN_PLANNER_ID = "GridBased"
+# PLAN LENGTH: how long planner_server may take before the grid answers, and
+# the grid search's own budget. The bridge waits 2 s for the whole answer.
+PLAN_LENGTH_PLANNER_S = 1.0
+PLAN_LENGTH_GRID_BUDGET_S = 0.6
 # The longest a goal waits for its pre-plan before it is sent with the bearing.
 # NavFn on the site maps answers in tens of milliseconds; a planner that has
 # not answered in this long is busy, gone or preempted.
@@ -940,6 +1068,14 @@ CLOUD_STATUS_ERROR_EVERY_S = 30.0
 # The 3-D finder beside AMCL (THE 3-D FINDER in the module doc): nav_stack's
 # cloud_finder_node, and its contract's words exactly as it publishes them.
 FINDER_REQUEST_TOPIC = "/cloud_finder/request"
+# FLOORS: which floor's cloud the cloud localiser runs on (cloud_localiser_node).
+FLOOR_SELECT_TOPIC = "/cloud_localiser/floor"
+# How long a set_floor waits for the cloud localiser to name the new floor
+# (the bridge sends its own wait_s, within SET_FLOOR_WAIT_MAX_S): loading a
+# floor's prepared map from its cache is expected at ~1 s on the Orin
+# (unmeasured).
+SET_FLOOR_WAIT_S = 4.0
+SET_FLOOR_WAIT_MAX_S = 10.0
 FINDER_RESULT_TOPIC = "/cloud_finder/result"
 FIND_SEARCHES = ("near", "whole_map", "near+whole_map")
 FINDER_REASONS = ("ambiguous", "poor_fit", "crowded", "no_scan", "no_map", "no_tf", "busy", "error")
@@ -1024,6 +1160,20 @@ CLEAR_COSTMAP_SERVICES = (
     "/local_costmap/clear_entirely_local_costmap",
 )
 CLEAR_COSTMAP_WAIT_S = 2.0
+# STAIRS OBSTACLES: (node, parameter) of every live obstacle layer, from
+# nav2_quad.yaml (local obstacle_layer) and obstacle_cloud.yaml (local and
+# global low_obstacle_layer, global scan_obstacle_layer). The static layer and
+# inflation stay as they are.
+STAIRS_OBSTACLE_PARAMS = (
+    ("/local_costmap/local_costmap", "obstacle_layer.enabled"),
+    ("/local_costmap/local_costmap", "low_obstacle_layer.enabled"),
+    ("/global_costmap/global_costmap", "scan_obstacle_layer.enabled"),
+    ("/global_costmap/global_costmap", "low_obstacle_layer.enabled"),
+)
+SET_PARAM_WAIT_S = 2.0
+SET_PARAM_CALL_S = 3.0
+# How long the start-up restore waits for the costmaps to come up.
+STAIRS_RESTORE_WAIT_S = 60.0
 CLEAR_COSTMAP_CALL_S = 5.0
 FOLLOW_ACTION = "follow_path"
 # nav2_quad.yaml's controller_server: controller_plugins [FollowPath],
@@ -1089,6 +1239,20 @@ def _parse_clear_costmaps(value) -> "dict | str":
     if rid is None:
         return "clear_costmaps needs an id"
     return {"clear_costmaps": {"id": rid}}
+
+
+def _parse_stairs_obstacles(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "stairs_obstacles must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "stairs_obstacles needs an id"
+    on = value.get("on")
+    if type(on) is not bool:
+        return "stairs_obstacles on must be true or false"
+    return {"stairs_obstacles": {"id": rid, "on": on}}
 
 
 def _parse_route_options(value) -> "dict | str":
@@ -1162,6 +1326,32 @@ def clear_costmaps_job(request: dict, call) -> dict:
         if why is not None:
             failures.append(f"{service}: {why}")
     return clear_costmaps_result_line(request["id"], not failures, "; ".join(failures) or None)
+
+
+def stairs_obstacles_job(request: dict, set_param, set_bypass) -> dict:
+    """STAIRS OBSTACLES: every layer of STAIRS_OBSTACLE_PARAMS to `on`, and
+    the collision-monitor bypass to `not on` -- the bypass FIRST going off and
+    LAST coming back, so the monitor is never skipped while a layer still
+    sees. `set_param(node, name, value)` returns None (set), "absent" (the
+    running config has no such layer) or why not; `set_bypass(flag)`. Every
+    parameter is tried; ok only if none failed."""
+    on = bool(request["on"])
+    failures, absent = [], []
+    if not on:
+        set_bypass(True)
+    for node, name in STAIRS_OBSTACLE_PARAMS:
+        try:
+            why = set_param(node, name, on)
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear about it
+            why = repr(exc)
+        if why == "absent":
+            absent.append(f"{node}:{name}")
+        elif why is not None:
+            failures.append(f"{node} {name}: {why}")
+    if on:
+        set_bypass(False)
+    return {"stairs_obstacles_result": {"id": request["id"], "on": on, "ok": not failures,
+                                        "reason": "; ".join(failures) or None, "absent": absent}}
 
 
 def route_options_result_line(request_id: int, result) -> dict:
@@ -1247,6 +1437,318 @@ def doorway_job(request: dict, live=None, no_live_reason: "str | None" = None) -
     return {"doorway_result": {"id": request["id"], "state": state, "reason": reason}}
 
 
+# ---- STAIRS DETECTION (stairs detector, 2026-12-12) ----------------------------------------------
+
+STAIR_LIDAR_TOPIC = "/livox/lidar"      # PointCloud2 while navigating (nav.launch.py: xfer_format 0)
+STAIR_IMU_TOPIC = "/livox/imu"          # the lidar's own accelerometer, in g (guide 11: z ~0.99 at rest)
+STAIR_DETECT_HZ = 2.0                   # frames run per second while asked; never while not
+STAIR_DETECT_MAX_TIMEOUT_S = 30.0
+STAIR_DIRECTIONS = ("up", "down")
+STAIR_IMU_WINDOW_S = 0.5                # accelerometer samples averaged round each frame
+STAIR_POSE_MAX_SKEW_S = 0.3             # a map pose further than this from the cloud's stamp is not used
+STAIR_FRAME_MAX_AGE_S = 1.0             # a cloud older than this when picked up is skipped
+
+
+def stair_mount_config(env=None) -> dict:
+    """The lidar's 3-D mount for the stairs detector, from the environment
+    (the bridge's .env, inherited): STAIR_LIDAR_X_M / _Y_M (base_link), its
+    HEIGHT above the floor the robot stands on (_HEIGHT_M), and its tilt
+    (_PITCH_DEG nose-down, _ROLL_DEG). Defaults: the X1 backpack's Mid-360S as
+    measured from its accelerometer in the 2026-12-11 bag. lidar_mount.py's
+    mount is planar (Nav2's), so it cannot stand in. STAIR_DEPTH_TOPIC (a
+    depth camera's PointCloud2, any frame TF knows) is off when empty."""
+    env = os.environ if env is None else env
+
+    def num(name: str, default: float) -> float:
+        raw = env.get(name, "")
+        try:
+            value = float(raw) if raw.strip() else default
+        except ValueError:
+            return default
+        return value if math.isfinite(value) else default
+
+    return {"x": num("STAIR_LIDAR_X_M", 0.234), "y": num("STAIR_LIDAR_Y_M", 0.015),
+            "height": num("STAIR_LIDAR_HEIGHT_M", 0.567),
+            "pitch_deg": num("STAIR_LIDAR_PITCH_DEG", 20.49), "roll_deg": num("STAIR_LIDAR_ROLL_DEG", -1.59),
+            "depth_topic": env.get("STAIR_DEPTH_TOPIC", "").strip() or None}
+
+
+def _parse_stair_prior(value) -> "dict | None | str":
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return "detect_stairs prior must be an object or null"
+    edge = _xy(value.get("edge_mid_map"))
+    if edge is None:
+        return "detect_stairs prior edge_mid_map must be [x, y]"
+    heading = value.get("heading_map_rad")
+    if not _finite(heading):
+        return "detect_stairs prior heading_map_rad must be a number"
+    out = {"edge_mid_map": edge, "heading_map_rad": float(heading)}
+    for key, lo, hi in (("riser_m", 0.05, 0.40), ("tread_m", 0.10, 0.60), ("width_m", 0.2, 6.0)):
+        v = value.get(key)
+        if v is not None and (not _finite(v) or not lo <= v <= hi):
+            return f"detect_stairs prior {key} must be a number in {lo:g}..{hi:g} or null"
+        out[key] = None if v is None else float(v)
+    steps = value.get("steps")
+    if steps is not None and (type(steps) is not int or not 1 <= steps <= 200):
+        return "detect_stairs prior steps must be a whole number 1..200 or null"
+    out["steps"] = steps
+    return out
+
+
+def _parse_detect_stairs(value) -> "dict | str":
+    """STAIRS DETECTION."""
+    if not isinstance(value, dict):
+        return "detect_stairs must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "detect_stairs needs an id"
+    direction = value.get("direction")
+    if direction not in STAIR_DIRECTIONS:
+        return "detect_stairs direction must be up or down"
+    timeout = value.get("timeout_s")
+    if not _finite(timeout) or not 0.0 < timeout <= STAIR_DETECT_MAX_TIMEOUT_S:
+        return f"detect_stairs timeout_s must be a number in 0..{STAIR_DETECT_MAX_TIMEOUT_S:g}"
+    floor_z = value.get("floor_z_m")
+    if floor_z is not None and not _finite(floor_z):
+        return "detect_stairs floor_z_m must be a number or null"
+    prior = _parse_stair_prior(value.get("prior"))
+    if isinstance(prior, str):
+        return prior
+    return {"detect_stairs": {"id": rid, "direction": direction, "timeout_s": float(timeout),
+                              "floor_z_m": None if floor_z is None else float(floor_z), "prior": prior}}
+
+
+def detect_stairs_result_line(request_id: int, detection: "dict | None", reason: "str | None",
+                              frames: int, ms: "float | None" = None) -> dict:
+    """The line answering one detect_stairs (STAIRS DETECTION)."""
+    return {"detect_stairs_result": {"id": request_id, "detection": detection,
+                                     "reason": None if detection is not None else (reason or "not_seen"),
+                                     "frames": int(frames), "ms": None if ms is None else round(float(ms), 1)}}
+
+
+def _stair_heading_delta(a: float, b: float) -> float:
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+class StairSession:
+    """One detect_stairs request: frames in, an answer out. Pure (numpy and
+    stair_detector, imported lazily); the ROS half feeds it.
+
+    Each frame is the raw lidar cloud (its own frame), the lidar's
+    accelerometer average in g (None: assume the body level), the robot's
+    map pose (x, y, yaw) at the cloud's stamp, and optionally a depth cloud
+    already in base_link. The detector runs in the gravity-aligned body
+    frame at the lidar's height (ground = minus the lidar's height: AMCL has
+    no z, so the request's floor_z_m is logged, never used; a depth cloud's
+    ground is found from its own floor points), the request's prior brought
+    into it;
+    detections the other way are dropped. A StairTracker in the MAP frame
+    confirms after 3 consistent frames. The answer: the tracked staircase in
+    the map frame, confirmed or not, or None with a reason."""
+
+    def __init__(self, request: dict, mount_cfg: dict, now: float) -> None:
+        import stair_detector as sd  # numpy: never at module level (the bridge imports this file)
+
+        self._sd = sd
+        self.request = request
+        self.cfg = mount_cfg
+        self.mount = sd.SensorMount(x=mount_cfg["x"], y=mount_cfg["y"], z=0.0,
+                                    roll=math.radians(mount_cfg["roll_deg"]),
+                                    pitch=math.radians(mount_cfg["pitch_deg"]))
+        self.ground_z = -float(mount_cfg["height"])
+        self.tracker = sd.StairTracker()
+        self.deadline = now + request["timeout_s"]
+        self.frames = 0
+        self.ms = 0.0
+        self._last_hit_at: "float | None" = None
+        self._steps = 0
+        self._source = "lidar"
+        self._refused: "str | None" = None
+        self.skipped = 0
+        self._skip_reason: "str | None" = None
+        self.superseded = False
+
+    def skip(self, reason: str) -> None:
+        """A frame that could not be used (no map pose at its stamp, ...)."""
+        self.skipped += 1
+        self._skip_reason = reason
+
+    def _body_prior(self, pose):
+        p = self.request["prior"]
+        if p is None:
+            return None
+        sd = self._sd
+        ex, ey = sd._from_frame(pose, tuple(p["edge_mid_map"]))
+        return sd.StairPrior(edge_xy=(ex, ey), heading_rad=sd._wrap(p["heading_map_rad"] - pose[2]),
+                             riser_m=p.get("riser_m"), tread_m=p.get("tread_m"), width_m=p.get("width_m"),
+                             direction=self.request["direction"])
+
+    def body_roll_pitch(self, accel) -> "tuple[float, float] | None":
+        """The body's roll and pitch from the lidar's accelerometer (for a
+        depth cloud, which the lidar's levelling does not reach)."""
+        if accel is None:
+            return None
+        sd = self._sd
+        roll, pitch = sd.roll_pitch_from_accel(accel)
+        r_world_body = sd.rotation_rpy(roll, pitch) @ self.mount.rotation().T
+        return (math.atan2(r_world_body[2, 1], r_world_body[2, 2]),
+                math.asin(max(-1.0, min(1.0, -r_world_body[2, 0]))))
+
+    def add(self, points, accel, pose, captured_at: float, depth_body=None, depth_origin=None) -> None:
+        """One frame. `points` (N, 3) in the lidar's frame; `depth_body`
+        (M, 3) in base_link (not levelled), or None; `depth_origin` the depth
+        camera's position in base_link, or None."""
+        import numpy as np
+
+        sd = self._sd
+        t0 = time.perf_counter()
+        self.frames += 1
+        body = sd.lidar_cloud_to_body(np.asarray(points, float), self.mount, sensor_accel=accel)
+        prior = self._body_prior(pose)
+        want = self.request["direction"]
+        sensor_xy = (self.mount.x, self.mount.y)
+        lidar = sd.detect_stairs(body, ground_z=self.ground_z, prior=prior, sensor_xy=sensor_xy)
+        lidar = lidar if lidar is not None and lidar.direction == want else None
+        depth = None
+        if depth_body is not None and len(depth_body):
+            import stair_camera
+
+            rp = self.body_roll_pitch(accel) or (0.0, 0.0)
+            r_level = sd._level_body_rotation(sd.rotation_rpy(*rp))
+            levelled = np.asarray(depth_body, float) @ r_level.T
+            cam = (0.0, 0.0, None) if depth_origin is None else tuple(r_level @ np.asarray(depth_origin, float))
+            # base_link's own height over the floor is not configured: the
+            # depth cloud's floor is found from its own points. The camera's
+            # parameters: up flights need their risers seen face-on, and a
+            # drop's under-floor returns must be in the camera's line of sight
+            depth = sd.detect_stairs(levelled, ground_z=None, prior=prior, sensor_xy=(cam[0], cam[1]),
+                                     sensor_z=cam[2], params=stair_camera.DEPTH_DETECTOR_PARAMS)
+            depth = depth if depth is not None and depth.direction == want else None
+            fused = stair_camera.fuse(lidar, depth, None, prior)
+            det, source = fused.detection, fused.source
+        else:
+            det, source = lidar, "lidar"
+        if det is not None and not (math.isfinite(det.riser_m) and math.isfinite(det.tread_m)):
+            # a bare drop edge: where, but not what step -- the step can only
+            # come from the prior, and all of it must
+            self._refused = ("drop edge seen, no step measured (no prior)" if self.request["prior"] is None
+                             else "drop edge seen, the prior has no riser_m and tread_m")
+            det = None
+        prev = self.tracker.current
+        prev_hits = None if prev is None else prev.hits
+        cur = self.tracker.update(det, pose)
+        if det is not None and cur is not None and (cur is not prev or cur.hits != prev_hits):
+            self._last_hit_at = captured_at
+            self._steps = det.steps_seen
+            self._source = source
+        self.ms += (time.perf_counter() - t0) * 1000.0
+
+    def done(self, now: float) -> bool:
+        cur = self.tracker.current
+        return now >= self.deadline or (cur is not None and cur.confirmed)
+
+    def answer(self, now: float) -> "tuple[dict | None, str | None]":
+        """(detection dict, None) or (None, reason)."""
+        sd = self._sd
+        cur = self.tracker.current
+        if cur is None:
+            if self.frames == 0:
+                return None, self._skip_reason or "no_lidar"
+            return None, self._refused or "not_seen"
+        if not (math.isfinite(cur.riser_m) and math.isfinite(cur.tread_m)):
+            return None, "no step measured"
+        offset = None
+        p = self.request["prior"]
+        if p is not None:
+            mp = sd.StairPrior(edge_xy=tuple(p["edge_mid_map"]), heading_rad=p["heading_map_rad"],
+                               riser_m=p.get("riser_m"))
+            o = sd._prior_offset(cur.edge_xy, cur.heading_rad, cur.riser_m, mp)
+            offset = {"along_m": round(o.along_m, 3), "lateral_m": round(o.lateral_m, 3),
+                      "heading_deg": round(o.heading_deg, 2), "agrees": bool(o.agrees), "reason": o.reason}
+        width = cur.width_m if math.isfinite(cur.width_m) else None
+        return {"confirmed": bool(cur.confirmed), "direction": cur.direction,
+                "edge_mid_map": [round(cur.edge_xy[0], 3), round(cur.edge_xy[1], 3)],
+                "heading_map_rad": round(sd._wrap(cur.heading_rad), 4),
+                "width_m": None if width is None else round(width, 3),
+                "riser_m": round(cur.riser_m, 4), "tread_m": round(cur.tread_m, 4),
+                "steps_seen": int(self._steps), "confidence": round(float(cur.confidence), 3),
+                "source": self._source, "prior_offset": offset,
+                "age_s": round(max(0.0, now - (self._last_hit_at if self._last_hit_at is not None else now)), 2)}, None
+
+    def result_line(self, now: float) -> dict:
+        detection, reason = self.answer(now)
+        return detect_stairs_result_line(self.request["id"], detection, reason, self.frames, self.ms)
+
+
+def stair_accel_g(samples) -> "list | None":
+    """The mean of (ax, ay, az) samples, in g: the Livox driver reports g,
+    other IMUs m/s^2 -- a mean over 3 g is taken to be m/s^2 and scaled.
+    None for no samples or a body that was moving (stair_detector's rule)."""
+    import numpy as np
+    import stair_detector as sd
+
+    if not samples:
+        return None
+    a = np.asarray(samples, float).reshape(-1, 3)
+    if float(np.linalg.norm(a.mean(axis=0))) > 3.0:
+        a = a / 9.80665
+    mean = sd.average_accel(a, g=1.0, max_dev=0.15)
+    return None if mean is None else [float(v) for v in mean]
+
+
+def _parse_plan_length(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "plan_length must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "plan_length needs an id"
+    goal = _xy(value.get("goal"))
+    if goal is None:
+        return "plan_length goal must be [x, y]"
+    start = value.get("start")
+    if start is not None:
+        start = _xy(start)
+        if start is None:
+            return "plan_length start must be [x, y] or null"
+    return {"plan_length": {"id": rid, "goal": goal, "start": start}}
+
+
+def plan_length_result_line(request_id: int, length_m: "float | None", source: "str | None",
+                            reason: "str | None") -> dict:
+    """The line answering one plan_length (PLAN LENGTH)."""
+    return {"plan_length_result": {
+        "id": request_id, "length_m": None if length_m is None else round(float(length_m), 2),
+        "source": source if length_m is not None else None, "reason": None if length_m is not None else reason}}
+
+
+def path_length_m(points) -> "float | None":
+    """The length of a polyline of (x, y), or None for fewer than one point."""
+    if not points:
+        return None
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:], strict=False))
+
+
+def plan_length_grid_job(request: dict, grid, robot: "tuple | None") -> dict:
+    """PLAN LENGTH's static fallback: the planning grid's A* from the
+    request's start, or from `robot`, to its goal."""
+    import route_options  # numpy: never at module level (the bridge imports this file)
+
+    origin = request.get("start") or robot
+    if origin is None:
+        return plan_length_result_line(request["id"], None, None, "no_pose")
+    result = route_options.compute_options(grid, origin, request["goal"], block_m=0.0,
+                                           budget_s=PLAN_LENGTH_GRID_BUDGET_S)
+    if result.routes:
+        return plan_length_result_line(request["id"], result.routes[0].length_m, "grid", None)
+    return plan_length_result_line(request["id"], None, None, result.reason or "no_route")
+
+
 def _parse_load_map(value) -> "dict | str":
     if not isinstance(value, dict):
         return "load_map must be an object"
@@ -1275,8 +1777,7 @@ def parse_command_line(line: str) -> "dict | str":
     """The command on this line, or the reason it is refused. Never raises.
 
     A malformed line from the parent must not kill the child in the middle of a
-    goal. Exactly one of goal / cancel / initial_pose / locate_check /
-    load_map / follow / clear_costmaps / route_options per line.
+    goal. Exactly one command per line (the module docstring's stdin list).
     """
     try:
         obj = json.loads(line)
@@ -1286,7 +1787,8 @@ def parse_command_line(line: str) -> "dict | str":
         return "not an object"
     if len(obj) != 1:
         return ("exactly one of goal, cancel, skip_wait, initial_pose, locate_check, load_map, "
-                "follow, clear_costmaps, route_options, doorway, find per line")
+                "follow, clear_costmaps, stairs_obstacles, route_options, plan_length, doorway, "
+                "detect_stairs, find, set_floor per line")
     key, value = next(iter(obj.items()))
     if key == "cancel":
         return {"cancel": True} if value is True else "cancel must be true"
@@ -1318,12 +1820,20 @@ def parse_command_line(line: str) -> "dict | str":
         return _parse_follow(value)
     if key == "clear_costmaps":
         return _parse_clear_costmaps(value)
+    if key == "stairs_obstacles":
+        return _parse_stairs_obstacles(value)
     if key == "route_options":
         return _parse_route_options(value)
+    if key == "plan_length":
+        return _parse_plan_length(value)
     if key == "doorway":
         return _parse_doorway(value)
+    if key == "detect_stairs":
+        return _parse_detect_stairs(value)
     if key == "find":
         return _parse_find(value)
+    if key == "set_floor":
+        return _parse_set_floor(value)
     return f"unknown command {key!r}"
 
 
@@ -2859,6 +3369,10 @@ def parse_cloud_status(data) -> "dict | str":
     if not _finite(t):
         return "t must be a finite number"
     out["t"] = float(t)
+    # FLOORS: the floor whose cloud it runs on; absent from a node older than floors.
+    floor = obj.get("floor")
+    if type(floor) is int and floor >= 0:
+        out["floor"] = floor
     locate = obj.get("locate")
     if locate is None:
         out["locate"] = None
@@ -2952,6 +3466,21 @@ class LocaliserWatch:
             if self._status is None:
                 return None, None
             return self._status, now - self._at
+
+    def wait_floor(self, floor: int, timeout_s: float, clock=time.monotonic) -> bool:
+        """Wait until the latest status names `floor` (FLOORS). False after
+        `timeout_s`, or once the localiser is no longer the cloud one."""
+        deadline = clock() + timeout_s
+        with self._cond:
+            while True:
+                if self._mode != "cloud":
+                    return False
+                if self._status is not None and self._status.get("floor") == floor:
+                    return True
+                left = deadline - clock()
+                if left <= 0:
+                    return False
+                self._cond.wait(left)
 
     def locate_seq(self) -> int:
         """The latest finished locate's seq; -1 before any."""
@@ -3084,8 +3613,68 @@ def _parse_find(value) -> "dict | str":
     wait = value.get("wait_s", FIND_DEFAULT_WAIT_S)
     if not _finite(wait) or not 0 < wait <= FIND_WAIT_MAX_S:
         return f"find wait_s must be a number of seconds in (0, {FIND_WAIT_MAX_S:g}]"
-    return {"find": {"id": rid, "hint": hint, "radius_m": None if radius is None else float(radius),
-                     "whole_map": whole, "wait_s": float(wait)}}
+    floor = value.get("floor")
+    if floor is not None and not (type(floor) is int and floor >= 0):
+        return "find floor must be a floor index or null"
+    out = {"id": rid, "hint": hint, "radius_m": None if radius is None else float(radius),
+           "whole_map": whole, "wait_s": float(wait)}
+    if floor is not None:
+        out["floor"] = floor  # FLOORS; absent on a single-floor find, as before
+    return {"find": out}
+
+
+def _parse_set_floor(value) -> "dict | str":
+    if not isinstance(value, dict):
+        return "set_floor must be an object"
+    rid = _goal_id(value)
+    if isinstance(rid, str):
+        return rid
+    if rid is None:
+        return "set_floor needs an id"
+    floor = value.get("floor")
+    if not (type(floor) is int and floor >= 0):
+        return "set_floor floor must be a floor index"
+    map_id = value.get("map_id")
+    if not (isinstance(map_id, str) and map_id):
+        return "set_floor needs the map_id"
+    wait = value.get("wait_s", SET_FLOOR_WAIT_S)
+    if not _finite(wait) or not 0 < wait <= SET_FLOOR_WAIT_MAX_S:
+        return f"set_floor wait_s must be a number of seconds in (0, {SET_FLOOR_WAIT_MAX_S:g}]"
+    return {"set_floor": {"id": rid, "floor": floor, "map_id": map_id, "wait_s": float(wait)}}
+
+
+def floor_select_message(map_id: str, floor: int) -> str:
+    """FLOOR_SELECT_TOPIC's data: the localiser ignores another map's."""
+    return json.dumps({"map_id": map_id, "floor": int(floor)})
+
+
+def set_floor_result_line(request_id: int, floor: int, ok: bool, reason: "str | None") -> dict:
+    return {"set_floor_result": {"id": request_id, "floor": floor, "ok": bool(ok), "reason": reason}}
+
+
+class SetFloor:
+    """One set_floor (FLOORS), without ROS: `publish(floor)` sends the
+    selection on FLOOR_SELECT_TOPIC; `watch` is the LocaliserWatch."""
+
+    def __init__(self, watch: "LocaliserWatch", publish, emit, wait_s: float = SET_FLOOR_WAIT_S) -> None:
+        self._watch = watch
+        self._publish = publish
+        self._emit = emit
+        self._wait_s = wait_s
+
+    def run(self, request: dict) -> None:
+        rid, floor = request["id"], request["floor"]
+        wait_s = request.get("wait_s", self._wait_s)
+        self._publish(request["map_id"], floor)
+        if not self._watch.is_cloud():
+            self._emit(set_floor_result_line(rid, floor, True, None))
+            return
+        if self._watch.wait_floor(floor, wait_s):
+            self._emit(set_floor_result_line(rid, floor, True, None))
+            return
+        self._emit(set_floor_result_line(
+            rid, floor, False, f"the cloud localiser did not start on floor {floor}'s cloud within "
+            f"{wait_s:g}s (no cloud for that floor, or a localiser older than floors)"))
 
 
 def find_searched(hint, whole_map: bool) -> str:
@@ -3132,6 +3721,9 @@ def parse_finder_result(data) -> "dict | str":
     if obj.get("whole_map") not in (None, "agrees", "disagrees"):
         return f"unknown whole_map {obj.get('whole_map')!r}"
     out["searched"], out["whole_map"] = obj["searched"], obj.get("whole_map")
+    floor = obj.get("floor")
+    if type(floor) is int and floor >= 0:
+        out["floor"] = floor  # FLOORS: the floor it searched; absent from a finder older than floors
     return out
 
 
@@ -3268,10 +3860,16 @@ class CloudFind:
             body = {"token": token, "hint": hint, "whole_map": request["whole_map"]}
             if request["radius_m"] is not None:
                 body["radius_m"] = request["radius_m"]
+            floor = request.get("floor")
+            if floor is not None:
+                body["floor"] = floor
             self._send(body)
             answer = self._wait(token, deadline)
             if answer is None:
                 return say("unavailable", "timeout")
+            if floor is not None and answer.get("floor") != floor:
+                # FLOORS: a finder that did not search the floor asked for.
+                return say("refused", "no_map", dict(answer, accepted=False, reason="no_map"))
             if not answer["accepted"]:
                 return say("refused", answer["reason"], answer)
             pose = pose_tuple(answer["pose"])
@@ -3347,7 +3945,9 @@ def main() -> int:
     from nav2_msgs.msg import SpeedLimit
     from nav2_msgs.srv import ClearEntireCostmap, LoadMap
     from rcl_interfaces.msg import Log
-    from rcl_interfaces.srv import GetParameters
+    from rcl_interfaces.msg import Parameter as ParameterMsg
+    from rcl_interfaces.msg import ParameterType, ParameterValue
+    from rcl_interfaces.srv import GetParameters, SetParameters
     from std_msgs.msg import String
     from rclpy.action import ActionClient
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -3415,7 +4015,19 @@ def main() -> int:
     tf_buffer = Buffer()
     tf_listener = TransformListener(tf_buffer, node)
 
+    # STAIRS OBSTACLES: while true, the velocity sent up is the collision
+    # monitor's input (/cmd_vel_smoothed), not its output (/cmd_vel).
+    monitor_bypass = {"on": False}
+
     def on_cmd_vel(msg: "Twist") -> None:
+        if monitor_bypass["on"]:
+            return
+        vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
+        _emit({"cmd_vel": {"vx": vx, "vy": vy, "wz": wz, "t": time.monotonic()}})
+
+    def on_cmd_vel_smoothed(msg: "Twist") -> None:
+        if not monitor_bypass["on"]:
+            return
         vx, vy, wz = clamp_cmd_vel(msg.linear.x, msg.linear.y, msg.angular.z, max_speed)
         _emit({"cmd_vel": {"vx": vx, "vy": vy, "wz": wz, "t": time.monotonic()}})
 
@@ -3562,6 +4174,7 @@ def main() -> int:
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
+    node.create_subscription(Twist, "/cmd_vel_smoothed", on_cmd_vel_smoothed, 10)
 
     # speed_cap's answer, for the bridge's goal arrival (nav_supervisor
     # ARRIVAL): it publishes reliable + volatile, depth 10, as controller_server
@@ -4251,6 +4864,22 @@ def main() -> int:
 
     node.create_subscription(String, FINDER_RESULT_TOPIC, on_finder_result, finder_qos,
                              callback_group=MutuallyExclusiveCallbackGroup())
+
+    # FLOORS: the cloud localiser's floor. VOLATILE, never latched: the relay
+    # outlives nav restarts, and a localiser that starts later must take its
+    # floor from its launch (the choice file), never from an old selection.
+    floor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.VOLATILE)
+    floor_pub = node.create_publisher(String, FLOOR_SELECT_TOPIC, floor_qos)
+    set_floor = SetFloor(
+        localiser_watch,
+        lambda map_id, floor: floor_pub.publish(String(data=floor_select_message(map_id, floor))), _emit)
+
+    def run_set_floor(request: dict) -> None:
+        try:
+            set_floor.run(request)
+        except Exception as exc:  # noqa: BLE001 -- the bridge then hears no answer and says so
+            _emit({"error": f"set_floor failed: {exc!r}"})
     node.create_timer(1.0 / LOCALISER_CHECK_HZ, check_finder, callback_group=MutuallyExclusiveCallbackGroup())
 
     walk_monitor = WalkMonitor(
@@ -4463,6 +5092,71 @@ def main() -> int:
             _emit({"error": f"route options: {live.skipped_updates} local costmap update(s) did not fit its grid"})
         return live, None
 
+    def planner_length(request: dict) -> "float | None":
+        """PLAN LENGTH's first answer: planner_server's plan length, or None
+        (no server, a walk goal active, refused, failed, out of time)."""
+        if tracker.active() is not None:
+            return None  # never preempt the navigator's own planning
+        if not planner_client.wait_for_server(timeout_sec=PREPLAN_SERVER_WAIT_S):
+            return None
+        done = threading.Event()
+        out: dict = {"length": None, "handle": None}
+
+        def on_result(future) -> None:
+            try:
+                response = future.result()
+                if response.status == STATUS_SUCCEEDED:
+                    out["length"] = path_length_m(plan_in_map(response.result.path))
+            except Exception:  # noqa: BLE001 -- the grid answers instead
+                pass
+            done.set()
+
+        def on_response(future) -> None:
+            try:
+                handle = future.result()
+                if not handle.accepted:
+                    done.set()
+                    return
+                out["handle"] = handle
+                handle.get_result_async().add_done_callback(on_result)
+            except Exception:  # noqa: BLE001
+                done.set()
+
+        key = uuid.uuid4().bytes
+        path_feed.ignore(key)  # not one of a goal's own attempts
+        goal = ComputePathToPose.Goal()
+        gx, gy = request["goal"]
+        goal.goal = stamped(gx, gy, 0.0)
+        goal.planner_id = PREPLAN_PLANNER_ID
+        start = request.get("start")
+        if start is not None:
+            goal.start = stamped(start[0], start[1], 0.0)
+            goal.use_start = True
+        else:
+            goal.use_start = False
+        planner_client.send_goal_async(goal, goal_uuid=UUID(uuid=list(key))).add_done_callback(on_response)
+        if not done.wait(PLAN_LENGTH_PLANNER_S) and out["handle"] is not None:
+            out["handle"].cancel_goal_async()
+        return out["length"]
+
+    def run_plan_length(request: dict) -> None:
+        """PLAN LENGTH: always answered."""
+        try:
+            try:
+                length = planner_length(request)
+            except Exception as exc:  # noqa: BLE001 -- the grid still answers
+                _emit({"error": f"plan length: planner failed: {exc!r}"})
+                length = None
+            if length is not None:
+                _emit(plan_length_result_line(request["id"], length, "planner", None))
+                return
+            with state_lock:
+                pose = state["pose"]
+            _emit(plan_length_grid_job(request, plan_grid(), pose))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"plan length failed: {exc!r}"})
+            _emit(plan_length_result_line(request["id"], None, None, "failed"))
+
     def run_route_options(request: dict) -> None:
         try:
             try:
@@ -4488,6 +5182,165 @@ def main() -> int:
             _emit({"error": f"doorway failed: {exc!r}"})
             _emit({"doorway_result": {"id": request["id"], "state": "unknown", "reason": repr(exc)}})
 
+
+    # STAIRS DETECTION: subscribed on the first detect_stairs, and idle
+    # between requests (the callbacks only keep the newest bytes while a
+    # session runs). The lidar is PointCloud2 while navigating.
+    from sensor_msgs.msg import Imu as StairImu
+    from sensor_msgs.msg import PointCloud2
+
+    stair_cfg = stair_mount_config()
+    stairs = {"session": None, "subscribed": False, "lidar": None, "depth": None, "imu": [], "warned": False}
+    stair_lock = threading.Lock()
+
+    def on_stair_lidar(raw) -> None:
+        if stairs["session"] is not None:
+            stairs["lidar"] = (raw, time.monotonic())
+
+    def on_stair_depth(raw) -> None:
+        if stairs["session"] is not None:
+            stairs["depth"] = (raw, time.monotonic())
+
+    def on_stair_imu(raw) -> None:
+        if stairs["session"] is None:
+            return
+        try:
+            msg = deserialize_message(raw, StairImu)
+            a = msg.linear_acceleration
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            with stair_lock:
+                buf = stairs["imu"]
+                buf.append((t, a.x, a.y, a.z))
+                if len(buf) > 600:          # 3 s at 200 Hz
+                    del buf[:len(buf) - 600]
+        except Exception as exc:  # noqa: BLE001 -- a callback must never raise
+            if not stairs["warned"]:
+                stairs["warned"] = True
+                _emit({"error": f"stairs imu unreadable: {exc!r}"})
+
+    def stair_subscribe() -> None:
+        with stair_lock:
+            if stairs["subscribed"]:
+                return
+            stairs["subscribed"] = True
+        # The executor rebuilds its wait set on every turn, and its timers
+        # turn it several times a second, so subscriptions made here are
+        # picked up within a fraction of a second.
+        node.create_subscription(PointCloud2, STAIR_LIDAR_TOPIC, on_stair_lidar, qos_profile_sensor_data,
+                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        node.create_subscription(StairImu, STAIR_IMU_TOPIC, on_stair_imu, qos_profile_sensor_data,
+                                 callback_group=MutuallyExclusiveCallbackGroup(), raw=True)
+        if stair_cfg["depth_topic"]:
+            node.create_subscription(PointCloud2, stair_cfg["depth_topic"], on_stair_depth,
+                                     qos_profile_sensor_data, callback_group=MutuallyExclusiveCallbackGroup(),
+                                     raw=True)
+
+    def stair_cloud(raw):
+        """(points (N, 3) float32 in the cloud's own frame, frame_id, stamp)."""
+        import survey_map  # numpy: never at module level
+
+        msg = deserialize_message(raw, PointCloud2)
+        points = survey_map.xyz_from_cloud(msg.fields, bytes(msg.data), msg.point_step,
+                                           msg.width * msg.height, bool(msg.is_bigendian))
+        return points, msg.header.frame_id, Time.from_msg(msg.header.stamp)
+
+    def stair_pose_at(stamp: "Time"):
+        """The robot's map pose at `stamp`, or None (STAIR_POSE_MAX_SKEW_S)."""
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, stamp, timeout=Duration(seconds=0.2))
+        except Exception:  # noqa: BLE001 -- not at that time: the latest, if near enough
+            try:
+                tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+            except Exception:  # noqa: BLE001 -- no map pose at all
+                return None
+            skew = abs(Time.from_msg(tf.header.stamp).nanoseconds - stamp.nanoseconds) * 1e-9
+            if skew > STAIR_POSE_MAX_SKEW_S:
+                return None
+        tr, ro = tf.transform.translation, tf.transform.rotation
+        return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
+
+    def stair_depth_body():
+        """The newest depth cloud in base_link (not levelled) and the camera's
+        position there, or None."""
+        import numpy as np
+
+        newest = stairs["depth"]
+        if newest is None or time.monotonic() - newest[1] > STAIR_FRAME_MAX_AGE_S:
+            return None
+        points, frame_id, _ = stair_cloud(newest[0])
+        tf = tf_buffer.lookup_transform(BASE_FRAME, frame_id, Time())
+        tr, ro = tf.transform.translation, tf.transform.rotation
+        x, y, z, w = ro.x, ro.y, ro.z, ro.w
+        rot = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        origin = np.array([tr.x, tr.y, tr.z])
+        return np.asarray(points, float) @ rot.T + origin, origin
+
+    def stair_frame(session: "StairSession", newest) -> None:
+        points, _, stamp = stair_cloud(newest[0])
+        pose = stair_pose_at(stamp)
+        if pose is None:
+            session.skip("no map pose at the cloud's time")
+            return
+        t = stamp.nanoseconds * 1e-9
+        half = STAIR_IMU_WINDOW_S / 2.0
+        with stair_lock:
+            samples = [s[1:] for s in stairs["imu"] if abs(s[0] - t) <= half]
+        depth = None
+        if stair_cfg["depth_topic"]:
+            try:
+                depth = stair_depth_body()
+            except Exception as exc:  # noqa: BLE001 -- the depth camera is never required
+                depth = None
+                session.skip(f"depth unreadable: {exc!r}")
+        depth_points, depth_origin = depth if depth is not None else (None, None)
+        session.add(points, stair_accel_g(samples), pose, newest[1], depth_points, depth_origin)
+
+    def run_detect_stairs(request: dict) -> None:
+        """STAIRS DETECTION: always answered, null with a reason when not seen."""
+        rid = request["id"]
+        try:
+            session = StairSession(request, stair_cfg, time.monotonic())
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"detect_stairs failed: {exc!r}"})
+            _emit(detect_stairs_result_line(rid, None, repr(exc), 0))
+            return
+        with stair_lock:
+            previous, stairs["session"] = stairs["session"], session
+            stairs["imu"] = []
+        if previous is not None:
+            previous.superseded = True
+        _note(f"detect_stairs {rid}: {request['direction']}, floor_z_m {request['floor_z_m']}, "
+              f"prior {'yes' if request['prior'] else 'no'}, up to {request['timeout_s']:g} s")
+        last = None
+        try:
+            stair_subscribe()
+            while True:
+                now = time.monotonic()
+                if session.superseded:
+                    _emit(detect_stairs_result_line(rid, None, "superseded", session.frames, session.ms))
+                    return
+                if session.done(now):
+                    break
+                newest = stairs["lidar"]
+                if newest is None or newest is last or now - newest[1] > STAIR_FRAME_MAX_AGE_S:
+                    time.sleep(0.05)
+                    continue
+                last = newest
+                started = time.monotonic()
+                stair_frame(session, newest)
+                pause = 1.0 / STAIR_DETECT_HZ - (time.monotonic() - started)
+                time.sleep(max(0.0, min(pause, session.deadline - time.monotonic())))
+            _emit(session.result_line(time.monotonic()))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            _emit({"error": f"detect_stairs failed: {exc!r}"})
+            _emit(detect_stairs_result_line(rid, None, repr(exc), session.frames, session.ms))
+        finally:
+            with stair_lock:
+                if stairs["session"] is session:
+                    stairs["session"], stairs["lidar"], stairs["depth"] = None, None, None
+
     clear_group = MutuallyExclusiveCallbackGroup()
     clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)
                      for service in CLEAR_COSTMAP_SERVICES}
@@ -4506,6 +5359,75 @@ def main() -> int:
 
     def run_clear_costmaps(request: dict) -> None:
         _emit(clear_costmaps_job(request, call_clear))
+
+    # STAIRS OBSTACLES: one SetParameters client per costmap node.
+    param_clients = {name: node.create_client(SetParameters, f"{name}/set_parameters", callback_group=clear_group)
+                     for name in {n for n, _p in STAIRS_OBSTACLE_PARAMS}}
+
+    def call_set_param(target: str, name: str, value: bool, wait_s: float = SET_PARAM_WAIT_S) -> "str | None":
+        client = param_clients[target]
+        if not client.wait_for_service(timeout_sec=wait_s):
+            return f"not available within {wait_s:g}s"
+        request = SetParameters.Request()
+        request.parameters = [ParameterMsg(name=name, value=ParameterValue(
+            type=ParameterType.PARAMETER_BOOL, bool_value=bool(value)))]
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _future: answered.set())
+        if not answered.wait(SET_PARAM_CALL_S):
+            future.cancel()
+            return f"no answer within {SET_PARAM_CALL_S:g}s"
+        results = future.result().results if future.result() is not None else []
+        if results and results[0].successful:
+            return None
+        reason = results[0].reason if results else "no result"
+        if "declared" in (reason or "").lower():
+            return "absent"
+        return reason or "refused"
+
+    def set_bypass(flag: bool) -> None:
+        monitor_bypass["on"] = bool(flag)
+        _emit({"error": f"stairs: collision monitor {'BYPASSED' if flag else 'back in the path'}"})
+
+    # One switch at a time, in the order the lines came (a FIFO and one
+    # worker): a slow "off", or the start-up restore, never lands after the
+    # "on" that followed it.
+    import queue as _queue
+    stairs_jobs: "_queue.Queue" = _queue.Queue()
+
+    def run_stairs_obstacles(request: dict) -> None:
+        try:
+            _emit(stairs_obstacles_job(request, call_set_param, set_bypass))
+        except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
+            monitor_bypass["on"] = False
+            _emit({"stairs_obstacles_result": {"id": request["id"], "on": request["on"], "ok": False,
+                                               "reason": repr(exc), "absent": []}})
+
+    def restore_stairs_obstacles() -> None:
+        # A bridge that died mid-staircase left the layers off in the nav
+        # stack, which outlives this child: put them back once it answers.
+        try:
+            answer = stairs_obstacles_job(
+                {"id": 0, "on": True},
+                lambda target, name, value: call_set_param(target, name, value, wait_s=STAIRS_RESTORE_WAIT_S),
+                lambda flag: monitor_bypass.__setitem__("on", bool(flag)))
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {exc!r}"})
+            return
+        body = answer["stairs_obstacles_result"]
+        if not body["ok"]:
+            _emit({"error": f"stairs: putting the obstacle layers back on at start failed: {body['reason']}"})
+
+    def stairs_worker() -> None:
+        while True:
+            job, arg = stairs_jobs.get()
+            try:
+                job(*arg)
+            except Exception as exc:  # noqa: BLE001 -- the worker must live on
+                _emit({"error": f"stairs obstacles worker: {exc!r}"})
+
+    stairs_jobs.put((restore_stairs_obstacles, ()))
+    threading.Thread(target=stairs_worker, name="stairs-obstacles", daemon=True).start()
 
     # LOADING A MAP: one client per map server, answered on their own group.
     load_map_group = MutuallyExclusiveCallbackGroup()
@@ -4731,11 +5653,18 @@ def main() -> int:
                 elif "clear_costmaps" in command:
                     threading.Thread(target=run_clear_costmaps, args=(command["clear_costmaps"],),
                                      name="clear-costmaps", daemon=True).start()
+                elif "stairs_obstacles" in command:
+                    stairs_jobs.put((run_stairs_obstacles, (command["stairs_obstacles"],)))
                 elif "route_options" in command:
                     # Its own thread: up to budget_s of search must not hold up
                     # a cancel read after it (OTHER WAYS).
                     threading.Thread(target=run_route_options, args=(command["route_options"],),
                                      name="route-options", daemon=True).start()
+                elif "plan_length" in command:
+                    # Its own thread (PLAN LENGTH): up to a second for the
+                    # planner, then the grid, must not hold up a cancel.
+                    threading.Thread(target=run_plan_length, args=(command["plan_length"],),
+                                     name="plan-length", daemon=True).start()
                 elif "cancel" in command:
                     cancel_goal()
                 elif "skip_wait" in command:
@@ -4757,11 +5686,20 @@ def main() -> int:
                     # costmap must not hold up a cancel read after it.
                     threading.Thread(target=run_doorway, args=(command["doorway"],),
                                      name="doorway", daemon=True).start()
+                elif "detect_stairs" in command:
+                    # Its own thread (STAIRS DETECTION): seconds of frames
+                    # must hold up neither a cancel nor the worker.
+                    threading.Thread(target=run_detect_stairs, args=(command["detect_stairs"],),
+                                     name="detect-stairs", daemon=True).start()
                 elif "find" in command:
                     # Its own thread (THE 3-D FINDER): a whole-map search takes
                     # seconds, and must hold up neither a cancel nor the worker.
                     threading.Thread(target=run_find, args=(command["find"],),
                                      name="cloud-find", daemon=True).start()
+                elif "set_floor" in command:
+                    # Its own thread (FLOORS): it may wait for the localiser.
+                    threading.Thread(target=run_set_floor, args=(command["set_floor"],),
+                                     name="set-floor", daemon=True).start()
                 else:
                     worker.submit("locate_check", check_pose, command["locate_check"])
             except Exception as exc:  # noqa: BLE001 -- one bad command must not end the child

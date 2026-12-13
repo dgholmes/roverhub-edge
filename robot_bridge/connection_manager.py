@@ -192,6 +192,12 @@ class ConnectionManager:
         # at start and after a switch, True after a placement the lidar
         # vouched for. Sent as None without nav.
         self.nav_localised: Optional[bool] = None
+        # Multi-floor maps (0.0.45), set by main: the floor nav runs on, every
+        # held floor's content hash and the building record's hash. Sent as
+        # None / {} without nav.
+        self.nav_floor_index: Optional[int] = None
+        self.nav_floor_hashes: dict = {}
+        self.building_hash: Optional[str] = None
         # Survey recordings on this device and its free disk (0.0.29), set by
         # main's RecordingsWatcher (recordings.py): KeptRecording dicts, newest
         # first, and GB. [] and None until the first scan ("not reported").
@@ -425,6 +431,12 @@ class ConnectionManager:
             # Whether nav is localised on its map now (0.0.29): the console's
             # "robot placed" row. An older backend ignores it.
             "nav_localised": self.nav_localised if self._config.nav_enabled else None,
+            # Multi-floor maps (0.0.45): the active floor, every floor held and
+            # its hash, the building record's hash -- so the console knows
+            # which floors a SET_FLOOR can reach. An older backend ignores them.
+            "nav_floor_index": self.nav_floor_index if self._config.nav_enabled else None,
+            "nav_floor_hashes": dict(self.nav_floor_hashes) if self._config.nav_enabled else {},
+            "building_hash": self.building_hash if self._config.nav_enabled else None,
             # Cameras the bridge sends to a stabilised go2rtc stream (0.0.30),
             # so the console can say the picture is steadied on the device.
             # Only real on the rtsp path, where go2rtc runs. An older backend

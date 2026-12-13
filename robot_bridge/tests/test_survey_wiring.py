@@ -469,7 +469,13 @@ def test_main_wires_the_survey_into_the_gate_the_sender_and_the_loop():
     src = inspect.getsource(main.run)
     # survey/status goes out through a wrapper that also tells the recordings
     # watcher when the state changes (recordings.py, 0.0.29)
-    assert "build_survey_controller(config, publish_survey_status, connection.publish_survey_map)" in src
+    assert ("build_survey_controller(config, publish_survey_status, connection.publish_survey_map,\n"
+            "                                     recording_fetcher=recording_fetcher)") in src
+    # the recordings are copied to the server, paused while a survey or a run
+    # is active, and poked when a survey's processing ends (recording_upload.py)
+    assert "(survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)" in src
+    assert 'status.state in ("done", "failed")' in src and "recording_uploader.poke()" in src
+    assert "recording_uploader.run(drive_stop)" in src
     assert "connection.publish_survey_status(status)" in src
     assert "safety.survey_source = lambda: survey is not None and survey.lidar_held" in src
     assert "survey=survey," in src and "calibration=calibration," in src

@@ -54,6 +54,16 @@ WHAT IT DOES
 
 Every refusal has a reason in the status; nothing is applied silently.
 
+FLOORS (multi-floor maps, 0.0.45). Given `floor_dir`, `map_id` and `floor`
+(nav.launch.py, from the console's map choice), the status names the floor it
+runs on (`"floor": n`), and /cloud_localiser/floor (floor_clouds.py) swaps it
+in place: the new floor's prepared map is loaded from its cache (built if
+there is none -- slow, which the bridge's swap then refuses for), and a fresh
+LocaliserCore starts on it holding its start-up search for SWAP_STARTUP_HOLD_S,
+because the bridge's /initialpose on the new floor follows at once. Until the
+new map is ready the old floor's core keeps running, and the status keeps
+naming the old floor. Without `floor_dir` nothing here changes.
+
 The decisions are `LocaliserCore`'s, which imports no ROS: the tests and the
 bag replay (localiser/replay_node.py) drive it directly. `main` is the rclpy
 shell round it.
@@ -80,6 +90,7 @@ from typing import Callable, List, Optional, Sequence, Tuple  # noqa: E402
 import numpy as np  # noqa: E402
 
 from nav_stack import cloud_localiser as cl  # noqa: E402
+from nav_stack import floor_clouds  # noqa: E402
 
 Pose3 = Tuple[float, float, float]           # x, y, yaw (planar)
 
@@ -88,12 +99,18 @@ LOCATE_HINT_RADIUS_M = 3.0
 STARTUP_RETRY_S = 30.0
 LOST_REFUSALS = 2
 LOST_LOW_FIT_S = 3.0
-LOST_RADII_M = (1.0, 2.0, 3.0, 3.0)     # then the whole map, then 3 m again
+LOST_RADII_M = (1.0, 2.0, 3.0, 3.0)
+# A re-locate on a staircase may move the lidar's height at most this far from
+# where it was tracked (2026-12-12): a riser is 0.17 m, a storey 3.7 m.
+ELEVATED_Z_STEP_M = 0.5     # then the whole map, then 3 m again
 CROWD_LOST_S = 20.0
 CROWD_LOST_M = 2.0
 IMU_WINDOW_S = 1.0
 IMU_STALE_S = 2.0
 STATUS_EVERY_S = 1.0
+# After a floor swap the bridge publishes /initialpose on the new floor at once;
+# a whole-map start-up search meanwhile would only hold that up.
+SWAP_STARTUP_HOLD_S = 15.0
 
 
 # --- planar poses ---------------------------------------------------------------------
@@ -175,7 +192,8 @@ class LocaliserCore:
     node calls it from its one worker thread, plus `initial_pose` from a
     callback, which only sets a field under the GIL."""
 
-    def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, cmap: cl.CloudMap, clock: Callable[[], float] = time.monotonic,
+                 startup_hold_s: float = 0.0, seq: int = 0, z_seed: Optional[float] = None):
         self.cmap = cmap
         self.clock = clock
         self.state = "starting"
@@ -188,16 +206,26 @@ class LocaliserCore:
         self.weak: list = []
         self.last_pose: Optional[Pose3] = None
         self.locate_info: Optional[dict] = None
-        self._seq = 0
+        # A floor swap's core carries the old one's seq on: the bridge waits
+        # for a locate NEWER than the last it saw (nav_relay_process).
+        self._seq = int(seq)
         self._hint: Optional[Tuple[Pose3, float]] = None   # (base pose, when)
         self._refusals = 0
         self._low_fit_since: Optional[float] = None
         self._crowd_since: Optional[float] = None
         self._crowd_from: Optional[Pose3] = None
         self._lost_tries = 0
-        self._next_startup = 0.0
+        # A floor swap's core waits startup_hold_s for /initialpose first.
+        self._next_startup = clock() + startup_hold_s if startup_hold_s > 0 else 0.0
         self.track_seconds: List[float] = []
         self.locate_seconds: List[float] = []
+        # A floor swap on a staircase (2026-12-12): the lidar's height carried
+        # from the old floor through the placements, for the first Set
+        # position -- the floor under the scan there is a step or the floor
+        # above, not this map's floor, and a search at this map's floor height
+        # never places it (simulated: switching to 2F standing at the top of
+        # PICT's stairs on 3F never localised). None: not elevated on this map.
+        self._z_seed: Optional[float] = z_seed if cl.elevated(cmap, z_seed) else None
 
     # -- inputs ----------------------------------------------------------------------
 
@@ -222,8 +250,9 @@ class LocaliserCore:
         if self._hint is not None:
             hint, _ = self._hint
             self._hint = None
+            z_seed, self._z_seed = self._z_seed, None
             return self._locate(frame, base_to_lidar(hint, frame.mount, 0.0)[:2],
-                                LOCATE_HINT_RADIUS_M, "initialpose", hint)
+                                LOCATE_HINT_RADIUS_M, "initialpose", hint, z_hint=z_seed)
         if self.map_odom is None:
             if now < self._next_startup:
                 return Update(None)
@@ -302,6 +331,14 @@ class LocaliserCore:
         pred = self.predict(frame)
         k = self._lost_tries
         self._lost_tries += 1
+        if cl.elevated(self.cmap, self.lidar_z):
+            # Lost on a staircase (cloud_localiser ELEVATED_M): it cannot have
+            # been carried off it unseen, and the whole map only knows the
+            # floor -- on 2026-12-11's recording it put a robot on the landing
+            # onto the 2F floor 4 m away. Local searches at its own height only.
+            radius = LOST_RADII_M[min(k, len(LOST_RADII_M) - 1)]
+            return self._locate(frame, pred[:2], radius, "lost", lidar_to_base(pred, frame.mount),
+                                z_hint=self.lidar_z)
         if k < len(LOST_RADII_M):
             return self._locate(frame, pred[:2], LOST_RADII_M[k], "lost", lidar_to_base(pred, frame.mount))
         if k == len(LOST_RADII_M):
@@ -309,13 +346,23 @@ class LocaliserCore:
         self._lost_tries = len(LOST_RADII_M) - 1     # back to 3 m, whole map every other
         return self._locate(frame, pred[:2], LOST_RADII_M[-1], "lost", lidar_to_base(pred, frame.mount))
 
-    def _locate(self, frame: Frame, hint_xy, radius, source: str, hint_base: Optional[Pose3]) -> Update:
+    def _locate(self, frame: Frame, hint_xy, radius, source: str, hint_base: Optional[Pose3],
+                z_hint: Optional[float] = None) -> Update:
         if radius is None:
             res = cl.locate(self.cmap, frame.scan)
         else:
-            res = cl.locate(self.cmap, frame.scan, hint_xy=hint_xy, radius_m=radius)
+            res = cl.locate(self.cmap, frame.scan, hint_xy=hint_xy, radius_m=radius, z_hint=z_hint)
         confirm = ""
-        if res.accepted and source == "lost" and radius is not None:
+        if res.accepted and z_hint is not None and abs(res.pose[2] - z_hint) > ELEVATED_Z_STEP_M:
+            # A re-locate on a staircase that moved the robot up or down a storey.
+            res.accepted, res.reason = False, "ambiguous"
+            confirm = " (height {:.2f} m, was {:.2f} m: refused)".format(res.pose[2], z_hint)
+        elif res.accepted and source == "lost" and radius is not None and z_hint is not None:
+            # On a staircase the whole map cannot agree or disagree (it only
+            # searches the floor): the local answer stands on its own fit and
+            # rival ratio, at the height the robot was tracked at.
+            confirm = " (on a staircase: no whole-map check)"
+        elif res.accepted and source == "lost" and radius is not None:
             # A robot that is lost may have been carried anywhere: if its true
             # square is not among a local search's candidates a wrong place can
             # win clearly (README, Risks). Measured in
@@ -465,12 +512,14 @@ def _sha256(path) -> str:
     return h.hexdigest()
 
 
-def cache_path_for(cloud_pcd, planning_yaml: Optional[str]) -> Path:
+def cache_path_for(cloud_pcd, planning_yaml: Optional[str], extra_key: Optional[str] = None) -> Path:
     """<cloud>.<key>.localiser.npz, key = sha256 of the cloud, the planning
     grid's yaml and image (they decide the candidates) and MAP_FORMAT."""
     h = hashlib.sha256()
     h.update(_sha256(cloud_pcd).encode())
     h.update(str(cl.MAP_FORMAT).encode())
+    if extra_key:
+        h.update(("stairwells:" + extra_key).encode())    # floor_clouds.stairwell_extension
     if planning_yaml:
         h.update(_sha256(planning_yaml).encode())
         try:
@@ -484,12 +533,32 @@ def cache_path_for(cloud_pcd, planning_yaml: Optional[str]) -> Path:
     return cloud.with_name("{}.{}.localiser.npz".format(cloud.stem, h.hexdigest()[:16]))
 
 
+def floor_extension(floor_dir: str, map_id: str, floor: Optional[int], log: Callable[[str], None] = print):
+    """floor_clouds.stairwell_extension for this floor, or None (and why, logged)."""
+    if not floor_dir or not map_id or floor is None:
+        return None
+    why: list = []
+    try:
+        ext = floor_clouds.stairwell_extension(floor_dir, map_id, int(floor), read_pcd_xyz, band=cl.MAP_Z_BAND,
+                                               why=why)
+    except Exception as error:  # noqa: BLE001 -- the floor alone, as before
+        log("floor {}: no stairwell columns ({})".format(floor, error))
+        return None
+    if ext is not None:
+        log("floor {}: {:,} points of the neighbouring floors in {} stairwell column(s)".format(
+            floor, len(ext[0]), len(ext[1])))
+    if why:
+        log("floor {}: {}: {}".format(floor, "stairwell columns left out" if ext is not None
+                                      else "no stairwell columns", "; ".join(why)))
+    return ext
+
+
 def load_or_build_map(cloud_pcd, planning_yaml: Optional[str] = None,
-                      log: Callable[[str], None] = print) -> cl.CloudMap:
+                      log: Callable[[str], None] = print, extension=None) -> cl.CloudMap:
     """The prepared map: from the cache when there is one for exactly this
     cloud and grid, otherwise built and cached (best effort: a read-only
     folder only costs the next start the build)."""
-    cache = cache_path_for(cloud_pcd, planning_yaml)
+    cache = cache_path_for(cloud_pcd, planning_yaml, extension[2] if extension is not None else None)
     if cache.is_file():
         try:
             t0 = time.perf_counter()
@@ -508,7 +577,16 @@ def load_or_build_map(cloud_pcd, planning_yaml: Optional[str] = None,
         except Exception as error:  # noqa: BLE001 -- the cloud's guess instead
             log("planning grid {} unreadable for candidates ({}); using the cloud's guess".format(
                 planning_yaml, error))
-    cmap = cl.build_map(read_pcd_xyz(cloud_pcd), walkable_xy=walk)
+    points = read_pcd_xyz(cloud_pcd)
+    if extension is None:
+        cmap = cl.build_map(points, walkable_xy=walk)
+    else:
+        # The floor's own height from its own points: the column's would move
+        # estimate_floor's median.
+        thin = cl.voxel_downsample(points, cl.MAP_VOXEL_M)
+        floor_z = cl.estimate_floor(thin, below=float(np.median(thin[:, 2])))
+        cmap = cl.build_map(np.concatenate([points, extension[0]]), floor_z=floor_z, walkable_xy=walk,
+                            tall=extension[1])
     log("map built from {}: {:,} points, {} candidate squares, floor z {:.2f}, in {:.1f} s".format(
         cloud_pcd, len(cmap.points), len(cmap.walkable_xy), cmap.floor_z, time.perf_counter() - t0))
     try:
@@ -581,8 +659,11 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
         ("transform_tolerance", 1.0),        # AMCL's default: map -> odom is stamped this far ahead
         ("tf_rate_hz", 20.0),
         ("floor_slope_x", 0.1035), ("floor_slope_y", 0.0),   # nav2_quad.yaml's, while no IMU
+        # FLOORS: every floor's cloud beside the map; empty = cloud_pcd alone.
+        ("floor_dir", ""), ("map_id", ""), ("floor", 0),
     ])}
     log = node.get_logger()
+    floors_on = bool(str(p["floor_dir"]) and str(p["map_id"]))
     latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
     status_pub = node.create_publisher(String, "/cloud_localiser/status", latched)
@@ -593,7 +674,8 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
     level = ImuLevel(level_rotation(float(p["floor_slope_x"]), float(p["floor_slope_y"])))
 
     shared = {"core": None, "busy": False, "frames": 0, "status_t": 0.0, "status": None,
-              "cpu": (time.process_time(), time.monotonic()), "cpu_share": None, "level": "fixed"}
+              "cpu": (time.process_time(), time.monotonic()), "cpu_share": None, "level": "fixed",
+              "floor": int(p["floor"]), "swapping": None, "wanted": int(p["floor"])}
     lock = threading.Lock()
 
     def ros_now() -> float:
@@ -614,25 +696,107 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
             shared["cpu"] = (c1, w1)
         data["cpu_share"] = shared["cpu_share"]     # of one core, the whole process
         data["levelling"] = shared["level"]
-        key = json.dumps({k: data.get(k) for k in ("state", "reason", "locate")}, sort_keys=True)
+        if floors_on:
+            data["floor"] = shared["floor"]     # FLOORS: the floor whose cloud it runs on
+        key = json.dumps({k: data.get(k) for k in ("state", "reason", "locate", "floor")}, sort_keys=True)
         if force or key != shared["status"] or now - shared["status_t"] >= STATUS_EVERY_S:
             shared["status"], shared["status_t"] = key, now
             status_pub.publish(String(data=json.dumps(data)))
+
+    def prepare_floors() -> None:
+        """Every other floor's prepared map cached once, at the lowest
+        priority, so a swap only has to load it (FLOORS)."""
+        try:
+            os.nice(19)    # this thread only, on Linux: tracking comes first
+        except (AttributeError, OSError):
+            pass
+        for index, fc in sorted(floor_clouds.floor_clouds(str(p["floor_dir"]), str(p["map_id"])).items()):
+            if index == int(p["floor"]):
+                continue
+            try:
+                ext = floor_extension(str(p["floor_dir"]), str(p["map_id"]), index, log.info)
+                if not cache_path_for(fc.pcd, fc.planning_yaml, ext[2] if ext else None).is_file():
+                    log.info("floor {}: preparing its map once, in the background".format(index))
+                    load_or_build_map(fc.pcd, fc.planning_yaml, log.info, ext)
+            except Exception as error:  # noqa: BLE001 -- a swap will try (and say) again
+                log.error("floor {}: preparing its map failed: {}".format(index, error))
 
     def build() -> None:
         try:
             cloud = str(p["cloud_pcd"])
             if not cloud or not Path(cloud).is_file():
                 raise FileNotFoundError("no cloud at cloud_pcd='{}' (NAV_CLOUD_PCD)".format(cloud))
-            cmap = load_or_build_map(cloud, str(p["planning_yaml"]) or None, log.info)
+            ext = (floor_extension(str(p["floor_dir"]), str(p["map_id"]), int(p["floor"]), log.info)
+                   if floors_on else None)
+            cmap = load_or_build_map(cloud, str(p["planning_yaml"]) or None, log.info, ext)
             with lock:
                 shared["core"] = LocaliserCore(cmap)
             log.info("ready: {:,} map points, waiting for a frame".format(len(cmap.points)))
+            if floors_on:
+                threading.Thread(target=prepare_floors, name="cloud_localiser_floors", daemon=True).start()
         except Exception as error:  # noqa: BLE001 -- say why, then exit for respawn
             log.fatal("cannot prepare the map: {}".format(error))
             os._exit(1)
 
     threading.Thread(target=build, name="cloud_localiser_build", daemon=True).start()
+
+    def swap_floor(floor: int) -> None:
+        """Load floor `floor`'s map, then run on it (FLOORS)."""
+        try:
+            fc = floor_clouds.floor_cloud(str(p["floor_dir"]), str(p["map_id"]), floor)
+            if fc is None:
+                log.error("floor {}: no localisation cloud of map {} in {}; staying on floor {}".format(
+                    floor, p["map_id"], p["floor_dir"], shared["floor"]))
+                return
+            cmap = load_or_build_map(fc.pcd, fc.planning_yaml, log.info,
+                                     floor_extension(str(p["floor_dir"]), str(p["map_id"]), floor, log.info))
+            with lock:
+                if shared["wanted"] != floor:
+                    # The bridge gave up meanwhile and put another floor back
+                    # (floor_switch.py restore): never swap under it.
+                    log.warn("floor {} loaded, but floor {} is wanted now: not swapped".format(
+                        floor, shared["wanted"]))
+                    return
+                old = shared["core"]
+                z_seed = floor_clouds.carry_height(str(p["floor_dir"]), str(p["map_id"]), shared["floor"], floor,
+                                                   old.lidar_z if old is not None else None)
+                shared["core"] = LocaliserCore(cmap, startup_hold_s=SWAP_STARTUP_HOLD_S,
+                                               seq=old._seq if old is not None else 0, z_seed=z_seed)
+                shared["floor"] = floor
+            log.info("floor {}: running on {} ({:,} map points)".format(floor, fc.pcd, len(cmap.points)))
+            publish_status(force=True)
+        except Exception as error:  # noqa: BLE001 -- the old floor keeps running; the bridge times out
+            log.error("floor {}: cannot prepare its map ({}); staying on floor {}".format(
+                floor, error, shared["floor"]))
+        finally:
+            with lock:
+                shared["swapping"] = None
+                again = shared["wanted"] if shared["wanted"] not in (shared["floor"], floor) else None
+                if again is not None:
+                    shared["swapping"] = again
+            if again is not None:
+                threading.Thread(target=swap_floor, args=(again,), name="cloud_localiser_floor",
+                                 daemon=True).start()
+
+    def on_floor_select(msg) -> None:
+        if not floors_on:
+            return
+        floor = floor_clouds.parse_floor_select(msg.data, str(p["map_id"]))
+        if isinstance(floor, str):
+            log.warn("floor selection ignored: {}".format(floor))
+            return
+        with lock:
+            shared["wanted"] = floor
+            if floor == shared["floor"] or shared["swapping"] is not None:
+                # Already there, or a load is under way: swap_floor reads
+                # `wanted` when it ends and swaps (or not) to it then.
+                start = False
+            else:
+                shared["swapping"], start = floor, True
+        if not start:
+            publish_status(force=True)
+            return
+        threading.Thread(target=swap_floor, args=(floor,), name="cloud_localiser_floor", daemon=True).start()
 
     def lookup(target: str, source: str, stamp: Optional[Time]):
         try:
@@ -736,6 +900,9 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is Lo
         callback_group=sensors)
     node.create_subscription(PoseWithCovarianceStamped, "/initialpose", on_initialpose, 10,
                              callback_group=sensors)
+    node.create_subscription(String, floor_clouds.FLOOR_SELECT_TOPIC, on_floor_select, QoSProfile(
+        history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.VOLATILE), callback_group=timers)
     node.create_timer(1.0 / float(p["tf_rate_hz"]), on_tf_timer, callback_group=timers)
     node.create_timer(STATUS_EVERY_S, publish_status, callback_group=timers)
     executor = MultiThreadedExecutor(num_threads=3)

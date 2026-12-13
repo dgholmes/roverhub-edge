@@ -1092,7 +1092,7 @@ def test_a_mission_may_send_nav_goto_at_the_gate_but_not_carry_one_as_a_program_
     assert mission_command_allowed("NAV_GOTO") is True
     assert mission_step_allowed("NAV_GOTO") is False
     # and NAV_RESOLVE (0.0.27): a stuck leg's own "auto" answer
-    assert MISSION_FORBIDDEN_COMMAND_TYPES == MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE"}
+    assert MISSION_FORBIDDEN_COMMAND_TYPES == MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE", "RETURN"}
 
 
 def test_another_missions_nav_goto_is_still_not_the_owner(make_config):
@@ -1129,31 +1129,37 @@ def test_return_is_in_every_set_nav_goto_is_in():
     for name in ("PASSIVE_LOCKED_COMMAND_TYPES", "MISSION_FORBIDDEN_STEP_TYPES", "NAV_SHARED_COMMAND_TYPES",
                  "SURVEY_LOCKED_COMMAND_TYPES", "MAP_SYNC_LOCKED_COMMAND_TYPES"):
         assert "RETURN" in getattr(sm, name), name
-    # Unlike NAV_GOTO, a mission never sends one at all.
-    assert "RETURN" in sm.MISSION_FORBIDDEN_COMMAND_TYPES
+    # The gate lets a mission's own RETURN through (battery return, 0.0.46);
+    # command_sender allows it only while that run walks home.
+    assert "RETURN" not in sm.MISSION_FORBIDDEN_COMMAND_TYPES
 
 
 def test_program_with_return_step_refused(make_config):
+    """A program may never carry RETURN; only the executor's battery return
+    sends one, and the gate's mission check lets that through."""
     from safety_manager import mission_command_allowed, mission_step_allowed
     assert mission_step_allowed("RETURN") is False
-    assert mission_command_allowed("RETURN") is False
+    assert mission_command_allowed("RETURN") is True
     s = _mission_safety(make_config, "mission:r1")
-    r = s.check("RETURN", True, 80.0, "quad", initiated_by="mission:r1", sdk_state="walk")
-    assert r.rejection_code == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert s.check("RETURN", True, 80.0, "quad", initiated_by="mission:r1", sdk_state="walk").approved
 
 
-def test_return_battery_tier_matches_nav_goto(make_config):
-    """Designer's call 3: NAV_GOTO's tier (refused below 15 %). The drive-floor
-    tier is the alternative once home is a charger: one line."""
+def test_return_command_allowed_down_to_drive_floor(make_config):
+    """Battery return (0.0.46): RETURN is drive-home, as the 2026-11-26 call
+    anticipated -- allowed down to the floor, NAV_GOTO stays new work."""
     from safety_manager import battery_tier
     from shared.schemas.robot_capabilities import capabilities_for
     caps = capabilities_for("quad")
-    assert battery_tier("RETURN", None, caps) == battery_tier("NAV_GOTO", None, caps) == "new_work"
+    assert battery_tier("RETURN", None, caps) == "drive_home"
+    assert battery_tier("NAV_GOTO", None, caps) == "new_work"
     s = SafetyManager(make_config(safety_min_battery_pct=15.0, safety_drive_floor_battery_pct=5.0))
-    for t in ("NAV_GOTO", "RETURN"):
-        assert s.check(t, True, 10.0, "quad", sdk_state="walk").rejection_code == "REJECTED_LOW_BATTERY"
-        assert s.check(t, True, None, "quad", sdk_state="walk").rejection_code == "REJECTED_BATTERY_UNKNOWN"
-        assert s.check(t, True, 80.0, "quad", sdk_state="walk").approved
+    assert s.check("NAV_GOTO", True, 10.0, "quad", sdk_state="walk").rejection_code == "REJECTED_LOW_BATTERY"
+    assert s.check("RETURN", True, 10.0, "quad", sdk_state="walk").approved
+    assert s.check("RETURN", True, 4.0, "quad", sdk_state="walk").rejection_code == "REJECTED_BATTERY_CRITICAL"
+    assert s.check("RETURN", True, None, "quad", sdk_state="walk").rejection_code == "REJECTED_BATTERY_UNKNOWN"
+    assert s.check("RETURN", True, 80.0, "quad", sdk_state="walk").approved
+    off = SafetyManager(make_config(safety_min_battery_pct=0.0))
+    assert off.check("RETURN", True, None, "quad", sdk_state="walk").approved
 
 
 def test_return_refused_under_the_latch_and_in_passive(make_config):

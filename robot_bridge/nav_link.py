@@ -128,9 +128,12 @@ from nav_relay_process import (
     LOCATE_OUTCOMES,
     SCAN_FEED_HZ,
     SCAN_TOPICS,
+    STAIR_DETECT_MAX_TIMEOUT_S,
+    STAIR_DIRECTIONS,
     WALK_OUTCOMES,
     WALK_POSE_SOURCES,
     WALK_REASONS,
+    _parse_detect_stairs,
     parse_cloud_status,
 )
 from tight_spot import CONTROLLER_NAMES, FOLLOW_PATH_TIGHT
@@ -161,6 +164,10 @@ RESULT_TIMEOUT_S = 8.0
 # the child's own bounds on the map server (LOAD_MAP_WAIT_S + LOAD_MAP_CALL_S,
 # 20 s), plus serving the planning grid with unknown as occupied, plus a margin.
 LOAD_MAP_TIMEOUT_S = 30.0
+# A set_floor (nav_relay_process FLOORS): how long the child waits for the
+# cloud localiser, and how much longer the bridge waits for its answer.
+SET_FLOOR_WAIT_S = 4.0
+SET_FLOOR_ANSWER_MARGIN_S = 0.5
 MAP_KINDS = frozenset({"planning", "localisation"})
 
 GOAL_STATES = frozenset({"accepted", "succeeded", "aborted", "canceled", "rejected"})
@@ -190,7 +197,15 @@ CLEAR_COSTMAPS_TIMEOUT_S = 16.0
 # A doorway answer (door prompts, 0.0.43) is asked for once a second while a
 # leg approaches or waits at a door: one that takes longer is "unknown".
 DOORWAY_TIMEOUT_S = 1.5
+# PLAN LENGTH (battery return, 0.0.46): the mission's battery check waits this
+# long for a path length, then falls back to the straight line.
+PLAN_LENGTH_TIMEOUT_S = 2.0
 DOORWAY_STATES = ("clear", "blocked", "unknown")
+# STAIRS DETECTION: the child answers within its timeout_s plus one frame
+# (half a second at 2 Hz) and the detector's own time; this much more and
+# the answer is taken as not coming.
+DETECT_STAIRS_MARGIN_S = 3.0
+STAIR_SOURCES = ("lidar", "depth", "rgb")
 # A find's answer may come this long after its own wait (the child waits up to
 # wait_s, then up to RESEED_SETTLE_S for TF).
 FIND_ANSWER_MARGIN_S = 3.0
@@ -364,6 +379,22 @@ class RouteOptionLine:
     points: tuple[tuple[float, float], ...]
     length_m: float
     end: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class PlanLength:
+    """The child's answer to plan_length (nav_relay_process PLAN LENGTH):
+    `length_m` and where it came from ("planner" or "grid"), or None and
+    why -- "no_route" when neither found a way, anything else when the
+    length is simply not known."""
+
+    length_m: Optional[float]
+    source: Optional[str]
+    reason: Optional[str]
+
+    @property
+    def unreachable(self) -> bool:
+        return self.length_m is None and self.reason == "no_route"
 
 
 @dataclass(frozen=True)
@@ -733,6 +764,56 @@ def _route_option(obj) -> Optional[RouteOptionLine] | bool:
     return RouteOptionLine(oid, tuple(parsed), float(length), end)
 
 
+def _stair_detection(obj) -> Optional[dict] | bool:
+    """A detect_stairs_result's `detection`: the dict (numbers checked), None
+    for a null one, False for a malformed one."""
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        return False
+    edge = _pair(obj.get("edge_mid_map"))
+    if (type(obj.get("confirmed")) is not bool or obj.get("direction") not in STAIR_DIRECTIONS
+            or edge is None or obj.get("source") not in STAIR_SOURCES
+            or type(obj.get("steps_seen")) is not int):
+        return False
+    for key in ("heading_map_rad", "riser_m", "tread_m", "confidence", "age_s"):
+        if not _finite(obj.get(key)):
+            return False
+    width = obj.get("width_m")
+    if width is not None and not _finite(width):
+        return False
+    offset = obj.get("prior_offset")
+    if offset is not None:
+        if not isinstance(offset, dict) or type(offset.get("agrees")) is not bool:
+            return False
+        if not all(_finite(offset.get(k)) for k in ("along_m", "lateral_m", "heading_deg")):
+            return False
+        reason = offset.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            return False
+        offset = {"along_m": float(offset["along_m"]), "lateral_m": float(offset["lateral_m"]),
+                  "heading_deg": float(offset["heading_deg"]), "agrees": offset["agrees"], "reason": reason}
+    return {"confirmed": obj["confirmed"], "direction": obj["direction"], "edge_mid_map": [edge[0], edge[1]],
+            "heading_map_rad": float(obj["heading_map_rad"]), "width_m": None if width is None else float(width),
+            "riser_m": float(obj["riser_m"]), "tread_m": float(obj["tread_m"]), "steps_seen": obj["steps_seen"],
+            "confidence": float(obj["confidence"]), "source": obj["source"], "prior_offset": offset,
+            "age_s": float(obj["age_s"])}
+
+
+def _plan_length(body) -> Optional[PlanLength]:
+    """A plan_length_result body, or None if it is malformed."""
+    if not isinstance(body, dict):
+        return None
+    length, source, reason = body.get("length_m"), body.get("source"), body.get("reason")
+    if length is not None:
+        if type(length) not in (int, float) or not math.isfinite(length) or length < 0:
+            return None
+        if source not in ("planner", "grid"):
+            return None
+        return PlanLength(float(length), source, None)
+    return PlanLength(None, None, reason if isinstance(reason, str) else None)
+
+
 def _route_options(obj) -> Optional[RouteOptions]:
     """A route_options_result body, or None if it is malformed."""
     if not isinstance(obj, dict) or not isinstance(obj.get("routes"), list):
@@ -1005,6 +1086,11 @@ class NavLink:
         # Whether the child sees a 3-D finder (its `finder` lines); None until
         # the first. Kept across a restart: the fresh child says it again.
         self.finder_available: Optional[bool] = None
+        # The floor a SET_FLOOR made active (floor_switch.py), or None: the
+        # floor the nav stack started on. A find that names no floor searches
+        # this one, so Set position and the auto-find follow a swap; None keeps
+        # every single-floor request as before.
+        self.active_floor: Optional[int] = None
 
     @property
     def available(self) -> bool:
@@ -1202,6 +1288,17 @@ class NavLink:
             raise answer
         return answer
 
+    async def plan_length(self, goal, *, start=None, timeout_s: float = PLAN_LENGTH_TIMEOUT_S) -> PlanLength:
+        """How far it is to walk to `goal` (x, y), from `start` or the robot
+        (nav_relay_process PLAN LENGTH; battery return, 0.0.46). Raises
+        NavLinkError when it cannot be sent or is not answered in time."""
+        body = {"goal": [float(goal[0]), float(goal[1])],
+                "start": None if start is None else [float(start[0]), float(start[1])]}
+        answer = await self._request("plan_length", body, "plan_length_result", timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            raise answer
+        return answer
+
     async def doorway(self, polygon, robot, inflate_m: float = 0.21,
                       timeout_s: float = DOORWAY_TIMEOUT_S) -> str:
         """Is the door polygon open? (nav_relay_process THE DOORWAY): "clear",
@@ -1218,6 +1315,69 @@ class NavLink:
         if isinstance(answer, NavLinkError):
             logger.debug("doorway: %s", answer)
             return "unknown"
+        return answer
+
+    async def detect_stairs(self, *, prior: Optional[dict], floor_z_m: Optional[float], direction: str,
+                            timeout_s: float) -> Optional[dict]:
+        """Where is the staircase? (nav_relay_process STAIRS DETECTION.) The
+        child runs the lidar stairs detector at up to 2 Hz for up to
+        `timeout_s` and answers as soon as 3 frames agree.
+
+        prior      the map's flight, map frame, or None: {"edge_mid_map": [x, y]
+                   (the first riser's foot going up, the top edge going
+                   down), "heading_map_rad" (ascent), "riser_m", "width_m",
+                   "steps"} (the last three may be None), and optionally
+                   "tread_m". Going DOWN from the top floor the lidar sees
+                   the drop edge only, and the step is the prior's: without
+                   riser_m AND tread_m nothing is returned
+        floor_z_m  the map height of the floor the robot stands on; logged by
+                   the child, NOT used for the ground (AMCL has no z: the
+                   ground is the lidar's measured mount height)
+        direction  "up" | "down"
+
+        Returns None (not seen, no lidar, a bad request, no answer in time,
+        a link that is down -- never raises) or {"confirmed": bool,
+        "direction", "edge_mid_map": [x, y], "heading_map_rad", "width_m" |
+        None, "riser_m", "tread_m", "steps_seen", "confidence", "source":
+        "lidar" | "depth" | "rgb", "prior_offset": {"along_m", "lateral_m",
+        "heading_deg", "agrees", "reason"} | None, "age_s"}, in the map frame
+        at capture time. Not confirmed means fewer than 3 frames agreed by
+        the timeout: treat it as a hint."""
+        body = {"direction": direction, "floor_z_m": floor_z_m, "prior": prior,
+                "timeout_s": min(float(timeout_s), STAIR_DETECT_MAX_TIMEOUT_S) if _finite(timeout_s) else timeout_s}
+        try:
+            checked = _parse_detect_stairs({**body, "id": 1})   # the child's own rule, before it is sent
+        except Exception as exc:  # noqa: BLE001 -- a request built from odd types is refused, not raised
+            checked = repr(exc)
+        if isinstance(checked, str):
+            logger.warning("detect_stairs not asked: %s", checked)
+            return None
+        sent = checked["detect_stairs"]
+        sent.pop("id")
+        try:
+            answer = await self._request("detect_stairs", sent, "detect_stairs_result",
+                                         timeout_s=sent["timeout_s"] + DETECT_STAIRS_MARGIN_S)
+        except NavLinkError as exc:
+            logger.info("detect_stairs not asked: %s", exc)
+            return None
+        if isinstance(answer, NavLinkError):
+            logger.info("detect_stairs: %s", answer)
+            return None
+        detection, reason, frames = answer
+        if detection is None:
+            logger.info("detect_stairs (%s): nothing after %d frames: %s", direction, frames, reason)
+        return detection
+
+    async def stairs_obstacles(self, on: bool, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
+        """The live obstacle layers of both costmaps and the collision
+        monitor off (`on` False) or back on, for a staircase walked with Nav2
+        goals (nav_relay_process STAIRS OBSTACLES). None when done, else why
+        not -- including no answer in time. Raises NavLinkError only if it
+        cannot be sent."""
+        answer = await self._request("stairs_obstacles", {"on": bool(on)}, "stairs_obstacles_result",
+                                     timeout_s=timeout_s)
+        if isinstance(answer, NavLinkError):
+            return str(answer)
         return answer
 
     async def clear_costmaps(self, timeout_s: float = CLEAR_COSTMAPS_TIMEOUT_S) -> Optional[str]:
@@ -1280,7 +1440,8 @@ class NavLink:
         return answer
 
     async def find(self, hint: Optional[tuple[float, float, float]], *, radius_m: Optional[float] = None,
-                   whole_map: bool = False, wait_s: float = FIND_DEFAULT_WAIT_S) -> Optional[FindResult]:
+                   whole_map: bool = False, wait_s: float = FIND_DEFAULT_WAIT_S,
+                   floor: Optional[int] = None) -> Optional[FindResult]:
         """Have the 3-D finder find the robot (nav_relay_process THE 3-D
         FINDER): near `hint` (base_link's x, y, yaw in map; within `radius_m`,
         the finder's default when None), then the whole map when `whole_map`;
@@ -1291,10 +1452,27 @@ class NavLink:
         if it cannot be sent."""
         body = {"hint": None if hint is None else {"x": hint[0], "y": hint[1], "yaw": hint[2]},
                 "radius_m": radius_m, "whole_map": whole_map, "wait_s": wait_s}
+        if floor is None:
+            floor = self.active_floor
+        if floor is not None:
+            # FLOORS: search that floor's cloud; the child refuses an answer
+            # that did not (nav_relay_process FLOORS).
+            body["floor"] = int(floor)
         answer = await self._request("find", body, "find_result", timeout_s=wait_s + FIND_ANSWER_MARGIN_S)
         if isinstance(answer, NavLinkError):
             logger.warning("3-D find sent, but %s", answer)
             return None
+        return answer
+
+    async def set_floor(self, map_id: str, floor: int, wait_s: float = SET_FLOOR_WAIT_S) -> Optional[str]:
+        """Make floor `floor` of `map_id` the cloud localiser's (nav_relay_process
+        FLOORS); the child waits up to `wait_s` for it. Returns None once the
+        child says it is done, else why not. Raises NavLinkError when it cannot
+        be sent or is not answered in time."""
+        answer = await self._request("set_floor", {"floor": int(floor), "map_id": map_id, "wait_s": wait_s},
+                                     "set_floor_result", timeout_s=wait_s + SET_FLOOR_ANSWER_MARGIN_S)
+        if isinstance(answer, NavLinkError):
+            raise answer
         return answer
 
     async def load_map(self, kind: str, yaml_path: str, nav2: str = "", obstacle_cloud: str = "",
@@ -1714,6 +1892,34 @@ class NavLink:
                 logger.info("nav relay load_map_result for request %d ignored: nothing is waiting for it", seq)
                 return
             future.set_result(answer)
+        elif "set_floor_result" in msg:
+            body = msg["set_floor_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            ok = body.get("ok") if isinstance(body, dict) else None
+            reason = body.get("reason") if isinstance(body, dict) else None
+            if type(seq) is not int or type(ok) is not bool or (reason is not None and not isinstance(reason, str)):
+                self._skip(raw)
+                return
+            answer = None if ok else (reason or "the floor was not selected")
+            (logger.info if ok else logger.warning)("nav relay set_floor %d: %s", seq, "done" if ok else answer)
+            future = self._pending.get(("set_floor_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
+        elif "stairs_obstacles_result" in msg:
+            body = msg["stairs_obstacles_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            ok = body.get("ok") if isinstance(body, dict) else None
+            reason = body.get("reason") if isinstance(body, dict) else None
+            if type(seq) is not int or type(ok) is not bool or (reason is not None and not isinstance(reason, str)):
+                self._skip(raw)
+                return
+            answer = None if ok else (reason or "the obstacle layers were not switched")
+            (logger.warning if ok else logger.error)(
+                "nav relay stairs_obstacles %d (%s): %s; layers it does not have: %s", seq,
+                "on" if body.get("on") else "OFF", "done" if ok else answer, body.get("absent") or "none")
+            future = self._pending.get(("stairs_obstacles_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
         elif "clear_costmaps_result" in msg:
             body = msg["clear_costmaps_result"]
             seq = body.get("id") if isinstance(body, dict) else None
@@ -1816,6 +2022,16 @@ class NavLink:
             if body["available"] != self.finder_available:
                 logger.info("nav 3-D finder: %s", "up (beside AMCL)" if body["available"] else "not running")
             self.finder_available = body["available"]
+        elif "plan_length_result" in msg:
+            body = msg["plan_length_result"]
+            answer = _plan_length(body)
+            seq = body.get("id") if isinstance(body, dict) else None
+            if answer is None or type(seq) is not int:
+                self._skip(raw)  # the waiter times out: the length is not known
+                return
+            future = self._pending.get(("plan_length_result", seq))
+            if future is not None and not future.done():
+                future.set_result(answer)
         elif "doorway_result" in msg:
             body = msg["doorway_result"]
             seq = body.get("id") if isinstance(body, dict) else None
@@ -1829,6 +2045,21 @@ class NavLink:
             future = self._pending.get(("doorway_result", seq))
             if future is not None and not future.done():
                 future.set_result(state)
+        elif "detect_stairs_result" in msg:
+            body = msg["detect_stairs_result"]
+            seq = body.get("id") if isinstance(body, dict) else None
+            if type(seq) is not int:
+                self._skip(raw)
+                return
+            detection = _stair_detection(body.get("detection"))
+            if detection is False:
+                self._skip(raw)  # answered, but unusable: not seen
+                detection = None
+            reason = body.get("reason") if isinstance(body.get("reason"), str) else None
+            frames = body.get("frames") if type(body.get("frames")) is int else 0
+            future = self._pending.get(("detect_stairs_result", seq))
+            if future is not None and not future.done():
+                future.set_result((detection, reason, frames))
         elif "error" in msg:
             logger.warning("nav relay: %s", msg["error"])
         else:

@@ -395,6 +395,17 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument("finder_pcd", default_value="",
                               description="The survey's pipeline/localisation_cloud.pcd for the "
                                           "3-D finder beside AMCL. Empty = no finder"),
+        # FLOORS (multi-floor maps, 0.0.45): the directory holding every floor
+        # of the chosen map, that map's id and the floor it starts on.
+        # nav_service.sh passes them from the console's map choice; with
+        # floor_dir empty both 3-D nodes run on their one cloud, as before.
+        DeclareLaunchArgument("floor_dir", default_value="",
+                              description="The chosen map's directory (every floor's files). "
+                                          "Empty = one cloud only"),
+        DeclareLaunchArgument("floor_map_id", default_value="",
+                              description="The chosen map's id, which each floor's cloud record must name"),
+        DeclareLaunchArgument("floor_index", default_value="0",
+                              description="The floor the 3-D nodes start on"),
         DeclareLaunchArgument("obstacle_cloud", default_value="auto",
                               description="auto (on with nav2) / true / false: the live "
                                           "0.05-0.9 m obstacle band in both costmaps, plus "
@@ -608,7 +619,10 @@ def generate_launch_description() -> LaunchDescription:
                           "planning_yaml": ParameterValue(LaunchConfiguration("planning_map"),
                                                           value_type=str),
                           "base_frame": "base_link", "odom_frame": "odom",
-                          "map_frame": "map", "lidar_frame": "livox_level"}]),
+                          "map_frame": "map", "lidar_frame": "livox_level",
+                          "floor_dir": ParameterValue(LaunchConfiguration("floor_dir"), value_type=str),
+                          "map_id": ParameterValue(LaunchConfiguration("floor_map_id"), value_type=str),
+                          "floor": ParameterValue(LaunchConfiguration("floor_index"), value_type=int)}]),
         # The 3-D finder beside AMCL (settled by _choose_finder: never with
         # localiser:=cloud, never without a cloud). Idle until the bridge's
         # relay asks: no lidar subscription and no map in memory between
@@ -622,7 +636,10 @@ def generate_launch_description() -> LaunchDescription:
                           "planning_yaml": ParameterValue(LaunchConfiguration("planning_map"),
                                                           value_type=str),
                           "base_frame": "base_link", "odom_frame": "odom",
-                          "lidar_frame": "livox_level"}]),
+                          "lidar_frame": "livox_level",
+                          "floor_dir": ParameterValue(LaunchConfiguration("floor_dir"), value_type=str),
+                          "map_id": ParameterValue(LaunchConfiguration("floor_map_id"), value_type=str),
+                          "floor": ParameterValue(LaunchConfiguration("floor_index"), value_type=int)}]),
 
         # ---- planning and control ----------------------------------------
         # The Nav2 servers are launched here rather than through nav2_bringup's

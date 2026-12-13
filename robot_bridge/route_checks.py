@@ -34,6 +34,7 @@ from __future__ import annotations
 from typing import Callable, List, Optional
 
 import stairs_step
+from floors import floor_index_of
 
 from nav_zones import goal_zone_rejection
 from program_runner import iter_steps
@@ -52,6 +53,7 @@ def start_problem(
     zone_gate,
     require_nav: Callable[[], object],
     stairs_unsupported: Optional[Callable[[], Optional[str]]] = None,
+    staircase_lookup: Optional[Callable[[str], object]] = None,
 ) -> Optional[str]:
     """The "<CODE>: <why>" START_MISSION must be refused with, or None.
 
@@ -61,7 +63,7 @@ def start_problem(
     bridge cannot walk a flight (None: it can); without it, it cannot. Raises
     UnknownStepKind (via iter_steps) for a kind this bridge cannot run."""
     every = list(iter_steps(steps))
-    problem = _stairs_problem(every, zone_gate, stairs_unsupported)
+    problem = _stairs_problem(every, zone_gate, stairs_unsupported, staircase_lookup)
     if problem is not None:
         return problem
     if nav is not None:
@@ -79,8 +81,16 @@ def start_problem(
     for leg in legs:
         # The map, then its version (0.0.20; getattr for a shared/ before it):
         # a leg planned on other map files is refused before anything moves.
-        check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}")
-        rejection = goal_zone_rejection(zone_gate, leg.goal.x_m, leg.goal.y_m)
+        # A leg on another floor (a route that climbs, 0.0.45) meets that
+        # floor's map version and that floor's zones, not the active floor's.
+        floor_id = getattr(leg.goal, "floor_id", None)
+        floor = floor_index_of(floor_id)
+        if floor is None:
+            check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}")
+        else:
+            check_map(leg.goal.map_id, getattr(leg.goal, "map_hash", None), f"waypoint {leg.waypointId}",
+                      floor_id, any_floor=True)
+        rejection = goal_zone_rejection(zone_gate, leg.goal.x_m, leg.goal.y_m, floor=floor)
         if rejection is not None:
             return f"{rejection} (waypoint {leg.waypointId})"
     refusal = nav.supervisor.may_drive()
@@ -89,11 +99,19 @@ def start_problem(
     return None
 
 
-def _stairs_problem(every, zone_gate, stairs_unsupported) -> Optional[str]:
+def _stairs_problem(every, zone_gate, stairs_unsupported, staircase_lookup=None) -> Optional[str]:
     flights = [step for step in every if getattr(step, "kind", None) == "stairs"]
     if not flights:
         return None
     for flight in flights:
+        staircase_id = getattr(flight, "staircaseId", None)
+        if staircase_id:
+            # A whole staircase (0.0.45): this bridge's own staircases file.
+            if staircase_lookup is None or staircase_lookup(staircase_id) is None:
+                return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: staircase {staircase_id!r} "
+                        f"(block {flight.blockId}): this robot does not hold it -- send the map to "
+                        "the robot again")
+            continue
         if zone_gate is None:
             return (f"{stairs_step.REJECTED_STAIRS_ZONE_UNKNOWN}: this bridge has no zones file, so it "
                     f"cannot know where the stairs {flight.zoneId!r} are (block {flight.blockId})")

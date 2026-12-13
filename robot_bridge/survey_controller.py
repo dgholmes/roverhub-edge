@@ -46,6 +46,12 @@ REPROCESS_SURVEY ("Process again"; with `rebuild`, "Rebuild from recording"):
   without it a finished rebuild is reused, as after Stop & save. Reported
   processing -> uploading -> done | failed; its ack waits for the end, like
   FIND_MOVING's, within commands.REPROCESS_SURVEY_BUDGET_S.
+  A recording no longer on the robot (retention or a delete took its bag)
+  is fetched back first when the server holds a complete copy
+  (recording_upload.py, 2026-12-10): the run's first stage is FETCH_STAGE,
+  "fetching the recording from the server (n of m GB)", Range-resumable and
+  sha256-checked, refused REJECTED_DISK_FULL with less than its size plus
+  SURVEY_MIN_FREE_GB free. With no server copy: REJECTED_SURVEY_NO_RECORDING.
 SKIP_MOVING_SEARCH ("Skip for now", while the stage is MOVING_STAGE): writes
   pipeline/skip_moving in the survey being processed (after Stop & save, or
   REPROCESS_SURVEY -- never FIND_MOVING, which is someone asking for the
@@ -63,8 +69,8 @@ WHAT IT REFUSES (command_sender asks, safety_manager refuses the rest)
   * a second survey, or FIND_MOVING, while one is starting, recording or being
     processed (REJECTED_SURVEY_BUSY); REPROCESS_SURVEY then is
     REJECTED_SURVEY_ACTIVE, and for a survey this robot never had
-    REJECTED_SURVEY_UNKNOWN, or whose bag retention deleted
-    REJECTED_SURVEY_NO_RECORDING;
+    REJECTED_SURVEY_UNKNOWN, or whose bag is gone with no complete copy on
+    the server REJECTED_SURVEY_NO_RECORDING;
   * a survey id already used on this device (REJECTED_SURVEY_EXISTS), or one
     that is not a plain name (REJECTED_INVALID_PARAMS: letters, digits, _ . -,
     starting with a letter or digit -- it names a folder);
@@ -124,6 +130,7 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -152,6 +159,9 @@ LIDAR_PROCESSES = ("livox_ros_drive", "fastlio_mapping")
 # only lazily (tests/test_survey_skip.py checks they agree). The console
 # shows Skip for now on exactly this stage text: do not change it.
 MOVING_STAGE = "finding things that moved"
+# REPROCESS_SURVEY on a recording fetched back from the server
+# (recording_upload.py): the run's first stage, "(n of m GB)" after it.
+FETCH_STAGE = "fetching the recording from the server"
 SKIP_MOVING_FILE = "skip_moving"
 
 
@@ -608,6 +618,7 @@ class SurveyController:
         poll_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         detection_pause: Optional[NavPause] = None,
+        recording_fetcher=None,
     ) -> None:
         self._schema = schema
         self.robot_id = robot_id
@@ -617,6 +628,10 @@ class SurveyController:
         # The hold perception reads (module doc: AI DETECTION IS OFF ...).
         self._detection_pause = detection_pause
         self._detection_held = False
+        # The server's copy of a recording this robot no longer has
+        # (recording_upload.RecordingFetcher): REPROCESS_SURVEY fetches it
+        # back. None: such a survey is refused REJECTED_SURVEY_NO_RECORDING.
+        self._recording_fetcher = recording_fetcher
         self._root = Path(survey_root)
         self._state_file = Path(state_file)
         self._publish_status = publish_status
@@ -1181,10 +1196,15 @@ class SurveyController:
                 raise SurveyRejected("REJECTED_PIPELINE_UNAVAILABLE",
                                      "the post-survey pipeline is not installed on this robot")
             sdir = self.survey_dir(params.survey_id)
+            # A recording that is no longer here may be on the server
+            # (recording_upload.py): fetched back first, as part of this run.
+            present = await asyncio.to_thread(self._recording_here, params, sdir)
+            server_copy = None if present else await self._server_copy_or_refuse(params, sdir)
             # The disk work -- the recording's rglob, survey.json, the
             # params.json write -- in one worker thread, off the loop (final
             # review M5). Under the lock, so nothing starts meanwhile.
-            doc, run = await asyncio.to_thread(self._prepare_reprocess, params, sdir, by)
+            doc, run = await asyncio.to_thread(self._prepare_reprocess, params, sdir, by,
+                                               server_copy is None)
             self._params = run
             self._stamp = doc.get("stamp") if isinstance(doc.get("stamp"), str) else None
             self._stop_requested = None
@@ -1201,17 +1221,101 @@ class SurveyController:
                         f" {run.floor_label!r}" if run.floor_label else "",
                         f"map {run.map_id}" if run.map_id else "a new map",
                         ", rebuilt from the recording first" if params.rebuild else "")
-            self._task = asyncio.ensure_future(
-                self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True))
+            if server_copy is not None:
+                self._task = asyncio.ensure_future(
+                    self._fetch_then_process(sdir, run, server_copy, rebuild=bool(params.rebuild)))
+            else:
+                self._task = asyncio.ensure_future(
+                    self._process(sdir, run, rebuild=bool(params.rebuild), reprocess=True))
 
-    def _prepare_reprocess(self, params, sdir: Path, by: Optional[str]):
-        """REPROCESS_SURVEY's checks and its params.json, in a worker thread:
-        (survey.json's doc, the run's StartSurveyParams). Raises
-        SurveyRejected for a survey that is not there or has no recording."""
+    def _recording_here(self, params, sdir: Path) -> bool:
+        """In a worker thread: the survey exists (else REJECTED_SURVEY_UNKNOWN)
+        -- and is its lidar recording still on the robot?"""
         if not sdir.is_dir():
             raise SurveyRejected("REJECTED_SURVEY_UNKNOWN",
                                  f"this robot has no survey {params.survey_id!r}")
-        if not has_recording(sdir):
+        return has_recording(sdir)
+
+    async def _server_copy_or_refuse(self, params, sdir: Path) -> dict:
+        """The server's complete copy of the recording that is no longer here,
+        with room for it on the disk; else SurveyRejected (NO_RECORDING, or
+        DISK_FULL)."""
+        gone = (f"the recording of survey {params.survey_id!r} is no longer on the robot "
+                "(old recordings are deleted to free the disk)")
+        fetcher = self._recording_fetcher
+        if fetcher is None:
+            raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING", gone + ", so it cannot be processed again")
+        try:
+            status = await fetcher.server_copy(params.survey_id)
+        except Exception as exc:  # noqa: BLE001 -- any failure to ask is a refusal
+            raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                 f"{gone}, and the server could not be asked for its copy ({exc})") from None
+        if not status:
+            raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                 f"{gone}, and the server has no complete copy of it, so it cannot be "
+                                 "processed again")
+        try:
+            need = await asyncio.to_thread(fetcher.bytes_needed, sdir, status)
+        except Exception as exc:  # noqa: BLE001
+            raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
+                                 f"{gone}, and the server's copy cannot be fetched ({exc})") from None
+        try:
+            free = await asyncio.to_thread(self._disk_free_gb, self._root)
+        except OSError:
+            free = None
+        if free is not None and free < need / 1e9 + self._min_free_gb:
+            raise SurveyRejected("REJECTED_DISK_FULL",
+                                 f"only {free:.1f} GB free on the robot's computer; fetching the recording "
+                                 f"back from the server needs {need / 1e9:.1f} GB plus {self._min_free_gb:g} GB")
+        return status
+
+    async def _fetch_then_process(self, sdir: Path, params, server_copy: dict, rebuild: bool) -> None:
+        """REPROCESS_SURVEY on a recording fetched back from the server: the
+        fetch, reported as this run's first stage, then the processing."""
+        fetcher = self._recording_fetcher
+        loop = asyncio.get_running_loop()
+        halt = threading.Event()
+
+        def shown(done: int, total: int) -> None:
+            if self.state != "processing":
+                return
+            self._set(stage=f"{FETCH_STAGE} ({done / 1e9:.1f} of {total / 1e9:.1f} GB)",
+                      progress=(done / total) if total else 1.0)
+
+        def progress(done: int, total: int) -> None:
+            loop.call_soon_threadsafe(shown, done, total)
+
+        self._set(stage=FETCH_STAGE, progress=0.0)
+        try:
+            fetched = await asyncio.to_thread(fetcher.fetch, sdir, server_copy, progress, halt)
+        except asyncio.CancelledError:
+            halt.set()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("survey %s: fetching the recording from the server failed", params.survey_id)
+            self._forget()
+            self._set(state="failed", stage=None, progress=None,
+                      error=f"could not fetch the recording from the server: {exc} -- what was fetched is "
+                            "kept, and Process again goes on from there")
+            return
+        logger.info("survey %s: recording fetched back from the server (%.1f MB)", params.survey_id,
+                    fetched / 1e6)
+        if not await asyncio.to_thread(has_recording, sdir):
+            self._forget()
+            self._set(state="failed", stage=None, progress=None,
+                      error="the server's copy of the recording has no lidar bag (bag/*.mcap)")
+            return
+        await self._process(sdir, params, rebuild=rebuild, reprocess=True)
+
+    def _prepare_reprocess(self, params, sdir: Path, by: Optional[str], check_recording: bool = True):
+        """REPROCESS_SURVEY's checks and its params.json, in a worker thread:
+        (survey.json's doc, the run's StartSurveyParams). Raises
+        SurveyRejected for a survey that is not there or (`check_recording`)
+        has no recording."""
+        if not sdir.is_dir():
+            raise SurveyRejected("REJECTED_SURVEY_UNKNOWN",
+                                 f"this robot has no survey {params.survey_id!r}")
+        if check_recording and not has_recording(sdir):
             raise SurveyRejected("REJECTED_SURVEY_NO_RECORDING",
                                  f"the recording of survey {params.survey_id!r} is no longer on the "
                                  "robot (old recordings are deleted to free the disk), so it cannot "

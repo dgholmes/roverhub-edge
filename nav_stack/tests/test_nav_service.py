@@ -596,9 +596,6 @@ def test_cloud_passes_the_localiser_and_its_cloud(tmp_path, stubs, maps, value):
 
 @needs_bash
 @pytest.mark.parametrize("over, words", [
-    ({"NAV_LOCALISER": "cloud"}, "NAV_LOCALISER=cloud needs NAV_CLOUD_PCD"),
-    ({"NAV_LOCALISER": "cloud", "NAV_CLOUD_PCD": "/nowhere/localisation_cloud.pcd"},
-     "no file at '/nowhere/localisation_cloud.pcd'"),
     ({"NAV_LOCALISER": "ndt"}, "NAV_LOCALISER must be amcl or cloud"),
     ({"NAV_LOCALISER": "cloud3d"}, "NAV_LOCALISER must be amcl or cloud"),
 ])
@@ -606,6 +603,20 @@ def test_localiser_refusals_exit_78_before_anything_starts(tmp_path, stubs, maps
     r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
     assert r.returncode == 78, r.stdout + r.stderr
     assert words in r.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("over, words", [
+    ({"NAV_LOCALISER": "cloud"}, "NAV_CLOUD_PCD 'unset'"),
+    ({"NAV_LOCALISER": "cloud", "NAV_CLOUD_PCD": "/nowhere/localisation_cloud.pcd"},
+     "NAV_CLOUD_PCD '/nowhere/localisation_cloud.pcd'"),
+])
+def test_cloud_with_no_cloud_file_runs_amcl_instead(tmp_path, stubs, maps, over, words):
+    """2026-12-13: a missing cloud no longer stops the nav stack -- AMCL."""
+    r = _service(tmp_path, stubs, _env(maps, **over), "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert words in r.stderr and "AMCL" in r.stderr
+    assert "localiser:=cloud" not in _launch_args(r.stdout, "then after")
 
 
 # ---- the 3-D finder beside AMCL (2026-12-10) -------------------------------------

@@ -95,6 +95,7 @@ from shared.schemas.missions import (
     WaitStep,
     WaitUntilStep,
 )
+from stairs_step import NOT_REDOABLE as STAIRS_NOT_REDOABLE
 from stairs_step import StairsOutcome, stairs_run_end
 from state_machine import PASSIVE_SDK_STATES
 
@@ -115,7 +116,9 @@ class _Limits:
 LIMITS = _Limits()
 
 StepOutcome = Literal["completed", "failed", "cancelled", "unknown"]
-RunResult = Literal["completed", "failed", "aborted"]
+# "suspended" (0.0.46): the executor ended a battery-return part, its progress
+# saved; the runner itself never chooses it, only reads it off the gate.
+RunResult = Literal["completed", "failed", "aborted", "suspended"]
 # "retry": a route leg failed and is about to be tried again (an `alert` event).
 LogResult = Literal["started", "done", "failed", "cancelled", "unknown", "skipped", "retry"]
 
@@ -457,7 +460,7 @@ class RunGate:
     def now(self) -> float:
         return self._clock()
 
-    def stop(self, reason: str, result: Literal["aborted", "failed"] = "aborted") -> None:
+    def stop(self, reason: str, result: Literal["aborted", "failed", "suspended"] = "aborted") -> None:
         if self._stopped is None:
             self._stopped = (reason, result)
         self._stop_event.set()
@@ -626,11 +629,27 @@ def _estop_seen(fx: RunnerEffects) -> bool:
 
 @dataclass
 class _Halt:
-    result: Literal["failed", "aborted"]
+    result: Literal["failed", "aborted", "suspended"]
     reason: str
 
 
-async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate) -> RunOutcome:
+async def run_program(
+    steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate, *,
+    start_at: Optional[str] = None,
+    on_step_done: Optional[Callable[[ProgramStep, Optional[str]], None]] = None,
+) -> RunOutcome:
+    """Run `steps`. Battery return (0.0.46): `start_at`, a top-level step's
+    blockId, starts a continued part there -- the steps before it are not
+    run and report nothing; `on_step_done(step, next_block_id)` hears each
+    top-level step that finished (next None after the last), from which the
+    executor saves the run's checkpoint. A `start_at` that is not a
+    top-level step raises ValueError before anything runs."""
+    top = steps
+    if start_at is not None:
+        index = next((i for i, s in enumerate(steps) if s.blockId == start_at), None)
+        if index is None:
+            raise ValueError(f"start_at {start_at!r} is not a top-level step of the program")
+        top = steps[index:]
     commands_sent = 0
     steps_run = 0
 
@@ -834,13 +853,24 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
                 return None
             if _estop_seen(fx):
                 # Before the pause check, unlike a leg or a command step
-                # (designer's call, 2026-11-26): an E-Stop mid-flight ends the
-                # run even when the run was paused for it. Resume would stand
-                # a dropped robot up mid-staircase.
+                # (designer's call, 2026-11-26): an E-Stop during a Stairs step
+                # ends the run even when the run was paused for it. Resume
+                # would stand a stopped robot up mid-staircase. Since the
+                # stairs controller (2026-12-10) this answer only comes once the
+                # controller has finished to level ground (or safe-stopped):
+                # the E-Stop no longer ends the run the moment it lands
+                # (mission_executor.pause_for_estop leaves a flight alone).
                 return halt(step, "aborted", "estop", "cancelled")
             if gate.stopped is not None:
                 reason, result = gate.stopped
                 return halt(step, result, reason, "cancelled")
+            if r.reason and r.reason.split(":", 1)[0].strip() in STAIRS_NOT_REDOABLE:
+                # Stopped mid-staircase (an intermediate landing, or a safe
+                # stop on a flight): a redo would be refused at the entry, so
+                # the run ends here with the step's own reason, paused or not.
+                result, run_reason = stairs_run_end(r.reason)
+                note(step, "failed", r.reason)
+                return _Halt(result, run_reason)  # type: ignore[arg-type]
             if gate.pause_epoch != epoch:
                 # A take-over cut the attempt: redo it whole, legs re-read.
                 note(step, "cancelled", r.reason)
@@ -1033,9 +1063,12 @@ async def run_program(steps: List[ProgramStep], fx: RunnerEffects, gate: RunGate
         return None
 
     try:
-        h = await run_list(steps)
-        if h:
-            return RunOutcome(h.result, h.reason, commands_sent)
+        for i, step in enumerate(top):
+            h = await run_step(step)
+            if h:
+                return RunOutcome(h.result, h.reason, commands_sent)
+            if on_step_done is not None:
+                on_step_done(step, top[i + 1].blockId if i + 1 < len(top) else None)
         return RunOutcome("completed", None, commands_sent)
     finally:
         fx.highlight(None)

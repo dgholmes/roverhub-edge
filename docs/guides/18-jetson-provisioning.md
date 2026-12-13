@@ -720,3 +720,56 @@ Correct this section with what the first run shows.
 | Perception `exit 78` | Its TensorRT engines weren't built. `install_perception.sh` builds them; run it again with the service stopped (guide 14 §2.2) |
 | Starts slowly with the lidar plugged in | §8: the boot order |
 | SSH hangs during the run | WiFi power saving is still on until the reboot (§4). Run again; it picks up where it stopped |
+| Camera dark; the bridge logs `go2rtc refused the front WebRTC offer (404)` | §12.1: go2rtc lost its WebRTC route. The bridge restarts go2rtc by itself |
+
+### 12.1 Camera dark: go2rtc started without its WebRTC route
+
+**Symptom.** The console shows no video. The bridge log says:
+
+```
+video: go2rtc refused the front WebRTC offer (404): b'404 page not found'
+```
+
+Everything else about go2rtc looks fine: `/api/streams` and `/api/frame.jpeg`
+answer, and port 8555 is held.
+
+**Cause.** Seen on rover-jetson on 2026-12-13. go2rtc started 5.6 s into boot.
+That was before the clock was set (40 s), and long before the robot's cable
+link came up (about 19 min later). Its WebRTC module never registered
+`/api/webrtc`. So every offer got Go's bare `404 page not found`. A healthy
+go2rtc answers `GET /api/webrtc` with 405 and an empty body. Only a route that
+does not exist gives that exact 404 text.
+
+**What the bridge does now.** With `VIDEO_SOURCE=rtsp`, the bridge checks
+go2rtc 15 s after it starts, then every 60 s. It also checks every offer that
+go2rtc refuses. On that exact 404 it ends go2rtc's main process (SIGTERM, PID
+from `systemctl show -p MainPID --value roverhub-go2rtc.service`). systemd
+starts go2rtc again 5 s later (`Restart=always`). No sudo is needed: the bridge
+and go2rtc both run as `rover`. The browser gets `503 go2rtc is restarting` for
+that one offer. Video is back within about a minute of the first check or the
+first refused offer.
+
+Look for these lines:
+
+```bash
+ssh rover@<jetson> 'journalctl -u roverhub-bridge --since "1 hour ago" | grep go2rtc'
+```
+
+- `video: restarting go2rtc (PID …): …` — it restarted go2rtc.
+- `video: go2rtc's WebRTC route is back after N restart(s)` — it worked.
+
+**Back-off.** At most one restart a minute. After 3 restarts in a row that did
+not bring the route back, it tries only every 10 min, and logs each try as an
+error with `backing off, something else is wrong`. If it cannot read the PID or
+end the process, it logs an error with the command to run by hand.
+
+**By hand.** If the bridge cannot fix it, or the device does not have this
+change yet:
+
+```bash
+ssh rover@<jetson> "sudo systemctl restart roverhub-go2rtc"
+```
+
+**Deployment.** This is on edge branch `feat/video-self-heal` and is not on any
+device yet. A device gets it with `update_edge.sh` (guide 07 §2.4) once it is
+merged.

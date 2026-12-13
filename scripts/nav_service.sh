@@ -279,6 +279,52 @@ print("%s %s" % (d.get("map_id"), d.get("floor_index")))
         || refuse "NAV_CLOUD_PCD is map/floor '$out' ($meta), but the console chose map $CHOICE_MAP_ID floor $CHOICE_FLOOR ($NAV_MAP_CHOICE_FILE): point NAV_CLOUD_PCD at that survey's localisation_cloud.pcd, or set NAV_LOCALISER=amcl."
 }
 
+# NAV_LOCALISER=cloud: the cloud to localise on, or AMCL when there is none
+# for the map in use (2026-12-13, operator: "if we have a map without the cloud
+# then we should just dynamically use 2d"). Before, a map chosen from the
+# console that had no localisation cloud -- every survey older than the cloud
+# localiser -- stopped the whole nav stack (exit 78): no lidar, no Set
+# position. Now the 3-D localiser runs only on a cloud that is the chosen
+# map's (NAV_CLOUD_PCD, else the cloud beside the map); with none, AMCL on the
+# 2-D map, said loudly. A cloud whose record is missing or unreadable is
+# still left to check_cloud_map, as before. Sets NAV_CLOUD_PCD, or loc=amcl.
+pick_localiser_cloud() {
+    local mine own asked="${NAV_CLOUD_PCD:-unset}"
+    if [ -n "${NAV_CLOUD_PCD:-}" ] && [ -f "$NAV_CLOUD_PCD" ]; then
+        NAV_CLOUD_PCD="$(readlink -f "$NAV_CLOUD_PCD")"
+    else
+        NAV_CLOUD_PCD=""
+    fi
+    if [ -z "${CHOICE_MAP_ID:-}" ]; then
+        if [ -z "$NAV_CLOUD_PCD" ]; then
+            say "WARNING: NAV_LOCALISER=cloud but there is no localisation cloud (NAV_CLOUD_PCD '$asked'): localising with AMCL on the 2-D map instead" >&2
+            loc=amcl
+        fi
+        return 0
+    fi
+    if [ -n "$NAV_CLOUD_PCD" ]; then
+        mine="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$NAV_CLOUD_PCD" 2>/dev/null)"
+        mine="${mine//$'\r'/}"
+        # A record that is missing or unreadable: check_cloud_map's to judge.
+        if [ -n "$mine" ] || ! python3 -I -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
+                "${NAV_CLOUD_PCD%.pcd}.json" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    # FLOORS (0.0.45): the chosen floor's own cloud beside the map stands in
+    # for a NAV_CLOUD_PCD recorded as another map or floor.
+    own="$(dirname "$NAV_MAP_YAML")/floor${CHOICE_FLOOR}_localisation_cloud.pcd"
+    mine="$(cloud_of_map "$CHOICE_MAP_ID" "$CHOICE_FLOOR" "$own" 2>/dev/null)"
+    mine="${mine//$'\r'/}"
+    if [ -n "$mine" ]; then
+        say "cloud localiser on map $CHOICE_MAP_ID floor $CHOICE_FLOOR's own cloud ($mine)"
+        NAV_CLOUD_PCD="$(readlink -f "$mine")"
+        return 0
+    fi
+    say "WARNING: map $CHOICE_MAP_ID floor $CHOICE_FLOOR has no localisation cloud (made before the 3-D localiser, or none was built): localising with AMCL on its 2-D map instead of the cloud localiser" >&2
+    loc=amcl
+}
+
 # The 3-D finder beside AMCL (nav.launch.py finder_pcd:=, 2026-12-10, "2D
 # tracks, 3D finds"): the localisation cloud of the map AMCL runs on, so the
 # bridge can have the robot found on the whole survey cloud when the 2-D side
@@ -474,6 +520,9 @@ build_commands() {
     # the file too; refused here first, exit 78, before the driver starts.
     local loc
     loc="$(printf '%s' "${NAV_LOCALISER:-amcl}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$loc" = cloud ]; then
+        pick_localiser_cloud
+    fi
     case "$loc" in
         amcl)
             # AMCL localises on the 2-D map; the cloud, if any, is only the
@@ -482,15 +531,18 @@ build_commands() {
             [ -z "$FINDER_PCD" ] || LAUNCH_ARGS+=(finder_pcd:="$FINDER_PCD")
             ;;
         cloud)
-            if [ -z "${NAV_CLOUD_PCD:-}" ] || [ ! -f "$NAV_CLOUD_PCD" ]; then
-                refuse "NAV_LOCALISER=cloud needs NAV_CLOUD_PCD, a survey's localisation_cloud.pcd (no file at '${NAV_CLOUD_PCD:-}'). Make one with scripts/make_localisation_cloud.py, or set NAV_LOCALISER=amcl."
-            fi
-            NAV_CLOUD_PCD="$(readlink -f "$NAV_CLOUD_PCD")"
             check_cloud_map
             LAUNCH_ARGS+=(localiser:=cloud cloud_pcd:="$NAV_CLOUD_PCD")
             ;;
         *) refuse "NAV_LOCALISER must be amcl or cloud, not '$NAV_LOCALISER'" ;;
     esac
+    # FLOORS (0.0.45): every floor of the chosen map sits beside its yaml; the
+    # 3-D nodes swap floor in place on SET_FLOOR. Nothing is added without a
+    # console choice, so such a stack is exactly as before.
+    if [ -n "${CHOICE_MAP_ID:-}" ]; then
+        LAUNCH_ARGS+=(floor_dir:="$(dirname "$NAV_MAP_YAML")" floor_map_id:="$CHOICE_MAP_ID"
+                      floor_index:="$CHOICE_FLOOR")
+    fi
     # base_link -> livox_level (nav.launch.py's lidar_x/_y/_z, guide 15 §4.2).
     # Empty = the launch file's default: x and y measured, z a placeholder.
     if [ -n "${NAV_LIDAR_X:-}" ]; then

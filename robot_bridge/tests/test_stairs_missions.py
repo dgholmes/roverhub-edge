@@ -179,3 +179,46 @@ async def test_off_the_landing_the_step_is_refused(make_config):
     await b.start([STAIRS])
     assert await b.ended() == ("failed", "notAtStairsEntry")
     assert traversal.walked == []
+
+
+async def test_an_estop_during_a_stairs_step_leaves_its_goals_dispatchable_and_stop_mission_reaches_the_walk(make_config):
+    """The real executor's gate (for stairs_nav2's finishing goals, 2026-12-12):
+    an E-Stop while a Stairs step is in flight neither pauses nor stops the
+    run, so the walk's own NAV_GOTOs (sent as mission:<run>) still pass
+    step_may_dispatch; a real STOP_MISSION then stops the gate and calls the
+    host's stop_motion("Stop mission"), the call that reaches the walk's
+    request_stop("stop_mission")."""
+    on_flight = asyncio.Event()
+
+    class Blocking(FakeTraversal):
+        async def traverse(self, plan):
+            self.walked.append(plan)
+            on_flight.set()
+            await asyncio.Event().wait()
+
+    b = await bridge(make_config, Blocking())
+    stops = []
+    original = b.host.stop_motion
+
+    async def stop_motion(reason):
+        stops.append(reason)
+        await original(reason)
+
+    b.host.stop_motion = stop_motion
+    started = await b.start([STAIRS])
+    assert started.current_stage == "execution_completed", started.failure_reason
+    await asyncio.wait_for(on_flight.wait(), 3)
+    owner = b.rig.safety.control_owner
+    assert owner == f"mission:{RUN}"
+
+    b.executor.pause_for_estop()          # what the sender's ESTOP path calls
+    b.rig.safety.trigger_estop()
+    assert b.executor.step_may_dispatch(owner)
+    assert b.executor.active_run.status == "running"
+
+    stop = await b.rig.sender.handle_command(Command(
+        command_id="stop-1", robot_id="robot-dev-01", type="STOP_MISSION", label="stop",
+        initiated_by="operator-1", params={"run_id": RUN}))
+    assert stop.current_stage == "execution_completed", stop.failure_reason
+    assert "Stop mission" in stops
+    assert not b.executor.step_may_dispatch(owner)

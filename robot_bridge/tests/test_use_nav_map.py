@@ -53,7 +53,10 @@ class Cloud:
 
     def __init__(self, map_id=LOBBY, floor=0, grid=NEW_GRID, planning=NEW_PLANNING, zones=(FENCE,)):
         self.map_id, self.floor = map_id, floor
-        self.grid, self.planning, self.zones = grid, planning, [dict(z, map_id=map_id) for z in zones]
+        # A zone on a floor other than 0 names it (0.0.45: a zone with no
+        # floor is on floor 0, and a floor's hash covers only its own zones).
+        self.grid, self.planning, self.zones = grid, planning, [
+            dict(z, map_id=map_id, **({"floor": floor} if floor else {})) for z in zones]
         self.hash = content_hash(map_id, grid_entry(grid, RES, ORIGIN),
                                  None if planning is None else grid_entry(planning, RES, ORIGIN),
                                  zone_entries(self.zones))
@@ -696,7 +699,7 @@ def test_main_wires_the_switch_and_nav_localised():
     assert "connection.nav_localised = nav_localised.value" in src
     assert "nav_localised.survey_state(status.state)" in src
     assert "nav_localised.watch(NavServiceSystem(), drive_stop)" in src
-    assert "build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)" in src
+    assert "build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched," in src
     assert "sender.set_nav_map(map_id, device)" in src and "nav_localised_changed=nav_localised.placement," in src
     # Said directly too, before the sender: under the cloud localiser
     # placement(False) is ignored, and "Use this map" must still unplace.
@@ -704,7 +707,7 @@ def test_main_wires_the_switch_and_nav_localised():
     assert switched.index('nav_localised.set(False, f"Use this map switched to {map_id}")') < switched.index(
         "sender.set_nav_map(map_id, device)")
     assert "nav_link.on_localiser = nav_localised.localiser" in src
-    assert "pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)" in src
+    assert "pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved," in src
     assert "retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)" in src
 
 

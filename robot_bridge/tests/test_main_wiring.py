@@ -919,8 +919,8 @@ def test_idle_ends_a_blocked_run_blocked_and_any_other_pause_powered_down(make_c
 
 def test_idle_ends_estop_pause_with_reason_estop(make_config):
     """An E-Stopped run nobody resumes still ends `estop`, as it did before
-    E-Stop paused runs (2026-11-26). Idle does nothing under the latch, so
-    the 300 s count from the Release E-Stop."""
+    E-Stop paused runs (2026-11-26). Idle counts from the ESTOP, and ends it
+    under the latch too (2026-12-10; IdleMonitor calls on_idle_while_down)."""
     from safety_manager import SafetyManager
     safety = SafetyManager(make_config())
     executor = _BlockedExecutor("estop")

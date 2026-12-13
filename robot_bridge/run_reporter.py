@@ -65,13 +65,23 @@ class RunReporter:
         upload: Callable[[str, List[RunEvent]], None],
         clock_iso: Callable[[], str],
         max_queue: int = 500,
+        seq_start: int = 0,
+        part: int = 1,
+        robot_id: Optional[str] = None,
     ) -> None:
         self._run_id = run_id
+        # Battery return (0.0.46): a run continued after a swap is a new PART
+        # of the same run, its events numbered on from `seq_start` (the
+        # backend sends one more than the highest it stored: it keeps the
+        # first copy per seq, so part 2 starting at 0 would be dropped as
+        # duplicates). Every event carries its part and robot.
+        self._part = part
+        self._robot_id = robot_id
         self._publish = publish
         self._upload = upload
         self._clock_iso = clock_iso
         self._max_queue = max_queue
-        self._seq = 0
+        self._seq = seq_start
         self._queue: List[RunEvent] = []
         # The alert recording the current overflow streak, and how many step
         # events it has lost. It is only ever mutated while still queued and
@@ -92,9 +102,27 @@ class RunReporter:
     def pending(self) -> int:
         return len(self._queue)
 
+    def start_part(self, part: int, seq_start: int, robot_id: Optional[str] = None) -> None:
+        """Number this reporter's events as part `part`, from `seq_start`.
+        Before the first event only (the executor calls it as it makes the
+        reporter); `robot_id` None keeps the one it was made with."""
+        self._part = part
+        self._seq = seq_start
+        if robot_id is not None:
+            self._robot_id = robot_id
+
+    @property
+    def part(self) -> int:
+        return self._part
+
+    @property
+    def next_seq(self) -> int:
+        return self._seq
+
     def _make(self, kind: RunEventKind, **fields) -> RunEvent:
         event = RunEvent(
-            run_id=self._run_id, seq=self._seq, at=self._clock_iso(), kind=kind, **fields
+            run_id=self._run_id, seq=self._seq, at=self._clock_iso(), kind=kind,
+            part=self._part, robot_id=self._robot_id or None, **fields
         )
         self._seq += 1
         return event
@@ -111,13 +139,24 @@ class RunReporter:
         waypoint_id: Optional[str] = None,
         position=None,
         actor: Optional[str] = None,
+        checkpoint=None,
+        battery_pct: Optional[float] = None,
+        estimate=None,
     ) -> RunEvent:
         # waypoint_id / position (route legs) and actor (who resumed a blocked
         # run) since 0.0.16; RunEvent has carried all three since it existed.
+        # checkpoint / battery_pct / estimate: battery return (0.0.46).
+        extra = {}
+        if checkpoint is not None:
+            extra["checkpoint"] = checkpoint
+        if battery_pct is not None:
+            extra["battery_pct"] = battery_pct
+        if estimate is not None:
+            extra["estimate"] = estimate
         event = self._make(
             kind, block_id=block_id, message=message, result=result,
             reason=reason, snapshot_id=snapshot_id,
-            waypoint_id=waypoint_id, position=position, actor=actor,
+            waypoint_id=waypoint_id, position=position, actor=actor, **extra,
         )
         self._deliver(event)
         self._enqueue(event)

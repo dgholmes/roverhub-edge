@@ -49,7 +49,7 @@ class _StubAdapter:
             raise RuntimeError("not connected")
         return self._sdk_state
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         self.call_log.append(("set_state", target))
         self.set_state_calls.append(target)
 
@@ -1803,7 +1803,7 @@ async def test_take_control_pauses_the_executor_before_the_warm_up(make_config):
 
 
 class _FailingWarmUpAdapter(_StubAdapter):
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "walk":
             raise RuntimeError("walk refused")
@@ -1928,7 +1928,7 @@ class _EstopMidChainAdapter(_StubAdapter):
         super().__init__()
         self._safety = safety
 
-    async def set_state(self, target):
+    async def set_state(self, target, **_settle):
         await super().set_state(target)
         if target == "balance_stand":
             self._safety.trigger_estop()
@@ -2140,6 +2140,10 @@ async def test_take_control_stops_a_held_drive_before_standing_up(make_config):
 import math  # noqa: E402
 import time  # noqa: E402
 
+import logging as _logging  # noqa: E402
+import re as _re  # noqa: E402
+
+import estop_marks  # noqa: E402
 import nav_link  # noqa: E402
 
 from joy_driver import JoyDriver  # noqa: E402
@@ -2550,7 +2554,7 @@ async def test_nav_goto_while_an_operator_takes_control_is_refused(make_config):
             self.gate = asyncio.Event()
             self.entered = asyncio.Event()
 
-        async def set_state(self, target):
+        async def set_state(self, target, **_settle):
             self.entered.set()
             await self.gate.wait()
             await super().set_state(target)
@@ -2862,6 +2866,92 @@ async def test_estop_with_no_goal_still_sends_a_defensive_nav2_cancel_after_emer
     assert cmd.current_stage == "execution_completed"
     assert CANCEL in rig.log
     assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+
+
+estop_logger = _logging.getLogger("robot_bridge.dobot_adapter")
+# estop_marks.ESTOP_MARK_FORMAT, as scripts/estop_stop_time.py reads it.
+MARK_RE = _re.compile(r"estop timing: (\w+) mono=")
+
+
+class _SettlingEmergency(_StubAdapter):
+    """set_state as the real adapter does it for `emergency`: the
+    sdk_emergency_sent mark, the call handed to the stop executor (a real
+    suspension), then the settle the SDK budgets after every switch -- held
+    here until the test lets it go -- and sdk_emergency_returned."""
+
+    def __init__(self):
+        super().__init__(sdk_state="balance_stand")
+        self.settle = asyncio.Event()
+        self.settle.set()
+
+    async def set_state(self, target, **_settle):
+        if target != "emergency":
+            return await super().set_state(target)
+        estop_marks.mark(estop_logger, estop_marks.SDK_EMERGENCY_SENT)
+        self.call_log.append(("set_state", target))
+        self.set_state_calls.append(target)
+        await asyncio.sleep(0)  # the stop executor runs the call
+        estop_marks.mark(estop_logger, estop_marks.SDK_EMERGENCY_RETURNED)
+        await self.settle.wait()  # set_state's 2 s settle
+        self.call_log.append(("settled", target))
+
+
+def _marks(caplog):
+    return [m.group(1) for m in (MARK_RE.search(r.getMessage()) for r in caplog.records) if m]
+
+
+async def test_estop_sends_the_nav2_cancel_right_after_emergency_not_after_the_settle(make_config, caplog):
+    """2026-12-10, rover-jetson 20:21:42: nav2_cancel_done came 2.28 s after
+    the ESTOP because it waited for set_state's settle. Nothing Nav2 computes
+    reaches the robot once nav is disarmed at `handled`, but the goal itself
+    should end with the E-Stop. Now the cancel goes as soon as `emergency` has
+    gone out -- never before it, and never holding it up -- and the marks run
+    handled, early_cuts_done, sdk_emergency_sent, then the cancel, all while
+    the settle is still going."""
+    adapter = _SettlingEmergency()
+    rig = await nav_rig(make_config, adapter=adapter)
+    await rig.goto()
+    rig.log.clear()
+    adapter.settle.clear()
+    caplog.set_level(_logging.INFO)
+
+    estop = asyncio.ensure_future(rig.send("ESTOP", "operator-9"))
+    # Wait for the cancel to have gone out AND finished (its done mark): on
+    # Python 3.10 the mark lands a loop turn after the cancel is logged.
+    for _ in range(2000):
+        if CANCEL in rig.log and estop_marks.NAV2_CANCEL_DONE in _marks(caplog):
+            break
+        await asyncio.sleep(0.001)
+    # The cancel is out while the settle has not ended.
+    assert CANCEL in rig.log and ("settled", "emergency") not in rig.log
+    assert not estop.done()
+    assert rig.log.index(DRIVE_STOP) < rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    marks = _marks(caplog)
+    assert marks[:3] == [estop_marks.HANDLED, estop_marks.EARLY_CUTS_DONE, estop_marks.SDK_EMERGENCY_SENT]
+    assert estop_marks.NAV2_CANCEL_DONE in marks
+    assert marks.index(estop_marks.SDK_EMERGENCY_SENT) < marks.index(estop_marks.NAV2_CANCEL_DONE)
+
+    adapter.settle.set()
+    cmd = await estop
+    assert cmd.current_stage == "execution_completed"
+    assert rig.log.count(CANCEL) == 1  # once, not again after the settle
+    assert _marks(caplog).count(estop_marks.NAV2_CANCEL_DONE) == 1
+    assert (rig.nav.status.state, rig.nav.status.reason) == ("canceled", "estop")
+
+
+async def test_estop_whose_emergency_fails_still_cancels_the_nav2_goal(make_config):
+    class FailingEmergency(_StubAdapter):
+        async def set_state(self, target, **_settle):
+            await super().set_state(target)
+            if target == "emergency":
+                raise SdkExecutionError("set_state(emergency) failed")
+
+    rig = await nav_rig(make_config, adapter=FailingEmergency(sdk_state="balance_stand"))
+    await rig.goto()
+    rig.log.clear()
+    await rig.send("ESTOP", "operator-9")
+    assert rig.log.index(("set_state", "emergency")) < rig.log.index(CANCEL)
+    assert rig.log.count(CANCEL) == 1
 
 
 async def test_estop_with_the_nav_child_down_still_reaches_the_robot(make_config):
@@ -3693,8 +3783,9 @@ async def test_return_refused_in_no_go_zone(make_config):
 async def test_return_refused_in_passive_and_at_low_battery(make_config):
     rig = await nav_rig(make_config, sdk_state="passive")
     assert (await _return(rig, accept=False)).failure_reason == "REJECTED_ROBOT_IN_PASSIVE"
-    rig = await nav_rig(make_config, battery=10.0)
-    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_LOW_BATTERY"
+    # Return home is drive-home work (0.0.46): refused only under the floor.
+    rig = await nav_rig(make_config, battery=4.0)
+    assert (await _return(rig, accept=False)).failure_reason == "REJECTED_BATTERY_CRITICAL"
     assert rig.goals() == []
 
 
@@ -4009,3 +4100,191 @@ async def test_a_placement_the_relay_never_answered_is_not_searched(make_config)
     rig.sender.cloud_finder = finder = _FakeCloudFinder(_find())
     cmd = await rig.send("RESET_POSITION", params=_reset_params())
     assert cmd.result["locate"]["reason"] == "unavailable" and finder.asked == []
+
+
+# =============================================================================
+# Battery return (0.0.46): a run walking home for its battery sends RETURN as
+# itself, with purpose "battery_return"; START_MISSION's part params.
+# =============================================================================
+
+
+class _WalkingHomeExecutor(_RunExecutor):
+    def __init__(self, walking=True):
+        super().__init__("running")
+        self.walking = walking
+
+    def walks_home(self, owner):
+        return self.walking and owner == "mission:r1"
+
+    def nav_purpose(self, owner):
+        return "battery_return" if self.walks_home(owner) else None
+
+    def step_may_dispatch(self, owner):
+        return owner == "mission:r1"
+
+
+async def test_a_run_walking_home_sends_return_as_itself(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, who="mission:r1")
+    assert cmd.current_stage == "execution_completed", cmd.failure_reason
+    assert rig.nav.status.purpose == "battery_return"
+    assert rig.safety.control_owner == "mission:r1"
+
+
+async def test_a_run_not_walking_home_may_not_send_return(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor(walking=False))
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="mission:r1")
+    assert cmd.failure_reason == "REJECTED_NOT_ALLOWED_IN_MISSION"
+    assert rig.goals() == []
+
+
+async def test_a_run_walking_home_does_not_let_a_person_send_return(make_config):
+    rig = await nav_rig(make_config)
+    rig.sender.attach_mission_executor(_WalkingHomeExecutor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="operator-1")
+    assert cmd.current_stage == "execution_failed"
+    assert rig.goals() == []
+
+
+@pytest.mark.asyncio
+async def test_old_backend_params_start_as_today(make_config):
+    """START_MISSION without part params calls the executor exactly as before."""
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()   # start(run_id, steps, max_duration_s): no part kwarg
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_start([LINE_WALK_STEP]))
+    assert executor.calls == ["start:r1"], acks[-1].failure_reason
+
+
+@pytest.mark.asyncio
+async def test_part_two_without_resume_from_is_invalid(make_config):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: 80.0)
+    executor = _FakeExecutor()
+    sender.attach_mission_executor(executor)
+    command = _command("START_MISSION", params={"run_id": "r1", "steps": [LINE_WALK_STEP], "part": 2})
+    await sender.handle_command(command)
+    assert acks[-1].failure_reason.startswith("REJECTED_INVALID_PROGRAM: the run's part is not valid")
+    assert executor.calls == []
+
+
+# --- review fixes (2026-12-10) --------------------------------------------------
+
+from pydantic import TypeAdapter as _TypeAdapter  # noqa: E402
+
+from shared.schemas.missions import ProgramStep as _ProgramStep  # noqa: E402
+
+_PROGRAM_STEPS_TEST = _TypeAdapter(list[_ProgramStep])
+
+
+class _ResumeHomeExecutor(_FakeExecutor):
+    def __init__(self, drives_home):
+        super().__init__(paused=True)
+        self.drives_home = drives_home
+
+    def resume_drives_home(self, run_id):
+        return self.drives_home and run_id == "r1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drives_home,battery,expected", [
+    (True, 10.0, "execution_completed"),       # the walk home: drive-home tier
+    (False, 10.0, "REJECTED_LOW_BATTERY"),     # any other RESUME: new work
+    (True, 4.0, "REJECTED_BATTERY_CRITICAL"),  # never under the drive floor
+])
+async def test_s3_resume_of_a_walk_home_is_drive_home_at_the_gate(make_config, drives_home, battery, expected):
+    acks = []
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config()), acks.append,
+                           battery_percent_provider=lambda: battery)
+    executor = _ResumeHomeExecutor(drives_home)
+    sender.attach_mission_executor(executor)
+    await sender.handle_command(_command("RESUME", params={"run_id": "r1"}))
+    if expected == "execution_completed":
+        assert acks[-1].current_stage == expected, acks[-1].failure_reason
+        assert executor.calls == ["resume_paused:r1:operator-1"]
+    else:
+        assert acks[-1].failure_reason == expected
+        assert executor.calls == []
+
+
+async def test_s1_the_sender_asks_with_the_command(make_config):
+    """_mission_step_may_dispatch hands the executor the command itself, so
+    the walk home can let only its own goal through."""
+    rig = await nav_rig(make_config)
+    asked = []
+
+    class Executor(_WalkingHomeExecutor):
+        def step_may_dispatch(self, owner, command=None):
+            asked.append((owner, command.type if command is not None else None))
+            return False
+
+    rig.sender.attach_mission_executor(Executor())
+    rig.safety.acquire_control("mission:r1")
+    cmd = await _return(rig, accept=False, who="mission:r1")
+    assert cmd.current_stage != "execution_completed"
+    assert ("mission:r1", "RETURN") in asked
+    assert rig.goals() == []
+
+
+def _battery_start(steps, **over):
+    params = {"run_id": "r1", "steps": steps,
+              "home": {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "map_id": NAV_MAP, "floor_id": "0",
+                       "map_hash": "0" * 64},
+              "battery": {"enabled": True}}
+    params.update(over)
+    return params
+
+
+def _leg_on_floor(floor):
+    return {"kind": "navigate", "blockId": "wp:1:go", "label": "One", "waypointId": "1",
+            "goal": {"x_m": 1.0, "y_m": 0.0, "yaw_rad": None, "map_id": NAV_MAP, "floor_id": floor}}
+
+
+async def test_multifloor_route_off_the_home_floor_runs_without_battery_return(make_config, caplog):
+    """The home floor's version is not checked (it would be refused here: the
+    hash is wrong) when the route is on another floor: the run simply has no
+    battery return, and says so once."""
+    rig = await nav_rig(make_config)
+    from shared.schemas.runs import StartMissionPartParams
+    part = StartMissionPartParams.model_validate(_battery_start([]))
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("1")])
+    with caplog.at_level("WARNING"):
+        assert rig.sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "battery return is off" in caplog.text and "floor 1" in caplog.text
+    assert part.battery_return_on
+
+
+async def test_same_floor_route_still_checks_the_home(make_config):
+    rig = await nav_rig(make_config)
+    from map_integrity import DeviceMapHash
+    rig.sender.set_nav_map_hash(DeviceMapHash("1" * 64))   # this device runs another version
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0")])
+    with pytest.raises(SdkExecutionError) as err:
+        rig.sender._mission_part_params(_battery_start([]), steps, "r1")
+    assert "REJECTED_" in str(err.value)
+
+
+async def test_no_battery_gating_runs_without_battery_return(make_config, caplog):
+    sender = CommandSender(_StubAdapter(), SafetyManager(make_config(safety_min_battery_pct=0.0)), lambda a: None,
+                           battery_percent_provider=lambda: None)
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0")])
+    with caplog.at_level("WARNING"):
+        assert sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "SAFETY_MIN_BATTERY_PCT is 0" in caplog.text
+
+
+async def test_stairs_route_logs_that_battery_return_is_off(make_config, caplog):
+    rig = await nav_rig(make_config)
+    stairs = {"kind": "stairs", "blockId": "s1", "label": "Stairs", "zoneId": "z1", "direction": "up"}
+    steps = _PROGRAM_STEPS_TEST.validate_python([_leg_on_floor("0"), stairs])
+    with caplog.at_level("WARNING"):
+        assert rig.sender._mission_part_params(_battery_start([]), steps, "r1") is None
+    assert "has stairs" in caplog.text

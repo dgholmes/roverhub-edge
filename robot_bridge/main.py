@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Callable, Optional
 
 from audio_clips import fetch_clip_pcm
@@ -26,15 +27,18 @@ from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
+from floors import active_placements
+import estop_marks
 from heartbeat import HeartbeatSender
 from host_info import HostInfoCollector
 from idle_monitor import IdleMonitor
+from idle_setting import open_idle_timeout
 from joy_driver import JoyDriver
 from joy_link import JoyLink, spawn_joy_publisher
 from log_feed import build_log_feed
 from low_level_reader import LowLevelReader
 from map_integrity import describe as describe_map_hash, device_map_hash
-from map_sync import NavServiceSystem, build_map_sync, sigint_nav_unit
+from map_sync import NavServiceSystem, build_map_sync, read_floor_facts, sigint_nav_unit
 from nav_localised import NavLocalised
 from mission_executor import BridgeExecutorHost, MissionExecutor
 from nav_goals import NavGoalController
@@ -60,12 +64,19 @@ from shared.schemas.robot_state import NavGoalStatus
 from snapshots import capture_snapshot, upload_snapshot
 from status_lights import StatusLights
 from stream_manager import StreamManager
+from staircases import staircase_file_for
+from stairs_alignment import PlanningGridFreeSpace, StairsAligner, planning_yaml_finder
+from stairs_hybrid import build_hybrid_stairs
+from stairs_nav2 import build_nav2_stairs, choose_stairs
+from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
+from voice_lines import VoiceLines
+from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
 from recordings import RecordingsWatcher
 from survey_controller import build_survey_controller
 from state_machine import DriveGait
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
-from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
+from video_relay import Go2rtcFrameSource, Go2rtcHealer, VideoStreamKeeper, WebRtcSignalProxy
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
@@ -149,6 +160,12 @@ class _LatestState:
         # | "stop" with nav on, None with it off (the console hides the
         # setting). Rides on every publish like nav_goal.
         self.nav_stuck_policy: str | None = None
+        # Multi-floor maps (0.0.45): the floor nav runs on, every held floor's
+        # content hash ("0", "1", ...) and the building record's hash. None /
+        # {} with nav off or before the first reading. Ride on every publish.
+        self.nav_floor_index: int | None = None
+        self.nav_floor_hashes: dict = {}
+        self.building_hash: str | None = None
         # NAV_CLOCK time of the last poll the robot answered; None before the
         # first. A failed poll keeps everything above, so only this says it
         # is current (nav_supervisor.STATE_STALE_S).
@@ -174,6 +191,8 @@ def build_state_update(
     updated_at: str,
     leg_config: str = "unknown",
     greeter=None,
+    stairs=None,
+    idle_timeout_s: Optional[int] = None,
 ) -> StateUpdate:
     """The one StateUpdate the bridge publishes (spec 7.4). Every publish --
     a state transition, a posture change, a heartbeat tick, a run change --
@@ -198,6 +217,16 @@ def build_state_update(
         # Greeter mode's status (0.0.36, greeter.py); a keyword like the two
         # above. None when this bridge runs no watcher.
         greeter=greeter,
+        # Multi-floor maps (0.0.45): keywords, dropped by an older shared/.
+        nav_floor_index=latest_state.nav_floor_index,
+        nav_floor_hashes=dict(latest_state.nav_floor_hashes),
+        building_hash=latest_state.building_hash,
+        # Where on a staircase the robot is (StairsState, 0.0.45;
+        # stairs_controller.state_dict). A keyword: an older shared/ drops it.
+        **({"stairs": stairs} if stairs is not None else {}),
+        # The idle safe stop in use (0.0.47, idle_setting.IdleTimeout). A
+        # keyword: a shared/ older than 0.0.47 drops it.
+        **({"idle_timeout_s": idle_timeout_s} if idle_timeout_s is not None else {}),
     )
 
 
@@ -372,9 +401,10 @@ def make_idle_release(safety: SafetyManager, executor: MissionExecutor) -> Calla
 def _idle_end_reason(active: ActiveRun) -> str:
     """A run the robot paused as blocked, that nobody resumed, ends `blocked`;
     one an E-Stop paused ends `estop`, as it did when E-Stop ended the run
-    (0.0.33, 2026-11-26) -- idle does nothing under the latch, so it counts
-    from Release E-Stop; any other paused run `poweredDown` (route missions,
-    0.0.16)."""
+    (0.0.33, 2026-11-26) -- idle counts from the ESTOP command, and since
+    2026-12-10 ends it even while the latch is still set (nobody released it:
+    an unattended run), never moving the robot; any other paused run
+    `poweredDown` (route missions, 0.0.16)."""
     if active.paused_for in ("blocked", "estop"):
         return active.paused_for
     return "poweredDown"
@@ -414,6 +444,8 @@ def make_reporter_factory(config: BridgeConfig, connection, clock_iso: Callable[
         publish,
         lambda rid, evs: post_run_events(config.cloud_api_url, rid, evs, api_key=config.cloud_api_key),
         clock_iso,
+        # RunEvent.robot_id (0.0.46): a run's parts may run on different robots.
+        robot_id=getattr(config, "robot_id", None),
     )
 
 
@@ -975,7 +1007,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # unreadable file starts latched. The restored latch is on the first /state
     # the telemetry loop publishes (abstract_state E_STOP), within one poll of
     # the loops starting. See bridge_state.py.
-    restored, state_persister = open_bridge_state(config, safety, BRIDGE_BOOT_ID)
+    # The idle safe stop in use (0.0.47, idle_setting.py): an operator's
+    # SET_IDLE_TIMEOUT kept on the device, else IDLE_PASSIVE_TIMEOUT_S. Read
+    # here, before the bridge state: a restored hold's window is idle's.
+    idle_timeout = open_idle_timeout(config.idle_passive_timeout_s, config.idle_setting_file)
+    restored, state_persister = open_bridge_state(config, safety, BRIDGE_BOOT_ID,
+                                                  idle_passive_timeout_s=idle_timeout.seconds)
     # systemd's Type=notify and watchdog; a no-op off systemd (sd_notify.py).
     notifier = SystemdNotifier()
     latest_battery = _LatestBattery(adapter.battery_percent)
@@ -996,6 +1033,14 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     executor: MissionExecutor | None = None
     # Greeter mode's watcher (greeter.py), built after the CommandSender.
     greeter = None
+    # The stairs controller (STAIRS_ENABLED; stairs_wiring.py), built after
+    # the CommandSender. None: every Stairs step is refused as before.
+    stairs_controller = None
+    # Or the Nav2 stairs walk (STAIRS_MODE=nav2, stairs_nav2.py): the same
+    # StairsState goes out for either.
+    stairs_nav2 = None
+    latest_imu = LatestImu(NAV_CLOCK)
+    reader = None
 
     def state_update() -> StateUpdate:
         return build_state_update(
@@ -1003,6 +1048,12 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             executor.active_run if executor is not None else None,
             BRIDGE_BOOT_ID, _utc_now_iso(), leg_config_detector.leg_config,
             greeter=greeter.status() if greeter is not None else None,
+            # The walk the sender answers to: the hybrid's (which defers to
+            # the controller on a flight and in a restart's hold), nav2's, or
+            # the controller's alone.
+            stairs=(stairs_nav2.state_dict() if stairs_nav2 is not None
+                    else stairs_controller.state_dict() if stairs_controller is not None else None),
+            idle_timeout_s=idle_timeout.reported(),
         )
 
     def publish_state() -> None:
@@ -1063,15 +1114,35 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # state changes; the registration goes out again only when they change.
     recordings_watcher: RecordingsWatcher | None = None
     survey_state_seen: list = [None]
+    # Each survey's raw recording is copied to the server (recording_upload.py,
+    # 2026-12-10): retention frees a recording only once it is copied, and
+    # REPROCESS_SURVEY fetches one back. The uploader is poked when a survey's
+    # processing ends; it pauses while a survey or a mission run is active.
+    recording_uploader: RecordingUploader | None = None
+    recording_fetcher: RecordingFetcher | None = None
 
     def publish_survey_status(status) -> None:
         connection.publish_survey_status(status)
         nav_localised.survey_state(status.state)
-        if recordings_watcher is not None and status.state != survey_state_seen[0]:
+        if status.state != survey_state_seen[0]:
             survey_state_seen[0] = status.state
-            recordings_watcher.poke()
+            if recordings_watcher is not None:
+                recordings_watcher.poke()
+            if recording_uploader is not None and status.state in ("done", "failed"):
+                recording_uploader.poke()
 
-    survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map)
+    survey_root = Path(config.survey_root) if config.survey_root else Path.home() / "surveys"
+
+    def recording_upload_paused() -> bool:
+        return (survey is not None and survey.busy) or (executor is not None and executor.active_run is not None)
+
+    recording_uploader, recording_fetcher = build_recording_upload(
+        config, survey_root, recording_upload_paused,
+        lambda: survey.active_survey_id() if survey is not None else None)
+    survey = build_survey_controller(config, publish_survey_status, connection.publish_survey_map,
+                                     recording_fetcher=recording_fetcher)
+    if survey is None:
+        recording_uploader = None
     safety.survey_source = lambda: survey is not None and survey.lidar_held
 
     def on_recordings(kept: list, disk_free_gb) -> None:
@@ -1132,9 +1203,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # through this process. See video_relay.py.
         # VIDEO_STABILISE sends the named cameras to go2rtc's <camera>_steady
         # stream (video_stab/), unless the browser asks for ?raw=1.
+        # go2rtc can come up without its WebRTC route (a boot before the clock
+        # and the robot link); the healer restarts it (video_relay.py).
+        go2rtc_healer = Go2rtcHealer(config.go2rtc_api_url)
+        go2rtc_healer.start()
         signal_proxy = WebRtcSignalProxy(
             config.go2rtc_api_url, host=config.video_stream_host, port=config.video_stream_port,
-            stabilised=config.video_stabilise,
+            stabilised=config.video_stabilise, healer=go2rtc_healer,
         )
         signal_proxy.start()
         video_keeper = VideoStreamKeeper(adapter)
@@ -1162,6 +1237,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
         def on_lower_state(imu, motors, battery_level):
             low_level_reader.on_lower_state(imu, motors, battery_level)
+            latest_imu.update(imu)
             posture_changed = posture_detector.update(imu.quaternion)
             legs_changed = leg_config_detector.update(motors)
             if posture_changed or legs_changed:
@@ -1303,12 +1379,18 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     zone_gate = None
     if nav_link is not None:
         zone_gate = build_zone_gate(config.nav_zones_file, config.nav_map_id, config.nav_zone_margin_m)
+        # The active floor's zones only (multi-floor, 0.0.45): the choice's floor.
+        zone_gate.set_floor(getattr(map_hash, "floor_index", 0) or 0)
         nav = build_nav_controller(
             config, nav_link, drive, safety, position, latest_state, latest_battery.read,
             make_nav_status_handler(latest_state, publish_state,
                                     also=nav_path.on_goal_status if nav_path is not None else None),
             zone_gate=zone_gate,
         )
+        # The walk check pauses while the body is pitched like a flight
+        # (nav_supervisor.FlightTilt), from the same raw DDS IMU the stairs
+        # level check reads; with no DDS it never pauses.
+        nav.supervisor.walk_gate.tilt.pitch = latest_imu.pitch
     # The last pose the lidar vouched for, saved and put back when AMCL comes
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,
@@ -1329,7 +1411,38 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     # the device's new map hash to everything that checks or publishes it.
     # `frame_moved` (map_sync THE FRAME): only a moved frame clears the saved
     # pose; an edit in the same frame keeps it for the lidar to confirm.
+    # Multi-floor maps (0.0.45): what the device holds, for the registration
+    # and /state -- the active floor, every held floor's hash, the building
+    # record's hash. Re-read (off the loop: it hashes files) whenever the map,
+    # a floor or the building record may have changed.
+    nav_files = {"map_id": config.nav_map_id, "zones_file": config.nav_zones_file, "device": map_hash}
+
+    async def refresh_floors() -> None:
+        device = nav_files["device"]
+        if not config.nav_enabled or device is None or not nav_files["map_id"]:
+            return
+        try:
+            index, hashes, building = await asyncio.to_thread(
+                read_floor_facts, nav_files["map_id"], nav_files["zones_file"], device)
+        except Exception:  # noqa: BLE001 -- a stale reading must not stop the bridge
+            logger.exception("reading the floors this robot holds failed")
+            return
+        latest_state.nav_floor_index, latest_state.nav_floor_hashes = index, hashes
+        latest_state.building_hash = building
+        connection.nav_floor_index, connection.nav_floor_hashes = index, hashes
+        connection.building_hash = building
+        try:
+            publish_registration()
+            publish_state()
+        except Exception:  # noqa: BLE001 -- the next publish carries them
+            logger.exception("publishing the floors this robot holds failed")
+
+    def floors_changed() -> None:
+        asyncio.ensure_future(refresh_floors())
+
     def on_map_hash(device, relocalise: bool, frame_moved: bool = True) -> None:
+        nav_files["device"] = device
+        floors_changed()
         sender.set_nav_map_hash(device)
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
@@ -1345,19 +1458,25 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # too: the sender's word goes through NavLocalised.placement, which
         # under the cloud localiser a False does not move.
         nav_localised.set(False, f"Use this map switched to {map_id}")
+        nav_files.update(map_id=map_id, zones_file=zones_file, device=device)
+        if nav_link is not None:
+            nav_link.active_floor = None   # the restarted stack starts on the chosen floor
+        floors_changed()
         sender.set_nav_map(map_id, device)
         connection.nav_map_id = map_id
         connection.nav_map_hash = device.hash
         (logger.info if device.hash else logger.warning)(describe_map_hash(device))
         if pose_memory is not None:
-            pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved)
+            pose_memory.map_switched(map_id, device.hash, device.problem, frame_moved=frame_moved,
+                                     floor_index=getattr(device, "floor_index", None))
         else:
             logger.info("this bridge started with no map, so the robot's position is not saved or restored "
                         "until the bridge restarts")
         retarget_scan_feed(nav_link, config, connection.publish_scan, map_id)
         publish_registration()
 
-    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched)
+    map_sync = build_map_sync(config, nav_link, zone_gate, on_map_hash, on_switch=on_map_switched,
+                              on_floors=floors_changed)
     if map_sync is not None:
         safety.map_sync_source = lambda: map_sync.active
 
@@ -1407,7 +1526,97 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         detection_setting_file=config.detection_setting_file,
         greeter_setting_file=config.greeter_setting_file,
         clock_keeper=clock_keeper,
+        idle_setting_file=config.idle_setting_file,
+        # Applied to the IdleMonitor built below; no command is delivered
+        # before it exists (the intake is wired after it).
+        idle_timeout_changed=lambda seconds: apply_idle_timeout(seconds),
     )
+    # The stairs controller (spec 2026-12-10): off unless STAIRS_ENABLED=true.
+    # Its staircases come from the map's own staircases.json beside zones.json.
+    staircase_file = staircase_file_for(config.nav_zones_file)
+    staircase_lookup = staircase_file.lookup if staircase_file is not None else None
+    # STAIRS_MODE (2026-12-12): "hybrid" (default, stairs_hybrid.py) walks
+    # level ground with Nav2 goals and each flight with the stairs controller;
+    # "nav2" walks it all with Nav2 goals on the centre line (stairs_nav2.py);
+    # "controller" with the stairs controller alone, which drives through the
+    # bridge's drive channel (/joy or gRPC, stairs_drive.py). Every mode lines
+    # up before each flight (stairs_alignment.py, the lidar detector when the
+    # relay has it). The walk is attached to the sender: an E-Stop on a
+    # flight walks on straight to level ground and `emergency` waits for it
+    # there; a second E-Stop stops it and holds it STANDING on the flight,
+    # motors on -- nothing ever cuts the motors, lies or sits the robot on a
+    # flight (spec 2026-12-12 s1). The controller recovers after a restart
+    # (hybrid and controller persist where they are; plain nav2 does not).
+    stairs_odometry = make_odometry(lambda: reader.last_snapshot if reader is not None else None,
+                                    lambda: latest_state.refreshed_at, NAV_CLOCK, latest_imu)
+    # Lining up with every flight before stepping on it (stairs_alignment):
+    # the map's staircase, refined by the nav relay's stairs detector when it
+    # agrees, planned in the floor's planning grid.
+    stairs_aligner = StairsAligner(
+        link=nav_link, free_space=PlanningGridFreeSpace(planning_yaml_finder(getattr(config, "nav_env_file", ""))),
+        lidar_height_m=getattr(config, "stairs_lidar_standing_height_m", 0.567),
+        landing_grid=getattr(config, "stairs_landing_grid", False))
+    stairs_voice = VoiceLines(adapter, lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id,
+                                                                      api_key=config.cloud_api_key),
+                              estop_active=lambda: safety.estop_active,
+                              volume=lambda: getattr(adapter, "speak_volume", 1.0))
+    nav2_stairs_kwargs = dict(
+        position=position, switch_floor=resolve_switch_floor(sender, map_sync),
+        active_floor=lambda: latest_state.nav_floor_index,
+        zone_check=zone_gate.check if zone_gate is not None else None,
+        # Dobot's avoidance off for the whole staircase, across goals.
+        # The hold is made further down; read when a staircase starts.
+        pin_avoidance=lambda active: (avoidance_hold.pin(active) if avoidance_hold is not None else None),
+        # The costmaps' live obstacle layers and the collision monitor off
+        # for the staircase (nav_relay_process STAIRS OBSTACLES).
+        nav=nav, link=nav_link,
+        # The level check, the deferred E-Stop and the hold on a flight.
+        safety=safety, odometry=stairs_odometry, adapter=adapter,
+        voice=stairs_voice, publish=publish_state, aligner=stairs_aligner)
+    stairs_controller, stairs_nav2 = choose_stairs(
+        config,
+        nav2=lambda: build_nav2_stairs(config, **nav2_stairs_kwargs),
+        # STAIRS_MODE=hybrid: over the controller; persisted for a restart.
+        hybrid=lambda controller: build_hybrid_stairs(config, controller=controller,
+                                                      persist=state_persister.set_stairs_state,
+                                                      **nav2_stairs_kwargs),
+        controller=lambda: build_stairs_controller(
+            config, adapter, sender=sender, safety=safety, state_persister=state_persister,
+            publish_state=publish_state,
+            odometry=stairs_odometry,
+            position=position, posture=lambda: posture_detector.posture,
+            clip_fetcher=lambda clip_id: fetch_clip_pcm(config.cloud_api_url, clip_id, api_key=config.cloud_api_key),
+            switch_floor=resolve_switch_floor(sender, map_sync), nav=nav,
+            # The floor the device runs (SET_FLOOR / Use this map), so a climb
+            # refuses to start from the wrong floor.
+            active_floor=lambda: latest_state.nav_floor_index,
+            # Dobot's avoidance off for the whole climb (stairs_wiring.suspend_nav).
+            # The hold is made further down; read when a climb starts, after.
+            avoidance_walking=lambda active: (avoidance_hold.walking(active)
+                                              if avoidance_hold is not None else None),
+            # The climb drives through the bridge's own channel (/joy under
+            # DRIVE_CHANNEL=joy), as DRIVE and Nav2 do (stairs_drive.py).
+            drive=drive, sdk_state=lambda: latest_state.sdk_state,
+            robot_type=lambda: latest_state.robot_type,
+            aligner=stairs_aligner,
+        ),
+    )
+    if stairs_nav2 is not None:
+        # nav2 or hybrid (the hybrid answers for its controller too).
+        sender.attach_stairs(stairs_nav2, staircase_lookup)
+    elif stairs_controller is not None:
+        sender.attach_stairs(stairs_controller, staircase_lookup)
+    else:
+        sender.staircase_lookup = staircase_lookup
+    if state_persister.restored_stairs is not None:
+        if stairs_controller is not None:
+            # Never resume a climb after a restart: safe stop, call for help.
+            stairs_controller.recover_after_restart(state_persister.restored_stairs,
+                                                    link_up=lambda: adapter.link_up)
+        else:
+            logger.error("the previous bridge stopped on a staircase but the stairs controller is not on "
+                         "(STAIRS_ENABLED off, or STAIRS_MODE=nav2): check the robot -- it may be standing on "
+                         "the stairs")
     # "2D tracks, 3D finds" (cloud_find.py): the 3-D finder beside AMCL is
     # asked to find the robot when the 2-D side cannot place it -- by
     # pose_memory after start, by Set position, and on its own when a check
@@ -1421,6 +1630,41 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         sender.cloud_finder = cloud_finder
         if pose_memory is not None:
             pose_memory.finder = cloud_finder
+
+    # Changing floor in place (SET_FLOOR, multi-floor, 0.0.45; floor_switch.py).
+    # Also the bridge's own API for a stairs step: sender.floor_switcher.
+    # switch_floor(floor_index, pose=None, internal=True).
+    # START_MISSION checks a later leg on another floor against this device's
+    # copy of THAT floor: the hashes the registration reports.
+    sender.floor_hashes = lambda: dict(latest_state.nav_floor_hashes)
+
+    def on_floor_switched(device, floor_index: int) -> None:
+        nav_localised.set(False, f"changed to floor {floor_index}")
+        nav_files["device"] = device
+        sender.set_nav_map(nav_files["map_id"], device)
+        connection.nav_map_hash = device.hash
+        (logger.info if device.hash else logger.warning)(describe_map_hash(device))
+        if pose_memory is not None:
+            pose_memory.floor_switched(floor_index, device.hash, device.problem)
+        floors_changed()
+        publish_registration()
+
+    def on_floor_localised(confirmed: bool) -> None:
+        nav_localised.set(confirmed, "the 3-D map " + ("confirmed" if confirmed else "did not confirm")
+                          + " the floor change")
+        if pose_memory is not None:
+            pose_memory.floor_settled(confirmed)
+
+    if map_sync is not None and nav_link is not None:
+        from floor_switch import FloorSwitcher
+
+        sender.floor_switcher = FloorSwitcher(
+            link=nav_link, map_sync=map_sync, zone_gate=zone_gate,
+            map_id=lambda: nav_files["map_id"], zones_file=lambda: nav_files["zones_file"],
+            nav_env_file=config.nav_env_file, busy=sender.floor_busy_reason,
+            localised=lambda: bool(nav_localised.value),
+            on_switched=on_floor_switched, on_localised=on_floor_localised)
+    floors_changed()
     attach_nav_resume(nav, sender, config.robot_id)
     attach_nav_stuck_policy(nav, latest_state, state_persister, publish_state)
 
@@ -1443,6 +1687,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             adapter, robot_id=config.robot_id, nav=nav, position=position,
             # A Stairs step's flight comes from the same zones file nav enforces.
             zone_gate=zone_gate,
+            stairs_traversal=stairs_nav2 if stairs_nav2 is not None else stairs_controller,
+            staircase_lookup=sender.lookup_staircase,
+            # A descent's anchor: the running map's floor placements.
+            building_placements=active_placements,
         ),
         make_reporter_factory(config, connection,
                               on_event=run_tracer.on_event if run_tracer is not None else None),
@@ -1452,6 +1700,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # lies the robot down (operator ruling 2026-10-30). Same threshold, and
         # the same reading (latest_battery via the robot view), as the gate.
         min_battery_pct=config.safety_min_battery_pct,
+        # The walk home for a battery swap (0.0.46) is drive-home work: it may
+        # go on down to the drive floor, and lies down below it.
+        drive_floor_battery_pct=config.safety_drive_floor_battery_pct,
     )
     sender.attach_mission_executor(executor)
     # Greeter mode (0.0.36): watches perception's people and greets through
@@ -1468,7 +1719,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
 
     # Bridge-side so it still fires when the operator closes the browser tab or
     # the cloud uplink drops -- exactly when an unattended energised robot
-    # matters most. Disabled by IDLE_PASSIVE_TIMEOUT_S=0.
+    # matters most. Never with a timeout of 0 (SET_IDLE_TIMEOUT from the
+    # console since 0.0.47, else IDLE_PASSIVE_TIMEOUT_S; idle_setting.py).
     idle = IdleMonitor(
         adapter, config,
         estop_active_provider=lambda: safety.estop_active,
@@ -1478,7 +1730,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             make_idle_mission_active(safety, executor, nav), lambda: sender.greeting.active),
         on_release_control=make_idle_release(safety, executor),
         on_idle_while_down=make_idle_while_down(executor),
+        timeout=idle_timeout,
     )
+
+    def apply_idle_timeout(seconds: int) -> None:
+        """SET_IDLE_TIMEOUT, written by the sender: re-arm and report it."""
+        idle.set_timeout_s(seconds)
+        publish_state()
     if restored.owner_idle_s is not None:
         # The restored hold is released when it would have been had the bridge
         # never stopped (bridge_state.py).
@@ -1517,6 +1775,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # whether the command never arrived, arrived and was starved, or arrived
         # and executed.
         logger.info("command received: %s (%s)", command.type, command.command_id)
+        if command.type == "ESTOP":
+            # On CLOCK_MONOTONIC, for scripts/estop_stop_time.py (estop_marks.py).
+            estop_marks.mark(logger, estop_marks.RECEIVED, command.command_id)
         # Re-arm the idle timer on any well-formed command, before the safety
         # check runs -- an operator issuing commands is present whether or not
         # each one is approved.
@@ -1586,8 +1847,8 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
     connection.add_connect_listener(lambda: loop.call_soon_threadsafe(on_cloud_connected))
 
     logger.info(
-        "robot_bridge started: robot_type=%s bridge_id=%s idle_passive_timeout_s=%s, %s, %s",
-        adapter.robot_type or "unknown", config.bridge_id, config.idle_passive_timeout_s,
+        "robot_bridge started: robot_type=%s bridge_id=%s %s, %s, %s",
+        adapter.robot_type or "unknown", config.bridge_id, idle_timeout.describe(),
         describe_robot_link(adapter), describe_safety(safety),
     )
     # Never set in normal operation -- run() owns the process lifetime. It exists
@@ -1635,6 +1896,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             *([survey.run(drive_stop)] if survey is not None else []),
             # The recordings in the registration (recordings.py).
             *([recordings_watcher.run(drive_stop)] if recordings_watcher is not None else []),
+            # Copies survey recordings to the server, paused while a survey or
+            # a mission run is active (recording_upload.py).
+            *([recording_uploader.run(drive_stop)] if recording_uploader is not None else []),
             # The nav unit's MainPID: a restart for any reason means the
             # robot is no longer placed (nav_localised.py).
             *([nav_localised.watch(NavServiceSystem(), drive_stop)] if config.nav_enabled else []),

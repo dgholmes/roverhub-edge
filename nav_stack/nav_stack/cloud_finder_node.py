@@ -55,11 +55,21 @@ is never applied.
                                  and then a wrong place can win clearly. A
                                  local refusal leaves the whole map's answer.
 
+FLOORS (multi-floor maps, 0.0.45)
+---------------------------------
+Given `floor_dir`, `map_id` and `floor` (nav.launch.py finder_floor_dir:= ...,
+from the console's map choice), the node knows every floor's cloud beside the
+map (floor_clouds.py) and holds at most one floor's prepared map at a time
+(FloorMaps). A request may name `floor`; the answer then echoes it, and a
+floor with no cloud is refused "no_map". At start-up every floor's cache is
+prepared, one after another, in the background. Without `floor_dir` it runs on
+`cloud_pcd` alone, exactly as before.
+
 THE CONTRACT
 ------------
   in   /cloud_finder/request  std_msgs/String, JSON, RELIABLE + VOLATILE:
          {"token": str, "hint": {"x", "y", "yaw"} | null, "radius_m": f | null,
-          "whole_map": bool}
+          "whole_map": bool, "floor": n (optional, FLOORS)}
        the hint is base_link's pose in map (radius_m defaults to
        LOCATE_HINT_RADIUS_M).
   out  /cloud_finder/result   std_msgs/String, JSON, RELIABLE + VOLATILE:
@@ -67,7 +77,7 @@ THE CONTRACT
           "pose": {"x", "y", "yaw"} | null, "fit": f | null,
           "rival_ratio": f | null, "seconds": f, "searched": "near" |
           "whole_map" | "near+whole_map", "whole_map": "agrees" | "disagrees"
-          | null, "frames": n}
+          | null, "frames": n, "floor": n (only when the request named one)}
        `pose` is base_link's in map: the answer when accepted, the best
        refused candidate otherwise (for the log only). `reason` is one of
        FIND_REASONS. One answer per request; a request that arrives while
@@ -99,6 +109,7 @@ import numpy as np  # noqa: E402
 
 from nav_stack import cloud_localiser as cl  # noqa: E402
 from nav_stack import cloud_localiser_node as cn  # noqa: E402
+from nav_stack import floor_clouds  # noqa: E402
 
 REQUEST_TOPIC = "/cloud_finder/request"
 RESULT_TOPIC = "/cloud_finder/result"
@@ -155,7 +166,13 @@ def parse_request(data) -> "dict | str":
     whole = obj.get("whole_map", False)
     if type(whole) is not bool:
         return "whole_map must be true or false"
-    return {"token": token, "hint": hint, "radius_m": float(radius), "whole_map": whole}
+    out = {"token": token, "hint": hint, "radius_m": float(radius), "whole_map": whole}
+    floor = obj.get("floor")
+    if floor is not None:
+        if type(floor) is not int or floor < 0:
+            return "floor must be a floor index or null"
+        out["floor"] = floor
+    return out
 
 
 # --- the search (no ROS) -----------------------------------------------------------------
@@ -211,13 +228,16 @@ def decide(cmap: cl.CloudMap, scan: np.ndarray, mount: Sequence[float], hint: Op
     return _answer(whole, mount, "near+whole_map", seconds)
 
 
-def result_message(token: str, answer: FindAnswer) -> dict:
+def result_message(token: str, answer: FindAnswer, floor: Optional[int] = None) -> dict:
     def pose(p):
         return None if p is None else {"x": round(p[0], 4), "y": round(p[1], 4), "yaw": round(p[2], 5)}
-    return {"token": token, "accepted": bool(answer.accepted), "reason": answer.reason,
-            "pose": pose(answer.pose), "fit": answer.fit, "rival_ratio": answer.rival_ratio,
-            "seconds": answer.seconds, "searched": answer.searched, "whole_map": answer.whole_map,
-            "frames": int(answer.frames)}
+    out = {"token": token, "accepted": bool(answer.accepted), "reason": answer.reason,
+           "pose": pose(answer.pose), "fit": answer.fit, "rival_ratio": answer.rival_ratio,
+           "seconds": answer.seconds, "searched": answer.searched, "whole_map": answer.whole_map,
+           "frames": int(answer.frames)}
+    if floor is not None:
+        out["floor"] = int(floor)  # FLOORS: the floor searched, echoed
+    return out
 
 
 def refusal(reason: str, searched: str = "near", seconds: float = 0.0, frames: int = 0) -> FindAnswer:
@@ -305,6 +325,46 @@ class MapHolder:
             self._map = None
             return True
 
+    def drop(self) -> bool:
+        """Drop the map now (another floor is wanted). True if one was held."""
+        with self._lock:
+            held, self._map = self._map is not None, None
+            return held
+
+
+class FloorMaps:
+    """One MapHolder per floor (FLOORS), at most one map held at a time: the
+    Orin's memory is shared with Nav2 and perception, and a floor's prepared
+    map is ~160 MB. `start` is the floor used when a request names none."""
+
+    def __init__(self, holders: "dict[int, MapHolder]", start: int) -> None:
+        self._holders = dict(holders)
+        self.start = start
+        self._lock = threading.Lock()
+
+    @property
+    def floors(self) -> "list[int]":
+        return sorted(self._holders)
+
+    def get(self, floor: Optional[int]) -> cl.CloudMap:
+        """Floor `floor`'s prepared map (the start floor's for None). Raises
+        LookupError for a floor with no cloud."""
+        want = self.start if floor is None else floor
+        holder = self._holders.get(want)
+        if holder is None:
+            raise LookupError("no cloud for floor {}".format(want))
+        with self._lock:
+            for other, h in self._holders.items():
+                if other != want:
+                    h.drop()
+            return holder.get()
+
+    def release_if_idle(self) -> bool:
+        return any([h.release_if_idle() for h in self._holders.values()])
+
+    def holders(self) -> "list[tuple[int, MapHolder]]":
+        return sorted(self._holders.items())
+
 
 # --- ROS 2 ----------------------------------------------------------------------------------
 
@@ -334,6 +394,8 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
         ("scan_s", FIND_SCAN_S), ("keep_map_s", KEEP_MAP_S),
         ("prepare_at_start", True), ("prepare_delay_s", PREPARE_DELAY_S),
         ("floor_slope_x", 0.1035), ("floor_slope_y", 0.0),   # nav2_quad.yaml's, while no IMU
+        # FLOORS: every floor's cloud beside the map; empty = cloud_pcd alone.
+        ("floor_dir", ""), ("map_id", ""), ("floor", 0),
     ])}
     log = node.get_logger()
     cloud = str(p["cloud_pcd"])
@@ -342,10 +404,21 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
         log.fatal("no cloud at cloud_pcd='{}': nothing to find the robot on".format(cloud))
         raise SystemExit(1)
 
-    def load() -> cl.CloudMap:
-        return cn.load_or_build_map(cloud, planning, log.info)
+    def loader(pcd: str, grid: Optional[str]) -> Callable[[], cl.CloudMap]:
+        return lambda: cn.load_or_build_map(pcd, grid, log.info)
 
-    holder = MapHolder(load, float(p["keep_map_s"]))
+    start_floor = int(p["floor"])
+    keep_s = float(p["keep_map_s"])
+    holders = {start_floor: MapHolder(loader(cloud, planning), keep_s)}
+    clouds = {start_floor: (cloud, planning)}
+    if str(p["floor_dir"]) and str(p["map_id"]):
+        for index, fc in floor_clouds.floor_clouds(str(p["floor_dir"]), str(p["map_id"])).items():
+            if index != start_floor:
+                holders[index] = MapHolder(loader(fc.pcd, fc.planning_yaml), keep_s)
+                clouds[index] = (fc.pcd, fc.planning_yaml)
+        log.info("floors with a cloud of map {}: {} (starting on {})".format(
+            p["map_id"], sorted(holders), start_floor))
+    maps = FloorMaps(holders, start_floor)
     qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=5, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.VOLATILE)
     result_pub = node.create_publisher(String, RESULT_TOPIC, qos)
@@ -353,8 +426,8 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
     busy = threading.Lock()
     sensors = ReentrantCallbackGroup()
 
-    def publish(token: str, answer: FindAnswer) -> None:
-        result_pub.publish(String(data=json.dumps(result_message(token, answer))))
+    def publish(token: str, answer: FindAnswer, floor: Optional[int] = None) -> None:
+        result_pub.publish(String(data=json.dumps(result_message(token, answer, floor))))
         where = "?" if answer.pose is None else "({:.2f}, {:.2f}) facing {:.1f} deg".format(
             answer.pose[0], answer.pose[1], math.degrees(answer.pose[2]))
         (log.info if answer.accepted else log.warn)(
@@ -422,8 +495,13 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
 
     def run(req: dict) -> None:
         token, hint = req["token"], req["hint"]
+        floor = req.get("floor")
         searched = searched_for(hint, req["whole_map"])
         t0 = time.perf_counter()
+
+        def publish(token_: str, answer: FindAnswer) -> None:
+            publish_floor(token_, answer, floor)
+
         try:
             frames, accel, tf_buf, listener = collect(float(p["scan_s"]))
             try:
@@ -452,7 +530,7 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
             scan = cl.prepare_scan(pts, level)
             del pts, frames
             try:
-                cmap = holder.get()
+                cmap = maps.get(floor)
             except Exception as error:  # noqa: BLE001 -- say why; the next request tries again
                 log.error("cannot prepare the map: {}".format(error))
                 publish(token, refusal("no_map", searched, time.perf_counter() - t0, len(use)))
@@ -467,13 +545,15 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
         finally:
             busy.release()
 
+    publish_floor = publish
+
     def on_request(msg) -> None:
         req = parse_request(msg.data)
         if isinstance(req, str):
             log.warn("find request refused: {}".format(req))
             return
         if not busy.acquire(blocking=False):
-            publish(req["token"], refusal("busy", searched_for(req["hint"], req["whole_map"])))
+            publish(req["token"], refusal("busy", searched_for(req["hint"], req["whole_map"])), req.get("floor"))
             return
         log.info("find {}: {}".format(req["token"], "the whole map" if req["hint"] is None else
                                       "within {:.1f} m of ({:.2f}, {:.2f}){}".format(
@@ -482,27 +562,33 @@ def main(argv=None) -> None:  # pragma: no cover -- needs ROS 2; the logic is de
         threading.Thread(target=run, args=(req,), name="cloud_finder_find", daemon=True).start()
 
     def on_release() -> None:
-        if holder.release_if_idle():
+        if maps.release_if_idle():
             gc.collect()
             log.info("prepared map dropped after {:.0f} s unused".format(float(p["keep_map_s"])))
 
     def prepare_once() -> None:
-        try:
-            cache = cn.cache_path_for(cloud, planning)
-            if cache.is_file():
-                log.info("ready: the prepared map is cached at {}; nothing loaded until asked".format(cache))
-                return
-            time.sleep(max(float(p["prepare_delay_s"]), 0.0))
+        waited = False
+        for index, holder in maps.holders():
+            pcd, grid = clouds[index]
             try:
-                os.nice(19)    # this thread only, on Linux: the stack comes first
-            except (AttributeError, OSError):
-                pass
-            log.info("no prepared map cached for {}: preparing it once, in the background".format(cloud))
-            holder.prepare()
-            gc.collect()
-            log.info("ready: map prepared and cached; dropped until asked")
-        except Exception as error:  # noqa: BLE001 -- a request will try (and say) again
-            log.error("preparing the map failed: {}".format(error))
+                cache = cn.cache_path_for(pcd, grid)
+                if cache.is_file():
+                    log.info("ready: floor {}'s prepared map is cached at {}; nothing loaded until asked".format(
+                        index, cache))
+                    continue
+                if not waited:
+                    time.sleep(max(float(p["prepare_delay_s"]), 0.0))
+                    waited = True
+                    try:
+                        os.nice(19)    # this thread only, on Linux: the stack comes first
+                    except (AttributeError, OSError):
+                        pass
+                log.info("no prepared map cached for {}: preparing it once, in the background".format(pcd))
+                holder.prepare()
+                gc.collect()
+                log.info("ready: floor {}'s map prepared and cached; dropped until asked".format(index))
+            except Exception as error:  # noqa: BLE001 -- a request will try (and say) again
+                log.error("preparing floor {}'s map failed: {}".format(index, error))
 
     node.create_subscription(String, REQUEST_TOPIC, on_request, qos,
                              callback_group=MutuallyExclusiveCallbackGroup())

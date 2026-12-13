@@ -232,3 +232,53 @@ def test_the_ros_half_keeps_the_local_costmap_raw_and_decodes_it_only_when_asked
     # into the map frame with the latest map -> <costmap frame>
     assert "to_map = latest_pose(MAP_FRAME, frame)" in SOURCE
     assert "_emit(route_options_job(request, plan_grid(), live, no_live))" in SOURCE
+
+
+# --- stairs obstacles (stairs_nav2.py, 2026-12-11) ---------------------------------------------
+
+
+def test_stairs_obstacles_parses():
+    assert parse_command_line('{"stairs_obstacles": {"id": 4, "on": false}}') == {
+        "stairs_obstacles": {"id": 4, "on": False}}
+    for bad in ('{"stairs_obstacles": {"id": 4}}', '{"stairs_obstacles": {"on": true}}',
+                '{"stairs_obstacles": {"id": 4, "on": 0}}', '{"stairs_obstacles": true}'):
+        assert isinstance(parse_command_line(bad), str), bad
+
+
+def test_stairs_obstacles_off_bypasses_the_monitor_first_and_sets_every_live_layer():
+    calls = []
+    answer = relay.stairs_obstacles_job(
+        {"id": 5, "on": False},
+        lambda node, name, value: calls.append(("param", node, name, value)) or (
+            "absent" if name.startswith("scan_") else None),
+        lambda flag: calls.append(("bypass", flag)))
+    assert calls[0] == ("bypass", True)
+    assert [(c[1], c[2], c[3]) for c in calls[1:]] == [(n, p, False) for n, p in relay.STAIRS_OBSTACLE_PARAMS]
+    body = answer["stairs_obstacles_result"]
+    assert body["ok"] is True and body["on"] is False
+    assert body["absent"] == ["/global_costmap/global_costmap:scan_obstacle_layer.enabled"]
+
+
+def test_stairs_obstacles_on_tries_every_layer_and_lifts_the_bypass_last_even_on_failure():
+    calls = []
+
+    def set_param(node, name, value):
+        calls.append(("param", name, value))
+        if "local" in node:
+            raise RuntimeError("boom")
+        return None
+    body = relay.stairs_obstacles_job({"id": 6, "on": True}, set_param,
+                                      lambda flag: calls.append(("bypass", flag)))["stairs_obstacles_result"]
+    assert calls[-1] == ("bypass", False) and len(calls) == 1 + len(relay.STAIRS_OBSTACLE_PARAMS)
+    assert body["ok"] is False and "boom" in body["reason"]
+
+
+def test_the_layers_named_are_the_live_layers_in_the_nav_stack_config():
+    root = pathlib.Path(relay.__file__).resolve().parent.parent / "nav_stack" / "config"
+    text = (root / "nav2_quad.yaml").read_text(encoding="utf-8") + (root / "obstacle_cloud.yaml").read_text(
+        encoding="utf-8")
+    for _node, param in relay.STAIRS_OBSTACLE_PARAMS:
+        assert f"{param.split('.')[0]}:" in text, param
+    # The relay switches the velocity source while bypassed, and restores at start.
+    assert '"/cmd_vel_smoothed", on_cmd_vel_smoothed' in SOURCE
+    assert "restore_stairs_obstacles" in SOURCE

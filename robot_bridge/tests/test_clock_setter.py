@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -207,4 +208,4 @@ def test_the_default_path_is_nav_service_s(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     assert default_vouch_path() == tmp_path / "roverhub" / "clock.ok"
     monkeypatch.setenv("NAV_CLOCK_OK_FILE", "/x/y.ok")
-    assert str(default_vouch_path()) == "/x/y.ok"
+    assert default_vouch_path() == Path("/x/y.ok")

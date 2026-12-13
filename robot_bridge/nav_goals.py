@@ -47,6 +47,10 @@ cancels it.
 RETURN (Return home, 0.0.33) is the same goal with `purpose="return"`, which
 NavGoalStatus carries so the console can say "Returning home" and "Home".
 Nothing else differs; the later tag alignment hooks into `_arrived()`.
+Battery return (0.0.46) adds two more, both a mission's own goals under its
+hold: "battery_return" (the walk home for a battery swap, sent as the
+mission's RETURN) and "approach" (a continued part's walk back to where the
+patrol stopped, sent as the mission's NAV_GOTO). Only the label differs.
 
 ENDING
 ------
@@ -564,6 +568,10 @@ class NavGoalController:
         # "ask" | "auto" | "stop", read when a goal gets stuck (main: the
         # bridge state's stored setting). A mission leg is always "auto".
         self.stuck_policy: Callable[[], str] = lambda: nav_stuck.DEFAULT_POLICY
+        # Set by a staircase walked with Nav2 goals (stairs_nav2.py): "stop",
+        # so a stuck goal on the stairs ends rather than detours off the
+        # centre line. None: the policy above.
+        self.stuck_policy_override: Optional[str] = None
         # Walks the option "auto" chose (CommandSender.auto_resolve_nav, wired
         # by main). None: "auto" ends the goal instead.
         self.on_auto_resolve: Optional[AutoResolve] = None
@@ -578,7 +586,9 @@ class NavGoalController:
         self._arm_owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
         # What the goal is for (NavGoalStatus.purpose, 0.0.33): "return" for a
-        # RETURN (Return home), "goto" otherwise. Kept across a resend.
+        # RETURN (Return home), "battery_return" / "approach" for a mission's
+        # battery return and walk back (0.0.46), "goto" otherwise. Kept across
+        # a resend.
         self._purpose = "goto"
         # The option being walked (NavRouteOption), None for the goal itself;
         # how many options this goal has taken.
@@ -995,6 +1005,8 @@ class NavGoalController:
         return (pose.x_m, pose.y_m)
 
     def _policy(self) -> str:
+        if self.stuck_policy_override in nav_stuck.POLICIES:
+            return self.stuck_policy_override
         if self._acquired is None:
             return nav_stuck.LEG_POLICY  # a mission leg: nobody is there to ask
         try:
@@ -1512,10 +1524,30 @@ class NavGoalController:
         """Why the relay child cannot be used, or None. No I/O."""
         return self._link.unavailable_reason()
 
+    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+        """Why a walk that would first stand the robot up is refused now, as
+        "<CODE>: <why>", or None (NavSupervisor.stand_up_refusal, after the
+        relay child's own availability). `owner` is the walk's: a route leg's
+        mission, or the person a tap walk takes over from. No I/O."""
+        unavailable = self._link.unavailable_reason()
+        if unavailable is not None:
+            return f"REJECTED_NAV_UNAVAILABLE: {unavailable}"
+        refusal = self._supervisor.stand_up_refusal(owner)
+        if refusal is not None:
+            return f"REJECTED_NAV_REFUSED: {refusal}"
+        return None
+
     async def check_localisation(self) -> "LocalisationCheck":
         """The pre-walk check (NavLink.check_localisation). Raises NavLinkError
         when it cannot run. The caller never asks while a goal walks."""
         return await self._link.check_localisation()
+
+    async def plan_length(self, goal, start=None, timeout_s: Optional[float] = None):
+        """How far it is to walk to `goal` (x, y) from `start` or the robot
+        (NavLink.plan_length; battery return, 0.0.46). Raises NavLinkError
+        when the relay does not answer in time."""
+        kwargs = {} if timeout_s is None else {"timeout_s": timeout_s}
+        return await self._link.plan_length(goal, start=start, **kwargs)
 
     def now(self) -> float:
         """This controller's clock: the one NavLink stamps its samples with."""

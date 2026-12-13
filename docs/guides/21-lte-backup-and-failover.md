@@ -19,6 +19,12 @@ router stopped answering while the link stayed up: switched to LTE in ~3 s, back
 seconds, route removed on stop). **Nothing here has run on a robot yet.** Re-check this paragraph
 after §7.
 
+**2026-12-11, rover-jetson:** a ZTE USB stick (`cdc_ether`) was plugged in for the first time. It
+cut the Jetson off from the office twice (§3) until `deploy/90-lte-last.conf` was installed. With
+the file in place: WiFi stays the default route (600), LTE is the fallback (700) and reaches the
+internet, and the bridge stays connected to the broker over WiFi. The watchdog (§6) is **not**
+installed on rover-jetson yet, so nothing switches to LTE automatically when the WiFi fails.
+
 ---
 
 ## 1. Why this has a deadline of 10 seconds
@@ -91,17 +97,52 @@ own):
 ssh -t rover@10.0.12.116 "sudo nmcli connection add type gsm ifname '*' con-name lte apn <APN> ipv4.route-metric 900 ipv6.method ignore connection.autoconnect yes"
 ```
 
-**Router-style stick or tethered phone:** NetworkManager names it `Wired connection 2` or similar.
-Give it a metric worse than the WiFi's 600 (it defaults to 100, which would make it the main link
-whenever the watchdog is stopped):
+**Router-style stick or tethered phone: set this up *before* the first plug-in.**
 
-```bash
-ssh rover@10.0.12.116 "nmcli -t -f NAME,DEVICE connection show --active"
-ssh -t rover@10.0.12.116 "sudo nmcli connection modify '<its name>' ipv4.route-metric 900 && sudo nmcli connection up '<its name>'"
+⚠️ **Plugging one in cuts the Jetson off from the office.** NetworkManager makes a throwaway
+`Wired connection N` for it with the wired default metric, **100**, which beats the WiFi's 600. The
+stick becomes the default route, so every reply to an address off the Jetson's own subnet leaves over
+LTE and never arrives. That covers SSH from the dev PC (`10.0.10.x`) and the bridge's MQTT to the
+broker. The device looks dead: ping and SSH time out, and the broker's `heartbeat` shows only the
+retained copy from the last bridge start. The bridge, the robot link and the WiFi are all fine. This
+happened to rover-jetson on 2026-12-11 with a ZTE stick. **Unplugging the stick brings it back within
+seconds.**
+
+⚠️ **Don't fix it with a profile for that connection.** The ZTE stick reports a **new random MAC
+address every time it is plugged in** (`da:6e:1c:…`, `3a:40:aa:…`, `ee:68:05:…` on three plug-ins
+the same afternoon). So:
+- a `nmcli connection modify 'Wired connection N' …` is lost at the next plug-in;
+- a saved profile with `ethernet.mac-address` never matches again (tried on 2026-12-11, and the
+  device was cut off a second time).
+
+Instead, set the metric for every connection on the stick's **driver**. The kernel log names it
+when the stick registers (`dmesg | grep -i register`). The ZTE stick is `cdc_ether`:
+
+```
+cdc_ether 1-2.1:1.0 usb2: register 'cdc_ether' at usb-3610000.usb-2.1, ZTE CDC Ethernet Device, ee:68:05:0d:1d:a4
 ```
 
-Check: `ssh rover@10.0.12.116 "ip -4 route show default"` lists the WiFi at 600 and the LTE at 900
-(700 for a `gsm` connection is fine too). Then `ping -I <lte iface> -c 3 1.1.1.1` answers.
+Copy the file in `deploy/` (sudo needs the password, so do this at the Jetson or with `ssh -t`):
+
+```bash
+scp roverhub-edge/deploy/90-lte-last.conf rover@10.0.12.116:/tmp/
+ssh -t rover@10.0.12.116 "sudo cp /tmp/90-lte-last.conf /etc/NetworkManager/conf.d/ && sudo systemctl reload NetworkManager"
+```
+
+It sets `ipv4.route-metric=700` for any device on `cdc_ether`, including the throwaway connection.
+Check the drivers first (`basename $(readlink /sys/class/net/<iface>/device/driver)`): on
+rover-jetson the lidar's USB adapter is `r8152` and the robot link is `r8168`, so only the stick
+matches. A stick on a different driver (`rndis_host`, `huawei_cdc_ncm`) needs that driver named
+instead.
+
+Then plug the stick in. If SSH stops answering anyway, unplug it, and read
+`journalctl -u NetworkManager --since -10min | grep -i usb` for the metric it was given. A line
+`set 'Wired connection 1' (usb2) as default for IPv4 routing` means the file did not apply.
+
+Check: `ssh rover@10.0.12.116 "ip -4 route show default"` lists the WiFi at 600 first and the LTE
+at 700 (900 is fine too; anything above 600). Then `ping -I <lte iface> -c 3 1.1.1.1` answers.
+Measured on rover-jetson, 2026-12-11: 2/2 to 8.8.8.8 over `usb2`, 78–191 ms. The bridge's heartbeat
+kept flowing over WiFi throughout.
 
 **Carrier registration:** Korean carriers can refuse a modem that is not registered on their
 network (by IMEI), especially an imported one. If the modem is seen, the SIM is read and it still
@@ -224,5 +265,8 @@ with the journal: these are the 연구노트 evidence.
 
 - Tailscale is a stop-gap for the dev-computer setup: production replaces it with the team's own server
   (a public broker and a cloud video relay, neither built yet).
+- A USB stick that changes its MAC address on every plug-in cannot be given a NetworkManager profile
+  of its own. The metric comes from the per-driver default in `deploy/90-lte-last.conf` (§3), so a
+  different stick on a different driver needs that file changed.
 - The Pi (netplan/networkd) has not been set up for LTE; the watchdog itself works there unchanged.
 - The broker is reachable by anyone on the Tailscale network: keep the account to the team.

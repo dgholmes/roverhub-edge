@@ -24,6 +24,7 @@ into `<survey_dir>/pipeline/`, and prunes old ones (retention.py):
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -42,6 +43,22 @@ def _env_float(name: str, default: float) -> float:
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     return int(raw) if raw else default
+
+
+# Retired by the retention rule of 2026-12-10 (retention.py): still read, so a
+# device .env that sets them is not a surprise, and ignored.
+RETIRED_RETENTION_ENV = ("SURVEY_KEEP_RECORDINGS", "SURVEY_KEEP_GB")
+_retired_warned = [False]
+
+
+def _warn_retired_retention_env() -> None:
+    set_names = [n for n in RETIRED_RETENTION_ENV if os.environ.get(n, "").strip()]
+    if set_names and not _retired_warned[0]:
+        _retired_warned[0] = True
+        logging.getLogger("survey_pipeline").warning(
+            "%s %s ignored since 2026-12-10: a recording is deleted only once the server holds "
+            "a checked copy, and only while the disk has less than SURVEY_MIN_FREE_KEEP_GB free "
+            "(retention.py)", ", ".join(set_names), "is" if len(set_names) == 1 else "are")
 
 
 def default_cloud_api_url(mqtt_url: str) -> str:
@@ -129,12 +146,15 @@ class PipelineConfig:
     robot_id: str
     cloud_api_key: str = ""
     survey_root: Path = field(default_factory=lambda: Path.home() / "surveys")
-    # Retention (retention.py): the recordings (bag/, cameras/) of the newest
-    # `keep_recordings` surveys, while they fit in `max_recording_bytes`; the
-    # small results (pipeline/: cloud, counts, moved layer -- enough to re-run
-    # FIND_MOVING) of the newest `keep_results`. Older survey dirs go.
-    keep_recordings: int = 5
-    max_recording_bytes: int = 30 * GIB
+    # Retention (retention.py, rule of 2026-12-10): a recording goes only once
+    # the server holds a checked copy (RECORDING_COPIED), oldest first, and
+    # only while the disk has less than `min_free_keep_bytes` free; the small
+    # results (pipeline/: cloud, counts, moved layer -- enough to re-run
+    # FIND_MOVING) of the newest `keep_results`. Older survey dirs go once
+    # their recording is gone.
+    min_free_keep_bytes: int = 40 * GIB
+    # ... and only while RECORDING_COPIED's last server check is younger than this.
+    recording_verify_max_age_s: float = 3600.0
     keep_results: int = 20
     # The interpreter for the pipeline's own process. The bridge's venv python
     # has numpy, which is all it needs.
@@ -156,12 +176,14 @@ class PipelineConfig:
     def from_env(cls, **overrides) -> "PipelineConfig":
         """CLOUD_API_URL (else http://<CLOUD_MQTT_URL host>:8000), CLOUD_API_KEY,
         SITE_ID, ROBOT_ID -- the bridge's own names -- plus SURVEY_ROOT,
-        SURVEY_KEEP_RECORDINGS, SURVEY_KEEP_GB, SURVEY_KEEP_RESULTS,
+        SURVEY_MIN_FREE_KEEP_GB (40), RECORDING_VERIFY_MAX_AGE_S (3600), SURVEY_KEEP_RESULTS (20) -- SURVEY_KEEP_RECORDINGS
+        and SURVEY_KEEP_GB are read and ignored, with one warning --
         SURVEY_PLANNING_CORRIDOR_M, SURVEY_PLANNING_MIN_OBSTACLE_AREA, and the
         rebuild's SURVEY_REBUILD (on), SURVEY_REBUILD_RATE (1.0),
         SURVEY_REBUILD_DOMAIN_ID (78), SURVEY_REBUILD_KEPT_UP (0.99),
         SURVEY_REBUILD_TIMEOUT_FACTOR (1.5), SURVEY_REBUILD_TIMEOUT_MARGIN_S (180),
         SURVEY_LEGS_CHECK (on)."""
+        _warn_retired_retention_env()
         url = os.environ.get("CLOUD_API_URL", "").strip() or default_cloud_api_url(
             os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"))
         root = os.environ.get("SURVEY_ROOT", "").strip()
@@ -171,8 +193,8 @@ class PipelineConfig:
             site_id=os.environ.get("SITE_ID", "site-dev"),
             robot_id=os.environ.get("ROBOT_ID", "robot-dev-01"),
             survey_root=Path(os.path.expanduser(root)) if root else Path.home() / "surveys",
-            keep_recordings=_env_int("SURVEY_KEEP_RECORDINGS", 5),
-            max_recording_bytes=int(_env_float("SURVEY_KEEP_GB", 30.0) * GIB),
+            min_free_keep_bytes=int(_env_float("SURVEY_MIN_FREE_KEEP_GB", 40.0) * GIB),
+            recording_verify_max_age_s=_env_float("RECORDING_VERIFY_MAX_AGE_S", 3600.0),
             keep_results=_env_int("SURVEY_KEEP_RESULTS", 20),
             planning=PlanningOptions(
                 corridor_m=_env_float("SURVEY_PLANNING_CORRIDOR_M", 1.5),
@@ -196,7 +218,10 @@ class PipelineConfig:
 
     @classmethod
     def from_json(cls, data: dict) -> "PipelineConfig":
-        data = dict(data)
+        # Only the fields this version has (the retired retention limits of
+        # a config written by an older bridge are dropped).
+        known = set(cls.__dataclass_fields__)
+        data = {k: v for k, v in data.items() if k in known}
         data["survey_root"] = Path(data["survey_root"])
         data["planning"] = PlanningOptions(**data.get("planning", {}))
         data["rebuild"] = RebuildOptions(**data.get("rebuild", {}))

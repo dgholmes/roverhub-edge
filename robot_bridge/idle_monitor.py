@@ -9,6 +9,7 @@ from typing import Callable, Optional
 from clock import utc_now
 from config import BridgeConfig
 from dobot_adapter import DobotAdapter
+from idle_setting import IdleTimeout
 from shared.schemas.events import TimelineEvent
 from shared.schemas.robot_capabilities import capabilities_for
 from state_machine import PASSIVE_SDK_STATES
@@ -38,6 +39,10 @@ class IdleMonitor:
     so an idle robot was being stranded until someone fetched the remote.
 
     Fires at most once per idle period; `record_command()` re-arms it.
+
+    How long is `timeout` (idle_setting.IdleTimeout), read on every tick: the
+    operator's SET_IDLE_TIMEOUT, else IDLE_PASSIVE_TIMEOUT_S from .env. Without
+    one it is the config's value, fixed. 0 is never.
     """
 
     def __init__(
@@ -50,9 +55,11 @@ class IdleMonitor:
         mission_active_provider: Callable[[], bool] = lambda: False,
         on_release_control: Callable[[], None] = lambda: None,
         on_idle_while_down: Callable[[], None] = lambda: None,
+        timeout: Optional[IdleTimeout] = None,
     ):
         self._adapter = adapter
         self._config = config
+        self._timeout = timeout if timeout is not None else IdleTimeout(config.idle_passive_timeout_s)
         self._clock = clock
         self._on_event = on_event
         self._estop_active_provider = estop_active_provider
@@ -74,6 +81,17 @@ class IdleMonitor:
         self._last_command_at = self._clock()
         self._fired = False
 
+    @property
+    def timeout_s(self) -> float:
+        return self._timeout.seconds
+
+    def set_timeout_s(self, seconds: int) -> None:
+        """SET_IDLE_TIMEOUT, applied at once. Re-arms the idle clock: counting
+        from the change, a shorter time never fires on the next tick because
+        the robot had already been idle longer than it."""
+        self._timeout.set(seconds)
+        self.record_command()
+
     def prime(self, idle_for_s: float) -> None:
         """Start as if the last command arrived `idle_for_s` ago. A restarted
         bridge that restored an operator's hold (bridge_state.py) calls it, so
@@ -84,7 +102,7 @@ class IdleMonitor:
 
     async def check_once(self) -> bool:
         """Returns True only if this call actually powered the robot down."""
-        timeout = self._config.idle_passive_timeout_s
+        timeout = self._timeout.seconds
         if timeout <= 0:
             return False
         # A running mission owns the robot's motion and must not be interrupted
@@ -101,8 +119,21 @@ class IdleMonitor:
         if self._clock() - self._last_command_at < timeout:
             return False
         # E-Stop has already halted the robot and `passive` is E-Stop's own SDK
-        # target, so there's nothing to add.
+        # target, so the robot is never touched here. But a mission run the
+        # E-Stop paused still has to end once idle has elapsed (2026-12-10):
+        # before, idle did nothing at all under the latch, so a run E-Stopped
+        # with nobody there to press Release -- a scheduled, unattended one --
+        # stayed paused for good (its running-time cap counts running time
+        # only), held the robot busy for every later patrol, and its
+        # occurrence never got an outcome. Ending a paused run never moves the
+        # robot (MissionExecutor.abort); idle counts from the ESTOP itself,
+        # which is a command. Once per idle period, as below.
         if self._estop_active_provider():
+            self._fired = True
+            try:
+                self._on_idle_while_down()
+            except Exception:
+                logger.exception("idle-while-down handler failed under the E-Stop latch")
             return False
 
         try:

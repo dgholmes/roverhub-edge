@@ -147,6 +147,10 @@ class BridgeConfig:
     # frontend-side deliberately: it must still fire when the operator closes
     # the browser tab or the uplink drops, which is exactly when an unattended
     # energised robot matters most. 0 disables it.
+    # Since 0.0.47 this is only the DEFAULT: an operator's SET_IDLE_TIMEOUT
+    # (Fleet's "Idle safe stop") is stored in idle_setting_file and overrides
+    # it, live and across restarts (idle_setting.py). Read the value in use
+    # from idle_setting.IdleTimeout, never from here.
     idle_passive_timeout_s: float = 300.0
     # Low-level (DDS) features -- video + IMU/motor/BMS telemetry -- require
     # dds_middleware_python, which only installs on Linux/aarch64 or
@@ -458,6 +462,9 @@ class BridgeConfig:
     # writes, and the greeting clip kept beside it. Empty:
     # ~/.local/state/roverhub/greeter.json.
     greeter_setting_file: str = ""
+    # The idle safe stop set from the console (SET_IDLE_TIMEOUT, 0.0.47,
+    # idle_setting.py). Empty: ~/.local/state/roverhub/idle.json.
+    idle_setting_file: str = ""
     # The loopback UDP port perception sends each frame's people to. Must
     # match perception's PERCEPTION_PEOPLE_FEED_PORT. 0: no watcher at all.
     greeter_people_port: int = 47811
@@ -475,6 +482,72 @@ class BridgeConfig:
     survey_min_free_gb: float = 2.0
     # How long a start waits for the nav stack to let go of the lidar.
     survey_nav_yield_timeout_s: float = 45.0
+    # The stairs controller (stairs_controller.py, spec 2026-12-10): off by
+    # default, so no device climbs until the operator turns it on; while off,
+    # every Stairs step is refused as before (stairs_not_supported_by_sdk).
+    stairs_enabled: bool = False
+    # How a staircase is walked: "hybrid" (the default from 2026-12-12) --
+    # Nav2 goals on level ground, a line-up before every flight, the stairs
+    # controller's straight walk on each flight (stairs_hybrid.py), with
+    # fallbacks decided on level ground only; "nav2" with ordinary Nav2 goals
+    # on its centre line, flights included (stairs_nav2.py); "controller" with
+    # the stairs controller alone (stairs_controller.py). Only with
+    # STAIRS_ENABLED=true, whichever.
+    stairs_mode: str = "hybrid"
+    # The climb, as the operator drove it by hand on 2026-11-29: speed ratio
+    # 10 and a forward stick of 0.64, plain `walk`.
+    stairs_speed_ratio: int = 10
+    stairs_vx: float = 0.64
+    # Ground speed along a flight, for the finishing deadline only (an
+    # estimate from 11-29's timings, not a measurement).
+    stairs_climb_speed_mps: float = 0.2  # STAIRS_MODE=nav2: also each stairs goal's speed cap
+    # +1 or -1: which way a positive yaw rate turns the robot on the raw
+    # velocity stream. Verified standing still before any climb (guide 23).
+    stairs_yaw_sign: float = 1.0
+    # Flight end: pitch within this of the level baseline taken standing at
+    # the entry (11-29: level floor read -2.5, a descending landing -3..-4.5),
+    # held continuously for STAIRS_LEVEL_HOLD_S ...
+    stairs_level_pitch_deg: float = 4.0
+    stairs_level_hold_s: float = 0.5
+    # ... then this far on at flight speed, still level, so the hind legs are
+    # off the last step before a turn, the floor swap or an E-Stop's cut.
+    stairs_clear_top_m: float = 0.4
+    # Where level is CONFIRMED coming off a flight: the body's centre this far
+    # past the flight's last edge, the level hold included (0.6 assumed from
+    # the 2026-11-29 straddle; measure it, guide 23 section 00). Every mode
+    # refuses a turning landing at the entry when the walk-on window ends
+    # before it (stairs_alignment.walk_on_problem).
+    stairs_level_at_m: float = 0.6
+    # Whether the lower floor's planning grid may cut a landing's free space
+    # (stairs_alignment.landing_space). Off since 2026-12-13: on PICT it cut
+    # the map's 1.75 m landing to 0.05 m and refused the climb at the foot
+    # (landing_too_small). Off, a landing is what the map says it is.
+    stairs_landing_grid: bool = False
+    # STAIRS_MODE=nav2 only: the most yaw rate (rad/s) its flight goals may
+    # ask for, a small trim (spec 2026-12-12). The controller's flight no
+    # longer uses it (2026-12-13, below).
+    stairs_flight_yaw_rate_max: float = 0.15
+    # The controller's FLIGHT DRIVE (2026-12-13, the operator's own remote
+    # drive on PICT 2F-3F: full forward stick, the heading put back with short
+    # firm turn bursts of stick 0.8, ~1-1.4 rad/s; descending much slower).
+    # The controller's own trims that day (a duty-cycled -0.18 rad/s, forward
+    # slowed with the error, an in-place straighten) drifted 11-17 deg off,
+    # stalled ~0.3 m up and shook the hind legs. So the climb holds STAIRS_VX
+    # as a speed (0.64 = /joy full stick), the descent STAIRS_DESCEND_VX
+    # (~stick 0.45), and a steering burst turns at STAIRS_FLIGHT_BURST_WZ
+    # (~stick 0.77) -- a firm turn held briefly, nothing smaller.
+    stairs_descend_vx: float = 0.2
+    stairs_flight_burst_wz: float = 1.0
+    # The lidar's height above the floor standing (m): the stairs detector's
+    # floor plane is this far below it (measured 2026-12-11 on rover-jetson:
+    # 0.567). Re-measure after any remount of the lidar.
+    stairs_lidar_standing_height_m: float = 0.567
+    # Copy each survey's raw recording to the server (recording_upload.py,
+    # 2026-12-10). Retention deletes a recording only once it is copied, so
+    # with this off no recording is ever freed.
+    recording_upload: bool = True
+    # Upload cap in megabits a second; 0 = none.
+    recording_upload_mbps: float = 0.0
 
     def __post_init__(self) -> None:
         if self.drive_channel not in ("auto", "joy", "grpc"):
@@ -498,9 +571,36 @@ class BridgeConfig:
             raise ValueError(f"LOG_FEED_ENABLED must be true or false, got {self.log_feed_enabled!r}")
         self._check_survey()
         self._check_greeter()
+        self._check_stairs()
         hz = self.run_trace_hz
         if type(hz) not in (int, float) or not (math.isfinite(hz) and 0.5 <= hz <= 20.0):
             raise ValueError(f"RUN_TRACE_HZ must be a number of samples a second in 0.5..20, got {hz!r}")
+
+    def _check_stairs(self) -> None:
+        """Fail at startup, naming the setting, on a climb value outside what
+        the SDK takes or what makes sense on a flight."""
+        if type(self.stairs_enabled) is not bool:
+            raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
+        if self.stairs_mode not in ("hybrid", "nav2", "controller"):
+            raise ValueError(f"STAIRS_MODE must be hybrid, nav2 or controller, got {self.stairs_mode!r}")
+        if not (10 <= self.stairs_speed_ratio <= 100):
+            raise ValueError(f"STAIRS_SPEED_RATIO must be 10-100, got {self.stairs_speed_ratio!r}")
+        for name, value, lo, hi in (
+            ("STAIRS_VX", self.stairs_vx, 0.05, 1.0),
+            ("STAIRS_CLIMB_SPEED_MPS", self.stairs_climb_speed_mps, 0.05, 1.0),
+            ("STAIRS_LEVEL_PITCH_DEG", self.stairs_level_pitch_deg, 1.0, 9.0),
+            ("STAIRS_LEVEL_HOLD_S", self.stairs_level_hold_s, 0.2, 5.0),
+            ("STAIRS_CLEAR_TOP_M", self.stairs_clear_top_m, 0.0, 1.5),
+            ("STAIRS_LEVEL_AT_M", self.stairs_level_at_m, 0.2, 1.2),
+            ("STAIRS_FLIGHT_YAW_RATE_MAX", self.stairs_flight_yaw_rate_max, 0.0, 0.4),
+            ("STAIRS_DESCEND_VX", self.stairs_descend_vx, 0.05, 1.0),
+            ("STAIRS_FLIGHT_BURST_WZ", self.stairs_flight_burst_wz, 0.3, 1.5),
+            ("STAIRS_LIDAR_STANDING_HEIGHT_M", self.stairs_lidar_standing_height_m, 0.2, 1.5),
+        ):
+            if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
+                raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
+        if self.stairs_yaw_sign not in (1.0, -1.0):
+            raise ValueError(f"STAIRS_YAW_SIGN must be 1 or -1, got {self.stairs_yaw_sign!r}")
 
     def _check_greeter(self) -> None:
         """Fail at startup, naming the setting, on a camera constant that
@@ -522,6 +622,7 @@ class BridgeConfig:
             ("SURVEY_MAX_DURATION_S", self.survey_max_duration_s, 60.0, 4 * 3600.0),
             ("SURVEY_MIN_FREE_GB", self.survey_min_free_gb, 0.0, 1000.0),
             ("SURVEY_NAV_YIELD_TIMEOUT_S", self.survey_nav_yield_timeout_s, 5.0, 300.0),
+            ("RECORDING_UPLOAD_MBPS", self.recording_upload_mbps, 0.0, 10000.0),
         ):
             if type(value) not in (int, float) or not (math.isfinite(value) and lo <= value <= hi):
                 raise ValueError(f"{name} must be a number from {lo:g} to {hi:g}, got {value!r}")
@@ -758,6 +859,7 @@ class BridgeConfig:
             detection_pause_file=os.environ.get("DETECTION_PAUSE_FILE", "").strip(),
             detection_setting_file=os.environ.get("DETECTION_SETTING_FILE", "").strip(),
             greeter_setting_file=os.environ.get("GREETER_SETTING_FILE", "").strip(),
+            idle_setting_file=os.environ.get("IDLE_SETTING_FILE", "").strip(),
             greeter_people_port=int(os.environ.get("GREETER_PEOPLE_PORT", "47811")),
             greeter_camera_vfov_deg=float(os.environ.get("GREETER_CAMERA_VFOV_DEG", "58")),
             greeter_camera_height_m=float(os.environ.get("GREETER_CAMERA_HEIGHT_M", "0.30")),
@@ -767,4 +869,23 @@ class BridgeConfig:
             survey_max_duration_s=float(os.environ.get("SURVEY_MAX_DURATION_S", "3600")),
             survey_min_free_gb=float(os.environ.get("SURVEY_MIN_FREE_GB", "2")),
             survey_nav_yield_timeout_s=float(os.environ.get("SURVEY_NAV_YIELD_TIMEOUT_S", "45")),
+            # Only an explicit "true" turns the stairs controller on.
+            stairs_enabled=os.environ.get("STAIRS_ENABLED", "false").strip().lower() == "true",
+            stairs_mode=os.environ.get("STAIRS_MODE", "hybrid").strip().lower() or "hybrid",
+            stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
+            stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
+            stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),
+            stairs_yaw_sign=float(os.environ.get("STAIRS_YAW_SIGN", "1")),
+            stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),
+            stairs_level_hold_s=float(os.environ.get("STAIRS_LEVEL_HOLD_S", "0.5")),
+            stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
+            stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
+            stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
+            stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
+            stairs_descend_vx=float(os.environ.get("STAIRS_DESCEND_VX", "0.2")),
+            stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "1.0")),
+            stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
+            recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
+            recording_upload_mbps=float(os.environ.get("RECORDING_UPLOAD_MBPS", "0") or "0"),
         )

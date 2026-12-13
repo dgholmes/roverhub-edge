@@ -340,22 +340,37 @@ def test_without_a_choice_there_is_nothing_to_compare(tmp_path, stubs):
 
 
 @needs_bash
-@pytest.mark.parametrize("cloud_map, code", [("map-new", 0), ("map-old", 78)])
+@pytest.mark.parametrize("cloud_map, code", [("map-new", 0), ("map-old", 0)])
 def test_the_service_checks_the_cloud_against_the_chosen_map(tmp_path, stubs, cloud_map, code):
     """The whole start: the console chose map-new; NAV_CLOUD_PCD from the env
-    file is map-new's (starts) or still the old map's (refused, nothing run)."""
+    file is map-new's (the cloud localiser on it) or still the old map's --
+    since 2026-12-13 AMCL on map-new's 2-D map, never another map's cloud."""
     old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
     _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
     pcd = _cloud(tmp_path, {"map_id": cloud_map, "floor_index": 0})
     env = _env(old) + f"NAV_LOCALISER=cloud\nNAV_CLOUD_PCD={_bash_path(pcd)}\n"
     r = _run(tmp_path, stubs, env, "--dry-run")
     assert r.returncode == code, r.stdout + r.stderr
-    if code == 0:
-        args = _launch_args(r.stdout)
+    args = _launch_args(r.stdout)
+    if cloud_map == "map-new":
         assert "localiser:=cloud" in args
         assert any(a.startswith("cloud_pcd:=") and a.endswith("srv/localisation_cloud.pcd") for a in args)
     else:
-        assert "the console chose map map-new floor 0" in r.stderr
+        assert "localiser:=cloud" not in args and not any(a.startswith("cloud_pcd:=") for a in args)
+        assert "has no localisation cloud" in r.stderr and "AMCL" in r.stderr
+
+
+@needs_bash
+def test_a_chosen_map_with_no_cloud_and_no_nav_cloud_pcd_runs_amcl(tmp_path, stubs):
+    """2026-12-13: Use this map on the 11-29 survey (no cloud) stopped the nav
+    stack -- no lidar, no Set position. Now AMCL on its 2-D map."""
+    old, new = _maps(tmp_path, "old"), _maps(tmp_path, "new")
+    _choice(_choice_file(tmp_path), new / "loc.yaml", new / "plan.yaml")
+    env = _env(old) + "NAV_LOCALISER=cloud\nNAV_CLOUD_PCD=/nowhere/localisation_cloud.pcd\n"
+    r = _run(tmp_path, stubs, env, "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "localiser:=cloud" not in _launch_args(r.stdout)
+    assert "AMCL" in r.stderr
 
 
 # ---- the 3-D finder beside AMCL, for the map chosen from the console (2026-12-10) ----

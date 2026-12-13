@@ -587,8 +587,11 @@ def test_the_child_has_no_robot_bound_publisher():
         # 2026-12-10: requests to the 3-D finder (nav_stack cloud_finder_node),
         # which only searches the survey's cloud; it moves nothing either.
         ("String", "FINDER_REQUEST_TOPIC"),
+        # Multi-floor (0.0.45): which floor's cloud the cloud localiser runs
+        # on (FLOOR_SELECT_TOPIC); it moves nothing either.
+        ("String", "FLOOR_SELECT_TOPIC"),
     }
-    assert len(publishers) == 4
+    assert len(publishers) == 5
     assert nav_relay_process.CONTROLLER_SELECTOR_TOPIC == "/controller_selector"
     assert nav_relay_process.SKIP_WAIT_TOPIC == "/nav_recovery/skip_wait"
     assert nav_relay_process.FINDER_REQUEST_TOPIC == "/cloud_finder/request"

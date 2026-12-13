@@ -355,3 +355,73 @@ def test_no_pose_either_way_five_times_in_a_row_stops_the_walk(gate):
         assert gate.refusal(float(at)) is None
         gate.add(sample(float(at), outcome="unavailable", reason="no_pose"))
     assert gate.refusal(5.0) == "localization_lost: the lidar check could not run (no_pose) for 5 checks"
+
+
+# ---- the walk check pauses on a flight (2026-12-13) ----------------------------------
+
+import math  # noqa: E402
+
+from nav_supervisor import FLIGHT_ENTER_S, LEVEL_HOLD_S, WalkLocalisationGate  # noqa: E402
+
+
+def tilted_gate():
+    """A gate whose IMU pitch the test sets, in degrees."""
+    pitch = {"deg": 0.0}
+    g = WalkLocalisationGate(pitch=lambda: None if pitch["deg"] is None else math.radians(pitch["deg"]))
+    g.begin()
+    return g, pitch
+
+
+def test_offsets_on_a_flight_do_not_stop_the_walk_and_the_landing_is_judged_afresh():
+    """PICT 2026-12-13: goals stopped 0.44-0.55 m 'lost' as the robot tipped
+    into the stairwell. On a flight nothing counts; level again, it judges."""
+    g, pitch = tilted_gate()
+    g.add(offset(0.0))                       # level: one offset, run of 1
+    pitch["deg"] = -25.0                     # tipping down the flight
+    assert g.refusal(0.1) is None
+    assert g.refusal(0.1 + FLIGHT_ENTER_S) is None and g.tilt.on_flight
+    t = 1.0
+    for _ in range(20):                      # offsets, poor fits, silence: none count
+        g.add(offset(t)); g.add(poor(t + 0.1))
+        assert g.refusal(t + 0.2) is None
+        t += 0.5
+    assert g.refusal(t + 30.0) is None       # no silence rule on a flight
+    t += 30.0
+    pitch["deg"] = 1.0                       # the landing
+    assert g.refusal(t) is None and g.tilt.on_flight
+    assert g.refusal(t + LEVEL_HOLD_S) is None and not g.tilt.on_flight
+    g.add(offset(t + 1.5))                   # the run started afresh: one is not enough
+    assert g.refusal(t + 1.6) is None
+    g.add(offset(t + 2.0))
+    assert g.refusal(t + 2.1).startswith("localization_lost: the scan fits")
+
+
+def test_a_short_tilt_does_not_pause_the_check():
+    g, pitch = tilted_gate()
+    pitch["deg"] = 15.0
+    g.refusal(0.0)
+    g.add(offset(FLIGHT_ENTER_S / 2))
+    pitch["deg"] = 0.0
+    g.add(offset(FLIGHT_ENTER_S))
+    assert not g.tilt.on_flight
+    assert g.refusal(FLIGHT_ENTER_S + 0.1).startswith("localization_lost")
+
+
+def test_with_no_pitch_the_check_is_as_before():
+    g, pitch = tilted_gate()
+    pitch["deg"] = None
+    g.add(offset(0.0)); g.add(offset(0.5))
+    assert g.refusal(0.6).startswith("localization_lost")
+    plain = WalkLocalisationGate()
+    plain.begin()
+    plain.add(offset(0.0)); plain.add(offset(0.5))
+    assert plain.refusal(0.6).startswith("localization_lost")
+
+
+def test_a_new_goal_starts_level():
+    g, pitch = tilted_gate()
+    pitch["deg"] = 20.0
+    g.refusal(0.0); g.refusal(1.0)
+    assert g.tilt.on_flight
+    g.begin()
+    assert not g.tilt.on_flight

@@ -148,6 +148,24 @@ Per-device status as of 2026-08-12: the **Pi** is fully set up. The **Jetson** h
 key and an SSH remote but the key is not yet authorised on GitHub, so it cannot
 pull; use `scp` until it is.
 
+## 1.6 Copy a survey's raw recording to this PC
+
+Each survey's raw recording is copied to the server by the bridge, and the
+console downloads it from there (guide 17, "Raw recordings on the server").
+To copy one straight from the device instead -- the server has no copy, or
+you are on the robot's LAN with no cloud:
+
+```bash
+scripts/pull_recording.sh <survey id> [dest]                    # rover@10.0.12.116
+EDGE_HOST=rover@<pi address> scripts/pull_recording.sh <survey id> ~/recordings
+```
+
+It copies `bag/`, `cameras/`, `map.pcd` and `survey.json` (whichever are
+there) into `[dest]/<survey id>/`. With rsync on both ends a cut copy
+resumes when you run it again (`--partial`); otherwise `scp -r` copies it
+whole. Read-only on the device. In Git Bash on Windows, which has no rsync,
+it falls back to scp.
+
 ---
 
 ## 2. Keeping the edge device in sync with this repo
@@ -232,7 +250,8 @@ a real incident:
 | Both repos checked | `roverhub-edge` and `shared` are independent repos with separate push cycles. Pushing only the bridge silently leaves the wire contract behind. |
 | Aborts on edge-side edits | Tracked files modified on the device exist nowhere else; a pull would destroy them. |
 | `__pycache__` cleared | A `.pyc` outlives its source, so after a rename the device keeps importing a module that exists in no repo. |
-| `pytest` **on the device** | The only check that exercises that device's interpreter, venv and installed wheels. |
+| full `pytest` **here**, before the device is touched (since 2026-12-13) | ~11 min on the dev machine. On the Jetson the whole suite took 35 min and loaded the live device, so it no longer runs there by default. A failure stops the deploy with the device untouched |
+| quick check **on the device** | Every bridge module imported with the device's interpreter (`tools/import_check.py`, ~1 s), plus the tests that touch its installed wheels: the SDK adapter, the DDS reader, the stair detector and camera (158 tests, 28 s on the Jetson). The only check that exercises that device's interpreter, venv and installed wheels. `DEVICE_TESTS=full` runs the whole suite there too; `SKIP_TESTS=1` skips both |
 | Reports the running bridge | `main.py` reads config and builds everything at startup, so a running bridge keeps executing old code however much you pull. |
 | Re-runs `check_edge_sync.sh` | Independent verification, rather than trusting its own success. |
 

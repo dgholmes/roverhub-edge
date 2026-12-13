@@ -258,3 +258,40 @@ async def test_other_upload_errors_keep_retrying(exc):
     stop.set()
     await asyncio.wait_for(reporter.flush_forever(stop, interval_s=0.01), 2.0)
     assert len(calls) == 3 and reporter.pending == 0
+
+
+# --- battery return (0.0.46): parts ------------------------------------------
+
+
+def test_every_event_carries_its_part_and_robot():
+    reporter = RunReporter("run-1", lambda e: None, lambda *_: None, lambda: "t", robot_id="rover-jetson")
+    event = reporter.emit("run_started")
+    assert (event.part, event.robot_id, event.seq) == (1, "rover-jetson", 0)
+
+
+def test_resumed_part_numbers_events_from_seq_start():
+    """The backend dedupes by seq: part 2 must not reuse part 1's numbers."""
+    reporter = RunReporter("run-1", lambda e: None, lambda *_: None, lambda: "t",
+                           seq_start=41, part=2, robot_id="rover-pi")
+    first = reporter.emit("part_started", message="from wp-3")
+    second = reporter.emit("step_started", block_id="wp:wp-3:go")
+    assert [(e.seq, e.part, e.robot_id) for e in (first, second)] == [
+        (41, 2, "rover-pi"), (42, 2, "rover-pi")]
+
+
+def test_start_part_renumbers_a_reporter_before_its_first_event():
+    reporter = RunReporter("run-1", lambda e: None, lambda *_: None, lambda: "t", robot_id="r")
+    reporter.start_part(3, 100)
+    event = reporter.emit("part_started")
+    assert (event.seq, event.part, event.robot_id) == (100, 3, "r")
+
+
+def test_checkpoint_battery_and_estimate_ride_on_the_event():
+    from shared.schemas.energy import BatteryEstimate
+    from shared.schemas.runs import CursorFrame, ProgramCursor, RunCheckpoint
+    reporter = RunReporter("run-1", lambda e: None, lambda *_: None, lambda: "t")
+    cp = RunCheckpoint(seq=0, at="t", reason="battery", block_id="wp:a:go",
+                       cursor=ProgramCursor(frames=[CursorFrame(block_id="wp:a:go")]))
+    est = BatteryEstimate(pct=30.0, at="t")
+    event = reporter.emit("battery_return_started", checkpoint=cp, battery_pct=30.0, estimate=est)
+    assert (event.checkpoint, event.battery_pct, event.estimate) == (cp, 30.0, est)

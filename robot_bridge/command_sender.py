@@ -9,6 +9,7 @@ from typing import Callable, List, Optional
 from pydantic import TypeAdapter, ValidationError
 
 from clock import utc_now
+import estop_marks
 from dobot_adapter import ATOMIC_ACTION_SETTLE_S, STATE_SETTLE_S, DobotAdapter, SdkExecutionError
 from greet import (
     GREET_ENDED_BY_STATE_COMMAND,
@@ -20,6 +21,7 @@ from greet import (
 )
 from greet import IN_PROGRESS as GREETING_IN_PROGRESS
 from greeter import GREETER_INITIATOR, SETTINGS_ONLY_COMMANDS
+from floors import floor_index_of
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_doors import parse_doors
@@ -37,6 +39,7 @@ from shared.schemas.commands import (
     ResumeParams,
 )
 from shared.schemas import commands as _commands_schema
+from shared.schemas import runs as _runs_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from voice_lines import VoiceLines
@@ -92,6 +95,29 @@ RECHECK_ENDED_BY = {
     "TAKE_CONTROL": "operator_took_control",
     "RELEASE_CONTROL": "release_control",
 }
+
+
+# stop_all_motion's reasons as the stairs controller's triggers (section 7).
+STAIRS_TRIGGER_FOR_REASON = {
+    "E-Stop": "estop",
+    "operator took control": "take_control",
+    "release of control": "take_control",
+    # Only a person's stop ends a safe-stop hold: an operator's Stop mission
+    # or a take-over. The running-time cap and anything unnamed are faults:
+    # finish to level ground, or hold and keep calling.
+    "Stop mission": "stop_mission",
+    "time limit": "fault",
+    "low battery": "low_battery",
+    "battery unknown": "battery_unknown",
+    "unreachable": "fault",
+    "fallen": "fault",
+    # Cloud loss has no effect on a climb: it applies once on level ground.
+    "cloud lost": "pause",
+}
+
+
+def stairs_trigger_for(reason: str) -> str:
+    return STAIRS_TRIGGER_FOR_REASON.get(reason, "fault")
 
 
 def _no_ack(_command: Command) -> None:
@@ -250,6 +276,9 @@ def expected_duration_s(command: Command) -> float:
         return MAP_SYNC_BUDGET_S
     if command.type == "USE_NAV_MAP":
         return USE_NAV_MAP_BUDGET_S
+    if command.type == "SET_FLOOR":
+        # floor_switch.SET_FLOOR_BUDGET_S: the swap and its relocalise.
+        return SET_FLOOR_BUDGET_S
     if command.type == "NAV_RESOLVE" and params.get("choice") == "retry":
         # The costmaps are cleared before the goal is sent again.
         return CLEAR_COSTMAPS_TIMEOUT_S
@@ -280,6 +309,11 @@ def _volume_fraction(params: dict) -> float:
     return max(0.0, min(100.0, volume_pct)) / 100.0
 
 
+# SET_FLOOR (0.0.45): the swap's own budget (floor_switch.py); the command's
+# timeout is this plus the grace margin.
+SET_FLOOR_BUDGET_S = 15.0
+
+
 def _chosen_floor(map_id: str) -> Optional[int]:
     """The floor "Use this map" chose, when it chose `map_id`; else None (no
     choice, another map's, or a choice that cannot be read -- map_sync then
@@ -307,6 +341,7 @@ SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SITE", "USE_NAV_MAP", "SYNC_MAP", "START_SURVEY", "REPROCESS_SURVEY", "DELETE_SURVEY_RECORDING",
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
     "SET_LIDAR_MOUNT", "RETURN",
+    "SET_FLOOR",
 })
 SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
@@ -323,6 +358,14 @@ RETURN_RUN_ACTIVE_REFUSAL = ("REJECTED_RUN_ACTIVE: a mission run is active on th
 # ReturnParams (0.0.33). getattr: a device whose shared/ is older refuses
 # RETURN with a reason rather than failing to import.
 _ReturnParams = getattr(_commands_schema, "ReturnParams", None)
+
+# START_MISSION's battery-return keys (0.0.46, runs.StartMissionPartParams).
+# getattr: a device whose shared/ is older runs every mission as before.
+_StartMissionPartParams = getattr(_runs_schema, "StartMissionPartParams", None)
+
+# A mission's RETURN that is not its battery return (0.0.46): a program may
+# never carry one, and the gate lets the executor's own through.
+MISSION_RETURN_REFUSAL = "REJECTED_NOT_ALLOWED_IN_MISSION"
 
 # What an old shared/ refusal says to do about it.
 UPDATE_SHARED_0_0_29 = "update the device's shared/ to 0.0.29 with update_edge.sh"
@@ -447,7 +490,36 @@ class CommandSender:
         greeter_setting_file: Optional[str] = None,
         greeter=None,
         clock_keeper=None,
+        stairs=None,
+        idle_setting_file: Optional[str] = None,
+        idle_timeout_changed: Optional[Callable[[int], None]] = None,
     ):
+        # The idle safe stop (SET_IDLE_TIMEOUT, 0.0.47; idle_setting.py): where
+        # it is kept, and main's hook that applies it to the running
+        # IdleMonitor and publishes /state. None refuses SET_IDLE_TIMEOUT
+        # REJECTED_IDLE_TIMEOUT_UNAVAILABLE: a value nobody applies is a lie.
+        self._idle_setting_file = idle_setting_file
+        self._idle_timeout_changed = idle_timeout_changed
+        # The stairs controller (stairs_controller.StairsController, 2026-12-10),
+        # or None (STAIRS_ENABLED off): asked before any stop on a staircase.
+        self._stairs = stairs
+        # The ESTOP whose motor cut the stairs controller deferred (its
+        # command_id): QoS 1 may deliver it twice, and a redelivery is not
+        # the operator's second press.
+        self._stairs_deferred_estop_id: Optional[str] = None
+        # This bridge's staircases (staircases.StaircaseFile.lookup), for
+        # START_MISSION's check of a Stairs step naming a staircaseId.
+        self.staircase_lookup = None
+        # The staircases the current run's route uses, as START_MISSION carried
+        # them (params `staircases`, the backend's contract); read before the
+        # file. Replaced by each START_MISSION.
+        self._run_staircases: dict = {}
+        self.run_building_hash: Optional[str] = None
+        # {str(floor): content hash} of every floor this device holds
+        # (main: the registration's nav_floor_hashes), for START_MISSION's
+        # check of a leg on a floor the robot is not on yet (a route that
+        # climbs, 0.0.45). None: only the active floor's legs can be checked.
+        self.floor_hashes: Optional[Callable[[], dict]] = None
         # The greeting (GREET, 0.0.36; greet.py): one at a time, ended by the
         # commands greet.GREET_ENDED_BY_* name. Its clip is kept on the device
         # (greeter_setting.py), so Greeter mode still speaks with the cloud down.
@@ -548,6 +620,9 @@ class CommandSender:
         # Set position the 2-D match could not confirm is searched for on the
         # survey's cloud near the operator's pose. Set by main; None as before.
         self.cloud_finder = None
+        # floor_switch.FloorSwitcher, or None (nav off): SET_FLOOR's swap,
+        # wired by main like the cloud finder (multi-floor, 0.0.45).
+        self.floor_switcher = None
         # The map this host is localised on (NAV_MAP_ID). Every NAV_GOTO and
         # RESET_POSITION names the map it was picked on, and is refused when
         # it differs; with nav on and none configured, both are refused.
@@ -562,6 +637,10 @@ class CommandSender:
         # control nobody owns the robot; a NAV_GOTO in that window would walk
         # off under the operator, so it is refused while this is non-zero.
         self._takeovers = 0
+        # NAV_CANCELs so far. A walk standing the robot up first has no goal
+        # yet for NAV_CANCEL to end, so it watches this instead (WALK STANDS
+        # UP, _stand_up_for_walk).
+        self._nav_cancels = 0
         # Takes a camera name, returns the Command.result payload. Injected for
         # the same reason clip_fetcher is: it does HTTP, and neither the HTTP
         # dependency nor stream_manager belongs in this module's import surface.
@@ -596,6 +675,37 @@ class CommandSender:
     def attach_greeter(self, greeter) -> None:
         self._greeter = greeter
 
+    def attach_stairs(self, stairs, staircase_lookup=None) -> None:
+        """The stairs controller: E-Stop, take-overs and every stop ask it first
+        while it walks a staircase (spec 2026-12-10 section 7)."""
+        self._stairs = stairs
+        if staircase_lookup is not None:
+            self.staircase_lookup = staircase_lookup
+
+    def lookup_staircase(self, staircase_id: str):
+        """A Stairs step's staircase: the one START_MISSION carried, else this
+        bridge's staircases.json (staircase_lookup), else None."""
+        staircase = self._run_staircases.get(staircase_id)
+        if staircase is None and self.staircase_lookup is not None:
+            staircase = self.staircase_lookup(staircase_id)
+        return staircase
+
+    def stairs_on_flight(self) -> bool:
+        """The robot is on a flight of stairs (moving, finishing or holding),
+        or was left standing on one when a hold was released."""
+        stairs = self._stairs
+        return stairs is not None and (stairs.on_flight or bool(getattr(stairs, "left_on_flight", False)))
+
+    async def _stairs_settle(self, trigger: str) -> bool:
+        """A stop while a staircase is being walked: on a flight the controller
+        finishes to level ground first (or safe-stops). True when the robot is
+        on level ground and the controller has let go; False when it is
+        holding on a flight -- the caller then sends the robot nothing."""
+        stairs = self._stairs
+        if stairs is None or not stairs.engaged:
+            return True
+        return await stairs.stop_and_settle(trigger)
+
     def attach_avoidance_hold(self, hold) -> None:
         """nav_avoidance.AvoidanceHold: an operator's SET_OBSTACLE_AVOIDANCE
         is theirs, so the hold stops owing a restore."""
@@ -605,6 +715,17 @@ class CommandSender:
         """Synchronously: no further step of a greeting reaches the robot."""
         self._greet_generation += 1
         self.greeting.cancel(reason, end_gesture=end_gesture)
+
+    @property
+    def nav_map_id(self) -> Optional[str]:
+        """The map this device runs (NAV_MAP_ID / Use this map), or None."""
+        return self._nav_map_id
+
+    @property
+    def nav_floor_index(self) -> Optional[int]:
+        """The floor of it the nav stack runs now, or None when not known."""
+        floor = getattr(self._nav_map_hash, "floor_index", None)
+        return floor if isinstance(floor, int) and not isinstance(floor, bool) else None
 
     def set_nav_map(self, map_id: str, nav_map_hash) -> None:
         """Use this map switched this device to `map_id` (map_sync.py,
@@ -638,6 +759,32 @@ class CommandSender:
             return False
         return bool(getattr(executor, "has_run", False)) or executor.active_run is not None
 
+    def _mission_walks_home(self, initiated_by: Optional[str]) -> bool:
+        """`initiated_by` is a mission run walking home for its battery
+        (MissionExecutor.walks_home, 0.0.46): its RETURN is the bridge's own."""
+        executor = self._mission_executor
+        walks_home = getattr(executor, "walks_home", None) if executor is not None else None
+        return bool(walks_home is not None and initiated_by and walks_home(initiated_by))
+
+    def _resume_drives_home(self, command: Command) -> bool:
+        """RESUME of a run whose walk home for its battery an E-Stop paused
+        (0.0.46): the drive-home battery tier, not new work."""
+        if command.type != "RESUME":
+            return False
+        executor = self._mission_executor
+        ask = getattr(executor, "resume_drives_home", None) if executor is not None else None
+        run_id = (command.params or {}).get("run_id")
+        return bool(ask is not None and isinstance(run_id, str) and ask(run_id))
+
+    def _mission_nav_purpose(self, initiated_by: Optional[str], default: str) -> str:
+        """The NavGoalStatus.purpose of a mission's own goal (0.0.46):
+        "battery_return" on its walk home, "approach" on a continued part's
+        walk back; `default` for everything else."""
+        executor = self._mission_executor
+        ask = getattr(executor, "nav_purpose", None) if executor is not None else None
+        purpose = ask(initiated_by) if ask is not None and initiated_by else None
+        return purpose or default
+
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
         return executor is not None and bool(getattr(executor, "lying_down", False))
@@ -654,7 +801,12 @@ class CommandSender:
         if command.type == "ESTOP":
             return True
         executor = self._mission_executor
-        return executor is not None and executor.step_may_dispatch(initiated_by)
+        # The command itself (0.0.46): on the walk home only the walk's own
+        # goal may pass. An executor from before it takes the owner alone.
+        try:
+            return executor is not None and executor.step_may_dispatch(initiated_by, command)
+        except TypeError:
+            return executor is not None and executor.step_may_dispatch(initiated_by)
 
     async def handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
         """Run one command through the safety gate to the robot, and return it
@@ -694,8 +846,32 @@ class CommandSender:
         # below still cancels motions, stops the drive, sends `emergency`, and
         # only then cancels the Nav2 goal, using the tail started here.
         estop_nav_tail = None
+        # On a flight of stairs an E-Stop is latched at once but does not cut
+        # the motors: the stairs walk finishes straight on to level ground and
+        # sends `emergency` there, or holds standing on the flight (spec
+        # 2026-12-12 section 1). Asked here, synchronously, right after the latch.
+        estop_deferral = None
+        # A SECOND E-Stop while the first is deferred on the flight stops the
+        # walk and holds the robot standing there, motors ON (spec 2026-12-12
+        # section 1: never cut the motors on a flight; it cut them from
+        # 2026-12-10 until the fall of 2026-12-11). Asked before this press
+        # latches (a first E-Stop released meanwhile leaves nothing deferred),
+        # and never for a redelivery of the deferring one.
+        stairs_hold_now = False
+        stairs_hold_error: Optional[BaseException] = None
         if command.type == "ESTOP":
+            estop_marks.mark(logger, estop_marks.HANDLED, command.command_id)
+            stairs_hold_now = (self._stairs is not None and bool(getattr(self._stairs, "estop_deferred", False))
+                               and command.command_id != self._stairs_deferred_estop_id)
             self._safety.trigger_estop()
+            if self._stairs is not None and not stairs_hold_now:
+                decision = self._stairs.request_stop("estop")
+                if decision.deferred:
+                    estop_deferral = decision
+                    self._stairs_deferred_estop_id = command.command_id
+                    logger.warning("E-Stop on a flight of stairs: latched; the motors are cut on level "
+                                   "ground (deadline %s s); a second E-Stop stops and holds it standing",
+                                   decision.deadline_s)
             # A greeting sends nothing more: `emergency` ends the gesture.
             self._end_greeting("E-Stop")
             # Nor a door-prompt line (0.0.43): one can still be playing after
@@ -709,7 +885,11 @@ class CommandSender:
             # run since 0.0.33 (2026-11-26); until then it ended it `estop`.
             if self._mission_executor is not None:
                 self._mission_executor.pause_for_estop()
-            if self._nav is not None:
+            # Deferred with a staircase being walked (spec 2026-12-12 s1): the
+            # walk carries on straight to level ground and the motor cut waits
+            # there -- with STAIRS_MODE=nav2 that walk IS the nav goal, so it
+            # is not halted here. Every other E-Stop halts it as before.
+            if self._nav is not None and not (estop_deferral is not None and self._stairs.engaged):
                 estop_nav_tail = self._nav.halt("canceled", "estop", cancel=False)
         if command.type in GREET_ENDED_BY_STOP:
             # Stop: the greeting ends, and ends its own gesture (greet.py).
@@ -730,7 +910,16 @@ class CommandSender:
             command.failure_reason = GREET_RUN_ACTIVE_REFUSAL
             self._advance(command, "execution_failed", ack)
             return command
-        if command.type == "RETURN" and self._mission_run_exists():
+        if (command.type == "RETURN" and command.initiated_by
+                and command.initiated_by.startswith(MISSION_OWNER_PREFIX)
+                and not self._mission_walks_home(command.initiated_by)):
+            # The gate lets a mission's RETURN through for its battery return
+            # (0.0.46) only; any other is refused as a program's step would be.
+            command.failure_reason = MISSION_RETURN_REFUSAL
+            self._advance(command, "execution_failed", ack)
+            return command
+        if (command.type == "RETURN" and self._mission_run_exists()
+                and not self._mission_walks_home(command.initiated_by)):
             # Ahead of the gate, so a running run reads as itself rather than
             # as its hold (REJECTED_NOT_CONTROL_OWNER). Checked again at the
             # hand-over (_nav_goto's may_start), past the awaits below.
@@ -740,14 +929,36 @@ class CommandSender:
         if command.type == "ESTOP":
             # Every motion cut that needs no answer from the robot, before it is
             # asked anything: tracked motions first (a LINE_WALK kept walking
-            # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive.
-            for cut in (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive):
+            # ~3 s behind get_sdk_state -- 2026-11-10 audit), then the drive,
+            # then a stairs stream on level ground. On a flight too: only the
+            # `emergency` is deferred, and the stairs stream is not cut here
+            # (cut() leaves a flight to the controller); an operator's DRIVE
+            # or LINE_WALK after a released hold is cut like any other.
+            if stairs_hold_now:
+                # The second press: stop the walk and stand, first. Never
+                # `emergency` on the flight.
+                try:
+                    await self._stairs.hold_now()
+                except Exception as exc:  # noqa: BLE001 -- retried in the branch below
+                    stairs_hold_error = exc
+                    logger.exception("the second E-Stop's hold on the stairs failed; retrying")
+            # Deferred with a staircase being walked: the walk goes on through
+            # the bridge's drive channel to level ground, so the drive is not
+            # stopped here (stairs_drive.py, stairs_nav2.py). Every other
+            # E-Stop -- a released hold's included -- cuts it as before.
+            finishing_stairs = (estop_deferral is not None and self._stairs is not None
+                                and self._stairs.engaged)
+            cuts = (lambda: self._adapter.cancel_motions("E-Stop"), self._stop_drive, self._cut_stairs)
+            if finishing_stairs:
+                cuts = (lambda: self._adapter.cancel_motions("E-Stop"), self._cut_stairs)
+            for cut in cuts:
                 try:
                     await cut()
                 except Exception:
                     # Never in the way of the E-Stop itself: the branch cuts
                     # both again and sends `emergency` regardless.
                     logger.exception("early motion stop for E-Stop failed; continuing")
+            estop_marks.mark(logger, estop_marks.EARLY_CUTS_DONE, command.command_id)
 
         try:
             # Not for ESTOP: check() approves it before reading either value
@@ -790,6 +1001,8 @@ class CommandSender:
             initiated_by=command.initiated_by,
             sdk_state=sdk_state,
             params=command_params,
+            resume_drives_home=self._resume_drives_home(command),
+            command_id=command.command_id,
         )
         if not check.approved:
             command.failure_reason = check.rejection_code
@@ -862,12 +1075,17 @@ class CommandSender:
         self._advance(command, "execution_started", ack)
 
         budget_s = self._cmd_timeout_s + expected_duration_s(command)
+        if command.type in ("TAKE_CONTROL", "STOP_MISSION") and self._stairs is not None:
+            # Either may wait for the robot to finish a flight first.
+            budget_s += self._stairs.budget_s()
         try:
             await asyncio.wait_for(
                 self._execute(
                     command, sdk_state, check.clamped_speed_ratio, robot_type, check.resolved_gait,
                     dispatch_epoch=dispatch_epoch, estop_nav_tail=estop_nav_tail,
                     greet_generation=greet_generation, full_warm_up=full_warm_up,
+                    estop_deferral=estop_deferral, stairs_hold_now=stairs_hold_now,
+                    stairs_hold_error=stairs_hold_error,
                 ),
                 timeout=budget_s,
             )
@@ -947,6 +1165,8 @@ class CommandSender:
         robot_type: Optional[str], resolved_gait: Optional[str] = None,
         dispatch_epoch: Optional[int] = None, estop_nav_tail: Optional[asyncio.Task] = None,
         greet_generation: Optional[int] = None, full_warm_up: bool = False,
+        estop_deferral=None, stairs_hold_now: bool = False,
+        stairs_hold_error: Optional[BaseException] = None,
     ) -> None:
         params = command.params or {}
         if self._site_moving and command.type in SITE_MOVE_LOCKED_COMMAND_TYPES:
@@ -1001,29 +1221,77 @@ class CommandSender:
             # difference between an E-Stop and a key release.
             # A nav goal is ended first, synchronously -- disarmed, so not one
             # more /cmd_vel sample is forwarded -- and its drive is stopped
-            # with every other motion below. But its Nav2 cancel is a pipe
-            # write to the relay child, which a wedged child can hold for
-            # WRITE_TIMEOUT_S: `emergency` never waits on it. The cancel goes
-            # after, in a finally so it still happens (fix round 1, Task 8).
+            # with every other motion below. That is what stops a walk: Nav2's
+            # /cmd_vel reaches the robot only through the nav relay and this
+            # bridge's supervisor (nav_stack/README.md; on rover-jetson
+            # `ros2 topic info -v /cmd_vel` lists collision_monitor and
+            # roverhub_nav_relay and nothing else, 2026-12-10), so from the
+            # disarm at `handled` nothing Nav2 computes moves the robot.
             # (stop_all_motion's own nav halt is then a no-op.) The halt
             # normally happened already, before handle_command asked the robot
-            # anything; its tail is carried here so the cancel still follows
-            # `emergency`. A goal registered since then is halted now.
+            # anything; its tail is carried here. A goal registered since then
+            # is halted now.
+            #
+            # The Nav2 goal cancel itself is a pipe write to the relay child,
+            # which a wedged child can hold for WRITE_TIMEOUT_S: `emergency`
+            # never waits on it, and it never goes before `emergency`. It is
+            # started just before set_state and first runs at set_state's
+            # first await, which is after the `emergency` call was handed to
+            # the stop executor -- so it goes out within milliseconds of the
+            # emergency instead of after set_state's 2 s settle (until
+            # 2026-12-10 it waited for that: nav2_cancel_done at +2.28 s on
+            # rover-jetson, 20:21:42). Awaited in the finally, so it still
+            # happens if anything before it raised (fix round 1, Task 8).
+            if estop_deferral is None and self._stairs is not None and not stairs_hold_now:
+                # Asked again: the robot may have stepped onto a flight since.
+                # (Before the halt below since 2026-12-12: a staircase walk
+                # finishing to level ground is a nav goal under nav2.)
+                decision = self._stairs.request_stop("estop")
+                if decision.deferred:
+                    estop_deferral = decision
+                    self._stairs_deferred_estop_id = command.command_id
+            # Deferred with a staircase being walked: its walk to level ground
+            # is not halted, and its Nav2 goal not cancelled (spec 2026-12-12
+            # s1). The stairs walk sends `emergency` there itself.
+            finishing_stairs = (estop_deferral is not None and self._stairs is not None
+                                and self._stairs.engaged)
             nav_tails = [estop_nav_tail]
-            if self._nav is not None:
+            if self._nav is not None and not finishing_stairs:
                 nav_tails.append(self._nav.halt("canceled", "estop", cancel=False))
             nav_tails = [tail for tail in nav_tails if tail is not None]
+            nav2_cancel: Optional[asyncio.Future] = None
             try:
-                await self.stop_all_motion("E-Stop", nav_reason="estop")
-                await self._adapter.set_state(ESTOP_TARGET_STATE)
+                if stairs_hold_now:
+                    # The second press: the walk was stopped and the robot
+                    # stands on the flight, motors on (above). Retried here if
+                    # that failed, raising if it fails again. Never
+                    # `emergency` on a flight. The latch stays; the ack says so.
+                    self._stairs_deferred_estop_id = None
+                    if stairs_hold_error is not None:
+                        await self._stairs.hold_now()
+                    command.result = {"held_on_flight": True}
+                elif estop_deferral is not None:
+                    # On a flight: latched (above), the motor cut is the stairs
+                    # controller's, on level ground. The ack says so.
+                    command.result = estop_deferral.result()
+                    if self._stairs is not None and not self._stairs.engaged:
+                        # Left standing on a flight after a hold was released:
+                        # whatever the person started is cut; only the
+                        # `emergency` is not sent there.
+                        await self.stop_all_motion("E-Stop", nav_reason="estop")
+                else:
+                    await self.stop_all_motion("E-Stop", nav_reason="estop")
+                    if self._nav is not None:
+                        nav2_cancel = asyncio.ensure_future(self._estop_nav2_cancel(command.command_id))
+                    await self._adapter.set_state(ESTOP_TARGET_STATE)
             finally:
                 if self._nav is not None:
                     for tail in nav_tails:
                         await tail
-                    # Always, goal or no goal (final review M2), as NAV_CANCEL
-                    # does: the child can hold a Nav2 goal this side has
-                    # already let go of. Never raises.
-                    await self._nav.cancel_nav2_goal()
+                    if nav2_cancel is None and not finishing_stairs:
+                        nav2_cancel = asyncio.ensure_future(self._estop_nav2_cancel(command.command_id))
+                    if nav2_cancel is not None:
+                        await nav2_cancel
         elif command.type == "RESET_ESTOP":
             # Release clears the bridge's latch and, from `passive`, brings the
             # motors back to `ready` (lying down, energised). It never stands
@@ -1053,6 +1321,10 @@ class CommandSender:
             # seconds with what the operator has to do. The latch is the
             # bridge's own and is cleared first, so it never waits on the robot.
             self._safety.clear_estop()
+            if self._stairs is not None:
+                # A deferred E-Stop is no longer owed: the console stops
+                # offering the second press.
+                self._stairs.publish_state()
             if sdk_state == "passive":
                 for step in (caps.passive_state, caps.safe_stop_state):
                     if not await self._adapter.try_set_state(step, PASSIVE_WAKE_TIMEOUT_S):
@@ -1084,6 +1356,9 @@ class CommandSender:
                     "REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
             self._takeovers += 1
             try:
+                # On a staircase the robot finishes to level ground first, or
+                # a safe stop's hold ends here (the person takes it over).
+                await self._stairs_settle("take_control")
                 if executor is not None:
                     await executor.pause_for_operator(command.initiated_by)
                     active = executor.active_run
@@ -1169,7 +1444,7 @@ class CommandSender:
             if self._mission_executor is not None and params.get("resume_run") is True:
                 self._mission_executor.resume_after_release(command.initiated_by)
         elif command.type == "START_MISSION":
-            await self._start_mission(params)
+            await self._start_mission(params, starter=command.initiated_by)
         elif command.type == "STOP_MISSION":
             # From any operator, in any state, under the E-Stop latch too
             # (safety_manager approves it unconditionally): ending a run must
@@ -1189,12 +1464,17 @@ class CommandSender:
             except MissionRejected as rejected:
                 raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
         elif command.type == "NAV_GOTO":
-            await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by)
+            # A continued part's walk back is "approach" (0.0.46).
+            await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by,
+                                 purpose=self._mission_nav_purpose(command.initiated_by, "goto"),
+                                 robot_type=robot_type)
         elif command.type == "RETURN":
             # Return home (0.0.33): NAV_GOTO's path with the floor's home as
-            # the goal, reported with purpose "return".
+            # the goal, reported with purpose "return" -- "battery_return"
+            # when it is a mission's walk home for its battery (0.0.46).
             await self._nav_goto(params, command.command_id, dispatch_epoch, command.initiated_by,
-                                 purpose="return")
+                                 purpose=self._mission_nav_purpose(command.initiated_by, "return"),
+                                 robot_type=robot_type)
         elif command.type == "NAV_CANCEL":
             await self._nav_cancel()
         elif command.type == "NAV_RESOLVE":
@@ -1358,6 +1638,8 @@ class CommandSender:
             command.result = await self._sync_map(params)
         elif command.type == "USE_NAV_MAP":
             command.result = await self._use_nav_map(params)
+        elif command.type == "SET_FLOOR":
+            command.result = await self._set_floor(params)
         elif command.type == "SET_SITE":
             command.result = await self._set_site(params)
         elif command.type == "SET_DETECTION":
@@ -1368,6 +1650,8 @@ class CommandSender:
             command.result = await self._set_greeter(params)
         elif command.type == "SYNC_CLOCK":
             command.result = await self._sync_clock()
+        elif command.type == "SET_IDLE_TIMEOUT":
+            command.result = await self._set_idle_timeout(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -1503,14 +1787,9 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: this robot is set up for map {self._nav_map_id!r}, not "
                 f"{request.map_id!r} -- its NAV_MAP_ID names the map it runs")
-        chosen_floor = await asyncio.to_thread(_chosen_floor, request.map_id)
-        if chosen_floor is not None and chosen_floor != request.floor_index:
-            # "Use this map" chose another floor of this map: a sync would put
-            # this floor's grids into the chosen floor's files (final review M4).
-            raise SdkExecutionError(
-                f"REJECTED_NAV_MAP_MISMATCH: this robot runs floor {chosen_floor} of map {request.map_id!r}, "
-                f"not floor {request.floor_index} -- use \"Use this map\" for floor {request.floor_index} "
-                "to change floors")
+        # Another floor of this map (multi-floor, 0.0.45): map_sync updates
+        # that floor's own files when the device holds it, and refuses
+        # REJECTED_FLOOR_NOT_HELD otherwise -- never this floor's files.
         # Synchronous from here to begin().
         if self._site_moving:
             # A move started during the await above (fix round 3): _execute's
@@ -1540,6 +1819,55 @@ class CommandSender:
             return await asyncio.shield(task)
         except MapSyncError as exc:
             raise SdkExecutionError(f"sending the map failed: {exc}") from None
+
+    # -- changing floor (SET_FLOOR, 0.0.45) -----------------------------------
+
+    def floor_busy_reason(self, internal: bool) -> Optional[str]:
+        """Why the floor may not be changed now, or None: floor_switch's
+        `busy`. `internal` (the bridge's own swap, a stairs step) skips the
+        run check only -- the run is the one changing floor."""
+        if self._site_moving:
+            return SITE_MOVING_REFUSAL
+        if self._safety.estop_active and not internal:
+            # Not for the bridge's own swap: a stairs step whose E-Stop was
+            # deferred to the top has cut the motors there, and the swap that
+            # follows moves nothing -- it makes the device's floor the robot's.
+            return "REJECTED_ESTOP: the robot is in E-Stop -- release it before changing floor"
+        if not internal and self._mission_run_exists():
+            return "REJECTED_RUN_ACTIVE: a mission run is active -- stop it before changing floor"
+        nav = self._nav
+        if nav is not None and (nav.active or nav.rechecking or self._takeovers):
+            return "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it before changing floor"
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            return "REJECTED_SURVEY_ACTIVE: a survey is recording or being processed -- wait until it is done"
+        return None
+
+    async def _set_floor(self, params: dict) -> dict:
+        """SET_FLOOR: make another floor of this robot's map the active one,
+        in place (floor_switch.FloorSwitcher.switch_floor). Returns the ack's
+        result; every refusal and failure is the switcher's, named."""
+        switcher = self.floor_switcher
+        if switcher is None:
+            raise SdkExecutionError(
+                "REJECTED_NAV_DISABLED: nav is not on on this robot (NAV_ENABLED is not true), so it has no "
+                "floors to change between")
+        from shared.schemas import commands as schema
+
+        model = getattr(schema, "SetFloorParams", None)
+        if model is None:
+            raise SdkExecutionError("REJECTED_FLOOR_UNAVAILABLE: this robot's shared/ is older than 0.0.45")
+        request = _validated(model, params, ("floor_index",))
+        if self._nav_map_id is None or request.map_id != self._nav_map_id:
+            raise SdkExecutionError(
+                f"REJECTED_NAV_MAP_MISMATCH: this robot runs map {self._nav_map_id!r}, not {request.map_id!r}")
+        pose = None if request.pose is None else (request.pose.x_m, request.pose.y_m, request.pose.yaw_rad)
+        from floor_switch import FloorSwitchError
+
+        try:
+            return await switcher.switch_floor(request.floor_index, pose, internal=False)
+        except FloorSwitchError as exc:
+            raise SdkExecutionError(str(exc)) from None
 
     # -- "Use this map" (0.0.29) ---------------------------------------------
 
@@ -1728,6 +2056,32 @@ class CommandSender:
                 "blocked_reason": None if not setting.enabled else "no_watcher",
                 "setting": setting.model_dump(mode="json")}
 
+    async def _set_idle_timeout(self, params: dict) -> dict:
+        """SET_IDLE_TIMEOUT (0.0.47): the robot's idle safe stop, kept on the
+        device (idle_setting.py) and applied to the running IdleMonitor at
+        once, which re-arms its clock. Written first: a failed write fails the
+        command and the robot keeps the old value. Moves nothing. Returns
+        {"timeout_s": ...}, the value now in use."""
+        model = getattr(_commands_schema, "SetIdleTimeoutParams", None)
+        if model is None:
+            raise SdkExecutionError(
+                "REJECTED_IDLE_TIMEOUT_UNAVAILABLE: this robot's shared/ is older than 0.0.47 -- "
+                "update the device's shared/ with update_edge.sh")
+        if self._idle_timeout_changed is None:
+            raise SdkExecutionError("REJECTED_IDLE_TIMEOUT_UNAVAILABLE: this bridge runs no idle monitor")
+        timeout_s = _validated(model, params, ("timeout_s",)).timeout_s
+        import idle_setting
+
+        try:
+            # Offloaded: it fsyncs, and the loop carries telemetry and E-Stop.
+            await asyncio.to_thread(idle_setting.write, timeout_s, self._idle_setting_file)
+        except (OSError, ValueError) as exc:
+            raise SdkExecutionError(f"writing the idle setting failed: {exc}") from None
+        self._idle_timeout_changed(timeout_s)
+        logger.warning("idle safe stop set to %s from the console",
+                       "never" if timeout_s == 0 else f"{timeout_s}s")
+        return {"timeout_s": timeout_s}
+
     # -- "Move to site" (0.0.29) ---------------------------------------------
 
     async def _set_site(self, params: dict) -> dict:
@@ -1894,7 +2248,7 @@ class CommandSender:
                 raise SdkExecutionError(
                     f"REJECTED_ESTOP: E-Stop was pressed during the stand-up; `{target}` not sent"
                 )
-            await self._adapter.set_state(target)
+            await self._adapter.set_state(target, settle_on_report=True)
 
     def _require_mission_executor(self):
         if self._mission_executor is None:
@@ -1903,7 +2257,7 @@ class CommandSender:
             )
         return self._mission_executor
 
-    async def _start_mission(self, params: dict) -> None:
+    async def _start_mission(self, params: dict, starter: Optional[str] = None) -> None:
         """START_MISSION: validate the program, then hand it to the executor.
 
         Returns once the run is running, not when it ends: the command's ack
@@ -1926,6 +2280,15 @@ class CommandSender:
                 f"REJECTED_INVALID_PROGRAM: the program's steps are not valid "
                 f"({exc.error_count()} error(s); first at {where}: {first['msg']})"
             ) from None
+        # The staircases the route climbs (0.0.45): carried with the run.
+        try:
+            from staircases import parse_staircases
+            run_staircases = parse_staircases(params.get("staircases"))
+        except ValueError as exc:
+            raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
+        self._run_staircases = run_staircases
+        building_hash = params.get("building_hash")
+        self.run_building_hash = building_hash if isinstance(building_hash, str) else None
         # Refused whole, before anything moves, rather than failing at the step:
         # a program that carries the control plane is not one to half-run.
         # safety_manager refuses the same steps again at the gate.
@@ -1937,6 +2300,7 @@ class CommandSender:
             problem = start_problem(
                 steps, self._nav, self._check_map, self._nav_zone_gate, self._require_nav,
                 stairs_unsupported=lambda: executor.stairs_unsupported_reason(robot_type),
+                staircase_lookup=self.lookup_staircase,
             )
         except UnknownStepKind as exc:
             raise SdkExecutionError(f"REJECTED_INVALID_PROGRAM: {exc}") from None
@@ -1967,10 +2331,79 @@ class CommandSender:
         voice_lines = params.get("voice_lines")
         if isinstance(voice_lines, dict) and voice_lines:
             extras["voice_lines"] = voice_lines
+        part = self._mission_part_params(params, steps, run_id)
+        if part is not None:
+            extras["part"] = part
+        handed = await self._hand_own_control_to_the_run(starter)
         try:
             await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
+            if handed and self._safety.control_owner is None:
+                # Refused: the operator keeps the control they had.
+                self._safety.acquire_control(starter)
             raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
+
+    async def _hand_own_control_to_the_run(self, starter: Optional[str]) -> bool:
+        """The operator holding control starts a mission: their control goes to
+        the run (operator's ruling 2026-12-11, "if I start a mission and I have
+        control we just start the mission"). Their drive stops and the hold is
+        let go without a posture change -- the run's own warm-up stands the
+        robot. Control held by SOMEONE ELSE is never taken implicitly: the
+        executor still refuses that REJECTED_CONTROL_HELD (section 6.6)."""
+        if not starter or starter.startswith((MISSION_OWNER_PREFIX, NAV_OWNER_PREFIX)):
+            return False
+        if self._safety.control_owner != starter:
+            return False
+        logger.info("START_MISSION from %s, who holds control: handing it to the run", starter)
+        await self.stop_all_motion("mission start by the operator in control", nav_reason="release_control")
+        self._safety.release_control()
+        return True
+
+    def _mission_part_params(self, params: dict, steps=(), run_id: str = ""):
+        """START_MISSION's battery-return keys (runs.StartMissionPartParams,
+        0.0.46), or None when they ask for nothing new -- a backend from
+        before them, or a first part without battery return -- so the
+        executor is called exactly as before. Invalid ones refuse the run."""
+        if _StartMissionPartParams is None:
+            return None
+        try:
+            part = _StartMissionPartParams.model_validate(params)
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(p) for p in first["loc"]) or "params"
+            raise SdkExecutionError(
+                f"REJECTED_INVALID_PROGRAM: the run's part is not valid ({where}: {first['msg']})"
+            ) from None
+        if part.battery_return_on:
+            off = self._battery_return_off_reason(part, steps)
+            if off is not None:
+                # Never a refusal: the run goes as it would without battery
+                # return, which is what the backend asked for otherwise.
+                logger.warning("run %s: battery return is off for this run: %s", run_id, off)
+                part = part.model_copy(update={"battery": None})
+        if part.part <= 1 and part.seq_start <= 0 and part.resume_from is None and not part.battery_return_on:
+            return None
+        if part.battery_return_on:
+            # Home is walked to on this robot's map: the same frame and version
+            # checks as Return home, before anything moves.
+            self._check_map(part.home.map_id, part.home.map_hash, "home")
+        return part
+
+    def _battery_return_off_reason(self, part, steps) -> Optional[str]:
+        """Why battery return cannot apply to this run (stage 1a), or None:
+        no battery gating on this bridge, a route with stairs, or legs on a
+        floor or map other than the battery home's (multi-floor, 0.0.45)."""
+        if getattr(self._safety, "min_battery_pct", 0.0) <= 0:
+            return "SAFETY_MIN_BATTERY_PCT is 0 on this bridge"
+        if any(getattr(step, "kind", None) == "stairs" for step in steps):
+            return "the route has stairs (stage 1a covers one floor)"
+        home = part.home
+        for step in steps:
+            goal = getattr(step, "goal", None) if getattr(step, "kind", None) == "navigate" else None
+            if goal is not None and (goal.map_id != home.map_id or str(goal.floor_id) != str(home.floor_id)):
+                return (f"the route walks on floor {goal.floor_id} of {goal.map_id}; the battery home is on "
+                        f"floor {home.floor_id} of {home.map_id}")
+        return None
 
     # -- tap-to-walk (Task 8) ----------------------------------------------
 
@@ -1982,7 +2415,8 @@ class CommandSender:
         raise SdkExecutionError(
             "REJECTED_NAV_DISABLED: tap-to-walk is off on this bridge (NAV_ENABLED is not true)")
 
-    def _check_map(self, map_id: str, map_hash: Optional[str] = None, what: str = "the point") -> None:
+    def _check_map(self, map_id: str, map_hash: Optional[str] = None, what: str = "the point",
+                   floor_id: Optional[str] = None, any_floor: bool = False) -> None:
         """The plan's map check: a coordinate means something only in the frame
         it was picked in, and the console can hold a stale map after a
         re-survey. Then the version check (0.0.20): `map_hash` is the content
@@ -1996,13 +2430,38 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_NAV_MAP_MISMATCH: the point is on map {map_id!r} but this robot is "
                 f"localised on {self._nav_map_id!r} -- reload the map in the console")
-        refusal = map_hash_refusal(self._nav_map_hash, map_hash, map_id, what)
+        # FLOORS (0.0.45): a point on another floor of this map than the one
+        # the robot runs. A goal there would be walked in the wrong frame, so
+        # it is refused; START_MISSION (`any_floor`) checks a later leg of a
+        # climbing route against this device's copy of THAT floor instead.
+        floor = floor_index_of(floor_id)
+        active = getattr(self._nav_map_hash, "floor_index", None)
+        device = self._nav_map_hash
+        if floor is not None and active is not None and floor != active:
+            if not any_floor:
+                raise SdkExecutionError(
+                    f"REJECTED_NAV_WRONG_FLOOR: {what} is on floor {floor} of map {map_id!r}, but this robot is "
+                    f"on floor {active} -- change floor first (a Stairs step, or SET_FLOOR)")
+            held = {}
+            if self.floor_hashes is not None:
+                try:
+                    held = dict(self.floor_hashes() or {})
+                except Exception:  # noqa: BLE001 -- unknown is not held
+                    logger.exception("reading the floors this device holds failed")
+            if str(floor) not in held:
+                raise SdkExecutionError(
+                    f"REJECTED_FLOOR_NOT_HELD: {what} is on floor {floor} of map {map_id!r}, which this robot "
+                    "does not hold -- use \"Use this map\" to send it every floor")
+            from map_integrity import DeviceMapHash
+
+            device = DeviceMapHash(held[str(floor)], floor_index=floor)
+        refusal = map_hash_refusal(device, map_hash, map_id, what)
         if refusal is not None:
             raise SdkExecutionError(refusal)
 
     async def _nav_goto(
         self, params: dict, goal_id: str, dispatch_epoch: Optional[int] = None,
-        initiated_by: Optional[str] = None, purpose: str = "goto",
+        initiated_by: Optional[str] = None, purpose: str = "goto", robot_type: Optional[str] = None,
     ) -> None:
         """NAV_GOTO: walk to a map point. New work (battery tier 3, checked by
         the gate); refused if the supervisor would refuse it, so the remote,
@@ -2018,13 +2477,18 @@ class CommandSender:
         person who holds control, with no mission run (running or paused),
         the walk takes their hold instead of being refused
         "operator_has_control" (_walk_takes_over_from; nav_goals WALK TAKES
-        OVER). Their held drive is cut first -- no state change, no stand-up
-        chain, unlike Release -- and every check below and in nav.start runs
+        OVER). Their held drive is cut first -- no state change, unlike
+        Release, beyond the stand-up below for a robot they sat down -- and every check below and in nav.start runs
         while they still hold the robot, so a refused walk leaves it theirs
         (with the drive cut). An operator who drives again before the walk
-        starts keeps control and the walk is refused."""
+        starts keeps control and the walk is refused.
+
+        Walk stands up (2026-12-10, both NAV_GOTO and RETURN): a robot lying
+        or sitting (`ready`, `stand_down`) is stood up first, with the walk's
+        own warm-up chain, instead of being refused "joy_unusable: robot in
+        ready" -- see _stand_up_for_walk for the order and what ends it."""
         nav = self._require_nav()
-        if purpose == "return":
+        if purpose in ("return", "battery_return"):
             if _ReturnParams is None:
                 raise SdkExecutionError(
                     "REJECTED_INVALID_PARAMS: this device's shared/ predates RETURN -- update it to "
@@ -2035,7 +2499,7 @@ class CommandSender:
         else:
             goal = _validated(NavGotoParams, params, ("x_m", "y_m", "yaw_rad"))
         # getattr: a device whose shared/ predates 0.0.20 has no such field.
-        self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal")
+        self._check_map(goal.map_id, getattr(goal, "map_hash", None), "the goal", getattr(goal, "floor_id", None))
         zone_rejection = goal_zone_rejection(self._nav_zone_gate, goal.x_m, goal.y_m)
         if zone_rejection is not None:
             raise SdkExecutionError(zone_rejection)
@@ -2054,6 +2518,15 @@ class CommandSender:
             # before the localisation check, which wants a robot standing
             # still. Only the drive: the robot stays in its gait.
             await self._stop_drive()
+        # A route leg (0.0.16) runs under its mission's hold.
+        mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
+        # After every refusal that needs no robot (params, map, zones, and --
+        # at the gate -- the E-Stop latch, passive, owner, the battery's
+        # new-work tier), and before the localisation check, which wants the
+        # robot standing in its walking pose (WALK STANDS UP).
+        cancels = self._nav_cancels
+        stood_up = await self._stand_up_for_walk(
+            nav, robot_type, mission or handover, dispatch_epoch, cancels)
         if self._nav_locate_check:
             # Before may_start below, never after it: the check awaits the
             # relay child for up to seconds, and a stop (E-Stop, release, a
@@ -2079,6 +2552,10 @@ class CommandSender:
             # nav.active is still false then, so SET_SITE did not refuse.
             if self._site_moving:
                 return SITE_MOVING_REFUSAL
+            # A NAV_CANCEL sent while this walk stood the robot up, when it
+            # had no goal yet to cancel: the robot stays standing.
+            if stood_up and self._nav_cancels != cancels:
+                return "REJECTED_NAV_CANCELLED: the walk was cancelled while the robot stood up"
             # A run started across the awaits above (its warm-up holds no
             # control yet, so nothing else here would see it).
             if purpose == "return" and self._mission_run_exists():
@@ -2094,20 +2571,90 @@ class CommandSender:
                             "-- tap the goal again to hand control to the walk")
             return None
 
-        # A route leg (0.0.16) runs under its mission's hold. Its top speed is
+        # A route leg's top speed is
         # the goal's own max_speed_mps (0.0.18), validated above with the rest
         # of the params, for a leg (the step's maxSpeedMps) and a tapped goal
         # (the operator's Speed tier) alike; before 0.0.18 only a leg's was
         # used, raw. None walks at the stack's cruise. The relay child has
         # already clamped Nav2's linear speed to NAV_MAX_SPEED_MPS before the
         # supervisor applies this cap, so the smaller of the two always wins.
-        mission = initiated_by if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX) else None
         # A drawn path is a route leg's only (the backend sets it from the
         # mission's segment); a tapped goal never carries one.
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
                         initiated_by=initiated_by, purpose=purpose,
                         **({"path": path} if path else {}),
                         **({"takes_over_from": handover} if handover is not None else {}))
+
+    async def _stand_up_for_walk(
+        self, nav, robot_type: Optional[str], owner: Optional[str], dispatch_epoch: Optional[int],
+        cancels: int,
+    ) -> bool:
+        """WALK STANDS UP (operator, 2026-12-10: "if we ask the robot to go
+        somewhere whilst it's lying down it asks to stand it first"). A quad
+        robot lying or sitting -- its safe-stop or sit state, `ready` or
+        `stand_down` -- is stood up for a NAV_GOTO or RETURN with the same
+        chain TAKE_CONTROL uses from there (warm_up_chain: balance_stand, then
+        walk). Returns True when it sent the chain, False when nothing was
+        needed or it is not this method's to do.
+
+        Only those two states. `passive` never gets here: the gate refuses
+        NAV_GOTO and RETURN there (REJECTED_ROBOT_IN_PASSIVE) and under the
+        E-Stop latch, and leaving `passive` is Release E-Stop's alone.
+        Standing (balance_stand) needs nothing -- the walk's own start
+        switches it into walk -- and every other state (a gesture, a trot,
+        an unknown or unreadable one, any wheel robot) is left to the walk's
+        own checks, which refuse it as before.
+
+        The order is the point. Everything that would refuse the walk without
+        the robot's help has refused it before the robot is moved: the gate
+        (E-Stop, passive, owner, battery -- a walk is new work, so below
+        SAFETY_MIN_BATTERY_PCT it is refused lying down, never stood up and
+        then refused), the params, map and zones above, a run laying the robot
+        down for its battery, and NavGoalController.stand_up_refusal (the
+        relay child, control, fallen, a stale state, /joy and the remote). Then
+        the chain, and after it the localisation check, which wants a standing
+        robot. A stand-up that fails fails the walk with its reason, the robot
+        left as that step left it.
+
+        Ended between steps, like TAKE_CONTROL's warm-up, by an E-Stop; also by
+        a stop that moved the motion epoch (release of control), a take-over,
+        or a NAV_CANCEL -- this walk has no goal yet for it to cancel. A step
+        already sent still lands (set_state is untracked); the robot is left
+        standing, and may_start refuses the walk afterwards for the same
+        reasons. It runs inside the walk's own command budget (cmd_timeout_s,
+        30 s by default), as TAKE_CONTROL's chain does."""
+        if robot_type != "quad":
+            return False
+        try:
+            sdk_state = await self._adapter.get_sdk_state()
+        except Exception:
+            return False
+        caps = capabilities_for(robot_type)
+        if sdk_state not in (caps.safe_stop_state, caps.sit_state):
+            return False
+        if self._mission_lying_down():
+            # A run is laying the robot down for its battery: as TAKE_CONTROL.
+            raise SdkExecutionError("REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
+        if self._site_moving:
+            raise SdkExecutionError(SITE_MOVING_REFUSAL)
+        refusal = nav.stand_up_refusal(owner)
+        if refusal is not None:
+            raise SdkExecutionError(refusal)
+        for target in self.warm_up_chain(robot_type, sdk_state):
+            if self._safety.estop_active:
+                raise SdkExecutionError(
+                    f"REJECTED_ESTOP: E-Stop was pressed during the stand-up; `{target}` not sent")
+            if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+                raise SdkExecutionError(
+                    f"REJECTED_NAV_CANCELLED: a stop request landed during the stand-up; `{target}` not sent")
+            if self._takeovers:
+                raise SdkExecutionError(
+                    f"REJECTED_NOT_CONTROL_OWNER: an operator is taking control; `{target}` not sent")
+            if self._nav_cancels != cancels:
+                raise SdkExecutionError(
+                    f"REJECTED_NAV_CANCELLED: the walk was cancelled during the stand-up; `{target}` not sent")
+            await self._adapter.set_state(target, settle_on_report=True)
+        return True
 
     def _walk_takes_over_from(self, initiated_by: Optional[str]) -> Optional[str]:
         """The person a tap walk (NAV_GOTO, RETURN) takes control from, or
@@ -2305,7 +2852,10 @@ class CommandSender:
     async def _nav_cancel(self) -> None:
         """NAV_CANCEL: never needs ownership -- stopping is never harder than
         moving (the gate approves it unconditionally)."""
-        await self._require_nav().cancel()
+        nav = self._require_nav()
+        # Also ends a walk still standing the robot up (_stand_up_for_walk).
+        self._nav_cancels += 1
+        await nav.cancel()
 
     async def _reset_position(self, params: dict) -> Optional[dict]:
         """RESET_POSITION: the operator says where the robot stands on the map.
@@ -2384,6 +2934,11 @@ class CommandSender:
         happen regardless. (It is a flag flip plus a non-blocking call.cancel(),
         so it should not fail; this is the belt to that brace.)
         """
+        # A staircase first: on a flight the robot finishes to level ground (or
+        # safe-stops there) before anything is cut; on level ground its stream
+        # is cut with the rest (spec 2026-12-10 section 7).
+        if self._stairs is not None and self._stairs.engaged:
+            await self._stairs_settle(stairs_trigger_for(reason))
         # The nav goal's bookkeeping first, before any await: the supervisor
         # is disarmed here, so no /cmd_vel sample can follow the stop.
         nav_tail = self._nav.halt("canceled", nav_reason or reason) if self._nav is not None else None
@@ -2396,6 +2951,22 @@ class CommandSender:
         finally:
             if nav_tail is not None:
                 await nav_tail
+
+    async def _cut_stairs(self) -> None:
+        """Cut a stairs stream now -- only ever on level ground (cut() itself
+        leaves a flight to the controller)."""
+        if self._stairs is not None:
+            await self._stairs.cut()
+
+    async def _estop_nav2_cancel(self, command_id: str) -> None:
+        """E-Stop's Nav2 goal cancel: always, goal or no goal (final review
+        M2), as NAV_CANCEL does -- the child can hold a Nav2 goal this side has
+        already let go of. Never raises."""
+        try:
+            await self._nav.cancel_nav2_goal()
+        except Exception:  # noqa: BLE001 -- cancel_nav2_goal never raises; belt and braces
+            logger.exception("E-Stop's Nav2 goal cancel failed")
+        estop_marks.mark(logger, estop_marks.NAV2_CANCEL_DONE, command_id)
 
     async def _stop_drive(self) -> None:
         """Cut any held DRIVE sequence immediately, with no braking ramp.

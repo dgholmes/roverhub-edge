@@ -92,6 +92,7 @@ class FakePosition:
     def __init__(self, quality="localized"):
         self.quality = quality
         self.x_m, self.y_m = 1.0, 2.0
+        self.heading_deg = 0.0
         self.fault = None  # an exception to raise instead of answering
         self.calls = 0
 
@@ -100,7 +101,7 @@ class FakePosition:
         if self.fault is not None:
             raise self.fault
         return RobotPosition(
-            x_m=self.x_m, y_m=self.y_m, heading_deg=0.0, provider="slam",
+            x_m=self.x_m, y_m=self.y_m, heading_deg=self.heading_deg, provider="slam",
             quality=self.quality, freshness="live", updated_at="2026-11-10T00:00:00+00:00",
         )
 
@@ -1309,3 +1310,42 @@ def test_closed_loop_bookkeeping_that_raises_never_fails_arming(rig):
     assert r.sup.armed and r.sup.speed_cap == 0.3
     r.sup.disarm()
     assert not r.sup.armed and r.sup.speed_cap is None
+
+
+# --- stairs (2026-12-12) ---------------------------------------------------------
+
+
+async def test_on_a_flight_the_command_is_forward_only_with_a_capped_yaw(rig):
+    import math
+    r = rig()
+    r.sup.arm(owner="mission:run-1")
+    r.sup.flight_lock = (0.0, 0.15)
+    r.link.last_cmd_vel = CmdVel(0.2, 0.1, 0.6, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == pytest.approx((0.2, 0.0, 0.15))
+    # Already 10 deg off the flight to the left: no yaw that turns further left.
+    r.position.heading_deg = 10.0
+    r.link.last_cmd_vel = CmdVel(0.2, 0.0, 0.3, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == pytest.approx((0.2, 0.0, 0.0))
+    r.link.last_cmd_vel = CmdVel(0.2, 0.0, -0.3, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == pytest.approx((0.2, 0.0, -0.15))   # back towards the flight: allowed
+    # Off the flight: as before.
+    r.sup.flight_lock = None
+    r.position.heading_deg = 0.0
+    r.link.last_cmd_vel = CmdVel(0.2, 0.0, 0.3, captured_at=r.clock())
+    await r.sup.tick()
+    assert r.drive.sets[-1][0] == pytest.approx((0.2, 0.0, 0.3))
+    assert math.isfinite(r.drive.sets[-1][0][2])
+
+
+def test_under_the_latch_only_the_finishing_staircase_walk_may_drive(rig):
+    r = rig()
+    r.safety.acquire_control("mission:run-1")
+    r.safety.trigger_estop()
+    r.safety.begin_stairs_finish("mission:run-1")
+    assert r.sup._robot_refusal("mission:run-1") is None
+    assert r.sup._robot_refusal("nav:goal-1") == "estop"
+    r.safety.end_stairs_finish()
+    assert r.sup._robot_refusal("mission:run-1") == "estop"

@@ -99,3 +99,21 @@ async def test_clear_costmaps():
 async def test_clear_costmaps_unanswered_says_so():
     link, proc = await make()
     assert "no clear_costmaps answer" in await link.clear_costmaps(timeout_s=0.05)
+
+
+async def test_stairs_obstacles():
+    link, proc = await make()
+    switching = asyncio.create_task(link.stairs_obstacles(False))
+    await settle()
+    line, parsed = _last_sent(proc)
+    assert parsed == {"stairs_obstacles": {"id": line["stairs_obstacles"]["id"], "on": False}}
+    proc.say({"stairs_obstacles_result": {"id": line["stairs_obstacles"]["id"], "on": False, "ok": True,
+                                          "reason": None, "absent": []}})
+    assert await switching is None
+    switching = asyncio.create_task(link.stairs_obstacles(True))
+    await settle()
+    rid = proc.sent()[-1]["stairs_obstacles"]["id"]
+    proc.say({"stairs_obstacles_result": {"id": rid, "on": True, "ok": False, "reason": "local: refused",
+                                          "absent": []}})
+    assert await switching == "local: refused"
+    assert "no stairs_obstacles answer" in await link.stairs_obstacles(True, timeout_s=0.05)

@@ -114,6 +114,9 @@ from walk_score import WalkScore, WalkScorer
 APPROACH_DIST_M = 1.0
 APPROACH_SPEED_MPS = 0.2
 APPROACH_CRUISE_MPS = 0.5
+# On a flight (NavSupervisor.flight_lock): a yaw that would take the body
+# further than this off the flight's heading is dropped (2026-12-12).
+FLIGHT_HEADING_MAX_DEG = 8.0
 
 
 def approach_cap(distance_m: float) -> Optional[float]:
@@ -314,6 +317,64 @@ def _walk_offset(sample: "WalkCheckSample") -> bool:
 WALK_JUMP, WALK_OFFSET, WALK_POOR_FIT = "jump", "offset", "poor_fit"
 
 
+# THE WALK CHECK PAUSES ON A FLIGHT (2026-12-13). On the PICT stairs the
+# lidar tilts with the body as the robot tips into the stairwell, and its 2-D
+# slice cuts the steps and the wall below instead of the walls the map was
+# made from: three goals in a row were stopped "lost" at the head of the
+# flight (0.44-0.55 m off) on a map with no stairs zone, where in November,
+# before the check existed, the same walk reached the landing on odometry.
+# So while the body is pitched like a flight -- beyond FLIGHT_PITCH_DEG for
+# FLIGHT_ENTER_S -- the check counts nothing, and resumes, every run reset,
+# once it has been under LEVEL_PITCH_DEG for LEVEL_HOLD_S: at the landing it
+# judges the pose afresh. Measured on the operator's own drive (2026-12-13,
+# manual-171407): level walking within +-2 deg, a flight 23 deg up / 26 deg
+# down on average, rarely under 15.
+FLIGHT_PITCH_DEG = 10.0
+FLIGHT_ENTER_S = 0.5
+LEVEL_PITCH_DEG = 5.0
+LEVEL_HOLD_S = 1.0
+
+
+class FlightTilt:
+    """Whether the body is on a flight now, from `pitch()` (radians, None if
+    unknown), with the enter/leave holds above. Unknown pitch changes
+    nothing: no IMU, no pause, as before."""
+
+    def __init__(self, pitch: Optional[Callable[[], Optional[float]]] = None) -> None:
+        self.pitch = pitch
+        self.on_flight = False
+        self._since: Optional[float] = None   # when the opposite condition began
+        self.max_deg = 0.0
+
+    def reset(self) -> None:
+        self.on_flight, self._since, self.max_deg = False, None, 0.0
+
+    def update(self, now: float) -> bool:
+        if self.pitch is None:
+            return self.on_flight
+        try:
+            p = self.pitch()
+        except Exception:  # noqa: BLE001 -- a broken reading is no reading
+            p = None
+        if p is None or not math.isfinite(p):
+            return self.on_flight
+        deg = abs(math.degrees(p))
+        self.max_deg = max(self.max_deg, deg)
+        crossing = deg < LEVEL_PITCH_DEG if self.on_flight else deg > FLIGHT_PITCH_DEG
+        if not crossing:
+            self._since = None
+            return self.on_flight
+        if self._since is None:
+            self._since = now
+        if now - self._since >= (LEVEL_HOLD_S if self.on_flight else FLIGHT_ENTER_S):
+            self.on_flight = not self.on_flight
+            self._since = None
+            logger.warning("walk check %s (pitch %.1f deg)",
+                           "paused: the robot is on a flight" if self.on_flight
+                           else "resumed: the robot is level again", deg)
+        return self.on_flight
+
+
 def walk_check_failure(sample: "WalkCheckSample") -> Optional[str]:
     """The rule one sample breaks on its own -- WALK_JUMP, WALK_OFFSET or
     WALK_POOR_FIT -- or None. Only a jump stops a walk by itself; the others
@@ -347,8 +408,10 @@ class WalkLocalisationGate:
     A check skipped by design (turning fast, a reseed landing) counts neither
     way and breaks no run. Never raises; no I/O but logging."""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True,
+                 pitch: Optional[Callable[[], Optional[float]]] = None) -> None:
         self.enabled = enabled
+        self.tilt = FlightTilt(pitch)
         self._active = False
         self._refusal: Optional[str] = None
         self._reset()
@@ -365,6 +428,17 @@ class WalkLocalisationGate:
         self._min_fit: Optional[float] = None
         self._max_offset = (0.0, 0.0)
         self._max_jump = (0.0, 0.0)
+        self._on_flight = 0
+
+    def _flight(self, now: float) -> bool:
+        """On a flight now (FlightTilt). Leaving one starts every run afresh,
+        and the silence clock with it, so the landing is judged on its own."""
+        was = self.tilt.on_flight
+        on = self.tilt.update(now)
+        if was and not on:
+            self._poor, self._offsets, self._unavailable = [], 0, 0
+            self._last_at = None
+        return on
 
     @property
     def active(self) -> bool:
@@ -374,6 +448,7 @@ class WalkLocalisationGate:
         self._active = self.enabled
         self._refusal = None
         self._reset()
+        self.tilt.reset()
 
     def end(self) -> None:
         """The goal is over: log what its checks saw, once."""
@@ -381,7 +456,7 @@ class WalkLocalisationGate:
             return
         self._active = False
         counts = self._counts
-        if not any(counts.values()):
+        if not any(counts.values()) and not self._on_flight:
             return
         logger.info(
             "walk check: %d checked (pose at the scan's stamp %d, latest transform %d), %d skipped, "
@@ -391,10 +466,16 @@ class WalkLocalisationGate:
             counts["skipped"], counts["unavailable"],
             "?" if self._min_fit is None else f"{self._min_fit:.2f}",
             *self._max_offset, *self._max_jump,
-            f" -- stopped: {self._refusal}" if self._refusal else "")
+            (f"; {self._on_flight} not counted on a flight (pitch up to {self.tilt.max_deg:.0f} deg)"
+             if self._on_flight else "")
+            + (f" -- stopped: {self._refusal}" if self._refusal else ""))
 
     def add(self, sample: "WalkCheckSample") -> None:
         if not self._active or self._refusal is not None:
+            return
+        if self._flight(sample.captured_at):
+            self._on_flight += 1
+            logger.debug("walk check on a flight, not counted: %s", sample)
             return
         self._last_at = sample.captured_at
         self._counts[sample.outcome] = self._counts.get(sample.outcome, 0) + 1
@@ -439,6 +520,8 @@ class WalkLocalisationGate:
     def refusal(self, now: float) -> Optional[str]:
         """Why the armed goal must stop, or None; always None while inactive."""
         if not self._active:
+            return None
+        if self._refusal is None and self._flight(now):
             return None
         if self._refusal is None and self._last_at is not None and not (now - self._last_at) <= WALK_SILENT_S:
             self._refusal = f"localization_lost: no lidar check for {now - self._last_at:.0f} s"
@@ -503,6 +586,15 @@ class NavSupervisor:
         self._arrival_ticks = 0
         self._tight_moves = TightMoves()
         self._turnaround = Turnaround()
+        # FLIGHT LOCK (stairs, 2026-12-12): (flight heading rad, yaw-rate cap
+        # rad/s) while a Nav2 stairs walk has a goal on a flight
+        # (stairs_nav2.py sets and clears it), else None. On a flight: no
+        # sideways step, no turnaround spin, the yaw rate capped to a trim,
+        # and never a yaw that takes the body further than
+        # FLIGHT_HEADING_MAX_DEG off the flight's heading (Spot forbids turning
+        # or side-stepping on stairs; yaw swings are a named fall cause).
+        # Turns happen on level ground only. Not cleared by arm/disarm.
+        self.flight_lock: Optional[tuple] = None
         self._escape = Escape()
         # True from a set_velocity until the stop that ends it, so a stop goes
         # out once per drive: repeated stops keep /joy's rest from finishing.
@@ -701,26 +793,9 @@ class NavSupervisor:
         over from the person who holds control passes that person as `owner`
         (nav_goals WALK TAKES OVER); it is armed with no owner, under its own
         `nav:` hold."""
-        if self._safety.estop_active:
-            return "estop"
-        holder = self._safety.control_owner
-        own = owner or self._owner
-        if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
-            return "operator_has_control"
-        # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
-        # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
-        rejection = self._safety.battery_rejection("drive_home", self._battery())
-        if rejection is not None:
-            return _BATTERY_REASONS.get(rejection, rejection)
-        # The battery above, and the state the /joy rule below reads, come from
-        # the same telemetry snapshot, which a failed poll keeps: a stale one
-        # is refused here before anything else trusts it.
-        if robot_state_stale(self._state.refreshed_at, self._clock()):
-            return "robot_state_stale"
-        # posture_detector's committed answer (its own 1 s sustain is the only
-        # debounce). "unknown" -- no IMU, or no reading yet -- is not fallen.
-        if self._safety.robot_fallen:
-            return "robot_fallen"
+        reason = self._robot_refusal(owner or self._owner)
+        if reason is not None:
+            return reason
         position = self._position.get_position()  # once: both rules judge the same pose
         self._judged_position = position  # and the walk scorecard reads it, no second call
         if position.quality == "lost":
@@ -744,6 +819,51 @@ class NavSupervisor:
         if reason is not None:
             return f"joy_unusable: {reason}"
         return self.walk_gate.refusal(now)
+
+    def _robot_refusal(self, own: Optional[str]) -> Optional[str]:
+        """may_drive's first rules, which read no position: E-Stop, control,
+        battery, robot state (stale, then fallen)."""
+        if self._safety.estop_active:
+            # The one exemption: a staircase walk finishing a deferred E-Stop
+            # to level ground (SafetyManager.begin_stairs_finish) drives on.
+            finishing = getattr(self._safety, "stairs_finish_drives", None)
+            if not (callable(finishing) and finishing(own)):
+                return "estop"
+        holder = self._safety.control_owner
+        if holder is not None and not holder.startswith(NAV_OWNER_PREFIX) and holder != own:
+            return "operator_has_control"
+        # DRIVE's own tier, so nav and a manual DRIVE agree on the floor and the
+        # unknown rule (and on SAFETY_MIN_BATTERY_PCT=0 turning both off).
+        rejection = self._safety.battery_rejection("drive_home", self._battery())
+        if rejection is not None:
+            return _BATTERY_REASONS.get(rejection, rejection)
+        # The battery above, and the state the /joy rule reads, come from the
+        # same telemetry snapshot, which a failed poll keeps: a stale one is
+        # refused here before anything else trusts it.
+        if robot_state_stale(self._state.refreshed_at, self._clock()):
+            return "robot_state_stale"
+        # posture_detector's committed answer (its own 1 s sustain is the only
+        # debounce). "unknown" -- no IMU, or no reading yet -- is not fallen.
+        if self._safety.robot_fallen:
+            return "robot_fallen"
+        return None
+
+    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+        """Before a walk stands a lying robot up (command_sender WALK STANDS
+        UP, 2026-12-10): may_drive's rules that standing up cannot change, so
+        a walk they would refuse is refused with the robot still lying down.
+        E-Stop, control, battery, state (stale, fallen), and /joy judged as if
+        the robot were already in NAV_GAIT -- wheel, an unknown type, a dead
+        /joy link, nobody reading it, the remote in use. Position, zones,
+        scans and the walk check are left to may_drive after the stand-up:
+        the pre-walk check may still correct a lost position. No I/O."""
+        reason = self._robot_refusal(owner)
+        if reason is not None:
+            return reason
+        reason = self._joy.unusable_reason(NAV_GAIT, self._state.robot_type, NAV_GAIT)
+        if reason is not None:
+            return f"joy_unusable: {reason}"
+        return None
 
     def _scan_limit_s(self, source: str) -> float:
         """How old `source`'s scan may be, in seconds: `scan_stale_ms` for all
@@ -832,6 +952,9 @@ class NavSupervisor:
         # cap, which is about what is ahead of the nose.
         spin = self._turnaround.update(vx, wz, self._route_heading_error(), self._turn_room(),
                                        self._tight(), self._clock())
+        if spin is not None and self.flight_lock is not None:
+            spin = None     # never a spin on a flight (flight_lock)
+            self._turnaround.stop()
         if spin is not None:
             self._score_tick(0.0, spin)
             await self._send_drive((0.0, 0.0, spin))
@@ -860,8 +983,31 @@ class NavSupervisor:
         # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
         # walking, not turning on the spot, so the scorecard gets the linear
         # speed, signed as vx: the same number as before whenever vy is 0.
+        if self.flight_lock is not None:
+            vx, vy, wz = self._flight_filter(vx, vy, wz)
         self._score_tick(math.copysign(math.hypot(vx, vy), vx), wz)
         await self._send_drive((vx, vy, wz))
+
+    def _flight_filter(self, vx: float, vy: float, wz: float) -> tuple:
+        """On a flight (flight_lock): forward only, no sideways, the yaw rate
+        a capped trim, and no yaw away from the flight heading once the body
+        is FLIGHT_HEADING_MAX_DEG off it. Never raises: any doubt keeps the
+        cap and drops the yaw that would turn further off."""
+        try:
+            heading, cap = self.flight_lock  # type: ignore[misc]
+            cap = max(0.0, float(cap))
+        except (TypeError, ValueError):
+            return max(0.0, vx), 0.0, 0.0
+        wz = max(-cap, min(cap, wz))
+        pos = self._judged_position
+        try:
+            off = math.atan2(math.sin(math.radians(pos.heading_deg) - heading),
+                             math.cos(math.radians(pos.heading_deg) - heading))
+        except (AttributeError, TypeError, ValueError):
+            off = None
+        if off is not None and abs(off) > math.radians(FLIGHT_HEADING_MAX_DEG) and wz * off > 0:
+            wz = 0.0        # would turn the body further off the flight
+        return max(0.0, vx), 0.0, wz
 
     async def _send_drive(self, velocity) -> None:
         self._driving = True

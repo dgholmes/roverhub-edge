@@ -88,6 +88,11 @@ class TelemetryReader:
     def stop(self) -> None:
         self._running = False
 
+    @property
+    def last_snapshot(self) -> Optional[TelemetrySnapshot]:
+        """The newest poll's snapshot (the stairs controller's odometry)."""
+        return self._last_snapshot
+
     async def poll_once(self) -> None:
         now_ts = self._clock().timestamp()
         answered = False

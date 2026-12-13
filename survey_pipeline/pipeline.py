@@ -457,7 +457,8 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
     # 7. tidy
     progress(STAGE_TIDY)
     try:
-        pruned = retention.apply(config.survey_root, config, protect={survey_dir.resolve()})
+        pruned = retention.apply(config.survey_root, config, protect={survey_dir.resolve()},
+                                 verify=retention.server_verifier(config))
         if pruned:
             result.details["retention"] = pruned
     except OSError as error:

@@ -307,7 +307,8 @@ def main(argv: Optional[list] = None) -> int:
         return 0 if record.get("used") == "rebuild" else 1
     elif args.command == "retention":
         from . import retention
-        actions = retention.apply(config.survey_root, config, dry_run=args.dry_run)
+        actions = retention.apply(config.survey_root, config, dry_run=args.dry_run,
+                                  verify=retention.server_verifier(config))
         print(json.dumps({"root": str(config.survey_root), "dry_run": args.dry_run,
                           "actions": actions}, indent=2))
         return 0

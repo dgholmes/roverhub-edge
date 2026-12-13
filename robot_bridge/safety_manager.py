@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Tuple
 
 from config import BridgeConfig
 from shared.schemas.commands import (
@@ -116,22 +116,33 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "USE_NAV_MAP",
     # Moving the robot to another site (0.0.29) restarts the bridge: the same.
     "SET_SITE",
-    # Return home (0.0.33) is a person's, like a tapped goal, and unlike
-    # NAV_GOTO a mission never sends one at all (it stays in
-    # MISSION_FORBIDDEN_COMMAND_TYPES below). A "Return home" step in programs
-    # is a follow-up, not part of 0.0.33.
+    # Return home (0.0.33) is a person's, like a tapped goal: a program may
+    # never carry one. The one RETURN a mission sends is the bridge's own
+    # battery-return walk (0.0.46), which the gate lets through below and
+    # command_sender lets through only while that run is walking home.
     "RETURN",
     # Greeting (0.0.36): no greeting runs during a mission (spec non-goal,
     # v1), and Greeter mode is a supervisor's setting, never a program's.
     "GREET", "SET_GREETER",
     # Setting the device clock (0.0.40) restarts the nav stack: a person's.
     "SYNC_CLOCK",
+    # Changing floor (0.0.45) moves where every later goal lands, like
+    # RESET_POSITION. A stairs step changes floor through the bridge's own
+    # floor_switch API, never as a command.
+    "SET_FLOOR",
+    # The idle safe stop (0.0.47) is a supervisor's setting for the robot,
+    # like Greeter mode's: never a program's.
+    "SET_IDLE_TIMEOUT",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
-# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16) and the
-# NAV_RESOLVE a stuck leg takes its other way with (0.0.27, always "auto").
-MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE"}
+# except the NAV_GOTO a NavStep is sent as (route missions, 0.0.16), the
+# NAV_RESOLVE a stuck leg takes its other way with (0.0.27, always "auto"),
+# and the RETURN of a battery return (0.0.46): the executor's own walk home,
+# never a program step (START_MISSION refuses a RETURN step by
+# MISSION_FORBIDDEN_STEP_TYPES, and command_sender refuses a mission's RETURN
+# unless its run is walking home for its battery).
+MISSION_FORBIDDEN_COMMAND_TYPES = MISSION_FORBIDDEN_STEP_TYPES - {"NAV_GOTO", "NAV_RESOLVE", "RETURN"}
 
 # A nav goal holds control as f"nav:{goal_id}" while it walks (nav_goals.py).
 # Never sent on the wire: it is the bridge's own label for its own hold.
@@ -165,7 +176,9 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
                                          "USE_NAV_MAP",
                                          # Nor a bridge to restart: the survey
                                          # would end half-recorded (0.0.29).
-                                         "SET_SITE"})
+                                         "SET_SITE",
+                                         # Nor map servers to swap (0.0.45).
+                                         "SET_FLOOR"})
 
 # While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
 # map files are being replaced and reloaded, so nothing may start that walks
@@ -180,7 +193,9 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
 MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSION", "RESET_POSITION", "RESUME",
                                            "START_SURVEY", "REPROCESS_SURVEY", "SET_SITE",
                                            # Return home walks like NAV_GOTO (0.0.33).
-                                           "RETURN"})
+                                           "RETURN",
+                                           # Changing floor reloads the map servers (0.0.45).
+                                           "SET_FLOOR"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -238,7 +253,15 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
                                    # Setting the device clock (0.0.40): the
                                    # system clock, not the robot. The handler
                                    # refuses it while anything is under way.
-                                   "SYNC_CLOCK"})
+                                   "SYNC_CLOCK",
+                                   # The idle safe stop (0.0.47): how long
+                                   # with no command before the bridge lies
+                                   # the robot down. A file on the device and
+                                   # IdleMonitor's timer; it moves nothing, so
+                                   # from anyone and at any battery. Under the
+                                   # E-Stop latch it is refused like every
+                                   # setting here (the convention).
+                                   "SET_IDLE_TIMEOUT"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -278,16 +301,19 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
 # off, as it always has (a gRPC-only host has no reading to gate on).
 # NAV_CANCEL ends a walk and RESET_POSITION moves nothing (it seeds the
 # localiser), so both are tier 1. NAV_GOTO is new work and falls through to
-# tier 3 like every type not listed here, and so is RETURN (Return home,
-# 0.0.33; designer's call: the drive-home tier, down to the floor, is the
-# alternative once home is a charger -- adding it to
-# BATTERY_DRIVE_HOME_COMMAND_TYPES is the one-line change).
+# tier 3 like every type not listed here. RETURN (Return home) is drive-home
+# since 0.0.46 (battery return, spec 2026-12-10 §C.4): the walk home for a
+# battery swap must still go below 15 %, down to the floor, and an operator's
+# Return home is the same walk -- the 2026-11-26 call "Return home has
+# NAV_GOTO's battery tier" reversed, as it anticipated.
 # STOP_SURVEY ends a recording and the settings move nothing (0.0.23):
 # tier 1. START_SURVEY is new work (tier 3).
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
+    # Changing floor (0.0.45) moves nothing: it re-seeds the localiser.
+    "SET_FLOOR",
     "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     "SYNC_MAP", "SET_NAV_STUCK_POLICY", "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     "USE_NAV_MAP", "SKIP_MOVING_SEARCH", "SET_SITE",
@@ -300,6 +326,7 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
+    "RETURN",
 })
 
 BatteryTier = Literal["always", "drive_home", "new_work"]
@@ -469,6 +496,9 @@ class SafetyManager:
     def __init__(self, config: BridgeConfig):
         self._config = config
         self._estop_active = False
+        # (owner, goal command id) of a staircase walk finishing a deferred
+        # E-Stop, or None. See begin_stairs_finish.
+        self._stairs_finish: Optional[Tuple[str, Optional[str]]] = None
         self._control_owner: Optional[str] = None
         # Called (on the loop thread) whenever control_owner changes, so the
         # retained /state carries the new owner at once rather than on the
@@ -539,6 +569,9 @@ class SafetyManager:
         self._persist()
 
     def clear_estop(self) -> None:
+        # Release E-Stop: nothing is owed to the latch any more, so no
+        # staircase finish is exempt from it either.
+        self._stairs_finish = None
         if not self._estop_active:
             return
         self._estop_active = False
@@ -547,9 +580,57 @@ class SafetyManager:
     def restore(self, estop_latched: bool, control_owner: Optional[str]) -> None:
         """Start from what the previous bridge left (bridge_state.py), before
         any command is accepted. Calls no listener: nothing changed, and nothing
-        is listening yet."""
+        is listening yet. A staircase finish is never restored."""
         self._estop_active = bool(estop_latched)
         self._control_owner = control_owner
+        self._stairs_finish = None
+
+    # --- a deferred E-Stop finishing a flight (spec 2026-12-12 section 1) -----------
+    #
+    # An E-Stop on a flight is latched at once, but the robot walks STRAIGHT ON
+    # to the next level ground before `emergency` (never cut on a flight). With
+    # STAIRS_MODE=nav2 that walk is Nav2 goals, which the latch refuses. So the
+    # Nav2 stairs walk -- and nothing else -- registers here while it finishes:
+    # its run's owner, and the command id of the one goal it is about to send.
+    # Exactly that NAV_GOTO passes the latch in check(), and the nav supervisor
+    # lets a goal armed under that owner drive (stairs_finish_drives). Set only
+    # while latched, cleared when the walk ends however it ends, by Release
+    # E-Stop, and never restored after a restart.
+
+    @property
+    def stairs_finish_owner(self) -> Optional[str]:
+        finish = self._stairs_finish
+        return finish[0] if finish is not None else None
+
+    def begin_stairs_finish(self, owner: str) -> None:
+        """The Nav2 stairs walk owes a deferred E-Stop and finishes as
+        `owner` (its run's hold). Only under the latch."""
+        if self._estop_active and owner:
+            self._stairs_finish = (owner, None)
+
+    def admit_stairs_finish_goal(self, command_id: str) -> None:
+        """The next finishing goal's NAV_GOTO command id (one at a time)."""
+        if self._stairs_finish is not None:
+            self._stairs_finish = (self._stairs_finish[0], command_id)
+
+    def end_stairs_finish(self) -> None:
+        self._stairs_finish = None
+
+    def stairs_finish_admits(self, command_type: str, initiated_by: Optional[str],
+                             command_id: Optional[str]) -> bool:
+        """Whether this command is the finishing staircase walk's own goal,
+        which the E-Stop latch lets through. NAV_GOTO only, from the
+        registered owner, with the registered command id."""
+        finish = self._stairs_finish
+        return (self._estop_active and finish is not None and command_type == "NAV_GOTO"
+                and initiated_by is not None and initiated_by == finish[0]
+                and command_id is not None and command_id == finish[1])
+
+    def stairs_finish_drives(self, owner: Optional[str]) -> bool:
+        """Whether a nav goal armed under `owner` may keep driving under the
+        latch: it is the finishing staircase walk's."""
+        finish = self._stairs_finish
+        return self._estop_active and finish is not None and owner is not None and owner == finish[0]
 
     def _persist(self) -> None:
         persist = self.on_persist
@@ -652,6 +733,12 @@ class SafetyManager:
             return "REJECTED_LOW_BATTERY"
         return None
 
+    @property
+    def min_battery_pct(self) -> float:
+        """SAFETY_MIN_BATTERY_PCT: 0 means no battery gating (and so no
+        battery return, 0.0.46)."""
+        return self._config.safety_min_battery_pct
+
     def release_lies_down(self, battery_percent: Optional[float]) -> bool:
         """Whether RELEASE_CONTROL must send the safe-stop state rather than
         stand the robot up (review ruling 2026-10-30): battery gating is on and
@@ -677,7 +764,12 @@ class SafetyManager:
         initiated_by: Optional[str] = None,
         sdk_state: Optional[str] = None,
         params: Optional[dict] = None,
+        resume_drives_home: bool = False,
+        command_id: Optional[str] = None,
     ) -> SafetyCheckResult:
+        """`resume_drives_home` (0.0.46): this RESUME continues a run's walk
+        home for its battery after an E-Stop, so it is judged as drive-home
+        work, as the walk itself is; any other RESUME stays new work."""
         # First, before any exemption below: ESTOP's and STOP_MISSION's
         # always-approve, RESET_ESTOP's pass through the latch and the battery
         # gate, and the mission owner's own pass through the owner check are all
@@ -726,7 +818,8 @@ class SafetyManager:
         if command_type == "SET_GREETER" and isinstance(params, dict) and params.get("enabled") is False:
             return SafetyCheckResult(approved=True)
 
-        if self._estop_active and command_type != "RESET_ESTOP":
+        if (self._estop_active and command_type != "RESET_ESTOP"
+                and not self.stairs_finish_admits(command_type, initiated_by, command_id)):
             return SafetyCheckResult(approved=False, rejection_code="REJECTED_ESTOP")
 
         # See MAP_SYNC_LOCKED_COMMAND_TYPES.
@@ -864,8 +957,10 @@ class SafetyManager:
                 return SafetyCheckResult(approved=False, rejection_code=rejection)
 
         # The battery tiers (see BATTERY_ALWAYS_COMMAND_TYPES above).
-        rejection = self.battery_rejection(
-            battery_tier(command_type, state, caps, sdk_state), battery_percent)
+        tier = battery_tier(command_type, state, caps, sdk_state)
+        if command_type == "RESUME" and resume_drives_home:
+            tier = "drive_home"
+        rejection = self.battery_rejection(tier, battery_percent)
         if rejection is not None:
             return SafetyCheckResult(approved=False, rejection_code=rejection)
 

@@ -1649,3 +1649,48 @@ def test_the_stairs_step_kind_is_a_leaf():
 
 def test_a_robot_view_reads_unknown_legs_unless_told():
     assert view().leg_config == "unknown"
+
+
+# --- battery return (0.0.46): start at a step, report each finished step ------
+async def test_start_at_skips_the_steps_before_it_silently():
+    fx = FakeEffects()
+    gate, _ = make_gate()
+    out = await run_program([cmd("a"), cmd("b"), cmd("c")], fx, gate, start_at="b")
+    assert out == RunOutcome("completed", None, 2)
+    assert fx.sent == ["b", "c"]
+    assert {e.block_id for e in fx.log_entries} == {"b", "c"}
+
+
+async def test_start_at_an_unknown_step_raises_before_anything_runs():
+    fx = FakeEffects()
+    gate, _ = make_gate()
+    with pytest.raises(ValueError):
+        await run_program([cmd("a")], fx, gate, start_at="zz")
+    assert fx.sent == []
+
+
+async def test_each_finished_top_level_step_is_reported_with_the_next():
+    fx = FakeEffects()
+    gate, _ = make_gate()
+    done = []
+    await run_program([cmd("a"), wait("w"), cmd("c")], fx, gate,
+                      on_step_done=lambda step, nxt: done.append((step.blockId, nxt)))
+    assert done == [("a", "w"), ("w", "c"), ("c", None)]
+
+
+async def test_a_failed_step_is_not_reported_done():
+    fx = FakeEffects(results=["failed"])
+    gate, _ = make_gate()
+    done = []
+    await run_program([cmd("a"), cmd("b")], fx, gate, on_step_done=lambda s, n: done.append(s.blockId))
+    assert done == []
+
+
+async def test_a_suspended_stop_ends_the_run_suspended():
+    async def on_send(step, n):
+        gate.stop("batteryReturn", "suspended")
+
+    fx = FakeEffects(on_send=on_send, results=["cancelled"])
+    gate, _ = make_gate()
+    out = await run_program([cmd("a"), cmd("b")], fx, gate)
+    assert (out.result, out.reason) == ("suspended", "batteryReturn")

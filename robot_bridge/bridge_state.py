@@ -23,7 +23,8 @@ THE RULES ON RESTORE
     clears it; restoring sends the robot nothing.
   * A control owner is restored only when it is an operator and the last
     command the bridge saw is younger than idle power-down's window
-    (IDLE_PASSIVE_TIMEOUT_S, or OWNER_RESTORE_FALLBACK_S while idle is off).
+    (the idle timeout in use -- SET_IDLE_TIMEOUT's, else IDLE_PASSIVE_TIMEOUT_S
+    -- or OWNER_RESTORE_FALLBACK_S while idle is off).
       - Never `mission:<run_id>`: no run survives a restart. The executor's run
         lives in memory, and the backend fails a running run bridgeRestarted
         when the boot id changes, so the run behind that hold has ended.
@@ -113,6 +114,21 @@ def restore_nav_stuck_policy(data: Optional[dict]) -> tuple[str, Optional[str]]:
     if value in NAV_STUCK_POLICIES:
         return value, None
     return DEFAULT_NAV_STUCK_POLICY, f"nav_stuck_policy is {value!r}, not one of {', '.join(NAV_STUCK_POLICIES)}"
+
+
+def restore_stairs_state(data: Optional[dict]) -> tuple[Optional[dict], Optional[str]]:
+    """THE STAIRS STATE (2026-12-10): the staircase the robot was on when the
+    previous bridge stopped -- {staircase_id, direction, segment_index, phase,
+    ...} -- or None. An extra key like the stuck policy: a bad value is
+    dropped with a warning and never makes the file unusable. A bridge that
+    finds one does not resume the climb: it safe-stops (`ready`) and calls for
+    help (stairs_controller.recover_after_restart)."""
+    if not isinstance(data, dict) or data.get("stairs_state") is None:
+        return None, None
+    value = data["stairs_state"]
+    if isinstance(value, dict) and isinstance(value.get("staircase_id"), str) and value.get("phase"):
+        return dict(value), None
+    return None, f"stairs_state is {value!r}, not a staircase position"
 
 
 class StateFileError(Exception):
@@ -344,6 +360,10 @@ class BridgeStatePersister:
         self._activity_persist_s = activity_persist_s
         self._last_command_at = last_command_at
         self._persisted_command_at = last_command_at
+        # Where on a staircase the robot is (stairs_controller), or None.
+        self._stairs_state: Optional[dict] = None
+        # What the previous bridge left (open_bridge_state), for main.
+        self.restored_stairs: Optional[dict] = None
 
     def snapshot(self) -> dict:
         now = self._clock()
@@ -356,6 +376,7 @@ class BridgeStatePersister:
             "written_at": now,
             "bridge_boot_id": self._boot_id,
             "nav_stuck_policy": self._nav_stuck_policy,
+            "stairs_state": self._stairs_state,
         }
 
     @property
@@ -379,6 +400,14 @@ class BridgeStatePersister:
                 listener()
             except Exception:
                 logger.exception("stuck policy listener failed")
+
+    def set_stairs_state(self, state: Optional[dict]) -> None:
+        """The stairs controller's phase changes (None: off the stairs).
+        Written at once: a power cut mid-flight must find it."""
+        if state == self._stairs_state:
+            return
+        self._stairs_state = None if state is None else dict(state)
+        self.save()
 
     def save(self) -> None:
         """Never raises: SafetyManager calls it on the E-Stop path."""
@@ -414,9 +443,13 @@ class BridgeStatePersister:
 def open_bridge_state(
     config: "BridgeConfig", safety: "SafetyManager", boot_id: str, *,
     clock: Callable[[], float] = time.time, writer: Optional[StateWriter] = None,
+    idle_passive_timeout_s: Optional[float] = None,
 ) -> tuple[RestoredState, BridgeStatePersister]:
     """Read the state file, apply it to `safety`, and wire `safety` to persist
-    every later change. Call before anything can deliver a command."""
+    every later change. Call before anything can deliver a command.
+    `idle_passive_timeout_s` is the idle timeout in use (main: idle_setting.
+    IdleTimeout.seconds -- an operator's SET_IDLE_TIMEOUT overrides .env since
+    0.0.47); None falls back to config.idle_passive_timeout_s, the .env value."""
     path = writer.path if writer is not None else state_path(config.bridge_state_dir)
     writer = writer if writer is not None else StateWriter(path)
     data, error = None, None
@@ -424,7 +457,8 @@ def open_bridge_state(
         data = read_state_file(path)
     except StateFileError as exc:
         error = str(exc)
-    restored = decide_restore(data, error, config.robot_id, clock(), config.idle_passive_timeout_s)
+    idle_s = config.idle_passive_timeout_s if idle_passive_timeout_s is None else idle_passive_timeout_s
+    restored = decide_restore(data, error, config.robot_id, clock(), idle_s)
     if restored.unusable:
         logger.error(
             "BRIDGE STATE UNREADABLE (%s: %s) -- starting with the E-Stop LATCHED as a precaution. "
@@ -441,6 +475,16 @@ def open_bridge_state(
     persister = BridgeStatePersister(
         safety, writer, config.robot_id, boot_id, last_command_at=restored.last_command_at, clock=clock,
         nav_stuck_policy=policy)
+    stairs, stairs_problem = restore_stairs_state(data)
+    if stairs_problem is not None:
+        logger.warning("bridge state: %s -- dropped", stairs_problem)
+    if stairs is not None:
+        logger.error("bridge state: the previous bridge stopped with the robot on staircase %s "
+                     "(segment %s, %s) -- the climb is NOT resumed", stairs.get("staircase_id"),
+                     stairs.get("segment_index"), stairs.get("phase"))
+        # Kept until the controller lets go (it writes None then).
+        persister._stairs_state = stairs
+    persister.restored_stairs = stairs
     safety.on_persist = persister.on_safety_change
     if restored.rewrite or problem is not None:
         persister.save()

@@ -15,7 +15,10 @@ def _source():
 
 def test_state_is_restored_before_the_robot_broker_or_commands():
     source = _source()
-    restore_at = source.index("open_bridge_state(config, safety, BRIDGE_BOOT_ID)")
+    # A prefix: the call also passes the idle timeout in use (0.0.47), which
+    # has to be read before it (idle_setting.py).
+    restore_at = source.index("open_bridge_state(config, safety, BRIDGE_BOOT_ID")
+    assert source.index("idle_timeout = open_idle_timeout(") < restore_at
     assert restore_at < source.index("await adapter.connect()")
     assert restore_at < source.index("connection.connect()")
     assert restore_at < source.index("connection.subscribe_commands(on_command_bytes)")
@@ -83,7 +86,7 @@ async def test_idle_power_down_releases_a_restored_hold_on_time(make_config):
         async def get_robot_config(self):
             return "quad"
 
-        async def set_state(self, state):
+        async def set_state(self, state, **_settle):
             self.states.append(state)
 
     clock, adapter = Clock(), Adapter()
