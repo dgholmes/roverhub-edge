@@ -936,3 +936,11 @@ async def test_balance_stand_switches_to_rl_when_the_gait_is_rl():
     assert await driver.set_velocity((0.3, 0.0, 0.0), "rl", sdk_state="balance_stand")
     assert adapter.calls == [("rl", WALK_SWITCH_TIMEOUT_S)]
     assert driver.usable("rl", "quad", "rl")
+
+
+async def test_an_rl_drive_from_walk_switches_to_rl_first():
+    # The stairs controller in STAIRS_GAIT=rl after Nav2 walked the level leg.
+    driver, link, adapter, clock, _ = _driver()
+    assert driver.usable("rl", "quad", "walk")
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "rl", sdk_state="walk")
+    assert adapter.calls == [("rl", WALK_SWITCH_TIMEOUT_S)]

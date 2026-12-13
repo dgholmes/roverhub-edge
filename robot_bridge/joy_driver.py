@@ -314,6 +314,12 @@ class JoyDriver:
         nav checks it between its own ticks, which a walk switch can block."""
         return self._link.remote_active()
 
+    @staticmethod
+    def _switches_into(gait: str, sdk_state: Optional[str]) -> bool:
+        """An RL drive (STAIRS_GAIT=rl) may start from walk or trot: the start
+        switches the robot into rl first, as it does from balance_stand."""
+        return gait in JOY_STICK_STATES and sdk_state in ("walk", "flying_trot")
+
     def usable(self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]) -> bool:
         return self.unusable_reason(gait, robot_type, sdk_state) is None
 
@@ -332,7 +338,8 @@ class JoyDriver:
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
         if gait not in JOY_GAITS:
             return f"gait {gait}"
-        if sdk_state not in (gait, JOY_START_STATE) and not (sdk_state in JOY_STICK_STATES and gait == "walk"):
+        if (sdk_state not in (gait, JOY_START_STATE) and not (sdk_state in JOY_STICK_STATES and gait == "walk")
+                and not self._switches_into(gait, sdk_state)):
             return f"robot in {sdk_state or 'an unknown state'}"
         if not self._link.available:
             return f"link unavailable: {self._link.unavailable_reason()}"
@@ -401,7 +408,7 @@ class JoyDriver:
                 self._frame = frame
                 return changed
 
-            if sdk_state == JOY_START_STATE:
+            if sdk_state == JOY_START_STATE or self._switches_into(gait, sdk_state):
                 epoch = self._epoch
                 self._switching = True
                 try:

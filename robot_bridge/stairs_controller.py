@@ -343,7 +343,7 @@ ESTOP_STATE = "emergency"
 # (spec 2026-12-12 section 1: never cut the motors on a flight).
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
-STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT})
+STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT, "rl"})
 
 
 @dataclass(frozen=True)
@@ -351,6 +351,11 @@ class StairsConfig:
     enabled: bool = False
     speed_ratio: int = 10
     vx: float = 0.64
+    # The gait the staircase is walked in (STAIRS_GAIT, 2026-12-13): `walk`, or
+    # `rl` -- the robot's RL walking mode, to compare on the climb. The level
+    # legs between (Nav2) stay in walk; the controller puts the robot back in
+    # walk when it is done.
+    gait: str = WALK_GAIT
     # Ground speed along a flight, for the finishing deadline only -- NOT the
     # stick command. ~0.2 m/s is an estimate from 2026-11-29 (two ~2.7 m
     # flights and a landing in ~32 s of the 67 s climb), not a measurement.
@@ -744,6 +749,13 @@ class StairsController:
                 await self._driver.stop()
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping the stream failed")
+            if self.config.gait != WALK_GAIT and not self._on_flight:
+                # Back to walk for the level legs: Nav2's closed loop is walk's.
+                try:
+                    await self._adapter.set_state(WALK_GAIT)
+                except Exception:  # noqa: BLE001
+                    logger.warning("stairs: could not put the robot back in walk after a %s staircase",
+                                   self.config.gait)
             previous_ratio = self._previous_ratio
             if previous_ratio is not None and not self._on_flight:
                 try:
@@ -768,8 +780,8 @@ class StairsController:
                 sdk_state = await self._adapter.get_sdk_state()
             except Exception:  # noqa: BLE001 -- unknown: send walk anyway
                 sdk_state = None
-            if sdk_state != WALK_GAIT:
-                await self._adapter.set_state(WALK_GAIT)
+            if sdk_state != self.config.gait:
+                await self._adapter.set_state(self.config.gait)
         except Exception as exc:  # noqa: BLE001
             if self._can_fall_back():
                 raise CannotStartFlight(f"the robot refused the climb's speed or gait: {exc}") from exc
@@ -915,7 +927,7 @@ class StairsController:
                     # stream, never a fresh walk sequence under the E-Stop.
                     await self._driver.stop()
                 else:
-                    await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                    await self._driver.set_velocity(STOPPED, self.config.gait)
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping after a line-up move failed")
 
@@ -941,7 +953,7 @@ class StairsController:
             odom = self._primitive_check(should_stop)
             err = _wrap(target - odom.yaw)
             if abs(math.degrees(err)) <= ALIGN_TURN_DONE_DEG:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self.config.gait)
                 return
             if self._clock() > deadline:
                 raise RuntimeError("lining up: the turn did not finish in time")
@@ -960,7 +972,7 @@ class StairsController:
             done = (odom.x - x0) * math.cos(yaw0) + (odom.y - y0) * math.sin(yaw0)
             remaining = distance - done
             if abs(remaining) <= ALIGN_STRAIGHT_DONE_M or remaining * sign < 0:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self.config.gait)
                 return
             if self._clock() > deadline:
                 raise RuntimeError("lining up: the straight walk did not finish in time")
@@ -1875,7 +1887,7 @@ class StairsController:
             x, y, yaw = self._geometry_pose(odom)
             dx, dy = target[0] - x, target[1] - y
             if math.hypot(dx, dy) <= ARRIVED_M or (dx * math.cos(yaw) + dy * math.sin(yaw)) <= 0.0:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self.config.gait)
                 return
             if self._clock() > deadline:
                 raise _SafeStop("landing: did not reach the turn point in time")
@@ -1891,7 +1903,7 @@ class StairsController:
             odom = self._require_level_odom()
             err = _wrap(heading - self._geometry_pose(odom)[2])
             if abs(math.degrees(err)) <= TURN_DONE_DEG:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self.config.gait)
                 return
             if self._clock() > deadline:
                 raise _SafeStop("landing: the turn did not finish in time")
@@ -2009,7 +2021,7 @@ class StairsController:
             send = self._driver.set_velocity
         try:
             self._last_sent = (float(vx), float(vyaw), float(heading_error))
-            await send((float(vx), 0.0, float(vyaw)), WALK_GAIT)
+            await send((float(vx), 0.0, float(vyaw)), self.config.gait)
             await self._driver.top_up()
         except Exception as exc:  # noqa: BLE001 -- a motion failure
             if self._on_flight:
@@ -2036,7 +2048,7 @@ class StairsController:
     async def _wait_for_clear_flight(self) -> None:
         """Stop, stand, ask to pass; go on after two clear readings; safe stop
         after OBSTACLE_WAIT_S."""
-        await self._driver.set_velocity(STOPPED, WALK_GAIT)
+        await self._driver.set_velocity(STOPPED, self.config.gait)
         previous = self._phase
         self._phase = "holding"
         self._changed()
