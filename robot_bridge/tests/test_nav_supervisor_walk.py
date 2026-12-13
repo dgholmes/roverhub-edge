@@ -361,7 +361,7 @@ def test_no_pose_either_way_five_times_in_a_row_stops_the_walk(gate):
 
 import math  # noqa: E402
 
-from nav_supervisor import FLIGHT_ENTER_S, LEVEL_HOLD_S, WalkLocalisationGate  # noqa: E402
+from nav_supervisor import FLIGHT_ENTER_S, LEVEL_HOLD_S  # noqa: E402
 
 
 def tilted_gate():
@@ -382,7 +382,8 @@ def test_offsets_on_a_flight_do_not_stop_the_walk_and_the_landing_is_judged_afre
     assert g.refusal(0.1 + FLIGHT_ENTER_S) is None and g.tilt.on_flight
     t = 1.0
     for _ in range(20):                      # offsets, poor fits, silence: none count
-        g.add(offset(t)); g.add(poor(t + 0.1))
+        g.add(offset(t))
+        g.add(poor(t + 0.1))
         assert g.refusal(t + 0.2) is None
         t += 0.5
     assert g.refusal(t + 30.0) is None       # no silence rule on a flight
