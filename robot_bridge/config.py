@@ -498,6 +498,8 @@ class BridgeConfig:
     # 10 and a forward stick of 0.64, plain `walk`.
     stairs_speed_ratio: int = 10
     stairs_vx: float = 0.64
+    # STAIRS_GAIT: walk (default) or rl, the gait a staircase is walked in.
+    stairs_gait: str = "walk"
     # Ground speed along a flight, for the finishing deadline only (an
     # estimate from 11-29's timings, not a measurement).
     stairs_climb_speed_mps: float = 0.2  # STAIRS_MODE=nav2: also each stairs goal's speed cap
@@ -583,6 +585,8 @@ class BridgeConfig:
             raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
         if self.stairs_mode not in ("hybrid", "nav2", "controller"):
             raise ValueError(f"STAIRS_MODE must be hybrid, nav2 or controller, got {self.stairs_mode!r}")
+        if self.stairs_gait not in ("walk", "rl"):
+            raise ValueError(f"STAIRS_GAIT must be walk or rl, got {self.stairs_gait!r}")
         if not (10 <= self.stairs_speed_ratio <= 100):
             raise ValueError(f"STAIRS_SPEED_RATIO must be 10-100, got {self.stairs_speed_ratio!r}")
         for name, value, lo, hi in (
@@ -874,6 +878,7 @@ class BridgeConfig:
             stairs_mode=os.environ.get("STAIRS_MODE", "hybrid").strip().lower() or "hybrid",
             stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
             stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
+            stairs_gait=os.environ.get("STAIRS_GAIT", "walk").strip().lower() or "walk",
             stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),
             stairs_yaw_sign=float(os.environ.get("STAIRS_YAW_SIGN", "1")),
             stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),

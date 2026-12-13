@@ -1176,3 +1176,22 @@ def test_anyone_may_send_return_while_a_nav_goal_walks_but_not_over_a_person(mak
     s.acquire_control("operator-1")
     r = s.check("RETURN", True, 80.0, "quad", initiated_by="operator-2", sdk_state="walk")
     assert r.rejection_code == "REJECTED_NOT_CONTROL_OWNER"
+
+
+@pytest.mark.parametrize("command_type", ["SET_GAIT", "DRIVE"])
+def test_rl_is_an_operators_gait_on_quad(make_config, command_type):
+    # 0.0.48: RL is the third gait button; the console drives it on /joy.
+    safety = SafetyManager(make_config())
+    result = safety.check(command_type, sdk_connected=True, battery_percent=80.0,
+                          robot_type="quad", gait="rl", sdk_state="balance_stand")
+    assert result.approved and result.resolved_gait == "rl"
+
+
+def test_rl_is_never_a_velocity_sequence_or_wheel_gait(make_config):
+    # The SDK's velocity_sequence() refuses rl; a wheel robot has no rl.
+    safety = SafetyManager(make_config())
+    seq = safety.check("VELOCITY_SEQUENCE", sdk_connected=True, battery_percent=80.0,
+                       robot_type="quad", gait="rl")
+    wheel = safety.check("SET_GAIT", sdk_connected=True, battery_percent=80.0,
+                         robot_type="wheel", gait="rl")
+    assert seq.rejection_code == wheel.rejection_code == "REJECTED_GAIT_UNSUPPORTED"

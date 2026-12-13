@@ -43,7 +43,7 @@ from shared.schemas import runs as _runs_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from voice_lines import VoiceLines
-from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait
+from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait, selectable_gaits
 
 logger = logging.getLogger("robot_bridge.command_sender")
 
@@ -2202,10 +2202,9 @@ class CommandSender:
             return chain
         if sdk_state in caps.velocity_gaits or sdk_state == chain[-1]:
             return ()
-        if robot_type == "quad" and sdk_state == "rl":
-            # The robot's RL walking mode (2026-12-13): the operator chose it
-            # and /joy drives it as it stands (joy_driver JOY_STICK_STATES);
-            # the chain would put the robot back in walk.
+        if sdk_state in selectable_gaits(robot_type):
+            # The robot's RL walking mode (0.0.48): the operator chose it and
+            # /joy drives it; the chain would put the robot back in walk.
             return ()
         if sdk_state in chain:
             return chain[chain.index(sdk_state) + 1:]

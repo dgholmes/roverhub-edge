@@ -1442,3 +1442,13 @@ async def test_a_stop_on_the_slower_descent_finishes_it_within_a_deadline_scaled
     assert stopped.value.where == "landing" and stopped.value.trigger == "low_battery"
     assert seen[0].deferred and seen[0].deadline_s > 2.7 / 0.2 * 2   # longer than the climb's
     assert rig.controller._flight_speed_mps() == pytest.approx(0.2 * 0.2 / 0.64)
+
+
+async def test_stairs_gait_rl_climbs_in_rl_and_puts_the_robot_back_in_walk():
+    # STAIRS_GAIT=rl (2026-12-13): the operator compares the RL mode on the climb.
+    import dataclasses
+    rig = Rig()
+    rig.controller.config = dataclasses.replace(rig.controller.config, gait="rl")
+    await run(rig)
+    assert rig.adapter.states == ["rl", "walk"]
+    assert rig.adapter.streams and all(gait == "rl" for _steps, gait in rig.adapter.streams)
