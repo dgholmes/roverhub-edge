@@ -303,3 +303,39 @@ def test_the_planning_grid_does_not_cut_a_landing_unless_asked():
     assert landing_walk_on(plan, 1, by_map.landing_space(plan, 1)).depth_m == pytest.approx(1.8, abs=0.05)
     by_grid = StairsAligner(free_space=blocked, landing_grid=True)
     assert landing_walk_on(plan, 1, by_grid.landing_space(plan, 1)).depth_m < 0.2
+
+
+
+class StuckAside:
+    """Each try ends where the plan meant but `offset_m` left of the centre
+    line (2026-12-13, PICT flight 2 from the landing: 0.18 m after 3 tries)."""
+
+    def __init__(self, pose, target_of, offset_m):
+        self.pose = pose
+        self.target_of = target_of
+        self.offset_m = offset_m
+        self.runs = []
+
+    async def run(self, prims):
+        self.runs.append(prims)
+        x, y, h = execute(self.pose, prims, turn_error=0.0, straight_error=0.0, drift_rad=0.0)
+        self.pose = (x - self.offset_m * math.sin(h), y + self.offset_m * math.cos(h), h)
+
+
+@pytest.mark.parametrize("width,ok", [(1.25, True), (0.80, False), (None, False)])
+def test_a_wide_flight_accepts_a_line_up_further_off_its_centre_line(width, ok):
+    import dataclasses
+    from stairs_alignment import AlignmentRefused, flight_lateral_tol_m
+    plan = pict()
+    prior = dataclasses.replace(plan_flights(plan)[0][1], width_m=width)
+    robot = StuckAside((prior.edge_xy[0] - 1.2, prior.edge_xy[1] + 0.4, 0.3), None, 0.18)
+    if ok:
+        res = _align(StairsAligner(in_thread=False), plan, robot, prior=prior)
+        assert abs(res.lateral_m) == pytest.approx(0.18, abs=0.03)
+    else:
+        with pytest.raises(AlignmentRefused, match="iterations_exhausted"):
+            _align(StairsAligner(in_thread=False), plan, robot, prior=prior)
+    assert flight_lateral_tol_m(1.25, 0.08) == pytest.approx(0.24)
+    assert flight_lateral_tol_m(3.0, 0.08) == 0.25
+    assert flight_lateral_tol_m(0.8, 0.08) == 0.08
+    assert flight_lateral_tol_m(None, 0.08) == 0.08

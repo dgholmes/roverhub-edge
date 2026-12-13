@@ -856,7 +856,13 @@ class StairsAligner:
                            "staircase from the localised pose", prior.label,
                            "no detector on this relay" if not self.can_detect else "unavailable or not seen")
         target, source = self._target(prior, det)
-        loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations,
+        params = self._params or AlignParams()
+        tol = flight_lateral_tol_m(prior.width_m, params.lateral_tol_m)
+        if tol != params.lateral_tol_m:
+            params = dataclasses.replace(params, lateral_tol_m=tol)
+            logger.info("stairs alignment: %s: lateral tolerance %.2f m for a %.2f m wide flight", prior.label, tol,
+                        prior.width_m)
+        loop = AlignmentLoop(space, params=params, max_iterations=self.max_iterations,
                              approach=Approach.for_flight(prior.width_m, required=prior.direction != "up") if entry
                              else None)
         while True:
@@ -886,6 +892,26 @@ class StairsAligner:
                     raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
                 if det is not None:
                     target, source = self._target(prior, det)
+
+
+# LINE-UP WIDTH (2026-12-13, PICT 2F-3F flight 2): from the landing, with
+# nothing seen by the detector, three tries ended 0.18 m off the centre line
+# against the fixed 0.08 m and the climb was refused -- on a 1.25 m flight
+# where the 0.37 m body still had 0.26 m each side, and the flight's own
+# steering pulls it back past 0.15 m. The tolerance is the flight's spare
+# width each side less WIDTH_MARGIN_M, never under the base, never over
+# LATERAL_TOL_MAX_M.
+WIDTH_MARGIN_M = 0.20
+LATERAL_TOL_MAX_M = 0.25
+
+
+def flight_lateral_tol_m(width_m: Optional[float], base_m: float) -> float:
+    """How far off a flight's centre line a line-up may end (LINE-UP WIDTH)."""
+    if width_m is None or not math.isfinite(width_m) or width_m <= 0.0:
+        return base_m
+    from stair_align import BODY_WIDTH_M
+    spare = (width_m - BODY_WIDTH_M) / 2 - WIDTH_MARGIN_M
+    return max(base_m, min(LATERAL_TOL_MAX_M, spare))
 
 
 class AlignmentStopped(Exception):
