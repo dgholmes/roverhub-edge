@@ -129,7 +129,7 @@ def test_service_refuses_to_build_and_says_what_to_run(tmp_path, monkeypatch, ca
     assert built == []                         # no session was created, so nothing was built
     text = caplog.text
     assert "dfine_s.onnx" in text and "vitpose_plus_s.onnx" in text
-    assert "main.py --build-engines" in text
+    assert "start_perception.sh --build-engines" in text
 
 
 def _check_env(tmp_path, cache):

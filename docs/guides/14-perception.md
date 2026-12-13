@@ -145,7 +145,7 @@ with the command below, and exits 78. Build them by hand, **outside the unit**
 (an ssh session is not in the service's cgroup), with the robot parked:
 
 ```bash
-ssh -t rover@10.0.12.116 "sudo systemctl stop roverhub-perception; cd ~/roverhub/roverhub-edge/perception && .venv/bin/python main.py --build-engines && sudo systemctl restart roverhub-perception"
+ssh -t rover@10.0.12.116 "sudo systemctl stop roverhub-perception; cd ~/roverhub/roverhub-edge/perception && ./start_perception.sh --build-engines && sudo systemctl restart roverhub-perception"
 ```
 
 `--build-engines` builds each missing engine, runs it once at every shape the
@@ -195,7 +195,7 @@ start, or has already failed, now ends the update with `FAIL` and the command
 to run, instead of a generic "restart it". By hand:
 
 ```bash
-ssh rover@10.0.12.116 "cd ~/roverhub/roverhub-edge/perception && .venv/bin/python main.py --check-engines"
+ssh rover@10.0.12.116 "cd ~/roverhub/roverhub-edge/perception && ./start_perception.sh --check-engines"
 ```
 
 Check the cap is not being hit with

@@ -157,7 +157,9 @@ if _ssh "systemctl is-active --quiet $UNIT_NAME"; then
     _say SKIP engines "$UNIT_NAME is running; if a model changed, stop it and re-run"
 else
     _say ... engines "building (7-9 min the first time, ~4 GB; keep the robot parked)"
-    _ssh "cd $P && .venv/bin/python main.py --build-engines" \
+    # Through start_perception.sh, as the unit starts it: with connection modes
+    # the broker and key come from the mode file, not perception/.env.
+    _ssh "cd $P && ./start_perception.sh --build-engines" \
         || { _say FAIL engines "build failed -- see the log above"; exit 1; }
     _say OK engines "built and marked in $P/models/trt_cache"
 fi
