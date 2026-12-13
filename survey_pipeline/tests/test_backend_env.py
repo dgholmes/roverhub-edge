@@ -15,9 +15,15 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "make_localisation_cl
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
+def _clean_env():
+    """load_env_file writes os.environ directly, which monkeypatch does not
+    undo for a variable that was absent: snapshot and restore it whole."""
+    saved = dict(os.environ)
     for key in KEYS + ("ROVERHUB_MODE_FILE",):
-        monkeypatch.delenv(key, raising=False)
+        os.environ.pop(key, None)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
 
 
 def _write(path: Path, text: str) -> Path:

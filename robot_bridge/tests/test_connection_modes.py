@@ -252,12 +252,17 @@ case "$1" in
                 fi
                 cat "$FAKE/status" 2>/dev/null ;;
             MainPID) cat "$FAKE/pid" 2>/dev/null || echo 0 ;;
+            ActiveState) if [ -f "$FAKE/bridge_active" ]; then echo active
+                         elif [ -f "$FAKE/restarted" ]; then echo activating
+                         else echo inactive; fi ;;
         esac ;;
     restart)
         unit="$2"; [ "$2" = --no-block ] && unit="$3"
         if [ "$unit" = roverhub-bridge.service ]; then
             echo $(( $(cat "$FAKE/pid" 2>/dev/null || echo 100) + 1 )) > "$FAKE/pid"
             touch "$FAKE/bridge_active" "$FAKE/restarted"
+            # A broker it cannot reach ends the start; systemd keeps retrying.
+            [ -f "$FAKE/start_fails" ] && rm -f "$FAKE/bridge_active"
             # The old process's StatusText stays until the new one says otherwise.
             cp "$FAKE/connect_after_restart" "$FAKE/connect_after" 2>/dev/null || true
         fi ;;
@@ -304,7 +309,7 @@ class Device:
             "ROVERHUB_HOSTS": _p(_write(self.etc / "hosts", "127.0.0.1 localhost\n10.0.10.117 roverhub-cloud\n")),
             "ROVERHUB_MODE_WAIT_S": "2",
             "ROVERHUB_MODE_POLL_S": "0.2",
-            "ROVERHUB_MODE_REVERT_WAIT_S": "2",
+            "ROVERHUB_MODE_REVERT_WAIT_S": "20",
             "ROVERHUB_MODE_ALLOW_NONROOT": "1",
         }
 
@@ -530,6 +535,19 @@ def test_reverts_when_the_new_broker_never_connects(device):
     assert "disable --now roverhub-cloud-firewall.service" in device.text("systemctl.log")
     assert "dev -> cloud failed" in device.text("logger.log")
     _no_key_anywhere(device, r)
+
+
+def test_a_bridge_that_keeps_restarting_is_still_disconnected(device):
+    """connect() to an unreachable broker ends the bridge's start, so the unit
+    sits in activating/auto-restart rather than reporting broker=."""
+    device.moved_over("dev")
+    device.state("start_fails")
+    device.env["JOURNALCTL"] = "true"
+    device.env["ROVERHUB_MODE_REVERT_WAIT_S"] = "1"
+    r = device.run("cloud")
+    assert r.returncode == 1
+    assert "still disconnected: the bridge keeps restarting without reaching 10.66.0.1" in r.stderr
+    assert device.mode_file.read_text().strip() == "dev"
 
 
 def test_cloud_needs_a_recent_handshake(device):

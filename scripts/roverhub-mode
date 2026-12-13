@@ -182,6 +182,7 @@ unit_installed() { "$SYSTEMCTL" cat "$1" >/dev/null 2>&1; }
 bridge_active() { "$SYSTEMCTL" is-active --quiet "$BRIDGE_UNIT" 2>/dev/null; }
 status_text() { "$SYSTEMCTL" show -p StatusText --value "$BRIDGE_UNIT" 2>/dev/null; }
 main_pid() { "$SYSTEMCTL" show -p MainPID --value "$BRIDGE_UNIT" 2>/dev/null; }
+active_state() { "$SYSTEMCTL" show -p ActiveState --value "$BRIDGE_UNIT" 2>/dev/null; }
 
 # One `key=value` field of the bridge's StatusText (main.describe_connection).
 status_part() {
@@ -417,12 +418,24 @@ wait_connected() {
 }
 
 # Why a switch to $1 (broker host $2) did not connect, in one line; $3 is the
-# bridge's last journal line about mqtt, if any. The leading words are what
-# guide 27's troubleshooting table looks up.
+# bridge's last journal line about mqtt, $4 its last start refusal (mode_env),
+# if any. The leading words are what guide 27's troubleshooting table looks up.
 why_not() {
-    local mode="$1" host="$2" mqtt_line="${3:-}" age broker
+    local mode="$1" host="$2" mqtt_line="${3:-}" refusal="${4:-}" age broker state
+    if [ -n "$refusal" ]; then
+        echo "the bridge refuses to start: ${refusal#*REFUSED: }"
+        return
+    fi
     if ! bridge_active; then
-        echo "the bridge is not running (refusing to start? journalctl -u $BRIDGE_UNIT -n 20)"
+        state="$(active_state)"
+        if [ "$state" = activating ]; then
+            # A broker it cannot reach ends the bridge's start (connect() is
+            # synchronous), and Restart=always tries again: it never gets to
+            # report broker=, so this is the usual unreachable broker.
+            echo "still disconnected: the bridge keeps restarting without reaching $host -- broker down, a closed port, or the name not resolving (journalctl -u $BRIDGE_UNIT -n 20)"
+        else
+            echo "the bridge is not running (${state:-unknown}; journalctl -u $BRIDGE_UNIT -n 20)"
+        fi
         return
     fi
     if [ "$mode" = cloud ]; then
@@ -432,7 +445,7 @@ why_not() {
             return
         fi
     fi
-    if printf '%s' "$mqtt_line" | grep -qi 'refused'; then
+    if printf '%s' "$mqtt_line" | grep -qiE 'refused \(rc=[45]\)|not authori'; then
         echo "broker refused: $host answered but refused the bridge (rc=5 is a key that does not match the backend's DEVICE_KEYS)"
         return
     fi
@@ -443,6 +456,13 @@ why_not() {
 last_mqtt_line() {
     "$JOURNALCTL" -u "$BRIDGE_UNIT" --since "@$1" -o cat --no-pager 2>/dev/null \
         | grep -i mqtt | tail -n 1
+}
+
+# The bridge's last start refusal since $1 (scripts/mode_env.sh's "roverhub
+# mode: REFUSED: ..." -- setting names only, never a value).
+last_refusal() {
+    "$JOURNALCTL" -u "$BRIDGE_UNIT" --since "@$1" -o cat --no-pager 2>/dev/null \
+        | grep 'roverhub mode: REFUSED' | tail -n 1
 }
 
 cmd_switch() {
@@ -515,7 +535,7 @@ cmd_switch() {
     fi
 
     line="$(last_mqtt_line "$started")"
-    reason="$(why_not "$target" "$host" "$line")"
+    reason="$(why_not "$target" "$host" "$line" "$(last_refusal "$started")")"
     warn "$target did not connect within $WAIT_S s: $reason"
     [ -n "$line" ] && warn "bridge's last mqtt line: $line"
     warn "putting $prev back"
