@@ -1465,7 +1465,7 @@ async def test_off_the_top_it_stops_once_the_hind_feet_are_clear_short_of_the_gl
     release_any_hold(rig)
     await run(rig)
     _p, _i, x_landing, _y, _t = first(marks, "landing")
-    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + sc.TOP_OUT_MARGIN_M + 0.08
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + 0.05 + 0.08
     # Never reached the glass.
     assert max(x for x, y, _v, _w in rig.world.track if abs(y) < 0.6) < 2.7 + 0.61 - 0.03
 
@@ -1505,7 +1505,7 @@ async def test_going_down_the_walk_off_still_clears_the_hind_feet_and_stops_ther
     release_any_hold(rig)
     await run(rig, "down")
     _p, _i, x_landing, _y, _t = first(marks, "landing")
-    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + sc.TOP_OUT_MARGIN_M + 0.1
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + 0.05 + 0.1
 
 
 async def test_a_line_up_walk_pressed_against_the_landings_side_stops_blocked_within_seconds():
@@ -1565,3 +1565,27 @@ async def test_a_flight_sliding_towards_the_rail_is_steered_back_towards_its_cen
     lateral = [y for x, y, _vx, _w in rig.world.track if 0.0 <= x <= 2.7 and abs(y) < 0.6]
     assert lateral and max(lateral) <= 0.11
     assert first(marks, "landing")
+
+
+async def test_a_top_out_that_bobs_over_the_climb_pitch_stops_with_its_hind_feet_clear_not_at_the_glass():
+    # TOP-OUT STOP, the 21:44 run: off the top the body bobbed over
+    # CLIMB_PITCH_DEG now and then, so it never settled for LEVEL_HOLD_S,
+    # the walk-on never began, and it walked on until the glass 0.61 m past
+    # the end stopped it -- no room left to turn. Now: off the top, reading
+    # level, the hind feet clear (0.48 m) -- stop.
+    rig = Rig()
+    base = pitch_1129("up")
+
+    def pitch(world):
+        past = world.x - 2.7
+        if abs(world.y) < 0.6 and 0.0 <= past < 1.5:
+            return BIAS + 5.0 + 6.0 * math.sin(7 * world.clock.t)
+        return base(world)
+    rig.world.pitch_fn = pitch
+    wall_at(rig, 2.7 + 0.61)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + 0.05 + 0.1
+    assert max(x for x, y, _v, _w in rig.world.track if abs(y) < 0.6) < 2.7 + 0.61 - 0.03

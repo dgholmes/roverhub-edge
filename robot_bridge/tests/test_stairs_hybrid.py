@@ -107,6 +107,20 @@ def pressed_stretches(sim):
     return longest
 
 
+def flight_ends(sim):
+    """Each flight's FlightEnd, as the controller records it."""
+    ends = []
+    c = sim.controller
+    walk = c._walk_flight
+
+    async def walking(*a, **k):
+        result = await walk(*a, **k)
+        ends.append(c.flight_end)
+        return result
+    c._walk_flight = walking
+    return ends
+
+
 def on_the_landing_standing(sim):
     w = sim.world
     assert w.cur is None and abs(w.level - w.levels[1]) < 1e-6 and not w.on_flight()
@@ -123,10 +137,15 @@ async def test_the_pict_landing_is_lined_up_on_odometry_while_the_map_is_lost(ma
     lose_the_map_on_flight_one(sim)
     lost_goals = goals_while_lost(sim)
     pressed = pressed_stretches(sim)
+    ends = flight_ends(sim)
     task = await _walk(sim, S.plan_up(well=sim.world.well))
     task.result()
     assert w.floor == S.UPPER and abs(w.level - w.levels[2]) < 1e-6
-    # TOP-OUT STOP: never walked on into the glass.
+    # TOP-OUT STOP: flight 1 stopped with its hind feet clear, by odometry
+    # (HIND_CLEAR_M + TOP_OUT_MARGIN_M = 0.48 m), not against the glass. The
+    # sim's odometry under-reads 3 %, so the truth is ~0.13 m further.
+    first = ends[0]
+    assert first.segment == 0 and not first.blocked and 0.43 <= first.past_m <= 0.48 + 0.03
     assert w.max_past_onto_landing < 1.2 - S.HALF_BODY - 0.1
     assert not lost_goals and not sim.walk_obj.fallbacks
     # BLOCKED: met the glass on a turn, stopped within the no-progress window.

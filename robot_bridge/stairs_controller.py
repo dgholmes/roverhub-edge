@@ -1748,11 +1748,16 @@ class StairsController:
             if blocked:
                 logger.warning("stairs flight %d: blocked ahead on the landing %.2f m past the end (pitch %.1f deg) "
                                "-- stopping here", i + 1, along - seg.run_m, pitch_deg)
-            # TOP-OUT STOP: level, and the hind feet off the last step.
-            hind_clear = clear_from is not None and along >= seg.run_m + HIND_CLEAR_M + TOP_OUT_MARGIN_M
-            if ((clear_from is not None or blocked)
+            # TOP-OUT STOP: the hind feet off the last step, and level -- the
+            # walk-on begun, or off the top and reading under CLIMB_PITCH_DEG
+            # now (a body that bobs over it never settles for LEVEL_HOLD_S:
+            # 2026-12-13 21:44 it walked on until the glass stopped it).
+            hind_clear = ((clear_from is not None or loose)
+                          and along >= seg.run_m + HIND_CLEAR_M + TOP_OUT_MARGIN_M)
+            if ((clear_from is not None or blocked or hind_clear)
                     and (blocked or hind_clear
-                         or math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m  # type: ignore[index]
+                         or (clear_from is not None
+                             and math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m)
                          or (far_along is not None and along >= far_along - WALK_ON_MARGIN_M))
                     and (min_along is None or along >= min_along or blocked)):
                 # A level point: the flight is done.
