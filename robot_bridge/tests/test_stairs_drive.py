@@ -208,3 +208,36 @@ async def test_on_grpc_a_flight_velocity_goes_out_unchanged():
     drive, channel, _joy, grpc, _link, _ = rig("grpc")
     await drive.set_flight_velocity((0.64, 0.0, 1.0), "walk")
     assert channel.channel == "grpc" and grpc.setpoints[-1][0] == (0.64, 0.0, 1.0)
+
+
+class StickWorldDrive(ChannelWorldDrive):
+    """ChannelWorldDrive that walks the world by the STICK /joy would send
+    (JoyDriver: stick_for through FORWARD_CURVE), stick 1.0 = command 0.64."""
+
+    async def set_velocity(self, velocity, gait, *, sdk_state=None, **_kw):
+        from joy_mapping import FORWARD_CURVE, stick_for
+        vx, vy, vyaw = (float(c) for c in velocity)
+        stick = stick_for(vx, FORWARD_CURVE)
+        self.setpoints.append(((vx, vy, vyaw), gait, sdk_state, stick, self.world.on_flight_xy()))
+        self.world.v = (stick * 0.64, 0.0, vyaw)
+        self.channel = None if (vx, vy, vyaw) == STOPPED else "joy"
+        return True
+
+
+async def test_the_controllers_flight_reaches_joy_as_full_stick_and_landings_stay_a_stick():
+    """End to end with the wiring's default (forward_is_stick): the climb goes
+    out through set_flight_velocity as full stick; level ground keeps
+    STAIRS_VX as a stick (0.64 x the landing factor)."""
+    from test_stairs_controller import Rig, run
+
+    rig = Rig()
+    drive = StickWorldDrive(rig.world)
+    rig.controller._driver = ChannelStairsDrive(drive, sdk_state=lambda: rig.adapter.sdk_state)
+    await run(rig)
+    on_flight = {round(s[3], 3) for s in drive.setpoints if s[4] and s[0][0] > 0}
+    assert on_flight == {1.0}
+    level = {round(s[3], 3) for s in drive.setpoints if not s[4] and s[0][0] > 0}
+    # The landing walk is still a stick (0.6 x 0.64); the flight loop's own
+    # level stretches (the foot, the walk-on) are full stick like the flight.
+    assert 0.384 in level
+    assert [s[0] for s in rig.switched] == [1]

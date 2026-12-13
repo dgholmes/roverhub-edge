@@ -1639,11 +1639,11 @@ class StairsController:
                                 "holding standing")
             if along > seg.run_m + FLIGHT_OVERRUN_M + clear_m:
                 raise _SafeStop(f"overrun: {along:.2f} m along a {seg.run_m:.2f} m flight, not level")
-            # The stairs proper: on the flight, short of its end, not yet
-            # level. There stuck means the height not changing (FLIGHT
-            # DRIVE); elsewhere -- the foot, the top-out, the walk-on --
-            # progress along the line.
-            stairs_proper = self._on_flight and clear_from is None and along < seg.run_m
+            # The stairs proper: on the flight, climbing (the deep pitch seen),
+            # short of its end, not yet level. There stuck means the height
+            # not changing (FLIGHT DRIVE); elsewhere -- the foot, the top-out,
+            # the walk-on -- progress along the line.
+            stairs_proper = self._on_flight and climbed and clear_from is None and along < seg.run_m
             if stairs_proper:
                 best_along, best_at = along, now
                 if stall_z is None or abs(odom.z - stall_z) >= STALL_DZ_M:  # type: ignore[union-attr]
@@ -1892,7 +1892,7 @@ class StairsController:
         if self._burst == 0.0:
             if abs(err_deg) > BURST_ON_DEG:
                 self._burst = math.copysign(1.0, err)
-                logger.warning("stairs flight %d: %+.1f deg off the line (lateral %+.2f m) -- turn burst %+.2f rad/s",
+                logger.warning("stairs flight %d: %+.1f deg off the line steered for (lateral %+.2f m) -- turn burst %+.2f rad/s",
                                i + 1, -err_deg, lateral, self._burst * self._burst_wz())
         elif abs(err_deg) < BURST_OFF_DEG or math.copysign(1.0, err) != self._burst:
             self._burst = 0.0
