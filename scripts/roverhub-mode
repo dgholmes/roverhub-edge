@@ -237,11 +237,11 @@ cmd_status() {
         text="$(status_text)"
         broker="$(status_part "$text" broker)"
         busy="$(status_part "$text" busy)"
-        say "broker:    ${broker:-unknown (no broker= in the bridge status)}"
-        say "busy:      ${busy:-unknown (no busy= in the bridge status)}"
+        say "bridge:    broker=${broker:-unknown}; busy=${busy:-unknown}"
+        [ -n "$broker" ] && [ -n "$busy" ] \
+            || say "           (the bridge's status has no broker=/busy= yet: starting, or older than modes)"
     else
-        say "broker:    the bridge is not running"
-        say "busy:      no (the bridge is not running)"
+        say "bridge:    not running (so not busy)"
     fi
     if age="$(handshake_age)"; then
         if [ "$age" = never ]; then
@@ -416,9 +416,11 @@ wait_connected() {
     done
 }
 
-# Why a switch to $1 (broker host $2) did not connect, in one line.
+# Why a switch to $1 (broker host $2) did not connect, in one line; $3 is the
+# bridge's last journal line about mqtt, if any. The leading words are what
+# guide 27's troubleshooting table looks up.
 why_not() {
-    local mode="$1" host="$2" age broker
+    local mode="$1" host="$2" mqtt_line="${3:-}" age broker
     if ! bridge_active; then
         echo "the bridge is not running (refusing to start? journalctl -u $BRIDGE_UNIT -n 20)"
         return
@@ -426,12 +428,16 @@ why_not() {
     if [ "$mode" = cloud ]; then
         age="$(handshake_age)" || age=unreadable
         if [ "$age" = never ] || [ "$age" = unreadable ] || [ "$age" -gt "$HANDSHAKE_MAX_S" ]; then
-            echo "no WireGuard handshake on wg0 in the last $HANDSHAKE_MAX_S s (last: $age)"
+            echo "no tunnel handshake: wg0 has not shaken hands with the server in the last $HANDSHAKE_MAX_S s (last: $age)"
             return
         fi
     fi
+    if printf '%s' "$mqtt_line" | grep -qi 'refused'; then
+        echo "broker refused: $host answered but refused the bridge (rc=5 is a key that does not match the backend's DEVICE_KEYS)"
+        return
+    fi
     broker="$(status_part "$(status_text)" broker)"
-    echo "the bridge never connected to $host (it reports broker=${broker:-nothing yet}): broker down, key refused, or the name not resolving"
+    echo "still disconnected: the bridge never connected to $host (it reports broker=${broker:-nothing yet}) -- broker down, or the name not resolving"
 }
 
 last_mqtt_line() {
@@ -477,7 +483,7 @@ cmd_switch() {
         fi
         age="$(handshake_age)" || die "wg0 is not up (wg-quick@wg0) -- cloud mode needs the tunnel"
         if [ "$age" = never ] || [ "$age" -gt "$HANDSHAKE_MAX_S" ]; then
-            die "wg0 has not shaken hands with the server in the last $HANDSHAKE_MAX_S s (last: $age) -- is the server's peer set up, and UDP 51820 open?"
+            die "no tunnel handshake: wg0 has not shaken hands with the server in the last $HANDSHAKE_MAX_S s (last: $age) -- is the server's peer set up, and UDP 51820 open?"
         fi
     fi
 
@@ -508,8 +514,8 @@ cmd_switch() {
         return 0
     fi
 
-    reason="$(why_not "$target" "$host")"
     line="$(last_mqtt_line "$started")"
+    reason="$(why_not "$target" "$host" "$line")"
     warn "$target did not connect within $WAIT_S s: $reason"
     [ -n "$line" ] && warn "bridge's last mqtt line: $line"
     warn "putting $prev back"

@@ -472,9 +472,13 @@ def test_switch_never_counts_the_old_bridges_connected_status(device):
     only a new MainPID connected to the NEW broker counts."""
     device.moved_over("dev")
     device.state("reachable", "roverhub-cloud\n")   # the server never answers
+    device.state("connect_after_restart", "1000")   # and the old line stays put
+    device.env["JOURNALCTL"] = "true"               # nothing in the journal about mqtt
     r = device.run("cloud")
     assert r.returncode == 1
     assert "now cloud" not in r.stdout
+    assert "still disconnected: the bridge never connected to 10.66.0.1" in r.stderr
+    assert device.mode_file.read_text().strip() == "dev"
 
 
 def test_same_mode_is_a_no_op(device):
@@ -517,8 +521,9 @@ def test_reverts_when_the_new_broker_never_connects(device):
     r = device.run("cloud")
     assert r.returncode == 1
     assert device.mode_file.read_text().strip() == "dev"
-    assert "never connected to 10.66.0.1" in r.stderr
     assert "MQTT connect refused" in r.stderr           # the bridge's last mqtt line
+    # The fake journal says the broker refused: the reason names it (guide 27 section 6).
+    assert "did not connect within 2 s: broker refused" in r.stderr
     assert "putting dev back" in r.stderr and "back on dev, connected to roverhub-cloud" in r.stderr
     dropin = device.etc / "systemd" / "system" / "roverhub-go2rtc.service.d" / "cloud.conf"
     assert not dropin.exists()
@@ -531,7 +536,7 @@ def test_cloud_needs_a_recent_handshake(device):
     device.moved_over("dev")
     device.state("wg_age", "400")
     r = device.run("cloud")
-    assert r.returncode == 1 and "has not shaken hands" in r.stderr
+    assert r.returncode == 1 and "no tunnel handshake" in r.stderr
     (device.fake / "wg_age").unlink()
     r = device.run("cloud")
     assert r.returncode == 1 and "wg0 is not up" in r.stderr
@@ -577,7 +582,7 @@ def test_status(device):
     r = device.run("status")
     assert r.returncode == 0, r.stderr
     assert "mode:      cloud" in r.stdout
-    assert "broker:    connected:10.66.0.1" in r.stdout and "busy:      no" in r.stdout
+    assert "bridge:    broker=connected:10.66.0.1; busy=no" in r.stdout
     assert "wg0 last handshake" in r.stdout
     assert "roverhub-cloud: 10.0.10.117" in r.stdout
     _no_key_anywhere(device, r)
