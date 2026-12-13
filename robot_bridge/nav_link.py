@@ -206,6 +206,7 @@ DOORWAY_STATES = ("clear", "blocked", "unknown")
 # the answer is taken as not coming.
 DETECT_STAIRS_MARGIN_S = 3.0
 STAIR_SOURCES = ("lidar", "depth", "rgb")
+STAIR_CAMERAS = ("front", "rear")
 # A find's answer may come this long after its own wait (the child waits up to
 # wait_s, then up to RESEED_SETTLE_S for TF).
 FIND_ANSWER_MARGIN_S = 3.0
@@ -782,6 +783,9 @@ def _stair_detection(obj) -> Optional[dict] | bool:
     width = obj.get("width_m")
     if width is not None and not _finite(width):
         return False
+    camera = obj.get("camera")       # which robot camera, when source is "depth" (2026-12-13); optional
+    if camera is not None and camera not in STAIR_CAMERAS:
+        return False
     offset = obj.get("prior_offset")
     if offset is not None:
         if not isinstance(offset, dict) or type(offset.get("agrees")) is not bool:
@@ -796,8 +800,8 @@ def _stair_detection(obj) -> Optional[dict] | bool:
     return {"confirmed": obj["confirmed"], "direction": obj["direction"], "edge_mid_map": [edge[0], edge[1]],
             "heading_map_rad": float(obj["heading_map_rad"]), "width_m": None if width is None else float(width),
             "riser_m": float(obj["riser_m"]), "tread_m": float(obj["tread_m"]), "steps_seen": obj["steps_seen"],
-            "confidence": float(obj["confidence"]), "source": obj["source"], "prior_offset": offset,
-            "age_s": float(obj["age_s"])}
+            "confidence": float(obj["confidence"]), "source": obj["source"], "camera": camera,
+            "prior_offset": offset, "age_s": float(obj["age_s"])}
 
 
 def _plan_length(body) -> Optional[PlanLength]:
@@ -1320,7 +1324,8 @@ class NavLink:
     async def detect_stairs(self, *, prior: Optional[dict], floor_z_m: Optional[float], direction: str,
                             timeout_s: float) -> Optional[dict]:
         """Where is the staircase? (nav_relay_process STAIRS DETECTION.) The
-        child runs the lidar stairs detector at up to 2 Hz for up to
+        child runs the stairs detector (the lidar, and the robot's depth
+        camera when NAV_CAMERA_SOURCES names robot) at up to 2 Hz for up to
         `timeout_s` and answers as soon as 3 frames agree.
 
         prior      the map's flight, map frame, or None: {"edge_mid_map": [x, y]
@@ -1339,7 +1344,8 @@ class NavLink:
         a link that is down -- never raises) or {"confirmed": bool,
         "direction", "edge_mid_map": [x, y], "heading_map_rad", "width_m" |
         None, "riser_m", "tread_m", "steps_seen", "confidence", "source":
-        "lidar" | "depth" | "rgb", "prior_offset": {"along_m", "lateral_m",
+        "lidar" | "depth", "camera": "front" | "rear" | None (the robot
+        camera, when depth was used), "prior_offset": {"along_m", "lateral_m",
         "heading_deg", "agrees", "reason"} | None, "age_s"}, in the map frame
         at capture time. Not confirmed means fewer than 3 frames agreed by
         the timeout: treat it as a hint."""

@@ -737,9 +737,10 @@ running one, which is answered "superseded".
   detection: {"confirmed", "direction", "edge_mid_map": [x, y],
               "heading_map_rad" (ascent), "width_m" | null, "riser_m",
               "tread_m", "steps_seen", "confidence", "source": "lidar" |
-              "depth", "prior_offset": {"along_m", "lateral_m", "heading_deg",
-              "agrees", "reason"} | null, "age_s" (since the last frame that
-              agreed)}
+              "depth", "camera": "front" | "rear" | null (the robot camera
+              when depth was used), "prior_offset": {"along_m", "lateral_m",
+              "heading_deg", "agrees", "reason"} | null, "age_s" (since the
+              last frame that agreed)}
   The edge is the first riser's foot going up, the top edge going down. The
   ground is the mount's: minus STAIR_LIDAR_HEIGHT_M (the lidar's height over
   the floor the robot stands on). floor_z_m is accepted and echoed in the log
@@ -754,6 +755,25 @@ running one, which is answered "superseded".
   STAIR_DEPTH_TOPIC names its PointCloud2 (any frame TF can put in
   base_link); its detections are fused (stair_camera.fuse: lidar leads going
   up, depth going down) and `source` says which was used.
+  THE ROBOT'S OWN CAMERAS (2026-12-13), when NAV_CAMERA_SOURCES names robot
+  and STAIR_DEPTH_TOPIC is empty (stair_camera_config): for each request,
+  and only then, this child subscribes to ONE depth module -- the one facing
+  the prior's edge, the front one without a prior (STAIR_CAMERAS: front,
+  rear or both) -- /camera/cameraN/image_depth (16UC1 mm), camera_info and
+  image_compressed, and destroys the subscriptions when the request is
+  answered. Each depth frame becomes a floor-referenced cloud through the
+  camera's configured mount (STAIR_CAMERA_<FRONT|REAR>_*; intrinsics from
+  camera_info, else the front module's), paired with the lidar frame it
+  arrived within 0.5 s of; with NO fresh lidar cloud the camera frame alone
+  is a frame, at the robot's latest map pose (the robot stamps camera frames
+  with its own uptime, so never the header). Depth stands in when the lidar
+  saw nothing (scaled confidence, stair_camera.DEPTH_ALONE_CONFIDENCE);
+  lidar and depth disagreeing is settled by the prior when it agrees with
+  one of them. The colour frame gives the RGB heading hint when the host has
+  a JPEG decoder (OpenCV or Pillow): it refines an agreeing heading, and
+  alone it only adds "rgb edges only, ascent heading ..." to the reason --
+  never a detection. A camera that sends nothing changes nothing: the lidar
+  loop is as before. Each answered request logs what each source saw.
 
 PLAN LENGTH (battery return, schema 0.0.46). The mission's battery check asks
 how far it is to walk home, or along the next leg, with a plan_length line,
@@ -1473,6 +1493,70 @@ def stair_mount_config(env=None) -> dict:
             "depth_topic": env.get("STAIR_DEPTH_TOPIC", "").strip() or None}
 
 
+# The robot's own depth modules on the ROS graph (sensor_msgs; the 2026-11-20
+# survey bag recorded exactly these): front camera2, rear camera3.
+STAIR_CAMERA_TOPICS = {
+    "front": {"depth": "/camera/camera2/image_depth", "info": "/camera/camera2/camera_info",
+              "colour": "/camera/camera2/image_compressed"},
+    "rear": {"depth": "/camera/camera3/image_depth", "info": "/camera/camera3/camera_info",
+             "colour": "/camera/camera3/image_compressed"},
+}
+# Mount defaults: the FRONT module as the 11-20 replay measured it from the
+# floor (0.29 m up, 12.4 deg nose down, 1.8 deg roll); its x is not measured
+# (0.30 m, the replay's guess). The REAR module is not measured at all: the
+# front's figures turned round (yaw 180 deg). Measure before trusting either
+# (guide 23, "The robot's cameras").
+STAIR_CAMERA_DEFAULTS = {
+    "front": {"x": 0.30, "y": 0.0, "height": 0.29, "pitch_deg": 12.4, "roll_deg": 1.8, "yaw_deg": 0.0},
+    "rear": {"x": -0.30, "y": 0.0, "height": 0.29, "pitch_deg": 12.4, "roll_deg": 0.0, "yaw_deg": 180.0},
+}
+STAIR_CAMERA_DEPTH_MAX_AGE_S = 0.5      # a depth frame older than this (by arrival) is not paired with a lidar frame
+
+
+def stair_camera_config(env=None) -> list:
+    """The robot's depth cameras the stairs detector may read, in preference
+    order (front first), or [] -- the default, and then everything is as
+    before cameras. On only when NAV_CAMERA_SOURCES (the one camera switch,
+    off | robot | external | robot,external) names `robot`; STAIR_CAMERAS
+    then picks which (front | rear | front,rear | off; default front). Each
+    camera's mount: STAIR_CAMERA_<FRONT|REAR>_X_M, _Y_M, _HEIGHT_M (over the
+    floor), _PITCH_DEG (nose down), _ROLL_DEG, _YAW_DEG. Plain dicts: numpy
+    stays out of the bridge's import of this file."""
+    env = os.environ if env is None else env
+    sources = {p.strip().lower() for p in env.get("NAV_CAMERA_SOURCES", "").split(",")}
+    if "robot" not in sources:
+        return []
+    wanted = [p.strip().lower() for p in (env.get("STAIR_CAMERAS", "") or "front").split(",")]
+    out = []
+    for name in ("front", "rear"):
+        if name not in wanted:
+            continue
+        cfg = {"name": name, **STAIR_CAMERA_TOPICS[name]}
+        for key, default in STAIR_CAMERA_DEFAULTS[name].items():
+            unit = "M" if key in ("x", "y", "height") else "DEG"
+            var = f"STAIR_CAMERA_{name.upper()}_{key.split('_')[0].upper()}_{unit}"
+            raw = env.get(var, "")
+            try:
+                value = float(raw) if raw.strip() else default
+            except ValueError:
+                value = default
+            cfg[key] = value if math.isfinite(value) else default
+        out.append(cfg)
+    return out
+
+
+def stair_depth_camera(cfg: dict):
+    """A stair_camera.DepthCamera from one stair_camera_config entry (numpy:
+    called only once a request is running)."""
+    import stair_camera
+    import stair_detector as sd
+
+    mount = sd.SensorMount(x=cfg["x"], y=cfg["y"], z=cfg["height"], roll=math.radians(cfg["roll_deg"]),
+                           pitch=math.radians(cfg["pitch_deg"]), yaw=math.radians(cfg["yaw_deg"]))
+    return stair_camera.DepthCamera(cfg["name"], mount,
+                                    stair_camera.CameraIntrinsics(*stair_camera.FRONT_DEPTH_INTRINSICS_640))
+
+
 def _parse_stair_prior(value) -> "dict | None | str":
     if value is None:
         return None
@@ -1567,7 +1651,14 @@ class StairSession:
         self._last_hit_at: "float | None" = None
         self._steps = 0
         self._source = "lidar"
+        self._camera: "str | None" = None
         self._refused: "str | None" = None
+        self.lidar_frames = 0
+        self.camera_frames = 0               # frames with a depth cloud
+        self.seen = {"lidar": 0, "depth": 0}  # frames each source saw the flight the asked way
+        self.rgb_hints = 0
+        self._rgb_heading: "float | None" = None   # the last RGB-only heading, body frame
+        self.notes: "list[str]" = []         # fuse's notes, newest last (a few)
         self.skipped = 0
         self._skip_reason: "str | None" = None
         self.superseded = False
@@ -1598,40 +1689,69 @@ class StairSession:
         return (math.atan2(r_world_body[2, 1], r_world_body[2, 2]),
                 math.asin(max(-1.0, min(1.0, -r_world_body[2, 0]))))
 
-    def add(self, points, accel, pose, captured_at: float, depth_body=None, depth_origin=None) -> None:
-        """One frame. `points` (N, 3) in the lidar's frame; `depth_body`
+    def add(self, points, accel, pose, captured_at: float, depth_body=None, depth_origin=None, *,
+            depth_ground_z: "float | None" = None, rgb_gray=None, camera=None) -> None:
+        """One frame. `points` (N, 3) in the lidar's frame, or None for a
+        frame from the camera alone (no fresh lidar cloud); `depth_body`
         (M, 3) in base_link (not levelled), or None; `depth_origin` the depth
-        camera's position in base_link, or None."""
+        camera's position there, or None; `depth_ground_z` the depth cloud's
+        floor height when it is known (a robot camera's cloud is floor-
+        referenced: 0), None to find it from the cloud's own points (a TF'd
+        PointCloud2). `rgb_gray` a greyscale image from `camera` (a
+        stair_camera.DepthCamera, also the name reported), or None."""
         import numpy as np
 
         sd = self._sd
         t0 = time.perf_counter()
         self.frames += 1
-        body = sd.lidar_cloud_to_body(np.asarray(points, float), self.mount, sensor_accel=accel)
+        rp = self.body_roll_pitch(accel) or (0.0, 0.0)
         prior = self._body_prior(pose)
         want = self.request["direction"]
-        sensor_xy = (self.mount.x, self.mount.y)
-        lidar = sd.detect_stairs(body, ground_z=self.ground_z, prior=prior, sensor_xy=sensor_xy)
-        lidar = lidar if lidar is not None and lidar.direction == want else None
+        lidar = None
+        if points is not None:
+            self.lidar_frames += 1
+            body = sd.lidar_cloud_to_body(np.asarray(points, float), self.mount, sensor_accel=accel)
+            lidar = sd.detect_stairs(body, ground_z=self.ground_z, prior=prior, sensor_xy=(self.mount.x, self.mount.y))
+            lidar = lidar if lidar is not None and lidar.direction == want else None
         depth = None
         if depth_body is not None and len(depth_body):
             import stair_camera
 
-            rp = self.body_roll_pitch(accel) or (0.0, 0.0)
+            self.camera_frames += 1
             r_level = sd._level_body_rotation(sd.rotation_rpy(*rp))
             levelled = np.asarray(depth_body, float) @ r_level.T
             cam = (0.0, 0.0, None) if depth_origin is None else tuple(r_level @ np.asarray(depth_origin, float))
-            # base_link's own height over the floor is not configured: the
-            # depth cloud's floor is found from its own points. The camera's
-            # parameters: up flights need their risers seen face-on, and a
-            # drop's under-floor returns must be in the camera's line of sight
-            depth = sd.detect_stairs(levelled, ground_z=None, prior=prior, sensor_xy=(cam[0], cam[1]),
+            # The camera's parameters: up flights need their risers seen
+            # face-on, and a drop's under-floor returns must be in the
+            # camera's line of sight
+            depth = sd.detect_stairs(levelled, ground_z=depth_ground_z, prior=prior, sensor_xy=(cam[0], cam[1]),
                                      sensor_z=cam[2], params=stair_camera.DEPTH_DETECTOR_PARAMS)
             depth = depth if depth is not None and depth.direction == want else None
-            fused = stair_camera.fuse(lidar, depth, None, prior)
-            det, source = fused.detection, fused.source
-        else:
+        hint = None
+        if rgb_gray is not None and camera is not None:
+            import stair_camera
+
+            try:
+                hint = stair_camera.rgb_hint_for(rgb_gray, camera, body_roll_pitch=rp)
+            except Exception:  # noqa: BLE001 -- RGB is never required
+                hint = None
+            if hint is not None:
+                self.rgb_hints += 1
+        for name, d in (("lidar", lidar), ("depth", depth)):
+            if d is not None:
+                self.seen[name] += 1
+        if depth_body is None and hint is None:
             det, source = lidar, "lidar"
+        else:
+            import stair_camera
+
+            fused = stair_camera.fuse(lidar, depth, hint, prior)
+            det, source = fused.detection, fused.source
+            if fused.note and (not self.notes or self.notes[-1] != fused.note):
+                self.notes = (self.notes + [fused.note])[-3:]
+            if det is None and source == "rgb":
+                self._rgb_heading = hint.heading_rad   # a heading, never a position: not tracked
+                source = "lidar"
         if det is not None and not (math.isfinite(det.riser_m) and math.isfinite(det.tread_m)):
             # a bare drop edge: where, but not what step -- the step can only
             # come from the prior, and all of it must
@@ -1645,7 +1765,17 @@ class StairSession:
             self._last_hit_at = captured_at
             self._steps = det.steps_seen
             self._source = source
+            self._camera = camera.name if source == "depth" and camera is not None else None
         self.ms += (time.perf_counter() - t0) * 1000.0
+
+    def summary(self) -> str:
+        """What each source saw, for the log."""
+        out = f"lidar {self.seen['lidar']}/{self.lidar_frames}"
+        if self.camera_frames or self.rgb_hints:
+            out += f", depth {self.seen['depth']}/{self.camera_frames}, rgb hints {self.rgb_hints}"
+        if self.notes:
+            out += "; " + "; ".join(self.notes)
+        return out
 
     def done(self, now: float) -> bool:
         cur = self.tracker.current
@@ -1658,7 +1788,12 @@ class StairSession:
         if cur is None:
             if self.frames == 0:
                 return None, self._skip_reason or "no_lidar"
-            return None, self._refused or "not_seen"
+            reason = self._refused or "not_seen"
+            if self._rgb_heading is not None:
+                # RGB alone: a heading, reported, never a detection
+                reason += (f"; rgb edges only, ascent heading {math.degrees(self._rgb_heading):+.0f} deg "
+                           f"in the body frame (mod 180, no position)")
+            return None, reason
         if not (math.isfinite(cur.riser_m) and math.isfinite(cur.tread_m)):
             return None, "no step measured"
         offset = None
@@ -1676,7 +1811,7 @@ class StairSession:
                 "width_m": None if width is None else round(width, 3),
                 "riser_m": round(cur.riser_m, 4), "tread_m": round(cur.tread_m, 4),
                 "steps_seen": int(self._steps), "confidence": round(float(cur.confidence), 3),
-                "source": self._source, "prior_offset": offset,
+                "source": self._source, "camera": self._camera, "prior_offset": offset,
                 "age_s": round(max(0.0, now - (self._last_hit_at if self._last_hit_at is not None else now)), 2)}, None
 
     def result_line(self, now: float) -> dict:
@@ -5190,8 +5325,14 @@ def main() -> int:
     from sensor_msgs.msg import PointCloud2
 
     stair_cfg = stair_mount_config()
-    stairs = {"session": None, "subscribed": False, "lidar": None, "depth": None, "imu": [], "warned": False}
+    stair_cams = stair_camera_config()      # [] unless NAV_CAMERA_SOURCES names robot: then as before
+    stairs = {"session": None, "subscribed": False, "lidar": None, "depth": None, "imu": [], "warned": False,
+              "cam": None, "cam_subs": [], "cam_depth": None, "cam_info": None, "cam_colour": None,
+              "cam_warned": False, "decoder_noted": False}
     stair_lock = threading.Lock()
+    if stair_cams:
+        _note("stairs detector: robot cameras " + ", ".join(c["name"] for c in stair_cams)
+              + " (NAV_CAMERA_SOURCES), read only while a detect_stairs runs")
 
     def on_stair_lidar(raw) -> None:
         if stairs["session"] is not None:
@@ -5200,6 +5341,76 @@ def main() -> int:
     def on_stair_depth(raw) -> None:
         if stairs["session"] is not None:
             stairs["depth"] = (raw, time.monotonic())
+
+    def on_stair_cam(key: str):
+        def on_frame(raw) -> None:
+            # arrival time, never the header: the robot stamps its camera
+            # frames with its own uptime (248 s in the 11-20 bag)
+            if stairs["session"] is not None:
+                stairs[key] = (raw, time.monotonic())
+        return on_frame
+
+    def stair_cam_subscribe(cfg: dict) -> None:
+        """The chosen camera's depth, camera_info and colour, for this
+        request only (stair_cam_unsubscribe drops them): a depth stream is
+        ~110 Mbit/s on the robot's wire, and all six image topics at once lost
+        >90 % of every stream (2026-11-16)."""
+        from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+
+        stair_cam_unsubscribe()          # a superseded request's, if it is still winding down
+        stairs["cam"] = cfg
+        subs = []
+        for key, topic, kind in (("cam_depth", cfg["depth"], Image), ("cam_info", cfg["info"], CameraInfo),
+                                 ("cam_colour", cfg["colour"], CompressedImage)):
+            try:
+                subs.append(node.create_subscription(kind, topic, on_stair_cam(key), qos_profile_sensor_data,
+                                                     callback_group=MutuallyExclusiveCallbackGroup(), raw=True))
+            except Exception as exc:  # noqa: BLE001 -- the camera is never required
+                _emit({"error": f"stairs camera {cfg['name']}: cannot subscribe {topic}: {exc!r}"})
+        stairs["cam_subs"] = subs
+
+    def stair_cam_unsubscribe() -> None:
+        subs, stairs["cam_subs"] = stairs["cam_subs"], []
+        for sub in subs:
+            try:
+                node.destroy_subscription(sub)
+            except Exception:  # noqa: BLE001 -- gone already
+                pass
+        stairs["cam"], stairs["cam_depth"], stairs["cam_colour"] = None, None, None
+
+    def stair_cam_frame(depth_newest, *, with_colour: bool = True):
+        """The chosen camera's newest depth frame as (points, origin, camera,
+        grey colour image | None), or None (stair_camera.depth_frame_cloud)."""
+        import stair_camera
+        from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+
+        cfg = stairs["cam"]
+        if cfg is None:
+            return None
+        camera = stair_depth_camera(cfg)
+        info = stairs["cam_info"]
+        if info is not None:
+            ci = deserialize_message(info[0], CameraInfo)
+            camera = stair_camera.camera_with_info(camera, list(ci.k), ci.width, ci.height)
+        msg = deserialize_message(depth_newest[0], Image)
+        cloud = stair_camera.depth_frame_cloud(msg.width, msg.height, msg.encoding, bytes(msg.data), camera,
+                                               big_endian=bool(msg.is_bigendian), step=msg.step)
+        if cloud is None:
+            if not stairs["cam_warned"]:
+                stairs["cam_warned"] = True
+                _emit({"error": f"stairs camera {cfg['name']}: depth frame not readable "
+                                f"({msg.encoding}, {msg.width}x{msg.height})"})
+            return None
+        gray = None
+        colour = stairs["cam_colour"]
+        if with_colour and colour is not None and time.monotonic() - colour[1] <= STAIR_FRAME_MAX_AGE_S:
+            gray = stair_camera.decode_gray(bytes(deserialize_message(colour[0], CompressedImage).data))
+            if gray is None and not stairs["decoder_noted"]:
+                stairs["decoder_noted"] = True
+                _note(f"stairs camera {cfg['name']}: no RGB hint ("
+                      + ("no JPEG decoder: OpenCV or Pillow" if stair_camera.jpeg_decoder() is None
+                         else "a colour frame did not decode") + ")")
+        return cloud[0], cloud[1], camera, gray
 
     def on_stair_imu(raw) -> None:
         if stairs["session"] is None:
@@ -5259,6 +5470,16 @@ def main() -> int:
         tr, ro = tf.transform.translation, tf.transform.rotation
         return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
 
+    def stair_pose_latest():
+        """The robot's map pose now (a camera frame's own stamp is the robot's
+        uptime, not this clock), or None."""
+        try:
+            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+        except Exception:  # noqa: BLE001 -- no map pose at all
+            return None
+        tr, ro = tf.transform.translation, tf.transform.rotation
+        return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
+
     def stair_depth_body():
         """The newest depth cloud in base_link (not levelled) and the camera's
         position there, or None."""
@@ -5277,25 +5498,68 @@ def main() -> int:
         origin = np.array([tr.x, tr.y, tr.z])
         return np.asarray(points, float) @ rot.T + origin, origin
 
-    def stair_frame(session: "StairSession", newest) -> None:
-        points, _, stamp = stair_cloud(newest[0])
-        pose = stair_pose_at(stamp)
-        if pose is None:
-            session.skip("no map pose at the cloud's time")
-            return
-        t = stamp.nanoseconds * 1e-9
-        half = STAIR_IMU_WINDOW_S / 2.0
-        with stair_lock:
-            samples = [s[1:] for s in stairs["imu"] if abs(s[0] - t) <= half]
-        depth = None
+    def stair_frame(session: "StairSession", newest, cam_newest=None) -> None:
+        """One frame: the lidar cloud `newest` (with the robot camera's depth
+        frame when one arrived within STAIR_CAMERA_DEPTH_MAX_AGE_S of it), or
+        -- `newest` None -- the camera's frame `cam_newest` alone, at the
+        robot's latest map pose (its stamp is the robot's uptime)."""
+        accel, points, pose = None, None, None
+        if newest is not None:
+            points, _, stamp = stair_cloud(newest[0])
+            pose = stair_pose_at(stamp)
+            if pose is None:
+                session.skip("no map pose at the cloud's time")
+                return
+            t = stamp.nanoseconds * 1e-9
+            half = STAIR_IMU_WINDOW_S / 2.0
+            with stair_lock:
+                samples = [s[1:] for s in stairs["imu"] if abs(s[0] - t) <= half]
+            accel = stair_accel_g(samples)
+        else:
+            pose = stair_pose_latest()
+            if pose is None:
+                session.skip("no map pose for the camera frame")
+                return
+        depth_points = depth_origin = ground = gray = camera = None
         if stair_cfg["depth_topic"]:
             try:
                 depth = stair_depth_body()
             except Exception as exc:  # noqa: BLE001 -- the depth camera is never required
                 depth = None
                 session.skip(f"depth unreadable: {exc!r}")
-        depth_points, depth_origin = depth if depth is not None else (None, None)
-        session.add(points, stair_accel_g(samples), pose, newest[1], depth_points, depth_origin)
+            depth_points, depth_origin = depth if depth is not None else (None, None)
+        elif cam_newest is not None:
+            try:
+                frame = stair_cam_frame(cam_newest)
+            except Exception as exc:  # noqa: BLE001 -- the robot camera is never required
+                frame = None
+                if not stairs["cam_warned"]:
+                    stairs["cam_warned"] = True
+                    _emit({"error": f"stairs camera unreadable: {exc!r}"})
+            if frame is not None:
+                depth_points, depth_origin, camera, gray = frame
+                ground = 0.0               # the robot camera's cloud is floor-referenced
+        if points is None and depth_points is None:
+            return
+        session.add(points, accel, pose, (newest or cam_newest)[1], depth_points, depth_origin,
+                    depth_ground_z=ground, rgb_gray=gray, camera=camera)
+
+    def stair_pick_camera(request: dict) -> "dict | None":
+        """The configured camera looking most nearly at the request's prior
+        edge (stair_camera.pick_camera), the first (front) without one."""
+        import stair_camera
+
+        p = request.get("prior")
+        edge = None
+        if p is not None and len(stair_cams) > 1:
+            pose = stair_pose_latest()
+            if pose is not None:
+                import stair_detector as sd
+
+                edge = sd._from_frame(pose, tuple(p["edge_mid_map"]))
+        cams = [stair_depth_camera(c) for c in stair_cams]
+        chosen = stair_camera.pick_camera(cams, edge)
+        return None if chosen is None else next(c for c in stair_cams if c["name"] == chosen.name)
 
     def run_detect_stairs(request: dict) -> None:
         """STAIRS DETECTION: always answered, null with a reason when not seen."""
@@ -5313,9 +5577,14 @@ def main() -> int:
             previous.superseded = True
         _note(f"detect_stairs {rid}: {request['direction']}, floor_z_m {request['floor_z_m']}, "
               f"prior {'yes' if request['prior'] else 'no'}, up to {request['timeout_s']:g} s")
-        last = None
+        last = last_cam = None
         try:
             stair_subscribe()
+            cam = None
+            if stair_cams and not stair_cfg["depth_topic"]:
+                cam = stair_pick_camera(request)
+                if cam is not None:
+                    stair_cam_subscribe(cam)
             while True:
                 now = time.monotonic()
                 if session.superseded:
@@ -5324,14 +5593,30 @@ def main() -> int:
                 if session.done(now):
                     break
                 newest = stairs["lidar"]
-                if newest is None or newest is last or now - newest[1] > STAIR_FRAME_MAX_AGE_S:
+                lidar_fresh = newest is not None and now - newest[1] <= STAIR_FRAME_MAX_AGE_S
+                cam_newest = stairs["cam_depth"] if cam is not None else None
+                cam_fresh = (cam_newest is not None and cam_newest is not last_cam
+                             and now - cam_newest[1] <= STAIR_CAMERA_DEPTH_MAX_AGE_S)
+                if lidar_fresh and newest is not last:
+                    # the lidar clocks the frames while it is publishing
+                    last = newest
+                    pair = cam_newest if cam_fresh else None
+                    if pair is not None:
+                        last_cam = pair
+                    started = time.monotonic()
+                    stair_frame(session, newest, pair)
+                elif not lidar_fresh and cam_fresh:
+                    # no lidar cloud: the camera alone (it stands in)
+                    last_cam = cam_newest
+                    started = time.monotonic()
+                    stair_frame(session, None, cam_newest)
+                else:
                     time.sleep(0.05)
                     continue
-                last = newest
-                started = time.monotonic()
-                stair_frame(session, newest)
                 pause = 1.0 / STAIR_DETECT_HZ - (time.monotonic() - started)
                 time.sleep(max(0.0, min(pause, session.deadline - time.monotonic())))
+            if session.frames:
+                _note(f"detect_stairs {rid}: {session.summary()}")
             _emit(session.result_line(time.monotonic()))
         except Exception as exc:  # noqa: BLE001 -- the parent must hear an answer
             _emit({"error": f"detect_stairs failed: {exc!r}"})
@@ -5340,6 +5625,7 @@ def main() -> int:
             with stair_lock:
                 if stairs["session"] is session:
                     stairs["session"], stairs["lidar"], stairs["depth"] = None, None, None
+                    stair_cam_unsubscribe()
 
     clear_group = MutuallyExclusiveCallbackGroup()
     clear_clients = {service: node.create_client(ClearEntireCostmap, service, callback_group=clear_group)

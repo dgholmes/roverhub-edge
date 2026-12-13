@@ -1,5 +1,99 @@
 # 23 — Stairs missions: the stairs controller on hardware
 
+## 000. 2026-12-13: the robot's own cameras in the stairs detector (off by default)
+
+The line-up before each flight asks the stairs detector where the flight is.
+Until now only the backpack lidar answered, and it cannot see what is right
+in front of the feet: at 20:40 on 2026-12-13, from the PICT 2F–3F landing,
+standing about 0.55 m before flight 2's first riser and facing it, it saw
+nothing (detect_stairs 9–12 `not_seen`). The X1's front depth module sits
+lower (≈ 0.29 m, 12.4° nose down) and sees exactly that patch. It can now
+**stand in** for the lidar, not only refine it.
+
+**Turning it on.** `NAV_CAMERA_SOURCES=robot` in `robot_bridge/.env` (the one
+camera switch; the survey's camera recorder reads it too), then restart the
+bridge. `STAIR_CAMERAS` picks the modules (`front` by default, `rear`,
+`front,rear`, `off`). Without it, or with a camera that sends nothing, the
+detector is the lidar alone, exactly as before.
+
+**What runs** (`nav_relay_process` STAIRS DETECTION, `stair_camera.py`):
+
+- Only while a `detect_stairs` request is open, the relay subscribes to ONE
+  depth module on the robot's ROS graph — `/camera/camera2/*` (front) or
+  `/camera/camera3/*` (rear): `image_depth` (16UC1 mm), `camera_info`,
+  `image_compressed` — and destroys the subscriptions when the request is
+  answered. One stream is ~110 Mbit/s on the robot's wire; all six image
+  topics at once lost > 90 % of every stream (2026-11-16). No SDK import:
+  these are standard `sensor_msgs`, the same topics the survey bags record.
+- **Which module:** the one looking most nearly at the map's flight; the
+  front one without a prior. Going up and at the foot that is the front
+  one; the robot descends facing forward, so going down too. The rear one
+  helps only when the next flight is **behind** the robot — a U-turn
+  landing before it turns round — and is unmeasured (below), so it is not
+  in the default.
+- Each depth frame (every 4th pixel: ~19 k points) becomes a cloud in
+  base_link with the floor at z = 0, through the module's mount
+  (`STAIR_CAMERA_<FRONT|REAR>_*`) and `camera_info`'s intrinsics (the front
+  module's 11-20 figures when none has arrived). The floor height comes from
+  the mount, not from the image: on the dark office floor on 11-16 the depth
+  modules returned no floor at all.
+- **Frames:** while the lidar publishes, it clocks the frames at 2 Hz and the
+  newest depth frame (arrived within 0.5 s) rides with each. With **no fresh
+  lidar cloud**, each new depth frame is a frame of its own, at the robot's
+  latest map pose. The robot stamps its camera frames with its own uptime
+  (248 s into the 11-20 bag), so the header time is never used.
+- **Fusion** (`stair_camera.fuse`): one source seeing the flight is used;
+  depth alone is reported with its confidence × 0.8
+  (`DEPTH_ALONE_CONFIDENCE`: it has been checked on one real flight). Both
+  seeing it and agreeing (edges ≤ 0.30 m, headings ≤ 10°): lidar leads going
+  up, depth going down, as before. Both seeing it and **disagreeing** (glass,
+  a tilted landing the lidar reads badly, furniture the camera reads as
+  steps): the one the map's flight agrees with wins; with no prior, or a
+  prior that agrees with both or neither, the direction's leader. The
+  alignment still refuses any detection whose `prior_offset.agrees` is false,
+  whichever sensor made it.
+- **RGB** (the module's colour JPEG, decoded with OpenCV or Pillow if the
+  host has one — neither is in `requirements.txt`; without one the hint is
+  skipped and logged once): it nudges an agreeing heading. Alone it is never
+  a detection: the answer stays null and the reason gains
+  `rgb edges only, ascent heading … (mod 180, no position)`. It fires on
+  almost any parallel lines (98 % of the 11-20 frames).
+- The answer's `source` says `lidar` or `depth`, and the new `camera` field
+  `front` / `rear` when depth was used. Every answered request logs what each
+  source saw: `detect_stairs N: lidar 0/6, depth 5/6, rgb hints 6; depth alone`.
+
+**Tested** (`tests/test_stair_cameras.py`): the landing case above (lidar
+`not_seen`, front depth confirms the flight at 0.55 m and 0.9 m from the
+nose); camera-only frames; real frames from the 11-20 bag
+(`tests/fixtures/stair_depth_frames_20261120.npz`, 238 KB) — the real flight
+confirmed by depth alone at 2.83 m, riser 0.15–0.16, tread 0.22; the couch and
+the glossy floor not stairs, either way; the real colour frame's heading
+within 5° of depth's; no cameras configured → the same answers as before.
+
+**Not verified, owed before relying on it:**
+
+- **Nothing on the robot yet.** The relay's ROS half needs rclpy and a robot:
+  run it at the 2F–3F landing first, with `journalctl` capturing the
+  `detect_stairs N:` lines.
+- **The front module's x** (0.30 m ahead of base_link) is a guess; its height,
+  pitch and roll were measured from the floor in the 11-20 bag. An error in x
+  moves every edge the camera reports by the same amount along the robot.
+  Measure it with a tape, or by detecting the same flight with the lidar
+  and the camera from 1.5–2 m (both see it there) and setting x so the edges
+  agree.
+- **The rear module is not measured at all** (the front's figures turned
+  round). Record it on level floor and run `tools/replay_stair_camera.py` on
+  `camera3` (that tool reads `camera2`; change the topic), which fits height,
+  pitch and roll from the floor.
+- **The pose for a camera-only frame** is the robot's latest map pose, not the
+  pose at capture: fine standing at the standoff, up to ~0.1 m off for a
+  frame taken walking at 0.3 m/s.
+- **Bandwidth and CPU on the Jetson** with Nav2 and the lidar running: one
+  depth stream plus colour for a few seconds per flight. Unmeasured.
+- **Whether the colour image shares the depth image's field of view** closely
+  enough: its intrinsics are taken as the depth image's, scaled. RGB only
+  nudges a heading, by at most a quarter of an 8° difference.
+
 ## 00. 2026-12-12: `STAIRS_MODE=hybrid` is the default
 
 Three ways to walk a staircase, chosen by `STAIRS_MODE` (only with
@@ -313,6 +407,12 @@ only. Its front depth module (`/camera/camera2/image_depth`, 640×480 16UC1 mm,
   (blinds, tiles, shelves), and disagrees with depth by up to 90° on the
   flight: it is a tie-breaker for a detection, never evidence of one.
 
+These frames now feed the live path too (§000): 11 of them (the flight, the
+couch, the glossy floor, every 4th pixel) are the test fixture
+`robot_bridge/tests/fixtures/stair_depth_frames_20261120.npz`. The couch
+frames are at 817.7, 818.3 and 822.2 s (found by re-running the lidar's
+parameters, which still read it as a 3-step flight 1.5–1.9 m ahead).
+
 CSV and plot: `docs/research-notes/_inbox/2026-12-12-stair-camera-replay.*`.
 
 **Capturing camera frames at the stairs** (nothing has been recorded there
@@ -578,6 +678,11 @@ instantly, on a flight too. Use it only when the robot is about to fall.
 | `STAIRS_DESCEND_VX` | `0.2` | Controller: the descent's steady forward speed on a flight (m/s; ≈ `/joy` stick 0.45) |
 | `STAIRS_FLIGHT_BURST_WZ` | `1.0` | Controller: the yaw rate of a steering burst on a flight (rad/s; ≈ turn stick 0.77) |
 | `STAIRS_LIDAR_STANDING_HEIGHT_M` | `0.567` | The lidar's height above the floor standing, for the stairs detector |
+| `NAV_CAMERA_SOURCES` | off | `robot`: the stairs detector may read the robot's depth modules (§000). The one camera switch |
+| `STAIR_CAMERAS` | `front` | Which depth modules: `front`, `rear`, `front,rear`, `off` (only with `NAV_CAMERA_SOURCES=robot`) |
+| `STAIR_CAMERA_FRONT_X_M` / `_Y_M` / `_HEIGHT_M` / `_PITCH_DEG` / `_ROLL_DEG` / `_YAW_DEG` | `0.30` / `0` / `0.29` / `12.4` / `1.8` / `0` | Front depth module's mount (height over the floor; x not measured) |
+| `STAIR_CAMERA_REAR_…` | `-0.30` / `0` / `0.29` / `12.4` / `0` / `180` | Rear module's mount: not measured |
+| `STAIR_DEPTH_TOPIC` | empty | A depth camera's PointCloud2 instead (any frame TF knows); when set the robot's modules are not read |
 
 The staircase comes from START_MISSION's `staircases` param (the backend sends the
 entries the route uses), else from `staircases.json` beside the map's `zones.json`, which
