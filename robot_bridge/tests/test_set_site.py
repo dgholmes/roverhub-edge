@@ -364,7 +364,9 @@ def test_the_site_move_lock_never_holds_a_stop():
                       # Return home walks like NAV_GOTO (0.0.33).
                       "RETURN",
                       # Changing floor reloads the map servers (0.0.45).
-                      "SET_FLOOR"}
+                      "SET_FLOOR",
+                      # A connection mode switch restarts the bridge (0.0.49).
+                      "SET_CONNECTION_MODE"}
     for stop in ("ESTOP", "RESET_ESTOP", "STOP_MISSION", "RELEASE_CONTROL", "NAV_CANCEL", "STOP_SURVEY",
                  "SET_STATE", "DRIVE"):
         assert stop not in locked

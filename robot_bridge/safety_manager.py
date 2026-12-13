@@ -134,6 +134,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # The idle safe stop (0.0.47) is a supervisor's setting for the robot,
     # like Greeter mode's: never a program's.
     "SET_IDLE_TIMEOUT",
+    # Switching the connection mode (0.0.49) restarts the bridge onto another
+    # broker, like SET_SITE: a person's, and refused while a run exists.
+    "SET_CONNECTION_MODE",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -179,7 +182,10 @@ SURVEY_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MISSI
                                          # would end half-recorded (0.0.29).
                                          "SET_SITE",
                                          # Nor map servers to swap (0.0.45).
-                                         "SET_FLOOR"})
+                                         "SET_FLOOR",
+                                         # Nor a bridge to restart onto
+                                         # another broker (0.0.49).
+                                         "SET_CONNECTION_MODE"})
 
 # While a map is being sent to the robot (map_sync.py, SYNC_MAP, 0.0.26) its
 # map files are being replaced and reloaded, so nothing may start that walks
@@ -196,7 +202,9 @@ MAP_SYNC_LOCKED_COMMAND_TYPES = frozenset({"NAV_GOTO", "NAV_RESOLVE", "START_MIS
                                            # Return home walks like NAV_GOTO (0.0.33).
                                            "RETURN",
                                            # Changing floor reloads the map servers (0.0.45).
-                                           "SET_FLOOR"})
+                                           "SET_FLOOR",
+                                           # A mode switch restarts the bridge (0.0.49).
+                                           "SET_CONNECTION_MODE"})
 
 # Settings that move nothing and need neither the robot nor its battery:
 # finding what moved in a survey (the device's CPU, not the robot), and the
@@ -262,7 +270,15 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
                                    # from anyone and at any battery. Under the
                                    # E-Stop latch it is refused like every
                                    # setting here (the convention).
-                                   "SET_IDLE_TIMEOUT"})
+                                   "SET_IDLE_TIMEOUT",
+                                   # The connection mode (0.0.49): roverhub-mode
+                                   # switches the device's broker and restarts
+                                   # the bridge; it moves nothing. Not
+                                   # owner-gated: taking control first would
+                                   # make the robot busy, and the switch would
+                                   # refuse itself. The handler refuses it
+                                   # unless the robot is idle.
+                                   "SET_CONNECTION_MODE"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -324,6 +340,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "SET_GREETER",
     # Nor does setting the device clock (0.0.40).
     "SYNC_CLOCK",
+    # Nor does switching the connection mode (0.0.49).
+    "SET_CONNECTION_MODE",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",

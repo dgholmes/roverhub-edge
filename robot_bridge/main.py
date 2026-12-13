@@ -26,6 +26,7 @@ from command_intake import CommandIntake, refuse
 from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
+from connection_mode import ConnectionMode, ModePaths
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
 from floors import active_placements
@@ -1137,6 +1138,16 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         logger.error("robot unreachable at start -- starting with the robot link down: %s",
                      adapter.link_down_reason)
     leg_config_detector.robot_type = adapter.robot_type
+    # The connection mode (0.0.49): reported in every registration, switched
+    # by SET_CONNECTION_MODE. Whether sudo lets this bridge ask for a switch
+    # is checked once, here, off the loop (a sudo subprocess).
+    connection_mode = ConnectionMode(ModePaths(bridge_dir=Path(__file__).resolve().parent))
+    if await asyncio.to_thread(connection_mode.check_console_switch):
+        logger.info("connection mode: %s; the console can switch it", connection_mode.mode())
+    else:
+        logger.info("connection mode: %s; the console cannot switch it (no sudoers rule for roverhub-mode, "
+                    "guide 27)", connection_mode.mode())
+    connection.connection_mode_source = connection_mode.report
     connection.connect()
 
     def publish_registration() -> None:
@@ -1578,6 +1589,10 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # Applied to the IdleMonitor built below; no command is delivered
         # before it exists (the intake is wired after it).
         idle_timeout_changed=lambda seconds: apply_idle_timeout(seconds),
+        connection_mode=connection_mode,
+        # Retained, so the console the robot is about to leave keeps where it
+        # went (last_switch: requested) after the bridge has gone.
+        connection_mode_requested=publish_registration,
     )
     # The stairs controller (spec 2026-12-10): off unless STAIRS_ENABLED=true.
     # Its staircases come from the map's own staircases.json beside zones.json.

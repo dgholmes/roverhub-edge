@@ -29,7 +29,14 @@
 #      roverhub-mode puts it in place in cloud mode and removes it in dev
 #   6. writes the network failover's cloud overlay,
 #      /etc/roverhub-net-failover.cloud.conf (the server checks), if absent
-#   7. installs scripts/roverhub-mode as /usr/local/sbin/roverhub-mode
+#   7. installs scripts/roverhub-mode as /usr/local/sbin/roverhub-mode, and
+#      /etc/sudoers.d/roverhub-mode: the bridge's user (robot_bridge/.env's
+#      owner) may run exactly `roverhub-mode request cloud` and `... request
+#      dev` without a password -- the console's Move to cloud / Move to dev
+#      (SET_CONNECTION_MODE). Checked with `visudo -cf` before it lands; a
+#      bad file in /etc/sudoers.d would break every sudo on the device.
+#      Re-run this script after an update that changes roverhub-mode: the
+#      installed copy is not refreshed by update_edge.sh
 #   8. runs `roverhub-mode init`: robot_bridge/.env's broker, backend, key and
 #      video bind move into robot_bridge/mode-dev.env, and the mode is dev --
 #      nothing about the device changes
@@ -77,6 +84,9 @@ FW_UNIT="roverhub-cloud-firewall.service"
 GO2RTC_STAGED="/etc/roverhub/go2rtc-cloud.conf"
 FAILOVER_CLOUD="/etc/roverhub-net-failover.cloud.conf"
 MODE_BIN="/usr/local/sbin/roverhub-mode"
+SUDOERS_FILE="/etc/sudoers.d/roverhub-mode"
+# Who may ask for a switch: the user the bridge runs as, which owns its .env.
+SUDOERS_USER="${SUDOERS_USER:-$(stat -c %U "$BRIDGE/.env" 2>/dev/null || true)}"
 
 _say() { printf '  %-8s %-22s %s\n' "$1" "$2" "${3:-}"; }
 
@@ -87,6 +97,13 @@ done
 
 # Everything that needs root, as one script: run as-is, or printed for a human
 # to run where sudo wants a password.
+# A dry run may be read anywhere, with no .env: show the usual user.
+if [ -z "$SUDOERS_USER" ] && [ -n "$DRY_RUN" ]; then SUDOERS_USER=rover; fi
+if [[ ! "$SUDOERS_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || [ "$SUDOERS_USER" = root ]; then
+    _say FAIL sudoers "can't tell the bridge's user from $BRIDGE/.env's owner ('$SUDOERS_USER') -- set SUDOERS_USER"
+    exit 1
+fi
+
 steps() {
     cat <<EOF
 set -euo pipefail
@@ -177,6 +194,25 @@ FAILOVER
 install -m 755 "$EDGE_PATH/scripts/roverhub-mode" $MODE_BIN
 sed -i 's|^EDGE_DEFAULT=.*|EDGE_DEFAULT="$EDGE_PATH"|' $MODE_BIN
 
+# 7b. The console's switch: the bridge's user may run exactly these two
+#     command lines as root, nothing else -- no --force, init or status, no
+#     SETENV, and the environment reset (roverhub-mode reads test overrides
+#     from it). Validated before it lands.
+sudoers_tmp="\$(mktemp)"
+cat > "\$sudoers_tmp" <<'SUDOERS'
+# roverhub-mode from the console (scripts/install_cloud_mode.sh; SET_CONNECTION_MODE).
+# Exactly these two command lines: no --force, init or status, no SETENV.
+Defaults!$MODE_BIN env_reset
+$SUDOERS_USER ALL=(root) NOPASSWD: $MODE_BIN request cloud, $MODE_BIN request dev
+SUDOERS
+if ! visudo -cf "\$sudoers_tmp" >/dev/null; then
+    rm -f "\$sudoers_tmp"
+    echo "the sudoers rule did not pass visudo -c; not installed (the console cannot switch modes)" >&2
+    exit 1
+fi
+install -m 0440 -o root -g root "\$sudoers_tmp" $SUDOERS_FILE
+rm -f "\$sudoers_tmp"
+
 # 8. Move the device over to modes (idempotent; the mode stays as it is).
 $MODE_BIN init
 
@@ -202,7 +238,10 @@ finish() {
     echo
     env_lines
     echo
-    echo "  3. sudo roverhub-mode cloud    (and back: sudo roverhub-mode dev)"
+    echo "  3. sudo roverhub-mode cloud    (and back: sudo roverhub-mode dev),"
+    echo "     or from the console: Fleet > Edge device > Connection > Move to cloud."
+    echo "     The bridge sees the console switch only after it restarts:"
+    echo "     sudo systemctl restart roverhub-bridge (with the robot idle)."
     echo
     if grep -qE "^[[:space:]]*WIFI_(PROBE_TARGETS|REQUIRE_WG_HANDSHAKE)=.*(wg0|\b${VM_IP//./\\.}\b)" \
         /etc/roverhub-net-failover.conf 2>/dev/null; then
@@ -265,6 +304,7 @@ _say OK firewall "$FW_UNIT installed (roverhub-mode starts it in cloud mode)"
 _say OK go2rtc "cloud drop-in staged at $GO2RTC_STAGED"
 _say OK failover "$FAILOVER_CLOUD"
 _say OK switch "$MODE_BIN (mode: $(head -n 1 /etc/roverhub/mode 2>/dev/null || echo none))"
+_say OK sudoers "$SUDOERS_FILE ($SUDOERS_USER: roverhub-mode request cloud|dev)"
 
 echo
 echo "This device's WireGuard PUBLIC key -- add it as the server's peer $TUNNEL_ADDR/32:"

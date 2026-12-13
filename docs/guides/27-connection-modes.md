@@ -56,6 +56,48 @@ the tunnel. That works, just through the server. Nothing moves a connected robot
 robot idle, `sudo systemctl restart roverhub-bridge` makes it reconnect, now to the computer on the local
 network.
 
+### 2.1 From the console
+
+Fleet › the robot › **Edge device** › **Connection** shows the mode, the tunnel, and the last switch with its
+outcome. The button under it, **Move to the cloud…** or **Move to the site network…**, asks for a confirm and
+then does the same switch as `sudo roverhub-mode cloud|dev` above. Needs schema 0.0.49 on the robot and on
+the backend the console uses, and the `configure` permission (engineers).
+
+What happens:
+
+1. The bridge refuses unless the robot is idle: no mission, nobody holding control, no walk, survey, map
+   sync or site move, no E-Stop. The refusal says which.
+2. It runs `sudo -n roverhub-mode request cloud|dev`. That runs the switch's own checks (the tunnel
+   handshake, the key, perception set up) and refuses with the reason if one fails. Otherwise it schedules
+   the switch as a transient unit, `roverhub-mode-switch`, 5 s later, and the console shows **Switching…**.
+3. The switch then runs as above: the bridge restarts, and the robot leaves this console if it reaches the
+   new broker. If it doesn't within 60 s, the previous mode comes back. The robot then returns to this
+   console and shows **switched back**, with the reason.
+
+The console the robot leaves never sees the result. The robot reports it on the console it reaches:
+`/etc/roverhub/mode-last-switch` holds the last switch (`from`, `to`, `at`, `outcome`, `reason`), and the bridge
+sends it in its registration. Outcomes: `requested`, `switching`, `switched`, `reverted`, `refused`. The same
+file is written by a switch over SSH, so the console always shows the last one, whoever made it.
+
+**What the bridge may run as root, and nothing else.** `install_cloud_mode.sh` writes
+`/etc/sudoers.d/roverhub-mode`:
+
+```
+Defaults!/usr/local/sbin/roverhub-mode env_reset
+rover ALL=(root) NOPASSWD: /usr/local/sbin/roverhub-mode request cloud, /usr/local/sbin/roverhub-mode request dev
+```
+
+The user is the owner of `robot_bridge/.env`. It has no `--force`, no `SETENV`, and no other subcommand.
+The installer checks the file with `visudo -cf` before installing it (mode 0440); a file that fails the check is
+never put in place.
+
+**The bridge checks the rule when it starts** (`sudo -n -l`). So after installing the rule or changing it,
+restart the bridge once, robot idle: `sudo systemctl restart roverhub-bridge`. Until then the console says
+"not set up for switching from the console".
+
+**After an update** that changes `roverhub-mode` or the installer, run `install_cloud_mode.sh` again with the
+same arguments. It is safe to repeat, and it puts the current rule and script in place.
+
 ## 3. What the server lets through
 
 The server is the hub. Between devices it allows only:
@@ -138,7 +180,9 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
    - brings the tunnel up;
    - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
    - runs `roverhub-mode init`. The four connection settings move from `robot_bridge/.env` to
-     `robot_bridge/mode-dev.env`, unchanged, and the mode is `dev`. Nothing changes in how the robot behaves.
+     `robot_bridge/mode-dev.env`, unchanged, and the mode is `dev`. Nothing changes in how the robot behaves;
+   - installs the sudoers rule that lets the console switch the mode (§2.1), checked with `visudo` before
+     it is put in place.
 4. **Register the robot on the server** with the public key the installer printed (public, so it is safe to
    copy):
 
@@ -190,6 +234,10 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 | Dev mode on LTE, the robot is on no console | no dev computer answered: is your computer's tunnel on, with `AllowedIPs = 10.66.0.0/24`, and its firewall open (§4.1)? On the robot: `grep roverhub-cloud /etc/hosts` |
 | The bridge won't start: "still sets CLOUD_MQTT_URL in .env" | someone put a connection setting back into `.env`; it belongs in `mode-dev.env` / `mode-cloud.env` |
 | Video plays in the dev console only on the local network | your computer's `AllowedIPs` is still `10.66.0.1/32` |
+| Console: "not set up for switching from the console" | no sudoers rule, or the bridge started before it was installed. `sudo -l -U rover` should list `roverhub-mode request`; if not, re-run `install_cloud_mode.sh`. Then restart the bridge |
+| Console: "the edge computer refused the switch: …" | `roverhub-mode request` failed its checks; the text after the colon is its reason, the same as over SSH |
+| Console: stuck on **Switching…** | the robot reached the other console (look there), or the switch is still running. On the robot: `sudo roverhub-mode status` shows the last switch; `journalctl -u roverhub-mode-switch -t roverhub-mode` shows the run |
+| Console: "update the edge device … needs 0.0.49" | the backend refuses the command for an older bridge: deploy master to the robot |
 
 ## Checks
 
@@ -199,3 +247,8 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 - [ ] dev on LTE alone (WiFi off): the Mac or office PC console, through the tunnel, with video
 - [ ] a switch to a mode that can't connect reverts within about 60 s and says why
 - [ ] a reboot keeps the mode
+- [ ] Fleet › Edge device › Connection shows the mode and "Move to the cloud…" is enabled on an idle robot
+- [ ] from the dev console, Move to the cloud: the robot shows on the server console, which shows the last
+      switch as `switched`
+- [ ] from the server console, Move to the site network: it comes back to the dev console
+- [ ] while someone holds control, the button is disabled and says why

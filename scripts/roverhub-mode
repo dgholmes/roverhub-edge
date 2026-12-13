@@ -5,6 +5,7 @@
 #   sudo roverhub-mode cloud [--force]
 #   sudo roverhub-mode dev   [--force]
 #   sudo roverhub-mode init
+#   sudo roverhub-mode request cloud|dev    (the bridge's, from the console)
 #
 # Installed by scripts/install_cloud_mode.sh as /usr/local/sbin/roverhub-mode;
 # root's tool, so plain bash and coreutils, no venv. Design: the root repo's
@@ -35,7 +36,16 @@
 #      `broker=connected:<the new broker>`; if it never does, it puts the
 #      previous mode back, says why and exits 1. A switch cannot strand a robot.
 # One journal line per switch (logger -t roverhub-mode). No key is ever read
-# into output: keys are only tested for being non-empty.
+# into output: keys are only tested for being non-empty. Every switch also
+# leaves /etc/roverhub/mode-last-switch (record_switch: from, to, at, outcome,
+# reason), which the bridge reports to the console.
+#
+# `request cloud|dev` is the console's way in (SET_CONNECTION_MODE, schema
+# 0.0.49): the bridge runs it through sudo, it checks as a switch does, then
+# starts the switch in a transient unit 5 s later and returns, because the
+# switch restarts the bridge and would take a child of it down. Design: the
+# root repo's docs/superpowers/specs/2026-12-13-connection-mode-from-the-
+# console-design.md.
 #
 # `init` moves a device over: the four settings leave robot_bridge/.env for
 # mode-dev.env (values kept; .env.bak first) and the mode becomes dev, so
@@ -47,7 +57,9 @@
 #   SYSTEMCTL WG LOGGER JOURNALCTL CHOWN, ROVERHUB_MODE_FILE ROVERHUB_BRIDGE_DIR
 #   ROVERHUB_PERCEPTION_DIR ROVERHUB_HOSTS ROVERHUB_ETC (for /etc/roverhub and
 #   the systemd drop-in dir), ROVERHUB_MODE_WAIT_S ROVERHUB_MODE_POLL_S
-#   ROVERHUB_MODE_REVERT_WAIT_S, ROVERHUB_MODE_ALLOW_NONROOT=1.
+#   ROVERHUB_MODE_REVERT_WAIT_S, ROVERHUB_MODE_ALLOW_NONROOT=1, SYSTEMD_RUN,
+#   ROVERHUB_LAST_SWITCH, ROVERHUB_MODE_REQUEST_DELAY_S. None crosses sudo:
+#   the sudoers rule keeps env_reset and has no SETENV.
 set -uo pipefail
 
 # The device's checkout; scripts/install_cloud_mode.sh rewrites this line.
@@ -67,6 +79,13 @@ WAIT_S="${ROVERHUB_MODE_WAIT_S:-60}"
 POLL_S="${ROVERHUB_MODE_POLL_S:-1}"
 REVERT_WAIT_S="${ROVERHUB_MODE_REVERT_WAIT_S:-15}"
 HANDSHAKE_MAX_S=180
+LAST_SWITCH="${ROVERHUB_LAST_SWITCH:-$ROVERHUB_ETC/roverhub/mode-last-switch}"
+SYSTEMD_RUN="${SYSTEMD_RUN:-systemd-run}"
+REQUEST_DELAY_S="${ROVERHUB_MODE_REQUEST_DELAY_S:-5}"
+SWITCH_UNIT="roverhub-mode-switch"
+# This script, for the switch `request` schedules (/usr/local/sbin/roverhub-mode
+# once installed).
+SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
 
 STAGED_DROPIN="$ROVERHUB_ETC/roverhub/go2rtc-cloud.conf"
 DROPIN_DIR="$ROVERHUB_ETC/systemd/system/roverhub-go2rtc.service.d"
@@ -91,6 +110,7 @@ usage: $PROG status
        $PROG cloud [--force]
        $PROG dev [--force]
        $PROG init
+       $PROG request cloud|dev   (the bridge's, through sudo)
 EOF
     exit 2
 }
@@ -255,6 +275,16 @@ cmd_status() {
     fi
     entry="$(hosts_entry)"
     say "roverhub-cloud: ${entry:-not in $HOSTS}"
+    if [ -f "$LAST_SWITCH" ]; then
+        local f t o r a
+        f="$(sed -n 's/^from=//p' "$LAST_SWITCH" | head -n 1)"
+        t="$(sed -n 's/^to=//p' "$LAST_SWITCH" | head -n 1)"
+        o="$(sed -n 's/^outcome=//p' "$LAST_SWITCH" | head -n 1)"
+        r="$(sed -n 's/^reason=//p' "$LAST_SWITCH" | head -n 1)"
+        a="$(sed -n 's/^at=//p' "$LAST_SWITCH" | head -n 1)"
+        a="$(date -d "@$a" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$a")"
+        say "last switch: $f -> $t $o at $a${r:+ ($r)}"
+    fi
 }
 
 # --- init -----------------------------------------------------------------------
@@ -465,8 +495,92 @@ last_refusal() {
         | grep 'roverhub mode: REFUSED' | tail -n 1
 }
 
+# The record of the last switch (/etc/roverhub/mode-last-switch, 644): what
+# the bridge reports to the console as BridgeRegistration.connection_mode.
+# last_switch, so the console a robot leaves and the one it reaches can both
+# say what happened. key=value lines, no key and nothing from a mode file:
+#   from=dev  to=cloud  at=<epoch s>  outcome=requested|switching|switched|
+#   reverted|refused  reason=<one line, at most 300 characters>
+# Written atomically; a failure to write it is a warning, never fatal.
+record_switch() {
+    local from="$1" to="$2" outcome="$3" reason="${4:-}" dir tmp
+    reason="$(printf '%s' "$reason" | tr '\r\n' '  ' | cut -c1-300)"
+    dir="$(dirname "$LAST_SWITCH")"
+    mkdir -p "$dir" 2>/dev/null || { warn "could not write $LAST_SWITCH"; return 0; }
+    tmp="$(mktemp "$dir/.last-switch.XXXXXX" 2>/dev/null)" || { warn "could not write $LAST_SWITCH"; return 0; }
+    if printf 'from=%s\nto=%s\nat=%s\noutcome=%s\nreason=%s\n' \
+            "$from" "$to" "$(date +%s)" "$outcome" "$reason" >"$tmp" \
+        && chmod 644 "$tmp" && mv -f "$tmp" "$LAST_SWITCH"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    warn "could not write $LAST_SWITCH"
+}
+
+# Everything a switch to $1 from $2 needs, checked before anything is touched
+# (steps 1 and 2): the same checks for a switch and for `request`, so the
+# console and SSH cannot disagree. Returns 1 with FAIL_MSG set; sets
+# SWITCH_HOST (the target's broker host) and PREV_HOST (the current one's).
+FAIL_MSG=""
+SWITCH_HOST=""
+PREV_HOST=""
+check_switch() {
+    local target="$1" prev="$2" force="$3" file left age text busy line
+    FAIL_MSG=""
+    # 1. Before touching anything.
+    file="$BRIDGE_DIR/mode-$target.env"
+    [ -f "$file" ] || { FAIL_MSG="no $file -- the $target mode is not set up on this device"; return 1; }
+    has_value "$file" CLOUD_MQTT_URL || { FAIL_MSG="$file has no CLOUD_MQTT_URL"; return 1; }
+    has_value "$file" CLOUD_API_KEY \
+        || { FAIL_MSG="$file has an empty CLOUD_API_KEY -- put this robot's $target key in it"; return 1; }
+    if [ "$target" = cloud ]; then
+        has_value "$file" CLOUD_API_URL || { FAIL_MSG="$file has no CLOUD_API_URL"; return 1; }
+        has_value "$file" VIDEO_STREAM_HOST || { FAIL_MSG="$file has no VIDEO_STREAM_HOST"; return 1; }
+    fi
+    # shellcheck disable=SC2086
+    left="$(settings_in "$BRIDGE_DIR/.env" $SETTINGS | tr '\n' ' ')"
+    if [ -n "$left" ]; then
+        FAIL_MSG="$BRIDGE_DIR/.env still sets ${left}-- the bridge would refuse to start; they belong in the mode files only"
+        return 1
+    fi
+    SWITCH_HOST="$(url_host "$(env_value "$file" CLOUD_MQTT_URL)")"
+    PREV_HOST=""
+    if [ -f "$BRIDGE_DIR/mode-$prev.env" ] && line="$(env_value "$BRIDGE_DIR/mode-$prev.env" CLOUD_MQTT_URL)"; then
+        PREV_HOST="$(url_host "$line")"
+    fi
+    if [ "$target" = cloud ]; then
+        [ -f "$STAGED_DROPIN" ] || { FAIL_MSG="no $STAGED_DROPIN -- run scripts/install_cloud_mode.sh first"; return 1; }
+        unit_installed "$FW_UNIT" \
+            || { FAIL_MSG="$FW_UNIT is not installed -- run scripts/install_cloud_mode.sh first"; return 1; }
+        if unit_installed "$PERCEPTION_UNIT" \
+            && ! "$SYSTEMCTL" cat "$PERCEPTION_UNIT" 2>/dev/null | grep -q 'start_perception\.sh'; then
+            FAIL_MSG="perception's installed unit predates connection modes and would stay on the dev broker -- re-install it (scripts/install_perception.sh) first"
+            return 1
+        fi
+        age="$(handshake_age)" || { FAIL_MSG="wg0 is not up (wg-quick@wg0) -- cloud mode needs the tunnel"; return 1; }
+        if [ "$age" = never ] || [ "$age" -gt "$HANDSHAKE_MAX_S" ]; then
+            FAIL_MSG="no tunnel handshake: wg0 has not shaken hands with the server in the last $HANDSHAKE_MAX_S s (last: $age) -- is the server's peer set up, and UDP 51820 open?"
+            return 1
+        fi
+    fi
+
+    # 2. Not while busy.
+    if bridge_active; then
+        text="$(status_text)"
+        busy="$(status_part "$text" busy)"
+        if [ -z "$busy" ]; then
+            [ -n "$force" ] || { FAIL_MSG="can't tell whether the bridge is busy (its status has no busy=) -- --force to switch anyway"; return 1; }
+            warn "--force: the bridge's status says nothing about busy; switching anyway"
+        elif [ "$busy" != no ]; then
+            [ -n "$force" ] || { FAIL_MSG="the bridge is busy ($busy): end the run or release control first, or --force for a bridge that is already broken"; return 1; }
+            warn "--force: switching while busy ($busy)"
+        fi
+    fi
+    return 0
+}
+
 cmd_switch() {
-    local target="$1" force="$2" prev file host left busy text age old_pid started reason line prev_host
+    local target="$1" force="$2" prev old_pid started reason line
     need_root "$target"
     lock
 
@@ -477,73 +591,44 @@ cmd_switch() {
         return 0
     fi
 
-    # 1. Before touching anything.
-    file="$BRIDGE_DIR/mode-$target.env"
-    [ -f "$file" ] || die "no $file -- the $target mode is not set up on this device"
-    has_value "$file" CLOUD_MQTT_URL || die "$file has no CLOUD_MQTT_URL"
-    has_value "$file" CLOUD_API_KEY || die "$file has an empty CLOUD_API_KEY -- put this robot's $target key in it"
-    if [ "$target" = cloud ]; then
-        has_value "$file" CLOUD_API_URL || die "$file has no CLOUD_API_URL"
-        has_value "$file" VIDEO_STREAM_HOST || die "$file has no VIDEO_STREAM_HOST"
-    fi
-    # shellcheck disable=SC2086
-    left="$(settings_in "$BRIDGE_DIR/.env" $SETTINGS | tr '\n' ' ')"
-    [ -z "$left" ] || die "$BRIDGE_DIR/.env still sets ${left}-- the bridge would refuse to start; they belong in the mode files only"
-    host="$(url_host "$(env_value "$file" CLOUD_MQTT_URL)")"
-    prev_host=""
-    if [ -f "$BRIDGE_DIR/mode-$prev.env" ] && line="$(env_value "$BRIDGE_DIR/mode-$prev.env" CLOUD_MQTT_URL)"; then
-        prev_host="$(url_host "$line")"
-    fi
-    if [ "$target" = cloud ]; then
-        [ -f "$STAGED_DROPIN" ] || die "no $STAGED_DROPIN -- run scripts/install_cloud_mode.sh first"
-        unit_installed "$FW_UNIT" || die "$FW_UNIT is not installed -- run scripts/install_cloud_mode.sh first"
-        if unit_installed "$PERCEPTION_UNIT" \
-            && ! "$SYSTEMCTL" cat "$PERCEPTION_UNIT" 2>/dev/null | grep -q 'start_perception\.sh'; then
-            die "perception's installed unit predates connection modes and would stay on the dev broker -- re-install it (scripts/install_perception.sh) first"
-        fi
-        age="$(handshake_age)" || die "wg0 is not up (wg-quick@wg0) -- cloud mode needs the tunnel"
-        if [ "$age" = never ] || [ "$age" -gt "$HANDSHAKE_MAX_S" ]; then
-            die "no tunnel handshake: wg0 has not shaken hands with the server in the last $HANDSHAKE_MAX_S s (last: $age) -- is the server's peer set up, and UDP 51820 open?"
-        fi
-    fi
-
-    # 2. Not while busy.
-    if bridge_active; then
-        text="$(status_text)"
-        busy="$(status_part "$text" busy)"
-        if [ -z "$busy" ]; then
-            [ -n "$force" ] || die "can't tell whether the bridge is busy (its status has no busy=) -- --force to switch anyway"
-            warn "--force: the bridge's status says nothing about busy; switching anyway"
-        elif [ "$busy" != no ]; then
-            [ -n "$force" ] || die "the bridge is busy ($busy): end the run or release control first, or --force for a bridge that is already broken"
-            warn "--force: switching while busy ($busy)"
-        fi
+    # 1 and 2. A refusal is recorded: from the console, the switch runs in its
+    # own unit after `request` returned, so the record is how anyone hears.
+    if ! check_switch "$target" "$prev" "$force"; then
+        record_switch "$prev" "$target" refused "$FAIL_MSG"
+        die "$FAIL_MSG"
     fi
 
     # 3 and 4. Write, apply, restart.
     old_pid="$(main_pid)"
     started="$(date +%s)"
-    write_mode "$target" || die "could not write $MODE_FILE -- nothing changed"
+    if ! write_mode "$target"; then
+        record_switch "$prev" "$target" refused "could not write $MODE_FILE"
+        die "could not write $MODE_FILE -- nothing changed"
+    fi
+    record_switch "$prev" "$target" switching
     say "$prev -> $target: restarting (the robot is without a console for 10-20 s)"
     apply_mode "$target"
 
     # 5. Connected, or back.
-    if wait_connected "$host" "$old_pid" "$WAIT_S"; then
-        say "now $target, connected to $host in $WAITED s"
+    if wait_connected "$SWITCH_HOST" "$old_pid" "$WAIT_S"; then
+        say "now $target, connected to $SWITCH_HOST in $WAITED s"
+        record_switch "$prev" "$target" switched
         "$LOGGER" -t "$PROG" "$prev -> $target, connected in $WAITED s" 2>/dev/null || true
         return 0
     fi
 
     line="$(last_mqtt_line "$started")"
-    reason="$(why_not "$target" "$host" "$line" "$(last_refusal "$started")")"
+    reason="$(why_not "$target" "$SWITCH_HOST" "$line" "$(last_refusal "$started")")"
     warn "$target did not connect within $WAIT_S s: $reason"
     [ -n "$line" ] && warn "bridge's last mqtt line: $line"
     warn "putting $prev back"
     old_pid="$(main_pid)"
+    # Before the restart onto $prev: that bridge's first registration carries it.
+    record_switch "$prev" "$target" reverted "$reason"
     if write_mode "$prev"; then
         apply_mode "$prev"
-        if [ -n "$prev_host" ] && wait_connected "$prev_host" "$old_pid" "$REVERT_WAIT_S"; then
-            warn "back on $prev, connected to $prev_host in $WAITED s"
+        if [ -n "$PREV_HOST" ] && wait_connected "$PREV_HOST" "$old_pid" "$REVERT_WAIT_S"; then
+            warn "back on $prev, connected to $PREV_HOST in $WAITED s"
         else
             warn "back on $prev; the bridge is restarting on it ($PROG status)"
         fi
@@ -552,6 +637,43 @@ cmd_switch() {
     fi
     "$LOGGER" -t "$PROG" "$prev -> $target failed ($reason); back on $prev" 2>/dev/null || true
     return 1
+}
+
+# --- request: the console's way in ---------------------------------------------
+#
+# `roverhub-mode request cloud|dev`, which the bridge runs through sudo (the
+# sudoers rule install_cloud_mode.sh installs allows exactly these two command
+# lines). The bridge cannot run the switch itself: the switch restarts the
+# bridge, and with it every process the bridge started. So this checks
+# everything a switch checks, refuses one already running, records
+# `requested`, and starts the switch in its own transient unit
+# (roverhub-mode-switch) REQUEST_DELAY_S later -- time for the bridge's ack
+# and registration to reach the broker before it restarts. The switch then
+# runs as over SSH: checks again (a take-over in those seconds ends it
+# `refused`), restarts, waits, reverts. Exit 0 with one line, or 1 with why.
+cmd_request() {
+    local target="$1" prev
+    need_root request "$target"
+    lock
+    prev="$(current_mode)"
+    [ -n "$prev" ] || die "this device has no mode yet: on the device, run 'sudo $PROG init' first"
+    [ "$prev" != "$target" ] || die "already in $target mode"
+    if "$SYSTEMCTL" is-active --quiet "$SWITCH_UNIT.timer" 2>/dev/null \
+        || "$SYSTEMCTL" is-active --quiet "$SWITCH_UNIT.service" 2>/dev/null; then
+        die "a switch is already under way ($SWITCH_UNIT)"
+    fi
+    check_switch "$target" "$prev" "" || die "$FAIL_MSG"
+    # A unit left failed from an earlier switch would block the name.
+    "$SYSTEMCTL" reset-failed "$SWITCH_UNIT.service" "$SWITCH_UNIT.timer" >/dev/null 2>&1 || true
+    if ! "$SYSTEMD_RUN" --unit="$SWITCH_UNIT" --collect --quiet \
+            --on-active="${REQUEST_DELAY_S}s" --timer-property=AccuracySec=100ms \
+            --description="RoverHub connection mode switch to $target (from the console)" \
+            "$SELF" "$target" >/dev/null 2>&1; then
+        die "could not schedule the switch (systemd-run failed) -- nothing changed"
+    fi
+    record_switch "$prev" "$target" requested
+    "$LOGGER" -t "$PROG" "$prev -> $target requested from the console; switching in ${REQUEST_DELAY_S} s" 2>/dev/null || true
+    say "switching $prev -> $target in ${REQUEST_DELAY_S} s"
 }
 
 # --- main -------------------------------------------------------------------------
@@ -565,12 +687,18 @@ lock() {
 }
 
 main() {
-    local cmd="" force="" arg
+    local cmd="" force="" arg req=""
     for arg in "$@"; do
         case "$arg" in
             --force) force=1 ;;
             -h|--help) usage ;;
-            status|init|dev|cloud) [ -z "$cmd" ] || usage; cmd="$arg" ;;
+            request) [ -z "$cmd" ] || usage; cmd=request ;;
+            status|init|dev|cloud)
+                if [ "$cmd" = request ] && [ -z "$req" ] && { [ "$arg" = dev ] || [ "$arg" = cloud ]; }; then
+                    req="$arg"
+                else
+                    [ -z "$cmd" ] || usage; cmd="$arg"
+                fi ;;
             *) usage ;;
         esac
     done
@@ -578,6 +706,8 @@ main() {
         status) cmd_status ;;
         init) cmd_init ;;
         dev|cloud) cmd_switch "$cmd" "$force" ;;
+        # Never with --force: the console cannot force a switch.
+        request) [ -n "$req" ] && [ -z "$force" ] || usage; cmd_request "$req" ;;
         *) usage ;;
     esac
 }

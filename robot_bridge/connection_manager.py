@@ -202,6 +202,12 @@ class ConnectionManager:
         # main's RecordingsWatcher (recordings.py): KeptRecording dicts, newest
         # first, and GB. [] and None until the first scan ("not reported").
         self.recordings: list = []
+        # The connection mode report (0.0.49, connection_mode.ConnectionMode.
+        # report): re-read on every publish -- start, reconnect, heartbeat
+        # tick -- so a switch's outcome recorded after the bridge came up
+        # (switched, refused) reaches the console within a tick. None: not
+        # reported (an older backend ignores the field anyway).
+        self.connection_mode_source: Optional[Callable[[], Optional[dict]]] = None
         self.disk_free_gb: Optional[float] = None
         # Whether the current run of unreadable-socket registrations has been
         # warned about: main republishes the registration every heartbeat, so
@@ -450,8 +456,22 @@ class ConnectionManager:
             # is reused (None if there never was one). An older backend
             # ignores it.
             "video_base_url": self._video_base_url(),
+            # The robot's connection mode, whether the console can switch it,
+            # and the last switch (0.0.49). An older backend ignores it.
+            "connection_mode": self._connection_mode_report(),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
+
+    def _connection_mode_report(self) -> Optional[dict]:
+        # Never raises: a registration without it beats no registration.
+        source = self.connection_mode_source
+        if source is None:
+            return None
+        try:
+            return source()
+        except Exception:  # noqa: BLE001
+            logger.exception("connection mode report failed")
+            return None
 
     def _video_base_url(self) -> Optional[str]:
         # Never raises: a registration without the URL beats no registration.

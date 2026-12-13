@@ -342,6 +342,8 @@ SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     "SET_SURVEY_KEEP", "START_MISSION", "TAKE_CONTROL", "FIND_MOVING", "NAV_GOTO", "RESET_POSITION",
     "SET_LIDAR_MOUNT", "RETURN",
     "SET_FLOOR",
+    # The connection mode switch restarts the bridge too (0.0.49).
+    "SET_CONNECTION_MODE",
 })
 SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
@@ -493,7 +495,17 @@ class CommandSender:
         stairs=None,
         idle_setting_file: Optional[str] = None,
         idle_timeout_changed: Optional[Callable[[int], None]] = None,
+        connection_mode=None,
+        connection_mode_requested: Optional[Callable[[], None]] = None,
     ):
+        # The robot's connection mode (SET_CONNECTION_MODE, 0.0.49;
+        # connection_mode.ConnectionMode): what asks roverhub-mode for a
+        # switch, and main's hook that sends the registration again once one
+        # is scheduled -- so the console the robot is leaving keeps, retained,
+        # where it went. None refuses SET_CONNECTION_MODE
+        # REJECTED_MODE_SWITCH_UNAVAILABLE.
+        self._connection_mode = connection_mode
+        self._connection_mode_requested = connection_mode_requested
         # The idle safe stop (SET_IDLE_TIMEOUT, 0.0.47; idle_setting.py): where
         # it is kept, and main's hook that applies it to the running
         # IdleMonitor and publishes /state. None refuses SET_IDLE_TIMEOUT
@@ -1655,6 +1667,8 @@ class CommandSender:
             command.result = await self._sync_clock()
         elif command.type == "SET_IDLE_TIMEOUT":
             command.result = await self._set_idle_timeout(params)
+        elif command.type == "SET_CONNECTION_MODE":
+            command.result = await self._set_connection_mode(params)
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -2086,6 +2100,79 @@ class CommandSender:
         return {"timeout_s": timeout_s}
 
     # -- "Move to site" (0.0.29) ---------------------------------------------
+
+    def connection_mode_busy_reason(self) -> Optional[str]:
+        """Why the connection mode may not be switched now, or None. The
+        switch restarts the bridge onto another broker, so the robot must be
+        idle, as for a site move (_set_site): no E-Stop latch, no mission run
+        (running or paused), no walk or take-over, nobody holding control --
+        the sender included -- no survey and no map being sent."""
+        tail = " before switching the robot's connection mode"
+        if self._site_moving:
+            return SITE_MOVING_REFUSAL
+        if self._safety.estop_active:
+            return "REJECTED_ESTOP: the robot is in E-Stop -- release it" + tail
+        if self._mission_run_exists():
+            return "REJECTED_RUN_ACTIVE: a mission run is active -- stop it" + tail
+        nav = self._nav
+        if self._takeovers or (nav is not None and (nav.active or nav.rechecking)):
+            return "REJECTED_NAV_GOAL_ACTIVE: the robot is walking to a point -- cancel it" + tail
+        owner = self._safety.control_owner
+        if owner is not None:
+            return f"REJECTED_CONTROL_HELD: {owner} has control -- release it" + tail
+        survey = self._survey
+        if survey is not None and (getattr(survey, "busy", False) or getattr(survey, "lidar_held", False)):
+            return "REJECTED_SURVEY_ACTIVE: a survey is recording or being processed -- wait until it is done" + tail
+        sync = self._map_sync
+        if sync is not None and getattr(sync, "active", False):
+            return "REJECTED_MAP_SYNCING: a map is being sent to the robot -- wait until it is done" + tail
+        return None
+
+    async def _set_connection_mode(self, params: dict) -> dict:
+        """SET_CONNECTION_MODE (0.0.49): ask the device's roverhub-mode to
+        switch to cloud or dev. Refused, with nothing asked, unless the robot
+        is idle (connection_mode_busy_reason) and the switch is installed
+        for this bridge. roverhub-mode `request` checks again, records
+        `requested` and schedules the switch 5 s later in its own unit -- the
+        switch restarts this bridge, so it cannot be a child of it. Completed
+        means scheduled, never switched: the outcome reaches the console in
+        BridgeRegistration.connection_mode.last_switch. Returns
+        {"mode", "switching": true, "message"}."""
+        model = getattr(_commands_schema, "SetConnectionModeParams", None)
+        if model is None:
+            raise SdkExecutionError(
+                "REJECTED_MODE_SWITCH_UNAVAILABLE: this robot's shared/ is older than 0.0.49 -- "
+                "update the device's shared/ with update_edge.sh")
+        mode = _validated(model, params, ("mode",)).mode
+        switch = self._connection_mode
+        if switch is None:
+            raise SdkExecutionError("REJECTED_MODE_SWITCH_UNAVAILABLE: this bridge cannot switch its connection mode")
+        current = switch.mode()
+        if current is None:
+            raise SdkExecutionError(
+                "REJECTED_MODE_SWITCH_UNAVAILABLE: this device is not set up for connection modes -- on the "
+                "device, run scripts/install_cloud_mode.sh (guide 27)")
+        if current == mode:
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already in {mode} mode")
+        if not switch.console_switch:
+            raise SdkExecutionError(
+                "REJECTED_MODE_SWITCH_UNAVAILABLE: the console's switch is not installed on this device -- "
+                "re-run scripts/install_cloud_mode.sh there, then restart the bridge (guide 27)")
+        busy = self.connection_mode_busy_reason()
+        if busy is not None:
+            raise SdkExecutionError(busy)
+        from connection_mode import ModeSwitchRefused
+
+        try:
+            message = await switch.request(mode)
+        except ModeSwitchRefused as exc:
+            raise SdkExecutionError(f"REJECTED_MODE_SWITCH_REFUSED: {exc}") from None
+        if self._connection_mode_requested is not None:
+            try:
+                self._connection_mode_requested()
+            except Exception:  # noqa: BLE001 -- the switch is scheduled either way
+                logger.exception("publishing the registration after a mode switch request failed")
+        return {"mode": mode, "switching": True, "message": message}
 
     async def _set_site(self, params: dict) -> dict:
         """SET_SITE: move this robot to another site of the organisation.
