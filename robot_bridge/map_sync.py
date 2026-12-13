@@ -1848,10 +1848,19 @@ class MapSync:
         new_pid = await self._await_restart(old_pid, NAV_RECOVERY_WAIT_S)
         loop = asyncio.get_running_loop()
         if new_pid is None:
+            # 2026-12-13, rover-jetson: the stack failed (a map with no
+            # cloud) and the operator restarted it with sudo 22 min after the
+            # switch -- 11 min after this watcher had given up -- so every
+            # walk stayed refused until the bridge was restarted. It never
+            # gives up now: it says so once, then watches until the stack is
+            # back or another Use this map replaces it (_stop_recovery).
             logger.error("use map: the nav stack (%s) has still not come back %.0fs after the switch to map %s; "
-                         "every nav goal stays refused -- restart the nav stack and the bridge (journalctl -u %s)",
-                         self._system.unit, loop.time() - switched_at, map_id, self._system.unit)
-            return
+                         "nav goals stay refused until it is back -- on the device: sudo systemctl restart %s "
+                         "(journalctl -u %s); still watching",
+                         self._system.unit, loop.time() - switched_at, map_id, self._system.unit,
+                         self._system.unit)
+            while new_pid is None:
+                new_pid = await self._await_restart(old_pid, NAV_RECOVERY_WAIT_S)
         # No await from here: nothing can change the map or the gate between
         # these checks and the reload.
         if self._map_id != map_id or self._zones_file != zones_file:

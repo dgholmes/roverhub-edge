@@ -146,17 +146,19 @@ async def test_zones_that_did_not_load_after_a_prompt_restart_stay_refused(tmp_p
     assert "restart the nav stack and the bridge" in gate.problem
 
 
-async def test_a_watcher_that_gives_up_leaves_the_refusal(tmp_path, monkeypatch, caplog):
+async def test_a_watcher_past_its_window_still_lifts_the_refusal_when_the_stack_comes_back(
+        tmp_path, monkeypatch, caplog):
+    """2026-12-13: the stack came back 11 min after the old watcher gave up,
+    and every walk stayed refused until a bridge restart. It never gives up."""
     monkeypatch.setattr(map_sync, "NAV_RECOVERY_WAIT_S", 0.1)
     cloud, system, sync, gate = _slow(tmp_path)
     await _timed_out(sync, cloud)
     refusal = gate.problem
     with caplog.at_level(logging.ERROR, logger="robot_bridge.map_sync"):
-        await asyncio.wait_for(sync._recovery, 2)
-    assert gate.problem == refusal
-    assert any(r.levelno == logging.ERROR and "restart the nav stack and the bridge" in r.getMessage()
-               for r in caplog.records)
-    # back after the watcher gave up: nothing lifts it any more
+        await asyncio.sleep(0.4)                      # well past the window
+    assert gate.problem == refusal and not sync._recovery.done()
+    assert any(r.levelno == logging.ERROR and "still watching" in r.getMessage() for r in caplog.records)
+    assert sum("has still not come back" in r.getMessage() for r in caplog.records) == 1   # said once
     _back(system)
-    await asyncio.sleep(0.05)
-    assert gate.problem == refusal
+    await asyncio.wait_for(sync._recovery, 2)
+    assert gate.loaded and gate.check(0.0, 0.0) is None
