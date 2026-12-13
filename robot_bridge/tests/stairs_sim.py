@@ -794,7 +794,7 @@ class Sim:
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
                  refuse=(), detect=True, truth_path=None, align=True, yaw_tol=0.35, ratio_refuse=False,
                  nav2_mover=True, well=PICT, obstacles=(), burn_margin_m=BURN_MARGIN_M, align_params=None,
-                 level_at_m=None, straddle_m=None, landing_grid=True, hard_walls=False):
+                 level_at_m=None, straddle_m=None, landing_grid=True, hard_walls=False, look=True):
         """`level_at_m`: the walkers' STAIRS_LEVEL_AT_M (None: the default);
         `straddle_m`: the truth (World). `landing_grid`: the aligner's
         STAIRS_LANDING_GRID (the bridge's default is off); `hard_walls`:
@@ -818,7 +818,8 @@ class Sim:
         self.persisted = []
         w = self.world
         aligner = StairsAligner(link=self.link, free_space=walled_free_space(well, obstacles, burn_margin_m),
-                                params=align_params, in_thread=False, landing_grid=landing_grid) if align else None
+                                params=align_params, in_thread=False, landing_grid=landing_grid,
+                                look=look) if align else None
         w.hard_walls = hard_walls
         self.drive = SimDrive(w, refuse=drive_refuse)
         # Every mode has the controller: it walks (controller), walks the

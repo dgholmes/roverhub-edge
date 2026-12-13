@@ -486,3 +486,222 @@ def test_a_wide_flight_still_takes_a_cheap_try_nearer_its_centre_line():
                        prior.edge_xy[1] - 1.2 * math.sin(prior.ascent_heading), prior.ascent_heading + 0.3))
     res = _align(StairsAligner(in_thread=False), plan, robot, prior=prior)
     assert abs(res.lateral_m) < 0.08 and len(robot.runs) == 2
+
+
+# --- THE LOOK POSE (2026-12-13) ---------------------------------------------------------
+# PICT 2F-3F, flight 2 from the landing: the robot comes off flight 1 about
+# 0.7 m past its top edge, facing about -80 deg; flight 2's first riser is
+# ~1.4 m to its side, ascent about +97 deg. The landing is 1.45 m deep as
+# measured (the map says 1.80). At 20:40 that day detect_stairs saw nothing
+# from the standoff: neither sensor sees three risers from 0.43-0.55 m.
+
+
+def _pict_landing(depth=1.45):
+    plan = pict(landing_w=1.8)
+    return plan, plan_flights(plan)[1][1], landing_space(plan, 1, _pict_walls(depth))
+
+
+def _arrival():
+    pe, ps = (-5.04, -4.62), (-5.57, -1.33)
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+    return (pe[0] + 0.7 * math.cos(h), pe[1] + 0.7 * math.sin(h), h)
+
+
+def _seen(prior, edge, source="depth"):
+    return {"confirmed": True, "edge_mid_map": list(edge), "heading_map_rad": prior.ascent_heading,
+            "source": source, "camera": "front", "prior_offset": {"agrees": True, "along_m": 0.0,
+                                                                 "lateral_m": 0.0, "heading_deg": 0.0,
+                                                                 "reason": None}}
+
+
+class RangedLink:
+    """A detector that confirms the flight only with the robot 0.85-1.4 m
+    from its edge (what the sensors can see), at `edge`; `near` is what it
+    returns from closer (default: nothing); nothing from further."""
+
+    def __init__(self, robot, prior, edge, near=None):
+        self.robot, self.prior, self.edge, self.near = robot, prior, edge, near
+        self.calls = []
+
+    async def detect_stairs(self, *, prior, floor_z_m, direction, timeout_s):
+        x, y, _ = self.robot.pose
+        d = math.hypot(x - self.prior.edge_xy[0], y - self.prior.edge_xy[1])
+        self.calls.append(round(d, 2))
+        if 0.85 <= d <= 1.4:
+            return _seen(self.prior, self.edge)
+        return self.near if d < 0.85 else None
+
+
+def _run(aligner, prior, space, robot):
+    return asyncio.run(aligner.align(prior, space=space, pose=lambda: robot.pose, execute=robot.run))
+
+
+def _edge_shift(prior, lateral):
+    h = prior.ascent_heading
+    return (prior.edge_xy[0] - lateral * math.sin(h), prior.edge_xy[1] + lateral * math.cos(h))
+
+
+def test_pict_landing_goes_to_the_look_pose_and_keeps_its_target():
+    plan, prior, space = _pict_landing()
+    robot = Robot(_arrival())
+    edge = _edge_shift(prior, 0.06)                       # the real flight, 6 cm off the map's
+    link = RangedLink(robot, prior, edge)
+    res = _run(StairsAligner(link=link, in_thread=False), prior, space, robot)
+    assert link.calls[0] > 1.4                            # nothing seen where it arrived
+    assert any(0.85 <= d <= 1.4 for d in link.calls[1:2])  # the look pose, then the detection there
+    assert res.seen_from == "look pose" and res.source == "depth"
+    assert res.target[:2] == pytest.approx(edge)          # kept, though the standoff saw nothing
+    assert abs(res.lateral_m) <= 0.08 and abs(res.yaw_deg) <= 3.0     # judged against the kept target
+    assert res.standoff_m <= 0.6
+    assert "seen from the look pose" in res.note("flight 2")
+
+
+def test_a_differing_detection_at_the_standoff_does_not_replace_the_look_pose_target():
+    plan, prior, space = _pict_landing()
+    robot = Robot(_arrival())
+    edge = _edge_shift(prior, 0.06)
+    link = RangedLink(robot, prior, edge, near=_seen(prior, _edge_shift(prior, -0.15)))   # a partial view
+    res = _run(StairsAligner(link=link, in_thread=False), prior, space, robot)
+    assert res.seen_from == "look pose" and res.target[:2] == pytest.approx(edge)
+
+
+def test_no_room_for_the_look_pose_carries_on_from_the_map_and_never_refuses():
+    """A landing too shallow for the robot 0.9-1.2 m before flight 2 (but
+    deep enough to line up at the standoff): carry on as before."""
+    plan, prior, space = _pict_landing(depth=1.0)
+    robot = Robot(_arrival())
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.06))
+    aligner = StairsAligner(link=link, in_thread=False)
+    assert asyncio.run(aligner.plan_to_detect_point(prior, space=space, pose=robot.pose, distance_m=1.0,
+                                                    min_m=0.9, max_m=1.2)) is None
+    res = _run(aligner, prior, space, robot)
+    assert res.source == "map" and res.seen_from == ""
+    assert abs(res.lateral_m) <= 0.08 and abs(res.yaw_deg) <= 3.0
+
+
+def test_a_failed_move_to_the_look_pose_carries_on():
+    plan, prior, space = _pict_landing()
+    robot = Robot(_arrival())
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.06))
+    first = {"done": False}
+    run = robot.run
+
+    async def flaky(prims):
+        if not first["done"]:
+            first["done"] = True
+            raise RuntimeError("odometry lost for a moment")
+        await run(prims)
+
+    res = asyncio.run(StairsAligner(link=link, in_thread=False).align(prior, space=space, pose=lambda: robot.pose,
+                                                                      execute=flaky))
+    assert abs(res.lateral_m) <= 0.08                     # lined up anyway; seen on the way, or the map
+
+
+def test_a_confirmed_detection_far_enough_out_needs_no_look_pose():
+    plan = pict()
+    prior = plan_flights(plan)[0][1]
+    robot = Robot((prior.edge_xy[0] - 1.1 * math.cos(prior.face_heading),
+                   prior.edge_xy[1] - 1.1 * math.sin(prior.face_heading), prior.face_heading + 0.2))
+    link = Link(_seen(prior, prior.edge_xy, source="lidar"))
+    res = _align(StairsAligner(link=link, in_thread=False), plan, robot)
+    # Confirmed 1.1 m out -- at the look distance: that is the look, kept.
+    assert res.seen_from == "start pose"
+
+
+def test_a_detection_from_too_close_still_walks_back_to_look():
+    plan = pict()
+    prior = plan_flights(plan)[0][1]
+    robot = Robot((prior.edge_xy[0] - 0.6 * math.cos(prior.face_heading),
+                   prior.edge_xy[1] - 0.6 * math.sin(prior.face_heading), prior.face_heading))
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.04), near=_seen(prior, _edge_shift(prior, -0.1)))
+    res = _align(StairsAligner(link=link, in_thread=False), plan, robot)
+    assert res.seen_from == "look pose" and res.target[:2] == pytest.approx(_edge_shift(prior, 0.04))
+    straights = [p.distance_m for p in robot.runs[0] if isinstance(p, Straight)]
+    assert straights and min(straights) < 0                # it backed off to look
+
+
+def test_with_the_look_pose_off_there_is_none():
+    plan, prior, space = _pict_landing()
+    robot = Robot(_arrival())
+    link = RangedLink(robot, prior, _edge_shift(prior, 0.06))
+    res = _run(StairsAligner(link=link, in_thread=False, look=False), prior, space, robot)
+    assert res.seen_from != "look pose"
+
+
+# --- the align goal at the look distance (2026-12-13) ---------------------------------------------
+
+
+from stairs_alignment import LOOK_IF_CLOSER_M  # noqa: E402
+
+
+def _walled_entry(behind_m):
+    """An entry free space blocked from `behind_m` behind flight 1's first
+    riser (the flights masked as the walkers do)."""
+    from stairs_alignment import Grid
+    plan = pict()
+    prior = plan_flights(plan)[0][1]
+    h = prior.face_heading
+
+    def free_space(_floor, centre, masks):
+        res, origin = 0.05, (centre[0] - 7.5, centre[1] - 7.5)
+        xs = origin[0] + (np.arange(300) + 0.5) * res
+        ys = origin[1] + (np.arange(300) + 0.5) * res
+        xx, yy = np.meshgrid(xs, ys)
+        along = (xx - prior.edge_xy[0]) * math.cos(h) + (yy - prior.edge_xy[1]) * math.sin(h)
+        return free_space_from_grid(Grid(along > -behind_m, res, origin), centre, masks)
+    return plan, prior, free_space
+
+
+def _goal_m(aligner, plan):
+    from types import SimpleNamespace
+
+    from stairs_nav2 import Nav2StairsTraversal
+    return asyncio.run(Nav2StairsTraversal._align_goal_standoff(SimpleNamespace(aligner=aligner), plan, False))
+
+
+def test_the_align_goal_goes_to_the_look_distance_when_it_fits():
+    plan, prior, free_space = _walled_entry(5.0)
+    aligner = StairsAligner(link=Link(None), free_space=free_space, in_thread=False)
+    space = aligner.entry_space(plan.lower_floor, prior, plan_masks(plan))
+    assert aligner.look_goal_m(prior, space) == pytest.approx(1.0)
+    assert _goal_m(aligner, plan) == pytest.approx(1.0)
+
+
+def test_with_no_room_for_the_look_pose_the_align_goal_is_the_standoff_as_before():
+    plan, prior, free_space = _walled_entry(1.15)       # 0.9 m out does not fit; the standoff does
+    aligner = StairsAligner(link=Link(None), free_space=free_space, in_thread=False)
+    space = aligner.entry_space(plan.lower_floor, prior, plan_masks(plan))
+    assert aligner.look_goal_m(prior, space) is None
+    standoff = aligner.entry_standoff(prior, space)
+    assert standoff is not None and standoff < LOOK_IF_CLOSER_M
+    assert _goal_m(aligner, plan) == pytest.approx(standoff)
+
+
+def test_no_look_distance_down_with_no_detector_or_with_the_look_pose_off():
+    plan, prior, free_space = _walled_entry(5.0)
+    space = StairsAligner(free_space=free_space).entry_space(plan.lower_floor, prior, plan_masks(plan))
+    standoff = StairsAligner(free_space=free_space).entry_standoff(prior, space)
+    for aligner in (StairsAligner(free_space=free_space, in_thread=False),                       # no detector
+                    StairsAligner(link=Link(None), free_space=free_space, in_thread=False, look=False)):
+        assert aligner.look_goal_m(prior, space) is None
+        assert _goal_m(aligner, plan) == pytest.approx(standoff)
+    down = plan_flights(pict("down"))[0][1]
+    assert StairsAligner(link=Link(None), free_space=free_space).look_goal_m(down, space) is None
+
+
+def test_confirmed_on_arrival_at_the_look_distance_is_kept_and_never_steps_back():
+    """The robot arrives at the align goal ~1.15 m out (Nav2 stops short of
+    1.0), the detector confirms there, and that target stands: a differing
+    partial view from the standoff does not replace it, and nothing walks
+    back."""
+    plan = pict()
+    prior = plan_flights(plan)[0][1]
+    h = prior.face_heading
+    robot = Robot((prior.edge_xy[0] - 1.15 * math.cos(h), prior.edge_xy[1] - 1.15 * math.sin(h), h + 0.05))
+    edge = _edge_shift(prior, 0.04)
+    link = RangedLink(robot, prior, edge, near=_seen(prior, _edge_shift(prior, -0.12)))
+    res = _align(StairsAligner(link=link, in_thread=False), plan, robot)
+    assert res.seen_from == "start pose" and res.target[:2] == pytest.approx(edge)
+    assert abs(res.lateral_m) <= 0.08 and abs(res.yaw_deg) <= 3.0
+    backs = [p.distance_m for run in robot.runs for p in run if isinstance(p, Straight) and p.distance_m < 0]
+    assert not backs, backs

@@ -358,3 +358,12 @@ def test_drive_gait_never_offers_a_gait_the_type_lacks():
     gait = DriveGait()
     gait.observe("flying_trot", "quad")
     assert gait.current("wheel") == "wheel_loco"
+
+
+def test_drive_gait_remembers_rl_through_a_stand_and_reports_it():
+    gait = DriveGait()
+    assert gait.observe("rl", "quad") == "rl"
+    assert gait.observe("balance_stand", "quad") == "rl"
+    assert gait.observe("walk", "quad") == "walk"
+    assert gait_for_sdk_state("rl", "quad") == "rl"
+    assert gait_for_sdk_state("rl", "wheel") == "wheel_loco"

@@ -30,7 +30,17 @@ async def test_round_trip():
     assert sent["direction"] == "up" and sent["timeout_s"] == 4.0 and sent["floor_z_m"] == 1.97
     assert sent["prior"]["edge_mid_map"] == (-3.76, -4.42) and sent["prior"]["steps"] == 13
     proc.say(_answer(line["detect_stairs"]["id"]))
-    assert await asking == DETECTION
+    assert await asking == {**DETECTION, "camera": None}   # an answer without "camera" (a lidar-only child)
+
+
+async def test_a_robot_camera_detection_says_which_camera():
+    """2026-12-13: the depth camera standing in for the lidar names itself."""
+    link, proc = await make()
+    det = {**DETECTION, "source": "depth", "camera": "front", "confidence": 0.6}
+    asking = asyncio.create_task(link.detect_stairs(prior=PRIOR, floor_z_m=None, direction="up", timeout_s=4.0))
+    await settle()
+    proc.say(_answer(proc.sent()[-1]["detect_stairs"]["id"], detection=det))
+    assert await asking == det
 
 
 async def test_no_prior_and_a_null_answer_is_none():
@@ -45,7 +55,7 @@ async def test_no_prior_and_a_null_answer_is_none():
 
 async def test_a_malformed_answer_is_none():
     link, proc = await make()
-    for bad in ({**DETECTION, "source": "sonar"}, {**DETECTION, "riser_m": None},
+    for bad in ({**DETECTION, "source": "sonar"}, {**DETECTION, "riser_m": None}, {**DETECTION, "camera": "left"},
                 {**DETECTION, "prior_offset": {"along_m": 0.0}}, [1, 2]):
         asking = asyncio.create_task(link.detect_stairs(prior=None, floor_z_m=None, direction="up",
                                                         timeout_s=2.0))
