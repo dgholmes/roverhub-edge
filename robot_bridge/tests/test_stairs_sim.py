@@ -369,7 +369,10 @@ async def test_hybrid_with_a_drive_that_cannot_move_the_robot_is_refused_at_the_
     fallback reported. (Nav2 drives through the same channel on the robot,
     so a dead channel would stop it too.)"""
     kw = dict(moves=False) if silent else dict(drive_refuse=True)
-    sim = _sim(make_config, "hybrid", **kw)
+    # without the look pose: its move squares the robot up with the flight
+    # from 1 m back, after which Nav2's coarse goals can finish the line-up
+    # (test_a_coarse_mover_lines_up_after_the_look_pose)
+    sim = _sim(make_config, "hybrid", look=False, **kw)
     task = await _walk(sim, S.plan_up(), limit_s=900)
     with pytest.raises(RuntimeError, match="alignment refused"):
         task.result()
@@ -551,12 +554,28 @@ async def test_nav2_mode_without_a_mover_cannot_line_up_with_nav2s_own_yaw_toler
     turn smaller than that is not made at all, so the 3 deg line-up is never
     met: refused before the first step. (With the drive channel's mover --
     the default -- the same walk passes: test_up_2f_to_3f.)"""
-    sim = _sim(make_config, "nav2", nav2_mover=False)
+    sim = _sim(make_config, "nav2", nav2_mover=False, look=False)     # see the next test
     task = await _walk(sim, S.plan_up())
     with pytest.raises(RuntimeError, match="alignment refused"):
         task.result()
     assert not sim.world.was_on_flight
     print("nav2 line-up with a 0.35 rad yaw tolerance and no mover:", sim.walk_obj.alignment_note)
+
+
+async def test_a_coarse_mover_lines_up_after_the_look_pose(make_config):
+    """THE LOOK POSE (2026-12-13): the align goal leaves the robot 0.8 m from
+    the edge, too close to see the flight, so it walks back to the centre
+    line 1 m out, square with the flight, and detects there. From there the
+    standoff is straight ahead, so even Nav2 goals alone (0.35 rad yaw
+    tolerance, no mover) finish within 3 deg -- the planner judges the real
+    pose, so this is not a looser rule."""
+    sim = _sim(make_config, "nav2", nav2_mover=False)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    note = sim.walk_obj.alignment_note
+    assert note and "aligned" in note and "seen from the" in note, note
+    lat, yaw = (float(v) for v in note.split("plan")[1].split(",")[1].replace(" m / ", " ").split()[:2])
+    assert lat <= 0.08 and yaw <= 3.0, note
 
 
 @pytest.mark.parametrize("down", [False, True])

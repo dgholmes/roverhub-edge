@@ -18,10 +18,35 @@ itself:
   range; the module's own is unmeasured), and further out both see it;
 - at the line-up's **standoff (0.43–0.55 m, body centre to riser)** the riser
   is 0.13–0.25 m from the camera: under its minimum range, with three risers
-  not in view face-on. Neither sensor sees the flight there, so the 20:40 case
-  is covered only if the detection is asked for **before** the robot reaches
-  the standoff (from ~1 m). Today the alignment asks where it stands; asking
-  earlier on the approach is the follow-up that makes this case work.
+  not in view face-on. Neither sensor sees the flight there. **The line-up's
+  look pose (below) is what covers the 20:40 case.**
+
+**The look pose** (`stairs_alignment.StairsAligner.align`, every mode, going
+up). When the detector confirms nothing where the line-up starts, or the
+robot starts closer than 0.9 m to the edge, the line-up first plans a walk
+to the flight's centre line **1.0 m before the edge** (0.9–1.2 m, whichever
+fits), facing it, and detects there with lidar and depth. The target fixed
+there is **kept** to the end: a later `not_seen` at the standoff, or a later
+detection that differs (a partial view from close), does not replace it, and
+the final 0.08 m / 3° (or the flight's width rule) is judged against it. A
+later detection that disagrees with the **map** still refuses. Best effort:
+no room for the look pose (a small landing), no plan to it, a failed move, or
+nothing seen there — the line-up carries on as before (from the map, or what
+was seen at the start), never refused for this. The log and
+`AlignResult.note` say where the target was seen: `… target from depth seen
+from the look pose`. Going down there is no look pose: the walkers already
+detect from 1.5 m back.
+
+- PICT 2F–3F landing (tested): arriving 0.7 m past flight 1's top facing
+  −80°, flight 2's riser ~1.4 m to the side, landing 1.45 m deep — the look
+  pose fits, the detection there is kept, and the line-up ends within
+  tolerance of it. With only 1.0 m of landing the look pose does not fit and
+  the line-up goes on from the map.
+- In nav2 and hybrid modes the align goal still leaves the robot at the
+  standoff (0.55–0.8 m), so the look pose usually means a step back of
+  ~0.3–0.5 m first. A side effect seen in the simulator: from the look pose
+  the standoff is straight ahead, so even Nav2 goals alone (0.35 rad yaw
+  tolerance) can now finish a 3° line-up there.
 
 **Turning it on.** `NAV_CAMERA_SOURCES=robot` in `robot_bridge/.env` (the one
 camera switch), then restart the bridge. A survey started from the console is
@@ -138,6 +163,9 @@ put on the flight's centre line, facing it, within 0.08 m and 3°, 0.55 m
 onto the flight until that holds; otherwise the step is refused there, with
 the planner's reason (in StairsState.alignment and the log).
 
+- **Look pose first** (2026-12-13, going up): when nothing is confirmed
+  where the line-up starts, or it starts closer than 0.9 m, it first walks to
+  the centre line 1.0 m out, detects there and keeps that target (§000).
 - **Standoff range** (2026-12-12): 0.55 m preferred, then 0.53 … 0.43 m;
   only when none of those fits (or no plan reaches one) **0.60 … 0.90 m** in
   0.05 m steps — further back on level floor, then straight onto the flight.
