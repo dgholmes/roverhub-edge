@@ -230,6 +230,32 @@ FLIGHT_YAW_RATE_MAX = 0.15
 # Stuck on a flight (2026-12-12, from the Go2 blind-stair work): less than
 # STUCK_M of progress along it in STUCK_S -> stop and hold standing, call for
 # help. Only once on the flight; the foot keeps NO_PROGRESS_S.
+# DYNAMIC STEERING ON A FLIGHT (2026-12-13, operator: "if the mission is slow
+# the steering is also slow, but to stay on the path it must be more
+# responsive"). How far off the robot is sets how hard it may turn and how
+# fast it climbs (flight_steer): within STEER_SOFT_DEG / STEER_SOFT_LATERAL_M
+# the gentle cap (flight_yaw_rate_max) and full speed; at twice that, the hard
+# cap and STEER_SLOW_FACTOR of the speed, linearly between. At
+# STRAIGHTEN_DEG off the flight it stops climbing and turns straight (forward
+# 0) until within STRAIGHTEN_DONE_DEG -- before it walks diagonally into the
+# side (2026-12-13: 17 deg off and stalled 0.6 m in).
+STEER_SOFT_DEG = 8.0
+STEER_SOFT_LATERAL_M = 0.15
+FLIGHT_YAW_RATE_HARD = 0.3
+STEER_SLOW_FACTOR = 0.4
+STRAIGHTEN_DEG = 12.0
+STRAIGHTEN_DONE_DEG = 5.0
+
+
+def flight_steer(heading_off_rad: float, lateral_m: float, soft_cap: float,
+                 hard_cap: float = FLIGHT_YAW_RATE_HARD) -> Tuple[float, float]:
+    """(yaw-rate cap, forward-speed factor) on a flight for how far off it is."""
+    s = max(abs(math.degrees(heading_off_rad)) / STEER_SOFT_DEG, abs(lateral_m) / STEER_SOFT_LATERAL_M)
+    k = min(1.0, max(0.0, s - 1.0))
+    hard = max(hard_cap, soft_cap)
+    return soft_cap + (hard - soft_cap) * k, 1.0 - (1.0 - STEER_SLOW_FACTOR) * k
+
+
 STUCK_S = 1.2
 FLIGHT_LOG_S = 0.5
 STUCK_M = 0.05
@@ -505,6 +531,7 @@ class StairsController:
         self._fallback_ok = False
         self._previous_ratio: Optional[int] = None
         self._duty_acc = 0.0
+        self._straightening = False
 
     # --- the StairsTraversal hook -----------------------------------------------
 
@@ -1502,6 +1529,7 @@ class StairsController:
             await self._stop_lost(start_odom)
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
         self._duty_acc = 0.0
+        self._straightening = False
         # Level for level_hold_s, continuously, while moving (stairs_level).
         # Two-sided (2026-12-12): level counts only after FLIGHT_MIN_S on the
         # flight and a deep pitch excursion (CLIMB_PITCH_DEG) seen.
@@ -1633,8 +1661,23 @@ class StairsController:
             # No localiser fix on a flight (2-D localisation is unreliable
             # there): odometry and yaw only; landings re-anchor.
             bend = _clamp(math.atan(K_LATERAL * lateral), MAX_LATERAL_BEND_RAD)
-            await self._drive(self.config.vx, _wrap(seg.heading - bend - yaw),
-                              min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max)), flight=True)
+            off = _wrap(yaw - seg.heading)
+            soft = min(MAX_YAW_RATE, max(0.0, self.config.flight_yaw_rate_max))
+            cap, speed = flight_steer(off, lateral, soft)
+            if self._on_flight and abs(math.degrees(off)) >= STRAIGHTEN_DEG and not self._straightening:
+                self._straightening = True
+                logger.warning("stairs flight %d: %.0f deg off the flight -- stopping the climb to turn straight",
+                               i + 1, math.degrees(off))
+            elif self._straightening and abs(math.degrees(off)) <= STRAIGHTEN_DONE_DEG:
+                self._straightening = False
+                logger.warning("stairs flight %d: straight again (%.1f deg off) -- climbing on", i + 1,
+                               math.degrees(off))
+            if self._straightening:
+                # Forward 0, turning straight: no progress is expected.
+                best_at = stuck_at = now
+                await self._drive(0.0, _wrap(seg.heading - yaw), max(cap, FLIGHT_YAW_RATE_HARD), turning=True)
+            else:
+                await self._drive(self.config.vx * speed, _wrap(seg.heading - bend - yaw), cap, flight=True)
             if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
                 # What was asked and what the robot did, twice a second
                 # (2026-12-13: a climb veered 17 deg and stalled 0.6 m in,

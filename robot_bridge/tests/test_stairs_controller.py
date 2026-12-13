@@ -1195,8 +1195,13 @@ async def test_on_a_flight_the_yaw_command_is_capped_at_a_trim():
         rig.world.yaw += 0.25    # ... and knocked 14 deg off on the flight: 0.3 rad/s uncapped
     rig.at(4.0, kick)
     await run(rig)
+    # Since 2026-12-13 the cap rises with the error (flight_steer) to the hard
+    # cap, and only ever that: never the landing's 0.4 rad/s swing.
+    from stairs_controller import FLIGHT_YAW_RATE_HARD
     on_flight = [abs(vyaw) for _t, flight, _vx, vyaw in rig.world.log if flight]
-    assert on_flight and max(on_flight) <= 0.15 + 1e-9
+    assert on_flight and max(on_flight) <= FLIGHT_YAW_RATE_HARD + 1e-9
+    climbing = [abs(vyaw) for _t, flight, vx, vyaw in rig.world.log if flight and vx > 0.5]
+    assert climbing and max(climbing) <= 0.15 + 1e-9     # at full speed: the gentle trim only
     assert rig.controller.config.flight_yaw_rate_max == pytest.approx(0.15)
 
 
@@ -1222,3 +1227,35 @@ async def test_stuck_on_a_flight_stops_and_holds_standing():
         await run(rig)
     assert stopped.value.where == "flight" and stopped.value.detail.startswith("stuck")
     assert rig.adapter.states == ["walk", "balance_stand"]
+
+
+def test_flight_steer_is_gentle_when_close_and_firm_and_slower_when_off():
+    import math as _m
+    from stairs_controller import FLIGHT_YAW_RATE_HARD, STEER_SLOW_FACTOR, flight_steer
+    cap, speed = flight_steer(_m.radians(3.0), 0.05, 0.15)
+    assert (cap, speed) == (0.15, 1.0)
+    cap, speed = flight_steer(_m.radians(17.0), 0.0, 0.15)          # 2026-12-13's veer
+    assert cap == FLIGHT_YAW_RATE_HARD and speed == STEER_SLOW_FACTOR
+    cap, speed = flight_steer(0.0, 0.225, 0.15)                      # halfway by the lateral offset
+    assert 0.15 < cap < FLIGHT_YAW_RATE_HARD and STEER_SLOW_FACTOR < speed < 1.0
+    assert flight_steer(_m.radians(-17.0), 0.0, 0.15) == flight_steer(_m.radians(17.0), 0.0, 0.15)
+
+
+async def test_a_flight_that_veers_stops_climbing_and_turns_straight_then_climbs_on(caplog):
+    # 2026-12-13: 17 deg off on flight 1, then stalled. A kick of 20 deg once on
+    # the flight: the climb stops, turns straight in place, and finishes.
+    rig = Rig()
+
+    def kick():
+        if rig.controller.on_flight:
+            rig.world.yaw += math.radians(20.0)
+        else:
+            rig.at(rig.clock.t + 0.2, kick)
+
+    rig.at(2.0, kick)
+    with caplog.at_level("WARNING"):
+        await run(rig)
+    text = caplog.text
+    assert "stopping the climb to turn straight" in text and "straight again" in text
+    turning_in_place = [e for e in rig.world.log if e[2] == 0.0 and e[3] != 0.0]
+    assert turning_in_place
