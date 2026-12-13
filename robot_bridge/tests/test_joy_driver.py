@@ -893,7 +893,7 @@ async def test_a_lapsed_drive_on_a_flight_eases_the_stick_to_rest(caplog):
     rest = REST_FRAME[0][1]
     between = [v for v in forward if abs(v - rest) > 1e-9 and abs(v - held) > 1e-9]
     assert len(between) >= round(EASE_S * JOY_HZ) // 2               # a ramp, not a step
-    assert all(abs(b - rest) <= abs(a - rest) + 1e-9 for a, b in zip(forward, forward[1:]))   # never back up
+    assert all(abs(b - rest) <= abs(a - rest) + 1e-9 for a, b in zip(forward, forward[1:], strict=False))   # never back up
     assert abs(forward[-1] - rest) < 1e-9 and not driver.active
     assert any("easing to rest" in r.getMessage() for r in caplog.records)
 

@@ -1118,7 +1118,7 @@ async def test_blocked_on_the_landing_stops_within_seconds_instead_of_pushing_on
     await run(rig)
     _p, _i, x_landing, _y, t_landing = first(marks, "landing")
     assert x_landing == pytest.approx(2.7 + 0.6, abs=0.02)
-    reached = next(t for (t, _on, _vx, _w), (x, y, _v, _ww) in zip(rig.world.log, rig.world.track)
+    reached = next(t for (t, _on, _vx, _w), (x, y, _v, _ww) in zip(rig.world.log, rig.world.track, strict=False)
                    if x >= 2.7 + 0.6 - 1e-6 and abs(y) < 0.6)
     assert t_landing - reached <= LANDING_NO_PROGRESS_S + 1.0
 
