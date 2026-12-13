@@ -504,6 +504,12 @@ def nav_stuck_now():
     return utc_now()
 
 
+def _walking_a_flight(supervisor) -> bool:
+    """Is the supervisor walking a flight itself (tilt_flight.py)?"""
+    walk = getattr(supervisor, "tilt_walk", None)
+    return walk is not None and walk.active is True
+
+
 class NavGoalController:
     def __init__(
         self,
@@ -640,6 +646,13 @@ class NavGoalController:
         # goal_id -> future resolved with the goal's terminal status.
         self._end_futures: "OrderedDict[str, asyncio.Future]" = OrderedDict()
         supervisor.on_refusal = self._on_refusal
+        # The flight walk (tilt_flight.py): while the bridge walks a flight,
+        # Nav2's word on the goal and the stuck rules wait; at level ground
+        # the goal goes back to Nav2 if Nav2 dropped it meanwhile.
+        self._nav2_dropped_on_flight: Optional[str] = None
+        self._flight_tasks: set = set()
+        if hasattr(supervisor, "on_flight_walk"):
+            supervisor.on_flight_walk = self._on_flight_walk
         link.on_goal_state = self._on_goal_state
 
     # -- state -----------------------------------------------------------
@@ -1016,10 +1029,48 @@ class NavGoalController:
             return nav_stuck.DEFAULT_POLICY
         return policy if policy in nav_stuck.POLICIES else nav_stuck.DEFAULT_POLICY
 
+    def _flight_walking(self) -> bool:
+        return _walking_a_flight(self._supervisor)
+
+    def _on_flight_walk(self, active: bool) -> None:
+        """The supervisor's flight walk began (True) or handed back (False)."""
+        now = self._clock()
+        self._detector.reset(now)
+        self._route_sampled_at = None
+        if active:
+            self._nav2_dropped_on_flight = None
+            return
+        if self._accepted_at is not None:
+            self._accepted_at = now   # Nav2's silence is judged from the landing
+        dropped, self._nav2_dropped_on_flight = self._nav2_dropped_on_flight, None
+        if dropped is None or not self.active or self._goal is None or not self._supervisor.armed:
+            return
+        logger.warning("nav goal %s: level ground after the flight; sending it to Nav2 again (it said %s on "
+                       "the flight)", self._status.goal_id if self._status else "?", dropped)
+        gen = self._gen
+        self._accepted = False
+        settled = self._settled = asyncio.Event()
+        task = asyncio.ensure_future(self._hand_back(gen, settled))
+        self._flight_tasks.add(task)
+        task.add_done_callback(self._flight_tasks.discard)
+
+    async def _hand_back(self, gen: int, settled: asyncio.Event) -> None:
+        # Scheduled, not run: the goal may have ended or been replaced since.
+        if gen != self._gen or self._goal is None or not self._supervisor.armed:
+            return
+        try:
+            await self._hand_over(gen, self._goal, settled, route=self._route)  # type: ignore[arg-type]
+        except SdkExecutionError as exc:
+            logger.warning("nav goal: sending it again after the flight failed: %s", exc)
+        except Exception:  # noqa: BLE001 -- never the loop
+            logger.exception("nav goal: sending it again after the flight failed")
+
     def _detect_stuck(self) -> Optional[str]:
         """no_route / no_progress for the armed, accepted goal, or None."""
         if self._stuck_schema is None or not self._accepted or not self._supervisor.armed:
             return None
+        if _walking_a_flight(self._supervisor):
+            return None     # the bridge walks the flight; judged again at level ground
         now = self._clock()
         route = self._route
         sample = None
@@ -1695,7 +1746,7 @@ class NavGoalController:
             reason = self._detect_stuck()
             if reason is not None:
                 self._begin_stuck(reason)
-            elif self._silent_for() > self._silent_goal_s:
+            elif self._silent_for() > self._silent_goal_s and not self._flight_walking():
                 await self.stop("aborted", "nav2_silent")
 
     # -- re-checking the position (RE-CHECKING THE POSITION in the module doc) --
@@ -1927,6 +1978,14 @@ class NavGoalController:
             # any outcome, so this is not a walk that finished.
             logger.warning("nav goal %d said %s before accepted; ending it", seq, word)
             self._end(gen, "aborted", f"nav2_unexpected_{word}", stop=True, cancel=True)
+        elif word in ("succeeded", "aborted") and self._flight_walking():
+            # Nav2 gave up on the flight (its obstacle view sees the steps
+            # around the tilted body), or thinks it arrived on a pose AMCL
+            # cannot hold there: neither is the goal's end. Sent again at
+            # the landing, where it judges afresh.
+            self._nav2_dropped_on_flight = word
+            logger.warning("nav goal %d: Nav2 said %s on the flight; the bridge walks on to level ground and "
+                           "sends the goal again there", seq, word)
         elif word == "succeeded":
             option_id = self._route.option_id if self._route is not None else None
             if option_id == "nearest":

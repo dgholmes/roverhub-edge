@@ -523,6 +523,10 @@ class BridgeConfig:
     # the map's 1.75 m landing to 0.05 m and refused the climb at the foot
     # (landing_too_small). Off, a landing is what the map says it is.
     stairs_landing_grid: bool = False
+    # NAV_FLIGHT_WALK (2026-12-13, tilt_flight.py): a Nav2 goal that tips
+    # onto a flight is walked straight on by the bridge, not by Nav2, until
+    # level ground. "false" leaves Nav2 driving the flight, as before.
+    nav_flight_walk: bool = True
     # The most yaw rate (rad/s) sent while on a flight, either mode: a small
     # trim only, never a turn (spec 2026-12-12; Spot forbids turning on
     # stairs, and yaw swings are a named fall cause). Turns happen on level
@@ -874,6 +878,7 @@ class BridgeConfig:
             stairs_clear_top_m=float(os.environ.get("STAIRS_CLEAR_TOP_M", "0.4")),
             stairs_level_at_m=float(os.environ.get("STAIRS_LEVEL_AT_M", "0.6")),
             stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
+            nav_flight_walk=os.environ.get("NAV_FLIGHT_WALK", "true").strip().lower() != "false",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
