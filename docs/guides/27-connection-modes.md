@@ -77,72 +77,117 @@ infra/cloud/wireguard/apply-peer-rules.sh
 iptables -S RH-WG-FWD
 ```
 
-## 4. Set up once: each developer computer
+## 4. First-time setup, in this order
 
-1. **Tunnel range.** In the WireGuard app, edit the `roverhub` tunnel and change `AllowedIPs = 10.66.0.1/32` to
-   `AllowedIPs = 10.66.0.0/24`. Save. The keys stay the same (guide 25 §11).
-2. **Firewall.** The robot must reach the dev broker and backend through the tunnel:
-   - **Windows:** Windows Defender Firewall › Advanced settings › Inbound Rules › New Rule › Port › TCP
-     `1884, 8000` › Allow › all profiles › name `RoverHub dev over tunnel`. Then open the rule's **Scope**
-     and set remote addresses to `10.66.0.0/24`.
-   - **Mac:** System Settings › Network › Firewall. If it is on, allow incoming connections for Docker and
-     for Python (the dev backend).
-3. **The same dev key.** The dev backends on the Mac and the office PC must have the same `DEVICE_KEYS`
-   entry for each robot (in `roverhub-backend/.env`). Copy it from one computer to the other; never send it
-   through chat. The broker switch can move a robot between the two on its own, and with different keys
-   the robot is refused on one of them without any message saying why.
-4. **The robot's list of dev computers** (the broker switch, guide 20) gets the tunnel addresses after the
-   local ones. From Git Bash in the root repo:
+Done once per robot and once per developer computer. The server side (§3) is already in place since
+2026-12-13. "You" = a person at the keyboard; robot steps need the Jetson's sudo password, so they can't be
+automated.
+
+### 4.1 Each developer computer (once)
+
+1. **Office PC: tunnel range.** WireGuard app › `roverhub` tunnel › **Edit**. Change
+   `AllowedIPs = 10.66.0.1/32` to `AllowedIPs = 10.66.0.0/24`. **Save**. The keys stay the same (guide 25 §11).
+2. **Mac: tunnel range.** The same edit in the Mac's WireGuard app.
+3. **Office PC: firewall.** The robot must reach the dev broker and backend through the tunnel. In an
+   **admin** PowerShell:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "RoverHub dev over tunnel" -Direction Inbound -Protocol TCP -LocalPort 1884,8000 -RemoteAddress 10.66.0.0/24 -Action Allow
+   ```
+
+   (The same by hand: Windows Defender Firewall › Advanced settings › Inbound Rules › New Rule › Port ›
+   TCP `1884, 8000` › Allow, then the rule's **Scope** › remote addresses `10.66.0.0/24`.)
+4. **Mac: firewall.** System Settings › Network › Firewall. If it is on, allow incoming connections for
+   Docker and for Python (the dev backend).
+5. **The same dev key on both.** The dev backends on the Mac and the office PC must have the same
+   `DEVICE_KEYS` entry for each robot (`roverhub-backend/.env`). Copy it from one computer to the other;
+   never through chat. The broker switch can move a robot between the two on its own, and with different
+   keys the robot is refused on one of them without any message saying why.
+
+Check from either computer, tunnel on: `ping 10.66.0.1` answers.
+
+### 4.2 Each robot (once): rover-jetson shown, robot idle
+
+1. **Deploy master** (from Git Bash in the root repo, as for any update; it does not restart the bridge, so
+   nothing changes on the robot yet):
+
+   ```bash
+   roverhub-edge/scripts/update_edge.sh
+   ```
+
+2. **Reinstall perception**, so its service starts through `perception/start_perception.sh` and follows the
+   mode (without this, `roverhub-mode cloud` refuses). From Git Bash in the root repo:
+
+   ```bash
+   roverhub-edge/scripts/install_perception.sh
+   ```
+
+   The Jetson's sudo wants a password, so it prints the last few `sudo …` lines instead of running them.
+   **You** run those in `ssh -t rover@10.0.12.116`.
+3. **Install cloud mode.** **You**, on the robot (`ssh -t rover@10.0.12.116`):
+
+   ```bash
+   cd ~/roverhub/roverhub-edge
+   sudo scripts/install_cloud_mode.sh J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U= 211.188.60.30 10.66.0.2
+   ```
+
+   The arguments are the server's public key, the server's address and the robot's tunnel address (§1). The
+   installer:
+   - installs WireGuard;
+   - makes the robot's key pair and prints its **public** key;
+   - brings the tunnel up;
+   - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
+   - runs `roverhub-mode init`. The four connection settings move from `robot_bridge/.env` to
+     `robot_bridge/mode-dev.env`, unchanged, and the mode is `dev`. Nothing changes in how the robot behaves.
+4. **Register the robot on the server** with the public key the installer printed (public, so it is safe to
+   copy):
+
+   ```bash
+   ssh root@10.66.0.1 roverhub-add-peer rover-jetson <public key> 10.66.0.2
+   ```
+
+   Check from the robot: `ping -c 3 10.66.0.1`.
+5. **The cloud key.** `robot_bridge/mode-cloud.env` has an empty `CLOUD_API_KEY`. It must be the robot's
+   entry in the server's `DEVICE_KEYS` (`/opt/roverhub/cloud.env`). Copy it from server to robot without it
+   ever appearing on a screen. From Git Bash, tunnel on:
+
+   ```bash
+   ssh root@10.66.0.1 "sed -n 's/^DEVICE_KEYS=//p' /opt/roverhub/cloud.env | tr , '\n' | sed -n 's/^rover-jetson://p'" \
+     | ssh rover@10.0.12.116 'k=$(cat); f=~/roverhub/roverhub-edge/robot_bridge/mode-cloud.env; sed -i "s|^CLOUD_API_KEY=.*|CLOUD_API_KEY=\"$k\"|" "$f"; grep -c "^CLOUD_API_KEY=\"[^\"]\+\"" "$f"'
+   ```
+
+   It prints `1` when the key is in place.
+6. **Tell the broker switch about the tunnel.** **You**, from Git Bash in the root repo (it asks for the
+   robot's sudo password):
 
    ```bash
    scripts/demo/install-broker-switch.sh rover@10.0.12.116 "10.0.10.117 10.0.12.22 10.66.0.11 10.66.0.10"
    ```
 
-   It asks for the robot's sudo password. A local address always wins over a tunnel address.
+   Local addresses first, tunnel addresses after. A local address that answers always wins over a tunnel
+   one.
+7. **Try it.** **You**, on the robot:
+   - `sudo roverhub-mode cloud`: the robot shows on `https://roverhub.pictlab.co.kr` with video, and leaves the
+     dev console;
+   - `sudo roverhub-mode dev`: it comes back to the dev console.
 
-## 5. Set up once: each robot
+   Then the LTE test, robot idle. **Connect through the tunnel first** (`ssh -t rover@10.66.0.2`, your
+   computer's tunnel on): switching the WiFi off drops an office SSH session. Then:
+   - `sudo nmcli radio wifi off`;
+   - in cloud mode, the robot stays on the server;
+   - `sudo roverhub-mode dev`: it reaches your computer through the tunnel, with video;
+   - `sudo nmcli radio wifi on` afterwards.
 
-On the robot computer, in the deployed checkout (after `update_edge.sh` has put this branch there):
+rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `10.66.0.3`, peer name
+`rover-pi`, and its own entry in the server's `DEVICE_KEYS`.
 
-```bash
-cd ~/roverhub/roverhub-edge
-sudo scripts/install_cloud_mode.sh J+Z9PSa3x1h/7nMFyVwGaIwtTANCc8BiWk3CkZleM0U= 211.188.60.30 10.66.0.2
-```
-
-The last argument is the robot's tunnel address (§1). The installer:
-
-- installs WireGuard;
-- makes the robot's key pair and prints its **public** key;
-- brings the tunnel up;
-- installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
-- runs `roverhub-mode init`. Your four connection settings move from `robot_bridge/.env` to
-  `robot_bridge/mode-dev.env`, unchanged, and the mode is `dev`. Nothing changes in how the robot behaves.
-
-Then:
-
-1. **Register the robot on the server** with the public key it printed:
-   `ssh root@10.66.0.1 roverhub-add-peer rover-jetson <public key> 10.66.0.2`. Check from the robot:
-   `ping -c 3 10.66.0.1`.
-2. **The cloud key.** `robot_bridge/mode-cloud.env` has an empty `CLOUD_API_KEY=`. It must be the robot's
-   entry in the server's `DEVICE_KEYS` (`/opt/roverhub/cloud.env`). Copy it from server to robot without it
-   ever appearing on a screen:
-
-   ```bash
-   ssh root@10.66.0.1 "sed -n 's/^DEVICE_KEYS=//p' /opt/roverhub/cloud.env | tr , '\n' | sed -n 's/^rover-jetson://p'" \
-     | ssh rover@10.0.12.116 'k=$(cat); f=~/roverhub/roverhub-edge/robot_bridge/mode-cloud.env; \
-         sed -i "s|^CLOUD_API_KEY=.*|CLOUD_API_KEY='$k'|" "$f"; grep -c "^CLOUD_API_KEY='[^']\+'" "$f"'
-   ```
-
-   It prints `1` when the key is in place.
-3. **Try it:** `sudo roverhub-mode cloud`, look at the server console, then `sudo roverhub-mode dev`.
-
-## 6. When something is wrong
+## 5. When something is wrong
 
 | You see | It means |
 |---|---|
 | `roverhub-mode cloud`: "no tunnel handshake" | `wg0` isn't talking to the server: `sudo wg show`; check UDP 51820 isn't blocked on this network (use a phone hotspot to tell) |
 | It switched back: "broker refused" or "still disconnected" | the key in that mode's file doesn't match the backend's `DEVICE_KEYS`, or the dev stack isn't running |
-| Dev mode on LTE, the robot is on no console | no dev computer answered: is your computer's tunnel on, with `AllowedIPs = 10.66.0.0/24`, and its firewall open (§4)? On the robot: `grep roverhub-cloud /etc/hosts` |
+| Dev mode on LTE, the robot is on no console | no dev computer answered: is your computer's tunnel on, with `AllowedIPs = 10.66.0.0/24`, and its firewall open (§4.1)? On the robot: `grep roverhub-cloud /etc/hosts` |
 | The bridge won't start: "still sets CLOUD_MQTT_URL in .env" | someone put a connection setting back into `.env`; it belongs in `mode-dev.env` / `mode-cloud.env` |
 | Video plays in the dev console only on the local network | your computer's `AllowedIPs` is still `10.66.0.1/32` |
 
