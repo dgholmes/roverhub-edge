@@ -610,6 +610,21 @@ async def test_usable_only_from_the_robots_own_walk_or_balance_stand(state):
     )
 
 
+async def test_the_robots_rl_mode_is_driven_as_it_stands_but_never_closed_loop():
+    # 2026-12-13: the operator put the robot in RL and every console DRIVE was
+    # refused ("robot in rl"). The sticks mean the same there; no switch is sent.
+    driver, link, adapter, clock, _ = _driver()
+    assert driver.usable("walk", "quad", "rl")
+    assert not driver.usable("flying_trot", "quad", "rl")
+    assert await driver.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="rl")
+    assert adapter.calls == []
+    await _ticks(driver, clock, 3)
+    assert link.frames and not _is_rest(link.frames[-1])
+    driver2, *_ = _driver()
+    with pytest.raises(SdkExecutionError, match="closed-loop"):
+        await driver2.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="rl", closed_loop=True)
+
+
 
 # --- final review minors 2 and 3 ---------------------------------------------
 

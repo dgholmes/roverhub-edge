@@ -94,6 +94,12 @@ REST_S = 0.5
 # stick-to-speed curve is unmeasured (scripts/probe_joy_gait.py), which is why
 # Nav2's closed loop stays walk-only (NAV_GAIT).
 JOY_GAITS = ("walk", "flying_trot")
+# RL (2026-12-13): the robot's own RL walking mode, set by SET_STATE rl. The
+# sticks mean the same in it (the remote drives it), so a manual DRIVE -- whose
+# gait resolves to walk, rl being no velocity gait of the SDK's -- is driven on
+# /joy as it stands, never switched. Nav2's closed loop is measured in walk
+# only and is refused there.
+JOY_STICK_STATES = ("rl",)
 # The gait Nav2's closed loop is measured in.
 JOY_CLOSED_LOOP_GAIT = "walk"
 # A /joy drive starts from the robot already in the drive's gait, or from
@@ -326,7 +332,7 @@ class JoyDriver:
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
         if gait not in JOY_GAITS:
             return f"gait {gait}"
-        if sdk_state not in (gait, JOY_START_STATE):
+        if sdk_state not in (gait, JOY_START_STATE) and not (sdk_state in JOY_STICK_STATES and gait == "walk"):
             return f"robot in {sdk_state or 'an unknown state'}"
         if not self._link.available:
             return f"link unavailable: {self._link.unavailable_reason()}"
@@ -368,7 +374,7 @@ class JoyDriver:
             self._refuse_mid_drive()
             raise SdkExecutionError(f"/joy does not drive gait {gait}")
         # Nav2's trim and per-side curves are measured in walk.
-        if closed_loop and gait != JOY_CLOSED_LOOP_GAIT:
+        if closed_loop and (gait != JOY_CLOSED_LOOP_GAIT or sdk_state in JOY_STICK_STATES):
             self._refuse_mid_drive()
             raise SdkExecutionError(
                 f"closed-loop /joy drives {JOY_CLOSED_LOOP_GAIT} only, not {gait}")

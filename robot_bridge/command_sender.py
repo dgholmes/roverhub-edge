@@ -2202,6 +2202,11 @@ class CommandSender:
             return chain
         if sdk_state in caps.velocity_gaits or sdk_state == chain[-1]:
             return ()
+        if robot_type == "quad" and sdk_state == "rl":
+            # The robot's RL walking mode (2026-12-13): the operator chose it
+            # and /joy drives it as it stands (joy_driver JOY_STICK_STATES);
+            # the chain would put the robot back in walk.
+            return ()
         if sdk_state in chain:
             return chain[chain.index(sdk_state) + 1:]
         return chain

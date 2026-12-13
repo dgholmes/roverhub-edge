@@ -4000,6 +4000,12 @@ def test_the_mission_warm_up_still_sends_the_whole_chain():
     assert CommandSender.warm_up_chain("wheel") == ("wheel_loco",)
 
 
+def test_take_control_keeps_the_robots_rl_mode():
+    # The chain would have put an RL robot back in walk (2026-12-13).
+    assert CommandSender.warm_up_chain("quad", "rl") == ()
+    assert CommandSender.warm_up_chain("quad") == ("balance_stand", "walk")
+
+
 async def test_take_control_of_a_walking_robot_under_a_new_estop_is_refused(make_config):
     """Nothing to send, but an E-Stop that landed after the gate still wins."""
     adapter = _StubAdapter(sdk_state="walk")
