@@ -349,3 +349,13 @@ def test_a_walked_line_up_that_is_close_enough_goes_when_no_further_plan_is_foun
     loop.standoff = 0.55
     assert loop.update((-0.60, 0.30, 0.0), target).status == "refuse"       # 0.30 m off the centre line
     assert sa.AlignmentLoop(nothing).update((-0.60, 0.12, math.radians(6.0)), target).status == "refuse"   # nothing walked yet
+
+
+def test_a_blocked_straight_in_is_planned_without_the_check_on_a_climb_up():
+    """2026-12-13, PICT: the grid read the bottom steps as blocked and the
+    climb was refused approach_blocked. Up: planned without the check."""
+    from stair_align import Approach
+    fs = _top(0.18, obstacles=[(3.60, 3.70, -0.1, 0.1)])
+    target = StairTarget(4.0, 0.0, 0.0)
+    res = plan_alignment((1.5, 0.0, 0.0), target, fs, approach=Approach.for_flight(1.1, required=False))
+    assert isinstance(res, AlignmentPlan), res

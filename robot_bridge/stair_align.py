@@ -322,12 +322,16 @@ class Approach:
 
     exempt_half_width_m: float
     exempt_back_m: float = APPROACH_EXEMPT_BACK_M
+    # False (a climb UP, 2026-12-13): a blocked straight-in is planned without
+    # the check rather than refused -- the grid reads the bottom steps as
+    # blocked. True (going DOWN, a drop ahead): refused, as before.
+    required: bool = True
 
     @classmethod
-    def for_flight(cls, width_m: Optional[float]) -> "Approach":
+    def for_flight(cls, width_m: Optional[float], required: bool = True) -> "Approach":
         """The flight's width (None: 1.1 m, PICT's) plus the burn and a cell either side."""
         w = float(width_m) if width_m else 1.1
-        return cls(w / 2 + APPROACH_EXEMPT_BACK_M)
+        return cls(w / 2 + APPROACH_EXEMPT_BACK_M, required=required)
 
 
 def standoff_rounds(prm: AlignParams) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
@@ -406,6 +410,9 @@ def first_fitting_standoff(target: "StairTarget", free_space: FreeSpace, *,
         for s in group:
             if chk.poses_free(np.array([_goal(target, s)])) and (achk is None or _approach_clear(achk, target, s)):
                 return s
+    if approach is not None and not approach.required:
+        # Up: as plan_alignment, the goal alone counts when no straight-in is clear.
+        return first_fitting_standoff(target, free_space, footprint=footprint, params=params)
     return None
 
 
@@ -551,6 +558,15 @@ def plan_alignment(robot_pose: Pose, target: StairTarget, free_space: FreeSpace,
             if plan is not None:
                 return _merged(plan)
     lo, hi = (min(tried), max(tried)) if tried else (prm.min_standoff_m, prm.standoff_m)
+    if not fitted and blocked and approach is not None and not approach.required:
+        # The body fits, only the grid's cells between it and the first step
+        # read blocked -- the stairs themselves, seen by the floor's grid
+        # (2026-12-13, PICT). Operator's ruling: the grid must not stop a
+        # climb. Plan without the approach check; the walk itself is the
+        # controller's, on the flight's own line.
+        res = plan_alignment(robot_pose, target, free_space, footprint=footprint, params=params, approach=None)
+        if not isinstance(res, AlignmentRefusal):
+            return res
     if not fitted and blocked:
         return AlignmentRefusal(
             "approach_blocked",

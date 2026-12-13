@@ -788,7 +788,7 @@ class StairsAligner:
             return None
         target = StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading)
         return first_fitting_standoff(target, space, params=self._params or AlignParams(),
-                                      approach=Approach.for_flight(prior.width_m))
+                                      approach=Approach.for_flight(prior.width_m, required=prior.direction != "up"))
 
     def entry_space(self, floor: Optional[int], prior: FlightPrior, masks: Sequence[Polygon]):
         """Free space at the foot (or the top) of a staircase: that floor's
@@ -857,7 +857,8 @@ class StairsAligner:
                            "no detector on this relay" if not self.can_detect else "unavailable or not seen")
         target, source = self._target(prior, det)
         loop = AlignmentLoop(space, params=self._params or AlignParams(), max_iterations=self.max_iterations,
-                             approach=Approach.for_flight(prior.width_m) if entry else None)
+                             approach=Approach.for_flight(prior.width_m, required=prior.direction != "up") if entry
+                             else None)
         while True:
             why = should_stop()
             if why:
