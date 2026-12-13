@@ -363,6 +363,26 @@ class _ExemptSpace:
         return self.space.free(xy) | exempt
 
 
+class _StandingSpace:
+    """`space` with the robot's own footprint, where it stands, counted free.
+    The robot IS there, so those cells are free whatever the grid says
+    (2026-12-13, PICT: 0.25 m into a line-up the planning grid put the first
+    riser under the body's front and the second try refused start_not_free)."""
+
+    def __init__(self, space, pose: Pose, footprint: "Footprint") -> None:
+        self.space, self.pose = space, pose
+        self.resolution = space.resolution
+        self.hl = footprint.length / 2 + footprint.margin + space.resolution
+        self.hw = footprint.width / 2 + footprint.margin + space.resolution
+
+    def free(self, xy: np.ndarray) -> np.ndarray:
+        xy = np.asarray(xy, dtype=float)
+        c, s = math.cos(self.pose[2]), math.sin(self.pose[2])
+        dx, dy = xy[..., 0] - self.pose[0], xy[..., 1] - self.pose[1]
+        own = (np.abs(dx * c + dy * s) <= self.hl) & (np.abs(-dx * s + dy * c) <= self.hw)
+        return self.space.free(xy) | own
+
+
 def _approach_clear(chk: "_Checker", target: "StairTarget", standoff: float) -> bool:
     """The straight from the goal at `standoff` until the body's front is at
     the edge, swept against the exempting space."""
@@ -492,8 +512,9 @@ def plan_alignment(robot_pose: Pose, target: StairTarget, free_space: FreeSpace,
     prm = params
     chk = _Checker(free_space, footprint)
     if not chk.poses_free(np.array([robot_pose])):
-        return AlignmentRefusal("start_not_free",
-                                "the robot's own footprint is not inside the free space it was given")
+        # Where the robot stands is free (_StandingSpace): plan from there.
+        free_space = _StandingSpace(free_space, robot_pose, footprint)
+        chk = _Checker(free_space, footprint)
     achk = _Checker(_ExemptSpace(free_space, target, approach), footprint) if approach is not None else None
     rounds = standoff_rounds(prm)
     tried = [s for group in rounds for s in group]
@@ -727,6 +748,15 @@ class AlignmentDecision:
     refusal: Optional[AlignmentRefusal] = None
 
 
+# After a line-up has been walked and no further plan is found: close enough
+# to step on (operator's ruling 2026-12-13: a refusal must not stop a climb
+# the robot is placed for). Inside the stairs controller's own entry
+# tolerance (0.3 m, 10 deg).
+CLOSE_ENOUGH_LATERAL_M = 0.15
+CLOSE_ENOUGH_YAW_DEG = 8.0
+CLOSE_ENOUGH_ALONG_M = 0.25
+
+
 class AlignmentLoop:
     """Execute a plan, re-detect, call `update` with the robot's pose and the
     fresh target (in the same frame; for a body-frame detection, robot_pose =
@@ -765,6 +795,11 @@ class AlignmentLoop:
         self.iteration += 1
         if isinstance(res, AlignmentRefusal):
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)
+            if (self.standoff is not None and abs(lat) <= CLOSE_ENOUGH_LATERAL_M
+                    and abs(math.degrees(dyaw)) <= CLOSE_ENOUGH_YAW_DEG and abs(along) <= CLOSE_ENOUGH_ALONG_M):
+                # A line-up already walked, no further plan, and the robot is
+                # inside what the walkers accept at a flight's foot: go.
+                return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
             return AlignmentDecision("refuse", None, along, lat, math.degrees(dyaw), self.iteration, res)
         self.standoff = res.standoff_m
         along, lat, dyaw = alignment_error(robot_pose, target, res.standoff_m)

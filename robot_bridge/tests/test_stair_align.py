@@ -319,3 +319,33 @@ def test_the_loop_aims_at_the_standoff_it_chose():
         assert d.status == "replan"
         pose = execute(pose, d.plan.primitives)
     assert d.status == "done" and loop.standoff == pytest.approx(0.60)
+
+
+def _riser_blocked_space(cut=0.45):
+    """Open floor before a flight whose edge is at x=0 (facing +x), with the
+    grid blocking everything from `cut` m before the edge on."""
+    return FreeSpace.from_predicate(lambda x, y: (x < -cut) & (np.abs(y) < 1.5), (-4.0, -2.0, 1.0, 2.0), resolution=0.02)
+
+
+def test_the_planner_starts_from_where_the_robot_stands_even_if_the_grid_says_blocked():
+    # 2026-12-13, PICT: 0.25 m into a line-up the grid put the riser under the body's front.
+    import stair_align as sa
+    space = _riser_blocked_space(cut=0.95)
+    start = (-1.2, 0.3, 0.0)            # front at -0.80: past the grid's cut
+    assert not sa._Checker(space, sa.Footprint()).poses_free(np.array([start]))
+    res = sa.plan_alignment(start, sa.StairTarget(0.0, 0.0, 0.0), space)
+    assert not (isinstance(res, sa.AlignmentRefusal) and res.reason == "start_not_free")
+
+
+def test_a_walked_line_up_that_is_close_enough_goes_when_no_further_plan_is_found():
+    import stair_align as sa
+    target = sa.StairTarget(0.0, 0.0, 0.0)
+    nothing = FreeSpace.from_predicate(lambda x, y: x < -9.0, (-4.0, -2.0, 1.0, 2.0), resolution=0.02)
+    loop = sa.AlignmentLoop(nothing)
+    loop.standoff = 0.55                 # a line-up was walked
+    close = loop.update((-0.60, 0.10, math.radians(5.0)), target)
+    assert close.status == "done"
+    loop = sa.AlignmentLoop(nothing)
+    loop.standoff = 0.55
+    assert loop.update((-0.60, 0.30, 0.0), target).status == "refuse"       # 0.30 m off the centre line
+    assert sa.AlignmentLoop(nothing).update((-0.60, 0.12, math.radians(6.0)), target).status == "refuse"   # nothing walked yet
