@@ -250,7 +250,8 @@ a real incident:
 | Both repos checked | `roverhub-edge` and `shared` are independent repos with separate push cycles. Pushing only the bridge silently leaves the wire contract behind. |
 | Aborts on edge-side edits | Tracked files modified on the device exist nowhere else; a pull would destroy them. |
 | `__pycache__` cleared | A `.pyc` outlives its source, so after a rename the device keeps importing a module that exists in no repo. |
-| `pytest` **on the device** | The only check that exercises that device's interpreter, venv and installed wheels. |
+| full `pytest` **here**, before the device is touched (since 2026-12-13) | ~11 min on the dev machine. On the Jetson the whole suite took 35 min and loaded the live device, so it no longer runs there by default. A failure stops the deploy with the device untouched |
+| quick check **on the device** | Every bridge module imported with the device's interpreter (`tools/import_check.py`, ~1 s), plus the tests that touch its installed wheels: the SDK adapter, the DDS reader, the stair detector and camera (158 tests, 28 s on the Jetson). The only check that exercises that device's interpreter, venv and installed wheels. `DEVICE_TESTS=full` runs the whole suite there too; `SKIP_TESTS=1` skips both |
 | Reports the running bridge | `main.py` reads config and builds everything at startup, so a running bridge keeps executing old code however much you pull. |
 | Re-runs `check_edge_sync.sh` | Independent verification, rather than trusting its own success. |
 

@@ -10,7 +10,13 @@
 #   EDGE_HOST=10.0.12.4 DRY_RUN=1 roverhub-edge/scripts/update_edge.sh # show, don't touch
 #
 # Overridable: EDGE_USER, EDGE_HOST, EDGE_PATH, EDGE_SHARED_PATH, EDGE_VENV,
-#              LOCAL_SHARED, DRY_RUN, SKIP_TESTS.
+#              LOCAL_SHARED, DRY_RUN, SKIP_TESTS, DEVICE_TESTS, LOCAL_PYTHON.
+#
+# Tests (2026-12-13): the full suite runs HERE, before the device is touched
+# (step 1b, ~11 min). The device gets a quick check (step 6): every module
+# imported with its own interpreter, plus the tests that touch its installed
+# packages. DEVICE_TESTS=full runs the whole suite on the device as well
+# (35 min on the Jetson, and it loads the live device). SKIP_TESTS=1 skips both.
 #
 # Companion to check_edge_sync.sh, which only *reports* drift. This one closes
 # it. Read that script's header for what "in sync" means.
@@ -46,6 +52,10 @@ EDGE_SHARED_PATH="${EDGE_SHARED_PATH:-~/roverhub/shared}"
 EDGE_VENV="${EDGE_VENV:-~/roverhub/roverhub-edge/robot_bridge/.venv}"
 DRY_RUN="${DRY_RUN:-}"
 SKIP_TESTS="${SKIP_TESTS:-}"
+DEVICE_TESTS="${DEVICE_TESTS:-quick}"
+# The tests that touch the device's installed packages: the SDK adapter and
+# its gRPC stubs, the DDS readers, numpy's stair detection.
+DEVICE_QUICK_TESTS="tests/test_dobot_adapter.py tests/test_low_level_reader.py tests/test_stair_detector.py tests/test_stair_camera.py"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_EDGE="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -129,6 +139,34 @@ if [ "$FAILED" != "0" ]; then
     echo
     echo "Refusing to deploy: the device pulls from GitHub, so unpushed work cannot reach it."
     exit 1
+fi
+
+# --- 1b: the full suite, here, before the device is touched ----------------
+# Here rather than on the device: ~11 min on a dev machine against 35 min on
+# the Jetson, where it also shares the CPU with the live bridge and Nav2.
+# Step 6 still proves the code loads on the device's own packages.
+if [ -n "$SKIP_TESTS" ] || [ -n "$DRY_RUN" ]; then
+    _say SKIP "tests (here)" "skipped"
+else
+    local_py="${LOCAL_PYTHON:-}"
+    if [ -z "$local_py" ]; then
+        for c in "$LOCAL_EDGE/robot_bridge/.venv/Scripts/python.exe" "$LOCAL_EDGE/robot_bridge/.venv/bin/python"; do
+            [ -x "$c" ] && { local_py="$c"; break; }
+        done
+    fi
+    if [ -z "$local_py" ]; then
+        _say FAIL "tests (here)" "no robot_bridge/.venv here; set LOCAL_PYTHON, or SKIP_TESTS=1 to deploy untested"
+        exit 1
+    fi
+    echo "  ...      tests (here)             full suite, about 11 min"
+    local_out="$(cd "$LOCAL_EDGE/robot_bridge" && "$local_py" -X utf8 -m pytest -q -p no:cacheprovider 2>&1 | tail -15)"
+    if printf '%s' "$local_out" | grep -qE "[0-9]+ passed" && ! printf '%s' "$local_out" | grep -qE "[0-9]+ (failed|error)"; then
+        _say OK "tests (here)" "$(printf '%s' "$local_out" | grep -oE '[0-9]+ passed.*' | tail -1)"
+    else
+        _say FAIL "tests (here)" "the device was not touched"
+        printf '%s\n' "$local_out" | sed 's/^/             /'
+        exit 1
+    fi
 fi
 
 # --- 2: refuse to clobber edge-side edits -----------------------------------
@@ -222,12 +260,27 @@ else
 fi
 
 # --- 6: prove it imports and passes on the device ---------------------------
-# Run on the device, not locally: this is the only check that exercises the
-# device's own interpreter, venv and installed wheels.
+# Run on the device too: this is the only check that exercises the device's
+# own interpreter, venv and installed wheels. Quick by default (step 1b ran
+# the full suite here): every module imported, plus the tests that touch
+# those packages. DEVICE_TESTS=full for the whole suite.
 if [ -n "$SKIP_TESTS" ] || [ -n "$DRY_RUN" ]; then
     _say SKIP "tests" "skipped"
 else
-    test_out="$(_ssh "cd $EDGE_PATH/robot_bridge && $EDGE_VENV/bin/python -m pytest -q 2>&1 | tail -3")"
+    if [ "$DEVICE_TESTS" = "full" ]; then
+        device_tests=""
+    else
+        imp_out="$(_ssh "cd $EDGE_PATH/robot_bridge && $EDGE_VENV/bin/python tools/import_check.py 2>&1")"
+        if [ $? -eq 0 ]; then
+            _say OK "imports" "$(printf '%s' "$imp_out" | head -1)"
+        else
+            _say FAIL "imports" "see output below"
+            printf '%s\n' "$imp_out" | sed 's/^/             /'
+            FAILED=1
+        fi
+        device_tests="$DEVICE_QUICK_TESTS"
+    fi
+    test_out="$(_ssh "cd $EDGE_PATH/robot_bridge && $EDGE_VENV/bin/python -m pytest -q -p no:cacheprovider $device_tests 2>&1 | tail -3")"
     if printf '%s' "$test_out" | grep -qE "[0-9]+ passed" && ! printf '%s' "$test_out" | grep -qE "failed|error"; then
         _say OK "tests" "$(printf '%s' "$test_out" | grep -oE '[0-9]+ passed.*' | head -1)"
     else
