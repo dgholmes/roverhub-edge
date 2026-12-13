@@ -363,18 +363,23 @@ async def test_hybrid_controller_cannot_start_a_flight_walks_it_with_nav2(make_c
 
 @pytest.mark.parametrize("silent", [False, True])
 async def test_hybrid_with_a_drive_that_cannot_move_the_robot_is_refused_at_the_entry(make_config, silent):
-    """The drive channel refuses (or sends and does not move the robot): the
-    line-up's moves fall back to Nav2 goals, whose 0.35 rad yaw tolerance
-    cannot make a 3 deg line-up -- refused before the first step, with the
-    fallback reported. (Nav2 drives through the same channel on the robot,
-    so a dead channel would stop it too.)"""
+    """The drive channel refuses: the line-up's moves fall back to Nav2
+    goals, whose 0.35 rad yaw tolerance cannot make a 3 deg line-up --
+    refused before the first step, with the fallback reported. (Nav2 drives
+    through the same channel on the robot, so a dead channel would stop it
+    too.) One that sends and does not move the robot reads as BLOCKED
+    (2026-12-13: no progress in 2 s, as against a wall): each try re-planned
+    with the controller's own moves, then refused, no Nav2 fallback."""
     kw = dict(moves=False) if silent else dict(drive_refuse=True)
     sim = _sim(make_config, "hybrid", **kw)
     task = await _walk(sim, S.plan_up(), limit_s=900)
-    with pytest.raises(RuntimeError, match="alignment refused"):
+    with pytest.raises(RuntimeError, match="alignment refused") as refused:
         task.result()
     assert not sim.world.was_on_flight
-    assert any("line-up" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
+    if silent:
+        assert "blocked" in str(refused.value) and not sim.walk_obj.fallbacks
+    else:
+        assert any("line-up" in f for f in sim.walk_obj.fallbacks), sim.walk_obj.fallbacks
 
 
 @pytest.mark.parametrize("mode", ["hybrid", "nav2"])

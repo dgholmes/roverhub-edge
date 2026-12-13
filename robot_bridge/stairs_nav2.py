@@ -168,8 +168,9 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
-from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, AlignmentRefused, AlignmentStopped, WalkOn,
-                               carry_polygon, carry_prior, descent_anchor, landing_fit_problem, landing_space,
+from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, AlignmentRefused, AlignmentStopped, LineUpBlocked, WalkOn,
+                               carry_polygon, carry_prior, descent_anchor, landing_far_side, landing_fit_problem,
+                               landing_space,
                                plan_flights, plan_masks, reanchor_descent, walk_on_problem, walk_on_windows)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
@@ -1447,7 +1448,9 @@ class Nav2StairsTraversal:
                 try:
                     await self.mover.run_primitives((p,), should_stop=self._move_stop(may_continue))
                     continue
-                except AlignmentStopped:
+                except (AlignmentStopped, LineUpBlocked):
+                    # Blocked: something in the way, not a dead drive -- the
+                    # alignment loop re-plans from where the robot stands.
                     raise
                 except RuntimeError as exc:
                     if not may_continue() or self._deferred_estop:
@@ -1515,7 +1518,7 @@ class Nav2StairsTraversal:
         return await asyncio.to_thread(self.aligner.entry_standoff, prior, space)
 
     async def _align_with(self, prior, space, walk: WalkFn, may_continue: Callable[[], bool],
-                          detect: bool = True, approach_down: bool = False, entry: bool = False):
+                          detect: bool = True, approach_down: bool = False, entry: bool = False, far_side=None):
         """One line-up; a refusal raises RuntimeError before stepping on."""
         self.phase = "align"
         self._changed()
@@ -1523,9 +1526,10 @@ class Nav2StairsTraversal:
             await self._walk_back_to_see(prior, space, walk, may_continue)
         try:
             result = await self.aligner.align(
-                prior, space=space, pose=self._pose, detect=detect,
+                prior, space=space, pose=self._alignment_pose, detect=detect,
                 execute=lambda prims: self._execute_alignment(prims, walk, may_continue),
-                should_stop=self._move_stop(may_continue), entry=entry)
+                should_stop=self._move_stop(may_continue), entry=entry,
+                **({"far_side": far_side} if far_side is not None else {}))
         except AlignmentStopped:
             raise StairsStopped("stop", "entry" if prior.label == "flight 1" else "landing",
                                 f"stopped lining up with {prior.label}") from None
@@ -1539,6 +1543,14 @@ class Nav2StairsTraversal:
         self._changed()
         return result
 
+    def _landing_line_up_space(self, plan: StairsPlan, landing: int):
+        """A landing's free space for its line-up (the hybrid's seam)."""
+        return self._landing_space(plan, landing)
+
+    def _alignment_pose(self) -> Optional[Tuple[float, float, float]]:
+        """Where a line-up plans from (the hybrid's seam): the live, localised pose."""
+        return self._pose()
+
     async def _execute_alignment(self, prims, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
         await self._run_alignment_primitives(prims, walk, may_continue)
 
@@ -1551,13 +1563,14 @@ class Nav2StairsTraversal:
         if prior is None:
             return
         if landing is not None:
-            space = self._landing_space(plan, landing)
+            space = self._landing_line_up_space(plan, landing)
         else:
             space = self.aligner.entry_space(plan.lower_floor if plan.direction == "up" else plan.end_floor,
                                              prior, plan_masks(plan))
         self._align_landing = landing is not None
         try:
-            await self._align_with(prior, space, walk, may_continue, entry=landing is None)
+            await self._align_with(prior, space, walk, may_continue, entry=landing is None,
+                                   far_side=landing_far_side(plan, landing) if landing is not None else None)
         finally:
             self._align_landing = False
 

@@ -72,7 +72,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -780,6 +780,21 @@ class AlignmentDecision:
 CLOSE_ENOUGH_LATERAL_M = 0.15
 CLOSE_ENOUGH_YAW_DEG = 8.0
 CLOSE_ENOUGH_ALONG_M = 0.25
+# NEARER THE CENTRE (2026-12-13, PICT 2F-3F): inside a widened lateral
+# tolerance (stairs_alignment LINE-UP WIDTH, 0.24 m on a 1.25 m flight) but
+# outside `preferred_lateral_tol_m`, with a try left, one more is made if
+# its plan is cheap -- at most this cost (stair_align's metres: distance,
+# 0.25 m a radian of turn, 0.05 m a move; 1.3 is a 0.24 m side-step on the
+# PICT flight: two 67 deg turns and 0.36 m walked) -- so the robot steps on nearer
+# the centre line, away from the rail. Otherwise it is done as before.
+CHEAP_TRY_COST_M = 1.3
+
+
+def _along_words(along: float) -> str:
+    """alignment_error's along (+ = too far from the riser) in words."""
+    if abs(along) < 0.005:
+        return "at the standoff"
+    return f"{abs(along):.2f} m {'short of' if along > 0 else 'past'} the standoff"
 
 
 class AlignmentLoop:
@@ -791,8 +806,9 @@ class AlignmentLoop:
 
     def __init__(self, free_space: FreeSpace, *, footprint: Footprint = _DEFAULT_FOOTPRINT,
                  params: AlignParams = _DEFAULT_ALIGN_PARAMS, max_iterations: int = 3,
-                 approach: Optional[Approach] = None) -> None:
+                 approach: Optional[Approach] = None, preferred_lateral_tol_m: Optional[float] = None) -> None:
         self.free_space = free_space
+        self.preferred_lateral_tol_m = preferred_lateral_tol_m
         self.approach = approach
         self.footprint = footprint
         self.params = params
@@ -808,20 +824,28 @@ class AlignmentLoop:
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff)
             if (abs(lat) <= prm.lateral_tol_m and abs(math.degrees(dyaw)) <= prm.yaw_tol_deg
                     and abs(along) <= max(prm.along_tol_m, 0.08)):
+                nearer = self._cheap_try_nearer(robot_pose, target, space, lat)
+                if nearer is not None:
+                    return nearer
                 return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
         if self.iteration >= self.max_iterations:
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)
+            if self._close_enough(along, lat, dyaw):
+                # The tries ran out, but a line-up was walked and the robot
+                # is inside what the walkers accept at a flight's foot: go
+                # (2026-12-13 22:23, PICT flight 2: refused +0.02 m / +2.3
+                # deg off, only the along error past its 0.08 m).
+                return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
             ref = AlignmentRefusal("iterations_exhausted",
-                                   f"still {lat:+.2f} m off the centre line and {math.degrees(dyaw):+.1f} deg "
-                                   f"after {self.iteration} tries")
+                                   f"still {lat:+.2f} m off the centre line, {math.degrees(dyaw):+.1f} deg and "
+                                   f"{_along_words(along)} after {self.iteration} tries")
             return AlignmentDecision("refuse", None, along, lat, math.degrees(dyaw), self.iteration, ref)
         res = plan_alignment(robot_pose, target, space, footprint=self.footprint, params=prm,
                              approach=self.approach)
         self.iteration += 1
         if isinstance(res, AlignmentRefusal):
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)
-            if (self.standoff is not None and abs(lat) <= CLOSE_ENOUGH_LATERAL_M
-                    and abs(math.degrees(dyaw)) <= CLOSE_ENOUGH_YAW_DEG and abs(along) <= CLOSE_ENOUGH_ALONG_M):
+            if self._close_enough(along, lat, dyaw):
                 # A line-up already walked, no further plan, and the robot is
                 # inside what the walkers accept at a flight's foot: go.
                 return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
@@ -831,6 +855,29 @@ class AlignmentLoop:
         if not res.primitives:
             return AlignmentDecision("done", res, along, lat, math.degrees(dyaw), self.iteration)
         return AlignmentDecision("replan", res, along, lat, math.degrees(dyaw), self.iteration)
+
+    def _close_enough(self, along: float, lat: float, dyaw: float) -> bool:
+        """A line-up already walked (standoff set) and the robot inside the
+        CLOSE_ENOUGH tolerances."""
+        return (self.standoff is not None and abs(lat) <= CLOSE_ENOUGH_LATERAL_M
+                and abs(math.degrees(dyaw)) <= CLOSE_ENOUGH_YAW_DEG and abs(along) <= CLOSE_ENOUGH_ALONG_M)
+
+    def _cheap_try_nearer(self, robot_pose: Pose, target: StairTarget, space,
+                          lat: float) -> Optional[AlignmentDecision]:
+        """NEARER THE CENTRE: a cheap extra try towards the preferred lateral
+        tolerance, or None (done as it stands)."""
+        pref = self.preferred_lateral_tol_m
+        if pref is None or abs(lat) <= pref or self.iteration >= self.max_iterations:
+            return None
+        prm = replace(self.params, lateral_tol_m=pref)
+        res = plan_alignment(robot_pose, target, space, footprint=self.footprint, params=prm,
+                             approach=self.approach)
+        if isinstance(res, AlignmentRefusal) or not res.primitives or res.cost > CHEAP_TRY_COST_M:
+            return None
+        self.iteration += 1
+        self.standoff = res.standoff_m
+        along, lat2, dyaw = alignment_error(robot_pose, target, res.standoff_m)
+        return AlignmentDecision("replan", res, along, lat2, math.degrees(dyaw), self.iteration)
 
 
 def execute(pose: Pose, primitives: Sequence[Primitive], *, turn_error: float = 0.0,

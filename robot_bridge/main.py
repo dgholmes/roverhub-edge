@@ -1582,6 +1582,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # STAIRS_MODE=hybrid: over the controller; persisted for a restart.
         hybrid=lambda controller: build_hybrid_stairs(config, controller=controller,
                                                       persist=state_persister.set_stairs_state,
+                                                      # Whether the localiser has the robot: while it
+                                                      # does not, no stairs move goes to Nav2.
+                                                      localised=lambda: nav_localised.value,
                                                       **nav2_stairs_kwargs),
         controller=lambda: build_stairs_controller(
             config, adapter, sender=sender, safety=safety, state_persister=state_persister,

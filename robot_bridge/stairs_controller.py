@@ -161,7 +161,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
 from stairs_alignment import (DETECT_DOWN_FROM_M, HIND_CLEAR_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
-                               FlightPrior, WalkOn, carry, carry_polygon, carry_prior, descent_anchor,
+                               FlightPrior, LineUpBlocked, LineUpMoveFailed, WalkOn, carry, carry_polygon, carry_prior,
+                               descent_anchor, landing_depth_cut, landing_far_side,
                                landing_fit_problem, landing_space, plan_flights, plan_masks, reanchor_descent,
                                plan_segments, walk_on_problem, walk_on_windows)
 from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
@@ -229,6 +230,15 @@ NO_PROGRESS_M = 0.1
 # and no LANDING_NO_PROGRESS_M in LANDING_NO_PROGRESS_S there is a wall.
 LANDING_NO_PROGRESS_S = 2.0
 LANDING_NO_PROGRESS_M = 0.05
+# TOP-OUT STOP (2026-12-13, PICT 2F-3F, the run after OFF THE TOP): level
+# settled 0.0-0.2 m past the end, then the walk-on of STAIRS_CLEAR_TOP_M took
+# the robot on until the glass stopped it 0.61 m past -- its nose against the
+# far side, where the landing's turn then had no room. A flight now ends as
+# soon as level is confirmed AND the centre is HIND_CLEAR_M +
+# TOP_OUT_MARGIN_M past the run's end (the hind feet off the last step,
+# whichever way it walks): the walk-on is only the upper bound. The blocked
+# and no-progress stops stay as the safety net.
+TOP_OUT_MARGIN_M = 0.05
 # Steering (call; tune on hardware).
 K_YAW = 1.2                      # rad/s per rad of heading error (level ground)
 MAX_YAW_RATE = 0.4               # rad/s on a landing walk
@@ -282,6 +292,16 @@ OFF_LINE_STOP_DEG = 40.0
 STALL_DZ_M = 0.05
 STALL_S = 6.0
 FLIGHT_LOG_S = 0.5
+# CENTRE LINE (2026-12-13, PICT 2F-3F: the operator saw the robot bump the
+# side rail about twice; flight 1 ran +0.10..+0.18 m left of its axis the
+# whole climb, steered on heading alone). The line steered for leans towards
+# the axis by LATERAL_LEAN_DEG_PER_M of the lateral offset, at most
+# LATERAL_LEAN_MAX_DEG: never a burst by itself (under BURST_ON_DEG), but a
+# drift towards the rail fires one sooner and every burst ends pointing back
+# at the centre. Past BURST_LATERAL_ON_M the BURST_LATERAL_BEND_DEG bend
+# takes over as before.
+LATERAL_LEAN_DEG_PER_M = 30.0
+LATERAL_LEAN_MAX_DEG = 5.0
 # Each flight's own watchdog: its run at the climb speed x DEADLINE_FACTOR +
 # DEADLINE_MARGIN_S, from its first step, finishing or not (a descent's speed
 # scaled by descend_vx / vx).
@@ -290,6 +310,15 @@ YAW_QUANTUM = 0.05               # rad/s: the held sequence is re-issued only on
 ALIGN_TURN_DONE_DEG = 1.0
 ALIGN_STRAIGHT_DONE_M = 0.02
 ALIGN_SPEED_FACTOR = 0.5         # alignment walks at this fraction of STAIRS_VX
+# BLOCKED (2026-12-13, PICT 2F-3F landing): a line-up straight walked 1.23 m,
+# then stood pressed against the landing's side for ~20 s while forward kept
+# being sent, until its deadline. A line-up move that makes under
+# ALIGN_NO_PROGRESS_M (straight) or ALIGN_NO_PROGRESS_DEG (turn) in
+# ALIGN_NO_PROGRESS_S while commanded stops and raises LineUpBlocked; the
+# alignment loop re-plans from there.
+ALIGN_NO_PROGRESS_S = 2.0
+ALIGN_NO_PROGRESS_M = 0.04
+ALIGN_NO_PROGRESS_DEG = 3.0
 TURN_RATE = 0.4                  # rad/s turning in place on a landing
 MIN_TURN_RATE = 0.15
 TURN_DONE_DEG = 3.0
@@ -344,6 +373,20 @@ ESTOP_STATE = "emergency"
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
 STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT})
+
+
+class FlightEnd:
+    """Where the controller's last flight ended (TOP-OUT STOP), for the
+    landing's line-up: `past_m` the centre past the run's end; `blocked` it
+    stopped against something (the landing is no deeper than the body's front
+    there); `odom` the raw odometry pose (x, y, yaw) and `pose` the geometry
+    pose it was at, so a landing can be planned on odometry from there when
+    the map localiser is lost (`StairsController.pose_from_flight_end`)."""
+
+    def __init__(self, plan: Any, segment: int, past_m: float, blocked: bool,
+                 odom: Tuple[float, float, float], pose: Tuple[float, float, float]) -> None:
+        self.plan, self.segment, self.past_m, self.blocked = plan, segment, past_m, blocked
+        self.odom, self.pose = odom, pose
 
 
 @dataclass(frozen=True)
@@ -494,6 +537,9 @@ class StairsController:
         self.aligner = aligner
         # StairsState.alignment: the last line-up (kept across a walk).
         self.alignment_note: Optional[str] = None
+        # Where the last flight walked ended (FlightEnd; kept past the walk,
+        # for the hybrid's landing line-up).
+        self.flight_end: Optional[FlightEnd] = None
         self._reset()
 
     def _reset(self) -> None:
@@ -587,6 +633,8 @@ class StairsController:
         if not any(s.kind == "flight" for s in segs):
             raise RuntimeError("the staircase has no flight")
         segment_mode = only_segment is not None
+        if not segment_mode:
+            self.flight_end = None
         if segment_mode and not (0 <= int(only_segment) < len(segs) and segs[only_segment].kind == "flight"):
             raise RuntimeError(f"segment {only_segment} is not a flight of this staircase")
         fallback_ok = bool(fallback_ok and segment_mode)
@@ -855,7 +903,7 @@ class StairsController:
         self._lead_m[seg_index] = max(0.0, float(standoff_m) - LINE_UP_STANDOFF_M)
 
     async def _align(self, prior: FlightPrior, *, space, pose, detect: bool,
-                     approach_down: bool = False, entry: bool = False):
+                     approach_down: bool = False, entry: bool = False, far_side=None):
         """One line-up through the aligner, executed with this controller's
         own primitives. A stop pending is a stop on level ground."""
         aligner = self.aligner
@@ -867,7 +915,8 @@ class StairsController:
         try:
             result = await aligner.align(prior, space=space, pose=pose,
                                          execute=lambda prims: self.run_primitives(prims), detect=detect,
-                                         should_stop=lambda: self._request, entry=entry)
+                                         should_stop=lambda: self._request, entry=entry,
+                                         **({"far_side": far_side} if far_side is not None else {}))
         except AlignmentStopped:
             raise _PendingLevelStop() from None
         except AlignmentRefused as refused:
@@ -937,14 +986,24 @@ class StairsController:
         odom = self._primitive_check(should_stop)
         target = _wrap(odom.yaw + delta)
         deadline = self._clock() + TURN_TIMEOUT_S
+        best, best_at = math.inf, self._clock()
         while True:
             odom = self._primitive_check(should_stop)
             err = _wrap(target - odom.yaw)
             if abs(math.degrees(err)) <= ALIGN_TURN_DONE_DEG:
                 await self._driver.set_velocity(STOPPED, WALK_GAIT)
                 return
-            if self._clock() > deadline:
-                raise RuntimeError("lining up: the turn did not finish in time")
+            now = self._clock()
+            if abs(err) < best - math.radians(ALIGN_NO_PROGRESS_DEG):
+                best, best_at = abs(err), now
+            elif now - best_at > ALIGN_NO_PROGRESS_S:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                raise LineUpBlocked(f"lining up: blocked -- the turn made under {ALIGN_NO_PROGRESS_DEG:g} deg in "
+                                    f"{ALIGN_NO_PROGRESS_S:g} s, {math.degrees(err):+.0f} deg still to go", "turn",
+                                    math.copysign(1.0, err))
+            if now > deadline:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                raise LineUpMoveFailed("lining up: the turn did not finish in time")
             rate = max(MIN_TURN_RATE, min(TURN_RATE, abs(err) * K_YAW))
             await self._drive(0.0, math.copysign(rate, err) / K_YAW, TURN_RATE, turning=True)
             await self._tick()
@@ -955,6 +1014,7 @@ class StairsController:
         speed = max(self.config.climb_speed_mps * ALIGN_SPEED_FACTOR, 0.05)
         deadline = self._clock() + abs(distance) / speed * DEADLINE_FACTOR + DEADLINE_MARGIN_S
         sign = 1.0 if distance >= 0 else -1.0
+        best, best_at = 0.0, self._clock()
         while True:
             odom = self._primitive_check(should_stop)
             done = (odom.x - x0) * math.cos(yaw0) + (odom.y - y0) * math.sin(yaw0)
@@ -962,8 +1022,20 @@ class StairsController:
             if abs(remaining) <= ALIGN_STRAIGHT_DONE_M or remaining * sign < 0:
                 await self._driver.set_velocity(STOPPED, WALK_GAIT)
                 return
-            if self._clock() > deadline:
-                raise RuntimeError("lining up: the straight walk did not finish in time")
+            now = self._clock()
+            # Progress the way it is walking (BLOCKED): along the heading held
+            # at the start, so sliding along a wall is no progress either.
+            if done * sign > best + ALIGN_NO_PROGRESS_M:
+                best, best_at = done * sign, now
+            elif now - best_at > ALIGN_NO_PROGRESS_S:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                raise LineUpBlocked(f"lining up: blocked -- under {ALIGN_NO_PROGRESS_M * 100:.0f} cm in "
+                                    f"{ALIGN_NO_PROGRESS_S:g} s walking {'forward' if sign > 0 else 'back'}, "
+                                    f"{abs(done):.2f} of {abs(distance):.2f} m walked",
+                                    "forward" if sign > 0 else "back")
+            if now > deadline:
+                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                raise LineUpMoveFailed("lining up: the straight walk did not finish in time")
             await self._drive(sign * self.config.vx * ALIGN_SPEED_FACTOR, _wrap(yaw0 - odom.yaw), MAX_YAW_RATE)
             await self._tick()
 
@@ -1676,12 +1748,19 @@ class StairsController:
             if blocked:
                 logger.warning("stairs flight %d: blocked ahead on the landing %.2f m past the end (pitch %.1f deg) "
                                "-- stopping here", i + 1, along - seg.run_m, pitch_deg)
+            # TOP-OUT STOP: level, and the hind feet off the last step.
+            hind_clear = clear_from is not None and along >= seg.run_m + HIND_CLEAR_M + TOP_OUT_MARGIN_M
             if ((clear_from is not None or blocked)
-                    and (blocked
+                    and (blocked or hind_clear
                          or math.hypot(x - clear_from[0], y - clear_from[1]) >= clear_m  # type: ignore[index]
                          or (far_along is not None and along >= far_along - WALK_ON_MARGIN_M))
                     and (min_along is None or along >= min_along or blocked)):
                 # A level point: the flight is done.
+                if hind_clear and not blocked:
+                    logger.warning("stairs flight %d: level and the hind feet off the last step, %.2f m past the end "
+                                   "-- stopping here", i + 1, along - seg.run_m)
+                self.flight_end = FlightEnd(self._plan, i, along - seg.run_m, blocked,
+                                            (odom.x, odom.y, odom.yaw), (x, y, yaw))  # type: ignore[union-attr]
                 if self._request is not None:
                     if not any(s.kind == "flight" for s in self._segs[i + 1:]):
                         # The last flight: the staircase is complete; the
@@ -1742,7 +1821,8 @@ class StairsController:
                 await self._drive(self.config.vx * LANDING_SPEED_FACTOR, _wrap(seg.heading - yaw), MAX_YAW_RATE)
             else:
                 wz = self._flight_burst(i, off, lateral)
-                await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading) - yaw), flight=True)
+                await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading, lateral) - yaw),
+                                 flight=True)
             if now - getattr(self, "_flight_log_at", -1e9) >= FLIGHT_LOG_S:
                 # What was asked and what the robot did, twice a second
                 # (2026-12-13: a climb veered 17 deg and stalled 0.6 m in,
@@ -1832,6 +1912,19 @@ class StairsController:
                 await self._walk_to(approach, None)
                 await self._turn_to(nxt.heading)
 
+    def pose_from_flight_end(self, plan: Any = None) -> Optional[Tuple[float, float, float]]:
+        """The robot's pose in the geometry frame by odometry alone since the
+        last flight ended (FlightEnd) -- a few metres of odometry, good
+        where the map localiser is lost on a landing -- or None (no flight
+        ended in `plan`'s walk, no fresh odometry)."""
+        end = self.flight_end
+        if end is None or (plan is not None and end.plan is not plan):
+            return None
+        o = self._fresh_odometry()
+        if o is None:
+            return None
+        return carry((o.x, o.y, o.yaw), end.odom, end.pose)
+
     async def _align_landing(self, landing: int, nxt: _Seg) -> None:
         """Line up with the next flight on this landing (controller mode), in
         the geometry frame from odometry. The detector refines the target only
@@ -1848,8 +1941,23 @@ class StairsController:
         def pose():
             o = self._fresh_odometry()
             return self._geometry_pose(o) if o is not None else None
-        result = await self._align(prior, space=self._landing_space(plan, landing), pose=pose,
-                                   detect=plan.entry_in_geometry is None)
+        space = self._landing_space(plan, landing)
+        end, here = self.flight_end, pose()
+        depth = None
+        if end is not None and end.blocked and end.segment == landing - 1 and here is not None:
+            # Stopped against the landing's far side: it is no deeper than that.
+            space, depth = landing_depth_cut(plan, landing, space, here)
+            if depth is not None:
+                logger.warning("stairs: landing %d measured %.2f m deep past the flight's top (the robot stopped "
+                               "against its far side) -- lining up inside that", landing + 1, depth)
+        try:
+            result = await self._align(prior, space=space, pose=pose, detect=plan.entry_in_geometry is None,
+                                       far_side=landing_far_side(plan, landing))
+        except RuntimeError as exc:
+            if depth is None:
+                raise
+            raise RuntimeError(f"{exc} -- the landing measured {depth:.2f} m deep where the robot stopped against "
+                               "its far side") from None
         if result is not None:
             self._note_standoff(index, result.standoff_m)
         if result is not None and result.source != "map":
@@ -1937,10 +2045,19 @@ class StairsController:
             speed *= self._flight_vx() / self.config.vx
         return max(speed, 0.02)
 
-    def _flight_target(self, heading: float) -> float:
+    def _flight_target(self, heading: float, lateral: float = 0.0) -> float:
         """The line steered for: the flight's heading, bent towards its axis
-        by BURST_LATERAL_BEND_DEG while the lateral bend is on."""
-        return heading - self._lateral_bend * math.radians(BURST_LATERAL_BEND_DEG)
+        by BURST_LATERAL_BEND_DEG while the lateral bend is on, else leaning
+        towards it with the lateral offset (CENTRE LINE)."""
+        return heading - self._bend_rad(lateral)
+
+    def _bend_rad(self, lateral: float) -> float:
+        """How far the line steered for turns towards the axis (+: right, for
+        a robot left of it): the bend while on, else the lean (CENTRE LINE)."""
+        if self._lateral_bend != 0.0:
+            return self._lateral_bend * math.radians(BURST_LATERAL_BEND_DEG)
+        lean = _clamp(LATERAL_LEAN_DEG_PER_M * lateral, LATERAL_LEAN_MAX_DEG)
+        return math.radians(lean)
 
     def _flight_burst(self, i: int, off: float, lateral: float) -> float:
         """The yaw rate to send on a flight before yaw_sign: 0, or the full
@@ -1952,7 +2069,7 @@ class StairsController:
             self._lateral_bend = 0.0
         # Error to the line steered for: positive = turn anticlockwise;
         # averaged over HEADING_FILTER_S (NATURAL WALK).
-        raw = _wrap(self._lateral_bend * -math.radians(BURST_LATERAL_BEND_DEG) - off)
+        raw = _wrap(-self._bend_rad(lateral) - off)
         now = self._clock()
         prev, at = getattr(self, "_err_filtered", None), getattr(self, "_err_at", None)
         if prev is None or at is None:

@@ -86,6 +86,133 @@ class AlignmentRefused(RuntimeError):
         self.reason = reason
 
 
+class LineUpMoveFailed(RuntimeError):
+    """A line-up move ended short on level ground, the drive stopped and the
+    robot standing where it got to (2026-12-13, PICT 2F-3F landing). The
+    alignment loop re-plans from there, within its tries; a walker that
+    would hand the moves to Nav2 instead decides for itself."""
+
+
+class LineUpBlocked(LineUpMoveFailed):
+    """A line-up move commanded and not moving: something in the way (the
+    landing's side, its glass). `move`: "forward", "back" or "turn" (`turn_sign`
+    +1 anticlockwise, -1 clockwise). The loop re-plans with what the move
+    would have swept next taken as blocked (`blocked_space`)."""
+
+    def __init__(self, reason: str, move: str, turn_sign: float = 0.0) -> None:
+        super().__init__(reason)
+        self.move = move
+        self.turn_sign = turn_sign
+
+
+class CutSpace:
+    """`space` with the cells more than `beyond_m` along `heading` from
+    `point` blocked -- within `half_band_m` either side of that line (None:
+    all of them, a half-plane). For the landing's measured depth (a wall
+    across it) and a wall found by a blocked line-up move. Reads like a
+    stair_align.FreeSpace (the planner reads origin, grid, resolution)."""
+
+    def __init__(self, space: Any, point: Tuple[float, float], heading: float, beyond_m: float,
+                 half_band_m: Optional[float] = None) -> None:
+        self.space = space
+        self.point, self.heading, self.beyond_m, self.half_band_m = point, heading, beyond_m, half_band_m
+        self.resolution = space.resolution
+
+    @property
+    def origin(self):
+        return self.space.origin
+
+    @property
+    def grid(self):
+        return self.space.grid
+
+    def free(self, xy):
+        import numpy as np
+        xy = np.asarray(xy, dtype=float)
+        c, s = math.cos(self.heading), math.sin(self.heading)
+        dx, dy = xy[..., 0] - self.point[0], xy[..., 1] - self.point[1]
+        cut = (dx * c + dy * s) > self.beyond_m
+        if self.half_band_m is not None:
+            cut &= np.abs(-dx * s + dy * c) <= self.half_band_m
+        return self.space.free(xy) & ~cut
+
+
+class SweepBlock:
+    """`space` with the sliver a blocked turn would have swept next blocked:
+    the body's rectangle turned from `pose` by up to `sweep_rad` (signed),
+    outside the rectangle where it stands. A wall a corner met is in there
+    somewhere; which corner is not known, so every corner's sliver goes."""
+
+    def __init__(self, space: Any, pose: Pose, sweep_rad: float, half_length_m: float,
+                 half_width_m: float, steps: int = 6) -> None:
+        self.space, self.pose, self.sweep = space, pose, sweep_rad
+        self.hl, self.hw, self.steps = half_length_m, half_width_m, steps
+        self.resolution = space.resolution
+
+    @property
+    def origin(self):
+        return self.space.origin
+
+    @property
+    def grid(self):
+        return self.space.grid
+
+    def _inside(self, xy, yaw: float, shrink: float = 0.0):
+        import numpy as np
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = xy[..., 0] - self.pose[0], xy[..., 1] - self.pose[1]
+        return ((np.abs(dx * c + dy * s) <= self.hl - shrink) & (np.abs(-dx * s + dy * c) <= self.hw - shrink))
+
+    def free(self, xy):
+        import numpy as np
+        xy = np.asarray(xy, dtype=float)
+        swept = np.zeros(xy.shape[:-1], bool)
+        for k in range(1, self.steps + 1):
+            swept |= self._inside(xy, self.pose[2] + self.sweep * k / self.steps)
+        return self.space.free(xy) & ~(swept & ~self._inside(xy, self.pose[2], 0.01))
+
+
+# A blocked line-up move: the space beyond the body's end, this far on and
+# this wide either side of its line, is taken as the wall; a blocked turn,
+# the sliver its next BLOCKED_TURN_DEG would have swept.
+BLOCKED_BEYOND_M = 0.03
+BLOCKED_HALF_BAND_M = 0.6
+BLOCKED_TURN_DEG = 15.0
+
+
+def body_extent(pose: Pose, point: Tuple[float, float], heading: float) -> float:
+    """How far the body at `pose` reaches past `point` along `heading` (its
+    furthest corner)."""
+    from stair_align import BODY_WIDTH_M
+    off = _wrap(pose[2] - heading)
+    along = (pose[0] - point[0]) * math.cos(heading) + (pose[1] - point[1]) * math.sin(heading)
+    return along + HALF_LENGTH_M * abs(math.cos(off)) + BODY_WIDTH_M / 2 * abs(math.sin(off))
+
+
+def blocked_space(space: Any, pose: Pose, move: str, turn_sign: float = 0.0,
+                  far_side: Optional[Tuple[Tuple[float, float], float]] = None) -> Any:
+    """`space` with what stopped a `move` from `pose` (where the robot stands,
+    blocked) taken as blocked: a wall just past the body's end that way; for
+    a turn on a landing whose far side runs across `far_side` (the flight's
+    top edge midpoint and heading it came off), that far side where the
+    body's furthest corner is now (a corner turning into it is what stops a
+    turn there: 2026-12-13, PICT's glass); elsewhere the sliver the turn
+    would have swept next."""
+    if space is None or isinstance(space, str):
+        return space
+    if move == "turn" and far_side is not None:
+        point, heading = far_side
+        return CutSpace(space, point, heading, body_extent(pose, point, heading) + BLOCKED_BEYOND_M / 3)
+    if move == "turn" and turn_sign:
+        from stair_align import BODY_WIDTH_M
+        return SweepBlock(space, pose, math.copysign(math.radians(BLOCKED_TURN_DEG), turn_sign),
+                          HALF_LENGTH_M + 0.02, BODY_WIDTH_M / 2 + 0.02)
+    if move not in ("forward", "back"):
+        return space
+    heading = pose[2] if move == "forward" else _wrap(pose[2] + math.pi)
+    return CutSpace(space, (pose[0], pose[1]), heading, HALF_LENGTH_M + BLOCKED_BEYOND_M, BLOCKED_HALF_BAND_M)
+
+
 @dataclass(frozen=True)
 class FlightPrior:
     """One flight as the map has it, in the frame of the robot's pose.
@@ -294,6 +421,29 @@ WALK_ON_BAND_M = 0.37 / 2 + 0.02 + 0.05
 LEVEL_AT_M = 0.6
 # The walker stops this far inside the window's far end.
 WALK_ON_MARGIN_M = 0.03
+
+
+def landing_far_side(plan, seg_index: int) -> Optional[Tuple[Tuple[float, float], float]]:
+    """(the top edge midpoint, heading) of the flight before landing
+    `seg_index`: its far side runs across that heading. None: no such flight."""
+    segs = plan_segments(plan)
+    if not (0 < seg_index < len(segs)) or segs[seg_index - 1][0] != "flight":
+        return None
+    _k, ps, pe = segs[seg_index - 1]
+    return (pe[0], pe[1]), math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+
+
+def landing_depth_cut(plan, seg_index: int, space: Any, pose: Pose) -> Tuple[Any, Optional[float]]:
+    """A landing whose far side stopped the robot coming off the flight
+    before it (2026-12-13, PICT: the map's 1.75-1.80 m landing was ~1.0 m to
+    the glass): (`space` no deeper past that flight's last edge than the
+    body's front where it stands at `pose`, that depth), or (`space`, None)
+    when there is nothing to cut (no flight before it, no free space)."""
+    far = landing_far_side(plan, seg_index)
+    if space is None or isinstance(space, str) or far is None:
+        return space, None
+    front = body_extent(pose, far[0], far[1])
+    return CutSpace(space, far[0], far[1], front), front
 
 
 def walk_on_problem(window: "WalkOn", level_at_m: float = LEVEL_AT_M) -> Optional[str]:
@@ -835,13 +985,15 @@ class StairsAligner:
     async def align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
                     execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
                     should_stop: Callable[[], Optional[str]] = lambda: None,
-                    entry: bool = False) -> AlignResult:
+                    entry: bool = False,
+                    far_side: Optional[Tuple[Tuple[float, float], float]] = None) -> AlignResult:
         """Line up with `prior` in `space` (a stair_align.FreeSpace, or a
         string: why there is none -- refused). Module docstring. `entry`: the
         foot (up) or the top (down) of the staircase, where the straight walk
         from the standoff to the edge is checked too (stair_align THE
-        APPROACH); a landing's is not. Raises AlignmentRefused; a stop
-        (`should_stop()` says why) raises AlignmentStopped."""
+        APPROACH); a landing's is not. `far_side`: a landing's
+        (landing_far_side), for a turn blocked there. Raises AlignmentRefused;
+        a stop (`should_stop()` says why) raises AlignmentStopped."""
         try:
             from stair_align import AlignmentLoop, AlignParams, Approach, simplify
         except ImportError as exc:  # numpy missing on the device
@@ -858,13 +1010,16 @@ class StairsAligner:
         target, source = self._target(prior, det)
         params = self._params or AlignParams()
         tol = flight_lateral_tol_m(prior.width_m, params.lateral_tol_m)
+        preferred = params.lateral_tol_m if tol > params.lateral_tol_m else None
         if tol != params.lateral_tol_m:
             params = dataclasses.replace(params, lateral_tol_m=tol)
             logger.info("stairs alignment: %s: lateral tolerance %.2f m for a %.2f m wide flight", prior.label, tol,
                         prior.width_m)
         loop = AlignmentLoop(space, params=params, max_iterations=self.max_iterations,
                              approach=Approach.for_flight(prior.width_m, required=prior.direction != "up") if entry
-                             else None)
+                             else None,
+                             preferred_lateral_tol_m=preferred)
+        failed: Optional[str] = None
         while True:
             why = should_stop()
             if why:
@@ -872,7 +1027,7 @@ class StairsAligner:
             here = pose()
             if here is None:
                 raise AlignmentRefused("no live pose to line up from")
-            decision = await self._run(loop.update, here, target)
+            decision = await self._run(loop.update, here, target, space)
             if decision.status == "done":
                 result = AlignResult(decision.iteration, decision.along_m, decision.lateral_m, decision.yaw_deg,
                                      loop.standoff or 0.0, source, (target.x, target.y, target.heading_rad))
@@ -880,12 +1035,26 @@ class StairsAligner:
                 return result
             if decision.status == "refuse":
                 ref = decision.refusal
-                raise AlignmentRefused(f"{prior.label}: {ref.reason}: {ref.detail}" if ref is not None
-                                       else f"{prior.label}: refused")
+                last = f" (the last move ended short: {failed})" if failed else ""
+                raise AlignmentRefused((f"{prior.label}: {ref.reason}: {ref.detail}" if ref is not None
+                                        else f"{prior.label}: refused") + last)
             prims = simplify(decision.plan.primitives)
             logger.info("stairs alignment: %s try %d (%s): %s", prior.label, decision.iteration, decision.plan.kind,
                         ", ".join(_describe(p) for p in prims))
-            await execute(prims)
+            try:
+                await execute(prims)
+                failed = None
+            except LineUpMoveFailed as short:
+                # BLOCKED (2026-12-13, PICT): the drive stopped where the
+                # robot got to, on level ground. Re-plan from there (the loop's
+                # tries bound it), with what stopped it taken as a wall.
+                failed = str(short)
+                move = getattr(short, "move", None)
+                at = pose()
+                if at is not None and move is not None:
+                    space = blocked_space(space, at, move, getattr(short, "turn_sign", 0.0), far_side)
+                logger.warning("stairs alignment: %s try %d ended short (%s) -- re-planning from where the robot "
+                               "stands", prior.label, decision.iteration, short)
             if detect:
                 det, disagree = await self.detect(prior)
                 if disagree is not None:
@@ -956,6 +1125,8 @@ def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
 
 
 __all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "LEVEL_AT_M", "WALK_ON_MARGIN_M", "WalkOn", "landing_walk_on",
+           "CutSpace", "LineUpBlocked", "LineUpMoveFailed", "blocked_space", "body_extent", "landing_depth_cut",
+           "landing_far_side",
            "turning_landing", "walk_on_problem", "walk_on_windows",
            "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
            "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",

@@ -1,0 +1,199 @@
+"""STAIRS_MODE=hybrid on the 2026-12-13 21:44 PICT 2F-3F run ("Stairs
+2F-3F", map map-pict-two-scans-defaults2-f0b163), in the stairs simulator
+(tests/stairs_sim.py): the geometry as that map has it, the landing's real
+depth (glass ~1.0 m past flight 1's top, where the map says 1.8 m), walls
+that stop the body, the bridge's default STAIRS_LANDING_GRID off, and the map
+localiser lost from mid-flight-1 with Nav2 refusing every goal
+REJECTED_NOT_LOCALISED.
+
+What went wrong that night: flight 1 walked on 0.61 m past its top into the
+glass; the landing's line-up planned from the lost map pose, walked 1.2 m
+into the landing's side and pushed there 20 s; its moves were then handed
+to Nav2, which refused them NOT_LOCALISED, and the run failed.
+"""
+import asyncio
+import time
+
+import pytest
+
+import stairs_sim as S
+
+# The map's staircase (lower floor's frame), 2026-12-13.
+PATH = (("flight", (-5.59, -1.37, 0.0), (-5.04, -4.62, 1.97)),
+        ("landing", (-5.04, -4.62, 1.97), (-3.67, -4.39, 1.97)),
+        ("flight", (-3.67, -4.39, 1.97), (-4.25, -1.04, 3.99)))
+META = ((1.24, 12), (1.8, None), (1.25, 12))
+# Flight 2's centre line stands ~1.39 m left of flight 1's; the landing's
+# floor runs from flight 1's right side to past flight 2's left one.
+ACROSS = (-0.62, 2.02)
+
+
+def well(depth=1.0):
+    """PICT 2F-3F as mapped, the glass `depth` past flight 1's top."""
+    return S.Well(PATH, META, tuple(S._box(PATH[0][1], PATH[0][2], depth, ACROSS)), f"PICT 12-13 {depth:.2f} m")
+
+
+WALL_LIMIT_S = 120.0
+
+
+async def _walk(sim, plan, limit_s=900.0):
+    task = sim.start(plan)
+    started = time.monotonic()
+    while not task.done():
+        await asyncio.sleep(0)
+        if time.monotonic() - started > WALL_LIMIT_S:
+            task.print_stack()
+            task.cancel()
+            raise AssertionError(f"the walk is stuck: {WALL_LIMIT_S:g} s of real time")
+        if sim.world.t > limit_s:
+            task.cancel()
+            raise AssertionError(f"still walking at t={sim.world.t:.0f} s")
+    return task
+
+
+def _sim(make_config, depth=1.0, **kw):
+    w = well(depth)
+    sim = S.Sim(make_config, "hybrid", start=S.foot_of_flight_one(well=w), well=w, landing_grid=False,
+                hard_walls=True, **kw)
+    return sim, sim.world
+
+
+def lose_the_map_on_flight_one(sim, error=(0.45, -0.35, 0.2)):
+    """The map localiser loses the robot once it is on flight 1 (21:45:49,
+    z 0.79): the localised pose goes wrong and Nav2 refuses every goal. The
+    floor switch at the top places the robot again."""
+    w = sim.world
+    move = w.move
+
+    def moving(dx_body, dyaw):
+        move(dx_body, dyaw)
+        if w.cur == 0 and not w.nav_lost and w.level == 0.0 and w.z_at((w.x, w.y)) > 0.7:
+            w.nav_lost, w.map_error = True, error
+    w.move = moving
+    switch = sim.switcher.__call__
+
+    async def switching(floor, pose=None, *, internal=True, source_pose=None):
+        result = await switch(floor, pose, internal=internal, source_pose=source_pose)
+        w.nav_lost, w.map_error = False, None
+        return result
+    sim.walk_obj._switch_floor = switching
+    sim.controller._switch_floor = switching
+
+
+def goals_while_lost(sim):
+    """Every Nav2 goal sent while the localiser was lost (labels)."""
+    sent = []
+    sim.nav2.on_goal = lambda _i, goal: sent.append(goal.label) if sim.world.nav_lost else None
+    return sent
+
+
+def pressed_stretches(sim):
+    """The longest time the walls held the body still in one go (s): call
+    before the walk, read [0] after."""
+    w = sim.world
+    move = w.move
+    state = {"from": None, "prev": None}
+    longest = [0.0]
+
+    def moving(dx_body, dyaw):
+        before = w.pressed
+        move(dx_body, dyaw)
+        if w.pressed != before:
+            if state["prev"] is None or w.t - state["prev"] > 0.15:
+                state["from"] = w.t
+            state["prev"] = w.t
+            longest[0] = max(longest[0], w.t - state["from"])
+    w.move = moving
+    return longest
+
+
+def on_the_landing_standing(sim):
+    w = sim.world
+    assert w.cur is None and abs(w.level - w.levels[1]) < 1e-6 and not w.on_flight()
+    sim.never_cut_on_a_flight()
+
+
+async def test_the_pict_landing_is_lined_up_on_odometry_while_the_map_is_lost(make_config):
+    """1.2 m of real landing (the map says 1.8): flight 1 stops with its hind
+    feet off the top, short of the glass; the line-up plans on odometry from
+    there (the map pose is wrong), meets the glass on a turn, re-plans inside
+    what it met, and the robot climbs flight 2 -- every move the
+    controller's, none handed to Nav2."""
+    sim, w = _sim(make_config, depth=1.2)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    pressed = pressed_stretches(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    task.result()
+    assert w.floor == S.UPPER and abs(w.level - w.levels[2]) < 1e-6
+    # TOP-OUT STOP: never walked on into the glass.
+    assert w.max_past_onto_landing < 1.2 - S.HALF_BODY - 0.1
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    # BLOCKED: met the glass on a turn, stopped within the no-progress window.
+    assert pressed[0] <= 2.5
+    sim.never_cut_on_a_flight()
+
+
+async def test_a_landing_too_small_to_turn_on_is_refused_standing_not_handed_to_nav2(make_config):
+    """1.0 m of real landing: no room to turn in place where the robot is
+    (0.90 m clear disc). The line-up says so and the robot stands on the
+    landing -- no Nav2 goal (it could only be refused NOT_LOCALISED)."""
+    sim, w = _sim(make_config, depth=1.0)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    pressed = pressed_stretches(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    with pytest.raises(RuntimeError, match="flight 2") as refused:
+        task.result()
+    assert "alignment refused" in str(refused.value) and "blocked" in str(refused.value)
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    assert pressed[0] <= 2.5
+    on_the_landing_standing(sim)
+
+
+async def test_a_drive_that_fails_on_the_landing_while_lost_is_refused_not_handed_to_nav2(make_config):
+    """Lost, and the controller's drive refuses on the landing: the line-up's
+    moves are never handed to Nav2 goals (refused NOT_LOCALISED on
+    2026-12-13) -- refused there, standing on level ground."""
+    sim, w = _sim(make_config, depth=1.45)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    set_velocity = sim.drive.set_velocity
+
+    async def refusing_on_the_landing(velocity, gait):
+        # The line-up's moves only: lost, on the landing, no flight walked.
+        if (w.nav_lost and not sim.controller.engaged and abs(w.level - w.levels[1]) < 1e-6
+                and any(velocity)):
+            raise RuntimeError("the drive channel refused (sim)")
+        return await set_velocity(velocity, gait)
+    sim.drive.set_velocity = refusing_on_the_landing
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    with pytest.raises(RuntimeError, match="not localised"):
+        task.result()
+    assert sim.walk_obj.alignment_note.startswith("flight 2: refused")
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    on_the_landing_standing(sim)
+
+
+async def test_a_line_up_blocked_by_the_landings_side_is_re_planned_not_pushed(make_config):
+    """The landing's floor narrower than the map's (its side 0.3 m in): a
+    line-up walk that meets it stops within seconds and is re-planned from
+    there with the controller's moves -- not 20 s of pushing, not Nav2."""
+    narrow = S.Well(PATH, META, tuple(S._box(PATH[0][1], PATH[0][2], 1.45, (ACROSS[0], ACROSS[1] - 0.3))),
+                    "PICT 12-13 narrow")
+    sim = S.Sim(make_config, "hybrid", start=S.foot_of_flight_one(well=narrow), well=narrow, landing_grid=False,
+                hard_walls=True)
+    w = sim.world
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    pressed = pressed_stretches(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    try:
+        task.result()
+    except RuntimeError as exc:
+        assert "alignment refused" in str(exc)
+        on_the_landing_standing(sim)
+    assert w.pressed > 0, "the side never stopped the robot: not the case under test"
+    assert pressed[0] <= 2.5
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    sim.never_cut_on_a_flight()

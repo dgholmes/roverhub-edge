@@ -1019,13 +1019,14 @@ async def test_up_with_the_bias_and_the_straddle_walks_on_before_turning_and_swa
     release_any_hold(rig)
     await run(rig)
     assert rig.controller._baseline_deg == pytest.approx(BIAS, abs=0.4)
-    # Flight 1 (+x, top at x=2.7): level only past the straddle, then 0.4 m
-    # on before the landing's first turn.
+    # Flight 1 (+x, top at x=2.7): level only past the straddle -- and the
+    # hind feet off the last step there (TOP-OUT STOP, 2026-12-13): it stops
+    # where level is confirmed, no longer the 0.4 m walk-on further.
     _p, _i, x_landing, _y, _t = first(marks, "landing")
-    assert x_landing >= 2.7 + STRADDLE_M + CLEAR_M - 0.05
+    assert 2.7 + STRADDLE_M <= x_landing <= 2.7 + STRADDLE_M + 0.2
     # Flight 2 (-x, top at x=0): the same before the floor swap.
     _p, _i, x_exit, _y, _t = first(marks, "exiting")
-    assert x_exit <= -(STRADDLE_M + CLEAR_M) + 0.05
+    assert -(STRADDLE_M + 0.2) <= x_exit <= -STRADDLE_M
     assert [s[0] for s in rig.switched] == [1]
     # Nothing turned in place within the straddle or the walk-on.
     walked_on = [vx for x, y, vx, _vyaw in rig.world.track if 2.7 <= x < x_landing - 0.05 and abs(y) < 0.3]
@@ -1160,7 +1161,7 @@ async def test_an_estop_on_the_last_flight_cuts_only_after_the_walk_on():
         await run(rig)
     assert stopped.value.trigger == "estop"
     [(x, switched_before)] = cut_at
-    assert x <= -(STRADDLE_M + CLEAR_M) + 0.05   # hind legs off the top step
+    assert x <= -STRADDLE_M   # level past the straddle: hind legs off the top step (TOP-OUT STOP)
     assert switched_before == 0 and [s[0] for s in rig.switched] == [1]
 
 
@@ -1265,7 +1266,9 @@ async def test_a_ten_second_straddle_while_creeping_finishes_and_walks_on():
     release_any_hold(rig)
     await run(rig)
     _p, _i, x_landing, _y, t_landing = first(marks, "landing")
-    assert x_landing >= 2.7 + 0.6 + CLEAR_M - 0.1
+    # Level once the straddle ends (~0.6 m past the top): stopped there, the
+    # hind feet long off the step (TOP-OUT STOP), not 0.4 m further on.
+    assert 2.7 + 0.6 - 0.1 <= x_landing < 2.7 + 0.6 + CLEAR_M - 0.1
 
 
 async def test_stuck_on_a_flight_stops_and_holds_standing():
@@ -1350,7 +1353,10 @@ def test_a_burst_starts_past_8_deg_and_holds_until_within_2():
     assert burst(deg(-8.5), 0.18) == 0.0
     assert burst(deg(-8.5), 0.1) == 0.0         # still bent until within 0.05 m
     assert c._lateral_bend == 1.0
-    assert burst(deg(-8.5), 0.04) == 0.6        # on the axis: back to the flight's line
+    # Within 0.05 m: the bend is off and the line leans 30 deg/m x 0.04 m =
+    # 1.2 deg towards the axis (CENTRE LINE, 2026-12-13), so -9.5 deg off
+    # (10.7 from the line steered for) bursts back, where -8.5 did before.
+    assert burst(deg(-9.5), 0.04) == 0.6        # on the axis: back to the flight's line
     assert c._lateral_bend == 0.0
 
 
@@ -1442,3 +1448,120 @@ async def test_a_stop_on_the_slower_descent_finishes_it_within_a_deadline_scaled
     assert stopped.value.where == "landing" and stopped.value.trigger == "low_battery"
     assert seen[0].deferred and seen[0].deadline_s > 2.7 / 0.2 * 2   # longer than the climb's
     assert rig.controller._flight_speed_mps() == pytest.approx(0.2 * 0.2 / 0.64)
+
+
+# --- 2026-12-13 21:44, PICT 2F-3F (hybrid): the landing behind the glass -------------------
+
+
+async def test_off_the_top_it_stops_once_the_hind_feet_are_clear_short_of_the_glass():
+    # TOP-OUT STOP. Off the top at along 3.31/3.30 the robot walked on at the
+    # landing's speed to 0.61 m past the end and stopped there blocked, its
+    # nose on the glass -- no room left for the landing's turn. Now: level,
+    # and the centre HIND_CLEAR_M + TOP_OUT_MARGIN_M past the end -- stop.
+    rig = Rig()
+    rig.world.pitch_fn = bobbing_landing()
+    wall_at(rig, 2.7 + 0.61)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + sc.TOP_OUT_MARGIN_M + 0.08
+    # Never reached the glass.
+    assert max(x for x, y, _v, _w in rig.world.track if abs(y) < 0.6) < 2.7 + 0.61 - 0.03
+
+
+async def test_a_top_out_that_ends_against_the_glass_is_recorded_for_the_landings_line_up():
+    # The blocked stop stays the safety net -- and says so: where it ended,
+    # blocked, and the odometry there, for the landing's line-up (FlightEnd).
+    rig = Rig()
+    rig.world.pitch_fn = bobbing_landing(on_glass_deg=12.0, glass_from=0.2)
+    wall_at(rig, 2.7 + 0.35)
+    seen = []
+    when(rig, lambda: rig.controller._phase == "landing",
+         lambda: seen.append(rig.controller.flight_end))
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped):
+        # Pressed 0.35 m past the end: the hind feet still on the step --
+        # never a stop on level ground; held standing.
+        await run(rig)
+    assert not seen
+    rig2 = Rig()
+    rig2.world.pitch_fn = bobbing_landing(on_glass_deg=12.0, glass_from=0.2)
+    wall_at(rig2, 2.7 + 0.6)
+    ends = []
+    when(rig2, lambda: rig2.controller._phase == "landing", lambda: ends.append(rig2.controller.flight_end))
+    release_any_hold(rig2)
+    await run(rig2)
+    [end] = ends[:1]
+    assert end.segment == 0 and end.blocked and end.past_m == pytest.approx(0.6, abs=0.03)
+
+
+async def test_going_down_the_walk_off_still_clears_the_hind_feet_and_stops_there():
+    # The same rule at the foot of a descent: never short of the hind feet
+    # off the last step, and no longer the 0.4 m walk-on beyond level.
+    rig = Rig("down")
+    rig.world.pitch_fn = pitch_1129("down")
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig, "down")
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + sc.TOP_OUT_MARGIN_M + 0.1
+
+
+async def test_a_line_up_walk_pressed_against_the_landings_side_stops_blocked_within_seconds():
+    # BLOCKED: the line-up's 1.19 m walk met the landing's side after 1.23 m
+    # and pushed there ~20 s until its deadline. Now: no 4 cm in 2 s while
+    # commanded -- stopped, and a distinct "blocked" error.
+    from stair_align import Straight
+    rig = Rig()
+    wall_at(rig, -0.2 + 0.5)
+    t0 = rig.clock.t
+    with pytest.raises(RuntimeError, match="blocked") as blocked:
+        await rig.controller.run_primitives((Straight(1.19),))
+    assert type(blocked.value).__name__ == "LineUpBlocked" and blocked.value.move == "forward"
+    walk_s = 0.5 / (0.64 * sc.ALIGN_SPEED_FACTOR * rig.world.scale)
+    assert rig.clock.t - t0 <= walk_s + sc.ALIGN_NO_PROGRESS_S + 1.0
+    assert rig.world.v == (0.0, 0.0, 0.0)
+
+
+async def test_a_line_up_turn_that_does_not_turn_stops_blocked_within_seconds():
+    from stair_align import TurnInPlace
+    rig = Rig()
+    rig.world.turn_gain = 0.0
+    t0 = rig.clock.t
+    with pytest.raises(RuntimeError, match="blocked") as blocked:
+        await rig.controller.run_primitives((TurnInPlace(math.radians(90.0), math.radians(90.0)),))
+    assert blocked.value.move == "turn" and blocked.value.turn_sign == 1.0
+    assert rig.clock.t - t0 <= sc.ALIGN_NO_PROGRESS_S + 1.0
+
+
+async def test_a_flight_sliding_towards_the_rail_is_steered_back_towards_its_centre_line():
+    # CENTRE LINE: flight 1 ran +0.10..+0.18 m left of its axis while the
+    # heading rocked -9..+4 deg with the gait, steered on heading alone --
+    # the lateral never reached the 0.15 m bend for long, and the operator
+    # saw it bump the rail twice. Here: 0.10 m left, the body sliding a
+    # further 1.5 cm/s towards the rail, the odometry's yaw rocking +-8 deg
+    # with the gait. The old steering let it slide to 0.17 m; the lean
+    # towards the centre line holds it near the middle.
+    rig = Rig(y=0.10)
+    step = rig.world.step
+
+    def sliding(dt):
+        step(dt)
+        w = rig.world
+        if 0.0 < w.x < 2.7 and abs(w.y) < 0.6 and w.v[0] > 0:
+            w.y += 0.015 * dt
+    rig.world.step = sliding
+    straight = rig.world.odometry
+
+    def rocking():
+        o = straight()
+        rock = math.radians(8.0) * math.sin(2 * math.pi * rig.clock.t / 0.8)
+        return sc.Odometry(x=o.x, y=o.y, z=o.z, pitch=o.pitch, yaw=o.yaw + rock, age_s=o.age_s)
+    rig.controller._odometry = rocking
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    lateral = [y for x, y, _vx, _w in rig.world.track if 0.0 <= x <= 2.7 and abs(y) < 0.6]
+    assert lateral and max(lateral) <= 0.11
+    assert first(marks, "landing")
