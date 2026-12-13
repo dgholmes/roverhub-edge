@@ -188,17 +188,28 @@ def test_rgb_alone_is_a_heading_never_a_position():
 # --- StairSession: the lidar sees nothing, the robot's depth camera sees the flight -----------------
 
 
-@pytest.mark.parametrize("gap_m", [0.55, 0.9])
-def test_lidar_not_seen_depth_camera_sees_the_flight_from_the_landing(gap_m):
-    """2026-12-13 20:40, rover-jetson: from the PICT 2F-3F landing, standing
-    about 0.55 m before flight 2's first riser and facing it, the lidar saw
-    nothing (detect_stairs 9-12 "not_seen": the first riser is inside the
-    blind patch in front of the feet). The front depth camera sits lower and
-    sees what is just ahead: it must find the flight alone, and its answer
-    must name it. (The gap is from the robot's nose.)"""
-    f = Flight(start_xy=(sd.BODY_LENGTH_M / 2 + gap_m, 0.0), heading=0.0, riser=0.165, tread=0.30, steps=10,
-               width=1.2)
+# A depth module sees nothing nearer than its minimum range; the robot's is
+# not measured, so the tests cut returns under 0.3 m (a typical figure).
+MIN_RANGE_M = 0.3
+
+
+def _landing_flight(riser_from_base_link_m):
+    return Flight(start_xy=(riser_from_base_link_m, 0.0), heading=0.0, riser=0.165, tread=0.30, steps=10,
+                  width=1.2)
+
+
+@pytest.mark.parametrize("riser_m_ahead", [0.75, 0.93, 1.2])
+def test_lidar_not_seen_depth_camera_sees_the_flight_on_the_approach(riser_m_ahead):
+    """2026-12-13 20:40, rover-jetson: from the PICT 2F-3F landing the lidar
+    saw nothing of flight 2 (detect_stairs 9-12 "not_seen"), likely because
+    the first riser was inside its blind patch (under ~1.4 m ahead of
+    base_link). The front depth camera sits lower and sees nearer: with the
+    riser 0.75-1.2 m ahead of base_link (0.45-0.9 m ahead of the camera) it
+    must find the flight alone, and its answer must name it. (At the 0.55 m
+    standoff itself it cannot: the next test.)"""
+    f = _landing_flight(riser_m_ahead)
     img = _scene_depth(f)
+    img[img < MIN_RANGE_M * 1000] = 0
     floor_only = _lidar_frame(floor_around(f))          # what "not_seen" looked like to the detector
     session = StairSession(_request(), LIDAR_CFG, now=0.0)
     for k in range(3):
@@ -212,6 +223,23 @@ def test_lidar_not_seen_depth_camera_sees_the_flight_from_the_landing(gap_m):
     assert det["edge_mid_map"] == pytest.approx(list(_map_xy(f.start_xy)), abs=0.08)
     assert det["riser_m"] == pytest.approx(0.165, abs=0.02) and det["tread_m"] == pytest.approx(0.30, abs=0.03)
     assert "depth 3/3" in session.summary()
+
+
+@pytest.mark.parametrize("riser_m_ahead", [0.43, 0.55])
+def test_at_the_standoff_itself_the_camera_is_too_close(riser_m_ahead):
+    """A known limit, kept visible: at the line-up's standoff (body centre
+    0.43-0.55 m before the riser) the riser is 0.13-0.25 m ahead of the
+    camera, under its minimum range, and three risers are not in view
+    face-on. The answer is "not seen" from either sensor -- the detection
+    has to be asked for on the approach (guide 23 section 000)."""
+    img = _scene_depth(_landing_flight(riser_m_ahead))
+    img[img < MIN_RANGE_M * 1000] = 0
+    session = StairSession(_request(timeout_s=1.0), LIDAR_CFG, now=0.0)
+    for _ in range(3):
+        pts, origin = _cloud(img)
+        session.add(None, None, POSE, captured_at=0.0, depth_body=pts, depth_origin=origin, depth_ground_z=0.0,
+                    camera=FRONT)
+    assert session.answer(1.0) == (None, "not_seen")
 
 
 def test_a_camera_frame_alone_counts_when_there_is_no_lidar_cloud():

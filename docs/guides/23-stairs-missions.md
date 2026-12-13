@@ -3,16 +3,30 @@
 ## 000. 2026-12-13: the robot's own cameras in the stairs detector (off by default)
 
 The line-up before each flight asks the stairs detector where the flight is.
-Until now only the backpack lidar answered, and it cannot see what is right
-in front of the feet: at 20:40 on 2026-12-13, from the PICT 2F–3F landing,
-standing about 0.55 m before flight 2's first riser and facing it, it saw
-nothing (detect_stairs 9–12 `not_seen`). The X1's front depth module sits
-lower (≈ 0.29 m, 12.4° nose down) and sees exactly that patch. It can now
-**stand in** for the lidar, not only refine it.
+Until now only the backpack lidar answered, and it does not see the floor
+right in front of the feet (under ~1.4 m ahead of base_link): at 20:40 on
+2026-12-13, from the PICT 2F–3F landing, standing about 0.55 m before flight
+2's first riser and facing it, it saw nothing (detect_stairs 9–12
+`not_seen`), most likely for that reason. The X1's front depth module sits
+lower (≈ 0.29 m, 12.4° nose down) and sees nearer. It can now **stand in**
+for the lidar, not only refine it, **on the approach** — not at the standoff
+itself:
+
+- with the first riser **0.65–1.4 m** ahead of base_link (0.35–1.1 m ahead of
+  the camera) depth finds the flight alone where the lidar cannot (tested
+  0.75, 0.93, 1.2 m with returns under 0.3 m cut, a typical depth minimum
+  range; the module's own is unmeasured), and further out both see it;
+- at the line-up's **standoff (0.43–0.55 m, body centre to riser)** the riser
+  is 0.13–0.25 m from the camera: under its minimum range, with three risers
+  not in view face-on. Neither sensor sees the flight there, so the 20:40 case
+  is covered only if the detection is asked for **before** the robot reaches
+  the standoff (from ~1 m). Today the alignment asks where it stands; asking
+  earlier on the approach is the follow-up that makes this case work.
 
 **Turning it on.** `NAV_CAMERA_SOURCES=robot` in `robot_bridge/.env` (the one
-camera switch; the survey's camera recorder reads it too), then restart the
-bridge. `STAIR_CAMERAS` picks the modules (`front` by default, `rear`,
+camera switch), then restart the bridge. A survey started from the console is
+not affected: the bridge always passes the survey's own `--cameras` choice.
+Only `start.sh` run by hand in a shell with that variable records cameras. `STAIR_CAMERAS` picks the modules (`front` by default, `rear`,
 `front,rear`, `off`). Without it, or with a camera that sends nothing, the
 detector is the lidar alone, exactly as before.
 
@@ -62,9 +76,9 @@ detector is the lidar alone, exactly as before.
   `front` / `rear` when depth was used. Every answered request logs what each
   source saw: `detect_stairs N: lidar 0/6, depth 5/6, rgb hints 6; depth alone`.
 
-**Tested** (`tests/test_stair_cameras.py`): the landing case above (lidar
-`not_seen`, front depth confirms the flight at 0.55 m and 0.9 m from the
-nose); camera-only frames; real frames from the 11-20 bag
+**Tested** (`tests/test_stair_cameras.py`): lidar `not_seen`, front depth
+confirms the flight with the riser 0.75, 0.93 and 1.2 m ahead; at 0.43 and
+0.55 m (the standoff) it does not, and the test says so; camera-only frames; real frames from the 11-20 bag
 (`tests/fixtures/stair_depth_frames_20261120.npz`, 238 KB) — the real flight
 confirmed by depth alone at 2.83 m, riser 0.15–0.16, tread 0.22; the couch and
 the glossy floor not stairs, either way; the real colour frame's heading
@@ -72,9 +86,14 @@ within 5° of depth's; no cameras configured → the same answers as before.
 
 **Not verified, owed before relying on it:**
 
-- **Nothing on the robot yet.** The relay's ROS half needs rclpy and a robot:
-  run it at the 2F–3F landing first, with `journalctl` capturing the
-  `detect_stairs N:` lines.
+- **Nothing on the robot yet.** The relay's ROS half needs rclpy and a robot,
+  and is checked here only by reading its source. Watch first that making and
+  destroying the camera subscriptions from the request's worker thread, while
+  the executor spins and Nav2 goals run in the same child, causes no hang or
+  error. Run it at the 2F–3F landing, approaching from ~1.5 m, with
+  `journalctl` capturing the `detect_stairs N:` lines.
+- `STAIR_DEPTH_TOPIC` (a TF'd PointCloud2) goes through the same fusion: its
+  depth-alone detections are scaled × 0.8 too.
 - **The front module's x** (0.30 m ahead of base_link) is a guess; its height,
   pitch and roll were measured from the floor in the 11-20 bag. An error in x
   moves every edge the camera reports by the same amount along the robot.
