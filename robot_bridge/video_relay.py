@@ -22,6 +22,8 @@ Three pieces:
   from go2rtc to the browser. go2rtc's own API stays on loopback because it is
   unauthenticated and will add streams -- including `exec:` sources that run
   commands -- for anyone who asks.
+- `Go2rtcHealer` restarts go2rtc when its WebRTC route is missing (below),
+  so the video comes back by itself -- a remote mission cannot walk blind.
 - `Go2rtcFrameSource` gives SNAPSHOT a still from go2rtc (`/api/frame.jpeg`,
   which needs ffmpeg on the host), in the shape snapshots.capture_snapshot reads.
 """
@@ -29,7 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import signal
+import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -148,6 +154,165 @@ def _http_post(url: str, body: bytes, content_type: str, timeout: float) -> Tupl
         return exc.code, exc.read()
 
 
+# GO2RTC SELF-HEAL (2026-12-13). On rover-jetson that morning go2rtc started
+# 5.6 s into boot -- before the clock was set (40 s) and long before the robot's
+# cable link came up (~19 min) -- and its WebRTC module never registered
+# /api/webrtc: every offer got Go's own "404 page not found" while the API,
+# the RTSP pull and /api/frame.jpeg all worked, and port 8555 was held. The
+# camera stayed dark until someone ran `systemctl restart roverhub-go2rtc`.
+#
+# That body is the fingerprint: go2rtc's own refusals (an unknown stream, a
+# bad offer) say what is wrong; a route that does not exist says only this.
+GO2RTC_ROUTE_MISSING = b"404 page not found"
+GO2RTC_UNIT = "roverhub-go2rtc.service"
+# The probe's period, and the least time between two restarts. systemd brings
+# go2rtc back RestartSec (5 s) after it ends; give it time to come up before
+# judging it again.
+HEAL_PROBE_S = 60.0
+HEAL_MIN_INTERVAL_S = 60.0
+# After this many restarts in a row that did not bring the route back, wait
+# HEAL_BACKOFF_S between tries instead (and say so loudly): something else is
+# wrong, and restarting every minute would only hide it.
+HEAL_MAX_QUICK = 3
+HEAL_BACKOFF_S = 600.0
+
+
+def go2rtc_route_missing(status: int, body: bytes) -> bool:
+    """Whether go2rtc answered like a server with no /api/webrtc route."""
+    return status == 404 and body.strip() == GO2RTC_ROUTE_MISSING
+
+
+def _go2rtc_main_pid() -> Optional[int]:
+    """The go2rtc unit's main PID from systemd (no root needed), or None."""
+    out = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", GO2RTC_UNIT],
+                         capture_output=True, text=True, timeout=5, check=False)
+    try:
+        pid = int(out.stdout.strip() or 0)
+    except ValueError:
+        return None
+    return pid or None
+
+
+def _end_process(pid: int) -> None:
+    os.kill(pid, signal.SIGTERM)
+
+
+class Go2rtcHealer:
+    """Restarts go2rtc when its WebRTC route is missing (GO2RTC SELF-HEAL).
+
+    Two ways in: the signal proxy reports every refused offer (`notice`), and
+    a probe asks go2rtc every HEAL_PROBE_S whether the route exists -- so it is
+    healed before anyone opens a camera, on a remote mission too.
+
+    The restart ends go2rtc's main process (SIGTERM); the unit's
+    Restart=always starts it again RestartSec later. The bridge and go2rtc run
+    as the same user, so no sudo is needed. It never restarts more often than
+    HEAL_MIN_INTERVAL_S, and after HEAL_MAX_QUICK restarts in a row that did
+    not help it backs off to HEAL_BACKOFF_S and logs an error. Only the
+    missing-route fingerprint triggers it: a robot whose stream is down, or a
+    go2rtc that refuses an offer for a reason of its own, is not go2rtc's
+    fault, and restarting it would change nothing.
+    """
+
+    def __init__(self, go2rtc_api_url: str, *, get: "Getter" = None, find_pid: Callable[[], Optional[int]] = _go2rtc_main_pid,
+                 end: Callable[[int], None] = _end_process, clock: Callable[[], float] = time.monotonic,
+                 probe_s: float = HEAL_PROBE_S):
+        self._go2rtc = go2rtc_api_url.rstrip("/")
+        self._get = get if get is not None else _http_get
+        self._find_pid = find_pid
+        self._end = end
+        self._clock = clock
+        self._probe_s = probe_s
+        self._lock = threading.Lock()
+        self._last_restart: Optional[float] = None
+        self._quick = 0
+        self.restarts = 0
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def notice(self, status: int, body: bytes) -> bool:
+        """An answer go2rtc gave an offer. Restarts it (in the background) if
+        the route is missing; True if a restart was started."""
+        if not go2rtc_route_missing(status, body):
+            return False
+        return self._restart("an offer was refused with no /api/webrtc route")
+
+    def probe(self) -> bool:
+        """Ask go2rtc whether /api/webrtc exists, and heal it if not. A route
+        that exists answers a bare GET with something else (it wants a POST);
+        a go2rtc that does not answer at all is systemd's to restart."""
+        try:
+            status, body = self._get(f"{self._go2rtc}/api/webrtc", FRAME_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 -- not running: Restart=always covers that
+            return False
+        if go2rtc_route_missing(status, body):
+            return self._restart("its /api/webrtc route is missing")
+        with self._lock:
+            if self._quick:
+                logger.info("video: go2rtc's WebRTC route is back after %d restart(s)", self._quick)
+            self._quick = 0
+        return False
+
+    def _restart(self, why: str) -> bool:
+        with self._lock:
+            now = self._clock()
+            wait = HEAL_BACKOFF_S if self._quick >= HEAL_MAX_QUICK else HEAL_MIN_INTERVAL_S
+            if self._last_restart is not None and now - self._last_restart < wait:
+                return False
+            self._last_restart = now
+            self._quick += 1
+            quick = self._quick
+        try:
+            pid = self._find_pid()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("video: go2rtc needs a restart (%s) but its PID cannot be read (%s) -- run "
+                         "`sudo systemctl restart %s`", why, exc, GO2RTC_UNIT)
+            return False
+        if pid is None:
+            logger.error("video: go2rtc needs a restart (%s) but %s has no main process -- run "
+                         "`sudo systemctl restart %s`", why, GO2RTC_UNIT, GO2RTC_UNIT)
+            return False
+        try:
+            self._end(pid)
+        except Exception as exc:  # noqa: BLE001 -- e.g. PermissionError: another user's process
+            logger.error("video: go2rtc needs a restart (%s) but ending PID %d failed (%s) -- run "
+                         "`sudo systemctl restart %s`", why, pid, exc, GO2RTC_UNIT)
+            return False
+        self.restarts += 1
+        level = logging.ERROR if quick > HEAL_MAX_QUICK else logging.WARNING
+        logger.log(level, "video: restarting go2rtc (PID %d): %s; systemd starts it again in a few seconds "
+                   "(restart %d in a row%s)", pid, why, quick,
+                   "; backing off, something else is wrong" if quick >= HEAL_MAX_QUICK else "")
+        return True
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+
+        def loop() -> None:
+            # First look soon after start: the bridge and go2rtc start together
+            # at boot, which is exactly when the route goes missing.
+            if self._stop.wait(min(15.0, self._probe_s)):
+                return
+            while True:
+                try:
+                    self.probe()
+                except Exception:  # noqa: BLE001 -- the probe must outlive anything
+                    logger.exception("video: go2rtc probe failed")
+                if self._stop.wait(self._probe_s):
+                    return
+
+        self._thread = threading.Thread(target=loop, name="go2rtc-healer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+
 class WebRtcSignalProxy:
     """`POST /video/{camera}/webrtc`: browser SDP offer in, go2rtc's answer out.
 
@@ -164,8 +329,9 @@ class WebRtcSignalProxy:
     """
 
     def __init__(self, go2rtc_api_url: str, host: str = "0.0.0.0", port: int = 8090, post: Poster = _http_post,
-                 stabilised: Iterable[str] = ()):
+                 stabilised: Iterable[str] = (), healer: Optional["Go2rtcHealer"] = None):
         self._go2rtc = go2rtc_api_url.rstrip("/")
+        self._healer = healer
         self._stabilised = frozenset(c for c in stabilised if c in GO2RTC_STREAMS)
         self._host = host
         self._port = port
@@ -204,6 +370,9 @@ class WebRtcSignalProxy:
             return 502, b"go2rtc unreachable"
         if status not in (200, 201):
             logger.warning("video: go2rtc refused the %s WebRTC offer (%s): %s", stream, status, body[:200])
+            if self._healer is not None and self._healer.notice(status, body):
+                # The browser tries again on its own; go2rtc is back in seconds.
+                return 503, b"go2rtc is restarting"
             return 502, b"go2rtc refused the offer"
         return 200, body
 

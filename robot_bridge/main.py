@@ -75,7 +75,7 @@ from survey_controller import build_survey_controller
 from state_machine import DriveGait
 from telemetry_reader import TelemetryReader
 from velocity_driver import VelocityDriver
-from video_relay import Go2rtcFrameSource, VideoStreamKeeper, WebRtcSignalProxy
+from video_relay import Go2rtcFrameSource, Go2rtcHealer, VideoStreamKeeper, WebRtcSignalProxy
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("robot_bridge.main")
@@ -1192,9 +1192,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # through this process. See video_relay.py.
         # VIDEO_STABILISE sends the named cameras to go2rtc's <camera>_steady
         # stream (video_stab/), unless the browser asks for ?raw=1.
+        # go2rtc can come up without its WebRTC route (a boot before the clock
+        # and the robot link); the healer restarts it (video_relay.py).
+        go2rtc_healer = Go2rtcHealer(config.go2rtc_api_url)
+        go2rtc_healer.start()
         signal_proxy = WebRtcSignalProxy(
             config.go2rtc_api_url, host=config.video_stream_host, port=config.video_stream_port,
-            stabilised=config.video_stabilise,
+            stabilised=config.video_stabilise, healer=go2rtc_healer,
         )
         signal_proxy.start()
         video_keeper = VideoStreamKeeper(adapter)
