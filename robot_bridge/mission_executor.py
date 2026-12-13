@@ -908,6 +908,14 @@ class MissionExecutor:
         # the robot stays theirs.
         if self._host.control_owner() == run.owner:
             self._host.release_control()
+            # The operator whose control the run took at its start gets it
+            # back (operator, 2026-12-13): no Take control after every run.
+            hand_back = getattr(self._host, "after_run_released", None)
+            if hand_back is not None:
+                try:
+                    hand_back(run.run_id)
+                except Exception:
+                    logger.exception("mission run %s: handing control back failed", run.run_id)
         if self._run is run:
             self._run = None
         self._on_change()
@@ -2155,6 +2163,11 @@ class BridgeExecutorHost(ExecutorHost):
 
     def release_control(self) -> None:
         self._safety.release_control()
+
+    def after_run_released(self, run_id: str) -> None:
+        give_back = getattr(self._sender, "hand_control_back", None)
+        if give_back is not None:
+            give_back(run_id)
 
     def control_owner(self) -> Optional[str]:
         return self._safety.control_owner
