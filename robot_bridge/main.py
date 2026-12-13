@@ -1391,6 +1391,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # (nav_supervisor.FlightTilt), from the same raw DDS IMU the stairs
         # level check reads; with no DDS it never pauses.
         nav.supervisor.walk_gate.tilt.pitch = latest_imu.pitch
+    # A lapsed console drive on a flight eases to rest (joy_driver EASE ON STAIRS).
+    if drive.joy is not None:
+        drive.joy.pitch = latest_imu.pitch
     # The last pose the lidar vouched for, saved and put back when AMCL comes
     # up with none (pose_memory.py). None with nav off.
     pose_memory = build_pose_memory(config, nav_link, map_hash,

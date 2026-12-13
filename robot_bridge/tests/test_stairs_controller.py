@@ -1320,33 +1320,55 @@ async def test_on_a_flight_forward_is_steady_while_off_heading():
 
 async def test_a_flight_burst_is_all_or_nothing_in_both_directions():
     rig = Rig()
-    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(9.0)))
-    rig.at(14.0, lambda: setattr(rig.world, "yaw", rig.world.yaw - math.radians(12.0)))
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(12.0)))
+    rig.at(14.0, lambda: setattr(rig.world, "yaw", rig.world.yaw - math.radians(16.0)))
     await run(rig)
     turns = {round(vyaw, 6) for _, vyaw in driving(rig)}
     # Nothing between 0 and the burst rate: no trims, no duty-cycled pulses.
-    assert turns == {0.0, -1.0, 1.0}
+    assert turns == {0.0, -0.6, 0.6}
 
 
-def test_a_burst_starts_past_6_deg_and_holds_until_within_2():
-    c = Rig().controller
+def test_a_burst_starts_past_8_deg_and_holds_until_within_2():
+    rig = Rig()
+    c = rig.controller
     deg = math.radians
-    assert c._flight_burst(0, deg(5.5), 0.0) == 0.0          # under 6: nothing at all
-    assert c._flight_burst(0, deg(6.5), 0.0) == -1.0         # left of the line: turn right, full burst
-    assert c._flight_burst(0, deg(4.0), 0.0) == -1.0         # held ...
-    assert c._flight_burst(0, deg(2.5), 0.0) == -1.0
-    assert c._flight_burst(0, deg(1.5), 0.0) == 0.0          # ... until within 2
-    assert c._flight_burst(0, deg(4.0), 0.0) == 0.0          # and not again under 6
-    assert c._flight_burst(0, deg(-7.0), 0.0) == 1.0         # the other way
-    assert c._flight_burst(0, deg(1.0), 0.0) == 0.0          # past the line: ended
+
+    def burst(off, lateral):
+        rig.clock.t += 1.0          # a held reading: the filter has caught up
+        return c._flight_burst(0, off, lateral)
+    assert burst(deg(7.5), 0.0) == 0.0          # under 8: nothing at all
+    assert burst(deg(8.5), 0.0) == -0.6         # left of the line: turn right, the whole burst
+    assert burst(deg(4.0), 0.0) == -0.6         # held ...
+    assert burst(deg(2.5), 0.0) == -0.6
+    assert burst(deg(1.5), 0.0) == 0.0          # ... until within 2
+    assert burst(deg(6.0), 0.0) == 0.0          # and not again under 8
+    assert burst(deg(-9.0), 0.0) == 0.6         # the other way
+    assert burst(deg(1.0), 0.0) == 0.0          # past the line: ended
     # Lateral: 0.2 m left of the axis, square to it -- the line steered for
     # bends 10 deg towards the axis: a burst right, held until 2 deg of the bend.
-    assert c._flight_burst(0, 0.0, 0.2) == -1.0
-    assert c._flight_burst(0, deg(-8.5), 0.18) == 0.0
-    assert c._flight_burst(0, deg(-8.5), 0.1) == 0.0          # still bent until within 0.05 m
+    assert burst(0.0, 0.2) == -0.6
+    assert burst(deg(-8.5), 0.18) == 0.0
+    assert burst(deg(-8.5), 0.1) == 0.0         # still bent until within 0.05 m
     assert c._lateral_bend == 1.0
-    assert c._flight_burst(0, deg(-8.5), 0.04) == 1.0         # on the axis: back to the flight's line
+    assert burst(deg(-8.5), 0.04) == 0.6        # on the axis: back to the flight's line
     assert c._lateral_bend == 0.0
+
+
+def test_the_gaits_rock_does_not_fire_bursts_a_real_drift_does():
+    # 2026-12-13: the raw heading swung +-8 deg with every step and 1.0 rad/s
+    # bursts chased it left and right every half second (NATURAL WALK).
+    rig = Rig()
+    c = rig.controller
+    deg = math.radians
+    sent = []
+    for k in range(60):                       # 6 s at 10 Hz, rocking +-9 deg at ~1.7 Hz
+        rig.clock.t += 0.1
+        sent.append(c._flight_burst(0, deg(9.0 * math.sin(k * 1.05)), 0.0))
+    assert set(sent) == {0.0}
+    for k in range(30):                       # a real 12 deg drift, rocking on top
+        rig.clock.t += 0.1
+        sent.append(c._flight_burst(0, deg(12.0 + 6.0 * math.sin(k * 1.05)), 0.0))
+    assert -0.6 in sent[60:]
 
 
 async def test_the_burst_rate_is_configured_and_signed_by_yaw_sign():
@@ -1354,7 +1376,7 @@ async def test_the_burst_rate_is_configured_and_signed_by_yaw_sign():
     rig = Rig()
     rig.controller.config = replace(rig.controller.config, flight_burst_wz=0.8, yaw_sign=-1.0)
     rig.world.turn_gain = -1.0                # this robot turns clockwise for a positive command
-    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(9.0)))
+    when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw + math.radians(12.0)))
     await run(rig)
     sent = driving(rig)
     assert {round(-vyaw, 6) for _, vyaw in sent} == {0.0, 0.8}   # the robot turned back right

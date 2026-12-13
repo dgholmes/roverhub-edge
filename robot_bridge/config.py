@@ -537,7 +537,7 @@ class BridgeConfig:
     # (~stick 0.45), and a steering burst turns at STAIRS_FLIGHT_BURST_WZ
     # (~stick 0.77) -- a firm turn held briefly, nothing smaller.
     stairs_descend_vx: float = 0.2
-    stairs_flight_burst_wz: float = 1.0
+    stairs_flight_burst_wz: float = 0.6
     # The lidar's height above the floor standing (m): the stairs detector's
     # floor plane is this far below it (measured 2026-12-11 on rover-jetson:
     # 0.567). Re-measure after any remount of the lidar.
@@ -883,7 +883,7 @@ class BridgeConfig:
             stairs_landing_grid=os.environ.get("STAIRS_LANDING_GRID", "false").strip().lower() == "true",
             stairs_flight_yaw_rate_max=float(os.environ.get("STAIRS_FLIGHT_YAW_RATE_MAX", "0.15")),
             stairs_descend_vx=float(os.environ.get("STAIRS_DESCEND_VX", "0.2")),
-            stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "1.0")),
+            stairs_flight_burst_wz=float(os.environ.get("STAIRS_FLIGHT_BURST_WZ", "0.6")),
             stairs_lidar_standing_height_m=float(os.environ.get("STAIRS_LIDAR_STANDING_HEIGHT_M", "0.567")),
             recording_upload=os.environ.get("RECORDING_UPLOAD", "true").strip().lower()
             not in ("false", "0", "no", "off"),

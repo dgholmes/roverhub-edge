@@ -250,7 +250,7 @@ MAX_YAW_RATE = 0.4               # rad/s on a landing walk
 #     operator -- and descending StairsConfig.descend_vx (STAIRS_DESCEND_VX,
 #     DESCEND_VX 0.2 m/s, ~stick 0.45). Never slowed for heading error.
 #   * the yaw is 0 or a BURST of +-StairsConfig.flight_burst_wz
-#     (STAIRS_FLIGHT_BURST_WZ, FLIGHT_BURST_WZ 1.0 rad/s, ~stick 0.77 on /joy):
+#     (STAIRS_FLIGHT_BURST_WZ, FLIGHT_BURST_WZ 0.6 rad/s since NATURAL WALK on /joy):
 #     a burst starts at BURST_ON_DEG off the line being steered for and is held
 #     until within BURST_OFF_DEG (or past it); nothing smaller ever goes out,
 #     so /joy sees one steady stick for the whole burst. Past BURST_LATERAL_ON_M
@@ -265,9 +265,16 @@ MAX_YAW_RATE = 0.4               # rad/s on a landing walk
 # Nothing here assumes STAIRS_SPEED_RATIO 10 (the operator drove at ~60): the
 # numbers are sticks/rates the robot scales by its own speed %.
 DESCEND_VX = 0.2
-FLIGHT_BURST_WZ = 1.0
-BURST_ON_DEG = 6.0
+FLIGHT_BURST_WZ = 0.6
+BURST_ON_DEG = 8.0
 BURST_OFF_DEG = 2.0
+# NATURAL WALK (2026-12-13, PICT 2F-3F): the raw heading on a flight swings
+# +-8 deg with every step, and bursts at 1.0 rad/s triggered off it chased
+# the gait's own rock -- a burst left and right every half second, the
+# heading -22..+16 deg, a walk that looked forced. The burst rule now reads
+# the heading error averaged over HEADING_FILTER_S (a first-order filter),
+# so only a real drift turns the robot, and turns at 0.6 rad/s.
+HEADING_FILTER_S = 1.0
 BURST_LATERAL_ON_M = 0.15
 BURST_LATERAL_OFF_M = 0.05
 BURST_LATERAL_BEND_DEG = 10.0
@@ -1545,6 +1552,8 @@ class StairsController:
         start_xy = self._geometry_pose(start_odom)[:2]  # type: ignore[arg-type]
         self._burst = 0.0
         self._lateral_bend = 0.0
+        self._err_filtered: Optional[float] = None
+        self._err_at: Optional[float] = None
         # Level for level_hold_s, continuously, while moving (stairs_level).
         # Two-sided (2026-12-12): level counts only after FLIGHT_MIN_S on the
         # flight and a deep pitch excursion (CLIMB_PITCH_DEG) seen.
@@ -1941,17 +1950,30 @@ class StairsController:
             self._lateral_bend = math.copysign(1.0, lateral)
         elif self._lateral_bend != 0.0 and abs(lateral) < BURST_LATERAL_OFF_M:
             self._lateral_bend = 0.0
-        # Error to the line steered for: positive = turn anticlockwise.
-        err = _wrap(self._lateral_bend * -math.radians(BURST_LATERAL_BEND_DEG) - off)
+        # Error to the line steered for: positive = turn anticlockwise;
+        # averaged over HEADING_FILTER_S (NATURAL WALK).
+        raw = _wrap(self._lateral_bend * -math.radians(BURST_LATERAL_BEND_DEG) - off)
+        now = self._clock()
+        prev, at = getattr(self, "_err_filtered", None), getattr(self, "_err_at", None)
+        if prev is None or at is None:
+            err = raw
+        else:
+            a = min(1.0, max(0.0, now - at) / HEADING_FILTER_S)
+            err = _wrap(prev + a * _wrap(raw - prev))
+        self._err_filtered, self._err_at = err, now
         err_deg = math.degrees(err)
         if self._burst == 0.0:
             if abs(err_deg) > BURST_ON_DEG:
                 self._burst = math.copysign(1.0, err)
                 logger.warning("stairs flight %d: %+.1f deg off the line steered for (lateral %+.2f m) -- turn burst %+.2f rad/s",
                                i + 1, -err_deg, lateral, self._burst * self._burst_wz())
-        elif abs(err_deg) < BURST_OFF_DEG or math.copysign(1.0, err) != self._burst:
+        elif abs(math.degrees(raw)) < BURST_OFF_DEG or math.copysign(1.0, raw) != self._burst:
+            # Ended on the LIVE heading: the averaged one lags, and holding a
+            # burst on it turns past the line and fires one back.
             self._burst = 0.0
-            logger.warning("stairs flight %d: back on the line (%+.1f deg) -- burst ended", i + 1, -err_deg)
+            self._err_filtered = raw
+            logger.warning("stairs flight %d: back on the line (%+.1f deg) -- burst ended", i + 1,
+                           -math.degrees(raw))
         return self._burst * self._burst_wz()
 
     def _burst_wz(self) -> float:

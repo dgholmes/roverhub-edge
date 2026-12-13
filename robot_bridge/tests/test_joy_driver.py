@@ -15,7 +15,7 @@ import pytest
 
 from dobot_adapter import SdkExecutionError
 from joy_link import MAX_BACKLOG_BYTES, JoyLink
-from joy_driver import JOY_HZ, REST_S, WALK_SWITCH_TIMEOUT_S, JoyDriver
+from joy_driver import EASE_S, JOY_HZ, REST_S, WALK_SWITCH_TIMEOUT_S, JoyDriver
 from joy_mapping import (
     FORWARD_CURVE,
     REST_FRAME,
@@ -869,3 +869,49 @@ async def test_a_nav_goal_summary_reports_the_sideways_response(caplog):
         driver.end_closed_loop_goal()
     (line,) = [r.getMessage() for r in caplog.records if "joy closed loop" in r.getMessage()]
     assert "sideways response: left stick 0.5-0.6 (mean 0.60, curve 0.26) -> 0.25 m/s (n " in line
+
+
+async def _lapse_with_pitch(pitch_deg):
+    import math as _m
+    from joy_mapping import FORWARD_AXIS
+    driver, link, _, clock, _ = _driver(watchdog_timeout_s=1.0)
+    driver.pitch = (lambda: None) if pitch_deg is None else (lambda: _m.radians(pitch_deg))
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 20)            # held, then the console goes quiet
+    held = link.frames[-1][0][FORWARD_AXIS]
+    start = len(link.frames)
+    await _ticks(driver, clock, round((1.0 + EASE_S) * JOY_HZ) + REST_FRAMES + 10)
+    forward = [f[0][FORWARD_AXIS] for f in link.frames[start:]]
+    return driver, held, forward
+
+
+async def test_a_lapsed_drive_on_a_flight_eases_the_stick_to_rest(caplog):
+    # 2026-12-13: the console's refresh lapsed 4 s on the way down and the
+    # stick was centred at once -- a dead stop, feet on two steps, a fall.
+    with caplog.at_level(logging.WARNING, logger="robot_bridge.joy_driver"):
+        driver, held, forward = await _lapse_with_pitch(-25.0)
+    rest = REST_FRAME[0][1]
+    between = [v for v in forward if abs(v - rest) > 1e-9 and abs(v - held) > 1e-9]
+    assert len(between) >= round(EASE_S * JOY_HZ) // 2               # a ramp, not a step
+    assert all(abs(b - rest) <= abs(a - rest) + 1e-9 for a, b in zip(forward, forward[1:]))   # never back up
+    assert abs(forward[-1] - rest) < 1e-9 and not driver.active
+    assert any("easing to rest" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("pitch", [2.0, None])
+async def test_a_lapsed_drive_on_level_ground_or_with_no_imu_still_rests_at_once(pitch):
+    _driver_, held, forward = await _lapse_with_pitch(pitch)
+    rest = REST_FRAME[0][1]
+    assert [v for v in forward if abs(v - rest) > 1e-9 and abs(v - held) > 1e-9] == []
+
+
+async def test_a_fresh_drive_during_the_ease_takes_over():
+    import math as _m
+    driver, link, _, clock, _ = _driver(watchdog_timeout_s=1.0)
+    driver.pitch = lambda: _m.radians(25.0)
+    await driver.set_velocity((0.3, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, round(1.4 * JOY_HZ))      # stale and easing
+    await driver.set_velocity((0.2, 0.0, 0.0), "walk")
+    await _ticks(driver, clock, 3)
+    assert driver.active and driver._ease_from is None
+

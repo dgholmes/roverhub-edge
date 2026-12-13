@@ -103,6 +103,14 @@ WALK_SWITCH_TIMEOUT_S = 5.0
 
 PUBLISH_TIMEOUT_S = 2 / JOY_HZ
 REST_FRAMES = round(REST_S * JOY_HZ)
+# EASE ON STAIRS (2026-12-13, PICT): the console's DRIVE refresh lapsed 4 s
+# while the operator drove down a flight; the watchdog centred the stick at
+# once -- feet on two steps, a dead stop -- and the robot fell. With the body
+# pitched like a flight (|pitch| >= STAIRS_PITCH_DEG, the raw DDS IMU via
+# `JoyDriver.pitch`), a lapse eases the sticks to rest over EASE_S instead. On
+# level ground, or with no IMU, it still rests at once.
+STAIRS_PITCH_DEG = 10.0
+EASE_S = 1.0
 
 # JOY_CLOSED_LOOP: "nav" trims Nav2's sticks against the measured speed (see
 # CLOSED LOOP above); "off" drives Nav2 open loop through the curves, as
@@ -138,6 +146,10 @@ class JoyDriver:
         # integrator's dt; None after any rest, stop or silence.
         self._loop_at: Optional[float] = None
 
+        # Body pitch (radians) or None: main wires LatestImu.pitch (EASE ON STAIRS).
+        self.pitch: Optional[Callable[[], Optional[float]]] = None
+        self._ease_from: Optional[Frame] = None
+        self._ease_at = 0.0
         self._frame: Optional[Frame] = None
         self._driving = False
         self._rest_left = 0
@@ -220,7 +232,39 @@ class JoyDriver:
         if summary is not None:
             logger.info("joy closed loop, last nav goal: %s", summary)
 
+    def _on_stairs(self) -> bool:
+        read = self.pitch
+        try:
+            p = read() if callable(read) else None
+        except Exception:  # noqa: BLE001 -- no reading: not known to be on stairs
+            p = None
+        return p is not None and math.isfinite(p) and abs(math.degrees(p)) >= STAIRS_PITCH_DEG
+
+    def _ease_or_rest(self) -> None:
+        """A stale drive (EASE ON STAIRS): ease the sticks to rest over EASE_S
+        on a flight, else rest at once."""
+        now = self._clock()
+        if self._ease_from is None:
+            if self._frame is None or not self._on_stairs():
+                logger.warning("joy watchdog resting: no DRIVE refresh for >%ss (operator uplink lost?)",
+                               self.watchdog_timeout_s)
+                self._begin_rest()
+                return
+            logger.warning("joy watchdog easing to rest over %gs: no DRIVE refresh for >%ss on a flight "
+                           "(operator uplink lost?)", EASE_S, self.watchdog_timeout_s)
+            self._ease_from = (list(self._frame[0]), list(self._frame[1]))
+            self._ease_at = now
+        k = 1.0 - (now - self._ease_at) / EASE_S
+        if k <= 0.0:
+            self._ease_from = None
+            self._begin_rest()
+            return
+        axes0, buttons0 = self._ease_from
+        rest_axes = REST_FRAME[0]
+        self._frame = ([r + (a - r) * k for a, r in zip(axes0, rest_axes, strict=True)], list(buttons0))
+
     def _begin_rest(self) -> None:
+        self._ease_from = None
         self._reset_trim()
         self._epoch += 1
         self._driving = False
@@ -401,11 +445,9 @@ class JoyDriver:
             self._silence("handheld remote is publishing on /joy", by_remote=True)
             return
         if self.stale():
-            logger.warning(
-                "joy watchdog resting: %s",
-                f"no DRIVE refresh for >{self.watchdog_timeout_s}s (operator uplink lost?)",
-            )
-            self._begin_rest()
+            self._ease_or_rest()
+        elif self._ease_from is not None:
+            self._ease_from = None   # a fresh DRIVE took over the ease
 
         # Snapshot: stop() and set_velocity can change state during the await,
         # and the outcome must be judged against the frame that was sent.
