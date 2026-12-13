@@ -411,18 +411,21 @@ def test_a_short_tilt_does_not_pause_the_check():
 def test_with_no_pitch_the_check_is_as_before():
     g, pitch = tilted_gate()
     pitch["deg"] = None
-    g.add(offset(0.0)); g.add(offset(0.5))
+    g.add(offset(0.0))
+    g.add(offset(0.5))
     assert g.refusal(0.6).startswith("localization_lost")
     plain = WalkLocalisationGate()
     plain.begin()
-    plain.add(offset(0.0)); plain.add(offset(0.5))
+    plain.add(offset(0.0))
+    plain.add(offset(0.5))
     assert plain.refusal(0.6).startswith("localization_lost")
 
 
 def test_a_new_goal_starts_level():
     g, pitch = tilted_gate()
     pitch["deg"] = 20.0
-    g.refusal(0.0); g.refusal(1.0)
+    g.refusal(0.0)
+    g.refusal(1.0)
     assert g.tilt.on_flight
     g.begin()
     assert not g.tilt.on_flight
