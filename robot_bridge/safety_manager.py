@@ -17,6 +17,7 @@ from state_machine import (
     GREET_STANDING_SDK_STATES,
     PASSIVE_SDK_STATES,
     gait_for_sdk_state,
+    selectable_gaits,
 )
 
 logger = logging.getLogger("robot_bridge.safety_manager")
@@ -439,7 +440,7 @@ def battery_tier(
             return "always"
         if state == sdk_state and state in GESTURE_SDK_STATES:
             return "always"
-        if state == caps.stand_state or state in caps.velocity_gaits:
+        if state == caps.stand_state or state in getattr(caps, "selectable_gaits", caps.velocity_gaits):
             return "drive_home"
     return "new_work"
 
@@ -940,7 +941,10 @@ class SafetyManager:
                 resolved_gait = gait_for_sdk_state(sdk_state, robot_type)
             else:
                 resolved_gait = caps.default_gait
-            if resolved_gait not in caps.velocity_gaits:
+            # SET_GAIT and DRIVE take the operator's gaits, rl included (driven
+            # on /joy only); a VELOCITY_SEQUENCE is the SDK's, which refuses rl.
+            allowed = caps.velocity_gaits if command_type == "VELOCITY_SEQUENCE" else selectable_gaits(robot_type)
+            if resolved_gait not in allowed:
                 return SafetyCheckResult(approved=False, rejection_code="REJECTED_GAIT_UNSUPPORTED")
 
         # A survey is the lidar's, not the robot's: it starts with the robot's

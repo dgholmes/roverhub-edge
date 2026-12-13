@@ -110,6 +110,16 @@ class DriveChannel:
         return None
 
     def _pick(self, gait: str, sdk_state: Optional[str]) -> str:
+        if gait == "rl":
+            # RL (0.0.48) is the stick's alone: the SDK's velocity_sequence()
+            # refuses it, and a gRPC walk sequence would put the robot back in
+            # walk. So no fallback -- the operator is told why.
+            reason = ("this bridge has no /joy channel" if self._joy is None
+                      else self._joy.unusable_reason(gait, self._robot_type(), sdk_state))
+            if reason is not None:
+                raise SdkExecutionError(f"RL is driven on /joy only, and /joy is unusable: {reason}")
+            logger.info("drive channel: joy (rl)")
+            return "joy"
         if self.mode == "grpc":
             logger.info("drive channel: grpc (DRIVE_CHANNEL=grpc)")
             return "grpc"

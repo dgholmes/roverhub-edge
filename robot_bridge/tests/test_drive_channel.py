@@ -570,7 +570,7 @@ async def test_joy_mode_still_drives_wheel_loco_on_grpc(caplog):
     channel, grpc, joy, link, clock, _ = _channel(mode="joy", robot_type="wheel")
     await channel.set_velocity(FORWARD, "wheel_loco", sdk_state="wheel_loco")
     assert channel.channel == "grpc"
-    assert "drive channel: grpc (gait wheel_loco: /joy drives walk and flying_trot only)" in caplog.text
+    assert "drive channel: grpc (gait wheel_loco: /joy drives walk and flying_trot and rl only)" in caplog.text
 
 
 async def test_joy_mode_names_the_robot_state_it_cannot_drive_in():
@@ -716,3 +716,21 @@ async def test_grpc_never_sees_the_closed_loop_flag():
     link.readers = 0
     await channel.set_velocity(FORWARD, "walk", speed_ratio=100, sdk_state="walk", closed_loop=True)
     assert grpc.setpoints == [(FORWARD, "walk", 100, "walk")]
+
+
+@pytest.mark.parametrize("mode", ["auto", "grpc", "joy"])
+async def test_rl_is_driven_on_joy_whatever_the_channel_mode(mode):
+    channel, grpc, joy, link, clock, _ = _channel(mode)
+    if channel._joy is None:  # DRIVE_CHANNEL=grpc builds no /joy driver
+        with pytest.raises(SdkExecutionError, match="no /joy channel"):
+            await channel.set_velocity(FORWARD, "rl", sdk_state="rl")
+        return
+    await channel.set_velocity(FORWARD, "rl", sdk_state="rl")
+    assert channel.channel == "joy" and grpc.setpoints == []
+
+
+async def test_rl_never_falls_back_to_a_grpc_walk_sequence():
+    channel, grpc, *_ = _channel()
+    with pytest.raises(SdkExecutionError, match="RL is driven on /joy only"):
+        await channel.set_velocity(FORWARD, "rl", sdk_state="stand_down")
+    assert grpc.setpoints == []

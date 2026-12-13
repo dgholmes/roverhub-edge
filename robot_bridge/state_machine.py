@@ -192,7 +192,19 @@ _GAIT_BY_SDK_STATE = {
     "flying_trot_velocity_seq": "flying_trot",
     "wheel_loco": "wheel_loco",
     "wheel_loco_velocity_seq": "wheel_loco",
+    # RL (0.0.48): the robot's RL walking mode, picked from the console's gait
+    # buttons and driven on /joy only (RobotCapabilities.drive_gaits).
+    "rl": "rl",
+    "rl_velocity_seq": "rl",
 }
+
+
+def selectable_gaits(robot_type: Optional[str]) -> frozenset:
+    """The gaits an operator picks in manual control: the velocity gaits plus
+    rl on quad. getattr: a device whose shared/ predates 0.0.48 keeps the
+    velocity gaits rather than crash."""
+    caps = capabilities_for(robot_type)
+    return getattr(caps, "selectable_gaits", caps.velocity_gaits)
 
 
 def gait_for_sdk_state(sdk_state: Optional[str], robot_type: Optional[str]) -> str:
@@ -206,7 +218,7 @@ def gait_for_sdk_state(sdk_state: Optional[str], robot_type: Optional[str]) -> s
     """
     caps = capabilities_for(robot_type)
     gait = _GAIT_BY_SDK_STATE.get(sdk_state, caps.default_gait)
-    return gait if gait in caps.velocity_gaits else caps.default_gait
+    return gait if gait in selectable_gaits(robot_type) else caps.default_gait
 
 
 class DriveGait:
@@ -245,4 +257,4 @@ class DriveGait:
     def current(self, robot_type: Optional[str]) -> str:
         """Never a gait the connected type cannot perform."""
         caps = capabilities_for(robot_type)
-        return self._gait if self._gait in caps.velocity_gaits else caps.default_gait
+        return self._gait if self._gait in selectable_gaits(robot_type) else caps.default_gait

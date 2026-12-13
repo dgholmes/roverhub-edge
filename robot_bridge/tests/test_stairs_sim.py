@@ -369,7 +369,10 @@ async def test_hybrid_with_a_drive_that_cannot_move_the_robot_is_refused_at_the_
     fallback reported. (Nav2 drives through the same channel on the robot,
     so a dead channel would stop it too.)"""
     kw = dict(moves=False) if silent else dict(drive_refuse=True)
-    sim = _sim(make_config, "hybrid", **kw)
+    # without the look pose: its move squares the robot up with the flight
+    # from 1 m back, after which Nav2's coarse goals can finish the line-up
+    # (test_a_coarse_mover_lines_up_after_the_look_pose)
+    sim = _sim(make_config, "hybrid", look=False, **kw)
     task = await _walk(sim, S.plan_up(), limit_s=900)
     with pytest.raises(RuntimeError, match="alignment refused"):
         task.result()
@@ -551,12 +554,27 @@ async def test_nav2_mode_without_a_mover_cannot_line_up_with_nav2s_own_yaw_toler
     turn smaller than that is not made at all, so the 3 deg line-up is never
     met: refused before the first step. (With the drive channel's mover --
     the default -- the same walk passes: test_up_2f_to_3f.)"""
-    sim = _sim(make_config, "nav2", nav2_mover=False)
+    sim = _sim(make_config, "nav2", nav2_mover=False, look=False)     # see the next test
     task = await _walk(sim, S.plan_up())
     with pytest.raises(RuntimeError, match="alignment refused"):
         task.result()
     assert not sim.world.was_on_flight
     print("nav2 line-up with a 0.35 rad yaw tolerance and no mover:", sim.walk_obj.alignment_note)
+
+
+async def test_a_coarse_mover_lines_up_after_the_look_pose(make_config):
+    """THE LOOK POSE (2026-12-13): the align goal puts the robot at the look
+    distance, ~1 m out on the centre line, where it detects; the standoff is
+    then straight ahead, so even Nav2 goals alone (0.35 rad yaw tolerance,
+    no mover) finish within 3 deg -- the planner judges the real pose, so
+    this is not a looser rule."""
+    sim = _sim(make_config, "nav2", nav2_mover=False)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    note = sim.walk_obj.alignment_note
+    assert note and "aligned" in note and "seen from the" in note, note
+    lat, yaw = (float(v) for v in note.split("plan")[1].split(",")[1].replace(" m / ", " ").split()[:2])
+    assert lat <= 0.08 and yaw <= 3.0, note
 
 
 @pytest.mark.parametrize("down", [False, True])
@@ -745,3 +763,51 @@ async def test_nav2_reaches_level_past_the_top_when_it_comes_late():
     level point (it stood at 0.55 m and held standing at the top before)."""
     res = await _sweep_walk("nav2", "switchback-up", 1.4, 0.75)
     assert res["outcome"] == "walks", res
+
+
+# --- the align goal at the look distance (2026-12-13) ---------------------------------------------
+
+
+def _align_goal_m(sim):
+    goal = next(g for g in sim.nav2.goals if g.label.startswith("Stairs: line up on flight 1"))
+    _k, s, _e = S.PATH[0]
+    return math.hypot(goal.x - s[0], goal.y - s[1])
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "nav2"])
+async def test_the_align_goal_is_at_the_look_distance_so_the_line_up_never_steps_back(make_config, mode, caplog):
+    """Going up, the align goal goes to the look pose's distance (1.0 m
+    here): the robot arrives, detects once, keeps that target and closes to
+    the standoff -- no step back to look (before: the goal sat at the
+    standoff, 0.55-0.8 m out, and every line-up first backed off)."""
+    import logging
+    caplog.set_level(logging.INFO, logger="robot_bridge.stairs_alignment")
+    sim = _sim(make_config, mode)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    assert sim.world.floor == S.UPPER
+    assert _align_goal_m(sim) == pytest.approx(1.0, abs=0.01)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not [m for m in msgs if "to the look pose first" in m], msgs
+    tries = [m for m in msgs if "flight 1 try" in m and "):" in m]
+    assert tries and not [m for m in tries if " back " in m], tries
+    assert any("flight 1" in m and "at the look distance -- this target is kept" in m for m in msgs), msgs
+    sim.stayed_inside()
+
+
+async def test_with_the_look_pose_off_the_align_goal_is_the_standoff(make_config):
+    sim = _sim(make_config, "nav2", look=False)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    assert _align_goal_m(sim) < 0.9
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "nav2"])
+async def test_going_down_the_goals_do_not_change_with_the_look_pose(make_config, mode):
+    goals = []
+    for look in (True, False):
+        sim = _sim(make_config, mode, down=True, look=look)
+        task = await _walk(sim, S.plan_down())
+        task.result()
+        goals.append([(g.label, round(g.x, 3), round(g.y, 3)) for g in sim.nav2.goals])
+    assert goals[0] == goals[1]

@@ -77,6 +77,20 @@ def test_it_runs_on_its_own_thread_and_only_when_asked():
 # --- the mount and the accelerometer ---------------------------------------------------------------
 
 
+def test_robot_cameras_are_read_only_while_a_request_runs():
+    """2026-12-13: the robot's depth camera is subscribed per request (after
+    the lidar, only when NAV_CAMERA_SOURCES names robot and no
+    STAIR_DEPTH_TOPIC is set) and dropped when the request ends; a camera
+    that sends nothing leaves the lidar-only loop as it was."""
+    body = SOURCE.split("def run_detect_stairs")[1].split("clear_group =")[0]
+    assert "if stair_cams and not stair_cfg[\"depth_topic\"]:" in body
+    assert body.index("stair_subscribe()") < body.index("stair_cam_subscribe(cam)")
+    assert "stair_cam_unsubscribe()" in body.split("finally:")[1]
+    assert "node.destroy_subscription(sub)" in SOURCE
+    # the lidar still clocks the frames while it publishes; the camera alone only without it
+    assert "elif not lidar_fresh and cam_fresh:" in body
+
+
 def test_the_mount_comes_from_the_environment():
     assert CFG == {"x": 0.234, "y": 0.015, "height": 0.567, "pitch_deg": 20.49, "roll_deg": -1.59,
                    "depth_topic": None}

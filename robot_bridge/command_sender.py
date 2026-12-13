@@ -43,7 +43,7 @@ from shared.schemas import runs as _runs_schema
 from shared.schemas.missions import CommandStep, ProgramStep
 from shared.schemas.robot_capabilities import capabilities_for
 from voice_lines import VoiceLines
-from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait
+from state_machine import GREET_STANDING_SDK_STATES, PASSIVE_SDK_STATES, DriveGait, selectable_gaits
 
 logger = logging.getLogger("robot_bridge.command_sender")
 
@@ -665,6 +665,9 @@ class CommandSender:
         # sends every step back through handle_command). None until then, and
         # START_MISSION / STOP_MISSION fail with a reason rather than no-op.
         self._mission_executor = None
+        # run_id -> the operator who held control when they started it
+        # (_hand_own_control_to_the_run); given back when the run ends.
+        self._control_back_to: dict = {}
 
     def attach_mission_executor(self, executor) -> None:
         self._mission_executor = executor
@@ -2202,10 +2205,9 @@ class CommandSender:
             return chain
         if sdk_state in caps.velocity_gaits or sdk_state == chain[-1]:
             return ()
-        if robot_type == "quad" and sdk_state == "rl":
-            # The robot's RL walking mode (2026-12-13): the operator chose it
-            # and /joy drives it as it stands (joy_driver JOY_STICK_STATES);
-            # the chain would put the robot back in walk.
+        if sdk_state in selectable_gaits(robot_type):
+            # The robot's RL walking mode (0.0.48): the operator chose it and
+            # /joy drives it; the chain would put the robot back in walk.
             return ()
         if sdk_state in chain:
             return chain[chain.index(sdk_state) + 1:]
@@ -2340,9 +2342,12 @@ class CommandSender:
         if part is not None:
             extras["part"] = part
         handed = await self._hand_own_control_to_the_run(starter)
+        if handed:
+            self._control_back_to[run_id] = starter
         try:
             await executor.start(run_id, steps, max_duration_s, **extras)
         except MissionRejected as rejected:
+            self._control_back_to.pop(run_id, None)
             if handed and self._safety.control_owner is None:
                 # Refused: the operator keeps the control they had.
                 self._safety.acquire_control(starter)
@@ -2363,6 +2368,17 @@ class CommandSender:
         await self.stop_all_motion("mission start by the operator in control", nav_reason="release_control")
         self._safety.release_control()
         return True
+
+    def hand_control_back(self, run_id: str) -> None:
+        """A run that took its starter's control has ended and let go of its
+        own hold: control goes back to that operator, so they can drive at
+        once (operator, 2026-12-13). Only if nobody has claimed it since; the
+        robot's posture is left as the run left it."""
+        starter = self._control_back_to.pop(run_id, None)
+        if starter is None or self._safety.control_owner is not None:
+            return
+        logger.info("mission run %s ended: control back to %s, who started it holding it", run_id, starter)
+        self._safety.acquire_control(starter)
 
     def _mission_part_params(self, params: dict, steps=(), run_id: str = ""):
         """START_MISSION's battery-return keys (runs.StartMissionPartParams,
