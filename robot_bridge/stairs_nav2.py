@@ -251,6 +251,23 @@ _PHASE_OUT = {"entering": "entering", "align": "entering", "flight": "flight", "
               "switching floor": "exiting", "clear": "exiting", "exit": "exiting", "done": "exiting"}
 
 
+def _already_nearer_than(here, prior, look: Optional[float]) -> Optional[float]:
+    """How far before `prior`'s edge the robot at `here` (x, y, yaw) stands,
+    when it is in front of the flight (within its width plus 0.3 m of the
+    centre line) and nearer than `look`; else None (no look, no pose, past
+    the edge, off to the side or farther out)."""
+    if look is None or here is None:
+        return None
+    heading = prior.face_heading
+    dx, dy = prior.edge_xy[0] - here[0], prior.edge_xy[1] - here[1]
+    along = dx * math.cos(heading) + dy * math.sin(heading)
+    lateral = abs(-dx * math.sin(heading) + dy * math.cos(heading))
+    half = 0.5 * float(getattr(prior, "width_m", 1.0) or 1.0) + 0.3
+    if 0.0 < along < look and lateral <= half:
+        return along
+    return None
+
+
 class _Hold(Exception):
     """Stop walking HERE, on the flight, and hold standing (never cut)."""
 
@@ -1519,7 +1536,16 @@ class Nav2StairsTraversal:
         look_goal = getattr(self.aligner, "look_goal_m", None)
         if callable(look_goal):
             look = await asyncio.to_thread(look_goal, prior, space)
-            if look is not None:
+            pose = getattr(self, "_pose", None)
+            nearer = _already_nearer_than(pose() if callable(pose) else None, prior, look)
+            if look is not None and nearer is not None:
+                # 2026-12-13 22:51: the mission's waypoint left the robot 0.41 m
+                # before flight 1; a goal 1.0 m out sat behind it, and Nav2 (no
+                # reversing) spun on the spot for 16 s and gave up. Never send
+                # the robot back to look: line up from where it is.
+                logger.info("stairs: the robot is already %.2f m before %s, nearer than the look distance "
+                            "(%.2f m): the align goal stays at the standoff", nearer, prior.label, look)
+            elif look is not None:
                 logger.info("stairs: the align goal goes %.2f m before %s, at the look distance", look, prior.label)
                 return look
         return await asyncio.to_thread(self.aligner.entry_standoff, prior, space)
