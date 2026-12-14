@@ -275,8 +275,14 @@ class RobotNetwork:
         """The device's saved WiFi, one entry per SSID, as SavedWifi dicts.
         `scan` is network_status's own `--rescan no` list ({ssid: signal});
         None when it is unknown, and then nothing reads as in range. None
-        when NetworkManager did not answer."""
-        text = self._run(["nmcli", "-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show"], NMCLI_TIMEOUT_S)
+        when NetworkManager did not answer.
+
+        `own_ap`: a profile tried last (autoconnect-priority below 0) -- spec
+        §8.4's rover_WIFI, the robot's own WiFi with no internet. A profile
+        in AP mode is this device's own setup hotspot (Phase 3), not a
+        network it joins, and is left out."""
+        text = self._run(["nmcli", "-t", "-f", "NAME,UUID,TYPE,ACTIVE,AUTOCONNECT-PRIORITY", "connection", "show"],
+                         NMCLI_TIMEOUT_S)
         if text is None:
             return None
         sidecar = self._sidecar()
@@ -284,19 +290,25 @@ class RobotNetwork:
         live = set()
         for line in text.splitlines():
             f = _split_terse(line)
-            if len(f) != 4 or f[2] != WIFI_NM_TYPE:
+            if len(f) != 5 or f[2] != WIFI_NM_TYPE:
                 continue
-            name, uuid, _type, active = f
+            name, uuid, _type, active, priority = f
             live.add(uuid)
             prof = self._profile(uuid)
             if prof is None:
                 continue
             ssid, mode = prof
+            if mode == "ap":
+                continue
+            try:
+                tried_last = int(priority.strip()) < 0
+            except ValueError:
+                tried_last = False
             entry = merged.setdefault(ssid, {
                 "ssid": ssid, "in_use": False, "in_range": False, "signal_pct": None, "own_ap": False,
                 "added_by": None, "added_at": None, "by_hand": True})
             entry["in_use"] = entry["in_use"] or active == "yes"
-            entry["own_ap"] = entry["own_ap"] or mode == "ap"
+            entry["own_ap"] = entry["own_ap"] or tried_last
             side = sidecar.get(name)
             if OWN_PROFILE.fullmatch(name) and isinstance(side, dict) and side.get("ssid") == ssid:
                 entry["by_hand"] = False

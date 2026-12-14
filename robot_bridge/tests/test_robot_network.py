@@ -34,7 +34,7 @@ SPKI_DER = base64.b64decode(SPKI_B64)
 KID = hashlib.sha256(SPKI_DER).hexdigest()[:16]
 SECRET_CT = "Q1RfU0VDUkVUX0NJUEhFUlRFWFRfMTIzNDU2Nzg5MA=="
 
-NM_CON = ("nmcli", "-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show")
+NM_CON = ("nmcli", "-t", "-f", "NAME,UUID,TYPE,ACTIVE,AUTOCONNECT-PRIORITY", "connection", "show")
 U_PICT = "11111111-1111-4111-8111-111111111111"
 U_OWN = "22222222-2222-4222-8222-222222222222"
 U_ROVER = "33333333-3333-4333-8333-333333333333"
@@ -83,11 +83,11 @@ def paths(tmp_path) -> NetPaths:
 
 def _nm_outputs():
     return {
-        NM_CON: (f"wifi_PICT:{U_PICT}:802-11-wireless:yes\n"
-                 f"roverhub-wifi-1:{U_OWN}:802-11-wireless:no\n"
-                 f"rover_WIFI:{U_ROVER}:802-11-wireless:no\n"
-                 f"roverhub-setup:{U_AP}:802-11-wireless:no\n"
-                 "Wired connection 1:55555555-5555-4555-8555-555555555555:802-3-ethernet:yes\n"),
+        NM_CON: (f"wifi_PICT:{U_PICT}:802-11-wireless:yes:0\n"
+                 f"roverhub-wifi-1:{U_OWN}:802-11-wireless:no:0\n"
+                 f"rover_WIFI:{U_ROVER}:802-11-wireless:no:-10\n"
+                 f"roverhub-setup:{U_AP}:802-11-wireless:no:0\n"
+                 "Wired connection 1:55555555-5555-4555-8555-555555555555:802-3-ethernet:yes:-999\n"),
         _detail(U_PICT): "802-11-wireless.ssid:wifi_PICT\n802-11-wireless.mode:infrastructure\n",
         _detail(U_OWN): "802-11-wireless.ssid:Cafe\\: 2F\n802-11-wireless.mode:infrastructure\n",
         _detail(U_ROVER): "802-11-wireless.ssid:rover_WIFI\n802-11-wireless.mode:infrastructure\n",
@@ -121,7 +121,8 @@ def test_saved_merges_sidecar_profiles_and_scan(paths):
     net = RobotNetwork(paths, runner=runner)
     saved = net.saved({"wifi_PICT": 79, "Cafe: 2F": 41})
     by_ssid = {s["ssid"]: s for s in saved}
-    assert set(by_ssid) == {"wifi_PICT", "Cafe: 2F", "rover_WIFI", "RoverHub-Setup"}
+    # The setup hotspot (AP mode) is the device's own network, not a saved one.
+    assert set(by_ssid) == {"wifi_PICT", "Cafe: 2F", "rover_WIFI"}
     assert by_ssid["wifi_PICT"] == {"ssid": "wifi_PICT", "in_use": True, "in_range": True, "signal_pct": 79,
                                     "own_ap": False, "added_by": None, "added_at": None, "by_hand": True}
     cafe = by_ssid["Cafe: 2F"]
@@ -130,12 +131,31 @@ def test_saved_merges_sidecar_profiles_and_scan(paths):
     assert cafe["added_at"] == "2026-12-14T09:00:00+00:00"
     rover = by_ssid["rover_WIFI"]
     assert rover["in_range"] is False and rover["signal_pct"] is None and rover["by_hand"] is True
-    assert by_ssid["RoverHub-Setup"]["own_ap"] is True
+    assert cafe["own_ap"] is False
     # The profile's SSID is read once per profile, then cached.
     detail_calls = [c for c in runner.calls if c["argv"][-2:-1] == ("uuid",)]
     net.saved({})
     assert [c for c in runner.calls if c["argv"][-2:-1] == ("uuid",)] == detail_calls
     assert all(c["timeout"] == 3.0 for c in runner.calls)
+
+
+def test_own_ap_is_a_profile_tried_last(paths):
+    """Spec §8.4: rover_WIFI, the robot's own WiFi (no internet), is saved
+    at autoconnect-priority -10 and tried last. Below 0 is own_ap; 0 and
+    above, or a priority that does not read, is not."""
+    out = _nm_outputs()
+    out[NM_CON] = (f"wifi_PICT:{U_PICT}:802-11-wireless:yes:\n"
+                   f"roverhub-wifi-1:{U_OWN}:802-11-wireless:no:5\n"
+                   f"rover_WIFI:{U_ROVER}:802-11-wireless:no:-1\n")
+    by_ssid = {s["ssid"]: s for s in RobotNetwork(paths, runner=FakeRunner(out)).saved({})}
+    assert by_ssid["rover_WIFI"]["own_ap"] is True
+    assert by_ssid["wifi_PICT"]["own_ap"] is False and by_ssid["Cafe: 2F"]["own_ap"] is False
+
+
+def test_ap_mode_profiles_are_left_out(paths):
+    out = _nm_outputs()
+    out[NM_CON] = f"roverhub-setup:{U_AP}:802-11-wireless:yes:-10\n"
+    assert RobotNetwork(paths, runner=FakeRunner(out)).saved({"RoverHub-Setup": 90}) == []
 
 
 def test_saved_none_when_nmcli_fails_and_scan_unknown_means_not_in_range(paths):
