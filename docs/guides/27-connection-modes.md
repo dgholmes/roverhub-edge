@@ -157,15 +157,9 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
    roverhub-edge/scripts/update_edge.sh
    ```
 
-2. **Reinstall perception**, so its service starts through `perception/start_perception.sh` and follows the
-   mode (without this, `roverhub-mode cloud` refuses). From Git Bash in the root repo:
-
-   ```bash
-   roverhub-edge/scripts/install_perception.sh
-   ```
-
-   The Jetson's sudo wants a password, so it prints the last few `sudo …` lines instead of running them.
-   **You** run those in `ssh -t rover@10.0.12.116`.
+2. **Perception** follows the mode only if its service starts through `perception/start_perception.sh`.
+   Step 3's installer replaces an older unit itself (since 2026-12-14), so there is nothing to do here.
+   (Before that, the switch refused cloud with "perception's installed unit predates connection modes".)
 3. **Install cloud mode.** **You**, on the robot (`ssh -t rover@10.0.12.116`):
 
    ```bash
@@ -176,8 +170,7 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
    The arguments are the server's public key, the server's address and the robot's tunnel address (§1). The
    installer:
    - installs WireGuard, without recommended packages. NVIDIA's Jetson kernel is built without WireGuard
-     (`CONFIG_WIREGUARD` is not set), so the installer adds `wireguard-go` there; `wg-quick` uses it by
-     itself;
+     (`CONFIG_WIREGUARD` is not set), so the installer adds `wireguard-go` there and names it for `wg-quick` in a systemd drop-in (Ubuntu installs it as `/usr/bin/wireguard`, which `wg-quick` would not find);
    - makes the robot's key pair and prints its **public** key;
    - brings the tunnel up;
    - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
@@ -236,7 +229,8 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 | Dev mode on LTE, the robot is on no console | no dev computer answered: is your computer's tunnel on, with `AllowedIPs = 10.66.0.0/24`, and its firewall open (§4.1)? On the robot: `grep roverhub-cloud /etc/hosts` |
 | The bridge won't start: "still sets CLOUD_MQTT_URL in .env" | someone put a connection setting back into `.env`; it belongs in `mode-dev.env` / `mode-cloud.env` |
 | Video plays in the dev console only on the local network | your computer's `AllowedIPs` is still `10.66.0.1/32` |
-| Installer stops at `wg-quick@wg0`; `journalctl -u wg-quick@wg0` says the `wireguard` type is unknown | the kernel has no WireGuard and `wireguard-go` is missing: an installer from before 2026-12-14. Update and re-run it. If that older installer ran, it also put a generic Ubuntu kernel and `flash-kernel` on the device. Nothing boots them on a Jetson (`extlinux.conf` still names `/boot/Image`), but remove them: `sudo apt-get purge linux-image-realtime 'linux-image-5.15.0-*-realtime' 'linux-modules-*-realtime' flash-kernel u-boot-tools` |
+| Installer stops at `wg-quick@wg0`; `journalctl -u wg-quick@wg0` says the `wireguard` type is unknown | the kernel has no WireGuard and `wg-quick` found no userspace one. Ubuntu's `wireguard-go` package installs it as `/usr/bin/wireguard`, a name `wg-quick` doesn't look for; the installer from 2026-12-14 (evening) writes `/etc/systemd/system/wg-quick@wg0.service.d/userspace.conf` naming it. Update and re-run it. If that older installer ran, it also put a generic Ubuntu kernel and `flash-kernel` on the device. Nothing boots them on a Jetson (`extlinux.conf` still names `/boot/Image`), but remove them: `sudo apt-get purge linux-image-realtime 'linux-image-5.15.0-*-realtime' 'linux-modules-*-realtime' flash-kernel u-boot-tools` |
+| Console: "perception's installed unit predates connection modes" | perception's service starts `main.py` directly and would stay on the dev broker. Re-run `install_cloud_mode.sh` (same arguments): it installs the current unit and runs init. Then switch again |
 | Console: "not set up for switching from the console" | no sudoers rule, or the bridge started before it was installed. `sudo -l -U rover` should list `roverhub-mode request`; if not, re-run `install_cloud_mode.sh`. Then restart the bridge |
 | Console: "the edge computer refused the switch: …" | `roverhub-mode request` failed its checks; the text after the colon is its reason, the same as over SSH |
 | Console: stuck on **Switching…** | the robot reached the other console (look there), or the switch is still running. On the robot: `sudo roverhub-mode status` shows the last switch; `journalctl -u roverhub-mode-switch -t roverhub-mode` shows the run |
