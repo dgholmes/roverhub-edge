@@ -157,7 +157,7 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          config: Optional[PipelineConfig] = None, fresh: bool = False,
                          timeout_s: float = DEFAULT_TIMEOUT_S,
                          rebuilder=None, rebuild: Optional[bool] = None,
-                         reprocess: bool = False) -> PipelineResult:
+                         reprocess: bool = False, rebuild_watch=None) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
     and the recorders stopped): rebuild the map from the recording (unless
     SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
@@ -172,7 +172,9 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     never the one the last run cached. `rebuild=True` ("Rebuild from
     recording") runs the rebuild fresh first, even on a device with
     SURVEY_REBUILD=0: someone asked for it. `rebuild` False or None is the
-    rebuild as after Stop & save (a finished one is reused)."""
+    rebuild as after Stop & save (a finished one is reused). `rebuild_watch`
+    (a rebuild.RebuildWatch, 0.0.50) hears the rebuild's attempts as they go:
+    the bridge's preview map and numbers."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
     plain = _plain(params)
@@ -187,9 +189,10 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
         async def rebuild_report(stage: str, fraction: float) -> None:
             await _call_report(report, stage, round(share * float(fraction), 4))
 
+        extra = {"watch": rebuild_watch} if rebuild_watch is not None else {}
         try:
             outcome = await (rebuilder or rebuild_module.rebuild_survey)(
-                survey_dir, plain, config, rebuild_report, fresh=bool(fresh or rebuild))
+                survey_dir, plain, config, rebuild_report, fresh=bool(fresh or rebuild), **extra)
             note = outcome.note
         except asyncio.CancelledError:
             raise

@@ -647,3 +647,126 @@ def test_a_survey_without_a_bag_is_the_live_map(tmp_path):
     sdir.mkdir()
     outcome, _ = _rebuild(sdir, _config(tmp_path), FakeSystem())
     assert outcome.used == "live" and "lidar recording" in outcome.record["why"]
+
+
+# --------------------------------------------------------------------------
+# watching it (0.0.50): the bridge's preview map and numbers
+# --------------------------------------------------------------------------
+
+class RecordingWatch(rebuild.RebuildWatch):
+    """Records what it hears, and which processes were up at attempt_started."""
+
+    def __init__(self, system, watching=True, fail=None):
+        self.system, self.watching, self.fail = system, watching, fail
+        self.heard: List[tuple] = []
+
+    async def _hear(self, name, *args):
+        self.heard.append((name,) + args)
+        if self.fail == name:
+            raise RuntimeError("the preview broke")
+
+    async def attempt_started(self, info):
+        up = [p.role for p in self.system.spawned if p.returncode is None]
+        await self._hear("attempt_started", info, up)
+        return self.watching
+
+    async def attempt_progress(self, attempt, played_s):
+        await self._hear("attempt_progress", attempt, played_s)
+
+    async def attempt_ended(self, attempt):
+        await self._hear("attempt_ended", attempt)
+
+    async def attempt_finished(self, record):
+        await self._hear("attempt_finished", record)
+
+    async def finished(self, record):
+        await self._hear("finished", record)
+
+
+def _names(watch):
+    return [h[0] for h in watch.heard if h[0] != "attempt_progress"]
+
+
+def test_a_watch_hears_each_attempt_before_the_player_starts(survey):
+    sdir, _ = survey
+    system = FakeSystem(poses=(0.9, 1.0), play_s=0.05)
+    watch = RecordingWatch(system)
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, watch=watch)
+    assert outcome.used == "rebuild"
+    assert _names(watch) == ["attempt_started", "attempt_ended", "attempt_finished",
+                             "attempt_started", "attempt_ended", "attempt_finished", "finished"]
+    first, second = [h for h in watch.heard if h[0] == "attempt_started"]
+    # FAST-LIO2 and the recorder are up, the player is not: the preview levels from the first IMU.
+    assert first[2] == ["fastlio", "recorder"] and second[2] == ["fastlio", "recorder"]
+    info = first[1]
+    assert (info["attempt"], info["rate"], info["domain_id"], info["kept_up_ratio"], info["preview"]) == \
+        (1, 1.0, 78, 0.99, True)
+    assert second[1]["attempt"] == 2 and second[1]["rate"] == 0.5
+    assert info["scans"] == outcome.record["scans"] and info["bag_seconds"] == outcome.record["bag_seconds"]
+    finished = [h[1] for h in watch.heard if h[0] == "attempt_finished"]
+    assert [(a["attempt"], a["kept_up"]) for a in finished] == [(1, False), (2, True)]
+    assert all(a["preview"] for a in outcome.record["attempts"])
+    assert watch.heard[-1][1]["used"] == "rebuild"
+    # progress: the attempt and seconds of the recording played
+    progress = [h for h in watch.heard if h[0] == "attempt_progress"]
+    assert progress and all(h[1] in (1, 2) and h[2] >= 0 for h in progress)
+
+
+def test_without_a_preview_the_record_says_so_and_attempt_ended_is_not_called(survey):
+    sdir, _ = survey
+    system = FakeSystem()
+    watch = RecordingWatch(system, watching=False)
+    outcome, _ = _rebuild(sdir, _config(sdir.parent, preview=False), system, watch=watch)
+    assert outcome.used == "rebuild"
+    assert watch.heard[0][1]["preview"] is False
+    assert "attempt_ended" not in _names(watch)
+    assert outcome.record["attempts"][0]["preview"] is False
+
+
+@pytest.mark.parametrize("fails", ["attempt_started", "attempt_progress", "attempt_ended",
+                                   "attempt_finished", "finished"])
+def test_a_watch_that_fails_never_ends_the_rebuild(survey, fails, caplog):
+    sdir, _ = survey
+    system = FakeSystem(play_s=0.05)
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, watch=RecordingWatch(system, fail=fails))
+    assert outcome.used == "rebuild" and outcome.record["kept_up"] is True
+    assert "the watch's" in caplog.text
+
+
+def test_a_reused_rebuild_tells_the_watch_its_record(survey):
+    sdir, _ = survey
+    _rebuild(sdir, _config(sdir.parent), FakeSystem())
+    system = FakeSystem()
+    watch = RecordingWatch(system)
+    outcome, _ = _rebuild(sdir, _config(sdir.parent), system, watch=watch)
+    assert system.spawned == []
+    assert _names(watch) == ["finished"] and watch.heard[0][1]["used"] == outcome.used
+
+
+def test_process_survey_hands_the_watch_to_the_rebuild(survey_root, config_for):
+    got = {}
+
+    async def fake_rebuild(survey_dir, params, cfg, report_fn, fresh=False, watch=None):
+        got["watch"] = watch
+        return rebuild.RebuildOutcome(used="rebuild", warning=None, note=None, record={})
+
+    marker = rebuild.RebuildWatch()
+    with FakeBackend() as backend:
+        config = config_for(backend.url, rebuild=RebuildOptions())
+        asyncio.run(process_survey(survey_root / "srv-test", PARAMS, None, config=config,
+                                   rebuilder=fake_rebuild, rebuild_watch=marker))
+    assert got["watch"] is marker
+
+
+def test_the_preview_switch_and_the_server_stage():
+    from survey_pipeline.common import STAGE_SERVER, STAGE_MOVING, side_for_stage
+    assert RebuildOptions().preview is True
+    assert side_for_stage(STAGE_SERVER) == "server"
+    assert side_for_stage(STAGE_SERVER + " (with the live map: the rebuild failed)") == "server"
+    assert side_for_stage(STAGE_MOVING) == "robot" and side_for_stage(STAGE_UPLOAD) == "robot"
+    assert side_for_stage(STAGE_REBUILD + " (3 of 60 min)") == "robot"
+
+
+def test_survey_rebuild_preview_env(monkeypatch):
+    monkeypatch.setenv("SURVEY_REBUILD_PREVIEW", "0")
+    assert PipelineConfig.from_env().rebuild.preview is False

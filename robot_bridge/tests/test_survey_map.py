@@ -428,3 +428,72 @@ def test_cost_of_one_scan(capsys):
         print(f"\nsurvey_map: {len(pts)} points per scan: {per_scan * 1000:.1f} ms/scan, "
               f"{per_map * 1000:.1f} ms/map frame ({s.grid.shape[1]}x{s.grid.shape[0]} cells)")
     assert per_scan < 1.0
+
+
+# ---- the rebuild's preview (0.0.50) ------------------------------------------------
+
+def test_the_live_survey_keeps_its_rates_and_the_rebuild_runs_cheaper():
+    live = sm.child_settings([])
+    assert (live.process_hz, live.map_every_s, live.odometry_reliable, live.rebuild) == \
+        (sm.PROCESS_HZ, sm.MAP_EVERY_S, False, False)
+    rebuild = sm.child_settings(["--rebuild"])
+    assert rebuild.rebuild and rebuild.odometry_reliable and rebuild.level_wait_from_first_message
+    assert rebuild.process_hz < live.process_hz and rebuild.map_every_s > live.map_every_s
+    with pytest.raises(SystemExit):
+        sm.child_settings(["--nonsense"])
+
+
+def test_stats_carry_the_running_odometry_count():
+    s, _ = _built()
+    assert s.stats_payload(10.0, 10.0)["odometry_count"] == 0
+    assert s.stats_payload(10.0, 10.0, 35145)["odometry_count"] == 35145
+
+
+def _big_survey(width_m=120.0, height_m=100.0, seed=0):
+    """A grid the size of a long survey's (1200 x 1000 cells), filled like an
+    office: open floor, walls every few metres, unseen beyond, some clutter --
+    so the PNG costs what a real one would."""
+    s = sm.SurveyMap()
+    s.set_level([0, 0, 9.81])
+    g = s.grid
+    g.ensure(-width_m / 2, width_m / 2, -height_m / 2, height_m / 2)
+    ny, nx = g.shape
+    rng = np.random.default_rng(seed)
+    seen = np.zeros((ny, nx), dtype=bool)
+    seen[ny // 10: ny - ny // 10, nx // 10: nx - nx // 10] = True
+    g.frees[seen] = 20
+    walls = np.zeros((ny, nx), dtype=bool)
+    walls[::60, :] = True
+    walls[:, ::45] = True
+    walls |= rng.random((ny, nx)) < 0.01
+    walls &= seen
+    g.hits[walls] = 30
+    s.path = [(float(x), 0.0) for x in np.linspace(-40, 40, 900)]
+    return s
+
+
+def test_cost_of_the_rebuild_preview(capsys):
+    """Not a gate: what survey_map.py --rebuild costs on this machine, for the
+    report -- one processed scan every 1 / REBUILD_PROCESS_HZ s, plus one map
+    line (the whole grid as a PNG) every REBUILD_MAP_EVERY_S, on a grid the
+    size of a 60-min survey's. The Jetson's cores are roughly 3-5x slower.
+    Not counted here: ROS receiving the dense /cloud_registered (every message
+    is delivered, only the newest is read) -- that is measured on the device."""
+    s = _big_survey()
+    pts, sensor = scan(0.5, 0.5, seed=7)
+    s.integrate(pts, sensor, 0.0)
+    t0 = time.perf_counter()
+    for i in range(10):
+        s.integrate(pts, sensor, float(i))
+    per_scan = (time.perf_counter() - t0) / 10
+    t0 = time.perf_counter()
+    for _ in range(3):
+        payload = s.map_payload()
+    per_map = (time.perf_counter() - t0) / 3
+    live = per_scan * sm.PROCESS_HZ + per_map / sm.MAP_EVERY_S
+    rebuild = per_scan * sm.REBUILD_PROCESS_HZ + per_map / sm.REBUILD_MAP_EVERY_S
+    with capsys.disabled():
+        print(f"\nsurvey_map on a {s.grid.shape[1]}x{s.grid.shape[0]} grid: {per_scan * 1000:.1f} ms/scan, "
+              f"{per_map * 1000:.1f} ms/map line ({len(payload['cells_png_b64']) / 1000:.0f} kB b64); "
+              f"share of one core: live {live:.1%}, rebuild preview {rebuild:.1%}")
+    assert rebuild < live

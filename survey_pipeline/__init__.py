@@ -24,11 +24,12 @@ The heavy work runs in a child process (runner.py says why). Guide 17,
 Importing this package imports neither numpy nor the vendored map tools: the
 bridge only pays for them in the child.
 """
-from .common import (PipelineError, PipelineResult, state_for_stage)
+from .common import (PipelineError, PipelineResult, side_for_stage, state_for_stage)
 from .config import PipelineConfig, PlanningOptions, RebuildOptions, survey_dir_for
 from .fastlio import save_fastlio_map
+from .rebuild import RebuildWatch
 from .runner import find_moving, process_survey, stop_rebuild
 
 __all__ = ["PipelineConfig", "PipelineError", "PipelineResult", "PlanningOptions",
-           "RebuildOptions", "find_moving", "process_survey", "save_fastlio_map",
-           "state_for_stage", "stop_rebuild", "survey_dir_for"]
+           "RebuildOptions", "RebuildWatch", "find_moving", "process_survey", "save_fastlio_map",
+           "side_for_stage", "state_for_stage", "stop_rebuild", "survey_dir_for"]
