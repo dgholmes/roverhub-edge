@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """roverhub-net: the one root helper for network changes on the edge computer.
 
     sudo -n /usr/local/sbin/roverhub-net request     (the bridge; JSON on stdin)
@@ -18,7 +18,8 @@ Exit 0 ok, 1 refused, 2 bad usage.
 The request (`request` mode; the bridge writes it):
   {"op": "add", "ssid", "security": "wpa-psk"|"sae"|"open", "hidden": bool,
    "sealed": {v, kid, epk_b64, iv_b64, ct_b64} (required unless open),
-   "robot_id" (required with sealed: the AAD's robot id), "initiated_by"?}
+   "robot_id"? (the bridge's ROBOT_ID; used for the AAD only when the
+   root-owned /etc/roverhub/robot-id is absent), "initiated_by"?}
   {"op": "remove", "ssid", "initiated_by"?}
   {"op": "switch", "ssid", "initiated_by"?}
   {"op": "scan"}
@@ -128,6 +129,10 @@ class Paths:
     @property
     def key(self) -> Path:
         return self.etc / "wifi-key.pem"
+
+    @property
+    def robot_id(self) -> Path:
+        return self.etc / "robot-id"
 
     @property
     def saved(self) -> Path:
@@ -365,8 +370,8 @@ def validate_request(obj, mode: str) -> dict:
         raise Refused(INVALID, f"a {security} network needs sealed")
     req["sealed"] = _check_sealed_shape(obj["sealed"])
     robot_id = obj.get("robot_id")
-    if not isinstance(robot_id, str) or not ROBOT_ID_RE.match(robot_id):
-        raise Refused(INVALID, "robot_id is required with sealed: letters, digits, '.', '_' and '-'")
+    if robot_id is not None and (not isinstance(robot_id, str) or not ROBOT_ID_RE.match(robot_id)):
+        raise Refused(INVALID, "robot_id must be letters, digits, '.', '_' and '-'")
     req["robot_id"] = robot_id
     return req
 
@@ -653,9 +658,26 @@ def _locked(paths: Paths):
 
 # --- the operations ---------------------------------------------------------------
 
-def robot_id_for(req: dict) -> str:
-    """The robot id bound into the seal's AAD: the bridge's own ROBOT_ID, sent
-    in the request. (One place, so a root-owned source can replace it.)"""
+def robot_id_for(req: dict, paths: Paths) -> str:
+    """The robot id bound into the seal's AAD. The root-owned
+    /etc/roverhub/robot-id (written by install_robot_network.sh) wins; the
+    request's id (the bridge's ROBOT_ID) is used only when that file is
+    absent. Both present and different: refused."""
+    on_disk = None
+    try:
+        on_disk = paths.robot_id.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise Refused(UNAVAILABLE, "could not read this robot's id") from None
+    if on_disk is not None:
+        if not ROBOT_ID_RE.match(on_disk):
+            raise Refused(UNAVAILABLE, "this robot's id file is not valid")
+        if req.get("robot_id") is not None and req["robot_id"] != on_disk:
+            raise Refused(INVALID, "robot_id does not match this robot")
+        return on_disk
+    if req.get("robot_id") is None:
+        raise Refused(INVALID, "robot_id is required: this robot has no id file")
     return req["robot_id"]
 
 
@@ -675,7 +697,7 @@ def op_add(ctx: Ctx, req: dict) -> dict:
                 priv_pem = ctx.paths.key.read_bytes()
             except OSError:
                 raise Refused(UNAVAILABLE, "this robot has no WiFi key (install_robot_network.sh)") from None
-            psk = open_sealed(req["sealed"], priv_pem, robot_id_for(req), ssid)
+            psk = open_sealed(req["sealed"], priv_pem, robot_id_for(req, ctx.paths), ssid)
     own = same[0] if same else None
     existing = [r[0] for r in rows]
     try:

@@ -486,6 +486,43 @@ def test_nothing_secret_on_stdout_or_stderr(env, robot_key, caplog):
     assert "Traceback" not in blob
 
 
+def test_robot_id_file_wins_and_must_agree(env, robot_key):
+    """/etc/roverhub/robot-id (root-owned, the installer's) is the AAD's robot
+    id when it exists; the request's only when it is absent; both and
+    different is refused."""
+    ctx, fake, _ = env
+    id_file = ctx.paths.etc / "robot-id"
+    # 1. No file: the request's id is used.
+    assert run_main(ctx, ["request"], add_req(robot_key))[0] == 0
+    # 2. File present, request without an id: the file's id is used.
+    id_file.write_text(ROBOT_ID + "\n", encoding="utf-8")
+    req = add_req(robot_key, ssid="Second")
+    del req["robot_id"]
+    code, out, _, _ = run_main(ctx, ["request"], req)
+    assert code == 0 and out["ok"], out
+    # ...and a seal for the request's id cannot override the file's.
+    priv, _pem, kid = robot_key
+    req = {**add_req(robot_key, ssid="Third"), "robot_id": "rover-pi"}
+    req["sealed"] = seal(priv.public_key(), kid, "rover-pi", "Third", PASSWORD)
+    code, out, _, _ = run_main(ctx, ["request"], req)
+    # 3. Both present and different: refused, and nothing written.
+    assert code == 1 and out["code"] == "REJECTED_INVALID_PARAMS"
+    assert not (ctx.paths.nm_dir / "roverhub-wifi-3.nmconnection").exists()
+    # Matching ids are fine.
+    code, out, _, _ = run_main(ctx, ["request"], add_req(robot_key, ssid="Fourth"))
+    assert code == 0, out
+    # No file and no id in the request: refused.
+    id_file.unlink()
+    req = add_req(robot_key, ssid="Fifth")
+    del req["robot_id"]
+    code, out, _, _ = run_main(ctx, ["request"], req)
+    assert code == 1 and out["code"] == "REJECTED_INVALID_PARAMS"
+
+
+def test_shebang_isolates_python():
+    assert SCRIPT.read_bytes().splitlines()[0] == b"#!/usr/bin/python3 -I"
+
+
 # --- remove ------------------------------------------------------------------------
 
 def test_remove_refuses_active(env):
