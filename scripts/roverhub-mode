@@ -376,7 +376,7 @@ init_perception() {
     [ -n "$left" ] || return 0
     if unit_installed "$PERCEPTION_UNIT" \
         && ! "$SYSTEMCTL" cat "$PERCEPTION_UNIT" 2>/dev/null | grep -q 'start_perception\.sh'; then
-        warn "perception's installed unit still starts main.py directly, so ${left}stay in perception/.env (it needs them). Re-install it (scripts/install_perception.sh), then run init again"
+        warn "perception's installed unit still starts main.py directly, so ${left}stay in perception/.env (it needs them). Re-run scripts/install_cloud_mode.sh (it replaces the unit, then runs init)"
         return 0
     fi
     bak="$(backup_of "$penv")"
@@ -554,7 +554,7 @@ check_switch() {
             || { FAIL_MSG="$FW_UNIT is not installed -- run scripts/install_cloud_mode.sh first"; return 1; }
         if unit_installed "$PERCEPTION_UNIT" \
             && ! "$SYSTEMCTL" cat "$PERCEPTION_UNIT" 2>/dev/null | grep -q 'start_perception\.sh'; then
-            FAIL_MSG="perception's installed unit predates connection modes and would stay on the dev broker -- re-install it (scripts/install_perception.sh) first"
+            FAIL_MSG="perception's installed unit predates connection modes and would stay on the dev broker -- re-run scripts/install_cloud_mode.sh on the robot first (it replaces the unit)"
             return 1
         fi
         age="$(handshake_age)" || { FAIL_MSG="wg0 is not up (wg-quick@wg0) -- cloud mode needs the tunnel"; return 1; }

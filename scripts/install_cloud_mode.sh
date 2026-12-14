@@ -37,6 +37,9 @@
 #      bad file in /etc/sudoers.d would break every sudo on the device.
 #      Re-run this script after an update that changes roverhub-mode: the
 #      installed copy is not refreshed by update_edge.sh
+#  7c. replaces perception's systemd unit with deploy/roverhub-perception.service
+#      if the installed one predates modes (starts main.py directly), so the
+#      switch moves perception too; loaded, not restarted
 #   8. runs `roverhub-mode init`: robot_bridge/.env's broker, backend, key and
 #      video bind move into robot_bridge/mode-dev.env, and the mode is dev --
 #      nothing about the device changes
@@ -91,7 +94,8 @@ SUDOERS_USER="${SUDOERS_USER:-$(stat -c %U "$BRIDGE/.env" 2>/dev/null || true)}"
 _say() { printf '  %-8s %-22s %s\n' "$1" "$2" "${3:-}"; }
 
 for f in deploy/go2rtc.yaml deploy/go2rtc.cloud.yaml deploy/edge-cloud-firewall.nft \
-         deploy/mode-cloud.env.example scripts/roverhub-mode scripts/mode_env.sh; do
+         deploy/mode-cloud.env.example deploy/roverhub-perception.service \
+         scripts/roverhub-mode scripts/mode_env.sh; do
     [ -f "$EDGE_PATH/$f" ] || { _say FAIL "$f" "missing from $EDGE_PATH -- deploy the repo first (update_edge.sh)"; exit 1; }
 done
 
@@ -228,6 +232,18 @@ if ! visudo -cf "\$sudoers_tmp" >/dev/null; then
 fi
 install -m 0440 -o root -g root "\$sudoers_tmp" $SUDOERS_FILE
 rm -f "\$sudoers_tmp"
+
+# 7c. Perception's unit, if it predates modes (starts main.py directly): the
+#     repo's, which starts through start_perception.sh and so follows the
+#     mode. Without it the switch refuses cloud, and init leaves perception's
+#     broker settings in perception/.env. Loaded, not restarted: the running
+#     perception keeps its settings until the next switch restarts it.
+PERCEPTION_UNIT="\${PERCEPTION_UNIT:-/etc/systemd/system/roverhub-perception.service}"
+if [ -f "\$PERCEPTION_UNIT" ] && ! grep -q 'start_perception\.sh' "\$PERCEPTION_UNIT"; then
+    install -m 644 "$DEPLOY/roverhub-perception.service" "\$PERCEPTION_UNIT"
+    systemctl daemon-reload
+    echo "perception: its unit now starts through start_perception.sh (follows the mode)"
+fi
 
 # 8. Move the device over to modes (idempotent; the mode stays as it is).
 $MODE_BIN init
