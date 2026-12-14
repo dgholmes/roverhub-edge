@@ -28,6 +28,13 @@ STOP_SURVEY save (ack once the stop is under way):
              path are the ones used; if not, the live map and path, as
              before, and the later stages say "(with the live map: ...)"
              and the result carries the warning. SURVEY_REBUILD=0 skips it.
+             While the rebuild runs, its map is shown as it is remade
+             (0.0.50, RebuildPreview below): survey_map.py --rebuild watches
+             the replay in the rebuild's domain, niced, and its frames go out
+             on survey/map as source "rebuild" about every 10 s; its pose
+             count against the scans played goes into SurveyStatus.rebuild,
+             with each attempt's exact numbers once it ends.
+             SURVEY_REBUILD_PREVIEW=0 turns the map off.
   uploading  find what moved, build the planning grid, upload a draft map
   done       with the draft's map_id and how many moved spots it found
 STOP_SURVEY discard: the recorders stop without saving, the survey's folder
@@ -123,6 +130,7 @@ does: a device whose shared/ is older runs without surveys (one warning).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -169,6 +177,17 @@ MOVING_STAGE = "finding things that moved"
 # (recording_upload.py): the run's first stage, "(n of m GB)" after it.
 FETCH_STAGE = "fetching the recording from the server"
 SKIP_MOVING_FILE = "skip_moving"
+# The rebuild's preview map (0.0.50; RebuildPreview). Its child runs niced:
+# the preview must never be why a rebuild falls behind.
+REBUILD_PREVIEW_NICE = 10
+# Before a live pose count is compared with the scans played: FAST-LIO2's own
+# lag and the player's start-up, in seconds of wall time.
+REBUILD_LAG_ALLOWANCE_S = 5.0
+# Keeping up is judged once this much of the recording has played (before
+# that, a few scans' lag is a large share), and only on a count heard recently.
+REBUILD_JUDGE_AFTER_S = 120.0
+REBUILD_STATS_STALE_S = 10.0
+REBUILD_RMW = "rmw_cyclonedds_cpp"
 
 
 class SurveyRejected(Exception):
@@ -217,9 +236,18 @@ class PipelineAdapter:
         self._config = config
 
     async def process_survey(self, survey_dir, params, report, **again):
-        """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords
-        (survey_pipeline.runner.process_survey)."""
+        """`again`: REPROCESS_SURVEY's `rebuild` and `reprocess` keywords, and
+        the rebuild's `rebuild_watch` (survey_pipeline.runner.process_survey)."""
         return await self._module.process_survey(survey_dir, params, report, config=self._config, **again)
+
+    @property
+    def rebuild_domain_id(self) -> Optional[int]:
+        rebuild = getattr(self._config, "rebuild", None)
+        return int(rebuild.domain_id) if rebuild is not None else None
+
+    def side_for_stage(self, stage: str) -> str:
+        side = getattr(self._module, "side_for_stage", None)
+        return side(stage) if side is not None else "robot"
 
     async def find_moving(self, params, report):
         return await self._module.find_moving(params, report, config=self._config)
@@ -514,6 +542,11 @@ class MapChild:
             return
         self._reader = asyncio.ensure_future(self._read())
 
+    @property
+    def running(self) -> bool:
+        """It started (its reader is going)."""
+        return self._proc is not None and self._reader is not None
+
     async def _read(self) -> None:
         proc = self._proc
         warned = 0
@@ -612,6 +645,196 @@ def spawn_map_child(python: str) -> Callable[[], Awaitable[Any]]:
     return spawn
 
 
+def rebuild_map_env(domain_id: int, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The environment of the rebuild's preview child: the rebuild's own ROS
+    domain, this host only, no robot-link DDS config -- survey_pipeline.
+    rebuild.ros_env's rule. Miss any one and it hears nothing, silently."""
+    env = dict(os.environ if base is None else base)
+    env.pop("CYCLONEDDS_URI", None)
+    env["ROS_DOMAIN_ID"] = str(int(domain_id))
+    env["ROS_LOCALHOST_ONLY"] = "1"
+    env["RMW_IMPLEMENTATION"] = REBUILD_RMW
+    return env
+
+
+def _nice_child() -> None:  # pragma: no cover -- runs in the forked child
+    try:
+        os.nice(REBUILD_PREVIEW_NICE)
+    except OSError:
+        pass
+
+
+def spawn_rebuild_map_child(python: str) -> Callable[[int], Callable[[], Awaitable[Any]]]:
+    """survey_map.py --rebuild under `python`, in the rebuild's ROS domain
+    (rebuild_map_env) and niced by REBUILD_PREVIEW_NICE; the factory takes
+    the domain id, which the pipeline's config holds."""
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def for_domain(domain_id: int) -> Callable[[], Awaitable[Any]]:
+        async def spawn():
+            return await asyncio.create_subprocess_exec(
+                python, os.path.join(here, "survey_map.py"), "--rebuild",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=here,
+                env=rebuild_map_env(domain_id), limit=MAP_CHILD_LINE_LIMIT,
+                preexec_fn=_nice_child if hasattr(os, "nice") else None,
+            )
+        return spawn
+
+    return for_domain
+
+
+class RebuildPreview:
+    """The rebuild's watch (survey_pipeline.rebuild.RebuildWatch, duck-typed:
+    the bridge imports survey_pipeline only lazily). Owns the preview child
+    for each attempt and keeps SurveyStatus.rebuild: the attempts so far, the
+    running one's live pose count against the scans played (an estimate,
+    judged only after REBUILD_JUDGE_AFTER_S of the recording and on a count
+    heard in the last REBUILD_STATS_STALE_S), each finished one's exact
+    numbers, and which map was used."""
+
+    def __init__(self, controller: "SurveyController",
+                 spawner: Optional[Callable[[int], Callable[[], Awaitable[Any]]]],
+                 domain_id: Optional[int]) -> None:
+        self._c = controller
+        self._spawner = spawner
+        self._domain_id = domain_id
+        self._child: Optional[MapChild] = None
+        self._attempt: Optional[int] = None
+        self.scans = 0
+        self.bag_s = 0.0
+        self.kept_up_ratio = 0.99
+        self.attempts: List[Dict[str, Any]] = []
+        self.used: Optional[str] = None
+        self._played_s = 0.0
+        self._poses = 0
+        self._stats_at: Optional[float] = None
+
+    # -- RebuildWatch --
+    async def attempt_started(self, info: dict) -> bool:
+        await self._close_child()
+        self.scans = max(0, int(info.get("scans") or 0))
+        self.bag_s = max(0.0, float(info.get("bag_seconds") or 0.0))
+        self.kept_up_ratio = float(info.get("kept_up_ratio") or self.kept_up_ratio)
+        self._attempt = int(info["attempt"])
+        self._played_s, self._poses, self._stats_at = 0.0, 0, None
+        self.attempts = [a for a in self.attempts if a["attempt"] != self._attempt]
+        self.attempts.append({"attempt": self._attempt, "rate": float(info.get("rate") or 1.0),
+                              "poses": 0, "scans": 0, "running": True, "kept_up": None})
+        watching = False
+        domain = info.get("domain_id", self._domain_id)
+        if info.get("preview", True) and self._spawner is not None and domain is not None:
+            child = MapChild(self._spawner(int(domain)), self._on_map, self._on_stats)
+            await child.start()
+            if child.running:
+                self._child, watching = child, True
+        self._show()
+        return watching
+
+    async def attempt_progress(self, attempt: int, played_s: float) -> None:
+        if attempt != self._attempt:
+            return
+        self._played_s = max(0.0, float(played_s))
+        self._refresh_running()
+        self._show()
+
+    async def attempt_ended(self, attempt: int) -> None:
+        await self._close_child()
+
+    async def attempt_finished(self, record: dict) -> None:
+        number = int(record.get("attempt") or 0)
+        self._attempt = None if number == self._attempt else self._attempt
+        self.attempts = [a for a in self.attempts if a["attempt"] != number]
+        self.attempts.append(self._finished(record))
+        self.attempts.sort(key=lambda a: a["attempt"])
+        self._show()
+
+    async def finished(self, record: dict) -> None:
+        await self._close_child()
+        self._attempt = None
+        if record.get("scans") is not None:
+            self.scans = max(0, int(record.get("scans") or 0))
+        if record.get("bag_seconds") is not None:
+            self.bag_s = max(0.0, float(record.get("bag_seconds") or 0.0))
+        if record.get("kept_up_ratio") is not None:
+            self.kept_up_ratio = float(record["kept_up_ratio"])
+        recorded = [self._finished(a) for a in record.get("attempts") or [] if a.get("attempt")]
+        if recorded:
+            self.attempts = sorted(recorded, key=lambda a: a["attempt"])
+        used = record.get("used")
+        self.used = used if used in ("rebuild", "live") else None
+        self._show()
+
+    async def close(self) -> None:
+        await self._close_child()
+
+    # -- the child --
+    def _on_map(self, body: dict) -> None:
+        if self._attempt is None:
+            return
+        self._c._publish_rebuild_map(body, self._attempt)
+
+    def _on_stats(self, stats: dict) -> None:
+        count = stats.get("odometry_count")
+        if self._attempt is None or not isinstance(count, int) or count < 0:
+            return
+        self._poses = count
+        self._stats_at = self._c._clock()
+        self._refresh_running()
+        self._show()
+
+    async def _close_child(self) -> None:
+        child, self._child = self._child, None
+        if child is not None:
+            await child.close()
+
+    # -- the numbers --
+    @staticmethod
+    def _finished(record: dict) -> Dict[str, Any]:
+        problem = record.get("problem")
+        return {"attempt": int(record["attempt"]), "rate": float(record.get("rate") or 1.0),
+                "poses": max(0, int(record.get("poses") or 0)), "scans": max(0, int(record.get("scans") or 0)),
+                "running": False, "kept_up": bool(record.get("kept_up")),
+                "problem": str(problem)[:300] if problem else None}
+
+    def _refresh_running(self) -> None:
+        running = next((a for a in self.attempts if a["running"] and a["attempt"] == self._attempt), None)
+        if running is None:
+            return
+        if self._stats_at is None or self.bag_s <= 0 or self.scans <= 0:
+            # No preview counting poses (off, or not started): no numbers, never "0 of n".
+            running.update(poses=0, scans=0, kept_up=None)
+            return
+        scan_hz = self.scans / self.bag_s
+        allowance_s = REBUILD_LAG_ALLOWANCE_S * running["rate"]
+        expected = int(max(0.0, min(self._played_s, self.bag_s) - allowance_s) * scan_hz)
+        fresh = self._c._clock() - self._stats_at <= REBUILD_STATS_STALE_S
+        judged = self._played_s >= REBUILD_JUDGE_AFTER_S and expected > 0 and fresh
+        running.update(poses=self._poses, scans=expected,
+                       kept_up=(self._poses >= self.kept_up_ratio * expected) if judged else None)
+
+    def status_value(self, schema):
+        """SurveyStatus.rebuild, or None before anything is known."""
+        if not self.attempts and self.used is None:
+            return None
+        return schema.SurveyRebuild(scans=self.scans, bag_s=round(self.bag_s, 1),
+                                    kept_up_ratio=self.kept_up_ratio,
+                                    attempts=[schema.SurveyRebuildAttempt(**a) for a in self.attempts],
+                                    used=self.used)
+
+    def _show(self) -> None:
+        self._c._show_rebuild(self)
+
+
+def _accepts(fn, name: str) -> bool:
+    """Does `fn` take keyword `name` (or **kwargs)? Tests' stand-in pipelines
+    may not."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 # ---- the controller -------------------------------------------------------------------
 
 class SurveyController:
@@ -637,6 +860,7 @@ class SurveyController:
         clock: Callable[[], float] = time.monotonic,
         detection_pause: Optional[NavPause] = None,
         recording_fetcher=None,
+        rebuild_map_spawner: Optional[Callable[[int], Callable[[], Awaitable[Any]]]] = None,
     ) -> None:
         self._schema = schema
         self.robot_id = robot_id
@@ -655,6 +879,8 @@ class SurveyController:
         self._publish_status = publish_status
         self._publish_map = publish_map
         self._map_spawner = map_spawner
+        # The rebuild's preview child, per ROS domain (0.0.50; RebuildPreview).
+        self._rebuild_map_spawner = rebuild_map_spawner
         self._pipeline = pipeline
         self._lidar_processes = lidar_processes
         self._disk_free_gb = disk_free_gb or _disk_free_gb
@@ -681,6 +907,10 @@ class SurveyController:
         # and where its search is: "before", "searching" or "finished".
         self._processing_dir: Optional[Path] = None
         self._moving_phase = "before"
+        # 0.0.50: does this device's shared/ know the rebuild's fields?
+        fields = getattr(schema.SurveyStatus, "model_fields", {})
+        self._rebuild_fields = "rebuild" in fields and hasattr(schema, "SurveyRebuild")
+        self._side_field = "stage_side" in fields
 
     # -- what others read --
     @property
@@ -975,7 +1205,7 @@ class SurveyController:
         params, stamp = self._params, self._stamp
         recorded = self._clock() - self._started_mono if self._started_mono is not None else 0.0
         self._set(state="saving", stage="Saving the map" if save else "Stopping the recording",
-                  elapsed_s=max(0.0, recorded))
+                  elapsed_s=max(0.0, recorded), **self._side("robot"))
         self._remember()
         child, self._map_child = self._map_child, None
         if child is not None:
@@ -1015,19 +1245,26 @@ class SurveyController:
                       error=f"the map was saved but the post-survey pipeline is not installed on this robot "
                             f"-- the recording and the map are kept ({sdir})")
             return
-        self._set(state="processing", stage="Preparing the map", progress=0.0)
+        self._set(state="processing", stage="Preparing the map", progress=0.0,
+                  **self._rebuild_cleared(), **self._side("robot"))
         self._remember()
         # A skip belongs to the run it was pressed in: this one searches, and
         # its own skip is removed when it ends (below), so it can never
         # silently skip a hand-run CLI retry or a later run.
         _remove_skip_flag(sdir)
         self._processing_dir, self._moving_phase = sdir, "before"
+        watch = {}
+        preview = None
+        if self._rebuild_fields and _accepts(pipeline.process_survey, "rebuild_watch"):
+            preview = RebuildPreview(self, self._rebuild_map_spawner,
+                                     getattr(pipeline, "rebuild_domain_id", None))
+            watch = {"rebuild_watch": preview}
         try:
             if reprocess:
                 result = await pipeline.process_survey(sdir, params, self._reporter(),
-                                                       rebuild=rebuild, reprocess=True)
+                                                       rebuild=rebuild, reprocess=True, **watch)
             else:
-                result = await pipeline.process_survey(sdir, params, self._reporter())
+                result = await pipeline.process_survey(sdir, params, self._reporter(), **watch)
         except Exception as exc:  # noqa: BLE001
             logger.exception("survey: the post-survey pipeline failed")
             result = None
@@ -1037,15 +1274,19 @@ class SurveyController:
         finally:
             self._processing_dir = None
             _remove_skip_flag(sdir)
+            if preview is not None:
+                await preview.close()
         self._forget()
         for warning in (getattr(result, "warnings", None) or []):
             logger.warning("survey %s: %s", params.survey_id, warning)
         if error or result is None or not getattr(result, "map_id", None):
             self._set(state="failed", stage=None, progress=None,
-                      error=error or "the post-survey pipeline made no map")
+                      error=error or "the post-survey pipeline made no map",
+                      **self._rebuild_cleared(), **self._side(None))
             return
         self._set(state="done", stage=None, progress=1.0, map_id=result.map_id,
-                  moved_spots=getattr(result, "moved_spots", None))
+                  moved_spots=getattr(result, "moved_spots", None),
+                  **self._rebuild_cleared(), **self._side(None))
         logger.info("survey %s done: draft map %s", params.survey_id, result.map_id)
 
     def _reporter(self) -> Callable[[str, float], None]:
@@ -1061,7 +1302,8 @@ class SurveyController:
                 p = None
             state = _state_for_stage(self._pipeline, str(stage))
             self._note_moving(str(stage), state)
-            self._set(state=state, stage=str(stage)[:200], progress=p)
+            self._set(state=state, stage=str(stage)[:200], progress=p,
+                      **self._side(_side_for_stage(self._pipeline, str(stage))))
 
         def report(stage: str, progress: float) -> None:
             try:
@@ -1389,6 +1631,39 @@ class SurveyController:
                     freed / 1e6)
         return {"survey_id": params.survey_id, "bytes_freed": freed}
 
+    # -- the rebuild's preview (0.0.50) --
+    def _side(self, side: Optional[str]) -> dict:
+        return {"stage_side": side} if self._side_field else {}
+
+    def _rebuild_cleared(self) -> dict:
+        return {"rebuild": None} if self._rebuild_fields else {}
+
+    def _show_rebuild(self, preview: RebuildPreview) -> None:
+        """SurveyStatus.rebuild from the preview; published by the 1 Hz tick."""
+        if not self._rebuild_fields or self.state not in ("processing", "uploading"):
+            return
+        try:
+            value = preview.status_value(self._schema)
+        except Exception:  # noqa: BLE001 -- numbers never end a run
+            logger.exception("survey: the rebuild's numbers could not be shown")
+            return
+        self._status = self._status.model_copy(update={"rebuild": value})
+
+    def _publish_rebuild_map(self, body: dict, attempt: int) -> None:
+        if self.state != "processing" or not self._status.survey_id:
+            return
+        extra = {"source": "rebuild", "attempt": attempt} \
+            if "source" in getattr(self._schema.SurveyMapFrame, "model_fields", {}) else {}
+        try:
+            frame = self._schema.SurveyMapFrame(
+                robot_id=self.robot_id, site_id=self.site_id, survey_id=self._status.survey_id,
+                seq=self._map_seq, captured_at=utc_now().isoformat(), **body, **extra)
+        except Exception:  # noqa: BLE001 -- one bad frame costs only that frame
+            logger.exception("survey: a rebuild map frame was refused")
+            return
+        self._map_seq += 1
+        self._publish_map(frame)
+
     # -- the live map --
     def _on_map(self, body: dict) -> None:
         if self.state != "recording":
@@ -1534,6 +1809,18 @@ def _state_for_stage(pipeline, stage: str) -> str:
     return "uploading" if "upload" in stage.lower() else "processing"
 
 
+def _side_for_stage(pipeline, stage: str) -> str:
+    judge = getattr(pipeline, "side_for_stage", None)
+    if judge is not None:
+        try:
+            side = judge(stage)
+        except Exception:  # noqa: BLE001
+            side = None
+        if side in ("robot", "server"):
+            return side
+    return "robot"
+
+
 def _non_negative(value) -> Optional[float]:
     try:
         v = float(value)
@@ -1574,6 +1861,7 @@ def build_survey_controller(config, publish_status, publish_map, **overrides) ->
         state_file=state_dir / "survey-active.json",
         publish_status=publish_status, publish_map=publish_map,
         map_spawner=spawn_map_child(config.survey_python),
+        rebuild_map_spawner=spawn_rebuild_map_child(config.survey_python),
         pipeline=pipeline,
         max_duration_s=config.survey_max_duration_s, min_free_gb=config.survey_min_free_gb,
         yield_timeout_s=config.survey_nav_yield_timeout_s,
@@ -1587,6 +1875,6 @@ def build_survey_controller(config, publish_status, publish_map, **overrides) ->
 __all__ = [
     "BUSY_STATES", "DETECTION_HELD_STATES", "LIDAR_HELD_STATES", "MapChild", "NavPause", "PipelineAdapter", "ScriptRunner",
     "SurveyController", "SurveyFailed", "SurveyRejected", "build_pipeline", "build_survey_controller",
-    "has_recording", "load_survey_pipeline", "load_survey_schema", "outputs_in", "plain_survey_id", "safe_name",
-    "spawn_map_child",
+    "RebuildPreview", "has_recording", "load_survey_pipeline", "load_survey_schema", "outputs_in",
+    "plain_survey_id", "rebuild_map_env", "safe_name", "spawn_map_child", "spawn_rebuild_map_child",
 ]
