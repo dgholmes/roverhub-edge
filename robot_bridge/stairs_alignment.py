@@ -1200,6 +1200,8 @@ class StairsAligner:
         self._detect_frame: Optional[Callable[[], Optional[Tuple[str, Optional[Pose]]]]] = None
         # The frame the last detection was asked in ("odom" while lost, else "map").
         self._last_detect_frame = "map"
+        # How the "nothing confirmed" warning names the pose a line-up plans on.
+        self._pose_words = "the localised pose"
 
     @property
     def can_detect(self) -> bool:
@@ -1441,6 +1443,12 @@ class StairsAligner:
         (`should_stop()` says why) raises AlignmentStopped."""
         self._detect_frame = detect_frame
         try:
+            frame = detect_frame() if callable(detect_frame) else None
+        except Exception:  # noqa: BLE001 -- only for the log's wording
+            frame = None
+        self._pose_words = ("the odometry pose it plans on (not localised on the map)"
+                            if frame is not None and frame[0] == "odom" else "the localised pose")
+        try:
             return await self._align(prior, space=space, pose=pose, execute=execute, detect=detect,
                                      should_stop=should_stop, entry=entry, far_side=far_side)
         finally:
@@ -1480,8 +1488,9 @@ class StairsAligner:
                 space, far_side = self._placed(prior, det, space, far_side)
         if detect and det is None:
             logger.warning("stairs alignment: %s: nothing confirmed by the detector (%s) -- lining up on the map's "
-                           "staircase from the localised pose", prior.label,
-                           "no detector on this relay" if not self.can_detect else "unavailable or not seen")
+                           "staircase from %s%s", prior.label,
+                           "no detector on this relay" if not self.can_detect else "unavailable or not seen",
+                           self._pose_words, _down_view_note(prior, pose()))
         # CLOSE ENOUGH ONLY WHEN SEEN (stair_align): a detector saw the flight
         # for the coming check -- the look pose's kept target counts.
         seen = det is not None or kept
@@ -1629,6 +1638,66 @@ def flight_lateral_tol_m(width_m: Optional[float], base_m: float) -> float:
     return max(base_m, min(LATERAL_TOL_MAX_M, spare))
 
 
+# SEEING A DOWN FLIGHT (2026-12-14 18:31-18:32, PICT 3F -> 2F: 0 frames of
+# 6, 7 and 7). The lidar (tilted 20 deg nose-down) first sees the floor
+# ~1.3 m ahead of base_link and sees no floor behind or beside the robot at
+# all, so a drop edge is found only facing it from about this far back
+# (stair_detector.detect_drop_edge; tests/test_stair_detector.py). Nearer, or
+# off the nose, "not seen" is the sensor, not the staircase.
+DOWN_SEEN_FROM_M = 1.4
+DOWN_SEEN_WITHIN_DEG = 45.0
+
+
+def _down_view_note(prior: "FlightPrior", here: Optional[Pose]) -> str:
+    """For a down flight, why the lidar could not have seen its edge from
+    `here` (SEEING A DOWN FLIGHT), or ""."""
+    if prior.direction != "down" or here is None:
+        return ""
+    dx, dy = prior.edge_xy[0] - here[0], prior.edge_xy[1] - here[1]
+    dist = math.hypot(dx, dy)
+    off = abs(math.degrees(_wrap(math.atan2(dy, dx) - here[2]))) if dist > 1e-6 else 0.0
+    if dist >= DOWN_SEEN_FROM_M and off <= DOWN_SEEN_WITHIN_DEG:
+        return ""
+    return (f" (the lidar sees a drop edge only facing it from {DOWN_SEEN_FROM_M:.1f} m or more; this one is "
+            f"{dist:.2f} m away, {off:.0f} deg off the nose)")
+
+
+def landing_room_m(space: Any, prior: "FlightPrior", reach_m: float = 3.0) -> Optional[float]:
+    """How much free floor `space` has behind `prior`'s edge on its centre
+    line, over the body's band: where a line-up's standoff must fit. None:
+    no space."""
+    if space is None or isinstance(space, str):
+        return None
+    import numpy as np
+    from stair_align import BODY_WIDTH_M
+    h = prior.face_heading
+    ux, uy = math.cos(h), math.sin(h)
+    band = np.linspace(-(BODY_WIDTH_M / 2 + 0.02), BODY_WIDTH_M / 2 + 0.02, 9)
+    step = float(space.resolution) / 2
+    # From just behind the edge: the flight's mask (and its rasterised cell)
+    # reaches the edge line itself.
+    d = room = 2 * float(space.resolution)
+    while d < reach_m:
+        pts = np.array([(prior.edge_xy[0] - d * ux - a * uy, prior.edge_xy[1] - d * uy + a * ux) for a in band])
+        if not bool(np.asarray(space.free(pts)).all()):
+            break
+        room = d
+        d += step
+    return room
+
+
+def scan_ahead_m(sample: Any, band_m: float = 0.37 / 2 + 0.05) -> Optional[float]:
+    """The nearest return of a local scan straight ahead of the body's nose
+    (body frame, from the scan's own `base`), or None: nothing ahead."""
+    try:
+        base = tuple(sample.base)
+        pts = [carry((px, py, 0.0), base, (0.0, 0.0, 0.0))[:2] for px, py in sample.points]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    ahead = [x - HALF_LENGTH_M for x, y in pts if x > HALF_LENGTH_M - 0.05 and abs(y) <= band_m]
+    return min(ahead) if ahead else None
+
+
 class AlignmentStopped(Exception):
     """A stop request while lining up (on level ground)."""
 
@@ -1674,7 +1743,7 @@ __all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "LEVEL_AT_M", "WALK_ON_MARGIN_M", "W
            "CutSpace", "LineUpBlocked", "LineUpMoveFailed", "blocked_space", "body_extent", "landing_depth_cut",
            "landing_far_side", "LOCAL_SCAN_MAX_AGE_S", "LOCAL_SCAN_WAIT_S", "live_scan_space",
            "PlacedLanding", "ScanCut", "landing_wide_polygon", "replaced_space",
-           "local_scan_in_frame",
+           "local_scan_in_frame", "DOWN_SEEN_FROM_M", "landing_room_m", "scan_ahead_m",
            "turning_landing", "walk_on_problem", "walk_on_windows",
            "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
            "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",

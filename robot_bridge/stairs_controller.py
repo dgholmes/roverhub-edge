@@ -281,6 +281,35 @@ TOP_OUT_PLATEAU_S = 1.0
 TOP_OUT_LEVEL_DEG = 5.0
 TOP_OUT_Z_RANGE_M = 0.025
 TOP_OUT_EXTRA_M = 0.15
+# DOWN AT THE BOTTOM (2026-12-14 18:32, PICT 3F -> 2F in RL): going DOWN,
+# odometry read the flight ~15 % short. The height was at the landing's
+# level from "along 3.14/3.41 m" (and pitched 14-16 deg on the last steps
+# from 2.97, level from 3.20), but the stop waited for odometry to say
+# HIND_CLEAR_M + TOP_OUT_MARGIN_M past the end (3.84): ~1.07 m past in
+# truth, the nose at the landing's glass, and the landing's line-up --
+# planned on that odometry while lost -- laid the live scan's glass ~0.6 m
+# too near and was refused. The height is the better witness here: it
+# closed at 2.00 m against the map's 2.015 m. While any foot is still on a
+# step the body's height is at least about half a riser above the level it
+# walks down to (its feet's mean, the RL gait's level hold included), and
+# the body's height reaches that level no sooner than its centre reaches
+# the flight's end on a straight slope. So once the odometry height has
+# been down by the flight's drop less DESCENT_LOW_TOL_M (at most
+# DESCENT_LOW_RISER_SHARE of a riser: under half of one) for
+# DESCENT_LOW_HOLD_S, at least FLIGHT_DONE_FRACTION along and pitched
+# under CLIMB_PITCH_DEG (18:32 read 1.96 m down still pitched 14-17 deg on
+# the last steps: a centimetre of height is no margin alone), the centre was
+# past the slope's end less that tolerance's share of the run when it
+# first read so: the geometry pose is moved on along the flight to there,
+# if odometry says less (never back). Nothing else changes: the stop still
+# needs odometry HIND_CLEAR_M past the end from that point AND the body
+# seen settled (TOP-OUT SETTLED), so this only takes out the slip before
+# the bottom -- never a step's worth of the hind clearance. Going up nothing
+# changes: the height at the top proves nothing about the hind feet.
+DESCENT_LOW_TOL_M = 0.05
+DESCENT_LOW_RISER_SHARE = 0.3
+DESCENT_MIN_DROP_M = 0.3
+DESCENT_LOW_HOLD_S = 0.3
 # Steering (call; tune on hardware).
 K_YAW = 1.2                      # rad/s per rad of heading error (level ground)
 MAX_YAW_RATE = 0.4               # rad/s on a landing walk
@@ -449,6 +478,25 @@ class FlightEnd:
                  odom: Tuple[float, float, float], pose: Tuple[float, float, float]) -> None:
         self.plan, self.segment, self.past_m, self.blocked = plan, segment, past_m, blocked
         self.odom, self.pose = odom, pose
+
+
+def descent_low(plan: Any, i: int) -> Optional[Tuple[float, float]]:
+    """DOWN AT THE BOTTOM: (how far the odometry height must fall from the
+    top for flight `i` of a descent to count as at the bottom, the flight's
+    drop by the map), or None -- not a descent, not a flight, or a drop
+    under DESCENT_MIN_DROP_M (nothing to tell apart)."""
+    if plan is None or getattr(plan, "direction", None) != "down" or not getattr(plan, "path", None):
+        return None
+    segs = plan_segments(plan)
+    if not (0 <= i < len(segs)) or segs[i][0] != "flight":
+        return None
+    drop = segs[i][1][2] - segs[i][2][2]
+    if not math.isfinite(drop) or drop < DESCENT_MIN_DROP_M:
+        return None
+    meta = tuple(getattr(plan, "segment_meta", ()) or ())
+    steps = meta[i][1] if i < len(meta) and meta[i][1] else None
+    tol = min(DESCENT_LOW_TOL_M, DESCENT_LOW_RISER_SHARE * drop / steps) if steps else DESCENT_LOW_TOL_M
+    return drop - tol, drop
 
 
 class TopOutWatch:
@@ -1963,6 +2011,16 @@ class StairsController:
         best_at = self._clock()
         ux, uy = math.cos(seg.heading), math.sin(seg.heading)
         centring = self._flight_centring(i)
+        # DOWN AT THE BOTTOM: how far the height must fall (None: not a descent
+        # with a known drop), from the height standing at the top; where the
+        # centre is at the latest once it has.
+        low_at = descent_low(self._plan, i)
+        start_z = getattr(start_odom, "z", None)
+        if start_z is None or not math.isfinite(start_z):
+            low_at = None
+        bottom_from = seg.run_m - ((low_at[1] - low_at[0]) * seg.run_m / low_at[1] if low_at else 0.0)
+        low_since: Optional[Tuple[float, float, float, float]] = None   # (t, along, x, y) first read low
+        bottom_seen = False
         while True:
             self._check_cut()
             odom = self._fresh_odometry()
@@ -2002,6 +2060,29 @@ class StairsController:
                 top_out.update(now, x, y, pitch_deg, odom.z)  # type: ignore[union-attr]
             else:
                 top_out.reset()
+            oz = getattr(odom, "z", None)
+            if (low_at is not None and not bottom_seen and climbed and oz is not None and math.isfinite(oz)
+                    and start_z - oz >= low_at[0] and along >= FLIGHT_DONE_FRACTION * seg.run_m
+                    and pitch_deg < CLIMB_PITCH_DEG):
+                if low_since is None:
+                    low_since = (now, along, x, y)
+                elif now - low_since[0] >= DESCENT_LOW_HOLD_S:
+                    # DOWN AT THE BOTTOM: a whole flight lower -- the centre was
+                    # at least at `bottom_from` when it first read so.
+                    bottom_seen = True
+                    shift = bottom_from - low_since[1]
+                    if shift > 0.0:
+                        x, y = x + shift * ux, y + shift * uy
+                        self._set_transform((x, y, yaw), odom)  # type: ignore[arg-type]
+                        logger.warning("stairs flight %d: down at the bottom -- %.2f m lower than at the top (the "
+                                       "flight drops %.2f m) from along %.2f/%.2f m: odometry read short; the "
+                                       "pose moved %.2f m on along the flight (pitch %.1f deg)", i + 1,
+                                       start_z - oz, low_at[1], low_since[1], seg.run_m, shift, pitch_deg)
+                        along += shift
+                        # The jump is not walking: the settled watch starts over.
+                        top_out.reset()
+            else:
+                low_since = None
             if climbed and not off_top and along >= seg.run_m and pitch_deg < CLIMB_PITCH_DEG:
                 off_top = True
                 land_best, land_at = along, self._clock()
