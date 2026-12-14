@@ -41,4 +41,17 @@ if [ -f "$DDS_CONFIG" ]; then
     export CYCLONEDDS_HOME="${CYCLONEDDS_HOME:-/usr/local/}"
 fi
 
+# The connection mode (cloud or dev; scripts/mode_env.sh, roverhub-mode): the
+# live mode's broker, backend, device key and video bind, exported before the
+# bridge reads .env -- load_dotenv() never overrides a set variable, so these
+# win. Refuses to start on an unknown mode, a missing mode file, or one of
+# those settings left in .env; a device with no mode yet runs on .env as before.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=mode_env.sh
+. "$SCRIPT_DIR/mode_env.sh"
+roverhub_load_mode "$BRIDGE_DIR" || {
+    echo "start_bridge: not starting (connection mode above)" >&2
+    exit 1
+}
+
 exec "$VENV_PYTHON" main.py

@@ -824,8 +824,17 @@ fi
 if [ -f "$BRIDGE/.env" ]; then
     unfilled="$(sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*CHANGE_ME.*/\1/p' "$BRIDGE/.env" | tr '\n' ' ')"
     [ -n "$unfilled" ] && todo .env "fill in ${unfilled}in $BRIDGE/.env (nano; guide 18 section 6)"
-    grep -qE '^CLOUD_API_KEY=.+' "$BRIDGE/.env" \
-        || todo .env "CLOUD_API_KEY is empty: set this robot's device key once the cloud's sign-in is on"
+    if [ -f "$BRIDGE/mode-dev.env" ] || [ -f "$BRIDGE/mode-cloud.env" ]; then
+        # Connection modes (roverhub-mode): the key lives in each mode's file.
+        for mode_file in "$BRIDGE/mode-dev.env" "$BRIDGE/mode-cloud.env"; do
+            [ -f "$mode_file" ] || continue
+            grep -qE "^CLOUD_API_KEY=['\"]?[^'\" ]" "$mode_file" \
+                || todo .env "CLOUD_API_KEY is empty in $mode_file: set this robot's key for that mode"
+        done
+    else
+        grep -qE '^CLOUD_API_KEY=.+' "$BRIDGE/.env" \
+            || todo .env "CLOUD_API_KEY is empty: set this robot's device key once the cloud's sign-in is on"
+    fi
 fi
 
 # --- 13: firmware boot order (guide 11 section 3.1, guide 18 section 8) -----

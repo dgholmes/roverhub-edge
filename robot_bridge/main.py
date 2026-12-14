@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -821,6 +822,50 @@ def describe_safety(safety: SafetyManager) -> str:
     """One line for systemd's STATUS and the start log."""
     latch = "E-Stop LATCHED" if safety.estop_active else "E-Stop clear"
     return f"{latch}, control: {safety.control_owner or 'nobody'}"
+
+
+def _status_word(value: str) -> str:
+    """A value safe inside a `key=value` field: no blanks, no separators."""
+    return re.sub(r"[\s;=]", "_", value) or "_"
+
+
+def describe_connection(broker_connected: bool, broker_host: str,
+                        run_id: Optional[str], control_owner: Optional[str]) -> str:
+    """The broker and busy parts of systemd's STATUS, appended to it in a
+    stable, machine-read form: `; broker=connected:<host>` or
+    `; broker=disconnected`, then `; busy=run:<run_id>`, `; busy=control:<owner>`
+    or `; busy=no`. scripts/roverhub-mode reads both from StatusText: it waits
+    for `broker=connected` after a switch and refuses one while busy. A run
+    comes first: a mission's control owner is `mission:<run_id>`, and a paused
+    run is still a run whoever holds control."""
+    broker = f"connected:{_status_word(broker_host)}" if broker_connected else "disconnected"
+    if run_id:
+        busy = f"run:{_status_word(run_id)}"
+    elif control_owner:
+        busy = f"control:{_status_word(control_owner)}"
+    else:
+        busy = "no"
+    return f"; broker={broker}; busy={busy}"
+
+
+# How often systemd's STATUS is re-read (a send only when it changed): a
+# broker drop, a control change or a run's start reaches it within this.
+STATUS_REFRESH_S = 2.0
+
+
+async def refresh_status(set_status: Callable[[], None], stop: asyncio.Event,
+                         interval_s: float = STATUS_REFRESH_S) -> None:
+    """Keeps systemd's STATUS current. set_status() sends only on a change,
+    so this costs nothing while nothing changes."""
+    while not stop.is_set():
+        try:
+            set_status()
+        except Exception:
+            logger.exception("refreshing systemd STATUS failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_s)
+        except asyncio.TimeoutError:
+            pass
 
 
 def describe_robot_link(adapter) -> str:
@@ -1847,8 +1892,25 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         backoff_max_s=config.reconnect_backoff_max_s, connect_timeout_s=config.robot_connect_timeout_s,
     )
 
+    broker_host = ConnectionManager._parse_broker_url(config.cloud_mqtt_url)[0]
+    last_status: list = [None]
+
+    def status_line() -> str:
+        """systemd's STATUS: the robot link, the E-Stop latch and control,
+        then the broker and whether the bridge is busy (describe_connection;
+        scripts/roverhub-mode reads those two)."""
+        active = executor.active_run if executor is not None else None
+        return (f"running: {describe_robot_link(adapter)}, {describe_safety(safety)}"
+                + describe_connection(connection.cloud_connected, broker_host,
+                                      active.run_id if active is not None else None,
+                                      safety.control_owner))
+
     def set_status() -> None:
-        notifier.status(f"running: {describe_robot_link(adapter)}, {describe_safety(safety)}")
+        # Only on a change: refresh_status calls this every couple of seconds.
+        line = status_line()
+        if line != last_status[0]:
+            last_status[0] = line
+            notifier.status(line)
 
     adapter.add_link_listener(make_robot_link_listener(
         adapter, latest_state, leg_config_detector, publish_registration, drive,
@@ -1871,8 +1933,11 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # (TimeoutStartSec covers everything before this). The robot link may
         # still be down -- since 2026-11-11 that no longer holds the start, so
         # a powered-off robot is not a start timeout -- and STATUS says which.
-        notifier.ready(f"running: {describe_robot_link(adapter)}, {describe_safety(safety)}")
+        last_status[0] = status_line()
+        notifier.ready(last_status[0])
         await asyncio.gather(
+            # STATUS follows the broker link, control and the run (roverhub-mode).
+            refresh_status(set_status, drive_stop),
             reader.run_forever(),
             heartbeat.run_forever(),
             # Marks the robot link down on a stuck read, and brings a down link

@@ -10,6 +10,11 @@ the modules import each other by plain name.
     python main.py --build-engines   # one-off, by hand, OUTSIDE the unit
     python main.py --check-engines   # would the service start? read-only
 
+On a device: ./start_perception.sh [--build-engines | --check-engines], which
+runs the venv's python main.py with the connection mode's broker and key
+(robot_bridge/mode-*.env, scripts/mode_env.sh) -- perception/.env no longer
+holds them once `roverhub-mode init` has run.
+
 The service never builds a TensorRT engine: a build needs more memory than the
 unit allows (guide 14 §2.2). If an engine is missing or was built for another
 model or runtime, it logs the command to run and exits with
@@ -249,7 +254,9 @@ def maintain(config, evidence, stop: threading.Event) -> None:
 
 
 def _build_command() -> str:
-    return (f"sudo systemctl stop {UNIT}; cd {HERE} && .venv/bin/python main.py --build-engines; "
+    # Through start_perception.sh (python main.py with the connection mode's
+    # broker and key, as the unit starts it).
+    return (f"sudo systemctl stop {UNIT}; cd {HERE} && ./start_perception.sh --build-engines; "
             f"sudo systemctl restart {UNIT}")
 
 

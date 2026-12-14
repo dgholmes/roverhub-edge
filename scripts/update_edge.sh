@@ -336,11 +336,13 @@ fi
 # when a deploy added engine markers to a device that had none, nothing said
 # so, and perception stayed down a week after its next restart:
 #   * would it start? `main.py --check-engines` runs the service's own marker
-#     check with the device's own venv. Read-only: builds nothing.
+#     check with the device's own venv. Read-only: builds nothing. Through
+#     start_perception.sh, as the unit starts it: on a device with connection
+#     modes perception/.env no longer holds CLOUD_MQTT_URL, the mode file does.
 #   * is it running? A failed unit is named, with its last error line.
 if _ssh "systemctl list-unit-files roverhub-perception.service 2>/dev/null | grep -q roverhub-perception"; then
     echo
-    p_check="$(_ssh "cd $EDGE_PATH/perception && .venv/bin/python main.py --check-engines 2>/dev/null; echo \"exit=\$?\"" | tr -d '\r')"
+    p_check="$(_ssh "cd $EDGE_PATH/perception && ./start_perception.sh --check-engines 2>/dev/null; echo \"exit=\$?\"" | tr -d '\r')"
     p_code="$(printf '%s\n' "$p_check" | sed -n 's/^exit=//p' | tail -1)"
     p_line="$(printf '%s\n' "$p_check" | grep -v '^exit=' | tail -1)"
     case "$p_code" in

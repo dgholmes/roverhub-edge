@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# Cloud mode firewall for an edge device: video and relay ports reachable only
+# from the server over the WireGuard tunnel, and from this host itself.
+#
+#   8554  go2rtc RTSP     the server (10.66.0.1, on wg0) pulls the cameras here
+#   8555  go2rtc WebRTC   unused in cloud mode (bound to loopback anyway)
+#   8090  bridge video    VIDEO_STREAM_HOST=127.0.0.1 in cloud mode (ditto)
+#   1984  go2rtc API      unauthenticated; loopback only, always
+#
+# Everything else (ssh, the robot link, DDS, the tunnel's own UDP) is untouched:
+# the chain's policy is accept and it only drops the ports above.
+#
+# Loaded at boot by roverhub-cloud-firewall.service (scripts/install_cloud_mode.sh).
+# Its own table, so it never fights another ruleset; the first two lines make a
+# reload replace the table rather than add a second copy of every rule.
+
+table inet roverhub_cloud
+delete table inet roverhub_cloud
+
+table inet roverhub_cloud {
+	chain input {
+		type filter hook input priority filter; policy accept;
+
+		iifname "lo" accept
+		iifname "wg0" ip saddr 10.66.0.1 tcp dport 8554 accept
+
+		tcp dport { 8554, 8555, 8090, 1984 } drop
+		udp dport 8555 drop
+	}
+}

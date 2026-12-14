@@ -5,6 +5,8 @@
 # Without this, a CRLF checkout breaks the shebang at runtime with the famously
 # unhelpful:   bad interpreter: /usr/bin/env bash^M
 *.sh            text eol=lf
+# Shell scripts without the extension (installed into /usr/local/sbin).
+scripts/roverhub-mode text eol=lf
 *.service       text eol=lf
 
 # Executable Python under scripts/ has a shebang and is run directly on the
@@ -21,3 +23,5 @@ deploy/*.example text eol=lf
 # Copied into /etc/modprobe.d. A CR would ride along into the last option's
 # value (rtw_country_code=KR\r).
 deploy/*.conf    text eol=lf
+# Loaded by nft on the device (roverhub-cloud-firewall.service).
+deploy/*.nft     text eol=lf

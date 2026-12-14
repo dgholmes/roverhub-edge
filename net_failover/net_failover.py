@@ -27,6 +27,21 @@ modem), and points it at whichever link should carry traffic now:
 Probing both always costs ~15 MB a day of LTE data; it is what lets it refuse a
 dead standby and come back early from one.
 
+CLOUD MODE (WIFI_REQUIRE_WG_HANDSHAKE=wg0, off by default). A ping to the
+server proves ICMP gets through, not WireGuard's UDP: a customer WiFi that
+blocks UDP but passes ping would keep the device on a WiFi with no broker and
+no video. So while on WiFi it also needs the tunnel's newest handshake to be
+younger than WG_HANDSHAKE_MAX_AGE_S (180; WireGuard re-handshakes every 2 min
+while traffic flows, and PersistentKeepalive 25 keeps it flowing). A handshake
+older than that counts as a failed WiFi probe. It is judged only after the
+device has been on WiFi that long itself, so a fresh start, or a handshake
+made over LTE just before coming back, is given time. WireGuard's traffic
+follows the default route, so on LTE nothing says whether the WiFi passes UDP:
+after a failover the handshake caused, WiFi is not taken back for
+WG_UDP_BLOCKED_HOLD_S (600) rather than flapping every few minutes. When `wg`
+cannot be read (no such interface) the check is skipped, not failed: a missing
+tunnel is not the WiFi's fault, and LTE would not fix it.
+
 The robot's own links (ROBOT_SUBNETS: the robot at 192.168.5.x, the Jetson's
 lidar at 192.168.1.x) are never touched: they have no default route, and an
 interface with an address there is never taken for LTE.
@@ -41,7 +56,10 @@ which hands routing straight back to the system's own defaults.
   roverhub-net-failover --status   print the running service's last state
 
 Settings come from the environment (the unit's EnvironmentFile,
-/etc/roverhub-net-failover.conf); see deploy/net-failover.conf.example.
+/etc/roverhub-net-failover.conf); see deploy/net-failover.conf.example. When
+/etc/roverhub/mode reads `cloud`, /etc/roverhub-net-failover.cloud.conf (the
+server checks, written by scripts/install_cloud_mode.sh) is laid over them;
+`roverhub-mode` restarts this service on every switch.
 """
 from __future__ import annotations
 
@@ -82,6 +100,9 @@ class Settings:
     preferred_metric: int = 10
     robot_subnets: List[str] = field(default_factory=lambda: ["192.168.5.0/24", "192.168.1.0/24"])
     state_file: str = "/run/roverhub-net-failover.json"
+    wifi_require_wg_handshake: str = ""   # "" = off; else the WireGuard interface (wg0)
+    wg_handshake_max_age_s: int = 180
+    wg_udp_blocked_hold_s: int = 600
 
     @classmethod
     def from_env(cls, env: Optional[Dict[str, str]] = None) -> "Settings":
@@ -120,6 +141,11 @@ class Settings:
             except ValueError:
                 raise ValueError(f"ROBOT_SUBNETS: {net!r} is not a network") from None
         s.state_file = env.get("STATE_FILE", s.state_file).strip() or s.state_file
+        s.wifi_require_wg_handshake = env.get("WIFI_REQUIRE_WG_HANDSHAKE", "").strip()
+        if s.wifi_require_wg_handshake and not s.wifi_require_wg_handshake.replace("-", "").replace("_", "").isalnum():
+            raise ValueError(f"WIFI_REQUIRE_WG_HANDSHAKE must be an interface name, got {s.wifi_require_wg_handshake!r}")
+        s.wg_handshake_max_age_s = number("WG_HANDSHAKE_MAX_AGE_S", s.wg_handshake_max_age_s, int, 60, 900)
+        s.wg_udp_blocked_hold_s = number("WG_UDP_BLOCKED_HOLD_S", s.wg_udp_blocked_hold_s, int, 0, 3600)
         return s
 
 
@@ -247,6 +273,74 @@ class Decider:
                 self.mode = WIFI
                 self.reason = f"LTE failed {self.lte_fails} probes in a row, WiFi answering"
         return self.mode
+
+
+def parse_latest_handshakes(text: str) -> int:
+    """`wg show <iface> latest-handshakes` output ("<peer key>\t<unix time>" per
+    peer) -> the newest handshake's unix time, 0 if no peer has ever had one."""
+    newest = 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                newest = max(newest, int(parts[-1]))
+            except ValueError:
+                continue
+    return newest
+
+
+class HandshakeGate:
+    """Cloud mode's second WiFi test (WIFI_REQUIRE_WG_HANDSHAKE): turns the
+    WiFi's ping result into "ok" only if the WireGuard tunnel is shaking hands
+    too. Pure: fed the current mode, the ping result, the newest handshake
+    (unix time; 0 = never; None = `wg` could not be read) and the time."""
+
+    def __init__(self, max_age_s: float, hold_s: float) -> None:
+        self.max_age_s = max_age_s
+        self.hold_s = hold_s
+        self.wifi_since: Optional[float] = None
+        self.blocked_until = 0.0
+        self.stale = False
+
+    def wifi_ok(self, mode: str, ping_ok: bool, latest: Optional[int], now: float) -> bool:
+        if mode == WIFI:
+            if self.wifi_since is None:
+                self.wifi_since = now
+            self.stale = False
+            if not ping_ok or latest is None:
+                return ping_ok
+            if now - self.wifi_since < self.max_age_s:
+                return True     # not on WiFi long enough to judge the tunnel
+            if latest > 0 and now - latest <= self.max_age_s:
+                return True
+            self.stale = True   # ping passes, the tunnel's UDP does not
+            return False
+        self.wifi_since = None
+        if now < self.blocked_until:
+            return False        # it passed ping before, and still blocked UDP
+        return ping_ok
+
+    def switched(self, old: Optional[str], new: str, now: float) -> None:
+        if old == WIFI and new == LTE and self.stale:
+            self.blocked_until = now + self.hold_s
+
+    def describe(self, latest: Optional[int], now: float) -> str:
+        if latest is None:
+            return "unreadable (check skipped)"
+        if latest == 0:
+            return "never"
+        return f"{now - latest:.0f} s ago"
+
+
+def read_latest_handshake(iface: str) -> Optional[int]:
+    """The newest handshake on `iface` (needs root), or None if `wg` failed."""
+    try:
+        result = run(["wg", "show", iface, "latest-handshakes"])
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_latest_handshakes(result.stdout)
 
 
 @dataclass(frozen=True)
@@ -421,6 +515,13 @@ def check(settings: Settings) -> int:
           f"({' '.join(targets_for(settings.wifi_probe_targets, snap.wifi_route.via if snap.wifi_route else None)) or 'no targets'})")
     print(f"LTE probe      : {'answering' if ok[LTE] else 'NOT answering'} "
           f"({' '.join(settings.lte_probe_targets)})")
+    if settings.wifi_require_wg_handshake:
+        iface = settings.wifi_require_wg_handshake
+        latest = read_latest_handshake(iface)
+        gate = HandshakeGate(settings.wg_handshake_max_age_s, settings.wg_udp_blocked_hold_s)
+        print(f"WireGuard      : {iface} last handshake {gate.describe(latest, time.time())} "
+              f"(needed within {settings.wg_handshake_max_age_s} s while on WiFi"
+              f"{'; run as root to read it' if latest is None and os.geteuid() != 0 else ''})")
     have = current_ours(snap.routes, settings.preferred_metric)
     mode = WIFI if ok[WIFI] or not ok[LTE] else LTE
     want = want_route(mode, snap.wifi_route, snap.lte_route)
@@ -455,6 +556,9 @@ class Service:
         self.stopping = False
         self.last_mode: Optional[str] = None
         self.last_ifaces: Optional[tuple] = None
+        self.gate: Optional[HandshakeGate] = (
+            HandshakeGate(settings.wg_handshake_max_age_s, settings.wg_udp_blocked_hold_s)
+            if settings.wifi_require_wg_handshake else None)
 
     def tick(self) -> None:
         snap = look(self.s)
@@ -466,7 +570,20 @@ class Service:
                 logger.warning("strict rp_filter on %s: the standby link's probes will look dead (guide 21)",
                                ", ".join(strict))
         ok = probe(self.s, snap)
-        mode = self.decider.update(ok[WIFI], ok[LTE])
+        wifi_ok = ok[WIFI]
+        handshake = None
+        if self.gate is not None:
+            now = time.time()
+            before = self.decider.mode
+            if before == WIFI:
+                handshake = read_latest_handshake(self.s.wifi_require_wg_handshake)
+            wifi_ok = self.gate.wifi_ok(before, ok[WIFI], handshake, now)
+            if self.gate.stale and self.decider.wifi_fails == 0:
+                logger.warning("WiFi answers ping but WireGuard (%s) last shook hands %s: counting it failed",
+                               self.s.wifi_require_wg_handshake, self.gate.describe(handshake, now))
+        mode = self.decider.update(wifi_ok, ok[LTE])
+        if self.gate is not None:
+            self.gate.switched(before, mode, now)
         want = want_route(mode, snap.wifi_route, snap.lte_route)
         have = current_ours(snap.routes, self.s.preferred_metric)
         if mode != self.last_mode:
@@ -481,8 +598,10 @@ class Service:
                 logger.error("route change failed (%s): %s", " ".join(cmd), result.stderr.strip())
         write_state(self.s.state_file, {
             "time": time.time(), "mode": mode, "reason": self.decider.reason,
-            "wifi": snap.wifi, "lte": snap.lte, "wifi_ok": ok[WIFI], "lte_ok": ok[LTE],
-            "route": describe(want),
+            "wifi": snap.wifi, "lte": snap.lte, "wifi_ok": wifi_ok, "wifi_ping_ok": ok[WIFI],
+            "lte_ok": ok[LTE], "route": describe(want),
+            **({"wg_handshake": handshake, "wg_stale": self.gate.stale,
+                "wg_udp_blocked_until": self.gate.blocked_until} if self.gate is not None else {}),
         })
 
     def cleanup(self) -> None:
@@ -511,6 +630,62 @@ class Service:
         return 0
 
 
+# --------------------------------------------------------------------------- mode
+
+# The robot's connection mode (roverhub-mode; spec 2026-12-13 section 5.2). In
+# cloud mode the server checks are on: WIFI_PROBE_TARGETS=<server> and
+# WIFI_REQUIRE_WG_HANDSHAKE=wg0, from this overlay, which
+# scripts/install_cloud_mode.sh writes. In dev mode they stay off, so an office
+# or booth WiFi that cannot reach the server is not failed over to LTE.
+MODE_FILE = Path("/etc/roverhub/mode")
+CLOUD_CONF = Path("/etc/roverhub-net-failover.cloud.conf")
+
+
+def parse_env_file(text: str) -> Dict[str, str]:
+    """KEY=VALUE lines as systemd's EnvironmentFile reads the base conf: blank
+    lines and lines starting with # or ; are skipped, one pair of surrounding
+    quotes is removed."""
+    out: Dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            out[key] = value
+    return out
+
+
+def read_mode(mode_file: Path = MODE_FILE) -> str:
+    """The mode word, or "" when there is none (a device with no mode is dev)."""
+    try:
+        lines = mode_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    return "".join(lines[0].split()) if lines else ""
+
+
+def with_mode_overlay(env: Dict[str, str], mode_file: Path = MODE_FILE,
+                      cloud_conf: Path = CLOUD_CONF) -> Dict[str, str]:
+    """env (the base conf, already loaded by the unit's EnvironmentFile) with the
+    cloud overlay on top when the mode is cloud and the overlay exists."""
+    if read_mode(mode_file) != "cloud":
+        return dict(env)
+    try:
+        text = cloud_conf.read_text(encoding="utf-8")
+    except OSError:
+        return dict(env)
+    merged = dict(env)
+    merged.update(parse_env_file(text))
+    return merged
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="WiFi-first, LTE-standby route switcher for an edge device.")
     parser.add_argument("--check", action="store_true", help="probe once and print what it would do; change nothing")
@@ -518,7 +693,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout)
     try:
-        settings = Settings.from_env()
+        settings = Settings.from_env(with_mode_overlay(dict(os.environ)))
     except ValueError as e:
         print(f"roverhub-net-failover: {e}", file=sys.stderr)
         return 2
