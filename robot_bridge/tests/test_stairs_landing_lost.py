@@ -43,6 +43,7 @@ import pytest
 import stairs_sim as S
 from test_stairs_hybrid import META, PATH, _walk, flight_ends, goals_while_lost
 from test_stairs_live_scan import FakeLocalScan
+from stairs_step import StairsLandingStop  # a refusal on a landing pauses the run (resume)
 
 # The map's staircase today (map.json stairs-0-1-1): the landing 1.48 m deep.
 META_1214 = (META[0], (1.48, None), META[2])
@@ -144,7 +145,7 @@ async def test_a_descent_whose_odometry_slips_15_percent_stops_off_the_glass(mak
     else:
         # STILL OPEN: lost, the line-up plans ~0.48 m short of the truth and
         # is refused -- with the numbers.
-        assert isinstance(err, RuntimeError) and "live lidar" in str(err) and "the body needs" in str(err), err
+        assert isinstance(err, (RuntimeError, StairsLandingStop)) and "live lidar" in str(err) and "the body needs" in str(err), err
     sim.never_cut_on_a_flight()
     sim.stayed_inside()
 
@@ -203,7 +204,7 @@ async def test_a_landing_too_short_for_the_line_up_says_why_with_the_numbers(mak
     task = await _walk(sim, S.plan_down(well=sim.world.well))
     err = task.exception()
     w = sim.world
-    assert isinstance(err, RuntimeError), err
+    assert isinstance(err, (RuntimeError, StairsLandingStop)), err
     msg = str(err)
     assert not w.on_flight() and abs(w.level - w.levels[1]) < 1e-6
     assert "live lidar" in msg and "ahead of the nose" in msg, msg
