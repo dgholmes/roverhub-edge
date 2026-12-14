@@ -1,0 +1,45 @@
+#!/bin/sh
+# NetworkManager dispatcher hook: restart the tunnel when the route to the
+# cloud server moves to another interface (WiFi <-> LTE).
+#
+# Installed by scripts/install_cloud_mode.sh as
+# /etc/NetworkManager/dispatcher.d/90-roverhub-wg-roam, only where wg0 runs on
+# the userspace wireguard-go (a kernel without WireGuard: the Jetson).
+#
+# Why: wireguard-go keeps sending from the address of the network it last
+# used. When that network goes away it does not move over by itself: on
+# rover-jetson (2026-12-14), with the WiFi off, the robot's packets still
+# reached the server over LTE but almost nothing came back, so the bridge
+# connected and dropped every minute; with the WiFi back on the tunnel stayed
+# dead until `systemctl restart wg-quick@wg0`. The kernel's WireGuard roams
+# by itself and needs none of this.
+#
+# NetworkManager runs this as root with $1 = interface, $2 = action. It only
+# acts when the interface and source address toward the server differ from
+# the last time it looked, so a dispatcher event that changes nothing (DHCP
+# renewal, the lidar link) leaves the tunnel alone.
+#
+# Tests set ROVERHUB_WG_CONF and ROVERHUB_WG_STATE.
+
+WG_CONF="${ROVERHUB_WG_CONF:-/etc/wireguard/wg0.conf}"
+STATE="${ROVERHUB_WG_STATE:-/run/roverhub-wg-route}"
+
+case "$1" in wg0|lo|docker*|veth*|br-*|l4tbr*|p2p-dev-*) exit 0 ;; esac
+case "$2" in up|down|dhcp4-change|connectivity-change) ;; *) exit 0 ;; esac
+
+systemctl is-enabled --quiet wg-quick@wg0 2>/dev/null || exit 0
+
+# The server's address, from the tunnel's own Endpoint = <ip>:<port>.
+server="$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*\([0-9.]*\):[0-9]*.*/\1/p' "$WG_CONF" 2>/dev/null | head -n1)"
+[ -n "$server" ] || exit 0
+
+route="$(ip -4 route get "$server" 2>/dev/null | head -n1)"
+dev="$(printf '%s\n' "$route" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
+src="$(printf '%s\n' "$route" | sed -n 's/.* src \([^ ]*\).*/\1/p')"
+now="${dev:-none} ${src:-none}"
+
+[ "$(cat "$STATE" 2>/dev/null)" = "$now" ] && exit 0
+printf '%s\n' "$now" > "$STATE"
+logger -t roverhub-wg-roam "route to $server now via $now ($1 $2): restarting wg-quick@wg0" 2>/dev/null || true
+# --no-block: a dispatcher script must not wait on a unit start.
+systemctl restart --no-block wg-quick@wg0

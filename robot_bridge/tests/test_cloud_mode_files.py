@@ -420,3 +420,61 @@ def test_installer_leaves_a_current_perception_unit_and_a_missing_one(tmp_path):
     missing = tmp_path / "none"
     missing.mkdir()
     assert _perception_step(missing, None) == (None, [])
+
+
+ROAM = EDGE / "deploy" / "90-roverhub-wg-roam"
+
+
+def _roam(tmp_path, iface, action, route, *, enabled=True):
+    """Run the dispatcher hook with stub ip/systemctl/logger; returns the
+    systemctl calls other than is-enabled."""
+    conf = tmp_path / "wg0.conf"
+    conf.write_text("[Peer]\nEndpoint = 203.0.113.7:51820\n")
+    stubs = (
+        f"ip() {{ echo '{route}'; }}\n"
+        'systemctl() { case "$1" in is-enabled) return '
+        f"{0 if enabled else 1};; *) echo \"$*\" >> systemctl.log;; esac; }}\n"
+        "logger() { :; }\n"
+        "export ROVERHUB_WG_CONF=wg0.conf ROVERHUB_WG_STATE=state\n"
+    )
+    script = ROAM.read_text().replace("#!/bin/sh\n", "", 1)
+    r = subprocess.run([BASH, "-c", stubs + script, "hook", iface, action], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    log = tmp_path / "systemctl.log"
+    out = log.read_text().splitlines() if log.exists() else []
+    if log.exists():
+        log.unlink()
+    return out
+
+
+WIFI = "203.0.113.7 via 10.0.12.1 dev wlP1p1s0 src 10.0.12.116 uid 0"
+LTE = "203.0.113.7 via 192.168.0.1 dev usb0 src 192.168.0.176 uid 0"
+RESTART = ["restart --no-block wg-quick@wg0"]
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_roam_hook_restarts_the_tunnel_only_when_the_route_moves(tmp_path):
+    # rover-jetson, 2026-12-14: WiFi off -> LTE, and back, each left the
+    # userspace tunnel sending from the old network until a restart.
+    assert _roam(tmp_path, "wlP1p1s0", "up", WIFI) == RESTART     # first look
+    assert _roam(tmp_path, "enx0", "up", WIFI) == []               # nothing moved
+    assert _roam(tmp_path, "wlP1p1s0", "down", LTE) == RESTART     # WiFi off
+    assert _roam(tmp_path, "usb0", "dhcp4-change", LTE) == []
+    assert _roam(tmp_path, "wlP1p1s0", "up", WIFI) == RESTART      # WiFi back
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_roam_hook_ignores_its_own_tunnel_other_actions_and_a_disabled_tunnel(tmp_path):
+    assert _roam(tmp_path, "wg0", "up", LTE) == []
+    assert _roam(tmp_path, "wlP1p1s0", "pre-up", LTE) == []
+    assert _roam(tmp_path, "wlP1p1s0", "down", LTE, enabled=False) == []
+    assert not (tmp_path / "state").exists()
+
+
+def test_roam_hook_is_lf_and_installed_only_with_userspace_wireguard():
+    assert b"\r" not in ROAM.read_bytes()
+    text = SCRIPT.read_text()
+    step = text[text.index("# 3b."):text.index("# 4.", text.index("# 3b."))]
+    assert 'if [ -f "\\$WG_DROPIN" ]' in step and "90-roverhub-wg-roam" in step
+    assert 'rm -f "\\$WG_ROAM"' in step
