@@ -1,0 +1,438 @@
+"""How the device reaches its console, read without root (schema 0.0.51,
+BridgeRegistration.network).
+
+Three readings, all from tools and files the bridge's user may use:
+
+* **The link in use**: the local address of the bridge's own broker socket
+  (the same getsockname() that video_base_url discovery uses, passed in as
+  ``broker_local_addr``) -> its interface (``ip -o addr``) -> its kind
+  (``nmcli -t -f DEVICE,TYPE dev``; ``iw dev`` for AP mode). When that
+  interface is the WireGuard tunnel, the link under it is the route to the
+  tunnel's endpoint. wg-quick keeps the endpoint in /etc/wireguard/wg0.conf,
+  which is root's alone, so the endpoint is read from whichever of
+  ``wg_endpoint_files`` is readable; when none is, the route to 1.1.1.1 stands
+  in for it -- an estimate, which ``via_tunnel=True`` already flags.
+* **WiFi**: the connected row of ``nmcli dev wifi list --rescan no``. Never a
+  rescan: it needs auth and briefly hurts the link.
+* **LTE**, at most every 30 s, from a pluggable reader: ``zte`` (the ZTE
+  dongle's web API, which answers without a login), ``modemmanager``
+  (``mmcli -m any -J``), ``none``, or ``auto`` (``zte`` when a usb*/wwan*
+  default route goes to the LTE_STATUS_URL host, else none).
+
+Never on the motion or command path: refresh() runs every probe in a worker
+thread, each with its own short timeout, and a probe that fails leaves its
+field None ("unknown") rather than raising. Signal is never guessed.
+
+Spec: the root repo's
+docs/superpowers/specs/2026-12-14-robot-network-status-wifi-and-hotspot-design.md §7.1.
+"""
+from __future__ import annotations
+
+import asyncio
+import glob
+import ipaddress
+import json
+import logging
+import re
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Collection, Iterable, Optional, Sequence
+
+import clock
+from shared.schemas.bridge_status import LteLink, NetworkReport, UplinkKind, WifiLink
+
+logger = logging.getLogger(__name__)
+
+PROBE_TIMEOUT_S = 2.0
+LTE_HTTP_TIMEOUT_S = 2
+LTE_POLL_INTERVAL_S = 30.0
+ROUTE_ESTIMATE_TARGET = "1.1.1.1"
+LTE_SOURCES = ("zte", "modemmanager", "none", "auto")
+
+ZTE_QUERY = ("/goform/goform_get_cmd_process?isTest=false&multi_data=1"
+             "&cmd=network_type,signalbar,lte_rsrp,lte_rssi,lte_snr,network_provider,ppp_status")
+
+# Interface name prefixes an LTE modem's network device gets (a cdc_ether /
+# RNDIS dongle is usb*, a ModemManager modem's data port wwan*). The lidar's
+# enx* USB NIC is deliberately not one.
+LTE_IFACE_PREFIXES = ("usb", "wwan")
+LTE_NM_TYPES = ("gsm", "cdma", "modem", "wwan")
+
+
+def _default_wg_endpoint_files() -> list[Path]:
+    return [Path("/etc/wireguard/wg0.conf"),
+            *(Path(p) for p in sorted(glob.glob("/etc/roverhub/*.conf")))]
+
+
+# --- Parsers (pure) -----------------------------------------------------------
+
+def _split_terse(line: str) -> list[str]:
+    """One `nmcli -t` line into fields: ':' separates, '\\:' and '\\\\' are
+    escaped literals."""
+    fields, cur, i = [], [], 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    fields.append("".join(cur))
+    return fields
+
+
+def _int_or_none(value: Any, lo: Optional[int] = None, hi: Optional[int] = None) -> Optional[int]:
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if (lo is not None and n < lo) or (hi is not None and n > hi):
+        return None
+    return n
+
+
+def _float_or_none(value: Any) -> Optional[float]:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _str_or_none(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if value and value != "--" else None
+
+
+def _band_ghz(freq: str) -> Optional[float]:
+    m = re.match(r"\s*(\d+)", freq or "")
+    if not m:
+        return None
+    mhz = int(m.group(1))
+    if 2400 <= mhz < 2500:
+        return 2.4
+    if 4900 <= mhz < 5925:
+        return 5.0
+    if 5925 <= mhz <= 7125:
+        return 6.0
+    return None
+
+
+def parse_wifi_list(text: str) -> Optional[WifiLink]:
+    """The connected network from `nmcli -t -f IN-USE,SSID,SIGNAL,FREQ dev
+    wifi list --rescan no`: the row marked '*'. None when none is."""
+    for line in (text or "").splitlines():
+        fields = _split_terse(line)
+        if len(fields) < 4 or fields[0].strip() != "*":
+            continue
+        return WifiLink(
+            ssid=fields[1] or None,
+            signal_pct=_int_or_none(fields[2], 0, 100),
+            band_ghz=_band_ghz(fields[3]),
+        )
+    return None
+
+
+_ZTE_CONNECTED = {"ppp_connected": True, "ipv6_connected": True, "ipv4_ipv6_connected": True}
+
+
+def parse_zte(body: str) -> Optional[LteLink]:
+    """The ZTE dongle's goform reply. None when it is not a JSON object (its
+    login page, an empty body); a blank field is None, never zero."""
+    try:
+        data = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    ppp = _str_or_none(data.get("ppp_status"))
+    connected = None if ppp is None else _ZTE_CONNECTED.get(ppp, False)
+    return LteLink(
+        connected=connected,
+        operator=_str_or_none(data.get("network_provider")),
+        network_type=_str_or_none(data.get("network_type")),
+        bars=_int_or_none(data.get("signalbar"), 0, 5),
+        rsrp_dbm=_float_or_none(data.get("lte_rsrp")),
+        snr_db=_float_or_none(data.get("lte_snr")),
+        source="zte",
+    )
+
+
+def parse_mmcli(json_text: str) -> Optional[LteLink]:
+    """`mmcli -m any -J`. ModemManager has no bars; RSRP/SNR need signal
+    polling set up (root), so they are read only if a later caller merges
+    `--signal-get` output into the same object."""
+    try:
+        data = json.loads(json_text)
+    except (TypeError, ValueError):
+        return None
+    modem = data.get("modem") if isinstance(data, dict) else None
+    if not isinstance(modem, dict):
+        return None
+    generic = modem.get("generic") if isinstance(modem.get("generic"), dict) else {}
+    threegpp = modem.get("3gpp") if isinstance(modem.get("3gpp"), dict) else {}
+    state = _str_or_none(generic.get("state"))
+    connected = None if state is None else state == "connected"
+    techs = generic.get("access-technologies")
+    network_type = None
+    if isinstance(techs, list) and techs:
+        network_type = _str_or_none(techs[0])
+        network_type = network_type.upper() if network_type else None
+    lte_signal = ((modem.get("signal") or {}).get("lte") or {}) if isinstance(modem.get("signal"), dict) else {}
+    return LteLink(
+        connected=connected,
+        operator=_str_or_none(threegpp.get("operator-name")),
+        network_type=network_type,
+        bars=None,
+        rsrp_dbm=_float_or_none(lte_signal.get("rsrp")) if isinstance(lte_signal, dict) else None,
+        snr_db=_float_or_none(lte_signal.get("snr")) if isinstance(lte_signal, dict) else None,
+        source="modemmanager",
+    )
+
+
+def kind_of_interface(iface: str, devices: dict[str, str], lte_iface: Optional[str],
+                      ap_mode: Collection[str] = ()) -> UplinkKind:
+    """What an interface is, from NetworkManager's device type. `devices`
+    maps device -> NM type; `ap_mode` lists WiFi interfaces in AP mode. The
+    tunnel is never a kind by itself -- the caller looks under it."""
+    if lte_iface is not None and iface == lte_iface:
+        return "lte"
+    nm_type = devices.get(iface)
+    if nm_type == "wifi":
+        return "hotspot" if iface in ap_mode else "wifi"
+    if nm_type in LTE_NM_TYPES:
+        return "lte"
+    if nm_type == "ethernet":
+        return "wired"
+    return "unknown"
+
+
+def parse_nmcli_devices(text: str) -> dict[str, str]:
+    devices = {}
+    for line in (text or "").splitlines():
+        fields = _split_terse(line)
+        if len(fields) >= 2 and fields[0]:
+            devices[fields[0]] = fields[1]
+    return devices
+
+
+def parse_ip_addr(text: str) -> dict[str, str]:
+    """`ip -o addr` -> {address: interface}."""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] in ("inet", "inet6"):
+            out[parts[3].split("/")[0]] = parts[1]
+    return out
+
+
+def parse_route_dev(text: str) -> Optional[str]:
+    """The `dev` of the first route in `ip route get` / `ip route show`."""
+    parts = (text or "").split()
+    for i, tok in enumerate(parts[:-1]):
+        if tok == "dev":
+            return parts[i + 1]
+    return None
+
+
+def parse_default_routes(text: str) -> list[tuple[Optional[str], Optional[str]]]:
+    """`ip route show default` -> [(gateway, dev)]."""
+    routes = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "default":
+            continue
+        gw = parts[parts.index("via") + 1] if "via" in parts[:-1] else None
+        routes.append((gw, parse_route_dev(line)))
+    return routes
+
+
+def parse_ap_interfaces(text: str) -> set[str]:
+    """`iw dev` -> the interfaces whose type is AP."""
+    aps, current = set(), None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("Interface "):
+            current = s.split(None, 1)[1]
+        elif s == "type AP" and current:
+            aps.add(current)
+    return aps
+
+
+def parse_wg_endpoint(text: str) -> Optional[str]:
+    """The first `Endpoint = host:port` whose host is an IP literal; a DNS
+    name is not resolved here (that is a network call of its own)."""
+    for line in (text or "").splitlines():
+        m = re.match(r"\s*Endpoint\s*=\s*(\S+)", line, re.IGNORECASE)
+        if not m:
+            continue
+        value = m.group(1)
+        host = value[1:value.index("]")] if value.startswith("[") and "]" in value \
+            else value.rsplit(":", 1)[0]
+        try:
+            return str(ipaddress.ip_address(host))
+        except ValueError:
+            continue
+    return None
+
+
+# --- The reader ---------------------------------------------------------------
+
+def _urllib_get(url: str, headers: dict[str, str], timeout: float) -> str:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 -- fixed LAN URL
+        return resp.read(65536).decode("utf-8", errors="replace")
+
+
+class NetworkStatus:
+    """Reads the network on refresh() and keeps the last NetworkReport.
+
+    `broker_local_addr` returns the local host of the bridge's broker socket
+    (None or raising: not connected). `lte_source` is one of LTE_SOURCES;
+    `lte_url` the ZTE dongle's base URL. `runner` and `http_get(url, headers,
+    timeout) -> str` are injected so tests never run a command."""
+
+    def __init__(self, broker_local_addr: Callable[[], Optional[str]], lte_source: str,
+                 lte_url: str, runner: Callable[..., Any] = subprocess.run,
+                 http_get: Optional[Callable[[str, dict, float], str]] = None, *,
+                 lte_iface: Optional[str] = None,
+                 wg_endpoint_files: Optional[Sequence[Path]] = None,
+                 mono: Callable[[], float] = time.monotonic,
+                 now: Callable[[], datetime] = clock.utc_now) -> None:
+        self._broker_local_addr = broker_local_addr
+        self._lte_source = lte_source if lte_source in LTE_SOURCES else "none"
+        if lte_source not in LTE_SOURCES:
+            logger.warning("unknown LTE_STATUS_SOURCE %r, not reading LTE", lte_source)
+        self._lte_url = lte_url.rstrip("/")
+        self._runner = runner
+        self._http_get = http_get or _urllib_get
+        self._lte_iface_setting = lte_iface
+        self._wg_endpoint_files = wg_endpoint_files
+        self._mono = mono
+        self._now = now
+        self._report: Optional[dict] = None
+        self._lte: Optional[LteLink] = None
+        self._lte_read_at: Optional[float] = None
+
+    def report(self) -> Optional[dict]:
+        return self._report
+
+    async def refresh(self) -> None:
+        try:
+            self._report = await asyncio.to_thread(self._read)
+        except Exception:  # noqa: BLE001 -- a status reading never takes the bridge down
+            logger.exception("network status read failed")
+
+    # Probes ---------------------------------------------------------------
+
+    def _run(self, *argv: str) -> Optional[str]:
+        try:
+            proc = self._runner(list(argv), capture_output=True, text=True,
+                                timeout=PROBE_TIMEOUT_S, check=False)
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.debug("probe %s failed: %s", argv[0], exc)
+            return None
+        if proc.returncode != 0:
+            return None
+        return proc.stdout or ""
+
+    def _read(self) -> dict:
+        devices = parse_nmcli_devices(self._run("nmcli", "-t", "-f", "DEVICE,TYPE", "dev") or "")
+        default_routes = parse_default_routes(self._run("ip", "route", "show", "default") or "")
+        lte_iface = self._lte_iface_setting or self._auto_lte_iface(default_routes)
+        in_use, via_tunnel = self._in_use(devices, lte_iface)
+        report = NetworkReport(
+            in_use=in_use,
+            via_tunnel=via_tunnel,
+            wifi=self._wifi(devices),
+            lte=self._lte_reading(default_routes),
+            measured_at=self._now(),
+        )
+        return report.model_dump(mode="json")
+
+    @staticmethod
+    def _auto_lte_iface(default_routes: Iterable[tuple[Optional[str], Optional[str]]]) -> Optional[str]:
+        for _gw, dev in default_routes:
+            if dev and dev.startswith(LTE_IFACE_PREFIXES):
+                return dev
+        return None
+
+    def _in_use(self, devices: dict[str, str], lte_iface: Optional[str]) -> tuple[UplinkKind, Optional[bool]]:
+        try:
+            addr = self._broker_local_addr()
+        except Exception:  # noqa: BLE001
+            addr = None
+        if not addr:
+            return "unknown", None
+        iface = parse_ip_addr(self._run("ip", "-o", "addr") or "").get(addr)
+        if iface is None:
+            return "unknown", None
+        ap_mode = parse_ap_interfaces(self._run("iw", "dev") or "")
+        if devices.get(iface) == "wireguard" or iface.startswith("wg"):
+            under = self._tunnel_underlay()
+            if under is None or under == iface:
+                return "unknown", True
+            return kind_of_interface(under, devices, lte_iface, ap_mode), True
+        return kind_of_interface(iface, devices, lte_iface, ap_mode), False
+
+    def _tunnel_underlay(self) -> Optional[str]:
+        endpoint = None
+        files = self._wg_endpoint_files
+        if files is None:
+            files = _default_wg_endpoint_files()
+        for path in files:
+            try:
+                endpoint = parse_wg_endpoint(Path(path).read_text(encoding="utf-8", errors="replace"))
+            except OSError:  # missing, or root's alone
+                continue
+            if endpoint:
+                break
+        target = endpoint or ROUTE_ESTIMATE_TARGET
+        return parse_route_dev(self._run("ip", "route", "get", target) or "")
+
+    def _wifi(self, devices: dict[str, str]) -> Optional[WifiLink]:
+        if "wifi" not in devices.values():
+            return None
+        text = self._run("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,FREQ", "dev", "wifi", "list",
+                         "--rescan", "no")
+        return parse_wifi_list(text or "") or WifiLink()
+
+    def _lte_reading(self, default_routes: list[tuple[Optional[str], Optional[str]]]) -> Optional[LteLink]:
+        now = self._mono()
+        if self._lte_read_at is not None and now - self._lte_read_at < LTE_POLL_INTERVAL_S:
+            return self._lte
+        self._lte_read_at = now
+        source = self._lte_source
+        if source == "auto":
+            modem_host = urllib.parse.urlsplit(self._lte_url).hostname
+            source = "zte" if any(
+                gw == modem_host and dev and dev.startswith(LTE_IFACE_PREFIXES)
+                for gw, dev in default_routes) else "none"
+        if source == "zte":
+            self._lte = self._read_zte()
+        elif source == "modemmanager":
+            text = self._run("mmcli", "-m", "any", "-J")
+            self._lte = (parse_mmcli(text) if text else None) or LteLink(source="modemmanager")
+        else:
+            self._lte = None
+        return self._lte
+
+    def _read_zte(self) -> LteLink:
+        try:
+            body = self._http_get(self._lte_url + ZTE_QUERY,
+                                  {"Referer": self._lte_url + "/index.html"},
+                                  LTE_HTTP_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 -- the dongle is unplugged, asleep or busy
+            logger.debug("ZTE status read failed: %s", exc)
+            body = ""
+        return parse_zte(body) or LteLink(source="zte")

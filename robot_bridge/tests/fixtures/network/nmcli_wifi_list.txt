@@ -1,0 +1,4 @@
+*:wifi_PICT:77:5240 MHz
+ :wifi_ROVER:54:2437 MHz
+ :Neighbour 5G:31:5745 MHz
+ ::20:2412 MHz

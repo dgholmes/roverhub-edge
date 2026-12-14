@@ -1,0 +1,7 @@
+wlP1p1s0:wifi
+enP8p1s0:ethernet
+enx00e04c680ac7:ethernet
+usb0:ethernet
+wg0:wireguard
+p2p-dev-wlP1p1s0:wifi-p2p
+lo:loopback

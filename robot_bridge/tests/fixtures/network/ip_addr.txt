@@ -1,0 +1,6 @@
+1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+2: enP8p1s0    inet 192.168.5.10/24 brd 192.168.5.255 scope global noprefixroute enP8p1s0\       valid_lft forever preferred_lft forever
+4: wlP1p1s0    inet 10.0.12.116/24 brd 10.0.12.255 scope global dynamic noprefixroute wlP1p1s0\       valid_lft 80000sec preferred_lft 80000sec
+5: enx00e04c680ac7    inet 192.168.1.5/24 brd 192.168.1.255 scope global noprefixroute enx00e04c680ac7\       valid_lft forever preferred_lft forever
+6: usb0    inet 192.168.0.176/24 brd 192.168.0.255 scope global dynamic noprefixroute usb0\       valid_lft 80000sec preferred_lft 80000sec
+7: wg0    inet 10.66.0.2/24 scope global wg0\       valid_lft forever preferred_lft forever
