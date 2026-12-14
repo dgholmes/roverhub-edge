@@ -213,6 +213,8 @@ class SudoDroppingRunner:
 
 @pytest.fixture
 def world(tmp_path, make_config):
+    if getattr(os, "geteuid", lambda: 1)() == 0:
+        pytest.skip("as root the helper ignores its test hooks and would change the real /etc and NetworkManager")
     etc = tmp_path / "etc" / "roverhub"
     (etc / "system-connections").mkdir(parents=True)
     key = ec.generate_private_key(ec.SECP256R1())
@@ -233,8 +235,11 @@ def world(tmp_path, make_config):
             {"name": "rover_WIFI", "uuid": ROVER_UUID, "active": False, "ssid": "rover_WIFI", "priority": -10},
         ]}), encoding="utf-8")
 
+    # The stub directory first on PATH: the helper calls `systemctl` by name
+    # (no hook), and on Linux that must not be the real one.
     env = dict(os.environ, ROVERHUB_ETC=str(etc), ROVERHUB_NMCLI=progs["nmcli"],
-               ROVERHUB_SYSTEMD_RUN=progs["systemd-run"], PYTHONUTF8="1")
+               ROVERHUB_SYSTEMD_RUN=progs["systemd-run"], PYTHONUTF8="1",
+               PATH=str(stub_dir) + os.pathsep + os.environ.get("PATH", ""))
     runner = SudoDroppingRunner(progs, env)
     net = RobotNetwork(NetPaths(net_bin=Path(NET_BIN), key_pub=etc / "wifi-key.pub",
                                 saved=etc / "wifi-saved.json", last_change=etc / "wifi-last-change"),

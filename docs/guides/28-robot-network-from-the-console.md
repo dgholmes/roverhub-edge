@@ -370,8 +370,11 @@ Coming in a later phase. It waits on the AP-mode spike (§4 step 6).
 
 ## 4. Testing at the site
 
-One pass, in order, on rover-jetson. **Robot idle, someone at the robot** for steps 1, 3, 5 and 6: they
+One pass, in order, on rover-jetson. **Robot idle, someone at the robot** for steps 1, 2, 3, 4 and 6: they
 restart the bridge or drop the robot's WiFi, and only the person at the robot can stop it if something moves.
+**Before any step that drops the WiFi** (2, 3, 4, 6), check LTE answers on its own, so the robot has somewhere to
+go: `ip -4 route show default` names the LTE interface (`usb2` for the ZTE stick, metric 700), then
+`ping -I <lte iface> -c 3 1.1.1.1` must answer. If it doesn't, stop: guide 21 §3.
 Use SSH through the tunnel (`ssh rover@10.66.0.2`, your computer's WireGuard on) throughout. In the office,
 `10.0.12.116` also works, but not for steps 3, 5 and 6.
 
@@ -393,15 +396,20 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
       ssh rover@10.66.0.2 'cd ~/roverhub/roverhub-edge && git fetch -q origin && git checkout feat/robot-network \
         && cd ~/roverhub/shared && git fetch -q origin && git checkout feat/robot-network'
       ```
-   3. **Deploy** from the computer that has the branch checked out in `roverhub-edge` and `shared` (on the
-      office PC, `.worktrees/net/`; on the Mac, `git checkout feat/robot-network` in both first):
+   3. **Deploy.** On the office PC, from the root repo in Git Bash. The worktree has no venv of its own, so point
+      the script at the main checkout's venv, and `PYTHONPATH` at the worktrees so the tests import the
+      branch's `shared/` (0.0.52), not the main checkout's:
       ```bash
+      git -C .worktrees/net/roverhub-edge submodule update --init     # once: two tests read the vendored SDK
+      LOCAL_PYTHON="$PWD/roverhub-edge/robot_bridge/.venv/Scripts/python.exe" \
+      PYTHONPATH="$(cygpath -w "$PWD/.worktrees/net")" \
       EDGE_HOST=10.66.0.2 .worktrees/net/roverhub-edge/scripts/update_edge.sh
       ```
-      It runs the full edge suite first (long). In a worktree the vendored SDK submodule is not checked out,
-      so two tests that read it fail, and the deploy stops. Run
-      `git -C .worktrees/net/roverhub-edge submodule update --init` once. Or, if the suite already passed on
-      this commit, use `SKIP_TESTS=1`.
+      It runs the full edge suite first, which takes 45 min or more on the office PC. **The full suite has not
+      been run on this branch's final commit yet**, so let it run. `SKIP_TESTS=1` skips it, and the device's own
+      import check too: use it only if you accept deploying untested code. On the Mac instead:
+      `git checkout feat/robot-network` in `roverhub-edge` and `shared`, then
+      `EDGE_HOST=10.66.0.2 roverhub-edge/scripts/update_edge.sh` (its own venv and sibling `shared/` resolve).
    4. **Restart the bridge:** `ssh -t rover@10.66.0.2 'sudo systemctl restart roverhub-bridge'`.
    5. **The console on the same branch.** Schema 0.0.52 means the backend the console talks to must run this
       branch: the dev backend on your laptop. On the laptop, in each of `shared`, `roverhub-backend` and
@@ -417,7 +425,7 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
    *If not:* a FAIL names the step. A bridge that will not start: `journalctl -u roverhub-bridge -n 50`. To go
    back: `git checkout master` in both device repos, then `update_edge.sh` from master and restart the bridge.
 
-2. **Phase 1: network status** (§1.6).
+2. **Phase 1: network status** (§1.6). Robot idle, someone at the robot; LTE checked first (above).
    1. Fleet › rover-jetson › Edge device › **Network**: WiFi `wifi_PICT` **In use**, LTE **Standby**, header
       `tunnel up`.
    2. Robot idle, over the tunnel: `ssh -t rover@10.66.0.2 'sudo nmcli device disconnect wlP1p1s0'`. Within
@@ -445,22 +453,25 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
    `--remove` (§2.6) if needed, and `sudo systemctl disable --now roverhub-net-failover` takes the watchdog out
    (guide 21 §6).
 
-4. **Saved WiFi from the console.** Robot idle, nobody holding control, no E-Stop.
+4. **Saved WiFi from the console.** Robot idle, someone at the robot, nobody holding control, no E-Stop; LTE
+   checked first (above). One phone is enough.
    1. **Save** your phone's hotspot (turn it on near the robot) under Add a network. Use an ASCII password.
       *Success:* "… saved"; the list shows it **In range**, "added … by you". *If not:* §2.5.
    2. **Switch now…** to it. *Success:* the robot drops off for 10–30 s and comes back with **Last change**
       `wifi_PICT → <phone> · switched`. The phone shows the robot as a connected device.
-   3. Save a second WPA2 network that is in range, not the phone's (a second phone's hotspot, or a site
-      network), with a deliberately **wrong password**, and **Switch now…** to it. *Success:* within
-      about 1–2 min the robot is back on the previous network, and **Why:** says `wrong password`.
-   4. **Switch now…** back to `wifi_PICT`. *Success:* `switched`, and Network shows `wifi_PICT` **In use**.
-   5. **No password anywhere.** In an `ssh -t rover@10.66.0.2` session (`read -s` keeps the passwords off the
+   3. **Switch now…** back to `wifi_PICT`. *Success:* `switched`, and Network shows `wifi_PICT` **In use**.
+   4. **A wrong password, the way it happens in life:** change the hotspot's password on the phone (keep its
+      name), leave the console's saved copy as it is, and **Switch now…** to the phone. *Success:* within about
+      1–2 min the robot is back on `wifi_PICT`, with **Why:** `wrong password` or `could not join`. Which one
+      depends on how NetworkManager reports a rejected key (a refusal, or the 30 s timeout). Write down which
+      one you got. Then set the phone's password back.
+   5. **No password anywhere.** In an `ssh -t rover@10.66.0.2` session (`read -s` keeps the password off the
       screen and out of the shell history):
       ```bash
-      read -rs P1; read -rs P2        # type the two passwords used in 4.1 and 4.3, each then Enter
-      sudo journalctl --since today | grep -c -F -e "$P1" -e "$P2"
-      cat /etc/roverhub/wifi-saved.json /etc/roverhub/wifi-last-change | grep -c -F -e "$P1" -e "$P2"
-      unset P1 P2
+      read -rs P1                     # type the hotspot password saved in 4.1, then Enter
+      sudo journalctl --since today | grep -c -F -e "$P1"
+      cat /etc/roverhub/wifi-saved.json /etc/roverhub/wifi-last-change | grep -c -F -e "$P1"
+      unset P1
       ```
       *Success:* `0` and `0`. The whole journal since this morning is searched (the bridge, `sudo`,
       `roverhub-net` and the switch unit included). Note: two filters like `-t` and `-u` in one `journalctl` must
@@ -488,7 +499,10 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
    robot off WiFi, so do it **only over the tunnel or LTE** (`ssh -t rover@10.66.0.2`), never over a WiFi
    address. The watchdog moves the robot to LTE when its WiFi leaves.
    1. Before: `nmcli -t -f NAME,DEVICE connection show --active` shows `wifi_PICT` on `wlP1p1s0`;
-      `cat /sys/module/rtl8822ce/parameters/rtw_power_mgnt` is `0`.
+      `cat /sys/module/rtl8822ce/parameters/rtw_power_mgnt` is `0`; `dpkg -s dnsmasq-base | grep Status` says
+      `install ok installed`. NetworkManager's `ipv4.method shared` hands out addresses with dnsmasq. Without
+      it the AP fails for that reason alone, which says nothing about the driver: install it first (needs
+      internet).
    2. Bring up a test AP (a throwaway password: it lands in the shell history):
       ```bash
       sudo nmcli connection add type wifi ifname wlP1p1s0 con-name spike-ap autoconnect no ssid RoverHub-spike \
@@ -500,7 +514,9 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
       iw dev wlP1p1s0 info          # "type AP", channel 6
       ```
       *If `connection up` fails:* save `journalctl -u NetworkManager --since -5min` and `dmesg | tail -50`.
-      That is the spike's answer: AP mode does not work on this driver. Go to step 6.5.
+      A dnsmasq or DHCP error there is a setup problem, not the answer: fix it and try again. A driver or
+      `wlP1p1s0` error (AP mode not supported, the interface failing to start) is the spike's answer: AP mode
+      does not work on this driver. Go to step 6.5.
    3. Join `RoverHub-spike` from the Mac and from a phone. Each gets a `10.88.2.x` address. On the Mac:
       `ping -c 600 10.88.2.1 | tail -3` (10 minutes), with the console showing the robot's video the whole time.
       Note the loss, the longest gap, and whether the phone stays joined.
