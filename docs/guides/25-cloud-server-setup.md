@@ -770,12 +770,16 @@ readable.
 | Mac: `id_ed25519 already exists. Overwrite (y/n)?` | the Mac already has a key | answer **n**, use the existing key (§11.1) |
 | A screenshot showed WireGuard's `PrivateKey` | the edit window shows it | discard that tunnel, make a new one, send only the public key as text (§11.1) |
 | Adding a device stopped every tunnel | `wg syncconf` without the private key | fixed in `add-peer.sh` (root `2f21213`); recover with `wg set wg0 private-key /etc/wireguard/wg0.key` (§9.1) |
-| `deploy.sh: No such file or directory` | the server's root checkout was on `master` | `git checkout --detach origin/feat/cloud-hosting` first (§9.4) |
+| `deploy.sh: No such file or directory` | the server's root checkout was on a branch, not detached | `git checkout --detach origin/master` first (§9.4; cloud hosting is on `master` since 2026-12-13) |
+| `deploy.sh` refuses: "local edits" | someone changed a file in `/opt/roverhub/src` by hand | commit the change in the repo, push it, then on the server `git checkout -- <file>` and deploy again |
 | compose warns `"AUTH_SECRET" variable is not set` | a manual compose command without `--env-file` | add `--env-file /opt/roverhub/cloud.env`; harmless (§12.1) |
 | Site says "No accounts yet" | empty data disk | copy the data (§10) or `create-owner` (§12.3) |
 | Browser "Not secure" before the deploy | nothing listening on 80/443 yet | deploy; Caddy gets the certificates (§6) |
 | `smoke.sh`: `cannot resolve roverhub.pictlab.co.kr` | Git Bash on Windows | `SMOKE_IP=211.188.60.30 infra/cloud/smoke.sh …` (§9.6) |
 | `ssh root@211.188.60.30` times out | by design since §11.4 | tunnel on, `ssh root@10.66.0.1` |
+| Robots online, video plays, but the console shows no live data (telemetry, state, robot "offline"); Caddy logs `dial tcp …:9001: connect: connection refused` for `/mqtt` | Mosquitto's websockets listener tried IPv6, which the container doesn't have, and opened nothing. Robots use 1883 and video doesn't use the broker, so only the browser broke | fixed in `infra/cloud/mosquitto.conf` (`socket_domain ipv4` on `listener 9001`, root `d00fcd1`, 2026-12-14). Check: `$C exec caddy wget -qO- http://mosquitto:9001/` says `Invalid argument`, not `Connection refused` |
+| The in-server smoke test right after a deploy: `/api/healthz` and `/api/robots` → 502 | the backend was still starting | wait ~30 s; the outside smoke test (§9.6) is the one that counts |
+| A data snapshot before a deploy stops with `tar: data: file changed as we read it` | the backend writes while `tar` reads | not an error (exit 1): `tar … || [ $? -eq 1 ]`. Don't stop the backend for it |
 
 ## Checks
 
@@ -788,6 +792,7 @@ readable.
 | Disks | `lsblk` | `vda` 50G, `vdb` 100G |
 | Data disk encrypted and mounted | `findmnt /opt/roverhub/data; cryptsetup status roverhub-data` | `/dev/mapper/roverhub-data`, LUKS2 |
 | Services | `$C ps` (§12) | 5 services `Up` |
+| Browser live data | `$C exec caddy wget -qO- http://mosquitto:9001/` | `Invalid argument` (it answers), never `Connection refused` |
 | Accounts | `$C exec -T backend python -m auth.manage list` | the copied users |
 | ACG | console, `pict-lab-01` › Modify ACG | `roverhub` only, no TCP 22 |
 | Protection | console, server and storage details | termination protection Enable; storage return protection Enable |

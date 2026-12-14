@@ -19,6 +19,26 @@ video included. The exhibition router stays local: the booth always has its own 
 The WireGuard tunnel is the same one the Mac and office PC use for the server (guide 25 §9.1, §11). Tailscale
 (guide 21 §5) is not used.
 
+### Which networks work
+
+Both modes need the **robot computer to have internet**, from any network. Cloud mode and dev mode through
+the tunnel both go through the server.
+
+| The robot computer is on | cloud | dev (your computer) |
+|---|---|---|
+| the office WiFi | ✅ | ✅ directly |
+| a site's WiFi with internet | ✅ | ✅ through the tunnel |
+| LTE (`usb0`, the USB modem) | ✅ | ✅ through the tunnel |
+| a network **without** internet (the robot's own `rover_WIFI`, a closed site network) | ❌ | ❌ only if your computer's address on that network is in the broker switch's list (§4.2 step 6) |
+
+- **The robot computer must know the site's WiFi before you go.** Save it on the robot in advance:
+  `sudo nmcli dev wifi connect "<name>" password "<password>"` (you type the password; it never goes in a
+  file or chat). Without that, LTE is its only way out.
+- **Your computer needs internet too** (site WiFi or a phone hotspot), with its WireGuard tunnel on.
+- With WiFi and LTE both up, the robot uses WiFi (route metric 600 against LTE's 700). Nothing yet moves
+  it to LTE when the WiFi is up but has no internet: the network failover (guide 21) is not installed on
+  rover-jetson.
+
 ## 1. Addresses
 
 | tunnel address | who |
@@ -51,8 +71,8 @@ sudo roverhub-mode dev        # back to the dev computers
 **After a switch.** In cloud mode the robot shows on `https://roverhub.pictlab.co.kr` and leaves the dev
 console. In dev mode it shows on whichever dev computer the broker switch found.
 
-**Moving back to the local network.** If the robot started dev mode over LTE and WiFi comes back, it stays on
-the tunnel. That works, just through the server. Nothing moves a connected robot on its own: with the
+**Moving back to the local network.** If the robot started dev mode over LTE and WiFi comes back, the tunnel
+moves back to WiFi by itself (`90-roverhub-wg-roam`, §4.2 step 3), but the bridge stays on the tunnel's broker. That works, just through the server. Nothing moves a connected robot on its own: with the
 robot idle, `sudo systemctl restart roverhub-bridge` makes it reconnect, now to the computer on the local
 network.
 
@@ -61,7 +81,12 @@ network.
 Fleet › the robot › **Edge device** › **Connection** shows the mode, the tunnel, and the last switch with its
 outcome. The button under it, **Move to the cloud…** or **Move to the site network…**, asks for a confirm and
 then does the same switch as `sudo roverhub-mode cloud|dev` above. Needs schema 0.0.49 on the robot and on
-the backend the console uses, and the `configure` permission (engineers).
+the backend the console uses (the cloud server runs it since 2026-12-14), and the `configure` permission
+(engineers).
+
+The button sends a command **down** to the robot. While the robot's link is down, or only works one way,
+the console says "Not switched: No response from the robot after 15s" and nothing happened on the robot.
+Press it again once the robot shows online and steady.
 
 What happens:
 
@@ -113,7 +138,7 @@ on the live server without restarting the tunnel:
 
 ```bash
 ssh root@10.66.0.1
-cd /opt/roverhub/src && git fetch -q && git checkout --detach origin/feat/cloud-hosting
+cd /opt/roverhub/src && git fetch -q && git checkout --detach origin/master
 infra/cloud/wireguard/apply-peer-rules.sh --print   # read what it will do
 infra/cloud/wireguard/apply-peer-rules.sh
 iptables -S RH-WG-FWD
@@ -148,6 +173,23 @@ automated.
 
 Check from either computer, tunnel on: `ping 10.66.0.1` answers.
 
+**Another team member's computer.** Someone who only uses the cloud console needs nothing but an account
+on it (made by an owner, §12.3 of guide 25). Someone who runs their own dev stack, and wants robots to reach
+it, also needs:
+
+1. WireGuard on their computer, and a key pair made there. They send **only the public key**.
+2. A tunnel address from `10.66.0.12`–`.29`, registered on the server:
+   `ssh root@10.66.0.1 roverhub-add-peer <name> '<public key>' 10.66.0.12`.
+3. Their tunnel to the server (guide 25 §11) with `AllowedIPs = 10.66.0.0/24`, then steps 3–5 above
+   (firewall, the same dev keys).
+4. Their addresses in each robot's broker switch: §4.2 step 6 again, with their local address added to the
+   local ones and their tunnel address to the tunnel ones.
+
+**Which dev computer a robot picks.** Within the tunnel addresses the robot keeps the one it has while it
+answers, else the first in the list that does. So with the office PC (`.11`) listed before the Mac (`.10`), a
+robot on LTE goes to the office PC whenever it is running. Before a site trip with the Mac, either stop the
+office PC's dev stack (or its tunnel), or run step 6 with the Mac's tunnel address first.
+
 ### 4.2 Each robot (once): rover-jetson shown, robot idle
 
 1. **Deploy master** (from Git Bash in the root repo, as for any update; it does not restart the bridge, so
@@ -173,6 +215,11 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
      (`CONFIG_WIREGUARD` is not set), so the installer adds `wireguard-go` there and names it for `wg-quick` in a systemd drop-in (Ubuntu installs it as `/usr/bin/wireguard`, which `wg-quick` would not find);
    - makes the robot's key pair and prints its **public** key;
    - brings the tunnel up;
+   - on a userspace tunnel (the Jetson), installs `/etc/NetworkManager/dispatcher.d/90-roverhub-wg-roam`.
+     `wireguard-go` keeps sending from the network it last used; when WiFi goes off or comes back, the hook
+     restarts the tunnel so it moves over. Without it, the tunnel goes one-way after a network change
+     (measured 2026-12-14, §5);
+   - replaces perception's service file if it predates modes, so a switch moves perception too;
    - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
    - runs `roverhub-mode init`. The four connection settings move from `robot_bridge/.env` to
      `robot_bridge/mode-dev.env`, unchanged, and the mode is `dev`. Nothing changes in how the robot behaves;
@@ -197,25 +244,39 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
 
    It prints `1` when the key is in place.
 6. **Tell the broker switch about the tunnel.** **You**, from Git Bash in the root repo (it asks for the
-   robot's sudo password):
+   robot's sudo password; from your home folder it says `No such file or directory`):
 
    ```bash
+   cd ~/Documents/dev/2026/dobot_x1_projects/roverhub_v0
    scripts/demo/install-broker-switch.sh rover@10.0.12.116 "10.0.10.117 10.0.12.22 10.66.0.11 10.66.0.10"
    ```
 
    Local addresses first, tunnel addresses after. A local address that answers always wins over a tunnel
-   one.
+   one. Then restart the bridge once, robot idle: `sudo systemctl restart roverhub-bridge`.
 7. **Try it.** **You**, on the robot:
    - `sudo roverhub-mode cloud`: the robot shows on `https://roverhub.pictlab.co.kr` with video, and leaves the
      dev console;
    - `sudo roverhub-mode dev`: it comes back to the dev console.
 
-   Then the LTE test, robot idle. **Connect through the tunnel first** (`ssh -t rover@10.66.0.2`, your
-   computer's tunnel on): switching the WiFi off drops an office SSH session. Then:
+   Then the LTE test, robot idle and nobody holding control. **Connect through the tunnel first**
+   (`ssh -t rover@10.66.0.2`, your computer's tunnel on; the first time, accept the host key: it is the
+   same robot as `10.0.12.116`). Switching the WiFi off drops an office SSH session. Then:
    - `sudo nmcli radio wifi off`;
-   - in cloud mode, the robot stays on the server;
-   - `sudo roverhub-mode dev`: it reaches your computer through the tunnel, with video;
-   - `sudo nmcli radio wifi on` afterwards.
+   - **expect the robot to lie down.** The broker link is down while the tunnel moves to LTE, and after 30 s
+     the cloud-loss policy safe-stops the robot (`ready`). That is the policy working. Nothing resumes by
+     itself;
+   - within about 30 s the tunnel is up on LTE: `journalctl -t roverhub-wg-roam` shows `route to … now via
+     usb0`, and in cloud mode the robot is back on the server console;
+   - from the server console, **Move to the site network**: it reaches your computer through the tunnel,
+     with video;
+   - `sudo nmcli radio wifi on` afterwards. **NetworkManager remembers "off", across reboots too.** If you
+     lose your way in, a reboot won't bring the WiFi back: get in through the tunnel (retry until it answers)
+     or with a keyboard and monitor on the robot computer.
+
+   Measured on rover-jetson, 2026-12-14: LTE `usb0` alone 100–650 ms to the internet, the tunnel over it
+   mostly steady with gaps of ~20 s. Before the roaming hook, the same test left the tunnel one-way (the
+   robot sent, almost nothing came back), the bridge connected and dropped every minute, and the console's
+   switch never reached the robot.
 
 rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `10.66.0.3`, peer name
 `rover-pi`, and its own entry in the server's `DEVICE_KEYS`.
@@ -231,6 +292,9 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 | Video plays in the dev console only on the local network | your computer's `AllowedIPs` is still `10.66.0.1/32` |
 | Installer stops at `wg-quick@wg0`; `journalctl -u wg-quick@wg0` says the `wireguard` type is unknown | the kernel has no WireGuard and `wg-quick` found no userspace one. Ubuntu's `wireguard-go` package installs it as `/usr/bin/wireguard`, a name `wg-quick` doesn't look for; the installer from 2026-12-14 (evening) writes `/etc/systemd/system/wg-quick@wg0.service.d/userspace.conf` naming it. Update and re-run it. If that older installer ran, it also put a generic Ubuntu kernel and `flash-kernel` on the device. Nothing boots them on a Jetson (`extlinux.conf` still names `/boot/Image`), but remove them: `sudo apt-get purge linux-image-realtime 'linux-image-5.15.0-*-realtime' 'linux-modules-*-realtime' flash-kernel u-boot-tools` |
 | After WiFi goes off (or comes back), the bridge connects and drops every minute; the server can't ping `10.66.0.2`, though the robot still sends | the Jetson's userspace WireGuard (`wireguard-go`) kept sending from the network that went away. `sudo systemctl restart wg-quick@wg0` cures it at once; `install_cloud_mode.sh` from 2026-12-14 installs `/etc/NetworkManager/dispatcher.d/90-roverhub-wg-roam`, which does that whenever the route to the server moves (`journalctl -t roverhub-wg-roam`) |
+| The robot lay down after the WiFi went off or the mode changed | the broker link was down 30 s and the cloud-loss policy safe-stopped it (`journalctl -u roverhub-bridge -g cloud_loss`). Expected during a network change; stand it up from the console once it's back |
+| Console: "Not switched: No response from the robot after 15s" | the command never reached the robot: its link is down or one-way. On the server, `ping 10.66.0.2`; if it fails while the robot still shows traffic, see the row above about WiFi going off |
+| The cloud console shows robots offline and no telemetry, but video plays | the server's broker isn't taking browser connections: guide 25 §14 (`socket_domain ipv4`) |
 | Console: "perception's installed unit predates connection modes" | perception's service starts `main.py` directly and would stay on the dev broker. Re-run `install_cloud_mode.sh` (same arguments): it installs the current unit and runs init. Then switch again |
 | Console: "not set up for switching from the console" | no sudoers rule, or the bridge started before it was installed. `sudo -l -U rover` should list `roverhub-mode request`; if not, re-run `install_cloud_mode.sh`. Then restart the bridge |
 | Console: "the edge computer refused the switch: …" | `roverhub-mode request` failed its checks; the text after the colon is its reason, the same as over SSH |
@@ -243,6 +307,8 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 - [ ] cloud: the robot shows on the server console with video, and not on the dev console
 - [ ] dev on office WiFi: the office PC console, with video
 - [ ] dev on LTE alone (WiFi off): the Mac or office PC console, through the tunnel, with video
+- [ ] after WiFi off and back on, `journalctl -t roverhub-wg-roam` shows one restart each way and the
+      server can `ping 10.66.0.2` within 30 s
 - [ ] a switch to a mode that can't connect reverts within about 60 s and says why
 - [ ] a reboot keeps the mode
 - [ ] Fleet › Edge device › Connection shows the mode and "Move to the cloud…" is enabled on an idle robot
