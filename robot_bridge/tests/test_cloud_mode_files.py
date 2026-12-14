@@ -284,7 +284,11 @@ def test_installer_dry_run_prints_steps_without_running_them():
     out = r.stdout
     assert "Endpoint = 203.0.113.7:51820" in out
     assert "PublicKey = " + "A" * 43 + "=" in out
-    assert "apt-get install -y wireguard-tools nftables" in out
+    assert "pkgs wireguard-tools nftables" in out
+    # Every install skips recommends: wireguard-tools' pulled a generic kernel
+    # image and flash-kernel onto rover-jetson (2026-12-14).
+    installs = re.findall(r"apt-get install [^;}|\n]*", out)
+    assert installs and all("--no-install-recommends" in i for i in installs), installs
     assert "CLOUD_MQTT_URL='mqtt://10.66.0.1:1883'" in out
     assert "Address = 10.66.0.2/24" in out and "AllowedIPs = 10.66.0.0/24" in out
     assert "install -m 644 /dev/stdin /etc/roverhub/go2rtc-cloud.conf" in out
@@ -320,3 +324,40 @@ def test_installer_refuses_bad_arguments(args):
     r = subprocess.run([BASH, SCRIPT.as_posix(), "--dry-run", *args],
                        capture_output=True, text=True, timeout=30)
     assert r.returncode != 0
+
+
+def _package_step(tmp_path, *, kernel_has_wireguard):
+    """Run the installer's step 1 (packages) with stub apt-get and modprobe;
+    returns the apt-get calls."""
+    out = subprocess.run(
+        [BASH, SCRIPT.as_posix(), "--dry-run", "A" * 43 + "=", "203.0.113.7"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    step = out[out.index("# 1. Packages"):out.index("# 2. The device key pair")]
+    # Stubs as shell functions (a stub dir on PATH breaks on Windows, where its
+    # C:/ path holds a colon), and an empty PATH: no wg, nft or wireguard-go,
+    # so every install runs.
+    stubs = (
+        'apt-get() { echo "$*" >> apt.log; }\n'
+        f"modprobe() {{ return {0 if kernel_has_wireguard else 1}; }}\n"
+        "export PATH=/nonexistent\n"
+    )
+    r = subprocess.run([BASH, "-c", stubs + step], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    log = tmp_path / "apt.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_installer_adds_wireguard_go_for_a_kernel_without_wireguard(tmp_path):
+    # NVIDIA's Jetson kernel has CONFIG_WIREGUARD unset: wg-quick needs wireguard-go.
+    calls = _package_step(tmp_path, kernel_has_wireguard=False)
+    assert calls == ["install -y --no-install-recommends wireguard-tools nftables",
+                     "install -y --no-install-recommends wireguard-go"], calls
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_installer_skips_wireguard_go_when_the_kernel_has_it(tmp_path):
+    calls = _package_step(tmp_path, kernel_has_wireguard=True)
+    assert calls == ["install -y --no-install-recommends wireguard-tools nftables"], calls

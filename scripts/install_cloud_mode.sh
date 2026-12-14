@@ -108,9 +108,17 @@ steps() {
     cat <<EOF
 set -euo pipefail
 
-# 1. Packages
-command -v wg >/dev/null && command -v nft >/dev/null \\
-    || { apt-get update && apt-get install -y wireguard-tools nftables; }
+# 1. Packages. --no-install-recommends: wireguard-tools recommends Ubuntu's
+#    \`wireguard\` metapackage, which drags in a generic kernel image and
+#    flash-kernel -- on a Jetson, a kernel nothing boots (2026-12-14, rover-jetson).
+pkgs() { apt-get install -y --no-install-recommends "\$@" || { apt-get update && apt-get install -y --no-install-recommends "\$@"; }; }
+command -v wg >/dev/null && command -v nft >/dev/null || pkgs wireguard-tools nftables
+# A kernel built without WireGuard (NVIDIA's Jetson kernel: CONFIG_WIREGUARD is
+# not set) needs the userspace one. wg-quick falls back to wireguard-go by
+# itself when it cannot make wg0 in the kernel.
+if ! modprobe -nq wireguard 2>/dev/null && [ ! -e /sys/module/wireguard ]; then
+    command -v wireguard-go >/dev/null || pkgs wireguard-go
+fi
 
 # 2. The device key pair: made once, kept on re-runs. Only the public half is
 #    ever shown.
