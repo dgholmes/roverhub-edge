@@ -2393,14 +2393,18 @@ class CommandSender:
         a WiFi change or a connection mode switch is under way. The helper
         schedules the change 5 s later in its own unit, so this ack gets out
         first; the outcome reaches the console in wifi_last_change."""
+        # The file reads first: from the busy check to the helper's request
+        # there is no await, so nothing can take the robot in between.
+        mode_pending = await asyncio.to_thread(self._mode_switch_pending)
+        wifi_last = await asyncio.to_thread(net.last_change)
         busy = self.connection_mode_busy_reason("switching the robot's WiFi")
         if busy is not None:
             raise SdkExecutionError(busy)
-        if await asyncio.to_thread(self._mode_switch_pending):
+        if mode_pending:
             raise SdkExecutionError(
                 "REJECTED_WIFI_CHANGE_PENDING: the robot's connection mode is being switched -- wait until it "
                 "is done")
-        if _recently_pending(await asyncio.to_thread(net.last_change)):
+        if _recently_pending(wifi_last):
             raise SdkExecutionError(
                 "REJECTED_WIFI_CHANGE_PENDING: a WiFi switch is under way -- wait until it is done")
         report = self._latest_network()

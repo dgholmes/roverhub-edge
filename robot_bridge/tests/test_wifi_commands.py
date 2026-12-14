@@ -365,3 +365,16 @@ def test_an_expired_save_is_acked_without_its_sealed_password():
     assert len(acks) == 1 and SECRET_CT not in acks[0]
     assert json.loads(acks[0])["params"] == {"ssid": "Cafe", "security": "wpa-psk", "hidden": False,
                                              "sealed": "withheld"}
+
+
+async def test_works_with_the_robot_link_down(make_config, paths):
+    """Adding a network to a device whose robot is off or uncabled is the
+    normal setup case: nothing here needs the robot."""
+    assert SafetyManager(make_config()).check("SAVE_WIFI", False, None, initiated_by="engineer-1").approved
+    net = RobotNetwork(paths, runner=FakeRunner({REQ: _ok(saved="Cafe")}))
+    net.console_wifi = True
+    sender = CommandSender(_StubAdapter(raise_on_get_state=True), SafetyManager(make_config()), lambda c: None,
+                           battery_percent_provider=lambda: None, cmd_timeout_s=10.0, robot_network=net,
+                           network_report=_report)
+    result = await sender.handle_command(_cmd("SAVE_WIFI", _save_params()))
+    assert result.current_stage == "execution_completed", result.failure_reason
