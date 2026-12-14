@@ -1,7 +1,12 @@
 wlP1p1s0:wifi
 enP8p1s0:ethernet
-enx00e04c680ac7:ethernet
 usb0:ethernet
-wg0:wireguard
+wg0:tun
+docker0:bridge
+enx00e04c680ac7:ethernet
 p2p-dev-wlP1p1s0:wifi-p2p
+l4tbr0:bridge
+can0:can
+usb1:ethernet
+usb2:ethernet
 lo:loopback

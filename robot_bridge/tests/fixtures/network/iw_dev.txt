@@ -1,0 +1,9 @@
+phy#0
+	Interface wlP1p1s0
+		ifindex 2
+		wdev 0x1
+		addr f0:68:e3:7f:48:7d
+		ssid wifi_PICT
+		type managed
+		channel 48 (5240 MHz), width: 80 MHz, center1: 5210 MHz
+		txpower 12.00 dBm

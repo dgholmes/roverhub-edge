@@ -1,16 +1,21 @@
 """The device's network as the bridge reads it without root (schema 0.0.51,
 network_status.py): which link reaches the console, the WiFi it is on, and the
 LTE modem's own readings. Every command is faked here by argv
-(tests/fixtures/network/). From rover-jetson's read-only recon of 2026-12-14:
-the connected `nmcli` row, the interface names and addresses, and the ZTE
-values (LTE, signalbar 5, rsrp -96, rssi -61, snr -1.8, KT, ppp_connected).
-Reconstructed in the tools' documented formats, not captured: the ZTE reply's
-exact JSON (its keys are the query's cmd names), the login page, the mmcli
-JSON, `ip -o addr`, the other nmcli rows and `iw dev`.
+(tests/fixtures/network/).
+
+Real read-only captures from rover-jetson, 2026-12-14: nmcli_wifi_list.txt,
+nmcli_dev.txt (DEVICE and TYPE of `nmcli -t dev`; wg-quick's wg0 is "tun"),
+ip_addr.txt, ip_route_get_1111.txt, iw_dev.txt and zte_ok.json (the ZTE
+dongle's reply body, verbatim). Reconstructed in the tools' documented
+formats: ip_route_default.txt, ip_route_get_wg.txt (documentation address
+203.0.113.7, not the real server), zte_blank.json, zte_login.html,
+mmcli_modem.json.
 
 Spec: the root repo's
 docs/superpowers/specs/2026-12-14-robot-network-status-wifi-and-hotspot-design.md §7.1."""
+import asyncio
 import subprocess
+import threading
 from pathlib import Path
 
 from shared.schemas.bridge_status import NetworkReport
@@ -44,13 +49,17 @@ class FakeRunner:
     def __init__(self, outputs: dict, raises: Exception | None = None):
         self.outputs = outputs
         self.raises = raises
+        self.failing: set[tuple] = set()  # argv that time out
         self.calls: list[tuple] = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(tuple(argv))
-        assert "timeout" in kwargs, "every probe has its own timeout"
+        # nmcli waits on NetworkManager: 3 s. Everything else: 2 s.
+        assert kwargs.get("timeout") == (3.0 if argv[0] == "nmcli" else 2.0), (argv, kwargs)
         if self.raises is not None:
             raise self.raises
+        if tuple(argv) in self.failing:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         out = self.outputs.get(tuple(argv))
         if out is None:
             return subprocess.CompletedProcess(argv, 1, "", "not faked")
@@ -63,6 +72,7 @@ def _jetson_outputs(extra: dict | None = None) -> dict:
         NM_DEV: _fix("nmcli_dev.txt"),
         NM_WIFI: _fix("nmcli_wifi_list.txt"),
         ROUTE_DEFAULT: _fix("ip_route_default.txt"),
+        IW_DEV: _fix("iw_dev.txt"),
     }
     out.update(extra or {})
     return out
@@ -74,7 +84,7 @@ def test_parse_wifi_list_connected():
     link = parse_wifi_list(_fix("nmcli_wifi_list.txt"))
     assert link is not None
     assert link.ssid == "wifi_PICT"
-    assert link.signal_pct == 77
+    assert link.signal_pct == 79
     assert link.band_ghz == 5.0
 
 
@@ -104,15 +114,15 @@ def test_parse_wifi_list_bands_and_bad_fields():
 def test_zte_parse_ok():
     lte = parse_zte(_fix("zte_ok.json"))
     assert lte is not None
-    assert lte.bars == 5
-    assert lte.rsrp_dbm == -96.0
-    assert lte.snr_db == -1.8
+    assert lte.bars == 4
+    assert lte.rsrp_dbm == -97.0
+    assert lte.snr_db == -2.2
     assert lte.operator == "KT"
     assert lte.network_type == "LTE"
     assert lte.connected is True
     assert lte.source == "zte"
     # Whether the dongle quotes its numbers or not, the reading is the same.
-    unquoted = parse_zte('{"network_type":"LTE","signalbar":5,"lte_rsrp":-96,"lte_snr":-1.8,'
+    unquoted = parse_zte('{"network_type":"LTE","signalbar":4,"lte_rsrp":-97,"lte_snr":-2.2,'
                          '"network_provider":"KT","ppp_status":"ppp_connected"}')
     assert unquoted == lte
 
@@ -152,7 +162,7 @@ def test_parse_mmcli():
 
 def _devices() -> dict:
     return {"wlP1p1s0": "wifi", "enP8p1s0": "ethernet", "enx00e04c680ac7": "ethernet",
-            "usb0": "ethernet", "wg0": "wireguard", "lo": "loopback"}
+            "usb0": "ethernet", "wg0": "tun", "docker0": "bridge", "lo": "loopback"}
 
 
 def test_kind_of_interface():
@@ -165,6 +175,7 @@ def test_kind_of_interface():
     assert kind_of_interface("enP8p1s0", devices, "usb0") == "wired"
     # The tunnel is not a kind by itself: the link under it is.
     assert kind_of_interface("wg0", devices, "usb0") == "unknown"
+    assert kind_of_interface("docker0", devices, "usb0") == "unknown"
     assert kind_of_interface("nope", devices, "usb0") == "unknown"
     assert kind_of_interface("cdc-wdm0", {"cdc-wdm0": "gsm"}, None) == "lte"
 
@@ -185,7 +196,7 @@ async def test_in_use_wifi_direct():
     NetworkReport.model_validate(report)
     assert report["in_use"] == "wifi"
     assert report["via_tunnel"] is False
-    assert report["wifi"] == {"ssid": "wifi_PICT", "signal_pct": 77, "band_ghz": 5.0}
+    assert report["wifi"] == {"ssid": "wifi_PICT", "signal_pct": 79, "band_ghz": 5.0}
     assert report["lte"] is None
 
 
@@ -263,7 +274,7 @@ async def test_zte_get_carries_referer_and_timeout():
     assert "signalbar" in seen["url"] and "ppp_status" in seen["url"]
     assert seen["headers"]["Referer"] == "http://192.168.0.1/index.html"
     assert seen["timeout"] == 2
-    assert status.report()["lte"]["bars"] == 5
+    assert status.report()["lte"]["bars"] == 4
 
 
 async def test_lte_polled_at_most_every_30s():
@@ -282,7 +293,7 @@ async def test_lte_polled_at_most_every_30s():
         now[0] += step
         await status.refresh()
     assert gets == [1000.0]
-    assert status.report()["lte"]["bars"] == 5  # the last reading is kept
+    assert status.report()["lte"]["bars"] == 4  # the last reading is kept
     now[0] += 1.0  # 30 s
     await status.refresh()
     assert gets == [1000.0, 1030.0]
@@ -321,3 +332,77 @@ async def test_hotspot_in_use_when_wifi_is_in_ap_mode():
                            runner=FakeRunner(_jetson_outputs({IW_DEV: iw})))
     await status.refresh()
     assert status.report()["in_use"] == "hotspot"
+
+
+async def test_tunnel_on_rover_jetson_estimates_wifi(tmp_path):
+    """The real capture: wg0 is NM type "tun", wg0.conf is root's, and the
+    route to 1.1.1.1 leaves on the WiFi."""
+    runner = FakeRunner(_jetson_outputs({("ip", "route", "get", "1.1.1.1"): _fix("ip_route_get_1111.txt")}))
+    status = NetworkStatus(lambda: "10.66.0.2", "none", "http://192.168.0.1", runner=runner,
+                           wg_endpoint_files=[tmp_path / "missing.conf"])
+    await status.refresh()
+    assert status.report()["via_tunnel"] is True
+    assert status.report()["in_use"] == "wifi"
+
+
+async def test_failed_device_probe_keeps_the_last_wifi_reading():
+    runner = FakeRunner(_jetson_outputs())
+    status = NetworkStatus(lambda: "10.0.12.116", "none", "http://192.168.0.1", runner=runner)
+    await status.refresh()
+    runner.failing.add(NM_DEV)
+    await status.refresh()
+    assert status.report()["wifi"] == {"ssid": "wifi_PICT", "signal_pct": 79, "band_ghz": 5.0}
+
+
+async def test_failed_wifi_list_probe_keeps_the_last_wifi_reading():
+    runner = FakeRunner(_jetson_outputs())
+    status = NetworkStatus(lambda: "10.0.12.116", "none", "http://192.168.0.1", runner=runner)
+    await status.refresh()
+    runner.failing.add(NM_WIFI)
+    await status.refresh()
+    assert status.report()["wifi"]["ssid"] == "wifi_PICT"
+
+
+async def test_wifi_is_none_when_probes_fail_before_any_read():
+    runner = FakeRunner(_jetson_outputs())
+    runner.failing.add(NM_WIFI)
+    status = NetworkStatus(lambda: "10.0.12.116", "none", "http://192.168.0.1", runner=runner)
+    await status.refresh()
+    assert status.report()["wifi"] is None
+
+
+async def test_failed_route_probe_keeps_the_last_auto_lte_reading():
+    runner = FakeRunner(_jetson_outputs())
+    status = NetworkStatus(lambda: "10.0.12.116", "auto", "http://192.168.0.1", runner=runner,
+                           http_get=lambda url, headers, timeout: _fix("zte_ok.json"))
+    await status.refresh()
+    runner.failing.add(ROUTE_DEFAULT)
+    status._lte_read_at = None  # due again
+    await status.refresh()
+    assert status.report()["lte"]["bars"] == 4
+
+
+async def test_refresh_does_not_overlap():
+    started, release = threading.Event(), threading.Event()
+    outputs = _jetson_outputs()
+
+    class BlockingRunner(FakeRunner):
+        def __call__(self, argv, **kwargs):
+            if not started.is_set():
+                started.set()
+                assert release.wait(5)
+            return super().__call__(argv, **kwargs)
+
+    runner = BlockingRunner(outputs)
+    status = NetworkStatus(lambda: "10.0.12.116", "none", "http://192.168.0.1", runner=runner)
+    first = asyncio.create_task(status.refresh())
+    assert await asyncio.to_thread(started.wait, 5)
+    assert await status.refresh() is None  # in flight: the current report, no second read
+    calls_during = len(runner.calls)
+    release.set()
+    report = await first
+    assert report is not None and report["in_use"] == "wifi"
+    one_read = len(runner.calls)
+    await status.refresh()
+    assert len(runner.calls) == 2 * one_read  # the overlapping call added no probes
+    assert calls_during <= one_read

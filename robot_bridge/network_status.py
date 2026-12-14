@@ -47,7 +47,8 @@ from shared.schemas.bridge_status import LteLink, NetworkReport, UplinkKind, Wif
 
 logger = logging.getLogger(__name__)
 
-PROBE_TIMEOUT_S = 2.0
+PROBE_TIMEOUT_S = 2.0      # ip, iw, mmcli
+NMCLI_TIMEOUT_S = 3.0      # nmcli waits on NetworkManager over D-Bus
 LTE_HTTP_TIMEOUT_S = 2
 LTE_POLL_INTERVAL_S = 30.0
 ROUTE_ESTIMATE_TARGET = "1.1.1.1"
@@ -61,6 +62,9 @@ ZTE_QUERY = ("/goform/goform_get_cmd_process?isTest=false&multi_data=1"
 # enx* USB NIC is deliberately not one.
 LTE_IFACE_PREFIXES = ("usb", "wwan")
 LTE_NM_TYPES = ("gsm", "cdma", "modem", "wwan")
+# NetworkManager shows a wg-quick tunnel (not its own profile) as "tun", as on
+# rover-jetson; "wireguard" is what it shows for a tunnel it manages itself.
+TUNNEL_NM_TYPES = ("tun", "wireguard")
 
 
 def _default_wg_endpoint_files() -> list[Path]:
@@ -321,24 +325,36 @@ class NetworkStatus:
         self._mono = mono
         self._now = now
         self._report: Optional[dict] = None
+        self._wifi_last: Optional[WifiLink] = None
+        self._refreshing = False
         self._lte: Optional[LteLink] = None
         self._lte_read_at: Optional[float] = None
 
     def report(self) -> Optional[dict]:
         return self._report
 
-    async def refresh(self) -> None:
+    async def refresh(self) -> Optional[dict]:
+        """Read everything once and return the report. A call while a read
+        is still in flight starts no second one (probes can take longer than
+        the cadence): it returns the current report."""
+        if self._refreshing:
+            return self._report
+        self._refreshing = True
         try:
             self._report = await asyncio.to_thread(self._read)
         except Exception:  # noqa: BLE001 -- a status reading never takes the bridge down
             logger.exception("network status read failed")
+        finally:
+            self._refreshing = False
+        return self._report
 
     # Probes ---------------------------------------------------------------
 
     def _run(self, *argv: str) -> Optional[str]:
         try:
+            timeout = NMCLI_TIMEOUT_S if argv[0] == "nmcli" else PROBE_TIMEOUT_S
             proc = self._runner(list(argv), capture_output=True, text=True,
-                                timeout=PROBE_TIMEOUT_S, check=False)
+                                timeout=timeout, check=False)
         except (subprocess.SubprocessError, OSError) as exc:
             logger.debug("probe %s failed: %s", argv[0], exc)
             return None
@@ -347,15 +363,17 @@ class NetworkStatus:
         return proc.stdout or ""
 
     def _read(self) -> dict:
-        devices = parse_nmcli_devices(self._run("nmcli", "-t", "-f", "DEVICE,TYPE", "dev") or "")
-        default_routes = parse_default_routes(self._run("ip", "route", "show", "default") or "")
+        devices_text = self._run("nmcli", "-t", "-f", "DEVICE,TYPE", "dev")
+        devices = parse_nmcli_devices(devices_text or "")
+        routes_text = self._run("ip", "route", "show", "default")
+        default_routes = parse_default_routes(routes_text or "")
         lte_iface = self._lte_iface_setting or self._auto_lte_iface(default_routes)
         in_use, via_tunnel = self._in_use(devices, lte_iface)
         report = NetworkReport(
             in_use=in_use,
             via_tunnel=via_tunnel,
-            wifi=self._wifi(devices),
-            lte=self._lte_reading(default_routes),
+            wifi=self._wifi(devices if devices_text is not None else None),
+            lte=self._lte_reading(default_routes if routes_text is not None else None),
             measured_at=self._now(),
         )
         return report.model_dump(mode="json")
@@ -378,7 +396,7 @@ class NetworkStatus:
         if iface is None:
             return "unknown", None
         ap_mode = parse_ap_interfaces(self._run("iw", "dev") or "")
-        if devices.get(iface) == "wireguard" or iface.startswith("wg"):
+        if iface.startswith("wg") or devices.get(iface) in TUNNEL_NM_TYPES:
             under = self._tunnel_underlay()
             if under is None or under == iface:
                 return "unknown", True
@@ -400,20 +418,32 @@ class NetworkStatus:
         target = endpoint or ROUTE_ESTIMATE_TARGET
         return parse_route_dev(self._run("ip", "route", "get", target) or "")
 
-    def _wifi(self, devices: dict[str, str]) -> Optional[WifiLink]:
+    def _wifi(self, devices: Optional[dict[str, str]]) -> Optional[WifiLink]:
+        """`devices` None: the device probe failed. A failed probe is not a
+        state: the last reading stands (None only before any read)."""
+        if devices is None:
+            return self._wifi_last
         if "wifi" not in devices.values():
+            self._wifi_last = None
             return None
         text = self._run("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,FREQ", "dev", "wifi", "list",
                          "--rescan", "no")
-        return parse_wifi_list(text or "") or WifiLink()
+        if text is None:
+            return self._wifi_last
+        self._wifi_last = parse_wifi_list(text) or WifiLink()
+        return self._wifi_last
 
-    def _lte_reading(self, default_routes: list[tuple[Optional[str], Optional[str]]]) -> Optional[LteLink]:
+    def _lte_reading(self, default_routes: Optional[list[tuple[Optional[str], Optional[str]]]]
+                     ) -> Optional[LteLink]:
         now = self._mono()
         if self._lte_read_at is not None and now - self._lte_read_at < LTE_POLL_INTERVAL_S:
             return self._lte
         self._lte_read_at = now
         source = self._lte_source
         if source == "auto":
+            if default_routes is None:  # the route probe failed: no new answer
+                self._lte_read_at = None
+                return self._lte
             modem_host = urllib.parse.urlsplit(self._lte_url).hostname
             source = "zte" if any(
                 gw == modem_host and dev and dev.startswith(LTE_IFACE_PREFIXES)
