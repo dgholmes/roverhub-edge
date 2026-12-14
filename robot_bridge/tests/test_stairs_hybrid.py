@@ -163,10 +163,12 @@ async def test_the_measured_pict_landing_is_climbed_while_the_map_is_lost_withou
 async def test_the_pict_landing_is_lined_up_on_odometry_while_the_map_is_lost(make_config):
     """1.2 m of real landing (the map says 1.8): flight 1 stops with its hind
     feet off the top, short of the glass; the line-up plans on odometry from
-    there (the map pose is wrong), meets the glass on a turn, re-plans inside
-    what it met, and the robot climbs flight 2 -- every move the
-    controller's, none handed to Nav2."""
+    there (the map pose is wrong) inside what the live lidar sees, and the
+    robot climbs flight 2 -- every move the controller's, none handed to
+    Nav2. (Without the live scan the turn meets the glass: the next test.)"""
+    from test_stairs_live_scan import FakeLocalScan
     sim, w = _sim(make_config, depth=1.2)
+    sim.walk_obj._local_scan = FakeLocalScan(w)
     lose_the_map_on_flight_one(sim)
     lost_goals = goals_while_lost(sim)
     pressed = pressed_stretches(sim)
@@ -181,8 +183,29 @@ async def test_the_pict_landing_is_lined_up_on_odometry_while_the_map_is_lost(ma
     assert first.segment == 0 and not first.blocked and 0.43 <= first.past_m <= 0.48 + 0.03
     assert w.max_past_onto_landing < 1.2 - S.HALF_BODY - 0.1
     assert not lost_goals and not sim.walk_obj.fallbacks
-    # BLOCKED: met the glass on a turn, stopped within the no-progress window.
-    assert pressed[0] <= 2.5
+    # Nothing pressed for long (the glass is seen, not met).
+    assert all(p <= 2.5 for p in pressed)
+    sim.never_cut_on_a_flight()
+
+
+async def test_without_the_live_scan_a_turn_into_the_glass_is_refused_standing(make_config):
+    """The same landing with no live scan (a relay without it): the line-up
+    trusts the map's 1.8 m, a turn meets the glass, each press stops within
+    the no-progress window, and the robot is refused standing on the
+    landing -- never handed to Nav2, never cut, never lain down."""
+    sim, w = _sim(make_config, depth=1.2)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    pressed = pressed_stretches(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    exc = task.exception()
+    if exc is None:
+        assert w.floor == S.UPPER
+    else:
+        assert "alignment refused" in str(exc) and "flight 2" in str(exc)
+        on_the_landing_standing(sim)
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    assert pressed and all(p <= 2.5 for p in pressed)
     sim.never_cut_on_a_flight()
 
 

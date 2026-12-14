@@ -455,12 +455,55 @@ def test_a_line_up_turn_that_ends_blocked_is_re_planned_from_where_the_robot_sta
     from stairs_alignment import landing_far_side
     plan = pict_1213()
     pose, h = _past_flight_one(0.80)
+    # A re-plan that would open by turning the same way again -- into the
+    # same glass (2026-12-14) -- is refused standing instead; one that backs
+    # off or turns the other way first is tried.
     robot = TurnMeetsTheGlass(pose, 40.0)
-    res = asyncio.run(StairsAligner(in_thread=False).align(
-        plan_flights(plan)[1][1], space=landing_space(plan, 1), pose=lambda: robot.pose, execute=robot.run,
-        far_side=landing_far_side(plan, 1)))
+    try:
+        res = asyncio.run(StairsAligner(in_thread=False).align(
+            plan_flights(plan)[1][1], space=landing_space(plan, 1), pose=lambda: robot.pose, execute=robot.run,
+            far_side=landing_far_side(plan, 1)))
+    except AlignmentRefused as refused:
+        assert "turns that way again" in str(refused) and len(robot.runs) == 1
+        res = None
     assert robot.made is None, "the turn never met the glass: not the case under test"
-    assert abs(res.lateral_m) <= 0.08 and len(robot.runs) >= 2
+    if res is not None:
+        assert abs(res.lateral_m) <= 0.08 and len(robot.runs) >= 2
+        first = getattr(robot.runs[1][0], "delta_rad", None)
+        assert first is None or first * robot.runs[0][0].delta_rad <= 0
+
+
+def test_a_re_plan_that_turns_into_the_same_block_again_is_refused_standing():
+    """The glass stays where it is: every further turn that way is blocked.
+    One press, then refused -- not three tries into the same wall."""
+    from stairs_alignment import LineUpBlocked, landing_far_side
+    plan = pict_1213()
+    pose, h = _past_flight_one(0.80)
+
+    class Glass:
+        """Any turn left from here meets the glass: 40 deg the first time,
+        nothing after."""
+
+        def __init__(self):
+            self.pose, self.runs = pose, []
+
+        async def run(self, prims):
+            self.runs.append(prims)
+            for p in prims:
+                if isinstance(p, TurnInPlace) and p.delta_rad > 0:
+                    made = min(p.delta_rad, math.radians(40.0)) if len(self.runs) == 1 else 0.0
+                    self.pose = execute(self.pose, [TurnInPlace(made, 0.0)])
+                    raise LineUpBlocked("lining up: blocked -- the turn made under 3 deg in 2 s", "turn", 1.0)
+                self.pose = execute(self.pose, [p])
+
+    robot = Glass()
+    with pytest.raises(AlignmentRefused):
+        asyncio.run(StairsAligner(in_thread=False).align(
+            plan_flights(plan)[1][1], space=landing_space(plan, 1), pose=lambda: robot.pose, execute=robot.run,
+            far_side=landing_far_side(plan, 1)))
+    assert isinstance(robot.runs[0][0], TurnInPlace) and robot.runs[0][0].delta_rad > 0
+    re_pressed = [r for r in robot.runs[1:] if isinstance(r[0], TurnInPlace) and r[0].delta_rad > 0]
+    assert not re_pressed, "a re-plan opened by turning into the same glass"
 
 
 class AsideOnce:

@@ -1228,6 +1228,9 @@ class StairsAligner:
             logger.warning("stairs alignment: %s: nothing confirmed by the detector (%s) -- lining up on the map's "
                            "staircase from the localised pose", prior.label,
                            "no detector on this relay" if not self.can_detect else "unavailable or not seen")
+        # CLOSE ENOUGH ONLY WHEN SEEN (stair_align): a detector saw the flight
+        # for the coming check -- the look pose's kept target counts.
+        seen = det is not None or kept
         target, source = self._target(prior, det)
         if det is not None:
             logger.warning("stairs alignment: %s: target from %s, seen from the %s (edge %.2f, %.2f)", prior.label,
@@ -1244,6 +1247,7 @@ class StairsAligner:
                              else None,
                              preferred_lateral_tol_m=preferred)
         failed: Optional[str] = None
+        blocked_turn = 0.0    # the sign of the turn the last try was blocked on, if one was
         while True:
             why = should_stop()
             if why:
@@ -1251,7 +1255,7 @@ class StairsAligner:
             here = pose()
             if here is None:
                 raise AlignmentRefused("no live pose to line up from")
-            decision = await self._run(loop.update, here, target, space)
+            decision = await self._run(loop.update, here, target, space, seen)
             if decision.status == "done":
                 result = AlignResult(decision.iteration, decision.along_m, decision.lateral_m, decision.yaw_deg,
                                      loop.standoff or 0.0, source, (target.x, target.y, target.heading_rad),
@@ -1264,6 +1268,14 @@ class StairsAligner:
                 raise AlignmentRefused((f"{prior.label}: {ref.reason}: {ref.detail}" if ref is not None
                                         else f"{prior.label}: refused") + last)
             prims = simplify(decision.plan.primitives)
+            first = getattr(prims[0], "delta_rad", None) if prims else None
+            if blocked_turn and first is not None and first * blocked_turn > 0:
+                # A re-plan that opens by turning the way the last turn was
+                # blocked presses the same wall again (2026-12-14: three tries
+                # into PICT's glass, ~6 s pressed). Refused standing instead.
+                raise AlignmentRefused(f"{prior.label}: blocked: the turn {'left' if blocked_turn > 0 else 'right'} "
+                                       f"met something, and the only plan turns that way again ({failed})")
+            blocked_turn = 0.0
             logger.info("stairs alignment: %s try %d (%s): %s", prior.label, decision.iteration, decision.plan.kind,
                         ", ".join(_describe(p) for p in prims))
             try:
@@ -1275,6 +1287,9 @@ class StairsAligner:
                 # tries bound it), with what stopped it taken as a wall.
                 failed = str(short)
                 move = getattr(short, "move", None)
+                if move == "turn" and isinstance(short, LineUpBlocked):
+                    blocked_turn = math.copysign(1.0, getattr(short, "turn_sign", 0.0) or 0.0) \
+                        if getattr(short, "turn_sign", 0.0) else 0.0
                 at = pose()
                 if at is not None and move is not None:
                     space = blocked_space(space, at, move, getattr(short, "turn_sign", 0.0), far_side)
@@ -1294,6 +1309,7 @@ class StairsAligner:
                 elif det is not None:
                     target, source = self._target(prior, det)
                     seen_from = f"line-up try {decision.iteration}"
+                seen = det is not None or kept
 
     async def _look(self, prior: FlightPrior, space: Any, pose: Callable[[], Optional[Pose]],
                     execute: Callable[[tuple], Awaitable[None]], should_stop: Callable[[], Optional[str]],
