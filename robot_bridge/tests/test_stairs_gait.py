@@ -216,3 +216,87 @@ async def test_a_staircase_in_rl_is_walked_in_rl_and_left_in_the_level_gait(make
     sim.never_cut_on_a_flight()
     if mode != "controller":
         assert sim.nav2.goals and {g.gait for g in sim.nav2.goals} == {"rl"}
+
+
+# --- the guards that keep a gait switch off a flight (review, 2026-12-14) ----------
+
+
+async def test_drive_in_never_switches_on_a_flight(monkeypatch):
+    """A line-up's drive_in names the flight's gait; on a flight (or left on
+    one) it records the gait and switches nothing."""
+    rig = Rig()
+    rig.adapter.sdk_state = "walk"          # walking: a gait /joy drives
+    rig.controller._on_flight = True
+    await rig.controller.drive_in("rl")
+    assert "rl" not in rig.adapter.states
+    rig.controller._on_flight = False
+    # Left on a flight by a released hold (the real property reads the carry and odometry).
+    left = {"v": True}
+    monkeypatch.setattr(StairsController, "left_on_flight", property(lambda self: left["v"]))
+    await rig.controller.drive_in("rl")
+    assert "rl" not in rig.adapter.states
+    # Control: on level ground the same call does switch standing.
+    left["v"] = False
+    await rig.controller.drive_in("rl")
+    assert "rl" in rig.adapter.states
+
+
+async def test_the_exit_into_the_level_gait_never_happens_on_a_flight():
+    rig = Rig()
+    c = rig.controller
+    c._gait, c._level_gait = "rl", "flying_trot"
+    c._on_flight = True
+    await c._exit_into_level_gait()
+    assert "flying_trot" not in rig.adapter.states
+    # Control: the same exit off the flight switches.
+    c._on_flight = False
+    await c._exit_into_level_gait()
+    assert "flying_trot" in rig.adapter.states
+
+
+# --- the nav2 traversal: a staircase that did not end cleanly is never switched -----
+
+
+def _rl_walk(rig):
+    from test_stairs_nav2_safety import plan_up
+    return asyncio.ensure_future(rig.t.traverse(plan_up(), walk=rig.walker, may_continue=rig.may_continue,
+                                                gait="rl", level_gait="flying_trot"))
+
+
+async def test_nav2_walks_every_goal_in_rl_and_exits_into_the_level_gait(make_config):
+    from test_stairs_nav2_safety import Rig as Nav2Rig
+    rig = Nav2Rig(make_config)
+    await asyncio.wait_for(_rl_walk(rig), 10)
+    assert rig.walker.goals and {g.gait for g in rig.walker.goals} == {"rl"}
+    assert rig.adapter.set_state_calls[-1:] == ["flying_trot"]
+
+
+async def test_nav2_estop_on_a_flight_never_ends_in_the_level_gait(make_config):
+    from test_stairs_nav2_safety import Rig as Nav2Rig, estop
+    rig = Nav2Rig(make_config)
+    walk = _rl_walk(rig)
+    await rig.until(lambda: len(rig.walker.goals) >= 2 and rig.t.on_flight)
+    rig.world.paused = True
+    done = await rig.sender.handle_command(estop())
+    assert done.result["deferred_until_level"] is True
+    rig.world.paused = False
+    with pytest.raises(StairsStopped):
+        await asyncio.wait_for(walk, 10)
+    # The finishing goals stayed in the staircase's gait, and the end is emergency, never trot.
+    assert {g.gait for g in rig.walker.goals} == {"rl"}
+    assert "flying_trot" not in rig.adapter.set_state_calls
+    assert rig.adapter.set_state_calls[-1] == "emergency"
+
+
+async def test_nav2_stop_mission_never_ends_in_the_level_gait(make_config):
+    from test_stairs_nav2_safety import Rig as Nav2Rig
+    rig = Nav2Rig(make_config)
+    walk = _rl_walk(rig)
+    await rig.until(lambda: len(rig.walker.goals) >= 2 and rig.t.on_flight)
+    rig.world.paused = True
+    rig.stopped["v"] = True                 # the run stopped: the sender lets no further goal start
+    rig.t.request_stop("stop_mission")
+    rig.world.paused = False
+    with pytest.raises(StairsStopped):
+        await asyncio.wait_for(walk, 10)
+    assert "flying_trot" not in rig.adapter.set_state_calls
