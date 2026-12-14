@@ -82,7 +82,7 @@ SWITCH_REACH_WAIT_S = 60        # then "WiFi reaches a console" for up to this
 SWITCH_POLL_S = 2
 PENDING_S = 120                 # a requested/switching record younger than this is pending
 NMCLI_TIMEOUT_S = 10
-SCAN_TIMEOUT_S = 20
+SCAN_TIMEOUT_S = 12            # under the bridge's 20 s bound on a request
 BRIDGE_UNIT = "roverhub-bridge"
 
 SEALED_INFO_PREFIX = "roverhub-wifi-v1|"
@@ -828,6 +828,8 @@ def switch_run(ctx: Ctx, to_uuid: str, from_uuid: Optional[str]) -> dict:
         reason = "the bridge did not reconnect" if reached else "no internet"
     if old is not None:
         ctx.nm("-w", str(SWITCH_UP_BOUND_S), "connection", "up", "uuid", old.uuid, timeout=SWITCH_UP_BOUND_S + 10)
+    else:  # no WiFi before (LTE): don't leave a WiFi that reaches nothing up
+        ctx.nm("connection", "down", "uuid", to_uuid, timeout=NMCLI_TIMEOUT_S)
     _record(ctx, from_ssid, to_ssid, "reverted", reason, by)
     return {"ok": False, "code": "REJECTED_WIFI_SWITCH_REVERTED", "message": f"reverted: {reason}"}
 
@@ -866,8 +868,11 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, ctx: Optional[Ctx] = N
             return 0 if result["ok"] else 1
         stdin = stdin if stdin is not None else sys.stdin.buffer
         req = validate_request(read_request(stdin), mode)
-        with _locked(ctx.paths):
-            result = OP_FUNCS[req["op"]](ctx, req)
+        if req["op"] == "scan":  # reads only; never queues a change behind a scan
+            result = op_scan(ctx, req)
+        else:
+            with _locked(ctx.paths):
+                result = OP_FUNCS[req["op"]](ctx, req)
         req = None
         _emit(stdout, result)
         return 0

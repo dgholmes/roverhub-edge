@@ -64,6 +64,8 @@ jobs:
           pip install -r roverhub-edge/robot_bridge/requirements.txt
           pip install -e ./shared ./roverhub-edge/vendor/dobot_quad_sdk/high_level/python
           pip install ruff mypy
+          # Test-only: test_roverhub_net seals and opens WiFi passwords. The bridge never decrypts.
+          pip install cryptography
       - name: Lint (ruff)
         working-directory: roverhub-edge
         run: ruff check --output-format github .

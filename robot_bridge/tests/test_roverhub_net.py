@@ -150,6 +150,9 @@ class FakeSystem:
             self.connections.append({"name": kf["connection"]["id"], "uuid": kf["connection"]["uuid"],
                                      "type": "802-11-wireless", "active": False, "ssid": ssid})
             return ok()
+        if args[:2] == ["connection", "down"] and args[2] == "uuid":
+            self._by_uuid(args[3])["active"] = False
+            return ok()
         if args[:2] == ["connection", "delete"] and args[2] == "uuid":
             self.connections = [c for c in self.connections if c["uuid"] != args[3]]
             return ok()
@@ -623,6 +626,18 @@ def test_switch_reverts_with_reason(env, robot_key, nm_err, reaches, status, rea
     assert rec["outcome"] == "reverted" and rec["reason"] == reason
     assert ["nmcli", "-w", "30", "connection", "up", "uuid", PICT["uuid"]] in fake.calls
     assert clock.now() - start <= timedelta(seconds=70)
+
+
+def test_switch_from_no_wifi_takes_the_dead_wifi_down(env, robot_key):
+    """On LTE (no WiFi before), a WiFi that joins but reaches nothing is taken
+    down again rather than left up."""
+    ctx, fake, _ = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    ctx.reaches = lambda iface: False
+    code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, "-"], raw=b"")
+    assert code == 1
+    assert ["nmcli", "connection", "down", "uuid", new_uuid] in fake.calls
+    assert _last(ctx)["outcome"] == "reverted" and _last(ctx)["reason"] == "no internet"
 
 
 def test_switch_run_without_reach_module_reverts_safely(env, robot_key, monkeypatch):
