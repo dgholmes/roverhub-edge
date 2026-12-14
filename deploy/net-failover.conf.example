@@ -54,8 +54,9 @@
 #LTE_PROBE_TARGETS="1.1.1.1 8.8.8.8"
 
 # Timing. Switch to LTE after FAIL_AFTER failed WiFi rounds, back after
-# RECOVER_AFTER good ones. With 1 s rounds: ~3 s to fail over, which keeps the
-# whole switch inside the bridge's 10 s cloud-loss grace.
+# RECOVER_AFTER good ones. With 1 s rounds: ~3 s to fail over -- ~6 s with
+# WIFI_CHECK=reach on a WiFi that drops everything, whose TCP check waits 2 s.
+# Both keep the whole switch inside the bridge's 10 s cloud-loss grace.
 #PROBE_INTERVAL_S=1
 #PROBE_TIMEOUT_S=1
 #FAIL_AFTER=3

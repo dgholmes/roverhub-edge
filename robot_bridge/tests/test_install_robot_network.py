@@ -331,3 +331,48 @@ def test_installer_is_lf_and_executable_in_git():
     r = subprocess.run(["git", "ls-files", "-s", "scripts/install_robot_network.sh"],
                        cwd=EDGE, capture_output=True, text=True)
     assert r.stdout.startswith("100755"), r.stdout
+
+
+# --- the printed root script, whole ---------------------------------------------------------
+
+def _root_script(out: str) -> str:
+    return out[out.index("set -euo pipefail"):out.index("# end of steps")]
+
+
+@needs_bash
+@pytest.mark.parametrize("args", [["--dry-run"], ["--dry-run", "--new-key"], ["--dry-run", "--remove"]])
+def test_printed_root_script_parses(args):
+    out = _run(*args).stdout
+    script = _root_script(out) if "--remove" not in args else out[out.index("set -euo pipefail"):]
+    script = script[:script.index("\nRemoved:")] if "--remove" in args else script
+    r = subprocess.run([BASH, "-n"], input=script, capture_output=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 0, r.stderr
+
+
+INSTALL_STUB = 'install() { local src="${@: -2:1}" dst="${@: -1}"; cat "$src" > "$dst"; }\nchown() { :; }\n'
+
+
+@needs_bash
+def test_reach_and_robot_id_steps_install_what_the_helper_reads(tmp_path):
+    bridge = _bridge(tmp_path, "export ROBOT_ID='atlas-01'\r\n")
+    out = _run("--dry-run", bridge_dir=bridge).stdout
+    step = _step(out, "# 2. reach.py", "# 3. The watchdog") + _step(out, "# 5. This robot's id", "# 6. The WiFi key")
+    root = tmp_path / "root"
+    (root / "lib").mkdir(parents=True)
+    (root / "etc").mkdir()
+    step = step.replace("/usr/local/lib/roverhub", (root / "lib").as_posix()) \
+               .replace("/etc/roverhub", (root / "etc").as_posix())
+    r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + INSTALL_STUB + step], cwd=tmp_path,
+                       capture_output=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert "robot-id: none -> atlas-01" in r.stdout
+
+    helper = _load_helper()
+    assert helper.robot_id_for({"robot_id": "atlas-01"}, helper.Paths(etc=root / "etc")) == "atlas-01"
+
+    loader = importlib.machinery.SourceFileLoader("installed_reach", str(root / "lib" / "reach.py"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    installed = importlib.util.module_from_spec(spec)
+    loader.exec_module(installed)               # by path, no sys.modules entry: as the helper loads it
+    assert installed.BRIDGE_DIR == bridge.as_posix()
+    assert installed.ReachPaths().bridge_env == bridge / ".env"

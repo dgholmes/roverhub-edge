@@ -485,3 +485,96 @@ def test_reacher_from_module_separates_no_target_from_failure():
     assert reacher("wlan0") is True
     m.target = None
     assert reacher("wlan0") is None
+
+
+def test_a_stuck_reach_check_counts_as_failed(monkeypatch):
+    # A name that never resolves: the round must not fall back to the ping.
+    import threading
+    release = threading.Event()
+    monkeypatch.setattr(nf, "REACH_TIMEOUT_S", 0.05)
+
+    def reacher(iface):
+        release.wait(5)
+        return True
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    try:
+        ok = nf.probe(s, SNAP, ping_runner=_pings(True), reacher=reacher)
+    finally:
+        release.set()
+    assert ok[WIFI] is False and ok["wifi_reach"] is False
+
+
+class _Reach:
+    """A stand-in for the loaded reach.py module."""
+
+    def __init__(self, target, ok):
+        self.target, self.ok, self.calls = target, ok, []
+
+    def console_target_from_device(self):
+        return self.target
+
+    def tcp_through(self, iface, host, port):
+        self.calls.append((iface, host, port))
+        return self.ok
+
+
+def _service(monkeypatch, module, ping_ok, env=None):
+    states, decided = [], []
+    monkeypatch.setattr(nf, "look", lambda settings: SNAP)
+    monkeypatch.setattr(nf, "probe_many", lambda jobs, timeout_s: {nf.WIFI: ping_ok, nf.LTE: True})
+    monkeypatch.setattr(nf, "run", lambda cmd, timeout=5: __import__("subprocess").CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(nf, "write_state", lambda path, state: states.append(state))
+    monkeypatch.setattr(nf, "load_reach", lambda: module)
+    monkeypatch.setattr(nf, "strict_rp_ifaces", lambda snap: [])
+    svc = nf.Service(Settings.from_env(env if env is not None else {"WIFI_CHECK": "reach"}))
+    real_update = svc.decider.update
+    monkeypatch.setattr(svc.decider, "update", lambda w, lte: decided.append(w) or real_update(w, lte))
+    return svc, states, decided
+
+
+@pytest.mark.parametrize("target,tcp_ok,ping_ok,expected,reach_field", [
+    (("10.0.10.117", 1884), True, False, True, True),     # Windows dev PC: no ping, TCP fine
+    (("203.0.113.7", 443), False, True, False, False),    # rover_WIFI: gateway pings, nothing else
+    (None, True, True, True, None),                       # no console address: the ping decides
+    (None, True, False, False, None),
+])
+def test_service_tick_decides_by_reach(monkeypatch, target, tcp_ok, ping_ok, expected, reach_field):
+    module = _Reach(target, tcp_ok)
+    svc, states, decided = _service(monkeypatch, module, ping_ok)
+    svc.tick()
+    assert decided == [expected]
+    state = states[-1]
+    assert state["wifi_check"] == "reach"
+    assert state["wifi_reach_ok"] is reach_field and state["wifi_ping_ok"] is ping_ok
+    assert state["wifi_ok"] is expected
+    if target is not None:
+        assert module.calls == [("wlP1p1s0", target[0], target[1])]
+
+
+def test_service_with_reach_missing_lets_the_ping_decide(monkeypatch, caplog):
+    svc, states, decided = _service(monkeypatch, None, True)
+    assert "is not installed" in caplog.text
+    svc.tick()
+    assert decided == [True] and states[-1]["wifi_reach_ok"] is None
+
+
+def test_service_in_ping_mode_never_loads_reach(monkeypatch):
+    loaded = []
+    svc, states, decided = _service(monkeypatch, _Reach(("h", 1), False), False, env={})
+    monkeypatch.setattr(nf, "load_reach", lambda: loaded.append(1))
+    svc.tick()
+    assert svc.reacher is None and decided == [False]
+    assert states[-1]["wifi_check"] == "ping" and states[-1]["wifi_reach_ok"] is None
+
+
+@pytest.mark.parametrize("module,expect", [
+    (_Reach(("10.0.10.117", 1884), True), "WiFi reach     : reaches a console (TCP 10.0.10.117:1884"),
+    (_Reach(None, True), "no console address known: the ping decides"),
+    (None, "reach.py NOT installed"),
+])
+def test_check_prints_the_reach_result(monkeypatch, capsys, module, expect):
+    _service(monkeypatch, module, False)
+    monkeypatch.setattr(nf, "read_routes", lambda: SNAP.routes)
+    nf.check(Settings.from_env({"WIFI_CHECK": "reach"}))
+    out = capsys.readouterr().out
+    assert expect in out and "WiFi decides   :" in out and "WIFI_CHECK=reach" in out

@@ -52,7 +52,10 @@ needs -- WiFi is good when a TCP handshake through the WiFi interface reaches
 a console (reach.py, the one check: the broker itself on the LAN, or the
 server's public 443 when the broker is inside the tunnel). The gateway ping
 still runs and is logged, but does not decide. The TCP check runs alongside
-the pings, so a round still costs about one timeout. When no console address
+the pings; its 2 s bound (spec 8.4) makes a round on a WiFi that drops
+everything about 2 s, so failing over takes about 6 s with FAIL_AFTER=3
+instead of 3 s -- still inside the bridge's 10 s cloud-loss grace. A check
+still running after that counts as failed. When no console address
 can be read (no CLOUD_MQTT_URL, or a tunnel broker with no Endpoint), the ping
 decides that round. Cloud mode's handshake check applies on top of either.
 As root, reach.py is loaded from /usr/local/lib/roverhub/reach.py only, so a
@@ -557,6 +560,10 @@ def probe(settings: Settings, snap: Snapshot,
     ok = (ping_runner or probe_many)(jobs, settings.probe_timeout_s)
     if thread is not None:
         thread.join(REACH_TIMEOUT_S + 1)
+        if thread.is_alive():
+            # Stuck (a name that does not resolve): failed, never "no target",
+            # or the gateway ping would pass an uplinkless WiFi.
+            reach_box["ok"] = False
     reach_ok = reach_box.get("ok")
     wifi_ok = ok[WIFI]
     if settings.wifi_check == "reach" and reach_ok is not None:
