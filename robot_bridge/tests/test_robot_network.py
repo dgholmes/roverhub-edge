@@ -264,6 +264,10 @@ def test_payload_for_log_withholds_sealed_and_passwords():
     text = payload_for_log(payload)
     assert SECRET_CT not in text and "hunter22" not in text
     assert "SAVE_WIFI" in text and "Cafe" in text
+    # Key names in any case.
+    upper = json.dumps({"type": "SAVE_WIFI", "params": {"Sealed": {"ct_b64": SECRET_CT}, "PASSWORD": "hunter22"}})
+    text = payload_for_log(upper.encode())
+    assert SECRET_CT not in text and "hunter22" not in text
     # Not JSON, but carrying a secret's name: nothing of it is printed.
     broken = b'{"type": "SAVE_WIFI", "params": {"sealed": {"ct_b64": "' + SECRET_CT.encode() + b'"'
     assert SECRET_CT not in payload_for_log(broken)

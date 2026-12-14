@@ -31,6 +31,7 @@ from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
 from nav_supervisor import nav_goal_gait
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
+from robot_network import WIFI_COMMAND_TYPES  # saved WiFi (0.0.52); shared with command_intake
 from route_checks import start_problem
 from safety_manager import NAV_OWNER_PREFIX, SafetyManager, mission_step_allowed
 from shared.schemas.commands import (
@@ -368,14 +369,10 @@ SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     # The connection mode switch restarts the bridge too (0.0.49).
     "SET_CONNECTION_MODE",
 })
-# Saved WiFi (0.0.52): handed to the root helper roverhub-net. SAVE_WIFI
-# carries a sealed password, so their params never travel in an ack in full
-# (handle_command).
-WIFI_COMMAND_TYPES = frozenset({"SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI"})
 # A WiFi switch or a connection mode switch recorded `requested`/`switching`
 # this recently is still under way (roverhub-net's own PENDING_S).
 WIFI_CHANGE_PENDING_S = 120.0
-SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING:the robot is moving to another site and its bridge is restarting "
+SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
 
 # RETURN (Return home, 0.0.33) while a mission run exists, running or paused

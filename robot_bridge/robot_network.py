@@ -54,8 +54,13 @@ CODE_RE = re.compile(r"REJECTED_[A-Z_]+")
 UNAVAILABLE = "REJECTED_WIFI_UNAVAILABLE"
 NOT_SET_UP = "not set up for changing networks from the console — guide 28 §2"
 
-# Keys whose values are never printed, at any depth of a logged payload.
+# Keys whose values are never printed, at any depth of a logged payload
+# (matched in any case).
 SECRET_KEYS = frozenset({"sealed", "password", "psk"})
+# The commands handed to roverhub-net (0.0.52). SAVE_WIFI carries a sealed
+# password, so their params never travel in an ack in full: command_sender
+# and command_intake both cut them with params_for_ack.
+WIFI_COMMAND_TYPES = frozenset({"SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI"})
 
 
 @dataclass(frozen=True)
@@ -124,7 +129,8 @@ def _clean(text: Any) -> str:
 
 def _withhold(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {k: ("withheld" if k in SECRET_KEYS else _withhold(v)) for k, v in obj.items()}
+        return {k: ("withheld" if isinstance(k, str) and k.lower() in SECRET_KEYS else _withhold(v))
+                for k, v in obj.items()}
     if isinstance(obj, list):
         return [_withhold(v) for v in obj]
     return obj

@@ -378,3 +378,29 @@ async def test_works_with_the_robot_link_down(make_config, paths):
                            network_report=_report)
     result = await sender.handle_command(_cmd("SAVE_WIFI", _save_params()))
     assert result.current_stage == "execution_completed", result.failure_reason
+
+
+def test_site_moving_refusal_keeps_its_format():
+    # "CODE: words", as every refusal: the console splits on ": ".
+    assert command_sender.SITE_MOVING_REFUSAL.startswith("REJECTED_SITE_MOVING: the robot is moving")
+
+
+def test_intake_and_sender_share_one_wifi_type_set():
+    import command_intake
+    import robot_network
+
+    assert command_sender.WIFI_COMMAND_TYPES is robot_network.WIFI_COMMAND_TYPES
+    assert command_intake.WIFI_COMMAND_TYPES is robot_network.WIFI_COMMAND_TYPES
+    assert robot_network.WIFI_COMMAND_TYPES == frozenset(WIFI_TYPES)
+
+
+@pytest.mark.parametrize("kind, params", [("SAVE_WIFI", None), ("FORGET_WIFI", {"ssid": "Far"})])
+async def test_estop_latch_refuses_save_and_forget(make_config, paths, kind, params):
+    """Ruling: saving and forgetting are settings, and the E-Stop latch
+    refuses every setting (the convention)."""
+    runner = FakeRunner({REQ: _ok(saved="Cafe", forgotten="Far")})
+    sender, safety, _ = _sender(make_config, paths, runner)
+    safety.trigger_estop()
+    result = await sender.handle_command(_cmd(kind, params if params is not None else _save_params()))
+    assert result.failure_reason.startswith("REJECTED_ESTOP"), result.failure_reason
+    assert runner.calls == []
