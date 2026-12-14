@@ -97,6 +97,7 @@ finds someone else holding control stays paused.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import time
@@ -118,14 +119,16 @@ from program_runner import (
     SendResult,
     StepOutcome,
     guard_failure,
+    iter_steps,
     leg_reason_key,
     run_program,
 )
+from run_gait import RunGait, trim_path
 from run_reporter import RunReporter
 from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, run_stairs
 from shared.schemas.bridge_status import ActiveRun
 from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, NavGotoParams
-from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
+from shared.schemas.missions import CommandStep, NavStep, ProgramStep, StairsStep, WaitStep, WaitUntilStep
 
 try:  # battery return (0.0.46): a device whose shared/ is older runs as before
     import route_checkpoint as _rc
@@ -241,6 +244,9 @@ _RESUME_GUARD_REFUSALS: Dict[str, Tuple[str, str]] = {
 ARRIVAL_SETTLE_S = 5.0
 ARRIVAL_PROGRESS_M = 0.05
 ARRIVAL_POLL_S = 0.25
+# A leg stopped for a gait change that has not ended after this long is
+# stopped again (a stop that landed before its goal was registered).
+LEG_STOP_RECHECK_S = 1.0
 ARRIVAL_STALL_REASONS = frozenset({"leg_timeout", "nav2_aborted", "no_progress", "no_route", "reached_nearest"})
 
 # -- a leg's drawn path (0.0.42) -----------------------------------------------
@@ -353,6 +359,29 @@ def _is_home_command(command, home_id: Optional[str]) -> bool:
     return kind == "NAV_RESOLVE" and isinstance(cid, str) and cid.startswith(f"{home_id}-auto-")
 
 
+def _flat(steps: List[ProgramStep]) -> List[ProgramStep]:
+    try:
+        return list(iter_steps(steps))
+    except Exception:  # noqa: BLE001 -- an unknown kind: START_MISSION refuses it anyway
+        return list(steps)
+
+
+def _next_leg_gait(cp, steps: List[ProgramStep]) -> Optional[str]:
+    """The gait of the leg a continued part walks back into (0.0.50): the
+    first NavStep at or after the checkpoint's step, else the first leg to
+    its waypoint; None without one (the walk's own default then)."""
+    flat = _flat(steps)
+    block = getattr(cp, "block_id", None)
+    at = next((i for i, s in enumerate(flat) if getattr(s, "blockId", None) == block), None)
+    if at is not None:
+        nxt = next((s for s in flat[at:] if isinstance(s, NavStep)), None)
+        if nxt is not None:
+            return nxt.goal.gait
+    waypoint = getattr(cp, "waypoint_id", None)
+    nxt = next((s for s in flat if isinstance(s, NavStep) and s.waypointId == waypoint), None)
+    return nxt.goal.gait if nxt is not None else None
+
+
 def _approach_step(cp, steps: List[ProgramStep]) -> NavStep:
     """A continued part's walk back to its checkpoint's pose (0.0.46), as a
     route leg: the floor's version taken from the route's own legs there."""
@@ -361,7 +390,7 @@ def _approach_step(cp, steps: List[ProgramStep]) -> NavStep:
     map_hash = next((s.goal.map_hash for s in steps if isinstance(s, NavStep)
                      and s.goal.map_id == pose.map_id and s.goal.floor_id == floor_id), None)
     goal = NavGotoParams(x_m=pose.x_m, y_m=pose.y_m, yaw_rad=pose.yaw_rad, map_id=pose.map_id,
-                         floor_id=floor_id, map_hash=map_hash)
+                         floor_id=floor_id, map_hash=map_hash, gait=_next_leg_gait(cp, steps))
     return NavStep(kind="navigate", blockId="approach", label=f"Walking back to {cp.label or cp.block_id}",
                    waypointId=cp.waypoint_id or cp.block_id, goal=goal, toleranceM=APPROACH_TOLERANCE_M,
                    maxSeconds=RETURN_MAX_S / 3.0, retries=APPROACH_RETRIES)
@@ -444,6 +473,24 @@ class _Run:
     steps: List[ProgramStep] = field(default_factory=list)
     # A continued part's checkpoint (runs.RunCheckpoint).
     resume_from: Optional[object] = None
+    # Mission gait control (0.0.50): the run's overrides and the plan's
+    # current level gait (run_gait.RunGait), the leg walking now, and whether
+    # a Stairs step is under way (a level change then waits for level ground).
+    gait: RunGait = field(default_factory=RunGait)
+    leg: Optional["_LegInFlight"] = None
+    on_stairs: bool = False
+    # A route (any NavStep): SET_RUN_GAIT's level choice is for routes only.
+    has_legs: bool = False
+
+
+@dataclass
+class _LegInFlight:
+    """A leg attempt under way, for a mid-leg level change (0.0.50): the gait
+    it walks in, and the event SET_RUN_GAIT sets to have it re-issued."""
+
+    step: NavStep
+    gait: Optional[str]
+    change: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -539,7 +586,7 @@ class _Effects:
                 return LegResult("failed", "battery_no_path_home")
             if run.gate.paused or run.gate.stopped is not None:
                 return LegResult("failed", "battery_check")
-        return LegResult(*await ex._host.navigate(step, run.owner))
+        return await ex._navigate_in_gait(run, step)
 
     def block(self, step: NavStep, reason: str) -> None:
         """Pause the run as blocked at `step` -- synchronously, so the runner's
@@ -571,8 +618,7 @@ class _Effects:
             # As send(): the watch's check runs before a flight too.
             await ex._end_for(run, problem)
             return StairsOutcome("cancelled", problem)
-        return StairsOutcome(*await ex._host.stairs(
-            step, run.owner, lambda: ex.step_may_dispatch(run.owner)))
+        return await ex._stairs_in_gait(run, step)
 
     def log(self, entry: RunLogEntry) -> None:
         run = self._run
@@ -642,6 +688,10 @@ class MissionExecutor:
         # event (run_ended included). Held here so the task is not collected.
         self._flush_tasks: Set[asyncio.Task] = set()
         self._last_task: Optional[asyncio.Task] = None
+        # The last run's gait overrides (0.0.50), for a continued part of it.
+        self._carried_gait: Optional[Tuple[str, RunGait]] = None
+        # Whether the host's stairs() takes the gaits (an older fake does not).
+        self._stairs_takes_gaits: Optional[bool] = None
 
     # --- state ---------------------------------------------------------------
     @property
@@ -741,6 +791,173 @@ class MissionExecutor:
         if run is self._run:
             self._on_change()
 
+    # --- mission gait control (0.0.50) -----------------------------------------
+    def walk_gait(self, owner: str) -> Optional[str]:
+        """The level gait of a walk the bridge builds for `owner`'s run itself
+        -- the walk home (RETURN) -- or of a leg naming none: the override,
+        else the plan's current level gait. None for anyone else, or before
+        the run has a level gait (the walk's own default then)."""
+        run = self._run
+        if run is None or run.owner != owner:
+            return None
+        return run.gait.current_level()
+
+    def _carried_gait_for(self, run_id: str, part: int) -> RunGait:
+        """The overrides a part starts with: a continued part (part > 1) of
+        the run that ended last keeps them; anything else starts clean."""
+        carried = self._carried_gait
+        if part > 1 and carried is not None and carried[0] == run_id:
+            return carried[1].copy()
+        return RunGait()
+
+    def _may_apply_gait(self, run: _Run) -> bool:
+        """A gait change may be applied now: the run walks (not paused, not
+        stopped), the E-Stop is not latched and the mission holds control.
+        Otherwise it is only stored, for the next walking step -- the redo
+        after a resume included."""
+        return (run is self._run and not run.gate.paused and run.gate.stopped is None
+                and not self._host.estop_active() and self._host.control_owner() == run.owner
+                and callable(getattr(self._host, "stop_leg", None)))
+
+    def set_run_gait(self, params) -> None:
+        """SET_RUN_GAIT (commands.SetRunGaitParams): store the overrides on the
+        active run and publish them. A level change during a leg re-issues
+        the leg in the new gait (_navigate_in_gait) when it may be applied
+        now; during a Stairs step it waits for level ground (gait_pending).
+        Never a set_state from here. Raises MissionRejected for another run
+        (nothing stored) and for a level change on a program run."""
+        run = self._run
+        if run is None or run.run_id != params.run_id:
+            raise MissionRejected("REJECTED_RUN_UNKNOWN",
+                                  f"run {params.run_id} is not the active run on this robot; nothing was changed")
+        if params.level is not None and not run.has_legs:
+            raise MissionRejected("REJECTED_PROGRAM_RUN_GAIT",
+                                  "a program has no walking legs; its gait comes from its own steps")
+        level_changed = params.level is not None or params.back_to_plan
+        run.gait.set(params.level, params.stairs, params.back_to_plan)
+        if run.on_stairs and level_changed:
+            run.gait.pending = run.gait.current_level()
+        leg = run.leg
+        if (leg is not None and level_changed and run.gait.level_for(leg.step.goal.gait) != leg.gait
+                and self._may_apply_gait(run)):
+            leg.change.set()
+        logger.info("run %s: gait override level=%s stairs=%s%s", run.run_id, run.gait.level_override,
+                    run.gait.stairs_override, " (waiting for level ground)" if run.gait.pending else "")
+        self._publish_gait(run)
+
+    def _publish_gait(self, run: _Run, **fields) -> None:
+        self._update(run, gait_override=run.gait.level_override, stairs_gait_override=run.gait.stairs_override,
+                     gait_pending=run.gait.pending, **fields)
+
+    def _next_stairs_gait(self, run: _Run, after_block: Optional[str]) -> Optional[str]:
+        """The plan's gait for the next Stairs step after `after_block` (or
+        the first, when it is not found)."""
+        flat = _flat(run.steps)
+        at = next((i for i, s in enumerate(flat) if getattr(s, "blockId", None) == after_block), -1)
+        nxt = next((s for s in flat[at + 1:] if isinstance(s, StairsStep)), None)
+        return nxt.gait if nxt is not None else None
+
+    async def _navigate_in_gait(self, run: _Run, step: NavStep) -> LegResult:
+        """One attempt at a leg in the run's gait for it (override, else the
+        leg's own). A level change mid-leg (set_run_gait) ends the attempt --
+        the robot stands, the host's stop_leg -- and walks the same leg again
+        in the new gait, from where the robot stands (a drawn path trimmed),
+        within what is left of the leg's maxSeconds. The runner never sees
+        it: no retry counted, no pause. If the run was paused, stopped or
+        E-Stopped meanwhile the ended attempt is the answer, for the runner
+        to redo after the resume, in the gait stored by then."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + step.maxSeconds
+        if step.blockId != "approach":
+            run.gait.plan_level = step.goal.gait
+        self._publish_gait(run, planned_gait=step.goal.gait,
+                           planned_stairs_gait=self._next_stairs_gait(run, step.blockId))
+        current = step
+        try:
+            while True:
+                gait = run.gait.level_for(step.goal.gait)
+                leg = _LegInFlight(current, gait)
+                run.leg = leg
+                walk = current.model_copy(update={"goal": current.goal.model_copy(update={"gait": gait})})
+                task = asyncio.ensure_future(self._host.navigate(walk, run.owner))
+                while True:
+                    changed = asyncio.ensure_future(leg.change.wait())
+                    try:
+                        await asyncio.wait({task, changed}, return_when=asyncio.FIRST_COMPLETED)
+                    except asyncio.CancelledError:
+                        task.cancel()
+                        changed.cancel()
+                        raise
+                    if task.done():
+                        changed.cancel()
+                        return LegResult(*task.result())
+                    leg.change.clear()
+                    if not self._may_apply_gait(run):
+                        # Paused or E-Stopped since: the cut is theirs.
+                        return LegResult(*await self._leg_end(task, stop=False))
+                    if run.gait.level_for(step.goal.gait) != gait:
+                        break
+                    # Changed back before this woke: the walk goes on.
+                await self._host.stop_leg("gait_change")
+                ended = await self._leg_end(task)
+                if ended.outcome == "arrived" or not self._may_apply_gait(run):
+                    return ended
+                left = deadline - loop.time()
+                if left <= 0:
+                    return LegResult("failed", "leg_timeout", ended.position)
+                goal = current.goal
+                path = getattr(goal, "path", None)
+                here = self._here()
+                if path and here is not None:
+                    goal = goal.model_copy(update={"path": trim_path(path, here) or None})
+                current = current.model_copy(update={"goal": goal, "maxSeconds": left})
+                logger.warning("run %s: %s re-issued in %s (gait changed mid-leg), %.0f s left", run.run_id,
+                               step.label, run.gait.level_for(step.goal.gait), left)
+        finally:
+            run.leg = None
+
+    async def _leg_end(self, task: asyncio.Future, stop: bool = True) -> LegResult:
+        """The attempt's answer. `stop`: it was stopped for a gait change, and
+        is stopped again every LEG_STOP_RECHECK_S while it has not ended -- a
+        stop that landed before the goal was registered (the walk still
+        standing up or switching) is ended by the next. Cancelled (the run's
+        task): the attempt is cancelled too."""
+        try:
+            while True:
+                done, _pending = await asyncio.wait({task}, timeout=LEG_STOP_RECHECK_S if stop else None)
+                if done:
+                    return LegResult(*task.result())
+                await self._host.stop_leg("gait_change")
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+
+    async def _stairs_in_gait(self, run: _Run, step) -> StairsOutcome:
+        """One attempt at a Stairs step in the run's stairs gait (override,
+        else the step's; None: the traversal's STAIRS_GAIT), left in the run's
+        level gait -- read live at the exit (pending_level_gait), so a level
+        change made on the stairs is applied on level ground there."""
+        run.on_stairs = True
+        self._publish_gait(run, planned_stairs_gait=step.gait)
+        kwargs = {}
+        if self._stairs_takes_gaits is None:
+            try:
+                params = inspect.signature(self._host.stairs).parameters
+                self._stairs_takes_gaits = "pending_level_gait" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            except (TypeError, ValueError):
+                self._stairs_takes_gaits = False
+        if self._stairs_takes_gaits:
+            kwargs = {"gait": run.gait.stairs_for(step.gait), "level_gait": run.gait.current_level(),
+                      "pending_level_gait": run.gait.current_level}
+        try:
+            return StairsOutcome(*await self._host.stairs(
+                step, run.owner, lambda: self.step_may_dispatch(run.owner), **kwargs))
+        finally:
+            run.on_stairs = False
+            run.gait.pending = None
+            self._publish_gait(run, planned_stairs_gait=self._next_stairs_gait(run, step.blockId))
+
     # --- start ---------------------------------------------------------------
     async def start(self, run_id: str, steps: List[ProgramStep], max_duration_s: Optional[float],
                     doors=(), voice_lines=None, part=None) -> None:
@@ -809,6 +1026,13 @@ class MissionExecutor:
             active=active,
             steps=list(steps),
         )
+        run.gait = self._carried_gait_for(run_id, number)
+        run.has_legs = any(isinstance(s, NavStep) for s in _flat(steps))
+        first_leg = next((s for s in _flat(steps) if isinstance(s, NavStep)), None)
+        run.active = run.active.model_copy(update={
+            "planned_gait": first_leg.goal.gait if first_leg is not None else None,
+            "planned_stairs_gait": self._next_stairs_gait(run, None),
+            "gait_override": run.gait.level_override, "stairs_gait_override": run.gait.stairs_override})
         if plan is not None:
             run.battery, run.start_at, run.approach = plan.battery, plan.start_at, plan.approach
             run.resume_from = part.resume_from
@@ -893,6 +1117,7 @@ class MissionExecutor:
             self._finish(run, result, reason)
 
     def _finish(self, run: _Run, result: str, reason: Optional[str]) -> None:
+        self._carried_gait = (run.run_id, run.gait.copy())
         plan_task = run.battery.home_plan_task if run.battery is not None else None
         for t in (run.watchdog, run.resume_task, run.watch, run.return_task, plan_task):
             if t is not None and not t.done() and t is not asyncio.current_task():
@@ -1596,7 +1821,7 @@ class MissionExecutor:
                 return "aborted", guard
             epoch = gate.pause_epoch
             try:
-                leg = LegResult(*await self._host.navigate(step, run.owner))
+                leg = await self._navigate_in_gait(run, step)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- never an arrival
@@ -2393,7 +2618,15 @@ class BridgeExecutorHost(ExecutorHost):
     def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
         return self._stairs_traversal.unsupported_reason(robot_type)
 
-    async def stairs(self, step, owner: str, may_continue: Callable[[], bool]) -> StairsOutcome:
+    async def stop_leg(self, reason: str) -> None:
+        """End the mission's leg attempt now, the robot left standing: a level
+        gait change mid-leg (0.0.50). As NAV_CANCEL, also a walk still
+        standing up or switching gait (CommandSender.stop_walk)."""
+        await self._sender.stop_walk(reason)
+
+    async def stairs(self, step, owner: str, may_continue: Callable[[], bool], gait: Optional[str] = None,
+                     level_gait: Optional[str] = None,
+                     pending_level_gait: Optional[Callable[[], Optional[str]]] = None) -> StairsOutcome:
         """One attempt at a Stairs step (stairs_step.run_stairs): the flight
         from this bridge's own zones file, the battery's new-work tier, the
         legs, the position; the leg switch and the flight go through
@@ -2403,6 +2636,21 @@ class BridgeExecutorHost(ExecutorHost):
         except Exception:
             robot_type = None
         gate = self._zone_gate
+        self._set_pending_level_gait(pending_level_gait)
+        try:
+            return await self._run_stairs(step, owner, may_continue, robot_type, gate, gait, level_gait)
+        finally:
+            self._set_pending_level_gait(None)
+
+    def _set_pending_level_gait(self, source: Optional[Callable[[], Optional[str]]]) -> None:
+        """Point the stairs controller's exit at the run's live level gait
+        (StairsController.pending_level_gait), or back at nothing."""
+        traversal = self._stairs_traversal
+        for walker in (traversal, getattr(traversal, "controller", None)):
+            if walker is not None and hasattr(walker, "pending_level_gait"):
+                walker.pending_level_gait = source or (lambda: None)
+
+    async def _run_stairs(self, step, owner, may_continue, robot_type, gate, gait, level_gait) -> StairsOutcome:
         return await run_stairs(
             step,
             zone_lookup=gate.stairs_zone if gate is not None else (lambda _zone_id: None),
@@ -2416,6 +2664,8 @@ class BridgeExecutorHost(ExecutorHost):
             staircase_lookup=self._staircase_lookup,
             walk=lambda goal: self._stairs_walk(goal, owner),
             placements=self._building_placements,
+            gait=gait,
+            level_gait=level_gait,
         )
 
     async def _stairs_walk(self, goal, owner: str) -> LegResult:
@@ -2428,8 +2678,11 @@ class BridgeExecutorHost(ExecutorHost):
         floor = goal.floor
         if floor is None:
             floor = getattr(self._sender, "nav_floor_index", None)
+        # Always an explicit gait (0.0.50): a stairs goal is never walked in
+        # the run's level gait (command_sender._walk_gait would give it that).
         params = NavGotoParams(x_m=goal.x, y_m=goal.y, yaw_rad=goal.yaw, map_id=map_id,
-                               floor_id=str(floor if floor is not None else 0))
+                               floor_id=str(floor if floor is not None else 0),
+                               gait=getattr(goal, "gait", None) or "walk")
         step = NavStep(kind="navigate", blockId="stairs", label=goal.label, waypointId="stairs", goal=params,
                        toleranceM=goal.tolerance_m, maxSeconds=goal.max_s, retries=0,
                        maxSpeedMps=goal.max_speed_mps)

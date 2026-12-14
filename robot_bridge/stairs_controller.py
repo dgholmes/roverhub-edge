@@ -154,7 +154,6 @@ import asyncio
 import inspect
 import logging
 import math
-import sys
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -862,6 +861,7 @@ class StairsController:
             self._set_transform(tuple(start_pose), odom)
         restore_nav = None
         cancelled = False
+        ended_ok = False   # walked to its end: the exit's level gait is owed
         try:
             if self._suspend_nav is not None:
                 restore_nav = self._suspend_nav()
@@ -925,6 +925,7 @@ class StairsController:
                 # Pressed and released before the top: the staircase is done
                 # and the floor switched, but the run still ends estop.
                 raise StairsStopped("estop", "landing", "E-Stop during the staircase (released before the top)")
+            ended_ok = True
         except _PendingLevelStop:
             await self._level_stop_actions()
             raise StairsStopped(self._request or "stop", self._where_level()) from None
@@ -948,7 +949,6 @@ class StairsController:
             await self._hold_and_call(f"fault: {exc}")
             raise StairsStopped(self._released or self._request or "fault", "flight", str(exc)) from exc
         finally:
-            ended_ok = sys.exc_info()[0] is None
             try:
                 await self._driver.stop()
             except Exception:  # noqa: BLE001
@@ -1002,11 +1002,12 @@ class StairsController:
         except Exception:  # noqa: BLE001
             logger.warning("stairs: could not put the robot in %s after a %s staircase", target, self._gait)
 
-    async def drive_in(self, gait: Optional[str]) -> None:
+    async def drive_in(self, gait: Optional[str], switch: bool = True) -> None:
         """The gait run_primitives drives in outside a walk (0.0.50; the
         hybrid's level-ground moves). `gait` (a line-up before a flight: that
         flight's gait): the robot is switched into it standing first when it
-        is in another gait /joy drives. None (a level goal Nav2 could not
+        is in another gait /joy drives (not with `switch` False: the nav2
+        walk's mover, whose first Nav2 goal switches). None (a level goal Nav2 could not
         reach): whatever gait /joy drives that the robot is in now, so nothing
         is switched. Never switches on a flight. Inside a walk the walk's own
         gait stands and this does nothing."""
@@ -1020,7 +1021,7 @@ class StairsController:
             self._drive_gait = sdk_state if sdk_state in JOY_DRIVEN_GAITS else self.config.gait
             return
         self._drive_gait = gait
-        if self._on_flight or self.left_on_flight:
+        if not switch or self._on_flight or self.left_on_flight:
             return
         if sdk_state != gait and sdk_state in JOY_DRIVEN_GAITS:
             await self._adapter.set_state(gait)

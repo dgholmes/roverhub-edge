@@ -178,3 +178,41 @@ def test_nav2_walk_puts_the_stairs_gait_on_every_goal():
     assert walk._with_gait(goal).gait == "walk"
     # A goal that already names one keeps it.
     assert walk._with_gait(replace(goal, gait="flying_trot")).gait == "flying_trot"
+
+
+# --- every STAIRS_MODE in the simulator: one gait per staircase -----------------
+import stairs_sim as S  # noqa: E402
+from test_stairs_sim import _sim, _walk  # noqa: E402
+
+
+@pytest.mark.parametrize("mode", ("hybrid", "controller", "nav2"))
+async def test_a_staircase_in_rl_is_walked_in_rl_and_left_in_the_level_gait(make_config, mode):
+    sim = _sim(make_config, mode)
+    gaits = []
+    drive = sim.drive if hasattr(sim, "drive") else None
+    for obj in {id(o): o for o in (drive, getattr(sim.walk_obj, "controller", None), sim.walk_obj,
+                                   getattr(sim.walk_obj, "mover", None)) if o is not None}.values():
+        d = getattr(obj, "_driver", None)
+        if d is not None and not getattr(d, "_gait_spy", False):
+            original = d.set_velocity
+
+            async def spy(velocity, gait, _original=original):
+                gaits.append(gait)
+                return await _original(velocity, gait)
+            d.set_velocity = spy
+            d._gait_spy = True
+    plan = S.plan_up()
+    if mode == "controller":
+        task = asyncio.ensure_future(sim.walk_obj.traverse(plan, gait="rl", level_gait="flying_trot"))
+    else:
+        task = asyncio.ensure_future(sim.walk_obj.traverse(plan, walk=sim.nav2, may_continue=sim.may_continue,
+                                                           gait="rl", level_gait="flying_trot"))
+    task = await _walk(sim, plan, task=task)
+    task.result()
+    assert sim.world.floor == S.UPPER and not sim.world.on_flight()
+    assert gaits and set(gaits) == {"rl"}, set(gaits)
+    assert not {"walk", "flying_trot"} & set(sim.adapter.states_on_flight), sim.adapter.states_on_flight
+    assert sim.adapter.set_state_calls[-1] == "flying_trot"
+    sim.never_cut_on_a_flight()
+    if mode != "controller":
+        assert sim.nav2.goals and {g.gait for g in sim.nav2.goals} == {"rl"}

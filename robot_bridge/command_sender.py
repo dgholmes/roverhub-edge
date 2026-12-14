@@ -39,6 +39,7 @@ from shared.schemas.commands import (
     NavGotoParams,
     ResetPositionParams,
     ResumeParams,
+    SetRunGaitParams,
 )
 from shared.schemas import commands as _commands_schema
 from shared.schemas import runs as _runs_schema
@@ -814,6 +815,38 @@ class CommandSender:
         ask = getattr(executor, "walk_gait", None) if executor is not None else None
         return ask(initiated_by) if ask is not None else None
 
+    async def _set_run_gait(self, params: dict, robot_type: Optional[str]) -> None:
+        """SET_RUN_GAIT: the gaits checked against this robot type
+        (RobotCapabilities.nav_gaits / stairs_gaits) before the executor stores
+        them; a refusal stores nothing."""
+        change = _validated(SetRunGaitParams, params, ())
+        if robot_type is None:
+            try:
+                robot_type = await self._adapter.get_robot_config()
+            except Exception:  # noqa: BLE001 -- the hardware type is known from the first connect
+                robot_type = None
+        caps = capabilities_for(robot_type)
+        if change.level is not None and change.level not in caps.nav_gaits:
+            raise SdkExecutionError(
+                f"REJECTED_GAIT_NOT_FOR_ROBOT: a {robot_type or 'quad'} robot does not walk a route in "
+                f"{change.level}")
+        if change.stairs is not None and change.stairs not in caps.stairs_gaits:
+            raise SdkExecutionError(
+                f"REJECTED_GAIT_NOT_FOR_ROBOT: a {robot_type or 'quad'} robot does not climb stairs in "
+                f"{change.stairs}")
+        try:
+            self._require_mission_executor().set_run_gait(change)
+        except MissionRejected as rejected:
+            raise SdkExecutionError(f"{rejected.code}: {rejected.message}") from rejected
+
+    async def stop_walk(self, reason: str) -> None:
+        """End the walk under way, the robot left standing (a mission's level
+        gait change, 0.0.50): as NAV_CANCEL -- a walk still standing up or
+        switching gait ends too -- with `reason` on the goal's status."""
+        self._nav_cancels += 1
+        if self._nav is not None:
+            await self._nav.stop("canceled", reason)
+
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
         return executor is not None and bool(getattr(executor, "lying_down", False))
@@ -1482,6 +1515,12 @@ class CommandSender:
             if not run_id:
                 raise SdkExecutionError("STOP_MISSION carries no run_id")
             await self._require_mission_executor().stop(str(run_id))
+        elif command.type == "SET_RUN_GAIT":
+            # The run's gait override (0.0.50): from any operator, like
+            # STOP_MISSION, under the latch too -- storing it moves nothing;
+            # the executor applies it only to a run that walks, never under
+            # the E-Stop. A run_id that is not the active run is refused.
+            await self._set_run_gait(params, robot_type)
         elif command.type == "RESUME":
             # Retry a run the robot paused as blocked (0.0.16), or resume one
             # an E-Stop paused (0.0.33); refused unless it is, and nobody
@@ -2722,6 +2761,11 @@ class CommandSender:
             run_gait = self._mission_walk_gait(initiated_by)
             if run_gait:
                 return run_gait
+            if initiated_by and initiated_by.startswith(MISSION_OWNER_PREFIX):
+                # A mission's walk with no gait anywhere (an older backend's
+                # leg, a walk home before any leg): the type's default, never
+                # whatever gait someone left the robot in.
+                return capabilities_for(robot_type).default_gait
         try:
             sdk_state = await self._adapter.get_sdk_state()
         except Exception:  # noqa: BLE001 -- unknown: the default gait

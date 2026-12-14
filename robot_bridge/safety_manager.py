@@ -97,6 +97,9 @@ PASSIVE_LOCKED_COMMAND_TYPES = {
 MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "TAKE_CONTROL", "RELEASE_CONTROL",
     "START_MISSION", "STOP_MISSION", "DRIVE",
+    # A run's gait override (0.0.50) is a person's call about the run, never
+    # one of its steps.
+    "SET_RUN_GAIT",
     "NAV_GOTO", "NAV_CANCEL", "RESET_POSITION", "RESUME",
     "START_SURVEY", "STOP_SURVEY", "FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBRATION_MODE",
     # Replacing the robot's map (0.0.26) is a person's decision, and is refused
@@ -327,6 +330,9 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
 # tier 1. START_SURVEY is new work (tier 3).
 BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "ESTOP", "RESET_ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION",
+    # Storing a run's gait override moves nothing (0.0.50); the walk that
+    # applies it meets its own tier.
+    "SET_RUN_GAIT",
     "RELEASE_CONTROL", "LED_SIGNAL", "SNAPSHOT", "SPEAK",
     "NAV_CANCEL", "RESET_POSITION",
     # Changing floor (0.0.45) moves nothing: it re-seeds the localiser.
@@ -823,8 +829,12 @@ class SafetyManager:
         # SKIP_MOVING_SEARCH too (0.0.29, ruling 2026-11-23): it moves nothing
         # and only stops the device's own CPU work, so the latch is no reason
         # to make the operator wait out the search.
+        # SET_RUN_GAIT too (0.0.50): it only stores the run's gait override,
+        # from any operator like STOP_MISSION; the executor applies it to a
+        # walking run only, never under the latch (the walk that applies it
+        # meets this gate as the mission's own NAV_GOTO).
         if command_type in ("ESTOP", "STOP_SPEAK", "SET_SPEAK_VOLUME", "STOP_MISSION", "NAV_CANCEL",
-                            "STOP_SURVEY", "SKIP_MOVING_SEARCH"):
+                            "STOP_SURVEY", "SKIP_MOVING_SEARCH", "SET_RUN_GAIT"):
             return SafetyCheckResult(approved=True)
         # Answering a stuck walk with "cancel" (0.0.27) is NAV_CANCEL by
         # another name: it only ends the walk. A route or a retry walks, and

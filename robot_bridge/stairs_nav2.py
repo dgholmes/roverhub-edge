@@ -243,7 +243,9 @@ HELP_EVERY_S = 30.0
 HELP_LINE = "stairs_help"
 HOLD_STATE = "balance_stand"
 ESTOP_STATE = "emergency"
-STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "walk"})
+# `rl` too (0.0.50): a staircase walked in RL starts again in it after a
+# hold's stand, as one in walk does in walk -- the same gait, never a switch.
+STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "walk", "rl"})
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 RELEASES_HOLD = ("take_control", "stop_mission")
 FLIGHT_YAW_RATE_MAX = 0.15
@@ -458,6 +460,12 @@ class Nav2StairsTraversal:
         # turns and short straights, which Nav2's 0.35 rad yaw tolerance
         # cannot make (LINE-UP). None: Nav2 goals only.
         self.mover = mover
+        # MISSION GAIT CONTROL (0.0.50): the staircase's gait (traverse's
+        # `gait`; None: walk), the level gait to leave it in, and the run's
+        # live level wish read at the exit (the mission host sets it).
+        self._stairs_gait: Optional[str] = None
+        self._level_gait: Optional[str] = None
+        self.pending_level_gait: Callable[[], Optional[str]] = lambda: None
         # Where the walk is, for a restart (the hybrid's; plain nav2: None).
         self._persist = persist
         self._switch_floor = switch_floor
@@ -1074,6 +1082,12 @@ class Nav2StairsTraversal:
         if gait is not None and gait not in ("walk", "rl"):
             raise RuntimeError(f"a staircase is walked in walk or rl, not {gait}")
         self._stairs_gait = gait
+        self._level_gait = level_gait
+        drive_in = getattr(self.mover, "drive_in", None) if self.mover is not None else None
+        if callable(drive_in):
+            # The line-up's turns and straights drive in the staircase's gait
+            # (the first Nav2 goal switches the robot into it, standing).
+            await drive_in(gait or "walk", switch=False)
         outer_walk = walk
 
         async def walk(goal: StairsGoal):  # noqa: F811 -- every goal in the staircase's gait
@@ -1150,6 +1164,7 @@ class Nav2StairsTraversal:
         gate_was = getattr(gate, "enabled", None)
         sent_any = False
         completed = False
+        exit_ok = False
         try:
             if self._pin_avoidance is not None:
                 try:
@@ -1328,6 +1343,10 @@ class Nav2StairsTraversal:
                                                landing=goal.segment if goal.kind == "landing" else None)
             self.phase = "done"
             completed = True
+            # The level gait is owed only to a staircase walked to its end
+            # with nothing pending: no stop, no E-Stop, no hold.
+            exit_ok = not (self._deferred_estop or self._holding is not None or self._stop_why
+                           or self._on_flight or self._held_by_estop)
         except _Hold as hold:
             # Stopped on the flight: hold standing and call for help until
             # someone takes over or stops the run (never cut, lie or sit).
@@ -1379,6 +1398,29 @@ class Nav2StairsTraversal:
         if completed and restore_failed is not None:
             # Walked, but every later goal would run blind: never a success.
             raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
+        if completed and exit_ok:
+            await self._exit_into_level_gait()
+
+    async def _exit_into_level_gait(self) -> None:
+        """On the level ground past a staircase walked to its end: the robot
+        put in the run's level gait (its live wish, pending_level_gait, else
+        the traverse's level_gait, else walk) when the staircase was walked
+        in another. Never under the E-Stop latch; a refusal is logged, never
+        raised -- the next walk's own start switches standing."""
+        stairs = self._stairs_gait or "walk"
+        try:
+            wanted = self.pending_level_gait()
+        except Exception:  # noqa: BLE001 -- no wish readable: the traverse's own
+            logger.exception("stairs (nav2): reading the run's level gait failed")
+            wanted = None
+        target = wanted or self._level_gait or "walk"
+        latched = bool(getattr(self._safety, "estop_active", False)) if self._safety is not None else False
+        if target == stairs or self._set_state is None or latched:
+            return
+        try:
+            await self._set_state(target)
+        except Exception:  # noqa: BLE001
+            logger.warning("stairs (nav2): could not put the robot in %s after a %s staircase", target, stairs)
 
     # --- alignment (spec 2026-12-12 section 5; stairs_alignment.py) -----------------
 
