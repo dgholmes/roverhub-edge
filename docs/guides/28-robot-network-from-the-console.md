@@ -143,7 +143,7 @@ Fleet › the robot › **Edge device** › **Network** › **Saved WiFi: N netw
 |---|---|
 | **Connected now** (green) | The network in use. It has no Remove button. |
 | **In range** · signal % | Seen in the robot's last WiFi scan. **Switch now…** is offered. |
-| **Not in range** | Saved, but not seen right now. |
+| **Not in range** | Saved, but not seen in the last report. **Switch now…** is still offered (the robot looks first); for the robot's own WiFi, Remove only. |
 | "added 2 h ago by eve" | Saved from the console, and by whom. |
 | "saved on the robot by hand" | A profile made on the device (like `wifi_PICT`). It can be removed and switched to, but not replaced from the console. |
 | "the robot's own WiFi (no internet), tried last" | A profile with a negative priority: `rover_WIFI`, the Dobot's own access point. |
@@ -165,9 +165,10 @@ Fleet › the robot › **Edge device** › **Network** › **Saved WiFi: N netw
   - **refused**, "the robot became busy": a mission started or someone took control in the 5 s before the
     switch ran. Nothing changed.
 
-  **Switch now…** follows the robot's last report, which can be up to a few minutes behind. When the robot's
-  own report says the network is not in range by the time the switch arrives, it scans once more (up to ~12 s)
-  before refusing (§2.4). If the robot never reports back, the console stops showing **Switching…** 3 minutes
+  The report's "in range" can be a few minutes old, so the console offers **Switch now…** on **Not in range**
+  rows too (not on the robot's own WiFi). Their confirm adds "The robot will look for it first (about 12 s)":
+  the bridge runs one fresh scan before deciding, and refuses `REJECTED_WIFI_NOT_IN_RANGE` only if the network
+  is still not seen (§2.4). If the robot never reports back, the console stops showing **Switching…** 3 minutes
   after the robot accepted the switch and says "no answer from the robot — check the robot's network".
 - **Remove** asks for a confirm. The robot stops joining that network. The network in use cannot be removed.
 
