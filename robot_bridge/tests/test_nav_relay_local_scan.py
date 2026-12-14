@@ -93,10 +93,14 @@ def test_no_valid_range_still_says_where_the_lidar_and_the_body_are():
 
 
 def test_the_rate_and_bounds_suit_the_bridges_freshness_rule():
-    """The bridge refuses a sample older than 0.5 s: the child must send
-    faster than that, and never a scan already older than its own bound."""
+    """The bridge waits up to LOCAL_SCAN_WAIT_S for a sample taken after its
+    line-up began, and refuses one older than its own bound: a tick plus the
+    child's own age bound must fit in the wait, and the child must never send
+    a scan older than the bridge accepts."""
     from stairs_alignment import LOCAL_SCAN_MAX_AGE_S as BRIDGE_MAX_AGE_S
-    assert 1.0 / LOCAL_SCAN_HZ + LOCAL_SCAN_MAX_AGE_S < BRIDGE_MAX_AGE_S + 0.01
+    from stairs_alignment import LOCAL_SCAN_WAIT_S
+    assert 1.0 / LOCAL_SCAN_HZ + LOCAL_SCAN_MAX_AGE_S < LOCAL_SCAN_WAIT_S
+    assert LOCAL_SCAN_MAX_AGE_S < BRIDGE_MAX_AGE_S
     assert LOCAL_SCAN_MAX_POINTS <= LINK_MAX_POINTS
 
 

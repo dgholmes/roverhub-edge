@@ -458,7 +458,12 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         try:
             await super()._align_on_level(plan, flight_seg, walk, may_continue, landing)
         except RuntimeError as exc:
+            seen = self._line_up_scan is not None and landing is not None
+            if seen:
+                exc = RuntimeError(f"{exc} -- in the free space the live lidar left on landing {landing + 1}")
             if self._landing_depth is None or landing is None:
+                if seen:
+                    raise exc from None
                 raise
             raise RuntimeError(f"{exc} -- landing {landing + 1} measured {self._landing_depth:.2f} m deep where "
                                "the robot stopped against its far side") from None

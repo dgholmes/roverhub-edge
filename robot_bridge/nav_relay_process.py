@@ -1006,14 +1006,17 @@ SCAN_FEED_MAX_POINTS = 180
 # bridge's journal is shared with everything else.
 SCAN_FEED_ERROR_EVERY_S = 30.0
 
-# The local scan (THE LOCAL SCAN in the module doc), for the bridge alone. Five
-# times a second: /scan runs at ~5.7 Hz loaded, and the bridge refuses a
-# sample older than 0.5 s (stairs_alignment.LOCAL_SCAN_MAX_AGE_S) -- at the
-# console feed's 2 Hz the newest would routinely be that old already. A scan
-# that arrived longer ago than LOCAL_SCAN_MAX_AGE_S is not sent. Only points
-# within LOCAL_SCAN_REACH_M of the lidar, at most LOCAL_SCAN_MAX_POINTS (a
-# 360-bin scan unthinned): a line is ~5 KB, ~25 KB/s on the pipe.
-LOCAL_SCAN_HZ = 5.0
+# The local scan (THE LOCAL SCAN in the module doc), for the bridge alone.
+# Twice a second, like the console feed: this box is CPU-tight, and the line
+# runs on every walk. The bridge waits for a sample taken after its line-up
+# began (up to stairs_alignment.LOCAL_SCAN_WAIT_S, 1 s), so it needs one
+# within a tick plus LOCAL_SCAN_MAX_AGE_S, not the newest at any moment. A
+# scan that arrived longer ago than LOCAL_SCAN_MAX_AGE_S is not sent. Only
+# points within LOCAL_SCAN_REACH_M of the lidar, at most LOCAL_SCAN_MAX_POINTS
+# (a 360-bin scan unthinned): a line is ~5 KB, ~10 KB/s on the pipe.
+LOCAL_SCAN_HZ = 2.0
+# A local scan TF cannot place is said on stderr at most this often.
+LOCAL_SCAN_NOTE_EVERY_S = 60.0
 LOCAL_SCAN_MAX_POINTS = 360
 LOCAL_SCAN_REACH_M = 4.0
 LOCAL_SCAN_MAX_AGE_S = 0.3
@@ -4409,7 +4412,7 @@ def main() -> int:
 
     # THE LOCAL SCAN: its own bookkeeping, apart from the console feed's, so
     # neither starves the other of a scan; touched only by its own timer.
-    local_feed = {"sent": None, "error_at": None}
+    local_feed = {"sent": None, "error_at": None, "noted_at": None}
 
     def odom_pair_at(frame_id: str, stamp: "Time"):
         """(odom <- frame_id, odom <- base_link) at the scan's stamp, else the
@@ -4448,6 +4451,12 @@ def main() -> int:
         stamp = Time.from_msg(scan.header.stamp)
         pair = odom_pair_at(scan.header.frame_id, stamp)
         if pair is None:
+            # Said (throttled), so a quiet line reads "no odom TF", not "no /scan".
+            now = time.monotonic()
+            if local_feed["noted_at"] is None or now - local_feed["noted_at"] >= LOCAL_SCAN_NOTE_EVERY_S:
+                local_feed["noted_at"] = now
+                _note(f"local scan: no odom <- {scan.header.frame_id or '?'} / {BASE_FRAME} transform at the "
+                      "scan's stamp (or within the skew): nothing sent")
             return
         lidar_tf, base_tf = pair
         tr, rot = lidar_tf.transform.translation, lidar_tf.transform.rotation

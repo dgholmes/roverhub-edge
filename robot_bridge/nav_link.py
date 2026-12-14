@@ -58,7 +58,7 @@ console to draw, and no rule here reads it. A malformed one is skipped like
 any other bad line, warned about once.
 
 The local scan (2026-12-14, nav_relay_process.py THE LOCAL SCAN) is the
-lidar in the ODOM frame, about five times a second whether the robot is
+lidar in the ODOM frame, about twice a second whether the robot is
 localised or not. Unlike the scan feed it is for the bridge alone: the newest
 line is kept as a LocalScanSample, and `local_scan()` hands it out with its
 age (since it was read, plus how old the child said it already was), for the
