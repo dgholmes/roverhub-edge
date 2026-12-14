@@ -1394,7 +1394,7 @@ class NavLink:
         return answer
 
     async def detect_stairs(self, *, prior: Optional[dict], floor_z_m: Optional[float], direction: str,
-                            timeout_s: float) -> Optional[dict]:
+                            timeout_s: float, frame: str = "map", pose: Optional[Any] = None) -> Optional[dict]:
         """Where is the staircase? (nav_relay_process STAIRS DETECTION.) The
         child runs the stairs detector (the lidar, and the robot's depth
         camera when NAV_CAMERA_SOURCES names robot) at up to 2 Hz for up to
@@ -1411,6 +1411,10 @@ class NavLink:
                    the child, NOT used for the ground (AMCL has no z: the
                    ground is the lidar's measured mount height)
         direction  "up" | "down"
+        frame      "map" (the default) or "odom" (nav_relay_process THE
+                   ODOMETRY FRAME: the map localiser is lost); then `pose` is
+                   [x, y, yaw], the robot in the prior's own frame, and the
+                   answer comes back in that frame. Without a pose: None
 
         Returns None (not seen, no lidar, a bad request, no answer in time,
         a link that is down -- never raises) or {"confirmed": bool,
@@ -1423,6 +1427,9 @@ class NavLink:
         the timeout: treat it as a hint."""
         body = {"direction": direction, "floor_z_m": floor_z_m, "prior": prior,
                 "timeout_s": min(float(timeout_s), STAIR_DETECT_MAX_TIMEOUT_S) if _finite(timeout_s) else timeout_s}
+        if frame != "map":
+            body["frame"] = frame
+            body["pose"] = None if pose is None else list(pose)
         try:
             checked = _parse_detect_stairs({**body, "id": 1})   # the child's own rule, before it is sent
         except Exception as exc:  # noqa: BLE001 -- a request built from odd types is refused, not raised

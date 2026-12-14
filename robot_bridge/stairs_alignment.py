@@ -59,6 +59,21 @@ the look: kept to the end like one from the look pose (seen from the "start
 pose"). No room for it (a small space): the goal falls back to the
 standoff, as before.
 
+DETECTING WHILE LOST (2026-12-14, PICT 2F-3F 12-13 23:11: the map
+localiser lost the robot on flight 1; the landing's line-up planned on
+odometry, and the detector confirmed nothing in 8 tries for flight 2). The
+nav relay places what it sees by the robot's MAP pose, which while lost is
+held and wrong, or missing at the cloud's time -- so the prior landed off
+the flight and nothing matched. A walker that plans on odometry says so
+through `detect_frame` (align's argument, asked before every detection):
+("odom", pose) -- the line-up's own pose in the prior's frame -- and the
+request goes in the odometry frame (nav_relay_process THE ODOMETRY FRAME):
+the relay pins that pose to the robot's odom pose, looks in odom, and
+answers in the prior's frame, so the target is placed where the line-up
+plans and corrects its drift. ("odom", None): nothing can place the prior,
+so nothing is asked and nothing is seen -- never asked in the map frame. No
+`detect_frame`, or it answers None: the map frame, as before.
+
 THE FREE SPACE. The floor's planning grid (planning.pgm + yaml, the grid
 Nav2 plans on; unknown counts as blocked), with every flight of the
 staircase masked out beyond its first riser -- the backend opens the stairs in
@@ -1014,6 +1029,7 @@ class StairsAligner:
         self.detect_timeout_s = detect_timeout_s
         self._params = params
         self._in_thread = in_thread
+        self._detect_frame: Optional[Callable[[], Optional[Tuple[str, Optional[Pose]]]]] = None
 
     @property
     def can_detect(self) -> bool:
@@ -1024,9 +1040,13 @@ class StairsAligner:
         disagrees, or None). An older relay or a failing call: (None, None)."""
         if not self.can_detect:
             return None, None
+        frame = self._frame_for_detection(prior)
+        if frame is False:
+            return None, None
         try:
             det = await self._link.detect_stairs(prior=prior.link_prior(), floor_z_m=-self.lidar_height_m,
-                                                 direction=prior.direction, timeout_s=self.detect_timeout_s)
+                                                 direction=prior.direction, timeout_s=self.detect_timeout_s,
+                                                 **frame)
         except Exception as exc:  # noqa: BLE001 -- no detection, the prior stands
             logger.warning("stairs alignment: detect_stairs failed (%s) -- the map's staircase alone", exc)
             return None, None
@@ -1042,6 +1062,28 @@ class StairsAligner:
         except (KeyError, TypeError, ValueError, IndexError):
             return None, None
         return det, None
+
+    def _frame_for_detection(self, prior: FlightPrior):
+        """DETECTING WHILE LOST: the extra detect_stairs arguments ({} for the
+        map frame), or False -- the prior cannot be placed, nothing is asked."""
+        ask = self._detect_frame
+        try:
+            frame = ask() if callable(ask) else None
+        except Exception:  # noqa: BLE001 -- no frame known: nothing placed, nothing asked
+            logger.exception("stairs alignment: reading the detection frame failed")
+            return False
+        if frame is None:
+            return {}
+        name, here = frame
+        if name != "odom":
+            return {}
+        if here is None or not all(math.isfinite(float(v)) for v in here):
+            logger.warning("stairs alignment: %s: not localised on the map and no odometry pose to place the "
+                           "flight by -- nothing asked of the detector", prior.label)
+            return False
+        logger.info("stairs alignment: %s: not localised on the map -- detecting in the odometry frame from "
+                    "(%.2f, %.2f, %.0f deg)", prior.label, here[0], here[1], math.degrees(here[2]))
+        return {"frame": "odom", "pose": [float(here[0]), float(here[1]), float(here[2])]}
 
     def _target(self, prior: FlightPrior, det: Optional[dict]):
         from stair_align import StairTarget
@@ -1190,14 +1232,28 @@ class StairsAligner:
                     execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
                     should_stop: Callable[[], Optional[str]] = lambda: None,
                     entry: bool = False,
-                    far_side: Optional[Tuple[Tuple[float, float], float]] = None) -> AlignResult:
+                    far_side: Optional[Tuple[Tuple[float, float], float]] = None,
+                    detect_frame: Optional[Callable[[], Optional[Tuple[str, Optional[Pose]]]]] = None
+                    ) -> AlignResult:
         """Line up with `prior` in `space` (a stair_align.FreeSpace, or a
         string: why there is none -- refused). Module docstring. `entry`: the
         foot (up) or the top (down) of the staircase, where the straight walk
         from the standoff to the edge is checked too (stair_align THE
         APPROACH); a landing's is not. `far_side`: a landing's
-        (landing_far_side), for a turn blocked there. Raises AlignmentRefused;
-        a stop (`should_stop()` says why) raises AlignmentStopped."""
+        (landing_far_side), for a turn blocked there. `detect_frame`:
+        DETECTING WHILE LOST. Raises AlignmentRefused; a stop
+        (`should_stop()` says why) raises AlignmentStopped."""
+        self._detect_frame = detect_frame
+        try:
+            return await self._align(prior, space=space, pose=pose, execute=execute, detect=detect,
+                                     should_stop=should_stop, entry=entry, far_side=far_side)
+        finally:
+            self._detect_frame = None
+
+    async def _align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
+                     execute: Callable[[tuple], Awaitable[None]], detect: bool,
+                     should_stop: Callable[[], Optional[str]], entry: bool,
+                     far_side: Optional[Tuple[Tuple[float, float], float]]) -> AlignResult:
         try:
             from stair_align import AlignmentLoop, AlignParams, Approach, simplify
         except ImportError as exc:  # numpy missing on the device

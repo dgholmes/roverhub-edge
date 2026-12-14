@@ -250,3 +250,84 @@ def test_a_depth_cloud_is_fused_when_the_lidar_sees_nothing():
     det, _ = session.answer(0.0)
     assert det is not None and det["source"] == "depth" and det["confirmed"]
     assert det["edge_mid_map"] == pytest.approx(list(_map_xy((2.0, 0.0))), abs=0.08)
+
+
+# --- THE ODOMETRY FRAME (2026-12-14: lost on PICT's landing, 0 of 8 for flight 2) ----------------------
+
+
+CALLER = (-4.0, -5.0, 1.2)    # where the line-up says the robot stands, in the prior's frame (odometry)
+
+
+def _odom_request(prior, pose=CALLER, **kw):
+    return dict(_request(prior=prior, **kw), frame="odom", pose=list(pose))
+
+
+def _caller_prior(along=0.0, lateral=0.0, dyaw_deg=0.0):
+    """Flight's true edge (body (2, 0), heading 0) in the caller's frame,
+    moved `along` / `lateral` in the flight's axes and turned `dyaw_deg`."""
+    x, y = _map_xy((2.0 + along, lateral), CALLER)
+    return {"edge_mid_map": (x, y), "heading_map_rad": CALLER[2] + math.radians(dyaw_deg), "riser_m": 0.164,
+            "width_m": 1.2, "steps": 12}
+
+
+def test_an_odom_frame_line_parses_and_needs_the_callers_pose():
+    got = _line(frame="odom", pose=[1.0, 2.0, 0.5])["detect_stairs"]
+    assert got["frame"] == "odom" and got["pose"] == [1.0, 2.0, 0.5]
+    assert "frame" not in _line()["detect_stairs"]              # the map frame's line is as it was
+    assert "pose" in _line(frame="odom")
+    assert "pose" in _line(frame="odom", pose=[1.0, 2.0])
+    assert "pose" in _line(frame="odom", pose=[1.0, float("nan"), 0.0])
+    assert "frame" in _line(frame="base_link", pose=[1.0, 2.0, 0.5])
+
+
+def test_in_the_odom_frame_a_lidar_only_robot_answers_in_the_callers_frame():
+    """No camera: the lidar alone, the robot placed by odom (POSE), nothing
+    by the map; the answer is in the caller's frame, where the prior was."""
+    session = StairSession(_odom_request(_caller_prior()), CFG, now=0.0)
+    for k in range(3):
+        session.add(_lidar_frame(*_up_scene(), seed=k), _accel_level(), POSE, captured_at=0.5 * k)
+    det, reason = session.answer(now=1.2)
+    assert reason is None and det["confirmed"] and det["source"] == "lidar" and det["camera"] is None
+    ex, ey = _map_xy((2.0, 0.0), CALLER)
+    assert det["edge_mid_map"] == pytest.approx([ex, ey], abs=0.06)
+    assert det["heading_map_rad"] == pytest.approx(CALLER[2], abs=math.radians(2.5))
+    assert det["prior_offset"]["agrees"]
+
+
+@pytest.mark.parametrize("along,lateral,dyaw", [(0.3, 0.0, 0.0), (0.0, -0.3, 0.0), (0.0, 0.0, 10.0),
+                                                (-0.2, 0.2, -10.0)])
+def test_in_the_odom_frame_a_drifted_prior_is_corrected_not_trusted(along, lateral, dyaw):
+    """Odometry up to ~0.3 m / 10 deg off: the detection is the real edge,
+    not the prior, and it agrees within the odometry frame's tolerance (the
+    map frame's 0.2 m / 8 deg would call some of these another staircase)."""
+    session = StairSession(_odom_request(_caller_prior(along, lateral, dyaw)), CFG, now=0.0)
+    for k in range(3):
+        session.add(_lidar_frame(*_up_scene(), seed=k), _accel_level(), POSE, captured_at=0.5 * k)
+    det, _ = session.answer(now=1.2)
+    assert det is not None and det["confirmed"] and det["prior_offset"]["agrees"]
+    ex, ey = _map_xy((2.0, 0.0), CALLER)
+    assert det["edge_mid_map"] == pytest.approx([ex, ey], abs=0.06)
+    assert det["heading_map_rad"] == pytest.approx(CALLER[2], abs=math.radians(2.5))
+
+
+def test_in_the_odom_frame_a_prior_off_the_flight_finds_nothing():
+    """A prior 1.5 m to the side of the flight (outside the detector's 1.2 m
+    window): nothing -- a detection is never invented round a wrong prior."""
+    session = StairSession(_odom_request(_caller_prior(lateral=1.5)), CFG, now=0.0)
+    for k in range(3):
+        session.add(_lidar_frame(*_up_scene(), seed=k), _accel_level(), POSE, captured_at=0.5 * k)
+    det, reason = session.answer(now=1.2)
+    assert det is None and reason == "not_seen"
+
+
+def test_in_the_odom_frame_no_odom_pose_is_no_frame_and_no_answer():
+    session = StairSession(_odom_request(_caller_prior()), CFG, now=0.0)
+    session.skip("no odom pose at the cloud's time")
+    det, reason = session.answer(now=1.2)
+    assert det is None and reason == "no odom pose at the cloud's time"
+
+
+def test_the_relay_looks_up_odom_not_the_map_for_an_odom_request():
+    body = SOURCE.split("def stair_frame")[1].split("def stair_pick_camera")[0]
+    assert 'parent = ODOM_FRAME if session.frame == "odom" else MAP_FRAME' in body
+    assert "stair_pose_at(stamp, parent)" in body and "stair_pose_latest(parent)" in body
