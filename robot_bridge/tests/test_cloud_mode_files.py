@@ -376,3 +376,47 @@ def test_installer_skips_wireguard_go_when_the_kernel_has_it(tmp_path):
     calls = _package_step(tmp_path, kernel_has_wireguard=True)
     assert calls == ["install -y --no-install-recommends wireguard-tools nftables"], calls
     assert not (tmp_path / "dropin").exists()
+
+
+def _perception_step(tmp_path, unit_text):
+    """Run the installer's step 7c (perception's unit) against a unit file in
+    tmp_path; returns (the unit's text afterwards, systemctl calls)."""
+    out = subprocess.run(
+        [BASH, SCRIPT.as_posix(), "--dry-run", "A" * 43 + "=", "203.0.113.7"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    step = out[out.index("# 7c."):out.index("# 8. Move the device")]
+    unit = tmp_path / "roverhub-perception.service"
+    if unit_text is not None:
+        unit.write_text(unit_text)
+    stubs = (
+        'install() { cp "${@: -2:1}" "${@: -1}"; }\n'
+        'systemctl() { echo "$*" >> systemctl.log; }\n'
+        "export PERCEPTION_UNIT=roverhub-perception.service\n"
+    )
+    r = subprocess.run([BASH, "-c", stubs + step], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    log = tmp_path / "systemctl.log"
+    return (unit.read_text() if unit.exists() else None,
+            log.read_text().splitlines() if log.exists() else [])
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_installer_replaces_a_perception_unit_that_predates_modes(tmp_path):
+    # rover-jetson, 2026-12-14: the console's switch refused cloud because
+    # perception's unit started main.py directly and would stay on dev.
+    text, calls = _perception_step(
+        tmp_path, "ExecStart=/home/rover/roverhub/roverhub-edge/perception/.venv/bin/python main.py\n")
+    assert text == (EDGE / "deploy" / "roverhub-perception.service").read_text()
+    assert "start_perception.sh" in text
+    assert calls == ["daemon-reload"]  # loaded, never restarted here
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_installer_leaves_a_current_perception_unit_and_a_missing_one(tmp_path):
+    current = "ExecStart=/somewhere/perception/start_perception.sh\n"
+    assert _perception_step(tmp_path, current) == (current, [])
+    missing = tmp_path / "none"
+    missing.mkdir()
+    assert _perception_step(missing, None) == (None, [])
