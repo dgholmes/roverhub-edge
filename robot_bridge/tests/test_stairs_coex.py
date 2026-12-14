@@ -352,7 +352,10 @@ def assert_safe_and_arrived(sim, seen, *, down, n_flights):
 
 OFF_THE_SIDE = (
     "34-step flight, odometry-only steering: a corner reaches 0.61-0.66 m from the centre line of a 1.1 m "
-    "flight -- past its side (the balustrade) before the top")
+    "flight -- past its side (the balustrade) before the top; fixed with STAIRS_FLIGHT_CENTRING on "
+    "(test_up_one_long_flight_centred), kept failing with it off")
+# The modes whose flights the controller walks (FLIGHT CENTRING is the controller's).
+CONTROLLER_MODES = ("hybrid", "controller")
 
 
 def cases(wells, known=None):
@@ -397,6 +400,21 @@ async def test_up_one_long_flight(make_config, mode, well):
     task.result()
     assert_safe_and_arrived(sim, seen, down=False, n_flights=1)
     assert [c[0] for c in sim.switcher.calls] == [S.UPPER]
+
+
+@pytest.mark.parametrize("mode", CONTROLLER_MODES)
+@pytest.mark.parametrize("well", ONE, ids=lambda w: w.name)
+async def test_up_one_long_flight_centred(make_config, mode, well):
+    """STAIRS_FLIGHT_CENTRING on, the flight's two sides seen by the lidar:
+    the 34-step flight stays on its line, every invariant as before."""
+    sim = make_sim(make_config, mode, well)
+    scan = S.centre_flights(sim)
+    seen = watch(sim)
+    task = await walk(sim, plan(well, "up"))
+    task.result()
+    assert_safe_and_arrived(sim, seen, down=False, n_flights=1)
+    assert [c[0] for c in sim.switcher.calls] == [S.UPPER]
+    assert scan.samples > 0
 
 
 async def test_the_one_flight_world_is_the_staircase_it_says(make_config):

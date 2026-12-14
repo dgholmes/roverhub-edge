@@ -1672,6 +1672,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             drive=drive, sdk_state=lambda: latest_state.sdk_state,
             robot_type=lambda: latest_state.robot_type,
             aligner=stairs_aligner,
+            # The lidar in odom on a flight (STAIRS_FLIGHT_CENTRING, off by
+            # default: stairs_flight_centring.py); unread with it off.
+            local_scan=local_scan_source(nav_link),
         ),
     )
     if stairs_nav2 is not None:

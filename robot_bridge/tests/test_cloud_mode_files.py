@@ -337,11 +337,19 @@ def _package_step(tmp_path, *, kernel_has_wireguard):
     # Stubs as shell functions (a stub dir on PATH breaks on Windows, where its
     # C:/ path holds a colon), and an empty PATH: no wg, nft or wireguard-go,
     # so every install runs.
+    # Installing wireguard-go makes /usr/bin/wireguard, as Ubuntu's package
+    # does -- not wireguard-go. PATH is relative for the same colon reason.
     stubs = (
-        'apt-get() { echo "$*" >> apt.log; }\n'
+        'CHMOD="$(command -v chmod)" MKDIR="$(command -v mkdir)"\n'
+        'install() { "$MKDIR" -p "${@: -1}"; }\n'
+        'apt-get() { echo "$*" >> apt.log;\n'
+        '  case "$*" in *wireguard-go*)'
+        " printf '#!/bin/sh\\n' > bin/wireguard; \"$CHMOD\" +x bin/wireguard;; esac; }\n"
         f"modprobe() {{ return {0 if kernel_has_wireguard else 1}; }}\n"
-        "export PATH=/nonexistent\n"
+        'systemctl() { echo "systemctl $*" >> systemctl.log; }\n'
+        "export PATH=bin WG_DROPIN=dropin/userspace.conf\n"
     )
+    (tmp_path / "bin").mkdir()
     r = subprocess.run([BASH, "-c", stubs + step], cwd=tmp_path,
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
@@ -355,9 +363,16 @@ def test_installer_adds_wireguard_go_for_a_kernel_without_wireguard(tmp_path):
     calls = _package_step(tmp_path, kernel_has_wireguard=False)
     assert calls == ["install -y --no-install-recommends wireguard-tools nftables",
                      "install -y --no-install-recommends wireguard-go"], calls
+    # wg-quick looks for `wireguard-go`; Ubuntu ships `wireguard`. The drop-in
+    # names the real program, or wg0 fails "Unknown device type".
+    dropin = (tmp_path / "dropin" / "userspace.conf").read_text()
+    assert dropin.startswith("[Service]\n"), dropin
+    assert "WG_QUICK_USERSPACE_IMPLEMENTATION=bin/wireguard\n" in dropin, dropin
+    assert "daemon-reload" in (tmp_path / "systemctl.log").read_text()
 
 
 @pytest.mark.skipif(BASH is None, reason="no bash")
 def test_installer_skips_wireguard_go_when_the_kernel_has_it(tmp_path):
     calls = _package_step(tmp_path, kernel_has_wireguard=True)
     assert calls == ["install -y --no-install-recommends wireguard-tools nftables"], calls
+    assert not (tmp_path / "dropin").exists()

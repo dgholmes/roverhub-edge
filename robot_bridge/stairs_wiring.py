@@ -147,6 +147,7 @@ def build_stairs_controller(
     drive=None, sdk_state: Optional[Callable[[], Optional[str]]] = None,
     robot_type: Optional[Callable[[], Optional[str]]] = None,
     aligner=None,
+    local_scan: Optional[Callable[[], Any]] = None,
 ) -> Optional[StairsController]:
     """The controller, or None with STAIRS_ENABLED off.
 
@@ -154,7 +155,9 @@ def build_stairs_controller(
     supervisor drive through). The climb then goes out on the same channel --
     /joy under DRIVE_CHANNEL=joy -- instead of a gRPC stream of its own, which
     never moved the legs on rover-jetson (2026-12-11). `sdk_state` /
-    `robot_type`: the bridge's latest readings, which /joy needs to start."""
+    `robot_type`: the bridge's latest readings, which /joy needs to start.
+    `local_scan`: the nav relay's newest local scan (local_scan_source), read
+    on a flight only with STAIRS_FLIGHT_CENTRING on."""
     if not getattr(config, "stairs_enabled", False):
         return None
     # Its own voice: the door lines' instance is stopped by every E-Stop and
@@ -202,7 +205,8 @@ def build_stairs_controller(
                      clear_top_m=getattr(config, "stairs_clear_top_m", 0.4),
                      level_at_m=getattr(config, "stairs_level_at_m", 0.6),
                      descend_vx=getattr(config, "stairs_descend_vx", 0.2),
-                     flight_burst_wz=getattr(config, "stairs_flight_burst_wz", 1.0)),
+                     flight_burst_wz=getattr(config, "stairs_flight_burst_wz", 1.0),
+                     flight_centring=bool(getattr(config, "stairs_flight_centring", False))),
         odometry=odometry, position=lambda: position.get_position() if position is not None else None,
         posture=posture, estop_active=lambda: safety.estop_active, switch_floor=switch_floor,
         publish=publish_state, persist=state_persister.set_stairs_state, voice=voice,
@@ -211,8 +215,12 @@ def build_stairs_controller(
                                    robot_type=robot_type or (lambda: "quad"))
                 if drive is not None else None),
         aligner=aligner,
+        local_scan=local_scan,
     )
     adapter.state_guard = controller.state_refusal
+    if controller.config.flight_centring:
+        logger.warning("STAIRS_FLIGHT_CENTRING: flights steered on the lidar's sides where seen (%s)",
+                       "local scan wired" if local_scan is not None else "NO local scan wired: odometry only")
     logger.warning("STAIRS_ENABLED: the stairs controller is on (gait %s -- always, drive %s, speed ratio %s, vx %s, yaw sign %+g, "
                    "level %s deg of the entry baseline for %s s, walk-on %s m)",
                    STAIRS_GAIT,
