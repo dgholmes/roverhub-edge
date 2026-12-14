@@ -277,6 +277,11 @@ class World:
         # refuses every goal REJECTED_NOT_LOCALISED while `nav_lost`.
         self.map_error = None
         self.nav_lost = False
+        # DESCENT SLIP (2026-12-14 18:32, PICT 3F -> 2F in RL): odometry read
+        # ~15 % short walking DOWN a flight. None: 97 % everywhere, as before;
+        # a number: the share of the distance odometry sees while a foot is
+        # on a step (level ground stays 97 %).
+        self.flight_odom_scale = None
 
     # --- ground ---------------------------------------------------------------
     @staticmethod
@@ -428,8 +433,10 @@ class World:
     # --- motion ---------------------------------------------------------------
     def move(self, dx_body, dyaw):
         """Truth moves; odometry sees 97 % of the distance and 0.5 deg/m extra yaw."""
-        if abs(dx_body) < 1e-6 and abs(dyaw) > 1e-6 and self.on_flight():
+        on_flight = self.on_flight()
+        if abs(dx_body) < 1e-6 and abs(dyaw) > 1e-6 and on_flight:
             self.turned_on_flight.append(round(self.t, 2))
+        scale = self.flight_odom_scale if (self.flight_odom_scale is not None and on_flight) else 0.97
         if self.hard_walls:
             before = (self.x, self.y, self.yaw)
             self.x += dx_body * math.cos(self.yaw)
@@ -443,7 +450,7 @@ class World:
         self.x += dx_body * math.cos(self.yaw)
         self.y += dx_body * math.sin(self.yaw)
         self.yaw = _wrap(self.yaw + dyaw)
-        d = dx_body * 0.97
+        d = dx_body * scale
         self.oyaw = _wrap(self.oyaw + dyaw + math.radians(0.5) * abs(dx_body))
         self.ox += d * math.cos(self.oyaw)
         self.oy += d * math.sin(self.oyaw)
@@ -615,6 +622,10 @@ class SimLink:
         self.truth_path = truth_path
         self.calls = []
         self.answers = []          # (frame, detection or None), every detect_stairs
+        # Directions the detector never confirms (2026-12-14 18:31-18:32: the
+        # lidar saw no down flight from the top or the landing, 0 of 6-7
+        # frames each time): e.g. ("down",).
+        self.blind: tuple = ()
 
     async def stairs_obstacles(self, on):
         self.calls.append(("obstacles", on))
@@ -632,7 +643,7 @@ class SimLink:
 
     def _detect(self, prior, direction, frame, pose):
         import nav_relay_process as relay
-        if not self.detect or prior is None:
+        if not self.detect or prior is None or direction in self.blind:
             return None
         if frame == "map" and self.world.nav_lost:
             return None            # no usable map pose (the relay's skip)
