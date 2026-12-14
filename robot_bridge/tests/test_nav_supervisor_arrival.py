@@ -32,7 +32,7 @@ def test_the_step_is_the_speed_the_robot_resumes_stepping_at():
 def test_done_is_inside_nav2s_goal_tolerance():
     # The lift must stop before the goal checker is satisfied, or it would
     # push the robot through the goal Nav2 is about to call reached.
-    text = NAV2_QUAD.read_text()
+    text = NAV2_QUAD.read_text(encoding="utf-8")
     tol = float(text.split("xy_goal_tolerance:")[1].split()[0])
     assert ARRIVAL_DONE_M < tol
 
