@@ -238,8 +238,11 @@ def world(tmp_path, make_config):
     # The stub directory first on PATH: the helper calls `systemctl` by name
     # (no hook), and on Linux that must not be the real one.
     env = dict(os.environ, ROVERHUB_ETC=str(etc), ROVERHUB_NMCLI=progs["nmcli"],
-               ROVERHUB_SYSTEMD_RUN=progs["systemd-run"], PYTHONUTF8="1",
+               ROVERHUB_SYSTEMD_RUN=progs["systemd-run"],
                PATH=str(stub_dir) + os.pathsep + os.environ.get("PATH", ""))
+    # As on the device: the helper runs `python3 -I`, and nothing sets UTF-8 mode
+    # for it or for the stubs. (The stub writes and reads UTF-8 bytes itself.)
+    env.pop("PYTHONUTF8", None)
     runner = SudoDroppingRunner(progs, env)
     net = RobotNetwork(NetPaths(net_bin=Path(NET_BIN), key_pub=etc / "wifi-key.pub",
                                 saved=etc / "wifi-saved.json", last_change=etc / "wifi-last-change"),

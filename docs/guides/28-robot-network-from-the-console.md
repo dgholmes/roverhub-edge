@@ -376,52 +376,76 @@ restart the bridge or drop the robot's WiFi, and only the person at the robot ca
 go: `ip -4 route show default` names the LTE interface (`usb2` for the ZTE stick, metric 700), then
 `ping -I <lte iface> -c 3 1.1.1.1` must answer. If it doesn't, stop: guide 21 §3.
 Use SSH through the tunnel (`ssh rover@10.66.0.2`, your computer's WireGuard on) throughout. In the office,
-`10.0.12.116` also works, but not for steps 3, 5 and 6.
+`10.0.12.116` also works, but not for steps 2, 3, 4 and 6: they drop the robot's WiFi, and that address with it.
 
 The branch is `feat/robot-network` in all four code repos: edge, shared, backend and frontend. It is not
-merged and not pushed until you push it (step 1). Before you start, check the robot is in **dev** mode
-(`sudo roverhub-mode status`). It was moved to cloud on 2026-12-14, and the server's backend is on master, which
-has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
+merged. **It must already be on GitHub (`origin`) before you leave the office PC**: the robot and the laptop
+both fetch it from there. Pushing it is the operator's call. Nothing in this list pushes it for you, and from
+the site the office PC may not be reachable.
 
 1. **Deploy the branch** (robot idle, someone at the robot).
-   1. **Push it**, from the office PC (the branch lives in its worktrees there):
+   1. **Check the branch is on origin.** On the laptop, from the root repo:
       ```bash
       for r in shared roverhub-edge roverhub-backend roverhub-frontend; do
-        git -C .worktrees/net/$r push -u origin feat/robot-network
+        echo "$r: $(git -C $r ls-remote origin feat/robot-network)"
       done
       ```
+      Each line must show a commit hash. An empty line means that repo's branch was never pushed. It can only
+      be pushed from the office PC, where the branch lives in `.worktrees/net/<repo>`:
+      `git -C .worktrees/net/<repo> push -u origin feat/robot-network`. Without all four, stop here.
    2. **Put the robot on it.** `update_edge.sh` pulls whatever branch the device is on, so check it out there
       once (nothing restarts):
       ```bash
       ssh rover@10.66.0.2 'cd ~/roverhub/roverhub-edge && git fetch -q origin && git checkout feat/robot-network \
         && cd ~/roverhub/shared && git fetch -q origin && git checkout feat/robot-network'
       ```
-   3. **Deploy.** On the office PC, from the root repo in Git Bash. The worktree has no venv of its own, so point
-      the script at the main checkout's venv, and `PYTHONPATH` at the worktrees so the tests import the
-      branch's `shared/` (0.0.52), not the main checkout's:
+   3. **Deploy**, from the laptop (the Mac):
+      ```bash
+      for r in roverhub-edge shared; do git -C $r fetch origin && git -C $r checkout feat/robot-network; done
+      EDGE_HOST=10.66.0.2 roverhub-edge/scripts/update_edge.sh
+      ```
+      It runs the full edge suite first. **The full suite has not been run on this branch's final commit yet**,
+      so let it run. On the office PC it took 44–47 min (2660 s and 2838 s on this branch); the script's own
+      "about 11 min" is a faster machine's figure, so expect somewhere between. `SKIP_TESTS=1` skips it, and the
+      device's own import check too: use it only if you accept deploying untested code.
+
+      From the office PC instead, run it from the worktree. The worktree has no venv of its own, so point the
+      script at the main checkout's venv, and `PYTHONPATH` at the worktrees so the tests import the branch's
+      `shared/` (0.0.52):
       ```bash
       git -C .worktrees/net/roverhub-edge submodule update --init     # once: two tests read the vendored SDK
       LOCAL_PYTHON="$PWD/roverhub-edge/robot_bridge/.venv/Scripts/python.exe" \
       PYTHONPATH="$(cygpath -w "$PWD/.worktrees/net")" \
       EDGE_HOST=10.66.0.2 .worktrees/net/roverhub-edge/scripts/update_edge.sh
       ```
-      It runs the full edge suite first, which takes 45 min or more on the office PC. **The full suite has not
-      been run on this branch's final commit yet**, so let it run. `SKIP_TESTS=1` skips it, and the device's own
-      import check too: use it only if you accept deploying untested code. On the Mac instead:
-      `git checkout feat/robot-network` in `roverhub-edge` and `shared`, then
-      `EDGE_HOST=10.66.0.2 roverhub-edge/scripts/update_edge.sh` (its own venv and sibling `shared/` resolve).
+      (From edge `feat/robot-network` on, a worktree is checked as a git repo. An older copy of the script
+      printed `SKIP … not a git repo` for it there, and skipped the "is it pushed" check.)
    4. **Restart the bridge:** `ssh -t rover@10.66.0.2 'sudo systemctl restart roverhub-bridge'`.
-   5. **The console on the same branch.** Schema 0.0.52 means the backend the console talks to must run this
-      branch: the dev backend on your laptop. On the laptop, in each of `shared`, `roverhub-backend` and
-      `roverhub-frontend`: `git fetch origin && git checkout feat/robot-network`. Then restart both, as usual:
+   5. **The console stack on the laptop, on the same branch.** Schema 0.0.52 means the backend the console
+      talks to must run this branch: the dev stack on your laptop. On the laptop, from the root repo:
       ```bash
-      cd roverhub-backend && PYTHONPATH=.. .venv/bin/python main.py            # Windows: .venv\Scripts\python.exe
-      VITE_USE_REAL_BACKEND=true npm --prefix roverhub-frontend run dev        # another terminal, from the root
+      for r in shared roverhub-backend roverhub-frontend; do git -C $r fetch origin && git -C $r checkout feat/robot-network; done
+      docker compose up -d mosquitto                                              # the dev broker: 1884 and 9001
+      (cd roverhub-backend && PYTHONPATH=.. .venv/bin/python main.py)             # Windows: .venv\Scripts\python.exe
+      VITE_USE_REAL_BACKEND=true npm --prefix roverhub-frontend run dev           # another terminal
       ```
-      No new packages on either side. Open the console on the laptop itself, at `http://localhost:<port>`.
-      Locking a password needs WebCrypto, which a plain-HTTP page from another device does not have.
+      Turn the laptop's WireGuard tunnel on. No new packages on either side. Open the console on the laptop
+      itself, at `http://localhost:<port>`. Locking a password needs WebCrypto, which a plain-HTTP page from
+      another device does not have.
+   6. **Move the robot to dev mode, onto the laptop.** It was moved to cloud on 2026-12-14, and the server's
+      backend is on master, which has no saved WiFi. First make sure **the office PC's dev stack is stopped**
+      (or its tunnel is off). Dev mode tries local addresses first, then the tunnel ones in the order of guide 27
+      §4.2 step 6, and the office PC (`10.66.0.11`) comes before the Mac (`10.66.0.10`). Then:
+      ```bash
+      ssh -t rover@10.66.0.2 'sudo roverhub-mode dev; sudo roverhub-mode status'
+      ```
+      *Success:* the status shows `broker=connected` and `roverhub-cloud` pointing at the laptop: `10.66.0.10`
+      over the tunnel, or the laptop's own LAN address on the site network. The robot appears in the laptop's
+      console. *If it points at another computer:* stop that computer's dev stack, then run
+      `sudo roverhub-mode dev` again. *If it reverts:* the reason is printed (guide 27 §5). Usually the laptop's
+      broker is not up, or its firewall blocks 1884.
 
-   *Success:* `update_edge.sh` ends with no FAIL, and after the restart Fleet shows the robot live.
+   *Success:* `update_edge.sh` ends with no FAIL, and the robot is live in the laptop's console.
    *If not:* a FAIL names the step. A bridge that will not start: `journalctl -u roverhub-bridge -n 50`. To go
    back: `git checkout master` in both device repos, then `update_edge.sh` from master and restart the bridge.
 
@@ -441,9 +465,20 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
    root, which `install_robot_network.sh` does, so the install comes first and the gate right after it.
    1. Watchdog: `ssh rover@10.66.0.2 systemctl is-active roverhub-net-failover`. If not `active`, install it
       (§2.2 step 1).
-   2. `install_robot_network.sh` and the bridge restart (§2.2 steps 2–3). Note the robot id it prints.
-   3. Every row of §2.3.
-   4. The gate, guide 21 §7 step 1 with the tunnel address: keep `ping 10.66.0.2` running on the laptop, then
+   2. `CMD_TIMEOUT_S`: `ssh rover@10.66.0.2 grep CMD_TIMEOUT_S ~/roverhub/roverhub-edge/robot_bridge/.env`.
+      No line means the default, 30 s, which is fine. A value below 20 must be raised to 20 or more (the bridge
+      waits up to 20 s for `roverhub-net`). It takes effect at the restart in the next step.
+   3. `install_robot_network.sh`, by the pasted block, since the Jetson's sudo needs a password (§2.2 step 2):
+      ```bash
+      ssh -t rover@10.66.0.2
+      cd ~/roverhub/roverhub-edge
+      scripts/install_robot_network.sh      # no sudo: changes nothing, prints the block, exits 2
+      ```
+      Copy from the line `sudo bash <<'ROVERHUB_ROBOT_NETWORK'` through the line that is only
+      `ROVERHUB_ROBOT_NETWORK`, paste it into the same terminal, and give the password. Note the robot id it
+      prints. Then restart the bridge (§2.2 step 3).
+   4. Every row of §2.3.
+   5. The gate, guide 21 §7 step 1 with the tunnel address: keep `ping 10.66.0.2` running on the laptop, then
       `ssh -t rover@10.66.0.2 'sudo nmcli device disconnect wlP1p1s0'`. Within ~6 s
       `journalctl -u roverhub-net-failover -n 20` says it switched to LTE, and the console still shows the robot
       live. `sudo nmcli device connect wlP1p1s0`: ~10 s later it is back on WiFi.
@@ -455,10 +490,14 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
 
 4. **Saved WiFi from the console.** Robot idle, someone at the robot, nobody holding control, no E-Stop; LTE
    checked first (above). One phone is enough.
-   1. **Save** your phone's hotspot (turn it on near the robot) under Add a network. Use an ASCII password.
+   1. **Save** your phone's hotspot (turn it on near the robot, **with mobile data on**) under Add a network.
+      Use an ASCII password with a space in it if the phone allows one: the switch in 4.2 then proves the
+      keyfile's `\s` escaping all the way to a join.
       *Success:* "… saved"; the list shows it **In range**, "added … by you". *If not:* §2.5.
    2. **Switch now…** to it. *Success:* the robot drops off for 10–30 s and comes back with **Last change**
-      `wifi_PICT → <phone> · switched`. The phone shows the robot as a connected device.
+      `wifi_PICT → <phone> · switched`. The phone shows the robot as a connected device. A hotspot with no mobile
+      data has no internet, so the robot reaches no console through it and reverts with `no internet`. That is
+      the design working, not a fault: turn mobile data on and switch again.
    3. **Switch now…** back to `wifi_PICT`. *Success:* `switched`, and Network shows `wifi_PICT` **In use**.
    4. **A wrong password, the way it happens in life:** change the hotspot's password on the phone (keep its
       name), leave the console's saved copy as it is, and **Switch now…** to the phone. *Success:* within about
@@ -483,9 +522,9 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
    connect through the tunnel and `sudo nmcli connection up wifi_PICT`.
 
 5. **Device facts the tests could not prove** (note each result). All are read-only.
-   - `nmcli connection load` read our keyfile and the join worked: step 4.2 passing proves both (the password
-     escaping, `\s` for a space, and a byte-list SSID for names with unusual characters). Save one network
-     whose password has a space in it to cover `\s`.
+   - `nmcli connection load` read our keyfile: 4.1's "saved" proves that much, and only that. The join, with
+     the password escaping, is proved by 4.2's `switched`. A password with a space (`\s` in the keyfile) is
+     proved only if 4.1's password had one *and* 4.2 switched. If not, note `\s` as unproven on hardware.
    - `nmcli -t -g 802-11-wireless.ssid connection show uuid <uuid of wifi_PICT>` prints `wifi_PICT`, and
      `nmcli -t -f 802-11-wireless.ssid,802-11-wireless.mode connection show uuid <uuid>` prints
      `802-11-wireless.ssid:wifi_PICT` and `802-11-wireless.mode:infrastructure` (`nmcli -t -f NAME,UUID connection show` lists the UUIDs).
@@ -517,7 +556,9 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
       A dnsmasq or DHCP error there is a setup problem, not the answer: fix it and try again. A driver or
       `wlP1p1s0` error (AP mode not supported, the interface failing to start) is the spike's answer: AP mode
       does not work on this driver. Go to step 6.5.
-   3. Join `RoverHub-spike` from the Mac and from a phone. Each gets a `10.88.2.x` address. On the Mac:
+   3. Join `RoverHub-spike` from the Mac and from a phone. Each gets a `10.88.2.x` address. If the Mac's SSH
+      session to the robot drops when it leaves its old network, reconnect over the AP itself:
+      `ssh rover@10.88.2.1` (the AP's gateway is the robot computer). On the Mac:
       `ping -c 600 10.88.2.1 | tail -3` (10 minutes), with the console showing the robot's video the whole time.
       Note the loss, the longest gap, and whether the phone stays joined.
    4. Note whether a client reaches the internet (on the phone, open any web page). With no Phase 3 firewall
@@ -531,7 +572,9 @@ has no saved WiFi. `sudo roverhub-mode dev` brings it back (guide 27 §2).
       ```
       *Success:* `wifi_PICT` returns within about a minute with no command, the watchdog moves back to WiFi
       (`journalctl -u roverhub-net-failover -n 10`), and the console shows WiFi **In use**. *If not:*
-      `sudo nmcli connection up wifi_PICT`, and note it: autoconnect after AP mode is part of the answer.
+      `sudo nmcli connection up wifi_PICT`, and note it: autoconnect after AP mode is part of the answer. If it
+      still won't come back, the robot stays reachable on LTE through the tunnel, and
+      `ssh -t rover@10.66.0.2 'sudo reboot'` (robot idle) brings the WiFi up from scratch.
       Always delete `spike-ap`: `roverhub-net` does not yet refuse an AP profile.
 
 7. **Record it** in the root repo's `docs/research-notes/_inbox/`, as you go:

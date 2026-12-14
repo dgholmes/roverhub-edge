@@ -111,7 +111,8 @@ fi
 # device that reports "in sync" against an unpushed HEAD is lying to you.
 _check_local_repo() {
     local path="$1" label="$2"
-    [ -d "$path/.git" ] || { _say SKIP "$label" "not a git repo at $path"; return; }
+    # -e, not -d: in a git worktree .git is a file pointing at the main repo.
+    [ -e "$path/.git" ] || { _say SKIP "$label" "not a git repo at $path"; return; }
 
     local dirty unpushed upstream
     dirty="$(git -C "$path" status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
