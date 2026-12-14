@@ -1698,12 +1698,13 @@ def test_the_fix_limit_grows_with_the_walk_since_the_last_anchor(make_config):
     _believed_off(c, sim, 0.0, 0.52)
     assert c._apply_fix(sim.world.odometry()) is False     # nothing walked: 0.5 m stands
     w = sim.world
-    for _ in range(200):                                     # 10 m of odometry (in place: truth goes too)
-        w.move(0.05, 0.0)
+    for _ in range(50):                                      # ~10 m of odometry (in place: truth goes too)
+        w.move(0.1, 0.0)
         c._fresh_odometry()
-        w.move(-0.05, 0.0)
+        w.move(-0.1, 0.0)
         c._fresh_odometry()
     _believed_off(c, sim, 0.0, 0.0)
+    assert c.fix_limit_m() > 0.6
     assert c._apply_fix(w.odometry()) is True
     assert _err(c, sim) < 0.01
     # ...and the anchor restarts the count: a 0.52 m jump right after is refused again.
@@ -1711,13 +1712,34 @@ def test_the_fix_limit_grows_with_the_walk_since_the_last_anchor(make_config):
     assert c._apply_fix(w.odometry()) is False
 
 
+def test_standing_jitter_does_not_grow_the_fix_limit(make_config):
+    sim, c, _p = _sim_walk(make_config, "up")
+    w = sim.world
+    for k in range(2000):                                    # a long hold, odometry jittering 2 cm
+        w.ox += 0.02 if k % 2 else -0.02
+        c._fresh_odometry()
+    assert c.fix_limit_m() == sc.FIX_JUMP_LIMIT_M
+
+
+def test_a_short_walk_keeps_the_base_fix_limit(make_config):
+    # PICT's 12-step flights: nothing measured there asks for more than 0.5 m.
+    sim, c, _p = _sim_walk(make_config, "up")
+    w = sim.world
+    for _ in range(25):                                      # ~5 m
+        w.move(0.1, 0.0)
+        c._fresh_odometry()
+        w.move(-0.1, 0.0)
+        c._fresh_odometry()
+    assert 4.5 < c._walked_m < 5.5 and c.fix_limit_m() == sc.FIX_JUMP_LIMIT_M
+
+
 def test_the_fix_limit_is_capped(make_config):
     sim, c, _p = _sim_walk(make_config, "up")
     w = sim.world
-    for _ in range(1000):                                    # 50 m
-        w.move(0.05, 0.0)
+    for _ in range(250):                                     # ~50 m
+        w.move(0.1, 0.0)
         c._fresh_odometry()
-        w.move(-0.05, 0.0)
+        w.move(-0.1, 0.0)
         c._fresh_odometry()
     _believed_off(c, sim, 0.0, sc.FIX_JUMP_MAX_M + 0.05)
     assert c._apply_fix(w.odometry()) is False

@@ -394,13 +394,14 @@ LANDING_SPEED_FACTOR = 0.6       # landing walks at this fraction of STAIRS_VX
 TICK_S = 0.1
 LEVEL_SETTLE_S = 2.0             # a stop on level ground waits at most this for the unwind
 FIX_JUMP_LIMIT_M = 0.5           # a localiser fix further than this from dead reckoning is ignored...
-# ...plus this fraction of the odometry walked since the last anchor, at most
-# FIX_JUMP_MAX_M (2026-12-14, COEX 30 steps in the sim: a sound 0.52 m landing
-# fix after ~10 m of odometry was refused at a flat 0.5 m, and the line-up
-# planned on the drift). Dead reckoning's error grows with the walk (the sim's
-# 3 % of distance plus 0.5 deg/m of yaw: ~0.45 m after 9 m); a fix right after
-# an anchor is held to the base.
+# ...or, if larger, this fraction of the odometry walked since the last
+# anchor, at most FIX_JUMP_MAX_M (2026-12-14, COEX 30 steps in the sim: a
+# sound 0.52 m landing fix after ~10 m of odometry was refused at a flat 0.5 m,
+# and the line-up planned on the drift). Dead reckoning's error grows with the
+# walk (the sim's 3 % of distance plus 0.5 deg/m of yaw: ~0.45 m after 9 m);
+# PICT's 12-step flights (~5 m) stay at the base.
 FIX_JUMP_PER_M = 0.07
+FIX_WALK_STEP_M = 0.05           # odometry counts as walked only in moves this long (not standing jitter)
 FIX_JUMP_MAX_M = 1.0
 FIX_HEADING_LIMIT_DEG = 15.0     # a fix this far off dead reckoning's heading is ignored too
 HELP_LINE = "stairs_help"
@@ -1519,9 +1520,11 @@ class StairsController:
             # The odometry walked since the last anchor (_set_transform), for
             # the fix limit (FIX_JUMP_PER_M).
             last = getattr(self, "_walked_from", None)
-            if last is not None:
-                self._walked_m = getattr(self, "_walked_m", 0.0) + math.hypot(odom.x - last[0], odom.y - last[1])
-            self._walked_from = (odom.x, odom.y)
+            step = math.hypot(odom.x - last[0], odom.y - last[1]) if last is not None else None
+            if step is None or step >= FIX_WALK_STEP_M:
+                if step is not None:
+                    self._walked_m = getattr(self, "_walked_m", 0.0) + step
+                self._walked_from = (odom.x, odom.y)
         return odom
 
     def _anchor(self, plan: StairsPlan, odom: Odometry) -> None:
@@ -1554,16 +1557,8 @@ class StairsController:
         return (pose[0] - (c * odom.x - s * odom.y), pose[1] - (s * odom.x + c * odom.y), dyaw)
 
     def _set_transform(self, pose: Tuple[float, float, float], odom: Odometry) -> None:
-        """Anchor the geometry frame on `pose` (where the robot stands, read
-        at `odom`). Going down with an anchor the floors (or the detector)
-        gave, the upper floor's dead reckoning (`_t_start`, the floor switch's
-        source pose) follows it, so both say the same thing."""
         self._t_odom = self._transform(pose, odom)
-        self._walked_m = 0.0
-        plan = self._plan
-        anchor = descent_anchor(plan) if plan is not None and self._t_start is not None else None
-        if anchor is not None and getattr(plan, "anchor_source", "") != "assumed":
-            self._t_start = self._transform(carry(pose, anchor[0], anchor[1]), odom)
+        self._walked_m = 0.0          # the fix limit counts the walk from here
 
     def _geometry_pose(self, odom: Odometry, transform=None) -> Tuple[float, float, float]:
         tx, ty, dyaw = transform or self._t_odom or (0.0, 0.0, 0.0)
@@ -1605,11 +1600,11 @@ class StairsController:
         return carry(fix, anchor[1], anchor[0])
 
     def fix_limit_m(self) -> float:
-        """How far a fix may sit from dead reckoning: FIX_JUMP_LIMIT_M, plus
-        FIX_JUMP_PER_M of the odometry walked since the last anchor, at most
-        FIX_JUMP_MAX_M."""
+        """How far a fix may sit from dead reckoning: FIX_JUMP_LIMIT_M, or
+        FIX_JUMP_PER_M of the odometry walked since the last anchor if that is
+        more, at most FIX_JUMP_MAX_M."""
         walked = max(0.0, getattr(self, "_walked_m", 0.0))
-        return min(FIX_JUMP_MAX_M, FIX_JUMP_LIMIT_M + FIX_JUMP_PER_M * walked)
+        return min(FIX_JUMP_MAX_M, max(FIX_JUMP_LIMIT_M, FIX_JUMP_PER_M * walked))
 
     def _apply_fix(self, odom: Odometry) -> bool:
         """Correction on level ground (a landing, never a flight): a live,
