@@ -174,6 +174,12 @@ class BridgeConfig:
     lower_state_publish_hz: float = 5.0
     video_stream_host: str = "0.0.0.0"
     video_stream_port: int = 8090
+    # How the LTE link's signal is read for the network report (0.0.51):
+    # auto | zte | modemmanager | none. The dongle's status page, and an
+    # interface name ("" = detect).
+    lte_status_source: str = "auto"
+    lte_status_url: str = "http://192.168.0.1"
+    lte_interface: str = ""
     # Where browser video comes from. "dds" (the default, and the only option
     # before SDK v1.3.0): raw JPEG frames over DDS, relayed by stream_manager as
     # MJPEG -- needs low_level_enabled. "rtsp": the robot's own H.264 stream,
@@ -823,6 +829,10 @@ class BridgeConfig:
             lower_state_publish_hz=float(os.environ.get("LOWER_STATE_PUBLISH_HZ", "5.0")),
             video_stream_host=os.environ.get("VIDEO_STREAM_HOST", "0.0.0.0"),
             video_stream_port=int(os.environ.get("VIDEO_STREAM_PORT", "8090")),
+            lte_status_source=os.environ.get("LTE_STATUS_SOURCE", "auto").strip().lower() or "auto",
+            lte_status_url=(os.environ.get("LTE_STATUS_URL", "http://192.168.0.1").strip()
+                            or "http://192.168.0.1").rstrip("/"),
+            lte_interface=os.environ.get("LTE_INTERFACE", "").strip(),
             video_source=os.environ.get("VIDEO_SOURCE", "dds").strip().lower(),
             dds_cameras=os.environ.get("DDS_CAMERAS", "depth").strip().lower(),
             go2rtc_api_url=os.environ.get("GO2RTC_API_URL", "http://127.0.0.1:1984").rstrip("/"),

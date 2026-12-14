@@ -27,6 +27,7 @@ from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from connection_mode import ConnectionMode, ModePaths
+from network_status import NetworkStatus
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
 from floors import active_placements
@@ -1151,6 +1152,21 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         logger.info("connection mode: %s; the console cannot switch it (no sudoers rule for roverhub-mode, "
                     "guide 27)", connection_mode.mode())
     connection.connection_mode_source = connection_mode.report
+    # How the device reaches its console (0.0.51): read off the loop by one
+    # periodic task, published from the cache in every registration.
+    network_status = NetworkStatus(
+        connection.broker_local_addr, config.lte_status_source, config.lte_status_url,
+        lte_iface=config.lte_interface or None)
+    connection.network_source = network_status.report
+
+    async def network_refresh_loop() -> None:
+        while True:
+            try:
+                await network_status.refresh()
+            except Exception:  # noqa: BLE001 -- refresh never raises; belt and braces
+                logger.exception("network status refresh failed")
+            await asyncio.sleep(10.0)
+
     connection.connect()
 
     def publish_registration() -> None:
@@ -1961,6 +1977,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             refresh_status(set_status, drive_stop),
             reader.run_forever(),
             heartbeat.run_forever(),
+            network_refresh_loop(),
             # Marks the robot link down on a stuck read, and brings a down link
             # back with backoff (robot_link.py).
             robot_link.run(drive_stop),

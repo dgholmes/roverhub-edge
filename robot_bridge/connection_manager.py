@@ -208,6 +208,10 @@ class ConnectionManager:
         # (switched, refused) reaches the console within a tick. None: not
         # reported (an older backend ignores the field anyway).
         self.connection_mode_source: Optional[Callable[[], Optional[dict]]] = None
+        # The network report (0.0.51, network_status.NetworkStatus.report):
+        # how this device reaches its console. Cached, so reading it per
+        # publish is cheap; main refreshes it every 10 s.
+        self.network_source: Optional[Callable[[], Optional[dict]]] = None
         self.disk_free_gb: Optional[float] = None
         # Whether the current run of unreadable-socket registrations has been
         # warned about: main republishes the registration every heartbeat, so
@@ -459,6 +463,9 @@ class ConnectionManager:
             # The robot's connection mode, whether the console can switch it,
             # and the last switch (0.0.49). An older backend ignores it.
             "connection_mode": self._connection_mode_report(),
+            # How the device reaches its console: link kind, WiFi and LTE
+            # signal (0.0.51). An older backend ignores it.
+            "network": self._network_report(),
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
 
@@ -472,6 +479,29 @@ class ConnectionManager:
         except Exception:  # noqa: BLE001
             logger.exception("connection mode report failed")
             return None
+
+    def _network_report(self) -> Optional[dict]:
+        # Never raises: a registration without it beats no registration.
+        source = self.network_source
+        if source is None:
+            return None
+        try:
+            return source()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("network report failed, registering without it: %r", exc)
+            return None
+
+    def broker_local_addr(self) -> Optional[str]:
+        """The local address of the broker connection (getsockname()[0], the
+        same read video_base_url uses), or None when not connected."""
+        try:
+            sock = self._client.socket()
+            if sock is None:
+                return None
+            host = sock.getsockname()[0]
+        except Exception:  # noqa: BLE001
+            return None
+        return host if isinstance(host, str) and host else None
 
     def _video_base_url(self) -> Optional[str]:
         # Never raises: a registration without the URL beats no registration.
