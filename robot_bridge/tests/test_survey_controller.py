@@ -791,3 +791,62 @@ async def test_a_hold_that_cannot_be_written_never_fails_the_survey(rig, tmp_pat
 
 def test_detection_is_held_in_every_busy_state():
     assert sc.DETECTION_HELD_STATES == sc.BUSY_STATES
+
+
+# ---- the live map child's line reader (2026-12-15) -----------------------------------
+#
+# On rover-jetson on 2026-12-15 the live map stopped 30-odd minutes into a
+# survey and never came back: once the map outgrew 64 KiB, its line was longer
+# than asyncio's default StreamReader limit, readline() raised, and the reader
+# task ended without a word -- taking every later map AND stats line with it.
+
+import sys  # noqa: E402
+
+_CHILD = (
+    "import json, sys\n"
+    "def out(o):\n"
+    "    sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+    "out({'stats': {'covered_m2': 1.0}})\n"
+    "out({'map': {'cells_png_b64': 'A' * int(sys.argv[1])}})\n"
+    "out({'stats': {'covered_m2': 2.0}})\n"
+    "sys.stdin.read()\n"
+)
+
+
+async def _read_child(spawn):
+    maps, stats = [], []
+    child = sc.MapChild(spawn, maps.append, stats.append)
+    await child.start()
+    for _ in range(200):
+        if len(stats) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    await child.close()
+    return maps, stats
+
+
+async def test_the_real_spawner_reads_the_largest_frame_the_schema_allows(monkeypatch):
+    real_exec = asyncio.create_subprocess_exec
+    size = schema.MAX_SURVEY_MAP_PNG_B64
+
+    async def exec_child(*args, **kwargs):
+        # The spawner's own keyword arguments (the limit among them), the
+        # test's child in place of survey_map.py.
+        return await real_exec(sys.executable, "-c", _CHILD, str(size), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_child)
+    maps, stats = await _read_child(sc.spawn_map_child(sys.executable))
+    assert [len(m["cells_png_b64"]) for m in maps] == [size]
+    assert [s["covered_m2"] for s in stats] == [1.0, 2.0]
+
+
+async def test_a_line_over_the_limit_is_skipped_and_the_reader_keeps_going(caplog):
+    async def spawn():
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _CHILD, "70000",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=2 ** 16)
+
+    maps, stats = await _read_child(spawn)
+    assert maps == []
+    assert [s["covered_m2"] for s in stats] == [1.0, 2.0]
+    assert "longer than" in caplog.text
