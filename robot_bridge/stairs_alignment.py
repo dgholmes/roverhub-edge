@@ -59,6 +59,45 @@ the look: kept to the end like one from the look pose (seen from the "start
 pose"). No room for it (a small space): the goal falls back to the
 standoff, as before.
 
+DETECTING WHILE LOST (2026-12-14, PICT 2F-3F 12-13 23:11: the map
+localiser lost the robot on flight 1; the landing's line-up planned on
+odometry, and the detector confirmed nothing in 8 tries for flight 2). The
+nav relay places what it sees by the robot's MAP pose, which while lost is
+held and wrong, or missing at the cloud's time -- so the prior landed off
+the flight and nothing matched. A walker that plans on odometry says so
+through `detect_frame` (align's argument, asked before every detection):
+("odom", pose) -- the line-up's own pose in the prior's frame -- and the
+request goes in the odometry frame (nav_relay_process THE ODOMETRY FRAME):
+the relay pins that pose to the robot's odom pose, looks in odom, and
+answers in the prior's frame, so the target is placed where the line-up
+plans and corrects its drift. ("odom", None): nothing can place the prior,
+so nothing is asked and nothing is seen -- never asked in the map frame. No
+`detect_frame`, or it answers None: the map frame, as before.
+
+THE LANDING PLACED BY THE DETECTION (2026-12-14). Lost, the landing's free
+space is the map's, placed by the same drifted odometry as the prior (PICT,
+a pure +10 deg yaw: the detector placed flight 2 right, but the map's
+landing sat ~0.4 m and 12 deg off it, and with the live scan's true walls
+no 0.43-0.90 m standoff could be reached). The flight just climbed, the
+landing and the next flight are rigidly related by the map's staircase, so
+when a detection asked in the odometry frame is used as the target, what
+the MAP placed in the line-up's space -- the landing's polygons, every
+flight's mask, the planning grid -- is carried from the prior's edge to the
+detected one (replaced_space; always from the map's own placement, never
+compounded), and the landing's far side with it. What the robot MEASURED
+where it stands stays where it was measured: the live scan's points (cut
+again on the moved landing, so the scan still only ever removes free
+space) and the walls blocked moves met. In the map frame nothing moves.
+
+STRAIGHT LANDINGS (2026-12-14, COEX). A straight-through landing was
+planned only as wide as the flights, so a long flight that drifted 0.3-0.4
+m sideways left no room to shift back and the line-up was refused on the
+landing. A straight landing is usually as wide as the stairwell: it is
+widened to its own measured width_m (the backend measures it across the
+segment from the scan) where the floor's planning grid is free too -- both
+must say so -- and the live scan cuts it as before. No grid or no measured
+width: the flights' width, as before (landing_space, landing_wide_polygon).
+
 THE FREE SPACE. The floor's planning grid (planning.pgm + yaml, the grid
 Nav2 plans on; unknown counts as blocked), with every flight of the
 staircase masked out beyond its first riser -- the backend opens the stairs in
@@ -179,6 +218,12 @@ class CutSpace:
             cut &= np.abs(-dx * s + dy * c) <= self.half_band_m
         return self.space.free(xy) & ~cut
 
+    def replaced(self, src: Pose, dst: Pose) -> "CutSpace":
+        """THE LANDING PLACED BY THE DETECTION: the space under it re-placed;
+        this cut -- where the robot met something -- stays where it was met."""
+        return CutSpace(replaced_space(self.space, src, dst), self.point, self.heading, self.beyond_m,
+                        self.half_band_m)
+
 
 class SweepBlock:
     """`space` with the sliver a blocked turn would have swept next blocked:
@@ -213,6 +258,21 @@ class SweepBlock:
         for k in range(1, self.steps + 1):
             swept |= self._inside(xy, self.pose[2] + self.sweep * k / self.steps)
         return self.space.free(xy) & ~(swept & ~self._inside(xy, self.pose[2], 0.01))
+
+    def replaced(self, src: Pose, dst: Pose) -> "SweepBlock":
+        """As CutSpace.replaced: the sliver stays where the turn met it."""
+        return SweepBlock(replaced_space(self.space, src, dst), self.pose, self.sweep, self.hl, self.hw, self.steps)
+
+
+def replaced_space(space: Any, src: Pose, dst: Pose) -> Any:
+    """`space` with what the MAP placed in it (a landing's polygons, the
+    flights' masks, the planning grid) carried rigidly from anchor `src` to
+    `dst` (THE LANDING PLACED BY THE DETECTION), and what the robot measured
+    where it stands (a live scan, a blocked move) left where it was measured.
+    Always from the map's own placement, never compounded. A space that
+    cannot be re-placed (an entry's planning grid) is returned as it is."""
+    replace = getattr(space, "replaced", None)
+    return replace(src, dst) if callable(replace) else space
 
 
 # A blocked line-up move: the space beyond the body's end, this far on and
@@ -407,15 +467,90 @@ def landing_polygons(plan, seg_index: int, default_width_m: float = 1.2) -> Opti
     return polys
 
 
-def landing_space(plan, seg_index: int, grid: Any = None):
-    """stair_align.FreeSpace of the landing at `seg_index` with the flights
-    masked, or why there is none. The landing's polygons (landing_polygons:
-    its map depth) are only what the map SAYS; `grid` -- a FreeSpace of the
-    LOWER floor's planning grid round the landing, in the geometry frame
-    (StairsAligner.landing_space) -- is what the lidar saw: walls round a
-    stairwell stand through every floor, so a cell blocked there is blocked
-    on the landing too, and the landing is their intersection. (PICT: the
-    map gives 1.80 m, the grid 1.45 m.)"""
+def landing_wide_polygon(plan, seg_index: int, default_width_m: float = 1.2) -> Optional[Polygon]:
+    """A STRAIGHT-ON landing's full width (STRAIGHT LANDINGS): the rectangle
+    along its segment, as wide as the landing's own `width_m` -- the backend
+    measures it across the segment from the scan (maps/storeys.py, the
+    landing blob's lateral extent), which on a straight landing is across
+    the stairwell -- when that is wider than the flights. None: a turning
+    landing, no measured width, or none wider than the flights."""
+    segs = plan_segments(plan)
+    if not (0 <= seg_index < len(segs)) or segs[seg_index][0] == "flight" or turning_landing(plan, seg_index):
+        return None
+    meta = tuple(getattr(plan, "segment_meta", ()) or ())
+
+    def width(j):
+        return (meta[j][0] if 0 <= j < len(meta) and meta[j][0] else None)
+    own = width(seg_index)
+    flights = [width(j) for j in (seg_index - 1, seg_index + 1)
+               if 0 <= j < len(segs) and segs[j][0] == "flight" and width(j)]
+    fw = max(flights or [default_width_m])
+    if own is None or own <= fw + 1e-9:
+        return None
+    _k, s, e = segs[seg_index]
+    length = math.hypot(e[0] - s[0], e[1] - s[1])
+    if length < 1e-6:
+        return None
+    return _rect(s, math.atan2(e[1] - s[1], e[0] - s[0]), length, own / 2)
+
+
+def _carry_xy(xy, src: Pose, dst: Pose):
+    """(..., 2) points carried from anchor `src` to `dst` (carry, vectorised)."""
+    import numpy as np
+    xy = np.asarray(xy, dtype=float)
+    dx, dy = xy[..., 0] - src[0], xy[..., 1] - src[1]
+    c, s = math.cos(-src[2]), math.sin(-src[2])
+    fx, fy = c * dx - s * dy, s * dx + c * dy
+    c2, s2 = math.cos(dst[2]), math.sin(dst[2])
+    return np.stack([dst[0] + c2 * fx - s2 * fy, dst[1] + s2 * fx + c2 * fy], axis=-1)
+
+
+class PlacedLanding:
+    """A landing's free space (landing_space) that knows how the map placed
+    it, so it can be placed again by the detected edge (`replaced`, THE
+    LANDING PLACED BY THE DETECTION). Reads like a stair_align.FreeSpace."""
+
+    def __init__(self, build: Callable[[Optional[Tuple[Pose, Pose]]], Any],
+                 moved: Optional[Tuple[Pose, Pose]] = None) -> None:
+        self._build, self.moved = build, moved
+        self.space = build(moved)
+        self.resolution = self.space.resolution
+
+    @property
+    def origin(self):
+        return self.space.origin
+
+    @property
+    def grid(self):
+        return self.space.grid
+
+    def free(self, xy):
+        return self.space.free(xy)
+
+    def replaced(self, src: Pose, dst: Pose) -> "PlacedLanding":
+        """The same landing carried rigidly from anchor `src` to `dst` (both
+        in this space's frame) -- from the map's placement, never from a
+        previous re-placement."""
+        return PlacedLanding(self._build, (tuple(src), tuple(dst)))
+
+
+def landing_space(plan, seg_index: int, grid: Any = None, room: Any = None):
+    """stair_align.FreeSpace-like space of the landing at `seg_index` with
+    the flights masked (a PlacedLanding), or why there is none. The
+    landing's polygons (landing_polygons: its map depth) are only what the
+    map SAYS; `grid` -- a FreeSpace of the LOWER floor's planning grid round
+    the landing, in the geometry frame (StairsAligner.landing_space) -- is
+    what the lidar saw: walls round a stairwell stand through every floor,
+    so a cell blocked there is blocked on the landing too, and the landing
+    is their intersection. (PICT: the map gives 1.80 m, the grid 1.45 m.)
+
+    STRAIGHT LANDINGS (2026-12-14, COEX): a straight-through landing is
+    usually as wide as the stairwell, not the flights. `room` (the same
+    planning grid, read whether or not `grid` cuts) widens one to its own
+    measured width (landing_wide_polygon) where the grid is free too -- the
+    map's width and the grid must both say so; the flights' band itself is
+    never cut by `room`. No `room` or no measured width: the flights' width,
+    as before."""
     polys = landing_polygons(plan, seg_index)
     if polys is None:
         return f"segment {seg_index + 1} is not a landing"
@@ -424,18 +559,34 @@ def landing_space(plan, seg_index: int, grid: Any = None):
         from stair_align import FreeSpace, _point_in_polygon
     except ImportError as exc:
         return f"the alignment planner cannot load ({exc})"
-    space = FreeSpace.from_polygons(polys)
+    wide = landing_wide_polygon(plan, seg_index) if room is not None else None
     masks = plan_masks(plan)
-    res = space.resolution
-    xs = space.origin[0] + (np.arange(space.grid.shape[1]) + 0.5) * res
-    ys = space.origin[1] + (np.arange(space.grid.shape[0]) + 0.5) * res
-    xx, yy = np.meshgrid(xs, ys)
-    cells = space.grid.copy()
-    for m in masks:
-        cells &= ~_point_in_polygon(xx, yy, np.asarray(m, float))
-    if grid is not None:
-        cells &= grid.free(np.stack([xx, yy], axis=-1))
-    return FreeSpace(cells, res, space.origin)
+
+    def build(moved: Optional[Tuple[Pose, Pose]]):
+        ps, ws, ms = polys, wide, masks
+        if moved is not None:
+            ps = [carry_polygon(p, *moved) for p in ps]
+            ws = carry_polygon(ws, *moved) if ws is not None else None
+            ms = [carry_polygon(m, *moved) for m in ms]
+        space = FreeSpace.from_polygons(ps + ([ws] if ws is not None else []))
+        res = space.resolution
+        xs = space.origin[0] + (np.arange(space.grid.shape[1]) + 0.5) * res
+        ys = space.origin[1] + (np.arange(space.grid.shape[0]) + 0.5) * res
+        xx, yy = np.meshgrid(xs, ys)
+        xy = np.stack([xx, yy], axis=-1)
+        # The grids are the map's: read where each cell was before it moved.
+        at_map = _carry_xy(xy, moved[1], moved[0]) if moved is not None else xy
+        cells = np.zeros(xx.shape, bool)
+        for p in ps:
+            cells |= _point_in_polygon(xx, yy, np.asarray(p, float))
+        if grid is not None:
+            cells &= grid.free(at_map)
+        if ws is not None:
+            cells |= _point_in_polygon(xx, yy, np.asarray(ws, float)) & room.free(at_map)
+        for m in ms:
+            cells &= ~_point_in_polygon(xx, yy, np.asarray(m, float))
+        return FreeSpace(cells, res, space.origin)
+    return PlacedLanding(build)
 
 
 # Where the robot stands coming off a flight onto a landing: its body just
@@ -615,7 +766,39 @@ def live_scan_space(space: Any, points: Sequence[Tuple[float, float]], lidar_xy:
     hit = np.minimum(hit, np.minimum(np.roll(hit, 1), np.roll(hit, -1)))
     behind = np.hypot(xx - lx, yy - ly) > hit[bins(xx, yy)] + clear_m
     cells = free & ~near & ~behind
-    return FreeSpace(cells, res, (ox, oy)), int(len(pts)), int(np.count_nonzero(free & ~cells))
+    recipe = (tuple(map(tuple, np.asarray(points, float).reshape(-1, 2))), (lx, ly), tuple(here), tuple(masks),
+              dict(reach_m=reach_m, clear_m=clear_m, bin_deg=bin_deg, self_margin_m=self_margin_m,
+                   mask_margin_m=mask_margin_m))
+    return (ScanCut(space, FreeSpace(cells, res, (ox, oy)), recipe), int(len(pts)),
+            int(np.count_nonzero(free & ~cells)))
+
+
+class ScanCut:
+    """live_scan_space's answer: the cut space (`space`, materialised) and
+    how it was made, so a landing re-placed by the detection (`replaced`)
+    is cut again by the same scan where the scan saw it -- the scan's
+    points stay put, the map's flights (whose risers the scan's points
+    near them are) move with the map. Reads like a stair_align.FreeSpace."""
+
+    def __init__(self, base: Any, space: Any, recipe: tuple) -> None:
+        self.base, self.space, self._recipe = base, space, recipe
+        self.resolution = space.resolution
+
+    @property
+    def origin(self):
+        return self.space.origin
+
+    @property
+    def grid(self):
+        return self.space.grid
+
+    def free(self, xy):
+        return self.space.free(xy)
+
+    def replaced(self, src: Pose, dst: Pose) -> Any:
+        points, lidar, here, masks, kw = self._recipe
+        moved_masks = [carry_polygon(list(m), src, dst) for m in masks]
+        return live_scan_space(replaced_space(self.base, src, dst), points, lidar, here, moved_masks, **kw)[0]
 
 
 def walk_on_problem(window: "WalkOn", level_at_m: float = LEVEL_AT_M) -> Optional[str]:
@@ -1014,6 +1197,9 @@ class StairsAligner:
         self.detect_timeout_s = detect_timeout_s
         self._params = params
         self._in_thread = in_thread
+        self._detect_frame: Optional[Callable[[], Optional[Tuple[str, Optional[Pose]]]]] = None
+        # The frame the last detection was asked in ("odom" while lost, else "map").
+        self._last_detect_frame = "map"
 
     @property
     def can_detect(self) -> bool:
@@ -1024,9 +1210,14 @@ class StairsAligner:
         disagrees, or None). An older relay or a failing call: (None, None)."""
         if not self.can_detect:
             return None, None
+        frame = self._frame_for_detection(prior)
+        if frame is False:
+            return None, None
+        self._last_detect_frame = frame.get("frame", "map")
         try:
             det = await self._link.detect_stairs(prior=prior.link_prior(), floor_z_m=-self.lidar_height_m,
-                                                 direction=prior.direction, timeout_s=self.detect_timeout_s)
+                                                 direction=prior.direction, timeout_s=self.detect_timeout_s,
+                                                 **frame)
         except Exception as exc:  # noqa: BLE001 -- no detection, the prior stands
             logger.warning("stairs alignment: detect_stairs failed (%s) -- the map's staircase alone", exc)
             return None, None
@@ -1042,6 +1233,49 @@ class StairsAligner:
         except (KeyError, TypeError, ValueError, IndexError):
             return None, None
         return det, None
+
+    def _frame_for_detection(self, prior: FlightPrior):
+        """DETECTING WHILE LOST: the extra detect_stairs arguments ({} for the
+        map frame), or False -- the prior cannot be placed, nothing is asked."""
+        ask = self._detect_frame
+        try:
+            frame = ask() if callable(ask) else None
+        except Exception:  # noqa: BLE001 -- no frame known: nothing placed, nothing asked
+            logger.exception("stairs alignment: reading the detection frame failed")
+            return False
+        if frame is None:
+            return {}
+        name, here = frame
+        if name != "odom":
+            return {}
+        if here is None or not all(math.isfinite(float(v)) for v in here):
+            logger.warning("stairs alignment: %s: not localised on the map and no odometry pose to place the "
+                           "flight by -- nothing asked of the detector", prior.label)
+            return False
+        logger.info("stairs alignment: %s: not localised on the map -- detecting in the odometry frame from "
+                    "(%.2f, %.2f, %.0f deg)", prior.label, here[0], here[1], math.degrees(here[2]))
+        return {"frame": "odom", "pose": [float(here[0]), float(here[1]), float(here[2])]}
+
+    def _placed(self, prior: FlightPrior, det: Optional[dict], space: Any, far_side):
+        """THE LANDING PLACED BY THE DETECTION: (space, far_side) carried from
+        the prior's edge to the detected one when the detection was made in
+        the odometry frame (the line-up plans on drifted odometry); else as
+        they are."""
+        if det is None or self._last_detect_frame != "odom" or space is None or isinstance(space, str):
+            return space, far_side
+        src = (prior.edge_xy[0], prior.edge_xy[1], prior.ascent_heading)
+        dst = (float(det["edge_mid_map"][0]), float(det["edge_mid_map"][1]), float(det["heading_map_rad"]))
+        moved = replaced_space(space, src, dst)
+        if moved is space:
+            return space, far_side
+        if far_side is not None:
+            x, y, h = carry((far_side[0][0], far_side[0][1], far_side[1]), src, dst)
+            far_side = ((x, y), h)
+        logger.warning("stairs alignment: %s: not localised -- the landing placed by the detected edge, %.2f m and "
+                       "%.1f deg off where odometry put the map's", prior.label, math.hypot(dst[0] - src[0],
+                                                                                           dst[1] - src[1]),
+                       math.degrees(_wrap(dst[2] - src[2])))
+        return moved, far_side
 
     def _target(self, prior: FlightPrior, det: Optional[dict]):
         from stair_align import StairTarget
@@ -1163,16 +1397,19 @@ class StairsAligner:
     def landing_space(self, plan, seg_index: int):
         """The landing at `seg_index` (landing_space): the map's polygons cut
         by the LOWER floor's planning grid (the plan's geometry frame). No
-        grid: the polygons alone, logged -- the map's depth is then trusted."""
-        grid = None
+        grid: the polygons alone, logged -- the map's depth is then trusted.
+        A straight landing is widened to its measured width where that grid
+        is free (STRAIGHT LANDINGS), with STAIRS_LANDING_GRID off too: off,
+        the grid never cuts the flights' band, it only bounds the widening."""
         floor = plan.start_floor if plan.direction == "up" else plan.end_floor
         polys = landing_polygons(plan, seg_index)
-        if not self.landing_grid:
-            if not self._landing_grid_logged:
-                logger.warning("stairs alignment: landings are the map's alone (STAIRS_LANDING_GRID off) -- the "
-                               "planning grid does not cut them")
-                self._landing_grid_logged = True
-        elif self._free_space is not None and polys:
+        if not self.landing_grid and not self._landing_grid_logged:
+            logger.warning("stairs alignment: landings are the map's alone (STAIRS_LANDING_GRID off) -- the "
+                           "planning grid does not cut them")
+            self._landing_grid_logged = True
+        room = None
+        wants_room = polys and landing_wide_polygon(plan, seg_index) is not None
+        if self._free_space is not None and polys and (self.landing_grid or wants_room):
             pts = [p for poly in polys for p in poly]
             centre = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
             try:
@@ -1180,24 +1417,39 @@ class StairsAligner:
             except ImportError as exc:
                 return f"the alignment planner cannot load ({exc})"
             if isinstance(got, str):
-                logger.warning("stairs alignment: landing %d not checked against a planning grid (%s) -- the map's "
-                               "landing depth is trusted", seg_index + 1, got)
+                logger.warning("stairs alignment: landing %d not checked against a planning grid (%s) -- %s",
+                               seg_index + 1, got, "the map's landing depth is trusted" if self.landing_grid
+                               else "a straight landing stays the flights' width")
             else:
-                grid = got
-        return landing_space(plan, seg_index, grid)
+                room = got
+        return landing_space(plan, seg_index, room if self.landing_grid else None, room if wants_room else None)
 
     async def align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
                     execute: Callable[[tuple], Awaitable[None]], detect: bool = True,
                     should_stop: Callable[[], Optional[str]] = lambda: None,
                     entry: bool = False,
-                    far_side: Optional[Tuple[Tuple[float, float], float]] = None) -> AlignResult:
+                    far_side: Optional[Tuple[Tuple[float, float], float]] = None,
+                    detect_frame: Optional[Callable[[], Optional[Tuple[str, Optional[Pose]]]]] = None
+                    ) -> AlignResult:
         """Line up with `prior` in `space` (a stair_align.FreeSpace, or a
         string: why there is none -- refused). Module docstring. `entry`: the
         foot (up) or the top (down) of the staircase, where the straight walk
         from the standoff to the edge is checked too (stair_align THE
         APPROACH); a landing's is not. `far_side`: a landing's
-        (landing_far_side), for a turn blocked there. Raises AlignmentRefused;
-        a stop (`should_stop()` says why) raises AlignmentStopped."""
+        (landing_far_side), for a turn blocked there. `detect_frame`:
+        DETECTING WHILE LOST. Raises AlignmentRefused; a stop
+        (`should_stop()` says why) raises AlignmentStopped."""
+        self._detect_frame = detect_frame
+        try:
+            return await self._align(prior, space=space, pose=pose, execute=execute, detect=detect,
+                                     should_stop=should_stop, entry=entry, far_side=far_side)
+        finally:
+            self._detect_frame = None
+
+    async def _align(self, prior: FlightPrior, *, space: Any, pose: Callable[[], Optional[Pose]],
+                     execute: Callable[[tuple], Awaitable[None]], detect: bool,
+                     should_stop: Callable[[], Optional[str]], entry: bool,
+                     far_side: Optional[Tuple[Tuple[float, float], float]]) -> AlignResult:
         try:
             from stair_align import AlignmentLoop, AlignParams, Approach, simplify
         except ImportError as exc:  # numpy missing on the device
@@ -1207,6 +1459,7 @@ class StairsAligner:
         det, disagree = (await self.detect(prior)) if detect else (None, None)
         if disagree is not None:
             raise AlignmentRefused(f"the detector disagrees with the map: {disagree}")
+        space, far_side = self._placed(prior, det, space, far_side)
         seen_from = "start pose" if det is not None else ""
         kept = False      # the target came from the look pose (or look range): kept to the end
         looking = detect and self.look and self.can_detect and prior.direction == "up"
@@ -1224,6 +1477,7 @@ class StairsAligner:
             look = await self._look(prior, space, pose, execute, should_stop, det)
             if look is not None:
                 det, seen_from, kept = look, "look pose", True
+                space, far_side = self._placed(prior, det, space, far_side)
         if detect and det is None:
             logger.warning("stairs alignment: %s: nothing confirmed by the detector (%s) -- lining up on the map's "
                            "staircase from the localised pose", prior.label,
@@ -1309,6 +1563,7 @@ class StairsAligner:
                 elif det is not None:
                     target, source = self._target(prior, det)
                     seen_from = f"line-up try {decision.iteration}"
+                    space, far_side = self._placed(prior, det, space, far_side)
                 seen = det is not None or kept
 
     async def _look(self, prior: FlightPrior, space: Any, pose: Callable[[], Optional[Pose]],
@@ -1418,6 +1673,7 @@ def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
 __all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "LEVEL_AT_M", "WALK_ON_MARGIN_M", "WalkOn", "landing_walk_on",
            "CutSpace", "LineUpBlocked", "LineUpMoveFailed", "blocked_space", "body_extent", "landing_depth_cut",
            "landing_far_side", "LOCAL_SCAN_MAX_AGE_S", "LOCAL_SCAN_WAIT_S", "live_scan_space",
+           "PlacedLanding", "ScanCut", "landing_wide_polygon", "replaced_space",
            "local_scan_in_frame",
            "turning_landing", "walk_on_problem", "walk_on_windows",
            "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",

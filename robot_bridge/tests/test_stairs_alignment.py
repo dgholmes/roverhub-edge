@@ -748,3 +748,209 @@ def test_confirmed_on_arrival_at_the_look_distance_is_kept_and_never_steps_back(
     assert abs(res.lateral_m) <= 0.08 and abs(res.yaw_deg) <= 3.0
     backs = [p.distance_m for run in robot.runs for p in run if isinstance(p, Straight) and p.distance_m < 0]
     assert not backs, backs
+
+
+# --- STRAIGHT LANDINGS AS WIDE AS THE EVIDENCE (2026-12-14) ---------------------------------
+# COEX: a long flight drifts 0.3-0.4 m off its line; a straight-through
+# landing planned only as wide as the flights left no room to shift back.
+
+STRAIGHT_PATH = (("flight", (0.0, 0.0, 0.0), (3.0, 0.0, 1.8)), ("landing", (3.0, 0.0, 1.8), (5.0, 0.0, 1.8)),
+                 ("flight", (5.0, 0.0, 1.8), (8.0, 0.0, 3.6)))
+
+
+def straight(landing_w=2.0):
+    return pict(path=STRAIGHT_PATH, segment_meta=((1.1, 11), (landing_w, None), (1.1, 11)))
+
+
+def _stairwell(half):
+    """The planning grid round it: free within `half` either side of the line."""
+    return FreeSpace.from_predicate(lambda xx, yy: np.abs(yy) <= half, (-1.0, -4.0, 10.0, 4.0), 0.025)
+
+
+DRIFTED = (3.6, 0.3, 0.0)          # off flight 1 0.3 m left of its line
+
+
+def _to_flight_two(space, start=DRIFTED):
+    prior = plan_flights(straight())[1][1]
+    return plan_alignment(start, StairTarget(prior.edge_xy[0], prior.edge_xy[1], prior.face_heading), space)
+
+
+def test_a_straight_landing_only_as_wide_as_the_flights_has_no_room_to_shift_back():
+    assert isinstance(_to_flight_two(landing_space(straight(), 1)), AlignmentRefusal)
+
+
+def test_a_straight_landing_is_as_wide_as_the_grid_shows_and_lines_up_from_a_drift():
+    space = landing_space(straight(), 1, room=_stairwell(0.75))
+    res = _to_flight_two(space)
+    assert not isinstance(res, AlignmentRefusal), res
+    assert space.free(np.array([[4.0, 0.7]]))[0] and not space.free(np.array([[4.0, 0.8]]))[0]
+
+
+def test_a_straight_landing_is_never_wider_than_its_own_measured_width():
+    space = landing_space(straight(landing_w=1.6), 1, room=_stairwell(3.0))
+    assert space.free(np.array([[4.0, 0.78]]))[0] and not space.free(np.array([[4.0, 0.85]]))[0]
+    assert not space.free(np.array([[5.3, 0.0]]))[0]          # flight 2 stays masked
+
+
+def test_with_no_measured_landing_width_or_no_grid_a_straight_landing_stays_the_flights_width():
+    for space in (landing_space(straight(landing_w=None), 1, room=_stairwell(3.0)), landing_space(straight(), 1)):
+        assert not space.free(np.array([[4.0, 0.65]]))[0]
+        assert isinstance(_to_flight_two(space), AlignmentRefusal)
+
+
+def test_the_grid_cuts_the_widening_but_never_the_flights_width_when_landings_are_the_maps():
+    # A grid narrower than the flights (PICT: what the lower floor's grid does
+    # under a landing): with STAIRS_LANDING_GRID off the flights' band stands.
+    from stairs_alignment import Grid
+    narrow = Grid(np.abs(np.arange(-80, 80) * 0.05 + 0.025)[:, None].repeat(240, axis=1) <= 0.3, 0.05, (-1.0, -4.0))
+
+    def free_space(floor, centre, masks):
+        return free_space_from_grid(narrow, centre, masks, window_m=6.0)
+    space = StairsAligner(free_space=free_space, landing_grid=False, in_thread=False).landing_space(straight(), 1)
+    assert space.free(np.array([[4.0, 0.5]]))[0] and not space.free(np.array([[4.0, 0.65]]))[0]
+    cut = StairsAligner(free_space=free_space, landing_grid=True, in_thread=False).landing_space(straight(), 1)
+    assert not cut.free(np.array([[4.0, 0.5]]))[0]
+
+
+def test_a_turning_landing_is_not_widened():
+    plan = pict(landing_w=1.8)
+    a, b = landing_space(plan, 1), landing_space(plan, 1, room=_open_space(plan))
+    assert np.array_equal(a.grid, b.grid)
+
+
+# --- THE LANDING PLACED BY THE DETECTED EDGE (2026-12-14) -----------------------------------
+# Lost on the landing, odometry ~10 deg off: the detector places flight 2
+# right, but the landing's free space was placed by the drifted pose.
+
+
+def _rotated_about_flight_one(deg, at="top"):
+    """(src, dst): the geometry frame -> the frame odometry `deg` off,
+    rotated about flight 1's top or its foot (where the drift began)."""
+    pe, ps = (-5.04, -4.62), (-5.57, -1.33)
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+    p = pe if at == "top" else ps
+    return (p[0], p[1], h), (p[0], p[1], h + math.radians(deg))
+
+
+def test_a_landing_re_placed_moves_its_free_space_and_its_masks_rigidly():
+    plan = pict(landing_w=1.8)
+    space = landing_space(plan, 1)
+    src, dst = _rotated_about_flight_one(10.0)
+    moved = space.replaced(src, dst)
+    rng = np.random.default_rng(3)
+    pts = rng.uniform((-6.5, -6.0), (-2.5, -3.0), (400, 2))
+    there = np.array([carry((x, y, 0.0), src, dst)[:2] for x, y in pts])
+    agree = space.free(pts) == moved.free(there)
+    assert agree.mean() > 0.97                         # cell edges aside
+    prior = plan_flights(plan)[1][1]
+    up = carry((prior.edge_xy[0] + 0.3 * math.cos(prior.ascent_heading),
+                prior.edge_xy[1] + 0.3 * math.sin(prior.ascent_heading), 0.0), src, dst)
+    assert not moved.free(np.array([up[:2]]))[0]       # flight 2's mask went with it
+    again = moved.replaced(src, dst)                   # from the map's placement, never compounded
+    assert np.array_equal(again.grid, moved.grid) and again.origin == moved.origin
+
+
+def test_a_re_placed_landing_keeps_what_the_live_scan_and_a_blocked_move_took_away():
+    from stairs_alignment import blocked_space, live_scan_space
+    plan = pict(landing_w=1.8)
+    base = landing_space(plan, 1)
+    here = _arrival()
+    wall = [(here[0] + 0.6 * math.cos(here[2]) - a * math.sin(here[2]),
+             here[1] + 0.6 * math.sin(here[2]) + a * math.cos(here[2])) for a in np.linspace(-0.8, 0.8, 60)]
+    cut, used, _b = live_scan_space(base, wall, here[:2], here, plan_masks(plan))
+    assert used
+    cut = blocked_space(cut, here, "back")
+    src, dst = _rotated_about_flight_one(8.0)
+    moved = cut.replaced(src, dst)
+    moved_base = base.replaced(src, dst)
+    assert not moved.free(np.array(wall)).any()                       # the scan's wall stays where it was seen
+    behind = (here[0] - 0.45 * math.cos(here[2]), here[1] - 0.45 * math.sin(here[2]))
+    assert not moved.free(np.array([behind]))[0]                      # so does the blocked move's
+    xs = np.array([(moved.origin[0] + (c + 0.5) * moved.resolution, moved.origin[1] + (r + 0.5) * moved.resolution)
+                   for r in range(0, moved.grid.shape[0], 3) for c in range(0, moved.grid.shape[1], 3)])
+    assert not np.any(moved.free(xs) & ~moved_base.free(xs))           # nothing freed past the re-placed map
+
+
+class OdomLink:
+    """A detector answering in the frame the line-up plans in (DETECTING
+    WHILE LOST): the true edge, `edge`; records the frame it was asked in."""
+
+    def __init__(self, prior, edge):
+        self.prior, self.edge, self.frames = prior, edge, []
+
+    async def detect_stairs(self, *, prior, floor_z_m, direction, timeout_s, frame="map", pose=None):
+        self.frames.append(frame)
+        return {"confirmed": True, "edge_mid_map": [self.edge[0], self.edge[1]], "heading_map_rad": self.edge[2],
+                "source": "lidar", "prior_offset": {"agrees": True, "along_m": 0.0, "lateral_m": 0.0,
+                                                    "heading_deg": 0.0, "reason": None}}
+
+
+def _yaw_drift_case(deg=10.0, depth=1.43, past_m=0.47):
+    """PICT's 1.43 m landing, lost on flight 1, odometry `deg` off by its top
+    (turned about its foot, where the map was lost):
+    in the frame the line-up plans in, the truth (the landing, its walls,
+    flight 2) is the map rotated by the drift; the live scan sees the true
+    walls and flight 2's first riser, the detector the true edge. The robot
+    came off flight 1 `past_m` past its top (as the 2026-12-14 sim did)."""
+    from stairs_alignment import live_scan_space
+    plan = pict(landing_w=1.8)
+    prior = plan_flights(plan)[1][1]
+    src, dst = _rotated_about_flight_one(deg, at="foot")
+    pe, ps = (-5.04, -4.62), (-5.57, -1.33)
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+
+    def at(along, lat):
+        return carry((pe[0] + along * math.cos(h) - lat * math.sin(h),
+                      pe[1] + along * math.sin(h) + lat * math.cos(h), 0.0), src, dst)[:2]
+    walls = ([at(depth, a) for a in np.linspace(-0.6, 1.9, 80)] + [at(d, -0.6) for d in np.linspace(0, depth, 40)]
+             + [at(d, 1.9) for d in np.linspace(0, depth, 40)])
+    edge = carry((prior.edge_xy[0], prior.edge_xy[1], prior.ascent_heading), src, dst)
+    # Flight 2's first riser, which the scan sees as a wall at its foot.
+    c, s = math.cos(edge[2]), math.sin(edge[2])
+    riser = [(edge[0] + 0.02 * c - a * s, edge[1] + 0.02 * s + a * c) for a in np.linspace(-0.55, 0.55, 30)]
+    here = carry((pe[0] + past_m * math.cos(h), pe[1] + past_m * math.sin(h), h), src, dst)
+    space, used, _b = live_scan_space(landing_space(plan, 1), walls + riser, here[:2], here, plan_masks(plan))
+    assert used
+    truth = landing_space(plan, 1, _pict_walls(depth)).replaced(src, dst)
+    return plan, prior, space, here, edge, truth
+
+
+def _poses_swept(start, runs):
+    from stair_align import Footprint
+    pose, out = start, []
+    for prims in runs:
+        for p in prims:
+            n = 12
+            for k in range(1, n + 1):
+                if isinstance(p, TurnInPlace):
+                    out.append((pose[0], pose[1], pose[2] + p.delta_rad * k / n))
+                else:
+                    d = p.distance_m * k / n
+                    out.append((pose[0] + d * math.cos(pose[2]), pose[1] + d * math.sin(pose[2]), pose[2]))
+            pose = out[-1]
+    fp = Footprint().samples()
+    return [np.column_stack([x + np.cos(t) * fp[:, 0] - np.sin(t) * fp[:, 1],
+                             y + np.sin(t) * fp[:, 0] + np.cos(t) * fp[:, 1]]) for x, y, t in out]
+
+
+def test_a_pure_yaw_drift_on_the_pict_landing_lines_up_on_the_landing_the_detection_places():
+    plan, prior, space, here, edge, truth = _yaw_drift_case()
+    robot = Robot(here, turn_error=0.0, straight_error=0.0, drift=0.0)
+    link = OdomLink(prior, edge)
+    res = asyncio.run(StairsAligner(link=link, in_thread=False, look=False).align(
+        prior, space=space, pose=lambda: robot.pose, execute=robot.run,
+        detect_frame=lambda: ("odom", robot.pose)))
+    assert link.frames and set(link.frames) == {"odom"}
+    assert res.source == "lidar" and res.target[:2] == pytest.approx(edge[:2])
+    assert abs(res.lateral_m) <= 0.08 and abs(res.yaw_deg) <= 3.0
+    for corners in _poses_swept(here, robot.runs):
+        assert truth.free(corners).mean() > 0.98      # inside the true landing (its rasterised edge aside)
+
+
+def test_in_the_map_frame_the_landing_is_not_moved_by_a_detection():
+    """Localised, the map is the frame: a detection moves the target only."""
+    plan, prior, space, here, edge, _truth = _yaw_drift_case()
+    robot = Robot(here, turn_error=0.0, straight_error=0.0, drift=0.0)
+    with pytest.raises(AlignmentRefused):
+        asyncio.run(StairsAligner(link=OdomLink(prior, edge), in_thread=False, look=False).align(
+            prior, space=space, pose=lambda: robot.pose, execute=robot.run))

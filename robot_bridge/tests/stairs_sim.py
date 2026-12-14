@@ -27,7 +27,13 @@ within its tolerance (0.25 m) with a small, fixed error; given labels it
 refuses. Stops go through the real CommandSender's nav.stop.
 
 THE DETECTOR (`SimLink.detect_stairs`): the true flight edge in the active
-floor's frame, compared with the prior it was given.
+floor's frame, compared with the prior it was given. As honest as the relay
+(nav_relay_process THE ODOMETRY FRAME, 2026-12-14): in the map frame it sees
+nothing while the localiser is lost (the relay's map pose is held and wrong,
+or missing); in the odom frame it places the true edge relative to the TRUE
+body at the caller's pose -- the caller's odometry error is in the answer,
+as on the robot -- inside the detector's search window, and with no pose it
+sees nothing.
 """
 from __future__ import annotations
 
@@ -608,6 +614,7 @@ class SimLink:
         self.detect = detect
         self.truth_path = truth_path
         self.calls = []
+        self.answers = []          # (frame, detection or None), every detect_stairs
 
     async def stairs_obstacles(self, on):
         self.calls.append(("obstacles", on))
@@ -617,10 +624,20 @@ class SimLink:
         self.calls.append(("clear",))
         return None
 
-    async def detect_stairs(self, *, prior, floor_z_m, direction, timeout_s):
+    async def detect_stairs(self, *, prior, floor_z_m, direction, timeout_s, frame="map", pose=None):
         self.calls.append(("detect", direction))
+        det = self._detect(prior, direction, frame, pose)
+        self.answers.append((frame, det))
+        return det
+
+    def _detect(self, prior, direction, frame, pose):
+        import nav_relay_process as relay
         if not self.detect or prior is None:
             return None
+        if frame == "map" and self.world.nav_lost:
+            return None            # no usable map pose (the relay's skip)
+        if frame == "odom" and pose is None:
+            return None            # nothing to place the prior by (refused before it is asked)
         px, py = prior["edge_mid_map"]
         best = None
         for k, s, e in self.truth_path:
@@ -632,6 +649,22 @@ class SimLink:
                 d = math.hypot(mp[0] - px, mp[1] - py)
                 if best is None or d < best[0]:
                     best = (d, mp)
+        if frame == "odom":
+            # the truth relative to the true body, re-applied at the caller's pose
+            best = None
+            for k, s, e in self.truth_path:
+                if k != "flight":
+                    continue
+                ascent = _h(s, e)
+                for edge in ((s[0], s[1], ascent), (e[0], e[1], ascent)):
+                    mp = edge if self.world.floor == LOWER else carry(edge, self.world.top_anchor, EXIT)
+                    mp = carry(mp, self.world.map_pose(), tuple(pose))
+                    d = math.hypot(mp[0] - px, mp[1] - py)
+                    if best is None or d < best[0]:
+                        best = (d, mp)
+            # the detector's own search window round the prior (1.2 m, 20 deg)
+            if best is None or best[0] > 1.2 or abs(math.degrees(_wrap(best[1][2] - prior["heading_map_rad"]))) > 20:
+                return None
         if best is None or best[0] > 2.0:
             return None
         _d, (x, y, h) = best
@@ -639,7 +672,11 @@ class SimLink:
         c, s_ = math.cos(prior["heading_map_rad"]), math.sin(prior["heading_map_rad"])
         along = (x - px) * c + (y - py) * s_
         lateral = -(x - px) * s_ + (y - py) * c
-        agrees = abs(along) <= 0.3 and abs(lateral) <= 0.2 and abs(dh) <= 10.0
+        if frame == "odom":
+            agrees = (abs(along) <= relay.STAIR_ODOM_ALONG_TOL_M and abs(lateral) <= relay.STAIR_ODOM_LATERAL_TOL_M
+                      and abs(dh) <= relay.STAIR_ODOM_HEADING_TOL_DEG)
+        else:
+            agrees = abs(along) <= 0.3 and abs(lateral) <= 0.2 and abs(dh) <= 10.0
         return {"confirmed": True, "direction": direction, "edge_mid_map": [x, y], "heading_map_rad": h,
                 "width_m": FLIGHT_W, "riser_m": 0.164, "tread_m": 0.28, "steps_seen": 4, "confidence": 0.9,
                 "source": "lidar", "prior_offset": {"along_m": along, "lateral_m": lateral, "heading_deg": dh,

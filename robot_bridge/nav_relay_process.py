@@ -1508,6 +1508,24 @@ STAIR_DIRECTIONS = ("up", "down")
 STAIR_IMU_WINDOW_S = 0.5                # accelerometer samples averaged round each frame
 STAIR_POSE_MAX_SKEW_S = 0.3             # a map pose further than this from the cloud's stamp is not used
 STAIR_FRAME_MAX_AGE_S = 1.0             # a cloud older than this when picked up is skipped
+# THE ODOMETRY FRAME (2026-12-14, PICT 2F-3F 12-13 23:11: the map localiser
+# lost the robot on flight 1; the landing's line-up planned on odometry, and
+# the detector, placing the robot by its map pose -- held and wrong, or none
+# at the cloud's time -- confirmed nothing for flight 2). A request with
+# "frame": "odom" carries "pose": where the caller says the robot stands, in
+# the prior's own frame (the line-up's odometry from the last flight's end).
+# The robot's pose is then odom -> base_link, never the map; the caller's
+# pose is pinned to the first usable frame's odom pose (the robot stands still
+# while it detects), the prior carried into odom through that pair, tracked
+# there, and the answer carried back: edge_mid_map / heading_map_rad are in
+# the REQUEST's frame either way. A prior placed by odometry can be a few
+# tenths of a metre and several degrees out, so it agrees within these
+# (inside the detector's own 1.2 m / 20 deg search window); outside them the
+# detection is reported as disagreeing, as in the map frame.
+STAIR_FRAMES = ("map", "odom")
+STAIR_ODOM_ALONG_TOL_M = 0.5
+STAIR_ODOM_LATERAL_TOL_M = 0.45
+STAIR_ODOM_HEADING_TOL_DEG = 15.0
 
 
 def stair_mount_config(env=None) -> dict:
@@ -1643,8 +1661,19 @@ def _parse_detect_stairs(value) -> "dict | str":
     prior = _parse_stair_prior(value.get("prior"))
     if isinstance(prior, str):
         return prior
-    return {"detect_stairs": {"id": rid, "direction": direction, "timeout_s": float(timeout),
-                              "floor_z_m": None if floor_z is None else float(floor_z), "prior": prior}}
+    frame = value.get("frame", "map")
+    if frame not in STAIR_FRAMES:
+        return "detect_stairs frame must be map or odom"
+    out = {"id": rid, "direction": direction, "timeout_s": float(timeout),
+           "floor_z_m": None if floor_z is None else float(floor_z), "prior": prior}
+    if frame == "odom":
+        # THE ODOMETRY FRAME: without the caller's pose nothing can be placed
+        pose = value.get("pose")
+        if not (isinstance(pose, list) and len(pose) == 3 and all(_finite(v) for v in pose)):
+            return "detect_stairs in the odom frame needs pose [x, y, yaw] (the robot, in the prior's frame)"
+        out["frame"] = "odom"
+        out["pose"] = [float(v) for v in pose]
+    return {"detect_stairs": out}
 
 
 def detect_stairs_result_line(request_id: int, detection: "dict | None", reason: "str | None",
@@ -1657,6 +1686,17 @@ def detect_stairs_result_line(request_id: int, detection: "dict | None", reason:
 
 def _stair_heading_delta(a: float, b: float) -> float:
     return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+def _stair_carry(pose, src, dst) -> "tuple[float, float, float]":
+    """`pose`'s offset from anchor `src`, re-applied at anchor `dst` (another
+    frame) -- THE ODOMETRY FRAME's prior in, and its answer out."""
+    dx, dy = pose[0] - src[0], pose[1] - src[1]
+    c, s = math.cos(-src[2]), math.sin(-src[2])
+    fx, fy = c * dx - s * dy, s * dx + c * dy
+    c2, s2 = math.cos(dst[2]), math.sin(dst[2])
+    h = dst[2] + _stair_heading_delta(pose[2], src[2])
+    return dst[0] + c2 * fx - s2 * fy, dst[1] + s2 * fx + c2 * fy, math.atan2(math.sin(h), math.cos(h))
 
 
 class StairSession:
@@ -1703,14 +1743,27 @@ class StairSession:
         self.skipped = 0
         self._skip_reason: "str | None" = None
         self.superseded = False
+        # THE ODOMETRY FRAME: (the caller's pose, the robot's odom pose) once
+        # the first usable frame has come; the map frame needs none.
+        self.frame = request.get("frame", "map")
+        self._anchor: "tuple | None" = None
 
     def skip(self, reason: str) -> None:
         """A frame that could not be used (no map pose at its stamp, ...)."""
         self.skipped += 1
         self._skip_reason = reason
 
-    def _body_prior(self, pose):
+    def _tracking_prior(self) -> "dict | None":
+        """The request's prior in the frame the tracker runs in (the map, or
+        odom through the anchor: THE ODOMETRY FRAME)."""
         p = self.request["prior"]
+        if p is None or self.frame != "odom":
+            return p
+        x, y, h = _stair_carry((p["edge_mid_map"][0], p["edge_mid_map"][1], p["heading_map_rad"]), *self._anchor)
+        return dict(p, edge_mid_map=(x, y), heading_map_rad=h)
+
+    def _body_prior(self, pose):
+        p = self._tracking_prior()
         if p is None:
             return None
         sd = self._sd
@@ -1744,6 +1797,9 @@ class StairSession:
 
         sd = self._sd
         t0 = time.perf_counter()
+        if self.frame == "odom" and self._anchor is None:
+            # THE ODOMETRY FRAME: the caller's pose is where the robot stands now
+            self._anchor = (tuple(self.request["pose"]), tuple(float(v) for v in pose))
         self.frames += 1
         rp = self.body_roll_pitch(accel) or (0.0, 0.0)
         prior = self._body_prior(pose)
@@ -1837,18 +1893,26 @@ class StairSession:
             return None, reason
         if not (math.isfinite(cur.riser_m) and math.isfinite(cur.tread_m)):
             return None, "no step measured"
+        edge, heading = cur.edge_xy, cur.heading_rad
+        tol = {}
+        if self.frame == "odom":
+            # THE ODOMETRY FRAME: back into the request's frame, judged as odometry
+            x, y, heading = _stair_carry((edge[0], edge[1], heading), self._anchor[1], self._anchor[0])
+            edge = (x, y)
+            tol = {"along_tol": STAIR_ODOM_ALONG_TOL_M, "lateral_tol": STAIR_ODOM_LATERAL_TOL_M,
+                   "heading_tol_deg": STAIR_ODOM_HEADING_TOL_DEG}
         offset = None
         p = self.request["prior"]
         if p is not None:
             mp = sd.StairPrior(edge_xy=tuple(p["edge_mid_map"]), heading_rad=p["heading_map_rad"],
                                riser_m=p.get("riser_m"))
-            o = sd._prior_offset(cur.edge_xy, cur.heading_rad, cur.riser_m, mp)
+            o = sd._prior_offset(edge, heading, cur.riser_m, mp, **tol)
             offset = {"along_m": round(o.along_m, 3), "lateral_m": round(o.lateral_m, 3),
                       "heading_deg": round(o.heading_deg, 2), "agrees": bool(o.agrees), "reason": o.reason}
         width = cur.width_m if math.isfinite(cur.width_m) else None
         return {"confirmed": bool(cur.confirmed), "direction": cur.direction,
-                "edge_mid_map": [round(cur.edge_xy[0], 3), round(cur.edge_xy[1], 3)],
-                "heading_map_rad": round(sd._wrap(cur.heading_rad), 4),
+                "edge_mid_map": [round(edge[0], 3), round(edge[1], 3)],
+                "heading_map_rad": round(sd._wrap(heading), 4),
                 "width_m": None if width is None else round(width, 3),
                 "riser_m": round(cur.riser_m, 4), "tread_m": round(cur.tread_m, 4),
                 "steps_seen": int(self._steps), "confidence": round(float(cur.confidence), 3),
@@ -5632,13 +5696,14 @@ def main() -> int:
                                            msg.width * msg.height, bool(msg.is_bigendian))
         return points, msg.header.frame_id, Time.from_msg(msg.header.stamp)
 
-    def stair_pose_at(stamp: "Time"):
-        """The robot's map pose at `stamp`, or None (STAIR_POSE_MAX_SKEW_S)."""
+    def stair_pose_at(stamp: "Time", parent: str = MAP_FRAME):
+        """The robot's pose in `parent` (the map; odom: THE ODOMETRY FRAME) at
+        `stamp`, or None (STAIR_POSE_MAX_SKEW_S)."""
         try:
-            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, stamp, timeout=Duration(seconds=0.2))
+            tf = tf_buffer.lookup_transform(parent, BASE_FRAME, stamp, timeout=Duration(seconds=0.2))
         except Exception:  # noqa: BLE001 -- not at that time: the latest, if near enough
             try:
-                tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+                tf = tf_buffer.lookup_transform(parent, BASE_FRAME, Time())
             except Exception:  # noqa: BLE001 -- no map pose at all
                 return None
             skew = abs(Time.from_msg(tf.header.stamp).nanoseconds - stamp.nanoseconds) * 1e-9
@@ -5647,11 +5712,11 @@ def main() -> int:
         tr, ro = tf.transform.translation, tf.transform.rotation
         return pose_from_transform((tr.x, tr.y, tr.z), (ro.x, ro.y, ro.z, ro.w))
 
-    def stair_pose_latest():
-        """The robot's map pose now (a camera frame's own stamp is the robot's
-        uptime, not this clock), or None."""
+    def stair_pose_latest(parent: str = MAP_FRAME):
+        """The robot's pose in `parent` now (a camera frame's own stamp is the
+        robot's uptime, not this clock), or None."""
         try:
-            tf = tf_buffer.lookup_transform(MAP_FRAME, BASE_FRAME, Time())
+            tf = tf_buffer.lookup_transform(parent, BASE_FRAME, Time())
         except Exception:  # noqa: BLE001 -- no map pose at all
             return None
         tr, ro = tf.transform.translation, tf.transform.rotation
@@ -5681,11 +5746,13 @@ def main() -> int:
         -- `newest` None -- the camera's frame `cam_newest` alone, at the
         robot's latest map pose (its stamp is the robot's uptime)."""
         accel, points, pose = None, None, None
+        # THE ODOMETRY FRAME: odom -> base_link, never the map
+        parent = ODOM_FRAME if session.frame == "odom" else MAP_FRAME
         if newest is not None:
             points, _, stamp = stair_cloud(newest[0])
-            pose = stair_pose_at(stamp)
+            pose = stair_pose_at(stamp, parent)
             if pose is None:
-                session.skip("no map pose at the cloud's time")
+                session.skip(f"no {parent} pose at the cloud's time")
                 return
             t = stamp.nanoseconds * 1e-9
             half = STAIR_IMU_WINDOW_S / 2.0
@@ -5693,9 +5760,9 @@ def main() -> int:
                 samples = [s[1:] for s in stairs["imu"] if abs(s[0] - t) <= half]
             accel = stair_accel_g(samples)
         else:
-            pose = stair_pose_latest()
+            pose = stair_pose_latest(parent)
             if pose is None:
-                session.skip("no map pose for the camera frame")
+                session.skip(f"no {parent} pose for the camera frame")
                 return
         depth_points = depth_origin = ground = gray = camera = None
         if stair_cfg["depth_topic"]:
@@ -5729,7 +5796,8 @@ def main() -> int:
         p = request.get("prior")
         edge = None
         if p is not None and len(stair_cams) > 1:
-            pose = stair_pose_latest()
+            # THE ODOMETRY FRAME: the caller's own pose, in the prior's frame
+            pose = tuple(request["pose"]) if request.get("frame") == "odom" else stair_pose_latest()
             if pose is not None:
                 import stair_detector as sd
 
@@ -5753,7 +5821,8 @@ def main() -> int:
         if previous is not None:
             previous.superseded = True
         _note(f"detect_stairs {rid}: {request['direction']}, floor_z_m {request['floor_z_m']}, "
-              f"prior {'yes' if request['prior'] else 'no'}, up to {request['timeout_s']:g} s")
+              f"prior {'yes' if request['prior'] else 'no'}, up to {request['timeout_s']:g} s"
+              + (", odom frame" if request.get("frame") == "odom" else ""))
         last = last_cam = None
         try:
             stair_subscribe()

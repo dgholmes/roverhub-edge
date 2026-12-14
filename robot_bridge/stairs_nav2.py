@@ -1633,7 +1633,7 @@ class Nav2StairsTraversal:
             result = await self.aligner.align(
                 prior, space=space, pose=self._alignment_pose, detect=detect,
                 execute=lambda prims: self._execute_alignment(prims, walk, may_continue),
-                should_stop=self._move_stop(may_continue), entry=entry,
+                should_stop=self._move_stop(may_continue), entry=entry, detect_frame=self._detect_frame,
                 **({"far_side": far_side} if far_side is not None else {}))
         except AlignmentStopped:
             raise StairsStopped("stop", "entry" if prior.label == "flight 1" else "landing",
@@ -1655,6 +1655,11 @@ class Nav2StairsTraversal:
     def _alignment_pose(self) -> Optional[Tuple[float, float, float]]:
         """Where a line-up plans from (the hybrid's seam): the live, localised pose."""
         return self._pose()
+
+    def _detect_frame(self):
+        """The frame a line-up's detection runs in (the hybrid's seam;
+        stairs_alignment DETECTING WHILE LOST): None, the map."""
+        return None
 
     async def _execute_alignment(self, prims, walk: WalkFn, may_continue: Callable[[], bool]) -> None:
         await self._run_alignment_primitives(prims, walk, may_continue)

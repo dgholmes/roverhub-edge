@@ -1617,3 +1617,200 @@ async def test_stairs_gait_rl_climbs_in_rl_and_puts_the_robot_back_in_walk():
     await run(rig)
     assert rig.adapter.states == ["rl", "walk"]
     assert rig.adapter.streams and all(gait == "rl" for _steps, gait in rig.adapter.streams)
+
+
+# --- RE-ANCHORING ON A LANDING (2026-12-14): descents, lost, long walks -------------------
+# In the stairs simulator (tests/stairs_sim.py): the geometry frame is the
+# lower floor's (the World's truth), the localiser answers in the active
+# floor's frame (the UPPER one throughout a descent, until the switch).
+
+
+def _sim_walk(make_config, direction="down", anchor="placement"):
+    import stairs_sim as S
+    if direction == "down":
+        sim = S.Sim(make_config, "controller", start=S.top_of_flight_two(), level=S.LEVELS[2], floor=S.UPPER)
+        the_plan = S.plan_down(anchor=anchor)
+    else:
+        sim = S.Sim(make_config, "controller", start=S.foot_of_flight_one())
+        the_plan = S.plan_up(anchor=anchor)
+    c = sim.controller
+    c._plan, c._segs = the_plan, sc.segments_of(the_plan)
+    c._anchor(the_plan, sim.world.odometry())
+    return sim, c, the_plan
+
+
+def _on_the_landing(sim):
+    """Put the truth (and odometry with it, exactly) on PICT's landing."""
+    import stairs_sim as S
+    w = sim.world
+    (_k, s, e) = S.PATH[1]
+    w.set_map_pose(*(lambda p: p if w.floor == S.LOWER else sc.carry(p, w.top_anchor, S.EXIT))(
+        ((s[0] + e[0]) / 2, (s[1] + e[1]) / 2, 0.3)))
+
+
+def _believed_off(c, sim, dx=0.0, dy=0.0):
+    """Shift what the controller believes by (dx, dy) in the geometry frame."""
+    tx, ty, dyaw = c._t_odom
+    c._t_odom = (tx + dx, ty + dy, dyaw)
+
+
+def _err(c, sim):
+    w = sim.world
+    x, y, _ = c._geometry_pose(sim.world.odometry())
+    return math.hypot(x - w.x, y - w.y)
+
+
+def test_a_descent_takes_a_sound_map_fix_carried_through_its_anchor(make_config):
+    # The localiser is in the UPPER floor's frame all the way down: its fix is
+    # carried into the geometry (lower) frame through the descent's anchor,
+    # never used as it stands.
+    sim, c, _p = _sim_walk(make_config, "down")
+    _on_the_landing(sim)
+    _believed_off(c, sim, 0.3, -0.2)
+    assert _err(c, sim) == pytest.approx(math.hypot(0.3, 0.2), abs=0.01)
+    assert c._apply_fix(sim.world.odometry()) is True
+    assert _err(c, sim) < 0.01
+
+
+def test_a_descent_on_an_assumed_anchor_takes_no_map_fix(make_config):
+    # No usable placement: the upper -> lower carry is a guess, and a fix
+    # through it would be too.
+    sim, c, the_plan = _sim_walk(make_config, "down", anchor="none")
+    assert the_plan.anchor_source == "assumed"
+    _on_the_landing(sim)
+    before = c._t_odom
+    assert c._apply_fix(sim.world.odometry()) is False
+    assert c._t_odom == before
+
+
+def test_no_map_fix_once_the_floor_is_not_the_one_the_fix_was_carried_from(make_config):
+    import stairs_sim as S
+    sim, c, _p = _sim_walk(make_config, "down")
+    _on_the_landing(sim)
+    _believed_off(c, sim, 0.3)
+    sim.world.floor = S.LOWER          # the localiser is on another floor's map now
+    assert c._apply_fix(sim.world.odometry()) is False
+
+
+def test_the_fix_limit_grows_with_the_walk_since_the_last_anchor(make_config):
+    # COEX 30 steps: a valid 0.52 m landing fix was refused at a flat 0.5 m.
+    sim, c, _p = _sim_walk(make_config, "up")
+    _believed_off(c, sim, 0.0, 0.52)
+    assert c._apply_fix(sim.world.odometry()) is False     # nothing walked: 0.5 m stands
+    w = sim.world
+    for _ in range(50):                                      # ~10 m of odometry (in place: truth goes too)
+        w.move(0.1, 0.0)
+        c._fresh_odometry()
+        w.move(-0.1, 0.0)
+        c._fresh_odometry()
+    _believed_off(c, sim, 0.0, 0.0)
+    assert c.fix_limit_m() > 0.6
+    assert c._apply_fix(w.odometry()) is True
+    assert _err(c, sim) < 0.01
+    # ...and the anchor restarts the count: a 0.52 m jump right after is refused again.
+    _believed_off(c, sim, 0.0, 0.52)
+    assert c._apply_fix(w.odometry()) is False
+
+
+def test_standing_jitter_does_not_grow_the_fix_limit(make_config):
+    sim, c, _p = _sim_walk(make_config, "up")
+    w = sim.world
+    for k in range(2000):                                    # a long hold, odometry jittering 2 cm
+        w.ox += 0.02 if k % 2 else -0.02
+        c._fresh_odometry()
+    assert c.fix_limit_m() == sc.FIX_JUMP_LIMIT_M
+
+
+def test_a_short_walk_keeps_the_base_fix_limit(make_config):
+    # PICT's 12-step flights: nothing measured there asks for more than 0.5 m.
+    sim, c, _p = _sim_walk(make_config, "up")
+    w = sim.world
+    for _ in range(25):                                      # ~5 m
+        w.move(0.1, 0.0)
+        c._fresh_odometry()
+        w.move(-0.1, 0.0)
+        c._fresh_odometry()
+    assert 4.5 < c._walked_m < 5.5 and c.fix_limit_m() == sc.FIX_JUMP_LIMIT_M
+
+
+def test_the_fix_limit_is_capped(make_config):
+    sim, c, _p = _sim_walk(make_config, "up")
+    w = sim.world
+    for _ in range(250):                                     # ~50 m
+        w.move(0.1, 0.0)
+        c._fresh_odometry()
+        w.move(-0.1, 0.0)
+        c._fresh_odometry()
+    _believed_off(c, sim, 0.0, sc.FIX_JUMP_MAX_M + 0.05)
+    assert c._apply_fix(w.odometry()) is False
+
+
+def test_a_fix_whose_heading_disagrees_with_dead_reckoning_is_refused(make_config):
+    sim, c, _p = _sim_walk(make_config, "up")
+    o = sim.world.odometry()
+    x, y, yaw = c._geometry_pose(o)
+    off = math.radians(sc.FIX_HEADING_LIMIT_DEG + 5)
+    c._position = lambda: SimpleNamespace(x_m=x, y_m=y, heading_deg=math.degrees(yaw + off),
+                                          quality="localized", freshness="live")
+    assert c._apply_fix(o) is False
+
+
+class _RecordingAligner:
+    can_detect = True
+
+    def __init__(self):
+        self.calls = []
+
+    def landing_space(self, plan, i):
+        return "space"
+
+    async def align(self, prior, **kw):
+        frame = kw.get("detect_frame")
+        self.calls.append((prior.direction, kw.get("detect"), frame() if callable(frame) else None))
+        return SimpleNamespace(note=lambda label: label, standoff_m=0.5, source="map")
+
+
+async def _landing_line_up(c, the_plan):
+    c.aligner = _RecordingAligner()
+    nxt = [s for s in c._segs if s.kind == "flight"][1]
+    await c._align_landing(1, nxt)
+    return c.aligner.calls
+
+
+async def test_a_descents_landing_line_up_detects_in_the_odometry_frame(make_config):
+    # The map frame on a descent is the UPPER floor's, not the geometry's:
+    # the detector is asked in the odometry frame from the line-up's own pose.
+    sim, c, the_plan = _sim_walk(make_config, "down")
+    _on_the_landing(sim)
+    [(direction, detect, frame)] = await _landing_line_up(c, the_plan)
+    assert direction == "down" and detect is True
+    name, here = frame
+    assert name == "odom" and here == pytest.approx(c._geometry_pose(sim.world.odometry()), abs=1e-9)
+
+
+async def test_lost_going_up_the_landing_line_up_detects_in_the_odometry_frame(make_config):
+    sim, c, the_plan = _sim_walk(make_config, "up")
+    c._position = lambda: SimpleNamespace(x_m=0, y_m=0, heading_deg=0, quality="lost", freshness="held")
+    [(direction, detect, frame)] = await _landing_line_up(c, the_plan)
+    assert direction == "up" and detect is True and frame[0] == "odom" and frame[1] is not None
+
+
+async def test_localised_going_up_the_landing_line_up_detects_in_the_map_frame(make_config):
+    sim, c, the_plan = _sim_walk(make_config, "up")
+    [(direction, detect, frame)] = await _landing_line_up(c, the_plan)
+    assert detect is True and frame is None
+
+
+async def test_a_controller_descent_re_anchors_on_the_landing_from_the_drop_edge(make_config):
+    # PICT walked down: the lower flight's drop edge is seen from the landing
+    # (in the odometry frame) and the walk ends on the lower floor.
+    import stairs_sim as S
+    sim = S.Sim(make_config, "controller", start=S.top_of_flight_two(), level=S.LEVELS[2], floor=S.UPPER)
+    task = sim.start(S.plan_down())
+    for _ in range(400000):
+        if task.done():
+            break
+        await asyncio.sleep(0)
+    task.result()
+    assert sim.world.floor == S.LOWER and not sim.world.on_flight()
+    assert any(frame == "odom" and det is not None and det["direction"] == "down" for frame, det in sim.link.answers)

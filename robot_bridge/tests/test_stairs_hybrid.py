@@ -12,6 +12,7 @@ into the landing's side and pushed there 20 s; its moves were then handed
 to Nav2, which refused them NOT_LOCALISED, and the run failed.
 """
 import asyncio
+import math
 import time
 
 import pytest
@@ -209,21 +210,39 @@ async def test_without_the_live_scan_a_turn_into_the_glass_is_refused_standing(m
     sim.never_cut_on_a_flight()
 
 
-async def test_a_landing_too_small_to_turn_on_is_refused_standing_not_handed_to_nav2(make_config):
-    """1.0 m of real landing: no room to turn in place where the robot is
-    (0.90 m clear disc). The line-up says so and the robot stands on the
-    landing -- no Nav2 goal (it could only be refused NOT_LOCALISED)."""
+async def test_a_landing_too_short_to_come_off_onto_is_held_standing_on_the_flight(make_config):
+    """0.85 m of real landing: shorter than the walk-on a top-out needs to
+    clear the hind feet (the 0.76 m body). Lost, the robot walks off the
+    top, is blocked by the far wall, and SAFE STOPs held standing on the
+    flight calling for help -- never laid down, sat or cut there, and
+    never handed to Nav2 (a goal could only be refused NOT_LOCALISED)."""
+    sim, w = _sim(make_config, depth=0.85)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    task = sim.start(S.plan_up(well=w.well))
+    started = time.monotonic()
+    while sim.controller._phase != "safe_stopped":
+        await asyncio.sleep(0)
+        assert not task.done(), "the walk ended instead of holding"
+        assert w.t < 900 and time.monotonic() - started < WALL_LIMIT_S, "never held"
+    task.cancel()
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    sim.never_cut_on_a_flight()
+
+
+async def test_a_one_metre_landing_is_turned_on_and_climbed_while_lost(make_config):
+    """1.0 m of real landing fits the 0.90 m turn: lost, the line-up turns
+    on it (placed by the detected edge, stairs_alignment re-placement) and
+    climbs flight 2 -- every press under 2.5 s, no Nav2 goal while lost."""
     sim, w = _sim(make_config, depth=1.0)
     lose_the_map_on_flight_one(sim)
     lost_goals = goals_while_lost(sim)
     pressed = pressed_stretches(sim)
     task = await _walk(sim, S.plan_up(well=sim.world.well))
-    with pytest.raises(RuntimeError, match="flight 2") as refused:
-        task.result()
-    assert "alignment refused" in str(refused.value) and "blocked" in str(refused.value)
+    task.result()
     assert not lost_goals and not sim.walk_obj.fallbacks
-    assert pressed[0] <= 2.5
-    on_the_landing_standing(sim)
+    assert max(pressed) <= 2.5
+    assert abs(w.level - w.levels[-1]) < 1e-6
 
 
 async def test_a_drive_that_fails_on_the_landing_while_lost_is_refused_not_handed_to_nav2(make_config):
@@ -271,4 +290,134 @@ async def test_a_line_up_blocked_by_the_landings_side_is_re_planned_not_pushed(m
     assert w.pressed > 0, "the side never stopped the robot: not the case under test"
     assert pressed[0] <= 2.5
     assert not lost_goals and not sim.walk_obj.fallbacks
+    sim.never_cut_on_a_flight()
+
+
+# --- DETECTING WHILE LOST (stairs_alignment, nav_relay_process THE ODOMETRY FRAME, 2026-12-14) -----
+
+
+def line_ups(sim):
+    """(flight label, AlignResult) for every line-up the hybrid finishes."""
+    got = []
+    aligner = sim.walk_obj.aligner
+    align = aligner.align
+
+    async def aligning(prior, **kw):
+        result = await align(prior, **kw)
+        got.append((prior.label, result))
+        return result
+    aligner.align = aligning
+    return got
+
+
+def drift_odometry_from_the_flight_end(sim, drift):
+    """Odometry from the flight's end wrong by `drift` (x, y, yaw) -- the
+    frame it plans in carried off the truth from the flight's end on."""
+    c = sim.controller
+    from_end = c.pose_from_flight_end
+
+    def drifted(plan=None):
+        here = from_end(plan)
+        end = c.flight_end
+        if here is None or end is None:
+            return here
+        p = end.pose
+        return S.carry(here, p, (p[0] + drift[0], p[1] + drift[1], p[2] + drift[2]))
+    c.pose_from_flight_end = drifted
+
+
+async def test_the_pict_landing_sees_flight_two_in_the_odometry_frame_while_the_map_is_lost(make_config):
+    """PICT 2F-3F 12-13 23:11: lost on flight 1, flight 2's line-up got 0 of
+    8 detections -- the relay placed the robot by its map pose. Asked in the
+    odometry frame from the line-up's own pose, the detector sees flight 2
+    and the line-up's target is the lidar's, never asked in the map frame
+    while lost."""
+    from test_stairs_live_scan import FakeLocalScan
+    sim, w = _sim(make_config, depth=1.2)
+    sim.walk_obj._local_scan = FakeLocalScan(w)
+    lose_the_map_on_flight_one(sim)
+    results = line_ups(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    task.result()
+    assert w.floor == S.UPPER
+    second = [r for label, r in results if label == "flight 2"]
+    assert second and second[-1].source == "lidar" and second[-1].seen_from
+    odom = [d for frame, d in sim.link.answers if frame == "odom"]
+    assert odom and any(d is not None and d["confirmed"] and d["prior_offset"]["agrees"] for d in odom)
+    sim.never_cut_on_a_flight()
+
+
+async def test_lost_with_no_odometry_pose_nothing_is_asked_in_the_map_frame(make_config):
+    """No odometry from the flight's end: the flight cannot be placed, so
+    nothing is detected -- never asked by the held map pose, never invented."""
+    from test_stairs_live_scan import FakeLocalScan
+    sim, w = _sim(make_config, depth=1.43)
+    sim.walk_obj._local_scan = FakeLocalScan(w)
+    lose_the_map_on_flight_one(sim)
+    sim.controller.pose_from_flight_end = lambda plan=None: None
+    asked_lost = []
+    detect = sim.link.detect_stairs
+
+    async def detecting(**kw):
+        if w.nav_lost:
+            asked_lost.append(kw.get("frame", "map"))
+        return await detect(**kw)
+    sim.link.detect_stairs = detecting
+    results = line_ups(sim)
+    task = await _walk(sim, S.plan_up(well=sim.world.well))
+    try:
+        task.result()
+    except RuntimeError:
+        pass
+    assert not asked_lost
+    assert all(r.source == "map" for label, r in results if label == "flight 2")
+
+
+@pytest.mark.parametrize("drift,climbs", [((0.2, -0.2, 0.0), True), ((0.0, 0.0, 0.17), True),
+                                          ((-0.15, 0.2, -0.17), True)])
+async def test_an_odometry_drifted_prior_is_corrected_by_the_detection_not_trusted(make_config, drift, climbs):
+    """Odometry ~0.3 m / 10 deg off by the landing: the prior it places is
+    that far off the flight; the detector sees the real edge, it agrees
+    within the odometry frame's tolerance, and the line-up's target is the
+    detected edge (moved off the prior by about the drift), not the prior.
+    (Drift also moves the map's landing under the planner: the landing and
+    the flights' masks are placed by the detected edge, not the drifted pose
+    -- stairs_alignment THE LANDING PLACED BY THE DETECTION -- so a pure
+    +10 deg yaw on the 1.43 m landing climbs too, inside the true landing.
+    Where that still leaves no room to turn, the line-up refuses standing on
+    the landing -- it is never walked on the prior.)"""
+    from test_stairs_live_scan import FakeLocalScan
+    w0 = well(MEASURED_LANDING_M)
+    sim = S.Sim(make_config, "hybrid", start=S.foot_of_flight_one(back=1.0, well=w0), well=w0, landing_grid=False,
+                hard_walls=True)
+    w = sim.world
+    sim.walk_obj._local_scan = FakeLocalScan(w)
+    lose_the_map_on_flight_one(sim, error=(0.0, 0.0, 0.0))
+    drift_odometry_from_the_flight_end(sim, drift)
+    results = line_ups(sim)
+    seen = []
+    detect = sim.walk_obj.aligner.detect
+
+    async def detecting(prior):
+        got = await detect(prior)
+        seen.append((prior, got[0]))
+        return got
+    sim.walk_obj.aligner.detect = detecting
+    task = await _walk(sim, S.plan_up(well=w0))
+    prior, det = next((p, d) for p, d in seen if p.label == "flight 2")
+    assert det is not None and det["confirmed"] and det["prior_offset"]["agrees"]
+    moved = math.hypot(det["edge_mid_map"][0] - prior.edge_xy[0], det["edge_mid_map"][1] - prior.edge_xy[1])
+    turned = abs(math.degrees(S._wrap(det["heading_map_rad"] - prior.ascent_heading)))
+    assert moved >= 0.1 or turned >= 5.0, "the detection is the prior: the drift was not seen"
+    exc = task.exception()
+    assert (exc is None) == climbs, exc
+    if climbs:
+        assert w.floor == S.UPPER
+        second = [r for label, r in results if label == "flight 2"][-1]
+        assert second.source == "lidar"
+        assert math.hypot(second.target[0] - prior.edge_xy[0], second.target[1] - prior.edge_xy[1]) >= 0.05 \
+            or abs(math.degrees(S._wrap(second.target[2] - prior.face_heading))) >= 5.0
+    else:
+        assert "alignment refused" in str(exc) and "flight 2" in str(exc)
+        on_the_landing_standing(sim)
     sim.never_cut_on_a_flight()

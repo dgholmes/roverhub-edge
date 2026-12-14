@@ -393,7 +393,17 @@ REALIGN_TOL_M = 0.15
 LANDING_SPEED_FACTOR = 0.6       # landing walks at this fraction of STAIRS_VX
 TICK_S = 0.1
 LEVEL_SETTLE_S = 2.0             # a stop on level ground waits at most this for the unwind
-FIX_JUMP_LIMIT_M = 0.5           # a localiser fix further than this from dead reckoning is ignored
+FIX_JUMP_LIMIT_M = 0.5           # a localiser fix further than this from dead reckoning is ignored...
+# ...or, if larger, this fraction of the odometry walked since the last
+# anchor, at most FIX_JUMP_MAX_M (2026-12-14, COEX 30 steps in the sim: a
+# sound 0.52 m landing fix after ~10 m of odometry was refused at a flat 0.5 m,
+# and the line-up planned on the drift). Dead reckoning's error grows with the
+# walk (the sim's 3 % of distance plus 0.5 deg/m of yaw: ~0.45 m after 9 m);
+# PICT's 12-step flights (~5 m) stay at the base.
+FIX_JUMP_PER_M = 0.07
+FIX_WALK_STEP_M = 0.05           # odometry counts as walked only in moves this long (not standing jitter)
+FIX_JUMP_MAX_M = 1.0
+FIX_HEADING_LIMIT_DEG = 15.0     # a fix this far off dead reckoning's heading is ignored too
 HELP_LINE = "stairs_help"
 EXCUSE_LINE = "excuse_me"
 
@@ -1124,7 +1134,7 @@ class StairsController:
         self._lead_m[seg_index] = max(0.0, float(standoff_m) - LINE_UP_STANDOFF_M)
 
     async def _align(self, prior: FlightPrior, *, space, pose, detect: bool,
-                     approach_down: bool = False, entry: bool = False, far_side=None):
+                     approach_down: bool = False, entry: bool = False, far_side=None, detect_frame=None):
         """One line-up through the aligner, executed with this controller's
         own primitives. A stop pending is a stop on level ground."""
         aligner = self.aligner
@@ -1137,7 +1147,8 @@ class StairsController:
             result = await aligner.align(prior, space=space, pose=pose,
                                          execute=lambda prims: self.run_primitives(prims), detect=detect,
                                          should_stop=lambda: self._request, entry=entry,
-                                         **({"far_side": far_side} if far_side is not None else {}))
+                                         **({"far_side": far_side} if far_side is not None else {}),
+                                         **({"detect_frame": detect_frame} if detect_frame is not None else {}))
         except AlignmentStopped:
             raise _PendingLevelStop() from None
         except AlignmentRefused as refused:
@@ -1590,7 +1601,17 @@ class StairsController:
         return baseline
 
     def _fresh_odometry(self) -> Optional[Odometry]:
-        return fresh_odometry(self._odometry, ODOM_STALE_S)
+        odom = fresh_odometry(self._odometry, ODOM_STALE_S)
+        if odom is not None:
+            # The odometry walked since the last anchor (_set_transform), for
+            # the fix limit (FIX_JUMP_PER_M).
+            last = getattr(self, "_walked_from", None)
+            step = math.hypot(odom.x - last[0], odom.y - last[1]) if last is not None else None
+            if step is None or step >= FIX_WALK_STEP_M:
+                if step is not None:
+                    self._walked_m = getattr(self, "_walked_m", 0.0) + step
+                self._walked_from = (odom.x, odom.y)
+        return odom
 
     def _anchor(self, plan: StairsPlan, odom: Odometry) -> None:
         """The odom -> geometry transform, from where the robot stands now."""
@@ -1623,6 +1644,7 @@ class StairsController:
 
     def _set_transform(self, pose: Tuple[float, float, float], odom: Odometry) -> None:
         self._t_odom = self._transform(pose, odom)
+        self._walked_m = 0.0          # the fix limit counts the walk from here
 
     def _geometry_pose(self, odom: Odometry, transform=None) -> Tuple[float, float, float]:
         tx, ty, dyaw = transform or self._t_odom or (0.0, 0.0, 0.0)
@@ -1641,20 +1663,59 @@ class StairsController:
         except (TypeError, ValueError):
             return None
 
-    def _apply_fix(self, odom: Odometry) -> None:
-        """Lateral correction: a live, localised fix in the geometry frame
-        (only on the way up, before the floor switch) re-anchors odometry,
-        unless it disagrees with dead reckoning by more than FIX_JUMP_LIMIT_M."""
+    def _fix_in_geometry(self) -> Optional[Tuple[float, float, float]]:
+        """A live, localised fix carried into the geometry frame, or None.
+        The localiser answers in the START floor's frame until the switch at
+        the end. Up, that IS the geometry frame. Down it is the upper floor's
+        (2026-12-14: this was why a descent never re-anchored), carried
+        through the descent's anchor -- only one the floors' placements or
+        the detector gave, never an ASSUMED top riser (a guess carried is a
+        guess). A floor that is not the start floor any more: None."""
         plan = self._plan
-        if plan is None or plan.entry_in_geometry is not None:
-            return
+        if plan is None:
+            return None
+        floor = self._floor_now()
+        if floor is not None and plan.start_floor is not None and floor != plan.start_floor:
+            return None
         fix = self._map_pose()
+        if fix is None or plan.entry_in_geometry is None:
+            return fix
+        anchor = descent_anchor(plan)
+        if anchor is None or getattr(plan, "anchor_source", "") == "assumed":
+            return None
+        return carry(fix, anchor[1], anchor[0])
+
+    def fix_limit_m(self) -> float:
+        """How far a fix may sit from dead reckoning: FIX_JUMP_LIMIT_M, or
+        FIX_JUMP_PER_M of the odometry walked since the last anchor if that is
+        more, at most FIX_JUMP_MAX_M."""
+        walked = max(0.0, getattr(self, "_walked_m", 0.0))
+        return min(FIX_JUMP_MAX_M, max(FIX_JUMP_LIMIT_M, FIX_JUMP_PER_M * walked))
+
+    def _apply_fix(self, odom: Odometry) -> bool:
+        """Correction on level ground (a landing, never a flight): a live,
+        localised fix in the geometry frame (_fix_in_geometry: up, or down
+        through a sound anchor) re-anchors odometry, unless it disagrees with
+        dead reckoning by more than fix_limit_m() or FIX_HEADING_LIMIT_DEG.
+        True when it re-anchored. Going down, the upper floor's map is
+        trusted a floor below it only within those limits; the landing's
+        detection of the next flight is the correction that counts
+        (_align_landing)."""
+        fix = self._fix_in_geometry()
         if fix is None:
-            return
+            return False
         here = self._geometry_pose(odom)
-        if math.hypot(fix[0] - here[0], fix[1] - here[1]) > FIX_JUMP_LIMIT_M:
-            return
+        jump = math.hypot(fix[0] - here[0], fix[1] - here[1])
+        turn = abs(math.degrees(_wrap(fix[2] - here[2])))
+        limit = self.fix_limit_m()
+        if jump > limit or turn > FIX_HEADING_LIMIT_DEG:
+            logger.warning("stairs: localiser fix ignored -- %.2f m and %.1f deg from dead reckoning (limits %.2f m, "
+                           "%g deg)", jump, turn, limit, FIX_HEADING_LIMIT_DEG)
+            return False
+        if jump > 0.05:
+            logger.info("stairs: re-anchored on the localiser, %.2f m and %.1f deg from dead reckoning", jump, turn)
         self._set_transform(fix, odom)
+        return True
 
     async def _speed_ratio_now(self) -> Optional[int]:
         try:
@@ -2179,11 +2240,17 @@ class StairsController:
 
     async def _align_landing(self, landing: int, nxt: _Seg) -> None:
         """Line up with the next flight on this landing (controller mode), in
-        the geometry frame from odometry. The detector refines the target only
-        going up, where the robot's map frame IS the geometry frame."""
+        the geometry frame from odometry, re-anchored first on a sound map fix
+        (_apply_fix). The detector refines the target both ways
+        (2026-12-14): in the map frame only going up with that fix just
+        taken (the map frame IS the geometry frame); otherwise -- a descent,
+        whose map frame is the upper floor's, or no fix taken -- in the
+        odometry frame from the line-up's own pose (stairs_alignment
+        DETECTING WHILE LOST), so the next flight's edge (its drop edge going
+        down) corrects the line-up's dead reckoning."""
         odom = self._fresh_odometry()
-        if odom is not None:
-            self._apply_fix(odom)
+        fixed = self._apply_fix(odom) if odom is not None else False
+        map_frame = fixed and self._plan is not None and self._plan.entry_in_geometry is None
         plan = self._plan
         index = self._segs.index(nxt)
         prior = next((p for i, p in plan_flights(plan) if i == index), None)
@@ -2193,6 +2260,11 @@ class StairsController:
         def pose():
             o = self._fresh_odometry()
             return self._geometry_pose(o) if o is not None else None
+
+        def detect_frame():
+            if map_frame and self._map_pose() is not None:
+                return None
+            return ("odom", pose())
         space = self._landing_space(plan, landing)
         end, here = self.flight_end, pose()
         depth = None
@@ -2203,8 +2275,8 @@ class StairsController:
                 logger.warning("stairs: landing %d measured %.2f m deep past the flight's top (the robot stopped "
                                "against its far side) -- lining up inside that", landing + 1, depth)
         try:
-            result = await self._align(prior, space=space, pose=pose, detect=plan.entry_in_geometry is None,
-                                       far_side=landing_far_side(plan, landing))
+            result = await self._align(prior, space=space, pose=pose, detect=True,
+                                       far_side=landing_far_side(plan, landing), detect_frame=detect_frame)
         except RuntimeError as exc:
             if depth is None:
                 raise

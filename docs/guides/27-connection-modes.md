@@ -175,7 +175,9 @@ Check from either computer, tunnel on: `ping 10.66.0.1` answers.
 
    The arguments are the server's public key, the server's address and the robot's tunnel address (§1). The
    installer:
-   - installs WireGuard;
+   - installs WireGuard, without recommended packages. NVIDIA's Jetson kernel is built without WireGuard
+     (`CONFIG_WIREGUARD` is not set), so the installer adds `wireguard-go` there; `wg-quick` uses it by
+     itself;
    - makes the robot's key pair and prints its **public** key;
    - brings the tunnel up;
    - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
@@ -234,6 +236,7 @@ rover-pi later: the same steps with `EDGE_HOST=<its address>`, tunnel address `1
 | Dev mode on LTE, the robot is on no console | no dev computer answered: is your computer's tunnel on, with `AllowedIPs = 10.66.0.0/24`, and its firewall open (§4.1)? On the robot: `grep roverhub-cloud /etc/hosts` |
 | The bridge won't start: "still sets CLOUD_MQTT_URL in .env" | someone put a connection setting back into `.env`; it belongs in `mode-dev.env` / `mode-cloud.env` |
 | Video plays in the dev console only on the local network | your computer's `AllowedIPs` is still `10.66.0.1/32` |
+| Installer stops at `wg-quick@wg0`; `journalctl -u wg-quick@wg0` says the `wireguard` type is unknown | the kernel has no WireGuard and `wireguard-go` is missing: an installer from before 2026-12-14. Update and re-run it. If that older installer ran, it also put a generic Ubuntu kernel and `flash-kernel` on the device. Nothing boots them on a Jetson (`extlinux.conf` still names `/boot/Image`), but remove them: `sudo apt-get purge linux-image-realtime 'linux-image-5.15.0-*-realtime' 'linux-modules-*-realtime' flash-kernel u-boot-tools` |
 | Console: "not set up for switching from the console" | no sudoers rule, or the bridge started before it was installed. `sudo -l -U rover` should list `roverhub-mode request`; if not, re-run `install_cloud_mode.sh`. Then restart the bridge |
 | Console: "the edge computer refused the switch: …" | `roverhub-mode request` failed its checks; the text after the colon is its reason, the same as over SSH |
 | Console: stuck on **Switching…** | the robot reached the other console (look there), or the switch is still running. On the robot: `sudo roverhub-mode status` shows the last switch; `journalctl -u roverhub-mode-switch -t roverhub-mode` shows the run |

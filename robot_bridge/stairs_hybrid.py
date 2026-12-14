@@ -126,6 +126,18 @@ class HybridStairsTraversal(Nav2StairsTraversal):
                 return here
         return self._pose()
 
+    def _detect_frame(self):
+        """DETECTING WHILE LOST (stairs_alignment): lost, the detector looks
+        in the odometry frame from the pose the line-up plans on -- odometry
+        from where the last flight ended, or None when there is none (nothing
+        is asked: the held map pose never places the flight); else the map."""
+        if not self._lost():
+            return None
+        c = self.controller
+        here = c.pose_from_flight_end(self._plan) if c is not None and callable(
+            getattr(c, "pose_from_flight_end", None)) else None
+        return ("odom", here)
+
     # --- LIVE SCAN -----------------------------------------------------------------
 
     async def _fresh_local_scan(self, landing: int) -> Any:
