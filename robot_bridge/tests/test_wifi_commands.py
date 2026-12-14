@@ -8,6 +8,7 @@ Spec: the root repo's
 docs/superpowers/specs/2026-12-14-robot-network-status-wifi-and-hotspot-design.md §8.2."""
 import json
 import logging
+import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -259,7 +260,6 @@ async def test_switch_refused_while_busy(make_config, paths, case, code):
 
 
 @pytest.mark.parametrize("ssid, code", [
-    ("Far", "REJECTED_WIFI_NOT_IN_RANGE"),
     ("Nowhere", "REJECTED_WIFI_NOT_SAVED"),
     ("wifi_PICT", "REJECTED_INVALID_PARAMS"),                   # already on it
 ])
@@ -269,6 +269,84 @@ async def test_switch_needs_a_saved_network_in_range(make_config, paths, ssid, c
     result = await sender.handle_command(_cmd("SWITCH_WIFI", {"ssid": ssid}))
     assert result.failure_reason.startswith(code), result.failure_reason
     assert runner.calls == []
+
+
+class OpRunner(FakeRunner):
+    """The helper, answering by the request's op; anything else as FakeRunner."""
+
+    def __init__(self, replies, on_scan=None):
+        super().__init__()
+        self.replies, self.on_scan = replies, on_scan
+
+    def __call__(self, argv, **kwargs):
+        if tuple(argv) != REQ:
+            return super().__call__(argv, **kwargs)
+        self.calls.append({"argv": tuple(argv), "input": kwargs.get("input"), "timeout": kwargs.get("timeout")})
+        op = json.loads(kwargs["input"])["op"]
+        if op == "scan" and self.on_scan is not None:
+            self.on_scan()
+        out = self.replies[op]
+        if isinstance(out, tuple):
+            return subprocess.CompletedProcess(argv, out[0], out[1], out[2])
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+
+def _ops(runner):
+    return [json.loads(c["input"])["op"] for c in _helper_calls(runner)]
+
+
+SCAN_FAR = _ok(networks=[{"ssid": "wifi_PICT", "signal_pct": 79, "security": "wpa-psk", "in_use": True},
+                         {"ssid": "Far", "signal_pct": 31, "security": "wpa-psk", "in_use": False}])
+SCAN_NO_FAR = _ok(networks=[{"ssid": "wifi_PICT", "signal_pct": 79, "security": "wpa-psk", "in_use": True}])
+
+
+async def test_switch_rescans_once_when_the_report_says_not_in_range(make_config, paths, caplog):
+    """The report's range can be minutes old: a target saved but not in range
+    gets one fresh helper scan, and the switch goes ahead if it is there now.
+    The scan's list is not acked or logged."""
+    runner = OpRunner({"scan": SCAN_FAR, "switch": _ok(switching=True, ssid="Far")})
+    sender, _, events = _sender(make_config, paths, runner)
+    with caplog.at_level(logging.DEBUG):
+        result = await sender.handle_command(_cmd("SWITCH_WIFI", {"ssid": "Far"}))
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert result.result == {"switching": True, "ssid": "Far"}
+    assert _ops(runner) == ["scan", "switch"]
+    assert json.loads(_helper_calls(runner)[0]["input"]) == {"op": "scan"}
+    acks = " ".join(e for e in events if e != "network_changed")
+    assert "signal_pct" not in acks and "signal_pct" not in caplog.text
+
+
+async def test_switch_still_refused_when_the_scan_does_not_see_it(make_config, paths):
+    runner = OpRunner({"scan": SCAN_NO_FAR, "switch": _ok(switching=True, ssid="Far")})
+    sender, _, _ = _sender(make_config, paths, runner)
+    result = await sender.handle_command(_cmd("SWITCH_WIFI", {"ssid": "Far"}))
+    assert result.failure_reason.startswith("REJECTED_WIFI_NOT_IN_RANGE"), result.failure_reason
+    assert _ops(runner) == ["scan"]
+
+
+@pytest.mark.parametrize("scan", [
+    (1, json.dumps({"ok": False, "code": "REJECTED_WIFI_UNAVAILABLE", "message": "the WiFi scan failed"}) + "\n", ""),
+    (1, "", "sudo: a password is required\n"),
+    _ok(),                                                          # no networks in the reply
+])
+async def test_switch_without_a_scan_falls_back_to_not_in_range(make_config, paths, scan):
+    runner = OpRunner({"scan": scan, "switch": _ok(switching=True, ssid="Far")})
+    sender, _, _ = _sender(make_config, paths, runner)
+    result = await sender.handle_command(_cmd("SWITCH_WIFI", {"ssid": "Far"}))
+    assert result.failure_reason.startswith("REJECTED_WIFI_NOT_IN_RANGE"), result.failure_reason
+    assert _ops(runner) == ["scan"]
+
+
+async def test_switch_checks_busy_again_after_the_scan(make_config, paths):
+    """The scan awaits up to 12 s: someone taking control meanwhile stops the switch."""
+    holder = {}
+    runner = OpRunner({"scan": SCAN_FAR, "switch": _ok(switching=True, ssid="Far")},
+                      on_scan=lambda: holder["safety"].acquire_control("operator-1"))
+    sender, safety, _ = _sender(make_config, paths, runner)
+    holder["safety"] = safety
+    result = await sender.handle_command(_cmd("SWITCH_WIFI", {"ssid": "Far"}))
+    assert result.failure_reason.startswith("REJECTED_CONTROL_HELD"), result.failure_reason
+    assert _ops(runner) == ["scan"]
 
 
 async def test_switch_without_a_reading_is_not_in_range(make_config, paths):
@@ -404,3 +482,45 @@ async def test_estop_latch_refuses_save_and_forget(make_config, paths, kind, par
     result = await sender.handle_command(_cmd(kind, params if params is not None else _save_params()))
     assert result.failure_reason.startswith("REJECTED_ESTOP"), result.failure_reason
     assert runner.calls == []
+
+
+# --- SET_CONNECTION_MODE while a WiFi switch is pending (final review) -----------------
+
+@pytest.mark.parametrize("outcome, age_s, refused", [
+    ("switching", 20, True),
+    ("requested", 2, True),
+    ("switching", 600, False),       # an old record is not pending
+    ("switched", 20, False),
+    (None, 0, False),                # no record at all
+])
+async def test_mode_switch_refused_while_a_wifi_change_is_pending(make_config, paths, outcome, age_s, refused):
+    from tests.test_connection_mode_bridge import FakeSwitch
+
+    if outcome is not None:
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        _write(paths.last_change, json.dumps({"from_ssid": "wifi_PICT", "to_ssid": "Cafe", "at": at.isoformat(),
+                                              "outcome": outcome, "reason": None, "by": "x"}))
+    switch = FakeSwitch("dev")
+    sender, _, _ = _sender(make_config, paths, FakeRunner(), mode_switch=switch)
+    cmd = Command(command_id=f"c-mode-{outcome}-{age_s}", robot_id="robot-dev-01", type="SET_CONNECTION_MODE",
+                  label="SET_CONNECTION_MODE", params={"mode": "cloud"}, initiated_by="engineer-1")
+    result = await sender.handle_command(cmd)
+    if refused:
+        assert result.failure_reason.startswith("REJECTED_WIFI_CHANGE_PENDING"), result.failure_reason
+        assert "connection mode" in result.failure_reason
+        assert switch.requests == []
+    else:
+        assert result.current_stage == "execution_completed", result.failure_reason
+        assert switch.requests == ["cloud"]
+
+
+async def test_mode_switch_without_robot_network_is_not_refused(make_config, paths):
+    from tests.test_connection_mode_bridge import FakeSwitch
+
+    switch = FakeSwitch("dev")
+    sender, _, _ = _sender(make_config, paths, FakeRunner(), mode_switch=switch, robot_network=None)
+    cmd = Command(command_id="c-mode-none", robot_id="robot-dev-01", type="SET_CONNECTION_MODE",
+                  label="SET_CONNECTION_MODE", params={"mode": "cloud"}, initiated_by="engineer-1")
+    result = await sender.handle_command(cmd)
+    assert result.current_stage == "execution_completed", result.failure_reason
+    assert switch.requests == ["cloud"]

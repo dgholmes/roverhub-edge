@@ -307,13 +307,14 @@ finish() {
         echo "Removed: the console can no longer change this robot's networks. Saved networks,"
         echo "the WiFi key, $ROBOT_ID_FILE, $REACH_DEST and WIFI_CHECK=reach stay."
     else
-        echo "Installed. Now restart the bridge with the robot idle, so it picks up the key"
-        echo "and the sudo rule:"
+        echo "Installed. Now restart the bridge with the robot idle: it checks the sudo rule"
+        echo "only when it starts."
         echo
         echo "  sudo systemctl restart roverhub-bridge"
         echo
-        echo "Then Fleet > Edge device > Network shows Saved WiFi with Add enabled. After"
-        echo "--new-key, do the same: the bridge publishes the key it read at start."
+        echo "Then Fleet > Edge device > Network shows Saved WiFi with Add enabled. The key is"
+        echo "read again on every 10 s refresh, so after --new-key alone no restart is needed:"
+        echo "within about 10 s the console seals passwords to the new key."
     fi
 }
 

@@ -81,7 +81,10 @@ SWITCH_DELAY_S = 5
 SWITCH_UP_BOUND_S = 30          # nmcli -w: the bound on `connection up`
 SWITCH_REACH_WAIT_S = 60        # then "WiFi reaches a console" for up to this
 SWITCH_POLL_S = 2
-SWITCH_RUNTIME_MAX_S = 150       # systemd kills a worker that outlives up + wait + revert
+SWITCH_RUNTIME_MAX_S = 200       # systemd kills a worker that outlives up + wait + revert
+# The worker stops polling early enough to bring the old network back (up to
+# SWITCH_UP_BOUND_S + 10) and record how it ended before systemd kills it.
+SWITCH_REVERT_RESERVE_S = SWITCH_UP_BOUND_S + 10 + 20
 PENDING_S = 120                 # a requested/switching record younger than this is pending
 NMCLI_TIMEOUT_S = 10
 SCAN_TIMEOUT_S = 12            # under the bridge's 20 s bound on a request
@@ -570,14 +573,24 @@ def list_connections(ctx: Ctx) -> List[List[str]]:
 
 
 def list_wifi(ctx: Ctx, rows: Optional[List[List[str]]] = None) -> List[Profile]:
+    """The WiFi profiles this device joins as a client. A profile in AP mode
+    (the device's own setup hotspot) is never listed, so add, remove and
+    switch can never select one, even one that shares an SSID."""
     out = []
     for name, uuid, kind, active in rows if rows is not None else list_connections(ctx):
         if kind != WIFI_TYPE or not UUID_RE.fullmatch(uuid):
             continue
-        r = ctx.nm("-t", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid)
+        r = ctx.nm("-t", "-f", "802-11-wireless.ssid,802-11-wireless.mode", "connection", "show", "uuid", uuid)
         if r.returncode != 0:
             raise Refused(UNAVAILABLE, "NetworkManager did not answer")
-        ssid = "".join(split_terse(r.stdout.rstrip("\n")))
+        values = {}
+        for line in r.stdout.splitlines():
+            key, sep, rest = line.partition(":")
+            if sep:
+                values[key] = ":".join(split_terse(rest))
+        if values.get("802-11-wireless.mode", "") == "ap":
+            continue
+        ssid = values.get("802-11-wireless.ssid", "")
         out.append(Profile(name=name, uuid=uuid, active=active == "yes", ssid=ssid))
     return out
 
@@ -593,6 +606,23 @@ def wifi_device(ctx: Ctx) -> str:
 def bridge_connected(ctx: Ctx) -> bool:
     r = ctx.runner([ctx.systemctl, "show", BRIDGE_UNIT, "-p", "StatusText", "--value"], timeout=NMCLI_TIMEOUT_S)
     return r.returncode == 0 and "broker=connected" in r.stdout
+
+
+BUSY_RE = re.compile(r";\s*busy=([^;]*)")
+
+
+def bridge_busy(ctx: Ctx) -> Optional[str]:
+    """The bridge's `busy=` (main.describe_connection: `no`, `run:<id>`,
+    `control:<owner>`), as scripts/roverhub-mode's check_switch reads it.
+    None when the bridge does not say: not running, or older than modes."""
+    try:
+        r = ctx.runner([ctx.systemctl, "show", BRIDGE_UNIT, "-p", "StatusText", "--value"], timeout=NMCLI_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    m = BUSY_RE.search(r.stdout or "")
+    return m.group(1).strip() if m else None
 
 
 # --- the files the bridge reads ----------------------------------------------------
@@ -847,12 +877,21 @@ def switch_run(ctx: Ctx, to_uuid: str, from_uuid: Optional[str]) -> dict:
     console" through the new WiFi while the bridge still reports
     broker=connected. It does not wait for a bridge reconnect: through the
     tunnel the bridge's socket is on wg0 and WireGuard roams. On failure the
-    old profile comes back and the record says why."""
+    old profile comes back and the record says why.
+
+    The bridge checked the robot was idle about 5 s ago; it is checked again
+    here first, before NetworkManager is touched, from the bridge's own
+    `busy=`. Busy: recorded `refused`, nothing changed."""
+    started = ctx.monotonic()
+    rec = read_last_change(ctx.paths) or {}
+    by = rec.get("by") if rec.get("outcome") == "requested" else None
+    busy = bridge_busy(ctx)
+    if busy is not None and busy != "no":
+        _record(ctx, rec.get("from_ssid"), rec.get("to_ssid") or "", "refused", "the robot became busy", by)
+        return {"ok": False, "code": "REJECTED_ROBOT_BUSY", "message": "refused: the robot became busy"}
     profiles = {p.uuid: p for p in list_wifi(ctx)}
     to = profiles.get(to_uuid)
     old = profiles.get(from_uuid) if from_uuid else None
-    rec = read_last_change(ctx.paths) or {}
-    by = rec.get("by") if rec.get("outcome") == "requested" else None
     to_ssid = to.ssid if to else (rec.get("to_ssid") or "")
     from_ssid = old.ssid if old else rec.get("from_ssid")
     if to is None:
@@ -864,9 +903,13 @@ def switch_run(ctx: Ctx, to_uuid: str, from_uuid: Optional[str]) -> dict:
         reason = _up_failure_reason(r)
     else:
         iface = wifi_device(ctx)
-        deadline = ctx.monotonic() + SWITCH_REACH_WAIT_S
+        # The wait ends at 60 s, or earlier when the unit's own RuntimeMaxSec
+        # would not leave room to bring the old network back and record it.
+        deadline = min(ctx.monotonic() + SWITCH_REACH_WAIT_S,
+                       started + SWITCH_RUNTIME_MAX_S - SWITCH_REVERT_RESERVE_S)
         reached = False
         while True:
+            poll_start = ctx.monotonic()
             try:
                 reach = bool(ctx.reaches(iface))
             except Exception:
@@ -875,7 +918,10 @@ def switch_run(ctx: Ctx, to_uuid: str, from_uuid: Optional[str]) -> dict:
             if reach and bridge_connected(ctx):
                 _record(ctx, from_ssid, to_ssid, "switched", by=by)
                 return {"ok": True, "message": f"switched to {to_ssid}"}
-            if ctx.monotonic() >= deadline:
+            # Stop once another poll (the interval plus what the last one
+            # took) would run past the deadline.
+            poll_cost = ctx.monotonic() - poll_start
+            if deadline - ctx.monotonic() < SWITCH_POLL_S + poll_cost:
                 break
             ctx.sleep(SWITCH_POLL_S)
         reason = "the bridge did not reconnect" if reached else "no internet"

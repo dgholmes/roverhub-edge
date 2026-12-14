@@ -138,9 +138,11 @@ class FakeSystem:
         if args == ["-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show"]:
             return ok("".join(f"{_esc(c['name'])}:{c['uuid']}:{c['type']}:{'yes' if c['active'] else 'no'}\n"
                               for c in self.connections))
-        if args[:5] == ["-t", "-g", "802-11-wireless.ssid", "connection", "show"] and args[5] == "uuid":
+        if args[:5] == ["-t", "-f", "802-11-wireless.ssid,802-11-wireless.mode", "connection", "show"] \
+                and args[5] == "uuid":
             c = self._by_uuid(args[6])
-            return ok(_esc(c["ssid"]) + "\n")
+            return ok(f"802-11-wireless.ssid:{_esc(c['ssid'])}\n"
+                      f"802-11-wireless.mode:{c.get('mode', 'infrastructure')}\n")
         if args[:5] == ["-t", "-g", "connection.filename", "connection", "show"] and args[5] == "uuid":
             return ok(self._by_uuid(args[6]).get("filename", "") + "\n")
         if args[:2] == ["connection", "load"]:
@@ -593,7 +595,7 @@ def test_switch_schedules_transient_unit(env, robot_key):
     i = argv.index("--unit")
     assert argv[i + 1] == "roverhub-wifi-switch"
     assert "--on-active=5" in argv
-    assert "--property=RuntimeMaxSec=150" in argv
+    assert "--property=RuntimeMaxSec=200" in argv
     assert argv[-3:] == ["switch-run", new_uuid, PICT["uuid"]]
     assert not any("New Net" in a for a in argv)
     rec = _last(ctx)
@@ -825,3 +827,133 @@ def test_load_reach_as_root_uses_only_the_installed_copy(monkeypatch, tmp_path):
     monkeypatch.setattr(rn, "_is_root", lambda: False)
     rn.load_reach()
     assert tried == [tmp_path / "absent.py", repo_copy]
+
+
+# --- final review fixes --------------------------------------------------------------
+
+def _wifi_changes(fake):
+    """nmcli calls that change something (up, down, delete, load)."""
+    return [a for a in fake.nmcli_argvs() if any(w in a for w in ("up", "down", "delete", "load"))]
+
+
+@pytest.mark.parametrize("busy", ["run:run-7", "control:operator-1"])
+def test_switch_run_refused_when_the_robot_became_busy(env, robot_key, busy):
+    """The bridge checked idle ~5 s before; the unit checks the bridge's own
+    busy= again before NetworkManager is touched."""
+    ctx, fake, _ = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    before = len(fake.calls)
+    fake.status_text = f"Running; broker=connected:10.66.0.1; busy={busy}"
+    code, out, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
+    assert code == 1 and out["code"] == "REJECTED_ROBOT_BUSY"
+    rec = _last(ctx)
+    assert rec["outcome"] == "refused" and rec["reason"] == "the robot became busy"
+    assert rec["to_ssid"] == "New Net" and rec["from_ssid"] == "wifi_PICT" and rec["by"] == "bob"
+    # Nothing asked of NetworkManager at all: only the status read.
+    assert [c for c in fake.calls[before:] if c[0] == "nmcli"] == []
+    assert PICT["active"] and [c for c in fake.connections if c["uuid"] == PICT["uuid"]][0]["active"]
+
+
+@pytest.mark.parametrize("status", ["Running; broker=connected:10.66.0.1; busy=no",
+                                    "Running; broker=connected:10.66.0.1"])   # no busy=: older bridge
+def test_switch_run_goes_ahead_when_idle_or_not_said(env, robot_key, status):
+    ctx, fake, _ = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    fake.status_text = status
+    code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
+    assert code == 0 and _last(ctx)["outcome"] == "switched"
+    assert ["nmcli", "-w", "30", "connection", "up", "uuid", new_uuid] in fake.calls
+
+
+def test_bridge_busy_parses_the_field_exactly(env):
+    ctx, fake, _ = env
+    for text, want in [("Running; broker=connected; busy=no", "no"),
+                       ("Running; broker=connected; busy=run:r-1", "run:r-1"),
+                       ("Running; broker=connected; busy=control:op; extra=1", "control:op"),
+                       ("Running; notbusy=yes; broker=connected", None),
+                       ("", None)]:
+        fake.status_text = text
+        assert rn.bridge_busy(ctx) == want, text
+
+
+AP_SAME = {"name": "roverhub-setup", "uuid": "44444444-4444-4444-4444-444444444444", "type": "802-11-wireless",
+           "active": False, "ssid": "New Net", "mode": "ap"}
+
+
+def test_access_point_profiles_are_never_selected(env, robot_key):
+    """A setup hotspot (AP mode) sharing an SSID with a client profile: remove
+    and switch act on the client profile only, and the AP alone is not saved."""
+    ctx, fake, _ = env
+    fake.connections.append(dict(AP_SAME))
+    assert [p.uuid for p in rn.list_wifi(ctx)] == [PICT["uuid"], OWN_AP["uuid"]]
+    # With only the AP carrying the name, it is not a saved network.
+    code, out, _, _ = run_main(ctx, ["request"], {"op": "switch", "ssid": "New Net"})
+    assert code == 1 and out["code"] == "REJECTED_WIFI_NOT_SAVED"
+    code, out, _, _ = run_main(ctx, ["request"], {"op": "remove", "ssid": "New Net"})
+    assert code == 1 and out["code"] == "REJECTED_WIFI_NOT_SAVED"
+    # Add a client profile with the same SSID (the AP is not "saved by hand").
+    assert run_main(ctx, ["request"], add_req(robot_key))[0] == 0
+    client = [c for c in fake.connections if c["name"] == "roverhub-wifi-1"][0]["uuid"]
+    code, _, _, _ = run_main(ctx, ["request"], {"op": "switch", "ssid": "New Net"})
+    assert code == 0
+    run = [c for c in fake.calls if c[0] == "systemd-run"][-1]
+    assert run[-2] == client
+    code, _, _, _ = run_main(ctx, ["switch-run", client, PICT["uuid"]], raw=b"")
+    assert code == 0
+    rn.write_last_change(ctx.paths, {**_last(ctx), "outcome": "switched"})
+    assert run_main(ctx, ["switch-run", PICT["uuid"], client], raw=b"")[0] == 0
+    code, out, _, _ = run_main(ctx, ["request"], {"op": "remove", "ssid": "New Net"})
+    assert code == 0, out
+    # The AP's UUID is only ever read, never brought up, down or deleted.
+    assert not any(AP_SAME["uuid"] in c for c in _wifi_changes(fake))
+    assert any(AP_SAME["uuid"] in c for c in fake.nmcli_argvs())   # it was seen, and skipped
+    assert any(c["uuid"] == AP_SAME["uuid"] for c in fake.connections)   # still there
+
+
+def test_slow_polls_still_leave_room_to_revert(env, robot_key):
+    """Each poll costs ~10 s (reach 2 s, systemctl up to 10 s): the worker stops
+    waiting in time to bring the old network back and record it, inside the
+    unit's RuntimeMaxSec."""
+    ctx, fake, clock = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    start = clock.monotonic()
+    revert_at = []
+    inner = ctx.runner
+
+    def slow_runner(argv, input=None, timeout=None):
+        argv = [str(a) for a in argv]
+        if argv[0] == "nmcli" and argv[1:4] == ["-w", "30", "connection"]:
+            clock.sleep(35)                         # a slow `connection up`, both ways
+            if argv[-1] == PICT["uuid"]:
+                revert_at.append(clock.monotonic())
+        if argv[0] == "systemctl" and argv[1:2] == ["show"]:
+            clock.sleep(8)
+        return inner(argv, input=input, timeout=timeout)
+
+    def slow_reach(iface):
+        clock.sleep(2)
+        return True
+
+    ctx.runner = slow_runner
+    ctx.reaches = slow_reach
+    fake.status_text = "Running; broker=disconnected; busy=no"
+    code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
+    assert code == 1
+    assert _last(ctx)["outcome"] == "reverted" and _last(ctx)["reason"] == "the bridge did not reconnect"
+    assert revert_at, "the old network was not brought back"
+    assert clock.monotonic() - start <= rn.SWITCH_RUNTIME_MAX_S
+    # The wait itself never overran its 60 s by a whole poll.
+    assert revert_at[0] - start <= 8 + 35 + rn.SWITCH_REACH_WAIT_S + 35
+
+
+def test_the_worker_deadline_bounds_the_wait(env, robot_key, monkeypatch):
+    """With a short unit ceiling, the wait ends early enough to revert."""
+    ctx, fake, clock = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    monkeypatch.setattr(rn, "SWITCH_RUNTIME_MAX_S", 90)
+    ctx.reaches = lambda iface: False
+    start = clock.monotonic()
+    code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
+    assert code == 1 and _last(ctx)["reason"] == "no internet"
+    # 90 - reserve (60) = 30 s of waiting, not 60.
+    assert clock.monotonic() - start <= 90 - rn.SWITCH_REVERT_RESERVE_S

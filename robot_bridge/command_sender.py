@@ -2270,9 +2270,18 @@ class CommandSender:
             raise SdkExecutionError(
                 "REJECTED_MODE_SWITCH_UNAVAILABLE: the console's switch is not installed on this device -- "
                 "re-run scripts/install_cloud_mode.sh there, then restart the bridge (guide 27)")
+        # A WiFi switch under way (0.0.52) would race this one: both move the
+        # robot's link. Read off the loop before the busy check, so from the
+        # busy check to the request below there is still no await.
+        net = self._robot_network
+        wifi_last = await asyncio.to_thread(net.last_change) if net is not None else None
         busy = self.connection_mode_busy_reason()
         if busy is not None:
             raise SdkExecutionError(busy)
+        if _recently_pending(wifi_last):
+            raise SdkExecutionError(
+                "REJECTED_WIFI_CHANGE_PENDING: a WiFi switch is under way -- wait until it is done before "
+                "switching the robot's connection mode")
         from connection_mode import ModeSwitchRefused
 
         try:
@@ -2384,6 +2393,22 @@ class CommandSender:
             return False
         return _recently_pending(last)
 
+    @staticmethod
+    async def _in_range_now(net, ssid: str) -> bool:
+        """Whether a fresh helper scan sees `ssid`. False when the helper
+        cannot scan (unavailable, refused, or an odd reply): then the
+        report's answer, not in range, stands."""
+        from robot_network import WifiRefused
+
+        try:
+            reply = await net.request({"op": "scan"})
+        except WifiRefused:
+            return False
+        networks = reply.get("networks") if isinstance(reply, dict) else None
+        if not isinstance(networks, list):
+            return False
+        return any(isinstance(n, dict) and n.get("ssid") == ssid for n in networks)
+
     async def _switch_wifi(self, net, request, by: Optional[str]) -> dict:
         """Only from an idle robot (connection_mode_busy_reason: the link
         drops for 10-30 s), only to a saved network in range, and never while
@@ -2415,8 +2440,21 @@ class CommandSender:
         if entry.get("in_use"):
             raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already on {request.ssid!r}")
         if not entry.get("in_range"):
-            raise SdkExecutionError(
-                f"REJECTED_WIFI_NOT_IN_RANGE: {request.ssid!r} is not in range of the robot")
+            # The report's range is the last 10 s read of a scan NetworkManager
+            # ran by itself, which can be minutes old. Ask for one fresh scan
+            # (the helper caps it at 12 s) and decide from that. Only names,
+            # signal and security come back; nothing of it is logged or acked.
+            if not await self._in_range_now(net, request.ssid):
+                raise SdkExecutionError(
+                    f"REJECTED_WIFI_NOT_IN_RANGE: {request.ssid!r} is not in range of the robot")
+            # The scan awaited: check again, with no await from here to the request.
+            busy = self.connection_mode_busy_reason("switching the robot's WiFi")
+            if busy is not None:
+                raise SdkExecutionError(busy)
+            if self._mode_switch_pending():
+                raise SdkExecutionError(
+                    "REJECTED_WIFI_CHANGE_PENDING: the robot's connection mode is being switched -- wait until "
+                    "it is done")
         await net.request({"op": "switch", "ssid": request.ssid, "initiated_by": by})
         logger.warning("WiFi switch to %r requested from the console by %s", request.ssid, by or "unknown")
         return {"switching": True, "ssid": request.ssid}

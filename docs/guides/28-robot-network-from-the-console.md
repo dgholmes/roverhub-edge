@@ -150,23 +150,34 @@ Fleet › the robot › **Edge device** › **Network** › **Saved WiFi: N netw
 | **Last change** | The last switch: from → to · outcome · when, and **Why:** when it went back. |
 
 - **Add a network.** Type the name and password. Tick *Hidden network* if it does not show its name. The
-  security type is taken from the scan when the network is in range, and is WPA2 otherwise. **Save** sends it.
-  The robot answers "… saved" within a few seconds. Nothing is joined yet.
+  console always saves it as WPA2-PSK (WPA2 Personal, which a WPA2/WPA3 mixed network also accepts). **Save**
+  sends it. The robot answers "… saved" within a few seconds. Nothing is joined yet. The password must be 8–63
+  printable ASCII characters, or 64 hex digits; the console refuses anything else before sending it.
+- **Open and WPA3-only networks** are added by hand on the robot (`read -rs P` keeps the password out of the
+  shell history): `sudo nmcli connection add type wifi con-name <name> ssid '<ssid>' 802-11-wireless.powersave 2 wifi-sec.key-mgmt sae wifi-sec.psk "$P"; unset P`
+  (for an open network, leave out both `wifi-sec` settings). It then shows as "saved on the robot by hand".
 - **Switch now…** asks for a confirm and is only allowed while the robot is idle (§2.5). The robot then drops off
   the console for 10–30 s. The list shows **Switching…** until the robot reports the outcome:
   - **switched**: it reached a console over the new network;
-  - **switched back**: it went back to the previous network, and **Why:** says why (§2.5).
+  - **switched back**: it went back to the previous network, and **Why:** says why (§2.5);
+  - **refused**, "the robot became busy": a mission started or someone took control in the 5 s before the
+    switch ran. Nothing changed.
+
+  **Switch now…** follows the robot's last report, which can be up to a few minutes behind. When the robot's
+  own report says the network is not in range by the time the switch arrives, it scans once more (up to ~12 s)
+  before refusing (§2.4). If the robot never reports back, the console stops showing **Switching…** 3 minutes
+  after the robot accepted the switch and says "no answer from the robot — check the robot's network".
 - **Remove** asks for a confirm. The robot stops joining that network. The network in use cannot be removed.
 
 What disables the buttons, with the reason shown under them:
 
 | Shown | Cause | Fix |
 |---|---|---|
-| "Not set up for changing networks from the console…" | `NetworkReport.console_wifi` is false: no sudo rule, or the bridge started before it was installed | §2.2, then restart the bridge |
+| "Not set up for changing networks from the console…" | `NetworkReport.console_wifi` is false: no sudo rule, or the bridge started before it was installed (it checks the sudo rule only at start) | §2.2, then restart the bridge |
 | "The failover watchdog is not installed…" | `roverhub-net-failover` is not active | guide 21 §6 |
-| "The robot has no WiFi key…" | no `/etc/roverhub/wifi-key.pub` | §2.2 |
+| "The robot has no WiFi key…" | no `/etc/roverhub/wifi-key.pub` | §2.2 (the bridge reads the key again every 10 s; no restart needed for it) |
 | "Open the console over HTTPS or on this computer to add a network." | The page has no WebCrypto: a console opened over plain HTTP from another computer | open it on `http://localhost:…` on the computer running it, or over HTTPS |
-| "A WiFi change is under way…" | a switch is pending | wait for its outcome (at most ~2 min) |
+| "A WiFi change is under way…" | a switch is pending | wait for its outcome (usually within 2 min; the switch unit is stopped after at most 200 s) |
 | "Engineers only…" | your role has no `configure` | an engineer or owner does it |
 
 ### 2.2 Install (once per robot; robot idle)
@@ -227,7 +238,8 @@ It stops with a message, having changed nothing past that point, if:
 - `ROBOT_ID` in `.env` is not a valid id;
 - the sudoers file fails `visudo`.
 
-**3. Restart the bridge, robot idle.** It reads the key and checks the sudo rule only when it starts:
+**3. Restart the bridge, robot idle.** It checks the sudo rule (`console_wifi`) only when it starts. The key
+is read again on every 10 s network refresh, so a key made or remade later (`--new-key`) needs no restart:
 
 ```bash
 sudo systemctl restart roverhub-bridge
@@ -264,13 +276,20 @@ the profile under `/etc/NetworkManager/system-connections/`, root 0600.
 
 ### 2.4 How a switch works
 
-1. The bridge checks the robot is idle and the network is saved and in range, then asks `roverhub-net`.
+1. The bridge checks the robot is idle and the network is saved and in range, then asks `roverhub-net`. When
+   the last report says the network is **not** in range, the bridge first asks `roverhub-net` for one fresh
+   scan (at most 12 s) and refuses only if the network is still not seen; it then checks the robot is idle
+   again. If the scan cannot run, the report's "not in range" stands.
 2. `roverhub-net` records `requested` and starts the transient unit `roverhub-wifi-switch` 5 s later, so the
    ack gets out before the link drops. The console shows **Switching…**.
-3. The unit runs `nmcli connection up` on the new profile (at most 30 s). It then waits up to 60 s for the
+3. The unit first reads the bridge's systemd status again. If it says `busy=` anything but `no` (a mission
+   run, or someone holding control, started in those 5 s), it records `refused`, "the robot became busy", and
+   touches nothing. A status with no `busy=` (the bridge not running, or older) does not stop it.
+4. The unit runs `nmcli connection up` on the new profile (at most 30 s). It then waits up to 60 s for the
    new WiFi to reach a console (a TCP connect through the WiFi, the same check as the watchdog) **while** the
-   bridge's systemd status says `broker=connected`.
-4. Success records `switched`. Anything else brings the previous profile back up and records `reverted` with
+   bridge's systemd status says `broker=connected`. It stops waiting early when another check would not leave
+   time to go back before the unit's limit (`RuntimeMaxSec=200`).
+5. Success records `switched`. Anything else brings the previous profile back up and records `reverted` with
    the reason. The robot reports it on whichever console it reaches.
 
 ### 2.5 Refusals, and what they mean
@@ -280,7 +299,7 @@ the profile under `/etc/NetworkManager/system-connections/`, root 0600.
 | Answer | Meaning |
 |---|---|
 | 409 `update the edge device: it runs schema X, changing its WiFi needs 0.0.52` | the robot's bridge is older: deploy (§4 step 1) |
-| 409 `the robot has no WiFi key — set it up (guide 28 §2)` | §2.2 not done, or the bridge was not restarted after it. This also applies to an **open** network |
+| 409 `the robot has no WiFi key — set it up (guide 28 §2)` | §2.2 not done, or done less than ~10 s ago (the bridge reads the key every 10 s). This also applies to an **open** network |
 | 409 `the robot's WiFi key changed — reload` | the key was remade (`--new-key`, or a reinstall): reload the console and add the network again |
 | 422 `SAVE_WIFI params are not a WiFi network (password)` | something tried to send a password field in the clear. The console never does |
 | 403 | your role has no `configure` (engineers and owners have it) |
@@ -296,8 +315,8 @@ the profile under `/etc/NetworkManager/system-connections/`, root 0600.
 | `REJECTED_WIFI_IN_USE` (Remove) | the network in use can't be removed: switch first |
 | `REJECTED_ESTOP` (Save, Remove) | the E-Stop is latched. Every setting is refused then: Release E-Stop first |
 | `REJECTED_ESTOP`, `REJECTED_RUN_ACTIVE`, `REJECTED_NAV_GOAL_ACTIVE`, `REJECTED_CONTROL_HELD`, `REJECTED_SURVEY_ACTIVE`, `REJECTED_MAP_SYNCING`, `REJECTED_SITE_MOVING` (Switch) | the robot is not idle; the text says what to stop "before switching the robot's WiFi" |
-| `REJECTED_WIFI_CHANGE_PENDING` | a WiFi switch or a connection-mode switch is under way (pending for up to 120 s) |
-| `REJECTED_WIFI_NOT_IN_RANGE` | not seen in the last scan, or the robot has not reported its networks yet: try again in a few seconds |
+| `REJECTED_WIFI_CHANGE_PENDING` | a WiFi switch or a connection-mode switch is under way (pending for up to 120 s). A connection-mode switch is refused the same way while a WiFi switch is pending |
+| `REJECTED_WIFI_NOT_IN_RANGE` | not seen in a fresh scan the robot ran when asked (§2.4 step 1), or the robot has not reported its networks yet: try again in a few seconds |
 | `REJECTED_WIFI_NOT_SAVED` | the name is not saved on the robot |
 | `REJECTED_INVALID_PARAMS` "already on …" | it is the network in use |
 
@@ -306,7 +325,7 @@ the profile under `/etc/NetworkManager/system-connections/`, root 0600.
 | Code | Meaning |
 |---|---|
 | `REJECTED_WIFI_SEALED_FOR_ANOTHER_KEY` | the locked password does not open with this robot's key, robot id and network name. Usually a re-made key, or a `robot-id` that differs from the console's id |
-| `REJECTED_INVALID_PARAMS` "a WiFi password is 8..63 printable ASCII characters, or 64 hex digits" | the password has a non-ASCII character (e.g. Korean), or is too short or long. The console checks only the length |
+| `REJECTED_INVALID_PARAMS` "a WiFi password is 8..63 printable ASCII characters, or 64 hex digits" | the password has a non-ASCII character (e.g. Korean), or is too short or long. The console refuses these before sending, so this comes only from an older console |
 | `REJECTED_INVALID_PARAMS` "robot_id does not match this robot" | `/etc/roverhub/robot-id` differs from the bridge's `ROBOT_ID`: fix `.env`, re-run §2.2 step 2 |
 | `REJECTED_WIFI_SAVED_BY_HAND` | a profile made on the device has this name: remove it (console or `nmcli`), then add it here |
 | `REJECTED_WIFI_NOT_SAVED` | no profile has this name |
@@ -325,6 +344,7 @@ the profile under `/etc/NetworkManager/system-connections/`, root 0600.
 | `could not join` | any other `nmcli connection up` failure (not in range any more, for example) |
 | `…; the previous network did not come back` | the way back failed as well. The watchdog keeps the robot on LTE. Check on the device (`nmcli -t -f NAME,DEVICE connection show --active`) |
 | outcome `refused`, "the network is no longer saved" | it was removed between the request and the switch |
+| outcome `refused`, "the robot became busy" | a mission run started or someone took control in the 5 s between the request and the switch. Nothing changed: end it or release control, then switch again |
 
 ### 2.6 The way back
 
@@ -349,7 +369,9 @@ console then says "not set up for changing networks from the console". To forget
 - **Save and Remove are refused while the E-Stop is latched**, like every setting. Release E-Stop first.
 - **An open network is refused on a robot with no WiFi key**, although nothing is locked. A robot without a key
   has not run §2.2, so the helper and sudo rule are missing anyway.
-- **A non-ASCII password** passes the console's length check and is refused by the robot (§2.5).
+- **Only WPA2-PSK from the console.** Open and WPA3-only networks are added by hand on the device (§2.1). The
+  console refuses a password that is not 8–63 printable ASCII characters or 64 hex digits (a Korean
+  character, for example), the same rule the robot applies.
 - **Failover is slower in reach mode.** About 6 s on a WiFi that drops everything (the TCP check is bounded at
   2 s, and fails over after 3 misses), against ~3 s with ping. A success is trusted for 10 s, so a WiFi that dies
   just after a good check can take up to ~16 s. That is past the bridge's 10 s cloud-loss grace, which ends a
@@ -426,9 +448,14 @@ the site the office PC may not be reachable.
       ```bash
       for r in shared roverhub-backend roverhub-frontend; do git -C $r fetch origin && git -C $r checkout feat/robot-network; done
       docker compose up -d mosquitto                                              # the dev broker: 1884 and 9001
+      docker compose ps mosquitto                                                 # PORTS must show ->1884 and ->9001
       (cd roverhub-backend && PYTHONPATH=.. .venv/bin/python main.py)             # Windows: .venv\Scripts\python.exe
       VITE_USE_REAL_BACKEND=true npm --prefix roverhub-frontend run dev           # another terminal
       ```
+      Check `docker compose ps` lists `0.0.0.0:1884->1883/tcp` and `0.0.0.0:9001->9001/tcp`. A bare `1883/tcp`
+      with no `->` means another program held a port when the container started, and Docker then published
+      none: the console cannot reach the broker on 9001. See `docs/dev-setup.md`, "Two brokers, one port", in
+      the root repo.
       Turn the laptop's WireGuard tunnel on. No new packages on either side. Open the console on the laptop
       itself, at `http://localhost:<port>`. Locking a password needs WebCrypto, which a plain-HTTP page from
       another device does not have.
@@ -516,8 +543,8 @@ the site the office PC may not be reachable.
       `roverhub-net` and the switch unit included). Note: two filters like `-t` and `-u` in one `journalctl` must
       both match, so a filtered search can read 0 by accident; search it unfiltered, as here.
 
-   Then **Remove** the phone's networks, and check Remove on `wifi_PICT` is refused ("can't be removed while in
-   use"). *If anything here goes wrong:* `cat /etc/roverhub/wifi-last-change`,
+   Then **Remove** the phone's networks, and check the in-use row (`wifi_PICT`) has no Remove button.
+   *If anything here goes wrong:* `cat /etc/roverhub/wifi-last-change`,
    `journalctl -u roverhub-wifi-switch --since -10min`, and if the robot stays off the console,
    connect through the tunnel and `sudo nmcli connection up wifi_PICT`.
 
@@ -575,7 +602,8 @@ the site the office PC may not be reachable.
       `sudo nmcli connection up wifi_PICT`, and note it: autoconnect after AP mode is part of the answer. If it
       still won't come back, the robot stays reachable on LTE through the tunnel, and
       `ssh -t rover@10.66.0.2 'sudo reboot'` (robot idle) brings the WiFi up from scratch.
-      Always delete `spike-ap`: `roverhub-net` does not yet refuse an AP profile.
+      Always delete `spike-ap`. `roverhub-net` skips AP-mode profiles, so Remove and Switch never touch it,
+      and it does not show in Saved WiFi either.
 
 7. **Record it** in the root repo's `docs/research-notes/_inbox/`, as you go:
    - files named `2026-12-15-<what-it-shows>.png` (or `.log` / `.txt` for terminal output), for example
