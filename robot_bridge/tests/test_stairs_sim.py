@@ -795,6 +795,23 @@ async def test_the_align_goal_is_at_the_look_distance_so_the_line_up_never_steps
     sim.stayed_inside()
 
 
+@pytest.mark.parametrize("mode", ["hybrid", "nav2"])
+async def test_a_robot_already_nearer_than_the_look_distance_is_not_sent_back(make_config, mode, caplog):
+    """2026-12-13 22:51: the mission left the robot 0.41 m before flight 1;
+    the goal 1.0 m out sat behind it and Nav2 spun for 16 s. From inside the
+    look distance the align goal stays at the standoff, and the climb goes."""
+    import logging
+    caplog.set_level(logging.INFO, logger="robot_bridge.stairs_nav2")
+    sim = S.Sim(make_config, mode, start=S.foot_of_flight_one(back=0.7, lateral=0.1, yaw_off=0.1), well=S.PICT)
+    task = await _walk(sim, S.plan_up())
+    task.result()
+    assert sim.world.floor == S.UPPER
+    assert _align_goal_m(sim) < 0.9
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("nearer than the look distance" in m for m in msgs), msgs
+    sim.stayed_inside()
+
+
 async def test_with_the_look_pose_off_the_align_goal_is_the_standoff(make_config):
     sim = _sim(make_config, "nav2", look=False)
     task = await _walk(sim, S.plan_up())
