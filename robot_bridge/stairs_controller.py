@@ -160,7 +160,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import stairs_level
 from shared.schemas.robot_capabilities import capabilities_for
-from stairs_alignment import (DETECT_DOWN_FROM_M, HIND_CLEAR_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
+from stairs_alignment import (DETECT_DOWN_FROM_M, HALF_LENGTH_M, HIND_CLEAR_M, LEVEL_AT_M, WALK_ON_MARGIN_M, AlignmentRefused, AlignmentStopped,
                                FlightPrior, LineUpBlocked, LineUpMoveFailed, WalkOn, carry, carry_polygon, carry_prior,
                                descent_anchor, landing_depth_cut, landing_far_side,
                                landing_fit_problem, landing_space, plan_flights, plan_masks, reanchor_descent,
@@ -230,6 +230,15 @@ NO_PROGRESS_M = 0.1
 # and no LANDING_NO_PROGRESS_M in LANDING_NO_PROGRESS_S there is a wall.
 LANDING_NO_PROGRESS_S = 2.0
 LANDING_NO_PROGRESS_M = 0.05
+# BLOCKED, LEVEL AND CLEAR (2026-12-14 16:32, PICT 2F-3F, flight 2 in RL): the
+# body read 0.0-0.7 deg and a flat height walking 0.02 -> 0.42 m past the top
+# -- seen settled -- then stopped against something ahead, and was held
+# standing ON THE FLIGHT because 0.42 m is 1 cm short of HIND_CLEAR_M. Blocked
+# with the body SEEN SETTLED (TopOutWatch: a window of level pitch and flat
+# height while walking) and its centre at least half its length + 2 cm past
+# the edge, the hind feet are off the step: it counts as off the flight,
+# stopped there. Not seen settled, or nearer the edge: held standing as before.
+BLOCKED_CLEAR_M = HALF_LENGTH_M + 0.02
 # TOP-OUT STOP (2026-12-13, PICT 2F-3F, the run after OFF THE TOP): level
 # settled 0.0-0.2 m past the end, then the walk-on of STAIRS_CLEAR_TOP_M took
 # the robot on until the glass stopped it 0.61 m past -- its nose against the
@@ -1955,6 +1964,12 @@ class StairsController:
                 if along > land_best + LANDING_NO_PROGRESS_M:
                     land_best, land_at = along, now
                 elif now - land_at > LANDING_NO_PROGRESS_S:
+                    if (not tail_off and top_out.settled
+                            and along >= seg.run_m + BLOCKED_CLEAR_M):
+                        logger.warning("stairs flight %d: blocked %.2f m past the end, short of %.2f m but seen "
+                                       "level and settled (%s) -- the hind feet are off the step", i + 1,
+                                       along - seg.run_m, HIND_CLEAR_M, top_out.why())
+                        tail_off = True
                     if not tail_off:
                         raise _SafeStop(f"blocked coming off the flight: no {LANDING_NO_PROGRESS_M * 100:.0f} cm in "
                                         f"{LANDING_NO_PROGRESS_S:g} s, {along - seg.run_m:.2f} m past its end")

@@ -1130,6 +1130,51 @@ async def test_blocked_on_the_landing_stops_within_seconds_instead_of_pushing_on
     assert "ready" not in rig.adapter.states
 
 
+def level_landing(deg=0.3):
+    """Up: pitch_1129, but flight 1's landing reads `deg` above level -- the
+    RL gait's flat top-out (2026-12-14 16:32: 0.0-0.7 deg)."""
+    base = pitch_1129("up")
+
+    def pitch(world):
+        past = world.x - 2.7
+        if abs(world.y) < 0.6 and 0.0 <= past < 1.5:
+            return BIAS + deg
+        return base(world)
+    return pitch
+
+
+async def test_blocked_level_and_settled_short_of_the_tail_bound_counts_off_the_flight():
+    # 2026-12-14 16:32 (PICT 2F-3F flight 2, RL): level and settled walking
+    # off, then blocked 0.42 m past the end -- 1 cm short of HIND_CLEAR_M --
+    # and held standing on the flight. Seen settled with the centre past
+    # BLOCKED_CLEAR_M, the hind feet are off the step: on the landing.
+    rig = Rig()
+    rig.world.pitch_fn = level_landing()
+    wall_at(rig, 2.7 + 0.42)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    await run(rig)
+    assert not any(m[0] == "safe_stopped" for m in marks)
+    _p, _i, x_landing, _y, _t = first(marks, "landing")
+    assert x_landing == pytest.approx(2.7 + 0.42, abs=0.02)
+    assert "ready" not in rig.adapter.states
+
+
+async def test_blocked_level_but_nearer_the_edge_than_half_the_body_is_still_held_on_the_flight():
+    # The same flat top-out, blocked 0.30 m past: the hind feet may still be
+    # on the last step whatever the body reads -- held standing on the flight.
+    rig = Rig()
+    rig.world.pitch_fn = level_landing()
+    wall_at(rig, 2.7 + 0.30)
+    marks = mark_phases(rig)
+    release_any_hold(rig)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and "blocked coming off" in stopped.value.detail
+    assert not any(m[0] == "landing" for m in marks)
+    assert "ready" not in rig.adapter.states
+
+
 async def test_a_level_dip_shorter_than_the_hold_does_not_end_the_flight():
     # Flight 1 reads level for 0.08 m (~0.4 s at 0.2 m/s) at 85 % of its run.
     # No walk-on here, so only the continuous hold stands between the dip and
