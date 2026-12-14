@@ -174,7 +174,8 @@ from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, AlignmentRefused, 
                                plan_flights, plan_masks, reanchor_descent, walk_on_problem, walk_on_windows)
 from stairs_controller import StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
-from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
+from stairs_step import (ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsLandingStop, StairsPlan,
+                         StairsResume, StairsStopped)
 
 logger = logging.getLogger("robot_bridge.stairs_nav2")
 
@@ -1046,55 +1047,77 @@ class Nav2StairsTraversal:
         return None
 
     async def traverse(self, plan: StairsPlan, *, walk: Optional[WalkFn] = None,
-                       may_continue: Callable[[], bool] = lambda: True) -> None:
+                       may_continue: Callable[[], bool] = lambda: True,
+                       resume: Optional[StairsResume] = None) -> None:
         if walk is None:
             raise RuntimeError("the nav2 stairs walk needs the host's leg path (no walker bound)")
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
-        needs_switch = self._needs_switch(plan)
-        available = getattr(self._switch_floor, "available", None)
-        if needs_switch and (self._switch_floor is None or (callable(available) and not available())):
-            raise RuntimeError("this bridge cannot switch floor (SET_FLOOR is not available)")
-        floor_now = self._floor_now()
-        if floor_now is not None and plan.start_floor is not None and plan.path and floor_now != plan.start_floor:
-            raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
-                               f"{plan.start_floor}")
-        try:
-            windows = await self._walk_on_windows(plan)
-            goals = self.plan_goals(plan, windows, await self._align_goal_standoff(plan, needs_switch))
-        except ValueError as exc:
-            raise RuntimeError(f"the staircase cannot be walked: {exc}") from None
-        for window in windows.values():
-            why = self._landing_arrive_m()(window)
-            if isinstance(why, str):
-                raise RuntimeError(f"alignment refused: landing_too_small: {why}")
-        down_switch_first = needs_switch and plan.direction == "down"
-        if down_switch_first and plan.entry_in_geometry is None:
-            raise RuntimeError("the descent has no top-of-flight pose in the lower floor's frame")
-        if down_switch_first and getattr(plan, "anchor_source", "") == "assumed" and (
-                self.aligner is None or not self.aligner.can_detect):
-            # No usable placement and nothing to see the drop with: the gap
-            # between exit_pose and the top riser is unknown, and every lower-
-            # floor goal would be that far off. Refused before anything moves.
-            raise RuntimeError("alignment refused: the descent's anchor is unknown -- the floors have no usable "
-                               "placement and there is no stairs detector to find the top edge")
-        start_xy = None if down_switch_first else plan.entry_xy
-        problem = self._zone_problem(goals, start_xy)
-        if problem is not None:
-            raise RuntimeError(f"a stairs goal is refused by the zones: {problem}")
-        logger.warning("stairs (nav2): %s %s in %d goals on the centre line%s", plan.direction, plan.zone_name,
-                       len(goals), " (floor switch first)" if down_switch_first else
-                       (" (floor switch at the top)" if needs_switch else ""))
-
-        if self.aligner is not None:
-            problem = await asyncio.to_thread(landing_fit_problem, plan, self._landing_arrive_m(),
-                                              lambda i: self._landing_space(plan, i))
+        if resume is not None:
+            # RESUME ON A LANDING (stairs_step): the same plan and goals, from
+            # the landing it stopped on. Nothing at the entry again -- the
+            # start floor, the anchor, the descent's line-up and floor switch
+            # (done: the robot is on the floor the flights are in), the fits.
+            plan = resume.plan
+            needs_switch = self._needs_switch(plan)
+            goals = list(resume.state["goals"])
+            windows = dict(resume.state["windows"])
+            down_switch_first = False
+            logger.warning("stairs (nav2): going on from landing %d of %s (goal %d/%d)", resume.landing,
+                           plan.zone_name, int(resume.state["goal_index"]) + 1, len(goals))
+        else:
+            needs_switch = self._needs_switch(plan)
+            available = getattr(self._switch_floor, "available", None)
+            if needs_switch and (self._switch_floor is None or (callable(available) and not available())):
+                raise RuntimeError("this bridge cannot switch floor (SET_FLOOR is not available)")
+            floor_now = self._floor_now()
+            if floor_now is not None and plan.start_floor is not None and plan.path and floor_now != plan.start_floor:
+                raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
+                                   f"{plan.start_floor}")
+            try:
+                windows = await self._walk_on_windows(plan)
+                goals = self.plan_goals(plan, windows, await self._align_goal_standoff(plan, needs_switch))
+            except ValueError as exc:
+                raise RuntimeError(f"the staircase cannot be walked: {exc}") from None
+            for window in windows.values():
+                why = self._landing_arrive_m()(window)
+                if isinstance(why, str):
+                    raise RuntimeError(f"alignment refused: landing_too_small: {why}")
+            down_switch_first = needs_switch and plan.direction == "down"
+            if down_switch_first and plan.entry_in_geometry is None:
+                raise RuntimeError("the descent has no top-of-flight pose in the lower floor's frame")
+            if down_switch_first and getattr(plan, "anchor_source", "") == "assumed" and (
+                    self.aligner is None or not self.aligner.can_detect):
+                # No usable placement and nothing to see the drop with: the gap
+                # between exit_pose and the top riser is unknown, and every lower-
+                # floor goal would be that far off. Refused before anything moves.
+                raise RuntimeError("alignment refused: the descent's anchor is unknown -- the floors have no usable "
+                                   "placement and there is no stairs detector to find the top edge")
+            start_xy = None if down_switch_first else plan.entry_xy
+            problem = self._zone_problem(goals, start_xy)
             if problem is not None:
-                raise RuntimeError(f"alignment refused: {problem}")
-        baseline = await self._capture_baseline(plan)
+                raise RuntimeError(f"a stairs goal is refused by the zones: {problem}")
+            logger.warning("stairs (nav2): %s %s in %d goals on the centre line%s", plan.direction, plan.zone_name,
+                           len(goals), " (floor switch first)" if down_switch_first else
+                           (" (floor switch at the top)" if needs_switch else ""))
+
+            if self.aligner is not None:
+                problem = await asyncio.to_thread(landing_fit_problem, plan, self._landing_arrive_m(),
+                                                  lambda i: self._landing_space(plan, i))
+                if problem is not None:
+                    raise RuntimeError(f"alignment refused: {problem}")
+        try:
+            baseline = await self._capture_baseline(plan)
+        except RuntimeError as exc:
+            if resume is None:
+                raise
+            # Still standing on the landing: go on from it later.
+            raise StairsLandingStop("refused", str(exc), resume) from exc
 
         self._reset_stop_state()
         self._windows = windows
+        # RESUME ON A LANDING: where this walk could go on from, now.
+        self._resume_here = resume
         self._engaged = True
         self._keep_persisted = False
         self._on_flight = False
@@ -1121,7 +1144,7 @@ class Nav2StairsTraversal:
         # fit 0.95). Off for the staircase only; restored however it ends.
         gate = getattr(getattr(self._nav, "_supervisor", None), "walk_gate", None)
         gate_was = getattr(gate, "enabled", None)
-        sent_any = False
+        sent_any = resume is not None
         completed = False
         try:
             if self._pin_avoidance is not None:
@@ -1178,7 +1201,7 @@ class Nav2StairsTraversal:
                         raise RuntimeError(f"costmaps not cleared after the floor switch: {why}")
 
             watch: Optional[LevelWatch] = None
-            skip_to = 0
+            skip_to = int(resume.state["goal_index"]) if resume is not None else 0
             for i, goal in enumerate(goals):
                 if i < skip_to:
                     continue
@@ -1192,6 +1215,7 @@ class Nav2StairsTraversal:
                         skip_to = nxt
                         watch = None
                         sent_any = True
+                        self._mark_landing(goals, roles, nxt)
                         continue
                 if self._deferred_estop and role == "level":
                     # Never past level ground after a deferred E-Stop (the
@@ -1253,6 +1277,7 @@ class Nav2StairsTraversal:
                         # A new flight: its own watchdog.
                         self._flight_deadline = self._clock() + self._flight_budget_s(goals, i)
                     self._on_flight = True
+                    self._resume_here = None
                 self._goal = goal
                 self._finish_from = (goals, i)
                 self._changed()
@@ -1289,6 +1314,7 @@ class Nav2StairsTraversal:
                     self._on_flight = False
                     watch = None
                     self._lock(supervisor, None, "level", goals, i)
+                    self._mark_landing(goals, roles, i + 1)
                     if self._deferred_estop:
                         await self._at_level_after_estop("landing", at_top=goal.kind == "clear")
                 elif role == "level" and goal.kind in ("landing", "clear", "exit", "align"):
@@ -1306,6 +1332,15 @@ class Nav2StairsTraversal:
             # someone takes over or stops the run (never cut, lie or sit).
             await self._hold_and_call(hold.reason)
             raise StairsStopped(self._released or "stop", "flight", hold.reason) from None
+        except StairsLandingStop:
+            raise
+        except Exception as exc:
+            # Standing on a landing, a flight still ahead: go on from here
+            # later rather than end (RESUME ON A LANDING).
+            landing = self._landing_stop(exc)
+            if landing is None:
+                raise
+            raise landing from exc
         except asyncio.CancelledError:
             # A bridge shutting down (SIGTERM) mid-staircase: the next bridge
             # must find where the robot is, so what was persisted is kept
@@ -1352,6 +1387,41 @@ class Nav2StairsTraversal:
         if completed and restore_failed is not None:
             # Walked, but every later goal would run blind: never a success.
             raise RuntimeError(f"the live obstacle layers could not be put back on: {restore_failed}")
+
+    # --- RESUME ON A LANDING (stairs_step, 2026-12-14) --------------------------------
+
+    def _mark_landing(self, goals: List[StairsGoal], roles: List[str], j: int) -> None:
+        """The robot has come off a flight onto a landing, level ground
+        confirmed, and goals[j] is the next goal (its line-up): this walk
+        could go on from here. Anything else -- past the last flight, a
+        landing too short to stand on -- marks nothing."""
+        self._resume_here = None
+        if not (0 < j < len(goals) and roles[j - 1] == "step_off" and goals[j - 1].kind == "landing"
+                and self._plan is not None):
+            return
+        nxt = next((g for g in goals[j:] if g.kind == "flight"), None)
+        if nxt is None:
+            return
+        self._resume_here = StairsResume(plan=self._plan, flight_segment=nxt.segment, landing=goals[j].segment + 1,
+                                         state={"goal_index": j, "goals": tuple(goals), "windows": dict(self._windows)},
+                                         walker=self)
+
+    def _landing_stop(self, exc: BaseException) -> Optional[StairsLandingStop]:
+        """`exc` ending the walk on a landing this walk could go on from, as
+        a StairsLandingStop; None for anything else -- on (or left on) a
+        flight, an E-Stop, a hold, no landing marked."""
+        token = getattr(self, "_resume_here", None)
+        if token is None or self.on_flight or self._deferred_estop or self._holding is not None:
+            return None
+        if isinstance(exc, StairsStopped):
+            if exc.trigger == "estop" or exc.where == "flight":
+                return None
+            trigger, detail = exc.trigger, f"stopped ({exc.trigger}){': ' + exc.detail if exc.detail else ''}"
+        else:
+            trigger, detail = "refused", str(exc)
+        if self._safety is not None and getattr(self._safety, "estop_active", False):
+            return None
+        return StairsLandingStop(trigger, detail, token)
 
     # --- alignment (spec 2026-12-12 section 5; stairs_alignment.py) -----------------
 

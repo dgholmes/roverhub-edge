@@ -166,7 +166,7 @@ from stairs_alignment import (DETECT_DOWN_FROM_M, HALF_LENGTH_M, HIND_CLEAR_M, L
                                landing_fit_problem, landing_space, plan_flights, plan_masks, reanchor_descent,
                                plan_segments, walk_on_problem, walk_on_windows)
 from stairs_level import LevelWatch, NoLevelBaseline, Odometry, fresh_odometry, level_baseline
-from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
+from stairs_step import STAIRS_NOT_SUPPORTED_BY_SDK, StairsLandingStop, StairsPlan, StairsResume, StairsStopped
 from velocity_driver import STOPPED, VelocityDriver
 
 logger = logging.getLogger("robot_bridge.stairs_controller")
@@ -768,7 +768,7 @@ class StairsController:
 
     async def traverse(self, plan: StairsPlan, *, only_segment: Optional[int] = None,
                        fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None,
-                       standoff_m: Optional[float] = None) -> None:
+                       standoff_m: Optional[float] = None, resume: Optional[StairsResume] = None) -> None:
         """Walk `plan`. `only_segment` (STAIRS_MODE=hybrid, stairs_hybrid.py):
         walk that one flight of the plan and stop on the level ground past it
         -- no floor checks, no floor switch, no alignment (the caller does
@@ -781,14 +781,21 @@ class StairsController:
         on, so the centre line steered is the one lined up on); None: the
         live localised pose. `standoff_m`: the standoff that line-up chose
         (the flight's entry and climb checks start that much further back
-        than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M."""
+        than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M. `resume`
+        (stairs_step RESUME ON A LANDING): go on from the landing a walk of
+        this controller stopped on -- the same plan and odometry frame, no
+        entry check, no line-up at the entry, no flight walked again."""
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
+        if resume is not None:
+            if only_segment is not None:
+                raise RuntimeError("a resume goes on with the whole staircase, not one flight")
+            plan = resume.plan
         segs = segments_of(plan)
         if not any(s.kind == "flight" for s in segs):
             raise RuntimeError("the staircase has no flight")
         segment_mode = only_segment is not None
-        if not segment_mode:
+        if not segment_mode and resume is None:
             self.flight_end = None
         if segment_mode and not (0 <= int(only_segment) < len(segs) and segs[only_segment].kind == "flight"):
             raise RuntimeError(f"segment {only_segment} is not a flight of this staircase")
@@ -799,11 +806,12 @@ class StairsController:
         if needs_switch and (self._switch_floor is None or (callable(available) and not available())):
             raise RuntimeError("this bridge cannot switch floor (SET_FLOOR is not available)")
         floor_now = self._floor_now()
-        if (not segment_mode and floor_now is not None and plan.start_floor is not None
+        if (not segment_mode and resume is None and floor_now is not None and plan.start_floor is not None
                 and floor_now != plan.start_floor):
             raise RuntimeError(f"the robot is on floor {floor_now}, not this staircase's start floor "
                                f"{plan.start_floor}")
-        if (not segment_mode and plan.direction == "down" and getattr(plan, "anchor_source", "") == "assumed"
+        if (not segment_mode and resume is None and plan.direction == "down"
+                and getattr(plan, "anchor_source", "") == "assumed"
                 and (self.aligner is None or not self.aligner.can_detect)):
             # stairs_step DESCENT ANCHOR: no usable placement, nothing to see
             # the top edge with -- every landing would be dead-reckoned from
@@ -812,8 +820,12 @@ class StairsController:
                                "placement and there is no stairs detector to find the top edge")
         # The walk-on off every flight onto a TURNING landing (WALK-ON): the
         # landing's free depth (the map's landing cut by the planning grid).
-        windows = walk_on_windows(plan, lambda i: self._landing_space(plan, i)) if self.aligner is None else (
-            await asyncio.to_thread(walk_on_windows, plan, lambda i: self._landing_space(plan, i)))
+        if resume is not None:
+            windows = {}    # checked at the entry; the walk-on is the token's
+        elif self.aligner is None:
+            windows = walk_on_windows(plan, lambda i: self._landing_space(plan, i))
+        else:
+            windows = await asyncio.to_thread(walk_on_windows, plan, lambda i: self._landing_space(plan, i))
         # DEAD RECKONING: a descent walked by the controller alone.
         dr_plan = plan if (not segment_mode and plan.entry_in_geometry is not None) else None
         self._dr_plan = dr_plan
@@ -824,7 +836,7 @@ class StairsController:
                     # Refused at the entry (or, a flight of the hybrid's, at its
                     # foot on level ground) -- never discovered on the landing.
                     raise RuntimeError(f"alignment refused: landing_too_small: {why}")
-            if not segment_mode and self.aligner is not None:
+            if not segment_mode and resume is None and self.aligner is not None:
                 # Every landing must be big enough to line up on: refused here,
                 # at the entry, never on the landing.
                 problem = await asyncio.to_thread(landing_fit_problem, plan, self.landing_arrivals,
@@ -834,6 +846,9 @@ class StairsController:
         finally:
             self._dr_plan = None
         odom = self._fresh_odometry()
+        if odom is None and resume is not None:
+            # Still standing on the landing: go on from it later.
+            raise StairsLandingStop("refused", "no fresh odometry/attitude from the robot", resume)
         if odom is None:
             raise (CannotStartFlight if fallback_ok else RuntimeError)("no fresh odometry/attitude from the robot")
         if segment_mode and start_pose is None and self._map_pose() is None:
@@ -852,7 +867,18 @@ class StairsController:
         self._index = int(only_segment) if segment_mode else 0
         if segment_mode and standoff_m is not None:
             self._note_standoff(int(only_segment), standoff_m)
-        self._anchor(plan, odom)
+        if resume is not None:
+            # The frame the walk stopped in: odometry is continuous, so a
+            # robot moved on the landing since is still placed by it.
+            st = resume.state
+            self._index = int(st["segment"])
+            self._walk_on = dict(st["walk_on"])
+            self._lead_m = dict(st["lead_m"])
+            self._t_odom, self._t_start = st["t_odom"], st["t_start"]
+            self._walked_m = 0.0
+            logger.warning("stairs: going on from landing %d of %s", resume.landing, plan.zone_name)
+        else:
+            self._anchor(plan, odom)
         if start_pose is not None and segment_mode:
             self._set_transform(tuple(start_pose), odom)
         restore_nav = None
@@ -861,7 +887,7 @@ class StairsController:
             if self._suspend_nav is not None:
                 restore_nav = self._suspend_nav()
             self._set_phase("entering", self._index)
-            if not segment_mode and self.aligner is not None:
+            if not segment_mode and resume is None and self.aligner is not None:
                 # Controller mode: walk gait first (the line-up moves), then
                 # line up with the first flight, THEN the baseline, standing
                 # where the flight starts.
@@ -872,7 +898,7 @@ class StairsController:
                 # Before anything is sent: a refusal leaves the robot as it was.
                 self._baseline_deg = await self._capture_baseline()
                 await self._prepare_walk()
-            indices = [self._index] if segment_mode else range(len(segs))
+            indices = [self._index] if segment_mode else range(self._index, len(segs))
             for i in indices:
                 self._index = i
                 if self._stop_at_end:
@@ -922,9 +948,9 @@ class StairsController:
                 raise StairsStopped("estop", "landing", "E-Stop during the staircase (released before the top)")
         except _PendingLevelStop:
             await self._level_stop_actions()
-            raise StairsStopped(self._request or "stop", self._where_level()) from None
+            raise self._as_landing(StairsStopped(self._request or "stop", self._where_level())) from None
         except _LevelStop:
-            raise StairsStopped(self._request or "stop", self._stop_where) from None
+            raise self._as_landing(StairsStopped(self._request or "stop", self._stop_where)) from None
         except _SafeStop as safe:
             await self._hold_and_call(safe.reason)
             raise StairsStopped(self._released or self._request or "stop", "flight", safe.reason) from None
@@ -933,11 +959,17 @@ class StairsController:
             # must find where the robot is, so the persisted state is kept.
             cancelled = True
             raise
-        except StairsStopped:
-            raise
+        except StairsStopped as stopped:
+            landing = self._as_landing(stopped)
+            if landing is stopped:
+                raise
+            raise landing from stopped
         except Exception as exc:
             if not self._on_flight:
-                raise
+                landing = self._as_landing(exc)
+                if landing is exc:
+                    raise
+                raise landing from exc
             # Never leave a robot mid-flight on an unexpected fault: safe stop.
             logger.exception("stairs: fault on a flight")
             await self._hold_and_call(f"fault: {exc}")
@@ -966,6 +998,50 @@ class StairsController:
                 except Exception:  # noqa: BLE001
                     logger.exception("stairs: restoring the nav monitors failed")
             self._finish(keep_persisted=cancelled and self._phase not in (None, "entering"))
+
+    # --- RESUME ON A LANDING (stairs_step, 2026-12-14) ---------------------------
+
+    def _landing_to_resume(self) -> Optional[int]:
+        """The landing (segment index) this walk stands on, past a flight it
+        finished and before the next one, or None: not on level ground
+        there, a flight of someone else's walk (the hybrid's), an E-Stop."""
+        segs, plan, end = self._segs, self._plan, self.flight_end
+        if (self._segment_mode or plan is None or not segs or self._on_flight or self._deferred_estop
+                or self._sent_estop or self._estop_active()):
+            return None
+
+        def finished(k: int) -> bool:
+            return end is not None and end.plan is plan and end.segment == k
+
+        i = self._index
+        if segs[i].kind == "flight":
+            # Finished it (stopped on the landing past it), or never got on
+            # it (stopped at its foot, on the landing before it).
+            i = i + 1 if finished(i) else i - 1
+        if not (0 < i < len(segs) and segs[i].kind == "landing" and segs[i - 1].kind == "flight"
+                and finished(i - 1) and any(s.kind == "flight" for s in segs[i + 1:])):
+            return None
+        return i
+
+    def _as_landing(self, exc: BaseException):
+        """`exc` ending the walk on a landing it could go on from, as a
+        StairsLandingStop; else `exc` itself."""
+        if isinstance(exc, StairsStopped) and (exc.trigger == "estop" or exc.where != "landing"):
+            return exc
+        landing = self._landing_to_resume()
+        if landing is None:
+            return exc
+        nxt = next(k for k in range(landing + 1, len(self._segs)) if self._segs[k].kind == "flight")
+        token = StairsResume(plan=self._plan, flight_segment=nxt, landing=landing + 1,
+                             state={"segment": landing, "t_odom": self._t_odom, "t_start": self._t_start,
+                                    "walk_on": dict(self._walk_on), "lead_m": dict(self._lead_m)},
+                             walker=self)
+        if isinstance(exc, StairsStopped):
+            trigger = exc.trigger
+            detail = f"stopped ({exc.trigger}){': ' + exc.detail if exc.detail else ''}"
+        else:
+            trigger, detail = "refused", str(exc)
+        return StairsLandingStop(trigger, detail, token)
 
     async def _prepare_walk(self) -> None:
         """The climb's speed ratio and the `walk` gait (the ratio restored

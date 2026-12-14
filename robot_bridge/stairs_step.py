@@ -72,13 +72,34 @@ where)`, which becomes the step's outcome:
   where "landing"  on an intermediate landing: "failed" stairs_interrupted --
                    level ground but mid-staircase; a redo would fail check 4,
                    so the run ends (aborted/stairsInterrupted) rather than
-                   pretend to resume (program_runner NOT_REDOABLE);
+                   pretend to resume (program_runner NOT_REDOABLE) -- unless
+                   the walker can go on from there (RESUME ON A LANDING);
   where "flight"   a safe stop, released by a take-over or a stop: "failed"
                    stairs_safe_stopped (failed/stairsSafeStopped).
 A stop that meets the last flight's end completes the staircase: the step is
 "done" and the pause or stop applies before the next step. An E-Stop during a
 Stairs step still ends the run `estop` (program_runner.run_flight), but only
 once the controller has reached level ground.
+
+RESUME ON A LANDING (2026-12-14, PICT 2F<->3F: a descent walked flight 1 to
+the mid landing, the line-up for flight 2 refused goal_does_not_fit, the run
+ended and the robot had to be carried down). A walker that stops or fails
+standing on level ground on a landing of the staircase, past a flight it
+finished and before the next one -- a line-up refused, a goal Nav2 could not
+reach, a take-over or a stop there -- raises `StairsLandingStop` carrying a
+`StairsResume`: the plan it walked (the SAME object: a descent re-anchored on
+its drop edge, the odometry carry from where the last flight ended), the
+flight it stopped before, and its own state (the goals and where it was in
+them; the controller's odometry frame). Never on a flight, never for an
+E-Stop, never past the last flight. The step answers "paused" with that
+resume (`StairsPaused.resume`); program_runner pauses the run as blocked
+(pause_reason "stairs: landing N: ..."), the robot handed back standing, and
+on Resume calls the step again with it: run_stairs then skips every entry
+check and the walker goes on AT THE FLIGHT IT STOPPED BEFORE -- the landing's
+line-up re-run from wherever the robot stands now (a person may have moved
+it), no entry check, no flight walked again, no floor switched again. All
+three STAIRS_MODEs (controller, nav2, hybrid). Stop mission while paused ends
+the run as before.
 
 Imports nothing from shared.schemas, so a device whose shared/ predates 0.0.21
 still imports the bridge (it just never sees a Stairs step); a staircase is
@@ -120,6 +141,10 @@ STAIRS_INTERRUPTED = "stairs_interrupted"
 # Safe stop on a flight (spec 2026-12-10 section 7): holding standing, calling
 # for help, until someone takes control or the run is stopped.
 STAIRS_SAFE_STOPPED = "stairs_safe_stopped"
+# Paused on a landing mid-staircase, to go on from there (RESUME ON A LANDING):
+# the step's reason reads "stairs: landing N: ...". The run pauses; were it to
+# end on it, it ends as an interruption.
+STAIRS_LANDING_PAUSED = "stairs"
 
 # step reason -> (run result, run end reason). Battery aborts, as a low battery
 # ends any run; the rest fail the run. An unknown reason fails it commandFailed.
@@ -140,6 +165,7 @@ STAIRS_RUN_END: Dict[str, Tuple[str, str]] = {
     STAIRS_NOT_CLIMBABLE: ("failed", "stairsNotSupported"),
     STAIRS_INTERRUPTED: ("aborted", "stairsInterrupted"),
     STAIRS_SAFE_STOPPED: ("failed", "stairsSafeStopped"),
+    STAIRS_LANDING_PAUSED: ("aborted", "stairsInterrupted"),
 }
 
 # A redo of the step after a pause cannot work from these: the robot is not at
@@ -492,12 +518,66 @@ class StairsStopped(Exception):
 # --- the step --------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class StairsResume:
+    """Where a Stairs step stopped on a landing, to go on from (RESUME ON A
+    LANDING). Opaque to everything but the walker that made it."""
+
+    plan: StairsPlan
+    # The plan segment (travel order) of the flight the robot stopped before,
+    # and the landing's (its segment index + 1, as the logs number landings).
+    flight_segment: int
+    landing: int
+    # The walker's own: where it was and what it had (goals, odometry frame).
+    state: Dict[str, Any]
+    # The traversal that made it: only it can go on from it.
+    walker: Any = None
+
+
+class StairsLandingStop(StairsStopped):
+    """A walker stopped (or failed) standing on level ground on a landing,
+    with a flight still ahead, and can go on from there: `resume`."""
+
+    def __init__(self, trigger: str, detail: str, resume: StairsResume) -> None:
+        super().__init__(trigger, "landing", detail)
+        self.resume = resume
+
+
+def landing_pause_reason(stop: StairsLandingStop) -> str:
+    """The step's (and the paused run's) reason: "stairs: landing N: ...",
+    a line-up's refusal read as one."""
+    detail = (stop.detail or stop.trigger).strip()
+    if detail.startswith("alignment refused: "):
+        detail = "line-up refused: " + detail[len("alignment refused: "):]
+    return f"{STAIRS_LANDING_PAUSED}: landing {stop.resume.landing}: {detail}"
+
+
 class StairsOutcome(NamedTuple):
     # "done": walked. "refused": a check failed before anything moved.
     # "failed": something that moved went wrong. "cancelled": a stop or a
-    # take-over ended the attempt (the runner decides which).
+    # take-over ended the attempt (the runner decides which). "paused":
+    # stopped on a landing mid-staircase, to go on from (a StairsPaused, with
+    # its `resume`: RESUME ON A LANDING).
     outcome: str
     reason: Optional[str] = None
+
+
+class StairsPaused(StairsOutcome):
+    """("paused", reason), with the `resume` to go on from (RESUME ON A
+    LANDING). Still the 2-tuple StairsOutcome to everything else."""
+
+    resume: Optional[StairsResume] = None
+
+
+def paused_outcome(reason: str, resume: StairsResume) -> StairsOutcome:
+    out = StairsPaused("paused", reason)
+    out.resume = resume
+    return out
+
+
+def as_outcome(value: Any) -> StairsOutcome:
+    """A host's answer as a StairsOutcome, a StairsPaused kept as it is."""
+    return value if isinstance(value, StairsOutcome) else StairsOutcome(*value)
 
 
 SendFn = Callable[[str, dict, str], Awaitable[Any]]  # -> SendResult (.outcome)
@@ -519,6 +599,7 @@ async def run_stairs(
     staircase_lookup: Optional[Callable[[str], Any]] = None,
     walk: Optional[Callable[[Any], Awaitable[Any]]] = None,
     placements: Optional[Callable[[], Any]] = None,
+    resume: Optional[StairsResume] = None,
 ) -> StairsOutcome:
     """One attempt at a Stairs step, in the order the module docstring gives.
 
@@ -530,7 +611,12 @@ async def run_stairs(
     traversal that walks with Nav2 (`wants_walk`, stairs_nav2.py).
     `placements()`: the building's floor placements ({index: Placement},
     floors.read_building), which anchor a descent exactly (DESCENT ANCHOR in
-    plan_for_staircase); None or a failing call: no placements."""
+    plan_for_staircase); None or a failing call: no placements. `resume`:
+    go on from a landing (RESUME ON A LANDING) -- no entry check, the same plan."""
+    if resume is not None:
+        return await _resume_stairs(step, resume, robot=robot, battery_rejection=battery_rejection,
+                                    may_continue=may_continue, traversal=traversal, robot_type=robot_type,
+                                    walk=walk)
     staircase_id = getattr(step, "staircaseId", None)
     if staircase_id:
         staircase = staircase_lookup(staircase_id) if staircase_lookup is not None else None
@@ -593,13 +679,26 @@ async def run_stairs(
 
     if not may_continue():
         return StairsOutcome("cancelled")
+    return await _walk(step, plan, traversal, walk, may_continue)
+
+
+async def _walk(step: Any, plan: StairsPlan, traversal: StairsTraversal, walk, may_continue,
+                resume: Optional[StairsResume] = None) -> StairsOutcome:
+    """The hook, and what its ending means for the step."""
+    extra = {} if resume is None else {"resume": resume}
     try:
         if getattr(traversal, "wants_walk", False):
-            await traversal.traverse(plan, walk=walk, may_continue=may_continue)  # type: ignore[call-arg]
+            await traversal.traverse(plan, walk=walk, may_continue=may_continue, **extra)  # type: ignore[call-arg]
         else:
-            await traversal.traverse(plan)
+            await traversal.traverse(plan, **extra)  # type: ignore[call-arg]
     except asyncio.CancelledError:
         raise
+    except StairsLandingStop as stopped:
+        # Level ground on a landing, a flight still ahead: pause, go on from here.
+        reason = landing_pause_reason(stopped)
+        logger.warning("stairs step %s paused on landing %d: %s", getattr(step, "blockId", "?"),
+                       stopped.resume.landing, reason)
+        return paused_outcome(reason, stopped.resume)
     except StairsStopped as stopped:
         # The controller finished to level ground first (or safe-stopped).
         if stopped.where == "entry":
@@ -613,6 +712,28 @@ async def run_stairs(
         logger.warning("stairs step %s failed: %s", getattr(step, "blockId", "?"), exc)
         return StairsOutcome("failed", f"{STAIRS_FAILED}: {exc}")
     return StairsOutcome("done")
+
+
+async def _resume_stairs(step: Any, resume: StairsResume, *, robot, battery_rejection, may_continue,
+                         traversal: StairsTraversal, robot_type: Optional[str], walk) -> StairsOutcome:
+    """RESUME ON A LANDING: the walker goes on from `resume` -- the same plan,
+    no entry check (the robot is mid-staircase), no leg switch. The battery's
+    new-work tier still applies, as to any step."""
+    if resume.walker is not None and resume.walker is not traversal:
+        return StairsOutcome("failed", f"{STAIRS_FAILED}: the walker that stopped on landing {resume.landing} "
+                                       "is gone (the bridge's stairs mode changed)")
+    view = robot()
+    rejection = battery_rejection(view.battery_percent if view is not None else None)
+    if rejection is not None:
+        return StairsOutcome("refused", _BATTERY_REASON.get(rejection.split(":", 1)[0], LOW_BATTERY))
+    unsupported = traversal.unsupported_reason(robot_type)
+    if unsupported is not None:
+        return StairsOutcome("refused", unsupported)
+    if not may_continue():
+        return paused_outcome(f"{STAIRS_LANDING_PAUSED}: landing {resume.landing}: not resumed", resume)
+    logger.warning("stairs step %s: going on from landing %d (flight segment %d)", getattr(step, "blockId", "?"),
+                   resume.landing, resume.flight_segment + 1)
+    return await _walk(step, resume.plan, traversal, walk, may_continue, resume)
 
 
 def _heading_off_deg(plan: StairsPlan, position: Any) -> Optional[float]:

@@ -353,6 +353,14 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             self._fallback(f"flight {n_flight}: the controller could not start ({exc}) -- walked with Nav2 goals")
             return None
         except StairsStopped as stopped:
+            end = getattr(c, "flight_end", None)
+            if (stopped.where == "landing" and not c.on_flight and end is not None and end.plan is plan
+                    and end.segment == seg):
+                # The controller finished this flight onto the landing past
+                # it: a walk that could go on from there (RESUME ON A
+                # LANDING). Stopped before getting onto it, the landing
+                # marked before it still stands.
+                self._mark_landing(goals, roles, self._past_flight(goals, roles, i, seg))
             last = not any(k == "flight" for k, _s, _e in segs[seg + 1:])
             if (last and stopped.where != "flight" and self._needs_switch(plan) and plan.direction == "up"
                     and not c.on_flight):
@@ -372,6 +380,11 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             self._aligned = None
             self._on_flight = False
             self._changed()
+        return self._past_flight(goals, roles, i, seg)
+
+    @staticmethod
+    def _past_flight(goals: List[StairsGoal], roles: List[str], i: int, seg: int) -> int:
+        """The goal after the flight starting at goals[i] and its step-off."""
         j = i
         while j < len(goals) and goals[j].kind == "flight" and goals[j].segment == seg:
             j += 1

@@ -18,6 +18,7 @@ import time
 import pytest
 
 import stairs_sim as S
+from stairs_step import StairsLandingStop
 
 # The map's staircase (lower floor's frame), 2026-12-13.
 PATH = (("flight", (-5.59, -1.37, 0.0), (-5.04, -4.62, 1.97)),
@@ -262,7 +263,9 @@ async def test_a_drive_that_fails_on_the_landing_while_lost_is_refused_not_hande
         return await set_velocity(velocity, gait)
     sim.drive.set_velocity = refusing_on_the_landing
     task = await _walk(sim, S.plan_up(well=sim.world.well))
-    with pytest.raises(RuntimeError, match="not localised"):
+    # Standing on the landing past flight 1: paused there to go on from it
+    # (stairs_step RESUME ON A LANDING), the refusal its reason.
+    with pytest.raises(StairsLandingStop, match="not localised"):
         task.result()
     assert sim.walk_obj.alignment_note.startswith("flight 2: refused")
     assert not lost_goals and not sim.walk_obj.fallbacks
@@ -367,7 +370,7 @@ async def test_lost_with_no_odometry_pose_nothing_is_asked_in_the_map_frame(make
     task = await _walk(sim, S.plan_up(well=sim.world.well))
     try:
         task.result()
-    except RuntimeError:
+    except (RuntimeError, StairsLandingStop):
         pass
     assert not asked_lost
     assert all(r.source == "map" for label, r in results if label == "flight 2")

@@ -122,7 +122,7 @@ from program_runner import (
     run_program,
 )
 from run_reporter import RunReporter
-from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, run_stairs
+from stairs_step import NoStairsTraversal, StairsOutcome, StairsTraversal, as_outcome, run_stairs
 from shared.schemas.bridge_status import ActiveRun
 from shared.schemas.commands import MISSION_OWNER_PREFIX, Command, NavGotoParams
 from shared.schemas.missions import CommandStep, NavStep, ProgramStep, WaitStep, WaitUntilStep
@@ -332,7 +332,7 @@ class ExecutorHost(Protocol):
         its release posture, then release `owner`'s hold (0.0.16)."""
         ...
 
-    async def stairs(self, step, owner: str, may_continue: Callable[[], bool]) -> StairsOutcome:
+    async def stairs(self, step, owner: str, may_continue: Callable[[], bool], resume=None) -> StairsOutcome:
         """One attempt at a Stairs step as `owner` (0.0.21). `may_continue()`
         is False once the run is paused or stopped."""
         ...
@@ -558,15 +558,18 @@ class _Effects:
         return await ex._host.wait_localised(
             run.owner, timeout_s, lambda: may_continue() and ex.step_may_dispatch(run.owner))
 
-    async def stairs(self, step) -> StairsOutcome:
+    async def stairs(self, step, resume=None) -> StairsOutcome:
         ex, run = self._ex, self._run
         problem = ex._watch_problem()
         if problem is not None:
             # As send(): the watch's check runs before a flight too.
             await ex._end_for(run, problem)
             return StairsOutcome("cancelled", problem)
-        return StairsOutcome(*await ex._host.stairs(
-            step, run.owner, lambda: ex.step_may_dispatch(run.owner)))
+        # `resume` (stairs_step RESUME ON A LANDING) only when set: a host
+        # that predates it still takes (step, owner, may_continue).
+        extra = {} if resume is None else {"resume": resume}
+        return as_outcome(await ex._host.stairs(
+            step, run.owner, lambda: ex.step_may_dispatch(run.owner), **extra))
 
     def log(self, entry: RunLogEntry) -> None:
         run = self._run
@@ -2453,7 +2456,7 @@ class BridgeExecutorHost(ExecutorHost):
     def stairs_unsupported_reason(self, robot_type: Optional[str]) -> Optional[str]:
         return self._stairs_traversal.unsupported_reason(robot_type)
 
-    async def stairs(self, step, owner: str, may_continue: Callable[[], bool]) -> StairsOutcome:
+    async def stairs(self, step, owner: str, may_continue: Callable[[], bool], resume=None) -> StairsOutcome:
         """One attempt at a Stairs step (stairs_step.run_stairs): the flight
         from this bridge's own zones file, the battery's new-work tier, the
         legs, the position; the leg switch and the flight go through
@@ -2476,6 +2479,7 @@ class BridgeExecutorHost(ExecutorHost):
             staircase_lookup=self._staircase_lookup,
             walk=lambda goal: self._stairs_walk(goal, owner),
             placements=self._building_placements,
+            resume=resume,
         )
 
     async def _stairs_walk(self, goal, owner: str) -> LegResult:

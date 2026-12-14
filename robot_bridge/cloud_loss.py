@@ -265,13 +265,15 @@ class CloudLossPolicy:
             return
         actions = []
         run = self._executor.active_run
-        held = self._executor.hold_for_cloud_loss(NAV_REASON) if self._finish_step else None
+        # An executor without the hold (an older one, a test's) ends the run as before.
+        hold = getattr(self._executor, "hold_for_cloud_loss", None) if self._finish_step else None
+        held = hold(NAV_REASON) if hold is not None else None
         if held is not None:
             self._held = held
             self._quiet_since = None
             actions.append(f"run {run.run_id}: the step in flight finishes (its own nav goal too), no new step "
                            "starts; the run pauses if the link is still down then")
-        elif (self._finish_step and run is not None and run.status == "paused"
+        elif (hold is not None and run is not None and run.status == "paused"
               and run.paused_for == "blocked"):
             actions.append(f"run {run.run_id} stays paused (blocked: {run.pause_reason})")
         else:
