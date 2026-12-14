@@ -426,9 +426,11 @@ ESTOP_STATE = "emergency"
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
 STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT, "rl"})
-# The gaits a flight is walked in (0.0.50; shared robot_capabilities quad
-# stairs_gaits): never flying_trot on a flight.
-STAIRS_GAITS = frozenset({WALK_GAIT, "rl"})
+# The gait every flight of stairs is walked in (0.0.50; shared
+# robot_capabilities quad stairs_gait): RL, always -- the operator's call
+# (2026-12-14). No step, run, mission or STAIRS_GAIT chooses another, and a
+# staircase is never walked in flying_trot or walk. Only quads climb.
+STAIRS_GAIT: str = capabilities_for("quad").stairs_gait or "rl"
 # The gaits a manual /joy drive keeps the robot in (joy_driver.JOY_GAITS).
 JOY_DRIVEN_GAITS = frozenset({WALK_GAIT, "flying_trot", "rl"})
 
@@ -525,13 +527,10 @@ class StairsConfig:
     enabled: bool = False
     speed_ratio: int = 10
     vx: float = 0.64
-    # The gait the staircase is walked in (STAIRS_GAIT, 2026-12-13): `walk`, or
-    # `rl` -- the robot's RL walking mode. Since mission gait control (0.0.50)
-    # only the fallback for a traverse that names none (a StairsStep from an
-    # older backend): traverse(gait=...) is the step's own. The controller
-    # puts the robot in the run's level gait when it is done (traverse
-    # level_gait / pending_level_gait; walk by default).
-    gait: str = WALK_GAIT
+    # No gait here: every staircase is walked in STAIRS_GAIT (rl, 0.0.50),
+    # and the device's STAIRS_GAIT setting is ignored (config.py). The
+    # controller puts the robot in the run's level gait when it is done
+    # (traverse level_gait / pending_level_gait; walk by default).
     # Ground speed along a flight, for the finishing deadline only -- NOT the
     # stick command. ~0.2 m/s is an estimate from 2026-11-29 (two ~2.7 m
     # flights and a landing in ~32 s of the 67 s climb), not a measurement.
@@ -662,11 +661,11 @@ class StairsController:
         # flight. None: the traverse's own level_gait. The mission host sets
         # it for a run's Stairs step (BridgeExecutorHost.stairs).
         self.pending_level_gait = pending_level_gait
-        # The traverse's flight gait and level gait (traverse(gait=...,
-        # level_gait=...)), and the gait the drive is sent in now.
-        self._gait: str = config.gait
+        # The flight gait (always STAIRS_GAIT), the traverse's level gait
+        # (traverse(level_gait=...)), and the gait the drive is sent in now.
+        self._gait: str = STAIRS_GAIT
         self._level_gait: str = WALK_GAIT
-        self._drive_gait: str = config.gait
+        self._drive_gait: str = STAIRS_GAIT
         self._odometry = odometry
         self._position = position
         self._posture = posture
@@ -766,12 +765,24 @@ class StairsController:
         if robot_type != "quad":
             # Wheel: `climb` is unmeasured. Unknown: cannot tell it is point-foot.
             return STAIRS_NOT_SUPPORTED_BY_SDK
-        return None
+        return self.drive_refusal()
+
+    def drive_refusal(self) -> Optional[str]:
+        """Why this controller's drive cannot walk a flight in STAIRS_GAIT, or
+        None. RL is driven on /joy only (drive_channel._pick never falls back
+        to gRPC for it), so a bridge with no /joy channel (DRIVE_CHANNEL=grpc)
+        is refused at the entry, before anything moves -- never discovered
+        at the first drive. A driver that cannot say (the controller's own
+        gRPC stream, the tests' fakes) is not refused here."""
+        why = getattr(self._driver, "refusal_for", None)
+        reason = why(STAIRS_GAIT) if callable(why) else None
+        if reason is None:
+            return None
+        return f"{STAIRS_NOT_SUPPORTED_BY_SDK}: stairs are climbed in {STAIRS_GAIT}, and {reason}"
 
     async def traverse(self, plan: StairsPlan, *, only_segment: Optional[int] = None,
                        fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None,
-                       standoff_m: Optional[float] = None, gait: Optional[str] = None,
-                       level_gait: Optional[str] = None) -> None:
+                       standoff_m: Optional[float] = None, level_gait: Optional[str] = None) -> None:
         """Walk `plan`. `only_segment` (STAIRS_MODE=hybrid, stairs_hybrid.py):
         walk that one flight of the plan and stop on the level ground past it
         -- no floor checks, no floor switch, no alignment (the caller does
@@ -785,16 +796,17 @@ class StairsController:
         live localised pose. `standoff_m`: the standoff that line-up chose
         (the flight's entry and climb checks start that much further back
         than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M.
-        `gait` (0.0.50): the gait the flights are walked in, the step's own
-        (None: StairsConfig.gait, STAIRS_GAIT); `level_gait`: the gait the
-        robot is put in on the level ground past it (None: walk), unless
+        Every flight is walked in STAIRS_GAIT (rl, 0.0.50), switched into
+        standing on level ground before the first riser. `level_gait`: the
+        gait the robot is put in on the level ground past it (None: walk), unless
         pending_level_gait() names another by then. Switched only standing on
         level ground, never on a flight, and not after a stop (the robot then
         stands in its gait; the next walk's own start switches it)."""
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
-        if gait is not None and gait not in STAIRS_GAITS:
-            raise RuntimeError(f"a staircase is walked in {' or '.join(sorted(STAIRS_GAITS))}, not {gait}")
+        why = self.drive_refusal()
+        if why is not None:
+            raise RuntimeError(why)
         segs = segments_of(plan)
         if not any(s.kind == "flight" for s in segs):
             raise RuntimeError("the staircase has no flight")
@@ -852,7 +864,7 @@ class StairsController:
                 "no live, localised pose to anchor the flight on")
         self._left_on_flight_carry = False
         self._reset()
-        self._gait = gait or self.config.gait
+        self._gait = STAIRS_GAIT
         self._level_gait = level_gait or WALK_GAIT
         self._drive_gait = self._gait
         self._segment_mode = segment_mode
@@ -1014,8 +1026,8 @@ class StairsController:
 
     async def drive_in(self, gait: Optional[str], switch: bool = True) -> None:
         """The gait run_primitives drives in outside a walk (0.0.50; the
-        hybrid's level-ground moves). `gait` (a line-up before a flight: that
-        flight's gait): the robot is switched into it standing first when it
+        hybrid's level-ground moves). `gait` (a line-up before a flight:
+        STAIRS_GAIT): the robot is switched into it standing first when it
         is in another gait /joy drives (not with `switch` False: the nav2
         walk's mover, whose first Nav2 goal switches). None (a level goal Nav2 could not
         reach): whatever gait /joy drives that the robot is in now, so nothing
@@ -1028,7 +1040,7 @@ class StairsController:
         except Exception:  # noqa: BLE001 -- unknown: the drive's own start decides
             sdk_state = None
         if gait is None:
-            self._drive_gait = sdk_state if sdk_state in JOY_DRIVEN_GAITS else self.config.gait
+            self._drive_gait = sdk_state if sdk_state in JOY_DRIVEN_GAITS else STAIRS_GAIT
             return
         self._drive_gait = gait
         if not switch or self._on_flight or self.left_on_flight:

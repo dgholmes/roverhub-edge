@@ -77,6 +77,18 @@ class ChannelStairsDrive:
     def mode(self) -> str:
         return getattr(self._drive, "mode", "grpc")
 
+    def refusal_for(self, gait: str) -> Optional[str]:
+        """Why a climb in `gait` can never go out on this channel, or None.
+        RL is the stick's alone (drive_channel._pick): with no /joy channel
+        (DRIVE_CHANNEL=grpc) it is refused, with no gRPC fallback. Whether
+        /joy is usable at this moment (the remote, the link) is the drive's
+        own check when it starts, on level ground. A drive that cannot say
+        (no `mode`) is not refused. DriveChannel has a /joy driver in every
+        mode but grpc (it refuses joy/auto without one)."""
+        if gait == "rl" and getattr(self._drive, "mode", None) == "grpc":
+            return "RL is driven on /joy only, and this bridge has no /joy channel (DRIVE_CHANNEL=grpc)"
+        return None
+
     def _predict_channel(self, gait: str) -> str:
         """The channel a drive starting now goes on (DriveChannel._pick's
         rule, read without starting one)."""

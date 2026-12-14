@@ -366,7 +366,8 @@ class JoyDriver:
 
     @staticmethod
     def _switches_into(gait: str, sdk_state: Optional[str]) -> bool:
-        """An RL drive (STAIRS_GAIT=rl) may start from walk or trot: the start
+        """An RL drive (every staircase, a run's rl legs, the operator's RL
+        drive) may start from walk or trot: the start
         switches the robot into rl first, as it does from balance_stand."""
         return gait in JOY_STICK_STATES and sdk_state in ("walk", "flying_trot")
 

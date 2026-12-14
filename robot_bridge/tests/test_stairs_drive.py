@@ -142,8 +142,8 @@ async def test_the_controller_climbs_through_the_bridge_drive_not_a_stream_of_it
     await run(rig)
     assert rig.adapter.streams == []                       # no gRPC stream of its own
     assert drive.setpoints and all(v[1] == 0.0 for v, _g, _s in drive.setpoints)   # never a crab
-    assert all(gait == "walk" for _v, gait, _s in drive.setpoints)
-    assert {s for _v, _g, s in drive.setpoints} == {"walk"}  # /joy is told the robot's own state
+    assert all(gait == "rl" for _v, gait, _s in drive.setpoints)
+    assert {s for _v, _g, s in drive.setpoints} == {"rl"}  # /joy is told the robot's own state
     assert [s[0] for s in rig.switched] == [1]
 
 
@@ -168,7 +168,7 @@ async def test_a_second_estop_holds_through_the_bridge_drive():
     await out["hold"]
     assert stopped.value.where == "flight" and "estop_hold" in stopped.value.detail
     assert drive.stops >= 1 and rig.world.v == STOPPED
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 # --- the flight drive (2026-12-13: the operator's remote drive) ---------------------------

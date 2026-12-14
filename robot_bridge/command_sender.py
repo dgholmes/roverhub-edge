@@ -816,9 +816,9 @@ class CommandSender:
         return ask(initiated_by) if ask is not None else None
 
     async def _set_run_gait(self, params: dict, robot_type: Optional[str]) -> None:
-        """SET_RUN_GAIT: the gaits checked against this robot type
-        (RobotCapabilities.nav_gaits / stairs_gaits) before the executor stores
-        them; a refusal stores nothing."""
+        """SET_RUN_GAIT: the level gait checked against this robot type
+        (RobotCapabilities.nav_gaits) before the executor stores it; a refusal
+        stores nothing. There is no stairs gait to set: stairs are always RL."""
         change = _validated(SetRunGaitParams, params, ())
         if robot_type is None:
             try:
@@ -830,10 +830,6 @@ class CommandSender:
             raise SdkExecutionError(
                 f"REJECTED_GAIT_NOT_FOR_ROBOT: a {robot_type or 'quad'} robot does not walk a route in "
                 f"{change.level}")
-        if change.stairs is not None and change.stairs not in caps.stairs_gaits:
-            raise SdkExecutionError(
-                f"REJECTED_GAIT_NOT_FOR_ROBOT: a {robot_type or 'quad'} robot does not climb stairs in "
-                f"{change.stairs}")
         try:
             self._require_mission_executor().set_run_gait(change)
         except MissionRejected as rejected:

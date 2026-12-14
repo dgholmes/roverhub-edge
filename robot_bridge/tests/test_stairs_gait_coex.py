@@ -1,6 +1,7 @@
-"""Mission gait control (0.0.50) on the COEX-style staircases: a staircase
-walked in RL, up and down, in every stairs mode, with the run's level gait
-flying_trot on the far side.
+"""Mission gait control (0.0.50) on the COEX-style staircases: every
+staircase is walked in RL (always -- no gait is passed, none can be), up and
+down, in every stairs mode, with the run's level gait flying_trot on the far
+side.
 
 Pins what the sims written for walk do not: every velocity sent while a foot
 is on a flight is RL, every Nav2 goal of the staircase is RL, nothing but RL
@@ -19,7 +20,8 @@ ALLOWED_ON_FLIGHT = {"rl", "balance_stand"}
 
 
 def walk_in_rl(sim):
-    """sim.start, with the staircase's gait RL and the level gait flying_trot;
+    """sim.start, with the level gait flying_trot (the staircase's gait is
+    not passed: it is always RL);
     records the gait of every velocity sent on a flight and of every goal."""
     on_flight_gaits = []
     goal_gaits = []
@@ -55,9 +57,9 @@ def walk_in_rl(sim):
     def start(the_plan):
         import asyncio
         if sim.mode == "controller":
-            return asyncio.ensure_future(sim.walk_obj.traverse(the_plan, gait="rl", level_gait="flying_trot"))
+            return asyncio.ensure_future(sim.walk_obj.traverse(the_plan, level_gait="flying_trot"))
         return asyncio.ensure_future(sim.walk_obj.traverse(the_plan, walk=sim.nav2, may_continue=sim.may_continue,
-                                                           gait="rl", level_gait="flying_trot"))
+                                                           level_gait="flying_trot"))
     sim.start = start
     return on_flight_gaits, goal_gaits, level_switches
 
@@ -67,6 +69,9 @@ def assert_rl_throughout(sim, on_flight_gaits, goal_gaits, level_switches):
     assert states <= ALLOWED_ON_FLIGHT, f"sent {states - ALLOWED_ON_FLIGHT} with a foot on a flight"
     assert set(on_flight_gaits) <= {"rl"}, f"drove a flight in {set(on_flight_gaits)}"
     assert set(goal_gaits) <= {"rl"}, f"a staircase goal in {set(goal_gaits)}"
+    # The exit into the level gait happened (states_on_flight above proves it
+    # was not on a flight; level_switches sees only the controller's calls).
+    assert sim.adapter.set_state_calls[-1:] == ["flying_trot"], sim.adapter.set_state_calls
     assert not any(level_switches), "switched to the level gait with a foot on a flight"
     # Not vacuous: the flights were driven (controller, hybrid) or walked as goals (nav2).
     assert on_flight_gaits or goal_gaits, "nothing recorded on the staircase"

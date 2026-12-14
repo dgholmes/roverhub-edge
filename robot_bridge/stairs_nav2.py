@@ -172,7 +172,7 @@ from stairs_alignment import (DETECT_DOWN_FROM_M, LEVEL_AT_M, AlignmentRefused, 
                                carry_polygon, carry_prior, descent_anchor, landing_far_side, landing_fit_problem,
                                landing_space,
                                plan_flights, plan_masks, reanchor_descent, walk_on_problem, walk_on_windows)
-from stairs_controller import StopDecision
+from stairs_controller import STAIRS_GAIT, StopDecision
 from stairs_level import LevelWatch, NoLevelBaseline, fresh_odometry, level_baseline
 from stairs_step import ENTRY_TOLERANCE_M, STAIRS_NOT_SUPPORTED_BY_SDK, StairsPlan, StairsStopped
 
@@ -299,8 +299,8 @@ class StairsGoal:
     # The NAV_GOTO's command id, when the walk must know it in advance: a goal
     # sent under a deferred E-Stop's finish (SafetyManager.admit_stairs_finish_goal).
     command_id: Optional[str] = None
-    # The gait the goal is walked in (0.0.50): the staircase's own, the same
-    # on every goal of it (_with_gait), so nothing switches between its goals.
+    # The gait the goal is walked in (0.0.50): STAIRS_GAIT (rl), the same on
+    # every goal of a staircase (_with_gait), so nothing switches between them.
     # None: walk (the host's _stairs_walk never lets a stairs goal take the
     # run's level gait).
     gait: Optional[str] = None
@@ -460,10 +460,9 @@ class Nav2StairsTraversal:
         # turns and short straights, which Nav2's 0.35 rad yaw tolerance
         # cannot make (LINE-UP). None: Nav2 goals only.
         self.mover = mover
-        # MISSION GAIT CONTROL (0.0.50): the staircase's gait (traverse's
-        # `gait`; None: walk), the level gait to leave it in, and the run's
-        # live level wish read at the exit (the mission host sets it).
-        self._stairs_gait: Optional[str] = None
+        # MISSION GAIT CONTROL (0.0.50): every staircase is walked in
+        # STAIRS_GAIT (rl); the level gait to leave it in, and the run's live
+        # level wish read at the exit (the mission host sets it).
         self._level_gait: Optional[str] = None
         self.pending_level_gait: Callable[[], Optional[str]] = lambda: None
         # Where the walk is, for a restart (the hybrid's; plain nav2: None).
@@ -1059,35 +1058,33 @@ class Nav2StairsTraversal:
         return None
 
     def _with_gait(self, goal: StairsGoal) -> StairsGoal:
-        """`goal` in the staircase's gait (MISSION GAIT CONTROL, 0.0.50):
-        every goal of a staircase -- the line-up, the flights, the landings,
-        the step-offs and the exit -- is walked in the one gait the traverse
-        was given (None: walk, as before), captured once at its foot. The
-        level gait the run walks on is the next leg's: that walk's own start
-        switches it standing, past the staircase."""
-        if goal.gait is not None:
+        """`goal` in STAIRS_GAIT (MISSION GAIT CONTROL, 0.0.50): every goal
+        of a staircase -- the line-up, the flights, the landings, the
+        step-offs and the exit -- is walked in RL, whatever gait it came
+        with. The level gait the run walks on is put back on the level ground
+        past a staircase walked to its end (_exit_into_level_gait), or by the
+        next walk's own start."""
+        if goal.gait == STAIRS_GAIT:
             return goal
-        return dataclasses.replace(goal, gait=getattr(self, "_stairs_gait", None) or "walk")
+        return dataclasses.replace(goal, gait=STAIRS_GAIT)
 
     async def traverse(self, plan: StairsPlan, *, walk: Optional[WalkFn] = None,
-                       may_continue: Callable[[], bool] = lambda: True, gait: Optional[str] = None,
+                       may_continue: Callable[[], bool] = lambda: True,
                        level_gait: Optional[str] = None) -> None:
-        """`gait` (0.0.50): the staircase's gait, on every goal and flight of
-        it; None: walk. `level_gait` is accepted for the traversal protocol;
-        the next leg switches into it (command_sender._switch_for_walk)."""
+        """Every goal and flight of the staircase in STAIRS_GAIT (rl, 0.0.50).
+        `level_gait`: the gait the robot is put in on the level ground past a
+        staircase walked to its end (None: walk), unless pending_level_gait()
+        names another by then (_exit_into_level_gait)."""
         if walk is None:
             raise RuntimeError("the nav2 stairs walk needs the host's leg path (no walker bound)")
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
-        if gait is not None and gait not in ("walk", "rl"):
-            raise RuntimeError(f"a staircase is walked in walk or rl, not {gait}")
-        self._stairs_gait = gait
         self._level_gait = level_gait
         drive_in = getattr(self.mover, "drive_in", None) if self.mover is not None else None
         if callable(drive_in):
-            # The line-up's turns and straights drive in the staircase's gait
-            # (the first Nav2 goal switches the robot into it, standing).
-            await drive_in(gait or "walk", switch=False)
+            # The line-up's turns and straights drive in STAIRS_GAIT (the
+            # first Nav2 goal switches the robot into it, standing).
+            await drive_in(STAIRS_GAIT, switch=False)
         outer_walk = walk
 
         async def walk(goal: StairsGoal):  # noqa: F811 -- every goal in the staircase's gait
@@ -1407,7 +1404,7 @@ class Nav2StairsTraversal:
         the traverse's level_gait, else walk) when the staircase was walked
         in another. Never under the E-Stop latch; a refusal is logged, never
         raised -- the next walk's own start switches standing."""
-        stairs = self._stairs_gait or "walk"
+        stairs = STAIRS_GAIT
         try:
             wanted = self.pending_level_gait()
         except Exception:  # noqa: BLE001 -- no wish readable: the traverse's own

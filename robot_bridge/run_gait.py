@@ -3,8 +3,8 @@ polyline helper its mid-leg re-issue needs.
 
 PRECEDENCE (spec 2026-12-14 section 5). Level ground: the operator's level
 override, else the leg's own gait (the backend resolved it: leg, mission,
-robot type). Stairs: the stairs override, else the step's gait, else the
-bridge's STAIRS_GAIT (the traversal's fallback). `plan_level` is the plan's
+robot type). Stairs: always RL (stairs_controller.STAIRS_GAIT) -- nothing
+here chooses a stairs gait, and no override exists. `plan_level` is the plan's
 current level gait -- the gait of the last NavStep the run started (None
 before the first, or from an older backend) -- for the walks the bridge builds
 itself: the walk home and a staircase's exit.
@@ -28,7 +28,6 @@ Point = Tuple[float, float]
 @dataclass
 class RunGait:
     level_override: Optional[str] = None
-    stairs_override: Optional[str] = None
     plan_level: Optional[str] = None
     pending: Optional[str] = None
 
@@ -38,29 +37,21 @@ class RunGait:
         walk's own default (command_sender._walk_gait)."""
         return self.level_override or step_gait
 
-    def stairs_for(self, step_gait: Optional[str]) -> Optional[str]:
-        """The gait a staircase whose own gait is `step_gait` is walked in.
-        None: the traversal's STAIRS_GAIT."""
-        return self.stairs_override or step_gait
-
     def current_level(self) -> Optional[str]:
         """The level gait the run walks on now: the override, else the plan's."""
         return self.level_for(self.plan_level)
 
-    def set(self, level: Optional[str], stairs: Optional[str], back_to_plan: bool) -> None:
-        """SET_RUN_GAIT. back_to_plan clears both overrides; a gait given
+    def set(self, level: Optional[str], back_to_plan: bool) -> None:
+        """SET_RUN_GAIT. back_to_plan clears the level override; a gait given
         beside it is then applied on top (the console never sends both)."""
         if back_to_plan:
             self.level_override = None
-            self.stairs_override = None
         if level is not None:
             self.level_override = level
-        if stairs is not None:
-            self.stairs_override = stairs
 
     def copy(self) -> "RunGait":
-        """The overrides alone, for a continued part (its plan starts afresh)."""
-        return RunGait(level_override=self.level_override, stairs_override=self.stairs_override)
+        """The override alone, for a continued part (its plan starts afresh)."""
+        return RunGait(level_override=self.level_override)
 
 
 def _nearest_on_segment(a: Point, b: Point, p: Point) -> Tuple[float, float, Point]:

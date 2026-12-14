@@ -12,7 +12,7 @@ import logging
 import math
 from typing import Any, Callable, Optional
 
-from stairs_controller import Odometry, StairsConfig, StairsController
+from stairs_controller import STAIRS_GAIT, Odometry, StairsConfig, StairsController
 from stairs_drive import ChannelStairsDrive
 from voice_lines import VoiceLines
 
@@ -196,7 +196,6 @@ def build_stairs_controller(
     controller = StairsController(
         adapter,
         StairsConfig(enabled=True, speed_ratio=config.stairs_speed_ratio, vx=config.stairs_vx,
-                     gait=getattr(config, "stairs_gait", "walk"),
                      climb_speed_mps=config.stairs_climb_speed_mps, yaw_sign=config.stairs_yaw_sign,
                      level_pitch_deg=getattr(config, "stairs_level_pitch_deg", 4.0),
                      level_hold_s=getattr(config, "stairs_level_hold_s", 0.5),
@@ -214,13 +213,17 @@ def build_stairs_controller(
         aligner=aligner,
     )
     adapter.state_guard = controller.state_refusal
-    logger.warning("STAIRS_ENABLED: the stairs controller is on (gait %s, drive %s, speed ratio %s, vx %s, yaw sign %+g, "
+    logger.warning("STAIRS_ENABLED: the stairs controller is on (gait %s -- always, drive %s, speed ratio %s, vx %s, yaw sign %+g, "
                    "level %s deg of the entry baseline for %s s, walk-on %s m)",
-                   controller.config.gait,
+                   STAIRS_GAIT,
                    f"channel {getattr(drive, 'mode', '?')}" if drive is not None else "own gRPC stream",
                    config.stairs_speed_ratio, config.stairs_vx, config.stairs_yaw_sign,
                    controller.config.level_pitch_deg, controller.config.level_hold_s,
                    controller.config.clear_top_m)
+    refusal = controller.drive_refusal()
+    if refusal is not None:
+        # Every Stairs step is refused at the entry, before anything moves.
+        logger.error("STAIRS_ENABLED, but every staircase will be refused: %s", refusal)
     return controller
 
 

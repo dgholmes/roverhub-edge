@@ -67,7 +67,7 @@ class FlightTraversal:
         return 20.0
 
     def state_refusal(self, target):
-        return "REJECTED_ON_STAIRS" if self.on_flight and target not in ("walk", "balance_stand") else None
+        return "REJECTED_ON_STAIRS" if self.on_flight and target not in ("walk", "rl", "balance_stand") else None
 
     def land(self):
         self.landed.set()
@@ -502,7 +502,7 @@ async def test_real_controller_take_over_past_the_deadline_hands_over_a_robot_he
     done = await take
     assert done.current_stage == "execution_completed", done.failure_reason
     assert safety.control_owner == "operator-1"
-    assert rig.adapter.states == ["walk", "balance_stand"]   # held standing on the flight, never `ready`
+    assert rig.adapter.states == ["rl", "balance_stand"]   # held standing on the flight, never `ready`
     assert sender.stairs_on_flight()   # still pitched: no automatic lie-down
 
 
@@ -511,7 +511,7 @@ async def test_real_controller_stop_all_motion_returns_at_the_hold_and_nothing_c
     rig.world.slow = 0.12
     await sender.stop_all_motion("low battery")
     assert rig.controller.engaged and sender.stairs_on_flight()
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
     rig.controller.request_stop("stop_mission")
     with pytest.raises(StairsStopped):
         await climb
@@ -570,12 +570,12 @@ async def test_a_second_estop_through_the_sender_holds_the_robot_standing_on_the
     assert second.result == {"held_on_flight": True}
     assert safety.estop_active                   # the latch stays
     # Stopped and stood on the flight: no `emergency`, no `ready`, motors on.
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
     assert rig.world.v == (0.0, 0.0, 0.0)
     streams = len(rig.adapter.streams)
     for _ in range(40):
         await rig.controller._sleep(1.0)
-    assert len(rig.adapter.streams) == streams and rig.adapter.states == ["walk", "balance_stand"]
+    assert len(rig.adapter.streams) == streams and rig.adapter.states == ["rl", "balance_stand"]
     assert "emergency" not in stub.set_state_calls
     assert rig.controller.state_dict()["phase"] == "safe_stopped"
     assert rig.controller.state_dict()["finishing_reason"].startswith("estop_hold")

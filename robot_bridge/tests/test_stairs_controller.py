@@ -279,9 +279,9 @@ async def test_climbs_a_two_flight_switchback_and_switches_floor():
     assert rig.phases()[0] == "entering"
     assert {"flight", "landing", "exiting"} <= set(rig.phases())
     assert rig.persisted[-1] is None and rig.controller.engaged is False
-    # Plain walk at the operator's ratio, put back after.
+    # RL (always) at the operator's ratio, put back after; walk past the top.
     assert rig.adapter.ratios == [10, 50]
-    assert rig.adapter.states == ["walk"]
+    assert rig.adapter.states == ["rl", "walk"]
     assert rig.suspended == ["off", "on"]
     # Never turns in place or reverses on a flight.
     assert all(vx > 0 for vx, _ in flight_samples(rig))
@@ -289,7 +289,7 @@ async def test_climbs_a_two_flight_switchback_and_switches_floor():
     # sequences than ticks.
     ticks = len(rig.world.log)
     assert len(rig.adapter.streams) < ticks / 10, (len(rig.adapter.streams), ticks)
-    assert all(gait == "walk" for _steps, gait in rig.adapter.streams)
+    assert all(gait == "rl" for _steps, gait in rig.adapter.streams)
 
 
 async def test_descends_the_same_staircase_reversed():
@@ -343,7 +343,7 @@ async def test_estop_on_a_flight_is_deferred_to_the_landing_then_cuts_the_motors
     assert refuse_emergency and refuse_ready
     assert stopped.value.trigger == "estop" and stopped.value.where == "landing"
     # The passive came on the landing, past the flight's top.
-    assert rig.adapter.states == ["walk", "emergency"]
+    assert rig.adapter.states == ["rl", "emergency"]
     assert rig.world.x >= 2.7
     assert "finishing" in rig.phases()
     assert rig.switched == []
@@ -376,7 +376,7 @@ async def test_estop_near_the_entry_is_not_deferred():
     assert decisions[0].deferred is False
     assert stopped.value.where == "entry"
     # The caller (command_sender) sends `emergency`, not the controller.
-    assert rig.adapter.states == ["walk"]
+    assert rig.adapter.states == ["rl"]
 
 
 async def test_estop_on_the_landing_is_immediate():
@@ -408,7 +408,7 @@ async def test_a_trigger_on_flight_one_finishes_to_the_landing(trigger):
     assert stopped.value.where == "landing" and stopped.value.trigger == trigger
     assert rig.world.x >= 2.7
     # Never lay down or cut on the stairs; the caller does that on level ground.
-    assert rig.adapter.states == ["walk"]
+    assert rig.adapter.states == ["rl"]
 
 
 async def test_stop_mission_on_the_last_flight_completes_the_staircase():
@@ -491,7 +491,7 @@ async def test_finishing_past_its_deadline_holds_standing_and_calls_for_help():
     assert stopped.value.where == "flight" and ("deadline" in stopped.value.detail
                                                 or "watchdog" in stopped.value.detail)
     # On a flight it holds standing, motors on: never `ready` there (spec 2026-12-12 s1).
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
     assert released[0].deferred and released[0].holding
     helps = [entry for entry in rig.voice.said if entry[1] == "stairs_help"]
     assert len(helps) >= 3 and all(ignore for _t, _k, ignore in helps)
@@ -511,7 +511,7 @@ async def test_a_fall_on_a_flight_holds_standing():
         await run(rig)
     assert stopped.value.where == "flight" and stopped.value.trigger == "stop_mission"
     # On a flight: stop and stand, never `ready` or `passive`.
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 async def test_lost_attitude_on_a_flight_holds_standing():
@@ -525,7 +525,7 @@ async def test_lost_attitude_on_a_flight_holds_standing():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert "lost_attitude" in stopped.value.detail
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 async def test_a_failed_floor_switch_holds_and_calls_for_help():
@@ -543,7 +543,7 @@ async def test_a_failed_floor_switch_holds_and_calls_for_help():
     assert "floor_switch_failed" in stopped.value.detail
     assert any(k == "stairs_help" for _t, k, _i in rig.voice.said)
     # Level ground at the top: the safe stop there is still `ready`, as before.
-    assert rig.adapter.states == ["walk", "ready"]
+    assert rig.adapter.states == ["rl", "ready"]
 
 
 # --- obstacles ------------------------------------------------------------------------------
@@ -611,7 +611,7 @@ async def test_a_second_estop_during_a_hold_holds_and_a_released_latch_starts_ov
     assert out["after_release"] is False
     assert out["again"].deferred and out["deferred_again"]
     # The hold's stand on the flight, the second press's stand again: never `emergency` or `ready`.
-    assert rig.adapter.states == ["walk", "balance_stand", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand", "balance_stand"]
     assert stopped.value.where == "flight" and stopped.value.trigger == "stop_mission"
     # It still calls for help after the second press, until the run is stopped.
     helps = [t for t, k, _i in rig.voice.said if k == "stairs_help"]
@@ -645,10 +645,10 @@ async def test_no_estop_cuts_on_the_flight_and_nothing_drives_after_a_second_pre
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     await out["cut"]
-    assert out["first"].deferred and out["states_before"] == ["walk"]   # one press: no cut
+    assert out["first"].deferred and out["states_before"] == ["rl"]   # one press: no cut
     assert out["x"] < 2.7                                              # still on flight 1
     # The second press stops the walk and stands it: motors on, no `emergency`, no `ready`.
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
     assert rig.world.v == (0.0, 0.0, 0.0)
     assert len(rig.adapter.streams) == out["streams"]                  # nothing driven after it
     assert out["state"]["phase"] == "safe_stopped" and out["state"]["estop_deferred"] is False
@@ -763,7 +763,7 @@ async def test_a_take_over_waiting_when_the_deadline_passes_gets_the_robot_witho
     await rig.task
     assert results == [False]                      # held on the flight: send it nothing
     assert stopped.value.where == "flight" and stopped.value.trigger == "take_control"
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
     # Released with the robot still pitched: nothing automatic may lie it down.
     assert rig.controller.left_on_flight
     assert rig.controller.state_refusal("ready")
@@ -825,8 +825,8 @@ async def test_an_estop_on_the_last_flight_cuts_at_the_top_then_the_floor_follow
         await run(rig)
     assert stopped.value.trigger == "estop" and "floor switched" in str(stopped.value)
     assert [floor for floor, _pose, _internal in rig.switched] == [1]
-    assert order == [("switch", ["walk", "emergency"])]      # cut first, swap after
-    assert rig.adapter.states == ["walk", "emergency"]       # nothing after its own emergency
+    assert order == [("switch", ["rl", "emergency"])]      # cut first, swap after
+    assert rig.adapter.states == ["rl", "emergency"]       # nothing after its own emergency
     assert rig.voice.said == []                               # no help call: it is cut on level ground
 
 
@@ -841,7 +841,7 @@ async def test_an_estop_at_the_top_whose_floor_swap_fails_says_so_and_calls_no_h
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert "floor NOT switched" in str(stopped.value) and "SET_FLOOR" in str(stopped.value)
-    assert rig.adapter.states == ["walk", "emergency"]
+    assert rig.adapter.states == ["rl", "emergency"]
     assert rig.voice.said == []
 
 
@@ -1298,7 +1298,7 @@ async def test_stuck_on_a_flight_stops_and_holds_standing():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert stopped.value.where == "flight" and stopped.value.detail.startswith("stuck")
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 # --- the flight drive: the operator's remote drive (2026-12-13, PICT 2F-3F) -----------------
@@ -1411,14 +1411,14 @@ async def test_forty_degrees_off_the_line_stops_and_holds_standing():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert stopped.value.where == "flight" and "deg off the flight" in stopped.value.detail
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 async def test_thirty_degrees_off_the_line_is_turned_back_not_stopped():
     rig = Rig()
     when_on_flight(rig, lambda: setattr(rig.world, "yaw", rig.world.yaw - math.radians(30.0)))
     await run(rig)
-    assert rig.switched and rig.adapter.states == ["walk"]
+    assert rig.switched and rig.adapter.states == ["rl", "walk"]
 
 
 async def test_no_height_change_on_the_flight_stops_even_while_moving():
@@ -1428,7 +1428,7 @@ async def test_no_height_change_on_the_flight_stops_even_while_moving():
     with pytest.raises(StairsStopped) as stopped:
         await run(rig)
     assert stopped.value.where == "flight" and "height unchanged" in stopped.value.detail
-    assert rig.adapter.states == ["walk", "balance_stand"]
+    assert rig.adapter.states == ["rl", "balance_stand"]
 
 
 async def test_slow_but_rising_on_the_flight_is_not_stuck():
@@ -1440,7 +1440,7 @@ async def test_slow_but_rising_on_the_flight_is_not_stuck():
         rig.at(rig.clock.t + 8.0, lambda: setattr(rig.world, "slow", 1.0))
     when_on_flight(rig, slow)
     await run(rig)
-    assert rig.switched and rig.adapter.states == ["walk"]
+    assert rig.switched and rig.adapter.states == ["rl", "walk"]
 
 
 async def test_a_stop_on_the_slower_descent_finishes_it_within_a_deadline_scaled_to_it():
@@ -1609,11 +1609,11 @@ async def test_a_top_out_that_bobs_over_the_climb_pitch_stops_with_its_hind_feet
     assert rig.adapter.states[-1] == "balance_stand" and "ready" not in rig.adapter.states
 
 
-async def test_stairs_gait_rl_climbs_in_rl_and_puts_the_robot_back_in_walk():
-    # STAIRS_GAIT=rl (2026-12-13): the operator compares the RL mode on the climb.
-    import dataclasses
+async def test_every_climb_is_rl_and_puts_the_robot_back_in_walk():
+    # Stairs are always RL (0.0.50, operator's call 2026-12-14): no config,
+    # step or run chooses another gait for a flight.
+    assert not hasattr(sc.StairsConfig(), "gait")
     rig = Rig()
-    rig.controller.config = dataclasses.replace(rig.controller.config, gait="rl")
     await run(rig)
     assert rig.adapter.states == ["rl", "walk"]
     assert rig.adapter.streams and all(gait == "rl" for _steps, gait in rig.adapter.streams)

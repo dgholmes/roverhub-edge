@@ -213,7 +213,10 @@ async def test_a_full_walk_passes_the_level_check_after_each_flight(make_config)
     await asyncio.wait_for(rig.walk(), 10)
     assert [g.kind for g in rig.walker.goals][-1] == "clear"
     assert not any("+" in g.label for g in rig.walker.goals)          # no extension needed
-    assert rig.adapter.set_state_calls == []
+    # Every goal in RL (stairs are always RL); the one switch is the exit into
+    # the level gait (walk) on the level ground past the staircase.
+    assert {g.gait for g in rig.walker.goals} == {"rl"}
+    assert rig.adapter.set_state_calls == ["walk"]
     # The flight lock was on for the flight goals and off at the end.
     assert rig.nav._supervisor.flight_lock is None
 
@@ -291,7 +294,7 @@ async def test_dwelling_at_each_goal_is_not_stuck_and_no_watchdog_fires(make_con
     rig.walker.dwell_s = 5.0
     await asyncio.wait_for(rig.walk(), 10)
     assert [g.kind for g in rig.walker.goals][-1] == "clear"
-    assert rig.adapter.set_state_calls == []
+    assert rig.adapter.set_state_calls == ["walk"]   # only the exit into the level gait
 
 
 async def test_stuck_on_a_flight_stops_and_holds(make_config):

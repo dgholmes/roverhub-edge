@@ -11,6 +11,17 @@ from joy_mapping import FORWARD_CURVE
 
 logger = logging.getLogger("robot_bridge.config")
 
+
+def _warn_stairs_gait_ignored() -> None:
+    """STAIRS_GAIT chose a staircase's gait until 0.0.50. Every flight is now
+    walked in rl, always (operator's call 2026-12-14, "irrespective of the
+    mode set"), so a device whose .env still sets it -- to anything, walk,
+    rl or a typo -- starts normally and is told once that it is ignored."""
+    value = os.environ.get("STAIRS_GAIT")
+    if value is not None:
+        logger.warning("STAIRS_GAIT=%s is ignored: every flight of stairs is walked in rl, always -- "
+                       "remove it from .env", value.strip() or "(empty)")
+
 # Resolved off __file__, never cwd: the vendor example only worked because it
 # was run from low_level/python, where "config/dds_config.yaml" is relative.
 # The bridge runs from robot_bridge/.
@@ -506,8 +517,9 @@ class BridgeConfig:
     # 10 and a forward stick of 0.64, plain `walk`.
     stairs_speed_ratio: int = 10
     stairs_vx: float = 0.64
-    # STAIRS_GAIT: walk (default) or rl, the gait a staircase is walked in.
-    stairs_gait: str = "walk"
+    # No STAIRS_GAIT (0.0.50): every staircase is walked in rl, always
+    # (stairs_controller.STAIRS_GAIT). A .env that still sets it is ignored
+    # with one warning at startup (_warn_stairs_gait_ignored).
     # Ground speed along a flight, for the finishing deadline only (an
     # estimate from 11-29's timings, not a measurement).
     stairs_climb_speed_mps: float = 0.2  # STAIRS_MODE=nav2: also each stairs goal's speed cap
@@ -593,8 +605,6 @@ class BridgeConfig:
             raise ValueError(f"STAIRS_ENABLED must be true or false, got {self.stairs_enabled!r}")
         if self.stairs_mode not in ("hybrid", "nav2", "controller"):
             raise ValueError(f"STAIRS_MODE must be hybrid, nav2 or controller, got {self.stairs_mode!r}")
-        if self.stairs_gait not in ("walk", "rl"):
-            raise ValueError(f"STAIRS_GAIT must be walk or rl, got {self.stairs_gait!r}")
         if not (10 <= self.stairs_speed_ratio <= 100):
             raise ValueError(f"STAIRS_SPEED_RATIO must be 10-100, got {self.stairs_speed_ratio!r}")
         for name, value, lo, hi in (
@@ -761,6 +771,7 @@ class BridgeConfig:
 
     @staticmethod
     def from_env() -> "BridgeConfig":
+        _warn_stairs_gait_ignored()
         env_site_id = os.environ.get("SITE_ID", "site-dev")
         site_id = _site_from_choice(env_site_id)
         if site_id == env_site_id:
@@ -895,7 +906,6 @@ class BridgeConfig:
             stairs_mode=os.environ.get("STAIRS_MODE", "hybrid").strip().lower() or "hybrid",
             stairs_speed_ratio=int(os.environ.get("STAIRS_SPEED_RATIO", "10")),
             stairs_vx=float(os.environ.get("STAIRS_VX", "0.64")),
-            stairs_gait=os.environ.get("STAIRS_GAIT", "walk").strip().lower() or "walk",
             stairs_climb_speed_mps=float(os.environ.get("STAIRS_CLIMB_SPEED_MPS", "0.2")),
             stairs_yaw_sign=float(os.environ.get("STAIRS_YAW_SIGN", "1")),
             stairs_level_pitch_deg=float(os.environ.get("STAIRS_LEVEL_PITCH_DEG", "4")),

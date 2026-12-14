@@ -1,5 +1,6 @@
 """Mission gait control, Task 6 (0.0.50): the run's gait override
-(SET_RUN_GAIT), applied to the legs and staircases a run walks.
+(SET_RUN_GAIT, level ground only), applied to the legs a run walks. Stairs
+are always RL: no stairs gait is set, stored, published or handed down.
 
 Against test_mission_executor's FakeHost (no CommandSender, no SDK): the leg's
 gait is what reaches host.navigate in step.goal.gait; the switch itself is
@@ -39,8 +40,8 @@ class GaitHost(FakeHost):
                 fut.set_result(("failed", reason, None))
                 self._pending.remove((label, fut))
 
-    async def stairs(self, step, owner, may_continue, gait=None, level_gait=None, pending_level_gait=None):
-        self.stairs_kwargs.append({"gait": gait, "level_gait": level_gait, "pending": pending_level_gait})
+    async def stairs(self, step, owner, may_continue, level_gait=None, pending_level_gait=None):
+        self.stairs_kwargs.append({"level_gait": level_gait, "pending": pending_level_gait})
         return await super().stairs(step, owner, may_continue)
 
 
@@ -58,8 +59,8 @@ def leg(waypoint, gait=None, path=None, max_s=60.0, retries=2):
                    goal=goal, maxSeconds=max_s, retries=retries)
 
 
-def stairs(block="st", gait=None):
-    return StairsStep(kind="stairs", blockId=block, label="Stairs", zoneId="s1", direction="up", gait=gait)
+def stairs(block="st"):
+    return StairsStep(kind="stairs", blockId=block, label="Stairs", zoneId="s1", direction="up")
 
 
 def set_gait(h, run_id=RUN, **kw):
@@ -77,13 +78,12 @@ async def finish_leg(h, waypoint, answer=("arrived", None, None)):
 def test_run_gait_precedence():
     g = RunGait()
     assert g.level_for("walk") == "walk" and g.level_for(None) is None
-    assert g.stairs_for("rl") == "rl" and g.stairs_for(None) is None
-    g.set("flying_trot", None, False)
-    assert g.level_for("walk") == "flying_trot" and g.stairs_for("rl") == "rl"
-    g.set(None, "walk", False)
-    assert g.level_for("walk") == "flying_trot" and g.stairs_for("rl") == "walk"
-    g.set(None, None, True)
-    assert (g.level_override, g.stairs_override) == (None, None)
+    g.set("flying_trot", False)
+    assert g.level_for("walk") == "flying_trot"
+    g.set(None, True)
+    assert g.level_override is None and g.level_for("walk") == "walk"
+    # No stairs override exists any more: stairs are always RL.
+    assert not hasattr(g, "stairs_override") and not hasattr(g, "stairs_for")
 
 
 def test_trim_path():
@@ -113,15 +113,15 @@ async def test_override_beats_step():
     assert h.ended() == ("completed", None)
 
 
-async def test_back_to_plan_clears_both():
+async def test_back_to_plan_clears_the_override():
     h = gait_harness()
     h.host.blocking.add("a")
     await h.ex.start(RUN, [cmd("a"), leg("wp-1", gait="flying_trot")], None)
     await settle()
-    set_gait(h, level="rl", stairs="walk")
-    assert (h.ex.active_run.gait_override, h.ex.active_run.stairs_gait_override) == ("rl", "walk")
+    set_gait(h, level="rl")
+    assert h.ex.active_run.gait_override == "rl"
     set_gait(h, back_to_plan=True)
-    assert (h.ex.active_run.gait_override, h.ex.active_run.stairs_gait_override) == (None, None)
+    assert h.ex.active_run.gait_override is None
     h.host.finish("a")
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
     assert h.host.leg_gaits == [("wp-1", "flying_trot")]
@@ -191,7 +191,7 @@ async def test_a_drawn_path_is_reissued_trimmed():
 async def test_change_on_flight_deferred():
     h = gait_harness()
     h.host.blocking.add("wp-2")
-    await h.ex.start(RUN, [leg("wp-1", gait="walk"), stairs(gait="rl"), leg("wp-2", gait="walk")], None)
+    await h.ex.start(RUN, [leg("wp-1", gait="walk"), stairs(), leg("wp-2", gait="walk")], None)
     await settle()
     assert h.ex.active_run.step_kind == "stairs"
     set_gait(h, level="flying_trot")
@@ -208,27 +208,36 @@ async def test_change_on_flight_deferred():
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
 
-async def test_stairs_change_next_flight_only():
+async def test_back_to_plan_on_stairs_is_pending_too():
+    """back_to_plan made on a staircase: the plan's level gait is what the
+    exit puts the robot in, at the floor past the staircase."""
     h = gait_harness()
-    await h.ex.start(RUN, [stairs("s1", gait="rl"), stairs("s2", gait="rl")], None)
+    h.host.blocking.update({"a", "wp-2"})
+    await h.ex.start(RUN, [leg("wp-1", gait="walk"), cmd("a"), stairs(), leg("wp-2", gait="walk")], None)
     await settle()
-    set_gait(h, stairs="walk")
-    # The staircase under way keeps the gait it started in.
-    assert h.host.stairs_kwargs[0]["gait"] == "rl"
-    h.host.finish("stairs:s1", ("done", None))
+    set_gait(h, level="flying_trot")          # during the action, before the staircase
+    h.host.finish("a")
     await settle()
-    assert h.host.stairs_kwargs[1]["gait"] == "walk"
-    h.host.finish("stairs:s2", ("done", None))
+    assert h.ex.active_run.step_kind == "stairs"
+    assert h.host.stairs_kwargs[0]["level_gait"] == "flying_trot"
+    set_gait(h, back_to_plan=True)
+    assert h.ex.active_run.gait_pending == "walk"
+    assert h.host.stairs_kwargs[0]["pending"]() == "walk"
+    assert h.host.stopped_legs == []
+    h.host.finish("stairs:st", ("done", None))
+    await settle()
+    assert h.ex.active_run.gait_pending is None
+    assert h.host.leg_gaits[-1] == ("wp-2", "walk")
+    await finish_leg(h, "wp-2")
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
 
-async def test_stairs_get_the_level_gait_of_the_last_leg():
+async def test_stairs_get_the_level_gait_of_the_last_leg_and_no_stairs_gait():
     h = gait_harness()
     await h.ex.start(RUN, [leg("wp-1", gait="flying_trot"), stairs()], None)
     await settle()
     kw = h.host.stairs_kwargs[0]
-    assert kw["gait"] is None and kw["level_gait"] == "flying_trot"
-    assert h.ex.active_run.planned_stairs_gait is None
+    assert kw["level_gait"] == "flying_trot" and "gait" not in kw
     h.host.finish("stairs:st", ("done", None))
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
@@ -289,8 +298,8 @@ async def test_program_run_level_refused():
         set_gait(h, level="rl")
     assert "a program has no walking legs" in err.value.message
     assert h.ex.active_run.gait_override is None
-    set_gait(h, stairs="walk")   # the program's Stairs blocks take it
-    assert h.ex.active_run.stairs_gait_override == "walk"
+    set_gait(h, back_to_plan=True)   # nothing to clear, nothing refused
+    assert h.ex.active_run.gait_override is None
     await h.ex.stop(RUN)
     await h.ex.wait_idle()
 
@@ -326,18 +335,18 @@ async def test_active_run_fields_published():
     h = gait_harness()
     h.host.blocking.add("wp-1")
     changes = h.changes
-    await h.ex.start(RUN, [leg("wp-1", gait="flying_trot"), stairs(gait="rl")], None)
+    await h.ex.start(RUN, [leg("wp-1", gait="flying_trot"), stairs()], None)
     await settle()
     run = h.ex.active_run
-    assert (run.planned_gait, run.gait_override, run.stairs_gait_override, run.gait_pending) == (
-        "flying_trot", None, None, None)
-    assert run.planned_stairs_gait == "rl"   # the next staircase's
+    assert (run.planned_gait, run.gait_override, run.gait_pending) == ("flying_trot", None, None)
+    # The stairs gait fields are gone from the wire (0.0.50).
+    assert not {"planned_stairs_gait", "stairs_gait_override"} & set(run.model_dump())
     before = h.changes
-    set_gait(h, stairs="walk")
-    assert h.changes > before and h.ex.active_run.stairs_gait_override == "walk"
+    set_gait(h, level="rl")
+    assert h.changes > before and h.ex.active_run.gait_override == "rl"
     assert changes <= h.changes
     await finish_leg(h, "wp-1")
-    assert h.ex.active_run.planned_stairs_gait == "rl"
+    assert not {"planned_stairs_gait", "stairs_gait_override"} & set(h.ex.active_run.model_dump())
     h.host.finish("stairs:st", ("done", None))
     await asyncio.wait_for(h.ex.wait_idle(), 2.0)
 
@@ -347,11 +356,11 @@ async def test_continued_part_keeps_override():
     h.host.blocking.add("a")
     await h.ex.start(RUN, [cmd("a"), leg("wp-1")], None)
     await settle()
-    set_gait(h, level="rl", stairs="walk")
+    set_gait(h, level="rl")
     await h.ex.stop(RUN)
     await h.ex.wait_idle()
     carried = h.ex._carried_gait_for(RUN, 2)
-    assert (carried.level_override, carried.stairs_override) == ("rl", "walk")
+    assert carried.level_override == "rl"
     assert h.ex._carried_gait_for(RUN, 1).level_override is None   # a first part starts clean
     assert h.ex._carried_gait_for("r2", 2).level_override is None  # another run's
 
@@ -365,9 +374,10 @@ async def test_set_run_gait_from_any_operator_is_stored(make_config):
     await b.start(walk("a"))
     assert b.executor.active_run is not None
     states = list(b.adapter.set_state_calls)
-    ack = await b.send("SET_RUN_GAIT", initiated_by="operator-elsewhere", params={"run_id": RUN, "stairs": "walk"})
+    ack = await b.send("SET_RUN_GAIT", initiated_by="operator-elsewhere",
+                       params={"run_id": RUN, "back_to_plan": True})
     assert ack.current_stage == "execution_completed", ack.failure_reason
-    assert b.executor.active_run.stairs_gait_override == "walk"
+    assert b.executor.active_run.gait_override is None
     # Stored, never a state change from here.
     assert b.adapter.set_state_calls == states
     await b.send("STOP_MISSION", params={"run_id": RUN})
@@ -379,14 +389,17 @@ async def test_set_run_gait_refusals(make_config):
     await b.start(walk("a"))
     level = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "level": "rl"})
     assert "a program has no walking legs" in (level.failure_reason or "")
-    stale = await b.send("SET_RUN_GAIT", params={"run_id": "old", "stairs": "rl"})
+    stale = await b.send("SET_RUN_GAIT", params={"run_id": "old", "back_to_plan": True})
     assert (stale.failure_reason or "").startswith("REJECTED_RUN_UNKNOWN")
     bad = await b.send("SET_RUN_GAIT", params={"run_id": RUN})
     assert (bad.failure_reason or "").startswith("REJECTED_INVALID_PARAMS")
+    # An older console's stairs-only change names no level gait: refused, nothing stored.
+    old = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "stairs": "walk"})
+    assert (old.failure_reason or "").startswith("REJECTED_INVALID_PARAMS")
     # A program may never carry it as a step.
-    own = await b.send("SET_RUN_GAIT", initiated_by=OWNER, params={"run_id": RUN, "stairs": "rl"})
+    own = await b.send("SET_RUN_GAIT", initiated_by=OWNER, params={"run_id": RUN, "back_to_plan": True})
     assert own.failure_reason and "REJECTED_NOT_ALLOWED_IN_MISSION" in own.failure_reason
-    assert b.executor.active_run.stairs_gait_override is None
+    assert b.executor.active_run.gait_override is None
     await b.send("STOP_MISSION", params={"run_id": RUN})
     await b.executor.wait_idle()
 
@@ -396,9 +409,9 @@ async def test_set_run_gait_passes_the_estop_latch(make_config):
     await b.start(walk("a"))
     await b.send("ESTOP")
     states = list(b.adapter.set_state_calls)
-    ack = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "stairs": "rl"})
+    ack = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "back_to_plan": True})
     assert ack.current_stage == "execution_completed", ack.failure_reason
-    assert b.executor.active_run.stairs_gait_override == "rl"
+    assert b.executor.active_run.gait_override is None
     assert b.adapter.set_state_calls == states
     await b.send("STOP_MISSION", params={"run_id": RUN})
     await b.executor.wait_idle()
@@ -408,10 +421,10 @@ async def test_set_run_gait_is_checked_against_the_robot_type(make_config):
     b = Bridge(make_config)
     b.adapter.robot_type = "wheel"
     await b.start(walk("a"))
-    stairs = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "stairs": "rl"})
-    assert (stairs.failure_reason or "").startswith("REJECTED_GAIT_NOT_FOR_ROBOT")
     level = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "level": "rl"})
     assert (level.failure_reason or "").startswith("REJECTED_GAIT_NOT_FOR_ROBOT")
+    trot = await b.send("SET_RUN_GAIT", params={"run_id": RUN, "level": "flying_trot"})
+    assert (trot.failure_reason or "").startswith("REJECTED_GAIT_NOT_FOR_ROBOT")
     await b.send("STOP_MISSION", params={"run_id": RUN})
     await b.executor.wait_idle()
 
@@ -449,9 +462,9 @@ def test_the_host_points_the_stairs_controller_at_the_runs_level_gait():
 
 
 async def test_a_stairs_goal_never_takes_the_runs_level_gait():
-    """The host's leg path for a staircase's Nav2 goals: the goal's own gait
-    (the staircase's), walk when it names none -- never the run's level gait,
-    which command_sender would give a goal naming none."""
+    """The host's leg path for a staircase's Nav2 goals: always RL, whatever
+    the goal names (or none) -- never the run's level gait, which
+    command_sender would give a goal naming none, and never walk."""
     from types import SimpleNamespace
 
     from mission_executor import BridgeExecutorHost
@@ -465,9 +478,10 @@ async def test_a_stairs_goal_never_takes_the_runs_level_gait():
     goal = SimpleNamespace(x=0.0, y=0.0, yaw=0.0, floor=0, label="g", tolerance_m=0.3, max_s=30.0,
                            max_speed_mps=None, command_id=None, gait=None)
     await host._stairs_walk(goal, OWNER)
-    goal.gait = "rl"
-    await host._stairs_walk(goal, OWNER)
-    assert sent == ["walk", "rl"]
+    for other in ("rl", "walk", "flying_trot"):
+        goal.gait = other
+        await host._stairs_walk(goal, OWNER)
+    assert sent == ["rl", "rl", "rl", "rl"]
 
 
 async def test_a_change_and_back_before_the_leg_wakes_reissues_nothing():
