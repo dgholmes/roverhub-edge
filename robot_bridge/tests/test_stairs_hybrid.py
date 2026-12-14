@@ -355,15 +355,17 @@ async def test_lost_with_no_odometry_pose_nothing_is_asked_in_the_map_frame(make
     assert all(r.source == "map" for label, r in results if label == "flight 2")
 
 
-@pytest.mark.parametrize("drift", [(0.2, -0.2, 0.0), (0.0, 0.0, 0.17), (-0.15, 0.2, -0.17)])
-async def test_an_odometry_drifted_prior_is_corrected_by_the_detection_not_trusted(make_config, drift):
+@pytest.mark.parametrize("drift,climbs", [((0.2, -0.2, 0.0), True), ((0.0, 0.0, 0.17), False),
+                                          ((-0.15, 0.2, -0.17), True)])
+async def test_an_odometry_drifted_prior_is_corrected_by_the_detection_not_trusted(make_config, drift, climbs):
     """Odometry ~0.3 m / 10 deg off by the landing: the prior it places is
     that far off the flight; the detector sees the real edge, it agrees
     within the odometry frame's tolerance, and the line-up's target is the
     detected edge (moved off the prior by about the drift), not the prior.
     (Drift also moves the map's landing under the planner: where that leaves
     no room to turn, the line-up refuses standing on the landing -- it is
-    never walked on the prior.)"""
+    never walked on the prior. A pure +10 deg yaw on the 1.43 m landing
+    does that today: the detection is right, the map's landing is not.)"""
     from test_stairs_live_scan import FakeLocalScan
     w0 = well(MEASURED_LANDING_M)
     sim = S.Sim(make_config, "hybrid", start=S.foot_of_flight_one(back=1.0, well=w0), well=w0, landing_grid=False,
@@ -388,7 +390,8 @@ async def test_an_odometry_drifted_prior_is_corrected_by_the_detection_not_trust
     turned = abs(math.degrees(S._wrap(det["heading_map_rad"] - prior.ascent_heading)))
     assert moved >= 0.1 or turned >= 5.0, "the detection is the prior: the drift was not seen"
     exc = task.exception()
-    if exc is None:
+    assert (exc is None) == climbs, exc
+    if climbs:
         assert w.floor == S.UPPER
         second = [r for label, r in results if label == "flight 2"][-1]
         assert second.source == "lidar"
