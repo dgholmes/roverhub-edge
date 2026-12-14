@@ -1,0 +1,885 @@
+#!/usr/bin/python3
+"""roverhub-net: the one root helper for network changes on the edge computer.
+
+    sudo -n /usr/local/sbin/roverhub-net request     (the bridge; JSON on stdin)
+    sudo -n /usr/local/sbin/roverhub-net setup       (Phase 3: the phone page's user)
+    roverhub-net switch-run <to-uuid> <from-uuid|->  (only the transient unit)
+
+Installed root-owned 0755 by scripts/install_robot_network.sh, with the sudoers
+file /etc/sudoers.d/roverhub-net (`env_reset`, one fixed command line per
+caller). Design: the root repo's docs/superpowers/specs/
+2026-12-14-robot-network-status-wifi-and-hotspot-design.md, section 8.3.
+
+Everything a caller asks comes as ONE JSON object on stdin (at most 4096
+bytes), never in argv, so no SSID or password reaches argv or the sudo log.
+The answer is one JSON line on stdout: {ok, code?: "REJECTED_...", message, ...}.
+Exit 0 ok, 1 refused, 2 bad usage.
+
+The request (`request` mode; the bridge writes it):
+  {"op": "add", "ssid", "security": "wpa-psk"|"sae"|"open", "hidden": bool,
+   "sealed": {v, kid, epk_b64, iv_b64, ct_b64} (required unless open),
+   "robot_id" (required with sealed: the AAD's robot id), "initiated_by"?}
+  {"op": "remove", "ssid", "initiated_by"?}
+  {"op": "switch", "ssid", "initiated_by"?}
+  {"op": "scan"}
+`setup` mode (Phase 3) allows add/scan/switch, and only there may add carry a
+plain "password" instead of "sealed".
+
+What it leaves for the bridge (no secret in any of them):
+  /etc/roverhub/wifi-saved.json   0644  {"version": 1, "networks": {"<profile>":
+                                         {"ssid", "added_by", "added_at"}}}
+  /etc/roverhub/wifi-last-change  0644  JSON, WifiChangeRecord's fields:
+                                         from_ssid, to_ssid, at, outcome, reason, by
+It reads /etc/roverhub/wifi-key.pem (root 0600), the robot's WiFi key.
+
+The password exists only in this process's memory and in the profile's
+keyfile (/etc/NetworkManager/system-connections/roverhub-wifi-<n>.nmconnection,
+root 0600), which `nmcli connection load` reads. It is never in an argument,
+never printed, never logged, never in an exception message. Profiles are
+addressed by UUID only, so no name or SSID is ever in an nmcli option position.
+
+Test hooks, honoured only when not running as root (sudo's env_reset drops
+them anyway): ROVERHUB_NMCLI, ROVERHUB_SYSTEMD_RUN, ROVERHUB_ETC (stands in for
+/etc/roverhub; the keyfiles then go to $ROVERHUB_ETC/system-connections).
+
+Uses only the stdlib and `cryptography` APIs present in 3.4.8 (the device's
+system python3-cryptography on Ubuntu 22.04).
+"""
+import base64
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid as uuidlib
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, List, Optional
+
+MAX_STDIN = 4096
+SSID_MAX_BYTES = 32
+REASON_MAX = 300
+OWN_PROFILE = re.compile(r"^roverhub-wifi-[0-9]+$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+ROBOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # never a '|': the AAD's separator
+KID_RE = re.compile(r"^[0-9a-f]{16}$")
+PLAIN_SSID_RE = re.compile(r"^[A-Za-z0-9_.-]([A-Za-z0-9_. -]*[A-Za-z0-9_.-])?$")
+SECURITIES = ("wpa-psk", "sae", "open")
+WIFI_TYPE = "802-11-wireless"
+
+SWITCH_UNIT = "roverhub-wifi-switch"
+SWITCH_DELAY_S = 5
+SWITCH_UP_BOUND_S = 30          # nmcli -w: the bound on `connection up`
+SWITCH_REACH_WAIT_S = 60        # then "WiFi reaches a console" for up to this
+SWITCH_POLL_S = 2
+PENDING_S = 120                 # a requested/switching record younger than this is pending
+NMCLI_TIMEOUT_S = 10
+SCAN_TIMEOUT_S = 20
+BRIDGE_UNIT = "roverhub-bridge"
+
+SEALED_INFO_PREFIX = "roverhub-wifi-v1|"
+SEALED_KEYS = {"v", "kid", "epk_b64", "iv_b64", "ct_b64"}
+
+OPS = {"request": ("add", "remove", "switch", "scan"), "setup": ("add", "scan", "switch")}
+KEYS = {
+    "add": {"op", "ssid", "security", "hidden", "sealed", "password", "robot_id", "initiated_by"},
+    "remove": {"op", "ssid", "initiated_by"},
+    "switch": {"op", "ssid", "initiated_by"},
+    "scan": {"op"},
+}
+
+INVALID = "REJECTED_INVALID_PARAMS"
+SEALED_FOR_ANOTHER_KEY = "REJECTED_WIFI_SEALED_FOR_ANOTHER_KEY"
+UNAVAILABLE = "REJECTED_WIFI_UNAVAILABLE"
+
+REACH_INSTALLED = Path("/usr/local/lib/roverhub/reach.py")
+
+
+class Refused(Exception):
+    """A refusal with a REJECTED_* code. The message is fixed text, never a
+    value from the request (and never a password)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+# --- where things are, and how outside commands run ------------------------------
+
+def _is_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)  # Windows has none: not root (tests)
+    return geteuid is not None and geteuid() == 0
+
+
+@dataclass
+class Paths:
+    etc: Path = Path("/etc/roverhub")
+    nm_dir: Path = Path("/etc/NetworkManager/system-connections")
+
+    @property
+    def key(self) -> Path:
+        return self.etc / "wifi-key.pem"
+
+    @property
+    def saved(self) -> Path:
+        return self.etc / "wifi-saved.json"
+
+    @property
+    def last_change(self) -> Path:
+        return self.etc / "wifi-last-change"
+
+    @property
+    def lock(self) -> Path:
+        return self.etc / ".roverhub-net.lock"
+
+
+def _run(argv, input=None, timeout=None) -> "subprocess.CompletedProcess[str]":
+    env = dict(os.environ, LC_ALL="C.UTF-8")  # English messages, UTF-8 names
+    try:
+        return subprocess.run(argv, input=input, capture_output=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "timed out")
+    except OSError:
+        return subprocess.CompletedProcess(argv, 127, "", "could not run")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+@dataclass
+class Ctx:
+    paths: Paths = field(default_factory=Paths)
+    runner: Callable = _run
+    now: Callable[[], datetime] = _utcnow
+    sleep: Callable[[float], None] = time.sleep
+    reaches: Optional[Callable[[str], bool]] = None   # "WiFi reaches a console" through iface
+    nmcli: str = "nmcli"
+    systemd_run: str = "systemd-run"
+    systemctl: str = "systemctl"
+
+    def __post_init__(self):
+        if self.reaches is None:
+            self.reaches = default_reaches
+
+    @classmethod
+    def from_environment(cls) -> "Ctx":
+        paths, nmcli, srun = Paths(), "nmcli", "systemd-run"
+        if not _is_root():  # the test hooks; never honoured as root
+            etc = os.environ.get("ROVERHUB_ETC")
+            if etc:
+                paths = Paths(etc=Path(etc), nm_dir=Path(etc) / "system-connections")
+            nmcli = os.environ.get("ROVERHUB_NMCLI") or nmcli
+            srun = os.environ.get("ROVERHUB_SYSTEMD_RUN") or srun
+        return cls(paths=paths, nmcli=nmcli, systemd_run=srun)
+
+    def nm(self, *args, timeout=NMCLI_TIMEOUT_S):
+        return self.runner([self.nmcli, *args], timeout=timeout)
+
+
+# --- "WiFi reaches a console" (net_failover/reach.py, Task 9) ---------------------
+
+def load_reach():
+    """The reach module: the installed copy on a device, else the repo's
+    (<script dir>/../net_failover/reach.py). As root, a copy that is not
+    root-owned or is group/world-writable is never loaded. None if neither."""
+    here = Path(os.path.realpath(__file__)).parent
+    for path in (REACH_INSTALLED, here.parent / "net_failover" / "reach.py"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if _is_root() and (st.st_uid != 0 or st.st_mode & 0o022):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("roverhub_reach", str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            continue
+    return None
+
+
+def default_reaches(iface: str) -> bool:
+    """False when there is no reach module: a switch then reverts, "no internet"."""
+    module = load_reach()
+    if module is None or not iface:
+        return False
+    try:
+        return bool(module.wifi_reaches_console(iface))
+    except Exception:
+        return False
+
+
+# --- sealing ------------------------------------------------------------------------
+
+def _b64(value) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError("not base64")
+    return base64.b64decode(value.encode("ascii"), validate=True)
+
+
+def _open(sealed, priv_pem: bytes, robot_id: str, ssid: str) -> str:
+    # cryptography 3.4.8 still requires `backend` on these calls; newer
+    # versions accept and ignore it. Pass it everywhere for the device.
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    if not isinstance(sealed, dict) or set(sealed) != SEALED_KEYS:
+        raise ValueError("shape")
+    if type(sealed["v"]) is not int or sealed["v"] != 1:
+        raise ValueError("version")
+    kid = sealed["kid"]
+    if not isinstance(kid, str) or not KID_RE.match(kid):
+        raise ValueError("kid")
+    backend = default_backend()
+    priv = serialization.load_pem_private_key(priv_pem, password=None, backend=backend)
+    if not isinstance(priv, ec.EllipticCurvePrivateKey) or priv.curve.name != "secp256r1":
+        raise ValueError("key")
+    own_spki = priv.public_key().public_bytes(serialization.Encoding.DER,
+                                              serialization.PublicFormat.SubjectPublicKeyInfo)
+    if not hmac.compare_digest(hashlib.sha256(own_spki).hexdigest()[:16], kid):
+        raise ValueError("kid")
+    epk_der, iv, ct = _b64(sealed["epk_b64"]), _b64(sealed["iv_b64"]), _b64(sealed["ct_b64"])
+    if len(iv) != 12 or len(ct) < 17:
+        raise ValueError("lengths")
+    epk = serialization.load_der_public_key(epk_der, backend=backend)
+    if not isinstance(epk, ec.EllipticCurvePublicKey) or epk.curve.name != "secp256r1":
+        raise ValueError("epk")
+    info = (SEALED_INFO_PREFIX + robot_id + "|" + ssid).encode("utf-8")
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=epk_der, info=info,
+               backend=backend).derive(priv.exchange(ec.ECDH(), epk))
+    return AESGCM(key).decrypt(iv, ct, info).decode("utf-8")
+
+
+def open_sealed(sealed: dict, priv_pem: bytes, robot_id: str, ssid: str) -> str:
+    """The password sealed to this robot's key for this robot id and SSID
+    (spec section 8.1). Any failure at all -- another key, robot or SSID, a
+    wrong kid, a bad field, a failed tag -- is the same refusal, with no cause
+    attached, so nothing from inside the failure can reach output."""
+    failed = False
+    try:
+        return _open(sealed, priv_pem, robot_id, ssid)
+    except Exception:
+        failed = True
+    if failed:
+        raise Refused(SEALED_FOR_ANOTHER_KEY,
+                      "the password was sealed for another key, robot or network") from None
+    raise AssertionError("unreachable")
+
+
+# --- validating the request ---------------------------------------------------------
+
+def _check_ssid(value) -> str:
+    if not isinstance(value, str):
+        raise Refused(INVALID, "ssid must be a string")
+    try:
+        n = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise Refused(INVALID, "ssid must be valid UTF-8") from None
+    if not 1 <= n <= SSID_MAX_BYTES:
+        raise Refused(INVALID, f"ssid must be 1..{SSID_MAX_BYTES} bytes of UTF-8")
+    if any(unicodedata.category(c) == "Cc" for c in value):
+        raise Refused(INVALID, "ssid must not contain control characters")
+    return value
+
+
+def _check_text(value, what: str, max_len: int = 128) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= max_len \
+            or any(unicodedata.category(c) == "Cc" for c in value):
+        raise Refused(INVALID, f"{what} must be 1..{max_len} characters, no control characters")
+    return value
+
+
+def _check_sealed_shape(sealed) -> dict:
+    if not isinstance(sealed, dict) or set(sealed) != SEALED_KEYS:
+        raise Refused(INVALID, "sealed must have exactly v, kid, epk_b64, iv_b64, ct_b64")
+    if type(sealed["v"]) is not int or sealed["v"] != 1:
+        raise Refused(INVALID, "sealed.v must be 1")
+    if not isinstance(sealed["kid"], str) or not KID_RE.match(sealed["kid"]):
+        raise Refused(INVALID, "sealed.kid must be 16 lowercase hex characters")
+    for name, cap in (("epk_b64", 128), ("iv_b64", 32), ("ct_b64", 256)):
+        if not isinstance(sealed[name], str) or not 1 <= len(sealed[name]) <= cap:
+            raise Refused(INVALID, f"sealed.{name} must be a base64 string of at most {cap} characters")
+    return sealed
+
+
+def validate_request(obj, mode: str) -> dict:
+    """The whole request checked before anything is done. Raises Refused."""
+    if mode not in OPS:
+        raise Refused(INVALID, "unknown mode")
+    if not isinstance(obj, dict):
+        raise Refused(INVALID, "the request must be one JSON object")
+    op = obj.get("op")
+    if not isinstance(op, str) or op not in OPS[mode]:
+        raise Refused(INVALID, f"op must be one of {', '.join(OPS[mode])}")
+    unknown = set(obj) - KEYS[op]
+    if unknown:
+        raise Refused(INVALID, f"unknown field(s) for {op}: {', '.join(sorted(unknown))[:200]}")
+    req = {"op": op}
+    if op == "scan":
+        return req
+    if "ssid" not in obj:
+        raise Refused(INVALID, "ssid is required")
+    req["ssid"] = _check_ssid(obj["ssid"])
+    req["initiated_by"] = _check_text(obj.get("initiated_by"), "initiated_by")
+    if op != "add":
+        return req
+
+    security = obj.get("security")
+    if security not in SECURITIES:
+        raise Refused(INVALID, "security must be wpa-psk, sae or open")
+    hidden = obj.get("hidden", False)
+    if type(hidden) is not bool:
+        raise Refused(INVALID, "hidden must be true or false")
+    req.update(security=security, hidden=hidden, sealed=None, password=None, robot_id=None)
+    has_sealed, has_password = obj.get("sealed") is not None, "password" in obj
+    if has_password and mode != "setup":
+        raise Refused(INVALID, "a password may only arrive sealed")
+    if security == "open":
+        if has_sealed or has_password:
+            raise Refused(INVALID, "an open network has no password")
+        return req
+    if mode == "setup":
+        if has_sealed or not isinstance(obj.get("password"), str):
+            raise Refused(INVALID, f"a {security} network needs a password")
+        req["password"] = obj["password"]
+        return req
+    if not has_sealed:
+        raise Refused(INVALID, f"a {security} network needs sealed")
+    req["sealed"] = _check_sealed_shape(obj["sealed"])
+    robot_id = obj.get("robot_id")
+    if not isinstance(robot_id, str) or not ROBOT_ID_RE.match(robot_id):
+        raise Refused(INVALID, "robot_id is required with sealed: letters, digits, '.', '_' and '-'")
+    req["robot_id"] = robot_id
+    return req
+
+
+def _no_duplicates(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            raise ValueError("duplicate key")
+        seen[k] = v
+    return seen
+
+
+def _no_constants(_name):
+    raise ValueError("not JSON")
+
+
+def read_request(stream) -> object:
+    data = stream.read(MAX_STDIN + 1)
+    if len(data) > MAX_STDIN:
+        raise Refused(INVALID, f"the request is larger than {MAX_STDIN} bytes")
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates,
+                          parse_constant=_no_constants)
+    except (ValueError, UnicodeDecodeError):
+        raise Refused(INVALID, "the request must be one JSON object") from None
+
+
+# --- the keyfile ------------------------------------------------------------------
+
+def _check_psk(psk) -> str:
+    """WPA: 8..63 printable ASCII, or a raw 64-hex-digit key. The same bounds
+    for SAE (NetworkManager's psk property). Printable ASCII only, so nothing
+    can break a keyfile line; the message never echoes the value."""
+    ok = isinstance(psk, str) and (
+        (len(psk) == 64 and all(c in "0123456789abcdefABCDEF" for c in psk))
+        or (8 <= len(psk) <= 63 and all(0x20 <= ord(c) <= 0x7E for c in psk)))
+    if not ok:
+        raise Refused(INVALID, "a WiFi password is 8..63 printable ASCII characters, or 64 hex digits")
+    return psk
+
+
+def _keyfile_escape(value: str) -> str:
+    # GKeyFile string escapes: a backslash, and every space as \s (a leading
+    # or trailing one would otherwise be trimmed). The value is printable
+    # ASCII by _check_psk, so there is no newline, tab or CR to escape.
+    return value.replace("\\", "\\\\").replace(" ", "\\s")
+
+
+def _ssid_value(ssid: str) -> str:
+    """The keyfile's ssid= value: plain only for a name of letters, digits,
+    '_', '.', '-' and inner spaces with at least one letter; anything else
+    (';', '=', a backslash, a leading or trailing space, non-ASCII, all
+    digits) in keyfile's byte-list form, `104;105;`, never escaped by hand."""
+    if PLAIN_SSID_RE.match(ssid) and re.search(r"[A-Za-z]", ssid):
+        return ssid
+    return "".join(f"{b};" for b in ssid.encode("utf-8"))
+
+
+def keyfile_text(name: str, ssid: str, security: str, psk: Optional[str], hidden: bool,
+                 uuid: Optional[str] = None) -> str:
+    """A NetworkManager keyfile (spec section 8.3): autoconnect, priority 0,
+    WiFi power saving off (powersave=2), route metric 600."""
+    if not re.match(r"^[A-Za-z0-9._-]{1,64}$", name):
+        raise Refused(INVALID, "bad profile name")
+    if uuid is not None and not re.match(r"^[A-Za-z0-9-]{1,64}$", uuid):
+        raise Refused(INVALID, "bad profile uuid")
+    _check_ssid(ssid)
+    if security not in SECURITIES:
+        raise Refused(INVALID, "security must be wpa-psk, sae or open")
+    if security == "open" and psk is not None:
+        raise Refused(INVALID, "an open network has no password")
+    lines = ["[connection]", f"id={name}"]
+    if uuid:
+        lines.append(f"uuid={uuid}")
+    lines += ["type=wifi", "autoconnect=true", "autoconnect-priority=0", "",
+              "[wifi]", "mode=infrastructure", f"ssid={_ssid_value(ssid)}",
+              f"hidden={'true' if hidden else 'false'}", "powersave=2", ""]
+    if security != "open":
+        lines += ["[wifi-security]", f"key-mgmt={security}", f"psk={_keyfile_escape(_check_psk(psk))}", ""]
+    lines += ["[ipv4]", "method=auto", "route-metric=600", "", "[ipv6]", "method=auto", ""]
+    return "\n".join(lines)
+
+
+def profile_name(ssid: str, existing: List[str]) -> str:
+    """The first free roverhub-wifi-<n>. (The SSID is not part of the name:
+    names are what nmcli lists, and an SSID may be anything.)"""
+    taken = set(existing)
+    n = 1
+    while f"roverhub-wifi-{n}" in taken:
+        n += 1
+    return f"roverhub-wifi-{n}"
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+    """A temp file in the same directory -- dot-prefixed and .tmp, which
+    NetworkManager's keyfile plugin ignores -- created 0600 with O_EXCL
+    (mkstemp), then renamed over `path`. On any failure the temp is removed
+    and `path` is untouched."""
+    fd, tmp = tempfile.mkstemp(prefix=".roverhub-net-", suffix=".tmp", dir=str(path.parent))
+    try:
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_profile(dir: Path, name: str, text: str, runner: Optional[Callable] = None,
+                  nmcli: str = "nmcli") -> Path:
+    """Write the keyfile root 0600 (temp + rename), then `nmcli connection
+    load <path>`. No nmcli argument carries the password. If NetworkManager
+    will not load it, the previous file is put back (or the new one removed),
+    so no unloaded keyfile with a password is left behind."""
+    runner = runner or _run
+    path = Path(dir) / f"{name}.nmconnection"
+    try:
+        previous = path.read_bytes()
+    except OSError:
+        previous = None
+    _atomic_write(path, text.encode("utf-8"), 0o600)
+    r = runner([nmcli, "connection", "load", str(path)], timeout=NMCLI_TIMEOUT_S)
+    if r.returncode != 0:
+        try:
+            if previous is None:
+                path.unlink()
+            else:
+                _atomic_write(path, previous, 0o600)
+                runner([nmcli, "connection", "load", str(path)], timeout=NMCLI_TIMEOUT_S)
+        except OSError:
+            pass
+        raise Refused(UNAVAILABLE, "NetworkManager did not accept the new profile")
+    return path
+
+
+# --- NetworkManager ----------------------------------------------------------------
+
+def split_terse(line: str) -> List[str]:
+    """One line of `nmcli -t`: ':' separates, '\\:' and '\\\\' are escapes."""
+    fields, cur, i = [], [], 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if c == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    fields.append("".join(cur))
+    return fields
+
+
+@dataclass
+class Profile:
+    name: str
+    uuid: str
+    active: bool
+    ssid: str
+
+    @property
+    def own(self) -> bool:
+        return bool(OWN_PROFILE.match(self.name))
+
+
+def list_connections(ctx: Ctx) -> List[List[str]]:
+    r = ctx.nm("-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show")
+    if r.returncode != 0:
+        raise Refused(UNAVAILABLE, "NetworkManager did not answer")
+    return [f for f in (split_terse(x) for x in r.stdout.splitlines() if x) if len(f) == 4]
+
+
+def list_wifi(ctx: Ctx, rows: Optional[List[List[str]]] = None) -> List[Profile]:
+    out = []
+    for name, uuid, kind, active in rows if rows is not None else list_connections(ctx):
+        if kind != WIFI_TYPE or not UUID_RE.match(uuid):
+            continue
+        r = ctx.nm("-t", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid)
+        if r.returncode != 0:
+            raise Refused(UNAVAILABLE, "NetworkManager did not answer")
+        ssid = "".join(split_terse(r.stdout.rstrip("\n")))
+        out.append(Profile(name=name, uuid=uuid, active=active == "yes", ssid=ssid))
+    return out
+
+
+def wifi_device(ctx: Ctx) -> str:
+    r = ctx.nm("-t", "-f", "DEVICE,TYPE", "device", "status")
+    for f in (split_terse(x) for x in r.stdout.splitlines() if x):
+        if len(f) == 2 and f[1] == "wifi":
+            return f[0]
+    return ""
+
+
+def bridge_connected(ctx: Ctx) -> bool:
+    r = ctx.runner([ctx.systemctl, "show", BRIDGE_UNIT, "-p", "StatusText", "--value"], timeout=NMCLI_TIMEOUT_S)
+    return r.returncode == 0 and "broker=connected" in r.stdout
+
+
+# --- the files the bridge reads ----------------------------------------------------
+
+def _write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, (json.dumps(obj, sort_keys=True) + "\n").encode("utf-8"), 0o644)
+
+
+def read_saved(paths: Paths) -> dict:
+    try:
+        data = json.loads(paths.saved.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("networks"), dict):
+            return {"version": 1, "networks": data["networks"]}
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "networks": {}}
+
+
+def read_last_change(paths: Paths) -> Optional[dict]:
+    try:
+        data = json.loads(paths.last_change.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_last_change(paths: Paths, record: dict) -> None:
+    rec = dict(record)
+    if rec.get("reason"):
+        rec["reason"] = " ".join(str(rec["reason"]).split())[:REASON_MAX]
+    _write_json(paths.last_change, rec)
+
+
+def _record(ctx: Ctx, from_ssid, to_ssid, outcome, reason=None, by=None) -> None:
+    write_last_change(ctx.paths, {"from_ssid": from_ssid, "to_ssid": to_ssid, "at": ctx.now().isoformat(),
+                                  "outcome": outcome, "reason": reason, "by": by})
+
+
+def _change_pending(ctx: Ctx) -> bool:
+    rec = read_last_change(ctx.paths)
+    if rec and rec.get("outcome") in ("requested", "switching"):
+        try:
+            age = (ctx.now() - datetime.fromisoformat(rec["at"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            age = None
+        if age is not None and 0 <= age < PENDING_S:
+            return True
+    for suffix in (".timer", ".service"):
+        r = ctx.runner([ctx.systemctl, "is-active", "--quiet", SWITCH_UNIT + suffix], timeout=NMCLI_TIMEOUT_S)
+        if r.returncode == 0:
+            return True
+    return False
+
+
+@contextmanager
+def _locked(paths: Paths):
+    try:
+        import fcntl
+    except ImportError:  # Windows (tests): no lock
+        yield
+        return
+    paths.etc.mkdir(parents=True, exist_ok=True)
+    with open(paths.lock, "a") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+# --- the operations ---------------------------------------------------------------
+
+def robot_id_for(req: dict) -> str:
+    """The robot id bound into the seal's AAD: the bridge's own ROBOT_ID, sent
+    in the request. (One place, so a root-owned source can replace it.)"""
+    return req["robot_id"]
+
+
+def op_add(ctx: Ctx, req: dict) -> dict:
+    ssid, security = req["ssid"], req["security"]
+    rows = list_connections(ctx)
+    profiles = list_wifi(ctx, rows)
+    same = [p for p in profiles if p.ssid == ssid]
+    if any(not p.own for p in same):
+        raise Refused("REJECTED_WIFI_SAVED_BY_HAND", "a network with this name was already saved by hand")
+    psk = None
+    if security != "open":
+        if req.get("password") is not None:
+            psk = req["password"]
+        else:
+            try:
+                priv_pem = ctx.paths.key.read_bytes()
+            except OSError:
+                raise Refused(UNAVAILABLE, "this robot has no WiFi key (install_robot_network.sh)") from None
+            psk = open_sealed(req["sealed"], priv_pem, robot_id_for(req), ssid)
+    own = same[0] if same else None
+    existing = [r[0] for r in rows]
+    try:
+        existing += [p.stem for p in ctx.paths.nm_dir.glob("*.nmconnection")]
+    except OSError:
+        pass
+    name = own.name if own else profile_name(ssid, existing)
+    text = keyfile_text(name, ssid, security, psk, req["hidden"], uuid=own.uuid if own else str(uuidlib.uuid4()))
+    psk = None
+    write_profile(ctx.paths.nm_dir, name, text, runner=ctx.runner, nmcli=ctx.nmcli)
+    text = None
+    for extra in same[1:]:  # an SSID has one roverhub-wifi-* profile
+        ctx.nm("connection", "delete", "uuid", extra.uuid)
+    saved = read_saved(ctx.paths)
+    for extra in same[1:]:
+        saved["networks"].pop(extra.name, None)
+    saved["networks"][name] = {"ssid": ssid, "added_by": req.get("initiated_by"),
+                               "added_at": ctx.now().isoformat()}
+    _write_json(ctx.paths.saved, saved)
+    return {"ok": True, "message": f"saved {ssid}", "saved": ssid, "profile": name}
+
+
+def op_remove(ctx: Ctx, req: dict) -> dict:
+    ssid = req["ssid"]
+    same = [p for p in list_wifi(ctx) if p.ssid == ssid]
+    if not same:
+        raise Refused("REJECTED_WIFI_NOT_SAVED", "no saved network has this name")
+    if any(p.active for p in same):
+        raise Refused("REJECTED_WIFI_IN_USE", "the robot is on this network now")
+    if _change_pending(ctx):
+        raise Refused("REJECTED_WIFI_CHANGE_PENDING", "a WiFi change is under way")
+    saved = read_saved(ctx.paths)
+    for p in same:
+        if ctx.nm("connection", "delete", "uuid", p.uuid).returncode != 0:
+            raise Refused(UNAVAILABLE, "NetworkManager did not remove the network")
+        saved["networks"].pop(p.name, None)
+    _write_json(ctx.paths.saved, saved)
+    return {"ok": True, "message": f"forgot {ssid}", "forgotten": ssid}
+
+
+def _security_of(flags: str) -> str:
+    words = flags.split()
+    if not words or words == ["--"]:
+        return "open"
+    if any(w.startswith("802.1X") or w == "WEP" for w in words):
+        return "other"
+    if any(w in ("WPA1", "WPA2", "WPA") for w in words):
+        return "wpa-psk"
+    if "WPA3" in words or "SAE" in words:
+        return "sae"
+    return "other"
+
+
+def op_scan(ctx: Ctx, req: dict) -> dict:
+    r = ctx.nm("-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "yes",
+               timeout=SCAN_TIMEOUT_S)
+    if r.returncode != 0:
+        raise Refused(UNAVAILABLE, "the WiFi scan failed")
+    seen = {}
+    for f in (split_terse(x) for x in r.stdout.splitlines() if x):
+        if len(f) != 4 or not f[1]:
+            continue  # a hidden network has no name to show
+        try:
+            signal = int(f[2])
+        except ValueError:
+            signal = None
+        entry = {"ssid": f[1], "signal_pct": signal, "security": _security_of(f[3]), "in_use": f[0] == "*"}
+        old = seen.get(f[1])
+        if old is None or (signal or -1) > (old["signal_pct"] or -1):
+            entry["in_use"] = entry["in_use"] or bool(old and old["in_use"])
+            seen[f[1]] = entry
+        elif entry["in_use"]:
+            old["in_use"] = True
+    networks = sorted(seen.values(), key=lambda e: -(e["signal_pct"] or -1))
+    return {"ok": True, "message": f"{len(networks)} networks in range", "networks": networks}
+
+
+def op_switch(ctx: Ctx, req: dict) -> dict:
+    ssid = req["ssid"]
+    profiles = list_wifi(ctx)
+    target = [p for p in profiles if p.ssid == ssid]
+    if not target:
+        raise Refused("REJECTED_WIFI_NOT_SAVED", "no saved network has this name")
+    if any(p.active for p in target):
+        raise Refused(INVALID, "the robot is on this network already")
+    if _change_pending(ctx):
+        raise Refused("REJECTED_WIFI_CHANGE_PENDING", "a WiFi change is under way")
+    to = sorted(target, key=lambda p: not p.own)[0]
+    active = [p for p in profiles if p.active]
+    frm = active[0] if active else None
+    ctx.runner([ctx.systemctl, "reset-failed", SWITCH_UNIT + ".service", SWITCH_UNIT + ".timer"],
+               timeout=NMCLI_TIMEOUT_S)
+    r = ctx.runner([ctx.systemd_run, "--unit", SWITCH_UNIT, "--collect", "--quiet",
+                    f"--on-active={SWITCH_DELAY_S}", "--timer-property=AccuracySec=100ms",
+                    "--description=RoverHub WiFi switch (from the console)",
+                    os.path.realpath(__file__), "switch-run", to.uuid, frm.uuid if frm else "-"],
+                   timeout=NMCLI_TIMEOUT_S)
+    if r.returncode != 0:
+        raise Refused(UNAVAILABLE, "could not schedule the switch (systemd-run failed); nothing changed")
+    _record(ctx, frm.ssid if frm else None, ssid, "requested", by=req.get("initiated_by"))
+    return {"ok": True, "message": f"switching to {ssid} in {SWITCH_DELAY_S} s", "switching": True, "ssid": ssid}
+
+
+def _up_failure_reason(r) -> str:
+    text = f"{r.stdout} {r.stderr}".lower()
+    if "no-secrets" in text or "secrets were required" in text or "802.1x" in text or "802-1x" in text:
+        return "wrong password"
+    if "ip configuration" in text or "ip-config" in text or "dhcp" in text:
+        return "no DHCP"
+    return "could not join"
+
+
+def switch_run(ctx: Ctx, to_uuid: str, from_uuid: Optional[str]) -> dict:
+    """The switch itself, as the transient unit runs it (root, never through
+    sudo): up the new profile, bounded; then up to 60 s for "WiFi reaches a
+    console" through the new WiFi while the bridge still reports
+    broker=connected. It does not wait for a bridge reconnect: through the
+    tunnel the bridge's socket is on wg0 and WireGuard roams. On failure the
+    old profile comes back and the record says why."""
+    profiles = {p.uuid: p for p in list_wifi(ctx)}
+    to = profiles.get(to_uuid)
+    old = profiles.get(from_uuid) if from_uuid else None
+    rec = read_last_change(ctx.paths) or {}
+    by = rec.get("by") if rec.get("outcome") == "requested" else None
+    to_ssid = to.ssid if to else (rec.get("to_ssid") or "")
+    from_ssid = old.ssid if old else rec.get("from_ssid")
+    if to is None:
+        _record(ctx, from_ssid, to_ssid, "refused", "the network is no longer saved", by)
+        return {"ok": False, "code": "REJECTED_WIFI_NOT_SAVED", "message": "the network is no longer saved"}
+    _record(ctx, from_ssid, to_ssid, "switching", by=by)
+    r = ctx.nm("-w", str(SWITCH_UP_BOUND_S), "connection", "up", "uuid", to_uuid, timeout=SWITCH_UP_BOUND_S + 10)
+    if r.returncode != 0:
+        reason = _up_failure_reason(r)
+    else:
+        iface = wifi_device(ctx)
+        deadline = ctx.now().timestamp() + SWITCH_REACH_WAIT_S
+        reached = False
+        while True:
+            try:
+                reach = bool(ctx.reaches(iface))
+            except Exception:
+                reach = False
+            reached = reached or reach
+            if reach and bridge_connected(ctx):
+                _record(ctx, from_ssid, to_ssid, "switched", by=by)
+                return {"ok": True, "message": f"switched to {to_ssid}"}
+            if ctx.now().timestamp() >= deadline:
+                break
+            ctx.sleep(SWITCH_POLL_S)
+        reason = "the bridge did not reconnect" if reached else "no internet"
+    if old is not None:
+        ctx.nm("-w", str(SWITCH_UP_BOUND_S), "connection", "up", "uuid", old.uuid, timeout=SWITCH_UP_BOUND_S + 10)
+    _record(ctx, from_ssid, to_ssid, "reverted", reason, by)
+    return {"ok": False, "code": "REJECTED_WIFI_SWITCH_REVERTED", "message": f"reverted: {reason}"}
+
+
+OP_FUNCS = {"add": op_add, "remove": op_remove, "switch": op_switch, "scan": op_scan}
+
+
+# --- main ---------------------------------------------------------------------------
+
+USAGE = ("usage: roverhub-net request|setup   (one JSON object on stdin)\n"
+         "       roverhub-net switch-run <to-uuid> <from-uuid|->   (the transient unit only)\n")
+
+
+def _emit(stream, obj: dict) -> None:
+    stream.write(json.dumps(obj, sort_keys=True) + "\n")
+    stream.flush()
+
+
+def main(argv=None, stdin=None, stdout=None, stderr=None, ctx: Optional[Ctx] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    if argv in (["request"], ["setup"]):
+        mode = argv[0]
+    elif len(argv) == 3 and argv[0] == "switch-run" and UUID_RE.match(argv[1]) \
+            and (argv[2] == "-" or UUID_RE.match(argv[2])):
+        mode = "switch-run"
+    else:
+        stderr.write(USAGE)
+        return 2
+    try:
+        ctx = ctx or Ctx.from_environment()
+        if mode == "switch-run":
+            result = switch_run(ctx, argv[1], None if argv[2] == "-" else argv[2])
+            _emit(stdout, result)
+            return 0 if result["ok"] else 1
+        stdin = stdin if stdin is not None else sys.stdin.buffer
+        req = validate_request(read_request(stdin), mode)
+        with _locked(ctx.paths):
+            result = OP_FUNCS[req["op"]](ctx, req)
+        req = None
+        _emit(stdout, result)
+        return 0
+    except Refused as r:
+        _emit(stdout, {"ok": False, "code": r.code, "message": r.message})
+        return 1
+    except Exception:
+        # Never the exception's text: it could carry anything the process held.
+        _emit(stdout, {"ok": False, "code": UNAVAILABLE, "message": "the network helper failed"})
+        stderr.write("roverhub-net: internal error (details withheld)\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
