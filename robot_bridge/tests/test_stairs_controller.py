@@ -1109,19 +1109,25 @@ async def test_a_landing_that_bobs_past_the_level_hold_ends_the_flight_before_th
 
 async def test_blocked_on_the_landing_stops_within_seconds_instead_of_pushing_on():
     # Nose-up against the glass never reads level enough: no progress for
-    # LANDING_NO_PROGRESS_S with the tail clear of the step ends the flight
-    # there (level ground), not 8 s of full stick into the wall.
+    # LANDING_NO_PROGRESS_S with the tail clear of the step stops it there,
+    # not 8 s of full stick into the wall. Reading 12 deg it was never seen
+    # settled off the top (TOP-OUT SETTLED, 2026-12-14): held standing ON
+    # the flight, never counted on level ground.
     rig = Rig()
     rig.world.pitch_fn = bobbing_landing(on_glass_deg=12.0, glass_from=0.2)
     wall_at(rig, 2.7 + 0.6)
     marks = mark_phases(rig)
     release_any_hold(rig)
-    await run(rig)
-    _p, _i, x_landing, _y, t_landing = first(marks, "landing")
-    assert x_landing == pytest.approx(2.7 + 0.6, abs=0.02)
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and "top_out_unconfirmed" in stopped.value.detail
+    assert not any(m[0] == "landing" for m in marks)
+    _p, _i, x_held, _y, t_held = first(marks, "safe_stopped")
+    assert x_held == pytest.approx(2.7 + 0.6, abs=0.02)
     reached = next(t for (t, _on, _vx, _w), (x, y, _v, _ww) in zip(rig.world.log, rig.world.track, strict=False)
                    if x >= 2.7 + 0.6 - 1e-6 and abs(y) < 0.6)
-    assert t_landing - reached <= LANDING_NO_PROGRESS_S + 1.0
+    assert t_held - reached <= LANDING_NO_PROGRESS_S + 1.0
+    assert "ready" not in rig.adapter.states
 
 
 async def test_a_level_dip_shorter_than_the_hold_does_not_end_the_flight():
@@ -1485,15 +1491,21 @@ async def test_a_top_out_that_ends_against_the_glass_is_recorded_for_the_landing
         # never a stop on level ground; held standing.
         await run(rig)
     assert not seen
+    # Against the glass with the hind feet clear and the body seen settled
+    # walking off the top (TOP-OUT SETTLED): a blocked stop on level ground.
+    # (The glass between the hind-clear minimum and the bound; a long
+    # walk-on so nothing else ends the flight first.)
+    import dataclasses
     rig2 = Rig()
-    rig2.world.pitch_fn = bobbing_landing(on_glass_deg=12.0, glass_from=0.2)
-    wall_at(rig2, 2.7 + 0.6)
+    rig2.controller.config = dataclasses.replace(rig2.controller.config, clear_top_m=1.0)
+    rig2.world.pitch_fn = bobbing_landing()
+    wall_at(rig2, 2.7 + 0.45)
     ends = []
     when(rig2, lambda: rig2.controller._phase == "landing", lambda: ends.append(rig2.controller.flight_end))
     release_any_hold(rig2)
     await run(rig2)
     [end] = ends[:1]
-    assert end.segment == 0 and end.blocked and end.past_m == pytest.approx(0.6, abs=0.03)
+    assert end.segment == 0 and end.blocked and end.past_m == pytest.approx(0.45, abs=0.03)
 
 
 async def test_going_down_the_walk_off_still_clears_the_hind_feet_and_stops_there():
@@ -1571,8 +1583,11 @@ async def test_a_top_out_that_bobs_over_the_climb_pitch_stops_with_its_hind_feet
     # TOP-OUT STOP, the 21:44 run: off the top the body bobbed over
     # CLIMB_PITCH_DEG now and then, so it never settled for LEVEL_HOLD_S,
     # the walk-on never began, and it walked on until the glass 0.61 m past
-    # the end stopped it -- no room left to turn. Now: off the top, reading
-    # level, the hind feet clear (0.48 m) -- stop.
+    # the end stopped it -- no room left to turn. dc3f84d stopped it at the
+    # 0.48 m bound on one reading under CLIMB_PITCH_DEG and counted it level.
+    # Now (TOP-OUT SETTLED, 2026-12-14) a body never seen settled is never
+    # counted off the flight: it stops (here the glass, within seconds) and
+    # holds standing on the flight -- never laid down.
     rig = Rig()
     base = pitch_1129("up")
 
@@ -1585,10 +1600,13 @@ async def test_a_top_out_that_bobs_over_the_climb_pitch_stops_with_its_hind_feet
     wall_at(rig, 2.7 + 0.61)
     marks = mark_phases(rig)
     release_any_hold(rig)
-    await run(rig)
-    _p, _i, x_landing, _y, _t = first(marks, "landing")
-    assert 2.7 + HIND_CLEAR_M <= x_landing <= 2.7 + HIND_CLEAR_M + 0.05 + 0.1
-    assert max(x for x, y, _v, _w in rig.world.track if abs(y) < 0.6) < 2.7 + 0.61 - 0.03
+    with pytest.raises(StairsStopped) as stopped:
+        await run(rig)
+    assert stopped.value.where == "flight" and "top_out_unconfirmed" in stopped.value.detail
+    assert not any(m[0] == "landing" for m in marks)
+    _p, _i, x_held, _y, _t = first(marks, "safe_stopped")
+    assert 2.7 + HIND_CLEAR_M <= x_held <= 2.7 + 0.61 + 1e-6
+    assert rig.adapter.states[-1] == "balance_stand" and "ready" not in rig.adapter.states
 
 
 async def test_stairs_gait_rl_climbs_in_rl_and_puts_the_robot_back_in_walk():

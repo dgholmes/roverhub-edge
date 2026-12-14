@@ -788,6 +788,17 @@ CLOSE_ENOUGH_ALONG_M = 0.25
 # PICT flight: two 67 deg turns and 0.36 m walked) -- so the robot steps on nearer
 # the centre line, away from the rail. Otherwise it is done as before.
 CHEAP_TRY_COST_M = 1.3
+# CLOSE ENOUGH ONLY WHEN SEEN (2026-12-14): the close-enough ruling above
+# judges the error against the target; when no detector (lidar, camera,
+# depth) saw the flight in the try just made, that error is only believed --
+# from the map, or odometry while the localiser is lost (2026-12-13 23:14,
+# PICT flight 2: lost, detect_stairs not_seen) -- and may be anything. So
+# close enough is taken only with `seen=True` from the caller (a detection of
+# the flight after the last try); otherwise refused, standing, saying why.
+
+
+_UNSEEN_CLOSE = (" -- close enough by the believed pose, but no detector saw the flight after the last try "
+                 "(the error is from the map or odometry, not measured): refused, standing")
 
 
 def _along_words(along: float) -> str:
@@ -817,7 +828,11 @@ class AlignmentLoop:
         self.standoff: Optional[float] = None
 
     def update(self, robot_pose: Pose, target: StairTarget,
-               free_space: Optional[FreeSpace] = None) -> AlignmentDecision:
+               free_space: Optional[FreeSpace] = None, seen: Optional[bool] = None) -> AlignmentDecision:
+        """`seen`: whether a detector saw the flight (the target) after the
+        try just made -- True only for a detection there; None (the caller
+        does not say) and False are "not seen": the error is believed, not
+        measured, and close enough is refused (CLOSE ENOUGH ONLY WHEN SEEN)."""
         space = free_space if free_space is not None else self.free_space
         prm = self.params
         if self.standoff is not None:
@@ -830,25 +845,32 @@ class AlignmentLoop:
                 return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
         if self.iteration >= self.max_iterations:
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)
-            if self._close_enough(along, lat, dyaw):
+            close = self._close_enough(along, lat, dyaw)
+            if close and seen is True:
                 # The tries ran out, but a line-up was walked and the robot
-                # is inside what the walkers accept at a flight's foot: go
-                # (2026-12-13 22:23, PICT flight 2: refused +0.02 m / +2.3
-                # deg off, only the along error past its 0.08 m).
+                # is inside what the walkers accept at a flight's foot, as a
+                # detector saw it: go (2026-12-13 22:23, PICT flight 2:
+                # refused +0.02 m / +2.3 deg off, only the along error past
+                # its 0.08 m).
                 return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
             ref = AlignmentRefusal("iterations_exhausted",
                                    f"still {lat:+.2f} m off the centre line, {math.degrees(dyaw):+.1f} deg and "
-                                   f"{_along_words(along)} after {self.iteration} tries")
+                                   f"{_along_words(along)} after {self.iteration} tries"
+                                   + (_UNSEEN_CLOSE if close else ""))
             return AlignmentDecision("refuse", None, along, lat, math.degrees(dyaw), self.iteration, ref)
         res = plan_alignment(robot_pose, target, space, footprint=self.footprint, params=prm,
                              approach=self.approach)
         self.iteration += 1
         if isinstance(res, AlignmentRefusal):
             along, lat, dyaw = alignment_error(robot_pose, target, self.standoff or prm.standoff_m)
-            if self._close_enough(along, lat, dyaw):
+            close = self._close_enough(along, lat, dyaw)
+            if close and seen is True:
                 # A line-up already walked, no further plan, and the robot is
-                # inside what the walkers accept at a flight's foot: go.
+                # inside what the walkers accept at a flight's foot, as a
+                # detector saw it: go.
                 return AlignmentDecision("done", None, along, lat, math.degrees(dyaw), self.iteration)
+            if close:
+                res = AlignmentRefusal(res.reason, res.detail + _UNSEEN_CLOSE)
             return AlignmentDecision("refuse", None, along, lat, math.degrees(dyaw), self.iteration, res)
         self.standoff = res.standoff_m
         along, lat, dyaw = alignment_error(robot_pose, target, res.standoff_m)
