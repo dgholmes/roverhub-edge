@@ -479,10 +479,12 @@ def test_reacher_from_module_separates_no_target_from_failure():
         def tcp_through(self, iface, host, port):
             return self.ok
     m = Mod()
-    reacher = nf.reacher_from(m)
+    clock = [0.0]
+    reacher = nf.reacher_from(m, monotonic=lambda: clock[0])
     assert reacher("wlan0") is False
     m.ok = True
     assert reacher("wlan0") is True
+    clock[0] += 10                  # past the success cache
     m.target = None
     assert reacher("wlan0") is None
 
@@ -578,3 +580,45 @@ def test_check_prints_the_reach_result(monkeypatch, capsys, module, expect):
     nf.check(Settings.from_env({"WIFI_CHECK": "reach"}))
     out = capsys.readouterr().out
     assert expect in out and "WiFi decides   :" in out and "WIFI_CHECK=reach" in out
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_reach_success_is_reused_for_10_s():
+    m, clock = _Reach(("10.0.10.117", 1884), True), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    assert reacher("wlan0") is True and len(m.calls) == 1
+    for step in range(9):                       # rounds at +1 .. +9.9 s: no new connect
+        clock.t += 1.1 if step < 8 else 0.9
+        assert reacher("wlan0") is True
+    assert len(m.calls) == 1
+    clock.t = 1000.0 + 10.0                     # 10 s old: checked again
+    m.ok = False
+    assert reacher("wlan0") is False and len(m.calls) == 2
+
+
+def test_reach_failure_is_re_probed_the_next_round():
+    m, clock = _Reach(("10.0.10.117", 1884), False), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    assert reacher("wlan0") is False
+    clock.t += 1
+    assert reacher("wlan0") is False
+    clock.t += 1
+    m.ok = True
+    assert reacher("wlan0") is True
+    assert len(m.calls) == 3                    # every failing round connects
+
+
+def test_reach_cache_is_not_fooled_by_a_clock_going_back():
+    m, clock = _Reach(("h", 1), True), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    reacher("wlan0")
+    clock.t -= 5
+    reacher("wlan0")
+    assert len(m.calls) == 2

@@ -481,6 +481,7 @@ def look(settings: Settings) -> Snapshot:
 
 REACH_INSTALLED = Path("/usr/local/lib/roverhub/reach.py")
 REACH_TIMEOUT_S = 2.0   # reach.py's own connect bound; a round waits this + 1 at most
+REACH_CACHE_S = 10.0    # a successful check is reused this long (one connect per 10 s)
 
 Reacher = Callable[[str], Optional[bool]]
 
@@ -516,10 +517,20 @@ def load_reach():
     return None
 
 
-def reacher_from(module) -> Reacher:
+def reacher_from(module, monotonic: Callable[[], float] = time.monotonic,
+                 cache_s: float = REACH_CACHE_S) -> Reacher:
     """reach.py as one call per round: True/False from the TCP connect, None
-    when no console address can be read (the check cannot run)."""
+    when no console address can be read (the check cannot run). A success is
+    reused for cache_s seconds (monotonic clock), so a healthy WiFi costs one
+    TCP connect every 10 s rather than one a second; a failure is never
+    cached, so it is checked again the next round."""
+    ok_at: Dict[str, float] = {}
+
     def reacher(iface: str) -> Optional[bool]:
+        last = ok_at.get(iface)
+        if last is not None and 0 <= monotonic() - last < cache_s:
+            return True
+        ok_at.pop(iface, None)
         try:
             target = module.console_target_from_device()
         except Exception:
@@ -527,7 +538,10 @@ def reacher_from(module) -> Reacher:
             return None
         if target is None:
             return None
-        return bool(module.tcp_through(iface, target[0], target[1]))
+        ok = bool(module.tcp_through(iface, target[0], target[1]))
+        if ok:
+            ok_at[iface] = monotonic()
+        return ok
     return reacher
 
 
