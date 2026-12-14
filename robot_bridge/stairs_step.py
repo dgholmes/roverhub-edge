@@ -519,6 +519,8 @@ async def run_stairs(
     staircase_lookup: Optional[Callable[[str], Any]] = None,
     walk: Optional[Callable[[Any], Awaitable[Any]]] = None,
     placements: Optional[Callable[[], Any]] = None,
+    gait: Optional[str] = None,
+    level_gait: Optional[str] = None,
 ) -> StairsOutcome:
     """One attempt at a Stairs step, in the order the module docstring gives.
 
@@ -530,7 +532,11 @@ async def run_stairs(
     traversal that walks with Nav2 (`wants_walk`, stairs_nav2.py).
     `placements()`: the building's floor placements ({index: Placement},
     floors.read_building), which anchor a descent exactly (DESCENT ANCHOR in
-    plan_for_staircase); None or a failing call: no placements."""
+    plan_for_staircase); None or a failing call: no placements.
+    `gait` / `level_gait` (mission gait control, 0.0.50): the gait the flights
+    are walked in (the step's, or the run's override) and the level gait the
+    run walks on past them; handed to traverse() only when given, so a
+    traversal (or a fake) that takes none is called as before."""
     staircase_id = getattr(step, "staircaseId", None)
     if staircase_id:
         staircase = staircase_lookup(staircase_id) if staircase_lookup is not None else None
@@ -593,11 +599,12 @@ async def run_stairs(
 
     if not may_continue():
         return StairsOutcome("cancelled")
+    gaits = {k: v for k, v in (("gait", gait), ("level_gait", level_gait)) if v is not None}
     try:
         if getattr(traversal, "wants_walk", False):
-            await traversal.traverse(plan, walk=walk, may_continue=may_continue)  # type: ignore[call-arg]
+            await traversal.traverse(plan, walk=walk, may_continue=may_continue, **gaits)  # type: ignore[call-arg]
         else:
-            await traversal.traverse(plan)
+            await traversal.traverse(plan, **gaits)  # type: ignore[call-arg]
     except asyncio.CancelledError:
         raise
     except StairsStopped as stopped:

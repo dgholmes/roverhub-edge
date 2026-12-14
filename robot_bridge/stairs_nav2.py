@@ -297,6 +297,11 @@ class StairsGoal:
     # The NAV_GOTO's command id, when the walk must know it in advance: a goal
     # sent under a deferred E-Stop's finish (SafetyManager.admit_stairs_finish_goal).
     command_id: Optional[str] = None
+    # The gait the goal is walked in (0.0.50): the staircase's own, the same
+    # on every goal of it (_with_gait), so nothing switches between its goals.
+    # None: walk (the host's _stairs_walk never lets a stairs goal take the
+    # run's level gait).
+    gait: Optional[str] = None
 
 
 WalkFn = Callable[[StairsGoal], Awaitable[Any]]  # -> LegResult (outcome, reason, position)
@@ -1045,12 +1050,34 @@ class Nav2StairsTraversal:
         logger.warning("stairs (nav2): live obstacle layers and the collision monitor back on")
         return None
 
+    def _with_gait(self, goal: StairsGoal) -> StairsGoal:
+        """`goal` in the staircase's gait (MISSION GAIT CONTROL, 0.0.50):
+        every goal of a staircase -- the line-up, the flights, the landings,
+        the step-offs and the exit -- is walked in the one gait the traverse
+        was given (None: walk, as before), captured once at its foot. The
+        level gait the run walks on is the next leg's: that walk's own start
+        switches it standing, past the staircase."""
+        if goal.gait is not None:
+            return goal
+        return dataclasses.replace(goal, gait=getattr(self, "_stairs_gait", None) or "walk")
+
     async def traverse(self, plan: StairsPlan, *, walk: Optional[WalkFn] = None,
-                       may_continue: Callable[[], bool] = lambda: True) -> None:
+                       may_continue: Callable[[], bool] = lambda: True, gait: Optional[str] = None,
+                       level_gait: Optional[str] = None) -> None:
+        """`gait` (0.0.50): the staircase's gait, on every goal and flight of
+        it; None: walk. `level_gait` is accepted for the traversal protocol;
+        the next leg switches into it (command_sender._switch_for_walk)."""
         if walk is None:
             raise RuntimeError("the nav2 stairs walk needs the host's leg path (no walker bound)")
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
+        if gait is not None and gait not in ("walk", "rl"):
+            raise RuntimeError(f"a staircase is walked in walk or rl, not {gait}")
+        self._stairs_gait = gait
+        outer_walk = walk
+
+        async def walk(goal: StairsGoal):  # noqa: F811 -- every goal in the staircase's gait
+            return await outer_walk(self._with_gait(goal))
         needs_switch = self._needs_switch(plan)
         available = getattr(self._switch_floor, "available", None)
         if needs_switch and (self._switch_floor is None or (callable(available) and not available())):

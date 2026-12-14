@@ -154,6 +154,7 @@ import asyncio
 import inspect
 import logging
 import math
+import sys
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -416,6 +417,11 @@ ESTOP_STATE = "emergency"
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
 STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT, "rl"})
+# The gaits a flight is walked in (0.0.50; shared robot_capabilities quad
+# stairs_gaits): never flying_trot on a flight.
+STAIRS_GAITS = frozenset({WALK_GAIT, "rl"})
+# The gaits a manual /joy drive keeps the robot in (joy_driver.JOY_GAITS).
+JOY_DRIVEN_GAITS = frozenset({WALK_GAIT, "flying_trot", "rl"})
 
 
 class FlightEnd:
@@ -511,9 +517,11 @@ class StairsConfig:
     speed_ratio: int = 10
     vx: float = 0.64
     # The gait the staircase is walked in (STAIRS_GAIT, 2026-12-13): `walk`, or
-    # `rl` -- the robot's RL walking mode, to compare on the climb. The level
-    # legs between (Nav2) stay in walk; the controller puts the robot back in
-    # walk when it is done.
+    # `rl` -- the robot's RL walking mode. Since mission gait control (0.0.50)
+    # only the fallback for a traverse that names none (a StairsStep from an
+    # older backend): traverse(gait=...) is the step's own. The controller
+    # puts the robot in the run's level gait when it is done (traverse
+    # level_gait / pending_level_gait; walk by default).
     gait: str = WALK_GAIT
     # Ground speed along a flight, for the finishing deadline only -- NOT the
     # stick command. ~0.2 m/s is an estimate from 2026-11-29 (two ~2.7 m
@@ -635,9 +643,21 @@ class StairsController:
         aligner=None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        pending_level_gait: Callable[[], Optional[str]] = lambda: None,
     ) -> None:
         self._adapter = adapter
         self.config = config
+        # MISSION GAIT CONTROL (0.0.50). The level gait the run wants NOW, read
+        # at each level-ground switch point (the exit): an operator's LiveOps
+        # change made while the robot is on the stairs lands there, never on a
+        # flight. None: the traverse's own level_gait. The mission host sets
+        # it for a run's Stairs step (BridgeExecutorHost.stairs).
+        self.pending_level_gait = pending_level_gait
+        # The traverse's flight gait and level gait (traverse(gait=...,
+        # level_gait=...)), and the gait the drive is sent in now.
+        self._gait: str = config.gait
+        self._level_gait: str = WALK_GAIT
+        self._drive_gait: str = config.gait
         self._odometry = odometry
         self._position = position
         self._posture = posture
@@ -741,7 +761,8 @@ class StairsController:
 
     async def traverse(self, plan: StairsPlan, *, only_segment: Optional[int] = None,
                        fallback_ok: bool = False, start_pose: Optional[Tuple[float, float, float]] = None,
-                       standoff_m: Optional[float] = None) -> None:
+                       standoff_m: Optional[float] = None, gait: Optional[str] = None,
+                       level_gait: Optional[str] = None) -> None:
         """Walk `plan`. `only_segment` (STAIRS_MODE=hybrid, stairs_hybrid.py):
         walk that one flight of the plan and stop on the level ground past it
         -- no floor checks, no floor switch, no alignment (the caller does
@@ -754,9 +775,17 @@ class StairsController:
         on, so the centre line steered is the one lined up on); None: the
         live localised pose. `standoff_m`: the standoff that line-up chose
         (the flight's entry and climb checks start that much further back
-        than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M."""
+        than LINE_UP_STANDOFF_M); None: LINE_UP_STANDOFF_M.
+        `gait` (0.0.50): the gait the flights are walked in, the step's own
+        (None: StairsConfig.gait, STAIRS_GAIT); `level_gait`: the gait the
+        robot is put in on the level ground past it (None: walk), unless
+        pending_level_gait() names another by then. Switched only standing on
+        level ground, never on a flight, and not after a stop (the robot then
+        stands in its gait; the next walk's own start switches it)."""
         if self._engaged:
             raise RuntimeError("a staircase is already being walked")
+        if gait is not None and gait not in STAIRS_GAITS:
+            raise RuntimeError(f"a staircase is walked in {' or '.join(sorted(STAIRS_GAITS))}, not {gait}")
         segs = segments_of(plan)
         if not any(s.kind == "flight" for s in segs):
             raise RuntimeError("the staircase has no flight")
@@ -814,6 +843,9 @@ class StairsController:
                 "no live, localised pose to anchor the flight on")
         self._left_on_flight_carry = False
         self._reset()
+        self._gait = gait or self.config.gait
+        self._level_gait = level_gait or WALK_GAIT
+        self._drive_gait = self._gait
         self._segment_mode = segment_mode
         self._fallback_ok = fallback_ok
         # {flight segment index: WalkOn} -- the flight before each turning landing.
@@ -916,17 +948,13 @@ class StairsController:
             await self._hold_and_call(f"fault: {exc}")
             raise StairsStopped(self._released or self._request or "fault", "flight", str(exc)) from exc
         finally:
+            ended_ok = sys.exc_info()[0] is None
             try:
                 await self._driver.stop()
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping the stream failed")
-            if self.config.gait != WALK_GAIT and not self._on_flight:
-                # Back to walk for the level legs: Nav2's closed loop is walk's.
-                try:
-                    await self._adapter.set_state(WALK_GAIT)
-                except Exception:  # noqa: BLE001
-                    logger.warning("stairs: could not put the robot back in walk after a %s staircase",
-                                   self.config.gait)
+            if ended_ok:
+                await self._exit_into_level_gait()
             previous_ratio = self._previous_ratio
             if previous_ratio is not None and not self._on_flight:
                 try:
@@ -940,8 +968,65 @@ class StairsController:
                     logger.exception("stairs: restoring the nav monitors failed")
             self._finish(keep_persisted=cancelled and self._phase not in (None, "entering"))
 
+    def _exit_gait(self) -> str:
+        """The level gait to leave the staircase in: the run's wish now
+        (pending_level_gait, a LiveOps change), else the traverse's own."""
+        try:
+            wanted = self.pending_level_gait()
+        except Exception:  # noqa: BLE001 -- no wish readable: the traverse's own
+            logger.exception("stairs: reading the run's level gait failed")
+            wanted = None
+        return wanted or self._level_gait
+
+    async def _exit_into_level_gait(self) -> None:
+        """Put the robot in the level gait on the level ground past the
+        staircase (or one flight of it, in hybrid). Only when it is safe and
+        it is this controller's call: never on a flight, never under an
+        E-Stop or after this controller cut or laid the robot down, and never
+        after a stop request (a take-over, a Stop mission) -- the robot then
+        stands in its gait under whoever stopped it, and the next walk's own
+        start switches it standing (command_sender._switch_for_walk). A
+        refusal is logged, never raised: the next walk switches again. Only
+        after a staircase walked to its end (a failure leaves the robot
+        standing in its gait), and never for one flight of a hybrid walk
+        (segment mode): its landings are walked in the staircase's gait and
+        the next leg's start switches."""
+        if self._segment_mode:
+            return
+        target = self._exit_gait()
+        if (target == self._gait or self._on_flight or self._request is not None or self._sent_estop
+                or self._held_standing is False or self._held_by_estop or self._estop_active()):
+            return
+        try:
+            await self._adapter.set_state(target)
+        except Exception:  # noqa: BLE001
+            logger.warning("stairs: could not put the robot in %s after a %s staircase", target, self._gait)
+
+    async def drive_in(self, gait: Optional[str]) -> None:
+        """The gait run_primitives drives in outside a walk (0.0.50; the
+        hybrid's level-ground moves). `gait` (a line-up before a flight: that
+        flight's gait): the robot is switched into it standing first when it
+        is in another gait /joy drives. None (a level goal Nav2 could not
+        reach): whatever gait /joy drives that the robot is in now, so nothing
+        is switched. Never switches on a flight. Inside a walk the walk's own
+        gait stands and this does nothing."""
+        if self._engaged:
+            return
+        try:
+            sdk_state = await self._adapter.get_sdk_state()
+        except Exception:  # noqa: BLE001 -- unknown: the drive's own start decides
+            sdk_state = None
+        if gait is None:
+            self._drive_gait = sdk_state if sdk_state in JOY_DRIVEN_GAITS else self.config.gait
+            return
+        self._drive_gait = gait
+        if self._on_flight or self.left_on_flight:
+            return
+        if sdk_state != gait and sdk_state in JOY_DRIVEN_GAITS:
+            await self._adapter.set_state(gait)
+
     async def _prepare_walk(self) -> None:
-        """The climb's speed ratio and the `walk` gait (the ratio restored
+        """The climb's speed ratio and the flight gait (the ratio restored
         when the walk ends). A refusal is a failure to start."""
         try:
             self._previous_ratio = await self._speed_ratio_now()
@@ -951,8 +1036,8 @@ class StairsController:
                 sdk_state = await self._adapter.get_sdk_state()
             except Exception:  # noqa: BLE001 -- unknown: send walk anyway
                 sdk_state = None
-            if sdk_state != self.config.gait:
-                await self._adapter.set_state(self.config.gait)
+            if sdk_state != self._gait:
+                await self._adapter.set_state(self._gait)
         except Exception as exc:  # noqa: BLE001
             if self._can_fall_back():
                 raise CannotStartFlight(f"the robot refused the climb's speed or gait: {exc}") from exc
@@ -1099,7 +1184,7 @@ class StairsController:
                     # stream, never a fresh walk sequence under the E-Stop.
                     await self._driver.stop()
                 else:
-                    await self._driver.set_velocity(STOPPED, self.config.gait)
+                    await self._driver.set_velocity(STOPPED, self._drive_gait)
             except Exception:  # noqa: BLE001
                 logger.exception("stairs: stopping after a line-up move failed")
 
@@ -1126,7 +1211,7 @@ class StairsController:
             odom = self._primitive_check(should_stop)
             err = _wrap(target - odom.yaw)
             if abs(math.degrees(err)) <= ALIGN_TURN_DONE_DEG:
-                await self._driver.set_velocity(STOPPED, self.config.gait)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 return
             now = self._clock()
             if best == math.inf:
@@ -1136,12 +1221,12 @@ class StairsController:
             if abs(err) <= best - math.radians(need_deg):
                 best, best_at = abs(err), now
             elif now - best_at > ALIGN_NO_PROGRESS_S:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpBlocked(f"lining up: blocked -- the turn made under {need_deg:.1f} deg in "
                                     f"{ALIGN_NO_PROGRESS_S:g} s, {math.degrees(err):+.1f} deg still to go", "turn",
                                     math.copysign(1.0, err))
             if now > deadline:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpMoveFailed("lining up: the turn did not finish in time")
             rate = max(MIN_TURN_RATE, min(TURN_RATE, abs(err) * K_YAW))
             await self._drive(0.0, math.copysign(rate, err) / K_YAW, TURN_RATE, turning=True)
@@ -1159,7 +1244,7 @@ class StairsController:
             done = (odom.x - x0) * math.cos(yaw0) + (odom.y - y0) * math.sin(yaw0)
             remaining = distance - done
             if abs(remaining) <= ALIGN_STRAIGHT_DONE_M or remaining * sign < 0:
-                await self._driver.set_velocity(STOPPED, self.config.gait)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 return
             now = self._clock()
             # Progress the way it is walking (BLOCKED): along the heading held
@@ -1167,13 +1252,13 @@ class StairsController:
             if done * sign > best + ALIGN_NO_PROGRESS_M:
                 best, best_at = done * sign, now
             elif now - best_at > ALIGN_NO_PROGRESS_S:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpBlocked(f"lining up: blocked -- under {ALIGN_NO_PROGRESS_M * 100:.0f} cm in "
                                     f"{ALIGN_NO_PROGRESS_S:g} s walking {'forward' if sign > 0 else 'back'}, "
                                     f"{abs(done):.2f} of {abs(distance):.2f} m walked",
                                     "forward" if sign > 0 else "back")
             if now > deadline:
-                await self._driver.set_velocity(STOPPED, WALK_GAIT)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpMoveFailed("lining up: the straight walk did not finish in time")
             await self._drive(sign * self.config.vx * ALIGN_SPEED_FACTOR, _wrap(yaw0 - odom.yaw), MAX_YAW_RATE)
             await self._tick()
@@ -2149,7 +2234,7 @@ class StairsController:
             x, y, yaw = self._geometry_pose(odom)
             dx, dy = target[0] - x, target[1] - y
             if math.hypot(dx, dy) <= ARRIVED_M or (dx * math.cos(yaw) + dy * math.sin(yaw)) <= 0.0:
-                await self._driver.set_velocity(STOPPED, self.config.gait)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 return
             if self._clock() > deadline:
                 raise _SafeStop("landing: did not reach the turn point in time")
@@ -2165,7 +2250,7 @@ class StairsController:
             odom = self._require_level_odom()
             err = _wrap(heading - self._geometry_pose(odom)[2])
             if abs(math.degrees(err)) <= TURN_DONE_DEG:
-                await self._driver.set_velocity(STOPPED, self.config.gait)
+                await self._driver.set_velocity(STOPPED, self._drive_gait)
                 return
             if self._clock() > deadline:
                 raise _SafeStop("landing: the turn did not finish in time")
@@ -2292,7 +2377,7 @@ class StairsController:
             send = self._driver.set_velocity
         try:
             self._last_sent = (float(vx), float(vyaw), float(heading_error))
-            await send((float(vx), 0.0, float(vyaw)), self.config.gait)
+            await send((float(vx), 0.0, float(vyaw)), self._drive_gait)
             await self._driver.top_up()
         except Exception as exc:  # noqa: BLE001 -- a motion failure
             if self._on_flight:
@@ -2319,7 +2404,7 @@ class StairsController:
     async def _wait_for_clear_flight(self) -> None:
         """Stop, stand, ask to pass; go on after two clear readings; safe stop
         after OBSTACLE_WAIT_S."""
-        await self._driver.set_velocity(STOPPED, self.config.gait)
+        await self._driver.set_velocity(STOPPED, self._drive_gait)
         previous = self._phase
         self._phase = "holding"
         self._changed()

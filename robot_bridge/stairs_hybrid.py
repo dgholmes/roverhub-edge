@@ -320,7 +320,12 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         self._sub_active = True
         self.phase = "flight"
         try:
-            await c.traverse(plan, only_segment=seg, fallback_ok=True, start_pose=start_pose, standoff_m=standoff)
+            # The staircase's one gait (0.0.50), on this flight and after it:
+            # the landing's Nav2 goals walk in it too (_with_gait).
+            stairs_gait = getattr(self, "_stairs_gait", None)
+            gaits = {} if stairs_gait is None else {"gait": stairs_gait, "level_gait": stairs_gait}
+            await c.traverse(plan, only_segment=seg, fallback_ok=True, start_pose=start_pose, standoff_m=standoff,
+                             **gaits)
         except CannotStartFlight as exc:
             if not may_continue() or self._deferred_estop or c.on_flight:
                 # Never decided with a stop pending or off level ground.
@@ -403,6 +408,10 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             await super()._execute_alignment(prims, walk, may_continue)
             return
         try:
+            # On level ground at a flight's foot: the line-up drives in the
+            # staircase's gait (switched into standing if the robot is in
+            # another), so the flight starts in it with no switch.
+            await c.drive_in(getattr(self, "_stairs_gait", None) or "walk")
             await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
         except LineUpBlocked:
             # BLOCKED: something in the way, not a dead drive -- the line-up
@@ -496,6 +505,7 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             return False
         self._fallback(f"{goal.label}: Nav2 ended {reason} -- reached with the controller's turn and straight walk")
         try:
+            await c.drive_in(getattr(self, "_stairs_gait", None) or "walk")
             await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
         except AlignmentStopped:
             raise StairsStopped("stop", "entry" if goal.kind == "align" else "landing",
