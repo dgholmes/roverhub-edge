@@ -2447,11 +2447,13 @@ class CommandSender:
             if not await self._in_range_now(net, request.ssid):
                 raise SdkExecutionError(
                     f"REJECTED_WIFI_NOT_IN_RANGE: {request.ssid!r} is not in range of the robot")
-            # The scan awaited: check again, with no await from here to the request.
+            # The scan awaited: check again, with no await from the busy
+            # check to the request (the file read goes first, off the loop).
+            mode_pending = await asyncio.to_thread(self._mode_switch_pending)
             busy = self.connection_mode_busy_reason("switching the robot's WiFi")
             if busy is not None:
                 raise SdkExecutionError(busy)
-            if self._mode_switch_pending():
+            if mode_pending:
                 raise SdkExecutionError(
                     "REJECTED_WIFI_CHANGE_PENDING: the robot's connection mode is being switched -- wait until "
                     "it is done")

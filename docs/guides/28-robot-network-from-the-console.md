@@ -153,9 +153,11 @@ Fleet › the robot › **Edge device** › **Network** › **Saved WiFi: N netw
   console always saves it as WPA2-PSK (WPA2 Personal, which a WPA2/WPA3 mixed network also accepts). **Save**
   sends it. The robot answers "… saved" within a few seconds. Nothing is joined yet. The password must be 8–63
   printable ASCII characters, or 64 hex digits; the console refuses anything else before sending it.
-- **Open and WPA3-only networks** are added by hand on the robot (`read -rs P` keeps the password out of the
-  shell history): `sudo nmcli connection add type wifi con-name <name> ssid '<ssid>' 802-11-wireless.powersave 2 wifi-sec.key-mgmt sae wifi-sec.psk "$P"; unset P`
-  (for an open network, leave out both `wifi-sec` settings). It then shows as "saved on the robot by hand".
+- **Open and WPA3-only networks** are added by hand on the robot, from a root shell (`sudo -i`; a password
+  given to `sudo nmcli …` lands in the journal with sudo's command line, and `read -rs` keeps it out of the shell
+  history): `read -rs P; nmcli connection add type wifi ifname wlP1p1s0 con-name <name> ssid '<ssid>' 802-11-wireless.powersave 2 wifi-sec.key-mgmt sae wifi-sec.psk "$P"; unset P`
+  (for an open network, leave out `read` and both `wifi-sec` settings). It then shows as "saved on the robot by
+  hand".
 - **Switch now…** asks for a confirm and is only allowed while the robot is idle (§2.5). The robot then drops off
   the console for 10–30 s. The list shows **Switching…** until the robot reports the outcome:
   - **switched**: it reached a console over the new network;
@@ -379,7 +381,8 @@ console then says "not set up for changing networks from the console". To forget
 - **A robot on LTE that walks into range of a saved WiFi joins it**, mid-mission too. WireGuard roams in under a
   second; in dev mode with a broker reached directly the watchdog covers it. Accepted (spec §8.4).
 - **`CMD_TIMEOUT_S` on the device must be 20 s or more** (default 30): the bridge waits up to 20 s for
-  `roverhub-net`. Check with `grep CMD_TIMEOUT_S ~/roverhub/roverhub-edge/robot_bridge/.env`.
+  `roverhub-net`. A Switch to a network the report shows out of range asks twice (a scan of at most 12 s, then
+  the switch), so keep the default 30 s there. Check with `grep CMD_TIMEOUT_S ~/roverhub/roverhub-edge/robot_bridge/.env`.
 - **A broker or server given as a DNS name** is resolved without a timeout and not through the WiFi. The connect
   itself is bound to the WiFi.
 - **"Pending" uses the device's wall clock** (no clock battery). A clock that jumps can shorten or lengthen the
@@ -493,8 +496,9 @@ the site the office PC may not be reachable.
    1. Watchdog: `ssh rover@10.66.0.2 systemctl is-active roverhub-net-failover`. If not `active`, install it
       (§2.2 step 1).
    2. `CMD_TIMEOUT_S`: `ssh rover@10.66.0.2 grep CMD_TIMEOUT_S ~/roverhub/roverhub-edge/robot_bridge/.env`.
-      No line means the default, 30 s, which is fine. A value below 20 must be raised to 20 or more (the bridge
-      waits up to 20 s for `roverhub-net`). It takes effect at the restart in the next step.
+      No line means the default, 30 s, which is fine. A value below 30 should be raised to 30 (the bridge waits
+      up to 20 s for `roverhub-net`, and a Switch may first ask it for a scan of up to 12 s). It takes effect at
+      the restart in the next step.
    3. `install_robot_network.sh`, by the pasted block, since the Jetson's sudo needs a password (§2.2 step 2):
       ```bash
       ssh -t rover@10.66.0.2
