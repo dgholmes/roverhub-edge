@@ -435,6 +435,7 @@ def _roam(tmp_path, iface, action, route, *, enabled=True):
         'systemctl() { case "$1" in is-enabled) return '
         f"{0 if enabled else 1};; *) echo \"$*\" >> systemctl.log;; esac; }}\n"
         "logger() { :; }\n"
+        'systemd-run() { echo "$*" >> rechecks.log; }\n'
         "export ROVERHUB_WG_CONF=wg0.conf ROVERHUB_WG_STATE=state\n"
     )
     script = ROAM.read_text().replace("#!/bin/sh\n", "", 1)
@@ -478,3 +479,16 @@ def test_roam_hook_is_lf_and_installed_only_with_userspace_wireguard():
     step = text[text.index("# 3b."):text.index("# 4.", text.index("# 3b."))]
     assert 'if [ -f "\\$WG_DROPIN" ]' in step and "90-roverhub-wg-roam" in step
     assert 'rm -f "\\$WG_ROAM"' in step
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_roam_hook_looks_again_after_an_event_but_a_recheck_does_not_chain(tmp_path):
+    # rover-jetson, 2026-12-14: WiFi came back, the event beat its route, and
+    # the hook saw nothing to do; a second look 8 s later catches it.
+    assert _roam(tmp_path, "wlP1p1s0", "up", LTE) == RESTART
+    log = tmp_path / "rechecks.log"
+    first = log.read_text().splitlines()
+    assert len(first) == 1 and "--on-active=8" in first[0] and first[0].endswith("recheck up")
+    log.unlink()
+    assert _roam(tmp_path, "recheck", "up", WIFI) == RESTART   # the route moved meanwhile
+    assert not log.exists()                                     # no recheck of a recheck

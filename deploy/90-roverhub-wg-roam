@@ -33,6 +33,15 @@ systemctl is-enabled --quiet wg-quick@wg0 2>/dev/null || exit 0
 server="$(sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*\([0-9.]*\):[0-9]*.*/\1/p' "$WG_CONF" 2>/dev/null | head -n1)"
 [ -n "$server" ] || exit 0
 
+# Look again a few seconds later as well: when a link comes up, the event can
+# arrive before its route does, and this run then sees nothing to do. That
+# happened on rover-jetson (2026-12-14): the WiFi came back, the hook ran,
+# the route still pointed at LTE, and the tunnel stayed there.
+if [ "$1" != recheck ]; then
+    systemd-run --quiet --collect --on-active=8 --unit="roverhub-wg-roam-recheck-$$" \
+        "$0" recheck "$2" >/dev/null 2>&1 || true
+fi
+
 route="$(ip -4 route get "$server" 2>/dev/null | head -n1)"
 dev="$(printf '%s\n' "$route" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
 src="$(printf '%s\n' "$route" | sed -n 's/.* src \([^ ]*\).*/\1/p')"
