@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 import stairs_sim as S
-from test_stairs_coex import (ONE_KNOWN, assert_safe_and_arrived, cases, coex,
+from test_stairs_coex import (CONTROLLER_MODES, ONE_KNOWN, assert_safe_and_arrived, cases, coex,
                               generalised_sim, make_sim, one_flight, plan, walk, watch)
 
 __all__ = ["generalised_sim"]       # the autouse fixture, imported to apply here too
@@ -55,6 +55,20 @@ async def test_down_one_long_flight(make_config, mode, well):
     task.result()
     assert_safe_and_arrived(sim, seen, down=True, n_flights=1)
     assert [c[0] for c in sim.switcher.calls] == [S.LOWER]
+
+
+@pytest.mark.parametrize("mode", CONTROLLER_MODES)
+@pytest.mark.parametrize("well", ONE, ids=lambda w: w.name)
+async def test_down_one_long_flight_centred(make_config, mode, well):
+    """STAIRS_FLIGHT_CENTRING on: the long descents stay on their line."""
+    sim = make_sim(make_config, mode, well, down=True)
+    scan = S.centre_flights(sim)
+    seen = watch(sim)
+    task = await walk(sim, plan(well, "down"))
+    task.result()
+    assert_safe_and_arrived(sim, seen, down=True, n_flights=1)
+    assert [c[0] for c in sim.switcher.calls] == [S.LOWER]
+    assert scan.samples > 0
 
 
 @pytest.mark.parametrize("mode,well", cases([coex(24, 2.0, 24), one_flight(28)]))
