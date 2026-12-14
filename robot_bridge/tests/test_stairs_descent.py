@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 import stairs_sim as S
-from test_stairs_coex import (DESCENT_NEVER_REANCHORED, ONE_KNOWN, assert_safe_and_arrived, cases, coex,
+from test_stairs_coex import (ONE_KNOWN, assert_safe_and_arrived, cases, coex,
                               generalised_sim, make_sim, one_flight, plan, walk, watch)
 
 __all__ = ["generalised_sim"]       # the autouse fixture, imported to apply here too
@@ -30,7 +30,8 @@ async def test_down_a_turning_staircase(make_config, mode, well):
 
 
 STRAIGHT = [coex(24, 2.0, 24), coex(20, 1.5, 26), coex(26, 3.0, 20), coex(30, 3.0, 20)]
-DOWN_KNOWN = {(w.name, "controller"): DESCENT_NEVER_REANCHORED for w in STRAIGHT}
+# Fixed 2026-12-14: a controller descent re-anchors on the landing (stairs_controller).
+DOWN_KNOWN: dict = {}
 
 
 @pytest.mark.parametrize("mode,well", cases(STRAIGHT, DOWN_KNOWN))
@@ -56,8 +57,7 @@ async def test_down_one_long_flight(make_config, mode, well):
     assert [c[0] for c in sim.switcher.calls] == [S.LOWER]
 
 
-@pytest.mark.parametrize("mode,well", cases([coex(24, 2.0, 24), one_flight(28)],
-                                            {("COEX 24+2.0m+24", "controller"): DESCENT_NEVER_REANCHORED}))
+@pytest.mark.parametrize("mode,well", cases([coex(24, 2.0, 24), one_flight(28)]))
 async def test_down_with_no_placement_the_drop_edge_anchors_it(make_config, mode, well):
     """No usable placement: the top riser is only assumed, the detector's
     drop edge anchors the descent -- on the long shapes too."""

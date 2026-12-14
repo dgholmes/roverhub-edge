@@ -71,7 +71,9 @@ def coex(steps1=24, depth=2.0, steps2=24, across=None, h=HEADING, start=(1.0, -2
     path = (f1, ("landing", f1[2], l_end), f2)
     across = across or (-S.FLIGHT_W / 2 - 0.2, S.FLIGHT_W / 2 + 0.2)
     # The box runs to flight 2's first riser; past it is flight 2's own footprint.
-    return S.Well(path, ((S.FLIGHT_W, steps1), (depth, None), (S.FLIGHT_W, steps2)),
+    # A segment's width_m is the width ACROSS it (the backend measures it
+    # across the segment: maps/storeys.py) -- the landing's free floor.
+    return S.Well(path, ((S.FLIGHT_W, steps1), (across[1] - across[0], None), (S.FLIGHT_W, steps2)),
                   tuple(S._box(f1[1], f1[2], depth, across)), f"COEX {steps1}+{depth:.1f}m+{steps2}")
 
 
@@ -348,22 +350,9 @@ def assert_safe_and_arrived(sim, seen, *, down, n_flights):
 # passes them all partly because SimNav2 walks each goal's straight line with
 # no drift at all.
 
-DRIFT_ON_A_FLIGHT = (
-    "long flight, odometry-only steering: flights are steered on odometry alone (no map fix on a flight), so "
-    "the body ends the flight ~0.3 m (26 steps) / ~0.4 m (30) off its line and ~4 deg off; a straight-on "
-    "landing's line-up space is only the flights' width (stairs_alignment.landing_polygons, straight-on "
-    "branch), so no lateral shift fits and it is refused ON the landing (no_plan; controller at 30 steps: the "
-    "landing fix is also ignored, 0.52 m > FIX_JUMP_LIMIT_M in StairsController._apply_fix, and the line-up is "
-    "blocked, goal_does_not_fit)")
 OFF_THE_SIDE = (
     "34-step flight, odometry-only steering: a corner reaches 0.61-0.66 m from the centre line of a 1.1 m "
     "flight -- past its side (the balustrade) before the top")
-DESCENT_NEVER_REANCHORED = (
-    "controller descent never re-anchors: StairsController._apply_fix returns on a descent "
-    "(plan.entry_in_geometry set) and _align_landing passes detect=False on one, so the lower flight's line-up "
-    "is made on ~7 m of odometry ('aligned 0.01 m off'; the truth 0.36 m off its line, 4 deg off); it walks "
-    "into that flight's side, makes no progress and SAFE STOPs, held standing on the landing (or on the top "
-    "step, balance_stand) calling for help")
 
 
 def cases(wells, known=None):
@@ -379,8 +368,9 @@ def cases(wells, known=None):
 
 
 STRAIGHT = [coex(24, 2.0, 24), coex(20, 1.5, 26), coex(26, 3.0, 20), coex(30, 3.0, 20)]
-UP_KNOWN = {("COEX 26+3.0m+20", "controller"): DRIFT_ON_A_FLIGHT, ("COEX 30+3.0m+20", "controller"): DRIFT_ON_A_FLIGHT,
-            ("COEX 30+3.0m+20", "hybrid"): DRIFT_ON_A_FLIGHT}
+# Fixed 2026-12-14: a straight landing as wide as the evidence (stairs_alignment
+# landing_wide_polygon) and a fix limit that grows with the walk (stairs_controller).
+UP_KNOWN: dict = {}
 
 
 @pytest.mark.parametrize("mode,well", cases(STRAIGHT, UP_KNOWN))

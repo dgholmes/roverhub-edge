@@ -210,21 +210,39 @@ async def test_without_the_live_scan_a_turn_into_the_glass_is_refused_standing(m
     sim.never_cut_on_a_flight()
 
 
-async def test_a_landing_too_small_to_turn_on_is_refused_standing_not_handed_to_nav2(make_config):
-    """1.0 m of real landing: no room to turn in place where the robot is
-    (0.90 m clear disc). The line-up says so and the robot stands on the
-    landing -- no Nav2 goal (it could only be refused NOT_LOCALISED)."""
+async def test_a_landing_too_short_to_come_off_onto_is_held_standing_on_the_flight(make_config):
+    """0.85 m of real landing: shorter than the walk-on a top-out needs to
+    clear the hind feet (the 0.76 m body). Lost, the robot walks off the
+    top, is blocked by the far wall, and SAFE STOPs held standing on the
+    flight calling for help -- never laid down, sat or cut there, and
+    never handed to Nav2 (a goal could only be refused NOT_LOCALISED)."""
+    sim, w = _sim(make_config, depth=0.85)
+    lose_the_map_on_flight_one(sim)
+    lost_goals = goals_while_lost(sim)
+    task = sim.start(S.plan_up(well=w.well))
+    started = time.monotonic()
+    while sim.controller._phase != "safe_stopped":
+        await asyncio.sleep(0)
+        assert not task.done(), "the walk ended instead of holding"
+        assert w.t < 900 and time.monotonic() - started < WALL_LIMIT_S, "never held"
+    task.cancel()
+    assert not lost_goals and not sim.walk_obj.fallbacks
+    sim.never_cut_on_a_flight()
+
+
+async def test_a_one_metre_landing_is_turned_on_and_climbed_while_lost(make_config):
+    """1.0 m of real landing fits the 0.90 m turn: lost, the line-up turns
+    on it (placed by the detected edge, stairs_alignment re-placement) and
+    climbs flight 2 -- every press under 2.5 s, no Nav2 goal while lost."""
     sim, w = _sim(make_config, depth=1.0)
     lose_the_map_on_flight_one(sim)
     lost_goals = goals_while_lost(sim)
     pressed = pressed_stretches(sim)
     task = await _walk(sim, S.plan_up(well=sim.world.well))
-    with pytest.raises(RuntimeError, match="flight 2") as refused:
-        task.result()
-    assert "alignment refused" in str(refused.value) and "blocked" in str(refused.value)
+    task.result()
     assert not lost_goals and not sim.walk_obj.fallbacks
-    assert pressed[0] <= 2.5
-    on_the_landing_standing(sim)
+    assert max(pressed) <= 2.5
+    assert abs(w.level - w.levels[-1]) < 1e-6
 
 
 async def test_a_drive_that_fails_on_the_landing_while_lost_is_refused_not_handed_to_nav2(make_config):
