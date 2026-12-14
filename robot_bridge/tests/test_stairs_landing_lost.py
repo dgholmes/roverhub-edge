@@ -136,14 +136,26 @@ async def test_a_descent_whose_odometry_slips_15_percent_stops_off_the_glass(mak
     err = task.exception()
     assert w.pressed == 0 and not w.collisions, (w.pressed, w.collisions[:3])
     assert at_end and not at_end[0][0] and at_end[0][1] is not None
+    # Off the glass -- but not FRONT_CLEAR_M (0.15 m) off it: ~0.14 m.
     assert w.max_past_onto_landing is not None and w.max_past_onto_landing + S.HALF_BODY < GLASS_M
     assert not w.on_flight() and not lost_goals
     if mode == "controller":
         assert err is None and w.floor == S.LOWER and abs(w.level) < 1e-6
-    elif err is not None:
-        assert "live lidar" in str(err) and "the body needs" in str(err), err
+    else:
+        # STILL OPEN: lost, the line-up plans ~0.48 m short of the truth and
+        # is refused -- with the numbers.
+        assert isinstance(err, RuntimeError) and "live lidar" in str(err) and "the body needs" in str(err), err
     sim.never_cut_on_a_flight()
     sim.stayed_inside()
+
+
+@pytest.mark.xfail(strict=True, reason="OPEN: a 15 % descent slip leaves the lost hybrid's pose ~0.48 m short; "
+                   "its line-up on PICT's 1.43 m landing is refused (operator decision pending)")
+async def test_lost_on_the_landing_after_a_15_percent_slip_the_hybrid_reaches_2f(make_config):
+    sim = descent_sim(make_config, "hybrid", slip=SLIP)
+    task = await _walk(sim, S.plan_down(well=sim.world.well))
+    task.result()
+    assert sim.world.floor == S.LOWER and abs(sim.world.level) < 1e-6
 
 
 async def test_the_flight_end_carries_less_of_the_slip(make_config):
@@ -228,12 +240,13 @@ def _replay(samples, run=RUN_1832, drop=DROP_1832, steps=STEPS_1832, dt=0.1):
     bottom_from = run - tol * run / drop
     start_z, since = samples[0][3], None
     seq = samples[1:]
-    for (t0, a0, _p0, z0), (t1, a1, _p1, z1) in zip(seq, seq[1:], strict=False):
+    for (t0, a0, p0, z0), (t1, a1, p1, z1) in zip(seq, seq[1:], strict=False):
         n = max(1, round((t1 - t0) / dt))
         for k in range(n):
             f = k / n
             t, a, z = t0 + f * (t1 - t0), a0 + f * (a1 - a0), z0 + f * (z1 - z0)
-            if start_z - z >= drop - tol and a >= sc.FLIGHT_DONE_FRACTION * run:
+            p = p0 + f * (p1 - p0)
+            if start_z - z >= drop - tol and a >= sc.FLIGHT_DONE_FRACTION * run and p < sc.CLIMB_PITCH_DEG:
                 since = since or (t, a)
                 if t - since[0] >= sc.DESCENT_LOW_HOLD_S - 1e-9:
                     return since[1], bottom_from - since[1]
@@ -252,6 +265,10 @@ def test_the_1832_descent_moves_its_pose_on_at_the_bottom_not_on_the_last_steps(
     assert abs(drop - DROP_1832) < 0.01 and abs((drop - need) - 0.0504) < 0.002, (drop, need)
     first, shift = _replay(JOURNAL_1832)
     assert 3.12 < first <= 3.17 and 0.15 < shift < 0.2, (first, shift)
+    # A centimetre lower on the last steps (pitched 14-17 deg) still does not
+    # count: the pitch must be under CLIMB_PITCH_DEG too.
+    lower = [(t, a, p, z - (0.01 if p > 10.0 and a > 2.9 else 0.0)) for t, a, p, z in JOURNAL_1832]
+    assert _replay(lower)[0] > 3.12
     # A body held level HALF A RISER HIGH (the RL gait's hold, 0.084 m) from
     # the last steps on never counts as at the bottom.
     high = [(t, a, p, z + (0.084 if a > 2.9 else 0.0)) for t, a, p, z in JOURNAL_1832]

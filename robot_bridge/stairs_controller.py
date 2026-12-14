@@ -296,7 +296,9 @@ TOP_OUT_EXTRA_M = 0.15
 # the flight's end on a straight slope. So once the odometry height has
 # been down by the flight's drop less DESCENT_LOW_TOL_M (at most
 # DESCENT_LOW_RISER_SHARE of a riser: under half of one) for
-# DESCENT_LOW_HOLD_S, at least FLIGHT_DONE_FRACTION along, the centre was
+# DESCENT_LOW_HOLD_S, at least FLIGHT_DONE_FRACTION along and pitched
+# under CLIMB_PITCH_DEG (18:32 read 1.96 m down still pitched 14-17 deg on
+# the last steps: a centimetre of height is no margin alone), the centre was
 # past the slope's end less that tolerance's share of the run when it
 # first read so: the geometry pose is moved on along the flight to there,
 # if odometry says less (never back). Nothing else changes: the stop still
@@ -1984,7 +1986,8 @@ class StairsController:
                 top_out.reset()
             oz = getattr(odom, "z", None)
             if (low_at is not None and not bottom_seen and climbed and oz is not None and math.isfinite(oz)
-                    and start_z - oz >= low_at[0] and along >= FLIGHT_DONE_FRACTION * seg.run_m):
+                    and start_z - oz >= low_at[0] and along >= FLIGHT_DONE_FRACTION * seg.run_m
+                    and pitch_deg < CLIMB_PITCH_DEG):
                 if low_since is None:
                     low_since = (now, along, x, y)
                 elif now - low_since[0] >= DESCENT_LOW_HOLD_S:
