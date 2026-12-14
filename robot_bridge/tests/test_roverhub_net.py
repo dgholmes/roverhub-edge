@@ -321,11 +321,16 @@ def test_open_refuses_wrong_aad_and_kid(robot_key):
         assert e.value.__cause__ is None and e.value.__suppress_context__
 
 
-@pytest.mark.skipif(not VECTOR.exists(), reason="the TS seal vector is written by Task 10 (wifiSeal.ts)")
 def test_ts_vector_opens():
+    """The browser's seal (roverhub-frontend/src/lib/wifiSeal.ts, via
+    scripts/make-wifi-seal-vector.ts) opens here byte for byte: a non-ASCII
+    SSID with a space, a test-only key."""
     v = json.loads(VECTOR.read_text(encoding="utf-8"))
     got = rn.open_sealed(v["sealed"], v["robot_priv_pem"].encode(), v["robot_id"], v["ssid"])
     assert got == v["plaintext"]
+    assert v["ssid"] != v["ssid"].encode("ascii", "ignore").decode()  # the vector exercises UTF-8
+    with pytest.raises(rn.Refused):  # the AAD binds the SSID across languages too
+        rn.open_sealed(v["sealed"], v["robot_priv_pem"].encode(), v["robot_id"], v["ssid"] + "x")
 
 
 # --- the keyfile --------------------------------------------------------------------
