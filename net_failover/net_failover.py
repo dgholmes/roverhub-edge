@@ -722,7 +722,8 @@ class Service:
                 handshake = read_latest_handshake(self.s.wifi_require_wg_handshake)
             wifi_ok = self.gate.wifi_ok(before, ok[WIFI], handshake, now)
             if self.gate.stale and self.decider.wifi_fails == 0:
-                logger.warning("WiFi answers ping but WireGuard (%s) last shook hands %s: counting it failed",
+                logger.warning("WiFi %s but WireGuard (%s) last shook hands %s: counting it failed",
+                               "reaches a console over TCP" if self.s.wifi_check == "reach" else "answers ping",
                                self.s.wifi_require_wg_handshake, self.gate.describe(handshake, now))
         mode = self.decider.update(wifi_ok, ok[LTE])
         if self.gate is not None:

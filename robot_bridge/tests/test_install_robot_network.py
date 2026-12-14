@@ -101,7 +101,7 @@ def test_dry_run_points_the_installed_reach_at_this_checkout(tmp_path):
 def test_dry_run_fixes_and_reports_the_directories():
     step = _step(_run("--dry-run").stdout, "# 1. Directories", "# 2. reach.py")
     assert "for d in /etc/roverhub /usr/local/lib/roverhub; do" in step
-    assert "chown root:root" in step and "chmod 0755" in step
+    assert "chown -h root:root" in step and "chmod 0755" in step
     assert "fixed" in step       # prints what changed
 
 
@@ -170,10 +170,23 @@ def test_dry_run_key_step(tmp_path):
     step = _step(out, "# 6. The WiFi key", "# 7. The sudoers rule")
     assert "openssl ecparam -name prime256v1 -genkey -noout" in step
     assert "openssl pkey -in /etc/roverhub/wifi-key.pem -pubout -outform DER | base64 -w0" in step
-    assert "chmod 0600 /etc/roverhub/wifi-key.pem" in step
+    assert 'chmod 0600 "$key_tmp"' in step and 'chown -h root:root "$key_tmp"' in step
+    # Never chown/chmod the key in place: that would follow a planted link.
+    assert "chmod 0600 /etc/roverhub/wifi-key.pem" not in step
+    assert not re.search(r"^\s*chown (?!-h)", out, re.M), "every chown is -h"
     assert "/etc/roverhub/wifi-key.pub" in step and "-m 0644" in step
     assert 'new_key=""' in step
     assert 'new_key="1"' in _run("--dry-run", "--new-key").stdout
+
+
+# No root here: chown is a no-op, install copies, and stat reports the owner
+# and mode a device would -- root 0600, unless a "<file>.owner" sidecar says
+# otherwise ("uid mode", e.g. "1000 600").
+KEY_STUBS = (
+    "chown() { :; }\n"
+    'install() { local src="${@: -2:1}" dst="${@: -1}"; cat "$src" > "$dst"; }\n'
+    'stat() { local f="${@: -1}"; if [ -f "$f.owner" ]; then cat "$f.owner"; else echo "0 600"; fi; }\n'
+)
 
 
 def _load_helper():
@@ -212,7 +225,7 @@ def test_key_step_makes_a_key_the_helper_and_the_bridge_agree_on(tmp_path):
     etc = tmp_path / "etc"
     etc.mkdir()
     step = step.replace("/etc/roverhub", etc.as_posix())
-    stubs = "chown() { :; }\ninstall() { local src=\"${@: -2:1}\" dst=\"${@: -1}\"; cat \"$src\" > \"$dst\"; }\n"
+    stubs = KEY_STUBS
     r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + step], cwd=tmp_path,
                        capture_output=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
@@ -376,3 +389,109 @@ def test_reach_and_robot_id_steps_install_what_the_helper_reads(tmp_path):
     loader.exec_module(installed)               # by path, no sys.modules entry: as the helper loads it
     assert installed.BRIDGE_DIR == bridge.as_posix()
     assert installed.ReachPaths().bridge_env == bridge / ".env"
+
+
+# --- a key the bridge's user may have planted (fix round 1) ---------------------------------
+
+def _key_step(tmp_path, etc, *args, prefix=""):
+    step = _step(_run("--dry-run", *args).stdout, "# 6. The WiFi key", "# 7. The sudoers rule")
+    step = step.replace("/etc/roverhub", etc.as_posix())
+    return subprocess.run([BASH, "-c", "set -euo pipefail\n" + KEY_STUBS + prefix + step], cwd=tmp_path,
+                          capture_output=True, encoding="utf-8", timeout=60)
+
+
+def _openssl_key(path):
+    subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(path)],
+                   check=True, capture_output=True)
+
+
+needs_openssl = pytest.mark.skipif(BASH is None or OPENSSL is None, reason="no bash or openssl")
+
+
+@needs_openssl
+@pytest.mark.parametrize("owner,reason", [("1000 600", "not root's (uid 1000)"),
+                                          ("0 640", "open to others (mode 640)"),
+                                          ("0 604", "open to others (mode 604)")])
+def test_a_key_not_roots_0600_is_replaced(tmp_path, owner, reason):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    planted = etc / "wifi-key.pem"
+    _openssl_key(planted)
+    before = planted.read_bytes()
+    (etc / "wifi-key.pem.owner").write_text(owner)
+    r = _key_step(tmp_path, etc)
+    assert r.returncode == 0, r.stderr
+    assert f"wifi key: made a new one (it was {reason})" in r.stdout
+    assert planted.read_bytes() != before
+
+
+@needs_openssl
+def test_a_good_key_is_replaced_when_the_directory_was_open(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    _openssl_key(etc / "wifi-key.pem")
+    before = (etc / "wifi-key.pem").read_bytes()
+    r = _key_step(tmp_path, etc)                        # closed directory: kept
+    assert r.returncode == 0 and (etc / "wifi-key.pem").read_bytes() == before, r.stderr
+    assert "made a new one" not in r.stdout
+    r = _key_step(tmp_path, etc, prefix="etc_changed=1\n")
+    assert r.returncode == 0, r.stderr
+    assert "etc was open to others before this run)" in r.stdout
+    assert (etc / "wifi-key.pem").read_bytes() != before
+
+
+def _symlink_or_skip(link: Path, target: Path):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot make symlinks here")
+    r = subprocess.run([BASH, "-c", f'[ -L "{link.as_posix()}" ]'])
+    if r.returncode != 0:
+        link.unlink()
+        pytest.skip("bash does not see this platform's symlinks")
+
+
+@needs_openssl
+def test_a_planted_key_symlink_is_replaced_and_its_target_untouched(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    target = tmp_path / "sudo"                  # stands in for /usr/bin/sudo
+    _openssl_key(target)                        # even a valid key: never trusted through a link
+    before = target.read_bytes()
+    _symlink_or_skip(etc / "wifi-key.pem", target)
+    r = _key_step(tmp_path, etc)
+    assert r.returncode == 0, r.stderr
+    assert "made a new one (it was a symlink)" in r.stdout
+    assert not (etc / "wifi-key.pem").is_symlink()
+    assert target.read_bytes() == before
+
+
+@needs_openssl
+def test_planted_pub_and_robot_id_symlinks_are_removed_not_written_through(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    victim_pub, victim_id = tmp_path / "passwd", tmp_path / "shadow"
+    victim_pub.write_text("root:x:0:0\n")
+    victim_id.write_text("secret-line\n")
+    _symlink_or_skip(etc / "wifi-key.pub", victim_pub)
+    _symlink_or_skip(etc / "robot-id", victim_id)
+    r = _key_step(tmp_path, etc)
+    assert r.returncode == 0, r.stderr
+    assert victim_pub.read_text() == "root:x:0:0\n" and not (etc / "wifi-key.pub").is_symlink()
+
+    out = _run("--dry-run", bridge_dir=_bridge(tmp_path, "ROBOT_ID=atlas\n")).stdout
+    step = _step(out, "# 5. This robot's id", "# 6. The WiFi key").replace("/etc/roverhub", etc.as_posix())
+    r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + INSTALL_STUB + step], cwd=tmp_path,
+                       capture_output=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert victim_id.read_text() == "secret-line\n"
+    assert "secret-line" not in r.stdout          # never read back through the link
+    assert (etc / "robot-id").read_text() == "atlas\n" and not (etc / "robot-id").is_symlink()
+
+
+@needs_bash
+def test_directory_step_refuses_a_symlinked_directory_and_records_a_change():
+    step = _step(_run("--dry-run").stdout, "# 1. Directories", "# 2. reach.py")
+    assert '[ ! -L "$d" ]' in step
+    assert 'chown -h root:root "$d"' in step
+    assert "etc_changed=1" in step

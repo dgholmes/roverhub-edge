@@ -162,13 +162,24 @@ python3 -I -c 'import cryptography' 2>/dev/null \\
 
 # 1. Directories: root's, closed to the bridge's user. Root loads reach.py
 #    from one and trusts robot-id and the key in the other.
+#    If /etc/roverhub was open to others, anything in it may have been
+#    planted: step 6 then makes a fresh key rather than trust the old one.
+#    No chown/chmod here or below ever follows a link (chown -h; a link is
+#    refused or removed, never chmod-ed).
+etc_changed=""
 for d in /etc/roverhub /usr/local/lib/roverhub; do
+    [ ! -L "\$d" ] || { echo "\$d is a symlink; not installed" >&2; exit 1; }
     mkdir -p "\$d"
     before="\$(stat -c '%U:%G %a' "\$d")"
-    chown root:root "\$d"
+    chown -h root:root "\$d"
     chmod 0755 "\$d"
     after="\$(stat -c '%U:%G %a' "\$d")"
-    if [ "\$before" != "\$after" ]; then echo "fixed \$d: \$before -> \$after"; else echo "ok    \$d: \$after"; fi
+    if [ "\$before" != "\$after" ]; then
+        echo "fixed \$d: \$before -> \$after"
+        [ "\$d" != /etc/roverhub ] || etc_changed=1
+    else
+        echo "ok    \$d: \$after"
+    fi
 done
 others="\$(find /etc/roverhub -mindepth 1 -maxdepth 1 ! -user root -printf '%f ' 2>/dev/null || true)"
 [ -z "\$others" ] || echo "NOTE  not root's in /etc/roverhub (left as they are; nothing here uses them): \$others"
@@ -193,25 +204,55 @@ rm -f $NET_BIN
 install -o root -g root -m 0755 "$EDGE_PATH/scripts/roverhub-net" $NET_BIN
 
 # 5. This robot's id, bound into every sealed password's AAD.
-old_id="\$(cat $ROBOT_ID_FILE 2>/dev/null || true)"
+#    Read back only from a plain file (never through a link: it is printed),
+#    and a link in its place is removed, not written through.
+old_id=""
+if [ -f $ROBOT_ID_FILE ] && [ ! -L $ROBOT_ID_FILE ]; then old_id="\$(head -c 80 $ROBOT_ID_FILE | head -n 1)"; fi
+rm -f $ROBOT_ID_FILE
 printf '%s\\n' '$ROBOT_ID' | install -o root -g root -m 0644 /dev/stdin $ROBOT_ID_FILE
 [ "\$old_id" = "$ROBOT_ID" ] || echo "robot-id: \${old_id:-none} -> $ROBOT_ID"
 
 # 6. The WiFi key: made once (or with --new-key), the private half root's alone.
+#    An existing key is kept only if it is a plain file, root's, with no group
+#    or other bits, in a directory that was already closed: anything else
+#    may have been planted by the bridge's user (who could then open every
+#    sealed password), so it is replaced -- never chown-ed or chmod-ed, which
+#    would follow a link to some other file.
 new_key="$NEW_KEY"
-if [ -n "\$new_key" ] || [ ! -s $KEY ]; then
+key_reason=""
+if [ -n "\$new_key" ]; then
+    key_reason="--new-key"
+elif [ -L $KEY ]; then
+    key_reason="it was a symlink"
+elif [ ! -e $KEY ]; then
+    key_reason="there was none"
+elif [ ! -f $KEY ] || [ ! -s $KEY ]; then
+    key_reason="it was not a regular, non-empty file"
+else
+    key_stat="\$(stat -c '%u %a' $KEY)"
+    key_uid="\${key_stat%% *}"
+    key_mode="\${key_stat##* }"
+    if [ "\$key_uid" != 0 ]; then
+        key_reason="it was not root's (uid \$key_uid)"
+    elif [ \$(( 8#\$key_mode & 8#077 )) -ne 0 ]; then
+        key_reason="it was open to others (mode \$key_mode)"
+    elif [ -n "\${etc_changed:-}" ]; then
+        key_reason="/etc/roverhub was open to others before this run"
+    fi
+fi
+if [ -n "\$key_reason" ]; then
+    rm -f $KEY
     key_tmp="\$(mktemp /etc/roverhub/.wifi-key.XXXXXX)"
     openssl ecparam -name prime256v1 -genkey -noout -out "\$key_tmp"
-    chown root:root "\$key_tmp"
+    chown -h root:root "\$key_tmp"
     chmod 0600 "\$key_tmp"
     mv -f "\$key_tmp" $KEY
-    echo "wifi key: made a new one"
+    echo "wifi key: made a new one (\$key_reason)"
 fi
-chown root:root $KEY
-chmod 0600 $KEY
 pub_tmp="\$(mktemp)"
 openssl pkey -in $KEY -pubout -outform DER | base64 -w0 > "\$pub_tmp"
 [ -s "\$pub_tmp" ] || { rm -f "\$pub_tmp"; echo "could not read the public key from $KEY" >&2; exit 1; }
+rm -f $PUB
 install -o root -g root -m 0644 "\$pub_tmp" $PUB
 rm -f "\$pub_tmp"
 

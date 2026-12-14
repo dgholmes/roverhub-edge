@@ -622,3 +622,20 @@ def test_reach_cache_is_not_fooled_by_a_clock_going_back():
     clock.t -= 5
     reacher("wlan0")
     assert len(m.calls) == 2
+
+
+def test_stale_handshake_warning_names_the_check_in_use(monkeypatch, caplog):
+    import logging
+    m = _Reach(("203.0.113.7", 443), True)
+    svc, states, decided = _service(monkeypatch, m, False,
+                                    env={"WIFI_CHECK": "reach", "WIFI_REQUIRE_WG_HANDSHAKE": "wg0"})
+    monkeypatch.setattr(nf, "read_latest_handshake", lambda iface: 1)
+    now = [0.0]
+    monkeypatch.setattr(nf.time, "time", lambda: now[0])
+    with caplog.at_level(logging.WARNING):
+        svc.tick()                  # on WiFi from t=0: not judged yet
+        now[0] = 1000.0
+        svc.reacher = nf.reacher_from(m, monotonic=lambda: now[0])
+        svc.tick()                  # 1000 s on WiFi, handshake at t=1: stale
+    assert "WiFi reaches a console over TCP but WireGuard (wg0)" in caplog.text
+    assert "answers ping" not in caplog.text
