@@ -9,6 +9,7 @@ advances the world. The controller's own VelocityDriver is real, over a fake
 adapter that records every sequence it opens.
 """
 import asyncio
+import time
 import math
 from types import SimpleNamespace
 
@@ -1852,10 +1853,12 @@ async def test_a_controller_descent_re_anchors_on_the_landing_from_the_drop_edge
     import stairs_sim as S
     sim = S.Sim(make_config, "controller", start=S.top_of_flight_two(), level=S.LEVELS[2], floor=S.UPPER)
     task = sim.start(S.plan_down())
-    for _ in range(400000):
-        if task.done():
-            break
+    # Real time, not a count of loop turns: the line-up's planning runs in a
+    # thread, and a slow host (the Jetson) needs more turns for it.
+    started = time.monotonic()
+    while not task.done() and time.monotonic() - started < 120.0:
         await asyncio.sleep(0)
+    assert task.done(), "the descent is still walking after 120 s of real time"
     task.result()
     assert sim.world.floor == S.LOWER and not sim.world.on_flight()
     assert any(frame == "odom" and det is not None and det["direction"] == "down" for frame, det in sim.link.answers)
