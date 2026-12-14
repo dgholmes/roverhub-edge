@@ -279,12 +279,22 @@ processes one scan every 2 s (the live map: two a second) and re-encodes the
 map every 10 s. Measured on a Mac with a grid the size of a 60-min survey's
 (1400 × 1200 cells): 1.9 ms a scan and 9 ms a map, about 0.2 % of one core
 (the live map's rates: 0.8 %); the Orin Nano's cores are roughly 3–5× slower.
-Not in that figure: ROS delivering every dense `/cloud_registered` message to
-one more subscriber. **Still owed on the device:** the kept-up ratio of the
-same bag rebuilt with `SURVEY_REBUILD_PREVIEW=true` and `false` (Rebuild from
-recording twice), and `top` for the preview child while it runs. Each
-attempt's `rebuild.json` entry records `"preview": true|false`, so a pass
-that fell behind can be told apart.
+That figure covers the scan processing and the PNG only. Not in it: rclpy
+receiving every dense `/cloud_registered` message (10 Hz × the rate) and every
+`/livox/imu` message (200 Hz) for the whole rebuild, in a Python callback.
+**Still owed on the device:**
+
+1. the kept-up ratio of the same bag rebuilt with `SURVEY_REBUILD_PREVIEW=true`
+   and `false` (Rebuild from recording twice) -- the number that matters;
+2. `top -p <pid of survey_map.py --rebuild>` while it runs;
+3. that the preview hears FAST-LIO2 at all: a map appears within a minute, and
+   the pass shows "about n of m scans". (`/Odometry` is subscribed best-effort,
+   which matches either kind of publisher; `ros2 topic info -v /Odometry` in
+   domain 78 shows FAST-LIO2's.)
+
+Each attempt's `rebuild.json` entry records `"preview": true|false`, so a pass
+that fell behind can be told apart. A preview that hears no pose shows no
+numbers, never "falling behind".
 
 **Checked against the legs.** Keeping up is not enough. On 2026-11-18 and
 11-19 the live FAST-LIO2 kept up and still **slid** several metres along a

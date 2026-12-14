@@ -346,10 +346,10 @@ def test_cost_of_one_scan(capsys):
 
 def test_the_live_survey_keeps_its_rates_and_the_rebuild_runs_cheaper():
     live = sm.child_settings([])
-    assert (live.process_hz, live.map_every_s, live.odometry_reliable, live.rebuild) == \
+    assert (live.process_hz, live.map_every_s, live.odometry_deep_queue, live.rebuild) == \
         (sm.PROCESS_HZ, sm.MAP_EVERY_S, False, False)
     rebuild = sm.child_settings(["--rebuild"])
-    assert rebuild.rebuild and rebuild.odometry_reliable and rebuild.level_wait_from_first_message
+    assert rebuild.rebuild and rebuild.odometry_deep_queue and rebuild.level_wait_from_first_message
     assert rebuild.process_hz < live.process_hz and rebuild.map_every_s > live.map_every_s
     with pytest.raises(SystemExit):
         sm.child_settings(["--nonsense"])

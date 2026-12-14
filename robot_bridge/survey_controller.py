@@ -687,10 +687,17 @@ class RebuildPreview:
     """The rebuild's watch (survey_pipeline.rebuild.RebuildWatch, duck-typed:
     the bridge imports survey_pipeline only lazily). Owns the preview child
     for each attempt and keeps SurveyStatus.rebuild: the attempts so far, the
-    running one's live pose count against the scans played (an estimate,
-    judged only after REBUILD_JUDGE_AFTER_S of the recording and on a count
-    heard in the last REBUILD_STATS_STALE_S), each finished one's exact
-    numbers, and which map was used."""
+    running one's live pose count against the scans played, each finished
+    one's exact numbers, and which map was used.
+
+    The live estimate is anchored at the first pose the child hears, not at
+    the player's spawn: the player's and the child's start-ups would
+    otherwise count against the pass. From there, the poses heard since are
+    compared with the scans played since (less REBUILD_LAG_ALLOWANCE_S for
+    FAST-LIO2's own lag), judged after REBUILD_JUDGE_AFTER_S of the recording
+    and only on a count heard in the last REBUILD_STATS_STALE_S. No pose heard
+    yet (a child that hears nothing, the preview off) shows no numbers and no
+    verdict -- never "0 of n, falling behind"."""
 
     def __init__(self, controller: "SurveyController",
                  spawner: Optional[Callable[[int], Callable[[], Awaitable[Any]]]],
@@ -708,6 +715,8 @@ class RebuildPreview:
         self._played_s = 0.0
         self._poses = 0
         self._stats_at: Optional[float] = None
+        # (poses, seconds played) when the first pose was heard.
+        self._anchor: Optional[tuple] = None
 
     # -- RebuildWatch --
     async def attempt_started(self, info: dict) -> bool:
@@ -716,7 +725,7 @@ class RebuildPreview:
         self.bag_s = max(0.0, float(info.get("bag_seconds") or 0.0))
         self.kept_up_ratio = float(info.get("kept_up_ratio") or self.kept_up_ratio)
         self._attempt = int(info["attempt"])
-        self._played_s, self._poses, self._stats_at = 0.0, 0, None
+        self._played_s, self._poses, self._stats_at, self._anchor = 0.0, 0, None, None
         self.attempts = [a for a in self.attempts if a["attempt"] != self._attempt]
         self.attempts.append({"attempt": self._attempt, "rate": float(info.get("rate") or 1.0),
                               "poses": 0, "scans": 0, "running": True, "kept_up": None})
@@ -775,8 +784,10 @@ class RebuildPreview:
 
     def _on_stats(self, stats: dict) -> None:
         count = stats.get("odometry_count")
-        if self._attempt is None or not isinstance(count, int) or count < 0:
+        if self._attempt is None or not isinstance(count, int) or count <= 0:
             return
+        if self._anchor is None:
+            self._anchor = (count, self._played_s)
         self._poses = count
         self._stats_at = self._c._clock()
         self._refresh_running()
@@ -800,17 +811,20 @@ class RebuildPreview:
         running = next((a for a in self.attempts if a["running"] and a["attempt"] == self._attempt), None)
         if running is None:
             return
-        if self._stats_at is None or self.bag_s <= 0 or self.scans <= 0:
-            # No preview counting poses (off, or not started): no numbers, never "0 of n".
+        if self._anchor is None or self._stats_at is None or self.bag_s <= 0 or self.scans <= 0:
+            # No pose heard (the preview off, not started, or hearing nothing):
+            # no numbers, never "0 of n".
             running.update(poses=0, scans=0, kept_up=None)
             return
+        poses0, played0 = self._anchor
         scan_hz = self.scans / self.bag_s
         allowance_s = REBUILD_LAG_ALLOWANCE_S * running["rate"]
-        expected = int(max(0.0, min(self._played_s, self.bag_s) - allowance_s) * scan_hz)
+        since_s = min(self._played_s, self.bag_s) - played0
+        expected = int(max(0.0, since_s - allowance_s) * scan_hz)
         fresh = self._c._clock() - self._stats_at <= REBUILD_STATS_STALE_S
-        judged = self._played_s >= REBUILD_JUDGE_AFTER_S and expected > 0 and fresh
-        running.update(poses=self._poses, scans=expected,
-                       kept_up=(self._poses >= self.kept_up_ratio * expected) if judged else None)
+        judged = since_s >= REBUILD_JUDGE_AFTER_S and expected > 0 and fresh
+        running.update(poses=self._poses, scans=min(self.scans, poses0 + expected),
+                       kept_up=(self._poses - poses0 >= self.kept_up_ratio * expected) if judged else None)
 
     def status_value(self, schema):
         """SurveyStatus.rebuild, or None before anything is known."""
@@ -1654,6 +1668,10 @@ class SurveyController:
             return
         extra = {"source": "rebuild", "attempt": attempt} \
             if "source" in getattr(self._schema.SurveyMapFrame, "model_fields", {}) else {}
+        # Numbered from the clock: a console drops a frame numbered below the
+        # last one it has of the survey, and after a bridge restart the count
+        # would start again at 0, behind the live map's.
+        self._map_seq = max(self._map_seq, int(time.time() * 10))
         try:
             frame = self._schema.SurveyMapFrame(
                 robot_id=self.robot_id, site_id=self.site_id, survey_id=self._status.survey_id,

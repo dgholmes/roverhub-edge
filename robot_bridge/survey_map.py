@@ -78,8 +78,10 @@ the operator sees the map being remade for the hour or two it takes. The
 rebuild has to keep up on the same computer, so it is run cheaper:
 REBUILD_PROCESS_HZ scans a second (not PROCESS_HZ), a map line every
 REBUILD_MAP_EVERY_S (the PNG of a long survey's grid is re-encoded whole each
-time), /Odometry subscribed reliably (its running total is the rebuild's live
-pose count, so a dropped message would read as falling behind), and the level
+time), /Odometry subscribed with a deep queue (its running total is the
+rebuild's live pose count, so a message dropped while the child is busy would
+read as falling behind; best-effort still, so it matches FAST-LIO2's publisher
+whichever reliability that has), and the level
 wait counted from the first message rather than from start (the child starts
 before the replay does). The bridge starts it niced, with the rebuild's
 domain in its environment (survey_controller.RebuildPreview).
@@ -161,7 +163,7 @@ LEVEL_WAIT_S = 10.0
 # The rebuild's preview (module doc, THE REBUILD'S PREVIEW).
 REBUILD_PROCESS_HZ = 0.5
 REBUILD_MAP_EVERY_S = 10.0
-ODOMETRY_RELIABLE_DEPTH = 100
+ODOMETRY_COUNT_DEPTH = 100
 
 
 @dataclass(frozen=True)
@@ -171,7 +173,7 @@ class ChildSettings:
     process_hz: float = PROCESS_HZ
     map_every_s: float = MAP_EVERY_S
     stats_every_s: float = STATS_EVERY_S
-    odometry_reliable: bool = False
+    odometry_deep_queue: bool = False
     level_wait_from_first_message: bool = False
     rebuild: bool = False
 
@@ -184,7 +186,7 @@ def child_settings(argv: Sequence[str]) -> ChildSettings:
     if not args.rebuild:
         return ChildSettings()
     return ChildSettings(process_hz=REBUILD_PROCESS_HZ, map_every_s=REBUILD_MAP_EVERY_S,
-                         odometry_reliable=True, level_wait_from_first_message=True, rebuild=True)
+                         odometry_deep_queue=True, level_wait_from_first_message=True, rebuild=True)
 
 HIT_MAX = np.iinfo(np.uint16).max
 
@@ -784,8 +786,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
                 state["accel"].append((a.x, a.y, a.z))
 
     # The rebuild's preview counts every pose (THE REBUILD'S PREVIEW).
-    odom_qos = (QoSProfile(depth=ODOMETRY_RELIABLE_DEPTH, reliability=ReliabilityPolicy.RELIABLE)
-                if settings.odometry_reliable else qos_profile_sensor_data)
+    # Best-effort matches a reliable publisher and a best-effort one alike.
+    odom_qos = (QoSProfile(depth=ODOMETRY_COUNT_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
+                if settings.odometry_deep_queue else qos_profile_sensor_data)
     node.create_subscription(PointCloud2, "/cloud_registered", on_cloud, qos_profile_sensor_data, raw=True)
     node.create_subscription(Odometry, "/Odometry", on_odom, odom_qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos_profile_sensor_data)
