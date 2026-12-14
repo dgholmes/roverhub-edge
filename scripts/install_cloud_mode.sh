@@ -23,7 +23,8 @@
 #      both modes: it is the remote way in, and dev mode's way to a developer's
 #      computer when no local one answers (AllowedIPs 10.66.0.0/24)
 #  3b. where wg0 runs on the userspace wireguard-go, installs a NetworkManager
-#      hook that restarts it when the route to the server moves (WiFi <-> LTE)
+#      hook that restarts it when the route to the server moves (WiFi <-> LTE),
+#      and a 30 s timer that restarts it after 200 s without a handshake
 #   4. installs deploy/edge-cloud-firewall.nft and a unit that loads it, but
 #      does not enable or start it: roverhub-mode does, in cloud mode only
 #   5. stages go2rtc's cloud drop-in (deploy/go2rtc.cloud.yaml after the
@@ -97,6 +98,7 @@ _say() { printf '  %-8s %-22s %s\n' "$1" "$2" "${3:-}"; }
 
 for f in deploy/go2rtc.yaml deploy/go2rtc.cloud.yaml deploy/edge-cloud-firewall.nft \
          deploy/mode-cloud.env.example deploy/roverhub-perception.service deploy/90-roverhub-wg-roam \
+         deploy/roverhub-wg-watch deploy/roverhub-wg-watch.service deploy/roverhub-wg-watch.timer \
          scripts/roverhub-mode scripts/mode_env.sh; do
     [ -f "$EDGE_PATH/$f" ] || { _say FAIL "$f" "missing from $EDGE_PATH -- deploy the repo first (update_edge.sh)"; exit 1; }
 done
@@ -165,8 +167,15 @@ WG_ROAM="\${WG_ROAM:-/etc/NetworkManager/dispatcher.d/90-roverhub-wg-roam}"
 if [ -f "\$WG_DROPIN" ]; then
     install -d -m 755 "\${WG_ROAM%/*}"
     install -m 755 "$DEPLOY/90-roverhub-wg-roam" "\$WG_ROAM"
+    # ...and the catch-all: a tunnel with no handshake for 200 s is restarted,
+    # whatever the reason (deploy/roverhub-wg-watch, every 30 s).
+    install -m 755 "$DEPLOY/roverhub-wg-watch" /usr/local/sbin/roverhub-wg-watch
+    install -m 644 "$DEPLOY/roverhub-wg-watch.service" "$DEPLOY/roverhub-wg-watch.timer" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable --now roverhub-wg-watch.timer
 else
     rm -f "\$WG_ROAM"
+    systemctl disable --now roverhub-wg-watch.timer 2>/dev/null || true
 fi
 
 # 4. The firewall: installed, not enabled. roverhub-mode enables and starts it

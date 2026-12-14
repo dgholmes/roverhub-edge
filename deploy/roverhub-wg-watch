@@ -1,0 +1,32 @@
+#!/bin/sh
+# Restart the tunnel when it has gone quiet: no handshake with the server for
+# MAX seconds. Run every 30 s by roverhub-wg-watch.timer; installed by
+# scripts/install_cloud_mode.sh where wg0 runs on the userspace wireguard-go.
+#
+# The catch-all behind deploy/90-roverhub-wg-roam. That hook restarts the
+# tunnel when the route to the server moves; this one does not care why the
+# tunnel stopped (a missed event, the modem re-dialling, a stuck wireguard-go):
+# a healthy tunnel shakes hands at least every ~2 minutes, so one that has not
+# for MAX seconds is restarted. At most one restart per MAX seconds, so a
+# device with no internet at all is not restarted in a loop.
+#
+# Tests set ROVERHUB_WG_WATCH_STATE and ROVERHUB_WG_MAX_AGE.
+
+MAX="${ROVERHUB_WG_MAX_AGE:-200}"
+STATE="${ROVERHUB_WG_WATCH_STATE:-/run/roverhub-wg-watch}"
+
+systemctl is-enabled --quiet wg-quick@wg0 2>/dev/null || exit 0
+
+now="$(date +%s)"
+last="$(wg show wg0 latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+[ "$last" -gt 0 ] && [ $((now - last)) -le "$MAX" ] && exit 0
+
+restarted="$(cat "$STATE" 2>/dev/null)"
+case "$restarted" in ''|*[!0-9]*) restarted=0 ;; esac
+[ $((now - restarted)) -lt "$MAX" ] && exit 0
+
+printf '%s\n' "$now" > "$STATE"
+if [ "$last" -gt 0 ]; then why="no handshake for $((now - last)) s"; else why="no handshake yet"; fi
+logger -t roverhub-wg-watch "$why: restarting wg-quick@wg0" 2>/dev/null || true
+systemctl restart --no-block wg-quick@wg0

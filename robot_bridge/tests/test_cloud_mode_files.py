@@ -492,3 +492,50 @@ def test_roam_hook_looks_again_after_an_event_but_a_recheck_does_not_chain(tmp_p
     log.unlink()
     assert _roam(tmp_path, "recheck", "up", WIFI) == RESTART   # the route moved meanwhile
     assert not log.exists()                                     # no recheck of a recheck
+
+
+WATCH = EDGE / "deploy" / "roverhub-wg-watch"
+
+
+def _watch(tmp_path, *, now, handshake, enabled=True):
+    stubs = (
+        f"date() {{ echo {now}; }}\n"
+        f"wg() {{ echo 'PEERKEY= {handshake}'; }}\n"
+        'systemctl() { case "$1" in is-enabled) return '
+        f"{0 if enabled else 1};; *) echo \"$*\" >> systemctl.log;; esac; }}\n"
+        "logger() { :; }\n"
+        "export ROVERHUB_WG_WATCH_STATE=watch-state\n"
+    )
+    script = WATCH.read_text().replace("#!/bin/sh\n", "", 1)
+    r = subprocess.run([BASH, "-c", stubs + script], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    log = tmp_path / "systemctl.log"
+    out = log.read_text().splitlines() if log.exists() else []
+    if log.exists():
+        log.unlink()
+    return out
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_wg_watch_restarts_a_quiet_tunnel_once_per_window(tmp_path):
+    assert _watch(tmp_path, now=10_000, handshake=9_900) == []        # 100 s: healthy
+    assert _watch(tmp_path, now=10_000, handshake=9_700) == RESTART   # 300 s: quiet
+    assert _watch(tmp_path, now=10_030, handshake=9_700) == []        # just restarted
+    assert _watch(tmp_path, now=10_060, handshake=0) == []            # no handshake yet, still waiting
+    assert _watch(tmp_path, now=10_230, handshake=0) == RESTART       # still none: again
+    assert _watch(tmp_path, now=10_260, handshake=10_250) == []       # back
+
+
+@pytest.mark.skipif(BASH is None, reason="no bash")
+def test_wg_watch_leaves_a_disabled_tunnel_alone(tmp_path):
+    assert _watch(tmp_path, now=10_000, handshake=0, enabled=False) == []
+
+
+def test_wg_watch_files_are_lf_and_installed_with_the_roam_hook():
+    for name in ("roverhub-wg-watch", "roverhub-wg-watch.service", "roverhub-wg-watch.timer"):
+        assert b"\r" not in (EDGE / "deploy" / name).read_bytes(), name
+    text = SCRIPT.read_text()
+    step = text[text.index("# 3b."):text.index("# 4.", text.index("# 3b."))]
+    assert "enable --now roverhub-wg-watch.timer" in step
+    assert "disable --now roverhub-wg-watch.timer" in step

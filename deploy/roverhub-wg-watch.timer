@@ -1,0 +1,11 @@
+# /etc/systemd/system/roverhub-wg-watch.timer (scripts/install_cloud_mode.sh)
+[Unit]
+Description=RoverHub: check the WireGuard tunnel every 30 s
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

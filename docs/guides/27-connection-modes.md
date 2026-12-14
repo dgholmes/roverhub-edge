@@ -219,6 +219,9 @@ office PC's dev stack (or its tunnel), or run step 6 with the Mac's tunnel addre
      `wireguard-go` keeps sending from the network it last used; when WiFi goes off or comes back, the hook
      restarts the tunnel so it moves over. Without it, the tunnel goes one-way after a network change
      (measured 2026-12-14, §5);
+   - with that hook, installs `roverhub-wg-watch` (a 30 s timer): a tunnel with no handshake for 200 s is
+     restarted, whatever the cause. The hook also looks again 8 s after each network event, because the
+     event can arrive before the new route (`journalctl -t roverhub-wg-watch -t roverhub-wg-roam`);
    - replaces perception's service file if it predates modes, so a switch moves perception too;
    - installs the cloud firewall, the go2rtc cloud settings and `roverhub-mode`, without switching them on;
    - runs `roverhub-mode init`. The four connection settings move from `robot_bridge/.env` to

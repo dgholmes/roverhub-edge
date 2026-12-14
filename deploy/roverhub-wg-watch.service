@@ -1,0 +1,7 @@
+# /etc/systemd/system/roverhub-wg-watch.service (scripts/install_cloud_mode.sh)
+[Unit]
+Description=RoverHub: restart the WireGuard tunnel when it has gone quiet
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/roverhub-wg-watch
