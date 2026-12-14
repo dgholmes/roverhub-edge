@@ -22,6 +22,8 @@
 #      in from the arguments) and enables wg-quick@wg0. The tunnel is up in
 #      both modes: it is the remote way in, and dev mode's way to a developer's
 #      computer when no local one answers (AllowedIPs 10.66.0.0/24)
+#  3b. where wg0 runs on the userspace wireguard-go, installs a NetworkManager
+#      hook that restarts it when the route to the server moves (WiFi <-> LTE)
 #   4. installs deploy/edge-cloud-firewall.nft and a unit that loads it, but
 #      does not enable or start it: roverhub-mode does, in cloud mode only
 #   5. stages go2rtc's cloud drop-in (deploy/go2rtc.cloud.yaml after the
@@ -94,7 +96,7 @@ SUDOERS_USER="${SUDOERS_USER:-$(stat -c %U "$BRIDGE/.env" 2>/dev/null || true)}"
 _say() { printf '  %-8s %-22s %s\n' "$1" "$2" "${3:-}"; }
 
 for f in deploy/go2rtc.yaml deploy/go2rtc.cloud.yaml deploy/edge-cloud-firewall.nft \
-         deploy/mode-cloud.env.example deploy/roverhub-perception.service \
+         deploy/mode-cloud.env.example deploy/roverhub-perception.service deploy/90-roverhub-wg-roam \
          scripts/roverhub-mode scripts/mode_env.sh; do
     [ -f "$EDGE_PATH/$f" ] || { _say FAIL "$f" "missing from $EDGE_PATH -- deploy the repo first (update_edge.sh)"; exit 1; }
 done
@@ -154,6 +156,18 @@ PersistentKeepalive = 25
 WG
 systemctl enable --now wg-quick@wg0
 systemctl restart wg-quick@wg0
+
+# 3b. The userspace tunnel does not follow a change of network (WiFi <-> LTE)
+#     by itself; a NetworkManager hook restarts it when the route to the
+#     server moves (deploy/90-roverhub-wg-roam; 2026-12-14, rover-jetson).
+#     The kernel's WireGuard roams on its own: no hook there.
+WG_ROAM="\${WG_ROAM:-/etc/NetworkManager/dispatcher.d/90-roverhub-wg-roam}"
+if [ -f "\$WG_DROPIN" ]; then
+    install -d -m 755 "\${WG_ROAM%/*}"
+    install -m 755 "$DEPLOY/90-roverhub-wg-roam" "\$WG_ROAM"
+else
+    rm -f "\$WG_ROAM"
+fi
 
 # 4. The firewall: installed, not enabled. roverhub-mode enables and starts it
 #    in cloud mode (so it survives a reboot there) and disables it in dev.

@@ -7,6 +7,8 @@
 *.sh            text eol=lf
 # Shell scripts without the extension (installed into /usr/local/sbin).
 scripts/roverhub-mode text eol=lf
+# NetworkManager dispatcher hook (install_cloud_mode.sh).
+deploy/90-roverhub-wg-roam text eol=lf
 *.service       text eol=lf
 
 # Executable Python under scripts/ has a shebang and is run directly on the
