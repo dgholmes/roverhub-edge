@@ -928,3 +928,105 @@ def top_of_flight_two(back=1.0, yaw_off=-0.2, well=PICT):
     """Standing on 3F behind the top of flight 2, facing down it (lower frame)."""
     x, y, h = well.top_anchor
     return (x + back * math.cos(h), y + back * math.sin(h), _wrap(h + math.pi + yaw_off))
+
+
+# --- FLIGHT CENTRING's lidar (2026-12-14) ------------------------------------------------
+# The nav relay's local scan on a flight (nav_link.NavLink.local_scan): the
+# flight's two sides -- walls or balustrades along its edges, FLIGHT_W apart
+# (`width_m` overrides), running SIDE_RUN_PAST_M past either end -- and the
+# first riser ahead (a 2-D scan cuts the steps across the flight), ray-cast
+# from the true lidar every `period_s` of sim time, in a ROS odom frame that
+# is nothing like the sim's odometry or its map. `sides`: which are seen
+# ("left"/"right" of the travel direction; glass is neither); `person`:
+# (along the flight, across it) of a 0.3 m box standing on it; `age_extra_s`:
+# every sample that much older; `shift_m`: both sides moved across by that
+# much (a scan disagreeing with the plan).
+
+FLIGHT_SCAN_ODOM = (-4.0, 6.0, -2.2)
+FLIGHT_SCAN_LIDAR_X_M = 0.234
+SIDE_RUN_PAST_M = 0.5
+
+
+def _ray_cast(origin, segs, bins=360, reach=4.0):
+    out = []
+    for i in range(bins):
+        a = -math.pi + (i + 0.5) * 2 * math.pi / bins
+        dx, dy = math.cos(a), math.sin(a)
+        best = None
+        for (ax, ay), (bx, by) in segs:
+            ex, ey = bx - ax, by - ay
+            den = dx * ey - dy * ex
+            if abs(den) < 1e-12:
+                continue
+            t = ((ax - origin[0]) * ey - (ay - origin[1]) * ex) / den
+            u = ((ax - origin[0]) * dy - (ay - origin[1]) * dx) / den
+            if t > 0.05 and 0.0 <= u <= 1.0 and (best is None or t < best):
+                best = t
+        if best is not None and best <= reach:
+            out.append((origin[0] + best * dx, origin[1] + best * dy))
+    return out
+
+
+class FlightSideScan:
+    def __init__(self, world, *, sides=("left", "right"), person=None, age_extra_s=0.0, shift_m=0.0,
+                 width_m=None, riser=True, period_s=0.5, latency_s=0.03):
+        self.world, self.sides, self.person = world, tuple(sides), person
+        self.age_extra_s, self.shift_m, self.riser = age_extra_s, shift_m, riser
+        self.width_m = width_m or FLIGHT_W
+        self.period_s, self.latency_s = period_s, latency_s
+        self.calls = 0
+        self.samples = 0
+        self._sample, self._at = None, None
+
+    def _segments(self):
+        w = self.world
+        segs = []
+        for idx, (_k, s, e) in enumerate(w.flights):
+            h = _h(s, e)
+            c, n = math.cos(h), math.sin(h)
+            run = math.hypot(e[0] - s[0], e[1] - s[1])
+            # Travel direction: the body's heading along this flight.
+            fwd = 1.0 if math.cos(w.yaw - h) >= 0 else -1.0
+
+            def at(a, b, s=s, c=c, n=n):
+                return (s[0] + a * c - b * n, s[1] + a * n + b * c)
+            for side, sign in (("left", 1.0), ("right", -1.0)):
+                if side in self.sides:
+                    b = sign * fwd * self.width_m / 2 + self.shift_m
+                    segs.append((at(-SIDE_RUN_PAST_M, b), at(run + SIDE_RUN_PAST_M, b)))
+            if self.riser and w.cur == idx:
+                along, _across, _r = w._along((w.x, w.y), s, e)
+                steps = getattr(w, "_steps", (12, 12))[idx] or 12
+                tread = run / max(1, steps - 1)
+                ks = [k * tread for k in range(steps)]
+                ahead = [a for a in ks if (a - along) * fwd > 0.6]
+                if ahead:
+                    a = min(ahead, key=lambda v: abs(v - along))
+                    segs.append((at(a, -self.width_m / 2), at(a, self.width_m / 2)))
+            if self.person is not None and idx == 0:
+                pa, pb = self.person
+                corners = [at(pa - 0.15, pb - 0.15), at(pa + 0.15, pb - 0.15), at(pa + 0.15, pb + 0.15),
+                           at(pa - 0.15, pb + 0.15)]
+                segs += [(corners[j], corners[(j + 1) % 4]) for j in range(4)]
+        return segs
+
+    def __call__(self):
+        self.calls += 1
+        w = self.world
+        if self._at is None or w.t - self._at >= self.period_s - 1e-9:
+            truth = (w.x, w.y, w.yaw)
+            lidar = carry((FLIGHT_SCAN_LIDAR_X_M, 0.0, 0.0), (0.0, 0.0, 0.0), truth)
+            pts = _ray_cast(lidar[:2], self._segments())
+            to_odom = lambda p: carry(p, (0.0, 0.0, 0.0), FLIGHT_SCAN_ODOM)  # noqa: E731
+            self._sample = SimpleNamespace(points=tuple(to_odom((x, y, 0.0))[:2] for x, y in pts),
+                                           pose=to_odom(lidar), base=to_odom(truth), t=w.t)
+            self._at = w.t
+            self.samples += 1
+        return self._sample, w.t - self._at + self.latency_s + self.age_extra_s
+
+
+def centre_flights(sim, **scan):
+    """FLIGHT CENTRING on (StairsConfig.flight_centring) with a FlightSideScan."""
+    sim.controller.config = dataclasses.replace(sim.controller.config, flight_centring=True)
+    sim.controller._local_scan = FlightSideScan(sim.world, **scan)
+    return sim.controller._local_scan

@@ -546,6 +546,10 @@ class StairsConfig:
     # Where level is confirmed coming off a flight (STAIRS_LEVEL_AT_M): the
     # entry check for turning landings and straight-landing arrivals only.
     level_at_m: float = LEVEL_AT_M
+    # FLIGHT CENTRING (STAIRS_FLIGHT_CENTRING, stairs_flight_centring.py):
+    # steer a flight on the local scan's sides as well as odometry. Off (the
+    # default): the flight is steered exactly as before and no scan is read.
+    flight_centring: bool = False
 
 
 @dataclass(frozen=True)
@@ -645,6 +649,7 @@ class StairsController:
         aligner=None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        local_scan: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._adapter = adapter
         self.config = config
@@ -678,6 +683,9 @@ class StairsController:
         # Where the last flight walked ended (FlightEnd; kept past the walk,
         # for the hybrid's landing line-up).
         self.flight_end: Optional[FlightEnd] = None
+        # The nav relay's newest local scan with its age (NavLink.local_scan),
+        # read on a flight only with config.flight_centring (FLIGHT CENTRING).
+        self._local_scan = local_scan
         self._reset()
 
     def _reset(self) -> None:
@@ -1869,6 +1877,7 @@ class StairsController:
         best_along = -math.inf
         best_at = self._clock()
         ux, uy = math.cos(seg.heading), math.sin(seg.heading)
+        centring = self._flight_centring(i)
         while True:
             self._check_cut()
             odom = self._fresh_odometry()
@@ -2046,6 +2055,14 @@ class StairsController:
             if off_top:
                 # Level ground: the landing's walk, steered gently.
                 await self._drive(self.config.vx * LANDING_SPEED_FACTOR, _wrap(seg.heading - yaw), MAX_YAW_RATE)
+            elif centring is not None and self._on_flight:
+                # FLIGHT CENTRING: the same burst and bend, on the lidar's
+                # lateral and heading where its evidence is good -- read
+                # beside the flight proper, the offset carried to its end
+                # (a snap back to raw odometry there would bend the wrong way).
+                lat_c, off_c = centring.steer(lateral, off, along, read=0.0 <= along <= seg.run_m)
+                wz = self._flight_burst(i, off_c, lat_c)
+                await self._send(self._flight_vx(), wz, _wrap(-self._bend_rad(lat_c) - off_c), flight=True)
             else:
                 wz = self._flight_burst(i, off, lateral)
                 await self._send(self._flight_vx(), wz, _wrap(self._flight_target(seg.heading, lateral) - yaw),
@@ -2063,6 +2080,16 @@ class StairsController:
                                ", climbing" if climbed else "", svx, swz,
                                "burst" if self._burst else "straight", math.degrees(herr))
             await self._tick()
+
+    def _flight_centring(self, i: int):
+        """FLIGHT CENTRING for flight segment `i`, or None (the switch off,
+        or no local scan wired): then nothing is read and nothing changes."""
+        if not self.config.flight_centring or not callable(self._local_scan):
+            return None
+        from stairs_flight_centring import FlightCentring
+        meta = getattr(self._plan, "segment_meta", None) or ()
+        width = meta[i][0] if i < len(meta) else None
+        return FlightCentring(self._local_scan, flight=i, width_m=width, clock=self._clock)
 
     async def _stop_lost(self, _odom) -> None:
         if not self._on_flight:
