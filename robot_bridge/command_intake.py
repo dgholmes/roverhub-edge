@@ -170,7 +170,14 @@ class CommandIntake:
 
 
 def refuse(command: Command, reason: str, ack: Callable[[Command], None]) -> None:
-    """Ack a command the intake dropped as execution_failed with `reason`."""
+    """Ack a command the intake dropped as execution_failed with `reason`.
+    A WiFi command's params go out cut to their allow-list, as from
+    CommandSender.handle_command: an expired SAVE_WIFI carries a sealed
+    password (0.0.52)."""
+    if command.type in ("SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI"):
+        from robot_network import params_for_ack
+
+        command.params = params_for_ack(command.params)
     command.failure_reason = reason
     command.current_stage = "execution_failed"
     command.stages.append(CommandStageEvent(

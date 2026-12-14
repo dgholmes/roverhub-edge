@@ -353,3 +353,15 @@ async def test_the_ack_params_are_an_allow_list(make_config, paths):
         assert set(params) <= {"ssid", "security", "hidden", "sealed"}
         assert params.get("sealed") in (None, "withheld")
     assert result.params["ssid"] == "Cafe"
+
+
+def test_an_expired_save_is_acked_without_its_sealed_password():
+    from command_intake import refuse
+
+    acks = []
+    command = _cmd("SAVE_WIFI", _save_params())
+    refuse(command, "REJECTED_EXPIRED: arrived 42.0 s after it was sent, limit 15 s for SAVE_WIFI",
+           lambda c: acks.append(c.model_dump_json()))
+    assert len(acks) == 1 and SECRET_CT not in acks[0]
+    assert json.loads(acks[0])["params"] == {"ssid": "Cafe", "security": "wpa-psk", "hidden": False,
+                                             "sealed": "withheld"}
