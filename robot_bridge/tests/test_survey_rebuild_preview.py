@@ -108,6 +108,9 @@ async def test_the_rebuild_is_watched_in_its_own_domain_and_its_frames_go_out_as
     frame = r.frames[live_frames]
     schema.SurveyMapFrame.model_validate(frame.model_dump())
     assert (frame.source, frame.attempt, frame.survey_id) == ("rebuild", 1, "sv-1")
+    # numbered past any live frame, even after a bridge restart reset the count
+    assert all(frame.seq > f.seq for f in r.frames[:live_frames])
+    assert frame.seq >= int(__import__("time").time() * 10) - 10
     await watch.attempt_ended(1)
     assert proc.returncode == 0                      # its stdin closed: the child ends
     r.pipeline.release.set()
@@ -124,19 +127,21 @@ async def test_poses_against_scans_played_and_whether_it_keeps_up(preview_rig):
     # running, nothing counted yet: no numbers rather than "0 of n"
     assert attempts(r) == [{"attempt": 1, "rate": 1.0, "poses": 0, "scans": 0, "running": True,
                             "kept_up": None, "problem": None}]
-    # one minute in: counted, too early to judge
-    await lines(proc, {"stats": {"odometry_count": 590}})
+    scan_hz = 36141 / 3614.1
+    # The player started 3 s before the child heard its first pose: the
+    # estimate starts there, not at the player's spawn.
+    await watch.attempt_progress(1, 3.0)
+    await lines(proc, {"stats": {"odometry_count": 10}})
     await watch.attempt_progress(1, 60.0)
     a, = attempts(r)
-    scan_hz = 36141 / 3614.1
-    assert a["poses"] == 590 and a["scans"] == int((60.0 - sc.REBUILD_LAG_ALLOWANCE_S) * scan_hz)
-    assert a["kept_up"] is None
-    # ten minutes in, keeping up
-    await lines(proc, {"stats": {"odometry_count": 5940}})
+    assert a["poses"] == 10 and a["scans"] == 10 + int((57.0 - sc.REBUILD_LAG_ALLOWANCE_S) * scan_hz)
+    assert a["kept_up"] is None                       # too early to judge
+    # ten minutes in, keeping up: 597 s heard, 592 s of scans expected
+    await lines(proc, {"stats": {"odometry_count": 10 + 5900}})
     await watch.attempt_progress(1, 600.0)
     assert attempts(r)[0]["kept_up"] is True
     # falling behind (12-15: 97.2 %)
-    await lines(proc, {"stats": {"odometry_count": int(0.972 * 5950)}})
+    await lines(proc, {"stats": {"odometry_count": 10 + int(0.972 * 5920)}})
     await watch.attempt_progress(1, 600.0)
     assert attempts(r)[0]["kept_up"] is False
     # a count not heard for a while is not judged
@@ -148,6 +153,20 @@ async def test_poses_against_scans_played_and_whether_it_keeps_up(preview_rig):
     published = r.published[-1]
     schema.SurveyStatus.model_validate_json(published.model_dump_json())
     assert published.rebuild.attempts[0].running is True and published.stage_side == "robot"
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+
+
+async def test_a_child_that_hears_no_pose_never_reads_as_falling_behind(preview_rig):
+    r = preview_rig()
+    watch = await processing(r)
+    await watch.attempt_started(dict(INFO))
+    (_, proc), = r.spawned
+    for played in (60.0, 300.0, 900.0):
+        await lines(proc, {"stats": {"odometry_count": 0}})
+        await watch.attempt_progress(1, played)
+    assert attempts(r)[0] == {"attempt": 1, "rate": 1.0, "poses": 0, "scans": 0, "running": True,
+                              "kept_up": None, "problem": None}
     r.pipeline.release.set()
     await settle(r.c, "done")
 
