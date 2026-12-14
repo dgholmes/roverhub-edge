@@ -90,10 +90,10 @@ treats as "not read". Use your `LTE_STATUS_URL` in place of `192.168.0.1` if you
 If nothing shows in the console, check what the bridge sent:
 
 ```bash
-mosquitto_sub -h <broker> -p 1884 -t 'roverhub/+/+/registration' -C 1 | python3 -m json.tool | grep -A30 '"network"'
+mosquitto_sub -h <broker> -p 1884 -t 'roverhub/admin/+/register' -C 1 | python3 -m json.tool | grep -A30 '"network"'
 ```
 
-(Cloud mode: the broker is `10.66.0.1`, port `1883`, with the robot's key.)
+(Port 1884 is the local dev broker. Cloud mode needs the server's broker (`10.66.0.1:1883` through the tunnel) and the robot's or an admin's credentials.)
 
 ### 1.5 Known limits
 
