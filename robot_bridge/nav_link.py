@@ -57,6 +57,14 @@ becomes a ScanSample handed to `on_scan` and nothing is kept: it is for the
 console to draw, and no rule here reads it. A malformed one is skipped like
 any other bad line, warned about once.
 
+The local scan (2026-12-14, nav_relay_process.py THE LOCAL SCAN) is the
+lidar in the ODOM frame, about five times a second whether the robot is
+localised or not. Unlike the scan feed it is for the bridge alone: the newest
+line is kept as a LocalScanSample, and `local_scan()` hands it out with its
+age (since it was read, plus how old the child said it already was), for the
+stairs line-up on a landing while the map is lost (stairs_alignment LIVE
+SCAN). `on_scan` and the console never see it.
+
 The planned path (2026-11-17, nav_relay_process.py THE PLANNED PATH) is Nav2's
 global plan, thinned, at most twice a second while a goal walks. Each line
 about the latest goal sent becomes a NavPathSample handed to `on_nav_path`
@@ -352,6 +360,31 @@ class ScanSample:
     t: float
     pose: tuple[float, float, float]
     points: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class LocalScanSample:
+    """One `local_scan` line from the child (nav_relay_process THE LOCAL
+    SCAN): the lidar's points in the ODOM frame, sent whether the robot is
+    localised or not, for the bridge alone (the stairs line-up while the map
+    is lost) -- never the console. `pose` is the lidar's (x_m, y_m, yaw_rad)
+    in odom and `base` base_link's, both at the scan's stamp `t` (Unix
+    seconds, this host's ROS time). `age_s` is how old the scan already was
+    when the child sent it; `captured_at` when this process read the line
+    (its clock), so NavLink.local_scan's age is both."""
+
+    t: float
+    frame: str
+    pose: tuple[float, float, float]
+    base: tuple[float, float, float]
+    points: tuple[tuple[float, float], ...]
+    age_s: float
+    captured_at: float
+
+
+# A local_scan line carrying more points than this is malformed: the child
+# sends at most nav_relay_process.LOCAL_SCAN_MAX_POINTS.
+LOCAL_SCAN_MAX_POINTS = 2000
 
 
 @dataclass(frozen=True)
@@ -930,6 +963,30 @@ def _scan_sample(obj) -> Optional[ScanSample]:
     return ScanSample(float(t), (float(pose[0]), float(pose[1]), float(pose[2])), tuple(parsed))
 
 
+def _local_scan_sample(obj, captured_at: float) -> Optional[LocalScanSample]:
+    """A `local_scan` body, or None if it is malformed."""
+    if not isinstance(obj, dict):
+        return None
+    t, frame, age = obj.get("t"), obj.get("frame"), obj.get("age_s", 0.0)
+    if not _finite(t) or t <= 0 or not isinstance(frame, str) or not frame or not _finite(age) or age < 0:
+        return None
+    poses = []
+    for key in ("pose", "base"):
+        pose = obj.get(key)
+        if not isinstance(pose, list) or len(pose) != 3 or not all(_finite(v) for v in pose):
+            return None
+        poses.append((float(pose[0]), float(pose[1]), float(pose[2])))
+    points = obj.get("points")
+    if not isinstance(points, list) or len(points) > LOCAL_SCAN_MAX_POINTS:
+        return None
+    parsed = []
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2 or not all(_finite(v) for v in point):
+            return None
+        parsed.append((float(point[0]), float(point[1])))
+    return LocalScanSample(float(t), frame, poses[0], poses[1], tuple(parsed), float(age), captured_at)
+
+
 def _nav_path_sample(obj) -> Optional[NavPathSample]:
     """A `nav_path` body, or None if it is malformed."""
     if not isinstance(obj, dict):
@@ -1032,6 +1089,10 @@ class NavLink:
         # never affects the link.
         self.on_scan: Optional[Callable[[ScanSample], None]] = None
         self._scan_listener_failures = 0
+        # The child's newest `local_scan` line (THE LOCAL SCAN), kept for the
+        # stairs line-up (local_scan()); None until the first. No listener:
+        # nothing is published from it.
+        self.last_local_scan: Optional[LocalScanSample] = None
         # Called on the loop thread with each planned-path line about the
         # latest goal (nav_path_feed.py). A failure in it never affects the link.
         self.on_nav_path: Optional[Callable[[NavPathSample], None]] = None
@@ -1147,6 +1208,17 @@ class NavLink:
             return None
         now = self._clock() if now is None else now
         return BodyVelocity(sample.vx, sample.vy, sample.wz, age_s=now - sample.captured_at)
+
+    def local_scan(self, now: Optional[float] = None) -> Optional[tuple[LocalScanSample, float]]:
+        """(the newest local scan, its age in seconds -- since this process
+        read it plus how old it was when the child sent it), or None if the
+        child has sent none. No I/O. Whether it is fresh enough is the
+        caller's rule (stairs_alignment.LOCAL_SCAN_MAX_AGE_S)."""
+        sample = self.last_local_scan
+        if sample is None:
+            return None
+        now = self._clock() if now is None else now
+        return sample, max(0.0, now - sample.captured_at) + sample.age_s
 
     @property
     def closed(self) -> bool:
@@ -1783,6 +1855,13 @@ class NavLink:
                     self._scan_listener_failures += 1
                     if self._scan_listener_failures == 1:
                         logger.exception("nav scan listener failed")
+        elif "local_scan" in msg:
+            local = _local_scan_sample(msg["local_scan"], self._clock())
+            if local is None:
+                # Skipped, not cleared: the last good one ages into stale.
+                self._skip(raw)
+                return
+            self.last_local_scan = local
         elif "nav_path" in msg:
             path = _nav_path_sample(msg["nav_path"])
             if path is None:

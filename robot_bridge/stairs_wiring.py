@@ -124,6 +124,14 @@ def _takes(fn: Callable, name: str) -> bool:
         return False
 
 
+def local_scan_source(nav_link: Any) -> Optional[Callable[[], Any]]:
+    """The hybrid walk's `local_scan` (stairs_hybrid LIVE SCAN): the nav
+    relay's newest local scan with its age (NavLink.local_scan), or None with
+    no nav link -- a landing lost on the map then lines up without it."""
+    fn = getattr(nav_link, "local_scan", None) if nav_link is not None else None
+    return fn if callable(fn) else None
+
+
 def resolve_switch_floor(*owners: Any) -> Optional[Callable]:
     """The stairs controller's switch_floor: a LazySwitchFloor over `owners`."""
     return LazySwitchFloor(*owners)
@@ -216,4 +224,4 @@ def build_stairs_controller(
     return controller
 
 
-__all__ = ["LatestImu", "build_stairs_controller", "make_odometry", "resolve_switch_floor"]
+__all__ = ["LatestImu", "build_stairs_controller", "local_scan_source", "make_odometry", "resolve_switch_floor"]

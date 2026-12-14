@@ -489,6 +489,135 @@ def landing_depth_cut(plan, seg_index: int, space: Any, pose: Pose) -> Tuple[Any
     return CutSpace(space, far[0], far[1], front), front
 
 
+# LIVE SCAN (2026-12-14). While the map localiser is lost on a landing (PICT
+# 2F-3F, 2026-12-13 23:11: lost from mid-flight-1, the landing's line-up
+# planned "turn +92 deg, forward 1.42 m, turn +90 deg" on the map's landing,
+# walked ~1.5 m and stood 12 s against the glass), the line-up plans on
+# odometry and the map's landing, which can be ~0.35 m wrong about its depth.
+# The nav relay's local scan (nav_relay_process THE LOCAL SCAN: /scan in the
+# odom frame, whether localised or not; nav_link.NavLink.local_scan) is what
+# the lidar sees NOW, so the landing's free space is cut by it before the
+# line-up plans (live_scan_space). The cut only ever REMOVES free space: a
+# sample older than LOCAL_SCAN_MAX_AGE_S, or none, leaves the space as it was.
+#
+# Frames: each point is placed relative to the scan's `base` (base_link in
+# odom at the scan's stamp) and carried to where the line-up says the robot
+# stands (`here`, its geometry frame -- odometry from the flight's end while
+# lost). The two odometries (ROS odom, the gRPC poll) never have to agree;
+# what it assumes is that the robot has not moved between the scan and
+# `here`, so the caller takes only a scan that arrived after the robot
+# stopped (stairs_hybrid waits up to LOCAL_SCAN_WAIT_S for one).
+#
+# What is blocked: every cell within LOCAL_SCAN_CLEAR_M of a point (a thinned
+# wall's neighbouring points are a few cm apart at a few metres), and every
+# cell BEHIND a point as the lidar looks (further along the bearing than the
+# nearest return in that LOCAL_SCAN_BIN_DEG bin or the one either side,
+# plus LOCAL_SCAN_CLEAR_M) -- what is behind a wall is not free. A bearing
+# with no return (open, or glass the lidar does not see) is left to the map.
+# Points left out: further than LOCAL_SCAN_REACH_M from the lidar; inside the
+# robot's own body (+ LOCAL_SCAN_SELF_MARGIN_M); and inside or within
+# LOCAL_SCAN_MASK_MARGIN_M of a flight's mask -- /scan sees the next flight's
+# risers as a wall at its foot (the costmaps' reason for STAIRS OBSTACLES),
+# and the line-up's standoff is in front of them; the flights are blocked in
+# the free space already.
+LOCAL_SCAN_MAX_AGE_S = 0.5
+LOCAL_SCAN_WAIT_S = 1.0
+LOCAL_SCAN_POLL_S = 0.05
+LOCAL_SCAN_REACH_M = 3.0
+LOCAL_SCAN_CLEAR_M = 0.05
+LOCAL_SCAN_BIN_DEG = 1.0
+LOCAL_SCAN_SELF_MARGIN_M = 0.1
+LOCAL_SCAN_MASK_MARGIN_M = 0.2
+
+
+def local_scan_in_frame(sample: Any, here: Pose) -> Tuple[List[Tuple[float, float]], Tuple[float, float]]:
+    """(the sample's points, the lidar's position), carried from the scan's
+    odom frame into the frame `here` is in: each point's offset from the
+    scan's `base` re-applied at `here` (LIVE SCAN)."""
+    base = tuple(sample.base)
+    points = [carry((px, py, 0.0), base, here)[:2] for px, py in sample.points]
+    lidar = carry(tuple(sample.pose), base, here)
+    return points, (lidar[0], lidar[1])
+
+
+def _near_polygon(xy, poly, margin: float):
+    """Which of the (N, 2) points `xy` are inside polygon `poly` or within
+    `margin` of its edges."""
+    import numpy as np
+    from stair_align import _point_in_polygon
+    p = np.asarray(poly, float)
+    out = _point_in_polygon(xy[:, 0], xy[:, 1], p)
+    for i in range(len(p)):
+        a, b = p[i], p[(i + 1) % len(p)]
+        d = b - a
+        t = np.clip(((xy - a) @ d) / max(float(d @ d), 1e-12), 0.0, 1.0)
+        out |= np.hypot(*(xy - (a + t[:, None] * d)).T) <= margin
+    return out
+
+
+def live_scan_space(space: Any, points: Sequence[Tuple[float, float]], lidar_xy: Tuple[float, float], here: Pose,
+                    masks: Sequence[Polygon] = (), *, reach_m: float = LOCAL_SCAN_REACH_M,
+                    clear_m: float = LOCAL_SCAN_CLEAR_M, bin_deg: float = LOCAL_SCAN_BIN_DEG,
+                    self_margin_m: float = LOCAL_SCAN_SELF_MARGIN_M,
+                    mask_margin_m: float = LOCAL_SCAN_MASK_MARGIN_M) -> Tuple[Any, int, int]:
+    """(`space` cut by the live scan, the points used, the cells that were
+    free and now are not) -- LIVE SCAN. `points` and `lidar_xy` are in
+    `space`'s frame (local_scan_in_frame), `here` the robot there, `masks`
+    the plan's flights (plan_masks). A materialised stair_align.FreeSpace on
+    `space`'s own grid: every cell's verdict is `space.free` at its centre
+    AND not blocked by the scan, so wrappers (CutSpace) are honoured and
+    nothing is ever freed. No usable point, or no space: `space` itself."""
+    if space is None or isinstance(space, str) or not points:
+        return space, 0, 0
+    import numpy as np
+    from stair_align import BODY_WIDTH_M, FreeSpace
+
+    pts = np.asarray(points, float).reshape(-1, 2)
+    lx, ly = float(lidar_xy[0]), float(lidar_xy[1])
+    keep = np.all(np.isfinite(pts), axis=1)
+    keep &= np.hypot(pts[:, 0] - lx, pts[:, 1] - ly) <= reach_m
+    c, s = math.cos(here[2]), math.sin(here[2])
+    dx, dy = pts[:, 0] - here[0], pts[:, 1] - here[1]
+    keep &= ~((np.abs(dx * c + dy * s) <= HALF_LENGTH_M + self_margin_m)
+              & (np.abs(-dx * s + dy * c) <= BODY_WIDTH_M / 2 + self_margin_m))
+    for m in masks:
+        keep &= ~_near_polygon(pts, m, mask_margin_m)
+    pts = pts[keep]
+    if not len(pts):
+        return space, 0, 0
+    res = float(space.resolution)
+    ox, oy = float(space.origin[0]), float(space.origin[1])
+    h, w = space.grid.shape
+    xs = ox + (np.arange(w) + 0.5) * res
+    ys = oy + (np.arange(h) + 0.5) * res
+    xx, yy = np.meshgrid(xs, ys)
+    free = np.asarray(space.free(np.stack([xx, yy], axis=-1)), bool)
+    # Near a point: each point's cell, grown by clear_m (+ half a cell).
+    near = np.zeros((h, w), bool)
+    k = int(math.ceil(clear_m / res + 0.5))
+    col = np.floor((pts[:, 0] - ox) / res).astype(np.int64)
+    row = np.floor((pts[:, 1] - oy) / res).astype(np.int64)
+    for di in range(-k, k + 1):
+        for dj in range(-k, k + 1):
+            if math.hypot(di, dj) * res > clear_m + res:
+                continue
+            r, q = row + di, col + dj
+            ok = (r >= 0) & (r < h) & (q >= 0) & (q < w)
+            near[r[ok], q[ok]] = True
+    # Behind a point: the nearest return per bearing bin, either neighbour too.
+    nb = max(1, int(round(360.0 / bin_deg)))
+    width = 2.0 * math.pi / nb
+
+    def bins(x, y):
+        return np.floor((np.arctan2(y - ly, x - lx) + math.pi) / width).astype(np.int64) % nb
+    hit = np.full(nb, np.inf)
+    np.minimum.at(hit, bins(pts[:, 0], pts[:, 1]), np.hypot(pts[:, 0] - lx, pts[:, 1] - ly))
+    hit = np.minimum(hit, np.minimum(np.roll(hit, 1), np.roll(hit, -1)))
+    behind = np.hypot(xx - lx, yy - ly) > hit[bins(xx, yy)] + clear_m
+    cells = free & ~near & ~behind
+    return FreeSpace(cells, res, (ox, oy)), int(len(pts)), int(np.count_nonzero(free & ~cells))
+
+
 def walk_on_problem(window: "WalkOn", level_at_m: float = LEVEL_AT_M) -> Optional[str]:
     """Why no walker can stop on this turning landing coming off the flight,
     or None: the window must reach past both the hind-clear minimum and the
@@ -1272,7 +1401,8 @@ def primitives_to(start: Pose, goal: Pose, free_space=None) -> Optional[tuple]:
 
 __all__ = ["FRONT_CLEAR_M", "HIND_CLEAR_M", "LEVEL_AT_M", "WALK_ON_MARGIN_M", "WalkOn", "landing_walk_on",
            "CutSpace", "LineUpBlocked", "LineUpMoveFailed", "blocked_space", "body_extent", "landing_depth_cut",
-           "landing_far_side",
+           "landing_far_side", "LOCAL_SCAN_MAX_AGE_S", "LOCAL_SCAN_WAIT_S", "live_scan_space",
+           "local_scan_in_frame",
            "turning_landing", "walk_on_problem", "walk_on_windows",
            "AlignResult", "AlignmentRefused", "AlignmentStopped", "FlightPrior", "PlanningGridFreeSpace",
            "StairsAligner", "carry", "carry_polygon", "carry_prior", "flight_mask", "flight_prior",
