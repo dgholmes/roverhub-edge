@@ -56,6 +56,10 @@ Where it differs from run.ts, on purpose:
   answers `StairsOutcome(outcome, reason)`. A take-over redoes it whole after
   resume (which re-reads the legs); a refusal or failure ends the run with
   `stairs_step.stairs_run_end(reason)`, the step's own reason in its log.
+  A step that stops on a landing mid-staircase answers "paused" with a
+  `StairsResume` (stairs_step RESUME ON A LANDING): the run pauses as blocked
+  (unless a take-over already paused it) and, once resumed, the step is
+  called again with that resume and goes on at the flight it stopped before.
 - An unknown step kind is never guessed at: `run_step` raises
   `UnknownStepKind`, and START_MISSION refuses a program whose kinds are not
   all in `STEP_KINDS` before anything moves.
@@ -96,7 +100,7 @@ from shared.schemas.missions import (
     WaitUntilStep,
 )
 from stairs_step import NOT_REDOABLE as STAIRS_NOT_REDOABLE
-from stairs_step import StairsOutcome, stairs_run_end
+from stairs_step import StairsOutcome, as_outcome, stairs_run_end
 from state_machine import PASSIVE_SDK_STATES
 
 logger = logging.getLogger("robot_bridge.program_runner")
@@ -408,9 +412,10 @@ class RunnerEffects(Protocol):
         it against the gate, and cancels it on a pause or a stop."""
         ...
 
-    async def stairs(self, step: Any) -> StairsOutcome:
+    async def stairs(self, step: Any, resume: Any = None) -> StairsOutcome:
         """One attempt at a Stairs step (0.0.21): its checks, the leg switch if
-        needed, the flight. See stairs_step.run_stairs."""
+        needed, the flight. See stairs_step.run_stairs. `resume`: go on from a
+        landing (stairs_step RESUME ON A LANDING); only passed when set."""
         ...
 
 
@@ -456,6 +461,8 @@ class RunGate:
         self._pause_event = asyncio.Event()  # set while paused
         self._resume_event = asyncio.Event()  # set while not paused
         self._resume_event.set()
+        # A hold at the next step boundary (hold_before_next_step).
+        self._on_hold: Optional[Callable[[], None]] = None
 
     def now(self) -> float:
         return self._clock()
@@ -473,6 +480,9 @@ class RunGate:
         """Pause the run. A pause while already paused is the same interruption."""
         if self._paused:
             return
+        # Any pause wins over a cloud-loss hold that has not fired: it is
+        # dropped here, not left to fire at the first boundary after Resume.
+        self._on_hold = None
         self._paused = True
         self._pause_epoch += 1
         self._paused_since = self._clock()
@@ -499,6 +509,32 @@ class RunGate:
     @property
     def paused(self) -> bool:
         return self._paused
+
+    def hold_before_next_step(self, on_hold: Callable[[], None]) -> None:
+        """Let the step in flight run to its end, then call `on_hold()` --
+        synchronously, at the next step boundary (the top of run_program's
+        run_step), before that step starts. `on_hold` is expected to pause
+        the gate, so the step waits in wait_resumed() and is not redone (it
+        never started). The cloud-loss policy's hold (2026-12-14). A stop or
+        a pause that lands first wins; the hold is then dropped unused."""
+        self._on_hold = on_hold
+
+    def cancel_hold(self) -> bool:
+        """Drop a hold that has not fired yet. True if one was pending."""
+        pending = self._on_hold is not None
+        self._on_hold = None
+        return pending
+
+    @property
+    def hold_pending(self) -> bool:
+        return self._on_hold is not None
+
+    def at_step_boundary(self) -> None:
+        """Fire a pending hold (hold_before_next_step). Called by the runner
+        before every step; a no-op otherwise."""
+        on_hold, self._on_hold = self._on_hold, None
+        if on_hold is not None and self._stopped is None and not self._paused:
+            on_hold()
 
     @property
     def pause_epoch(self) -> int:
@@ -840,10 +876,13 @@ async def run_program(
             return halt(step, "failed", "commandLimit", "skipped")
         commands_sent += 1
         note(step, "started")
+        # RESUME ON A LANDING: where the last attempt stopped mid-staircase.
+        # Bound to this run and this step: it lives here and nowhere else.
+        resume = None
         while True:
             epoch = gate.pause_epoch
             try:
-                r = StairsOutcome(*await fx.stairs(step))
+                r = as_outcome(await (fx.stairs(step) if resume is None else fx.stairs(step, resume)))
             except Exception as exc:
                 # An executor fault is never a climb.
                 logger.exception("stairs for step %s raised", step.blockId)
@@ -864,6 +903,25 @@ async def run_program(
             if gate.stopped is not None:
                 reason, result = gate.stopped
                 return halt(step, result, reason, "cancelled")
+            if r.outcome == "paused" and getattr(r, "resume", None) is not None:
+                # Stopped on a landing mid-staircase, standing on level ground
+                # (2026-12-14): the run pauses rather than ends, and goes on
+                # from there. A take-over already paused it (its operator's
+                # Release & resume); otherwise the robot pauses it as blocked
+                # and hands it back (RESUME).
+                resume = r.resume
+                note(step, "cancelled", r.reason)
+                if gate.pause_epoch == epoch and not gate.paused:
+                    fx.block(step, r.reason or "stairs")
+                else:
+                    fx.on_redo(step)
+                if not await gate.wait_resumed():
+                    return stop_halt(step)
+                guard = guard_failure(fx.robot(), fx.owns_control(), fx.estop_active())
+                if guard:
+                    return halt(step, "aborted", guard, "skipped")
+                note(step, "started")
+                continue
             if r.reason and r.reason.split(":", 1)[0].strip() in STAIRS_NOT_REDOABLE:
                 # Stopped mid-staircase (an intermediate landing, or a safe
                 # stop on a flight): a redo would be refused at the entry, so
@@ -873,6 +931,10 @@ async def run_program(
                 return _Halt(result, run_reason)  # type: ignore[arg-type]
             if gate.pause_epoch != epoch:
                 # A take-over cut the attempt: redo it whole, legs re-read.
+                # Never from a landing: an attempt that went on from one and
+                # was not stopped there (it would have answered "paused") has
+                # left it.
+                resume = None
                 note(step, "cancelled", r.reason)
                 fx.on_redo(step)
                 if not await gate.wait_resumed():
@@ -901,6 +963,9 @@ async def run_program(
         nonlocal commands_sent
         # run.ts checks stop through yieldOften on every step; so do we. A pause that
         # landed between steps holds here, and nothing is redone (spec §6.3).
+        # So does a hold placed while the last step was in flight (the
+        # cloud-loss policy's: the step finished, the link is still down).
+        gate.at_step_boundary()
         if not await gate.wait_resumed():
             return stop_halt(step)
         if over_budget():

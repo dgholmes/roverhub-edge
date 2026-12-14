@@ -446,6 +446,18 @@ class BridgeConfig:
     # step in flight 20 s past the grace to finish; a LINE_WALK step's 3 m at
     # a low speed fits.
     cloud_loss_safe_stop_s: float = 30.0
+    # A running mission's step in flight at the grace finishes, the run's own
+    # nav goal included, and no new step starts: the link back first, the run
+    # carries on; the link still down, the run pauses as blocked (pause_reason
+    # cloud_lost) for an operator to Resume, and the safe stop counts
+    # CLOUD_LOSS_SAFE_STOP_S from that pause, never while a step is in flight
+    # (2026-12-14: 3F's Wi-Fi drops 15-45 s on every run). False: the run ends
+    # aborted/cloudLost after its step, and its nav goal stops, as before.
+    cloud_loss_finish_step: bool = True
+    # The longest a step may run on with the link down (seconds from the drop)
+    # before the safe stop cuts it anyway (the run is paused first, so the step
+    # is redone on Resume). Never a Stairs step: a staircase is never cut.
+    cloud_loss_step_max_s: float = 300.0
     # --- The robot's log in the console (log_feed.py, schema 0.0.22) ---
     # On: the bridge follows this device's journal for roverhub-bridge and
     # roverhub-nav and publishes it to roverhub/{site}/{robot}/logs (bridge
@@ -666,6 +678,12 @@ class BridgeConfig:
                 "CLOUD_LOSS_GRACE_S / CLOUD_LOSS_SAFE_STOP_S must be finite, with "
                 f"0 < grace <= safe stop, got {grace!r} / {stop!r}"
             )
+        if type(self.cloud_loss_finish_step) is not bool:
+            raise ValueError(f"CLOUD_LOSS_FINISH_STEP must be true or false, got {self.cloud_loss_finish_step!r}")
+        step_max = self.cloud_loss_step_max_s
+        if not (type(step_max) in (int, float) and math.isfinite(step_max) and step_max >= stop):
+            raise ValueError(f"CLOUD_LOSS_STEP_MAX_S must be finite and at least CLOUD_LOSS_SAFE_STOP_S ({stop!r}), "
+                             f"got {step_max!r}")
 
     def _check_reconnect_limits(self) -> None:
         """Fail at startup, naming the setting, on a reconnect value that would
@@ -887,6 +905,10 @@ class BridgeConfig:
             cloud_loss_policy=os.environ.get("CLOUD_LOSS_POLICY", "on").strip().lower(),
             cloud_loss_grace_s=float(os.environ.get("CLOUD_LOSS_GRACE_S", "10.0")),
             cloud_loss_safe_stop_s=float(os.environ.get("CLOUD_LOSS_SAFE_STOP_S", "30.0")),
+            # Only an explicit false/0/no/off turns it off (the old behaviour).
+            cloud_loss_finish_step=os.environ.get("CLOUD_LOSS_FINISH_STEP", "true").strip().lower()
+            not in ("false", "0", "no", "off"),
+            cloud_loss_step_max_s=float(os.environ.get("CLOUD_LOSS_STEP_MAX_S", "300.0")),
             log_feed_enabled=os.environ.get("LOG_FEED_ENABLED", "true").strip().lower()
             not in ("false", "0", "no", "off"),
             survey_scripts_dir=os.environ.get("SURVEY_SCRIPTS_DIR", "").strip(),

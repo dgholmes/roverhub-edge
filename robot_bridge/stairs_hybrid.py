@@ -75,7 +75,8 @@ from typing import Any, Callable, List, Optional
 
 from stairs_alignment import (LOCAL_SCAN_MAX_AGE_S, LOCAL_SCAN_POLL_S, LOCAL_SCAN_WAIT_S, AlignmentRefused,
                                AlignmentStopped, LineUpBlocked, LineUpMoveFailed, carry, landing_depth_cut,
-                               live_scan_space, local_scan_in_frame, plan_masks, primitives_to)
+                               landing_room_m, live_scan_space, local_scan_in_frame, plan_flights, plan_masks,
+                               primitives_to, scan_ahead_m)
 from stairs_controller import STAIRS_GAIT, CannotStartFlight, StopDecision
 from stairs_nav2 import STALL_REASONS, Nav2StairsTraversal, StairsGoal, _heading, _segments
 from stairs_step import StairsPlan, StairsStopped
@@ -184,7 +185,34 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         cut, used, blocked = live_scan_space(space, points, lidar, here, plan_masks(plan))
         logger.warning("stairs (hybrid): landing %d: the live lidar (%d of %d points) blocks %d cells the map "
                        "called free -- lining up inside what it sees", landing + 1, used, len(points), blocked)
+        self._scan_cut = (space, cut, scan_ahead_m(sample))
         return cut
+
+    def _scan_refusal_note(self, plan: StairsPlan, flight_seg: int) -> str:
+        """Why the landing the live scan left is too small, in numbers: the
+        wall ahead of the nose, the room left behind the next flight's edge
+        on its centre line (and the map's), and what the body needs."""
+        got = self._scan_cut
+        prior = next((p for k, p in plan_flights(plan) if k == flight_seg), None)
+        if got is None or prior is None:
+            return ""
+        from stair_align import BODY_LENGTH_M, MIN_STANDOFF_M   # numpy, lazily (stairs_alignment)
+        before, cut, ahead = got
+        room, room_map = landing_room_m(cut, prior), landing_room_m(before, prior)
+        need = MIN_STANDOFF_M + BODY_LENGTH_M / 2 + 0.02
+        parts = []
+        if ahead is not None:
+            parts.append(f"it sees a wall {ahead:.2f} m ahead of the nose")
+        if room is not None:
+            parts.append(f"that leaves {room:.2f} m deep behind {prior.label}'s edge on its centre line"
+                         + (f" (the map's landing: {room_map:.2f} m)" if room_map is not None else ""))
+        parts.append(f"the body needs {need:.2f} m there ({MIN_STANDOFF_M:.2f} m standoff + half its length + "
+                     "margin)")
+        if room is not None and room >= need:
+            parts.append("so the depth is enough -- what does not fit is the reason before the dashes")
+        elif room is not None:
+            parts.append(f"so the landing is {need - room:.2f} m too shallow for any line-up")
+        return ": " + "; ".join(parts)
 
     # --- which walker answers -------------------------------------------------------
 
@@ -357,6 +385,14 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             self._fallback(f"flight {n_flight}: the controller could not start ({exc}) -- walked with Nav2 goals")
             return None
         except StairsStopped as stopped:
+            end = getattr(c, "flight_end", None)
+            if (stopped.where == "landing" and not c.on_flight and end is not None and end.plan is plan
+                    and end.segment == seg):
+                # The controller finished this flight onto the landing past
+                # it: a walk that could go on from there (RESUME ON A
+                # LANDING). Stopped before getting onto it, the landing
+                # marked before it still stands.
+                self._mark_landing(goals, roles, self._past_flight(goals, roles, i, seg))
             last = not any(k == "flight" for k, _s, _e in segs[seg + 1:])
             if (last and stopped.where != "flight" and self._needs_switch(plan) and plan.direction == "up"
                     and not c.on_flight):
@@ -376,6 +412,11 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             self._aligned = None
             self._on_flight = False
             self._changed()
+        return self._past_flight(goals, roles, i, seg)
+
+    @staticmethod
+    def _past_flight(goals: List[StairsGoal], roles: List[str], i: int, seg: int) -> int:
+        """The goal after the flight starting at goals[i] and its step-off."""
         j = i
         while j < len(goals) and goals[j].kind == "flight" and goals[j].segment == seg:
             j += 1
@@ -472,6 +513,7 @@ class HybridStairsTraversal(Nav2StairsTraversal):
                               landing: Optional[int]) -> None:
         self._landing_depth = None
         self._line_up_scan = None
+        self._scan_cut = None
         if landing is not None and self._lost():
             # LIVE SCAN: a scan taken standing here, before the space is built.
             self._line_up_scan = await self._fresh_local_scan(landing)
@@ -480,7 +522,8 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         except RuntimeError as exc:
             seen = self._line_up_scan is not None and landing is not None
             if seen:
-                exc = RuntimeError(f"{exc} -- in the free space the live lidar left on landing {landing + 1}")
+                exc = RuntimeError(f"{exc} -- in the free space the live lidar left on landing {landing + 1}"
+                                   + self._scan_refusal_note(plan, flight_seg))
             if self._landing_depth is None or landing is None:
                 if seen:
                     raise exc from None
@@ -490,6 +533,7 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         finally:
             self._landing_depth = None
             self._line_up_scan = None
+            self._scan_cut = None
 
     async def _level_goal_fallback(self, goal: StairsGoal, reason: Optional[str],
                                    may_continue: Callable[[], bool]) -> bool:
@@ -531,6 +575,9 @@ def _init_live_scan(walk: HybridStairsTraversal, local_scan: Optional[Callable[[
     walk._local_scan = local_scan
     walk._line_up_scan = None
     walk._local_scan_warned = False
+    # (the space before the cut, after it, the wall ahead of the nose) for a
+    # refusal's numbers, while a landing's line-up runs.
+    walk._scan_cut = None
 
 
 def build_hybrid_stairs(config, *, controller, adapter=None, persist=None, localised=None, local_scan=None,

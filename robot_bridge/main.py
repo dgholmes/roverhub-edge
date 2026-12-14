@@ -819,6 +819,8 @@ def build_cloud_loss_policy(config: BridgeConfig, connection, safety, executor, 
         remote_active=joy.remote_active if joy is not None else (lambda: False),
         # Only the door line being said (VoiceLines.stop), never a SPEAK step.
         stop_speech=getattr(getattr(sender, "voice_lines", None), "stop", None),
+        # Never cut, lie down or sit a robot on a flight of stairs (2026-12-14).
+        stairs_on_flight=getattr(sender, "stairs_on_flight", None) or (lambda: False),
     )
 
 
