@@ -14,6 +14,17 @@
 # whose router answers but nothing behind it does, replace `gateway` with
 # something behind the router, don't add to it.
 #WIFI_PROBE_TARGETS="gateway"
+
+# How the WiFi is judged. `ping` (the default): a WIFI_PROBE_TARGETS answers.
+# `reach`: a TCP handshake through the WiFi reaches a console (net_failover/
+# reach.py, installed at /usr/local/lib/roverhub/reach.py) -- the broker itself
+# when it is on the LAN (a dev PC, the booth laptop), or the server's public
+# address on 443 when the broker is inside the tunnel (10.66.0.x). The gateway
+# ping still runs and is logged, but does not decide. REQUIRED for saved WiFi
+# from the console: scripts/install_robot_network.sh sets it (keeping a backup
+# of this file), because a ping is wrong both ways -- a Windows dev PC drops it,
+# and a WiFi with no uplink (rover_WIFI) still answers it from its gateway.
+#WIFI_CHECK=ping
 #
 # --- Cloud mode: NOT in this file ---------------------------------------------
 # The server checks below belong in the overlay

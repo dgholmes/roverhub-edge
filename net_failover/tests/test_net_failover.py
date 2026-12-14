@@ -347,3 +347,141 @@ def test_mode_word_tolerates_crlf_and_blanks(tmp_path):
 def test_env_file_parser_reads_what_systemd_reads():
     text = "# c\n; c\n\nA=1\nB = \"two words\"\nexport C='x'\nD\nE=\n"
     assert parse_env_file(text) == {"A": "1", "B": "two words", "C": "x", "E": ""}
+
+
+# --------------------------------------------------------------------------- WIFI_CHECK
+
+import net_failover as nf  # noqa: E402
+
+WIFI_ROUTE = Route(dev="wlP1p1s0", via="10.0.12.1", metric=600)
+LTE_ROUTE = Route(dev="usb0", via="192.168.0.1", metric=700)
+SNAP = nf.Snapshot(wifi="wlP1p1s0", lte="usb0", wifi_route=WIFI_ROUTE, lte_route=LTE_ROUTE,
+                   routes=[WIFI_ROUTE, LTE_ROUTE])
+
+
+def _pings(wifi, lte=True):
+    calls = []
+
+    def runner(jobs, timeout_s):
+        calls.append(jobs)
+        return {nf.WIFI: wifi, nf.LTE: lte}
+    runner.calls = calls
+    return runner
+
+
+def _reacher(result):
+    calls = []
+
+    def reacher(iface):
+        calls.append(iface)
+        return result
+    reacher.calls = calls
+    return reacher
+
+
+def test_wifi_check_defaults_to_ping_and_refuses_other_words():
+    assert Settings.from_env({}).wifi_check == "ping"
+    assert Settings.from_env({"WIFI_CHECK": " reach "}).wifi_check == "reach"
+    with pytest.raises(ValueError):
+        Settings.from_env({"WIFI_CHECK": "tcp"})
+
+
+def test_ping_mode_unchanged():
+    s = Settings.from_env({})
+    for ping in (True, False):
+        reacher = _reacher(not ping)
+        ok = nf.probe(s, SNAP, ping_runner=_pings(ping), reacher=reacher)
+        assert ok[WIFI] is ping and ok[LTE] is True
+        assert reacher.calls == []          # never even asked
+
+
+def test_uplinkless_wifi_fails():
+    # rover_WIFI: the gateway answers ping, nothing answers TCP.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    ok = nf.probe(s, SNAP, ping_runner=_pings(True), reacher=_reacher(False))
+    assert ok[WIFI] is False
+    assert ok["wifi_ping"] is True and ok["wifi_reach"] is False
+
+
+def test_windows_dev_pc_without_ping_is_good():
+    # The office: the gateway drops ping, TCP to the dev PC's 1884 succeeds.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    reacher = _reacher(True)
+    ok = nf.probe(s, SNAP, ping_runner=_pings(False), reacher=reacher)
+    assert ok[WIFI] is True and ok["wifi_ping"] is False
+    assert reacher.calls == ["wlP1p1s0"]
+
+
+def test_reach_with_no_target_falls_back_to_ping():
+    # None = no console address could be read: the check cannot run, so the
+    # ping decides rather than holding the robot on LTE for good.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    for ping in (True, False):
+        ok = nf.probe(s, SNAP, ping_runner=_pings(ping), reacher=_reacher(None))
+        assert ok[WIFI] is ping and ok["wifi_reach"] is None
+
+
+def test_reach_not_run_without_a_wifi_route():
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    snap = nf.Snapshot(wifi="wlP1p1s0", lte="usb0", wifi_route=None, lte_route=LTE_ROUTE, routes=[LTE_ROUTE])
+    reacher = _reacher(True)
+    ok = nf.probe(s, snap, ping_runner=_pings(False), reacher=reacher)
+    assert ok[WIFI] is False and reacher.calls == []
+
+
+def test_reach_runs_alongside_the_pings():
+    # One round costs one timeout, not ping + connect.
+    import threading
+    started = threading.Event()
+
+    def reacher(iface):
+        started.set()
+        return True
+
+    def runner(jobs, timeout_s):
+        assert started.wait(2), "the TCP check should already be running while the pings wait"
+        return {nf.WIFI: False, nf.LTE: True}
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    assert nf.probe(s, SNAP, ping_runner=runner, reacher=reacher)[WIFI] is True
+
+
+def test_handshake_gate_applies_on_top_of_reach():
+    # Cloud mode: TCP to the server's 443 passes, the tunnel's UDP does not.
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    ok = nf.probe(s, SNAP, ping_runner=_pings(False), reacher=_reacher(True))
+    g.wifi_ok(WIFI, ok[WIFI], 1, 0)
+    assert g.wifi_ok(WIFI, ok[WIFI], 1, 1000) is False and g.stale
+
+
+def test_load_reach_finds_the_repo_copy_when_not_root(monkeypatch):
+    monkeypatch.setattr(nf, "_is_root", lambda: False)
+    monkeypatch.setattr(nf, "REACH_INSTALLED", Path("/nonexistent/roverhub/reach.py"))
+    module = nf.load_reach()
+    assert module is not None and callable(module.wifi_reaches_console)
+    assert Path(module.__file__).name == "reach.py"
+
+
+def test_load_reach_as_root_uses_only_the_installed_copy(monkeypatch):
+    monkeypatch.setattr(nf, "_is_root", lambda: True)
+    monkeypatch.setattr(nf, "REACH_INSTALLED", Path("/nonexistent/roverhub/reach.py"))
+    assert nf.load_reach() is None
+
+
+def test_reacher_from_module_separates_no_target_from_failure():
+    class Mod:
+        target = ("10.0.10.117", 1884)
+        ok = False
+
+        def console_target_from_device(self):
+            return self.target
+
+        def tcp_through(self, iface, host, port):
+            return self.ok
+    m = Mod()
+    reacher = nf.reacher_from(m)
+    assert reacher("wlan0") is False
+    m.ok = True
+    assert reacher("wlan0") is True
+    m.target = None
+    assert reacher("wlan0") is None
