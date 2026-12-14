@@ -182,6 +182,8 @@ SETTINGS_ONLY_COMMANDS = frozenset({
     "SYNC_MAP", "USE_NAV_MAP", "RESET_POSITION", "SET_SITE",
     "REPROCESS_SURVEY", "SET_SURVEY_KEEP", "DELETE_SURVEY_RECORDING",
     "SET_IDLE_TIMEOUT",
+    # Saved WiFi (0.0.52): the device's networks, not the robot.
+    "SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI",
 })
 # COCO-17: (side, shoulder, wrist).
 WAVE_ARMS = (("left", 5, 9), ("right", 6, 10))

@@ -19,6 +19,12 @@ Three readings, all from tools and files the bridge's user may use:
   (``mmcli -m any -J``), ``none``, or ``auto`` (``zte`` when a usb*/wwan*
   default route goes to the LTE_STATUS_URL host, else none).
 
+* **Saved WiFi** (0.0.52), when a ``robot_network.RobotNetwork`` is given:
+  the saved profiles (in range by the same WiFi list, never a second scan),
+  the robot's public WiFi key, the last switch, whether the fail-over
+  watchdog runs, and whether the console may change networks. Each is read
+  on its own: one that fails is None, and the rest of the report stands.
+
 Never on the motion or command path: refresh() runs every probe in a worker
 thread, each with its own short timeout, and a probe that fails leaves its
 field None ("unknown") rather than raising. Signal is never guessed.
@@ -44,6 +50,13 @@ from typing import Any, Callable, Collection, Iterable, Optional, Sequence
 
 import clock
 from shared.schemas.bridge_status import LteLink, NetworkReport, UplinkKind, WifiLink
+
+try:  # 0.0.52 (saved WiFi); a device whose shared/ lags reports these as None
+    from shared.schemas.bridge_status import RobotWifiKey, SavedWifi, WifiChangeRecord
+except ImportError:  # pragma: no cover -- shared/ older than 0.0.52
+    RobotWifiKey = SavedWifi = WifiChangeRecord = None
+
+from robot_network import parse_scan
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +325,8 @@ class NetworkStatus:
                  lte_iface: Optional[str] = None,
                  wg_endpoint_files: Optional[Sequence[Path]] = None,
                  mono: Callable[[], float] = time.monotonic,
-                 now: Callable[[], datetime] = clock.utc_now) -> None:
+                 now: Callable[[], datetime] = clock.utc_now,
+                 robot_network: Any = None) -> None:
         self._broker_local_addr = broker_local_addr
         self._lte_source = lte_source if lte_source in LTE_SOURCES else "none"
         if lte_source not in LTE_SOURCES:
@@ -326,6 +340,10 @@ class NetworkStatus:
         self._now = now
         self._report: Optional[dict] = None
         self._wifi_last: Optional[WifiLink] = None
+        # {ssid: strongest signal} from the same `--rescan no` list; None
+        # before any read. A failed probe keeps the last, as _wifi_last.
+        self._scan_last: Optional[dict[str, int]] = None
+        self._robot_network = robot_network
         self._refreshing = False
         self._lte: Optional[LteLink] = None
         self._lte_read_at: Optional[float] = None
@@ -375,8 +393,43 @@ class NetworkStatus:
             wifi=self._wifi(devices if devices_text is not None else None),
             lte=self._lte_reading(default_routes if routes_text is not None else None),
             measured_at=self._now(),
+            **self._saved_wifi_fields(),
         )
         return report.model_dump(mode="json")
+
+    def _saved_wifi_fields(self) -> dict:
+        """NetworkReport's 0.0.52 fields, each read and validated on its own:
+        one that raises or does not validate is None ("not reported")."""
+        net = self._robot_network
+        if net is None or SavedWifi is None:
+            return {}
+        fields: dict[str, Any] = {}
+
+        def one(name: str, read: Callable[[], Any]) -> None:
+            try:
+                fields[name] = read()
+            except Exception:  # noqa: BLE001 -- a bad field never takes the report down
+                logger.exception("network status: reading %s failed", name)
+                fields[name] = None
+
+        def saved():
+            entries = net.saved(self._scan_last)
+            return None if entries is None else [SavedWifi.model_validate(e) for e in entries]
+
+        def key():
+            k = net.wifi_key()
+            return None if k is None else RobotWifiKey.model_validate(k)
+
+        def last():
+            rec = net.last_change()
+            return None if rec is None else WifiChangeRecord.model_validate(rec)
+
+        one("saved_wifi", saved)
+        one("wifi_key", key)
+        one("wifi_last_change", last)
+        one("failover_installed", net.failover_installed)
+        one("console_wifi", lambda: bool(net.console_wifi))
+        return fields
 
     @staticmethod
     def _auto_lte_iface(default_routes: Iterable[tuple[Optional[str], Optional[str]]]) -> Optional[str]:
@@ -425,11 +478,13 @@ class NetworkStatus:
             return self._wifi_last
         if "wifi" not in devices.values():
             self._wifi_last = None
+            self._scan_last = {}
             return None
         text = self._run("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,FREQ", "dev", "wifi", "list",
                          "--rescan", "no")
         if text is None:
             return self._wifi_last
+        self._scan_last = parse_scan(text)
         self._wifi_last = parse_wifi_list(text) or WifiLink()
         return self._wifi_last
 
