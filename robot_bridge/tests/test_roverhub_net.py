@@ -141,6 +141,8 @@ class FakeSystem:
         if args[:5] == ["-t", "-g", "802-11-wireless.ssid", "connection", "show"] and args[5] == "uuid":
             c = self._by_uuid(args[6])
             return ok(_esc(c["ssid"]) + "\n")
+        if args[:5] == ["-t", "-g", "connection.filename", "connection", "show"] and args[5] == "uuid":
+            return ok(self._by_uuid(args[6]).get("filename", "") + "\n")
         if args[:2] == ["connection", "load"]:
             if self.load_fails:
                 return subprocess.CompletedProcess(argv, 1, "", "Error: failed to load")
@@ -148,7 +150,8 @@ class FakeSystem:
             ssid = keyfile_ssid_bytes(kf["wifi"]["ssid"]).decode()
             self.connections = [c for c in self.connections if c["uuid"] != kf["connection"]["uuid"]]
             self.connections.append({"name": kf["connection"]["id"], "uuid": kf["connection"]["uuid"],
-                                     "type": "802-11-wireless", "active": False, "ssid": ssid})
+                                     "type": "802-11-wireless", "active": False, "ssid": ssid,
+                                     "filename": args[2]})
             return ok()
         if args[:2] == ["connection", "down"] and args[2] == "uuid":
             self._by_uuid(args[3])["active"] = False
@@ -188,14 +191,21 @@ WG = {"name": "wg0", "uuid": "33333333-3333-3333-3333-333333333333", "type": "wi
 
 
 class Clock:
+    """A wall clock (which NTP may step) and a monotonic one; sleep moves both."""
+
     def __init__(self):
         self.t = datetime(2026, 12, 14, 9, 0, 0, tzinfo=timezone.utc)
+        self.mono = 1000.0
 
     def now(self):
         return self.t
 
+    def monotonic(self):
+        return self.mono
+
     def sleep(self, s):
         self.t += timedelta(seconds=s)
+        self.mono += s
 
 
 @pytest.fixture
@@ -208,7 +218,7 @@ def env(tmp_path, robot_key):
     fake = FakeSystem([dict(PICT), dict(OWN_AP), dict(WG)])
     clock = Clock()
     ctx = rn.Ctx(paths=rn.Paths(etc=etc, nm_dir=nm), runner=fake, now=clock.now, sleep=clock.sleep,
-                 reaches=lambda iface: True)
+                 monotonic=clock.monotonic, reaches=lambda iface: True)
     return ctx, fake, clock
 
 
@@ -578,6 +588,7 @@ def test_switch_schedules_transient_unit(env, robot_key):
     i = argv.index("--unit")
     assert argv[i + 1] == "roverhub-wifi-switch"
     assert "--on-active=5" in argv
+    assert "--property=RuntimeMaxSec=150" in argv
     assert argv[-3:] == ["switch-run", new_uuid, PICT["uuid"]]
     assert not any("New Net" in a for a in argv)
     rec = _last(ctx)
@@ -656,13 +667,13 @@ def test_switch_reverts_with_reason(env, robot_key, nm_err, reaches, status, rea
         fake.up_results[new_uuid] = (4, nm_err)
     fake.status_text = f"Running; {status}; busy=no"
     ctx.reaches = lambda iface: reaches
-    start = clock.now()
+    start_mono = clock.monotonic()
     code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
     assert code == 1
     rec = _last(ctx)
     assert rec["outcome"] == "reverted" and rec["reason"] == reason
     assert ["nmcli", "-w", "30", "connection", "up", "uuid", PICT["uuid"]] in fake.calls
-    assert clock.now() - start <= timedelta(seconds=70)
+    assert clock.monotonic() - start_mono <= 70
 
 
 def test_switch_from_no_wifi_takes_the_dead_wifi_down(env, robot_key):
@@ -700,3 +711,112 @@ def test_test_hooks_ignored_as_root(monkeypatch, tmp_path):
     ctx = rn.Ctx.from_environment()
     assert ctx.nmcli == "/tmp/fake-nmcli" and ctx.systemd_run == "/tmp/fake-run"
     assert ctx.paths.etc == tmp_path and ctx.paths.nm_dir == tmp_path / "system-connections"
+
+
+# --- fix round 1 (security review) -------------------------------------------------
+
+@pytest.mark.parametrize("step_s", [3600, -3600])
+def test_switch_deadline_ignores_wall_clock_steps(env, robot_key, step_s):
+    """NTP steps the wall clock when the device joins the new network. The
+    60 s wait is measured on the monotonic clock: a forward step must not
+    revert a network that reaches the console a few seconds later, and a
+    backward step must not stretch the wait."""
+    ctx, fake, clock = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    calls = []
+
+    def reaches(iface):
+        calls.append(1)
+        if len(calls) == 1:
+            clock.t += timedelta(seconds=step_s)   # NTP's step, wall clock only
+        return step_s > 0 and len(calls) >= 3
+
+    ctx.reaches = reaches
+    start = clock.monotonic()
+    code, _, _, _ = run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")
+    if step_s > 0:
+        assert code == 0 and _last(ctx)["outcome"] == "switched"
+    else:
+        assert code == 1 and _last(ctx)["reason"] == "no internet"
+        assert 60 <= clock.monotonic() - start <= 62
+
+
+def test_add_refuses_a_roverhub_named_profile_we_did_not_write(env, robot_key):
+    ctx, fake, _ = env
+    fake.connections.append({"name": "roverhub-wifi-5", "uuid": "55555555-5555-5555-5555-555555555555",
+                             "type": "802-11-wireless", "active": False, "ssid": "New Net",
+                             "filename": str(ctx.paths.nm_dir / "roverhub-wifi-5.nmconnection")})
+    code, out, _, _ = run_main(ctx, ["request"], add_req(robot_key))
+    assert code == 1 and out["code"] == "REJECTED_WIFI_SAVED_BY_HAND"   # not in the sidecar
+    # In the sidecar, but NetworkManager's file is elsewhere: still not ours.
+    rn._write_json(ctx.paths.saved, {"version": 1, "networks": {"roverhub-wifi-5": {"ssid": "New Net"}}})
+    fake.connections[-1]["filename"] = "/etc/NetworkManager/system-connections/elsewhere.nmconnection"
+    code, out, _, _ = run_main(ctx, ["request"], add_req(robot_key))
+    assert code == 1 and out["code"] == "REJECTED_WIFI_SAVED_BY_HAND"
+    assert list(ctx.paths.nm_dir.iterdir()) == []
+
+
+def test_revert_says_when_the_old_network_did_not_come_back(env, robot_key):
+    ctx, fake, _ = env
+    new_uuid = _requested(ctx, fake, robot_key)
+    fake.up_results[PICT["uuid"]] = (4, "Error: Connection activation failed")
+    ctx.reaches = lambda iface: False
+    assert run_main(ctx, ["switch-run", new_uuid, PICT["uuid"]], raw=b"")[0] == 1
+    assert _last(ctx)["reason"] == "no internet; the previous network did not come back"
+
+
+def test_deeply_nested_json_is_invalid_params(env):
+    ctx, fake, _ = env
+    code, out, so, se = run_main(ctx, ["request"], raw=b"[" * 4000)
+    assert code == 1 and out["code"] == "REJECTED_INVALID_PARAMS"
+    assert "Traceback" not in so + se and fake.calls == []
+
+
+def test_unknown_field_names_are_not_echoed(env):
+    ctx, _, _ = env
+    code, out, _, _ = run_main(ctx, ["request"], {"op": "scan", "hunter2-secret": 1})
+    assert code == 1 and out["code"] == "REJECTED_INVALID_PARAMS"
+    assert "hunter2" not in json.dumps(out)
+
+
+def test_ids_are_fully_matched(env, robot_key):
+    ctx, _, _ = env
+    u = PICT["uuid"]
+    assert run_main(ctx, ["switch-run", u + "\n", "-"], raw=b"")[0] == 2
+    assert run_main(ctx, ["switch-run", u, u + "\n"], raw=b"")[0] == 2
+    for bad in ({"robot_id": ROBOT_ID + "\n"}, {"sealed": {**add_req(robot_key)["sealed"], "kid": "0" * 16 + "\n"}}):
+        with pytest.raises(rn.Refused) as e:
+            rn.validate_request({**add_req(robot_key), **bad}, "request")
+        assert e.value.code == "REJECTED_INVALID_PARAMS"
+    with pytest.raises(rn.Refused):
+        rn.keyfile_text("roverhub-wifi-1\n", "x", "open", None, False)
+    assert not rn.OWN_PROFILE.fullmatch("roverhub-wifi-1\n")
+
+
+def test_add_refused_for_the_target_of_a_pending_switch(env, robot_key):
+    ctx, fake, _ = env
+    _requested(ctx, fake, robot_key)            # a switch to "New Net" is requested
+    code, out, _, _ = run_main(ctx, ["request"], add_req(robot_key, password="changed-password"))
+    assert code == 1 and out["code"] == "REJECTED_WIFI_CHANGE_PENDING"
+    # Another network may still be saved meanwhile.
+    assert run_main(ctx, ["request"], add_req(robot_key, ssid="Other"))[0] == 0
+
+
+def test_load_reach_as_root_uses_only_the_installed_copy(monkeypatch, tmp_path):
+    repo_copy = Path(rn.__file__).resolve().parent.parent / "net_failover" / "reach.py"
+    tried = []
+    real_stat = Path.stat
+
+    def stat(self, *a, **k):
+        tried.append(self)
+        return real_stat(self, *a, **k)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(rn, "REACH_INSTALLED", tmp_path / "absent.py")
+    monkeypatch.setattr(rn, "_is_root", lambda: True)
+    assert rn.load_reach() is None
+    assert tried == [tmp_path / "absent.py"]
+    tried.clear()
+    monkeypatch.setattr(rn, "_is_root", lambda: False)
+    rn.load_reach()
+    assert tried == [tmp_path / "absent.py", repo_copy]
