@@ -456,6 +456,8 @@ class RunGate:
         self._pause_event = asyncio.Event()  # set while paused
         self._resume_event = asyncio.Event()  # set while not paused
         self._resume_event.set()
+        # A hold at the next step boundary (hold_before_next_step).
+        self._on_hold: Optional[Callable[[], None]] = None
 
     def now(self) -> float:
         return self._clock()
@@ -499,6 +501,32 @@ class RunGate:
     @property
     def paused(self) -> bool:
         return self._paused
+
+    def hold_before_next_step(self, on_hold: Callable[[], None]) -> None:
+        """Let the step in flight run to its end, then call `on_hold()` --
+        synchronously, at the next step boundary (the top of run_program's
+        run_step), before that step starts. `on_hold` is expected to pause
+        the gate, so the step waits in wait_resumed() and is not redone (it
+        never started). The cloud-loss policy's hold (2026-12-14). A stop or
+        a pause that lands first wins; the hold is then dropped unused."""
+        self._on_hold = on_hold
+
+    def cancel_hold(self) -> bool:
+        """Drop a hold that has not fired yet. True if one was pending."""
+        pending = self._on_hold is not None
+        self._on_hold = None
+        return pending
+
+    @property
+    def hold_pending(self) -> bool:
+        return self._on_hold is not None
+
+    def at_step_boundary(self) -> None:
+        """Fire a pending hold (hold_before_next_step). Called by the runner
+        before every step; a no-op otherwise."""
+        on_hold, self._on_hold = self._on_hold, None
+        if on_hold is not None and self._stopped is None and not self._paused:
+            on_hold()
 
     @property
     def pause_epoch(self) -> int:
@@ -901,6 +929,9 @@ async def run_program(
         nonlocal commands_sent
         # run.ts checks stop through yieldOften on every step; so do we. A pause that
         # landed between steps holds here, and nothing is redone (spec §6.3).
+        # So does a hold placed while the last step was in flight (the
+        # cloud-loss policy's: the step finished, the link is still down).
+        gate.at_step_boundary()
         if not await gate.wait_resumed():
             return stop_halt(step)
         if over_budget():

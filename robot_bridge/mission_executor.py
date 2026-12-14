@@ -544,15 +544,9 @@ class _Effects:
     def block(self, step: NavStep, reason: str) -> None:
         """Pause the run as blocked at `step` -- synchronously, so the runner's
         wait_resumed() that follows waits -- then hand control back."""
-        ex, run = self._ex, self._run
-        run.gate.pause()
-        run.paused_by = None
-        run.paused_for = "blocked"
-        run.reporter.emit("paused", block_id=step.blockId, message=step.label,
-                          reason=reason, waypoint_id=step.waypointId)
-        ex._update(run, status="paused", paused_for="blocked", pause_reason=reason,
-                   redo_step_label=step.label)
-        run.hand_back = asyncio.ensure_future(ex._hand_back(run))
+        # A Stairs step has no waypointId (its landing pause, 2026-12-14).
+        self._ex._pause_blocked(self._run, reason, block_id=step.blockId, label=step.label,
+                                waypoint_id=getattr(step, "waypointId", None), redo_label=step.label)
 
     async def warm_up(self) -> None:
         await self._ex._host.warm_up()
@@ -1854,6 +1848,72 @@ class MissionExecutor:
             waypoint_id=run.current_waypoint,
         )
         self._update(run, status="paused", paused_for="operator", pause_reason=None)
+
+    def _pause_blocked(self, run: _Run, reason: str, *, block_id: Optional[str] = None,
+                       label: Optional[str] = None, waypoint_id: Optional[str] = None,
+                       redo_label: Optional[str] = None) -> None:
+        """Pause `run` as blocked -- synchronously, so a runner waiting next
+        waits -- then hand control back (_hand_back). RESUME continues it."""
+        run.gate.pause()
+        run.paused_by = None
+        run.paused_for = "blocked"
+        run.reporter.emit("paused", block_id=block_id, message=label, reason=reason, waypoint_id=waypoint_id)
+        self._update(run, status="paused", paused_for="blocked", pause_reason=reason, redo_step_label=redo_label)
+        run.hand_back = asyncio.ensure_future(self._hand_back(run))
+
+    # --- the cloud-loss policy's hold (cloud_loss.py, 2026-12-14) ------------
+    def hold_for_cloud_loss(self, reason: str) -> Optional[str]:
+        """The broker link is down past the grace: the step in flight runs to
+        its end and no new step starts -- at the next step boundary the run is
+        paused as blocked with `reason` (RunGate.hold_before_next_step), the
+        robot handed back standing, for an operator to Resume. Only a running
+        run (not paused, not walking home for its battery, not ending, not
+        still starting). Returns the run's owner when the hold was placed."""
+        run = self._run
+        if (run is None or self._pending is not None or run.gate.stopped is not None or run.gate.paused
+                or run.returning):
+            return None
+
+        def on_hold() -> None:
+            if self._run is run:
+                logger.warning("run %s paused: %s (the step in flight finished with the link still down)",
+                               run.run_id, reason)
+                self._pause_blocked(run, reason, waypoint_id=run.current_waypoint)
+        run.gate.hold_before_next_step(on_hold)
+        return run.owner
+
+    def cloud_hold_in_flight(self) -> Optional[str]:
+        """The step a cloud-loss hold waits on is still running: its kind
+        (ActiveRun.step_kind: "stairs", "navigate" ...), or None -- the hold
+        fired (the run paused), the run paused or ended for another reason,
+        or there is no hold."""
+        run = self._run
+        if run is None or not run.gate.hold_pending or run.gate.paused or run.gate.stopped is not None:
+            return None
+        return run.active.step_kind or "step"
+
+    def release_cloud_hold(self) -> bool:
+        """The link is back: drop a hold that has not fired, and the run
+        carries on. True if one was pending."""
+        run = self._run
+        return run is not None and run.gate.cancel_hold()
+
+    async def pause_for_cloud_loss_cut(self, reason: str) -> bool:
+        """A step that ran past CLOUD_LOSS_STEP_MAX_S with the link down is
+        about to be cut: pause the run as blocked FIRST (as pause_for_operator
+        pauses before its cut), so the runner reads the cut step as
+        interrupted and redoes it on Resume, and wait for the hand-back.
+        True if the run was paused."""
+        run = self._run
+        if run is None or run.gate.stopped is not None or run.gate.paused or run.returning:
+            return False
+        run.gate.cancel_hold()
+        current = run.in_flight
+        self._pause_blocked(run, reason, block_id=current[0] if current else None,
+                            label=current[1] if current else None, waypoint_id=run.current_waypoint,
+                            redo_label=current[1] if current else None)
+        await self._await_hand_back(run)
+        return True
 
     async def _hand_back(self, run: _Run) -> None:
         """The blocked pause's hand-back. Never raises: a failure is an alert,
