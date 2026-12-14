@@ -425,7 +425,10 @@ ESTOP_STATE = "emergency"
 # (spec 2026-12-12 section 1: never cut the motors on a flight).
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 # What the adapter may still be told while the robot is on a flight.
-STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, WALK_GAIT, "rl"})
+# Only the stand and RL: every flight is walked in RL, and a gait is never
+# switched on the stairs (operator, 2026-12-14) -- not to walk, not by a
+# take-over. An operator on a flight drives in RL.
+STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "rl"})
 # The gait every flight of stairs is walked in (0.0.50; shared
 # robot_capabilities quad stairs_gait): RL, always -- the operator's call
 # (2026-12-14). No step, run, mission or STAIRS_GAIT chooses another, and a
@@ -1383,7 +1386,7 @@ class StairsController:
             return None
         if (self.on_flight or self.left_on_flight) and target not in STATES_ALLOWED_ON_FLIGHT:
             return (f"REJECTED_ON_STAIRS: the robot is on a flight of stairs; `{target}` is not sent "
-                    "until it is on level ground")
+                    "until it is on level ground (a gait is never switched on the stairs: drive in rl)")
         return None
 
     def request_stop(self, trigger: str) -> StopDecision:

@@ -243,9 +243,10 @@ HELP_EVERY_S = 30.0
 HELP_LINE = "stairs_help"
 HOLD_STATE = "balance_stand"
 ESTOP_STATE = "emergency"
-# `rl` too (0.0.50): a staircase walked in RL starts again in it after a
-# hold's stand, as one in walk does in walk -- the same gait, never a switch.
-STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "walk", "rl"})
+# Only the stand and RL (0.0.50): every flight is walked in RL, and a gait is
+# never switched on the stairs (operator, 2026-12-14) -- not to walk, not by a
+# take-over. An operator on a flight drives in RL.
+STATES_ALLOWED_ON_FLIGHT = frozenset({HOLD_STATE, "rl"})
 HELD_REASON = "estop_hold: E-Stop pressed again on the flight -- stopped, holding standing, motors on"
 RELEASES_HOLD = ("take_control", "stop_mission")
 FLIGHT_YAW_RATE_MAX = 0.15
@@ -664,7 +665,7 @@ class Nav2StairsTraversal:
             return None
         if self.on_flight and target not in STATES_ALLOWED_ON_FLIGHT:
             return (f"REJECTED_ON_STAIRS: the robot is on a flight of stairs; `{target}` is not sent "
-                    "until it is on level ground")
+                    "until it is on level ground (a gait is never switched on the stairs: drive in rl)")
         return None
 
     def state_dict(self) -> Optional[dict]:

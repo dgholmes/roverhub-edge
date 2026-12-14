@@ -443,3 +443,28 @@ async def test_nav2_stop_mission_never_ends_in_the_level_gait(make_config):
         await asyncio.wait_for(walk, 10)
     assert "flying_trot" not in rig.adapter.set_state_calls
     assert {g.gait for g in rig.walker.goals} == {"rl"}
+
+
+# --- never a gait switch on the stairs, not even by a take-over (operator, 2026-12-14) ---
+
+
+@pytest.mark.parametrize("target", ["walk", "flying_trot", "wheel_loco"])
+def test_the_controller_refuses_any_other_gait_on_a_flight(target):
+    rig = Rig()
+    rig.controller._engaged = True          # walking a staircase, a foot on a flight
+    rig.controller._on_flight = True
+    why = rig.controller.state_refusal(target)
+    assert why is not None and why.startswith("REJECTED_ON_STAIRS") and "drive in rl" in why
+    assert rig.controller.state_refusal("rl") is None
+    assert rig.controller.state_refusal("balance_stand") is None
+
+
+@pytest.mark.parametrize("target", ["walk", "flying_trot", "wheel_loco"])
+def test_the_nav2_traversal_refuses_any_other_gait_on_a_flight(make_config, target):
+    from test_stairs_nav2_safety import Rig as Nav2Rig
+    rig = Nav2Rig(make_config)
+    rig.t._on_flight = True
+    why = rig.t.state_refusal(target)
+    assert why is not None and why.startswith("REJECTED_ON_STAIRS")
+    assert rig.t.state_refusal("rl") is None
+    assert rig.t.state_refusal("balance_stand") is None
