@@ -272,13 +272,16 @@ async def test_failed_trot_switch_names_the_gait():
     assert link.frames == []
 
 
-async def test_closed_loop_is_walk_only():
-    """Nav2's trim and curves are measured in walk; it never sticks a trot."""
+async def test_closed_loop_drives_the_nav_gaits_only():
+    """Mission gait control (0.0.50; until then closed loop was walk only): Nav2
+    drives trot, RL and wheel_loco too, never a gait outside JOY_NAV_GAITS."""
     driver, link, _, _, _ = _driver()
-    with pytest.raises(SdkExecutionError, match="walk"):
-        await driver.set_velocity(
-            (0.3, 0.0, 0.0), "flying_trot", sdk_state="flying_trot", closed_loop=True)
-    assert not driver.active
+    assert await driver.set_velocity(
+        (0.3, 0.0, 0.0), "flying_trot", sdk_state="flying_trot", closed_loop=True)
+    other, *_ = _driver()
+    with pytest.raises(SdkExecutionError, match="drift"):
+        await other.set_velocity((0.3, 0.0, 0.0), "drift", sdk_state="drift", closed_loop=True)
+    assert not other.active
 
 
 async def test_already_in_walk_needs_no_switch():
@@ -620,9 +623,11 @@ async def test_the_robots_rl_mode_is_driven_as_it_stands_but_never_closed_loop()
     assert adapter.calls == []
     await _ticks(driver, clock, 3)
     assert link.frames and not _is_rest(link.frames[-1])
-    driver2, *_ = _driver()
-    with pytest.raises(SdkExecutionError, match="closed-loop"):
-        await driver2.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="rl", closed_loop=True)
+    # Nav2 (0.0.50) never drives an RL robot as "walk": a walk goal's first
+    # stick switches it into walk, standing.
+    driver2, _, adapter2, _, _ = _driver()
+    assert await driver2.set_velocity((0.3, 0.0, 0.0), "walk", sdk_state="rl", closed_loop=True)
+    assert adapter2.calls == [("walk", 5.0)]
 
 
 

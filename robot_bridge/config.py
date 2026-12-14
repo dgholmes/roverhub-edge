@@ -239,6 +239,14 @@ class BridgeConfig:
     # The relay child's linear speed ceiling (--max-speed), applied to every
     # /cmd_vel before the bridge sees it.
     nav_max_speed_mps: float = 0.5
+    # Mission gait control (0.0.50): the linear speed cap (m/s) of a Nav2 walk
+    # in trot, RL and wheel_loco, on top of NAV_MAX_SPEED_MPS and the goal's
+    # own max_speed_mps. Their stick curves are unmeasured (walk's are what the
+    # closed loop starts from), so conservatively under walk's 0.5 m/s cruise
+    # until the first hardware walk measures them (nav_supervisor gait_caps).
+    nav_trot_max_speed_mps: float = 0.3
+    nav_rl_max_speed_mps: float = 0.3
+    nav_wheel_max_speed_mps: float = 0.3
     # The map this host's AMCL is localised on (the SiteMap id the console
     # shows). NAV_GOTO and RESET_POSITION name the map they were picked on and
     # are refused when it differs -- the console can hold a stale map after a
@@ -703,6 +711,12 @@ class BridgeConfig:
                 f"nav_max_speed_mps (NAV_MAX_SPEED_MPS) must be > 0 and <= {top} m/s "
                 f"(the top of joy_mapping.FORWARD_CURVE), got {speed!r}"
             )
+        for name, env in (("nav_trot_max_speed_mps", "NAV_TROT_MAX_SPEED_MPS"),
+                          ("nav_rl_max_speed_mps", "NAV_RL_MAX_SPEED_MPS"),
+                          ("nav_wheel_max_speed_mps", "NAV_WHEEL_MAX_SPEED_MPS")):
+            cap = getattr(self, name)
+            if type(cap) not in (int, float) or not (math.isfinite(cap) and 0 < cap <= top):
+                raise ValueError(f"{name} ({env}) must be > 0 and <= {top} m/s, got {cap!r}")
         # Above 10 Hz the feed would only cost the Jetson CPU and the uplink
         # bandwidth: /scan itself runs at ~5.7 Hz loaded.
         hz = self.nav_scan_hz
@@ -807,6 +821,9 @@ class BridgeConfig:
             nav_python=os.environ.get("NAV_PYTHON", "").strip() or sys.executable,
             nav_cmd_vel_stale_ms=int(os.environ.get("NAV_CMD_VEL_STALE_MS", "300")),
             nav_max_speed_mps=float(os.environ.get("NAV_MAX_SPEED_MPS", "0.5")),
+            nav_trot_max_speed_mps=float(os.environ.get("NAV_TROT_MAX_SPEED_MPS", "0.3")),
+            nav_rl_max_speed_mps=float(os.environ.get("NAV_RL_MAX_SPEED_MPS", "0.3")),
+            nav_wheel_max_speed_mps=float(os.environ.get("NAV_WHEEL_MAX_SPEED_MPS", "0.3")),
             # The console's choice over .env's (nav_map_choice.py, 0.0.29).
             nav_map_id=nav_map_id,
             # Safe by default: only an explicit "off" value turns expiry off.

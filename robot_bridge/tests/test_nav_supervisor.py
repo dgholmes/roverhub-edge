@@ -304,10 +304,14 @@ def test_may_drive_refuses_when_joy_is_unusable(rig):
     assert r.sup.may_drive() == "joy_unusable: remote active"
 
 
-def test_may_drive_refuses_a_wheel_robot_through_joy(rig):
+def test_may_drive_lets_nav_drive_a_wheel_robot_in_wheel_loco_only(rig):
+    # Mission gait control (0.0.50): Nav2 drives a wheel robot over /joy too,
+    # in wheel_loco (until then: "joy_unusable: wheel robot"). drift is no nav gait.
     r = rig()
     r.state.update("wheel_loco", "MANUAL", "wheel_loco", "wheel")
-    assert r.sup.may_drive() == "joy_unusable: wheel robot"
+    assert r.sup.may_drive() is None
+    r.state.update("drift", "MANUAL", "drift", "wheel")
+    assert r.sup.may_drive() == "joy_unusable: robot in drift"
 
 
 def test_may_drive_reports_the_first_refusal_in_order(rig):

@@ -92,7 +92,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from joy_mapping import JOY_HZ
 from joy_trim import NAV_FORWARD_MIN_MPS, NAV_FORWARD_RESUME_MPS
@@ -100,6 +100,7 @@ from tight_moves import REAR_FRESH_S, Escape, TightMoves, Turnaround, path_headi
 from nav_link import SCAN_SOURCES
 from nav_relay_process import WALK_CHECK_HZ
 from safety_manager import NAV_OWNER_PREFIX
+from shared.schemas.robot_capabilities import capabilities_for
 from walk_score import WalkScore, WalkScorer
 
 # The approach cap (2026-11-19). The robot needs 0.74-0.89 s to stop (measured
@@ -182,8 +183,29 @@ logger = logging.getLogger("robot_bridge.nav_supervisor")
 
 # Control held by a nav goal: "nav:<goal_id>" (NAV_OWNER_PREFIX, defined with
 # the gate that honours it). Any other owner is a rival.
+# NAV_GAIT: the gait a goal walks in when nothing says otherwise and the robot
+# type is not known -- quad's default. Since 0.0.50 each goal carries its own
+# (nav_goal_gait, arm(gait=...)).
 NAV_GAIT = "walk"
+# The gait whose stick curves are measured: the only one Nav2 sends sideways in
+# and leaves uncapped by a gait limit.
+NAV_GAIT_MEASURED = "walk"
 NAV_SPEED_RATIO = 100
+
+
+def nav_goal_gait(params, sdk_state: Optional[str], robot_type: Optional[str]) -> str:
+    """The gait a NAV_GOTO walks in (mission gait control, 0.0.50): the goal's
+    own `gait` when it names one (a route leg's, resolved by the backend);
+    else the gait the robot is in when Nav2 drives it (tap-to-walk keeps the
+    operator's trot or RL); else the robot type's default gait (walk, or
+    wheel_loco on a wheel robot -- drift is no nav gait)."""
+    gait = getattr(params, "gait", None)
+    if gait:
+        return str(gait)
+    caps = capabilities_for(robot_type)
+    if sdk_state in caps.nav_gaits:
+        return str(sdk_state)
+    return caps.default_gait if caps.default_gait in caps.nav_gaits else NAV_GAIT
 
 # How old main's _LatestState may be before nav stops trusting it (2026-11-10
 # audit). The telemetry loop polls at 10 Hz and a failed poll blocks about 3 s
@@ -551,6 +573,7 @@ class NavSupervisor:
         scan_stale_ms: int = 500,
         zone_check: Callable[[float, float], Optional[str]],
         walk_check: bool = True,
+        gait_caps: Optional[Mapping[str, float]] = None,
     ) -> None:
         if drive.mode != "joy":
             raise ValueError(
@@ -578,6 +601,10 @@ class NavSupervisor:
         # disarm and refusal.
         self._owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
+        # The armed goal's gait (0.0.50; None between goals: the robot type's
+        # default), and each non-walk gait's linear speed cap in m/s.
+        self._gait: Optional[str] = None
+        self._gait_caps = dict(gait_caps or {})
         # Where the armed goal ends, in the map frame: the approach cap's
         # target. None = no approach cap (set by arm(), cleared with the goal).
         self._goal_xy: Optional[tuple] = None
@@ -647,6 +674,21 @@ class NavSupervisor:
     def speed_cap(self) -> Optional[float]:
         return self._speed_cap
 
+    @property
+    def gait(self) -> Optional[str]:
+        """The armed goal's gait (its robot type's default when it named
+        none), or None between goals."""
+        return self._goal_gait() if self._armed else None
+
+    def _goal_gait(self, gait: Optional[str] = None) -> str:
+        """`gait`, else the armed goal's, else the robot type's default."""
+        if gait:
+            return gait
+        if self._gait:
+            return self._gait
+        caps = capabilities_for(self._state.robot_type)
+        return caps.default_gait if caps.default_gait in caps.nav_gaits else NAV_GAIT
+
     def state_stale(self) -> bool:
         """Whether the picture of the robot is too old to drive on now
         (STATE_STALE_S): the robot link is down, or the telemetry loop has
@@ -655,15 +697,17 @@ class NavSupervisor:
         return robot_state_stale(self._state.refreshed_at, self._clock())
 
     def arm(self, owner: Optional[str] = None, speed_cap: Optional[float] = None,
-            goal_xy: Optional[tuple] = None) -> None:
+            goal_xy: Optional[tuple] = None, gait: Optional[str] = None) -> None:
         """A person sent a goal, or a mission leg started: nav may drive again,
         while may_drive() allows. `owner` is the hold the goal runs under when
         it is not `nav:<goal_id>` (a mission leg's `mission:<run_id>`);
         `speed_cap` caps the linear speed forwarded, in m/s; `goal_xy` is
-        where the walk ends (map frame), for the approach cap."""
+        where the walk ends (map frame), for the approach cap; `gait` the gait
+        the goal walks in (None: the robot type's default)."""
         self._armed = True
         self._owner = owner
         self._speed_cap = speed_cap
+        self._gait = gait
         self._goal_xy = goal_xy
         self._arrival_ticks = 0
         self._tight_moves.reset()
@@ -690,6 +734,7 @@ class NavSupervisor:
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._gait = None
         self._goal_xy = None
         self._end_walk_gate()
         self._closed_loop_goal(begin=False)
@@ -781,7 +826,7 @@ class NavSupervisor:
         except Exception:
             logger.exception("joy closed-loop bookkeeping failed")
 
-    def may_drive(self, owner: Optional[str] = None) -> Optional[str]:
+    def may_drive(self, owner: Optional[str] = None, gait: Optional[str] = None) -> Optional[str]:
         """None if nav may drive now, else the first reason it may not, in
         this order: E-Stop, control, battery, robot state (stale, then
         fallen), localisation, zones, scans (lidar, front, back), /joy, and --
@@ -792,7 +837,8 @@ class NavSupervisor:
         owner it was armed with. Anyone else is a rival. A tap goal taking
         over from the person who holds control passes that person as `owner`
         (nav_goals WALK TAKES OVER); it is armed with no owner, under its own
-        `nav:` hold."""
+        `nav:` hold. `gait`: the goal's gait before it is armed (start
+        checks); else the armed goal's (_goal_gait)."""
         reason = self._robot_refusal(owner or self._owner)
         if reason is not None:
             return reason
@@ -813,9 +859,11 @@ class NavSupervisor:
             if age is None or not age <= self._scan_limit_s(source):
                 return f"scan_stale: {source}"
         state = self._state
-        # NAV_GAIT, not the robot's gait: nav drives walk only, so a trotting
-        # robot is refused here rather than at the drive.
-        reason = self._joy.unusable_reason(NAV_GAIT, state.robot_type, state.sdk_state)
+        # The goal's gait, not the robot's: a robot in another gait than the
+        # goal's is refused here unless the drive's first stick switches it
+        # standing (JoyDriver.nav_switch_from).
+        reason = self._joy.unusable_reason(self._goal_gait(gait), state.robot_type, state.sdk_state,
+                                           closed_loop=True)
         if reason is not None:
             return f"joy_unusable: {reason}"
         return self.walk_gate.refusal(now)
@@ -848,7 +896,7 @@ class NavSupervisor:
             return "robot_fallen"
         return None
 
-    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+    def stand_up_refusal(self, owner: Optional[str] = None, gait: Optional[str] = None) -> Optional[str]:
         """Before a walk stands a lying robot up (command_sender WALK STANDS
         UP, 2026-12-10): may_drive's rules that standing up cannot change, so
         a walk they would refuse is refused with the robot still lying down.
@@ -860,7 +908,8 @@ class NavSupervisor:
         reason = self._robot_refusal(owner)
         if reason is not None:
             return reason
-        reason = self._joy.unusable_reason(NAV_GAIT, self._state.robot_type, NAV_GAIT)
+        gait = self._goal_gait(gait)
+        reason = self._joy.unusable_reason(gait, self._state.robot_type, gait, closed_loop=True)
         if reason is not None:
             return f"joy_unusable: {reason}"
         return None
@@ -959,7 +1008,13 @@ class NavSupervisor:
             self._score_tick(0.0, spin)
             await self._send_drive((0.0, 0.0, spin))
             return
+        gait = self._goal_gait()
+        if gait != NAV_GAIT_MEASURED:
+            vy = 0.0        # no sideways outside walk: walk straight, turn in place
         cap = self._speed_cap
+        gait_cap = self._gait_caps.get(gait) if gait != NAV_GAIT_MEASURED else None
+        if gait_cap is not None:
+            cap = gait_cap if cap is None else min(cap, gait_cap)
         near = self._approach_cap()
         if near is not None:
             cap = near if cap is None else min(cap, near)
@@ -978,6 +1033,8 @@ class NavSupervisor:
         # Sideways and backward only to get out of a tight spot (tight_moves.py).
         vx, vy = self._tight_moves.filter(vx, vy, self._clock(), self._tight(), self._rear_clear(),
                                           self._speed_cap)
+        if gait != NAV_GAIT_MEASURED:
+            vy = 0.0        # no sideways outside walk: walk straight, turn in place
         # The scorecard's "turning in place" is a turn with no linear speed
         # (walk_score IN_PLACE_VX, on |vx| only). Under MPPI's Omni mode
         # (2026-11-24) a sidestep that corrects heading has vx ~0 and is
@@ -1014,7 +1071,7 @@ class NavSupervisor:
         self.last_sent = velocity
         try:
             await self._drive.set_velocity(
-                velocity, NAV_GAIT,
+                velocity, self._goal_gait(),
                 speed_ratio=NAV_SPEED_RATIO, sdk_state=self._state.sdk_state,
                 closed_loop=True,
             )
@@ -1108,6 +1165,7 @@ class NavSupervisor:
         self._armed = False
         self._owner = None
         self._speed_cap = None
+        self._gait = None
         self._goal_xy = None
         self._driving = False
         self.last_sent = None

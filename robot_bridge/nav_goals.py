@@ -585,6 +585,9 @@ class NavGoalController:
         self._origin: Optional[tuple] = None
         self._arm_owner: Optional[str] = None
         self._speed_cap: Optional[float] = None
+        # The gait the goal walks in (0.0.50, nav_supervisor.nav_goal_gait),
+        # for every arm: the start, a stuck resolve and a door's walk-on.
+        self._gait: Optional[str] = None
         # What the goal is for (NavGoalStatus.purpose, 0.0.33): "return" for a
         # RETURN (Return home), "battery_return" / "approach" for a mission's
         # battery return and walk back (0.0.46), "goto" otherwise. Kept across
@@ -726,7 +729,7 @@ class NavGoalController:
         self, goal_id: str, goal: NavGotoParams, may_start: StartCheck = lambda: None, *,
         owner: Optional[str] = None, speed_cap: Optional[float] = None,
         initiated_by: Optional[str] = None, purpose: str = "goto", path=None,
-        takes_over_from: Optional[str] = None,
+        takes_over_from: Optional[str] = None, gait: Optional[str] = None,
     ) -> None:
         """NAV_GOTO: returns once Nav2 has accepted the goal. Raises
         SdkExecutionError("<CODE>: <why>") if it is refused or ends first.
@@ -747,6 +750,9 @@ class NavGoalController:
         `takes_over_from` (a tap goal only): the person holding control who
         sent it, whose hold the walk takes (WALK TAKES OVER in the module
         doc). Applies only if they still hold control at the checks.
+        `gait` (0.0.50): the gait the walk goes in, already switched into by
+        the caller (command_sender._switch_for_walk); None: the robot type's
+        default. Judged by may_drive and kept for every re-arm of this goal.
 
         The resend of a goal waiting for its position (is_resend) takes the
         goal back up under the same id and hold, with no `superseded` in
@@ -777,7 +783,7 @@ class NavGoalController:
             handover = takes_over_from
         # A hand-over is judged as the person's own goal: their hold is no
         # rival. Every other rule still applies, before they lose it.
-        refusal = self._supervisor.may_drive(owner if owner is not None else handover)
+        refusal = self._supervisor.may_drive(owner if owner is not None else handover, gait=gait)
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
@@ -846,6 +852,7 @@ class NavGoalController:
             self._clear_doors()
         self._goal, self._initiated_by = goal, initiated_by
         self._arm_owner, self._speed_cap = owner, speed_cap
+        self._gait = gait
         self._publish()
         try:
             await self._hand_over(gen, goal, settled, route=self._route)
@@ -862,7 +869,7 @@ class NavGoalController:
         if gen != self._gen or not self._accepted:
             self._give_back(handover, goal_id)
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, self._route))
+        self._supervisor.arm(owner, speed_cap, goal_xy=walk_end_xy(goal, self._route), gait=gait)
         if not resuming:
             self._plan_doors(goal)
 
@@ -964,7 +971,7 @@ class NavGoalController:
             raise SdkExecutionError(
                 f"REJECTED_NOT_CONTROL_OWNER: the walk runs under {expected}, but control is held by "
                 f"{holder or 'nobody'}")
-        refusal = self._supervisor.may_drive(owner)
+        refusal = self._supervisor.may_drive(owner, gait=self._gait)
         if refusal is not None:
             raise SdkExecutionError(f"REJECTED_NAV_REFUSED: {refusal}")
 
@@ -992,7 +999,7 @@ class NavGoalController:
             raise
         if gen != self._gen or not self._accepted:
             raise SdkExecutionError(self._why_not_started(goal_id))
-        self._supervisor.arm(owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, option))
+        self._supervisor.arm(owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, option), gait=self._gait)
 
     def _robot_xy(self) -> Optional[tuple]:
         """Where AMCL has the robot now, from the relay's pose report; None
@@ -1434,7 +1441,7 @@ class NavGoalController:
         if why is None and self._safety.control_owner != self._arm_owner:
             why = f"control is held by {self._safety.control_owner or 'nobody'}"
         if why is None:
-            why = self._supervisor.may_drive(self._arm_owner)
+            why = self._supervisor.may_drive(self._arm_owner, gait=self._gait)
         if why is not None:
             self._end(self._gen, "refused", f"door_resume: {why}", stop=True, cancel=False)
             return
@@ -1462,7 +1469,8 @@ class NavGoalController:
             return
         if gen != self._gen or not self._accepted:
             return
-        self._supervisor.arm(self._arm_owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, None))
+        self._supervisor.arm(self._arm_owner, self._speed_cap, goal_xy=walk_end_xy(self._goal, None),
+                             gait=self._gait)
 
     def _door_give_up(self, hold: _DoorHold) -> None:
         """Nobody opened it: the leg's usual way on (`no_progress` -> auto)."""
@@ -1524,7 +1532,7 @@ class NavGoalController:
         """Why the relay child cannot be used, or None. No I/O."""
         return self._link.unavailable_reason()
 
-    def stand_up_refusal(self, owner: Optional[str] = None) -> Optional[str]:
+    def stand_up_refusal(self, owner: Optional[str] = None, gait: Optional[str] = None) -> Optional[str]:
         """Why a walk that would first stand the robot up is refused now, as
         "<CODE>: <why>", or None (NavSupervisor.stand_up_refusal, after the
         relay child's own availability). `owner` is the walk's: a route leg's
@@ -1532,7 +1540,7 @@ class NavGoalController:
         unavailable = self._link.unavailable_reason()
         if unavailable is not None:
             return f"REJECTED_NAV_UNAVAILABLE: {unavailable}"
-        refusal = self._supervisor.stand_up_refusal(owner)
+        refusal = self._supervisor.stand_up_refusal(owner, gait)
         if refusal is not None:
             return f"REJECTED_NAV_REFUSED: {refusal}"
         return None

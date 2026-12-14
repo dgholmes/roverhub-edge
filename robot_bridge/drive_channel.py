@@ -109,7 +109,18 @@ class DriveChannel:
             return self._channel
         return None
 
-    def _pick(self, gait: str, sdk_state: Optional[str]) -> str:
+    def _pick(self, gait: str, sdk_state: Optional[str], closed_loop: bool = False) -> str:
+        if closed_loop:
+            # Nav2's closed loop (0.0.50: every nav gait, wheel_loco on a wheel
+            # robot included) is /joy's alone: a gRPC fallback would drive a
+            # walk whose RPC settles make continuous control unusable, and a
+            # closed-loop drive never quietly changes channel.
+            reason = ("this bridge has no /joy channel" if self._joy is None
+                      else self._joy.unusable_reason(gait, self._robot_type(), sdk_state, closed_loop=True))
+            if reason is not None:
+                raise SdkExecutionError(f"Nav2 drives on /joy only, and /joy is unusable: {reason}")
+            logger.info("drive channel: joy (nav, %s)", gait)
+            return "joy"
         if gait == "rl":
             # RL (0.0.48) is the stick's alone: the SDK's velocity_sequence()
             # refuses it, and a gRPC walk sequence would put the robot back in
@@ -164,7 +175,7 @@ class DriveChannel:
                     return False  # nothing is driving: neither a rest nor a brake
                 if self._remote_latched:
                     return False
-                channel = self._pick(gait, sdk_state)
+                channel = self._pick(gait, sdk_state, closed_loop)
                 other = self._driver("grpc" if channel == "joy" else "joy")
                 if other is not None:
                     await other.stop()

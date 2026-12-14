@@ -25,7 +25,9 @@ from floors import floor_index_of
 from map_integrity import map_hash_refusal
 from mission_executor import MissionRejected
 from nav_doors import parse_doors
+from joy_driver import WALK_SWITCH_TIMEOUT_S
 from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
+from nav_supervisor import nav_goal_gait
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
 from route_checks import start_problem
@@ -799,6 +801,18 @@ class CommandSender:
         ask = getattr(executor, "nav_purpose", None) if executor is not None else None
         purpose = ask(initiated_by) if ask is not None and initiated_by else None
         return purpose or default
+
+    def _mission_walk_gait(self, initiated_by: Optional[str]) -> Optional[str]:
+        """The gait a mission's own goal that names none walks in (0.0.50):
+        its battery-return walk home (RETURN carries no gait), or a NAV_GOTO
+        from an older backend -- the run's level gait (MissionExecutor.walk_gait:
+        the operator's override, else the plan's current gait). None for
+        everything that is not a mission's."""
+        if not initiated_by or not initiated_by.startswith(MISSION_OWNER_PREFIX):
+            return None
+        executor = self._mission_executor
+        ask = getattr(executor, "walk_gait", None) if executor is not None else None
+        return ask(initiated_by) if ask is not None else None
 
     def _mission_lying_down(self) -> bool:
         executor = self._mission_executor
@@ -2633,8 +2647,12 @@ class CommandSender:
         # new-work tier), and before the localisation check, which wants the
         # robot standing in its walking pose (WALK STANDS UP).
         cancels = self._nav_cancels
+        # The gait the walk goes in (0.0.50): the goal's, a mission's own run
+        # gait for a goal that names none, else the robot's when Nav2 drives
+        # it, else the robot type's default (nav_goal_gait).
+        gait = await self._walk_gait(goal, robot_type, initiated_by)
         stood_up = await self._stand_up_for_walk(
-            nav, robot_type, mission or handover, dispatch_epoch, cancels)
+            nav, robot_type, mission or handover, dispatch_epoch, cancels, gait)
         if self._nav_locate_check:
             # Before may_start below, never after it: the check awaits the
             # relay child for up to seconds, and a stop (E-Stop, release, a
@@ -2642,6 +2660,8 @@ class CommandSender:
             # take-over count, which may_start then refuses on. Nothing it
             # does between here and the hand-over can be skipped by a stop.
             await self._localisation_gate(nav, handover)
+        # Into the walk's gait, standing, before anything drives (0.0.50).
+        await self._switch_for_walk(nav, gait, robot_type, dispatch_epoch, cancels)
         if self._nav_speed_ratio is not None:
             # The walk's own speed %, not whatever manual driving last set: on
             # 2026-11-11 the robot sat at 10 % from the console's slider, a
@@ -2689,13 +2709,81 @@ class CommandSender:
         # A drawn path is a route leg's only (the backend sets it from the
         # mission's segment); a tapped goal never carries one.
         await nav.start(goal_id, goal, may_start, owner=mission, speed_cap=goal.max_speed_mps,
-                        initiated_by=initiated_by, purpose=purpose,
+                        initiated_by=initiated_by, purpose=purpose, gait=gait,
                         **({"path": path} if path else {}),
                         **({"takes_over_from": handover} if handover is not None else {}))
 
+    async def _walk_gait(self, goal: NavGotoParams, robot_type: Optional[str],
+                         initiated_by: Optional[str]) -> str:
+        """nav_goal_gait for this goal, a mission's own run gait first for a
+        mission goal that names none. The robot's state is read once; an
+        unreadable one counts as no nav gait (the robot type's default)."""
+        if getattr(goal, "gait", None) is None:
+            run_gait = self._mission_walk_gait(initiated_by)
+            if run_gait:
+                return run_gait
+        try:
+            sdk_state = await self._adapter.get_sdk_state()
+        except Exception:  # noqa: BLE001 -- unknown: the default gait
+            sdk_state = None
+        return nav_goal_gait(goal, sdk_state, robot_type)
+
+    async def _switch_for_walk(
+        self, nav, gait: str, robot_type: Optional[str], dispatch_epoch: Optional[int], cancels: int,
+    ) -> None:
+        """Put the robot into the walk's `gait` standing, before the goal is
+        handed over (mission gait control, 0.0.50; spec section 7.2). Only from
+        another of its type's nav gaits (a quad's walk / flying_trot / rl) or a
+        wheel robot's drift: from the stand the drive's first stick switches,
+        as it always has (JoyDriver), and every other state is left to the
+        walk's own checks, which refuse it.
+
+        Never on a flight of stairs -- Dobot has not said a gait change is safe
+        there -- so a walk that would switch on one is refused, the robot left
+        in its gait. A switch the robot does not make within
+        WALK_SWITCH_TIMEOUT_S fails the walk (REJECTED_GAIT_SWITCH) and never
+        walks it in another gait. Ended like the stand-up by an E-Stop, a stop
+        that moved the motion epoch, a take-over or a NAV_CANCEL."""
+        try:
+            sdk_state = await self._adapter.get_sdk_state()
+        except Exception:  # noqa: BLE001 -- unknown: the walk's own checks decide
+            return
+        if sdk_state == gait:
+            return
+        caps = capabilities_for(robot_type)
+        switch_from = set(caps.nav_gaits) | ({"drift"} if robot_type == "wheel" else set())
+        if sdk_state not in switch_from:
+            return
+        flight_lock = getattr(getattr(nav, "supervisor", None), "flight_lock", None)
+        if self.stairs_on_flight() or flight_lock is not None:
+            raise SdkExecutionError(
+                f"REJECTED_GAIT_SWITCH: the robot is on a flight of stairs in {sdk_state}; a gait is never "
+                f"changed there, so the walk in {gait} was not started")
+        if self._safety.estop_active:
+            raise SdkExecutionError(f"REJECTED_ESTOP: E-Stop was pressed before the switch into {gait}")
+        if dispatch_epoch is not None and dispatch_epoch != self._adapter.motion_epoch:
+            raise SdkExecutionError(
+                f"REJECTED_NAV_CANCELLED: a stop request landed before the switch into {gait}")
+        if self._takeovers:
+            raise SdkExecutionError(
+                f"REJECTED_NOT_CONTROL_OWNER: an operator is taking control; {gait} not sent")
+        if self._nav_cancels != cancels:
+            raise SdkExecutionError(f"REJECTED_NAV_CANCELLED: the walk was cancelled; {gait} not sent")
+        logger.info("walk in %s: switching %s -> %s standing before the goal", gait, sdk_state, gait)
+        try:
+            switched = await self._adapter.try_set_state(gait, WALK_SWITCH_TIMEOUT_S)
+        except SdkExecutionError as exc:
+            raise SdkExecutionError(
+                f"REJECTED_GAIT_SWITCH: the robot refused {sdk_state} -> {gait} ({exc}); the walk was "
+                "not started") from exc
+        if not switched:
+            raise SdkExecutionError(
+                f"REJECTED_GAIT_SWITCH: the robot did not switch {sdk_state} -> {gait} within "
+                f"{WALK_SWITCH_TIMEOUT_S:g}s; the walk was not started")
+
     async def _stand_up_for_walk(
         self, nav, robot_type: Optional[str], owner: Optional[str], dispatch_epoch: Optional[int],
-        cancels: int,
+        cancels: int, gait: Optional[str] = None,
     ) -> bool:
         """WALK STANDS UP (operator, 2026-12-10: "if we ask the robot to go
         somewhere whilst it's lying down it asks to stand it first"). A quad
@@ -2745,7 +2833,7 @@ class CommandSender:
             raise SdkExecutionError("REJECTED_ROBOT_LYING_DOWN: the robot is lying down for its battery")
         if self._site_moving:
             raise SdkExecutionError(SITE_MOVING_REFUSAL)
-        refusal = nav.stand_up_refusal(owner)
+        refusal = nav.stand_up_refusal(owner, gait)
         if refusal is not None:
             raise SdkExecutionError(refusal)
         for target in self.warm_up_chain(robot_type, sdk_state):

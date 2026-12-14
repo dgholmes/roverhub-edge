@@ -30,7 +30,8 @@ SAFETY
     remote and Dobot's app drive with the sticks. The drive's gait must be the
     robot's own state; on the first stick from `balance_stand` the robot is
     switched into that gait first, and a failed switch fails the drive before
-    any frame is sent. Nav2 (closed loop) drives walk only.
+    any frame is sent. Nav2 (closed loop) drives every gait of the robot
+    type's `nav_gaits` (mission gait control, 0.0.50, below).
 
 CLOSED LOOP WHILE NAV2 DRIVES (2026-11-11)
 ------------------------------------------
@@ -52,6 +53,20 @@ with a dead band so MPPI's vy noise is no sidestep), closed loop or not.
 STRAFE_CURVE stays manual DRIVE's: its low end is the console sweep's lookup
 keys, not speeds -- through it Nav2's 0.1 m/s would have been stick 0.7, which
 the robot walks at 0.25-0.32 m/s.
+
+NAV IN TROT, RL AND WHEEL_LOCO (mission gait control, 0.0.50, 2026-12-14)
+-------------------------------------------------------------------------
+A Nav2 goal walks in its own gait (NavGotoParams.gait), any of the robot
+type's `nav_gaits`: quad walk, flying_trot, rl; wheel wheel_loco (Nav2 drives a
+wheel robot over /joy too; manual DRIVE on wheel stays gRPC). The stick curves
+are walk's and the other gaits' are unmeasured, so outside walk: forward and
+turn stay closed loop against the measured speed, NO sideways stick is sent
+(walk straight, turn in place) -- closed loop or JOY_CLOSED_LOOP=off alike --
+and commanded vs measured vx/wz is logged at most once a second, so the first
+hardware walk shows how well it steers. The supervisor caps the linear speed
+per gait (NAV_TROT/RL/WHEEL_MAX_SPEED_MPS). A closed-loop drive starts with
+the robot in the goal's gait, or switches into it standing on the first stick
+(from balance_stand or another quad nav gait), as manual drives do.
 """
 from __future__ import annotations
 
@@ -59,7 +74,7 @@ import asyncio
 import logging
 import math
 import time
-from typing import Callable, Optional
+from typing import Callable, FrozenSet, Optional
 
 from dobot_adapter import SdkExecutionError
 from joy_mapping import (
@@ -73,6 +88,7 @@ from joy_mapping import (
     stick_for,
 )
 from joy_trim import ClosedLoop, fresh
+from shared.schemas.robot_capabilities import capabilities_for
 from velocity_driver import STOPPED, Velocity
 
 logger = logging.getLogger("robot_bridge.joy_driver")
@@ -91,17 +107,25 @@ REST_S = 0.5
 # The stick curves in joy_mapping are walk's; manual DRIVE sends full-stick
 # velocities and the robot scales the stick by its own speed %, exactly as for
 # the remote, so trot runs at the trot speed that % gives. Trot's own
-# stick-to-speed curve is unmeasured (scripts/probe_joy_gait.py), which is why
-# Nav2's closed loop stays walk-only (NAV_GAIT).
+# stick-to-speed curve is unmeasured (scripts/probe_joy_gait.py): Nav2 drives
+# it with no sideways stick (NAV IN TROT, RL AND WHEEL_LOCO above).
 JOY_GAITS = ("walk", "flying_trot", "rl")
 # RL (2026-12-13): the robot's own RL walking mode, set by SET_STATE rl. The
 # sticks mean the same in it (the remote drives it), so a manual DRIVE -- whose
 # gait resolves to walk, rl being no velocity gait of the SDK's -- is driven on
-# /joy as it stands, never switched. Nav2's closed loop is measured in walk
-# only and is refused there.
+# /joy as it stands, never switched.
 JOY_STICK_STATES = ("rl",)
-# The gait Nav2's closed loop is measured in.
+# The gait Nav2's closed loop and its per-side strafe curves are measured in.
 JOY_CLOSED_LOOP_GAIT = "walk"
+# Every gait Nav2's closed loop drives on /joy (0.0.50): the union of the robot
+# types' nav_gaits. Which of them a robot may use is its type's (unusable_reason).
+JOY_NAV_GAITS = ("walk", "flying_trot", "rl", "wheel_loco")
+# The quad states a closed-loop drive switches out of, standing, on its first
+# stick: the stand, and the other nav gaits. A wheel robot never switches here
+# (its stand state IS wheel_loco); command_sender switches drift first.
+JOY_NAV_SWITCH_FROM = ("balance_stand", "walk", "flying_trot", "rl")
+# How often a non-walk Nav2 drive logs commanded vs measured speed.
+NAV_SPEED_LOG_S = 1.0
 # A /joy drive starts from the robot already in the drive's gait, or from
 # balance_stand, which set_velocity switches into that gait first.
 JOY_START_STATE = "balance_stand"
@@ -151,6 +175,8 @@ class JoyDriver:
         # When the last closed-loop frame was worked out (self._clock), for the
         # integrator's dt; None after any rest, stop or silence.
         self._loop_at: Optional[float] = None
+        # When a non-walk Nav2 drive last logged commanded vs measured.
+        self._speed_log_at: Optional[float] = None
 
         # Body pitch (radians) or None: main wires LatestImu.pitch (EASE ON STAIRS).
         self.pitch: Optional[Callable[[], Optional[float]]] = None
@@ -175,26 +201,32 @@ class JoyDriver:
     # -- internals -------------------------------------------------------
 
     @staticmethod
-    def _frame_for(velocity: Velocity, nav: bool = False) -> Frame:
+    def _frame_for(velocity: Velocity, nav: bool = False, gait: str = JOY_CLOSED_LOOP_GAIT) -> Frame:
         """The open-loop frame. `nav`: a Nav2 setpoint with no closed loop
         (JOY_CLOSED_LOOP=off, nothing measured), whose sideways still goes
-        through the measured per-side curves, never STRAFE_CURVE."""
+        through the measured per-side curves, never STRAFE_CURVE -- and in
+        any gait but walk is not sent at all."""
         # No speed_ratio here: the robot applies its own speed % to the stick.
         vx, vy, vyaw = velocity
-        axes, buttons = joy_frame(
-            stick_for(vyaw, TURN_CURVE),
-            stick_for(vx, FORWARD_CURVE),
-            nav_strafe_stick(vy) if nav else stick_for(vy, STRAFE_CURVE),
-        )
+        if nav:
+            strafe = nav_strafe_stick(vy) if gait == JOY_CLOSED_LOOP_GAIT else 0.0
+        else:
+            strafe = stick_for(vy, STRAFE_CURVE)
+        axes, buttons = joy_frame(stick_for(vyaw, TURN_CURVE), stick_for(vx, FORWARD_CURVE), strafe)
         return axes, buttons
 
-    def _closed_loop_frame(self, velocity: Velocity) -> Frame:
+    def _closed_loop_frame(self, velocity: Velocity, gait: str = JOY_CLOSED_LOOP_GAIT) -> Frame:
         """The frame for a setpoint Nav2 sent: forward and turn trimmed against
         the measurement, strafe open loop through the measured per-side curves
         (nav_strafe_stick; vy is 0 under MPPI's DiffDrive, non-zero under Omni).
         ClosedLoop is told vy too, to reckon the strafe the same way: a sidestep
-        is walking for the turn stick, and its response is in the summary."""
+        is walking for the turn stick, and its response is in the summary.
+        Outside walk no sideways stick is sent, and commanded vs measured is
+        logged (NAV IN TROT, RL AND WHEEL_LOCO)."""
         vx, vy, vyaw = velocity
+        walk = gait == JOY_CLOSED_LOOP_GAIT
+        if not walk:
+            vy = 0.0
         now = self._clock()
         dt = 0.0 if self._loop_at is None else now - self._loop_at
         self._loop_at = now
@@ -204,7 +236,24 @@ class JoyDriver:
             logger.debug("measured velocity unreadable", exc_info=True)
             measured = None
         forward, turn = self._loop.sticks(vx, vyaw, measured, dt, vy=vy)
-        return joy_frame(turn, forward, nav_strafe_stick(vy))
+        if not walk:
+            self._log_speeds(gait, vx, vyaw, measured, now)
+        return joy_frame(turn, forward, nav_strafe_stick(vy) if walk else 0.0)
+
+    def _log_speeds(self, gait: str, vx: float, vyaw: float, measured, now: float) -> None:
+        """Commanded vs measured vx/wz during a non-walk Nav2 drive, at most
+        once every NAV_SPEED_LOG_S. Never raises."""
+        if self._speed_log_at is not None and now - self._speed_log_at < NAV_SPEED_LOG_S:
+            return
+        self._speed_log_at = now
+        try:
+            if measured is None:
+                logger.info("nav %s: commanded vx=%.2f wz=%.2f, measured none", gait, vx, vyaw)
+            else:
+                logger.info("nav %s: commanded vx=%.2f wz=%.2f, measured vx=%.2f wz=%.2f",
+                            gait, vx, vyaw, float(measured.vx), float(measured.wz))
+        except Exception:  # noqa: BLE001 -- a log line never affects the drive
+            logger.debug("nav speed log failed", exc_info=True)
 
     def _reset_trim(self) -> None:
         if self._loop is not None:
@@ -231,6 +280,7 @@ class JoyDriver:
         self._close_goal()
 
     def _close_goal(self) -> None:
+        self._speed_log_at = None
         if self._loop is None:
             return
         summary = self._loop.end_goal()
@@ -323,8 +373,32 @@ class JoyDriver:
     def usable(self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]) -> bool:
         return self.unusable_reason(gait, robot_type, sdk_state) is None
 
-    def unusable_reason(
+    @staticmethod
+    def nav_switch_from(gait: str) -> FrozenSet[str]:
+        """The states a closed-loop drive in `gait` switches out of on its
+        first stick: none for wheel_loco, else JOY_NAV_SWITCH_FROM."""
+        if gait == "wheel_loco":
+            return frozenset()
+        return frozenset(JOY_NAV_SWITCH_FROM) - {gait}
+
+    def _nav_unusable_reason(
         self, gait: str, robot_type: Optional[str], sdk_state: Optional[str]
+    ) -> Optional[str]:
+        """unusable_reason for a Nav2 (closed-loop) drive: the robot type's
+        own nav gaits, and the robot in that gait or in a state the first
+        stick switches out of standing -- never the manual rule that drives
+        an RL robot as "walk"."""
+        if robot_type not in ("quad", "wheel"):
+            return f"robot type {robot_type or 'unknown'}"
+        nav_gaits = capabilities_for(robot_type).nav_gaits
+        if gait not in nav_gaits:
+            return f"gait {gait} (a {robot_type} robot walks a goal in {', '.join(sorted(nav_gaits))})"
+        if sdk_state != gait and sdk_state not in self.nav_switch_from(gait):
+            return f"robot in {sdk_state or 'an unknown state'}"
+        return None
+
+    def unusable_reason(
+        self, gait: str, robot_type: Optional[str], sdk_state: Optional[str], closed_loop: bool = False,
     ) -> Optional[str]:
         """Why a drive cannot start on /joy now, or None when it can.
 
@@ -333,7 +407,15 @@ class JoyDriver:
         as a walk (final review C1). The robot must be in the drive's own gait,
         or in `balance_stand`, which the start switches into that gait first;
         any other state is not /joy's to drive.
+
+        `closed_loop` (Nav2's drives, 0.0.50): the robot type's nav gaits,
+        wheel_loco on a wheel robot included (_nav_unusable_reason).
         """
+        if closed_loop:
+            reason = self._nav_unusable_reason(gait, robot_type, sdk_state)
+            if reason is not None:
+                return reason
+            return self._link_unusable_reason()
         if robot_type != "quad":
             return "wheel robot" if robot_type == "wheel" else f"robot type {robot_type or 'unknown'}"
         if gait not in JOY_GAITS:
@@ -341,6 +423,9 @@ class JoyDriver:
         if (sdk_state not in (gait, JOY_START_STATE) and not (sdk_state in JOY_STICK_STATES and gait == "walk")
                 and not self._switches_into(gait, sdk_state)):
             return f"robot in {sdk_state or 'an unknown state'}"
+        return self._link_unusable_reason()
+
+    def _link_unusable_reason(self) -> Optional[str]:
         if not self._link.available:
             return f"link unavailable: {self._link.unavailable_reason()}"
         if self._link.readers < 1:
@@ -377,14 +462,10 @@ class JoyDriver:
         if speed_ratio is not None and not 0 < speed_ratio <= 100:
             self._refuse_mid_drive()
             raise SdkExecutionError(f"DRIVE speed_ratio {speed_ratio} outside (0, 100]")
-        if gait not in JOY_GAITS:
+        if gait not in (JOY_NAV_GAITS if closed_loop else JOY_GAITS):
             self._refuse_mid_drive()
-            raise SdkExecutionError(f"/joy does not drive gait {gait}")
-        # Nav2's trim and per-side curves are measured in walk.
-        if closed_loop and (gait != JOY_CLOSED_LOOP_GAIT or sdk_state in JOY_STICK_STATES):
-            self._refuse_mid_drive()
-            raise SdkExecutionError(
-                f"closed-loop /joy drives {JOY_CLOSED_LOOP_GAIT} only, not {gait}")
+            raise SdkExecutionError(f"/joy does not drive gait {gait}"
+                                    + (" for Nav2" if closed_loop else ""))
 
         async with self._lock:
             self._last_refresh_at = self._clock()
@@ -398,17 +479,21 @@ class JoyDriver:
                 return True
 
             if closed_loop and self._loop is not None:
-                frame = self._closed_loop_frame(velocity)
+                frame = self._closed_loop_frame(velocity, gait)
             else:
                 # An open-loop setpoint (manual DRIVE) carries no trim forward.
                 self._reset_trim()
-                frame = self._frame_for(velocity, nav=closed_loop)
+                frame = self._frame_for(velocity, nav=closed_loop, gait=gait)
+                if closed_loop and gait != JOY_CLOSED_LOOP_GAIT:
+                    self._log_speeds(gait, velocity[0], velocity[2], None, self._clock())
             if self._driving:
                 changed = frame != self._frame
                 self._frame = frame
                 return changed
 
-            if sdk_state == JOY_START_STATE or self._switches_into(gait, sdk_state):
+            switch = (sdk_state != gait and sdk_state in self.nav_switch_from(gait)) if closed_loop else (
+                sdk_state == JOY_START_STATE or self._switches_into(gait, sdk_state))
+            if switch:
                 epoch = self._epoch
                 self._switching = True
                 try:
@@ -418,7 +503,7 @@ class JoyDriver:
                 if not switched:
                     self._silence(f"{gait} switch failed")
                     raise SdkExecutionError(
-                        f"joy drive could not switch balance_stand → {gait} "
+                        f"joy drive could not switch {sdk_state} → {gait} "
                         f"within {WALK_SWITCH_TIMEOUT_S}s"
                     )
                 if epoch != self._epoch:

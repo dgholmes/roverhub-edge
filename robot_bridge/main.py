@@ -637,6 +637,9 @@ def build_nav_controller(
         config.nav_cmd_vel_stale_ms, clock=clock, scan_stale_ms=config.nav_scan_stale_ms,
         zone_check=zone_gate.check,
         walk_check=config.nav_walk_check,
+        # Mission gait control (0.0.50): each non-walk gait's own speed cap.
+        gait_caps={"flying_trot": config.nav_trot_max_speed_mps, "rl": config.nav_rl_max_speed_mps,
+                   "wheel_loco": config.nav_wheel_max_speed_mps},
     )
     return NavGoalController(
         link, supervisor, drive, safety, drive.joy, on_status,

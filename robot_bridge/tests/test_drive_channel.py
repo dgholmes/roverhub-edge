@@ -709,13 +709,15 @@ async def test_the_closed_loop_flag_reaches_joy_and_only_when_asked():
     assert [k.get("closed_loop") for k in joy.kwargs] == [True, None]
 
 
-async def test_grpc_never_sees_the_closed_loop_flag():
-    """gRPC has no sticks to trim: a closed-loop setpoint that lands on it (auto,
-    /joy unusable) goes through exactly as a manual one."""
+async def test_a_closed_loop_setpoint_never_falls_back_to_grpc():
+    """Mission gait control (0.0.50; until then it went through on gRPC as a
+    manual one): Nav2's closed loop is /joy's alone, so with /joy unusable it
+    fails loudly, even under auto."""
     channel, grpc, _joy, link, _clock, _kind = _channel("auto")
     link.readers = 0
-    await channel.set_velocity(FORWARD, "walk", speed_ratio=100, sdk_state="walk", closed_loop=True)
-    assert grpc.setpoints == [(FORWARD, "walk", 100, "walk")]
+    with pytest.raises(SdkExecutionError, match="Nav2 drives on /joy only"):
+        await channel.set_velocity(FORWARD, "walk", speed_ratio=100, sdk_state="walk", closed_loop=True)
+    assert grpc.setpoints == []
 
 
 @pytest.mark.parametrize("mode", ["auto", "grpc", "joy"])
