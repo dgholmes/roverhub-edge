@@ -114,10 +114,18 @@ set -euo pipefail
 pkgs() { apt-get install -y --no-install-recommends "\$@" || { apt-get update && apt-get install -y --no-install-recommends "\$@"; }; }
 command -v wg >/dev/null && command -v nft >/dev/null || pkgs wireguard-tools nftables
 # A kernel built without WireGuard (NVIDIA's Jetson kernel: CONFIG_WIREGUARD is
-# not set) needs the userspace one. wg-quick falls back to wireguard-go by
-# itself when it cannot make wg0 in the kernel.
+# not set) needs the userspace one. wg-quick falls back to it when it cannot
+# make wg0 in the kernel, but looks for a program called \`wireguard-go\`, and
+# Ubuntu's wireguard-go package installs it as /usr/bin/wireguard -- so name it
+# for wg-quick in a drop-in (2026-12-14, rover-jetson: "Unknown device type").
+WG_DROPIN="\${WG_DROPIN:-/etc/systemd/system/wg-quick@wg0.service.d/userspace.conf}"
 if ! modprobe -nq wireguard 2>/dev/null && [ ! -e /sys/module/wireguard ]; then
-    command -v wireguard-go >/dev/null || pkgs wireguard-go
+    command -v wireguard-go >/dev/null || command -v wireguard >/dev/null || pkgs wireguard-go
+    WG_GO="\$(command -v wireguard-go || command -v wireguard)" \\
+        || { echo "wireguard-go installed, but no wireguard-go or wireguard program found" >&2; exit 1; }
+    install -d -m 755 "\${WG_DROPIN%/*}"
+    printf '[Service]\nEnvironment=WG_QUICK_USERSPACE_IMPLEMENTATION=%s\n' "\$WG_GO" > "\$WG_DROPIN"
+    systemctl daemon-reload
 fi
 
 # 2. The device key pair: made once, kept on re-runs. Only the public half is
