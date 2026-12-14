@@ -1376,6 +1376,7 @@ class StairsController:
         target = _wrap(odom.yaw + delta)
         deadline = self._clock() + TURN_TIMEOUT_S
         best, best_at = math.inf, self._clock()
+        started = False
         while True:
             odom = self._primitive_check(should_stop)
             err = _wrap(target - odom.yaw)
@@ -1398,7 +1399,16 @@ class StairsController:
                 await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpMoveFailed("lining up: the turn did not finish in time")
             rate = max(MIN_TURN_RATE, min(TURN_RATE, abs(err) * K_YAW))
+            sent_at = self._clock()
             await self._drive(0.0, math.copysign(rate, err) / K_YAW, TURN_RATE, turning=True)
+            if not started:
+                # THE FIRST DRIVE may switch the gait (into RL) before the
+                # robot moves: that time is not the turn's to make progress
+                # in (2026-12-14, three look poses "blocked" before moving).
+                started = True
+                held = self._clock() - sent_at
+                best_at += held
+                deadline += held
             await self._tick()
 
     async def _straight_rel(self, distance: float, should_stop) -> None:
@@ -1408,6 +1418,7 @@ class StairsController:
         deadline = self._clock() + abs(distance) / speed * DEADLINE_FACTOR + DEADLINE_MARGIN_S
         sign = 1.0 if distance >= 0 else -1.0
         best, best_at = 0.0, self._clock()
+        started = False
         while True:
             odom = self._primitive_check(should_stop)
             done = (odom.x - x0) * math.cos(yaw0) + (odom.y - y0) * math.sin(yaw0)
@@ -1429,7 +1440,13 @@ class StairsController:
             if now > deadline:
                 await self._driver.set_velocity(STOPPED, self._drive_gait)
                 raise LineUpMoveFailed("lining up: the straight walk did not finish in time")
+            sent_at = self._clock()
             await self._drive(sign * self.config.vx * ALIGN_SPEED_FACTOR, _wrap(yaw0 - odom.yaw), MAX_YAW_RATE)
+            if not started:
+                started = True          # THE FIRST DRIVE (_turn_rel)
+                held = self._clock() - sent_at
+                best_at += held
+                deadline += held
             await self._tick()
 
 

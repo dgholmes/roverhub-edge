@@ -1862,3 +1862,43 @@ async def test_a_controller_descent_re_anchors_on_the_landing_from_the_drop_edge
     task.result()
     assert sim.world.floor == S.LOWER and not sim.world.on_flight()
     assert any(frame == "odom" and det is not None and det["direction"] == "down" for frame, det in sim.link.answers)
+
+
+async def test_a_line_up_turn_counts_no_progress_only_after_its_first_drive_has_started():
+    # 2026-12-14 18:27-18:31, three look poses: each move's first drive
+    # switched the robot into RL ("drive channel: joy (rl)"), which runs
+    # inside that drive call, and the turn's 2 s no-progress clock was
+    # already running -- "blocked -- the turn made under 3.0 deg in 2 s,
+    # +32.1 deg still to go", every time, before the robot had moved.
+    from stair_align import TurnInPlace, Straight
+    rig = Rig()
+    driver = rig.controller._driver
+    real = driver.set_velocity
+    switched = []
+
+    async def switching_first(velocity, gait, *a, **kw):
+        if not switched and any(abs(c) > 0 for c in velocity):
+            switched.append(rig.clock.t)
+            rig.clock.t += 3.0            # the gait switch: standing, nothing moves
+        return await real(velocity, gait, *a, **kw)
+
+    driver.set_velocity = switching_first
+    await rig.controller.run_primitives((TurnInPlace(math.radians(30.0), math.radians(30.0)),))
+    assert switched
+    assert abs(math.degrees(rig.world.yaw) - 30.0) < 3.0
+
+    rig2 = Rig()
+    driver2 = rig2.controller._driver
+    real2 = driver2.set_velocity
+    switched2 = []
+
+    async def switching_first2(velocity, gait, *a, **kw):
+        if not switched2 and any(abs(c) > 0 for c in velocity):
+            switched2.append(rig2.clock.t)
+            rig2.clock.t += 3.0
+        return await real2(velocity, gait, *a, **kw)
+
+    driver2.set_velocity = switching_first2
+    await rig2.controller.run_primitives((Straight(-0.40),))
+    assert switched2
+    assert rig2.world.x == pytest.approx(-0.2 - 0.40, abs=0.05)
