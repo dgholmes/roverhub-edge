@@ -39,6 +39,29 @@ budget_s, state_refusal, on_flight ...) is the controller's; otherwise the
 nav2 walk's. The adapter's state guard is this object's: either walker's
 refusal refuses. A hold on a flight stands (balance_stand), from either.
 
+NOT LOCALISED (2026-12-13, PICT 2F-3F: the map localiser lost the robot
+mid-flight and never found it on the landing; the line-up's moves, handed to
+Nav2, were refused REJECTED_NOT_LOCALISED). While `localised()` says False
+(nav_localised: the localiser's own word), or there is no live localised
+pose: no move is ever handed to Nav2 -- a line-up move that fails is
+re-planned with the controller's own primitives within the line-up's tries,
+then refused standing on the level landing; a flight the controller cannot
+start is refused there too -- and a landing's line-up plans on odometry from
+where the last flight ended (StairsController.pose_from_flight_end), never on
+the map pose. A top-out that ended against the landing's far side
+(FlightEnd.blocked) plans the turn inside the depth it measured
+(stairs_alignment.landing_depth_cut), whatever the map says.
+
+LIVE SCAN (2026-12-14). Lost on a landing, the line-up also sees what the
+lidar sees: the nav relay's local scan (/scan in the odom frame, sent whether
+localised or not; `local_scan`, NavLink.local_scan) cuts the landing's free
+space before it plans (stairs_alignment.live_scan_space), so a wall or glass
+the scan sees is not walked into, and the turn is planned inside it. Only a
+scan that arrived after the line-up began (the robot standing) and is no
+older than LOCAL_SCAN_MAX_AGE_S is used, waited for up to LOCAL_SCAN_WAIT_S;
+none, a stale one, or no source wired: the landing as before, said once
+(until a fresh scan is used again). The cut never frees anything.
+
 RESTART. The walk persists where it is (the hybrid's own state between
 flights, the controller's on one); after a restart the controller's
 recover_after_restart holds a robot saved on a flight standing and calls for
@@ -50,7 +73,9 @@ import logging
 import math
 from typing import Any, Callable, List, Optional
 
-from stairs_alignment import AlignmentStopped, carry, primitives_to
+from stairs_alignment import (LOCAL_SCAN_MAX_AGE_S, LOCAL_SCAN_POLL_S, LOCAL_SCAN_WAIT_S, AlignmentRefused,
+                               AlignmentStopped, LineUpBlocked, LineUpMoveFailed, carry, landing_depth_cut,
+                               live_scan_space, local_scan_in_frame, plan_masks, primitives_to)
 from stairs_controller import CannotStartFlight, StopDecision
 from stairs_nav2 import STALL_REASONS, Nav2StairsTraversal, StairsGoal, _heading, _segments
 from stairs_step import StairsPlan, StairsStopped
@@ -69,10 +94,85 @@ LEVEL_FALLBACK_REASONS = frozenset(STALL_REASONS | {"unreachable", "nav2_rejecte
 class HybridStairsTraversal(Nav2StairsTraversal):
     """Nav2 on level ground, the controller on the flights (module docstring)."""
 
-    def __init__(self, *, controller: Any, **kwargs: Any) -> None:
+    def __init__(self, *, controller: Any, localised: Optional[Callable[[], Optional[bool]]] = None,
+                 local_scan: Optional[Callable[[], Any]] = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.controller = controller
         self._sub_active = False
+        # nav_localised's value (True / False / None: no nav): NOT LOCALISED.
+        self._localised = localised
+        self._landing_depth: Optional[float] = None
+        _init_live_scan(self, local_scan)
+
+    # --- NOT LOCALISED --------------------------------------------------------------
+
+    def _lost(self) -> bool:
+        """The map localiser has lost the robot (it says so, or there is no
+        live localised pose): Nav2 goals would be refused."""
+        try:
+            said = self._localised() if callable(self._localised) else None
+        except Exception:  # noqa: BLE001 -- unknown is not lost
+            logger.exception("stairs (hybrid): reading whether nav is localised failed")
+            said = None
+        return said is False or Nav2StairsTraversal._pose(self) is None
+
+    def _alignment_pose(self):
+        """Where a line-up plans from: lost, odometry from where the last
+        flight ended (in this walk), else the live localised pose."""
+        c = self.controller
+        if c is not None and self._lost():
+            here = c.pose_from_flight_end(self._plan) if callable(getattr(c, "pose_from_flight_end", None)) else None
+            if here is not None:
+                return here
+        return self._pose()
+
+    # --- LIVE SCAN -----------------------------------------------------------------
+
+    async def _fresh_local_scan(self, landing: int) -> Any:
+        """The newest local scan that arrived after this call (the robot is
+        standing on the landing) and is no older than LOCAL_SCAN_MAX_AGE_S,
+        waited for up to LOCAL_SCAN_WAIT_S; None (said once) without one."""
+        source = getattr(self, "_local_scan", None)
+        why = "no local scan is wired (no nav relay)"
+        if callable(source):
+            start = self._clock()
+            while True:
+                elapsed = self._clock() - start
+                try:
+                    got = source()
+                except Exception:  # noqa: BLE001 -- no scan: the landing as before
+                    logger.exception("stairs (hybrid): reading the local scan failed")
+                    got = None
+                if got is not None:
+                    sample, age = got
+                    if age <= LOCAL_SCAN_MAX_AGE_S and age <= elapsed + 1e-6:
+                        self._local_scan_warned = False
+                        return sample
+                    why = f"the newest local scan is {age:.2f} s old"
+                else:
+                    why = "the nav relay has sent no local scan"
+                if elapsed >= LOCAL_SCAN_WAIT_S:
+                    break
+                await self._sleep(LOCAL_SCAN_POLL_S)
+        if not getattr(self, "_local_scan_warned", False):
+            self._local_scan_warned = True
+            logger.warning("stairs (hybrid): landing %d: %s -- lining up on the map's landing and odometry alone, "
+                           "no live lidar (said once until a fresh scan is used)", landing + 1, why)
+        return None
+
+    def _cut_by_live_scan(self, plan: StairsPlan, landing: int, space: Any) -> Any:
+        """The landing's space cut by the line-up's local scan (LIVE SCAN)."""
+        sample = getattr(self, "_line_up_scan", None)
+        if sample is None or space is None or isinstance(space, str):
+            return space
+        here = self._alignment_pose()
+        if here is None:
+            return space
+        points, lidar = local_scan_in_frame(sample, here)
+        cut, used, blocked = live_scan_space(space, points, lidar, here, plan_masks(plan))
+        logger.warning("stairs (hybrid): landing %d: the live lidar (%d of %d points) blocks %d cells the map "
+                       "called free -- lining up inside what it sees", landing + 1, used, len(points), blocked)
+        return cut
 
     # --- which walker answers -------------------------------------------------------
 
@@ -225,6 +325,12 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             if not may_continue() or self._deferred_estop or c.on_flight:
                 # Never decided with a stop pending or off level ground.
                 raise StairsStopped("stop", self._where(goals[i], True, plan), str(exc)) from None
+            if self._lost():
+                # NOT LOCALISED: Nav2 goals would only be refused. Level
+                # ground at the foot: refused there, standing.
+                raise RuntimeError(f"flight {n_flight}: refused -- the controller could not start ({exc}), and the "
+                                   "robot is not localised on the map, so a Nav2 walk would be refused too; standing "
+                                   "on level ground") from None
             window = getattr(self, "_windows", {}).get(seg + 1)
             why = self._step_off_for(window) if window is not None else None
             if isinstance(why, str):
@@ -275,8 +381,8 @@ class HybridStairsTraversal(Nav2StairsTraversal):
     def _start_pose_for(self, plan: StairsPlan, seg: int):
         """Where the robot stands in the plan's frame: relative to the edge it
         was just lined up on (a detected edge moves the centre line with it),
-        else the live pose."""
-        here = self._pose()
+        else the live pose (lost: odometry, NOT LOCALISED)."""
+        here = self._alignment_pose()
         if here is None:
             return None
         aligned = self._aligned
@@ -298,15 +404,72 @@ class HybridStairsTraversal(Nav2StairsTraversal):
             return
         try:
             await c.run_primitives(prims, should_stop=lambda: None if may_continue() else "stop")
+        except LineUpBlocked:
+            # BLOCKED: something in the way, not a dead drive -- the line-up
+            # re-plans from where the robot stands (stairs_alignment).
+            raise
         except RuntimeError as exc:
             # Level ground, the controller's drive would not move the robot
             # (refused, or no turn in TURN_TIMEOUT_S): the line-up's moves as
             # Nav2 goals instead -- the loop's re-check still decides.
             if not may_continue() or self._deferred_estop:
                 raise AlignmentStopped("stop") from None
+            if self._lost():
+                # NOT LOCALISED: Nav2 goals would only be refused. A move
+                # that ended short is re-planned with the controller's own
+                # primitives (the line-up's tries); anything else refuses,
+                # standing on level ground.
+                if isinstance(exc, LineUpMoveFailed):
+                    raise
+                raise AlignmentRefused(f"line-up: the controller's drive failed ({exc}), and the robot is not "
+                                       "localised on the map, so Nav2 goals would be refused -- standing on level "
+                                       "ground") from None
             self._fallback(f"line-up: the controller's drive did not move the robot ({exc}) -- its moves as Nav2 "
                            "goals")
             await super()._execute_alignment(prims, walk, may_continue)
+
+    def _landing_line_up_space(self, plan: StairsPlan, landing: int):
+        """The landing's space for its line-up: cut to the depth the top-out
+        measured when it ended against the far side (NOT LOCALISED)."""
+        space = super()._landing_line_up_space(plan, landing)
+        if self._lost():
+            space = self._cut_by_live_scan(plan, landing, space)
+        c = self.controller
+        end = getattr(c, "flight_end", None) if c is not None else None
+        if end is None or not end.blocked or end.plan is not plan or end.segment != landing - 1:
+            return space
+        here = self._alignment_pose()
+        if here is None:
+            return space
+        space, depth = landing_depth_cut(plan, landing, space, here)
+        if depth is not None:
+            self._landing_depth = depth
+            logger.warning("stairs (hybrid): landing %d measured %.2f m deep past the flight's top (the robot "
+                           "stopped against its far side) -- lining up inside that", landing + 1, depth)
+        return space
+
+    async def _align_on_level(self, plan: StairsPlan, flight_seg: int, walk, may_continue: Callable[[], bool],
+                              landing: Optional[int]) -> None:
+        self._landing_depth = None
+        self._line_up_scan = None
+        if landing is not None and self._lost():
+            # LIVE SCAN: a scan taken standing here, before the space is built.
+            self._line_up_scan = await self._fresh_local_scan(landing)
+        try:
+            await super()._align_on_level(plan, flight_seg, walk, may_continue, landing)
+        except RuntimeError as exc:
+            seen = self._line_up_scan is not None and landing is not None
+            if seen:
+                exc = RuntimeError(f"{exc} -- in the free space the live lidar left on landing {landing + 1}")
+            if self._landing_depth is None or landing is None:
+                if seen:
+                    raise exc from None
+                raise
+            raise RuntimeError(f"{exc} -- landing {landing + 1} measured {self._landing_depth:.2f} m deep where "
+                               "the robot stopped against its far side") from None
+        finally:
+            self._landing_depth = None
+            self._line_up_scan = None
 
     async def _level_goal_fallback(self, goal: StairsGoal, reason: Optional[str],
                                    may_continue: Callable[[], bool]) -> bool:
@@ -342,10 +505,20 @@ class HybridStairsTraversal(Nav2StairsTraversal):
         return True
 
 
-def build_hybrid_stairs(config, *, controller, adapter=None, persist=None, **nav2_kwargs) -> Optional[
-        HybridStairsTraversal]:
+def _init_live_scan(walk: HybridStairsTraversal, local_scan: Optional[Callable[[], Any]]) -> None:
+    """LIVE SCAN's state, for __init__ and build_hybrid_stairs (which skips it)."""
+    walk._local_scan = local_scan
+    walk._line_up_scan = None
+    walk._local_scan_warned = False
+
+
+def build_hybrid_stairs(config, *, controller, adapter=None, persist=None, localised=None, local_scan=None,
+                        **nav2_kwargs) -> Optional[HybridStairsTraversal]:
     """The hybrid walk over `controller` (stairs_wiring.build_stairs_controller),
-    or None with STAIRS_ENABLED off. Its state guard replaces both walkers'."""
+    or None with STAIRS_ENABLED off. Its state guard replaces both walkers'.
+    `localised`: nav_localised's value (NOT LOCALISED). `local_scan`: the nav
+    relay's newest local scan with its age, or None (NavLink.local_scan;
+    stairs_wiring.local_scan_source) -- LIVE SCAN."""
     from stairs_nav2 import build_nav2_stairs
     if not getattr(config, "stairs_enabled", False) or controller is None:
         return None
@@ -357,6 +530,9 @@ def build_hybrid_stairs(config, *, controller, adapter=None, persist=None, **nav
     hybrid.controller = controller
     hybrid._sub_active = False
     hybrid._persist = persist
+    hybrid._localised = localised
+    hybrid._landing_depth = None
+    _init_live_scan(hybrid, local_scan)
     # One voice for both walkers' help calls (the executor prefetches into it).
     hybrid._voice = getattr(controller, "voice", None) or getattr(hybrid, "_voice", None)
     if adapter is not None:

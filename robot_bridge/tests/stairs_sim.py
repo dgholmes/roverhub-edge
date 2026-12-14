@@ -261,6 +261,16 @@ class World:
         self.max_pitch_deg = 0.0
         self.paused = False
         self.trace: List[tuple] = []
+        # HARD WALLS (2026-12-13): the landing's walls stop the body (a move
+        # that would put a corner past them is not made: pressed against
+        # them), rather than only being recorded.
+        self.hard_walls = False
+        self.pressed = 0                     # moves the walls stopped
+        # The map localiser LOST (2026-12-13, PICT): the localised position is
+        # off by `map_error` (x, y, yaw) in the active map frame, and Nav2
+        # refuses every goal REJECTED_NOT_LOCALISED while `nav_lost`.
+        self.map_error = None
+        self.nav_lost = False
 
     # --- ground ---------------------------------------------------------------
     @staticmethod
@@ -345,6 +355,25 @@ class World:
         return [(self.x + a * c - b * s_, self.y + a * s_ + b * c) for a in (HALF_BODY, -HALF_BODY)
                 for b in (0.185, -0.185)]
 
+    def _outside_walls(self) -> List[tuple]:
+        """The body's corners past the landing's walls (_check_walls' rule)."""
+        if not (self.cur is not None or abs(self.level - self.levels[1]) < 0.01):
+            return []
+        (_k1, s1, e1), (_k2, s2, e2) = self.flights
+        out = []
+        for p in self.corners():
+            a1, _c1, _r1 = self._along(p, s1, e1)
+            a2, c2, r2 = self._along(p, s2, e2)
+            if a1 <= 0.01 or (a2 >= r2 - 0.01 and abs(c2) <= FLIGHT_W):
+                continue
+            if any(0.0 <= a <= r and abs(c) <= FLIGHT_W / 2 + 0.02
+                   for a, c, r in (self._along(p, s, e) for _k, s, e in self.flights)):
+                continue
+            from stair_align import _point_in_polygon
+            if not _point_in_polygon(np.array([p[0]]), np.array([p[1]]), self.box)[0]:
+                out.append(p)
+        return out
+
     def _check_walls(self) -> None:
         """Ground truth: no corner of the body past the landing's walls. A
         corner is fine over a flight, inside the landing's box, behind
@@ -395,6 +424,16 @@ class World:
         """Truth moves; odometry sees 97 % of the distance and 0.5 deg/m extra yaw."""
         if abs(dx_body) < 1e-6 and abs(dyaw) > 1e-6 and self.on_flight():
             self.turned_on_flight.append(round(self.t, 2))
+        if self.hard_walls:
+            before = (self.x, self.y, self.yaw)
+            self.x += dx_body * math.cos(self.yaw)
+            self.y += dx_body * math.sin(self.yaw)
+            self.yaw = _wrap(self.yaw + dyaw)
+            outside = self._outside_walls()
+            self.x, self.y, self.yaw = before
+            if outside:
+                self.pressed += 1
+                return
         self.x += dx_body * math.cos(self.yaw)
         self.y += dx_body * math.sin(self.yaw)
         self.yaw = _wrap(self.yaw + dyaw)
@@ -432,6 +471,8 @@ class World:
 
     def position(self):
         x, y, yaw = self.map_pose()
+        if self.map_error is not None:
+            x, y, yaw = x + self.map_error[0], y + self.map_error[1], _wrap(yaw + self.map_error[2])
         return SimpleNamespace(x_m=x, y_m=y, heading_deg=math.degrees(yaw), quality="localized", freshness="live")
 
     def set_map_pose(self, x, y, yaw):
@@ -530,6 +571,8 @@ class SimNav2:
             self.on_goal(len(self.goals) - 1, goal)
         if any(goal.label.startswith(r) for r in self.refuse):
             return LegResult("failed", "nav2_rejected", w.position())
+        if w.nav_lost:
+            return LegResult("failed", "REJECTED_NOT_LOCALISED", w.position())
         stops = self.nav.stops()
         x0, y0, yaw0 = w.map_pose()
         dist = math.hypot(goal.x - x0, goal.y - y0)
@@ -751,9 +794,11 @@ class Sim:
     def __init__(self, make_config, mode, *, start, level=0.0, floor=LOWER, drive_refuse=False, moves=True,
                  refuse=(), detect=True, truth_path=None, align=True, yaw_tol=0.35, ratio_refuse=False,
                  nav2_mover=True, well=PICT, obstacles=(), burn_margin_m=BURN_MARGIN_M, align_params=None,
-                 level_at_m=None, straddle_m=None, look=True):
+                 level_at_m=None, straddle_m=None, landing_grid=True, hard_walls=False, look=True):
         """`level_at_m`: the walkers' STAIRS_LEVEL_AT_M (None: the default);
-        `straddle_m`: the truth (World)."""
+        `straddle_m`: the truth (World). `landing_grid`: the aligner's
+        STAIRS_LANDING_GRID (the bridge's default is off); `hard_walls`:
+        World.hard_walls. The hybrid reads `world.nav_lost` as nav_localised."""
         self.mode = mode
         self.world = World(start, level=level, floor=floor, well=well, straddle_m=straddle_m)
         level_kw = {} if level_at_m is None else {"level_at_m": level_at_m}
@@ -773,7 +818,9 @@ class Sim:
         self.persisted = []
         w = self.world
         aligner = StairsAligner(link=self.link, free_space=walled_free_space(well, obstacles, burn_margin_m),
-                                params=align_params, in_thread=False, look=look) if align else None
+                                params=align_params, in_thread=False, landing_grid=landing_grid,
+                                look=look) if align else None
+        w.hard_walls = hard_walls
         self.drive = SimDrive(w, refuse=drive_refuse)
         # Every mode has the controller: it walks (controller), walks the
         # flights (hybrid), or only makes the line-up's moves (nav2's mover).
@@ -793,6 +840,9 @@ class Sim:
             self.walk_obj = controller
         elif mode == "hybrid":
             self.walk_obj = HybridStairsTraversal(controller=controller, persist=self.persisted.append, **kw)
+            # nav_localised (NOT LOCALISED): set after construction, so a walk
+            # that has no such argument still builds.
+            self.walk_obj._localised = lambda: not w.nav_lost
         else:
             self.walk_obj = Nav2StairsTraversal(mover=controller if nav2_mover else None, **kw)
         self.controller = controller

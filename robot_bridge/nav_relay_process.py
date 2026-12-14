@@ -140,6 +140,13 @@ stdout one JSON object per line:
          {"scan": {"t": unix s, "pose": [x, y, yaw],
                    "points": [[x, y], ...]}}     at --scan-hz while localised
                                                  (see THE SCAN FEED)
+         {"local_scan": {"t": unix s, "frame": "odom",
+                         "pose": [x, y, yaw], "base": [x, y, yaw],
+                         "age_s": f, "points": [[x, y], ...]}}
+                                                 at LOCAL_SCAN_HZ whether
+                                                 localised or not, for the
+                                                 bridge alone (see THE LOCAL
+                                                 SCAN)
          {"walk_check": {"goal": n | null, "outcome": "checked" | "skipped"
                                                       | "unavailable",
                          "reason": null | "turning" | "reseeded" | "no_map"
@@ -424,6 +431,25 @@ or while there is no map transform: a robot that is not localised has no map
 to draw on. The work runs on a timer in its own callback group, so it never
 waits behind -- or holds up -- /cmd_vel, and never touches the stdin thread
 a cancel arrives on.
+
+THE LOCAL SCAN (2026-12-14). On a staircase the localiser gets lost (PICT
+2F-3F, 2026-12-13: from mid-flight-1 on), and the scan feed then goes quiet --
+rightly: a stale map transform would draw the points in the wrong place. But
+the landing's line-up between flights, which plans on odometry while lost,
+then had no live view of the walls and the glass and planned on a map ~0.35 m
+wrong about the landing's depth. So a second line, the bridge's alone (never
+published to the console), carries the newest /scan in the ODOM frame, which
+needs no map: `points` moved with odom <- scan frame and `pose` that frame's
+own pose in odom, `base` base_link's pose in odom -- both at the scan's stamp,
+else the latest pair if both are within WALK_LATEST_MAX_SKEW_S of it, else
+nothing is sent. The bridge places the points relative to `base` (the robot's
+odometry it plans on is the gRPC poll's, not necessarily this TF frame), so
+the two odometry frames never have to agree. Only a scan that arrived within
+LOCAL_SCAN_MAX_AGE_S is sent, `age_s` saying how long ago; only points within
+LOCAL_SCAN_REACH_M of the lidar, every k-th so at most LOCAL_SCAN_MAX_POINTS.
+It runs at LOCAL_SCAN_HZ whatever --scan-hz says, on its own timer and
+callback group and its own "last sent" bookkeeping (the console feed's would
+starve it), and never lets an exception out of the timer.
 
 THE MEASURED SPEED (2026-11-11). The bridge trims Nav2's /joy sticks against
 the speed the robot actually walks at (joy_trim.py), so the child forwards the
@@ -979,6 +1005,21 @@ SCAN_FEED_MAX_POINTS = 180
 # A failing feed says so at most this often: it runs twice a second, and the
 # bridge's journal is shared with everything else.
 SCAN_FEED_ERROR_EVERY_S = 30.0
+
+# The local scan (THE LOCAL SCAN in the module doc), for the bridge alone.
+# Twice a second, like the console feed: this box is CPU-tight, and the line
+# runs on every walk. The bridge waits for a sample taken after its line-up
+# began (up to stairs_alignment.LOCAL_SCAN_WAIT_S, 1 s), so it needs one
+# within a tick plus LOCAL_SCAN_MAX_AGE_S, not the newest at any moment. A
+# scan that arrived longer ago than LOCAL_SCAN_MAX_AGE_S is not sent. Only
+# points within LOCAL_SCAN_REACH_M of the lidar, at most LOCAL_SCAN_MAX_POINTS
+# (a 360-bin scan unthinned): a line is ~5 KB, ~10 KB/s on the pipe.
+LOCAL_SCAN_HZ = 2.0
+# A local scan TF cannot place is said on stderr at most this often.
+LOCAL_SCAN_NOTE_EVERY_S = 60.0
+LOCAL_SCAN_MAX_POINTS = 360
+LOCAL_SCAN_REACH_M = 4.0
+LOCAL_SCAN_MAX_AGE_S = 0.3
 
 # The planned path (THE PLANNED PATH in the module doc). The rate and the bound
 # are shared.schemas.nav_path's NAV_PATH_MAX_HZ and MAX_NAV_PATH_POINTS (this
@@ -2235,6 +2276,67 @@ def scan_feed_line(ranges, angle_min: float, angle_increment: float, range_min: 
     yaw = quaternion_to_yaw(qx, qy, qz, qw)
     return {"scan": {"t": float(t), "pose": [round(tx, 3), round(ty, 3), round(yaw, 4)],
                      "points": points.tolist()}}
+
+
+def _planar_pose(translation, rotation) -> "tuple | None":
+    """(x, y, yaw, r00, r01, r10, r11) of a transform (translation x, y, z;
+    rotation x, y, z, w): its planar pose and the top-left 2x2 of its full
+    rotation, or None for one that is not finite or a rotation of zero length."""
+    values = (*translation[:2], *rotation)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        return None
+    qx, qy, qz, qw = (float(v) for v in rotation)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm == 0.0:
+        return None
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return (float(translation[0]), float(translation[1]), quaternion_to_yaw(qx, qy, qz, qw),
+            1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw),
+            2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz))
+
+
+def local_scan_line(ranges, angle_min: float, angle_increment: float, range_min: float, range_max: float,
+                    translation, rotation, base_translation, base_rotation, t: float, age_s: float,
+                    max_points: int = LOCAL_SCAN_MAX_POINTS, reach_m: float = LOCAL_SCAN_REACH_M) -> "dict | None":
+    """The `local_scan` line for one LaserScan (THE LOCAL SCAN), its points in
+    the ODOM frame, or None when there is nothing honest to send.
+
+    `translation` / `rotation` are odom <- scan frame, `base_translation` /
+    `base_rotation` odom <- base_link, both at the scan's stamp. The points
+    are scan_locate.scan_points's valid ranges, only those within `reach_m`
+    of the lidar (the line-up looks a few metres round the robot, and the cap
+    must not be spent on far walls), then every k-th so at most `max_points`
+    remain, rounded to the centimetre. `age_s` is how long ago the scan
+    arrived in this process, so the bridge can add it to its own receipt age.
+    A transform, stamp or age that is not finite gives None.
+
+    numpy is imported here (through scan_locate), never at module level."""
+    import numpy as np
+
+    import scan_locate
+
+    lidar = _planar_pose(translation, rotation)
+    base = _planar_pose(base_translation, base_rotation)
+    if lidar is None or base is None or not all(isinstance(v, (int, float)) and math.isfinite(v)
+                                                for v in (t, age_s)):
+        return None
+    tx, ty, yaw, r00, r01, r10, r11 = lidar
+    local = scan_locate.scan_points(ranges, angle_min, angle_increment, range_min, range_max)
+    if len(local):
+        local = local[np.hypot(local[:, 0], local[:, 1]) <= reach_m]
+    if max_points <= 0:
+        local = local[:0]
+    elif len(local) > max_points:
+        local = local[::-(-len(local) // max_points)]  # every k-th, k = ceil(n / max)
+    xs = r00 * local[:, 0] + r01 * local[:, 1] + tx
+    ys = r10 * local[:, 0] + r11 * local[:, 1] + ty
+    points = np.round(np.stack([xs, ys], axis=1), 2)
+    points = points[np.all(np.isfinite(points), axis=1)]
+    bx, by, byaw = base[:3]
+    return {"local_scan": {"t": float(t), "frame": ODOM_FRAME,
+                           "pose": [round(tx, 3), round(ty, 3), round(yaw, 4)],
+                           "base": [round(bx, 3), round(by, 3), round(byaw, 4)],
+                           "age_s": round(max(0.0, float(age_s)), 3), "points": points.tolist()}}
 
 
 # --- the planned path (THE PLANNED PATH in the module doc) ---------------------
@@ -4308,6 +4410,76 @@ def main() -> int:
                 feed["error_at"] = now
                 _emit({"error": f"scan feed failed: {exc!r}"})
 
+    # THE LOCAL SCAN: its own bookkeeping, apart from the console feed's, so
+    # neither starves the other of a scan; touched only by its own timer.
+    local_feed = {"sent": None, "error_at": None, "noted_at": None}
+
+    def odom_pair_at(frame_id: str, stamp: "Time"):
+        """(odom <- frame_id, odom <- base_link) at the scan's stamp, else the
+        latest pair when both are within WALK_LATEST_MAX_SKEW_S of it; None
+        when TF cannot say (no odom yet: nothing is sent)."""
+        try:
+            return (tf_buffer.lookup_transform(ODOM_FRAME, frame_id, stamp),
+                    tf_buffer.lookup_transform(ODOM_FRAME, BASE_FRAME, stamp))
+        except Exception:  # noqa: BLE001 -- not at that time: the latest, if near enough
+            pass
+        try:
+            pair = (tf_buffer.lookup_transform(ODOM_FRAME, frame_id, Time()),
+                    tf_buffer.lookup_transform(ODOM_FRAME, BASE_FRAME, Time()))
+        except Exception:  # noqa: BLE001 -- no odom transform at all
+            return None
+        if stamp.nanoseconds == 0:
+            return pair
+        for tf in pair:
+            skew = abs(Time.from_msg(tf.header.stamp).nanoseconds - stamp.nanoseconds) * 1e-9
+            # A static transform (stamp 0) is good at any time.
+            if Time.from_msg(tf.header.stamp).nanoseconds != 0 and skew > WALK_LATEST_MAX_SKEW_S:
+                return None
+        return pair
+
+    def send_local_scan() -> None:
+        with state_lock:
+            newest = state["lidar_raw"]
+        # No localisation gate: odom needs no map (THE LOCAL SCAN).
+        if newest is None or newest is local_feed["sent"]:
+            return
+        age = time.monotonic() - newest[1]
+        if age > LOCAL_SCAN_MAX_AGE_S:
+            return
+        local_feed["sent"] = newest
+        scan = deserialize_message(newest[0], LaserScan)
+        stamp = Time.from_msg(scan.header.stamp)
+        pair = odom_pair_at(scan.header.frame_id, stamp)
+        if pair is None:
+            # Said (throttled), so a quiet line reads "no odom TF", not "no /scan".
+            now = time.monotonic()
+            if local_feed["noted_at"] is None or now - local_feed["noted_at"] >= LOCAL_SCAN_NOTE_EVERY_S:
+                local_feed["noted_at"] = now
+                _note(f"local scan: no odom <- {scan.header.frame_id or '?'} / {BASE_FRAME} transform at the "
+                      "scan's stamp (or within the skew): nothing sent")
+            return
+        lidar_tf, base_tf = pair
+        tr, rot = lidar_tf.transform.translation, lidar_tf.transform.rotation
+        btr, brot = base_tf.transform.translation, base_tf.transform.rotation
+        t = stamp.nanoseconds * 1e-9 or node.get_clock().now().nanoseconds * 1e-9
+        line = local_scan_line(scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min,
+                               scan.range_max, (tr.x, tr.y, tr.z), (rot.x, rot.y, rot.z, rot.w),
+                               (btr.x, btr.y, btr.z), (brot.x, brot.y, brot.z, brot.w), t,
+                               time.monotonic() - newest[1])
+        if line is not None:
+            _emit(line)
+
+    def on_local_scan_tick() -> None:
+        # Never let an exception out of a timer callback (on_scan_feed_tick).
+        try:
+            send_local_scan()
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            last = local_feed["error_at"]
+            if last is None or now - last >= SCAN_FEED_ERROR_EVERY_S:
+                local_feed["error_at"] = now
+                _emit({"error": f"local scan failed: {exc!r}"})
+
     node.create_subscription(Twist, "/cmd_vel", on_cmd_vel, 10)
     node.create_subscription(Twist, "/cmd_vel_smoothed", on_cmd_vel_smoothed, 10)
 
@@ -4357,6 +4529,11 @@ def main() -> int:
         # MultiThreadedExecutor runs it on another thread, beside them.
         node.create_timer(1.0 / scan_hz, on_scan_feed_tick,
                           callback_group=MutuallyExclusiveCallbackGroup())
+    # THE LOCAL SCAN: always, whatever --scan-hz says (the console feed off
+    # must not blind the stairs line-up), in its own callback group for the
+    # same reason as the feed's.
+    node.create_timer(1.0 / LOCAL_SCAN_HZ, on_local_scan_tick,
+                      callback_group=MutuallyExclusiveCallbackGroup())
     # --- THE PLANNED PATH: /plan and the planner's status, for the console --
     path_feed = PathFeed()
     path_errors = {"at": None}

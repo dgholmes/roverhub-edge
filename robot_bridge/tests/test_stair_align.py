@@ -343,7 +343,7 @@ def test_a_walked_line_up_that_is_close_enough_goes_when_no_further_plan_is_foun
     nothing = FreeSpace.from_predicate(lambda x, y: x < -9.0, (-4.0, -2.0, 1.0, 2.0), resolution=0.02)
     loop = sa.AlignmentLoop(nothing)
     loop.standoff = 0.55                 # a line-up was walked
-    close = loop.update((-0.60, 0.10, math.radians(5.0)), target)
+    close = loop.update((-0.60, 0.10, math.radians(5.0)), target, seen=True)   # a detector saw the flight
     assert close.status == "done"
     loop = sa.AlignmentLoop(nothing)
     loop.standoff = 0.55
@@ -359,3 +359,32 @@ def test_a_blocked_straight_in_is_planned_without_the_check_on_a_climb_up():
     target = StairTarget(4.0, 0.0, 0.0)
     res = plan_alignment((1.5, 0.0, 0.0), target, fs, approach=Approach.for_flight(1.1, required=False))
     assert isinstance(res, AlignmentPlan), res
+
+
+def _tries_used_up(pose_off, seen=True):
+    """An AlignmentLoop whose tries are used up after walking a line-up
+    (standoff 0.55), asked once more with the robot `pose_off` = (along,
+    lateral, yaw deg) from the goal; target at the origin facing +x, `seen`
+    by a detector after the last try."""
+    import stair_align as sa
+    target = sa.StairTarget(0.0, 0.0, 0.0)
+    space = FreeSpace.from_predicate(lambda x, y: x < 0.0, (-4.0, -2.0, 1.0, 2.0), resolution=0.02)
+    loop = sa.AlignmentLoop(space, max_iterations=3)
+    loop.standoff, loop.iteration = 0.55, 3
+    along, lat, yaw = pose_off
+    return loop.update((-0.55 - along, lat, math.radians(yaw)), target, seen=seen)
+
+
+def test_a_walked_line_up_close_enough_when_the_tries_run_out_goes():
+    # 2026-12-13 22:23, PICT flight 2: "iterations_exhausted: still +0.02 m
+    # off the centre line and +2.3 deg after 3 tries" -- lateral and yaw
+    # inside the strict tolerances, only 0.12 m short of the standoff.
+    dec = _tries_used_up((0.12, 0.02, 2.3))
+    assert dec.status == "done", dec
+    assert dec.along_m == pytest.approx(0.12, abs=1e-6)
+
+
+def test_a_line_up_far_from_its_standoff_when_the_tries_run_out_is_refused_and_says_how_far():
+    dec = _tries_used_up((0.40, 0.02, 2.3))
+    assert dec.status == "refuse" and dec.refusal.reason == "iterations_exhausted"
+    assert "0.40 m short of the standoff" in dec.refusal.detail

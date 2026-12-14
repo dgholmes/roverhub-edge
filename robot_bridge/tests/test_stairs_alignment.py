@@ -341,6 +341,196 @@ def test_a_wide_flight_accepts_a_line_up_further_off_its_centre_line(width, ok):
     assert flight_lateral_tol_m(None, 0.08) == 0.08
 
 
+# --- 2026-12-13 21:44, PICT 2F-3F (hybrid): the landing behind the glass -------------------
+
+# The staircase as that night's map had it; the map's landing 1.8 m deep,
+# the real one ~1.0-1.45 m, glass on its far side.
+PICT_1213 = (("flight", (-5.59, -1.37, 0.0), (-5.04, -4.62, 1.97)),
+             ("landing", (-5.04, -4.62, 1.97), (-3.67, -4.39, 1.97)),
+             ("flight", (-3.67, -4.39, 1.97), (-4.25, -1.04, 3.99)))
+
+
+def pict_1213():
+    return StairsPlan(zone_id="s", zone_name="PICT 12-13", direction="up", entry_xy=(-5.59, -1.37),
+                      heading_rad=0.0, length_m=0.0, speed_ratio=30, lower_floor=2, upper_floor=3,
+                      path=PICT_1213, segment_meta=((1.24, 12), (1.8, None), (1.25, 12)), staircase_id="s")
+
+
+def _past_flight_one(past_m):
+    (_k, ps, pe) = PICT_1213[0]
+    h = math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+    return (pe[0] + past_m * math.cos(h), pe[1] + past_m * math.sin(h), h), h
+
+
+def _swept_front(pose, prims, point, heading):
+    """The furthest the body reaches past `point` along `heading` while
+    `prims` run from `pose` (turns sampled every 2 deg)."""
+    from stairs_alignment import body_extent
+    x, y, t = pose
+    worst = body_extent((x, y, t), point, heading)
+    for p in prims:
+        if isinstance(p, TurnInPlace):
+            n = max(1, int(abs(math.degrees(p.delta_rad)) / 2))
+            for k in range(1, n + 1):
+                worst = max(worst, body_extent((x, y, t + p.delta_rad * k / n), point, heading))
+            t += p.delta_rad
+        else:
+            n = max(1, int(abs(p.distance_m) / 0.02))
+            for k in range(1, n + 1):
+                d = p.distance_m * k / n
+                worst = max(worst, body_extent((x + d * math.cos(t), y + d * math.sin(t), t), point, heading))
+            x, y = x + p.distance_m * math.cos(t), y + p.distance_m * math.sin(t)
+    return worst
+
+
+class Exact:
+    def __init__(self, pose):
+        self.pose = pose
+        self.runs = []
+
+    async def run(self, prims):
+        self.runs.append((self.pose, prims))
+        self.pose = execute(self.pose, prims)
+
+
+def test_a_top_out_that_ended_against_the_glass_plans_the_landing_inside_what_it_measured():
+    # Stopped blocked 0.61 m past flight 1's top: the body's front at 0.99 m
+    # is the landing's depth -- not the map's 1.8 m. The line-up's whole
+    # sweep stays inside it (that night: turn +114, forward 1.19 into the
+    # landing's side, the final turn's corner into the glass).
+    from stairs_alignment import landing_depth_cut
+    plan = pict_1213()
+    pose, h = _past_flight_one(0.61)
+    space, depth = landing_depth_cut(plan, 1, landing_space(plan, 1), pose)
+    assert depth == pytest.approx(0.99, abs=0.01)
+    robot = Exact(pose)
+    res = asyncio.run(StairsAligner(in_thread=False).align(plan_flights(plan)[1][1], space=space,
+                                                           pose=lambda: robot.pose, execute=robot.run))
+    assert abs(res.lateral_m) <= 0.08 and robot.runs
+    end = PICT_1213[0][2][:2]
+    for start, prims in robot.runs:
+        assert _swept_front(start, prims, end, h) <= depth + 0.03
+
+
+def test_a_landing_measured_too_small_to_turn_on_is_refused_with_nothing_driven():
+    # Blocked 0.48 m past the top: 0.86 m of landing, short of the 0.90 m
+    # clear disc a turn in place needs. Refused, nothing driven.
+    from stairs_alignment import landing_depth_cut
+    plan = pict_1213()
+    pose, _h = _past_flight_one(0.48)
+    space, depth = landing_depth_cut(plan, 1, landing_space(plan, 1), pose)
+    assert depth == pytest.approx(0.86, abs=0.01)
+    robot = Exact(pose)
+    with pytest.raises(AlignmentRefused, match="0.90 m clear disc"):
+        asyncio.run(StairsAligner(in_thread=False).align(plan_flights(plan)[1][1], space=space,
+                                                         pose=lambda: robot.pose, execute=robot.run))
+    assert robot.runs == []
+
+
+class TurnMeetsTheGlass:
+    """A robot whose first turn stops `made_deg` in (a corner on the glass;
+    stairs_controller raises LineUpBlocked), the rest exact."""
+
+    def __init__(self, pose, made_deg):
+        self.pose = pose
+        self.made = math.radians(made_deg)
+        self.runs = []
+
+    async def run(self, prims):
+        from stairs_alignment import LineUpBlocked
+        self.runs.append(prims)
+        for p in prims:
+            if self.made is not None and isinstance(p, TurnInPlace) and abs(p.delta_rad) > self.made:
+                sign = math.copysign(1.0, p.delta_rad)
+                self.pose = execute(self.pose, [TurnInPlace(sign * self.made, 0.0)])
+                self.made = None
+                raise LineUpBlocked("lining up: blocked -- the turn made under 3 deg in 2 s", "turn", sign)
+            self.pose = execute(self.pose, [p])
+
+
+def test_a_line_up_turn_that_ends_blocked_is_re_planned_from_where_the_robot_stands():
+    # That night the line-up's move ended short and was handed to Nav2. Now:
+    # re-planned from where the robot stands, the landing's far side taken
+    # as where the body's corner is, the same number of tries.
+    from stairs_alignment import landing_far_side
+    plan = pict_1213()
+    pose, h = _past_flight_one(0.80)
+    # A re-plan that would open by turning the same way again -- into the
+    # same glass (2026-12-14) -- is refused standing instead; one that backs
+    # off or turns the other way first is tried.
+    robot = TurnMeetsTheGlass(pose, 40.0)
+    try:
+        res = asyncio.run(StairsAligner(in_thread=False).align(
+            plan_flights(plan)[1][1], space=landing_space(plan, 1), pose=lambda: robot.pose, execute=robot.run,
+            far_side=landing_far_side(plan, 1)))
+    except AlignmentRefused as refused:
+        assert "turns that way again" in str(refused) and len(robot.runs) == 1
+        res = None
+    assert robot.made is None, "the turn never met the glass: not the case under test"
+    if res is not None:
+        assert abs(res.lateral_m) <= 0.08 and len(robot.runs) >= 2
+        first = getattr(robot.runs[1][0], "delta_rad", None)
+        assert first is None or first * robot.runs[0][0].delta_rad <= 0
+
+
+def test_a_re_plan_that_turns_into_the_same_block_again_is_refused_standing():
+    """The glass stays where it is: every further turn that way is blocked.
+    One press, then refused -- not three tries into the same wall."""
+    from stairs_alignment import LineUpBlocked, landing_far_side
+    plan = pict_1213()
+    pose, h = _past_flight_one(0.80)
+
+    class Glass:
+        """Any turn left from here meets the glass: 40 deg the first time,
+        nothing after."""
+
+        def __init__(self):
+            self.pose, self.runs = pose, []
+
+        async def run(self, prims):
+            self.runs.append(prims)
+            for p in prims:
+                if isinstance(p, TurnInPlace) and p.delta_rad > 0:
+                    made = min(p.delta_rad, math.radians(40.0)) if len(self.runs) == 1 else 0.0
+                    self.pose = execute(self.pose, [TurnInPlace(made, 0.0)])
+                    raise LineUpBlocked("lining up: blocked -- the turn made under 3 deg in 2 s", "turn", 1.0)
+                self.pose = execute(self.pose, [p])
+
+    robot = Glass()
+    with pytest.raises(AlignmentRefused):
+        asyncio.run(StairsAligner(in_thread=False).align(
+            plan_flights(plan)[1][1], space=landing_space(plan, 1), pose=lambda: robot.pose, execute=robot.run,
+            far_side=landing_far_side(plan, 1)))
+    assert isinstance(robot.runs[0][0], TurnInPlace) and robot.runs[0][0].delta_rad > 0
+    re_pressed = [r for r in robot.runs[1:] if isinstance(r[0], TurnInPlace) and r[0].delta_rad > 0]
+    assert not re_pressed, "a re-plan opened by turning into the same glass"
+
+
+class AsideOnce:
+    """The first try ends 0.18 m left of the centre line, the rest exact."""
+
+    def __init__(self, pose):
+        self.pose = pose
+        self.runs = []
+
+    async def run(self, prims):
+        self.runs.append(prims)
+        x, y, h = execute(self.pose, prims)
+        off = 0.18 if len(self.runs) == 1 else 0.0
+        self.pose = (x - off * math.sin(h), y + off * math.cos(h), h)
+
+
+def test_a_wide_flight_still_takes_a_cheap_try_nearer_its_centre_line():
+    # Flight 2 (1.25 m wide) accepts 0.24 m off; the robot bumped the rail
+    # twice. A first try ending 0.18 m off is cheap to correct -- corrected.
+    plan = pict_1213()
+    prior = plan_flights(plan)[0][1]
+    robot = AsideOnce((prior.edge_xy[0] - 1.2 * math.cos(prior.ascent_heading),
+                       prior.edge_xy[1] - 1.2 * math.sin(prior.ascent_heading), prior.ascent_heading + 0.3))
+    res = _align(StairsAligner(in_thread=False), plan, robot, prior=prior)
+    assert abs(res.lateral_m) < 0.08 and len(robot.runs) == 2
+
+
 # --- THE LOOK POSE (2026-12-13) ---------------------------------------------------------
 # PICT 2F-3F, flight 2 from the landing: the robot comes off flight 1 about
 # 0.7 m past its top edge, facing about -80 deg; flight 2's first riser is

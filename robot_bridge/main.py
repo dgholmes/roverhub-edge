@@ -70,7 +70,7 @@ from staircases import staircase_file_for
 from stairs_alignment import PlanningGridFreeSpace, StairsAligner, planning_yaml_finder
 from stairs_hybrid import build_hybrid_stairs
 from stairs_nav2 import build_nav2_stairs, choose_stairs
-from stairs_wiring import LatestImu, build_stairs_controller, make_odometry, resolve_switch_floor
+from stairs_wiring import LatestImu, build_stairs_controller, local_scan_source, make_odometry, resolve_switch_floor
 from voice_lines import VoiceLines
 from recording_upload import RecordingFetcher, RecordingUploader, build_recording_upload
 from recordings import RecordingsWatcher
@@ -1642,6 +1642,13 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # STAIRS_MODE=hybrid: over the controller; persisted for a restart.
         hybrid=lambda controller: build_hybrid_stairs(config, controller=controller,
                                                       persist=state_persister.set_stairs_state,
+                                                      # Whether the localiser has the robot: while it
+                                                      # does not, no stairs move goes to Nav2.
+                                                      localised=lambda: nav_localised.value,
+                                                      # The lidar in odom, localised or not: a
+                                                      # lost landing's line-up sees its walls
+                                                      # (stairs_hybrid LIVE SCAN).
+                                                      local_scan=local_scan_source(nav_link),
                                                       **nav2_stairs_kwargs),
         controller=lambda: build_stairs_controller(
             config, adapter, sender=sender, safety=safety, state_persister=state_persister,
