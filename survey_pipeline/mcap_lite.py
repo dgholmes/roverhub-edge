@@ -298,3 +298,63 @@ def count_messages(path: Path, topic: str) -> Tuple[int, Optional[int], Optional
 
 def total_bytes(bag: Path) -> int:
     return sum(os.path.getsize(p) for p in bag_files(bag))
+
+
+# --------------------------------------------------------------------------
+# writing (loop_closure.py's corrected /Odometry)
+# --------------------------------------------------------------------------
+
+def _w_string(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<I", len(raw)) + raw
+
+
+def _w_record(opcode: int, content: bytes) -> bytes:
+    return struct.pack("<BQ", opcode, len(content)) + content
+
+
+def write_messages(path: Path, topic: str, schema_name: str,
+                   messages: Iterable[Tuple[int, bytes]]) -> int:
+    """An unchunked MCAP of one topic: (log_time ns, CDR bytes) in order, as
+    `ros2 bag record -s mcap` would name it (profile ros2, ros2msg schema
+    with no text, cdr), with no summary section. This reader and the `mcap`
+    package (1.x, checked 2026-12-15) read it; `ros2 bag play` has not been
+    tried on one. Writes
+    to a temporary name and renames, so a reader never sees half a file.
+    Returns the number of messages."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    count = 0
+    with open(tmp, "wb") as out:
+        out.write(MAGIC)
+        out.write(_w_record(OP_HEADER, _w_string("ros2") + _w_string("survey_pipeline")))
+        out.write(_w_record(OP_SCHEMA, struct.pack("<H", 1) + _w_string(schema_name)
+                            + _w_string("ros2msg") + struct.pack("<I", 0)))
+        out.write(_w_record(OP_CHANNEL, struct.pack("<HH", 1, 1) + _w_string(topic)
+                            + _w_string("cdr") + struct.pack("<I", 0)))
+        for log_time, data in messages:
+            count += 1
+            out.write(_w_record(OP_MESSAGE, struct.pack("<HIQQ", 1, count, log_time, log_time)
+                                + bytes(data)))
+        out.write(_w_record(OP_DATA_END, struct.pack("<I", 0)))
+        out.write(_w_record(OP_FOOTER, struct.pack("<QQI", 0, 0, 0)))
+        out.write(MAGIC)
+    os.replace(tmp, path)
+    return count
+
+
+def write_metadata(bag_dir: Path, file_name: str, topic: str, type_name: str, count: int,
+                   start_ns: int, duration_ns: int) -> None:
+    """The rosbag2 metadata.yaml beside a bag written by write_messages(), with
+    what metadata_counts() / metadata_duration_s() read."""
+    text = "\n".join([
+        "rosbag2_bagfile_information:", "  version: 5", "  storage_identifier: mcap",
+        "  duration:", "    nanoseconds: {}".format(int(duration_ns)),
+        "  starting_time:", "    nanoseconds_since_epoch: {}".format(int(start_ns)),
+        "  message_count: {}".format(count), "  topics_with_message_count:",
+        "    - topic_metadata:", "        name: {}".format(topic),
+        "        type: {}".format(type_name), "        serialization_format: cdr",
+        "        offered_qos_profiles: \"\"", "      message_count: {}".format(count),
+        "  compression_format: \"\"", "  compression_mode: \"\"",
+        "  relative_file_paths:", "    - {}".format(file_name), ""])
+    (Path(bag_dir) / "metadata.yaml").write_text(text, encoding="utf-8")

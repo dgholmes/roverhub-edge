@@ -20,6 +20,7 @@ STAGE_REBUILD = "rebuilding the map from the recording"
 STAGE_REBUILD_AGAIN = "rebuilding the map again, at half speed"
 STAGE_REBUILD_SAVE = "saving the rebuilt map"
 STAGE_LEGS_CHECK = "checking the rebuilt path against the legs"
+STAGE_BREAK_CHECK = "checking that the survey's own path holds together"
 REBUILD_SHARE = 0.5
 
 # process_survey, in order, with where each starts in the whole run's 0..1.

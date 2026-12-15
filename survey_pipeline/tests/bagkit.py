@@ -23,6 +23,14 @@ Beside the lidar and FAST-LIO2, a survey records (both on by default):
 `runaway_from` (a scan index) makes the recorded /Odometry run away from that
 scan on, at RUNAWAY_M_PER_S along RUNAWAY_DIR, the way FAST-LIO2 did on 11-18.
 The lidar scans and the map are unchanged by it.
+`drift_z_m_per_s` / `drift_pitch_deg_per_s` make FAST-LIO2 drift the way it has
+no loop closure to stop: from the first scan on, the recorded /Odometry AND the
+map are moved by D(t) -- a pitch of drift_pitch_deg_per_s * t about the raw
+frame's y axis, then a rise of drift_z_m_per_s * t -- while the scans stay true.
+Each pose's neighbours move with it, so the path is locally right and globally
+bent: walked out and back, the return leg's floor is drawn above the first's.
+`drift_window_s` (start, end) lets it drift only then -- "walked off, drifted,
+came back" -- so the places walked twice are drawn crisply, just apart.
 """
 from __future__ import annotations
 
@@ -280,8 +288,13 @@ class Survey:
                  seed: int = 0, rays: int = RAYS, legs: bool = True, leg_scale: float = 0.88,
                  leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
                  runaway_from: Optional[int] = None, imu: bool = True,
-                 leg_log_shift_ns: int = 0):
+                 leg_log_shift_ns: int = 0, drift_z_m_per_s: float = 0.0,
+                 drift_pitch_deg_per_s: float = 0.0,
+                 drift_window_s: Tuple[float, float] = (0.0, math.inf)):
         self.P = pitch(pitch_deg)
+        self.drift_window_s = drift_window_s
+        self.drift_z_m_per_s = drift_z_m_per_s
+        self.drift_pitch_deg_per_s = drift_pitch_deg_per_s
         self.pitch_deg = pitch_deg
         rng = np.random.default_rng(seed)
         L = np.asarray(LIDAR_IN_BODY)
@@ -299,7 +312,9 @@ class Survey:
             clean = self.P @ (origin - L)
             self.clean_poses.append((stamp, clean, quat))
             drift_s = 0.0 if runaway_from is None else max(0, i - runaway_from) * SCAN_NS / 1e9
-            self.poses.append((stamp, clean + away * drift_s, quat))
+            D, rise = self.drift(i)
+            self.poses.append((stamp, D @ clean + rise + away * drift_s,
+                               quat_from_matrix(D @ self.P)))
         self.boxes = boxes
         self.path_xy = np.asarray(path_xy, dtype=float).reshape(-1, 2)
         self.legs = legs
@@ -308,6 +323,13 @@ class Survey:
         self.runaway_from = runaway_from
         self.imu = imu
         self.leg_log_shift_ns = leg_log_shift_ns
+
+    def drift(self, scan: int) -> Tuple[np.ndarray, np.ndarray]:
+        """(rotation, rise) of the drift at a scan: drifted = rotation @ raw + rise."""
+        start, end = self.drift_window_s
+        t = min(max(scan * SCAN_NS / 1e9, start), end) - start
+        return (pitch(self.drift_pitch_deg_per_s * t),
+                np.array([0.0, 0.0, self.drift_z_m_per_s * t]))
 
     def _side_times(self) -> range:
         """20 Hz over the scans' time span, as offsets in ns from T0_NS."""
@@ -354,13 +376,15 @@ class Survey:
 
     def map_cloud(self, every: int = 1) -> np.ndarray:
         """FAST-LIO2's map: the raw-frame returns of every `every`th scan,
-        without the blind zone (as FAST-LIO2 filters)."""
+        without the blind zone (as FAST-LIO2 filters), drawn where the drifted
+        path put them."""
         clouds = []
         for i, (_, local, raw) in enumerate(self.scans):
             if i % every:
                 continue
             keep = np.einsum("ij,ij->i", local, local) >= 0.25
-            clouds.append(raw[keep])
+            D, rise = self.drift(i)
+            clouds.append(raw[keep] @ D.T + rise)
         return np.concatenate(clouds)
 
     def write(self, survey_dir: Path, map_every: int = 1, metadata: bool = True,
@@ -383,17 +407,24 @@ def make_survey(root: Path, survey_id: str = "srv-test", people: bool = True,
                 extra: Optional[Iterable[Box]] = None, legs: bool = True,
                 leg_scale: float = 0.88, leg_clock_offset_ns: int = -1_794_214_000_000_000_000,
                 runaway_from: Optional[int] = None, imu: bool = True,
-                leg_log_shift_ns: int = 0, **kwargs) -> Tuple[Path, Survey]:
-    """The default room walked there and back over n scans. leg_log_shift_ns
+                leg_log_shift_ns: int = 0, path_xy: Optional[np.ndarray] = None,
+                drift_z_m_per_s: float = 0.0, drift_pitch_deg_per_s: float = 0.0,
+                drift_window_s: Tuple[float, float] = (0.0, math.inf), **kwargs) -> Tuple[Path, Survey]:
+    """The default room walked there and back over n scans (or along
+    `path_xy`, one point per scan), drifting as Survey says. leg_log_shift_ns
     moves the legs' receive times (a leg clock that never overlaps the take).
     kwargs go to Survey.write (map_every, metadata, footer)."""
     boxes = room_walls() + [Box((4.0, 4.0, 0.0), (5.6, 4.8, 0.75), name="desk")]
     if people:
         boxes += crossing_people()
     boxes += list(extra or [])
-    survey = Survey(boxes, there_and_back(n), pitch_deg=pitch_deg, rays=rays, legs=legs,
+    survey = Survey(boxes, there_and_back(n) if path_xy is None else path_xy,
+                    pitch_deg=pitch_deg, rays=rays, legs=legs,
                     leg_scale=leg_scale, leg_clock_offset_ns=leg_clock_offset_ns,
-                    runaway_from=runaway_from, imu=imu, leg_log_shift_ns=leg_log_shift_ns)
+                    runaway_from=runaway_from, imu=imu, leg_log_shift_ns=leg_log_shift_ns,
+                    drift_z_m_per_s=drift_z_m_per_s,
+                    drift_pitch_deg_per_s=drift_pitch_deg_per_s,
+                    drift_window_s=drift_window_s)
     directory = root / survey_id
     survey.write(directory, **kwargs)
     return directory, survey

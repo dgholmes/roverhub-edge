@@ -1,0 +1,11 @@
+# survey_pipeline/loop_closure.py (`python -m survey_pipeline loop-close`) only.
+# NOT for the robot: nothing is pip-installed on an edge device by hand, and the
+# bridge never imports these. Install in a venv of its own on a laptop or server
+# (edge guide 29):
+#   python3 -m venv ~/venvs/loopclose && ~/venvs/loopclose/bin/pip install -r survey_pipeline/requirements-loopclose.txt
+# Tested 2026-12-15 on macOS arm64, Python 3.12: numpy 2.5.5, small_gicp 1.0.1,
+# gtsam 4.3.0. (Linux x86_64 wheels exist for both; on aarch64/Python 3.10 PyPI
+# has small_gicp 1.0.1 but gtsam only as 4.3a1, an alpha.)
+numpy>=1.24
+small_gicp>=1.0.1
+gtsam>=4.2
