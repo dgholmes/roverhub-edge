@@ -258,7 +258,8 @@ async def rebuild_running(survey_dir) -> bool:
     pipeline/rebuild/pids.json still carrying its marker. The comm name
     cannot tell: a rebuild's FAST-LIO2 is `fastlio_mapping`, like a live
     survey's. A new survey taking over a processing run (0.0.57) waits for
-    this to be False. False where there is no /proc; never raises."""
+    this to be False. False where there is no /proc or /proc cannot be read; a
+    broken rebuild module raises."""
     def look() -> bool:
         system = rebuild_module.System()
         node = rebuild_module.node_name(Path(survey_dir).name)
@@ -279,9 +280,12 @@ async def rebuild_running(survey_dir) -> bool:
                 return True
         return False
 
+    # Only the host's own failures are swallowed: an AttributeError or
+    # ImportError (a rename in rebuild.py) must surface, never silently turn
+    # the takeover's wait into "nothing runs".
     try:
         return await asyncio.to_thread(look)
-    except Exception:  # noqa: BLE001 -- a takeover must not crash on a /proc oddity
+    except OSError:
         logger.exception("survey pipeline: looking for a running rebuild failed")
         return False
 

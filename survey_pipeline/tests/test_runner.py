@@ -171,3 +171,23 @@ def test_a_cancelled_run_removes_its_running_marker(tmp_path, monkeypatch):
         return marker.exists()
 
     assert asyncio.run(go()) is False
+
+
+def test_rebuild_running_lets_a_broken_rebuild_module_raise(monkeypatch, tmp_path):
+    """A rename in rebuild.py must not silently turn a takeover's wait into
+    "nothing runs"; a host without /proc still reads as nothing running."""
+    from survey_pipeline import rebuild, runner
+
+    monkeypatch.delattr(rebuild, "node_pids")
+    with pytest.raises(AttributeError):
+        asyncio.run(runner.rebuild_running(tmp_path / "sv"))
+
+
+def test_rebuild_running_swallows_a_proc_failure(monkeypatch, tmp_path):
+    from survey_pipeline import rebuild, runner
+
+    def broken(*a, **k):
+        raise PermissionError("no /proc")
+
+    monkeypatch.setattr(rebuild, "node_pids", broken)
+    assert asyncio.run(runner.rebuild_running(tmp_path / "sv")) is False

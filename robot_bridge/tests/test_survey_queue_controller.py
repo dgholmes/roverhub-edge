@@ -32,6 +32,9 @@ class QueuePipeline(tsc.FakePipeline):
         self.cancelled = []
         self.events = events if events is not None else []
         self.leftover = False
+        # A run that takes this long to stop once cancelled (a child that
+        # needs its SIGKILL), and then still reports a stage on its way out.
+        self.unwind_s = 0.0
 
     async def process_survey(self, survey_dir, params, report, **kw):
         self.kwargs.append(kw)
@@ -41,6 +44,9 @@ class QueuePipeline(tsc.FakePipeline):
             return await super().process_survey(survey_dir, params, report)
         except asyncio.CancelledError:
             self.cancelled.append(sid)
+            if self.unwind_s:
+                await asyncio.sleep(self.unwind_s)
+                report("Uploading the draft map (late)", 0.99)
             raise
         finally:
             self.processes.remove(sid)
@@ -165,17 +171,74 @@ async def test_start_waits_for_the_rebuild_to_stop_before_starting(qrig):
     assert r.events.index(("stop_rebuild", "sv-old")) < r.events.index(("start", "sv-new"))
 
 
-async def test_a_takeover_whose_processing_does_not_stop_is_refused(qrig):
+def _idle_published(r):
+    return [s for s in r.published if s.state == "idle"]
+
+
+async def test_a_takeover_whose_rebuild_does_not_stop_is_refused_and_stays_busy(qrig):
     r = qrig(takeover_wait_s=0.1)
     await processing_after_stop(r, "sv-old")
     r.pipeline.leftover = True               # the rebuild's FAST-LIO2 will not go
     with pytest.raises(sc.SurveyRejected) as err:
         await r.c.start(start_params(survey_id="sv-new"))
     assert err.value.code == "REJECTED_SURVEY_BUSY" and "did not stop" in str(err.value)
-    # The recording is back in line, and nothing claims to be processing.
+    # The recording is back in line, but the controller does not look free
+    # while the rebuild still runs: no idle, no queue run, no second start.
     assert r.queue.read("sv-old").state == "queued"
-    assert not r.c.busy
+    assert r.c.busy and not r.c.idle and not r.c.takeover_allowed()
+    assert r.c.state == "processing" and "Stopping" in r.c.status.stage
+    assert _idle_published(r) == []
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.process_queued("sv-old")
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-new"))
+    assert "still stopping" in str(err.value)
     assert r.runner.events.count(("start", "sv-new")) == 0
+    r.pipeline.leftover = False              # it went
+    await settle(r.c, "idle")
+    assert r.c.idle and not r.c.unwinding
+    assert r.queue.read("sv-old").state == "queued"
+
+
+async def test_a_takeover_whose_run_does_not_stop_in_time_stays_busy_until_it_does(qrig):
+    r = qrig(takeover_wait_s=0.05)
+    await processing_after_stop(r, "sv-old")
+    r.pipeline.unwind_s = 0.3                # the child needs its SIGKILL
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-new"))
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+    assert r.pipeline.processes == ["sv-old"]      # still alive
+    assert r.c.busy and not r.c.idle and _idle_published(r) == []
+    stage = r.c.status.stage
+    await settle(r.c, "idle")
+    assert r.pipeline.processes == []
+    # The dying run's late report never reached the status, and it never
+    # marked or published anything of its own.
+    assert all("late" not in (s.stage or "") for s in r.published)
+    assert "Stopping" in stage
+    assert all(not (s.state == "failed" and s.survey_id == "sv-old") for s in r.published)
+    assert r.queue.read("sv-old").state == "queued"
+
+
+async def test_a_start_cancelled_during_the_takeover_wait_leaves_it_busy(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-old")
+    r.pipeline.unwind_s = 0.3
+    start = asyncio.ensure_future(r.c.start(start_params(survey_id="sv-new")))
+    while not r.pipeline.cancelled:
+        await asyncio.sleep(0.005)
+    start.cancel()                            # command_sender's timeout
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert r.pipeline.processes == ["sv-old"]
+    assert r.c.busy and not r.c.idle and _idle_published(r) == []
+    await settle(r.c, "idle")
+    assert r.pipeline.processes == [] and r.queue.read("sv-old").state == "queued"
+    assert r.runner.events.count(("start", "sv-new")) == 0
+    # Free again: a new survey starts normally.
+    assert await r.c.start(start_params(survey_id="sv-new")) is None
+    await settle(r.c, "recording")
 
 
 async def test_a_bad_start_does_not_cost_the_processing_run(qrig):
@@ -409,3 +472,88 @@ async def test_a_queued_survey_keeps_its_rebuild_switch(qrig):
     await r.c.process_queued("sv-1")
     await settle(r.c, "done")
     assert r.pipeline.kwargs[0].get("rebuild_enabled") is False
+
+
+async def test_restart_counts_a_queued_entry_whose_record_says_the_queue_owned_it(qrig):
+    """A power cut after the takeover re-queued it (or before the run marked
+    it processing): the entry says queued, survey-active.json says a queue
+    run was processing. It counts, so the power-cut guard is not skipped."""
+    r = qrig()
+    _interrupted_record(r)
+    r.queue.mark("sv-1", "queued")
+    await r.c.recover()
+    entry = r.queue.read("sv-1")
+    assert entry.state == "queued" and entry.interrupted == 1 and r.heard == ["sv-1"]
+
+
+async def test_process_queued_marks_processing_before_it_remembers(qrig, monkeypatch):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    seen = []
+    real = r.c._remember
+
+    def remember():
+        seen.append(r.queue.read("sv-1").state)
+        real()
+
+    monkeypatch.setattr(r.c, "_remember", remember)
+    r.pipeline.release.clear()
+    await r.c.process_queued("sv-1")
+    assert seen[0] == "processing"
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+
+
+async def test_a_clean_shutdown_requeues_without_counting(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    r.pipeline.release.clear()
+    await r.c.process_queued("sv-1")
+    while not r.pipeline.processes:
+        await asyncio.sleep(0.005)
+    await r.c.close()
+    entry = r.queue.read("sv-1")
+    assert entry.state == "queued" and entry.interrupted == 0
+    assert not r.state_file.exists()
+    assert r.published[-1].state == "idle"
+    # The next bridge finds nothing to count, and auto is not paused.
+    r2 = qrig()
+    await r2.c.recover()
+    assert r2.queue.read("sv-1").interrupted == 0 and r2.heard == []
+
+
+async def test_a_clean_shutdown_during_an_after_stop_run_requeues_it(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-1")
+    await r.c.close()
+    assert r.queue.read("sv-1").state == "queued" and r.queue.read("sv-1").interrupted == 0
+
+
+async def test_a_reprocess_settles_a_queued_recording(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    assert r.queue.read("sv-1").state == "queued"
+    result = await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    assert result["map_id"] == "map-draft-1"
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-draft-1"
+    assert r.queue.waiting() == []
+
+
+async def test_a_failed_reprocess_fails_a_queued_recording(qrig):
+    r = qrig(pipeline=QueuePipeline(error="the grid failed"))
+    await recorded_and_stopped_later(r, "sv-1")
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    entry = r.queue.read("sv-1")
+    assert entry.state == "failed" and "grid failed" in entry.error
+
+
+async def test_a_reprocess_leaves_a_processed_recording_alone(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    r.pipeline.result = type("R", (), {"map_id": "map-2", "moved_spots": 1, "error": None})()
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1"))
+    assert r.queue.read("sv-1").map_id == "map-draft-1"
