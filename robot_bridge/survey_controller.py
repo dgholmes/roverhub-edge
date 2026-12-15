@@ -244,6 +244,11 @@ MERGE_LOCATE_STAGE = "Placing the robot on the map"
 # The REPROCESS_SURVEY params a merge passes to the pipeline as they came
 # (survey_pipeline.runner.process_survey / pipeline.run_process read them).
 MERGE_REPROCESS_KEYS = ("merge", "merge_id", "window_start_s", "window_end_s")
+
+
+def _mount_doc(mount) -> dict:
+    """A mount (x, y, yaw rad) as the upload's `lidar_mount`: {x_m, y_m, yaw_deg}."""
+    return {"x_m": float(mount[0]), "y_m": float(mount[1]), "yaw_deg": math.degrees(float(mount[2]))}
 # A refusal the pipeline's child reports as its result's error.
 REFUSAL_RE = re.compile(r"^(REJECTED_[A-Z_]+): (.+)$", re.S)
 
@@ -989,6 +994,7 @@ class SurveyController:
         self.nav_map = nav_map
         self.lidar_mount = lidar_mount
         self._seed: Optional[dict] = None          # the located seed, for survey.json
+        self._seed_mount: Optional[dict] = None    # the lidar mount that converted it, for survey.json
         self._merge_starting = False               # from the locate until the recorder runs
         self._refusal: Optional[tuple] = None       # a pipeline refusal of this run: (code, sentence)
         self._lock = asyncio.Lock()
@@ -1189,6 +1195,7 @@ class SurveyController:
                 self._check_merge_start(params)
             self._merge_starting = merge
             self._seed = None
+            self._seed_mount = None
             self._params = params
             self._stamp = time.strftime("%Y%m%d_%H%M") + "_" + safe_name(params.survey_id)[:24]
             self._stop_requested = None
@@ -1283,6 +1290,7 @@ class SurveyController:
                            params.floor_index, why if base is None else "no lidar mount")
             raise SurveyFailed(f"{MERGE_NOT_PLACED}: {MERGE_NOT_PLACED_SENTENCE}")
         x, y, yaw = self._lidar_pose(base, mount)
+        self._seed_mount = _mount_doc(mount)
         seed = self._schema.MergeSeed(
             source="located", x_m=x, y_m=y, z_m=None, yaw_deg=math.degrees(yaw), map_id=params.map_id,
             floor_index=params.floor_index, map_hash=params.map_hash, stamp=utc_now().isoformat())
@@ -1375,7 +1383,9 @@ class SurveyController:
             return
         except Exception as exc:  # noqa: BLE001 -- reported, never left holding the lidar
             logger.exception("survey start failed")
-            await self._end_start(f"the survey could not start: {exc}", failed=True)
+            # A recorder is stopped only when the start got as far as the pause.
+            await self._end_start(f"the survey could not start: {exc}", failed=True,
+                                  started=self._pause.engaged)
             return
         if self._stop_requested is not None:
             self._task = asyncio.ensure_future(self._stop_flow(self._stop_requested))
@@ -1739,6 +1749,7 @@ class SurveyController:
             sdir = self.survey_dir(params.survey_id)
             self._refusal = None
             self._seed = None
+            self._seed_mount = None
             given = self._merge_pipeline_params(params)
             # A recording that is no longer here may be on the server
             # (recording_upload.py): fetched back first, as part of this run.
@@ -1792,8 +1803,12 @@ class SurveyController:
             return None
         given = {key: getattr(params, key, None) for key in MERGE_REPROCESS_KEYS}
         seed = params.seed.model_dump(mode="json") if getattr(params, "seed", None) is not None else None
+        mount = self._mount()
+        if mount is not None:
+            # The mount in use rides with the upload (`lidar_mount`): the
+            # server converts a console pin from base_link with it on a refit.
+            given["lidar_mount"] = _mount_doc(mount)
         if seed is not None and seed.get("source") == "pin":
-            mount = self._mount()
             if mount is None:
                 raise SurveyRejected(MERGE_NOT_PLACED, "where the lidar sits on the robot is not known, so the "
                                                        "pin cannot be turned into where the survey starts")
@@ -2160,6 +2175,10 @@ class SurveyController:
             record["map_hash"] = getattr(params, "map_hash", None)
         if self._seed is not None:
             record["seed"] = self._seed
+        if self._seed_mount is not None:
+            # The mount that made the seed the lidar's pose: the merge upload
+            # sends it (survey_pipeline.pipeline._lidar_mount_field).
+            record["lidar_mount"] = self._seed_mount
         if stopped:
             record["stopped_at"] = utc_now().isoformat()
             record["elapsed_s"] = round(self._status.elapsed_s, 1)

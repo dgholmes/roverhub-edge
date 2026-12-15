@@ -25,7 +25,7 @@ MAP_ID = "map-office"
 RES = 0.05
 FLOOR_ORIGIN = (-20.0, -20.0)
 MERGE_FIELDS = {"survey_id", "kind", "seed", "seed_radius_m", "g_new_raw", "g_base_raw",
-                "parent_survey_id", "cloud_upload"}
+                "parent_survey_id", "cloud_upload", "lidar_mount"}
 
 
 def _seed(**kw):
@@ -74,14 +74,14 @@ class FakeClient:
     """BackendClient's merge surface, in memory. `refusal` makes the fit
     refused; `put_error` (status, detail) makes the planning PUT refused."""
 
-    def __init__(self, T, canvas, floor, survey_doc=None, refusal=None, put_error=None):
+    def __init__(self, T, canvas, floor, survey_doc=None, refusal=None, put_error=None, pending_error=None):
         self.T = [float(v) for v in np.asarray(T).reshape(-1)]
         self.canvas, self.floor = canvas, floor
         # A decoy levelling: applying it instead of the fit puts the grid elsewhere.
         self.survey_doc = survey_doc or {
             "source": {"cloud": "srv-base.pcd"}, "survey": {"survey_id": "srv-base"},
             "levelling": {"rotated": True, "angle_deg": 12.0, "rotation": _rot_z(37.0).tolist()}}
-        self.refusal, self.put_error = refusal, put_error
+        self.refusal, self.put_error, self.pending_error = refusal, put_error, pending_error
         self.merge_posts, self.planning_puts, self.artifact_gets = [], [], []
         self.merge_id = None
 
@@ -117,6 +117,9 @@ class FakeClient:
         return {"job_id": job_id, "status": "succeeded", "result": result}
 
     def get_pending_merge(self, map_id, floor):
+        if self.pending_error:
+            status, detail = self.pending_error
+            raise BackendError("the cloud answered %s: %s" % (status, detail), status, detail)
         if self.merge_id is None:
             return None
         return {"merge_id": self.merge_id, "map_id": map_id, "floor_index": floor,
@@ -128,7 +131,7 @@ class FakeClient:
                            T_map_survey):
         if self.put_error:
             status, detail = self.put_error
-            raise BackendError("the cloud answered %d: %s" % (status, detail), status, detail)
+            raise BackendError("the cloud answered %s: %s" % (status, detail), status, detail)
         self.planning_puts.append({"merge_id": merge_id, "pgm": pgm, "origin": list(origin_xy_m),
                                    "resolution": resolution_m, "T": list(T_map_survey)})
         return {"merge_id": merge_id, "has_planning": True}
@@ -471,3 +474,68 @@ def test_merge_id_only_refuses_an_unknown_or_mismatched_merge(merge_setup, confi
         wrong = run_process(sdir, dict(base, merge_id="mrg-1", **over), config, None, client=client)
         assert wrong.error and "does not match" in wrong.error and words in wrong.error, wrong.error
     assert len(client.planning_puts) == 1
+
+
+# --------------------------------------------------------------------------
+# the final review's fixes
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("status,detail", [(500, "Internal Server Error"), (None, "could not reach the cloud")])
+def test_any_planning_put_error_ends_done_with_a_note(merge_setup, config_for, status, detail):
+    """E1: a merge that posted and fitted never ends failed because of the
+    planning step (spec sec. 7): every BackendError of the PUT is a note."""
+    sdir, T, canvas, floor = merge_setup
+    client = FakeClient(T, canvas, floor, put_error=(status, detail))
+    result, _ = _run(sdir, config_for("http://127.0.0.1:9"), client)
+    assert result.error is None, result.error
+    assert result.merge_id == "mrg-1" and result.planning is False
+    assert result.merge_note and detail in result.merge_note
+
+
+@pytest.mark.parametrize("status,detail", [(500, "Internal Server Error"), (None, "could not reach the cloud")])
+def test_a_pending_read_error_ends_done_with_a_note(merge_setup, config_for, status, detail):
+    """E1: the GET pending before the grid failing is a note too."""
+    sdir, T, canvas, floor = merge_setup
+    client = FakeClient(T, canvas, floor, pending_error=(status, detail))
+    result, _ = _run(sdir, config_for("http://127.0.0.1:9"), client)
+    assert result.error is None, result.error
+    assert result.merge_id == "mrg-1" and result.planning is False and not client.planning_puts
+    assert result.merge_note and detail in result.merge_note
+
+
+def test_the_lidar_mount_in_use_goes_with_the_upload(merge_setup, config_for):
+    """E4 (X1): the mount the bridge used rides along as `lidar_mount`, so the
+    server can turn a console pin (base_link) into the lidar's pose."""
+    sdir, T, canvas, floor = merge_setup
+    client = FakeClient(T, canvas, floor)
+    mount = {"x_m": 0.234, "y_m": -0.01, "yaw_deg": 19.8}
+    result, _ = _run(sdir, config_for("http://127.0.0.1:9"), client, lidar_mount=mount)
+    assert result.error is None, result.error
+    (post,) = client.merge_posts
+    assert json.loads(post["fields"]["lidar_mount"]) == mount
+    # From survey.json when the params carry none (a merge started by START_SURVEY).
+    meta = json.loads((sdir / "survey.json").read_text()) if (sdir / "survey.json").is_file() else {}
+    meta["lidar_mount"] = {"x_m": 0.2, "y_m": 0.0, "yaw_deg": 0.0}
+    (sdir / "survey.json").write_text(json.dumps(meta))
+    client2 = FakeClient(T, canvas, floor)
+    _run(sdir, config_for("http://127.0.0.1:9"), client2)
+    assert json.loads(client2.merge_posts[0]["fields"]["lidar_mount"]) == meta["lidar_mount"]
+    # A malformed one is left out, never sent.
+    client3 = FakeClient(T, canvas, floor)
+    _run(sdir, config_for("http://127.0.0.1:9"), client3, lidar_mount={"x_m": "a"})
+    assert "lidar_mount" not in client3.merge_posts[0]["fields"]
+
+
+def test_a_flagged_window_says_why_on_the_merge_note():
+    """E2: a window the legs flagged uploads nothing; the reason is the run's
+    merge_note, so SurveyStatus shows it."""
+    from types import SimpleNamespace
+
+    from survey_pipeline.runner import _window_result
+
+    outcome = SimpleNamespace(used=sources.REBUILT, record={"legs": {"used": True}, "attempts": []})
+    plain = {"survey_id": "srv-test", "map_id": MAP_ID}
+    flagged = _window_result(plain, (10.0, 60.0), outcome, "the legs say the path slipped at 31 s")
+    assert flagged.error is None and flagged.merge_note == "the legs say the path slipped at 31 s"
+    failed = _window_result(plain, (10.0, 60.0), None, "the window's rebuild failed: boom")
+    assert failed.error and failed.merge_note is None

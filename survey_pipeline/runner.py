@@ -275,9 +275,11 @@ def _window_result(plain: dict, window, outcome, why: str) -> PipelineResult:
         "window": [float(window[0] or 0.0), None if window[1] is None else float(window[1])],
         "dir": sources.window_name(window), "uploaded": False,
         "legs": ((record.get("legs") or {}).get("used")), "attempts": record.get("attempts") or []}}
+    # A flagged window ends done with nothing uploaded: its reason is the
+    # run's merge_note, so SurveyStatus says why nothing is waiting.
     return PipelineResult(survey_id=plain.get("survey_id"), map_id=plain.get("map_id"),
                           error=None if flagged else why, warnings=[why] if flagged else [],
-                          details=details)
+                          details=details, merge_note=why[:300] if flagged else None)
 
 
 async def stop_rebuild(survey_dir, *, config: Optional[PipelineConfig] = None) -> list:

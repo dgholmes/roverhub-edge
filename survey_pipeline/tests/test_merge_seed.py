@@ -55,6 +55,28 @@ def test_t_good_is_earliest_of_jump_and_legs_flag():
     assert ms.t_good_s(straight_track(), check_with()) is None       # nothing lost
 
 
+def test_t_good_is_the_last_good_time_before_t0():
+    """E3: an early harmless flag (minute 5) and the real loss at 49:40: the
+    tail's t_good is the loss nearest before t0, not the earliest flag."""
+    track = straight_track(seconds=3100)
+    loss = 49 * 60 + 40.0
+    early_and_real = check_with(300.0, loss)
+    assert ms.t_good_s(track, early_and_real) == 300.0                   # without t0: the earliest
+    assert ms.t_good_s(track, early_and_real, before_s=loss + 10.0) == loss
+    # the jump nearest before t0, past an early flag
+    jumped = straight_track(seconds=3100, jump_at=loss)
+    assert ms.t_good_s(jumped, check_with(300.0), before_s=loss + 10.0) == loss
+    # nothing before t0: None (the caller seeds from t0 itself)
+    assert ms.t_good_s(track, check_with(2000.0), before_s=1000.0) is None
+    # the seed from it is at ~49:40 with a small search: the robot stood after the loss
+    rec = recording_with_legs([(loss, 0.0), (30.0, 0.0)])
+    t_good = ms.t_good_s(track, early_and_real, before_s=loss + 10.0)
+    walked = ms.walked_m(rec, t_good, loss + 10.0)
+    seed, radius = ms.parent_track_seed(track, t_good, None, walked, map_id="m", floor_index=0)
+    assert seed.x_m == pytest.approx(0.4 * loss, abs=0.3)
+    assert radius < 1.5
+
+
 def test_t0_needs_two_still_seconds():
     # walks 0-10 s, stands 10-11.5 s (too short), walks to 20 s, stands from 20 s
     rec = recording_with_legs([(10, 0.4), (1.5, 0.0), (8.5, 0.4), (10, 0.0)])

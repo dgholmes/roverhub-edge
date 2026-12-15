@@ -64,21 +64,31 @@ def _track_array(parent_track: Any) -> np.ndarray:
     return track
 
 
-def t_good_s(parent_track: Any, check: Optional[lc.Check]) -> Optional[float]:
-    """The last good time before the tracking loss, on the path clock: the
-    earlier of the track's first jump (planning_grid.split_runs's rule: a step
-    longer than JUMP_STEP_M, taken at the sample before it) and the legs
-    check's first flagged second (the earliest stretch, slip or drift). None
-    when neither shows a loss: the parent's tracking never failed."""
+def t_good_s(parent_track: Any, check: Optional[lc.Check],
+             before_s: Optional[float] = None) -> Optional[float]:
+    """The last good time before the tracking loss, on the path clock. Every
+    track jump (planning_grid.split_runs's rule: a step longer than
+    JUMP_STEP_M, taken at the sample before it) and every start of a legs
+    check's flagged stretch (slip or drift) is a candidate.
+
+    With `before_s` (a tail's t0, path clock): the candidate nearest at or
+    before it -- the loss the window follows, not a harmless flag much
+    earlier in the recording. Without it: the earliest. None when no
+    candidate qualifies (the parent's tracking never failed before t0)."""
     track = _track_array(parent_track)
     candidates: List[float] = []
     if len(track) >= 2:
-        _runs, breaks, _jumped = load()["pg"].split_runs(track[:, 1:3], JUMP_STEP_M)
+        runs, breaks, _jumped = load()["pg"].split_runs(track[:, 1:3], JUMP_STEP_M)
         if breaks:
-            first = len(_runs[0]) - 1               # the last sample of the first run
-            candidates.append(float(track[first, 0]))
+            end = -1
+            for run in runs[:-1]:                   # each run's last sample, before its jump
+                end += len(run)
+                candidates.append(float(track[end, 0]))
     if check is not None and check.available and check.stretches:
-        candidates.append(min(float(s["start_s"]) for s in check.stretches))
+        candidates += [float(s["start_s"]) for s in check.stretches]
+    if before_s is not None:
+        candidates = [c for c in candidates if c <= float(before_s)]
+        return max(candidates) if candidates else None
     return min(candidates) if candidates else None
 
 

@@ -81,6 +81,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import shutil
 import sys
@@ -1055,6 +1056,26 @@ def _given_seed(survey_dir: Path, params: dict, window=None) -> Optional[dict]:
     return seed
 
 
+def _lidar_mount_field(survey_dir: Path, params: dict) -> Optional[str]:
+    """The upload's `lidar_mount` (JSON {x_m, y_m, yaw_deg}): the mount the
+    bridge used -- params' (REPROCESS_SURVEY, the mount in use now), else the
+    one kept in survey.json when the merge's seed was located. A MergeSeed is
+    the lidar's pose; the server turns a console pin (base_link) into it with
+    this. None when neither has a well-formed one (nothing is sent)."""
+    mount = params.get("lidar_mount")
+    if mount is None:
+        mount = (_read_json(Path(survey_dir) / "survey.json") or {}).get("lidar_mount")
+    if not isinstance(mount, dict):
+        return None
+    try:
+        values = {key: float(mount[key]) for key in ("x_m", "y_m", "yaw_deg")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in values.values()):
+        return None
+    return json.dumps(values)
+
+
 def _first_parent_pose(survey_dir: Path, bag_file: Path, recording) -> tuple:
     """(the parent path's poses, its first pose's stamp ns): the path the
     parent's track.csv came from -- the rebuild's when it kept up, else the
@@ -1112,7 +1133,9 @@ def _tail_seed(survey_dir: Path, inputs: Inputs, window, map_id: str, floor: int
     # kept in legs_check.json, so it is measured again here).
     path_t0 = (int(first) - int(recording.epoch_ns)) / 1e9
     t0_path = t0 - path_t0
-    t_good = merge_seed.t_good_s(parent_track, check)
+    # The last good time before t0: the loss this window follows (a flag
+    # earlier in the recording, since recovered from, is not it).
+    t_good = merge_seed.t_good_s(parent_track, check, before_s=t0_path)
     if t_good is None or t_good > t0_path:
         # No loss before the window (or none at all): the parent's pose at t0 is the seed.
         t_good = t0_path
@@ -1157,6 +1180,9 @@ def _merge_fields(survey_dir: Path, params: dict, config: PipelineConfig, client
         raise PipelineError("the merge's seed is on map {} floor {}, not map {} floor {}".format(
             seed.get("map_id"), seed.get("floor_index"), map_id, floor))
     fields["seed"] = json.dumps(seed, allow_nan=False)
+    mount = _lidar_mount_field(survey_dir, params)
+    if mount is not None:
+        fields["lidar_mount"] = mount
     result.details["merge"] = {"kind": kind, "seed_source": seed.get("source")}
     # Gravity, raw lidar frame, pointing up while still.
     try:
@@ -1306,7 +1332,15 @@ def _merge_grid(client: BackendClient, map_id: str, floor: int, merge_id: str, r
     """Step 6 for a merge: the pending merge's fit and canvas, the grid, the
     PUT. Every way the server can turn it down is a note, never an error."""
     progress(STAGE_MERGE_PLANNING)
-    pending = client.get_pending_merge(map_id, floor)
+    # Any answer the server gives -- or none -- is a note: the merge posted
+    # and fitted, and Apply uses the server's planning cells without this.
+    try:
+        pending = client.get_pending_merge(map_id, floor)
+    except BackendError as error:
+        result.planning = False
+        _merge_note(result, "no planning grid was made for the merge: the cloud could not be asked for "
+                            "the fit ({})".format(getattr(error, "detail", None) or error))
+        return
     fit = (pending or {}).get("fit") or {}
     problem = None
     if pending is None:
@@ -1328,7 +1362,13 @@ def _merge_grid(client: BackendClient, map_id: str, floor: int, merge_id: str, r
         result.planning = False
         _merge_note(result, "no planning grid was made for the merge: {}".format(problem))
         return
-    site_map = client.get_map(map_id) or {}
+    try:
+        site_map = client.get_map(map_id) or {}
+    except BackendError as error:
+        result.planning = False
+        _merge_note(result, "no planning grid was made for the merge: the cloud could not be asked for "
+                            "the map ({})".format(getattr(error, "detail", None) or error))
+        return
     floor_doc = next((f for f in site_map.get("floors", []) if f.get("index") == floor), {})
     try:
         pgm, origin, resolution = _planning_merge(raw, track, fit["T_map_survey"], pending["canvas"],
@@ -1343,10 +1383,10 @@ def _merge_grid(client: BackendClient, map_id: str, floor: int, merge_id: str, r
         client.put_merge_planning(map_id, floor, merge_id, pgm, origin_xy_m=origin,
                                   resolution_m=resolution, T_map_survey=fit["T_map_survey"])
     except BackendError as error:
-        if error.status not in (404, 409, 422):
-            raise
-        # Review Focus 5: discarded or replaced (404/409), refitted (409), or a
-        # grid past the canvas (422). The merge is still the server's to apply.
+        # Discarded or replaced (404/409), refitted (409), a grid past the
+        # canvas (422), or any other answer or none at all (spec sec. 7: a
+        # merge that posted and fitted never fails on the planning step).
+        # The merge is still the server's to apply.
         result.planning = False
         _merge_note(result, "the planning grid was not stored with the merge: {}".format(
             getattr(error, "detail", None) or error))

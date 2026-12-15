@@ -61,6 +61,19 @@ def test_wait_job_reports_a_failed_job_with_its_reason():
         assert [u["status"] for u in updates] == ["running", "failed"]
 
 
+def test_wait_job_names_a_failed_merge_fit_as_a_fit():
+    """E5: a failed merge_fit job is not "could not make a map"."""
+    with FakeBackend() as server:
+        server.jobs["j"] = {"job_id": "j", "kind": "merge_fit", "status": "running", "final": "failed",
+                            "error": "the floor is gone", "polls": 0}
+        client = b.BackendClient(server.url, sleep=lambda s: None)
+        with pytest.raises(b.BackendError) as caught:
+            client.wait_job("j", timeout_s=10, poll_s=0)
+        message = str(caught.value)
+        assert "could not fit the survey onto the map" in message and "the floor is gone" in message
+        assert "make a map" not in message
+
+
 def test_wait_job_times_out():
     with FakeBackend() as server:
         server.jobs["j"] = {"job_id": "j", "status": "running", "final": "running",

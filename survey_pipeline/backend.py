@@ -42,6 +42,12 @@ ATTEMPTS = 3
 RETRY_WAIT_S = 3.0
 
 
+# What a failed map job could not do, by its kind (roverhub-backend maps/jobs.py).
+JOB_FAILED_WHAT = {"survey": "make a map from the survey",
+                   "merge_fit": "fit the survey onto the map",
+                   "merge_apply": "add the survey to the map"}
+
+
 class BackendError(RuntimeError):
     def __init__(self, message: str, status: Optional[int] = None,
                  detail: Optional[str] = None):
@@ -255,7 +261,7 @@ class BackendClient:
     #
     # roverhub-backend maps/merge_routes.py. The upload carries only the merge's
     # own fields (survey_id, kind, seed, seed_radius_m, g_new_raw, g_base_raw,
-    # parent_survey_id): any other is refused (400).
+    # parent_survey_id, lidar_mount): any other is refused (400).
 
     def _merges(self, map_id: str, floor: int) -> str:
         return "/maps/{}/floors/{}/merges".format(urllib.parse.quote(map_id, safe=""), int(floor))
@@ -318,11 +324,13 @@ class BackendClient:
             if status == "succeeded":
                 return job
             if status == "failed":
-                raise BackendError("the cloud could not make a map from the survey: {}".format(
+                raise BackendError("the cloud could not {}: {}".format(
+                    JOB_FAILED_WHAT.get(job.get("kind"), JOB_FAILED_WHAT["survey"]),
                     job.get("error") or "no reason given"))
             if clock() > deadline:
-                raise BackendError("the cloud's survey job {} did not finish in {:.0f} min "
-                                   "(last stage: {})".format(job_id, timeout_s / 60,
+                raise BackendError("the cloud's {} job {} did not finish in {:.0f} min "
+                                   "(last stage: {})".format(job.get("kind") or "survey", job_id,
+                                                             timeout_s / 60,
                                                              job.get("stage") or job.get("status")))
             self.sleep(poll_s)
 

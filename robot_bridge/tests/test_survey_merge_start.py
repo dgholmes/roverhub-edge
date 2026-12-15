@@ -455,3 +455,69 @@ async def test_a_pin_with_no_lidar_mount_is_refused(rig):
                                                          merge=True, seed=pin))
     assert err.value.code == "REJECTED_MERGE_NOT_PLACED"
     assert r.pipeline.calls == [] and r.c.state == "idle"
+
+
+# --- the final review's fixes -------------------------------------------------------
+
+
+async def test_the_mount_in_use_is_kept_for_the_upload(rig):
+    """E4 (X1): the mount that converted the located seed is kept in
+    survey.json, and REPROCESS_SURVEY hands the pipeline the mount in use, so
+    the upload can carry it (`lidar_mount`)."""
+    mount = (0.3, 0.1, math.radians(10.0))
+    r = rig(mount=mount)
+    await r.c.start(merge_params())
+    await settle(r.c, "recording")
+    doc = json.loads((r.root / "sv-m" / "survey.json").read_text())
+    assert doc["lidar_mount"] == {"x_m": pytest.approx(0.3), "y_m": pytest.approx(0.1),
+                                  "yaw_deg": pytest.approx(10.0)}
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-m", save=False))
+    await settle(r.c, "discarded")
+    recorded(r.root, survey_id="sv-p")
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-p", map_id="map-1", floor_index=2,
+                                                     merge=True))
+    given = r.pipeline.calls[-1][1]
+    assert given["lidar_mount"] == {"x_m": pytest.approx(0.3), "y_m": pytest.approx(0.1),
+                                    "yaw_deg": pytest.approx(10.0)}
+
+
+async def test_an_unexpected_error_before_the_pause_stops_nothing(rig):
+    """E6: the generic failure path only stops a recorder when the start got
+    as far as pausing the nav stack."""
+    r = rig()
+
+    async def broken(_params):
+        raise RuntimeError("boom")
+
+    r.c._locate = broken
+    await r.c.start(merge_params())
+    await settle(r.c, "failed")
+    assert "boom" in r.c.status.error
+    assert r.runner.stops == [] and "engage" not in r.order
+
+
+async def test_an_unexpected_error_after_the_pause_stops_the_recorder(rig):
+    class Broken(FakeRunner):
+        async def start(self, *a, **kw):
+            raise RuntimeError("boom")
+
+    r = rig(runner=Broken())
+    await r.c.start(merge_params())
+    await settle(r.c, "failed")
+    assert "engage" in r.order and r.runner.stops, "a paused start cleans its recorder up"
+    assert not r.pause.exists()
+
+
+async def test_a_flagged_windows_note_is_published_on_the_status(rig):
+    """E2: a window the legs flagged ends done with nothing uploaded; its
+    reason (the run's merge_note) reaches SurveyStatus."""
+    flagged = SimpleNamespace(map_id="map-1", moved_spots=None, error=None, merge_id=None,
+                              merge_note="the legs say the path slipped at 31 s", warnings=[])
+    r = rig(pipeline=RecordingPipeline(result=flagged))
+    recorded(r.root)
+    await r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1", map_id="map-1", floor_index=2,
+                                                     merge=True, window_start_s=10.0))
+    await settle(r.c, "done")
+    assert r.c.status.merge_note == "the legs say the path slipped at 31 s"
+    assert r.c.status.merge_id is None
+    assert r.published[-1].merge_note == "the legs say the path slipped at 31 s"
