@@ -55,6 +55,7 @@ from datetime import datetime, timezone
 from typing import Callable, NamedTuple, Optional
 
 from clock import clock_synced, utc_now
+from robot_network import WIFI_COMMAND_TYPES, params_for_ack
 from seen_ids import MAX_AGE_S, MAX_IDS, SeenIds
 from shared.schemas import commands as _commands
 from shared.schemas.commands import COMMAND_TTL_EXEMPT, Command, CommandStageEvent
@@ -170,7 +171,12 @@ class CommandIntake:
 
 
 def refuse(command: Command, reason: str, ack: Callable[[Command], None]) -> None:
-    """Ack a command the intake dropped as execution_failed with `reason`."""
+    """Ack a command the intake dropped as execution_failed with `reason`.
+    A WiFi command's params go out cut to their allow-list, as from
+    CommandSender.handle_command: an expired SAVE_WIFI carries a sealed
+    password (0.0.52)."""
+    if command.type in WIFI_COMMAND_TYPES:
+        command.params = params_for_ack(command.params)
     command.failure_reason = reason
     command.current_stage = "execution_failed"
     command.stages.append(CommandStageEvent(

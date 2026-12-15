@@ -1,0 +1,2 @@
+default via 10.0.12.1 dev wlP1p1s0 proto dhcp metric 600 
+default via 192.168.0.1 dev usb0 proto dhcp metric 700 

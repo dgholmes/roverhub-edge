@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import time
+from datetime import datetime
 from typing import Callable, List, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -30,6 +31,7 @@ from nav_link import CLEAR_COSTMAPS_TIMEOUT_S, NavLinkError, PlacedPose
 from nav_supervisor import nav_goal_gait
 from nav_zones import goal_zone_rejection
 from program_runner import UnknownStepKind, iter_steps
+from robot_network import WIFI_COMMAND_TYPES  # saved WiFi (0.0.52); shared with command_intake
 from route_checks import start_problem
 from safety_manager import NAV_OWNER_PREFIX, SafetyManager, mission_step_allowed
 from shared.schemas.commands import (
@@ -202,6 +204,25 @@ def _validated(model, params: Optional[dict], numeric: tuple):
         raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: {where}: {first['msg']}") from None
 
 
+def _recently_pending(record) -> bool:
+    """Whether a WifiChangeRecord / ModeSwitchRecord dict says a switch is
+    still under way: `requested` or `switching`, at most
+    WIFI_CHANGE_PENDING_S old. A record without a readable time is not."""
+    if not isinstance(record, dict) or record.get("outcome") not in ("requested", "switching"):
+        return False
+    at = record.get("at")
+    if isinstance(at, str):
+        try:
+            # Python 3.10 (the devices) reads no "Z" suffix.
+            at = datetime.fromisoformat(at[:-1] + "+00:00" if at.endswith("Z") else at)
+        except ValueError:
+            return False
+    if not isinstance(at, datetime) or at.tzinfo is None:
+        return False
+    age = (utc_now() - at).total_seconds()
+    return 0 <= age < WIFI_CHANGE_PENDING_S
+
+
 def _forbidden_step(steps: List[ProgramStep]) -> Optional[CommandStep]:
     """The first command step, at any depth, that a mission may not send
     (safety_manager.MISSION_FORBIDDEN_STEP_TYPES, or not wired), or None.
@@ -348,6 +369,9 @@ SITE_MOVE_LOCKED_COMMAND_TYPES = frozenset({
     # The connection mode switch restarts the bridge too (0.0.49).
     "SET_CONNECTION_MODE",
 })
+# A WiFi switch or a connection mode switch recorded `requested`/`switching`
+# this recently is still under way (roverhub-net's own PENDING_S).
+WIFI_CHANGE_PENDING_S = 120.0
 SITE_MOVING_REFUSAL = ("REJECTED_SITE_MOVING: the robot is moving to another site and its bridge is restarting "
                        "-- try again once it is back online there")
 
@@ -500,7 +524,25 @@ class CommandSender:
         idle_timeout_changed: Optional[Callable[[int], None]] = None,
         connection_mode=None,
         connection_mode_requested: Optional[Callable[[], None]] = None,
+        robot_network=None,
+        network_report: Optional[Callable[[], Optional[dict]]] = None,
+        network_changed: Optional[Callable[[], None]] = None,
     ):
+        # Saved WiFi (SAVE_WIFI / FORGET_WIFI / SWITCH_WIFI, 0.0.52;
+        # robot_network.RobotNetwork): what asks the root helper roverhub-net
+        # for a change; the latest NetworkReport (network_status.report),
+        # for which network is in use and in range; and main's hook that
+        # reads the network again and re-publishes the registration once a
+        # change is asked for. None refuses all three
+        # REJECTED_WIFI_UNAVAILABLE.
+        self._robot_network = robot_network
+        self._network_report = network_report
+        self._network_changed = network_changed
+        # The full params of a WiFi command being handled, by command_id:
+        # command.params itself carries only params_for_ack's allow-list, so
+        # no stage event (each publishes the whole command) carries the
+        # sealed password. Dropped when the command ends.
+        self._wifi_params: dict = {}
         # The robot's connection mode (SET_CONNECTION_MODE, 0.0.49;
         # connection_mode.ConnectionMode): what asks roverhub-mode for a
         # switch, and main's hook that sends the registration again once one
@@ -872,7 +914,24 @@ class CommandSender:
 
         `on_ack` replaces the constructor's handler for this call only. Mission
         steps pass a no-op, so the run's internal commands never reach the ack
-        topic; they read their outcome off the returned command instead."""
+        topic; they read their outcome off the returned command instead.
+
+        A WiFi command's params are cut to an allow-list before its first
+        stage event goes out (robot_network.params_for_ack): every ack
+        publishes the whole command, and SAVE_WIFI's sealed password must
+        reach the root helper's stdin and nothing else."""
+        if command.type not in WIFI_COMMAND_TYPES:
+            return await self._handle_command(command, on_ack)
+        from robot_network import params_for_ack
+
+        self._wifi_params[command.command_id] = command.params
+        command.params = params_for_ack(command.params)
+        try:
+            return await self._handle_command(command, on_ack)
+        finally:
+            self._wifi_params.pop(command.command_id, None)
+
+    async def _handle_command(self, command: Command, on_ack: Optional[AckHandler] = None) -> Command:
         ack = on_ack if on_ack is not None else self._on_ack
         # Someone is using the robot: Greeter mode holds off for a while
         # (greeter.OPERATOR_QUIET_S), whether or not they took control. Not
@@ -1718,6 +1777,9 @@ class CommandSender:
             command.result = await self._set_idle_timeout(params)
         elif command.type == "SET_CONNECTION_MODE":
             command.result = await self._set_connection_mode(params)
+        elif command.type in WIFI_COMMAND_TYPES:
+            # The full params, sealed password included (handle_command).
+            command.result = await self._wifi_command(command, self._wifi_params.get(command.command_id, params))
         else:
             raise RuntimeError(f"unsupported command type for this build: {command.type}")
 
@@ -2150,13 +2212,14 @@ class CommandSender:
 
     # -- "Move to site" (0.0.29) ---------------------------------------------
 
-    def connection_mode_busy_reason(self) -> Optional[str]:
+    def connection_mode_busy_reason(self, doing: str = "switching the robot's connection mode") -> Optional[str]:
         """Why the connection mode may not be switched now, or None. The
         switch restarts the bridge onto another broker, so the robot must be
         idle, as for a site move (_set_site): no E-Stop latch, no mission run
         (running or paused), no walk or take-over, nobody holding control --
-        the sender included -- no survey and no map being sent."""
-        tail = " before switching the robot's connection mode"
+        the sender included -- no survey and no map being sent. SWITCH_WIFI
+        (0.0.52) asks the same, with its own `doing` in the words."""
+        tail = f" before {doing}"
         if self._site_moving:
             return SITE_MOVING_REFUSAL
         if self._safety.estop_active:
@@ -2207,9 +2270,18 @@ class CommandSender:
             raise SdkExecutionError(
                 "REJECTED_MODE_SWITCH_UNAVAILABLE: the console's switch is not installed on this device -- "
                 "re-run scripts/install_cloud_mode.sh there, then restart the bridge (guide 27)")
+        # A WiFi switch under way (0.0.52) would race this one: both move the
+        # robot's link. Read off the loop before the busy check, so from the
+        # busy check to the request below there is still no await.
+        net = self._robot_network
+        wifi_last = await asyncio.to_thread(net.last_change) if net is not None else None
         busy = self.connection_mode_busy_reason()
         if busy is not None:
             raise SdkExecutionError(busy)
+        if _recently_pending(wifi_last):
+            raise SdkExecutionError(
+                "REJECTED_WIFI_CHANGE_PENDING: a WiFi switch is under way -- wait until it is done before "
+                "switching the robot's connection mode")
         from connection_mode import ModeSwitchRefused
 
         try:
@@ -2222,6 +2294,172 @@ class CommandSender:
             except Exception:  # noqa: BLE001 -- the switch is scheduled either way
                 logger.exception("publishing the registration after a mode switch request failed")
         return {"mode": mode, "switching": True, "message": message}
+
+    # -- Saved WiFi (0.0.52) ---------------------------------------------------
+
+    async def _wifi_command(self, command: Command, params: Optional[dict]) -> dict:
+        """SAVE_WIFI, FORGET_WIFI, SWITCH_WIFI: checked here, then asked of
+        the root helper (robot_network.RobotNetwork.request), whose own
+        refusal code passes through. Nothing of `params` is logged, and no
+        refusal echoes the sealed password. `initiated_by` comes from the
+        command (the server sets it), never from params."""
+        from robot_network import NOT_SET_UP, WifiRefused
+
+        names = {"SAVE_WIFI": "SaveWifiParams", "FORGET_WIFI": "ForgetWifiParams",
+                 "SWITCH_WIFI": "SwitchWifiParams"}
+        model = getattr(_commands_schema, names[command.type], None)
+        if model is None:
+            raise SdkExecutionError(
+                "REJECTED_WIFI_UNAVAILABLE: this robot's shared/ is older than 0.0.52 -- "
+                "update the device's shared/ with update_edge.sh")
+        request = _validated(model, params, ())
+        net = self._robot_network
+        if net is None or not getattr(net, "console_wifi", False):
+            raise SdkExecutionError(f"REJECTED_WIFI_UNAVAILABLE: {NOT_SET_UP}")
+        by = command.initiated_by if command.initiated_by and command.initiated_by != "unknown" else None
+        try:
+            if command.type == "SAVE_WIFI":
+                result = await self._save_wifi(net, request, command.robot_id, by)
+            elif command.type == "FORGET_WIFI":
+                result = await self._forget_wifi(net, request, by)
+            else:
+                result = await self._switch_wifi(net, request, by)
+        except WifiRefused as exc:
+            raise SdkExecutionError(str(exc)) from None
+        if self._network_changed is not None:
+            try:
+                self._network_changed()
+            except Exception:  # noqa: BLE001 -- the change is asked for either way
+                logger.exception("reading the network again after a WiFi change failed")
+        return result
+
+    async def _save_wifi(self, net, request, robot_id: str, by: Optional[str]) -> dict:
+        """Saving moves nothing and activates nothing: allowed while busy. A
+        password sealed to a key this robot no longer holds is refused here,
+        before the helper (which checks again, by opening it)."""
+        op = {"op": "add", "ssid": request.ssid, "security": request.security, "hidden": request.hidden,
+              "robot_id": robot_id, "initiated_by": by}
+        if request.sealed is not None:
+            key = await asyncio.to_thread(net.wifi_key)
+            if key is None:
+                raise SdkExecutionError(
+                    "REJECTED_WIFI_UNAVAILABLE: this robot has no WiFi key to open a password with -- "
+                    "guide 28 §2")
+            if key["kid"] != request.sealed.kid:
+                raise SdkExecutionError(
+                    "REJECTED_WIFI_KEY_CHANGED: the password was sealed to a key this robot no longer holds "
+                    "-- reload the console and add the network again")
+            op["sealed"] = request.sealed.model_dump()
+        await net.request(op)
+        logger.warning("WiFi network %r saved from the console by %s", request.ssid, by or "unknown")
+        return {"saved": request.ssid}
+
+    def _latest_network(self) -> Optional[dict]:
+        source = self._network_report
+        try:
+            report = source() if source is not None else None
+        except Exception:  # noqa: BLE001
+            report = None
+        return report if isinstance(report, dict) else None
+
+    @staticmethod
+    def _saved_entry(report: Optional[dict], ssid: str) -> Optional[dict]:
+        for entry in (report or {}).get("saved_wifi") or ():
+            if isinstance(entry, dict) and entry.get("ssid") == ssid:
+                return entry
+        return None
+
+    async def _forget_wifi(self, net, request, by: Optional[str]) -> dict:
+        """Never the network in use: forgetting it would drop the link the
+        console reaches the robot on. Allowed while busy otherwise."""
+        report = self._latest_network()
+        entry = self._saved_entry(report, request.ssid)
+        connected = ((report or {}).get("wifi") or {}).get("ssid")
+        if (entry is not None and entry.get("in_use")) or connected == request.ssid:
+            raise SdkExecutionError(
+                f"REJECTED_WIFI_IN_USE: the robot is using {request.ssid!r} now -- switch it to another "
+                "network first")
+        await net.request({"op": "remove", "ssid": request.ssid, "initiated_by": by})
+        logger.warning("WiFi network %r forgotten from the console by %s", request.ssid, by or "unknown")
+        return {"forgotten": request.ssid}
+
+    def _mode_switch_pending(self) -> bool:
+        switch = self._connection_mode
+        if switch is None:
+            return False
+        try:
+            last = (switch.report() or {}).get("last_switch")
+        except Exception:  # noqa: BLE001
+            return False
+        return _recently_pending(last)
+
+    @staticmethod
+    async def _in_range_now(net, ssid: str) -> bool:
+        """Whether a fresh helper scan sees `ssid`. False when the helper
+        cannot scan (unavailable, refused, or an odd reply): then the
+        report's answer, not in range, stands."""
+        from robot_network import WifiRefused
+
+        try:
+            reply = await net.request({"op": "scan"})
+        except WifiRefused:
+            return False
+        networks = reply.get("networks") if isinstance(reply, dict) else None
+        if not isinstance(networks, list):
+            return False
+        return any(isinstance(n, dict) and n.get("ssid") == ssid for n in networks)
+
+    async def _switch_wifi(self, net, request, by: Optional[str]) -> dict:
+        """Only from an idle robot (connection_mode_busy_reason: the link
+        drops for 10-30 s), only to a saved network in range, and never while
+        a WiFi change or a connection mode switch is under way. The helper
+        schedules the change 5 s later in its own unit, so this ack gets out
+        first; the outcome reaches the console in wifi_last_change."""
+        # The file reads first: from the busy check to the helper's request
+        # there is no await, so nothing can take the robot in between.
+        mode_pending = await asyncio.to_thread(self._mode_switch_pending)
+        wifi_last = await asyncio.to_thread(net.last_change)
+        busy = self.connection_mode_busy_reason("switching the robot's WiFi")
+        if busy is not None:
+            raise SdkExecutionError(busy)
+        if mode_pending:
+            raise SdkExecutionError(
+                "REJECTED_WIFI_CHANGE_PENDING: the robot's connection mode is being switched -- wait until it "
+                "is done")
+        if _recently_pending(wifi_last):
+            raise SdkExecutionError(
+                "REJECTED_WIFI_CHANGE_PENDING: a WiFi switch is under way -- wait until it is done")
+        report = self._latest_network()
+        if report is None or report.get("saved_wifi") is None:
+            raise SdkExecutionError(
+                "REJECTED_WIFI_NOT_IN_RANGE: the robot has not reported which networks are in range yet -- "
+                "try again in a few seconds")
+        entry = self._saved_entry(report, request.ssid)
+        if entry is None:
+            raise SdkExecutionError(f"REJECTED_WIFI_NOT_SAVED: {request.ssid!r} is not saved on this robot")
+        if entry.get("in_use"):
+            raise SdkExecutionError(f"REJECTED_INVALID_PARAMS: the robot is already on {request.ssid!r}")
+        if not entry.get("in_range"):
+            # The report's range is the last 10 s read of a scan NetworkManager
+            # ran by itself, which can be minutes old. Ask for one fresh scan
+            # (the helper caps it at 12 s) and decide from that. Only names,
+            # signal and security come back; nothing of it is logged or acked.
+            if not await self._in_range_now(net, request.ssid):
+                raise SdkExecutionError(
+                    f"REJECTED_WIFI_NOT_IN_RANGE: {request.ssid!r} is not in range of the robot")
+            # The scan awaited: check again, with no await from the busy
+            # check to the request (the file read goes first, off the loop).
+            mode_pending = await asyncio.to_thread(self._mode_switch_pending)
+            busy = self.connection_mode_busy_reason("switching the robot's WiFi")
+            if busy is not None:
+                raise SdkExecutionError(busy)
+            if mode_pending:
+                raise SdkExecutionError(
+                    "REJECTED_WIFI_CHANGE_PENDING: the robot's connection mode is being switched -- wait until "
+                    "it is done")
+        await net.request({"op": "switch", "ssid": request.ssid, "initiated_by": by})
+        logger.warning("WiFi switch to %r requested from the console by %s", request.ssid, by or "unknown")
+        return {"switching": True, "ssid": request.ssid}
 
     async def _set_site(self, params: dict) -> dict:
         """SET_SITE: move this robot to another site of the organisation.

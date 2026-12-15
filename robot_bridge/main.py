@@ -27,6 +27,8 @@ from command_sender import CommandSender
 from config import BridgeConfig
 from connection_manager import ConnectionManager, real_mqtt_client_factory
 from connection_mode import ConnectionMode, ModePaths
+from network_status import NetworkStatus
+from robot_network import RobotNetwork, payload_for_log
 from dobot_adapter import DobotAdapter, real_client_factory, real_dds_middleware_factory
 from drive_channel import DriveChannel
 from floors import active_placements
@@ -1153,6 +1155,30 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         logger.info("connection mode: %s; the console cannot switch it (no sudoers rule for roverhub-mode, "
                     "guide 27)", connection_mode.mode())
     connection.connection_mode_source = connection_mode.report
+    # Saved WiFi (0.0.52): SAVE_WIFI / FORGET_WIFI / SWITCH_WIFI go to the
+    # root helper roverhub-net. Whether sudo lets this bridge ask it is
+    # checked once, here, off the loop (a sudo subprocess), as for modes.
+    robot_network = RobotNetwork()
+    if await asyncio.to_thread(robot_network.check_console_wifi):
+        logger.info("saved WiFi: the console can change this robot's networks")
+    else:
+        logger.info("saved WiFi: the console cannot change this robot's networks (no sudoers rule for "
+                    "roverhub-net, guide 28 §2)")
+    # How the device reaches its console (0.0.51): read off the loop by one
+    # periodic task, published from the cache in every registration.
+    network_status = NetworkStatus(
+        connection.broker_local_addr, config.lte_status_source, config.lte_status_url,
+        lte_iface=config.lte_interface or None, robot_network=robot_network)
+    connection.network_source = network_status.report
+
+    async def network_refresh_loop() -> None:
+        while True:
+            try:
+                await network_status.refresh()
+            except Exception:  # noqa: BLE001 -- refresh never raises; belt and braces
+                logger.exception("network status refresh failed")
+            await asyncio.sleep(10.0)
+
     connection.connect()
 
     def publish_registration() -> None:
@@ -1164,6 +1190,20 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             connection.publish_registration(adapter.robot_type, host=host_static)
 
     publish_registration()
+
+    # After a WiFi change is asked for: read the network again and publish,
+    # so the console sees the saved list or `requested` without waiting for
+    # the next 10 s read. Kept referenced until done.
+    network_reads: set = set()
+
+    def network_changed() -> None:
+        async def read_and_publish() -> None:
+            await network_status.refresh()
+            publish_registration()
+
+        task = asyncio.get_running_loop().create_task(read_and_publish())
+        network_reads.add(task)
+        task.add_done_callback(network_reads.discard)
 
     # Surveying from the console (survey_controller.py, 0.0.23): the lidar
     # lent by the nav stack, the recording, the live map and the post-survey
@@ -1598,6 +1638,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
         # Retained, so the console the robot is about to leave keeps where it
         # went (last_switch: requested) after the bridge has gone.
         connection_mode_requested=publish_registration,
+        robot_network=robot_network,
+        network_report=network_status.report,
+        network_changed=network_changed,
     )
     # The stairs controller (spec 2026-12-10): off unless STAIRS_ENABLED=true.
     # Its staircases come from the map's own staircases.json beside zones.json.
@@ -1840,7 +1883,9 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
                 initiated_by=data.get("initiated_by", "unknown"),
             )
         except Exception:
-            logger.warning("dropping unparseable command payload: %r", payload)
+            # Never verbatim: a SAVE_WIFI carries a sealed password, and a
+            # device whose shared/ predates it lands here (0.0.52).
+            logger.warning("dropping unparseable command payload: %s", payload_for_log(payload))
             return
         admission = intake.admit(data)  # repeats refused; expired refused once the clock syncs (command_intake)
         if not admission.run:
@@ -1963,6 +2008,7 @@ async def run(config: BridgeConfig | None = None, client_factory=None, mqtt_clie
             refresh_status(set_status, drive_stop),
             reader.run_forever(),
             heartbeat.run_forever(),
+            network_refresh_loop(),
             # Marks the robot link down on a stuck read, and brings a down link
             # back with backoff (robot_link.py).
             robot_link.run(drive_stop),

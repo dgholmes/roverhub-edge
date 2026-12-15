@@ -1014,3 +1014,56 @@ def test_a_real_client_reconnects_after_no_route_to_host():
         client.disconnect()
         client.loop_stop()
         broker.close()
+
+
+# --- network report (0.0.51) --------------------------------------------------
+
+_NETWORK_REPORT = {
+    "in_use": "wifi", "via_tunnel": False,
+    "wifi": {"ssid": "lab", "signal_pct": 71, "band_ghz": 5.0},
+    "lte": None, "measured_at": "2026-12-14T03:00:00Z",
+}
+
+
+def test_registration_carries_network(make_config):
+    from shared.schemas.bridge_status import BridgeRegistration
+
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+    manager.network_source = lambda: dict(_NETWORK_REPORT)
+    manager.publish_registration("quad")
+    published = json.loads(fake.published[0][1])
+    assert published["network"] == _NETWORK_REPORT
+    assert BridgeRegistration.model_validate(published).network.in_use == "wifi"
+
+
+def test_registration_network_defaults_to_none(make_config):
+    fake = _FakeMqttClient()
+    ConnectionManager(make_config(), lambda: fake).publish_registration("quad")
+    assert json.loads(fake.published[0][1])["network"] is None
+
+
+def test_registration_network_source_raising_is_none(make_config):
+    fake = _FakeMqttClient()
+    manager = ConnectionManager(make_config(), lambda: fake)
+
+    def boom():
+        raise RuntimeError("nmcli exploded")
+
+    manager.network_source = boom
+    manager.publish_registration("quad")
+    assert len(fake.published) == 1
+    assert json.loads(fake.published[0][1])["network"] is None
+
+
+def test_broker_local_addr_is_the_socket_host(make_config):
+    fake = _SocketedMqttClient(sockname=("10.0.12.101", 54321))
+    assert ConnectionManager(make_config(), lambda: fake).broker_local_addr() == "10.0.12.101"
+
+
+def test_broker_local_addr_is_none_when_not_connected(make_config):
+    fake = _SocketedMqttClient(error=OSError("not connected"))
+    assert ConnectionManager(make_config(), lambda: fake).broker_local_addr() is None
+    fake2 = _FakeMqttClient()
+    fake2.socket = lambda: None
+    assert ConnectionManager(make_config(), lambda: fake2).broker_local_addr() is None

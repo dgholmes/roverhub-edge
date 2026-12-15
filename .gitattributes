@@ -11,6 +11,7 @@ scripts/roverhub-mode text eol=lf
 deploy/90-roverhub-wg-roam text eol=lf
 deploy/roverhub-wg-watch text eol=lf
 *.timer         text eol=lf
+scripts/roverhub-net text eol=lf
 *.service       text eol=lf
 
 # Executable Python under scripts/ has a shebang and is run directly on the

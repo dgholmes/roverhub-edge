@@ -46,6 +46,21 @@ The robot's own links (ROBOT_SUBNETS: the robot at 192.168.5.x, the Jetson's
 lidar at 192.168.1.x) are never touched: they have no default route, and an
 interface with an address there is never taken for LTE.
 
+THE WIFI CHECK (WIFI_CHECK, default `ping`). With `reach` -- which
+scripts/install_robot_network.sh turns on, and saved WiFi from the console
+needs -- WiFi is good when a TCP handshake through the WiFi interface reaches
+a console (reach.py, the one check: the broker itself on the LAN, or the
+server's public 443 when the broker is inside the tunnel). The gateway ping
+still runs and is logged, but does not decide. The TCP check runs alongside
+the pings; its 2 s bound (spec 8.4) makes a round on a WiFi that drops
+everything about 2 s, so failing over takes about 6 s with FAIL_AFTER=3
+instead of 3 s -- still inside the bridge's 10 s cloud-loss grace. A check
+still running after that counts as failed. When no console address
+can be read (no CLOUD_MQTT_URL, or a tunnel broker with no Endpoint), the ping
+decides that round. Cloud mode's handshake check applies on top of either.
+As root, reach.py is loaded from /usr/local/lib/roverhub/reach.py only, so a
+missing copy leaves the ping deciding, with an error in the journal.
+
 It never touches NetworkManager or netplan, so it works the same on the Jetson
 (NetworkManager) and the Pi (networkd). Stopping the service removes its route,
 which hands routing straight back to the system's own defaults.
@@ -64,6 +79,7 @@ server checks, written by scripts/install_cloud_mode.sh) is laid over them;
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -71,10 +87,11 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger("roverhub-net-failover")
 
@@ -103,6 +120,7 @@ class Settings:
     wifi_require_wg_handshake: str = ""   # "" = off; else the WireGuard interface (wg0)
     wg_handshake_max_age_s: int = 180
     wg_udp_blocked_hold_s: int = 600
+    wifi_check: str = "ping"              # "ping" (a target answers) | "reach" (reach.py: TCP to a console)
 
     @classmethod
     def from_env(cls, env: Optional[Dict[str, str]] = None) -> "Settings":
@@ -146,6 +164,9 @@ class Settings:
             raise ValueError(f"WIFI_REQUIRE_WG_HANDSHAKE must be an interface name, got {s.wifi_require_wg_handshake!r}")
         s.wg_handshake_max_age_s = number("WG_HANDSHAKE_MAX_AGE_S", s.wg_handshake_max_age_s, int, 60, 900)
         s.wg_udp_blocked_hold_s = number("WG_UDP_BLOCKED_HOLD_S", s.wg_udp_blocked_hold_s, int, 0, 3600)
+        s.wifi_check = env.get("WIFI_CHECK", "").strip() or s.wifi_check
+        if s.wifi_check not in ("ping", "reach"):
+            raise ValueError(f"WIFI_CHECK must be ping or reach, got {s.wifi_check!r}")
         return s
 
 
@@ -456,7 +477,81 @@ def look(settings: Settings) -> Snapshot:
     )
 
 
-def probe(settings: Settings, snap: Snapshot) -> Dict[str, bool]:
+# --------------------------------------------------------------------------- "WiFi reaches a console"
+
+REACH_INSTALLED = Path("/usr/local/lib/roverhub/reach.py")
+REACH_TIMEOUT_S = 2.0   # reach.py's own connect bound; a round waits this + 1 at most
+REACH_CACHE_S = 10.0    # a successful check is reused this long (one connect per 10 s)
+
+Reacher = Callable[[str], Optional[bool]]
+
+
+def _is_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)  # Windows has none: not root (tests)
+    return geteuid is not None and geteuid() == 0
+
+
+def load_reach():
+    """reach.py, loaded by path. As root, only the installed copy
+    (scripts/install_robot_network.sh), and only if it is root-owned and not
+    group/world-writable: this runs as root. Not as root (--check, tests), the
+    copy beside this file after it. None if neither loads."""
+    candidates = [REACH_INSTALLED]
+    if not _is_root():
+        candidates.append(Path(os.path.realpath(__file__)).parent / "reach.py")
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if _is_root() and (st.st_uid != 0 or st.st_mode & 0o022):
+            logger.error("%s is not root-owned and closed to others: not loaded", path)
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("roverhub_reach", str(path))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            logger.exception("could not load %s", path)
+    return None
+
+
+def reacher_from(module, monotonic: Callable[[], float] = time.monotonic,
+                 cache_s: float = REACH_CACHE_S) -> Reacher:
+    """reach.py as one call per round: True/False from the TCP connect, None
+    when no console address can be read (the check cannot run). A success is
+    reused for cache_s seconds (monotonic clock), so a healthy WiFi costs one
+    TCP connect every 10 s rather than one a second; a failure is never
+    cached, so it is checked again the next round."""
+    ok_at: Dict[str, float] = {}
+
+    def reacher(iface: str) -> Optional[bool]:
+        last = ok_at.get(iface)
+        if last is not None and 0 <= monotonic() - last < cache_s:
+            return True
+        ok_at.pop(iface, None)
+        try:
+            target = module.console_target_from_device()
+        except Exception:
+            logger.debug("console target unreadable", exc_info=True)
+            return None
+        if target is None:
+            return None
+        ok = bool(module.tcp_through(iface, target[0], target[1]))
+        if ok:
+            ok_at[iface] = monotonic()
+        return ok
+    return reacher
+
+
+def probe(settings: Settings, snap: Snapshot,
+          ping_runner: Optional[Callable[[Dict[str, List[List[str]]], int], Dict[str, bool]]] = None,
+          reacher: Optional[Reacher] = None) -> Dict[str, Optional[bool]]:
+    """One round. `wifi` and `lte` decide; `wifi_ping` and `wifi_reach` (None:
+    not run, or no console address) are what the WiFi's two checks said. With
+    WIFI_CHECK=reach the TCP check runs in a thread alongside the pings and
+    decides the WiFi whenever it has an answer."""
     jobs: Dict[str, List[List[str]]] = {WIFI: [], LTE: []}
     if snap.wifi and snap.wifi_route:
         for t in targets_for(settings.wifi_probe_targets, snap.wifi_route.via):
@@ -464,7 +559,30 @@ def probe(settings: Settings, snap: Snapshot) -> Dict[str, bool]:
     if snap.lte and snap.lte_route:
         for t in targets_for(settings.lte_probe_targets, snap.lte_route.via):
             jobs[LTE].append(ping_cmd(snap.lte, t, settings.probe_timeout_s))
-    return probe_many(jobs, settings.probe_timeout_s)
+    reach_box: Dict[str, Optional[bool]] = {}
+    thread = None
+    if settings.wifi_check == "reach" and reacher is not None and snap.wifi and snap.wifi_route:
+        wifi = snap.wifi
+
+        def run_reach() -> None:
+            try:
+                reach_box["ok"] = reacher(wifi)
+            except Exception:
+                logger.debug("reach check failed", exc_info=True)
+        thread = threading.Thread(target=run_reach, name="reach", daemon=True)
+        thread.start()
+    ok = (ping_runner or probe_many)(jobs, settings.probe_timeout_s)
+    if thread is not None:
+        thread.join(REACH_TIMEOUT_S + 1)
+        if thread.is_alive():
+            # Stuck (a name that does not resolve): failed, never "no target",
+            # or the gateway ping would pass an uplinkless WiFi.
+            reach_box["ok"] = False
+    reach_ok = reach_box.get("ok")
+    wifi_ok = ok[WIFI]
+    if settings.wifi_check == "reach" and reach_ok is not None:
+        wifi_ok = bool(reach_ok)
+    return {WIFI: wifi_ok, LTE: ok[LTE], "wifi_ping": ok[WIFI], "wifi_reach": reach_ok}
 
 
 def rp_filter(iface: str, proc: Path = Path("/proc/sys/net/ipv4/conf")) -> Optional[int]:
@@ -510,9 +628,19 @@ def check(settings: Settings) -> int:
     print(f"LTE interface  : {snap.lte or 'NOT FOUND (no modem / tethered phone with a default route)'}"
           f"{'' if settings.lte_iface or not snap.lte else ' (detected)'}")
     print(f"  default route: {snap.lte_route or 'none'}")
-    ok = probe(settings, snap)
-    print(f"WiFi probe     : {'answering' if ok[WIFI] else 'NOT answering'} "
+    module = load_reach() if settings.wifi_check == "reach" else None
+    ok = probe(settings, snap, reacher=reacher_from(module) if module is not None else None)
+    print(f"WiFi ping      : {'answering' if ok['wifi_ping'] else 'NOT answering'} "
           f"({' '.join(targets_for(settings.wifi_probe_targets, snap.wifi_route.via if snap.wifi_route else None)) or 'no targets'})")
+    if settings.wifi_check == "reach":
+        if module is None:
+            print(f"WiFi reach     : reach.py NOT installed ({REACH_INSTALLED}): the ping decides")
+        else:
+            target = module.console_target_from_device()
+            where = f"TCP {target[0]}:{target[1]}" if target else "no console address known: the ping decides"
+            said = {True: "reaches a console", False: "does NOT reach a console", None: "not run"}[ok["wifi_reach"]]
+            print(f"WiFi reach     : {said} ({where}{'' if _is_root() else '; needs root to bind the WiFi'})")
+    print(f"WiFi decides   : {'good' if ok[WIFI] else 'failed'} (WIFI_CHECK={settings.wifi_check})")
     print(f"LTE probe      : {'answering' if ok[LTE] else 'NOT answering'} "
           f"({' '.join(settings.lte_probe_targets)})")
     if settings.wifi_require_wg_handshake:
@@ -559,6 +687,15 @@ class Service:
         self.gate: Optional[HandshakeGate] = (
             HandshakeGate(settings.wg_handshake_max_age_s, settings.wg_udp_blocked_hold_s)
             if settings.wifi_require_wg_handshake else None)
+        self.reacher: Optional[Reacher] = None
+        if settings.wifi_check == "reach":
+            module = load_reach()
+            if module is None:
+                logger.error("WIFI_CHECK=reach but %s is not installed (scripts/install_robot_network.sh): "
+                             "the ping decides", REACH_INSTALLED)
+            else:
+                self.reacher = reacher_from(module)
+        self.last_checks: Optional[tuple] = None
 
     def tick(self) -> None:
         snap = look(self.s)
@@ -569,8 +706,14 @@ class Service:
             if strict:
                 logger.warning("strict rp_filter on %s: the standby link's probes will look dead (guide 21)",
                                ", ".join(strict))
-        ok = probe(self.s, snap)
+        ok = probe(self.s, snap, reacher=self.reacher)
         wifi_ok = ok[WIFI]
+        if self.reacher is not None and (ok["wifi_ping"], ok["wifi_reach"]) != self.last_checks:
+            self.last_checks = (ok["wifi_ping"], ok["wifi_reach"])
+            said = {True: "reaches a console", False: "does NOT reach a console",
+                    None: "not run or no console address known (the ping decides)"}[ok["wifi_reach"]]
+            logger.info("WiFi check: TCP %s; gateway ping %s", said,
+                        "answers" if ok["wifi_ping"] else "does not answer")
         handshake = None
         if self.gate is not None:
             now = time.time()
@@ -579,7 +722,8 @@ class Service:
                 handshake = read_latest_handshake(self.s.wifi_require_wg_handshake)
             wifi_ok = self.gate.wifi_ok(before, ok[WIFI], handshake, now)
             if self.gate.stale and self.decider.wifi_fails == 0:
-                logger.warning("WiFi answers ping but WireGuard (%s) last shook hands %s: counting it failed",
+                logger.warning("WiFi %s but WireGuard (%s) last shook hands %s: counting it failed",
+                               "reaches a console over TCP" if self.s.wifi_check == "reach" else "answers ping",
                                self.s.wifi_require_wg_handshake, self.gate.describe(handshake, now))
         mode = self.decider.update(wifi_ok, ok[LTE])
         if self.gate is not None:
@@ -598,7 +742,8 @@ class Service:
                 logger.error("route change failed (%s): %s", " ".join(cmd), result.stderr.strip())
         write_state(self.s.state_file, {
             "time": time.time(), "mode": mode, "reason": self.decider.reason,
-            "wifi": snap.wifi, "lte": snap.lte, "wifi_ok": wifi_ok, "wifi_ping_ok": ok[WIFI],
+            "wifi": snap.wifi, "lte": snap.lte, "wifi_ok": wifi_ok, "wifi_ping_ok": ok["wifi_ping"],
+            "wifi_check": self.s.wifi_check, "wifi_reach_ok": ok["wifi_reach"],
             "lte_ok": ok[LTE], "route": describe(want),
             **({"wg_handshake": handshake, "wg_stale": self.gate.stale,
                 "wg_udp_blocked_until": self.gate.blocked_until} if self.gate is not None else {}),

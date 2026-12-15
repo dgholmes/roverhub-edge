@@ -1,0 +1,1 @@
+*:wifi_PICT:79:5240 MHz

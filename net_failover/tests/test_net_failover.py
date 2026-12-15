@@ -347,3 +347,295 @@ def test_mode_word_tolerates_crlf_and_blanks(tmp_path):
 def test_env_file_parser_reads_what_systemd_reads():
     text = "# c\n; c\n\nA=1\nB = \"two words\"\nexport C='x'\nD\nE=\n"
     assert parse_env_file(text) == {"A": "1", "B": "two words", "C": "x", "E": ""}
+
+
+# --------------------------------------------------------------------------- WIFI_CHECK
+
+import net_failover as nf  # noqa: E402
+
+WIFI_ROUTE = Route(dev="wlP1p1s0", via="10.0.12.1", metric=600)
+LTE_ROUTE = Route(dev="usb0", via="192.168.0.1", metric=700)
+SNAP = nf.Snapshot(wifi="wlP1p1s0", lte="usb0", wifi_route=WIFI_ROUTE, lte_route=LTE_ROUTE,
+                   routes=[WIFI_ROUTE, LTE_ROUTE])
+
+
+def _pings(wifi, lte=True):
+    calls = []
+
+    def runner(jobs, timeout_s):
+        calls.append(jobs)
+        return {nf.WIFI: wifi, nf.LTE: lte}
+    runner.calls = calls
+    return runner
+
+
+def _reacher(result):
+    calls = []
+
+    def reacher(iface):
+        calls.append(iface)
+        return result
+    reacher.calls = calls
+    return reacher
+
+
+def test_wifi_check_defaults_to_ping_and_refuses_other_words():
+    assert Settings.from_env({}).wifi_check == "ping"
+    assert Settings.from_env({"WIFI_CHECK": " reach "}).wifi_check == "reach"
+    with pytest.raises(ValueError):
+        Settings.from_env({"WIFI_CHECK": "tcp"})
+
+
+def test_ping_mode_unchanged():
+    s = Settings.from_env({})
+    for ping in (True, False):
+        reacher = _reacher(not ping)
+        ok = nf.probe(s, SNAP, ping_runner=_pings(ping), reacher=reacher)
+        assert ok[WIFI] is ping and ok[LTE] is True
+        assert reacher.calls == []          # never even asked
+
+
+def test_uplinkless_wifi_fails():
+    # rover_WIFI: the gateway answers ping, nothing answers TCP.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    ok = nf.probe(s, SNAP, ping_runner=_pings(True), reacher=_reacher(False))
+    assert ok[WIFI] is False
+    assert ok["wifi_ping"] is True and ok["wifi_reach"] is False
+
+
+def test_windows_dev_pc_without_ping_is_good():
+    # The office: the gateway drops ping, TCP to the dev PC's 1884 succeeds.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    reacher = _reacher(True)
+    ok = nf.probe(s, SNAP, ping_runner=_pings(False), reacher=reacher)
+    assert ok[WIFI] is True and ok["wifi_ping"] is False
+    assert reacher.calls == ["wlP1p1s0"]
+
+
+def test_reach_with_no_target_falls_back_to_ping():
+    # None = no console address could be read: the check cannot run, so the
+    # ping decides rather than holding the robot on LTE for good.
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    for ping in (True, False):
+        ok = nf.probe(s, SNAP, ping_runner=_pings(ping), reacher=_reacher(None))
+        assert ok[WIFI] is ping and ok["wifi_reach"] is None
+
+
+def test_reach_not_run_without_a_wifi_route():
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    snap = nf.Snapshot(wifi="wlP1p1s0", lte="usb0", wifi_route=None, lte_route=LTE_ROUTE, routes=[LTE_ROUTE])
+    reacher = _reacher(True)
+    ok = nf.probe(s, snap, ping_runner=_pings(False), reacher=reacher)
+    assert ok[WIFI] is False and reacher.calls == []
+
+
+def test_reach_runs_alongside_the_pings():
+    # One round costs one timeout, not ping + connect.
+    import threading
+    started = threading.Event()
+
+    def reacher(iface):
+        started.set()
+        return True
+
+    def runner(jobs, timeout_s):
+        assert started.wait(2), "the TCP check should already be running while the pings wait"
+        return {nf.WIFI: False, nf.LTE: True}
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    assert nf.probe(s, SNAP, ping_runner=runner, reacher=reacher)[WIFI] is True
+
+
+def test_handshake_gate_applies_on_top_of_reach():
+    # Cloud mode: TCP to the server's 443 passes, the tunnel's UDP does not.
+    g = HandshakeGate(max_age_s=180, hold_s=600)
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    ok = nf.probe(s, SNAP, ping_runner=_pings(False), reacher=_reacher(True))
+    g.wifi_ok(WIFI, ok[WIFI], 1, 0)
+    assert g.wifi_ok(WIFI, ok[WIFI], 1, 1000) is False and g.stale
+
+
+def test_load_reach_finds_the_repo_copy_when_not_root(monkeypatch):
+    monkeypatch.setattr(nf, "_is_root", lambda: False)
+    monkeypatch.setattr(nf, "REACH_INSTALLED", Path("/nonexistent/roverhub/reach.py"))
+    module = nf.load_reach()
+    assert module is not None and callable(module.wifi_reaches_console)
+    assert Path(module.__file__).name == "reach.py"
+
+
+def test_load_reach_as_root_uses_only_the_installed_copy(monkeypatch):
+    monkeypatch.setattr(nf, "_is_root", lambda: True)
+    monkeypatch.setattr(nf, "REACH_INSTALLED", Path("/nonexistent/roverhub/reach.py"))
+    assert nf.load_reach() is None
+
+
+def test_reacher_from_module_separates_no_target_from_failure():
+    class Mod:
+        target = ("10.0.10.117", 1884)
+        ok = False
+
+        def console_target_from_device(self):
+            return self.target
+
+        def tcp_through(self, iface, host, port):
+            return self.ok
+    m = Mod()
+    clock = [0.0]
+    reacher = nf.reacher_from(m, monotonic=lambda: clock[0])
+    assert reacher("wlan0") is False
+    m.ok = True
+    assert reacher("wlan0") is True
+    clock[0] += 10                  # past the success cache
+    m.target = None
+    assert reacher("wlan0") is None
+
+
+def test_a_stuck_reach_check_counts_as_failed(monkeypatch):
+    # A name that never resolves: the round must not fall back to the ping.
+    import threading
+    release = threading.Event()
+    monkeypatch.setattr(nf, "REACH_TIMEOUT_S", 0.05)
+
+    def reacher(iface):
+        release.wait(5)
+        return True
+    s = Settings.from_env({"WIFI_CHECK": "reach"})
+    try:
+        ok = nf.probe(s, SNAP, ping_runner=_pings(True), reacher=reacher)
+    finally:
+        release.set()
+    assert ok[WIFI] is False and ok["wifi_reach"] is False
+
+
+class _Reach:
+    """A stand-in for the loaded reach.py module."""
+
+    def __init__(self, target, ok):
+        self.target, self.ok, self.calls = target, ok, []
+
+    def console_target_from_device(self):
+        return self.target
+
+    def tcp_through(self, iface, host, port):
+        self.calls.append((iface, host, port))
+        return self.ok
+
+
+def _service(monkeypatch, module, ping_ok, env=None):
+    states, decided = [], []
+    monkeypatch.setattr(nf, "look", lambda settings: SNAP)
+    monkeypatch.setattr(nf, "probe_many", lambda jobs, timeout_s: {nf.WIFI: ping_ok, nf.LTE: True})
+    monkeypatch.setattr(nf, "run", lambda cmd, timeout=5: __import__("subprocess").CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(nf, "write_state", lambda path, state: states.append(state))
+    monkeypatch.setattr(nf, "load_reach", lambda: module)
+    monkeypatch.setattr(nf, "strict_rp_ifaces", lambda snap: [])
+    svc = nf.Service(Settings.from_env(env if env is not None else {"WIFI_CHECK": "reach"}))
+    real_update = svc.decider.update
+    monkeypatch.setattr(svc.decider, "update", lambda w, lte: decided.append(w) or real_update(w, lte))
+    return svc, states, decided
+
+
+@pytest.mark.parametrize("target,tcp_ok,ping_ok,expected,reach_field", [
+    (("10.0.10.117", 1884), True, False, True, True),     # Windows dev PC: no ping, TCP fine
+    (("203.0.113.7", 443), False, True, False, False),    # rover_WIFI: gateway pings, nothing else
+    (None, True, True, True, None),                       # no console address: the ping decides
+    (None, True, False, False, None),
+])
+def test_service_tick_decides_by_reach(monkeypatch, target, tcp_ok, ping_ok, expected, reach_field):
+    module = _Reach(target, tcp_ok)
+    svc, states, decided = _service(monkeypatch, module, ping_ok)
+    svc.tick()
+    assert decided == [expected]
+    state = states[-1]
+    assert state["wifi_check"] == "reach"
+    assert state["wifi_reach_ok"] is reach_field and state["wifi_ping_ok"] is ping_ok
+    assert state["wifi_ok"] is expected
+    if target is not None:
+        assert module.calls == [("wlP1p1s0", target[0], target[1])]
+
+
+def test_service_with_reach_missing_lets_the_ping_decide(monkeypatch, caplog):
+    svc, states, decided = _service(monkeypatch, None, True)
+    assert "is not installed" in caplog.text
+    svc.tick()
+    assert decided == [True] and states[-1]["wifi_reach_ok"] is None
+
+
+def test_service_in_ping_mode_never_loads_reach(monkeypatch):
+    loaded = []
+    svc, states, decided = _service(monkeypatch, _Reach(("h", 1), False), False, env={})
+    monkeypatch.setattr(nf, "load_reach", lambda: loaded.append(1))
+    svc.tick()
+    assert svc.reacher is None and decided == [False]
+    assert states[-1]["wifi_check"] == "ping" and states[-1]["wifi_reach_ok"] is None
+
+
+@pytest.mark.parametrize("module,expect", [
+    (_Reach(("10.0.10.117", 1884), True), "WiFi reach     : reaches a console (TCP 10.0.10.117:1884"),
+    (_Reach(None, True), "no console address known: the ping decides"),
+    (None, "reach.py NOT installed"),
+])
+def test_check_prints_the_reach_result(monkeypatch, capsys, module, expect):
+    _service(monkeypatch, module, False)
+    monkeypatch.setattr(nf, "read_routes", lambda: SNAP.routes)
+    nf.check(Settings.from_env({"WIFI_CHECK": "reach"}))
+    out = capsys.readouterr().out
+    assert expect in out and "WiFi decides   :" in out and "WIFI_CHECK=reach" in out
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_reach_success_is_reused_for_10_s():
+    m, clock = _Reach(("10.0.10.117", 1884), True), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    assert reacher("wlan0") is True and len(m.calls) == 1
+    for step in range(9):                       # rounds at +1 .. +9.9 s: no new connect
+        clock.t += 1.1 if step < 8 else 0.9
+        assert reacher("wlan0") is True
+    assert len(m.calls) == 1
+    clock.t = 1000.0 + 10.0                     # 10 s old: checked again
+    m.ok = False
+    assert reacher("wlan0") is False and len(m.calls) == 2
+
+
+def test_reach_failure_is_re_probed_the_next_round():
+    m, clock = _Reach(("10.0.10.117", 1884), False), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    assert reacher("wlan0") is False
+    clock.t += 1
+    assert reacher("wlan0") is False
+    clock.t += 1
+    m.ok = True
+    assert reacher("wlan0") is True
+    assert len(m.calls) == 3                    # every failing round connects
+
+
+def test_reach_cache_is_not_fooled_by_a_clock_going_back():
+    m, clock = _Reach(("h", 1), True), _Clock()
+    reacher = nf.reacher_from(m, monotonic=clock)
+    reacher("wlan0")
+    clock.t -= 5
+    reacher("wlan0")
+    assert len(m.calls) == 2
+
+
+def test_stale_handshake_warning_names_the_check_in_use(monkeypatch, caplog):
+    import logging
+    m = _Reach(("203.0.113.7", 443), True)
+    svc, states, decided = _service(monkeypatch, m, False,
+                                    env={"WIFI_CHECK": "reach", "WIFI_REQUIRE_WG_HANDSHAKE": "wg0"})
+    monkeypatch.setattr(nf, "read_latest_handshake", lambda iface: 1)
+    now = [0.0]
+    monkeypatch.setattr(nf.time, "time", lambda: now[0])
+    with caplog.at_level(logging.WARNING):
+        svc.tick()                  # on WiFi from t=0: not judged yet
+        now[0] = 1000.0
+        svc.reacher = nf.reacher_from(m, monotonic=lambda: now[0])
+        svc.tick()                  # 1000 s on WiFi, handshake at t=1: stale
+    assert "WiFi reaches a console over TCP but WireGuard (wg0)" in caplog.text
+    assert "answers ping" not in caplog.text

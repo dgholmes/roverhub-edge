@@ -140,6 +140,9 @@ MISSION_FORBIDDEN_STEP_TYPES = frozenset({
     # Switching the connection mode (0.0.49) restarts the bridge onto another
     # broker, like SET_SITE: a person's, and refused while a run exists.
     "SET_CONNECTION_MODE",
+    # Saved WiFi (0.0.52): the device's networks are a person's setting, and
+    # a switch drops the link -- never a program's.
+    "SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI",
 })
 
 # What the gate refuses from a mission: everything a program may not carry,
@@ -281,7 +284,13 @@ SETTING_COMMAND_TYPES = frozenset({"FIND_MOVING", "SET_LIDAR_MOUNT", "SET_CALIBR
                                    # make the robot busy, and the switch would
                                    # refuse itself. The handler refuses it
                                    # unless the robot is idle.
-                                   "SET_CONNECTION_MODE"})
+                                   "SET_CONNECTION_MODE",
+                                   # Saved WiFi (0.0.52): the root helper
+                                   # changes NetworkManager's profiles; it
+                                   # moves nothing. Saving and forgetting are
+                                   # allowed while busy; the handler refuses
+                                   # SWITCH_WIFI unless the robot is idle.
+                                   "SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI"})
 
 
 # --- Battery tiers (operator ruling 2026-10-30) --------------------------------
@@ -348,6 +357,8 @@ BATTERY_ALWAYS_COMMAND_TYPES = frozenset({
     "SYNC_CLOCK",
     # Nor does switching the connection mode (0.0.49).
     "SET_CONNECTION_MODE",
+    # Nor does saving, forgetting or switching a WiFi network (0.0.52).
+    "SAVE_WIFI", "FORGET_WIFI", "SWITCH_WIFI",
 })
 BATTERY_DRIVE_HOME_COMMAND_TYPES = frozenset({
     "TAKE_CONTROL", "DRIVE", "SET_GAIT", "SET_SPEED_RATIO", "SET_OBSTACLE_AVOIDANCE",
