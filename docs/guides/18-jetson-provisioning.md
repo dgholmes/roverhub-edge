@@ -20,6 +20,44 @@ to do them in, on a new device.
 
 ---
 
+## 0. Parts for one backpack
+
+What one more backpack needs, matched to rover-jetson. When you build several,
+buy **the same model of each part for every unit**: one set of instructions,
+and one disk layout, then fits them all.
+
+| Part | What to buy | Why |
+|---|---|---|
+| Computer | Jetson **Orin Nano Super** developer kit, 8 GB | What rover-jetson is; JetPack 6.2.2 (§3) |
+| Drive | **NVMe SSD, M.2 2280, M key, 500 GB, low power** (below) | The only drive: system, ROS, maps, survey recordings |
+| Lidar | Livox **Mid-360S**, with its splitter cable | Guide 11 |
+| Lidar network port | **USB 3 Gigabit Ethernet adapter**, Realtek RTL8153 (rover-jetson's is `enx00e04c…`, a Realtek) | The kit's one RJ45 is the robot link; the lidar needs its own port (`docs/10-backpack-power-and-networking.md` §1) |
+| Robot cable | Short Ethernet cable, Jetson RJ45 to the robot's maintenance port | gRPC and DDS on one wire (guide 01) |
+| Power | From the robot's **24 V XT30 (< 50 W)**: a **19 V, ≥ 2.5 A** buck for the Jetson (5.5 × 2.5 mm barrel, centre positive), a **12 V, ≥ 2 A** buck for the lidar | `docs/10-backpack-power-and-networking.md` §2.4. Each branch fused |
+| Mount | The lidar mount for this backpack | Calibrate it per robot (guide 16) |
+
+**The drive: low power first, then size.** The backpack runs off the robot's
+supply, and rover-jetson's unexplained restarts are power cuts on that supply
+(`docs/research-notes/_inbox/2026-11-20-jetson-abrupt-restarts-are-power-cuts.md`).
+Big file copies have set them off. So choose a drive that draws little:
+
+- **PCIe Gen3, or an efficient Gen4.** The slot is PCIe Gen3 ×4 (about
+  3.5 GB/s), so a faster drive gains nothing there and draws more. Skip
+  high-end Gen4 and Gen5 drives (7–9 W peaks).
+- **Check the datasheet's active power**: aim for about 3–4 W at most under
+  writes, and well under 1 W at idle.
+- **Good fits:** SK hynix Gold P31 (known for its low draw: about 2.3 W
+  average during a large copy, 0.35 W idle), Samsung 980 (not the 980 PRO),
+  WD Blue SN580.
+- **Size:** 500 GB. rover-jetson runs on 256 GB with about 200 GB free; survey
+  recordings are kept within 30 GB (newest 5 surveys), and one survey with the
+  cameras recorded was 22 GB. 1 TB only if you record cameras on most walks.
+
+The kit has a second M.2 Key-M slot (PCIe Gen3 ×2), probably free. A second
+drive for recordings is possible, but nothing uses one yet.
+
+---
+
 ## 1. What you end with, and what needs a person
 
 At the end, the new Jetson runs four services: `roverhub-bridge`, `roverhub-nav`,
@@ -119,7 +157,7 @@ download that flashed rover-jetson, so nothing needs downloading again.
 **Stay on JetPack 6.2.2 (L4T R36.5.0).** Do not use 7.x. The vendored SDK
 needs Ubuntu 22.04 and Python 3.10, which is what 6.x ships.
 
-1. **Fit the NVMe drive** in the M.2 Key-M slot under the module.
+1. **Fit the NVMe drive** (§0) in the M.2 Key-M ×4 slot under the module.
 2. **Put the Jetson in Force Recovery mode.** With the power off, put a jumper
    across the **FC REC** and **GND** pins of the button header. The pins are
    labelled on the carrier board, under the module's edge. Connect the dev
@@ -490,6 +528,12 @@ the robot standing idle). The bridge builds the map's files into
 `~/maps/<map_id>/`, records the choice, restarts the nav unit on it and asks
 for Set position (guide 15 "Change maps"). Nothing in `nav.env` or `.env` is
 edited.
+
+**rover-jetson differs here since 2026-12-11.** Its `nav.env` also has
+`NAV_LOCALISER=cloud` and `NAV_CLOUD_PCD`, added by hand for the stairs tests
+(guide 15, guide 23); `STAIRS_ENABLED=true` is in its `.env` for the same
+tests. A new device starts on AMCL with stairs off. Copy those settings only
+if this robot will climb stairs.
 
 - **A new site:** survey it (guide 17), then **Use this map**.
 - **By hand, the fallback** (no console, or a map not in the cloud): put the
