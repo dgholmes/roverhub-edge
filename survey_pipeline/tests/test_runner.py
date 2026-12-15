@@ -5,6 +5,7 @@ import asyncio
 import os
 import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -83,3 +84,90 @@ def test_save_fastlio_map_waits_for_the_file(tmp_path):
     with pytest.raises(PipelineError, match="empty map"):
         asyncio.run(save_fastlio_map(tmp_path / "empty.pcd", settle_s=0.01, wait_s=0.2,
                                      command=": > '{}'".format((tmp_path / "empty.pcd").as_posix())))
+
+
+# ---- the per-survey rebuild switch (0.0.57) ----------------------------------------
+
+def _no_child(monkeypatch):
+    """The child's run replaced: these tests are about the rebuild before it."""
+    from survey_pipeline import runner
+    from survey_pipeline.common import PipelineResult
+
+    async def fake_run(job, config, report, log_path, timeout_s):
+        return PipelineResult(survey_id=job["params"].get("survey_id"), map_id="m")
+
+    monkeypatch.setattr(runner, "_run", fake_run)
+
+
+def _rebuilder(calls):
+    async def rebuilder(survey_dir, plain, config, report, fresh=False, **kw):
+        calls.append(fresh)
+        return SimpleNamespace(note=None)
+    return rebuilder
+
+
+def test_rebuild_enabled_false_skips_the_rebuild(survey_root, config_for, monkeypatch):
+    from survey_pipeline.config import RebuildOptions
+    _no_child(monkeypatch)
+    calls = []
+    config = config_for("http://127.0.0.1:9", rebuild=RebuildOptions(enabled=True))
+    result = asyncio.run(process_survey(survey_root / "srv-test", {"survey_id": "srv-test", "name": "x"},
+                                        config=config, rebuilder=_rebuilder(calls),
+                                        rebuild_enabled=False))
+    assert result.map_id == "m" and calls == []
+    # None keeps the device's own setting: on here.
+    asyncio.run(process_survey(survey_root / "srv-test", {"survey_id": "srv-test", "name": "x"},
+                               config=config, rebuilder=_rebuilder(calls), rebuild_enabled=None))
+    assert calls == [False]
+
+
+def test_rebuild_true_still_wins(survey_root, config_for, monkeypatch):
+    _no_child(monkeypatch)
+    calls = []
+    config = config_for("http://127.0.0.1:9")          # the device's rebuild is off
+    asyncio.run(process_survey(survey_root / "srv-test", {"survey_id": "srv-test", "name": "x"},
+                               config=config, rebuilder=_rebuilder(calls), rebuild=True,
+                               rebuild_enabled=False))
+    assert calls == [True]
+    # rebuild_enabled=True turns it on for this survey (not fresh: a finished
+    # rebuild is reused) on a device that has it off.
+    asyncio.run(process_survey(survey_root / "srv-test", {"survey_id": "srv-test", "name": "x"},
+                               config=config, rebuilder=_rebuilder(calls), rebuild_enabled=True))
+    assert calls == [True, False]
+
+
+def test_a_cancelled_run_removes_its_running_marker(tmp_path, monkeypatch):
+    """A child stopped by a takeover (SIGTERM) never runs its own `with
+    retention.Running` exit: the runner removes pipeline/.running for it, so
+    retention does not hold the recording for hours on a stale marker."""
+    survey_dir = tmp_path / "sv"
+    (survey_dir / "pipeline").mkdir(parents=True)
+    script = ("import pathlib, sys, time; sys.stdin.readline(); "
+              "pathlib.Path({!r}).write_text('1'); time.sleep(60)").format(
+                  str(survey_dir / "pipeline" / ".running"))
+    config = PipelineConfig(cloud_api_url="http://127.0.0.1:9", site_id="s", robot_id="r",
+                            survey_root=tmp_path, python=sys.executable, nice=0)
+    from survey_pipeline import runner
+
+    async def go():
+        real = asyncio.create_subprocess_exec
+
+        async def spawn(*args, **kw):
+            return await real(sys.executable, "-c", script, **kw)
+
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", spawn)
+        task = asyncio.ensure_future(runner._run(
+            {"command": "process", "survey_dir": str(survey_dir), "params": {"survey_id": "sv"}},
+            config, None, None, 60.0))
+        marker = survey_dir / "pipeline" / ".running"
+        for _ in range(500):
+            if marker.exists():
+                break
+            await asyncio.sleep(0.01)
+        assert marker.exists()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return marker.exists()
+
+    assert asyncio.run(go()) is False

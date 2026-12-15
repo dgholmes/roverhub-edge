@@ -1,0 +1,411 @@
+"""survey_controller.py and the processing queue (schema 0.0.57, spec sections
+3.2, 6.2 to 6.4): Stop & save "later", a new survey taking over a processing
+run, a bridge restart putting an interrupted run back in line, and the
+per-survey rebuild switch.
+
+The same fakes as test_survey_controller.py (its `rig`, under a name of this
+module's own), with a pipeline that also counts the "processes" a run has
+going, so a takeover can be checked to leave none behind.
+"""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+import survey_controller as sc
+from shared.schemas import survey as schema
+from survey_queue import QueueStore
+from tests import test_survey_controller as tsc
+from tests.test_survey_controller import FakeRunner, settle, start_params
+
+
+class QueuePipeline(tsc.FakePipeline):
+    """process_survey with keywords, a list of what it has running (the
+    rebuild's FAST-LIO2 and the pipeline child stand-in), and the order of
+    the stop calls."""
+
+    def __init__(self, events=None, **kw):
+        super().__init__(**kw)
+        self.processes = []
+        self.kwargs = []
+        self.cancelled = []
+        self.events = events if events is not None else []
+        self.leftover = False
+
+    async def process_survey(self, survey_dir, params, report, **kw):
+        self.kwargs.append(kw)
+        sid = Path(survey_dir).name
+        self.processes.append(sid)
+        try:
+            return await super().process_survey(survey_dir, params, report)
+        except asyncio.CancelledError:
+            self.cancelled.append(sid)
+            raise
+        finally:
+            self.processes.remove(sid)
+
+    async def stop_rebuild(self, survey_dir):
+        self.events.append(("stop_rebuild", Path(survey_dir).name))
+        return []
+
+    async def rebuild_running(self, survey_dir):
+        return self.leftover
+
+
+class OrderedRunner(FakeRunner):
+    def __init__(self, events, **kw):
+        super().__init__(**kw)
+        self.events = events
+
+    async def start(self, stamp, cameras, survey_dir):
+        self.events.append(("start", Path(survey_dir).name))
+        await super().start(stamp, cameras, survey_dir)
+
+
+@pytest.fixture
+def qrig(tmp_path):
+    base = tsc.rig.__wrapped__(tmp_path)
+
+    def make(pipeline=None, runner=None, **kw):
+        events = []
+        pipeline = pipeline or QueuePipeline(events=events)
+        runner = runner or OrderedRunner(events)
+        heard = []
+        store = QueueStore(tmp_path / "surveys")
+        kw.setdefault("on_interrupted_run", heard.append)
+        r = base(runner=runner, pipeline=pipeline, queue=store, **kw)
+        r.queue, r.heard, r.events = store, heard, events
+        return r
+    return make
+
+
+def stop_params(survey_id="sv-1", **kw):
+    return schema.StopSurveyParams(survey_id=survey_id, save=True, **kw)
+
+
+async def recorded_and_stopped_later(r, survey_id="sv-1", **start):
+    await r.c.start(start_params(survey_id=survey_id, **start))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params(survey_id, process="later"))
+    await settle(r.c, "done")
+
+
+async def processing_after_stop(r, survey_id="sv-1"):
+    """A survey recorded, stopped with Stop & save, and its processing held
+    in the fake pipeline."""
+    await r.c.start(start_params(survey_id=survey_id))
+    await settle(r.c, "recording")
+    r.pipeline.release.clear()
+    await r.c.stop(stop_params(survey_id))
+    await settle(r.c, "processing")
+    while not r.pipeline.processes:
+        await asyncio.sleep(0.005)
+
+
+# ---- Stop & save, later ---------------------------------------------------------------
+
+async def test_stop_later_saves_and_queues_without_processing(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, floor_index=2, map_id="map-a", floor_label="2F",
+                                     floor_shape="uneven")
+    status = r.c.status
+    assert status.state == "done" and status.queued is True and status.map_id is None
+    assert r.pipeline.calls == []
+    entry = r.queue.read("sv-1")
+    assert entry.state == "queued"
+    assert entry.params["floor_index"] == 2 and entry.params["map_id"] == "map-a"
+    assert entry.params["floor_label"] == "2F" and entry.params["floor_shape"] == "uneven"
+    assert not r.state_file.exists() and not r.pause.exists()
+    assert r.runner.stops == [(r.runner.starts[0][0], True)]   # the map was saved
+
+
+async def test_stop_without_process_field_processes_at_once(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    r.pipeline.release.clear()
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-1", save=True))
+    await settle(r.c, "processing")
+    while not r.pipeline.calls:
+        await asyncio.sleep(0.005)
+    assert len(r.pipeline.calls) == 1
+    # An after-Stop run is in the list too, so it is truthful.
+    assert r.queue.read("sv-1").state == "processing"
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-draft-1"
+    assert r.c.status.queued is False and r.c.status.from_queue is False
+
+
+# ---- a new survey takes over ----------------------------------------------------------
+
+async def test_start_takes_over_a_processing_run(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-old")
+    assert r.c.takeover_allowed()
+    result = await r.c.start(start_params(survey_id="sv-new"))
+    assert result == {"took_over": "sv-old"}
+    assert r.pipeline.cancelled == ["sv-old"] and r.pipeline.processes == []
+    assert r.queue.read("sv-old").state == "queued"
+    await settle(r.c, "recording")
+    assert r.c.status.survey_id == "sv-new"
+    # The cancelled run never said "failed", and the queue was not overwritten.
+    assert all(not (s.state == "failed" and s.survey_id == "sv-old") for s in r.published)
+    await asyncio.sleep(0.05)
+    assert r.queue.read("sv-old").state == "queued"
+
+
+async def test_start_waits_for_the_rebuild_to_stop_before_starting(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-old")
+    await r.c.start(start_params(survey_id="sv-new"))
+    await settle(r.c, "recording")
+    assert r.events.index(("stop_rebuild", "sv-old")) < r.events.index(("start", "sv-new"))
+
+
+async def test_a_takeover_whose_processing_does_not_stop_is_refused(qrig):
+    r = qrig(takeover_wait_s=0.1)
+    await processing_after_stop(r, "sv-old")
+    r.pipeline.leftover = True               # the rebuild's FAST-LIO2 will not go
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-new"))
+    assert err.value.code == "REJECTED_SURVEY_BUSY" and "did not stop" in str(err.value)
+    # The recording is back in line, and nothing claims to be processing.
+    assert r.queue.read("sv-old").state == "queued"
+    assert not r.c.busy
+    assert r.runner.events.count(("start", "sv-new")) == 0
+
+
+async def test_a_bad_start_does_not_cost_the_processing_run(qrig):
+    r = qrig()
+    await processing_after_stop(r, "sv-old")
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-old"))      # already recorded here
+    assert err.value.code == "REJECTED_SURVEY_EXISTS"
+    assert r.pipeline.cancelled == [] and r.c.state == "processing"
+    assert r.queue.read("sv-old").state == "processing"
+
+
+async def test_start_during_reprocess_is_still_refused(qrig):
+    r = qrig()
+    # An after-Stop run first, to its end: what it leaves must not make a
+    # later REPROCESS look like one that can be taken over.
+    await r.c.start(start_params(survey_id="sv-1"))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    r.pipeline.release.clear()
+    task = asyncio.ensure_future(r.c.reprocess(schema.ReprocessSurveyParams(survey_id="sv-1")))
+    await settle(r.c, "processing")
+    assert not r.c.takeover_allowed()
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-2"))
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+    r.pipeline.release.set()
+    await task
+
+
+async def test_start_during_find_moving_is_still_refused(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    gate = asyncio.Event()
+
+    async def slow_find(params, report):
+        report("Finding what moved", 0.5)
+        await gate.wait()
+        return type("R", (), {"map_id": params.map_id, "moved_spots": 1, "error": None})()
+
+    r.pipeline.find_moving = slow_find
+    task = asyncio.ensure_future(r.c.find_moving(schema.FindMovingParams(survey_id="sv-1", map_id="m")))
+    await settle(r.c, "processing")
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-2"))
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+    gate.set()
+    await task
+
+
+async def test_start_while_recording_is_still_refused(qrig):
+    r = qrig()
+    await r.c.start(start_params(survey_id="sv-1"))
+    await settle(r.c, "recording")
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.start(start_params(survey_id="sv-2"))
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+
+
+async def test_start_just_as_a_queue_run_begins(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-old")
+    r.pipeline.release.clear()
+    _, result = await asyncio.gather(r.c.process_queued("sv-old"),
+                                     r.c.start(start_params(survey_id="sv-new")))
+    assert result == {"took_over": "sv-old"}
+    await settle(r.c, "recording")
+    assert r.c.status.survey_id == "sv-new"
+    assert r.queue.read("sv-old").state == "queued"
+    assert r.pipeline.processes == []
+    await asyncio.sleep(0.05)
+    assert r.queue.read("sv-old").state == "queued"
+
+
+# ---- the queue's own runs -------------------------------------------------------------
+
+async def test_process_queued_runs_from_the_entry_and_marks_it(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1", floor_index=3, map_id="map-b")
+    r.pipeline.release.clear()
+    await r.c.process_queued("sv-1")
+    await settle(r.c, "processing")
+    assert r.c.status.from_queue is True and r.c.takeover_allowed()
+    while not r.pipeline.calls:
+        await asyncio.sleep(0.005)
+    assert r.queue.read("sv-1").state == "processing"
+    sdir, params = r.pipeline.calls[0]
+    assert sdir == r.root / "sv-1" and params.floor_index == 3 and params.map_id == "map-b"
+    r.pipeline.release.set()
+    await settle(r.c, "done")
+    entry = r.queue.read("sv-1")
+    assert entry.state == "processed" and entry.map_id == "map-draft-1"
+
+
+async def test_a_failed_queue_run_is_marked_failed(qrig):
+    r = qrig(pipeline=QueuePipeline(error="the grid failed"))
+    await recorded_and_stopped_later(r, "sv-1")
+    await r.c.process_queued("sv-1")
+    await settle(r.c, "failed")
+    entry = r.queue.read("sv-1")
+    assert entry.state == "failed" and "grid failed" in entry.error
+
+
+async def test_process_queued_refusals(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1")
+    await r.c.start(start_params(survey_id="sv-2"))
+    await settle(r.c, "recording")
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.process_queued("sv-1")
+    assert err.value.code == "REJECTED_SURVEY_BUSY"
+    await r.c.stop(schema.StopSurveyParams(survey_id="sv-2", save=False))
+    await settle(r.c, "discarded")
+    import shutil
+    shutil.rmtree(r.root / "sv-1" / "bag")
+    with pytest.raises(sc.SurveyRejected) as err:
+        await r.c.process_queued("sv-1")
+    assert err.value.code == "REJECTED_SURVEY_NO_RECORDING"
+
+
+def test_idle_is_the_opposite_of_busy(qrig):
+    r = qrig()
+    assert r.c.idle and not r.c.busy and not r.c.takeover_allowed()
+
+
+# ---- a bridge restart -----------------------------------------------------------------
+
+def _interrupted_record(r, survey_id="sv-1", run_kind="queue", interrupted=0):
+    (r.root / survey_id / "bag").mkdir(parents=True)
+    (r.root / survey_id / "bag" / "a.mcap").write_bytes(b"x")
+    r.queue.enqueue(survey_id, {"survey_id": survey_id, "name": "Office"})
+    r.queue.mark(survey_id, "processing")
+    if interrupted:
+        entry = r.queue.read(survey_id)
+        entry.interrupted = interrupted
+        r.queue.write(entry)
+    r.state_file.parent.mkdir(parents=True, exist_ok=True)
+    record = {"survey_id": survey_id, "name": "Office", "state": "processing",
+              "survey_dir": str(r.root / survey_id)}
+    if run_kind is not None:
+        record["run_kind"] = run_kind
+    r.state_file.write_text(json.dumps(record))
+
+
+async def test_restart_requeues_an_interrupted_queue_run_and_reports_it(qrig):
+    r = qrig()
+    _interrupted_record(r)
+    await r.c.recover()
+    entry = r.queue.read("sv-1")
+    assert entry.state == "queued" and entry.interrupted == 1
+    assert r.heard == ["sv-1"]
+    assert r.published[-1].state == "idle"
+    assert not r.state_file.exists()
+    assert r.events == [("stop_rebuild", "sv-1")]
+
+
+async def test_restart_with_a_twice_interrupted_run_fails_it(qrig):
+    r = qrig()
+    _interrupted_record(r, interrupted=1)
+    await r.c.recover()
+    entry = r.queue.read("sv-1")
+    assert entry.state == "failed" and "twice" in entry.error
+    assert r.heard == []
+    assert r.published[-1].state == "failed"
+
+
+async def test_restart_requeues_an_interrupted_after_stop_run(qrig):
+    r = qrig()
+    _interrupted_record(r, run_kind="after_stop")
+    await r.c.recover()
+    assert r.queue.read("sv-1").state == "queued" and r.heard == ["sv-1"]
+    assert r.published[-1].state == "idle"
+
+
+async def test_restart_during_reprocess_still_fails_and_leaves_the_queue(qrig):
+    r = qrig()
+    _interrupted_record(r, run_kind="reprocess")
+    r.queue.mark("sv-1", "processed", map_id="map-1")
+    await r.c.recover()
+    assert r.queue.read("sv-1").state == "processed"
+    assert r.published[-1].state == "failed" and r.heard == []
+
+
+async def test_restart_with_a_processing_entry_but_no_record_requeues_it(qrig):
+    """A crash before survey-active.json was written, or a clean shutdown
+    (close() removes it): the queue still says processing, and must not hold
+    the recording for ever."""
+    r = qrig()
+    _interrupted_record(r)
+    r.state_file.unlink()
+    await r.c.recover()
+    entry = r.queue.read("sv-1")
+    assert entry.state == "queued" and entry.interrupted == 1
+    assert r.heard == ["sv-1"] and r.published[-1].state == "idle"
+
+
+async def test_restart_counts_the_active_run_once(qrig):
+    r = qrig()
+    _interrupted_record(r)
+    await r.c.recover()
+    assert r.queue.read("sv-1").interrupted == 1 and r.heard == ["sv-1"]
+
+
+# ---- the per-survey rebuild switch ----------------------------------------------------
+
+async def test_start_rebuild_false_turns_the_rebuild_off_for_that_survey(qrig):
+    r = qrig()
+    await r.c.start(start_params(rebuild=False))
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    assert r.pipeline.kwargs[0].get("rebuild_enabled") is False
+    record = json.loads((r.root / "sv-1" / "survey.json").read_text())
+    assert record["rebuild"] is False
+
+
+async def test_start_without_rebuild_leaves_the_device_setting(qrig):
+    r = qrig()
+    await r.c.start(start_params())
+    await settle(r.c, "recording")
+    await r.c.stop(stop_params("sv-1"))
+    await settle(r.c, "done")
+    assert "rebuild_enabled" not in r.pipeline.kwargs[0]
+
+
+async def test_a_queued_survey_keeps_its_rebuild_switch(qrig):
+    r = qrig()
+    await recorded_and_stopped_later(r, "sv-1", rebuild=False)
+    assert r.queue.read("sv-1").params["rebuild"] is False
+    await r.c.process_queued("sv-1")
+    await settle(r.c, "done")
+    assert r.pipeline.kwargs[0].get("rebuild_enabled") is False

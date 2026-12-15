@@ -43,6 +43,7 @@ from typing import Any, Optional
 
 from . import rebuild as rebuild_module
 from .common import REBUILD_SHARE, PipelineResult, Report
+from .retention import RUNNING_FILE
 from .config import PipelineConfig
 
 logger = logging.getLogger("survey_pipeline")
@@ -128,6 +129,7 @@ async def _run(job: dict, config: PipelineConfig, report: Optional[Report], log_
                                     "stopped; the recording is kept".format(timeout_s / 60))
     except asyncio.CancelledError:
         await _stop(process)
+        _clear_running(job)
         raise
     finally:
         if log is not None:
@@ -138,6 +140,23 @@ async def _run(job: dict, config: PipelineConfig, report: Optional[Report], log_
                               error="the survey pipeline stopped unexpectedly, exit {}{}".format(
                                   process.returncode, where))
     return result
+
+
+def _clear_running(job: dict) -> None:
+    """A child stopped by a cancel (a new survey taking over, 0.0.57) is
+    SIGTERMed and never runs its own `with retention.Running` exit, so its
+    pipeline/.running would hold the recording from retention for
+    RUNNING_STALE_S (6 h). The child is gone by now: the marker is its, and
+    is removed here. Best effort."""
+    survey_dir = job.get("survey_dir")
+    if not survey_dir:
+        return
+    try:
+        (Path(survey_dir) / "pipeline" / RUNNING_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.exception("survey pipeline: could not remove the stopped run's %s", RUNNING_FILE)
 
 
 async def _stop(process) -> None:
@@ -157,7 +176,8 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
                          config: Optional[PipelineConfig] = None, fresh: bool = False,
                          timeout_s: float = DEFAULT_TIMEOUT_S,
                          rebuilder=None, rebuild: Optional[bool] = None,
-                         reprocess: bool = False, rebuild_watch=None) -> PipelineResult:
+                         reprocess: bool = False, rebuild_watch=None,
+                         rebuild_enabled: Optional[bool] = None) -> PipelineResult:
     """After Stop & save (the map already saved with fastlio.save_fastlio_map
     and the recorders stopped): rebuild the map from the recording (unless
     SURVEY_REBUILD=0), then make the draft map from `survey_dir` and upload
@@ -174,14 +194,23 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     SURVEY_REBUILD=0: someone asked for it. `rebuild` False or None is the
     rebuild as after Stop & save (a finished one is reused). `rebuild_watch`
     (a rebuild.RebuildWatch, 0.0.53) hears the rebuild's attempts as they go:
-    the bridge's preview map and numbers."""
+    the bridge's preview map and numbers.
+
+    `rebuild_enabled` (0.0.57) is the survey's own switch,
+    StartSurveyParams.rebuild, kept in survey.json: False skips the rebuild
+    for this run (a quick re-scan on the live map), True runs it even on a
+    device with SURVEY_REBUILD=0 (a finished one is still reused), None
+    leaves the device's setting. `rebuild=True` wins over it: someone asked
+    for a fresh rebuild of this recording."""
     config = config or PipelineConfig.from_env()
     survey_dir = Path(survey_dir)
     plain = _plain(params)
     if reprocess:
         plain["reprocess"] = True
-    if rebuild:
-        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, enabled=True))
+    enabled = True if rebuild else rebuild_enabled
+    if enabled is not None and bool(enabled) != bool(config.rebuild.enabled):
+        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild,
+                                                                         enabled=bool(enabled)))
     share, note = 0.0, None
     if config.rebuild.enabled and survey_dir.is_dir():
         share = REBUILD_SHARE
@@ -220,6 +249,41 @@ async def stop_rebuild(survey_dir, *, config: Optional[PipelineConfig] = None) -
     except Exception:  # noqa: BLE001 -- cleanup must never stop a bridge starting
         logger.exception("survey pipeline: stopping a previous rebuild failed")
         return []
+
+
+async def rebuild_running(survey_dir) -> bool:
+    """Is anything of a rebuild of `survey_dir` still running? A process
+    whose command line names this survey's rebuild node (`rebuild_lio_<id>`,
+    the FAST-LIO2 and anything started with it), or a pid in its
+    pipeline/rebuild/pids.json still carrying its marker. The comm name
+    cannot tell: a rebuild's FAST-LIO2 is `fastlio_mapping`, like a live
+    survey's. A new survey taking over a processing run (0.0.57) waits for
+    this to be False. False where there is no /proc; never raises."""
+    def look() -> bool:
+        system = rebuild_module.System()
+        node = rebuild_module.node_name(Path(survey_dir).name)
+        if rebuild_module.node_pids(system, node):
+            return True
+        try:
+            doc = json.loads((rebuild_module.sources.rebuild_dir(Path(survey_dir))
+                              / rebuild_module.PIDS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        for entry in (doc or {}).get("processes", []):
+            try:
+                pid = int(entry["pid"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if system.alive(pid) and rebuild_module.matches(
+                    system.cmdline(pid), str(entry.get("marker") or ""), bool(entry.get("word"))):
+                return True
+        return False
+
+    try:
+        return await asyncio.to_thread(look)
+    except Exception:  # noqa: BLE001 -- a takeover must not crash on a /proc oddity
+        logger.exception("survey pipeline: looking for a running rebuild failed")
+        return False
 
 
 async def find_moving(params, report: Optional[Report] = None, *,
