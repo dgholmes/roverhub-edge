@@ -117,6 +117,7 @@ topic -- not the lidar-header clock merge_seed's t0 is on
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -124,6 +125,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -131,8 +133,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import legs_check, mcap_lite, retention, sources
-from .common import (PipelineError, PipelineRefused, STAGE_BREAK_CHECK, STAGE_LEGS_CHECK,
-                     STAGE_REBUILD, STAGE_REBUILD_AGAIN, STAGE_REBUILD_SAVE)
+from .common import (GRAVITY_WINDOW_S, PipelineError, PipelineRefused, STAGE_BREAK_CHECK,
+                     STAGE_LEGS_CHECK, STAGE_REBUILD, STAGE_REBUILD_AGAIN, STAGE_REBUILD_SAVE)
 from .config import PipelineConfig, RebuildOptions
 from .fastlio import ENV_SCRIPT, save_fastlio_map
 
@@ -257,6 +259,10 @@ class Plan:
     env_script: Path = ENV_SCRIPT
     # (start, end) seconds from the bag's start; end None = to the end (A WINDOW).
     window: Window = None
+    # A window with an end: the last header stamp (ns) a pose of the window may
+    # carry -- keeping up counts only those, so the poses FAST-LIO2 makes in
+    # the WINDOW_END_GRACE_S after the end cannot inflate it (window_cutoff_ns).
+    poses_until_ns: Optional[int] = None
 
     @property
     def node(self) -> str:
@@ -523,8 +529,6 @@ def check_window(bag_s: float, window: Window) -> None:
     prior is read from the window's first GRAVITY_WINDOW_S, robot still).
     `bag_s` and the window are seconds from the bag's start; end None = the
     bag's end. Review Focus 3: called before anything is spawned."""
-    # merge_seed imports numpy; this module runs in the bridge, which must not need it.
-    from .merge_seed import GRAVITY_WINDOW_S
     if window is None:
         return
     start = float(window[0] or 0.0)
@@ -562,18 +566,42 @@ def window_scans(bag_file: Path, window: Window) -> Tuple[int, Optional[int]]:
     bag's starting_time); a scan is in the window by its receive time
     (log_time), which is what the player schedules on. Blocking: call it in a
     thread."""
-    times: List[int] = []
+    scans, first, _cutoff = scan_window(bag_file, window)
+    return scans, first
+
+
+# A pose of the window's last scan is stamped at that scan's END, about one
+# scan period after its header: half a period (10 Hz) of room past the cutoff.
+POSE_CUTOFF_SLACK_NS = 50_000_000
+
+
+def scan_window(bag_file: Path, window: Window) -> Tuple[int, Optional[int], Optional[int]]:
+    """window_scans' two numbers and the window's pose cutoff: the header stamp
+    (ns) of the first scan received at or after the window's end, plus
+    POSE_CUTOFF_SLACK_NS -- FAST-LIO2 stamps a pose on the header clock, and no
+    pose of a scan inside the window is stamped later. None without an end, or
+    when no scan lies past it (or its header cannot be read). Blocking."""
+    times: List[Tuple[int, bytes]] = []
     first: Optional[int] = None
     with open(bag_file, "rb") as handle:
         for _schema, channel, message in mcap_lite.Reader(handle).iter_messages():
             first = message.log_time if first is None else min(first, message.log_time)
             if channel.topic == LIDAR_TOPIC:
-                times.append(message.log_time)
+                times.append((message.log_time, message.data[:16]))
     if first is None or window is None:
-        return len(times), first
+        return len(times), first, None
     lo = first + int(round(float(window[0] or 0.0) * 1e9))
     hi = None if window[1] is None else first + int(round(float(window[1]) * 1e9))
-    return sum(1 for t in times if t >= lo and (hi is None or t < hi)), first
+    scans = sum(1 for t, _ in times if t >= lo and (hi is None or t < hi))
+    cutoff = None
+    if hi is not None:
+        later = [(t, head) for t, head in times if t >= hi]
+        if later:
+            try:
+                cutoff = legs_check.header_stamp(bytes(min(later)[1])) + POSE_CUTOFF_SLACK_NS
+            except (ValueError, struct.error):
+                cutoff = None
+    return scans, first, cutoff
 
 
 def window_from_header_clock(t_s: float, epoch_ns: int, clock_offset_s: float,
@@ -586,9 +614,33 @@ def window_from_header_clock(t_s: float, epoch_ns: int, clock_offset_s: float,
     return (int(epoch_ns) + float(t_s) * 1e9 + float(clock_offset_s) * 1e9 - int(bag_start_ns)) / 1e9
 
 
-async def count_poses(odometry_dir: Path) -> int:
+def _poses_until(odometry_dir: Path, until_ns: int) -> int:
+    """/Odometry messages stamped at or before `until_ns` (header clock). One
+    whose stamp cannot be read is counted: it cannot be shown to lie past the
+    end, and a recording of unreadable poses is judged as before. Blocking."""
+    total = 0
+    for path in mcap_lite.bag_files(odometry_dir):
+        with open(path, "rb") as handle:
+            for _s, _c, message in mcap_lite.Reader(handle).iter_messages(topics=[ODOM_TOPIC]):
+                try:
+                    stamp = legs_check.header_stamp(bytes(message.data[:16]))
+                except (ValueError, struct.error):
+                    total += 1
+                    continue
+                total += stamp <= until_ns
+    return total
+
+
+async def count_poses(odometry_dir: Path, until_ns: Optional[int] = None) -> int:
     """The rebuild's /Odometry messages: metadata.yaml (written when the
-    recorder stopped cleanly), else read from the .mcap (in a thread)."""
+    recorder stopped cleanly), else read from the .mcap (in a thread).
+    `until_ns` (a window with an end, Plan.poses_until_ns): only those stamped
+    at or before it, read from the .mcap."""
+    if until_ns is not None:
+        try:
+            return await asyncio.to_thread(_poses_until, odometry_dir, int(until_ns))
+        except (OSError, mcap_lite.McapError):
+            return 0
     counted = mcap_lite.metadata_counts(odometry_dir).get(ODOM_TOPIC)
     if counted is not None:
         return int(counted)
@@ -754,7 +806,7 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
             (out / PIDS_FILE).unlink()
         except OSError:
             pass
-    poses = await count_poses(plan.odometry_dir)
+    poses = await count_poses(plan.odometry_dir, plan.poses_until_ns)
     ratio = poses / scans if scans > 0 else 0.0
     kept_up = problem is None and ratio >= options.kept_up_ratio
     if problem is None and not kept_up:
@@ -1069,9 +1121,11 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
             if window is not None:
                 # Keeping up is judged on the window's own scans (spec sec. 9).
                 record.update({"recording_scans": scans, "recording_seconds": round(seconds, 1)})
-                scans, bag_start = await asyncio.to_thread(window_scans, bag_file, window)
+                scans, bag_start, cutoff = await asyncio.to_thread(scan_window, bag_file, window)
                 seconds = (min(window[1], seconds) if window[1] is not None else seconds) - window[0]
                 record["bag_start_ns"] = bag_start
+                record["poses_until_ns"] = cutoff
+                plan = dataclasses.replace(plan, poses_until_ns=cutoff)
                 what = "the window {} of the recording".format(sources.window_label(window))
             record.update({"scans": scans, "bag_seconds": round(seconds, 1)})
             _log_line(survey_dir, "FAST-LIO2 on {} of {} ({:,} scans, {:.1f} min) as {} in ROS domain "

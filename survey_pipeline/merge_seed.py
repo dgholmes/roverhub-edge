@@ -36,13 +36,13 @@ import numpy as np
 
 from . import legs_check as lc
 from . import replay
+from .common import GRAVITY_WINDOW_S
 from .map_prep import load
 from .moving import flattening_of, levelling_of
 
 if TYPE_CHECKING:       # shared/ is imported when a seed is made: the pipeline's other modules never need it
     from shared.schemas.maps import MergeSeed
 
-GRAVITY_WINDOW_S = 2.0
 STILL_S = 2.0
 STILL_RADIUS_M = 0.05      # legs wander under 2 cm per 2 s standing (legs_check.py); 5 cm leaves room
 STILL_YAW_RAD = 0.05

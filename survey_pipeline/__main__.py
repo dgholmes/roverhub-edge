@@ -136,6 +136,9 @@ def _child() -> int:
                                  fresh=bool(job.get("fresh")), source=job.get("source"))
         elif job["command"] == "find-moving":
             result = run_find_moving(job["params"], config, report)
+        elif job["command"] == "window-take":
+            from .pipeline import run_window_take
+            result = run_window_take(Path(job["survey_dir"]), job["params"], config)
         else:
             raise ValueError("unknown command {!r}".format(job["command"]))
     except Exception as error:  # noqa: BLE001 -- the bridge gets a reason, not a dead pipe

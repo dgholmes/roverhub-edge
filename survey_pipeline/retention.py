@@ -105,13 +105,14 @@ def recording_paths(survey: Path) -> List[Path]:
     out += [p for p in survey.glob("*_cameras") if p.is_dir()]
     if (survey / "pipeline" / "cloud.pcd").is_file():
         out += [p for p in survey.glob("*.pcd") if p.is_file()]
-        out += [p for p in (survey / "pipeline" / "rebuild").glob("*.pcd") if p.is_file()]
+        # pipeline/rebuild/ and a window's pipeline/rebuild-<start>-<end>/ alike
+        out += [p for p in (survey / "pipeline").glob("rebuild*/*.pcd") if p.is_file()]
     return out
 
 
 def recording_present(survey: Path) -> bool:
     """Anything of the raw recording still here: bag/, cameras/, a
-    *_cameras/ directory or a top-level *.pcd. (pipeline/rebuild/*.pcd is
+    *_cameras/ directory or a top-level *.pcd. (pipeline/rebuild*/*.pcd is
     made from the bag, so it does not count.)"""
     if any((survey / name).exists() for name in RECORDING_NAMES):
         return True
@@ -233,7 +234,7 @@ def _held(survey: Path, now: float) -> bool:
 
 def _derived(survey: Path) -> List[Path]:
     """What goes with a deleted recording because it is made from it."""
-    return [p for p in (survey / "pipeline" / "rebuild").glob("*.pcd") if p.is_file()]
+    return [p for p in (survey / "pipeline").glob("rebuild*/*.pcd") if p.is_file()]
 
 
 def disk_free_bytes(root: Path) -> int:

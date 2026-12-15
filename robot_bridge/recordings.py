@@ -164,9 +164,13 @@ def set_keep(root: Path, survey_id: str, keep: bool) -> None:
 
 def recording_parts(survey: Path) -> List[Path]:
     """What DELETE_SURVEY_RECORDING removes from `survey`: retention's
-    recording, plus map.pcd and pipeline/rebuild/ whole -- even before the
-    slim copy exists, since the operator asked for exactly this."""
+    recording, plus map.pcd and pipeline/rebuild/ whole -- and a window's
+    pipeline/rebuild-<start>-<end>/ (tail recovery) the same -- even before the
+    slim copy exists, since the operator asked for exactly this. A window's
+    pipeline/window-<start>-<end>/ (its kept cloud and track, for the merge's
+    planning grid) is a result, and stays."""
     parts = set(_retention().recording_paths(survey))
+    parts |= {p for p in (survey / "pipeline").glob("rebuild-*") if p.is_dir()}
     parts |= {survey / "bag", survey / "cameras", survey / "map.pcd", survey / "pipeline" / "rebuild",
               # a fetch back from the server cut off (recording_upload.FETCH_DIR)
               survey / "pipeline" / "recording_fetch"}

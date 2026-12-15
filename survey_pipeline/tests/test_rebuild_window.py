@@ -22,6 +22,8 @@ from survey_pipeline.runner import process_survey
 from test_rebuild import PARAMS, SIGINT, FakeSave, FakeSystem, _config, _rebuild
 
 ENV = {"PATH": "/usr/bin", "ROS_DOMAIN_ID": "0"}
+# A window is only ever rebuilt to add it onto a map (runner.process_survey refuses otherwise).
+MERGE_PARAMS = dict(PARAMS, merge=True, map_id="map-office")
 
 
 @pytest.fixture
@@ -162,7 +164,7 @@ def test_flagged_window_legs_check_stops_before_upload(survey, config_for, monke
                                   save=FakeSave(), env=ENV, recorder_wait_s=0.0, settle_s=0.0,
                                   poll_s=0.005)
     with FakeBackend() as backend:
-        result = asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+        result = asyncio.run(process_survey(sdir, MERGE_PARAMS, None, rebuilder=rebuilder,
                                             config=config_for(backend.url, rebuild=RebuildOptions()),
                                             window=(5.0, None)))
     # done (not failed), with the check's numbers, and nothing sent
@@ -185,7 +187,7 @@ def test_a_window_that_was_not_rebuilt_never_falls_back_to_the_live_map(survey, 
                                   save=FakeSave(), env=ENV, recorder_wait_s=0.0, settle_s=0.0,
                                   poll_s=0.005)
     with FakeBackend() as backend:
-        result = asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+        result = asyncio.run(process_survey(sdir, MERGE_PARAMS, None, rebuilder=rebuilder,
                                             config=config_for(backend.url, rebuild=RebuildOptions()),
                                             window=(5.0, None)))
     assert result.error and "was not rebuilt" in result.error
@@ -226,7 +228,7 @@ def test_window_too_short_refused(survey, config_for):
                                   recorder_wait_s=0.0, settle_s=0.0, poll_s=0.005)
     with FakeBackend() as backend:
         with pytest.raises(PipelineRefused):
-            asyncio.run(process_survey(sdir, PARAMS, None, rebuilder=rebuilder,
+            asyncio.run(process_survey(sdir, MERGE_PARAMS, None, rebuilder=rebuilder,
                                        config=config_for(backend.url, rebuild=RebuildOptions()),
                                        window=(10.0, None)))
         assert backend.requests == []
@@ -244,3 +246,63 @@ def test_the_preview_hears_the_windows_scans_and_length(survey):
     assert info["bag_seconds"] == pytest.approx(outcome.record["recording_seconds"] - 5.0)
     assert outcome.record["attempts"][0]["preview"] is True
     assert watch.heard[-1][0] == "finished" and watch.heard[-1][1]["window"] == [5.0, None]
+
+
+# --------------------------------------------------------------------------
+# a window's take reaches the survey store, flagged or not
+# --------------------------------------------------------------------------
+
+def test_a_flagged_window_uploads_its_take_on_the_survey_axis_and_no_map(survey, config_for,
+                                                                       monkeypatch):
+    sdir, synthetic = survey
+    monkeypatch.setattr(rebuild.legs_check, "compare", _flagged)
+    rebuilder = functools.partial(rebuild.rebuild_survey,
+                                  system=FakeSystem(survey=synthetic, poses=(1.0, 1.0)),
+                                  save=FakeSave(), env=ENV, recorder_wait_s=0.0, settle_s=0.0,
+                                  poll_s=0.005)
+    with FakeBackend() as backend:
+        result = asyncio.run(process_survey(sdir, MERGE_PARAMS, None, rebuilder=rebuilder,
+                                            config=config_for(backend.url, rebuild=RebuildOptions()),
+                                            window=(5.0, None)))
+        surveys = backend.surveys
+    assert result.error is None and result.details["rebuild"]["uploaded"] is False
+    # no map: nothing posted
+    assert backend.uploads == [] and not any(m == "POST" for m, _ in backend.requests)
+    # the take, on the survey store's own axis
+    key = ("srv-test", "manual-tail-5-end")
+    take = surveys["takes"][key]
+    paths = json.loads(surveys["files"][key]["paths.json"])
+    assert paths["kind"] == "tail_window" and paths["window_start_bag_s"] == 5.0
+    offset = paths["path_t0_bag_s"]
+    assert offset is not None and 0.0 <= offset < 2.0
+    assert take["window_start_s"] == pytest.approx(5.0 - offset, abs=1e-6)
+    assert take["source"] == "replay" and "segments.json" in surveys["files"][key]
+    assert result.details["window_take"]["take_id"] == "manual-tail-5-end"
+    assert result.details["window_take"]["path_t0_bag_s"] == offset
+    # the parent's record, made here only because the store had none
+    assert surveys["records"]["srv-test"]["survey_id"] == "srv-test"
+
+
+def test_the_original_take_publishes_the_offset_to_the_bag(survey, config_for):
+    """path_t0_bag_s: seconds from the bag's start to the survey axis's zero
+    (the original take's first FAST-LIO2 pose), so the console can give a
+    window's start in bag seconds."""
+    from survey_pipeline import mcap_lite
+    from survey_pipeline.pipeline import run_process
+    sdir, _ = survey
+    with FakeBackend() as backend:
+        result = run_process(sdir, PARAMS, config_for(backend.url), None)
+        paths = json.loads(backend.surveys["files"][("srv-test", "original")]["paths.json"])
+    assert result.error is None, result.error
+    bag_file = sources.find_lidar_bag(sdir)[1]
+    first_log, first_pose, lags = None, None, []
+    with open(bag_file, "rb") as handle:
+        for _s, channel, message in mcap_lite.Reader(handle).iter_messages():
+            first_log = message.log_time if first_log is None else min(first_log, message.log_time)
+            if channel.topic == "/livox/lidar":
+                lags.append(message.log_time - legs_check.header_stamp(message.data[:16]))
+            if channel.topic == "/Odometry":
+                stamp = legs_check.header_stamp(message.data[:16])
+                first_pose = stamp if first_pose is None else min(first_pose, stamp)
+    lag = sorted(lags[::10])[len(lags[::10]) // 2]
+    assert paths["path_t0_bag_s"] == pytest.approx((first_pose + lag - first_log) / 1e9, abs=2e-3)

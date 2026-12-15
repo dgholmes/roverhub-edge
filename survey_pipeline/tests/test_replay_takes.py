@@ -231,7 +231,12 @@ def test_written_files_carry_every_field(tmp_path):                      # contr
         segments = json.loads((path.parent / "segments.json").read_text(encoding="utf-8"))
         assert segments and all(sorted(s) == sorted(TAKE_SEGMENT_FIELDS) for s in segments)
         paths = json.loads((path.parent / "paths.json").read_text(encoding="utf-8"))
-        assert sorted(paths) == ["legs", "take", "take_id"] and paths["take_id"] == take["take_id"]
+        # TakePaths' fields, plus the clock facts the store keeps as sent
+        # (path_t0_bag_s; a tail window's kind and bag-clock window).
+        assert {"legs", "take", "take_id"} <= set(paths) and paths["take_id"] == take["take_id"]
+        assert set(paths) - {"legs", "take", "take_id"} <= {
+            "path_t0_bag_s", "kind", "window_start_bag_s", "window_end_bag_s"}
+        assert isinstance(paths["path_t0_bag_s"], float) and paths["path_t0_bag_s"] >= 0.0
         for row in paths["take"] + paths["legs"]:
             assert len(row) == 5 and all(math.isfinite(v) for v in row)
             assert all(round(v, 3) == v for v in row)

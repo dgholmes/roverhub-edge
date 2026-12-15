@@ -7,6 +7,14 @@
     PUT  /maps/{map_id}/floors/{i}/planning the planning grid (raw PGM body)
     PUT  /maps/{map_id}/floors/{i}/moved    a re-run's moved list + points (multipart,
                                             ?frame=survey: the server levels them)
+    POST /maps/{map_id}/floors/{i}/merges   a survey to ADD to the floor (raw cloud,
+                                            track, moved layer, seed, gravity) -> 202
+                                            {job, merge_id}; the job is the server's fit
+    GET  .../merges/pending                 the floor's PendingMerge (404: none), its
+                                            canvas in X-Origin-XY-M / X-Size-Cells /
+                                            X-Resolution-M
+    PUT  .../merges/{merge_id}/planning     the robot's planning grid of the survey's
+                                            footprint, stamped with the fit it was built for
 
 roverhub-backend/maps/router.py documents each. The device authenticates as
 the bridge does (robot_bridge/cloud_auth.py): CLOUD_API_KEY as a Bearer token,
@@ -35,9 +43,12 @@ RETRY_WAIT_S = 3.0
 
 
 class BackendError(RuntimeError):
-    def __init__(self, message: str, status: Optional[int] = None):
+    def __init__(self, message: str, status: Optional[int] = None,
+                 detail: Optional[str] = None):
         super().__init__(message)
         self.status = status
+        # The server's own sentence for an HTTP error (its `detail`), when it gave one.
+        self.detail = detail
 
 
 def describe_refusal(status: int, detail: str) -> str:
@@ -50,6 +61,22 @@ def describe_refusal(status: int, detail: str) -> str:
     if status == 403:
         return "{} -- check CLOUD_API_KEY and SITE_ID".format(detail or "refused")
     return detail
+
+
+def parse_canvas(headers: Dict[str, str]) -> Optional[dict]:
+    """The merge canvas from GET .../merges/pending's headers (X-Origin-XY-M
+    "x,y", X-Size-Cells "cols,rows", X-Resolution-M), or None when any is
+    missing or unreadable."""
+    lower = {str(k).lower(): v for k, v in (headers or {}).items()}
+    try:
+        ox, oy = (float(v) for v in lower["x-origin-xy-m"].split(","))
+        cols, rows = (int(v) for v in lower["x-size-cells"].split(","))
+        resolution = float(lower["x-resolution-m"])
+    except (KeyError, ValueError, AttributeError):
+        return None
+    if cols <= 0 or rows <= 0 or not resolution > 0:
+        return None
+    return {"origin_xy_m": [ox, oy], "size_cells": [cols, rows], "resolution_m": resolution}
 
 
 def _detail(body: bytes) -> str:
@@ -143,6 +170,16 @@ class BackendClient:
         an HTTP error at once (with the server's detail), a connection failure
         after `attempts` tries. `body` may be bytes or a zero-argument callable
         returning a fresh iterable (for a retry)."""
+        status, data, _ = self.request_with_headers(method, path, body, headers, timeout, query,
+                                                    attempts)
+        return status, data
+
+    def request_with_headers(self, method: str, path: str, body=None,
+                             headers: Optional[Dict[str, str]] = None,
+                             timeout: Optional[float] = None,
+                             query: Optional[Dict[str, str]] = None,
+                             attempts: int = ATTEMPTS) -> Tuple[int, bytes, Dict[str, str]]:
+        """request(), with the answer's headers (names as the server sent them)."""
         url = self._url(path, query)
         last: Optional[Exception] = None
         for attempt in range(attempts):
@@ -151,11 +188,12 @@ class BackendClient:
                                              headers=self._headers(headers))
             try:
                 with urllib.request.urlopen(request, timeout=timeout or self.timeout_s) as answer:
-                    return answer.status, answer.read()
+                    return answer.status, answer.read(), dict(answer.headers.items())
             except urllib.error.HTTPError as error:
-                reason = describe_refusal(error.code, _detail(error.read()))
+                detail = _detail(error.read())
+                reason = describe_refusal(error.code, detail)
                 raise BackendError("the cloud answered {} to {} {}: {}".format(
-                    error.code, method, path, reason), error.code) from None
+                    error.code, method, path, reason), error.code, detail or None) from None
             except (urllib.error.URLError, OSError) as error:
                 last = error
                 if attempt + 1 < attempts:
@@ -189,6 +227,78 @@ class BackendClient:
                                headers={"Content-Type": form.content_type,
                                         "Content-Length": str(total)},
                                timeout=self.upload_timeout_s)
+        return json.loads(body.decode("utf-8"))
+
+    def _multipart_post(self, path: str, fields: Dict[str, str],
+                        files: Sequence[Tuple[str, Path, str, str]],
+                        sent: Optional[Callable[[int, int], None]] = None) -> dict:
+        form = Multipart(fields, files)
+        total = len(form)
+        so_far = [0]
+
+        def tick(n: int) -> None:
+            so_far[0] += n
+            if sent:
+                sent(so_far[0], total)
+
+        def fresh():
+            so_far[0] = 0
+            return form.chunks(tick)
+
+        _, body = self.request("POST", path, body=fresh,
+                               headers={"Content-Type": form.content_type,
+                                        "Content-Length": str(total)},
+                               timeout=self.upload_timeout_s)
+        return json.loads(body.decode("utf-8"))
+
+    # --- adding a survey to a floor (0.0.57) ----------------------------------
+    #
+    # roverhub-backend maps/merge_routes.py. The upload carries only the merge's
+    # own fields (survey_id, kind, seed, seed_radius_m, g_new_raw, g_base_raw,
+    # parent_survey_id): any other is refused (400).
+
+    def _merges(self, map_id: str, floor: int) -> str:
+        return "/maps/{}/floors/{}/merges".format(urllib.parse.quote(map_id, safe=""), int(floor))
+
+    def post_merge(self, map_id: str, floor: int, fields: Dict[str, str],
+                   files: Sequence[Tuple[str, Path, str, str]],
+                   sent: Optional[Callable[[int, int], None]] = None) -> dict:
+        """POST .../merges, streamed like post_survey: {"job": {...}, "merge_id"} (202).
+        The job is the server's fit (`merge_fit`); poll it with wait_job."""
+        return self._multipart_post(self._merges(map_id, floor), fields, files, sent)
+
+    def get_pending_merge(self, map_id: str, floor: int) -> Optional[dict]:
+        """The floor's PendingMerge, or None (404: no survey is waiting). Its
+        `canvas` -- added here, from the answer's headers -- is the canvas Apply
+        will use: {"origin_xy_m": [x, y], "size_cells": [cols, rows],
+        "resolution_m": r}, or None when the server sent none (a refused fit
+        has no canvas)."""
+        try:
+            _, body, headers = self.request_with_headers("GET", self._merges(map_id, floor) + "/pending")
+        except BackendError as error:
+            if error.status == 404:
+                return None
+            raise
+        pending = json.loads(body.decode("utf-8"))
+        pending["canvas"] = parse_canvas(headers)
+        return pending
+
+    def put_merge_planning(self, map_id: str, floor: int, merge_id: str, pgm: bytes, *,
+                           origin_xy_m: Sequence[float], resolution_m: float,
+                           T_map_survey: Sequence[float]) -> dict:
+        """PUT .../merges/{merge_id}/planning: the PGM, where it sits (its
+        min-corner origin, on the floor's cells, and its cell size) and the
+        fit it was built for -- the pending merge's T_map_survey, 16 row-major
+        numbers sent exactly as read (repr round-trips a float), since the
+        server compares them to 1e-9. 422: cells past the canvas; 409: another
+        fit, or the merge is stale or replaced; 404: no such merge."""
+        stamp = ",".join(repr(float(v)) for v in T_map_survey)
+        _, body = self.request(
+            "PUT", "{}/{}/planning".format(self._merges(map_id, floor),
+                                           urllib.parse.quote(merge_id, safe="")),
+            body=pgm, headers={"Content-Type": "image/x-portable-graymap"},
+            query={"origin_x_m": repr(float(origin_xy_m[0])), "origin_y_m": repr(float(origin_xy_m[1])),
+                   "resolution_m": repr(float(resolution_m)), "T_map_survey": stamp})
         return json.loads(body.decode("utf-8"))
 
     def get_job(self, job_id: str) -> dict:

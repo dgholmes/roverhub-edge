@@ -34,6 +34,12 @@ STAGE_SERVER = "levelling and checking the map in the cloud"
 STAGE_PLANNING = "building where the robot can walk"
 STAGE_UPLOAD_PLANNING = "uploading where the robot can walk"
 STAGE_TIDY = "tidying old recordings"
+# A merge (adding the survey to a map floor, 2026-12-15 spec sec. 7 and 9):
+# the seed and gravity, the server's fit, then the planning grid of the
+# survey's own footprint in the map frame.
+STAGE_MERGE_SEED = "working out where the survey starts on the map"
+STAGE_MERGE_FIT = "fitting onto the map"
+STAGE_MERGE_PLANNING = "building the planning grid for the merge"
 # find_moving
 STAGE_REJUDGE = "looking again for things that moved"
 STAGE_UPLOAD_MOVED = "uploading the moved list"
@@ -44,6 +50,23 @@ PROCESS_PLAN = (
     (STAGE_UPLOAD, 0.70), (STAGE_SERVER, 0.80), (STAGE_PLANNING, 0.88),
     (STAGE_UPLOAD_PLANNING, 0.96), (STAGE_TIDY, 0.99),
 )
+# A merge's run: steps 1-4 as PROCESS_PLAN, then the upload to the floor's
+# merges route, the server's fit and the robot's planning grid.
+MERGE_PLAN = (
+    (STAGE_CHECKING, 0.00), (STAGE_TRACK, 0.02), (STAGE_REPLAY, 0.03), (STAGE_CLOUD, 0.05),
+    (STAGE_MOVING, 0.08), (STAGE_MERGE_SEED, 0.66),
+    (STAGE_UPLOAD, 0.70), (STAGE_MERGE_FIT, 0.80), (STAGE_MERGE_PLANNING, 0.88),
+    (STAGE_UPLOAD_PLANNING, 0.96), (STAGE_TIDY, 0.99),
+)
+# REPROCESS_SURVEY with a merge_id: the planning grid again, for the pending
+# merge's current fit (a refit moved it), from the kept cloud and track.
+MERGE_PLANNING_PLAN = (
+    (STAGE_CHECKING, 0.00), (STAGE_MERGE_PLANNING, 0.05), (STAGE_UPLOAD_PLANNING, 0.90),
+)
+# The gravity prior is read from a window's first GRAVITY_WINDOW_S, the robot
+# standing still (spec sec. 3). Here, not in merge_seed.py, so the bridge's
+# rebuild.py can check a window's length without importing numpy.
+GRAVITY_WINDOW_S = 2.0
 # Skip for now (SKIP_MOVING_SEARCH, 0.0.29): the bridge writes this file in the
 # survey's pipeline/ while STAGE_MOVING runs, and the search stops cleanly
 # (moving.count polls it); the map is uploaded without a moved list. The
@@ -58,14 +81,14 @@ FIND_MOVING_PLAN = (
 
 _STATES: Dict[str, str] = {
     STAGE_UPLOAD: "uploading", STAGE_SERVER: "uploading", STAGE_UPLOAD_PLANNING: "uploading",
-    STAGE_UPLOAD_MOVED: "uploading",
+    STAGE_UPLOAD_MOVED: "uploading", STAGE_MERGE_FIT: "uploading",
 }
 
 
 # Where a stage runs (0.0.53, SurveyStatus.stage_side): everything on the
 # robot, but the backend levelling and checking the uploaded map. An upload is
 # the robot sending, so it counts as the robot's.
-SERVER_STAGES = (STAGE_SERVER,)
+SERVER_STAGES = (STAGE_SERVER, STAGE_MERGE_FIT)
 
 
 def side_for_stage(stage: str) -> str:
@@ -149,6 +172,12 @@ class PipelineResult:
     survey_id: Optional[str] = None
     planning: Optional[bool] = None
     details: dict = field(default_factory=dict)
+    # A merge (0.0.57): the pending merge the run made or rebuilt the grid for,
+    # and the sentence the console shows with it -- a refused fit's reason, or
+    # why the planning grid did not reach the server (SurveyStatus.merge_note).
+    # The run still ends done (`error` None) in both cases.
+    merge_id: Optional[str] = None
+    merge_note: Optional[str] = None
 
     @property
     def ok(self) -> bool:

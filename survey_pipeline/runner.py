@@ -190,7 +190,25 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
     plain = _plain(params)
     if reprocess:
         plain["reprocess"] = True
-    if rebuild or window is not None:
+    if window is None and (plain.get("window_start_s") is not None
+                           or plain.get("window_end_s") is not None):
+        window = (plain.get("window_start_s"), plain.get("window_end_s"))
+    if window is not None:
+        if not (plain.get("merge") or plain.get("merge_id")):
+            # Refused before anything runs: a window's map is never a map of its own.
+            raise PipelineRefused("REJECTED_MERGE_WINDOW",
+                                  "a window is only rebuilt to add it onto a map")
+        # The child reads the window's own rebuild and keeps its own results.
+        window = (float(window[0] or 0.0), None if window[1] is None else float(window[1]))
+        plain["window_start_s"], plain["window_end_s"] = window
+    if plain.get("merge_id"):
+        # Only the merge's planning grid, from the kept cloud and track: no
+        # rebuild, whatever the window or SURVEY_REBUILD say.
+        config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, enabled=False))
+        window_rebuild = None
+    else:
+        window_rebuild = window
+    if (rebuild or window_rebuild is not None) and not plain.get("merge_id"):
         config = dataclasses.replace(config, rebuild=dataclasses.replace(config.rebuild, enabled=True))
     share, note = 0.0, None
     if config.rebuild.enabled and survey_dir.is_dir():
@@ -200,8 +218,8 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
             await _call_report(report, stage, round(share * float(fraction), 4))
 
         extra: dict = {"watch": rebuild_watch} if rebuild_watch is not None else {}
-        if window is not None:
-            extra["window"] = window
+        if window_rebuild is not None:
+            extra["window"] = window_rebuild
         try:
             outcome = await (rebuilder or rebuild_module.rebuild_survey)(
                 survey_dir, plain, config, rebuild_report, fresh=bool(fresh or rebuild), **extra)
@@ -209,18 +227,32 @@ async def process_survey(survey_dir, params, report: Optional[Report] = None, *,
         except (asyncio.CancelledError, PipelineRefused):
             raise
         except Exception as error:  # noqa: BLE001 -- the live map is the fallback; never the run
-            if window is not None:
+            if window_rebuild is not None:
                 logger.exception("survey pipeline: the window's rebuild failed; nothing is uploaded")
                 return _window_result(plain, window, None, "the window's rebuild failed: {}".format(error))
             logger.exception("survey pipeline: the rebuild failed; the live map is used")
             note = "with the live map: the rebuild failed"
         else:
-            if window is not None and (outcome.stop or outcome.used != sources.REBUILT):
+            if window_rebuild is not None and (outcome.stop or outcome.used != sources.REBUILT):
                 await _call_report(report, "{} (nothing uploaded)".format(STAGE_REBUILD),
                                    1.0)
-                return _window_result(plain, window, outcome,
-                                      outcome.stop or "the window was not rebuilt")
-    elif window is not None:
+                stopped = _window_result(plain, window, outcome,
+                                         outcome.stop or "the window was not rebuilt")
+                if outcome.used == sources.REBUILT:
+                    # Flagged by the legs: nothing goes onto the map, but the
+                    # window's take still reaches the survey store, so the
+                    # console can compare where it went wrong with the parent.
+                    take = await _run({"command": "window-take", "survey_dir": str(survey_dir),
+                                       "params": plain}, config, None,
+                                      survey_dir / "pipeline" / "pipeline.log", timeout_s)
+                    stopped.warnings.extend(take.warnings)
+                    if take.error:
+                        stopped.warnings.append("the window's path was not added to the survey "
+                                                "replay: {}".format(take.error))
+                    if "window_take" in take.details:
+                        stopped.details["window_take"] = take.details["window_take"]
+                return stopped
+    elif window_rebuild is not None:
         return _window_result(plain, window, None, "the survey folder {} is missing".format(survey_dir))
 
     async def child_report(stage: str, progress: float) -> None:

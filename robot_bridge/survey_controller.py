@@ -1267,7 +1267,7 @@ class SurveyController:
                             f"-- the recording and the map are kept ({sdir})")
             return
         self._set(state="processing", stage="Preparing the map", progress=0.0,
-                  **self._rebuild_cleared(), **self._side("robot"))
+                  **self._rebuild_cleared(), **self._side("robot"), **self._merge_fields(None))
         self._remember()
         # A skip belongs to the run it was pressed in: this one searches, and
         # its own skip is removed when it ends (below), so it can never
@@ -1307,8 +1307,24 @@ class SurveyController:
             return
         self._set(state="done", stage=None, progress=1.0, map_id=result.map_id,
                   moved_spots=getattr(result, "moved_spots", None),
-                  **self._rebuild_cleared(), **self._side(None))
-        logger.info("survey %s done: draft map %s", params.survey_id, result.map_id)
+                  **self._rebuild_cleared(), **self._side(None), **self._merge_fields(result))
+        if getattr(result, "merge_id", None):
+            logger.info("survey %s done: merge %s on map %s%s", params.survey_id, result.merge_id,
+                        result.map_id, f" ({result.merge_note})" if getattr(result, "merge_note", None)
+                        else "")
+        else:
+            logger.info("survey %s done: draft map %s", params.survey_id, result.map_id)
+
+    def _merge_fields(self, result) -> Dict[str, Any]:
+        """SurveyStatus.merge_id / merge_note (0.0.57) from a run's result --
+        None for a run that made no merge, so an ordinary run never shows an
+        earlier run's merge. Nothing on a schema older than 0.0.57."""
+        fields = getattr(self._schema.SurveyStatus, "model_fields", {})
+        if "merge_id" not in fields:
+            return {}
+        note = getattr(result, "merge_note", None) if result is not None else None
+        return {"merge_id": getattr(result, "merge_id", None) if result is not None else None,
+                "merge_note": note[:300] if isinstance(note, str) else None}
 
     def _reporter(self) -> Callable[[str, float], None]:
         """The pipeline's report(stage, progress): safe from any thread."""
@@ -1462,8 +1478,11 @@ class SurveyController:
             raise
         status = self._status
         if status.state == "done":
-            return {"survey_id": params.survey_id, "map_id": status.map_id,
-                    "moved_spots": status.moved_spots}
+            answer = {"survey_id": params.survey_id, "map_id": status.map_id,
+                      "moved_spots": status.moved_spots}
+            if getattr(status, "merge_id", None):
+                answer.update(merge_id=status.merge_id, merge_note=status.merge_note)
+            return answer
         return {"survey_id": params.survey_id, "error": status.error or "the processing failed"}
 
     async def _begin_reprocess(self, params, by: Optional[str]) -> None:

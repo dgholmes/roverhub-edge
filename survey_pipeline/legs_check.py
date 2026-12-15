@@ -104,6 +104,11 @@ def _header(data: bytes) -> Tuple[int, int]:
     return sec * 1_000_000_000 + nsec, 16 + n
 
 
+def header_stamp(data: bytes) -> int:
+    """A CDR message's header stamp, ns (its first 16 bytes are enough)."""
+    return _header(data)[0]
+
+
 def parse_odometry(data: bytes) -> Tuple[int, Tuple[float, float, float], Tuple[float, float, float, float]]:
     """(stamp ns, position, quaternion x y z w) of a nav_msgs/Odometry."""
     stamp, off = _header(data)
