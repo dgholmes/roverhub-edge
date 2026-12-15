@@ -478,9 +478,12 @@ def make_survey_queue_blockers(
     counted as under; nothing when that is 0, safety_manager's no-gate
     opt-out, or a gRPC-only host would never process).
 
-    "battery" is LAST on purpose: QueueRunner lets a Process now ignore a
-    low battery, and it can only do that safely when a "battery" answer
-    means nothing else applies. The callables are read late, because the
+    "uploading" and "battery" are LAST on purpose: QueueRunner lets a
+    Process now ignore a copy in progress and a low battery, and it can only
+    do that safely when either answer means nothing else applies
+    (survey_queue.PROCESS_NOW_IGNORES). The uploader skips queued and
+    processing recordings, so "uploading" holds auto only for the copy of a
+    recording just processed. The callables are read late, because the
     executor and nav may be built after this or not at all."""
 
     def blockers() -> Optional[str]:

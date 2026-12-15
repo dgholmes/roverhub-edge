@@ -406,3 +406,39 @@ async def test_a_process_now_the_controller_cannot_start_is_not_retried(tmp_path
         await rig.at(t)
     assert calls == ["a"]
     assert rig.store.read("a").state == "queued"
+
+
+async def test_process_now_ignores_a_copy_in_progress_but_auto_waits_for_it(tmp_path):
+    rig = Rig(tmp_path, blocker="uploading")
+    _recording(rig.root, rig.store, "a")
+    _recording(rig.root, rig.store, "b")
+    await rig.at(0.0)
+    await rig.at(500.0)
+    assert rig.controller.started == []
+    assert rig.runner.blocked_reason == "uploading"
+    assert (await rig.runner.process_now("b"))["started"] is True
+    assert rig.controller.started == ["b"]
+
+
+async def test_a_pending_process_now_starts_through_a_copy_when_the_run_ends(tmp_path):
+    rig = Rig(tmp_path)
+    _recording(rig.root, rig.store, "a")
+    _recording(rig.root, rig.store, "b")
+    await rig.at(0.0)
+    await rig.at(120.0)
+    assert await rig.runner.process_now("b") == {"queued_position": 1, "started": False}
+    rig.controller.finish()
+    # A's copy starts as its processing ends: the Process now does not wait.
+    rig.blocker = "uploading"
+    await rig.at(121.0)
+    assert rig.controller.started == ["a", "b"]
+
+
+async def test_process_now_still_waits_for_disk_and_mission(tmp_path):
+    for reason in ("disk", "mission", "walking"):
+        rig = Rig(tmp_path / reason, blocker=reason)
+        _recording(rig.root, rig.store, "a")
+        assert (await rig.runner.process_now("a"))["started"] is False
+        assert rig.runner.blocked_reason == reason
+        await rig.at(10.0)
+        assert rig.controller.started == []

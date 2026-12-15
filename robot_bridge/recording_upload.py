@@ -581,6 +581,19 @@ class SurveyUpload:
 
 # ---- the uploader --------------------------------------------------------------------------
 
+def _waiting_to_process(survey: Path) -> bool:
+    """The survey is queued or processing in the survey queue (0.0.57,
+    pipeline/queue.json). Its copy waits until it is processed -- process
+    first, upload second (spec 6.4); the poke when processing ends copies
+    it. Read directly (no robot_bridge import); a missing or unreadable file
+    means not waiting, so it is copied as before."""
+    try:
+        raw = json.loads((Path(survey) / "pipeline" / "queue.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and raw.get("state") in ("queued", "processing")
+
+
 class RecordingUploader:
     """Copies every survey's recording to the server, in the background (module doc)."""
 
@@ -642,6 +655,8 @@ class RecordingUploader:
                         continue
                 except OSError:
                     pass
+                if _waiting_to_process(survey):
+                    continue
                 files = retention.copy_files(survey)
                 if files and not marker_matches_disk(survey, files):
                     out.append((retention._when(survey), survey))

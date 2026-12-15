@@ -235,6 +235,10 @@ RECORDING_GONE = "the recording is gone"
 # QueueSetting's paused_reason values the runner writes.
 PAUSED_BY_RESTART = "restart"
 PAUSED_BY_OPERATOR = "operator"
+# What a Process now does not wait for: a low battery, and a copy to the
+# server (it pauses by itself once processing starts). main's blockers()
+# lists these two last, so either answer means nothing else applies.
+PROCESS_NOW_IGNORES = ("uploading", "battery")
 
 # The states in which the survey itself has the robot: a recording is being
 # started, made or saved. Processing or uploading is a run (the runner's own,
@@ -307,16 +311,20 @@ class QueueRunner:
 
     PROCESS NOW (process_now) moves a recording to the front and marks it
     pending in memory. A pending recording skips the idle wait, starts while
-    auto is off, and ignores a low battery (the operator asked for it). It
-    still waits for a survey, a mission, a walk, the disk and a copy in
-    progress, and for a run already going: "a Process now for another
+    auto is off, and ignores a low battery and a copy in progress (the
+    operator asked for it; the copy pauses by itself once processing
+    starts). It still waits for a survey, a mission, a walk and the disk,
+    and for a run already going: "a Process now for another
     recording waits for the current run". Pending lives only in memory on
     purpose: the front flag is on disk, but a bridge that restarted after a
     power cut must not start that recording again by itself.
 
     ``blockers()`` returns one reason. For Process now to ignore only the
-    battery, main lists "battery" LAST: a "battery" answer then means nothing
-    else holds the start.
+    copy and the battery, main lists "uploading" then "battery" LAST: either
+    answer then means nothing else holds the start. Auto still honours
+    "uploading", which since the uploader skips queued and processing
+    recordings means only the copy of a recording just processed: process
+    first, upload second (spec 6.4).
 
     A RECORDING THAT CANNOT START. process_queued's refusals are sorted so a
     bad head never blocks the line or is retried every 5 s:
@@ -436,7 +444,7 @@ class QueueRunner:
                 head = waiting[0]
             pending = head.survey_id in self._pending
             reason = self._blockers()
-            if reason is not None and not (pending and reason == "battery"):
+            if reason is not None and not (pending and reason in PROCESS_NOW_IGNORES):
                 self._block(reason)
                 return
             if not pending:
@@ -531,7 +539,7 @@ class QueueRunner:
                 self._block(self._controller_reason() or None)
                 return {"queued_position": position, "started": False}
             reason = self._blockers()
-            if reason is not None and reason != "battery":
+            if reason is not None and reason not in PROCESS_NOW_IGNORES:
                 self._block(reason)
                 return {"queued_position": position, "started": False}
             outcome = await self._start(survey_id)
