@@ -61,8 +61,10 @@ def test_t0_needs_two_still_seconds():
     assert ms.choose_t0(rec, 5.0) == pytest.approx(20.0, abs=0.1)
     # still_s is the knob: 1 s accepts the short stand
     assert ms.choose_t0(rec, 5.0, still_s=1.0) == pytest.approx(10.0, abs=0.1)
-    # a path clock offset: t_good 4 s on the path clock is 5 s on the recording's
-    assert ms.choose_t0(rec, 4.0, path_t0_s=1.0) == pytest.approx(20.0, abs=0.1)
+    # a path clock offset that changes the answer: the long stand is 10-13 s
+    long_stand = recording_with_legs([(10, 0.4), (3, 0.0), (7, 0.4), (10, 0.0)])
+    assert ms.choose_t0(long_stand, 9.5) == pytest.approx(10.0, abs=0.1)
+    assert ms.choose_t0(long_stand, 9.5, path_t0_s=1.5) == pytest.approx(11.0, abs=0.1)
     # standing already at t_good: t0 is t_good itself
     assert ms.choose_t0(rec, 22.0) == pytest.approx(22.0, abs=0.1)
 
@@ -119,6 +121,16 @@ def test_window_gravity_from_fake_imu(tmp_path):
     assert ms.window_gravity(bag, 6.0) == pytest.approx(pitched, abs=1e-6)
     # the parent's gravity is its first still seconds, raw
     assert ms.base_gravity(bag) == pytest.approx((0, 0, 9.81), abs=1e-6)
+    # the parent's first STILL seconds: walking reads (1, 0, 9.81) until 4.5 s; the legs stand from 5 s
+    walking = []
+    for i in range(0, 200):
+        t = i * 50_000_000
+        acc = (1.0, 0.0, 9.81) if t < 4_500_000_000 else pitched   # legs' still starts within 5 cm of 5 s
+        walking.append(("/livox/imu", "sensor_msgs/msg/Imu", T0_NS + t + 1_000_000, imu_cdr(T0_NS + t, acc)))
+    bag2 = tmp_path / "walking.mcap"
+    write_mcap(bag2, walking)
+    rec = recording_with_legs([(5, 0.4), (5, 0.0)])
+    assert ms.base_gravity(bag2, rec) == pytest.approx(pitched, abs=1e-6)
     with pytest.raises(ValueError):
         ms.window_gravity(bag, 60.0, epoch_ns=T0_NS)
 
@@ -147,3 +159,67 @@ def test_tail_target_picks_storey_containing_t_good():
     assert ms.tail_target_floor(whole, "s", 1.0, {0: floor_doc("s")}) == 0
     both = {"floors": [{"index": 0}, {"index": 1}]}
     assert ms.tail_target_floor(both, "s", 1.0, {0: floor_doc("s"), 1: floor_doc("s")}) is None
+
+
+def storey_doc(dz, band=(3.5, 7.0), **extra):
+    return {"survey": {"survey_id": "p"}, "storey": {"z_band_m": list(band), "dz_m": dz}, **extra}
+
+
+def test_seed_z_is_moved_down_by_the_storeys_dz():
+    track = straight_track()
+    doc = storey_doc(3.6)
+    seed, _ = ms.parent_track_seed(track, 60.0, None, 0.0, map_id="m", floor_index=1, survey_doc=doc)
+    assert seed.z_m == pytest.approx(0.3 - 3.6)                  # floor 1's frame is levelled less dz
+    assert seed.x_m == pytest.approx(24.0)
+    # the survey's own rotation comes from the document when none is given
+    rot = {"levelling": {"rotated": True, "rotation": rz(90).tolist(), "angle_deg": 1.0}}
+    seed, _ = ms.parent_track_seed(track, 60.0, None, 0.0, map_id="m", floor_index=0,
+                                   survey_doc={**doc, **rot})
+    assert (seed.x_m, seed.y_m) == pytest.approx((0.0, 24.0))
+
+
+def test_seed_z_follows_a_flattened_floor():
+    heights = [[0.5, 0.5], [0.5, 0.5]]
+    flat = {"flatten": {"applied": True, "transform": {
+        "rotation": np.eye(3).tolist(),
+        "field": {"origin": [-100.0, -100.0], "cell_m": 400.0, "floor_z_m": 0.0, "heights": heights}}}}
+    seed, _ = ms.parent_track_seed(straight_track(), 60.0, None, 0.0, map_id="m", floor_index=0,
+                                   survey_doc=flat)
+    assert seed.z_m == pytest.approx(0.3 - 0.5)           # moved down by the drift field, as the cloud was
+
+
+def pose(t, yaw_deg, x=0.0):
+    a = math.radians(yaw_deg) / 2
+    return (T0_NS + int(t * 1e9), (x, 0.0, 0.3), (0.0, 0.0, math.sin(a), math.cos(a)))
+
+
+def test_seed_yaw_is_pose_heading_plus_the_turn_before_t0():
+    track = straight_track()
+    # FAST-LIO2 faced 30 deg at t_good = 60 s, whatever way the robot was walking (+x raw)
+    live = [pose(t, 30.0, x=0.2 * t) for t in range(0, 120)]
+    # the legs: stand, then turn 90 deg in place between 60 and 62 s, then stand
+    t = [i / 20 for i in range(0, 2400)]
+    yaw = [0.0 if s < 60 else min((s - 60) / 2, 1.0) * math.pi / 2 for s in t]
+    legs = lc.Path2D(t, [0.0] * len(t), [0.0] * len(t), yaw)
+    rec = lc.Recording(legs=legs, live=live, level=lc.IDENTITY, levelled=True, clock_offset_s=0.0,
+                       epoch_ns=T0_NS)
+    seed, _ = ms.parent_track_seed(track, 60.0, None, 0.0, map_id="m", floor_index=0,
+                                   recording=rec, t0_s=70.0)
+    assert seed.yaw_deg == pytest.approx(120.0, abs=0.5)
+    # no turn before t0: the heading alone
+    seed, _ = ms.parent_track_seed(track, 60.0, None, 0.0, map_id="m", floor_index=0,
+                                   recording=rec, t0_s=59.0)
+    assert seed.yaw_deg == pytest.approx(30.0, abs=0.5)
+    # the heading goes through the levelling rotation too
+    seed, _ = ms.parent_track_seed(track, 60.0, rz(90), 0.0, map_id="m", floor_index=0,
+                                   recording=rec, t0_s=59.0)
+    assert seed.yaw_deg == pytest.approx(120.0, abs=0.5)
+
+
+def test_tail_target_compares_levelled_z_less_the_track_height():
+    site_map = {"floors": [{"index": 0}, {"index": 1}]}
+    docs = {0: {**floor_doc("p", [-0.2, 3.5]), "storeys": {"track_height_m": 0.6}},
+            1: {**floor_doc("p", [3.5, 7.0], dz=3.6), "storeys": {"track_height_m": 0.6}}}
+    # the track rode 0.6 m over its floor: z 3.8 is a body at 3.2, storey 0
+    assert ms.tail_target_floor(site_map, "p", 3.8, docs) == 0
+    assert ms.tail_target_floor(site_map, "p", 4.2, docs) == 1

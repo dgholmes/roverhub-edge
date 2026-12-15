@@ -30,14 +30,14 @@ from __future__ import annotations
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from . import legs_check as lc
 from . import replay
 from .map_prep import load
-from .moving import levelling_of
+from .moving import flattening_of, levelling_of
 
 if TYPE_CHECKING:       # shared/ is imported when a seed is made: the pipeline's other modules never need it
     from shared.schemas.maps import MergeSeed
@@ -151,45 +151,110 @@ def _position_at(track: np.ndarray, when: float) -> np.ndarray:
     return np.array([np.interp(when, t, track[:, k]) for k in (1, 2, 3)])
 
 
+def _wrap_deg(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def _flatten_rotation(survey_doc: Mapping[str, Any]) -> np.ndarray:
+    """The rotation inside a flattened survey's record (identity when not flattened)."""
+    flatten = survey_doc.get("flatten") or {}
+    if isinstance(flatten, Mapping) and flatten.get("applied"):
+        try:
+            return np.asarray(flatten["transform"]["rotation"], dtype=np.float64).reshape(3, 3)
+        except (KeyError, TypeError, ValueError):
+            pass
+    return np.eye(3)
+
+
+def _pose_heading_deg(poses: Sequence[tuple], when_ns: float, to_map: np.ndarray) -> Optional[float]:
+    """Heading (deg) of the pose nearest `when_ns`: its x axis, moved into the
+    map frame by `to_map`, projected on the floor."""
+    if not poses:
+        return None
+    stamps = np.array([p[0] for p in poses], dtype=np.float64)
+    pose = poses[int(np.argmin(np.abs(stamps - when_ns)))]
+    forward = to_map @ np.array(lc.x_axis(pose[2]))
+    if math.hypot(forward[0], forward[1]) < 1e-6:
+        return None
+    return math.degrees(math.atan2(forward[1], forward[0]))
+
+
 def parent_track_seed(parent_track_raw: Any, t_good_s: float,
                       survey_doc_rotation: Optional[Any], walked_m: float, *,
                       map_id: str, floor_index: int, map_hash: Optional[str] = None,
-                      stamp: Optional[str] = None) -> Tuple["MergeSeed", float]:
-    """(seed, radius_m): the parent track's pose at t_good in the map frame.
+                      stamp: Optional[str] = None, survey_doc: Optional[Mapping[str, Any]] = None,
+                      recording: Optional[lc.Recording] = None, t0_s: Optional[float] = None,
+                      path_t0_s: float = 0.0,
+                      poses: Optional[Sequence[tuple]] = None) -> Tuple["MergeSeed", float]:
+    """(seed, radius_m): the pose of the new run's raw frame at t0 in the
+    target floor's frame, from the parent track at t_good.
 
     `parent_track_raw` is the raw (FAST-LIO2 camera_init) track, (N, 4) of
-    t, x, y, z on the path clock, as the parent's track.csv. It goes through
-    `survey_doc_rotation` (survey_doc_rotation(survey.json), or None for
-    "not rotated") into the frame the floor was levelled into. The heading is
-    the direction the robot walked over the last HEADING_LOOKBACK_M before
-    t_good (the lidar looks along the body, so travel is the best the track
-    gives; a robot that stood there is 0 deg and the fit's +-15 deg search or
-    a pin has to find it). `radius_m` is the search box the fit may need:
-    SEED_RADIUS_MIN_M plus the distance walked, capped at SEED_RADIUS_MAX_M.
-    map_id, floor_index and map_hash name the floor it is for (the signature
-    the plan gave has nowhere for them, and MergeSeed requires them)."""
+    t, x, y, z on the path clock, as the parent's track.csv. It goes into the
+    map frame as the server moved the parent's cloud there: flattened (when
+    `survey_doc` says the floor was flat), through `survey_doc_rotation` (the
+    levelling; taken from `survey_doc` when None), and, for a storey split off
+    a taller survey, down by `storey.dz_m` -- the backend builds floor k's
+    frame as the levelled survey less dz (maps/survey.py _storey_grids). The
+    flatten is APPLIED, not undone: the map frame is the flattened one.
+
+    YAW is the heading of the new run's raw frame at t0 (the IMU's x axis):
+    the parent's FAST-LIO2 pose orientation at t_good (`poses`, else
+    `recording.live`; rebuilt poses are better) through the same rotations,
+    plus the turn the legs report between t_good and t0 (`recording`, `t0_s`
+    on the recording clock, `path_t0_s` = Check.path_t0). Without poses it falls
+    back to the direction walked over the last HEADING_LOOKBACK_M, which is
+    wrong by the lidar mount's yaw and by sideways or backward walking, and
+    is 0 for a robot that stood. `radius_m` is SEED_RADIUS_MIN_M plus the
+    distance walked, capped at SEED_RADIUS_MAX_M. map_id, floor_index and
+    map_hash name the floor it is for (MergeSeed requires them)."""
     from shared.schemas.maps import MergeSeed
 
     track = _track_array(parent_track_raw)
     if not math.isfinite(walked_m) or walked_m < 0:
         raise ValueError("walked_m must be a finite distance >= 0")
+    doc: Mapping[str, Any] = survey_doc or {}
+    if survey_doc_rotation is None and survey_doc is not None:
+        survey_doc_rotation = globals()["survey_doc_rotation"](doc)
     rot = np.eye(3) if survey_doc_rotation is None else np.asarray(survey_doc_rotation, dtype=np.float64)
     if rot.shape != (3, 3) or not np.all(np.isfinite(rot)):
         raise ValueError("the levelling rotation must be a finite 3x3")
-    xyz = track[:, 1:4] @ rot.T
+    xyz = track[:, 1:4]
+    flatten = flattening_of(dict(doc))
+    if flatten is not None:
+        xyz = flatten(xyz)
+    xyz = xyz @ rot.T
+    dz = 0.0
+    storey = doc.get("storey")
+    if isinstance(storey, Mapping):
+        try:
+            dz = float(storey.get("dz_m") or 0.0)
+        except (TypeError, ValueError):
+            dz = 0.0
     levelled = np.column_stack([track[:, 0], xyz])
     here = _position_at(levelled, t_good_s)
-    # Heading: from the sample that is at least HEADING_LOOKBACK_M back along the path.
-    before = levelled[levelled[:, 0] <= t_good_s]
-    yaw = 0.0
-    for row in before[::-1]:
-        d = here[:2] - row[1:3]
-        if math.hypot(*d) >= HEADING_LOOKBACK_M:
-            yaw = math.degrees(math.atan2(d[1], d[0]))
-            break
+    # Heading at t_good: the pose's orientation, else the way the robot walked.
+    to_map = rot @ _flatten_rotation(doc)
+    recording_clock = t_good_s + path_t0_s
+    heading = None
+    use = poses if poses is not None else (recording.live if recording is not None else None)
+    if use:
+        epoch = recording.epoch_ns if recording is not None else 0
+        heading = _pose_heading_deg(use, epoch + recording_clock * 1e9, to_map)
+    if heading is None:
+        heading = 0.0
+        before = levelled[levelled[:, 0] <= t_good_s]
+        for row in before[::-1]:
+            d = here[:2] - row[1:3]
+            if math.hypot(*d) >= HEADING_LOOKBACK_M:
+                heading = math.degrees(math.atan2(d[1], d[0]))
+                break
+    # The turn made on the legs between t_good and t0 (an unwrapped yaw, one frame).
+    if recording is not None and recording.legs is not None and t0_s is not None and len(recording.legs) >= 2:
+        heading += math.degrees(recording.legs.at(t0_s)[2] - recording.legs.at(recording_clock)[2])
     seed = MergeSeed(source="parent_track", x_m=float(here[0]), y_m=float(here[1]),
-                     z_m=float(here[2]), yaw_deg=yaw, map_id=map_id, floor_index=floor_index,
-                     map_hash=map_hash,
+                     z_m=float(here[2]) - dz, yaw_deg=_wrap_deg(heading), map_id=map_id,
+                     floor_index=floor_index, map_hash=map_hash,
                      stamp=stamp or datetime.now(timezone.utc).isoformat())
     return seed, min(SEED_RADIUS_MIN_M + walked_m, SEED_RADIUS_MAX_M)
 
@@ -220,11 +285,22 @@ def _first_imu_stamp(bag_file: Path) -> int:
     return int(min(contents.imu.stamp))
 
 
-def base_gravity(bag_file: Path) -> np.ndarray:
-    """The parent's gravity: its first GRAVITY_WINDOW_S of IMU readings (the
-    survey starts still, as FAST-LIO2 needs), raw lidar frame. The server
-    carries it into the map frame through the floor's survey.json rotation,
-    so it is sent raw."""
+def base_gravity(bag_file: Path, recording: Optional[lc.Recording] = None) -> np.ndarray:
+    """The parent's gravity over its first STILL GRAVITY_WINDOW_S (choose_t0
+    from the start: FAST-LIO2 needs a still start, but a recording may begin
+    walking), raw lidar frame. Falls back to the first readings when the legs
+    show no still stretch. `recording` is the parent's read_recording (read
+    here, one pass over the bag, when not given). The server carries the
+    vector into the map frame through the floor's survey.json rotation, so it
+    is sent raw."""
+    if recording is None:
+        recording = lc.read_recording(Path(bag_file))
+    t0 = choose_t0(recording, 0.0)
+    if t0 is not None:
+        try:
+            return window_gravity(bag_file, t0, epoch_ns=recording.epoch_ns)
+        except ValueError:
+            pass
     g = replay.read_gravity(bag_file, None, GRAVITY_WINDOW_S)
     if g is None:
         raise ValueError("{} has no /livox/imu readings".format(bag_file))
@@ -236,7 +312,7 @@ def base_gravity(bag_file: Path) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 def tail_target_floor(site_map: Mapping[str, Any], parent_survey_id: str,
-                      z_map_at_t_good: float,
+                      z_levelled_at_t_good: float,
                       survey_docs: Optional[Mapping[int, Mapping[str, Any]]] = None) -> Optional[int]:
     """The index of the floor a recovered tail goes on by default, or None
     (the console then asks for a target and a pin).
@@ -251,8 +327,11 @@ def tail_target_floor(site_map: Mapping[str, Any], parent_survey_id: str,
     None: it cannot tell.
 
     A floor matches when its survey.json names `parent_survey_id` and its
-    band, in the parent's levelled frame (the frame `z_map_at_t_good` is in,
-    z_band_m itself, not less dz_m), contains the z. A floor with no `storey`
+    band, in the parent's levelled frame, contains the z. `z_levelled_at_t_good`
+    is the parent track's z after levelling and BEFORE any storey dz_m is taken
+    off (the seed's z_m is after it); the floor's `storeys.track_height_m`, when
+    recorded, is taken off it first, as the server compares a walk with a band
+    (maps/survey.py _storey_grids). A floor with no `storey`
     block is the whole survey and matches on the id alone. Two or more
     matches are ambiguous and give None."""
     if not survey_docs:
@@ -267,6 +346,11 @@ def tail_target_floor(site_map: Mapping[str, Any], parent_survey_id: str,
         named = (doc.get("survey") or {}).get("survey_id") if isinstance(doc.get("survey"), Mapping) else None
         if named != parent_survey_id:
             continue
+        z = z_levelled_at_t_good
+        found = doc.get("storeys")
+        height = found.get("track_height_m") if isinstance(found, Mapping) else None
+        if isinstance(height, (int, float)):
+            z -= float(height)
         storey = doc.get("storey")
         if isinstance(storey, Mapping):
             band = storey.get("z_band_m")
@@ -274,7 +358,7 @@ def tail_target_floor(site_map: Mapping[str, Any], parent_survey_id: str,
                 lo, hi = (None if v is None else float(v) for v in list(band)[:2])
             except (TypeError, ValueError):
                 continue                              # a band we cannot read is not a match
-            if (lo is not None and z_map_at_t_good < lo) or (hi is not None and z_map_at_t_good > hi):
+            if (lo is not None and z < lo) or (hi is not None and z > hi):
                 continue
         matches.append(int(index))
     return matches[0] if len(matches) == 1 else None
