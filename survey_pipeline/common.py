@@ -61,6 +61,21 @@ _STATES: Dict[str, str] = {
 }
 
 
+# Where a stage runs (0.0.53, SurveyStatus.stage_side): everything on the
+# robot, but the backend levelling and checking the uploaded map. An upload is
+# the robot sending, so it counts as the robot's.
+SERVER_STAGES = (STAGE_SERVER,)
+
+
+def side_for_stage(stage: str) -> str:
+    """"server" for a stage the backend does (a note in brackets after it
+    still counts), else "robot"."""
+    for name in SERVER_STAGES:
+        if stage == name or stage.startswith(name + " "):
+            return "server"
+    return "robot"
+
+
 def state_for_stage(stage: str) -> str:
     """The SurveyState a stage belongs to: "uploading" while the cloud is
     involved, else "processing". A stage may carry a note after it in

@@ -188,6 +188,94 @@ def test_the_grid_grows_as_the_robot_walks_out_of_it():
     assert max(small.shape) <= 500
 
 
+# ---- past the cell limit the grid coarsens (COEX, 2026-12-15) -------------------
+
+def test_past_the_cell_limit_the_grid_coarsens_instead_of_stopping():
+    g = sm.SurveyGrid(max_cells=500)          # 50 m a side at 0.1 m
+    g.ensure(-60.0, 60.0, -5.0, 5.0)          # a 120 m walk
+    assert max(g.shape) <= 500
+    assert g.res > sm.RESOLUTION_M
+    assert math.log2(g.res / sm.RESOLUTION_M) == pytest.approx(round(math.log2(g.res / sm.RESOLUTION_M)))
+    ny, nx = g.shape
+    assert g.origin_x <= -60.0 and g.origin_x + nx * g.res >= 60.0
+    # the origin stays a whole number of cells from (0, 0)
+    assert g.origin_x / g.res == pytest.approx(round(g.origin_x / g.res))
+    assert g.origin_y / g.res == pytest.approx(round(g.origin_y / g.res))
+
+
+def test_coarsening_stops_at_the_coarsest_resolution_and_then_caps():
+    g = sm.SurveyGrid(max_cells=100)
+    g.ensure(-5000.0, 5000.0, -1.0, 1.0)
+    assert g.res == pytest.approx(sm.MAX_COARSE_RESOLUTION_M)
+    assert max(g.shape) <= 100
+
+
+def test_coarsening_keeps_walls_open_floor_and_what_was_never_seen():
+    g = sm.SurveyGrid(max_cells=4000)
+    wall_x, wall_y = 3.05, 1.05
+    open_x, open_y = -2.05, -1.05
+    ix, iy, _ = g.cell_of(np.array([wall_x]), np.array([wall_y]))
+    ox, oy, _ = g.cell_of(np.array([open_x]), np.array([open_y]))
+    nx = g.shape[1]
+    for _ in range(5):
+        g.add(iy * nx + ix, oy * nx + ox)
+    # a person's trace: one hit, then looked through
+    px, py, _ = g.cell_of(np.array([-2.15]), np.array([-1.05]))
+    g.add(py * nx + px, np.array([], dtype=np.int64))
+    seen_before = np.count_nonzero(g.seen_mask())
+
+    g.coarsen()
+    assert g.res == pytest.approx(0.2)
+
+    def at(x, y):
+        cx, cy, inside = g.cell_of(np.array([x]), np.array([y]))
+        assert inside.all()
+        return int(cy[0]), int(cx[0])
+
+    assert g.occupied_mask()[at(wall_x, wall_y)]
+    assert g.seen_mask()[at(open_x, open_y)] and not g.occupied_mask()[at(open_x, open_y)]
+    assert not g.seen_mask()[at(10.0, 10.0)]
+    assert 0 < np.count_nonzero(g.seen_mask()) <= seen_before
+
+
+def test_a_survey_that_outgrows_its_grid_still_draws_the_room_and_judges_drift():
+    s = sm.SurveyMap(max_cells=200)           # 20 m at 0.1 m: the first scan outgrows it
+    s.set_level(accel_at_start())
+    now = 0.0
+    for i in range(13):
+        pts, sensor = scan(-3.0 + i * 0.5, 0.0, seed=i)
+        s.integrate(pts, sensor, now)
+        now += 0.5
+    assert s.grid.res > sm.RESOLUTION_M
+    payload = s.map_payload()
+    frame = schema.SurveyMapFrame(robot_id="r", site_id="s", survey_id="v", seq=0,
+                                  captured_at="t", **payload)
+    img = sm.decode_grey_png(base64.b64decode(frame.cells_png_b64))
+    col = int((4.95 - frame.origin_x_m) / frame.resolution_m)
+    row = int((frame.origin_y_m - 0.0) / frame.resolution_m)
+    assert img[row, col] == sm.OCCUPIED
+    now += sm.OLD_GAP_S + 1.0
+    _loop(s, now)
+    assert s.drift == "good"
+
+
+def test_scans_waiting_to_settle_land_in_the_right_place_after_a_coarsening():
+    s, now = _built(path=[(-3.0 + i * 0.5, 0.0) for i in range(13)])
+    assert s._pending
+    s.grid.coarsen()
+    now += sm.OLD_GAP_S + 1.0
+    now, agreements = _loop(s, now)
+    judged = [a for a in agreements if a is not None]
+    assert judged and min(judged) > 0.8
+    assert s.drift == "good"
+    # and half a metre off still reads as drift at the coarser cells
+    s2, now2 = _built(path=[(-3.0 + i * 0.5, 0.0) for i in range(13)])
+    s2.grid.coarsen()
+    now2 += sm.OLD_GAP_S + 1.0
+    _loop(s2, now2, offset=(0.6, 0.5))
+    assert s2.drift in ("watch", "bad")
+
+
 # ---- what goes out ---------------------------------------------------------------
 
 def test_the_map_payload_is_a_valid_survey_map_frame_and_decodes():
@@ -340,3 +428,72 @@ def test_cost_of_one_scan(capsys):
         print(f"\nsurvey_map: {len(pts)} points per scan: {per_scan * 1000:.1f} ms/scan, "
               f"{per_map * 1000:.1f} ms/map frame ({s.grid.shape[1]}x{s.grid.shape[0]} cells)")
     assert per_scan < 1.0
+
+
+# ---- the rebuild's preview (0.0.53) ------------------------------------------------
+
+def test_the_live_survey_keeps_its_rates_and_the_rebuild_runs_cheaper():
+    live = sm.child_settings([])
+    assert (live.process_hz, live.map_every_s, live.odometry_deep_queue, live.rebuild) == \
+        (sm.PROCESS_HZ, sm.MAP_EVERY_S, False, False)
+    rebuild = sm.child_settings(["--rebuild"])
+    assert rebuild.rebuild and rebuild.odometry_deep_queue and rebuild.level_wait_from_first_message
+    assert rebuild.process_hz < live.process_hz and rebuild.map_every_s > live.map_every_s
+    with pytest.raises(SystemExit):
+        sm.child_settings(["--nonsense"])
+
+
+def test_stats_carry_the_running_odometry_count():
+    s, _ = _built()
+    assert s.stats_payload(10.0, 10.0)["odometry_count"] == 0
+    assert s.stats_payload(10.0, 10.0, 35145)["odometry_count"] == 35145
+
+
+def _big_survey(width_m=120.0, height_m=100.0, seed=0):
+    """A grid the size of a long survey's (1200 x 1000 cells), filled like an
+    office: open floor, walls every few metres, unseen beyond, some clutter --
+    so the PNG costs what a real one would."""
+    s = sm.SurveyMap()
+    s.set_level([0, 0, 9.81])
+    g = s.grid
+    g.ensure(-width_m / 2, width_m / 2, -height_m / 2, height_m / 2)
+    ny, nx = g.shape
+    rng = np.random.default_rng(seed)
+    seen = np.zeros((ny, nx), dtype=bool)
+    seen[ny // 10: ny - ny // 10, nx // 10: nx - nx // 10] = True
+    g.frees[seen] = 20
+    walls = np.zeros((ny, nx), dtype=bool)
+    walls[::60, :] = True
+    walls[:, ::45] = True
+    walls |= rng.random((ny, nx)) < 0.01
+    walls &= seen
+    g.hits[walls] = 30
+    s.path = [(float(x), 0.0) for x in np.linspace(-40, 40, 900)]
+    return s
+
+
+def test_cost_of_the_rebuild_preview(capsys):
+    """Not a gate: what survey_map.py --rebuild costs on this machine, for the
+    report -- one processed scan every 1 / REBUILD_PROCESS_HZ s, plus one map
+    line (the whole grid as a PNG) every REBUILD_MAP_EVERY_S, on a grid the
+    size of a 60-min survey's. The Jetson's cores are roughly 3-5x slower.
+    Not counted here: ROS receiving the dense /cloud_registered (every message
+    is delivered, only the newest is read) -- that is measured on the device."""
+    s = _big_survey()
+    pts, sensor = scan(0.5, 0.5, seed=7)
+    s.integrate(pts, sensor, 0.0)
+    t0 = time.perf_counter()
+    for i in range(10):
+        s.integrate(pts, sensor, float(i))
+    per_scan = (time.perf_counter() - t0) / 10
+    t0 = time.perf_counter()
+    for _ in range(3):
+        payload = s.map_payload()
+    per_map = (time.perf_counter() - t0) / 3
+    live = per_scan * sm.PROCESS_HZ + per_map / sm.MAP_EVERY_S
+    rebuild = per_scan * sm.REBUILD_PROCESS_HZ + per_map / sm.REBUILD_MAP_EVERY_S
+    with capsys.disabled():
+        print(f"\nsurvey_map on a {s.grid.shape[1]}x{s.grid.shape[0]} grid: {per_scan * 1000:.1f} ms/scan, "
+              f"{per_map * 1000:.1f} ms/map line ({len(payload['cells_png_b64']) / 1000:.0f} kB b64); "
+              f"share of one core: live {live:.1%}, rebuild preview {rebuild:.1%}")
+    assert rebuild < live

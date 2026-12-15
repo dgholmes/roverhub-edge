@@ -38,6 +38,7 @@ On the edge device, once:
    | `SURVEY_REBUILD_KEPT_UP` | 0.99 | Poses per lidar scan the rebuild must reach to be used |
    | `SURVEY_REBUILD_TIMEOUT_FACTOR` / `_MARGIN_S` | 1.5 / 180 | One attempt may take factor × the survey's length ÷ rate, plus the margin |
    | `SURVEY_LEGS_CHECK` | true | Check each rebuilt path against the robot's leg odometry ("Checked against the legs" below). `false` uses the first rebuild that kept up |
+   | `SURVEY_REBUILD_PREVIEW` | true | Show the map being rebuilt, and its poses for the scans played, on the Survey page ("Watching the rebuild" below). `false` turns the preview map off |
 
 4. Restart the bridge (`sudo systemctl restart roverhub-bridge`, or
    `kill -INT` its MainPID). It publishes `survey/status` = `idle` once.
@@ -253,6 +254,47 @@ Measured on rover-jetson 2026-11-19: 13,549 poses for 13,554 scans at rate
 
 The live `map.pcd` is never changed: it stays as the fallback and the
 reference.
+
+**Watching the rebuild (schema 0.0.53).** After a 60-min survey on
+2026-12-15 the operator waited two hours (the first pass fell behind at
+97.2 %, the half-speed retry ran) with only the minutes to look at. Now the
+Survey page shows, while the rebuild runs:
+
+- the map being rebuilt, in the large pane, redrawn about every 10 s and
+  labelled *Rebuilding · pass n*. Walls should come out single and straight;
+  doubled or bent walls mean the survey needs redoing, and it is better to know
+  in minutes than in hours;
+- each pass on the processing step: its speed, *about n of m scans so far*
+  and *keeping up* / *falling behind* (judged after two minutes of the
+  recording; an estimate from the play position), then the pass's exact count
+  from its recording once it ends, and which map was used;
+- where each step runs: *On the robot* for everything up to the upload,
+  *Robot → server* for the upload, *On the server* while the backend levels
+  and checks the map.
+
+The preview is `robot_bridge/survey_map.py --rebuild`, run by the bridge in
+the rebuild's own domain (localhost only) at nice 10, the one rebuild process
+that is niced: it must never be the reason a rebuild falls behind. It
+processes one scan every 2 s (the live map: two a second) and re-encodes the
+map every 10 s. Measured on a Mac with a grid the size of a 60-min survey's
+(1400 × 1200 cells): 1.9 ms a scan and 9 ms a map, about 0.2 % of one core
+(the live map's rates: 0.8 %); the Orin Nano's cores are roughly 3–5× slower.
+That figure covers the scan processing and the PNG only. Not in it: rclpy
+receiving every dense `/cloud_registered` message (10 Hz × the rate) and every
+`/livox/imu` message (200 Hz) for the whole rebuild, in a Python callback.
+**Still owed on the device:**
+
+1. the kept-up ratio of the same bag rebuilt with `SURVEY_REBUILD_PREVIEW=true`
+   and `false` (Rebuild from recording twice) -- the number that matters;
+2. `top -p <pid of survey_map.py --rebuild>` while it runs;
+3. that the preview hears FAST-LIO2 at all: a map appears within a minute, and
+   the pass shows "about n of m scans". (`/Odometry` is subscribed best-effort,
+   which matches either kind of publisher; `ros2 topic info -v /Odometry` in
+   domain 78 shows FAST-LIO2's.)
+
+Each attempt's `rebuild.json` entry records `"preview": true|false`, so a pass
+that fell behind can be told apart. A preview that hears no pose shows no
+numbers, never "falling behind".
 
 **Checked against the legs.** Keeping up is not enough. On 2026-11-18 and
 11-19 the live FAST-LIO2 kept up and still **slid** several metres along a
