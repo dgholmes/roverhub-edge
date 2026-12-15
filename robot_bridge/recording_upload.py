@@ -656,7 +656,15 @@ class RecordingUploader:
                     continue
             except OSError:
                 continue
-            out[survey.name] = reverify_marker(self.client, survey)
+            try:
+                out[survey.name] = reverify_marker(self.client, survey)
+            except HttpError as exc:
+                if not _other_site(exc):
+                    raise
+                # Copied while the robot was at another site: this site's key
+                # may not ask about it. The marker is left to age, as when the
+                # server cannot be asked, and the rest of the pass goes on.
+                out[survey.name] = "other_site"
         return out
 
     def _held(self, survey: Path) -> bool:

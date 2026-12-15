@@ -850,3 +850,24 @@ def test_a_403_reports_the_server_s_own_words(tmp_path):
         return 403, json.dumps({"detail": "this device key belongs to robot-x at site coex, not site site-dev"}).encode()
     with pytest.raises(ru.HttpError, match="not site site-dev"):
         client(refuse).status("old")
+
+
+async def test_a_copy_made_at_another_site_does_not_stop_the_pass(tmp_path):
+    """The site-dev survey had been copied before the robot moved: the
+    re-check of its marker got the 403 and stopped every pass."""
+    server = FakeServer()
+    old = make_survey(tmp_path, "old", started="2026-11-20T00:00:00+00:00")
+    upload(server, old)
+    assert (old / retention.COPIED_FILE).exists()
+    make_survey(tmp_path, "new", started="2026-12-15T00:00:00+00:00")
+    real = server.__call__
+
+    def moved(method, url, headers, body, timeout, max_bytes):
+        if "/surveys/old/" in url:
+            return server._json(403, {"detail": "this device key belongs to robot-x at site coex, not site site-dev"})
+        return real(method, url, headers, body, timeout, max_bytes)
+
+    up = uploader(moved, tmp_path, skip_survey_s=3600)
+    done = await up.pass_once(asyncio.Event())
+    assert done.get("new") == "copied"
+    assert (old / retention.COPIED_FILE).exists()
