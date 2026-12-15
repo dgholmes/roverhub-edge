@@ -207,7 +207,7 @@ def write_preview(result: MovingResult, cloud: "np.ndarray", path: Path) -> None
 # --------------------------------------------------------------------------
 
 def flattening_of(survey_doc: dict) -> Optional[Callable[["np.ndarray"], "np.ndarray"]]:
-    """The server's flattening of a survey said to be flat (0.0.53), as a
+    """The server's flattening of a survey said to be flat (0.0.55), as a
     function of raw (N, 3) points, or None when it did not flatten it. The
     server (roverhub-backend maps/survey_flatten.py transform_record) rotated
     the upload by `rotation` and moved every point down by the drift field's

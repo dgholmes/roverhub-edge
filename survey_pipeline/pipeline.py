@@ -38,7 +38,7 @@ stopped by then -- see fastlio.py):
   5. upload: POST /map-surveys with the cloud, the track and the moved layer,
      all in the survey's RAW frame (track_frame=raw), and the floor's name
      (floor_label) when there is one, and whether the floor is flat
-     (floor_shape, 0.0.53) when the operator said. THE SERVER LEVELS IT
+     (floor_shape, 0.0.55) when the operator said. THE SERVER LEVELS IT
      (maps/survey.py), rotating the track and the moved layer with the cloud --
      and, for a floor said to be flat, first takes the lidar's height drift
      out (its refusal comes back as a warning); then poll the job.
@@ -417,7 +417,7 @@ def _process(survey_dir: Path, params: dict, config: PipelineConfig, progress: P
         label = params.get("floor_label")
         if isinstance(label, str) and label.strip():
             fields["floor_label"] = label.strip()[:40]
-        # Is the floor flat (0.0.53)? "flat" has the server take the lidar's
+        # Is the floor flat (0.0.55)? "flat" has the server take the lidar's
         # height drift out; "uneven" keeps real ramps. Not said: not sent.
         shape = params.get("floor_shape")
         if shape in FLOOR_SHAPES:
@@ -488,7 +488,7 @@ OPTIONAL_UPLOAD_FIELDS = {
     "floor_shape": "the cloud does not take a floor's shape with a survey yet (an older "
                    "backend), so a floor said to be flat was not flattened",
 }
-# StartSurveyParams.floor_shape's values (shared/schemas/survey.py FloorShape, 0.0.53).
+# StartSurveyParams.floor_shape's values (shared/schemas/survey.py FloorShape, 0.0.55).
 FLOOR_SHAPES = ("flat", "uneven")
 
 

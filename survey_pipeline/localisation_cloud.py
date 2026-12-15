@@ -119,7 +119,7 @@ def levelled_cloud(raw: np.ndarray, survey_doc: dict) -> Tuple[np.ndarray, Optio
     grid (pipeline step 6) and the localisation cloud both come from it."""
     rotation, angle = levelling_of(survey_doc)
     raw = np.asarray(raw, dtype=np.float64).reshape(-1, 3)
-    # A floor said to be flat (0.0.53) was flattened on the server before it
+    # A floor said to be flat (0.0.55) was flattened on the server before it
     # was levelled: the same, in the same order, here.
     flatten = flattening_of(survey_doc)
     if flatten is not None:

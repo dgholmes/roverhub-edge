@@ -346,7 +346,7 @@ async def test_reprocess_runs_with_the_robot_link_down(make_config):
     assert result.current_stage == "execution_completed", result.failure_reason
 
 
-# ---- the floor's shape (0.0.53) -------------------------------------------------------------
+# ---- the floor's shape (0.0.55) -------------------------------------------------------------
 
 async def test_process_again_keeps_the_surveys_floor_shape(rig):
     r = rig()

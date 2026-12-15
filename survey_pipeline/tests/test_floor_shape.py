@@ -1,4 +1,4 @@
-"""The floor's shape on a survey (schema 0.0.53): the operator says the floor is
+"""The floor's shape on a survey (schema 0.0.55): the operator says the floor is
 flat ("flat") or has ramps or split levels ("uneven"); None is "not sure".
 
 The pipeline sends it with the upload (a `floor_shape` form field) so the

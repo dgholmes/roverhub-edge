@@ -112,7 +112,7 @@ config.py) -- start.sh records there when SURVEY_OUT is set:
   cameras/      the optional camera bag (only with cameras on)
   map.pcd       FAST-LIO2's map, from /map_save at Stop & save
   survey.json   what was asked: survey_id, name, floor_index, map_id, cameras,
-                floor_label, floor_shape (0.0.53), robot_id, site_id, stamp,
+                floor_label, floor_shape (0.0.55), robot_id, site_id, stamp,
                 started_at, stopped_at, elapsed_s
   logs/         the run's driver / FAST-LIO2 / bag logs
   pipeline/     the pipeline's own work (survey_pipeline)
@@ -1341,7 +1341,7 @@ class SurveyController:
         if label is None and doc.get("floor_index") == params.floor_index and doc.get("map_id") == params.map_id:
             kept = doc.get("floor_label")
             label = kept if isinstance(kept, str) and 0 < len(kept) <= 40 else None
-        # The floor's shape (0.0.53) is the survey's own: the floor is as flat as
+        # The floor's shape (0.0.55) is the survey's own: the floor is as flat as
         # it was. Only on a shared/ that knows the field.
         shape = doc.get("floor_shape") if doc.get("floor_shape") in ("flat", "uneven") else None
         extra = ({"floor_shape": shape}
@@ -1490,7 +1490,7 @@ class SurveyController:
             "map_id": params.map_id, "cameras": params.cameras,
             # 0.0.29: the floor's name, so "Process again" can keep it.
             "floor_label": getattr(params, "floor_label", None),
-            # 0.0.53: is the floor flat? "Process again" keeps it too.
+            # 0.0.55: is the floor flat? "Process again" keeps it too.
             "floor_shape": getattr(params, "floor_shape", None),
             "robot_id": self.robot_id, "site_id": self.site_id,
             "stamp": self._stamp, "started_at": self._status.started_at,
