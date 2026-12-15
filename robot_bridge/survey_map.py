@@ -102,6 +102,21 @@ wait counted from the first message rather than from start (the child starts
 before the replay does). The bridge starts it niced, with the rebuild's
 domain in its environment (survey_controller.RebuildPreview).
 
+THE SURVEY'S HEALTH (0.0.56)
+----------------------------
+The live survey's child also asks, every stats line, whether the map is going
+bad while the robot still walks (survey_health.py says how): it feeds a
+SurveyHealthMonitor every /Odometry pose, levelled as the map is, and the
+robot's leg odometry (/foot_odom/data: subscribed raw, ~200 Hz, best-effort as
+the robot writes it, and only LEGS_KEEP_HZ of it parsed), and adds `health` to
+the stats line. FAST-LIO2's poses are timed by their header stamp moved onto
+this host's clock by the IMU (LidarClock), so FAST-LIO2 falling behind under
+load does not read as the robot slipping; the legs, on the robot's clock, by
+arrival. Once tracking has broken the map stops growing (what comes after is
+drawn kilometres away and only buried the map that was good), and a pose that
+is not a number is never drawn: it would end this process at the next line.
+The rebuild's preview checks nothing (the pipeline does, legs_check.py).
+
 stdin  nothing; end of input ends the process.
 argv   nothing for the live survey; `--rebuild` for the rebuild's preview.
 stdout one JSON object per line:
@@ -111,7 +126,10 @@ stdout one JSON object per line:
                   path: [[x, y], ...]}}
          {"stats": {"lidar_hz", "odometry_hz", "covered_m2", "path_length_m",
                     "drift", "levelled": bool, "lidar_height_m",
-                    "odometry_count": /Odometry messages since start}}
+                    "odometry_count": /Odometry messages since start},
+          "health": SurveyHealth's fields but `message`, times in seconds
+                    since this child started (survey_health.py),
+          "health_clock_s": this child's seconds now}  (live survey only)
          {"error": "..."}
 """
 from __future__ import annotations
@@ -183,6 +201,12 @@ LEVEL_WAIT_S = 10.0
 REBUILD_PROCESS_HZ = 0.5
 REBUILD_MAP_EVERY_S = 10.0
 ODOMETRY_COUNT_DEPTH = 100
+# The survey's health (module doc, THE SURVEY'S HEALTH).
+FOOT_TOPIC = "/foot_odom/data"
+# The lidar clock's offset is the median of this many IMU samples (one in
+# CLOCK_EVERY: the IMU runs 200 Hz), so a late message moves nothing.
+CLOCK_SAMPLES = 51
+CLOCK_EVERY = 10
 
 
 @dataclass(frozen=True)
@@ -195,6 +219,8 @@ class ChildSettings:
     odometry_deep_queue: bool = False
     level_wait_from_first_message: bool = False
     rebuild: bool = False
+    # THE SURVEY'S HEALTH: the live survey only.
+    health: bool = True
 
 
 def child_settings(argv: Sequence[str]) -> ChildSettings:
@@ -205,7 +231,43 @@ def child_settings(argv: Sequence[str]) -> ChildSettings:
     if not args.rebuild:
         return ChildSettings()
     return ChildSettings(process_hz=REBUILD_PROCESS_HZ, map_every_s=REBUILD_MAP_EVERY_S,
-                         odometry_deep_queue=True, level_wait_from_first_message=True, rebuild=True)
+                         odometry_deep_queue=True, level_wait_from_first_message=True, rebuild=True,
+                         health=False)
+
+
+class LidarClock:
+    """FAST-LIO2's header stamps (the lidar's clock) onto this host's
+    monotonic clock: the median (arrival - header) of the IMU's messages,
+    which come straight from the sensor with no processing in between."""
+
+    def __init__(self, samples: int = CLOCK_SAMPLES, every: int = CLOCK_EVERY) -> None:
+        self._offsets: Deque[float] = deque(maxlen=samples)
+        self._every = every
+        self._count = 0
+        self._offset: Optional[float] = None
+
+    def note(self, arrival: float, header: float) -> None:
+        self._count += 1
+        if self._count % self._every and self._offset is not None:
+            return
+        self._offsets.append(arrival - header)
+        s = sorted(self._offsets)
+        self._offset = s[len(s) // 2]
+
+    def to_arrival(self, header: float) -> Optional[float]:
+        return None if self._offset is None else header + self._offset
+
+
+def finite_pose(odom) -> bool:
+    """An /Odometry (position, quaternion) that can be drawn."""
+    return all(math.isfinite(v) for part in odom for v in part)
+
+
+def health_stats(monitor, now: float, started: float) -> dict:
+    """What the stats line carries about the survey's health ({} without a monitor)."""
+    if monitor is None:
+        return {}
+    return {"health": monitor.report(now), "health_clock_s": round(now - started, 3)}
 
 HIT_MAX = np.iinfo(np.uint16).max
 
@@ -821,9 +883,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
     survey = SurveyMap()
     lock = threading.Lock()
     state = {"cloud": None, "cloud_seq": 0, "odom": None, "accel": [], "odom_count": 0,
-             "first_message": None}
+             "first_message": None, "health_ready": False, "legs_kept": None}
     lidar_rate, odom_rate = RateCounter(), RateCounter()
     started = time.monotonic()
+    # THE SURVEY'S HEALTH. Anything wrong with it costs the check, never the map.
+    health = None
+    lidar_clock = LidarClock()
+    if settings.health:
+        try:
+            import survey_health
+            if survey_health.lc is not None:
+                health = survey_health.SurveyHealthMonitor(origin=started)
+            else:
+                _emit({"error": "survey_pipeline is not on this device: the survey's health is not checked"})
+        except Exception as exc:  # noqa: BLE001
+            _emit({"error": f"the survey's health check could not start: {exc!r}"})
 
     def heard(now: float) -> None:
         if state["first_message"] is None:
@@ -837,21 +911,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
             state["cloud"] = raw
             state["cloud_seq"] += 1
 
+    def stamp_s(msg) -> float:
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
     def on_odom(msg: "Odometry") -> None:
         now = time.monotonic()
         odom_rate.tick(now)
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        pose = ((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
         with lock:
             heard(now)
-            state["odom"] = ((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+            state["odom"] = pose
             state["odom_count"] += 1
+            if health is not None and state["health_ready"]:
+                when = lidar_clock.to_arrival(stamp_s(msg))
+                floor = survey.floor
+                health.add_lidar(now if when is None else when, *pose,
+                                 floor.height_m if floor.measured else None)
 
     def on_imu(msg: "Imu") -> None:
+        now = time.monotonic()
         a = msg.linear_acceleration
         with lock:
-            heard(time.monotonic())
+            heard(now)
+            lidar_clock.note(now, stamp_s(msg))
             if len(state["accel"]) < LEVEL_SAMPLES:
                 state["accel"].append((a.x, a.y, a.z))
+
+    def on_foot(raw: bytes) -> None:
+        now = time.monotonic()
+        with lock:
+            kept = state["legs_kept"]
+            if kept is not None and now - kept < 1.0 / survey_health.LEGS_KEEP_HZ:
+                return
+            state["legs_kept"] = now
+        try:
+            _stamp, position, quaternion = survey_health.lc.parse_odometry(bytes(raw))
+        except (ValueError, struct.error):
+            return
+        with lock:
+            health.add_legs(now, position, quaternion)
 
     # The rebuild's preview counts every pose (THE REBUILD'S PREVIEW).
     # Best-effort matches a reliable publisher and a best-effort one alike.
@@ -860,6 +959,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
     node.create_subscription(PointCloud2, "/cloud_registered", on_cloud, qos_profile_sensor_data, raw=True)
     node.create_subscription(Odometry, "/Odometry", on_odom, odom_qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos_profile_sensor_data)
+    if health is not None:
+        # The robot writes it best-effort: a reliable reader never matches.
+        node.create_subscription(Odometry, FOOT_TOPIC, on_foot, qos_profile_sensor_data, raw=True)
 
     executor = SingleThreadedExecutor()
     executor.add_node(node)
@@ -894,15 +996,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
                     # The subscription stays (destroying it from this thread
                     # would race the executor's); on_imu ignores the rest.
                     survey.set_level(np.mean(np.asarray(accel), axis=0))
+                    if health is not None:
+                        with lock:
+                            health.set_level(survey.rotation.tolist())
                 elif now - wait_from > LEVEL_WAIT_S and not said_unlevelled:
                     said_unlevelled = True
                     _emit({"error": f"no /livox/imu within {LEVEL_WAIT_S:g} s: the live map is not levelled"})
             # Nothing is drawn in the unlevelled frame while the level is
             # still coming (it takes ~0.5 s of the IMU's 200 Hz).
             ready = survey.levelled or now - wait_from > LEVEL_WAIT_S
-            if ready and odom is not None:
+            if ready and health is not None and not state["health_ready"]:
+                with lock:
+                    state["health_ready"] = True
+            # THE SURVEY'S HEALTH: nothing is drawn once tracking broke, or from a pose that is no number.
+            with lock:
+                broken = health is not None and health.broken
+            drawable = odom is not None and finite_pose(odom) and not broken
+            if ready and drawable:
                 survey.note_pose(*odom)
-            if ready and raw is not None and seq != done_seq and now >= next_process and odom is not None:
+            if ready and raw is not None and seq != done_seq and now >= next_process and drawable:
                 next_process = now + 1.0 / settings.process_hz
                 done_seq = seq
                 try:
@@ -916,7 +1028,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- ne
                         _emit({"error": f"scan skipped: {exc!r}"})
             if now >= next_stats:
                 next_stats = now + settings.stats_every_s
-                _emit({"stats": survey.stats_payload(lidar_rate.rate(now), odom_rate.rate(now), odom_count)})
+                stats = survey.stats_payload(lidar_rate.rate(now), odom_rate.rate(now), odom_count)
+                if health is not None:
+                    try:
+                        with lock:
+                            stats.update(health_stats(health, now, started))
+                    except Exception as exc:  # noqa: BLE001 -- the check must not cost the map
+                        errors += 1
+                        if errors <= 3:
+                            _emit({"error": f"health check failed: {exc!r}"})
+                _emit({"stats": stats})
             # Nothing drawn yet is not worth a PNG (the rebuild's child waits
             # for the replay to start).
             if now >= next_map and (not settings.rebuild or survey.path or survey.pose is not None):

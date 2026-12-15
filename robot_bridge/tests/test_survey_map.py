@@ -8,6 +8,7 @@ FAST-LIO2 publishes them, in its world frame: the sensor's frame at the start,
 which is NOT level. Nothing here needs ROS.
 """
 import base64
+import json
 import math
 import time
 
@@ -497,3 +498,37 @@ def test_cost_of_the_rebuild_preview(capsys):
               f"{per_map * 1000:.1f} ms/map line ({len(payload['cells_png_b64']) / 1000:.0f} kB b64); "
               f"share of one core: live {live:.1%}, rebuild preview {rebuild:.1%}")
     assert rebuild < live
+
+
+# ---- the survey's live health (0.0.56, survey_health.py) ---------------------------
+
+def test_the_live_survey_checks_its_health_and_the_rebuild_preview_does_not():
+    assert sm.child_settings([]).health is True
+    assert sm.child_settings(["--rebuild"]).health is False
+
+
+def test_the_lidar_clock_is_mapped_onto_arrival_by_the_imu():
+    clock = sm.LidarClock()
+    assert clock.to_arrival(5.0) is None
+    # The IMU's header stamps run 1000.25 s behind this host, give or take.
+    for i in range(400):
+        jitter = 0.002 if i % 7 else 0.05        # now and then a late one
+        clock.note(arrival=1000.25 + i * 0.005 + jitter, header=i * 0.005)
+    assert clock.to_arrival(10.0) == pytest.approx(1010.25 + 0.002, abs=0.005)
+
+
+def test_a_pose_that_is_not_a_number_is_not_drawn():
+    assert sm.finite_pose(((1.0, 2.0, 0.3), (0.0, 0.0, 0.0, 1.0)))
+    assert not sm.finite_pose(((float("nan"), 2.0, 0.3), (0.0, 0.0, 0.0, 1.0)))
+    assert not sm.finite_pose(((1.0, 2.0, 0.3), (0.0, float("inf"), 0.0, 1.0)))
+
+
+def test_health_stats_ride_on_the_stats_line_and_validate():
+    import survey_health as sh
+    monitor = sh.SurveyHealthMonitor(origin=100.0)
+    extra = sm.health_stats(monitor, now=103.5, started=100.0)
+    assert extra["health_clock_s"] == pytest.approx(3.5)
+    assert extra["health"]["level"] == "unknown"
+    json.dumps(extra, allow_nan=False)
+    schema.SurveyHealth.model_validate(extra["health"])
+    assert sm.health_stats(None, now=1.0, started=0.0) == {}
