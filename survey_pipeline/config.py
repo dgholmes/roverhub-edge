@@ -118,6 +118,10 @@ class RebuildOptions:
     timeout_margin_s: float = 180.0
     params_file: str = FASTLIO_PARAMS_FILE
     legs_check: bool = True
+    # The rebuild's preview map (0.0.53): the bridge watches the replay with
+    # survey_map.py and shows the map being remade. SURVEY_REBUILD_PREVIEW=0
+    # turns it off -- e.g. to compare kept-up ratios with and without it.
+    preview: bool = True
 
     def __post_init__(self) -> None:
         if not 0.05 <= float(self.rate) <= 4.0:
@@ -182,7 +186,7 @@ class PipelineConfig:
         rebuild's SURVEY_REBUILD (on), SURVEY_REBUILD_RATE (1.0),
         SURVEY_REBUILD_DOMAIN_ID (78), SURVEY_REBUILD_KEPT_UP (0.99),
         SURVEY_REBUILD_TIMEOUT_FACTOR (1.5), SURVEY_REBUILD_TIMEOUT_MARGIN_S (180),
-        SURVEY_LEGS_CHECK (on)."""
+        SURVEY_LEGS_CHECK (on), SURVEY_REBUILD_PREVIEW (on)."""
         _warn_retired_retention_env()
         url = os.environ.get("CLOUD_API_URL", "").strip() or default_cloud_api_url(
             os.environ.get("CLOUD_MQTT_URL", "mqtt://localhost:1883"))
@@ -206,7 +210,8 @@ class PipelineConfig:
                 kept_up_ratio=_env_float("SURVEY_REBUILD_KEPT_UP", 0.99),
                 timeout_factor=_env_float("SURVEY_REBUILD_TIMEOUT_FACTOR", 1.5),
                 timeout_margin_s=_env_float("SURVEY_REBUILD_TIMEOUT_MARGIN_S", 180.0),
-                legs_check=_env_bool("SURVEY_LEGS_CHECK", True)),
+                legs_check=_env_bool("SURVEY_LEGS_CHECK", True),
+                preview=_env_bool("SURVEY_REBUILD_PREVIEW", True)),
         )
         values.update(overrides)
         return cls(**values)

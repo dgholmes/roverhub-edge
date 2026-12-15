@@ -85,18 +85,38 @@ counted for the rate, and only the newest is deserialised when the worker is
 ready for it. Measured cost per processed scan: tests/test_survey_map.py
 test_cost_of_one_scan prints it.
 
+THE REBUILD'S PREVIEW (0.0.53)
+------------------------------
+After Stop & save the map is rebuilt by FAST-LIO2 replaying the recording
+(survey_pipeline/rebuild.py), in its own ROS domain on this host only. With
+`--rebuild` this same child watches that replay instead of the live survey, so
+the operator sees the map being remade for the hour or two it takes. The
+rebuild has to keep up on the same computer, so it is run cheaper:
+REBUILD_PROCESS_HZ scans a second (not PROCESS_HZ), a map line every
+REBUILD_MAP_EVERY_S (the PNG of a long survey's grid is re-encoded whole each
+time), /Odometry subscribed with a deep queue (its running total is the
+rebuild's live pose count, so a message dropped while the child is busy would
+read as falling behind; best-effort still, so it matches FAST-LIO2's publisher
+whichever reliability that has), and the level
+wait counted from the first message rather than from start (the child starts
+before the replay does). The bridge starts it niced, with the rebuild's
+domain in its environment (survey_controller.RebuildPreview).
+
 stdin  nothing; end of input ends the process.
+argv   nothing for the live survey; `--rebuild` for the rebuild's preview.
 stdout one JSON object per line:
          {"ready": true}
          {"map": {resolution_m, origin_x_m, origin_y_m, width, height,
                   cells_png_b64, pose: {x_m, y_m, yaw_rad} | null,
                   path: [[x, y], ...]}}
          {"stats": {"lidar_hz", "odometry_hz", "covered_m2", "path_length_m",
-                    "drift", "levelled": bool, "lidar_height_m"}}
+                    "drift", "levelled": bool, "lidar_height_m",
+                    "odometry_count": /Odometry messages since start}}
          {"error": "..."}
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import math
@@ -106,6 +126,7 @@ import threading
 import time
 import zlib
 from collections import deque
+from dataclasses import dataclass
 from typing import Deque, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -158,6 +179,33 @@ STATS_EVERY_S = 1.0
 RATE_WINDOW_S = 5.0
 LEVEL_SAMPLES = 100
 LEVEL_WAIT_S = 10.0
+# The rebuild's preview (module doc, THE REBUILD'S PREVIEW).
+REBUILD_PROCESS_HZ = 0.5
+REBUILD_MAP_EVERY_S = 10.0
+ODOMETRY_COUNT_DEPTH = 100
+
+
+@dataclass(frozen=True)
+class ChildSettings:
+    """How often the child works, and what it waits for: the live survey's,
+    or the rebuild preview's (`--rebuild`)."""
+    process_hz: float = PROCESS_HZ
+    map_every_s: float = MAP_EVERY_S
+    stats_every_s: float = STATS_EVERY_S
+    odometry_deep_queue: bool = False
+    level_wait_from_first_message: bool = False
+    rebuild: bool = False
+
+
+def child_settings(argv: Sequence[str]) -> ChildSettings:
+    parser = argparse.ArgumentParser(prog="survey_map.py")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="watch the rebuild's replay (cheaper; see the module doc)")
+    args = parser.parse_args(list(argv))
+    if not args.rebuild:
+        return ChildSettings()
+    return ChildSettings(process_hz=REBUILD_PROCESS_HZ, map_every_s=REBUILD_MAP_EVERY_S,
+                         odometry_deep_queue=True, level_wait_from_first_message=True, rebuild=True)
 
 HIT_MAX = np.iinfo(np.uint16).max
 
@@ -704,7 +752,8 @@ class SurveyMap:
             "path": [[round(x, 3), round(y, 3)] for x, y in thin_path(self.path)],
         }
 
-    def stats_payload(self, lidar_hz: Optional[float], odometry_hz: Optional[float]) -> dict:
+    def stats_payload(self, lidar_hz: Optional[float], odometry_hz: Optional[float],
+                      odometry_count: int = 0) -> dict:
         return {
             "lidar_hz": None if lidar_hz is None else round(lidar_hz, 2),
             "odometry_hz": None if odometry_hz is None else round(odometry_hz, 2),
@@ -713,6 +762,7 @@ class SurveyMap:
             "drift": self.drift,
             "levelled": self.levelled,
             "lidar_height_m": round(self.floor.height_m, 3) if self.floor.measured else None,
+            "odometry_count": int(odometry_count),
         }
 
 
@@ -755,12 +805,13 @@ def _emit(obj: dict) -> None:
         sys.stdout.flush()
 
 
-def main() -> int:  # pragma: no cover -- needs ROS 2; exercised on the device
+def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover -- needs ROS 2; on the device
+    settings = child_settings(sys.argv[1:] if argv is None else argv)
     import rclpy
     from nav_msgs.msg import Odometry
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.serialization import deserialize_message
     from rclpy.signals import SignalHandlerOptions
     from sensor_msgs.msg import Imu, PointCloud2
@@ -769,31 +820,45 @@ def main() -> int:  # pragma: no cover -- needs ROS 2; exercised on the device
     node = Node("roverhub_survey_map")
     survey = SurveyMap()
     lock = threading.Lock()
-    state = {"cloud": None, "cloud_seq": 0, "odom": None, "accel": []}
+    state = {"cloud": None, "cloud_seq": 0, "odom": None, "accel": [], "odom_count": 0,
+             "first_message": None}
     lidar_rate, odom_rate = RateCounter(), RateCounter()
     started = time.monotonic()
+
+    def heard(now: float) -> None:
+        if state["first_message"] is None:
+            state["first_message"] = now
 
     def on_cloud(raw: bytes) -> None:
         now = time.monotonic()
         lidar_rate.tick(now)
         with lock:
+            heard(now)
             state["cloud"] = raw
             state["cloud_seq"] += 1
 
     def on_odom(msg: "Odometry") -> None:
-        odom_rate.tick(time.monotonic())
+        now = time.monotonic()
+        odom_rate.tick(now)
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         with lock:
+            heard(now)
             state["odom"] = ((p.x, p.y, p.z), (q.x, q.y, q.z, q.w))
+            state["odom_count"] += 1
 
     def on_imu(msg: "Imu") -> None:
         a = msg.linear_acceleration
         with lock:
+            heard(time.monotonic())
             if len(state["accel"]) < LEVEL_SAMPLES:
                 state["accel"].append((a.x, a.y, a.z))
 
+    # The rebuild's preview counts every pose (THE REBUILD'S PREVIEW).
+    # Best-effort matches a reliable publisher and a best-effort one alike.
+    odom_qos = (QoSProfile(depth=ODOMETRY_COUNT_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
+                if settings.odometry_deep_queue else qos_profile_sensor_data)
     node.create_subscription(PointCloud2, "/cloud_registered", on_cloud, qos_profile_sensor_data, raw=True)
-    node.create_subscription(Odometry, "/Odometry", on_odom, qos_profile_sensor_data)
+    node.create_subscription(Odometry, "/Odometry", on_odom, odom_qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos_profile_sensor_data)
 
     executor = SingleThreadedExecutor()
@@ -821,21 +886,24 @@ def main() -> int:  # pragma: no cover -- needs ROS 2; exercised on the device
                 accel = list(state["accel"])
                 odom = state["odom"]
                 raw, seq = state["cloud"], state["cloud_seq"]
+                odom_count, first = state["odom_count"], state["first_message"]
+            # The rebuild's replay starts after this child: wait from its first message.
+            wait_from = (first if first is not None else now) if settings.level_wait_from_first_message else started
             if not survey.levelled:
                 if len(accel) >= LEVEL_SAMPLES:
                     # The subscription stays (destroying it from this thread
                     # would race the executor's); on_imu ignores the rest.
                     survey.set_level(np.mean(np.asarray(accel), axis=0))
-                elif now - started > LEVEL_WAIT_S and not said_unlevelled:
+                elif now - wait_from > LEVEL_WAIT_S and not said_unlevelled:
                     said_unlevelled = True
                     _emit({"error": f"no /livox/imu within {LEVEL_WAIT_S:g} s: the live map is not levelled"})
             # Nothing is drawn in the unlevelled frame while the level is
             # still coming (it takes ~0.5 s of the IMU's 200 Hz).
-            ready = survey.levelled or now - started > LEVEL_WAIT_S
+            ready = survey.levelled or now - wait_from > LEVEL_WAIT_S
             if ready and odom is not None:
                 survey.note_pose(*odom)
             if ready and raw is not None and seq != done_seq and now >= next_process and odom is not None:
-                next_process = now + 1.0 / PROCESS_HZ
+                next_process = now + 1.0 / settings.process_hz
                 done_seq = seq
                 try:
                     msg = deserialize_message(raw, PointCloud2)
@@ -847,10 +915,12 @@ def main() -> int:  # pragma: no cover -- needs ROS 2; exercised on the device
                     if errors <= 3:
                         _emit({"error": f"scan skipped: {exc!r}"})
             if now >= next_stats:
-                next_stats = now + STATS_EVERY_S
-                _emit({"stats": survey.stats_payload(lidar_rate.rate(now), odom_rate.rate(now))})
-            if now >= next_map:
-                next_map = now + MAP_EVERY_S
+                next_stats = now + settings.stats_every_s
+                _emit({"stats": survey.stats_payload(lidar_rate.rate(now), odom_rate.rate(now), odom_count)})
+            # Nothing drawn yet is not worth a PNG (the rebuild's child waits
+            # for the replay to start).
+            if now >= next_map and (not settings.rebuild or survey.path or survey.pose is not None):
+                next_map = now + settings.map_every_s
                 _emit({"map": survey.map_payload()})
             stop.wait(0.05)
     finally:

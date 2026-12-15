@@ -77,6 +77,19 @@ them down already; a bridge run by hand did not).
 
 HOW LONG. About the survey's length at rate 1.0 (twice that more if it has to
 retry), before the steps guide 17 times.
+
+WATCHING IT (0.0.53). An hour or two with only "(32 of 60 min)" to look at
+is how a bad survey went unnoticed on 2026-12-15. `rebuild_survey(watch=...)`
+takes a RebuildWatch (the bridge's: survey_controller.RebuildPreview) and
+tells it each attempt's start, its play position every poll, its record when
+it ends, and the whole rebuild's record. The bridge starts its preview map
+(survey_map.py --rebuild, in this domain) at `attempt_started`, before the
+player, and stops it at `attempt_ended`, which runs however the attempt ends.
+That child is the one process here that runs NICED (10, set by the bridge):
+the preview must never be why a rebuild falls behind. Each attempt's record
+says whether a preview watched it (`preview`), so a miss can be attributed;
+SURVEY_REBUILD_PREVIEW=0 turns it off. A watch that fails never ends a
+rebuild.
 """
 from __future__ import annotations
 
@@ -129,6 +142,42 @@ LEFTOVER_STOP_S = 5.0
 FIRST_ATTEMPT_SHARE = 0.9
 
 ProgressFn = Callable[[str, float], Awaitable[None]]
+
+
+class RebuildWatch:
+    """What a rebuild tells whoever watches it (WATCHING IT). Every method is
+    a no-op here; the bridge overrides them. None of them may end a rebuild:
+    `_tell_watch` logs and swallows what they raise."""
+
+    async def attempt_started(self, info: dict) -> bool:
+        """An attempt's FAST-LIO2 and recorder are up and the player is next.
+        `info`: attempt, rate, scans, bag_seconds, domain_id, kept_up_ratio,
+        preview (SURVEY_REBUILD_PREVIEW). True when a preview now watches it."""
+        return False
+
+    async def attempt_progress(self, attempt: int, played_s: float) -> None:
+        """Seconds of the recording played so far (every poll)."""
+
+    async def attempt_ended(self, attempt: int) -> None:
+        """The attempt's processes are being stopped, however it ended."""
+
+    async def attempt_finished(self, record: dict) -> None:
+        """The attempt's record (rebuild.json's `attempts` entry)."""
+
+    async def finished(self, record: dict) -> None:
+        """The whole rebuild's record (rebuild.json), fresh or reused."""
+
+
+async def _tell_watch(watch: Optional[RebuildWatch], name: str, *args: Any) -> Any:
+    if watch is None:
+        return None
+    try:
+        return await getattr(watch, name)(*args)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 -- a preview never ends a rebuild
+        logger.exception("survey rebuild: the watch's %s failed", name)
+        return None
 
 
 def _now() -> str:
@@ -466,10 +515,12 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                       clock: Callable[[], float] = time.monotonic,
                       recorder_wait_s: float = RECORDER_READY_S,
                       settle_s: float = SETTLE_AFTER_PLAY_S,
-                      save=save_fastlio_map, poll_s: float = POLL_S) -> dict:
+                      save=save_fastlio_map, poll_s: float = POLL_S,
+                      watch: Optional[RebuildWatch] = None) -> dict:
     """One replay at `rate`. Returns its record: rate, poses, scans, ratio,
-    kept_up, wall_s, problem (None, or what went wrong) and `retry` (it ran to
-    the end, or ran out of time, but fell behind: a slower run may keep up)."""
+    kept_up, wall_s, problem (None, or what went wrong), `retry` (it ran to
+    the end, or ran out of time, but fell behind: a slower run may keep up)
+    and `preview` (a preview map watched it)."""
     out = plan.out
     out.mkdir(parents=True, exist_ok=True)
     _clear(plan.map_file)
@@ -481,7 +532,7 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
     lo, hi = (0.0, FIRST_ATTEMPT_SHARE) if number == 1 else (FIRST_ATTEMPT_SHARE, 1.0)
     record: Dict[str, Any] = {"attempt": number, "rate": float(rate), "scans": scans, "poses": 0,
                               "ratio": 0.0, "kept_up": False, "problem": None, "retry": False,
-                              "timeout_s": round(timeout_s, 1), "started_at": _now()}
+                              "preview": False, "timeout_s": round(timeout_s, 1), "started_at": _now()}
     procs: Dict[str, Any] = {}
     markers = plan.markers()
     logs = {role: out / "{}-{}.log".format(role, number) for role in ("fastlio", "recorder", "player")}
@@ -499,6 +550,11 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
             problem = "the /Odometry recorder did not start (exit {}; see {})".format(
                 procs["recorder"].returncode, logs["recorder"])
         else:
+            # Before the player: the preview levels its map from the first IMU samples.
+            record["preview"] = bool(await _tell_watch(watch, "attempt_started", {
+                "attempt": number, "rate": float(rate), "scans": scans,
+                "bag_seconds": float(bag_seconds), "domain_id": plan.domain_id,
+                "kept_up_ratio": float(options.kept_up_ratio), "preview": bool(options.preview)}))
             procs["player"] = await system.spawn(plan.wrap(plan.player(rate)), renv, logs["player"])
             _write_pids(out, plan.node, procs, markers)
             record["nice"] = {role: system.niceness(p.pid) for role, p in procs.items()}
@@ -519,6 +575,7 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                     break
                 played = min(elapsed * rate, bag_seconds) if bag_seconds > 0 else 0.0
                 fraction = played / bag_seconds if bag_seconds > 0 else 0.0
+                await _tell_watch(watch, "attempt_progress", number, played)
                 await report("{} ({:.0f} of {:.0f} min)".format(stage, played / 60.0, total_min),
                              lo + (hi - lo) * min(fraction, 1.0))
             if problem is None and procs["player"].returncode not in (0, None):
@@ -538,6 +595,8 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
                 except PipelineError as error:
                     problem = "the rebuilt map was not saved: {}".format(error)
     finally:
+        if record["preview"]:
+            await _tell_watch(watch, "attempt_ended", number)
         await _stop_all(procs, system, plan.node)
         try:
             (out / PIDS_FILE).unlink()
@@ -551,6 +610,7 @@ async def run_attempt(plan: Plan, options: RebuildOptions, rate: float, number: 
     record.update({"poses": poses, "ratio": round(ratio, 4), "kept_up": kept_up,
                    "problem": problem, "retry": retry and not kept_up,
                    "wall_s": round(clock() - started, 1), "finished_at": _now()})
+    await _tell_watch(watch, "attempt_finished", dict(record))
     return record
 
 
@@ -731,11 +791,13 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
                          clock: Callable[[], float] = time.monotonic,
                          recorder_wait_s: float = RECORDER_READY_S,
                          settle_s: float = SETTLE_AFTER_PLAY_S,
-                         save=save_fastlio_map, poll_s: float = POLL_S) -> RebuildOutcome:
+                         save=save_fastlio_map, poll_s: float = POLL_S,
+                         watch: Optional[RebuildWatch] = None) -> RebuildOutcome:
     """Rebuild `survey_dir`'s map and path from its bag, decide whether the
     pipeline uses them, and write pipeline/rebuild/rebuild.json. Never raises
     for a failed rebuild: the outcome is the live map then, with a warning.
-    `report(stage, fraction)` gets the rebuild's own 0..1 (async)."""
+    `report(stage, fraction)` gets the rebuild's own 0..1 (async); `watch`
+    hears each attempt as it goes (WATCHING IT)."""
     survey_dir = Path(survey_dir)
     options = config.rebuild
     system = system or System()
@@ -773,6 +835,7 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
     if (not fresh and previous and previous.get("finished_at") and not previous.get("disabled")
             and previous.get("bag") == fingerprint):
         _log_line(survey_dir, "already done ({}): {}".format(previous.get("used"), previous.get("why")))
+        await _tell_watch(watch, "finished", dict(previous))
         return _outcome(previous)
     record["bag"] = fingerprint
     await stop_leftovers(survey_dir, system)
@@ -796,7 +859,7 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
             for number in (1, 2):
                 attempt = await run_attempt(plan, options, rate, number, scans, seconds, tell, system,
                                             env=env, clock=clock, recorder_wait_s=recorder_wait_s,
-                                            settle_s=settle_s, save=save, poll_s=poll_s)
+                                            settle_s=settle_s, save=save, poll_s=poll_s, watch=watch)
                 record["attempts"].append(attempt)
                 _log_line(survey_dir, "attempt {} at rate {}: {:,} poses for {:,} scans ({:.1%}), "
                           "{}, {:.0f} s{}".format(
@@ -866,5 +929,6 @@ async def rebuild_survey(survey_dir: Path, params: Optional[dict], config: Pipel
     _log_line(survey_dir, "uses the {} map: {}".format(record["used"], record["why"]))
     if record.get("warning"):
         _log_line(survey_dir, "WARNING: " + record["warning"])
+    await _tell_watch(watch, "finished", dict(record))
     await tell(STAGE_REBUILD, 1.0)
     return _outcome(record)
