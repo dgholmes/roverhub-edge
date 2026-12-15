@@ -387,7 +387,7 @@ def test_offset_and_window_cut_share_one_bag_start(survey, config_for):
     paths = json.loads(backend.surveys["files"][("srv-test", "original")]["paths.json"])
     axis_zero_ns = None
     with open(bag_file, "rb") as handle:
-        for _s, channel, message in mcap_lite.Reader(handle).iter_messages(topics=["/Odometry"]):
+        for _s, _channel, message in mcap_lite.Reader(handle).iter_messages(topics=["/Odometry"]):
             stamp = legs_check.header_stamp(message.data[:16])
             axis_zero_ns = stamp if axis_zero_ns is None else min(axis_zero_ns, stamp)
     assert paths["take"][0][0] == 0.0
