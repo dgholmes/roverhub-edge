@@ -153,6 +153,12 @@ START_TIMEOUT_S = 60.0
 # stop.sh: /map_save (timeout 60) plus ~15 s of stopping.
 STOP_TIMEOUT_S = 120.0
 MAP_CHILD_CLOSE_S = 3.0
+# The longest line the bridge reads from survey_map.py. A map line carries a
+# PNG of up to MAX_SURVEY_MAP_PNG_B64 (600 000) characters plus up to 1000
+# path points, so asyncio's default of 64 KiB is far too short: on rover-jetson
+# on 2026-12-15 the map outgrew it mid-survey and the live map and its stats
+# stopped for good. 4 MiB leaves room for both several times over.
+MAP_CHILD_LINE_LIMIT = 4 * 1024 * 1024
 LIDAR_PROCESSES = ("livox_ros_drive", "fastlio_mapping")
 # Skip for now (0.0.29): survey_pipeline.common's STAGE_MOVING and
 # SKIP_MOVING_FILE, repeated here because the bridge imports survey_pipeline
@@ -511,8 +517,19 @@ class MapChild:
     async def _read(self) -> None:
         proc = self._proc
         warned = 0
+        too_long = 0
         while True:
-            raw = await proc.stdout.readline()
+            try:
+                raw = await proc.stdout.readline()
+            except ValueError as exc:
+                # A line over the stream's limit. asyncio has already dropped
+                # it, so the next readline() starts afresh (a remainder that
+                # follows fails json.loads below and is skipped). Before
+                # 2026-12-15 this ended the reader and every later line.
+                too_long += 1
+                if too_long <= 3:
+                    logger.warning("survey map: a line longer than the reader's limit was skipped (%s)", exc)
+                continue
             if not raw:
                 break
             try:
@@ -589,6 +606,7 @@ def spawn_map_child(python: str) -> Callable[[], Awaitable[Any]]:
         return await asyncio.create_subprocess_exec(
             python, os.path.join(here, "survey_map.py"),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, cwd=here, env=env,
+            limit=MAP_CHILD_LINE_LIMIT,
         )
 
     return spawn
